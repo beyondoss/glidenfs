@@ -1,0 +1,192 @@
+//! Guest-only process for the two-client NFSv4.1 scenario.
+//! The controller orders operations. Each client checks its own syscall results.
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::Path;
+use std::process::ExitCode;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn require(ok: bool, label: &str) -> Result<()> {
+    if !ok {
+        return Err(label.to_string().into());
+    }
+    Ok(())
+}
+
+fn mounted() -> Result<()> {
+    let mounts = fs::read_to_string("/proc/mounts")?;
+    let entry = mounts
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some("/mnt"))
+        .ok_or("missing guest mount")?;
+    let mut fields = entry.split_whitespace().skip(2);
+    require(fields.next() == Some("nfs4"), "expected nfs4")?;
+    let options = fields.next().ok_or("missing mount options")?;
+    for key in ["vers=4.1", "hard", "proto=tcp", "local_lock=none"] {
+        require(options.split(',').any(|o| o == key), "wrong NFS profile")?;
+    }
+    Ok(())
+}
+
+fn read_verified(file: &mut File, expected: &[u8]) -> Result<()> {
+    let mut contents = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut contents)?;
+    require(contents == expected, "file contents differ")
+}
+
+const FIRST: &[u8] = b"client A creation\n";
+const SECOND: &[u8] = b"client B locked replacement\n";
+
+fn step(op: &str, held: &mut Option<File>) -> Result<()> {
+    let dir = Path::new("/mnt/d000/shared");
+    let file = dir.join("first");
+    let alias = dir.join("alias");
+    let moved = dir.join("moved");
+    let pointer = dir.join("symbolic");
+    let open = || OpenOptions::new().read(true).write(true).open(&file);
+    match op {
+        "create" => {
+            fs::create_dir(dir)?;
+            let mut fd = File::create_new(&file)?;
+            fd.write_all(FIRST)?;
+            fd.sync_all()?;
+        }
+        "read-exclusive" => {
+            read_verified(&mut File::open(&file)?, FIRST)?;
+            require(
+                matches!(File::create_new(&file),Err(e) if e.kind()==ErrorKind::AlreadyExists),
+                "exclusive create did not return EEXIST",
+            )?;
+        }
+        "hold-lock" => {
+            let fd = open()?;
+            fd.try_lock()?;
+            *held = Some(fd);
+        }
+        "conflict" => require(
+            matches!(open()?.try_lock(), Err(TryLockError::WouldBlock)),
+            "lock exclusion missing",
+        )?,
+        "held-sync" => {
+            // A clean fsync can complete locally. Dirty the pre-crash
+            // descriptor so the host can witness the write independently.
+            let fd = held.as_mut().ok_or("missing held lock")?;
+            fd.write_all(b"client A recovery\n")?;
+            fd.sync_all()?;
+        }
+        "unlock" => held.take().ok_or("missing held lock")?.unlock()?,
+        "acquire-write" => {
+            let mut fd = open()?;
+            fd.try_lock()?;
+            fd.set_len(0)?;
+            fd.write_all(SECOND)?;
+            fd.sync_all()?;
+            fd.unlock()?;
+        }
+        "reopen" | "reopen-check" => {
+            read_verified(&mut File::open(&file)?, SECOND)?;
+            if op == "reopen" {
+                *held = Some(File::open(&file)?);
+            }
+        }
+        "links-rename" => {
+            fs::hard_link(&file, &alias)?;
+            fs::rename(&file, &moved)?;
+            symlink("moved", &pointer)?;
+        }
+        "check-rename" => {
+            read_verified(&mut held.take().ok_or("missing descriptor")?, SECOND)?;
+            let start = std::time::Instant::now();
+            let mut cached = false;
+            loop {
+                match File::open(&file) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => break,
+                    Err(e) => return Err(format!("old path returned {e}").into()),
+                    Ok(mut fd) => {
+                        read_verified(&mut fd, SECOND)?;
+                        if !cached {
+                            println!("FIRST LOOKUP cached");
+                            require(
+                                fs::read_to_string("/cache-profile")?.trim() == "normal",
+                                "stale name with lookupcache=none",
+                            )?;
+                        }
+                        cached = true;
+                        require(
+                            start.elapsed() < std::time::Duration::from_secs(35),
+                            "old path still visible after 35s",
+                        )?;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+            if !cached {
+                println!("FIRST LOOKUP absent");
+            }
+            println!("ENOENT after {} ms", start.elapsed().as_millis());
+            let st = fs::metadata(&alias)?;
+            require(
+                st.ino() == fs::metadata(&moved)?.ino() && st.nlink() == 2,
+                "hard link identity",
+            )?;
+            require(
+                fs::read_link(&pointer)? == Path::new("moved"),
+                "symlink target",
+            )?;
+            read_verified(&mut File::open(&pointer)?, SECOND)?;
+            let mut names = fs::read_dir(dir)?
+                .map(|e| e.map(|f| f.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            names.sort();
+            require(
+                names == ["alias", "moved", "symbolic"],
+                "directory enumeration",
+            )?;
+        }
+        "unlink" => {
+            fs::remove_file(&pointer)?;
+            fs::remove_file(&moved)?;
+        }
+        "cleanup" => {
+            read_verified(&mut File::open(&alias)?, SECOND)?;
+            fs::remove_file(&alias)?;
+            fs::remove_dir(dir)?;
+        }
+        _ => return Err("unknown guest step".into()),
+    }
+    Ok(())
+}
+
+fn serve() -> Result<()> {
+    require(
+        std::env::args().nth(1).as_deref() == Some("/mnt"),
+        "guest use only",
+    )?;
+    mounted()?;
+    let mut held = None;
+    println!("MOUNT READY");
+    for op in io::stdin().lock().lines() {
+        let op = op?;
+        if op == "quit" {
+            require(held.is_none(), "open descriptor at shutdown")?;
+            return Ok(());
+        }
+        step(&op, &mut held)?;
+        println!("MOUNT OK {op}");
+        io::stdout().flush()?;
+    }
+    Err("controller closed".into())
+}
+
+fn main() -> ExitCode {
+    match serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            println!("MOUNT FAIL {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

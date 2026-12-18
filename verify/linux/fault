@@ -1,0 +1,102 @@
+# Sourced only by PID 1 in the disposable KVM guest.
+[ "$$" -eq 1 ] && [ -x /bin/fault-dmsetup ] || exit 2
+# A failed precondition must stop the guest without exiting PID 1.
+trap 'poweroff -f' EXIT
+
+mapper() {
+    fault-dmsetup --noudevsync --noudevrules "$@"
+}
+
+fault_create() {
+    sectors=$(cat /sys/block/vdb/size)
+    test "$sectors" = 131072
+    linear="0 $sectors linear /dev/vdb 0"
+    mkdir -p /dev/mapper
+    mapper create fault --table "$linear"
+    test -b /dev/dm-0
+}
+
+first_block() {
+    fault-filefrag -b4096 -v data >/run/extent
+    awk '$1 == "0:" && $2 == "0.." && $4 ~ /^[0-9]+[.][.]$/ &&
+        !/delalloc|unwritten|unknown_loc/ {
+        sub(/[.][.]$/, "", $4); print $4
+    }' /run/extent
+}
+
+# Check the extent is still the same, then bypass both file and guest
+# block caches. A stale mapping or short read cannot count as old data.
+fault_read() {
+    test "$(first_block)" = "$block"
+    fault-dd if=/dev/vdb iflag=direct bs=4096 skip="$block" count=1 \
+        of=/run/actual status=none
+    test "$(stat -c %s /run/actual)" = 4096
+    fault-dd if=data iflag=direct bs=4096 count=1 of=/run/file-bytes status=none
+    cmp /run/actual /run/file-bytes
+    sha256sum /run/actual /run/file-bytes
+}
+
+fault_arm() {
+    sync
+    block=$(first_block)
+    cat /run/extent
+    test "$block" -gt 0
+    first=$((block * 8))
+    next=$((first + 8))
+    test "$next" -lt "$sectors"
+    fault-dd if=/dev/zero bs=4096 count=1 of=/run/zero status=none
+    fault_read
+    cmp /run/actual /run/zero
+
+    # A separate file description opened before the NFS write must
+    # observe EIO. Never pass this root-owned descriptor to the server.
+    mkfifo /run/writeback
+    (
+        exec 8<>data
+        touch /run/armed
+        read -r _ </run/writeback
+        if fault-dd count=0 status=none conv=fsync,notrunc </dev/null >&8 2>/run/error; then
+            echo 'Expected writeback error, fsync succeeded'
+            exit 1
+        fi
+        grep 'fsync failed.*Input/output error' /run/error
+    ) &
+    witness=$!
+    while [ ! -f /run/armed ]; do kill -0 "$witness"; usleep 10000; done
+
+    # Replace precisely the first data block. Keep the journal, bitmap
+    # and inode metadata healthy. No other block can enter the error target.
+    mapper load fault --table "0 $first linear /dev/vdb 0
+$first 8 error
+$next $((sectors - next)) linear /dev/vdb $next"
+    mapper resume --noflush --nolockfs fault
+    mapper table fault
+}
+
+fault_command() {
+    case "$1" in
+        writeback)
+            test -n "$witness"
+            echo sync >/run/writeback
+            wait "$witness"
+            witness=
+            mapper load fault --table "$linear"
+            mapper resume --noflush --nolockfs fault
+            mapper table fault
+            fault_read
+            cmp /run/actual /run/zero
+            echo 'FAULT EIO'
+            ;;
+        observe)
+            test -z "$witness"
+            fault_read
+            if cmp -s /run/actual /run/zero; then
+                echo 'FAULT OLD'
+            else
+                test "$?" = 1
+                echo 'FAULT UPDATED'
+            fi
+            ;;
+        *) exit 2 ;;
+    esac
+}

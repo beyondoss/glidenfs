@@ -1,0 +1,195 @@
+#!/bin/busybox sh
+# Only the database and SQLite's journal live on NFS. All coordination is local.
+set -eu
+cd "$1/d000"
+case "$(cat /client-name)" in client-a) who=A ;; client-b) who=B ;; *) exit 1 ;; esac
+db=agents.db
+step=start
+trap 'echo "MOUNT FAIL $who $step"' EXIT
+sqlite3 -version </dev/null
+sql() { sqlite3 -batch -bail "$db" "$@" </dev/null; }
+config='PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA synchronous;
+PRAGMA locking_mode=NORMAL; PRAGMA cache_spill=OFF;'
+expected='delete
+2
+normal'
+transaction() {
+    echo "BEGIN IMMEDIATE;
+UPDATE counter SET n=n+1;
+INSERT INTO ledger SELECT '$who',$1,n FROM counter;"
+}
+receipt() {
+    # Publish the proposed values only after all COMMITs succeed.
+    echo "SELECT 'ACK $who $1 '||n FROM ledger WHERE writer='$who' AND step=$1;
+COMMIT;"
+}
+echo 'MOUNT READY'
+while read -r step; do
+    case "$step" in
+        init)
+            result=$(sql "$config
+                CREATE TABLE counter(n INTEGER NOT NULL);
+                INSERT INTO counter VALUES(0);
+                CREATE TABLE ledger(writer TEXT NOT NULL,step INTEGER NOT NULL,n INTEGER UNIQUE NOT NULL,
+                    PRIMARY KEY(writer,step));")
+            test "$result" = "$expected"
+            ;;
+        hold)
+            mkfifo /tmp/release
+            sqlite3 -batch -bail "$db" >/tmp/held <<EOF &
+$config
+$(transaction 0)
+.shell touch /tmp/ready
+.shell cat /tmp/release >/dev/null
+$(receipt 0)
+EOF
+            holder=$!
+            until test -f /tmp/ready; do kill -0 "$holder"; usleep 10000; done
+            ;;
+        busy)
+            result=$(sql 'SELECT n FROM counter;')
+            test "$result" = 0
+            # Check the actual BEGIN, with the default zero busy timeout.
+            rc=0
+            sql "$config BEGIN IMMEDIATE;" >/tmp/busy 2>/tmp/error || rc=$?
+            cat /tmp/error
+            test "$rc" = 5 && test "$(cat /tmp/busy)" = "$expected" || exit 1
+            grep -q 'database is locked (5)' /tmp/error
+            ;;
+        commit)
+            echo go >/tmp/release
+            wait "$holder"
+            test "$(head -n 3 /tmp/held)" = "$expected"
+            tail -n +4 /tmp/held
+            ;;
+        visible)
+            result=$(sql 'SELECT n FROM counter;')
+            test "$result" = 1
+            ;;
+        spill)
+            # Keep the SQLite process blocked on its next local input line.
+            # A tiny page cache forces dirty pages out during the transaction.
+            mkfifo /tmp/feed
+            exec 7<>/tmp/feed
+            sqlite3 -batch -bail "$db" <&7 7>&- &
+            writer=$!
+            cat >&7 <<EOF
+.output /tmp/uncommitted
+$config
+PRAGMA cache_size=5;
+PRAGMA cache_spill=ON;
+$(transaction 99)
+CREATE TABLE scratch(payload BLOB NOT NULL);
+INSERT INTO scratch VALUES(zeroblob(262144));
+SELECT n FROM counter;
+SELECT length(payload) FROM scratch;
+.output stdout
+.shell touch /tmp/spilled
+EOF
+            until test -f /tmp/spilled; do kill -0 "$writer"; usleep 10000; done
+            test "$(cat /tmp/uncommitted)" = "$expected
+2
+262144"
+            # Push NFS data to the server, leaving SQLite's transaction open.
+            sync -d "$db"
+            grep -qx sqlite3 "/proc/$writer/comm"
+            ;;
+        exclusive)
+            # A pragma that also needs a lock could mask the actual failure.
+            rc=0
+            sql 'BEGIN IMMEDIATE;' >/tmp/busy 2>/tmp/error || rc=$?
+            cat /tmp/error
+            test "$rc" = 5 && test ! -s /tmp/busy || exit 1
+            grep -q 'database is locked (5)' /tmp/error
+            ;;
+        kill-writer)
+            grep -qx sqlite3 "/proc/$writer/comm"
+            kill -KILL "$writer"
+            rc=0
+            wait "$writer" || rc=$?
+            test "$rc" = 137
+            exec 7>&-
+            ;;
+        recover)
+            # Open read/write to let SQLite roll back the hot journal.
+            set --
+            if [ -x /bin/strace ]; then
+                set -- strace -o /tmp/recover.trace -s 256 -e trace=%file,fcntl,ftruncate,fsync,fdatasync
+            fi
+            grep 'LOOKUP:' /proc/self/mountstats >&2
+            rc=0
+            result=$("$@" sqlite3 -batch -bail -cmd '.timeout 10000' "file:$db?mode=rw" "
+                PRAGMA integrity_check;
+                SELECT n FROM counter;
+                SELECT writer,step,n FROM ledger;
+                SELECT count(*) FROM sqlite_schema WHERE name='scratch';" </dev/null) || rc=$?
+            grep 'LOOKUP:' /proc/self/mountstats >&2
+            if [ -f /tmp/recover.trace ]; then cat /tmp/recover.trace >&2; fi
+            echo "recovery results $result" >&2
+            if [ "$rc" != 0 ] || [ "$result" != 'ok
+1
+A|0|1
+0' ]; then
+                stat "$db-journal" >&2 || true
+                grep 'LOOKUP:' /proc/self/mountstats >&2
+                exit 1
+            fi
+            ;;
+        takeover)
+            result=$(sql "$config
+                $(transaction 1)
+                $(receipt 1)")
+            test "$result" = "$expected
+ACK B 1 2"
+            echo "$result" | tail -n 1
+            ;;
+        prepare)
+            mkfifo /tmp/finish
+            {
+                echo '.trace stderr --profile'
+                echo '.timeout 10000'
+                echo '.output /tmp/receipts'
+                echo "$config"
+                for i in $(seq 1 16); do transaction "$i"; receipt "$i"; done
+                echo '.output stdout'
+                echo '.shell touch /tmp/committed'
+                echo '.shell cat /tmp/finish >/dev/null'
+            } >/tmp/work
+            ;;
+        run)
+            sqlite3 -batch -bail "$db" </tmp/work &
+            writer=$!
+            until test -f /tmp/committed; do kill -0 "$writer"; usleep 10000; done
+            test "$(head -n 3 /tmp/receipts)" = "$expected"
+            tail -n +4 /tmp/receipts
+            kill -0 "$writer"
+            ;;
+        held|held-spill)
+            # Only inspect guest procfs. Never reopen or stat the NFS file.
+            grep -qx sqlite3 "/proc/$writer/comm"
+            found=no
+            journal=no
+            for fd in /proc/"$writer"/fd/*; do
+                case "$(readlink "$fd")" in
+                    /mnt/d000/agents.db) found=yes ;;
+                    /mnt/d000/agents.db-journal) journal=yes ;;
+                esac
+            done
+            test "$found" = yes
+            if [ "$step" = held-spill ]; then test "$journal" = yes; fi
+            echo "HELD $who db=$found journal=$journal"
+            ;;
+        finish)
+            echo go >/tmp/finish
+            wait "$writer"
+            ;;
+        scan)
+            result=$(sqlite-scan "$db")
+            echo "SCAN $result"
+            ;;
+        quit) trap - EXIT; exit 0 ;;
+        *) exit 1 ;;
+    esac
+    echo "MOUNT OK $step"
+done
+exit 1

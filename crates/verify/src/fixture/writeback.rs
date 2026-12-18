@@ -1,0 +1,92 @@
+//! Local KVM guest only, with a disposable ext4 volume.
+use super::*;
+use wire::writeback::Commit;
+
+fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Commit; 2]> {
+    fs::create_dir(dir)?;
+    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    let mut cmd = Command::new("bash");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../verify/linux.sh")
+        .canonicalize()?;
+    cmd.arg(script)
+        .arg(addr.port().to_string())
+        .env_remove("SUITE_DIR")
+        .env("GLIDENFS_FAULT", "1");
+    if let Some(bin) = bin {
+        cmd.arg(bin);
+    }
+    let mut server = Service::start(dir, cmd, addr, "READY")?;
+    let mut socket = paired::link(&server)?;
+    let mut capture = File::create_new(dir.join("client.wire"))?;
+    let mut inject = || -> Result<()> {
+        let offset = fs::metadata(&server.log)?.len();
+        server.signal("-USR2")?;
+        server.wait_for("FAULT EIO", offset)?;
+        server.observe("FAULT OLD")
+    };
+    let result = wire::writeback::exercise(
+        &mut socket,
+        &mut capture,
+        nonce,
+        close,
+        bin.is_some(),
+        || inject().map_err(|e| e.to_string()),
+    )?;
+    server.observe("FAULT OLD")?;
+    Ok(result)
+}
+
+#[test]
+#[ignore = "requires disposable KVM guests, dmsetup, filefrag and CANDIDATE"]
+fn live_delayed_writeback() -> Result<()> {
+    let bin = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
+    check(Some(&bin))
+}
+
+#[test]
+#[ignore = "checks the local Linux nfsd reference independently in a disposable KVM guest"]
+fn linux_delayed_writeback() -> Result<()> {
+    check(None)
+}
+
+fn check(server: Option<&Path>) -> Result<()> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/verification");
+    fs::create_dir_all(&base)?;
+    let dir = base.canonicalize()?.join(format!("{:016x}", random()?));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    eprintln!("Private artifacts: {}", dir.display());
+    let mut log = File::create_new(dir.join("manifest"))?;
+    let hash = server.map(digest).transpose()?;
+    let nonce = random()?;
+    let name = if let Some(hash) = &hash {
+        writeln!(log, "candidate_sha256={hash}")?;
+        "candidate"
+    } else {
+        "linux"
+    };
+    writeln!(log, "nonce={nonce}")?;
+    let mut failed = false;
+    for close in [false, true] {
+        let label = format!("{name}-close-{close}");
+        let observation = trial(&dir.join(&label), server, close, nonce);
+        writeln!(log, "{label} {observation:?}")?;
+        eprintln!("{label} {observation:?}");
+        match observation {
+            Ok(ref outcomes) if server.is_some() => {
+                failed |= *outcomes != [Commit::Error(5), Commit::Error(5)];
+            }
+            Ok(outcomes) => {
+                // Report the reference as observed. It may change its
+                // verifier on loss instead of refusing subsequent I/O.
+                failed |= outcomes.contains(&Commit::SameVerifier);
+            }
+            Err(_) => failed = true,
+        }
+    }
+    assert_eq!(server.map(digest).transpose()?, hash);
+    if failed {
+        return Err("delayed writeback proof failed, see manifest".into());
+    }
+    Ok(())
+}

@@ -1,0 +1,127 @@
+//! Reserve the maximum retained replay payload and slot state at session
+//! negotiation. The registry lock serializes all grants for one export.
+//! Final session release can happen outside that lock.
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+const PROCESS_BYTES: usize = 512 << 20;
+const EXPORT_BYTES: usize = 64 << 20;
+static AVAILABLE: AtomicUsize = AtomicUsize::new(PROCESS_BYTES);
+
+// Covers all listeners for one invocation of serve_until, including the
+// case where a library caller runs several servers in the same process.
+pub(crate) struct Partition {
+    remaining: usize,
+    per_export: usize,
+    total: usize,
+}
+impl Partition {
+    pub(crate) fn new(exports: usize) -> io::Result<Self> {
+        let per_export = PROCESS_BYTES
+            .checked_div(exports)
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .min(EXPORT_BYTES);
+        let total = per_export * exports;
+        AVAILABLE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(total)
+            })
+            .map_err(|_| io::Error::other("insufficient process replay budget"))?;
+        Ok(Self {
+            remaining: exports,
+            per_export,
+            total,
+        })
+    }
+    pub(crate) fn sessions(&mut self) -> io::Result<Sessions> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Sessions::with_space(self.per_export)
+    }
+}
+impl Drop for Partition {
+    fn drop(&mut self) {
+        AVAILABLE.fetch_add(self.total, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Charge {
+    free: Arc<AtomicUsize>,
+    bytes: AtomicUsize,
+}
+impl Charge {
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    // Only under the session's recall lock, after dropping all retired
+    // buffers. Boxed slot metadata stays charged for the session lifetime.
+    pub(super) fn release_payload(&self, bytes: usize) {
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.free.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.free
+            .fetch_add(*self.bytes.get_mut(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Space(Arc<AtomicUsize>);
+
+impl Space {
+    pub(super) fn new(bytes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(bytes)))
+    }
+    // Only the registry holding this budget can spend it. Between planning
+    // and charging, the only possible concurrent update is a refund.
+    pub(super) fn plan(&self, fore: &mut Channel, reclaim: usize) -> Result<usize> {
+        let each = fore.request as usize + fore.cached as usize + size_of::<Mutex<Slot>>();
+        let available = self.0.load(Ordering::Relaxed) + reclaim;
+        let slots = (fore.slots as usize).min(16).min(available / each);
+        if slots == 0 {
+            return Err(NO_SPACE);
+        }
+        fore.slots = u32::try_from(slots).map_err(|_| NO_SPACE)?;
+        Ok(each * slots)
+    }
+
+    pub(super) fn charge(&self, bytes: usize) -> Result<Charge> {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .map_err(|_| NO_SPACE)?;
+        Ok(Charge {
+            free: Arc::clone(&self.0),
+            bytes: AtomicUsize::new(bytes),
+        })
+    }
+}
+
+#[cfg(test)]
+impl Sessions {
+    pub(crate) fn new() -> io::Result<Self> {
+        Self::with_space(EXPORT_BYTES)
+    }
+}
+
+#[test]
+fn grants_stop_at_the_partition_and_shutdown_returns_it() -> io::Result<()> {
+    let mut partition = Partition::new(256)?;
+    assert_eq!(partition.per_export, 2 << 20);
+    for _ in 0..256 {
+        partition.sessions()?;
+    }
+    assert!(partition.sessions().is_err());
+    assert!(Partition::new(1).is_err());
+    drop(partition);
+    let single = Partition::new(1)?;
+    assert_eq!(single.per_export, 64 << 20);
+    Ok(())
+}

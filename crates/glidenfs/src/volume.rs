@@ -1,0 +1,1049 @@
+//! Each authority holds a pinned volume directory. No client-supplied absolute
+//! paths, process working-directory changes or path concatenation during lookup.
+use crate::{
+    nfs::Budget,
+    session::{ClientId, lock, random},
+    xdr::{BAD_XDR, Input, Output, Result, Status},
+};
+use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use std::{
+    collections::HashMap,
+    fs::{File, Metadata, OpenOptions},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+mod attrs;
+mod creation;
+mod grace;
+mod snapshot;
+use creation::Creation;
+mod locks;
+mod namespace;
+mod recovery;
+mod state;
+mod writeback;
+use state::{Grants, Other, StateId};
+const BAD_STATE: Status = Status(10025);
+const NO_FH: Status = Status(10020);
+const NOTSUPP: Status = Status(10004);
+const INVAL: Status = Status(22);
+const RESOURCE: Status = Status(10018);
+const NOENT: Status = Status(2);
+const STALE: Status = Status(70);
+const WRONG_TYPE: Status = Status(10083);
+const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_XDEV);
+impl From<io::Error> for Status {
+    fn from(e: io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(
+                n @ (1 | 2 | 5 | 6 | 13 | 17 | 18 | 20 | 21 | 22 | 27 | 28 | 30 | 31 | 63 | 66 | 69
+                | 70),
+            ) => Self(u32::try_from(n).unwrap_or(5)),
+            Some(39) => Self(66),
+            Some(36) => Self(63),
+            Some(40) => Self(10029),
+            Some(24 | 23 | 12) => RESOURCE,
+            _ => Self(5),
+        }
+    }
+}
+impl From<rustix::io::Errno> for Status {
+    fn from(e: rustix::io::Errno) -> Self {
+        io::Error::from(e).into()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key(u64, u64);
+impl From<&Metadata> for Key {
+    fn from(m: &Metadata) -> Self {
+        Key(m.dev(), m.ino())
+    }
+}
+const CHILD_ID_BYTES: usize = 16;
+struct Node {
+    key: Key,
+    // An inode's type is immutable while this descriptor pins it. Special
+    // files stay O_PATH throughout their lifetime, even during SETATTR.
+    kind: fs::FileType,
+    detached: AtomicBool,
+    // Special stateids have no OPEN protecting their access (RFC 8881 §9.1).
+    anonymous: RwLock<()>,
+    pending: Mutex<writeback::Pending>,
+    id: Vec<u8>,
+    file: File,
+    // Serialize namespace changes only within the affected directory.
+    namespace: Mutex<Option<Box<attrs::Checkpoint>>>,
+    generation: Mutex<u64>,
+}
+impl Node {
+    // The generation lock serializes all link changes for this inode.
+    // Read before changing the namespace so cleanup never has to stat a
+    // victim after a successful destructive syscall.
+    fn remove_link(
+        &self,
+        volume: &Volume,
+        op: impl FnOnce(bool) -> rustix::io::Result<()>,
+    ) -> rustix::io::Result<()> {
+        let st = fs::fstat(&self.file)?;
+        let directory = fs::FileType::from_raw_mode(st.st_mode).is_dir();
+        op(directory)?;
+        if st.st_nlink == 1 || directory {
+            self.detached.store(true, Ordering::Release);
+            volume.removed();
+        }
+        Ok(())
+    }
+    fn detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    fn change(&self) -> Result<u64> {
+        Ok(*lock(&self.generation)?)
+    }
+
+    fn snapshot(&self) -> Result<(Metadata, u64)> {
+        let generation = lock(&self.generation)?;
+        Ok((self.file.metadata()?, *generation))
+    }
+
+    fn modify(&self, op: impl FnOnce() -> io::Result<()>) -> Result<()> {
+        let mut generation = lock(&self.generation)?;
+        op()?;
+        *generation = generation.wrapping_add(1);
+        Ok(())
+    }
+}
+
+// Acquire generation locks last, after namespace and open-state locks.
+// Aliases must advance once. Never hold these locks across a durability wait.
+fn mutate_namespace<const N: usize>(
+    mut nodes: [&Node; N],
+    op: impl FnOnce() -> rustix::io::Result<()>,
+) -> Result<()> {
+    nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let mut guards = Vec::with_capacity(N);
+    let mut previous = None;
+    for node in nodes {
+        if previous != Some(&node.id) {
+            guards.push(lock(&node.generation)?);
+            previous = Some(&node.id);
+        }
+    }
+    op()?;
+    for mut guard in guards {
+        *guard = guard.wrapping_add(1);
+    }
+    Ok(())
+}
+
+// Unpinned READDIR entries and newly pinned handles start with the same
+// seed. Once pinned, mutations advance the generation even within one tick.
+fn seed_change(m: &Metadata) -> u64 {
+    u64::try_from(m.ctime())
+        .unwrap_or_default()
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(u64::try_from(m.ctime_nsec()).unwrap_or_default())
+}
+#[derive(Default)]
+struct Handles {
+    objects: HashMap<Key, Arc<Node>>,
+    by_id: HashMap<Vec<u8>, Arc<Node>>,
+}
+impl Handles {
+    fn forget(&mut self, node: &Arc<Node>) {
+        if self
+            .objects
+            .get(&node.key)
+            .is_some_and(|current| Arc::ptr_eq(current, node))
+        {
+            self.objects.remove(&node.key);
+            self.by_id.remove(&node.id);
+        }
+    }
+}
+struct Open {
+    id: StateId,
+    grants: Grants,
+    owner: Vec<u8>,
+    client: ClientId,
+    node: Arc<Node>,
+    fd: Arc<File>,
+    access: u32,
+    deny: u32,
+}
+struct IoFile<'a> {
+    file: Arc<File>,
+    _shares: Option<RwLockReadGuard<'a, ()>>,
+}
+impl std::ops::Deref for IoFile<'_> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+pub(crate) struct Volume {
+    root: Arc<Node>,
+    recovery: Option<recovery::Index>,
+    grace: Option<grace::Grace>,
+    pseudo: Vec<u8>,
+    handles: Mutex<Handles>,
+    locks: Mutex<Vec<locks::Owner>>,
+    opens: Mutex<HashMap<Other, Open>>,
+    verifier: [u8; 8],
+    writeback: writeback::Writeback,
+}
+impl Volume {
+    pub fn new(path: &Path) -> io::Result<Self> {
+        Self::build(path, None)
+    }
+    fn build(path: &Path, exports: Option<usize>) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (OFlags::DIRECTORY | OFlags::NOFOLLOW)
+                    .bits()
+                    .try_into()
+                    .map_err(io::Error::other)?,
+            )
+            .open(path)?;
+        let metadata = file.metadata()?;
+        let key = Key::from(&metadata);
+        let recovery = exports
+            .map(|n| recovery::Index::load(path, &file, &metadata, n))
+            .transpose()?;
+        let (root_id, pseudo) = match &recovery {
+            Some(index) => (index.root.to_vec(), index.pseudo.to_vec()),
+            None => (random::<8>()?.to_vec(), random::<16>()?.to_vec()),
+        };
+        let root = Arc::new(Node {
+            key,
+            kind: fs::FileType::Directory,
+            detached: AtomicBool::new(false),
+            anonymous: RwLock::default(),
+            pending: Mutex::default(),
+            id: root_id,
+            file,
+            namespace: Mutex::new(None),
+            generation: Mutex::new(seed_change(&metadata)),
+        });
+        let mut handles = Handles::default();
+        handles.by_id.insert(root.id.clone(), root.clone());
+        handles.objects.insert(key, root.clone());
+        Ok(Self {
+            root,
+            recovery,
+            grace: None,
+            pseudo,
+            handles: Mutex::new(handles),
+            opens: Mutex::default(),
+            locks: Mutex::default(),
+            verifier: random()?,
+            writeback: writeback::Writeback::default(),
+        })
+    }
+    pub fn compound(&self, client: ClientId) -> Files<'_> {
+        Files {
+            volume: self,
+            integrity: false,
+            client,
+            current: None,
+            state: None,
+            saved: None,
+        }
+    }
+    fn metadata(file: &File) -> Result<Metadata> {
+        let st = file.metadata()?;
+        if fs::FileType::from_raw_mode(st.mode()) == fs::FileType::Unknown {
+            return Err(WRONG_TYPE);
+        }
+        Ok(st)
+    }
+    fn pin(&self, file: File) -> Result<Arc<Node>> {
+        self.pin_checked(file, None)
+    }
+    fn pin_checked(&self, file: File, expected: Option<&[u8]>) -> Result<Arc<Node>> {
+        let metadata = Self::metadata(&file)?;
+        let key = Key::from(&metadata);
+        if let Some(node) = lock(&self.handles)?.objects.get(&key) {
+            return node.check_id(expected);
+        }
+        // Never enter the kernel for identity while holding the handle table.
+        let id = match &self.recovery {
+            Some(index) => index.id(&file, &metadata)?.to_vec(),
+            None => random::<CHILD_ID_BYTES>()?.to_vec(),
+        };
+        if expected.is_some_and(|wanted| wanted != id) {
+            return Err(STALE);
+        }
+        let mut handles = lock(&self.handles)?;
+        if let Some(node) = handles.objects.get(&key) {
+            return node.check_id(expected);
+        }
+        if handles.by_id.len() >= 16384 {
+            return Err(RESOURCE);
+        }
+        if id == self.pseudo || handles.by_id.contains_key(&id) {
+            return Err(RESOURCE);
+        }
+        let node = Arc::new(Node {
+            key,
+            kind: fs::FileType::from_raw_mode(metadata.mode()),
+            detached: AtomicBool::new(false),
+            anonymous: RwLock::default(),
+            pending: Mutex::default(),
+            id: id.clone(),
+            file,
+            namespace: Mutex::new(None),
+            generation: Mutex::new(seed_change(&metadata)),
+        });
+        handles.by_id.insert(id, node.clone());
+        handles.objects.insert(key, node.clone());
+        Ok(node)
+    }
+    fn open_child(&self, parent: &Node, name: &[u8]) -> Result<Arc<Node>> {
+        self.pin(Self::child_descriptor(parent, name)?)
+    }
+    fn child_descriptor(parent: &Node, name: &[u8]) -> Result<File> {
+        let fd = fs::openat2(
+            &parent.file,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            RESOLVE,
+        )?;
+        Ok(fd.into())
+    }
+    fn retire(&self, node: &Arc<Node>) -> Result<()> {
+        if !node.detached() {
+            return Ok(());
+        }
+        let opens = lock(&self.opens)?;
+        if opens.values().any(|o| Arc::ptr_eq(node, &o.node)) {
+            return Ok(());
+        }
+        lock(&self.handles)?.forget(node);
+        Ok(())
+    }
+    fn lookup(&self, id: &[u8]) -> Result<Arc<Node>> {
+        if let Some(node) = self.pinned(id)? {
+            return Ok(node);
+        }
+        self.recovery.as_ref().ok_or(STALE)?.resolve(self, id)
+    }
+    fn pinned(&self, id: &[u8]) -> Result<Option<Arc<Node>>> {
+        Ok(lock(&self.handles)?.by_id.get(id).cloned())
+    }
+}
+#[derive(Clone)]
+enum Handle {
+    Pseudo,
+    Real(Arc<Node>),
+}
+pub(crate) struct Files<'a> {
+    pub(crate) integrity: bool,
+    volume: &'a Volume,
+    client: ClientId,
+    current: Option<Handle>,
+    state: Option<StateId>,
+    saved: Option<(Handle, Option<StateId>)>,
+}
+fn component<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
+    let name = x.opaque(255)?;
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return Err(Status(10041));
+    }
+    Ok(name)
+}
+fn reopen(node: &Node, access: u32) -> Result<File> {
+    match node.kind {
+        fs::FileType::RegularFile => {}
+        fs::FileType::Directory => return Err(Status(21)),
+        fs::FileType::Symlink => return Err(Status(10029)),
+        _ => return Err(WRONG_TYPE),
+    }
+    // The path is formed solely from our still-live descriptor to a regular
+    // file. Reopening this descriptor preserves identity across renames.
+    let name = format!("/proc/self/fd/{}", node.file.as_raw_fd());
+    Ok(OpenOptions::new()
+        .read(access & 1 != 0)
+        .write(access & 2 != 0)
+        .open(name)?)
+}
+fn change_info(out: &mut Output, before: u64, after: u64) {
+    out.word(1);
+    out.quad(before);
+    out.quad(after);
+}
+impl Files<'_> {
+    pub fn has_handle(&self) -> bool {
+        self.current.is_some()
+    }
+    fn handle(&self) -> Result<&Handle> {
+        self.current.as_ref().ok_or(NO_FH)
+    }
+    fn node(&self) -> Result<Arc<Node>> {
+        match self.handle()? {
+            Handle::Real(n) => Ok(n.clone()),
+            Handle::Pseudo => Err(Status(30)),
+        }
+    }
+    fn set(&mut self, h: Handle) {
+        self.current = Some(h);
+        self.state = None;
+    }
+    fn child(&self, name: &[u8]) -> Result<Arc<Node>> {
+        match self.handle()? {
+            Handle::Pseudo if name == b"v000" => Ok(self.volume.root.clone()),
+            Handle::Pseudo => Err(NOENT),
+            Handle::Real(parent) => {
+                let _guard = lock(&parent.namespace)?;
+                self.volume.open_child(parent, name)
+            }
+        }
+    }
+    fn parent(&self) -> Result<Handle> {
+        let Handle::Real(dir) = self.handle()? else {
+            return Err(NOENT);
+        };
+        if Arc::ptr_eq(dir, &self.volume.root) {
+            return Ok(Handle::Pseudo);
+        }
+        let meta = dir.file.metadata()?;
+        if meta.is_symlink() {
+            return Err(Status(10029));
+        }
+        if !meta.is_dir() {
+            return Err(Status(20));
+        }
+        if meta.nlink() == 0 {
+            return Err(STALE);
+        }
+        // Observe the actual parent across directory renames. Never import a
+        // new capability through '..'. A parent must already be pinned by a
+        // downward lookup or be the root of this export.
+        let parent = File::from(fs::openat2(
+            &dir.file,
+            c"..",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )?);
+        let key = Key::from(&parent.metadata()?);
+        lock(&self.volume.handles)?
+            .objects
+            .get(&key)
+            .cloned()
+            .map(Handle::Real)
+            .ok_or(STALE)
+    }
+    pub fn operation(
+        &mut self,
+        op: u32,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        // Leave state release and exact replay available after storage loss.
+        if matches!(op, 11 | 13 | 25 | 28 | 29 | 34 | 38) {
+            self.volume.ordinary_io()?;
+        }
+        if matches!(op, 5 | 6 | 11 | 25 | 28 | 29 | 34 | 38) {
+            self.volume.writeback.ready()?;
+        }
+        match op {
+            24 | 23 => self.set(Handle::Pseudo),
+            22 => {
+                let id = x.opaque(128)?;
+                self.set(if id == self.volume.pseudo {
+                    Handle::Pseudo
+                } else {
+                    Handle::Real(self.volume.lookup(id)?)
+                });
+            }
+            32 => self.saved = Some((self.handle()?.clone(), self.state)),
+            31 => {
+                let (handle, state) = self.saved.clone().ok_or(NO_FH)?;
+                self.current = Some(handle);
+                self.state = state;
+            }
+            15 => self.set(Handle::Real(self.child(component(x)?)?)),
+            16 => self.set(self.parent()?),
+            33 | 52 => {
+                if op == 33 {
+                    let name = component(x)?;
+                    match self.handle()? {
+                        Handle::Real(dir) => {
+                            Volume::metadata(&Volume::child_descriptor(dir, name)?)?;
+                        }
+                        Handle::Pseudo if name == b"v000" => {}
+                        Handle::Pseudo => return Err(NOENT),
+                    }
+                } else {
+                    match x.word()? {
+                        0 => {
+                            self.handle()?;
+                        }
+                        1 => {
+                            self.parent()?;
+                        }
+                        _ => return Err(INVAL),
+                    }
+                }
+                if self.integrity {
+                    // RFC 8881 §18.29, Kerberos V5, default QOP, integrity.
+                    budget.check(x, 32)?;
+                    out.words(&[1, 6]);
+                    out.opaque(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2])?;
+                    out.words(&[0, 2]);
+                } else {
+                    out.words(&[1, 1]);
+                }
+                self.current = None;
+                self.state = None;
+            }
+            10 => out.opaque(match self.handle()? {
+                Handle::Pseudo => &self.volume.pseudo,
+                Handle::Real(n) => &n.id,
+            })?,
+            6 => self.create(x, out, budget)?,
+            11 => self.link(x, out, budget)?,
+            27 => {
+                let node = self.node()?;
+                if !node.file.metadata()?.is_symlink() {
+                    return Err(INVAL);
+                }
+                out.opaque(fs::readlinkat(&node.file, "", Vec::new())?.as_bytes())?;
+            }
+            29 => self.rename(x, out, budget)?,
+            34 => self.setattrs(x, out, budget)?,
+            12..=14 | 45 => self.locks(op, x, out, budget)?,
+            9 => self.attrs(x, out)?,
+            17 | 37 => self.verify(op, x, out)?,
+            26 => self.list(x, out, budget)?,
+            3 => {
+                let requested = x.word()? & 0x3f;
+                let allowed = match self.handle()? {
+                    Handle::Pseudo => 3,
+                    Handle::Real(n) => match n.kind {
+                        fs::FileType::Directory => 31,
+                        fs::FileType::RegularFile | fs::FileType::Symlink => 45,
+                        _ => 0,
+                    },
+                };
+                out.words(&[requested & allowed, requested & allowed]);
+            }
+            21 => self.downgrade(x, out, budget)?,
+            55 => self.test_stateids(x, out)?,
+            4 => self.close(x, out, budget)?,
+            38 => self.write(x, out, budget)?,
+            25 => self.read(x, out, budget)?,
+            5 => self.commit(x, out, budget)?,
+            28 => {
+                let name = component(x)?;
+                budget.check(x, 20)?;
+                let dir = self.node()?;
+                let _guard = lock(&dir.namespace)?;
+                let before = dir.change()?;
+                let child = self.volume.open_child(&dir, name)?;
+                let parent = dir.directory()?;
+                let barrier = child.barrier(&self.volume.writeback)?;
+                mutate_namespace([&dir, &child], || {
+                    child.remove_link(self.volume, |directory| {
+                        let flags = if directory {
+                            AtFlags::REMOVEDIR
+                        } else {
+                            AtFlags::empty()
+                        };
+                        fs::unlinkat(&dir.file, name, flags)
+                    })
+                })?;
+                drop(barrier);
+                self.volume.retire(&child)?;
+                self.volume.writeback.sync(&parent)?;
+                change_info(out, before, dir.change()?);
+            }
+            _ => return Err(NOTSUPP),
+        }
+        Ok(())
+    }
+    pub(crate) fn open(
+        &mut self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        complete: bool,
+        budget: Budget,
+    ) -> Result<()> {
+        self.volume.writeback.ready()?;
+        x.word()?;
+        let requested = x.word()?;
+        let access = requested & 3;
+        let want = requested & 0xff00;
+        if requested & !0x3ff03 != 0 || want > 0x500 {
+            return Err(INVAL);
+        }
+        let deny = x.word()?;
+        if access == 0 || deny > 3 {
+            return Err(INVAL);
+        }
+        x.quad()?;
+        let owner = x.opaque(1024)?;
+        let (create, mut attrs) = Creation::decode(x)?;
+        let claim = x.word()?;
+        if claim != 1 && !complete {
+            return Err(Status(10013));
+        }
+        let _reclaim = self.volume.grant(self.client, claim == 1)?;
+        if claim == 1 {
+            if !matches!(create, Creation::Existing) {
+                return Err(INVAL);
+            }
+            if x.word()? != 0 {
+                return Err(Status(10034));
+            }
+        }
+        let parent = self.node()?;
+        let _guard = lock(&parent.namespace)?;
+        let before = parent.change()?;
+        let mut publish = None;
+        let mut sync_parent = None;
+        let current = match claim {
+            0 => {
+                let name = component(x)?;
+                match self.volume.open_child(&parent, name) {
+                    Ok(node) => {
+                        create.existing(&node, &mut attrs)?;
+                        if matches!(create, Creation::Exclusive(_)) {
+                            sync_parent = Some(parent.directory()?);
+                        }
+                        Some(node)
+                    }
+                    Err(NOENT) if !matches!(create, Creation::Existing) => {
+                        sync_parent = Some(parent.directory()?);
+                        publish = Some(name);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            1 | 4 if matches!(create, Creation::Existing) => Some(parent.clone()),
+            _ => return Err(NOTSUPP),
+        };
+        // Preflight the reply before staging or changing a file.
+        budget.open(x, attrs.bits, requested)?;
+        let mut fd = Arc::new(match &current {
+            Some(node) => reopen(node, access)?,
+            None => create.stage(&parent, &attrs, &self.volume.writeback)?,
+        });
+        // Serialize new denies and truncation with outstanding anonymous
+        // I/O, including through hard links. Do not wait with the parent
+        // directory locked. A newly staged file has no other users.
+        let _exclusive = match &current {
+            Some(node) if deny != 0 || attrs.size.is_some() => {
+                Some(node.anonymous.try_write().map_err(|e| match e {
+                    TryLockError::WouldBlock => Status(10008), // DELAY
+                    TryLockError::Poisoned(_) => Status(10006),
+                })?)
+            }
+            _ => None,
+        };
+        let mut opens = lock(&self.volume.opens)?;
+        // A CLAIM_FH compound can hold an Arc across final retirement.
+        if let Some(node) = &current
+            && node.detached()
+            && !Arc::ptr_eq(node, &self.volume.pinned(&node.id)?.ok_or(STALE)?)
+        {
+            return Err(STALE);
+        }
+        let mut grants = Grants::default();
+        grants.add(access, deny);
+        let mut access = access;
+        let mut deny = deny;
+        let mut upgrade = None;
+        let initial = (access, deny);
+        for other in opens
+            .values()
+            .filter(|o| current.as_ref().is_some_and(|n| Arc::ptr_eq(n, &o.node)))
+        {
+            if other.deny & initial.0 != 0 || other.access & initial.1 != 0 {
+                return Err(Status(10015));
+            }
+            if other.client == self.client && other.owner == owner {
+                upgrade = Some(other.id.next());
+                grants = other.grants;
+                grants.add(access, deny);
+                if other.access & !access != 0 {
+                    access |= other.access;
+                    fd = Arc::new(reopen(&other.node, access)?);
+                }
+                deny |= other.deny;
+            }
+        }
+        let state = if let Some(next) = upgrade {
+            next
+        } else {
+            let fresh = StateId::new()?;
+            if opens.len() >= 16384
+                || opens.contains_key(&fresh.other)
+                || lock(&self.volume.locks)?
+                    .iter()
+                    .any(|o| o.has_key(fresh.other))
+            {
+                return Err(RESOURCE);
+            }
+            fresh
+        };
+        let node = if let Some(node) = &current {
+            if let Some(size) = attrs.size {
+                let _barrier = node.barrier(&self.volume.writeback)?;
+                node.modify(|| fd.set_len(size))?;
+                self.volume.writeback.sync(&fd)?;
+            }
+            node.clone()
+        } else {
+            let name = publish.ok_or(INVAL)?;
+            let node = self.volume.pin(fd.try_clone()?)?;
+            let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
+            if let Err(e) = self.volume.publish(|| {
+                mutate_namespace([&parent, &node], || {
+                    fs::linkat(fs::CWD, staged, &parent.file, name, AtFlags::SYMLINK_FOLLOW)
+                })
+            }) {
+                node.detached.store(true, Ordering::Release);
+                drop(opens);
+                self.volume.retire(&node)?;
+                return Err(e);
+            }
+            node
+        };
+        if let Some(dir) = sync_parent {
+            self.volume.writeback.sync(&dir)?;
+        }
+        let after = parent.change()?;
+        opens.insert(
+            state.other,
+            Open {
+                id: state,
+                grants,
+                owner: owner.to_vec(),
+                client: self.client,
+                node: node.clone(),
+                fd,
+                access,
+                deny,
+            },
+        );
+        self.set(Handle::Real(node));
+        self.state = Some(state);
+        state.encode(out);
+        change_info(out, before, after);
+        out.word(0x24);
+        attrs::bitmap(out, attrs.bits)?;
+        match want {
+            0 if requested & 0x30000 == 0 => out.word(0),
+            0x400 => out.words(&[3, 0]), // WND4_NOT_WANTED
+            0x500 => out.words(&[3, 7]), // WND4_CANCELLED
+            _ => out.words(&[3, 3]),     // WND4_NOT_SUPP_FTYPE
+        }
+        Ok(())
+    }
+    fn fd(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
+        let Handle::Real(node) = self.handle()? else {
+            return Err(Status(30));
+        };
+        let id = self.stateid(x, false)?;
+        if (id.seq == 0 && id.other.0 == [0; 12])
+            || (id.seq == u32::MAX && id.other.0 == [0xff; 12])
+        {
+            // No bypass for all-ones READ. Keep the share check valid until
+            // this anonymous operation finishes, including size SETATTR.
+            let shares = node.anonymous.read().map_err(|_| Status(10006))?;
+            if lock(&self.volume.opens)?
+                .values()
+                .any(|o| Arc::ptr_eq(&o.node, node) && o.deny & access != 0)
+            {
+                return Err(Status(10012));
+            }
+            return Ok(IoFile {
+                file: Arc::new(reopen(node, access)?),
+                _shares: Some(shares),
+            });
+        }
+        let opens = lock(&self.volume.opens)?;
+        let (open, direct) = match opens.get(&id.other) {
+            Some(o) => (o, true),
+            None => {
+                let key = self.lock_open(id)?;
+                (opens.get(&key).ok_or(BAD_STATE)?, false)
+            }
+        };
+        if open.client != self.client || !Arc::ptr_eq(node, &open.node) {
+            return Err(BAD_STATE);
+        }
+        if direct {
+            id.check(open.id)?;
+        }
+        if open.access & access == 0 {
+            return Err(Status(10038));
+        }
+        Ok(IoFile {
+            file: open.fd.clone(),
+            _shares: None,
+        })
+    }
+    fn close(&mut self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        x.word()?;
+        let state = self.stateid(x, true)?;
+        let node = self.node()?;
+        let mut opens = lock(&self.volume.opens)?;
+        let open = opens.get(&state.other).ok_or(BAD_STATE)?;
+        if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
+            return Err(BAD_STATE);
+        }
+        state.check(open.id)?;
+        budget.check(x, 16)?;
+        self.release_locks(&state.other)?;
+        opens.remove(&state.other);
+        self.state = None;
+        drop(opens);
+        self.volume.retire(&node)?;
+        out.words(&[u32::MAX, 0, 0, 0]);
+        Ok(())
+    }
+    fn read(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        let fd = self.fd(x, 1)?;
+        let offset = x.quad()?;
+        let request = x.word()? as usize;
+        let count = request
+            .min(65536)
+            .min(budget.available(x).saturating_sub(8) & !3);
+        // An empty read at EOF is valid. A short read before EOF must
+        // leave enough space to make progress on the next request.
+        if count == 0 && request != 0 && offset < fd.metadata()?.len() {
+            budget.check(x, 12)?;
+        }
+        let pos = out.0.len();
+        out.words(&[0, 0]);
+        let start = out.0.len();
+        out.0.resize(start + count, 0);
+        let n = fd.read_at(out.0.get_mut(start..).ok_or(BAD_XDR)?, offset)?;
+        out.0.resize(start + n.next_multiple_of(4), 0);
+        let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
+        out.patch(pos, u32::from(eof))?;
+        out.patch(pos + 4, u32::try_from(n).map_err(|_| BAD_XDR)?)?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn trial_open(root: &Path, how: u32, verifier: u64, size: u64) -> Result<()> {
+        // Fresh tables on every call, independent of the original session.
+        let vol = Volume::new(root)?;
+        let mut files = vol.compound(ClientId(11));
+        files.set(Handle::Real(vol.root.clone()));
+        let mut args = Output::default();
+        args.words(&[0, 3, 0, 0, 11]);
+        args.opaque(b"owner")?;
+        args.words(&[1, how]);
+        if how >= 2 {
+            args.quad(verifier);
+        }
+        if how != 2 {
+            args.words(&[2, 16, 2, 12]);
+            args.quad(size);
+            args.word(0o600);
+        }
+        args.word(0);
+        args.opaque(b"item")?;
+        files.open(
+            &mut Input(&args.0),
+            &mut Output::default(),
+            true,
+            Budget::UNLIMITED,
+        )
+    }
+
+    #[test]
+    fn exclusive_retry_after_reopening_volume() -> Result<()> {
+        for how in [2, 3] {
+            let path = std::env::temp_dir()
+                .join(format!("glidenfs-excl-{:x}", u64::from_be_bytes(random()?)));
+            std::fs::create_dir(&path)?;
+            let run = || -> Result<()> {
+                trial_open(&path, how, 88, 0)?;
+                std::fs::write(path.join("item"), b"original bytes")?;
+                trial_open(&path, how, 88, 0)?;
+                assert_eq!(trial_open(&path, how, 89, 0), Err(Status(17)));
+                assert_eq!(trial_open(&path, 1, 0, 0), Err(Status(17)));
+                trial_open(&path, 0, 0, 7)?;
+                assert_eq!(std::fs::read(path.join("item"))?, b"original bytes");
+                trial_open(&path, 0, 0, 0)?;
+                assert_eq!(std::fs::metadata(path.join("item"))?.len(), 0);
+                Ok(())
+            };
+            let result = run();
+            std::fs::remove_dir_all(path)?;
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn name_is_one_component() {
+        for name in [b"..".as_slice(), b".", b"/", b"other/path", b"x\0y", b""] {
+            let mut wire = Output::default();
+            assert!(wire.opaque(name).is_ok());
+            assert!(component(&mut Input(&wire.0)).is_err());
+        }
+    }
+
+    #[test]
+    fn rapid_mutations_advance_change_even_within_one_clock_tick() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "glidenfs-change-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        std::fs::create_dir(&path)?;
+        let volume = Volume::new(&path)?;
+        std::fs::write(path.join("a"), b"1")?;
+        let file = volume.open_child(&volume.root, b"a")?;
+        let mut ops = volume.compound(crate::session::ClientId(1));
+        let mut out = Output::default();
+        let mut names = [b"a", b"b"];
+        for i in 0..32 {
+            ops.current = Some(crate::volume::Handle::Real(file.clone()));
+            let before = file.change()?;
+            let mut write = Output::default();
+            write.words(&[0; 7]);
+            write.opaque(&[i])?;
+            ops.operation(38, &mut Input(&write.0), &mut out, Budget::UNLIMITED)?;
+            assert_ne!(before, file.change()?);
+            ops.current = Some(crate::volume::Handle::Real(volume.root.clone()));
+            ops.operation(32, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
+            let before = volume.root.change()?;
+            let mut args = Output::default();
+            for name in names {
+                args.opaque(name)?;
+            }
+            ops.operation(29, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+            assert_ne!(before, volume.root.change()?);
+            names.reverse();
+        }
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+    #[test]
+    fn parent_follows_rename_and_stops_at_export_root() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "glidenfs-parent-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        std::fs::create_dir(&root)?;
+        let run = || -> Result<()> {
+            std::fs::create_dir(root.join("a"))?;
+            std::fs::create_dir(root.join("b"))?;
+            std::fs::create_dir(root.join("a/kid"))?;
+            let volume = Volume::new(&root)?;
+            let mut ops = volume.compound(ClientId(1));
+            let a = volume.open_child(&volume.root, b"a")?;
+            let b = volume.open_child(&volume.root, b"b")?;
+            let kid = volume.open_child(&a, b"kid")?;
+            std::os::unix::fs::symlink("a/kid", root.join("link"))?;
+            ops.set(Handle::Real(volume.open_child(&volume.root, b"link")?));
+            assert_eq!(ops.parent().err(), Some(Status(10029)));
+            ops.set(Handle::Real(kid.clone()));
+            let mut invoke = |code, args: &[u8]| -> Result<Vec<u8>> {
+                let mut out = Output::default();
+                ops.operation(code, &mut Input(args), &mut out, Budget::UNLIMITED)?;
+                Ok(out.0)
+            };
+            invoke(32, &[])?;
+            std::fs::rename(root.join("a/kid"), root.join("b/kid"))?;
+            invoke(52, &1u32.to_be_bytes())?;
+            assert_eq!(invoke(10, &[]), Err(NO_FH));
+            invoke(31, &[])?;
+            invoke(16, &[])?;
+            assert_eq!(Input(&invoke(10, &[])?).opaque(128)?, b.id);
+            invoke(16, &[])?;
+            assert_eq!(Input(&invoke(10, &[])?).opaque(128)?, volume.root.id);
+            invoke(16, &[])?;
+            assert_eq!(Input(&invoke(10, &[])?).opaque(128)?, volume.pseudo);
+            assert_eq!(invoke(16, &[]), Err(NOENT));
+            Ok(())
+        };
+        let result = run();
+        std::fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[test]
+    fn unlinked_handle_expires_after_last_link() -> std::result::Result<(), String> {
+        let path = std::env::temp_dir().join(format!(
+            "glidenfs-node-{:x}",
+            u64::from_be_bytes(random().map_err(|e| e.to_string())?)
+        ));
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+        let run = || -> Result<()> {
+            let volume = Volume::new(&path)?;
+            let mut ops = volume.compound(ClientId(1));
+            ops.set(Handle::Real(volume.root.clone()));
+            let before = lock(&volume.handles)?.objects.len();
+            std::fs::write(path.join("one"), b"hello")?;
+            std::fs::hard_link(path.join("one"), path.join("two"))?;
+            let node = volume.open_child(&volume.root, b"one")?;
+            let unlink = |ops: &mut Files<'_>, name: &[u8]| -> Result<()> {
+                let mut args = Output::default();
+                args.opaque(name)?;
+                ops.operation(
+                    28,
+                    &mut Input(&args.0),
+                    &mut Output::default(),
+                    Budget::UNLIMITED,
+                )
+            };
+            std::fs::write(path.join("new"), b"other")?;
+            ops.operation(
+                32,
+                &mut Input(&[]),
+                &mut Output::default(),
+                Budget::UNLIMITED,
+            )?;
+            for src in [b"two".as_slice(), b"new"] {
+                // First rename is an alias. The second replaces one link.
+                let mut rename = Output::default();
+                rename.opaque(src)?;
+                rename.opaque(b"one")?;
+                ops.operation(
+                    29,
+                    &mut Input(&rename.0),
+                    &mut Output::default(),
+                    Budget::UNLIMITED,
+                )?;
+                assert!(!node.detached());
+                assert!(Arc::ptr_eq(&volume.lookup(&node.id)?, &node));
+            }
+            unlink(&mut ops, b"one")?;
+            assert!(volume.lookup(&node.id).is_ok());
+            unlink(&mut ops, b"two")?;
+            assert!(matches!(volume.lookup(&node.id), Err(STALE)));
+            assert_eq!(lock(&volume.handles)?.objects.len(), before);
+            Ok(())
+        };
+        let result = run();
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+        result.map_err(|s| format!("{s:?}"))
+    }
+}

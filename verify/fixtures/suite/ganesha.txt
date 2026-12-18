@@ -1,0 +1,19 @@
+**************************************************
+RNM1r    st_rename.testValidFile                                  : PASS
+RNM15    st_rename.testFileToFile                                 : PASS
+OPEN1    st_open.testSupported                                    : PASS
+OPEN2    st_open.testServerStateSeqid                             : PASS
+OPEN30   st_open.testReadWrite                                    : PASS
+SEQ1     st_sequence.testSupported                                : PASS
+SEQ9a    st_sequence.testReplayCache001                           : PASS
+SEQ2     st_sequence.testNotFirst                                 : PASS
+RECC1    st_reclaim_complete.testSupported                        : PASS
+DSESS1   st_destroy_session.testDestroyBasic                      : PASS
+CSESS1   st_create_session.testSupported1                         : PASS
+CSESS5   st_create_session.testReplay1                            : PASS
+COMP1    st_compound.testZeroOps                                  : PASS
+COMP2    st_compound.testGoodTag                                  : PASS
+EID1     st_exchange_id.testSupported                             : PASS
+**************************************************
+Command line asked for 15 of 266 tests
+Of those: 0 Skipped, 0 Failed, 0 Warned, 15 Passed

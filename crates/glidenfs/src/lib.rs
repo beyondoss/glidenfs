@@ -1,7 +1,6 @@
 //! GlideNFS is a userspace NFSv4.1 server project.
 //!
-//! This initial crate establishes the build and safety policy. There is no
-//! listener or filesystem backend yet.
+//! The local listener is experimental. Only use private test fixtures.
 //!
 //! Even documentation examples must fail to compile if they try to weaken
 //! the unsafe code policy.
@@ -12,3 +11,13 @@
 
 // Rustdoc compiles examples as separate crates outside Cargo's lint settings.
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
+
+mod rpc;
+mod server;
+mod xdr;
+pub use server::{serve, serve_until};
+
+mod nfs;
+mod session;
+
+mod volume;

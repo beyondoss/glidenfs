@@ -1,0 +1,248 @@
+//! COMPOUND stops at the first failed operation. An accepted slot is completed
+//! before writing the reply, even if the peer has already disconnected.
+mod budget;
+use crate::{
+    session::{Action, Bindings, Sequence, Session},
+    xdr::{BAD_XDR, Input, Output, Result, Status},
+};
+pub(crate) use budget::{Budget, error_size};
+
+// Keep the lease pinned until the RPC layer has sent the complete reply.
+pub(crate) struct Call<'a> {
+    bindings: &'a mut Bindings,
+    len: usize,
+    pub(crate) trailer: usize,
+    pin: Option<crate::session::Pin>,
+}
+impl<'a> Call<'a> {
+    pub(crate) fn new(len: usize, bindings: &'a mut Bindings) -> Self {
+        Self {
+            len,
+            trailer: 0,
+            bindings,
+            pin: None,
+        }
+    }
+}
+
+// Prohibited v4.0 operations and unknown opcodes have mandatory errors,
+// including as the second operation of an uncached retry (§2.10.6.1.3).
+fn opcode(x: &mut Input<'_>) -> (u32, Result<()>) {
+    match x.word() {
+        Ok(op @ (20 | 30 | 35 | 36 | 39)) => (op, Err(Status(10004))),
+        Ok(op @ 3..=58) => (op, Ok(())),
+        Ok(_) => (10044, Err(Status(10044))),
+        Err(e) => (10044, Err(e)),
+    }
+}
+
+pub(crate) fn compound(
+    x: &mut Input<'_>,
+    out: &mut Output,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+) -> Result<()> {
+    let tag = x.opaque(1024)?;
+    let minor = x.word()?;
+    let identity = x.0;
+    let count = x.word()?;
+    let status_pos = out.0.len();
+    out.word(0);
+    out.opaque(tag)?;
+    let count_pos = out.0.len();
+    out.word(0);
+    if minor != 1 {
+        return out.patch(status_pos, 10021);
+    }
+    if count == 0 {
+        return x.end();
+    }
+    let (op, valid) = opcode(x);
+    out.words(&[op, 0]);
+    let start = out.0.len();
+    let (status, done) = match valid.and_then(|()| first(op, count, x, out, export, call, identity))
+    {
+        Ok(values) => values,
+        Err(e) => {
+            out.0.truncate(start);
+            out.patch(start - 4, e.0)?;
+            (e.0, 1)
+        }
+    };
+    #[cfg(debug_assertions)]
+    if status != 0 {
+        crate::server::report(format_args!(
+            "first={op} completed={done}/{count} status={status}"
+        ));
+    }
+    out.patch(status_pos, status)?;
+    out.patch(count_pos, done)
+}
+fn first(
+    op: u32,
+    count: u32,
+    x: &mut Input<'_>,
+    out: &mut Output,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+    identity: &[u8],
+) -> Result<(u32, u32)> {
+    let sessions = &export.sessions;
+    if op == 53 {
+        let seq = Sequence::read(x)?;
+        if count == 1 {
+            x.end()?;
+        }
+        let (session, mut pin) = sessions.admit(seq.id, &export.volume)?;
+        let action = session.begin(&seq, identity, count, call.len, call.trailer, out)?;
+        // SP4_NONE allows implicit association, including a retransmission.
+        call.bindings.attach(&session);
+        pin.accept();
+        call.pin = Some(pin);
+        return match action {
+            Action::Cached { status, count } => Ok((status, count)),
+            Action::Uncached => {
+                let (op, valid) = opcode(x);
+                let status = valid.err().map_or(10068, |e| e.0);
+                out.words(&[op, status]);
+                if op == 34 {
+                    out.word(0);
+                }
+                Ok((status, 2))
+            }
+            Action::Execute(reservation) => {
+                let start = out.0.len();
+                let (status, done) =
+                    execute(x, out, &session, count, &reservation, export, call.bindings)?;
+                reservation.finish(status, done, out.0.get(start..).ok_or(BAD_XDR)?)?;
+                Ok((status, done))
+            }
+        };
+    }
+    sessions.expire(&export.volume, std::time::Instant::now())?;
+    if count != 1 && matches!(op, 41..=44 | 57) {
+        return Err(Status(10081));
+    }
+    match op {
+        41 => {
+            let id = x.fixed()?;
+            let direction = x.word()?;
+            let _rdma_offer = x.boolean()?;
+            x.end()?;
+            let session = sessions.find(id)?;
+            if sessions.protected() && matches!(direction, 2 | 7) {
+                return Err(Status(10004));
+            }
+            let granted = call.bindings.bind(&session, direction)?;
+            out.0.extend_from_slice(&id);
+            out.words(&[granted, 0]);
+        }
+        42 => sessions.exchange(x, out, Budget::UNLIMITED)?,
+        43 => sessions.create(x, out, &export.volume, Budget::UNLIMITED, call.bindings)?,
+        44 => sessions.destroy_session(x, None, true, Budget::UNLIMITED, call.bindings)?,
+        57 => sessions.destroy_client(x, &export.volume, Budget::UNLIMITED)?,
+        _ => return Err(Status(10071)),
+    }
+    x.end()?;
+    Ok((0, 1))
+}
+fn execute(
+    x: &mut Input<'_>,
+    out: &mut Output,
+    session: &Session,
+    count: u32,
+    reservation: &crate::session::Reservation<'_>,
+    export: &crate::server::Export,
+    bindings: &mut Bindings,
+) -> Result<(u32, u32)> {
+    let limit = reservation.limit;
+    let mut files = export.volume.compound(session.client);
+    files.integrity = export.sessions.protected();
+    for index in 1..count {
+        let (op, valid) = opcode(x);
+        let offset = out.0.len();
+        out.words(&[op, 0]);
+        let following = count - index - 1;
+        // Skip the TCP record marker in the negotiated response size.
+        let budget = Budget::new(
+            (limit + 4).saturating_sub(out.0.len()),
+            following,
+            reservation.too_big.0,
+        );
+        // Earlier operations in this COMPOUND may have blocked past another
+        // client's deadline. Recheck before granting a lock or share.
+        let result = if matches!(op, 12 | 13 | 18) {
+            export
+                .sessions
+                .expire(&export.volume, std::time::Instant::now())
+        } else {
+            valid
+        };
+        let result = result.and_then(|()| match op {
+            18 => files.open(x, out, session.reclaim_complete(), budget),
+            40 if export.sessions.protected() => Err(Status(10004)),
+            40 => session.backchannel_ctl(x, budget),
+            41 => Err(Status(10081)),
+            42 => export.sessions.exchange(x, out, budget),
+            43 => export
+                .sessions
+                .create(x, out, &export.volume, budget, bindings),
+            44 => {
+                export
+                    .sessions
+                    .destroy_session(x, Some(session), following == 0, budget, bindings)
+            }
+            57 => export.sessions.destroy_client(x, &export.volume, budget),
+            53 => Err(Status(10064)),
+            58 => x.boolean().and_then(|one| {
+                if one && !files.has_handle() {
+                    Err(Status(10020))
+                } else {
+                    budget.check(x, 0)?;
+                    if one {
+                        session.reclaim(true)
+                    } else {
+                        export
+                            .volume
+                            .complete(session.client, || session.reclaim(false))
+                    }
+                }
+            }),
+
+            // EXCHANGE_ID currently accepts only SP4_NONE (§18.47.3).
+            54 => {
+                x.opaque(usize::MAX)?;
+                x.opaque(usize::MAX)?;
+                Err(Status(22))
+            }
+            _ => files.operation(op, x, out, budget),
+        });
+        // Read-only responses can be sized after encoding. A failure may
+        // itself carry data (LOCK_DENIED or a partially applied SETATTR).
+        let result = match result {
+            Ok(()) => budget.check(x, out.0.len() - offset - 8),
+            Err(_) if out.0.len() > limit + 4 => {
+                out.0.truncate(offset + 8);
+                Err(Status(reservation.too_big.0))
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            #[cfg(debug_assertions)]
+            crate::server::report(format_args!("operation={op} status={}", e.0));
+            if op == 34 {
+                if out.0.len() == offset + 8 {
+                    out.word(0);
+                }
+            } else if e.0 != 10010 {
+                out.0.truncate(offset + 8);
+            }
+            out.patch(offset + 4, e.0)?;
+            return Ok((e.0, index + 1));
+        }
+    }
+    Ok((0, count))
+}
+
+#[cfg(test)]
+mod tests;

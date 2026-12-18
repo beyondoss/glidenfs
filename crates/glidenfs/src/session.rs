@@ -1,0 +1,732 @@
+//! Client and session state belongs to one export. RFC 8881 sections 2.10 and 18.
+mod callback;
+mod lease;
+mod space;
+use crate::{
+    nfs::{Budget, error_size},
+    volume::Volume,
+    xdr::{BAD_XDR, Input, Output, Result, Status},
+};
+use callback::{Backchannel, Callback, Offer};
+pub(crate) use lease::{LEASE_SECONDS, Pin};
+pub(crate) use space::Partition;
+use std::time::Instant;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut id = [0; N];
+    getrandom::fill(&mut id).map_err(|_| io::Error::other("no system entropy"))?;
+    Ok(id)
+}
+pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    m.lock().map_err(|_| Status(10006))
+}
+const NO_SPACE: Status = Status(28);
+const DELAY: Status = Status(10008);
+const STALE_CLIENT: Status = Status(10022);
+const BAD_SESSION: Status = Status(10052);
+const MISORDERED: Status = Status(10063);
+const FALSE_RETRY: Status = Status(10076);
+const INVAL: Status = Status(22);
+const UPDATE: u32 = 0x4000_0000;
+const CONFIRMED: u32 = 0x8000_0000;
+const CB_PATH_DOWN: u32 = 1;
+const NON_PNFS: u32 = 0x0001_0000;
+
+#[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
+pub(crate) struct ClientId(pub u64);
+type SessionId = [u8; 16];
+
+struct Client {
+    last_renewal: Arc<Mutex<Instant>>,
+    owner: Vec<u8>,
+    verifier: u64,
+    confirmed: bool,
+    serial: u32,
+    last: Result<Created>,
+    paths: Arc<std::sync::atomic::AtomicUsize>,
+    complete: Arc<AtomicBool>,
+}
+// RFC 8881 §18.36.4. A one-slot reply cache per client survives the
+// destruction of the very session it created. Never retain the session here.
+struct Created {
+    flags: u32,
+    id: SessionId,
+    fore: Channel,
+    back: Channel,
+}
+#[derive(Default)]
+struct Registry {
+    space: space::Space,
+    next_expiry: Option<Instant>,
+    overdue: Vec<ClientId>,
+    clients: HashMap<ClientId, Client>,
+    sessions: HashMap<SessionId, Arc<Session>>,
+}
+pub(crate) struct Sessions {
+    #[cfg(feature = "krb5i")]
+    pub(crate) integrity: Option<crate::rpc::krb5i::Acceptor>,
+    owner: [u8; 18],
+    table: Mutex<Registry>,
+}
+
+// Each transport owns these associations. Weak references cannot keep
+// slots or leases alive or identify a later allocation at this address.
+#[derive(Default)]
+pub(crate) struct Bindings {
+    fore: Vec<Weak<Session>>,
+    pub(crate) back: callback::Links,
+}
+
+impl Bindings {
+    // RFC 8881 §18.34.3. An existing association cannot change direction.
+    pub(crate) fn bind(&mut self, session: &Arc<Session>, requested: u32) -> Result<u32> {
+        let current =
+            u32::from(self.contains(session)) | (u32::from(self.back.contains(session)) << 1);
+        match (current, requested) {
+            (0, 1 | 3) => {
+                self.attach(session);
+                Ok(1)
+            }
+            (0, 2 | 7) => {
+                self.back.attach(session)?;
+                if requested == 7 {
+                    self.attach(session);
+                    Ok(3)
+                } else {
+                    Ok(2)
+                }
+            }
+            (1, 1 | 3) | (2, 2 | 7) | (3, 3 | 7) => Ok(current),
+            _ => Err(INVAL),
+        }
+    }
+
+    fn contains(&self, session: &Arc<Session>) -> bool {
+        self.fore
+            .iter()
+            .rev()
+            .any(|s| s.as_ptr() == Arc::as_ptr(session))
+    }
+
+    pub(crate) fn attach(&mut self, session: &Arc<Session>) {
+        if !self.contains(session) {
+            // Compact on insertion to bound retention under churn.
+            self.fore.retain(|s| s.strong_count() != 0);
+            self.fore.push(Arc::downgrade(session));
+        }
+    }
+}
+
+pub(crate) struct Session {
+    pub client: ClientId,
+    reclaim: Arc<AtomicBool>,
+    callback: Arc<Backchannel>,
+    fore: Channel,
+    slots: Box<[Mutex<Slot>]>,
+    // Field order keeps the charge live until the buffers are gone.
+    charge: space::Charge,
+}
+#[derive(Default, Clone, Copy)]
+struct Channel {
+    request: u32,
+    response: u32,
+    cached: u32,
+    ops: u32,
+    slots: u32,
+}
+impl Channel {
+    fn read(x: &mut Input<'_>) -> Result<Self> {
+        x.word()?;
+        let request = x.word()?.min(69632);
+        let response = x.word()?.min(69632);
+        let cached = x.word()?.min(2128).min(response);
+        let ops = x.word()?;
+        let slots = x.word()?;
+        if x.boolean()? {
+            x.word()?;
+        }
+        Ok(Self {
+            request,
+            response,
+            cached,
+            ops,
+            slots,
+        })
+    }
+    fn encode(self, out: &mut Output) {
+        out.words(&[
+            0,
+            self.request,
+            self.response,
+            self.cached,
+            self.ops,
+            self.slots,
+            0,
+        ]);
+    }
+}
+impl Registry {
+    // The fixture uses one export identity. For each owner a confirmed
+    // incarnation may coexist with a pending successor (§18.35.4 case 5).
+    fn by_owner(&self, owner: &[u8], confirmed: bool) -> Option<ClientId> {
+        self.clients
+            .iter()
+            .find_map(|(&id, c)| (c.confirmed == confirmed && c.owner == owner).then_some(id))
+    }
+
+    fn exchange(&mut self, owner: &[u8], verifier: u64, update: bool) -> Result<ClientId> {
+        let confirmed = self.by_owner(owner, true);
+        if update {
+            let id = confirmed.ok_or(Status(2))?;
+            if self.clients.get(&id).ok_or(STALE_CLIENT)?.verifier != verifier {
+                return Err(Status(10027));
+            }
+            return Ok(id);
+        }
+        let pending = self.by_owner(owner, false);
+        if let Some(id) = confirmed
+            && self.clients.get(&id).ok_or(STALE_CLIENT)?.verifier == verifier
+        {
+            if let Some(old) = pending {
+                self.clients.remove(&old);
+            }
+            return Ok(id);
+        }
+        if pending.is_none() && self.clients.len() >= 1024 {
+            return Err(DELAY);
+        }
+        let id = ClientId(u64::from_be_bytes(random()?));
+        if self.clients.contains_key(&id) {
+            return Err(DELAY);
+        }
+        if let Some(old) = pending {
+            self.clients.remove(&old);
+        }
+        let now = Instant::now();
+        self.deadline(now);
+        self.clients.insert(
+            id,
+            Client {
+                last_renewal: Arc::new(Mutex::new(now)),
+                owner: owner.to_vec(),
+                verifier,
+                confirmed: false,
+                serial: 0,
+                last: Err(MISORDERED),
+                paths: Arc::default(),
+                complete: Arc::default(),
+            },
+        );
+        Ok(id)
+    }
+
+    fn create(
+        &mut self,
+        client: ClientId,
+        flags: u32,
+        mut fore: Channel,
+        back: Channel,
+        callback: Callback,
+        volume: &Volume,
+    ) -> Result<Created> {
+        if flags & !7 != 0 {
+            return Err(INVAL);
+        }
+        if fore.request < 256 || fore.response < 256 || fore.slots == 0 || fore.ops == 0 {
+            return Err(Status(10005));
+        }
+        let c = self.clients.get(&client).ok_or(STALE_CLIENT)?;
+        let old = self.by_owner(&c.owner, true).filter(|id| *id != client);
+        if self.sessions.len() >= 256 && !self.sessions.values().any(|s| Some(s.client) == old) {
+            return Err(NO_SPACE);
+        }
+        let id = random()?;
+        if self.sessions.contains_key(&id) {
+            return Err(DELAY);
+        }
+        let reclaim = Arc::clone(&c.complete);
+        let paths = Arc::clone(&c.paths);
+        let mut refund = 0;
+        if let Some(old) = old {
+            // The table mutex blocks new find() calls. If an admitted RPC
+            // still owns an old session, leave its state intact and delay
+            // confirmation until a new CREATE_SESSION sequence can run.
+            if self.clients.get(&old).is_some_and(Client::pinned) {
+                return Err(DELAY);
+            }
+            for session in self.sessions.values().filter(|s| s.client == old) {
+                if Arc::strong_count(session) != 1 {
+                    return Err(DELAY);
+                }
+                refund += session.charge.bytes();
+            }
+        }
+        // §18.36.3–4. Only the forechannel grant is adjustable. A failed
+        // grant leaves the previous confirmed incarnation and cache intact.
+        fore.ops = fore.ops.min(16);
+        let bytes = self.space.plan(&mut fore, refund).inspect_err(|_| {
+            // Preserve this CREATE_SESSION result for replay. A later
+            // create can spend space actually returned by another session.
+            self.request_slots();
+        })?;
+        if !c.confirmed {
+            volume.confirm(client, &c.owner, c.verifier, old)?;
+        }
+        if let Some(old) = old {
+            volume.release_clients(|id| id == old)?;
+            self.sessions.retain(|_, s| s.client != old);
+            self.clients.remove(&old);
+        }
+        let charge = self.space.charge(bytes)?;
+        let session = Arc::new(Session {
+            client,
+            reclaim,
+            callback: Arc::new(Backchannel::new(callback, paths, id, back, fore.slots - 1)),
+            fore,
+            slots: (0..fore.slots).map(|_| Mutex::new(Slot::New)).collect(),
+            charge,
+        });
+        self.sessions.insert(id, session);
+        Ok(Created {
+            id,
+            fore,
+            back,
+            flags: flags & 2,
+        })
+    }
+}
+impl Sessions {
+    pub(crate) fn set_owner(&mut self, owner: [u8; 18]) {
+        self.owner = owner;
+    }
+
+    fn with_space(bytes: usize) -> io::Result<Self> {
+        Ok(Self {
+            owner: random()?,
+            #[cfg(feature = "krb5i")]
+            integrity: None,
+            table: Mutex::new(Registry {
+                space: space::Space::new(bytes),
+                ..Registry::default()
+            }),
+        })
+    }
+    pub(crate) fn protected(&self) -> bool {
+        #[cfg(feature = "krb5i")]
+        return self.integrity.is_some();
+        #[cfg(not(feature = "krb5i"))]
+        false
+    }
+
+    pub fn exchange(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        let verifier = x.quad()?;
+        let owner = x.opaque(1024)?;
+        if owner.is_empty() {
+            return Err(Status(22));
+        }
+        let flags = x.word()?;
+        if flags & !(UPDATE | 0x0007_0103) != 0 {
+            return Err(INVAL);
+        }
+        if x.word()? != 0 {
+            return Err(Status(10004));
+        }
+        if x.boolean()? {
+            x.opaque(1024)?;
+            x.opaque(1024)?;
+            x.take(12)?;
+        }
+        // clientid, sequence, flags, SP4_NONE, owner, scope, no impl ID.
+        budget.check(
+            x,
+            8 + 12 + 8 + 2 * (4 + self.owner.len().next_multiple_of(4)) + 4,
+        )?;
+        let mut table = lock(&self.table)?;
+        let id = table.exchange(owner, verifier, flags & UPDATE != 0)?;
+        let client = table.clients.get(&id).ok_or(STALE_CLIENT)?;
+        let flags = if client.confirmed {
+            CONFIRMED | NON_PNFS
+        } else {
+            NON_PNFS
+        };
+        out.quad(id.0);
+        out.words(&[client.serial.wrapping_add(1), flags, 0]);
+        out.quad(0);
+        out.opaque(&self.owner)?;
+        out.opaque(&self.owner)?;
+        out.word(0);
+        Ok(())
+    }
+    pub fn create(
+        &self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        volume: &Volume,
+        budget: Budget,
+        bindings: &mut Bindings,
+    ) -> Result<()> {
+        let client = ClientId(x.quad()?);
+        let seq = x.word()?;
+        let flags = x.word()?;
+        let fore = Channel::read(x)?;
+        // Never establish an unprotected callback on an integrity-only export.
+        let flags = if self.protected() { flags & !2 } else { flags };
+        let back = Channel::read(x)?;
+        let offer = Offer::read(x)?;
+        budget.check_end(x)?;
+        // Session ID, sequence, flags and two seven-word channel descriptors.
+        budget.check(x, 16 + 8 + 2 * 28)?;
+        let mut table = lock(&self.table)?;
+        table.expire(volume, Instant::now())?;
+        let prev = table.clients.get(&client).ok_or(STALE_CLIENT)?.serial;
+        if seq == prev.wrapping_add(1) {
+            let result = offer
+                .resolve()
+                .and_then(|callback| table.create(client, flags, fore, back, callback, volume));
+            let c = table.clients.get_mut(&client).ok_or(STALE_CLIENT)?;
+            c.serial = seq;
+            if result.is_ok() && !c.confirmed {
+                *lock(&c.last_renewal)? = Instant::now();
+                c.confirmed = true;
+            }
+            c.last = result;
+        } else if seq != prev {
+            return Err(MISORDERED);
+        }
+        let session = table
+            .clients
+            .get(&client)
+            .ok_or(STALE_CLIENT)?
+            .last
+            .as_ref()
+            .map_err(|s| Status(s.0))?;
+        // A cached CREATE_SESSION success can outlive the session itself.
+        if let Some(live) = table.sessions.get(&session.id) {
+            if session.flags & 2 != 0 {
+                bindings.back.attach(live)?;
+            }
+            bindings.attach(live);
+        }
+        out.0.extend_from_slice(&session.id);
+        out.words(&[seq, session.flags]);
+        session.fore.encode(out);
+        session.back.encode(out);
+        Ok(())
+    }
+    pub fn find(&self, id: SessionId) -> Result<Arc<Session>> {
+        lock(&self.table)?
+            .sessions
+            .get(&id)
+            .cloned()
+            .ok_or(BAD_SESSION)
+    }
+    pub fn destroy_session(
+        &self,
+        x: &mut Input<'_>,
+        current: Option<&Session>,
+        last: bool,
+        budget: Budget,
+        bindings: &Bindings,
+    ) -> Result<()> {
+        let id: SessionId = x.fixed()?;
+        budget.check(x, 0)?;
+        let mut table = lock(&self.table)?;
+        let target = table.sessions.get(&id).ok_or(BAD_SESSION)?;
+        let same = current.is_some_and(|s| std::ptr::eq(s, target.as_ref()));
+        if same && !last {
+            return Err(Status(10081));
+        }
+        // RFC 8881 §18.37.3. The target can differ from SEQUENCE's session.
+        if !bindings.contains(target) && !bindings.back.contains(target) {
+            return Err(Status(10055));
+        }
+        if Arc::strong_count(target) > 1 + usize::from(same) {
+            return Err(DELAY);
+        }
+        table.sessions.remove(&id);
+        Ok(())
+    }
+    pub fn destroy_client(&self, x: &mut Input<'_>, volume: &Volume, budget: Budget) -> Result<()> {
+        let id = ClientId(x.quad()?);
+        budget.check(x, 0)?;
+        let mut t = lock(&self.table)?;
+        if t.clients.get(&id).is_some_and(Client::pinned)
+            || t.sessions.values().any(|s| s.client == id)
+            || volume.has_state(id)?
+        {
+            return Err(Status(10074));
+        }
+        if t.clients.get(&id).is_some_and(|c| c.confirmed) {
+            volume.withdraw(|candidate| candidate == id)?;
+        }
+        t.clients.remove(&id).ok_or(STALE_CLIENT)?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Sequence {
+    pub id: SessionId,
+    serial: u32,
+    slot: u32,
+    highest: u32,
+    cache: bool,
+    next_error: usize,
+}
+impl Sequence {
+    pub fn read(x: &mut Input<'_>) -> Result<Self> {
+        Ok(Self {
+            id: x.fixed()?,
+            serial: x.word()?,
+            slot: x.word()?,
+            highest: x.word()?,
+            cache: x.boolean()?,
+            next_error: error_size(x),
+        })
+    }
+}
+
+struct Reply {
+    status: u32,
+    count: u32,
+}
+enum Slot {
+    New,
+    Retired,
+    Running(u32),
+    Done {
+        serial: u32,
+        // Exact request identity followed by the cached response suffix.
+        bytes: Vec<u8>,
+        request_len: usize,
+        granted: u32,
+        reply: Option<Reply>,
+    },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Run,
+    Replay,
+}
+impl Slot {
+    // Reserve before admitting a new operation. On failure the previous
+    // sequence and both parts of its replay record are still intact.
+    fn prepare(&mut self, required: usize) -> Result<Vec<u8>> {
+        let mut fresh = Vec::new();
+        let bytes = match self {
+            Self::New => &mut fresh,
+            Self::Retired => return Err(Status(10053)),
+            Self::Done { bytes, .. } => bytes,
+            Self::Running(_) => return Err(MISORDERED),
+        };
+        if required > bytes.capacity() {
+            bytes
+                .try_reserve_exact(required - bytes.len())
+                .map_err(|_| DELAY)?;
+        }
+        bytes.clear();
+        Ok(std::mem::take(bytes))
+    }
+
+    fn decide(&self, serial: u32, request: &[u8]) -> Result<Decision> {
+        match self {
+            Self::Retired => Err(Status(10053)),
+            Self::Running(n) if *n == serial => Err(DELAY),
+            Self::Done {
+                serial: n,
+                bytes,
+                request_len,
+                ..
+            } if *n == serial => {
+                if bytes.get(..*request_len) == Some(request) {
+                    Ok(Decision::Replay)
+                } else {
+                    Err(FALSE_RETRY)
+                }
+            }
+            Self::New if serial == 1 => Ok(Decision::Run),
+            Self::Done { serial: n, .. } if n.wrapping_add(1) == serial => Ok(Decision::Run),
+            _ => Err(MISORDERED),
+        }
+    }
+}
+pub(crate) struct Reservation<'a> {
+    slot: &'a Mutex<Slot>,
+    seq: &'a Sequence,
+    request: &'a [u8],
+    buffer: Vec<u8>,
+    granted: u32,
+    pub limit: usize,
+    pub too_big: Status,
+}
+impl Reservation<'_> {
+    pub fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
+        let request_len = self.request.len();
+        self.buffer.extend_from_slice(self.request);
+        // A solo SEQUENCE is always replayable and has no suffix.
+        if self.seq.cache {
+            debug_assert!(tail.len() <= self.buffer.capacity() - request_len);
+            self.buffer.extend_from_slice(tail);
+        }
+        *lock(self.slot)? = Slot::Done {
+            serial: self.seq.serial,
+            bytes: self.buffer,
+            request_len,
+            granted: self.granted,
+            reply: (self.seq.cache || count == 1).then_some(Reply { status, count }),
+        };
+        Ok(())
+    }
+}
+pub(crate) enum Action<'a> {
+    Execute(Reservation<'a>),
+    Cached { status: u32, count: u32 },
+    Uncached,
+}
+impl Session {
+    pub fn reclaim_complete(&self) -> bool {
+        self.reclaim.load(Ordering::Acquire)
+    }
+    pub fn reclaim(&self, one: bool) -> Result<()> {
+        // No migrating filesystems here. Only a global completion changes state.
+        if !one && self.reclaim.swap(true, Ordering::AcqRel) {
+            return Err(Status(10054));
+        }
+        Ok(())
+    }
+    pub fn begin<'a>(
+        &'a self,
+        seq: &'a Sequence,
+        request: &'a [u8],
+        count: u32,
+        len: usize,
+        trailer: usize,
+        out: &mut Output,
+    ) -> Result<Action<'a>> {
+        if seq.slot > seq.highest {
+            return Err(Status(10077));
+        }
+        if count > self.fore.ops {
+            return Err(Status(10070));
+        }
+        if len > self.fore.request as usize || request.len() > len {
+            return Err(Status(10065));
+        }
+        let slot = self.slots.get(seq.slot as usize).ok_or(Status(10053))?;
+        let mut state = lock(slot)?;
+        let decision = state.decide(seq.serial, request)?;
+        let mut window = self.callback.window();
+        if seq.slot > window.highest && decision == Decision::Run {
+            // A new serial proves receipt of the old reply (§2.10.6.1).
+            *state = Slot::Retired;
+            return Err(Status(10053));
+        }
+        out.0.extend_from_slice(&seq.id);
+        // Recompute callback health even on a replay (§2.10.6.1.1).
+        out.words(&[
+            seq.serial,
+            seq.slot,
+            window.highest,
+            window.target,
+            self.callback.status(),
+        ]);
+        let (limit, too_big) = if seq.cache && self.fore.cached < self.fore.response {
+            (self.fore.cached as usize, Status(10067))
+        } else {
+            (self.fore.response as usize, Status(10066))
+        };
+        // The integrity checksum follows the body. Reserve it before
+        // executing anything, including when replaying on a new context.
+        let limit = limit.checked_sub(trailer).ok_or(Status(too_big.0))?;
+        // The four-byte TCP record marker is outside the RPC reply.
+        let minimum = out.0.len().saturating_sub(4) + if count > 1 { seq.next_error } else { 0 };
+        if limit < minimum {
+            return Err(too_big);
+        }
+        match decision {
+            Decision::Replay => match &*state {
+                Slot::Done {
+                    bytes,
+                    request_len,
+                    reply: Some(r),
+                    ..
+                } => {
+                    let tail = bytes.get(*request_len..).ok_or(BAD_XDR)?;
+                    if out.0.len().saturating_sub(4) + tail.len() > limit {
+                        return Err(too_big);
+                    }
+                    out.0.extend_from_slice(tail);
+                    Ok(Action::Cached {
+                        status: r.status,
+                        count: r.count,
+                    })
+                }
+                Slot::Done { reply: None, .. } => Ok(Action::Uncached),
+                _ => Err(MISORDERED),
+            },
+            Decision::Run => {
+                let suffix = if seq.cache {
+                    self.fore.cached as usize
+                } else {
+                    0
+                };
+                let buffer = state.prepare(request.len() + suffix)?;
+                if window.pending()
+                    && seq.highest <= window.target
+                    && (count == 1 || self.callback.can_advance())
+                {
+                    let previous = match &*state {
+                        Slot::Done { granted, .. } => Some(*granted),
+                        _ => None,
+                    };
+                    window = self.advance_window(seq, count, previous);
+                    out.patch(out.0.len() - 12, window.highest)?;
+                    out.patch(out.0.len() - 8, window.target)?;
+                }
+                *state = Slot::Running(seq.serial);
+                Ok(Action::Execute(Reservation {
+                    buffer,
+                    granted: window.highest,
+                    slot,
+                    seq,
+                    request,
+                    limit,
+                    too_big,
+                }))
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_sequence_transitions() {
+        for serial in [1, 2, 42, u32::MAX] {
+            let running = Slot::Running(serial);
+            let done = Slot::Done {
+                serial,
+                bytes: vec![4],
+                request_len: 1,
+                granted: 0,
+                reply: None,
+            };
+            assert_eq!(running.decide(serial, &[4]), Err(DELAY));
+            assert_eq!(done.decide(serial, &[4]), Ok(Decision::Replay));
+            assert_eq!(done.decide(serial, &[5]), Err(FALSE_RETRY));
+            assert_eq!(done.decide(serial.wrapping_add(1), &[4]), Ok(Decision::Run));
+            assert_eq!(done.decide(serial.wrapping_add(2), &[4]), Err(MISORDERED));
+        }
+        assert_eq!(Slot::New.decide(0, &[]), Err(MISORDERED));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle;

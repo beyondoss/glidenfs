@@ -1,0 +1,401 @@
+//! Drive COMPOUND against a real disposable export. Check the backing path
+//! independently of both the reply decoder and the slot cache.
+use super::*;
+use crate::{
+    server::Export,
+    session::{Sessions, random},
+    volume::Volume,
+};
+use std::{fs, path::PathBuf};
+
+struct Fixture {
+    root: PathBuf,
+    export: Export,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!(
+            "glidenfs-budget-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        fs::create_dir(&root)?;
+        let export = Export {
+            sessions: Sessions::new()?,
+            volume: Volume::new(&root)?,
+        };
+        Ok(Self { root, export })
+    }
+    fn session(&self, cached: u32) -> Result<[u8; 16]> {
+        let mut arg = Output::default();
+        arg.quad(1);
+        arg.opaque(&random::<8>()?)?;
+        arg.words(&[0, 0, 0]);
+        let mut reply = Output::default();
+        let sessions = &self.export.sessions;
+        sessions.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+        let client = Input(&reply.0).quad()?;
+        arg.0.clear();
+        arg.quad(client);
+        arg.words(&[1, 0]);
+        for _ in 0..2 {
+            arg.words(&[0, 8192, 256, cached, 16, 1, 0]);
+        }
+        arg.words(&[0, 0]);
+        reply.0.clear();
+        sessions.create(
+            &mut Input(&arg.0),
+            &mut reply,
+            &self.export.volume,
+            Budget::UNLIMITED,
+            &mut Bindings::default(),
+        )?;
+        let session = Input(&reply.0).fixed()?;
+        sessions.find(session)?.reclaim(false)?;
+        Ok(session)
+    }
+
+    // Empty tag, SEQUENCE, PUTROOTFH and LOOKUP v000 consume exactly
+    // 96 bytes including the RPC accepted reply and the COMPOUND header.
+    fn request(&self, cached: u32, ops: u32) -> Result<Output> {
+        let mut x = Output::default();
+        x.words(&[0, 1, 3 + ops, 53]);
+        x.0.extend_from_slice(&self.session(cached)?);
+        x.words(&[1, 0, 0, 1, 24, 15]);
+        x.opaque(b"v000")?;
+        Ok(x)
+    }
+
+    fn run(&self, request: &Output, status: u32, count: u32) -> Result<Vec<u8>> {
+        let mut out = Output::default();
+        // TCP marker and AUTH_NONE-verifier RPC accepted header.
+        out.words(&[0, 1, 1, 0, 0, 0, 0]);
+        compound(
+            &mut Input(&request.0),
+            &mut out,
+            &self.export,
+            &mut Call::new(request.0.len() + 64, &mut Bindings::default()),
+        )?;
+        let mut x = Input(&out.0);
+        x.take(28)?;
+        assert_eq!(x.word()?, status);
+        let tag = x.opaque(1024)?;
+        assert_eq!(x.word()?, count);
+        x.take(44)?; // replay may recompute SEQUENCE status flags
+        assert_eq!(out.0.len() - 4, 80 + tag.len() + x.0.len());
+        Ok(x.0.to_vec())
+    }
+}
+
+#[test]
+fn remove_is_rejected_before_unlink_and_exact_fit_succeeds() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    for (cache, status) in [(120, 10067), (124, 0)] {
+        let mut x = f.request(cache, 1)?;
+        x.word(28);
+        x.opaque(b"file")?;
+        let reply = f.run(&x, status, 4)?;
+        assert_eq!(path.try_exists()?, status != 0);
+        assert_eq!(reply, f.run(&x, status, 4)?);
+        assert!(80 + reply.len() <= cache as usize);
+    }
+    Ok(())
+}
+
+#[test]
+fn setattr_failure_contains_a_bitmap_and_does_not_truncate() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    let mut x = f.request(116, 2)?;
+    x.word(15);
+    x.opaque(b"file")?;
+    x.words(&[34, 0, 0, 0, 0, 1, 16, 8, 0, 0]);
+    let reply = f.run(&x, 10067, 5)?;
+    assert_eq!(fs::read(&path)?, b"original");
+    assert!(reply.ends_with(&[0, 0, 0, 0]));
+    assert_eq!(reply.len() + 80, 116);
+    assert_eq!(reply, f.run(&x, 10067, 5)?);
+    Ok(())
+}
+
+#[test]
+fn include_following_getfh_in_create_and_open_budget() -> Result<()> {
+    for (op, limit, name) in [(6, 160, b"dir".as_slice()), (18, 184, b"file".as_slice())] {
+        let f = Fixture::new()?;
+        for (cached, status, count) in [(limit - 4, 10067, 4), (limit, 0, 5)] {
+            let mut x = f.request(cached, 2)?;
+            if op == 6 {
+                x.words(&[6, 2]);
+                x.opaque(name)?;
+                x.words(&[0, 0]);
+            } else {
+                x.words(&[18, 0, 3, 0, 0, 0]);
+                x.opaque(b"owner")?;
+                x.words(&[1, 1, 0, 0, 0]);
+                x.opaque(name)?;
+            }
+            x.word(10);
+            let reply = f.run(&x, status, count)?;
+            assert_eq!(
+                f.root
+                    .join(if op == 6 { "dir" } else { "file" })
+                    .try_exists()?,
+                status == 0
+            );
+            assert_eq!(reply, f.run(&x, status, count)?);
+            if status == 0 {
+                assert_eq!(reply.len() + 80, limit as usize);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_successful_prefix_survives_failed_tail() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    let mut x = f.request(132, 2)?;
+    x.word(28);
+    x.opaque(b"file")?;
+    x.words(&[9, 1, 16]);
+    let reply = f.run(&x, 10067, 5)?;
+    assert_eq!(reply.len() + 80, 132);
+    assert!(!path.try_exists()?);
+    fs::write(&path, b"new")?;
+    assert_eq!(reply, f.run(&x, 10067, 5)?);
+    assert_eq!(fs::read(path)?, b"new");
+    Ok(())
+}
+
+#[test]
+fn reserve_setattr_error_bitmap_before_earlier_removal() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    // REMOVE would leave 8 bytes. SETATTR needs 12 even on error.
+    let mut x = f.request(132, 2)?;
+    x.word(28);
+    x.opaque(b"file")?;
+    x.words(&[34, 0, 0, 0, 0, 0, 0]);
+    let reply = f.run(&x, 10067, 4)?;
+    assert_eq!(reply, f.run(&x, 10067, 4)?);
+    assert_eq!(fs::read(path)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn uncached_tagged_write_obeys_full_reply_limit() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    for (tag, status) in [(132, 10066), (128, 0)] {
+        let mut x = Output::default();
+        x.opaque(&vec![b't'; tag])?;
+        x.words(&[1, 5, 53]);
+        x.0.extend_from_slice(&f.session(64)?);
+        x.words(&[1, 0, 0, 0, 24, 15]);
+        x.opaque(b"v000")?;
+        x.word(15);
+        x.opaque(b"file")?;
+        x.words(&[38, 0, 0, 0, 0, 0, 0, 0]);
+        x.opaque(b"replaced")?;
+        let reply = f.run(&x, status, 5)?;
+        assert!(80 + tag + reply.len() <= 256);
+        assert_eq!(
+            fs::read(&path)?,
+            if status == 0 {
+                b"replaced"
+            } else {
+                b"original"
+            }
+        );
+        // The slot advanced, but an uncached retry may not repeat the write.
+        fs::write(&path, b"original")?;
+        let retry = f.run(&x, 10068, 2)?;
+        let mut r = Input(&retry);
+        assert_eq!(r.word()?, 24);
+        assert_eq!(r.word()?, 10068);
+        r.end()?;
+        assert_eq!(fs::read(&path)?, b"original");
+    }
+    Ok(())
+}
+
+#[test]
+fn short_read_preserves_space_for_next_error() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"abcdefgh")?;
+    let mut x = f.request(132, 3)?;
+    x.word(15);
+    x.opaque(b"file")?;
+    x.words(&[25, 0, 0, 0, 0, 0, 0, 8, 10]);
+    let reply = f.run(&x, 10067, 6)?;
+    let mut decoded = Input(&reply);
+    decoded.take(24)?;
+    assert_eq!(decoded.word()?, 25);
+    assert_eq!(decoded.word()?, 0);
+    assert!(!decoded.boolean()?);
+    assert_eq!(decoded.opaque(8)?, b"abcd");
+    assert_eq!(decoded.word()?, 10);
+    assert_eq!(decoded.word()?, 10067);
+    decoded.end()
+}
+
+#[test]
+fn readdir_separates_client_maxcount_from_channel_limit() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("a"), [])?;
+    fs::write(f.root.join("b"), [])?;
+    // Fixed body, verifier, one entry with empty attributes, list terminator and EOF.
+    for (cached, max, expected, count) in [
+        (144, 1024, 10067, 4),
+        (176, 32, 10005, 4),
+        (176, 1024, 0, 5),
+    ] {
+        let mut x = f.request(cached, 2)?;
+        x.words(&[26, 0, 0, 0, 0, 1024, max, 0, 10]);
+        let reply = f.run(&x, expected, count)?;
+        assert!(80 + reply.len() <= cached as usize);
+        if expected == 0 {
+            // Exactly one entry plus the following export-root GETFH.
+            assert_eq!(80 + reply.len(), 168);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mandatory_errors_survive_an_uncached_retry() -> Result<()> {
+    let f = Fixture::new()?;
+    for (opcode, expected_op, status) in [
+        (20, 20, 10004),
+        (30, 30, 10004),
+        (35, 35, 10004),
+        (36, 36, 10004),
+        (39, 39, 10004),
+        (59, 10044, 10044),
+        (10044, 10044, 10044),
+    ] {
+        let mut req = Output::default();
+        req.words(&[0, 1, 2, 53]);
+        req.0.extend_from_slice(&f.session(256)?);
+        req.words(&[1, 0, 0, 0, opcode]);
+        let first = f.run(&req, status, 2)?;
+        let mut x = Input(&first);
+        assert_eq!(x.word()?, expected_op);
+        assert_eq!(x.word()?, status);
+        x.end()?;
+        assert_eq!(first, f.run(&req, status, 2)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn set_ssv_requires_negotiated_state_protection() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut req = f.request(256, 1)?;
+    req.words(&[54, 0, 0]);
+    let first = f.run(&req, 22, 4)?;
+    assert_eq!(first, f.run(&req, 22, 4)?);
+    Ok(())
+}
+
+fn standalone(op: u32, id: &[u8; 16], args: &[u32]) -> Output {
+    let mut request = Output::default();
+    request.words(&[0, 1, 1, op]);
+    request.0.extend_from_slice(id);
+    request.words(args);
+    request
+}
+
+fn status(f: &Fixture, bindings: &mut Bindings, request: &Output) -> Result<u32> {
+    let mut out = Output::default();
+    out.words(&[0, 1, 1, 0, 0, 0, 0]);
+    compound(
+        &mut Input(&request.0),
+        &mut out,
+        &f.export,
+        &mut Call::new(request.0.len() + 64, bindings),
+    )?;
+    let mut x = Input(&out.0);
+    x.take(28)?;
+    x.word()
+}
+
+#[test]
+fn destruction_requires_association_with_the_target_session() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = f.session(256)?;
+    let destroy = standalone(44, &id, &[]);
+    let sibling = f.session(256)?;
+    let mut link = Bindings::default();
+    let mut second = Bindings::default();
+    assert_eq!(status(&f, &mut link, &destroy)?, 10055);
+    let mut other = standalone(53, &sibling, &[1, 0, 0, 1]);
+    other.patch(8, 2)?;
+    other.word(44);
+    other.0.extend_from_slice(&id);
+    assert_eq!(status(&f, &mut link, &other)?, 10055);
+    // SP4_NONE sequence and a replay associate two different transports.
+    let sequence = standalone(53, &id, &[1, 0, 0, 1]);
+    assert_eq!(status(&f, &mut link, &sequence)?, 0);
+    assert_eq!(status(&f, &mut second, &sequence)?, 0);
+    assert_eq!(status(&f, &mut second, &destroy)?, 0);
+    assert_eq!(status(&f, &mut link, &destroy)?, 10052);
+    assert_eq!(status(&f, &mut link, &standalone(44, &sibling, &[]))?, 0);
+    Ok(())
+}
+
+#[test]
+fn destruction_from_a_sibling_forechannel_accepts_a_back_bound_target() -> Result<()> {
+    let f = Fixture::new()?;
+    let target = f.session(256)?;
+    let sibling = f.session(256)?;
+    let mut link = Bindings::default();
+    assert_eq!(status(&f, &mut link, &standalone(41, &target, &[2, 0]))?, 0);
+    let mut destroy = standalone(53, &sibling, &[1, 0, 0, 1]);
+    destroy.patch(8, 2)?;
+    destroy.word(44);
+    destroy.0.extend_from_slice(&target);
+    assert_eq!(status(&f, &mut link, &destroy)?, 0);
+    Ok(())
+}
+
+#[test]
+fn binding_preserves_the_direction_of_each_association() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = f.session(256)?;
+    let mut link = Bindings::default();
+    assert_eq!(status(&f, &mut link, &standalone(41, &id, &[4, 0]))?, 22);
+    assert_eq!(status(&f, &mut link, &standalone(44, &id, &[]))?, 10055);
+    for dir in [1, 3, 1] {
+        assert_eq!(status(&f, &mut link, &standalone(41, &id, &[dir, 1]))?, 0);
+    }
+    assert_eq!(status(&f, &mut link, &standalone(41, &id, &[2, 0]))?, 22);
+    assert_eq!(status(&f, &mut link, &standalone(41, &id, &[7, 0]))?, 22);
+    for cases in [
+        [(2, 0), (7, 0), (2, 0), (1, 22), (3, 22)],
+        [(7, 0), (3, 0), (7, 0), (1, 22), (2, 22)],
+    ] {
+        let mut other = Bindings::default();
+        for (dir, expected) in cases {
+            assert_eq!(
+                status(&f, &mut other, &standalone(41, &id, &[dir, 0]))?,
+                expected
+            );
+        }
+    }
+    assert_eq!(status(&f, &mut link, &standalone(44, &id, &[]))?, 0);
+    Ok(())
+}

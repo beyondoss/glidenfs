@@ -1,0 +1,711 @@
+//! NFS attribute bitmaps, fattr4 and directory enumeration.
+use super::*;
+
+// RFC 8881 §5.8.1.2. GETATTR, VERIFY and READDIR use this same mapping.
+fn nfs_type(kind: fs::FileType) -> Result<u32> {
+    match kind {
+        fs::FileType::RegularFile => Ok(1),
+        fs::FileType::Directory => Ok(2),
+        fs::FileType::BlockDevice => Ok(3),
+        fs::FileType::CharacterDevice => Ok(4),
+        fs::FileType::Symlink => Ok(5),
+        fs::FileType::Socket => Ok(6),
+        fs::FileType::Fifo => Ok(7),
+        fs::FileType::Unknown => Err(WRONG_TYPE),
+    }
+}
+
+// Wire cookies stay ordinal. Never use a client value as a kernel offset.
+// Only a matching continuation on an unchanged directory may skip a scan.
+pub(super) struct Checkpoint {
+    change: u64,
+    cookie: u64,
+    position: u64,
+    next: Box<[u8]>,
+}
+
+impl Checkpoint {
+    fn resume(&self, parent: &Node) -> Option<(fs::Dir, fs::DirEntry)> {
+        let file = parent.directory().ok()?;
+        fs::seek(&file, fs::SeekFrom::Start(self.position)).ok()?;
+        let mut dir = fs::Dir::new(file).ok()?;
+        let entry = dir.next()?.ok()?;
+        // Hash collisions can make an offset ambiguous. Validate the
+        // first omitted name before trusting this position.
+        (entry.file_name().to_bytes() == self.next.as_ref()).then_some((dir, entry))
+    }
+}
+
+fn enumerate(
+    parent: &Node,
+    saved: &mut Option<Box<Checkpoint>>,
+    change: u64,
+    cookie: u64,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<bool>,
+) -> Result<bool> {
+    let (entries, pending, mut ordinal, mut position) = if let Some(point) = saved.take()
+        && point.change == change
+        && point.cookie == cookie
+        && let Some((dir, next)) = point.resume(parent)
+    {
+        (dir, Some(Ok(next)), cookie, point.position)
+    } else {
+        (fs::Dir::new(parent.directory()?)?, None, 2, 0)
+    };
+    for entry in pending.into_iter().chain(entries) {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if !matches!(name, b"." | b"..") {
+            if ordinal >= cookie && !visit(ordinal + 1, name)? {
+                if position > 0 {
+                    *saved = Some(Box::new(Checkpoint {
+                        change,
+                        cookie: ordinal,
+                        position,
+                        next: name.into(),
+                    }));
+                }
+                return Ok(false);
+            }
+            ordinal += 1;
+        }
+        position = u64::try_from(entry.offset()).unwrap_or_default();
+    }
+    if cookie > ordinal {
+        return Err(Status(10003));
+    }
+    Ok(true)
+}
+
+pub(super) fn mask(x: &mut Input<'_>) -> Result<u128> {
+    let n = x.word()?;
+    if n > 4 {
+        return Err(BAD_XDR);
+    }
+    let mut bits = 0;
+    for i in 0..n {
+        bits |= u128::from(x.word()?) << (32 * i);
+    }
+    Ok(bits)
+}
+pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
+    let n = (128 - bits.leading_zeros()).div_ceil(32).max(1);
+    out.word(n);
+    for _ in 0..n {
+        out.word(u32::try_from(bits & 0xffff_ffff).map_err(|_| BAD_XDR)?);
+        bits >>= 32;
+    }
+    Ok(())
+}
+fn supported() -> u128 {
+    [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 33, 34,
+        35, 36, 37, 41, 42, 43, 44, 45, 47, 51, 52, 53, 55, 75,
+    ]
+    .into_iter()
+    .fold(0, |bits, i| bits | (1u128 << i))
+}
+fn time(out: &mut Output, secs: i64, nanos: i64) -> Result<()> {
+    out.0.extend_from_slice(&secs.to_be_bytes());
+    out.word(u32::try_from(nanos).map_err(|_| BAD_XDR)?);
+    Ok(())
+}
+// Compare the values in fattr4 order. Both lists must be consumed even if
+// an earlier value differed, so an invalid mode cannot authorize NVERIFY.
+fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
+    let mut a = Input(current);
+    let mut b = Input(expected);
+    let mut same = true;
+    while bits != 0 {
+        let attr = bits.trailing_zeros();
+        bits &= bits - 1;
+        same &= match attr {
+            0 | 75 => mask(&mut a)? == mask(&mut b)?,
+            5..=7 | 9 | 26 | 34 => a.boolean()? == b.boolean()?,
+            1 | 2 | 10 | 28 | 29 | 35 => a.word()? == b.word()?,
+            3 | 4 | 20..=23 | 27 | 30 | 31 | 41..=45 | 55 => a.quad()? == b.quad()?,
+            8 => a.take(16)? == b.take(16)?,
+            19 => a.opaque(128)? == b.opaque(128)?,
+            33 => {
+                let mode = b.word()?;
+                if mode & !0o7777 != 0 {
+                    return Err(INVAL);
+                }
+                a.word()? == mode
+            }
+            36 | 37 => a.opaque(usize::MAX)? == b.opaque(usize::MAX)?,
+            47 | 51..=53 => {
+                let seconds = b.quad()?;
+                let nanos = b.word()?;
+                if nanos >= 1_000_000_000 {
+                    return Err(INVAL);
+                }
+                (a.quad()?, a.word()?) == (seconds, nanos)
+            }
+            _ => return Err(Status(10032)),
+        };
+    }
+    a.end()?;
+    b.end()?;
+    Ok(same)
+}
+
+impl Files<'_> {
+    pub(super) fn verify(&self, op: u32, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
+        let bits = mask(x)?;
+        let expected = x.opaque(usize::MAX)?;
+        let handle = self.handle()?;
+        if bits & ((1 << 11) | (1 << 48) | (1 << 54) | (1 << 74)) != 0 {
+            return Err(INVAL);
+        }
+        if bits & !supported() != 0 {
+            return Err(Status(10032));
+        }
+        // Reuse GETATTR's snapshot and the connection buffer. No attribute
+        // bytes are part of either operation's result.
+        let start = out.0.len();
+        let result = (|| {
+            self.encode(handle, bits, out)?;
+            let mut current = Input(out.0.get(start..).ok_or(BAD_XDR)?);
+            mask(&mut current)?;
+            equal(bits, current.opaque(usize::MAX)?, expected)
+        })();
+        out.0.truncate(start);
+        match (op, result?) {
+            (17, true) => Err(Status(10009)),
+            (37, false) => Err(Status(10027)),
+            _ => Ok(()),
+        }
+    }
+    pub(super) fn attrs(&self, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
+        let requested = mask(x)?;
+        self.encode(self.handle()?, requested, out)
+    }
+    fn encode(&self, h: &Handle, requested: u128, out: &mut Output) -> Result<()> {
+        let (pseudo, node, id) = match h {
+            Handle::Pseudo => (true, &self.volume.root, &self.volume.pseudo),
+            Handle::Real(node) => (false, node, &node.id),
+        };
+        self.encode_metadata(node.snapshot()?, pseudo, Some(id), requested, out)
+            .map(drop)
+    }
+    fn encode_metadata(
+        &self,
+        (m, generation): (Metadata, u64),
+        pseudo: bool,
+        id: Option<&[u8]>,
+        requested: u128,
+        out: &mut Output,
+    ) -> Result<Option<std::ops::Range<usize>>> {
+        let mut deferred = None;
+        let mut bits = supported() & requested;
+        bitmap(out, bits)?;
+        let size = out.0.len();
+        out.word(0);
+        let mut stats = None;
+        while bits != 0 {
+            let attr = bits.trailing_zeros();
+            bits &= bits - 1;
+            match attr {
+                0 => bitmap(out, supported())?,
+                1 => out.word(nfs_type(fs::FileType::from_raw_mode(m.mode()))?),
+                2 => out.word(2), // FH4_VOLATILE_ANY
+                3 => out.quad(generation),
+                4 => out.quad(m.len()),
+                5 | 6 | 9 | 17 | 18 | 26 | 34 => out.word(1),
+                7 | 11 => out.word(0),
+                8 => {
+                    out.quad(u64::from(!pseudo));
+                    out.quad(0);
+                }
+                10 => out.word(crate::session::LEASE_SECONDS),
+                19 => match id {
+                    Some(id) => out.opaque(id)?,
+                    None => {
+                        out.opaque(&[0; CHILD_ID_BYTES])?;
+                        deferred = Some(out.0.len() - CHILD_ID_BYTES..out.0.len());
+                    }
+                },
+                20 | 55 => out.quad(if pseudo { 1 } else { m.ino() }),
+                21..=23 | 42..=44 => {
+                    if stats.is_none() {
+                        stats = Some(fs::fstatvfs(&self.volume.root.file)?)
+                    }
+                    let st = stats.as_ref().ok_or(BAD_XDR)?;
+                    out.quad(match attr {
+                        21 => st.f_favail,
+                        22 => st.f_ffree,
+                        23 => st.f_files,
+                        42 => st.f_bavail.saturating_mul(st.f_frsize),
+                        43 => st.f_bfree.saturating_mul(st.f_frsize),
+                        _ => st.f_blocks.saturating_mul(st.f_frsize),
+                    });
+                }
+                27 => out.quad(i64::MAX.unsigned_abs()),
+                28 => out.word(65000),
+                29 => out.word(255),
+                30 | 31 => out.quad(65536),
+                33 => out.word(if pseudo { 0o555 } else { m.mode() & 0o7777 }),
+                35 => out.word(u32::try_from(m.nlink()).unwrap_or(u32::MAX)),
+                36 | 37 => out.opaque(b"1000")?,
+                41 => out.words(&[fs::major(m.rdev()), fs::minor(m.rdev())]),
+                45 => out.quad(m.blocks().saturating_mul(512)),
+                47 => time(out, m.atime(), m.atime_nsec())?,
+                51 => time(out, 0, 1)?,
+                52 => time(out, m.ctime(), m.ctime_nsec())?,
+                53 => time(out, m.mtime(), m.mtime_nsec())?,
+                75 => bitmap(out, creation::EXCLUSIVE_ATTRS)?,
+                _ => return Err(NOTSUPP),
+            }
+        }
+        out.patch(
+            size,
+            u32::try_from(out.0.len() - size - 4).map_err(|_| BAD_XDR)?,
+        )?;
+        Ok(deferred)
+    }
+    pub(super) fn list(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        let cookie = x.quad()?;
+        let verifier = x.quad()?;
+        let _dircount = x.word()?;
+        let max = x.word()? as usize;
+        let attrs = mask(x)?;
+        let start = out.0.len();
+        let channel = budget.available(x);
+        // READDIR4resok always includes a cookie verifier, terminator and EOF.
+        if max < 16 {
+            return Err(Status(10005));
+        }
+        let dir = match self.handle()? {
+            Handle::Pseudo => None,
+            Handle::Real(d) => Some(d),
+        };
+        let mut guard = dir.map(|d| lock(&d.namespace)).transpose()?;
+        let change = match dir {
+            Some(n) => n.change()?,
+            None => 0,
+        };
+        if matches!(cookie, 1 | 2) || (cookie == 0 && verifier != 0) {
+            return Err(Status(10003));
+        }
+        if cookie != 0 && verifier != change {
+            return Err(Status(10027));
+        }
+        out.quad(change);
+        let mut used = 0;
+        let mut visit = |index, name: &[u8]| -> Result<bool> {
+            let offset = out.0.len();
+            out.word(1);
+            out.quad(index);
+            out.opaque(name)?;
+            let mut issue = None;
+            if attrs == 0 {
+                out.words(&[0, 0]);
+            } else if let Some(dir) = dir {
+                // Leave unknown children unpinned until their entry fits.
+                let file = Volume::child_descriptor(dir, name)?;
+                let m = Volume::metadata(&file)?;
+                let known = if attrs & ((1 << 3) | (1 << 19)) != 0 {
+                    lock(&self.volume.handles)?
+                        .objects
+                        .get(&Key::from(&m))
+                        .cloned()
+                } else {
+                    None
+                };
+                if let Some(node) = known {
+                    self.encode(&Handle::Real(node), attrs, out)?;
+                } else {
+                    let seed = seed_change(&m);
+                    if let Some(range) = self.encode_metadata((m, seed), false, None, attrs, out)? {
+                        issue = Some((file, range));
+                    }
+                }
+            } else {
+                self.encode(&Handle::Real(self.volume.root.clone()), attrs, out)?;
+            }
+            let size = out.0.len() + 8 - start;
+            if size > max || size > channel {
+                out.0.truncate(offset);
+                if used == 0 {
+                    if size > max {
+                        return Err(Status(10005));
+                    }
+                    budget.check(x, size)?;
+                }
+                return Ok(false);
+            }
+            if let Some((file, range)) = issue {
+                let node = self.volume.pin(file)?;
+                let bytes = out.0.get_mut(range).ok_or(BAD_XDR)?;
+                if node.id.len() != bytes.len() {
+                    return Err(BAD_XDR);
+                }
+                bytes.copy_from_slice(&node.id);
+            }
+            used += 1;
+            Ok(true)
+        };
+        let eof = match (dir, guard.as_deref_mut()) {
+            (Some(parent), Some(saved)) => enumerate(parent, saved, change, cookie, visit)?,
+            (None, None) if cookie == 0 => visit(3, b"v000")?,
+            (None, None) if cookie == 3 => true,
+            _ => return Err(Status(10003)),
+        };
+        out.words(&[0, u32::from(eof)]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(bits: u128, left: &[u32], right: &[u32]) -> Result<bool> {
+        let mut a = Output::default();
+        let mut b = Output::default();
+        a.words(left);
+        b.words(right);
+        equal(bits, &a.0, &b.0)
+    }
+
+    #[test]
+    fn validate_all_fields_even_after_a_difference() {
+        let fields = (1 << 1) | (1 << 33);
+        assert_eq!(check(fields, &[1, 0o644], &[2, 0o10000]), Err(INVAL));
+        assert_eq!(check(fields, &[1, 0o644], &[2]), Err(BAD_XDR));
+        assert_eq!(check(fields, &[1, 0o644], &[1, 0o644, 0]), Err(BAD_XDR));
+        assert_eq!(check(fields, &[1, 0o644], &[1, 0o444]), Ok(false));
+    }
+
+    #[test]
+    fn special_type_values_are_distinct_from_regular_files() {
+        for (mode, kind) in [(0o060600, 3), (0o020600, 4), (0o140600, 6), (0o010600, 7)] {
+            assert_eq!(nfs_type(fs::FileType::from_raw_mode(mode)), Ok(kind));
+        }
+        assert_eq!(nfs_type(fs::FileType::Unknown), Err(WRONG_TYPE));
+    }
+
+    #[test]
+    fn special_handles_carry_metadata_without_reopening_for_data() -> Result<()> {
+        // Anonymous kernel objects. Do not create device nodes in the host tree.
+        let (pipe, _writer) = std::io::pipe()?;
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let volume = Volume::new(Path::new("."))?;
+        let mut ops = volume.compound(ClientId(1));
+        for (fd, kind) in [(pipe.as_raw_fd(), 7), (socket.as_raw_fd(), 6)] {
+            let path = format!("/proc/self/fd/{fd}");
+            let file = fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+            let node = volume.pin(file.into())?;
+            assert_eq!(reopen(&node, 1).err(), Some(WRONG_TYPE));
+            assert_eq!(reopen(&node, 2).err(), Some(WRONG_TYPE));
+            ops.set(Handle::Real(node));
+            let run = |ops: &mut Files<'_>, op, words: &[u32]| -> Result<Vec<u8>> {
+                let mut request = Output::default();
+                request.words(words);
+                let mut out = Output::default();
+                ops.operation(op, &mut Input(&request.0), &mut out, Budget::UNLIMITED)?;
+                Ok(out.0)
+            };
+            let attrs = run(&mut ops, 9, &[2, 2, 512])?;
+            let mut reply = Input(&attrs);
+            assert_eq!(mask(&mut reply)?, 2 | (1 << 41));
+            let mut fields = Input(reply.opaque(12)?);
+            assert_eq!(fields.word()?, kind);
+            assert_eq!(fields.quad()?, 0);
+            fields.end()?;
+            reply.end()?;
+            assert_eq!(run(&mut ops, 3, &[63])?, [0; 8]);
+            assert_eq!(
+                run(&mut ops, 34, &[0, 0, 0, 0, 2, 0, 2, 4, 0o600]),
+                Err(WRONG_TYPE)
+            );
+            assert_eq!(run(&mut ops, 25, &[0, 0, 0, 0, 0, 0, 1]), Err(WRONG_TYPE));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_sets_independently_of_bitmap_padding() {
+        assert_eq!(check(1, &[1, 7], &[3, 7, 0, 0]), Ok(true));
+        assert_eq!(check(1 << 75, &[1, 0], &[0]), Ok(true));
+        assert_eq!(check(1, &[1, 7], &[2, 7, 1]), Ok(false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_scans_keep_only_handles_the_client_requested() -> Result<()> {
+    let root =
+        std::env::temp_dir().join(format!("glidenfs-scan-{:x}", u64::from_be_bytes(random()?)));
+    std::fs::create_dir(&root)?;
+    let run = || -> Result<()> {
+        for n in 0..128 {
+            std::fs::write(root.join(n.to_string()), b"x")?;
+        }
+        std::os::unix::fs::symlink("0", root.join("link"))?;
+        let volume = Volume::new(&root)?;
+        let mut ops = volume.compound(ClientId(1));
+        for bits in [(1 << 1) | (1 << 4), 1 << 19] {
+            ops.set(Handle::Real(volume.root.clone()));
+            let mut req = Output::default();
+            req.words(&[0, 0, 0, 0, 65536, 65536, 1, bits]);
+            let mut out = Output::default();
+            ops.list(&mut Input(&req.0), &mut out, Budget::UNLIMITED)?;
+            let mut x = Input(&out.0);
+            x.quad()?;
+            let mut entries = 0;
+            while x.boolean()? {
+                x.quad()?;
+                let name = x.opaque(255)?;
+                assert_eq!(mask(&mut x)?, u128::from(bits));
+                let payload = x.opaque(1024)?;
+                let mut attr = Input(payload);
+                if bits == 1 << 19 {
+                    let fh = attr.opaque(128)?;
+                    assert!(volume.lookup(fh).is_ok());
+                } else {
+                    assert_eq!(attr.word()?, if name == b"link" { 5 } else { 1 });
+                    assert_eq!(attr.quad()?, 1);
+                }
+                attr.end()?;
+                entries += 1;
+            }
+            assert_eq!(entries, 129);
+            assert!(x.boolean()?);
+            x.end()?;
+            assert_eq!(
+                lock(&volume.handles)?.by_id.len(),
+                if bits == 1 << 19 { 130 } else { 1 }
+            );
+        }
+        Ok(())
+    };
+    let result = run();
+    std::fs::remove_dir_all(root)?;
+    result
+}
+
+#[cfg(test)]
+fn paginated_listing(volume: &Volume, count: usize, max: u32) -> Result<usize> {
+    let mut ops = volume.compound(ClientId(1));
+    ops.set(Handle::Real(volume.root.clone()));
+    let mut cookie = 0;
+    let mut verifier = 0;
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    let mut cookies = std::collections::HashSet::with_capacity(count);
+    for page in 1..=count + 1 {
+        let mut request = Output::default();
+        request.quad(cookie);
+        request.quad(verifier);
+        request.words(&[max, max, 0]);
+        let mut out = Output::default();
+        ops.list(&mut Input(&request.0), &mut out, Budget::UNLIMITED)?;
+        assert!(out.0.len() <= max as usize);
+        let mut x = Input(&out.0);
+        let change = x.quad()?;
+        if cookie != 0 {
+            assert_eq!(change, verifier);
+        }
+        verifier = change;
+        let before = seen.len();
+        while x.boolean()? {
+            cookie = x.quad()?;
+            assert!(cookie >= 3 && cookies.insert(cookie));
+            let name = x.opaque(255)?;
+            assert!(seen.insert(name.to_vec()));
+            assert_eq!(mask(&mut x)?, 0);
+            assert!(x.opaque(0)?.is_empty());
+        }
+        let eof = x.boolean()?;
+        x.end()?;
+        if eof {
+            assert_eq!(seen.len(), count);
+            for n in 0..count {
+                assert!(seen.contains(format!("{n:08}").as_bytes()));
+            }
+            return Ok(page);
+        }
+        assert!(seen.len() > before);
+    }
+    Err(BAD_XDR)
+}
+
+#[cfg(test)]
+fn listing_trial(count: usize, max: u32, repeats: usize) -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "glidenfs-pages-{:x}",
+        u64::from_be_bytes(random()?)
+    ));
+    std::fs::create_dir(&root)?;
+    let run = || -> Result<()> {
+        for n in 0..count {
+            File::create_new(root.join(format!("{n:08}")))?;
+        }
+        let volume = Volume::new(&root)?;
+        for _ in 0..repeats {
+            let start = std::time::Instant::now();
+            let pages = paginated_listing(&volume, count, max)?;
+            eprintln!(
+                "entries={count} max={max} pages={pages} us={}",
+                start.elapsed().as_micros()
+            );
+        }
+        assert_eq!(lock(&volume.handles)?.by_id.len(), 1);
+        Ok(())
+    };
+    let result = run();
+    std::fs::remove_dir_all(root)?;
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn readdir_returns_every_name_once_across_tiny_pages() -> Result<()> {
+    listing_trial(97, 48, 1)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "local release paginated READDIR timing"]
+fn readdir_page_cost() -> Result<()> {
+    for count in [1024, 4096, 16384] {
+        listing_trial(count, 4096, 5)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn readdir_distinguishes_stale_verifiers_and_invalid_cookies() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "glidenfs-cookie-{:x}",
+        u64::from_be_bytes(random()?)
+    ));
+    std::fs::create_dir(&root)?;
+    let run = || -> Result<()> {
+        let volume = Volume::new(&root)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Real(volume.root.clone()));
+        let current = volume.root.change()?;
+        let list = |cookie, verifier| {
+            let mut req = Output::default();
+            req.quad(cookie);
+            req.quad(verifier);
+            req.words(&[4096, 4096, 0]);
+            ops.list(
+                &mut Input(&req.0),
+                &mut Output::default(),
+                Budget::UNLIMITED,
+            )
+        };
+        list(0, 0)?;
+        assert_eq!(list(0, 1), Err(Status(10003)));
+        for bad in [1, 2, u64::MAX] {
+            assert_eq!(list(bad, current), Err(Status(10003)));
+        }
+        assert_eq!(list(3, current.wrapping_add(1)), Err(Status(10027)));
+        Ok(())
+    };
+    let result = run();
+    std::fs::remove_dir_all(root)?;
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn readdir_checks_the_name_at_a_saved_offset_before_using_it() -> Result<()> {
+    let root =
+        std::env::temp_dir().join(format!("glidenfs-hint-{:x}", u64::from_be_bytes(random()?)));
+    std::fs::create_dir(&root)?;
+    let run = || -> Result<()> {
+        for name in ["x", "y", "z"] {
+            File::create_new(root.join(name))?;
+        }
+        let volume = Volume::new(&root)?;
+        let root = &volume.root;
+        let mut point = None;
+        let change = root.change()?;
+        let mut names = Vec::new();
+        assert!(enumerate(root, &mut point, change, 0, |cookie, name| {
+            names.push((cookie, name.to_vec()));
+            Ok(true)
+        })?);
+        assert_eq!(names.len(), 3);
+        // A directory position can resolve to an earlier name after seek.
+        let [(cookie, _), (_, second), ..] = names.as_slice() else {
+            return Err(BAD_XDR);
+        };
+        for position in [0, u64::MAX] {
+            point = Some(Box::new(Checkpoint {
+                change,
+                cookie: *cookie,
+                position,
+                next: second.clone().into(),
+            }));
+            let mut actual = Vec::new();
+            assert!(enumerate(
+                root,
+                &mut point,
+                change,
+                *cookie,
+                |cookie, name| {
+                    actual.push((cookie, name.to_vec()));
+                    Ok(true)
+                }
+            )?);
+            assert_eq!(actual, names.get(1..).ok_or(BAD_XDR)?);
+        }
+        Ok(())
+    };
+    let result = run();
+    std::fs::remove_dir_all(root)?;
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn readdir_only_pins_returned_handles() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "glidenfs-filehandle-{:x}",
+        u64::from_be_bytes(random()?)
+    ));
+    std::fs::create_dir(&root)?;
+    let run = || -> Result<()> {
+        for name in ["x", "y", "z"] {
+            File::create_new(root.join(name))?;
+        }
+        let volume = Volume::new(&root)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Real(volume.root.clone()));
+        let list = |max| {
+            let mut req = Output::default();
+            req.words(&[0, 0, 0, 0, max, max, 1, 1 << 19]);
+            let mut out = Output::default();
+            ops.list(&mut Input(&req.0), &mut out, Budget::UNLIMITED)?;
+            Ok::<_, Status>(out.0)
+        };
+        // 16 bytes of framing plus 52 bytes per entry.
+        assert_eq!(list(67), Err(Status(10005)));
+        assert_eq!(lock(&volume.handles)?.by_id.len(), 1);
+        let page = list(68)?;
+        assert_eq!(lock(&volume.handles)?.by_id.len(), 2);
+        assert_eq!(list(68)?, page);
+        let mut x = Input(&page);
+        x.quad()?;
+        assert!(x.boolean()?);
+        assert_eq!(x.quad()?, 3);
+        let name = x.opaque(255)?;
+        assert_eq!(mask(&mut x)?, 1 << 19);
+        let mut body = Input(x.opaque(20)?);
+        let child = volume.lookup(body.opaque(16)?)?;
+        body.end()?;
+        assert!(Arc::ptr_eq(&child, &volume.open_child(&volume.root, name)?));
+        assert!(!x.boolean()?);
+        assert!(!x.boolean()?);
+        x.end()
+    };
+    let result = run();
+    std::fs::remove_dir_all(root)?;
+    result
+}

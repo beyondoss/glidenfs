@@ -1,0 +1,16 @@
+#!/bin/busybox sh
+# Offline witness also runs on the server before any recovery can occur.
+set -eu
+db=$1
+for suffix in journal wal shm; do
+    if test -e "$db-$suffix" || test -L "$db-$suffix"; then
+        echo "Unexpected SQLite sidecar $db-$suffix" >&2
+        stat "$db-$suffix" >&2 || true
+        exit 1
+    fi
+done
+sqlite3 -batch -bail -readonly "$db" "
+SELECT (SELECT group_concat(integrity_check) FROM pragma_integrity_check),
+       (SELECT count(*) FROM counter), (SELECT n FROM counter), count(*),
+       group_concat(writer||':'||step||':'||n, ',' ORDER BY n)
+FROM ledger HAVING NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='scratch');" </dev/null

@@ -1,0 +1,128 @@
+#!/bin/busybox sh
+# PID 1 in the isolated storage VM. No host volumes or kernel NBD devices.
+set -eu
+[ "$$" -eq 1 ] || exit 2
+export PATH=/bin HOME=/tmp
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/ttyS0 >/dev/ttyS0 2>/dev/ttyS2
+stty raw -echo
+stty -F /dev/ttyS1 raw -echo
+umask 077
+trap 'echo "Cache guest failed ($?)" >&2; poweroff -f' EXIT
+(sleep 480; poweroff -f) &
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+while read -r module; do insmod "$module"; done </modules
+ip link set lo up
+ip addr add 10.0.2.15/24 dev eth0
+ip link set eth0 up
+mkdir /cache /run/glidefs
+mount -t ext4 -o rw,errors=remount-ro /dev/vda /cache
+capacity() {
+    grep -q '^/dev/vda /cache ext4 rw,' /proc/mounts
+    stat -f -c '%b %a' /cache | awk '
+        $1>0 && $2>0 {u=1-$2/$1; print "CACHE utilization", u; ok=u<0.8}
+        END {exit !ok}' >&2
+}
+capacity
+test ! -e /cache/state
+phase=$(cat /phase)
+cat >/tmp/glide.toml <<'EOF'
+[cache]
+dir="/cache/state"
+disk_size_gb=0.25
+memory_size_gb=0.05
+ssd_cache_size_gb=0.05
+pack_index_memory_size_gb=0.05
+pack_index_ssd_size_gb=0.05
+
+[servers.nbd]
+addresses=["10.0.2.15:10809"]
+EOF
+case "$phase" in
+    first) echo 'api_address="127.0.0.1:10810"' >>/tmp/glide.toml ;;
+    second)
+        cat >>/tmp/glide.toml <<'EOF'
+[[servers.nbd.exports]]
+name="fixture"
+size_gb=0.0625
+EOF
+        ;;
+    *) exit 1 ;;
+esac
+cat >>/tmp/glide.toml <<'EOF'
+[storage]
+url="s3://fixture/"
+[aws]
+endpoint="http://10.0.2.100:9000"
+region="us-east-1"
+access_key_id="fixture"
+secret_access_key="${FIXTURE_SECRET}"
+allow_http="true"
+EOF
+# Preserve daemon diagnostics even if the controller aborts before stop.
+mkfifo /tmp/messages
+: >/tmp/glide.log
+tee /tmp/glide.log </tmp/messages | awk '
+    BEGIN {if ((getline token < "/token") != 1 || length(token) != 48) exit 1}
+    {gsub(token,"[redacted]"); print; fflush()}' >/dev/ttyS1 &
+logger=$!
+RUST_LOG=info FIXTURE_SECRET="$(cat /token)" glidefs run --config /tmp/glide.toml \
+    </dev/null >/tmp/messages 2>&1 &
+daemon=$!
+healthy() {
+    kill -0 "$daemon"
+    if grep -Eq 'Drain incomplete|Drain error|Failed to drain|ERROR' /tmp/glide.log; then exit 1; fi
+}
+for i in $(seq 1 600); do
+    healthy
+    if grep -q ':2A39 .* 0A ' /proc/net/tcp && grep -q 'Send SIGUSR1' /tmp/glide.log; then
+        if [ "$phase" = second ] || grep -q ':2A3A .* 0A ' /proc/net/tcp; then break; fi
+    fi
+    test "$i" != 600
+    usleep 100000
+done
+if [ "$phase" = first ]; then
+    code=$(curl -q --noproxy '*' --max-time 20 -sS -X PUT -H 'Content-Type: application/json' \
+        -d '{"size_gb":0.0625,"transport":"nbd"}' -o /tmp/create.json -w '%{http_code}' \
+        'http://127.0.0.1:10810/api/exports/fixture?intent=create&holder=1:1&class=instance')
+    echo "Holder API HTTP $code" >&2
+    case "$code" in 200|201) ;; *) exit 1 ;; esac
+fi
+healthy
+capacity
+echo READY
+while read -r command; do
+    healthy
+    case "$command" in
+        drain)
+            offset=$(wc -l </tmp/glide.log)
+            kill -USR1 "$daemon"
+            for i in $(seq 1 600); do
+                healthy
+                tail -n "+$((offset+1))" /tmp/glide.log >/tmp/drain
+                if grep -q 'Received SIGUSR1' /tmp/drain && grep -q 'Drain complete' /tmp/drain; then
+                    break
+                fi
+                test "$i" != 600
+                usleep 100000
+            done
+            capacity
+            echo DRAINED
+            ;;
+        stop)
+            kill -TERM "$daemon"
+            wait "$daemon"
+            wait "$logger"
+            capacity
+            umount /cache
+            echo CACHE_UNMOUNTED >&2
+            trap - EXIT
+            poweroff -f
+            exit 0
+            ;;
+        *) exit 1 ;;
+    esac
+done
+exit 1

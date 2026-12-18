@@ -1,0 +1,98 @@
+#!/bin/busybox sh
+# Inspect server bytes only. Opening SQLite here could recover the journal.
+set -eu
+db=agents.db
+journal=$db-journal
+seed=/tmp/sqlite-seed
+phase=/tmp/sqlite-phase
+stage=SEED
+if [ -f "$phase" ]; then read -r stage <"$phase"; fi
+
+absent() {
+    test ! -e "$1"
+    test ! -L "$1"
+}
+
+test -f "$db"
+test ! -L "$db"
+absent "$db-wal"
+absent "$db-shm"
+size=$(stat -c %s "$db")
+echo "SQLite $stage database bytes=$size"
+sum=$(sha256sum "$db")
+echo "$sum"
+echo "${stage}_DATABASE ${sum%% *}"
+test "$size" -gt 0
+test $((size % 4096)) -eq 0
+
+case "$stage" in
+    SEED)
+        absent "$journal"
+        absent "$seed"
+        test "$(hexdump -n 18 -e '18/1 "%02x"' "$db")" = 53514c69746520666f726d61742033001000
+        cp "$db" "$seed"
+        next=SPILL
+        ;;
+    SPILL|KILLED|HOT)
+        test -f "$journal"
+        test ! -L "$journal"
+        bytes=$(stat -c %s "$journal")
+        echo "SQLite $stage journal bytes=$bytes"
+        sha256sum "$journal"
+        # SQLite file format §3. Check the first segment's big-endian header
+        # and room for its page records, including page numbers and checksums.
+        hexdump -v -n 28 -e '4/1 "%02x" "\n"' "$journal" >/tmp/sqlite-header
+        header=$(tr '\n' ' ' </tmp/sqlite-header)
+        echo "SQLite journal header $header"
+        read -r magic1 magic2 count _ pages sector page_size <<EOF
+$header
+EOF
+        test "$magic1$magic2" = d9d505f920a163d7
+        test "$page_size" = 00001000
+        original=$((0x$pages * 4096))
+        test "$original" -gt 0
+        test "$size" -gt "$original"
+        if [ "$stage" != HOT ]; then
+            test "$original" -eq "$(stat -c %s "$seed")"
+            # The recovered HOT image must match this exact spill digest.
+            rc=0
+            cmp -s -n "$original" "$seed" "$db" || rc=$?
+            test "$rc" -eq 1
+        fi
+        sector=$((0x$sector))
+        test "$sector" -ge 512
+        test "$sector" -le 65536
+        test $((sector & (sector - 1))) -eq 0
+        records=$((0x$count))
+        if [ "$count" = ffffffff ]; then records=$(((bytes - sector) / 4104)); fi
+        test "$records" -gt 0
+        extent=$((sector + records * 4104))
+        test "$extent" -le "$bytes"
+        # SQLite need not sync padding beyond the declared records.
+        head -c "$extent" "$journal" >/tmp/sqlite-records
+        test "$(stat -c %s /tmp/sqlite-records)" -eq "$extent"
+        sum=$(sha256sum /tmp/sqlite-records)
+        echo "JOURNAL_RECORDS ${sum%% *}"
+        if [ "$stage" = SPILL ]; then next=KILLED; else next=RESTORED; fi
+        ;;
+    RESTORED)
+        if [ -f "$journal" ]; then
+            echo "SQLite residual journal bytes=$(stat -c %s "$journal")"
+            sha256sum "$journal"
+        fi
+        absent "$journal"
+        cmp "$seed" "$db"
+        next=TAKEOVER
+        ;;
+    TAKEOVER)
+        # B committed and exited. A has not inspected the path again yet.
+        absent "$journal"
+        rc=0
+        cmp -s "$seed" "$db" || rc=$?
+        test "$rc" -eq 1
+        next=DONE
+        ;;
+    *) exit 1 ;;
+esac
+echo "$next" >"$phase"
+echo "OBSERVED $stage"

@@ -1,0 +1,48 @@
+#!/bin/busybox sh
+# Runs only as the disposable client's probe. The host never mounts tracefs.
+set -eu
+test "$PPID" -eq 1
+test "$1" = /mnt
+test "$(cat /client-name)" = client-a
+file=$1/d000/recall
+stage=trace
+trap 'echo "MOUNT FAIL $stage"' EXIT
+mkdir /tmp/tracing
+mount -t tracefs tracefs /tmp/tracing
+cd /tmp/tracing
+trap 'cat trace >&2; echo "MOUNT FAIL $stage"' EXIT
+echo 0 >tracing_on
+echo global >trace_clock
+echo 1 >events/nfs4/nfs4_cb_sequence/enable
+echo 1 >events/nfs4/nfs4_sequence_done/enable
+echo 1 >tracing_on
+
+stage=initial
+echo before >"$file"
+sync -d "$file"
+grep -q 'nfs4_sequence_done: error=0 .* highest_slotid=15 target_highest_slotid=15 ' trace
+echo 'MOUNT READY'
+read -r command marker
+test "$command" = recall
+stage=recall
+# Linux can send its notification before replying to the callback. In that
+# case the first answer carries the new target with the old enforced limit.
+for _ in $(seq 1 120); do
+    if grep -q 'nfs4_sequence_done: error=0 .* target_highest_slotid=7 ' trace; then
+        break
+    fi
+    usleep 50000
+done
+grep -q 'nfs4_cb_sequence: error=0 ' trace
+grep -q 'nfs4_sequence_done: error=0 .* target_highest_slotid=7 ' trace
+stage='write'
+echo "$marker" >"$file"
+sync -d "$file"
+echo 0 >tracing_on
+grep -E 'nfs4_(cb_sequence|sequence_done):' trace
+echo 'MOUNT OK recall'
+read -r command
+test "$command" = quit
+cd /
+umount /tmp/tracing
+trap - EXIT

@@ -1,0 +1,175 @@
+COMPOUND4res(status=NFS4ERR_NOTSUPP, tag=b'st_secinfo_no_name.py:testSupported2', resarray=[nfs_resop4(resop=OP_PUTROOTFH, opputrootfh=PUTROOTFH4res(status=NFS4_OK)), nfs_resop4(resop=OP_SECINFO_NO_NAME, opsecinfo_no_name=SECINFO4res(status=NFS4ERR_NOTSUPP))])
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19]
+**************************************************
+CSID3    st_current_stateid.testOpenWriteClose                    : PASS
+CSID8    st_current_stateid.testOpenSetattr                       : PASS
+CSID10   st_current_stateid.testOpenSaveFHLookupRestoreFHClose    : FAILURE
+           OP_CLOSE should return NFS4_OK, instead got
+           NFS4ERR_BAD_SEQID
+CSID5    st_current_stateid.testOpenLookupClose                   : FAILURE
+           OP_CLOSE should return NFS4ERR_STALE_STATEID or
+           NFS4ERR_BAD_STATEID, instead got NFS4ERR_BAD_SEQID
+CSID9    st_current_stateid.testOpenFreestateidClose              : FAILURE
+           OP_FREE_STATEID should return NFS4ERR_LOCKS_HELD,
+           instead got NFS4ERR_BAD_SEQID
+CSID1    st_current_stateid.testOpenAndClose                      : PASS
+CSID4    st_current_stateid.testLockWriteLocku                    : PASS
+CSID2    st_current_stateid.testLockLockU                         : PASS
+CSID6    st_current_stateid.testCloseNoStateid                    : FAILURE
+           OP_CLOSE should return NFS4ERR_STALE_STATEID or
+           NFS4ERR_BAD_STATEID, instead got NFS4ERR_BAD_SEQID
+RNM1r    st_rename.testValidFile                                  : PASS
+RNM1d    st_rename.testValidDir                                   : PASS
+RNM21    st_rename.testStaleRename                                : PASS
+RNM19    st_rename.testSelfRenameFile                             : PASS
+RNM18    st_rename.testSelfRenameDir                              : PASS
+RNM5     st_rename.testNonExistent                                : PASS
+RNM4     st_rename.testNoSfh                                      : PASS
+RNM20    st_rename.testLinkRename                                 : PASS
+RNM17    st_rename.testFileToFullDir                              : PASS
+RNM15    st_rename.testFileToFile                                 : PASS
+RNM14    st_rename.testFileToDir                                  : PASS
+RNM12    st_rename.testDirToObj                                   : PASS
+RNM16    st_rename.testDirToFullDir                               : PASS
+RNM13    st_rename.testDirToDir                                   : PASS
+LKPP3    st_lookupp.testNoFH                                      : FAILURE
+           OP_LOOKUPP should return NFS4ERR_NOFILEHANDLE, instead
+           got NFS4ERR_NOTSUPP
+LKPP2    st_lookupp.testLookuppRoot                               : FAILURE
+           OP_LOOKUPP should return NFS4ERR_NOENT, instead got
+           NFS4ERR_NOTSUPP
+LKPP1d   st_lookupp.testLookupp                                   : FAILURE
+           OP_LOOKUPP should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+DELEG4   st_delegation.testNoDeleg                                : FAILURE
+           Got no delegation, expected OPEN_DELEGATE_NONE_EXT
+OPEN1    st_open.testSupported                                    : PASS
+OPEN2    st_open.testServerStateSeqid                             : PASS
+OPEN30   st_open.testReadWrite                                    : PASS
+OPEN7    st_open.testOPENClaimFH                                  : PASS
+OPEN6    st_open.testEXCLUSIVE4AtNameAttribute                    : PASS
+OPEN8    st_open.testCloseWithZeroSeqid                           : PASS
+OPEN31   st_open.testAnonReadWrite                                : FAILURE
+           OP_WRITE should return NFS4_OK, instead got
+           NFS4ERR_BAD_SEQID
+TRUNK2   st_trunking.testUseTwoSessions                           : PASS
+TRUNK1   st_trunking.testTwoSessions                              : PASS
+SEQ7     st_sequence.testTooManyOps                               : PASS
+SEQ1     st_sequence.testSupported                                : PASS
+SEQ12    st_sequence.testSessionidSequenceidSlotid                : PASS
+SEQ10b   st_sequence.testReplayCache007                           : PASS
+SEQ9f    st_sequence.testReplayCache006                           : PASS
+SEQ9b    st_sequence.testReplayCache002                           : PASS
+SEQ9a    st_sequence.testReplayCache001                           : PASS
+SEQ11    st_sequence.testOpNotInSession                           : PASS
+SEQ2     st_sequence.testNotFirst                                 : PASS
+SEQ8     st_sequence.testBadSlot                                  : PASS
+SEQ13    st_sequence.testBadSequenceidAtSlot                      : PASS
+SEC2     st_secinfo.testSupported2                                : FAILURE
+           OP_SECINFO should return NFS4ERR_NOFILEHANDLE, instead
+           got NFS4ERR_NOTSUPP
+SEC1     st_secinfo.testSupported                                 : FAILURE
+           OP_SECINFO should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+SECNN4   st_secinfo_no_name.testSupported4                        : FAILURE
+           OP_SECINFO_NO_NAME should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+SECNN3   st_secinfo_no_name.testSupported3                        : FAILURE
+           OP_SECINFO_NO_NAME should return NFS4ERR_NOENT,
+           instead got NFS4ERR_NOTSUPP
+SECNN2   st_secinfo_no_name.testSupported2                        : FAILURE
+           OP_SECINFO_NO_NAME should return NFS4ERR_NOFILEHANDLE,
+           instead got NFS4ERR_NOTSUPP
+SECNN1   st_secinfo_no_name.testSupported                         : FAILURE
+           OP_SECINFO_NO_NAME should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+RECC1    st_reclaim_complete.testSupported                        : PASS
+RECC2    st_reclaim_complete.testReclaimAfterRECC                 : FAILURE
+           OP_OPEN should return NFS4ERR_NO_GRACE, instead got
+           NFS4ERR_NOTSUPP
+RECC3    st_reclaim_complete.testOpenBeforeRECC                   : FAILURE
+           OP_GETFH should return NFS4ERR_GRACE, instead got
+           NFS4_OK
+RECC4    st_reclaim_complete.testDoubleRECC                       : PASS
+DESCID1  st_destroy_clientid.testSupported                        : PASS
+DESCID2  st_destroy_clientid.testDestroyCIDWS                     : FAILURE
+           OP_DESTROY_CLIENTID should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+DESCID8  st_destroy_clientid.testDestroyCIDTwice                  : PASS
+DESCID5  st_destroy_clientid.testDestroyCIDSessionB               : FAILURE
+           OP_DESTROY_CLIENTID should return
+           NFS4ERR_CLIENTID_BUSY, instead got NFS4ERR_NOTSUPP
+DESCID7  st_destroy_clientid.testDestroyCIDNotOnly                : PASS
+DESCID6  st_destroy_clientid.testDestroyCIDCSession               : PASS
+DESCID3  st_destroy_clientid.testDestroyBadCIDWS                  : PASS
+DESCID4  st_destroy_clientid.testDestroyBadCIDIS                  : FAILURE
+           OP_DESTROY_CLIENTID should return
+           NFS4ERR_STALE_CLIENTID, instead got NFS4ERR_NOTSUPP
+DSESS1   st_destroy_session.testDestroyBasic                      : PASS
+DSESS9005 st_destroy_session.testDestoryNotSoleOps                : PASS
+DSESS9004 st_destroy_session.testDestoryNotFinalOps               : FAILURE
+           OP_DESTROY_SESSION should return NFS4ERR_NOT_ONLY_OP,
+           instead got NFS4ERR_NOTSUPP
+CSESS28  st_create_session.testTooSmallMaxReq                     : PASS
+CSESS25  st_create_session.testTooSmallMaxRS                      : PASS
+CSESS2b  st_create_session.testSupported2b                        : FAILURE
+           OP_CREATE_SESSION should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+CSESS2   st_create_session.testSupported2                         : FAILURE
+           OP_CREATE_SESSION should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+CSESS1   st_create_session.testSupported1                         : PASS
+CSESS5b  st_create_session.testReplay1b                           : FAILURE
+           OP_CREATE_SESSION should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+CSESS5a  st_create_session.testReplay1a                           : FAILURE
+           OP_CREATE_SESSION should return NFS4_OK, instead got
+           NFS4ERR_NOTSUPP
+CSESS5   st_create_session.testReplay1                            : PASS
+CSESS27  st_create_session.testRepTooBigToCache                   : FAILURE
+           OP_SEQUENCE should return
+           NFS4ERR_REP_TOO_BIG_TO_CACHE, instead got NFS4_OK
+CSESS26  st_create_session.testRepTooBig                          : FAILURE
+           OP_GETATTR should return NFS4ERR_REP_TOO_BIG, instead
+           got NFS4ERR_REP_TOO_BIG_TO_CACHE
+CSESS18  st_create_session.testRdmaArray1                         : PASS
+CSESS17  st_create_session.testRdmaArray0                         : PASS
+CSESS23  st_create_session.testNotOnlyOp                          : PASS
+CSESS200 st_create_session.testManyClients                        : PASS
+CSESS24  st_create_session.testCsr_sequence                       : PASS
+CSESS4   st_create_session.testContrivedReplay                    : PASS
+CSESS8   st_create_session.testBadSeqnum2                         : PASS
+CSESS7   st_create_session.testBadSeqnum1                         : PASS
+COMP1    st_compound.testZeroOps                                  : PASS
+COMP2    st_compound.testGoodTag                                  : PASS
+EID6     st_exchange_id.testUpdateNonexistant                     : FAILURE
+           Update a non-existant record should return
+           NFS4ERR_NOENT, instead got NFS4ERR_NOTSUPP
+EID6h    st_exchange_id.testUpdate111                             : FAILURE
+           nfs4lib.NFS4Error: OP_EXCHANGE_ID should return
+           NFS4_OK, instead got NFS4ERR_NOTSUPP
+EID6f    st_exchange_id.testUpdate101                             : FAILURE
+           nfs4lib.NFS4Error: OP_EXCHANGE_ID should return
+           NFS4ERR_NOT_SAME, instead got NFS4ERR_NOTSUPP
+EID6d    st_exchange_id.testUpdate011                             : FAILURE
+           nfs4lib.NFS4Error: OP_EXCHANGE_ID should return
+           NFS4ERR_NOENT, instead got NFS4ERR_NOTSUPP
+EID6b    st_exchange_id.testUpdate001                             : FAILURE
+           nfs4lib.NFS4Error: OP_EXCHANGE_ID should return
+           NFS4ERR_NOENT, instead got NFS4ERR_NOTSUPP
+EID1     st_exchange_id.testSupported                             : PASS
+EID8     st_exchange_id.testNotOnlyOp                             : PASS
+EID5h    st_exchange_id.testNoUpdate111                           : PASS
+EID5fb   st_exchange_id.testNoUpdate101b                          : FAILURE
+           Compound should return NFS4ERR_BADSESSION, instead got
+           NFS4_OK
+EID5f    st_exchange_id.testNoUpdate101                           : FAILURE
+           Compound should return NFS4ERR_BADSESSION, instead got
+           NFS4_OK
+EID5d    st_exchange_id.testNoUpdate011                           : FAILURE
+           Record replacement should create new clientid
+EID5b    st_exchange_id.testNoUpdate001                           : PASS
+EID2     st_exchange_id.testNoImplId                              : PASS
+**************************************************
+Command line asked for 101 of 266 tests
+Of those: 0 Skipped, 35 Failed, 0 Warned, 66 Passed

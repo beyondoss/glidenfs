@@ -1,0 +1,267 @@
+code	test	group	depends	flags
+ALLOC1	st_sparse.testAllocateSupported	v4.2	-	all sparse
+ALLOC2	st_sparse.testAllocateStateidZero	v4.2	-	all sparse
+ALLOC3	st_sparse.testAllocateStateidOne	v4.2	-	all sparse
+BLOCK1	st_block.testStateid1	pNFS	-	block
+BLOCK2	st_block.testStateid2	pNFS	-	block
+BLOCK3	st_block.testEmptyCommit	pNFS	-	block
+BLOCK4	st_block.testSplitCommit	pNFS	-	block
+CALLBACK1	st_callback.testCbNotifyLockExpiredClient	callbacks	-	callback
+COMP1	st_compound.testZeroOps	smoke	-	compound all
+COMP2	st_compound.testGoodTag	smoke	-	compound all
+COMP3	st_compound.testBadTags	negative	-	compound utf8 ganesha
+COMP4a	st_compound.testInvalidMinor	negative	-	compound all
+COMP4b	st_compound.testInvalidMinor2	negative	-	compound all
+COMP5	st_compound.testUndefined	negative	-	compound all
+COPY5	st_copy.testZeroLengthCopy	v4.2	-	copy
+COUR1	st_courtesy.testLockSleepLockU	courtesy	-	courteous
+COUR2	st_courtesy.testLockSleepLock	lease	-	courteous all
+COUR3	st_courtesy.testShareReservation00	lease	-	courteous all
+COUR4	st_courtesy.testShareReservationDB01	extended	-	courteous all
+COUR5	st_courtesy.testShareReservationDB02	lease	-	courteous all
+COUR6	st_courtesy.testShareReservationDB03	lease	-	courteous all
+COUR7	st_courtesy.testExpiringManyClients	stress	-	courteous
+CSESS1	st_create_session.testSupported1	smoke	-	create_session all
+CSESS10	st_create_session.testPrincipalCollision2	cross-principal	-	create_session all
+CSESS15	st_create_session.testBadFlag	negative	-	create_session all
+CSESS16	st_create_session.testCbSecParms	GSS	-	create_session all
+CSESS16a	st_create_session.testCbSecParmsDec	GSS	-	create_session all
+CSESS17	st_create_session.testRdmaArray0	normal	-	create_session all
+CSESS18	st_create_session.testRdmaArray1	normal	-	create_session all
+CSESS19	st_create_session.testRdmaArray2	negative	-	create_session all
+CSESS2	st_create_session.testSupported2	normal	-	create_session all
+CSESS20	st_create_session.testCallbackProgram	callbacks	-	ganesha
+CSESS200	st_create_session.testManyClients	normal	-	create_session all
+CSESS21	st_create_session.testCallbackVersion	callbacks	-	ganesha
+CSESS22	st_create_session.testMaxreqs	stress	-	create_session all
+CSESS23	st_create_session.testNotOnlyOp	normal	-	create_session all
+CSESS24	st_create_session.testCsr_sequence	normal	-	create_session all
+CSESS25	st_create_session.testTooSmallMaxRS	normal	-	create_session all
+CSESS26	st_create_session.testRepTooBig	normal	-	create_session all
+CSESS27	st_create_session.testRepTooBigToCache	normal	-	create_session all
+CSESS28	st_create_session.testTooSmallMaxReq	normal	-	create_session all
+CSESS29	st_create_session.testDRCMemLeak	stress	-	create_session all
+CSESS2b	st_create_session.testSupported2b	normal	-	create_session all
+CSESS3	st_create_session.testNoExchange	negative	-	create_session all
+CSESS4	st_create_session.testContrivedReplay	normal	-	create_session all
+CSESS5	st_create_session.testReplay1	smoke	-	create_session all
+CSESS5a	st_create_session.testReplay1a	normal	-	create_session all
+CSESS5b	st_create_session.testReplay1b	normal	-	create_session all
+CSESS6	st_create_session.testReplay2	cross-principal	CSESS9	create_session all
+CSESS7	st_create_session.testBadSeqnum1	normal	-	create_session all
+CSESS8	st_create_session.testBadSeqnum2	normal	-	create_session all
+CSESS9	st_create_session.testPrincipalCollision1	cross-principal	-	create_session all
+CSID1	st_current_stateid.testOpenAndClose	normal	-	currentstateid all
+CSID10	st_current_stateid.testOpenSaveFHLookupRestoreFHClose	normal	-	currentstateid all
+CSID2	st_current_stateid.testLockLockU	normal	-	currentstateid all
+CSID3	st_current_stateid.testOpenWriteClose	normal	-	currentstateid all
+CSID4	st_current_stateid.testLockWriteLocku	normal	-	currentstateid all
+CSID5	st_current_stateid.testOpenLookupClose	normal	-	currentstateid all
+CSID6	st_current_stateid.testCloseNoStateid	normal	-	currentstateid all
+CSID7	st_current_stateid.testOpenLayoutGet	pNFS	-	currentstateid pnfs
+CSID8	st_current_stateid.testOpenSetattr	normal	-	currentstateid all
+CSID9	st_current_stateid.testOpenFreestateidClose	normal	-	currentstateid all
+DELEG1	st_delegation.testReadDeleg	delegation	-	open deleg all
+DELEG2	st_delegation.testWriteDeleg	delegation	-	writedelegations deleg all
+DELEG23	st_delegation.testServerSelfConflict3	delegation	-	deleg all
+DELEG24	st_delegation.testCbGetattrNoChange	delegation	-	deleg all
+DELEG25	st_delegation.testCbGetattrWithChange	delegation	-	deleg all
+DELEG26	st_delegation.testDelegReadAfterClose	delegation	-	deleg all
+DELEG3	st_delegation.testAnyDeleg	delegation	-	open deleg all
+DELEG4	st_delegation.testNoDeleg	normal	-	open deleg all
+DELEG5	st_delegation.testCBSecParms	delegation	-	create_session open deleg all
+DELEG6	st_delegation.testCBSecParmsNull	delegation	-	create_session open deleg all
+DELEG7	st_delegation.testCBSecParmsChange	delegation	-	create_session open deleg backchannel_ctl all
+DELEG8	st_delegation.testDelegRevocation	delegation	-	deleg all
+DELEG9	st_delegation.testWriteOpenvsReadDeleg	delegation	-	deleg all
+DESCID1	st_destroy_clientid.testSupported	normal	-	destroy_clientid all
+DESCID2	st_destroy_clientid.testDestroyCIDWS	normal	-	destroy_clientid all
+DESCID3	st_destroy_clientid.testDestroyBadCIDWS	normal	-	destroy_clientid all
+DESCID4	st_destroy_clientid.testDestroyBadCIDIS	normal	-	destroy_clientid all
+DESCID5	st_destroy_clientid.testDestroyCIDSessionB	normal	-	destroy_clientid all
+DESCID6	st_destroy_clientid.testDestroyCIDCSession	normal	-	destroy_clientid all
+DESCID7	st_destroy_clientid.testDestroyCIDNotOnly	normal	-	destroy_clientid all
+DESCID8	st_destroy_clientid.testDestroyCIDTwice	normal	-	destroy_clientid all
+DSESS1	st_destroy_session.testDestroyBasic	smoke	-	destroy_session all
+DSESS9001	st_destroy_session.testDestroy	binding	-	destroy_session ganesha
+DSESS9002	st_destroy_session.testDestroy2	delegation	-	destroy_session
+DSESS9003	st_destroy_session.testDestroy3	delegation	-	destroy_session
+DSESS9004	st_destroy_session.testDestoryNotFinalOps	normal	-	destroy_session ganesha
+DSESS9005	st_destroy_session.testDestoryNotSoleOps	normal	-	destroy_session ganesha
+DSESS9006	st_destroy_session.testDestroyLockConfRace	stub	-	destroy_session
+EID1	st_exchange_id.testSupported	smoke	-	exchange_id all
+EID1b	st_exchange_id.testSupported2	pNFS	-	exchange_id all
+EID2	st_exchange_id.testNoImplId	normal	-	exchange_id all
+EID3	st_exchange_id.testLongArray	negative	-	exchange_id all
+EID4	st_exchange_id.testBadFlags	negative	-	exchange_id all
+EID50	st_exchange_id.testSSV	GSS	-	exchange_id
+EID5a	st_exchange_id.testNoUpdate000	cross-principal	-	exchange_id all
+EID5b	st_exchange_id.testNoUpdate001	normal	-	exchange_id all
+EID5c	st_exchange_id.testNoUpdate010	cross-principal	-	exchange_id all
+EID5d	st_exchange_id.testNoUpdate011	normal	-	exchange_id all
+EID5e	st_exchange_id.testNoUpdate100	cross-principal	-	exchange_id all
+EID5f	st_exchange_id.testNoUpdate101	normal	-	exchange_id all
+EID5fb	st_exchange_id.testNoUpdate101b	normal	-	exchange_id all
+EID5g	st_exchange_id.testNoUpdate110	cross-principal	-	exchange_id all
+EID5h	st_exchange_id.testNoUpdate111	normal	-	exchange_id all
+EID6	st_exchange_id.testUpdateNonexistant	normal	-	exchange_id all
+EID6a	st_exchange_id.testUpdate000	cross-principal	-	exchange_id all
+EID6b	st_exchange_id.testUpdate001	normal	-	exchange_id all
+EID6c	st_exchange_id.testUpdate010	cross-principal	-	exchange_id all
+EID6d	st_exchange_id.testUpdate011	normal	-	exchange_id all
+EID6e	st_exchange_id.testUpdate100	cross-principal	-	exchange_id all
+EID6f	st_exchange_id.testUpdate101	normal	-	exchange_id all
+EID6g	st_exchange_id.testUpdate110	cross-principal	-	exchange_id all
+EID6h	st_exchange_id.testUpdate111	normal	-	exchange_id all
+EID7	st_exchange_id.testSupported1a	negative	-	exchange_id all
+EID8	st_exchange_id.testNotOnlyOp	normal	-	exchange_id all
+EID9	st_exchange_id.testLeasePeriod	lease	-	exchange_id all
+FFGDI1	st_flex.testFlexGetDevInfo	pNFS	-	flex
+FFLA1	st_flex.testFlexLayoutTestAccess	pNFS	-	flex
+FFLG2	st_flex.testFlexLayoutStress	stress	-	flex
+FFLOOS	st_flex.testFlexLayoutOldSeqid	pNFS	-	flex
+FFLOR1	st_flex.testFlexLayoutReturnFile	pNFS	-	flex
+FFLOR100	st_flex.testFlexLayoutReturn100	pNFS	-	flex layoutreturn
+FFLORACCESSREAD	st_flex.testFlexLayoutReturnAccessRead	pNFS	-	flex layoutreturn
+FFLORACCESSWRITE	st_flex.testFlexLayoutReturnAccessWrite	pNFS	-	flex layoutreturn
+FFLORDELAYREAD	st_flex.testFlexLayoutReturnDelayRead	pNFS	-	flex layoutreturn
+FFLORDELAYWRITE	st_flex.testFlexLayoutReturnDelayWrite	pNFS	-	flex layoutreturn
+FFLORFBIG	st_flex.testFlexLayoutReturnFbigRead	pNFS	-	flex layoutreturn
+FFLORFBIGWRITE	st_flex.testFlexLayoutReturnFbigWrite	pNFS	-	flex layoutreturn
+FFLORIOREAD	st_flex.testFlexLayoutReturnIoRead	pNFS	-	flex layoutreturn
+FFLORIOWRITE	st_flex.testFlexLayoutReturnIoWrite	pNFS	-	flex layoutreturn
+FFLORNOSPC	st_flex.testFlexLayoutReturnNospcRead	pNFS	-	flex layoutreturn
+FFLORNOSPCWRITE	st_flex.testFlexLayoutReturnNospcWrite	pNFS	-	flex layoutreturn
+FFLORNXIOREAD	st_flex.testFlexLayoutReturnNxioRead	pNFS	-	flex layoutreturn
+FFLORNXIOWRITE	st_flex.testFlexLayoutReturnNxioWrite	pNFS	-	flex layoutreturn
+FFLORSERVERFAULTREAD	st_flex.testFlexLayoutReturnServerFaultRead	pNFS	-	flex layoutreturn
+FFLORSERVERFAULTWRITE	st_flex.testFlexLayoutReturnServerFaultWrite	pNFS	-	flex layoutreturn
+FFLORSTALEREAD	st_flex.testFlexLayoutReturnStaleRead	pNFS	-	flex layoutreturn
+FFLORSTALEWRITE	st_flex.testFlexLayoutReturnStaleWrite	pNFS	-	flex layoutreturn
+FFLS1	st_flex.testFlexLayoutStatsSmall	pNFS	-	flex layoutstats
+FFLS2	st_flex.testFlexLayoutStatsReset	v4.2	-	flex layoutstats
+FFLS3	st_flex.testFlexLayoutStatsStraight	v4.2	-	flex layoutstats
+FFLS4	st_flex.testFlexLayoutStatsOverflow	v4.2	-	flex layoutstats
+FFST1	st_flex.testStateid1	pNFS	-	flex
+GETDINFO1	st_getdevicelist.testGetDevInfo	pNFS	GETDLIST1	pnfs
+GETDLIST1	st_getdevicelist.testGetDevList	pNFS	-	pnfs
+GETLAYOUT1	st_getdevicelist.testGetLayout	pNFS	-	pnfs
+GETLAYOUT100	st_getdevicelist.testEMCGetLayout	pNFS	-	-
+LAYOUTCOMMIT1	st_getdevicelist.testLayoutCommit	pNFS	-	pnfs
+LAYOUTRET1	st_getdevicelist.testLayoutReturnFile	pNFS	GETLAYOUT1	pnfs
+LAYOUTRET2	st_getdevicelist.testLayoutReturnFsid	pNFS	GETLAYOUT1	pnfs
+LAYOUTRET3	st_getdevicelist.testLayoutReturnAll	pNFS	GETLAYOUT1	pnfs
+LKPP1a	st_lookupp.testLink	extended	-	lookupp symlink all
+LKPP1b	st_lookupp.testBlock	tree	-	lookupp block all
+LKPP1c	st_lookupp.testChar	tree	-	lookupp char all
+LKPP1d	st_lookupp.testLookupp	normal	-	lookupp all
+LKPP1f	st_lookupp.testFifo	tree	-	lookupp fifo all
+LKPP1r	st_lookupp.testFile	seeded	-	lookupp file all
+LKPP1s	st_lookupp.testSock	tree	-	lookupp socket all
+LKPP2	st_lookupp.testLookuppRoot	normal	-	lookupp all
+LKPP3	st_lookupp.testNoFH	normal	-	lookupp all
+LKPP4	st_lookupp.testXdev	cross-fs	-	special
+OPEN1	st_open.testSupported	smoke	-	open all
+OPEN2	st_open.testServerStateSeqid	smoke	-	open all
+OPEN30	st_open.testReadWrite	smoke	-	open all
+OPEN31	st_open.testAnonReadWrite	normal	-	open all
+OPEN6	st_open.testEXCLUSIVE4AtNameAttribute	normal	-	open all
+OPEN7	st_open.testOPENClaimFH	normal	-	open all
+OPEN8	st_open.testCloseWithZeroSeqid	normal	-	open all
+PUTFH1a	st_putfh.testLink	extended	-	putfh getfh lookup symlink all
+PUTFH1b	st_putfh.testBlock	tree	-	putfh getfh lookup block all
+PUTFH1c	st_putfh.testChar	tree	-	putfh getfh lookup char all
+PUTFH1d	st_putfh.testDir	seeded	-	putfh getfh lookup dir all
+PUTFH1f	st_putfh.testFifo	tree	-	putfh getfh lookup fifo all
+PUTFH1r	st_putfh.testFile	seeded	-	putfh getfh lookup file all
+PUTFH1s	st_putfh.testSocket	tree	-	putfh getfh lookup socket all
+PUTFH2	st_putfh.testBadHandle	negative	-	putfh all
+REBT1	st_reboot.testRebootValid	recovery	-	reboot
+REBT2a	st_reboot.testRebootWithManyClients	recovery	-	reboot
+REBT2b	st_reboot.testRebootWithManyManyClients	recovery	-	reboot
+REBT2c	st_reboot.testRebootWithManyManyManyClients	recovery	-	reboot
+REBT3a	st_reboot.testDoubleRebootWithManyClients	recovery	-	reboot
+REBT3b	st_reboot.testDoubleRebootWithManyManyClients	recovery	-	reboot
+REBT3c	st_reboot.testDoubleRebootWithManyManyManyClients	recovery	-	reboot
+REBT4a	st_reboot.testRebootWithManyClientsDoubleReclaim	recovery	-	reboot
+REBT4b	st_reboot.testRebootWithManyManyClientsDoubleReclaim	recovery	-	reboot
+REBT4c	st_reboot.testRebootWithManyManyManyClientsDoubleReclaim	recovery	-	reboot
+REBT5	st_reboot.testRebootWithLateReclaim	recovery	-	reboot
+RECC1	st_reclaim_complete.testSupported	smoke	-	reclaim_complete all
+RECC2	st_reclaim_complete.testReclaimAfterRECC	normal	-	reclaim_complete all
+RECC3	st_reclaim_complete.testOpenBeforeRECC	normal	-	reclaim_complete all
+RECC4	st_reclaim_complete.testDoubleRECC	normal	-	reclaim_complete all
+RNM10	st_rename.testDotsOldname	negative	-	rename dots all
+RNM11	st_rename.testDotsNewname	negative	-	rename dots all
+RNM12	st_rename.testDirToObj	normal	-	rename all
+RNM13	st_rename.testDirToDir	normal	-	rename all
+RNM14	st_rename.testFileToDir	normal	-	rename all
+RNM15	st_rename.testFileToFile	smoke	-	rename all
+RNM16	st_rename.testDirToFullDir	normal	-	rename all
+RNM17	st_rename.testFileToFullDir	normal	-	rename all
+RNM18	st_rename.testSelfRenameDir	normal	-	rename all
+RNM19	st_rename.testSelfRenameFile	normal	-	rename all
+RNM1a	st_rename.testValidLink	special-node	-	rename symlink all
+RNM1b	st_rename.testValidBlock	special-node	-	rename block all
+RNM1c	st_rename.testValidChar	special-node	-	rename char all
+RNM1d	st_rename.testValidDir	normal	-	rename dir all
+RNM1f	st_rename.testValidFifo	special-node	-	rename fifo all
+RNM1r	st_rename.testValidFile	smoke	-	rename file all
+RNM1s	st_rename.testValidSocket	special-node	-	rename socket all
+RNM20	st_rename.testLinkRename	normal	-	rename all
+RNM21	st_rename.testStaleRename	normal	-	rename all
+RNM2a	st_rename.testSfhLink	extended	-	rename symlink all
+RNM2b	st_rename.testSfhBlock	tree	-	rename block all
+RNM2c	st_rename.testSfhChar	tree	-	rename char all
+RNM2f	st_rename.testSfhFifo	tree	-	rename fifo all
+RNM2r	st_rename.testSfhFile	seeded	-	rename file all
+RNM2s	st_rename.testSfhSocket	tree	-	rename socket all
+RNM3a	st_rename.testCfhLink	extended	-	rename symlink all
+RNM3b	st_rename.testCfhBlock	tree	-	rename block all
+RNM3c	st_rename.testCfhChar	tree	-	rename char all
+RNM3f	st_rename.testCfhFifo	tree	-	rename fifo all
+RNM3r	st_rename.testCfhFile	seeded	-	rename file all
+RNM3s	st_rename.testCfhSocket	tree	-	rename socket all
+RNM4	st_rename.testNoSfh	normal	-	rename emptyfh all
+RNM5	st_rename.testNonExistent	normal	-	rename all
+RNM6	st_rename.testZeroLengthOldname	negative	-	rename all
+RNM7	st_rename.testZeroLengthNewname	negative	-	rename all
+RNM8	st_rename.testBadutf8Oldname	negative	-	rename utf8 ganesha
+RNM9	st_rename.testBadutf8Newname	negative	-	rename utf8 ganesha
+SEC1	st_secinfo.testSupported	normal	-	all
+SEC2	st_secinfo.testSupported2	normal	-	all
+SECNN1	st_secinfo_no_name.testSupported	normal	-	all secinfo_no_name
+SECNN2	st_secinfo_no_name.testSupported2	normal	-	all secinfo_no_name
+SECNN3	st_secinfo_no_name.testSupported3	normal	-	all secinfo_no_name
+SECNN4	st_secinfo_no_name.testSupported4	normal	-	all secinfo_no_name
+SEQ1	st_sequence.testSupported	smoke	-	sequence all
+SEQ10b	st_sequence.testReplayCache007	normal	-	sequence all
+SEQ11	st_sequence.testOpNotInSession	normal	-	sequence all
+SEQ12	st_sequence.testSessionidSequenceidSlotid	normal	-	sequence all
+SEQ13	st_sequence.testBadSequenceidAtSlot	normal	-	sequence all
+SEQ2	st_sequence.testNotFirst	smoke	-	sequence all
+SEQ4	st_sequence.testImplicitBind	extended	-	sequence all
+SEQ5	st_sequence.testBadSession	negative	-	sequence all
+SEQ6	st_sequence.testRequestTooBig	negative	-	sequence all
+SEQ7	st_sequence.testTooManyOps	normal	-	sequence all
+SEQ8	st_sequence.testBadSlot	normal	-	sequence all
+SEQ9a	st_sequence.testReplayCache001	smoke	-	sequence all
+SEQ9b	st_sequence.testReplayCache002	normal	-	sequence all
+SEQ9c	st_sequence.testReplayCache003	negative	-	sequence all
+SEQ9d	st_sequence.testReplayCache004	negative	-	sequence all
+SEQ9e	st_sequence.testReplayCache005	negative	-	sequence all
+SEQ9f	st_sequence.testReplayCache006	normal	-	sequence all
+TRUNK1	st_trunking.testTwoSessions	normal	-	trunking all
+TRUNK2	st_trunking.testUseTwoSessions	normal	-	trunking all
+VF1r	st_verify.testMandFile	seeded	-	verify file all
+XATT1	st_xattr.testGetXattrAttribute	v4.2	-	xattr all
+XATT10	st_xattr.testListNoAttrs	v4.2	-	xattr all
+XATT11	st_xattr.testListAttrs	v4.2	-	xattr all
+XATT2	st_xattr.testGetMissingAttr	v4.2	-	xattr all
+XATT3	st_xattr.testCreateNewAttr	v4.2	-	xattr all
+XATT4	st_xattr.testCreateNewIfMissingAttr	v4.2	-	xattr all
+XATT5	st_xattr.testUpdateOfMissingAttr	v4.2	-	xattr all
+XATT6	st_xattr.testExclusiveCreateAttr	v4.2	-	xattr all
+XATT7	st_xattr.testUpdateExistingAttr	v4.2	-	xattr all
+XATT8	st_xattr.testRemoveNonExistingAttr	v4.2	-	xattr all
+XATT9	st_xattr.testRemoveExistingAttr	v4.2	-	xattr all

@@ -1,0 +1,58 @@
+#!/bin/busybox sh
+# PID 1 in a disposable recovery guest. Never start a server or seed files.
+set -eu
+[ "$$" -eq 1 ] || exit 2
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/null >/dev/ttyS0 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+while read -r module; do insmod "$module"; done </modules
+mkdir /recovered
+mount -t ext4 -o rw,errors=remount-ro /dev/vda /recovered
+grep -q '^/dev/vda /recovered ext4 rw,' /proc/mounts
+if [ -x /bin/sqlite-scan ]; then
+    cd /recovered/d000
+    if [ -f /spill ]; then
+        test "$(find . -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 4
+        for path in agents.db agents.db-journal; do
+            test "$(stat -c '%F %u:%g %h' "$path")" = 'regular file 1000:1000 1'
+        done
+        echo HOT >/tmp/sqlite-phase
+        sqlite-raw
+        result=$(sqlite3 -batch -bail 'file:agents.db?mode=rw' 'PRAGMA integrity_check;' </dev/null)
+        test "$result" = ok
+        sum=$(sha256sum agents.db)
+        echo "ROLLED_BACK ${sum%% *}"
+    fi
+    test "$(find . -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 3
+    test "$(stat -c '%F %u:%g %h' agents.db)" = 'regular file 1000:1000 1'
+    test -f data
+    test -f item
+    result=$(sqlite-scan agents.db)
+    echo "SQLITE $result"
+    cd /
+fi
+if [ -d /recovered/d000/shared ]; then
+    cd /recovered/d000
+    stat -c '%n %F %a %u:%g %h %s' shared shared/alias shared/moved shared/symbolic
+    test "$(stat -c '%F %a %u:%g' shared)" = 'directory 755 1000:1000'
+    cd shared
+    count=$(find . -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)
+    test "$count" -eq 3
+    test ! -e first && test ! -L first || exit 1
+    for name in alias moved; do
+        test "$(stat -c '%F %a %u:%g %h %s' "$name")" = 'regular file 644 1000:1000 2 28'
+    done
+    test "$(stat -c '%d:%i' alias)" = "$(stat -c '%d:%i' moved)"
+    test "$(stat -c '%F %a %u:%g %h %s' symbolic)" = 'symbolic link 777 1000:1000 1 5'
+    test "$(readlink symbolic)" = moved
+    sum=$(sha256sum moved)
+    echo "SHARED alias=moved nlink=2 symbolic=moved sha256=${sum%% *}"
+    cd /
+fi
+umount /recovered
+dmesg
+echo GLIDENFS_UNMOUNTED
+poweroff -f

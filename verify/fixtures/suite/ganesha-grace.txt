@@ -1,0 +1,31 @@
+**************************************************
+RNM1r    st_rename.testValidFile                                  : FAILURE
+           Creating file b'foo' should return NFS4_OK, instead
+           got NFS4ERR_GRACE
+RNM15    st_rename.testFileToFile                                 : FAILURE
+           Creating file b'file1' should return NFS4_OK, instead
+           got NFS4ERR_GRACE
+OPEN1    st_open.testSupported                                    : FAILURE
+           OP_OPEN should return NFS4_OK, instead got
+           NFS4ERR_GRACE
+OPEN2    st_open.testServerStateSeqid                             : FAILURE
+           OP_OPEN should return NFS4_OK, instead got
+           NFS4ERR_GRACE
+OPEN30   st_open.testReadWrite                                    : FAILURE
+           OP_OPEN should return NFS4_OK, instead got
+           NFS4ERR_GRACE
+SEQ1     st_sequence.testSupported                                : PASS
+SEQ9a    st_sequence.testReplayCache001                           : PASS
+SEQ2     st_sequence.testNotFirst                                 : PASS
+RECC1    st_reclaim_complete.testSupported                        : PASS
+DSESS1   st_destroy_session.testDestroyBasic                      : FAILURE
+           OP_OPEN should return NFS4_OK, instead got
+           NFS4ERR_GRACE
+CSESS1   st_create_session.testSupported1                         : PASS
+CSESS5   st_create_session.testReplay1                            : PASS
+COMP1    st_compound.testZeroOps                                  : PASS
+COMP2    st_compound.testGoodTag                                  : PASS
+EID1     st_exchange_id.testSupported                             : PASS
+**************************************************
+Command line asked for 15 of 266 tests
+Of those: 0 Skipped, 6 Failed, 0 Warned, 9 Passed

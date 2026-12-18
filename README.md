@@ -1,12 +1,29 @@
 # GlideNFS
 
-GlideNFS is a Rust project for serving shared filesystems over NFSv4.1. The first intended backend is a filesystem on a GlideFS block device.
+GlideNFS is an experimental Rust NFSv4.1 server. One process can serve multiple
+volumes, and multiple Linux clients can share a volume. The [local tests](verify/results.md)
+exercise ext4 on both a raw image and a GlideFS NBD export.
 
-This workspace contains the initial library and development checks. It does not yet accept connections or serve mounts. Publishing is disabled pending a license and release review.
+**Use disposable data on a trusted machine.** The current server implements a
+subset of NFSv4.1. Anyone who can reach a default listener has access to
+its export. The optional [Kerberos integrity test](verify/kerberos.md)
+restricts each listener to one principal and exercises live revocation.
+The [restart tests](verify/restart.md) exercise opt-in recovery of file
+handles, opens and byte-range locks on ext4. Production authentication,
+delegations and recovery after storage loss remain unfinished.
+See [architecture and limits](ARCHITECTURE.md).
+Publishing is disabled pending a license and release review.
+
+**Do not share a live SQLite database across ordinary NFS mounts.**
+After a writer died, another client read an uncommitted row on both
+GlideNFS and Linux nfsd. SQLite's integrity check passed in that state.
+See the [writer crash results](verify/results.md#sqlite-writer-crash).
 
 ## Development
 
-Use Rust 1.92.0 with Clippy and rustfmt. From this directory, run
+Use Rust 1.92.0 with Clippy and rustfmt. The all-feature check also needs
+MIT Kerberos development headers, pkg-config and libclang. The default
+`cargo build --locked` has no Kerberos dependency. From this directory, run
 
 ```sh
 mise run check
@@ -15,6 +32,10 @@ mise run check
 Mise runs the Cargo commands in [mise.toml](mise.toml) directly. Rustup reads the toolchain pin from `rust-toolchain.toml`. The workspace has its own lockfile and builds independently with `cargo build --locked`.
 
 The task checks formatting, runs Clippy across all targets, tests documentation examples alongside the test suite, generates API documentation and builds in release mode. Warnings fail the check. Release builds keep integer overflow checks enabled.
+
+## Comparing with Linux nfsd
+
+See the [verification loop](verify/README.md) for local setup, the [first measurements](verify/results.md) and the [qualification criteria](ARCHITECTURE.md#what-would-qualify-a-release). With the Linux fixtures and pinned upstream client installed, run `mise run verify:control` to calibrate against Linux alone. After `mise run check`, run `CANDIDATE=target/release/glidenfs mise run verify` for an actual comparison. The candidate runs locally with your permissions. Use a trusted development binary.
 
 ## Contributing
 

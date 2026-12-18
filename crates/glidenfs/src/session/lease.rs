@@ -1,0 +1,109 @@
+//! RFC 8881 §§8.3, 8.4.3. One renewable lease across all a client's sessions.
+use super::*;
+use std::time::{Duration, Instant};
+
+pub(crate) const LEASE_SECONDS: u32 = 90;
+const PERIOD: Duration = Duration::from_secs(LEASE_SECONDS as u64);
+
+// The registry owns exactly one reference. Only admission, under the
+// registry mutex, can create another. Pins outlive session destruction.
+pub(crate) struct Pin {
+    last: Arc<Mutex<Instant>>,
+    accepted: bool,
+}
+
+impl Pin {
+    pub(crate) fn accept(&mut self) {
+        self.accepted = true;
+    }
+    fn renew(&mut self, now: Instant) {
+        if self.accepted {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            *last = now.max(*last);
+            self.accepted = false;
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn finish(mut self, now: Instant) {
+        self.renew(now);
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.renew(Instant::now());
+    }
+}
+
+impl Client {
+    pub(super) fn pinned(&self) -> bool {
+        Arc::strong_count(&self.last_renewal) != 1
+    }
+}
+
+impl Registry {
+    pub(super) fn deadline(&mut self, now: Instant) {
+        let due = now + PERIOD;
+        self.next_expiry = Some(self.next_expiry.map_or(due, |next| next.min(due)));
+    }
+
+    pub(super) fn expire(&mut self, volume: &Volume, now: Instant) -> Result<()> {
+        // An operation can span the deadline. Only re-examine those late
+        // clients until a pin drops or the next independent lease comes due.
+        if self.next_expiry.is_none_or(|next| now < next)
+            && self
+                .overdue
+                .iter()
+                .all(|id| self.clients.get(id).is_some_and(Client::pinned))
+        {
+            return Ok(());
+        }
+        self.overdue.clear();
+        let mut expired = std::collections::HashSet::new();
+        let mut next = None;
+        for (&id, c) in &self.clients {
+            // A final pin writes its renewal *before* releasing its reference.
+            // Never sample last_renewal before checking for in-flight calls.
+            let active = c.pinned();
+            let due = *lock(&c.last_renewal)? + PERIOD;
+            if due <= now {
+                if active {
+                    self.overdue.push(id);
+                } else {
+                    expired.insert(id);
+                }
+            } else {
+                next = Some(next.map_or(due, |t: Instant| t.min(due)));
+            }
+        }
+        self.next_expiry = next;
+        if !expired.is_empty() {
+            volume.withdraw(|id| expired.contains(&id))?;
+            // Invalidate first. A later metadata error during handle cleanup
+            // must never resurrect a client whose locks have been removed.
+            self.sessions.retain(|_, s| !expired.contains(&s.client));
+            expired.retain(|id| self.clients.remove(id).is_some_and(|c| c.confirmed));
+            if !expired.is_empty() {
+                volume.release_clients(|id| expired.contains(&id))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Sessions {
+    pub(crate) fn expire(&self, volume: &Volume, now: Instant) -> Result<()> {
+        lock(&self.table)?.expire(volume, now)
+    }
+    pub(crate) fn admit(&self, id: SessionId, volume: &Volume) -> Result<(Arc<Session>, Pin)> {
+        let mut table = lock(&self.table)?;
+        table.expire(volume, Instant::now())?;
+        let session = table.sessions.get(&id).ok_or(BAD_SESSION)?;
+        let client = table.clients.get(&session.client).ok_or(BAD_SESSION)?;
+        let pin = Pin {
+            last: Arc::clone(&client.last_renewal),
+            accepted: false,
+        };
+        Ok((Arc::clone(session), pin))
+    }
+}

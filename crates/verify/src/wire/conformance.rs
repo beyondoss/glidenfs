@@ -1,0 +1,255 @@
+//! Independent operation-level expectations for live fixtures.
+use super::*;
+
+pub(crate) fn conformance(
+    stream: &mut TcpStream,
+    capture: &mut impl Write,
+    nonce: u64,
+    log: &mut impl Write,
+) -> Result<()> {
+    let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "ops".into());
+    trace
+        .conditions(log)
+        .map_err(|e| format!("{}: {e}", trace.step))?;
+    let mut small = Trace::new(trace.channel, nonce ^ 1, "overflow".into());
+    small
+        .overflow_rename(log)
+        .map_err(|e| format!("overflow {}: {e}", small.step))
+}
+
+impl Trace<'_> {
+    fn conditions(&mut self, log: &mut impl Write) -> Result<()> {
+        let (client, owner, dir) = self.setup()?;
+        let item = self.resolve(Some(&dir), "item")?;
+        // RFC 8881 §§18.15 and 18.31. A successful comparison must preserve
+        // current FH. On failure the final GETFH must be absent.
+        for (name, attrs, verify, nverify) in [
+            ("type+size equal", &[1, 0x12, 12, 1, 0, 31][..], 0, 10009),
+            ("size differs", &[1, 0x12, 12, 1, 0, 32], 10027, 0),
+            ("type differs", &[1, 0x12, 12, 2, 0, 31], 10027, 0),
+            ("rdattr_error", &[1, 1 << 11, 4, 0], 22, 22),
+            ("time_access_set", &[2, 0, 1 << 16, 4, 0], 22, 22),
+        ] {
+            for (op, status) in [(37, verify), (17, nverify)] {
+                let label = format!("op {op} {name}");
+                let mut req = self.sequence(&label, 4, true)?;
+                req.args.putfh(&item)?;
+                req.args.words(&[op]);
+                req.args.words(attrs);
+                req.args.words(&[10]);
+                let reply = self.exchange(&mut req, false)?;
+                let mut res =
+                    Xdr(self.response(&reply, &req, status, if status == 0 { 4 } else { 3 })?);
+                res.op(22)?;
+                res.expect("opcode", op)?;
+                res.expect("operation status", status)?;
+                if status == 0 {
+                    self.handle(res, Some(&item))?;
+                } else {
+                    res.end()?;
+                }
+                writeln!(log, "{label} status={status}").map_err(|e| e.to_string())?;
+            }
+        }
+        self.state_changes(&dir, client, &owner, &item)?;
+        self.file_changes(&dir, client, &owner)?;
+        writeln!(
+            log,
+            "32 rapid overwrites, contents and GETATTR/READDIR change matched"
+        )
+        .map_err(|e| e.to_string())?;
+        for how in [2, 3] {
+            self.exclusive(&dir, client, &owner, how)?;
+            writeln!(
+                log,
+                "exclusive mode {how} retry outside original slot and changed verifier"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        writeln!(log, "OPEN upgrade, OPEN_DOWNGRADE, TEST_STATEID and CLOSE")
+            .map_err(|e| e.to_string())?;
+        self.lost_rename(&dir, &item, rename::Tail::Plain, log)
+    }
+
+    // RFC 8881 §5.8.1.4. A timestamp alone may repeat for different
+    // data. Keep size fixed and verify the bytes before judging the value.
+    fn file_changes(&mut self, dir: &[u8], client: u64, owner: &str) -> Result<()> {
+        let file = self.open(dir, client, owner, "data", false, None)?;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(self.object_change(&file.handle)?);
+        for value in (1..=31).chain([0]) {
+            let block = [value; BLOCK];
+            self.write_payload(&file, 0, 1, &block)?;
+            self.update(0, &block)?;
+            self.read(&file, 0, BLOCK, None)?;
+            let change = self.object_change(&file.handle)?;
+            ensure(seen.insert(change), "same-size overwrite reused change")?;
+            self.check_listed_change(dir, change)?;
+        }
+        self.commit(&file)?;
+        self.close(&file, false)
+    }
+
+    fn check_listed_change(&mut self, dir: &[u8], expected: u64) -> Result<()> {
+        let mut req = self.sequence("READDIR change without filehandle", 3, false)?;
+        req.args.putfh(dir)?;
+        req.args.words(&[26, 0, 0, 0, 0, 2048, 4096, 1, 1 << 3]);
+        let reply = self.rpc(req)?;
+        let mut res = Xdr(&reply);
+        res.op(22)?;
+        res.op(26)?;
+        res.quad()?;
+        let mut found = false;
+        while res.boolean()? {
+            res.quad()?;
+            let name = res.opaque(255)?;
+            res.expect("bitmap length", 1)?;
+            res.expect("change bitmap", 1 << 3)?;
+            res.expect("change width", 8)?;
+            let change = res.quad()?;
+            if name == b"data" {
+                ensure(
+                    !found && expected == change,
+                    "READDIR disagrees with GETATTR change",
+                )?;
+                found = true;
+            }
+        }
+        ensure(found && res.boolean()?, "incomplete fixture enumeration")?;
+        res.end()
+    }
+
+    fn exclusive(&mut self, dir: &[u8], client: u64, owner: &str, how: u32) -> Result<()> {
+        let mut original: Option<Vec<u8>> = None;
+        let name = format!("exclusive{how}");
+        for retry in 0..3 {
+            let mut req = self.sequence(&format!("exclusive {how} attempt {retry}"), 4, true)?;
+            req.args.putfh(dir)?;
+            req.args.words(&[18, 0, 3, 0]);
+            req.args.quad(client);
+            req.args.opaque(owner.as_bytes())?;
+            req.args.words(&[1, how]);
+            req.args.quad(self.report.nonce ^ u64::from(retry == 2));
+            if how == 3 {
+                req.args.words(&[2, 0, 2, 4, 0o600]);
+            }
+            req.args.words(&[0]);
+            req.args.opaque(name.as_bytes())?;
+            req.args.words(&[10]);
+            if retry == 2 {
+                let reply = self.exchange(&mut req, false)?;
+                let mut res = Xdr(self.response(&reply, &req, 17, 3)?);
+                res.op(22)?;
+                res.expect("OPEN", 18)?;
+                res.expect("changed verifier", 17)?;
+                res.end()?;
+                break;
+            }
+            let reply = self.rpc(req)?;
+            let mut res = Xdr(&reply);
+            res.op(22)?;
+            res.op(18)?;
+            let state = res.fixed()?;
+            self.change(&mut res, retry == 0)?;
+            res.word()?;
+            let words = res.word()?;
+            ensure(words <= 4, "oversized creation attrset")?;
+            for _ in 0..words {
+                res.word()?;
+            }
+            res.expect("no delegation", 0)?;
+            let handle = self.handle(res, original.as_deref())?;
+            self.close(
+                &Open {
+                    state,
+                    handle: handle.clone(),
+                },
+                false,
+            )?;
+            original = Some(handle);
+        }
+        self.remove(dir, &name)
+    }
+
+    fn state_changes(&mut self, dir: &[u8], client: u64, owner: &str, item: &[u8]) -> Result<()> {
+        let mut state = [0; 16];
+        for access in [1, 2] {
+            let mut req = self.sequence("OPEN item", 4, true)?;
+            req.args.putfh(dir)?;
+            req.args.words(&[18, 0, access, 0]);
+            req.args.quad(client);
+            req.args.opaque(owner.as_bytes())?;
+            req.args.words(&[0, 0]);
+            req.args.opaque(b"item")?;
+            req.args.words(&[10]);
+            let reply = self.rpc(req)?;
+            let mut res = Xdr(&reply);
+            res.op(22)?;
+            res.op(18)?;
+            let next: Id = res.fixed()?;
+            ensure(
+                access == 1 || next.get(4..) == state.get(4..),
+                "upgrade replaced state identity",
+            )?;
+            Xdr(&next).expect("open seqid", access)?;
+            state = next;
+            self.change(&mut res, false)?;
+            res.word()?;
+            let n = res.word()?;
+            ensure(n <= 4, "attrset too large")?;
+            for _ in 0..n {
+                res.expect("empty attrset", 0)?;
+            }
+            res.expect("no delegation", 0)?;
+            self.handle(res, Some(item))?;
+        }
+        self.test_ids(&state, &[0, 0, 10025, 10025])?;
+        let mut req = self.sequence("OPEN_DOWNGRADE to read", 4, true)?;
+        req.args.putfh(item)?;
+        req.args.words(&[21]);
+        req.args.0.extend_from_slice(&state);
+        req.args.words(&[0, 1, 0, 10]);
+        let reply = self.rpc(req)?;
+        let mut res = Xdr(&reply);
+        res.op(22)?;
+        res.op(21)?;
+        let next: Id = res.fixed()?;
+        Xdr(&next).expect("downgrade seqid", 3)?;
+        ensure(
+            next.get(4..) == state.get(4..),
+            "downgrade replaced state identity",
+        )?;
+        self.handle(res, Some(item))?;
+        self.test_ids(&next, &[0, 0, 10025, 10025])?;
+        self.close(
+            &Open {
+                state: next,
+                handle: item.to_vec(),
+            },
+            false,
+        )?;
+        self.test_ids(&next, &[10025; 4])
+    }
+
+    fn test_ids(&mut self, id: &Id, expected: &[u32]) -> Result<()> {
+        let mut req = self.sequence("TEST_STATEID", 3, true)?;
+        req.args.words(&[55, 4]);
+        req.args.0.extend_from_slice(id);
+        req.args.words(&[0]);
+        req.args
+            .0
+            .extend_from_slice(id.get(4..).ok_or("short stateid")?);
+        req.args.0.extend_from_slice(&[0; 16]);
+        req.args.0.extend_from_slice(&[0xff; 16]);
+        req.args.words(&[24]);
+        let reply = self.rpc(req)?;
+        let mut res = Xdr(&reply);
+        res.op(55)?;
+        res.expect("status count", size(expected.len())?)?;
+        for &status in expected {
+            res.expect("stateid status", status)?;
+        }
+        res.op(24)?;
+        res.end()
+    }
+}

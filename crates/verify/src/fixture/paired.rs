@@ -1,0 +1,137 @@
+//! Same guest resources and forwarding path for both servers.
+use super::*;
+
+fn guest(dir: &Path, name: &str, bin: Option<&Path>, glide: Option<&Path>) -> Result<Service> {
+    launch(dir, name, bin, glide, None)
+}
+pub(super) fn launch(
+    dir: &Path,
+    name: &str,
+    bin: Option<&Path>,
+    glide: Option<&Path>,
+    socket: Option<&Path>,
+) -> Result<Service> {
+    let instance = dir.join(name);
+    fs::create_dir(&instance)?;
+    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    let mut cmd = Command::new("bash");
+    cmd.arg(workspace().join("verify/linux.sh").canonicalize()?)
+        .arg(addr.port().to_string())
+        .env_remove("SUITE_DIR");
+    cmd.arg(bin.unwrap_or_else(|| Path::new("")));
+    if let Some(glide) = glide {
+        cmd.arg(glide);
+    } else if let Some(socket) = socket {
+        cmd.arg("").arg(socket);
+    }
+    println!("Starting {name}");
+    Service::start(&instance, cmd, addr, "READY")
+}
+pub(super) fn link(s: &Service) -> Result<TcpStream> {
+    let t = Duration::from_secs(8);
+    let stream = TcpStream::connect_timeout(&s.addr, t)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(t))?;
+    stream.set_write_timeout(Some(t))?;
+    Ok(stream)
+}
+fn run_pair(dir: &Path, bin: &Path, glide: Option<&Path>) -> Result<()> {
+    let model = dir.join("model");
+    seed(&model)?;
+    let mut log = File::create_new(dir.join("manifest"))?;
+    writeln!(log, "candidate_sha256={}", digest(bin)?)?;
+    if let Some(g) = glide {
+        writeln!(log, "glidefs_sha256={}", digest(g)?)?;
+    }
+    let mut linux = guest(dir, "linux", None, glide)?;
+    let mut other = guest(dir, "candidate", Some(bin), glide)?;
+    for side in [&mut linux, &mut other] {
+        witness(side, None, &model, &mut log, None)?;
+    }
+    let nonce = random()?;
+    writeln!(log, "owner={nonce}")?;
+    let mut timings = Vec::new();
+    let data = wire::measurement(
+        [&mut link(&linux)?, &mut link(&other)?],
+        nonce,
+        &mut timings,
+    )?;
+    fs::write(model.join("v000/d000/data"), data)?;
+    for side in [&mut linux, &mut other] {
+        witness(side, None, &model, &mut log, None)?;
+    }
+    if let Some(g) = glide {
+        for name in ["linux", "candidate"] {
+            let text = fs::read_to_string(dir.join(name).join("stderr"))?;
+            if !text.contains("BACKING GlideFS NBD") || !text.contains(&digest(g)?) {
+                return Err("unverified GlideFS fixture".into());
+            }
+        }
+    }
+    let text = String::from_utf8(timings)?;
+    fs::write(dir.join("timings"), &text)?;
+    print!("{text}");
+    Ok(())
+}
+pub(crate) fn paired(
+    bin: &str,
+    glide: Option<&String>,
+    shared: bool,
+) -> std::result::Result<(), String> {
+    let run = || -> Result<()> {
+        let bin = fs::canonicalize(bin)?;
+        let glide = glide.map(fs::canonicalize).transpose()?;
+        let base = Path::new("target/verification");
+        fs::create_dir_all(base)?;
+        let dir = base.canonicalize()?.join(format!("{:016x}", random()?));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        println!("Private artifacts: {}", dir.display());
+        let result = if shared {
+            run_shared(&dir, &bin, glide.as_deref().ok_or("missing GlideFS")?)
+        } else {
+            run_pair(&dir, &bin, glide.as_deref())
+        };
+        let verdict = match &result {
+            Ok(()) if shared => {
+                "MATCH two Linux clients on GlideFS in both cache profiles".to_string()
+            }
+            Ok(()) => "MATCH paired single-session mixed workload only".to_string(),
+            Err(e) => format!("FAIL {e}"),
+        };
+        fs::write(dir.join("verdict"), &verdict)?;
+        result?;
+        println!("{verdict}");
+        Ok(())
+    };
+    run().map_err(|e| e.to_string())
+}
+
+fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
+    let model = dir.join("model");
+    seed(&model)?;
+    let mut log = File::create_new(dir.join("manifest"))?;
+    writeln!(log, "candidate_sha256={}", digest(bin)?)?;
+    writeln!(log, "glidefs_sha256={}", digest(glide)?)?;
+    for profile in ["revalidate", "normal"] {
+        let run = |name: &str, exe: Option<&Path>, log: &mut File| -> Result<String> {
+            let label = format!("{name}-{profile}");
+            let mut server = guest(dir, &label, exe, Some(glide))?;
+            let path = dir.join(&label);
+            let text = fs::read_to_string(path.join("stderr"))?;
+            if !text.contains("BACKING GlideFS NBD") || !text.contains(&digest(glide)?) {
+                return Err("missing GlideFS evidence".into());
+            }
+            writeln!(log, "{label}")?;
+            witness(&mut server, None, &model, log, None)?;
+            let observation = mounted::session(&path, &server, log, profile)?;
+            witness(&mut server, None, &model, log, None)?;
+            Ok(observation)
+        };
+        let reference = run("linux", None, &mut log)?;
+        let actual = run("candidate", Some(bin), &mut log)?;
+        if reference != actual {
+            return Err(format!("rename mismatch {reference} vs {actual}").into());
+        }
+    }
+    Ok(())
+}

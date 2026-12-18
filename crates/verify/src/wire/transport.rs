@@ -1,0 +1,138 @@
+//! RFC 5531 record marking on TCP. Captures preserve each unframed RPC
+//! as a big-endian length and payload, alternating CALL and REPLY.
+
+use super::{Result, ensure};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+const MAX: usize = 1 << 20;
+const LAST: u32 = 1 << 31;
+
+fn io(e: std::io::Error) -> String {
+    e.to_string()
+}
+
+fn read_word(reader: &mut dyn Read) -> Result<u32> {
+    let mut data = [0; 4];
+    reader.read_exact(&mut data).map_err(io)?;
+    Ok(u32::from_be_bytes(data))
+}
+
+fn append(reader: &mut dyn Read, bytes: &mut Vec<u8>, length: u32) -> Result<()> {
+    let n = usize::try_from(length).map_err(|_| "invalid fragment length")?;
+    let start = bytes.len();
+    ensure(n <= MAX - start, "RPC exceeds 1 MiB")?;
+    bytes.resize(start + n, 0);
+    reader
+        .read_exact(bytes.get_mut(start..).ok_or("bad fragment offset")?)
+        .map_err(io)
+}
+
+pub(super) fn record(reader: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for _ in 0..256 {
+        let marker = read_word(reader)?;
+        append(reader, &mut bytes, marker & !LAST)?;
+        if marker & LAST != 0 {
+            return Ok(bytes);
+        }
+    }
+    Err("exceeded 256 fragments per record".into())
+}
+
+fn read_frame(reader: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let n = read_word(reader)?;
+    append(reader, &mut bytes, n)?;
+    Ok(bytes)
+}
+
+fn write_frame(writer: &mut dyn Write, bytes: &[u8], mask: u32) -> Result<()> {
+    ensure(bytes.len() <= MAX, "RPC exceeds 1 MiB")?;
+    let len = u32::try_from(bytes.len()).map_err(|_| "invalid frame length")?;
+    writer.write_all(&(mask | len).to_be_bytes()).map_err(io)?;
+    writer.write_all(bytes).map_err(io)
+}
+
+pub(super) fn send_call(stream: &mut TcpStream, req: &[u8]) -> Result<()> {
+    write_frame(stream, req, LAST)
+}
+
+pub(super) enum Channel<'a> {
+    Live {
+        stream: &'a mut TcpStream,
+        capture: &'a mut dyn Write,
+    },
+    Replay {
+        capture: &'a mut dyn Read,
+        pending: Option<Vec<u8>>,
+    },
+}
+
+impl Channel<'_> {
+    // Replay discovers only the generator nonce and the first miss prefix.
+    // The entire frame, including these fields, is then regenerated and checked.
+    pub(super) fn peek(&mut self) -> Result<&[u8]> {
+        match self {
+            Self::Replay { capture, pending } => {
+                let bytes = read_frame(*capture)?;
+                Ok(pending.insert(bytes))
+            }
+            Self::Live { .. } => Err("missing live request parameters".into()),
+        }
+    }
+
+    pub(super) fn send(&mut self, req: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Live { stream, capture } => {
+                write_frame(*capture, req, 0)?;
+                send_call(stream, req)?;
+                let reply = record(*stream)?;
+                write_frame(*capture, &reply, 0)?;
+                Ok(reply)
+            }
+            Self::Replay { capture, pending } => {
+                let call = match pending.take() {
+                    Some(call) => call,
+                    None => read_frame(*capture)?,
+                };
+                if call != req {
+                    let pos = call.iter().zip(req).take_while(|(a, b)| a == b).count();
+                    return Err(format!("CALL differs from script at byte {pos}"));
+                }
+                read_frame(*capture)
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        match self {
+            Self::Live { capture, .. } => capture.flush().map_err(io),
+            Self::Replay { capture, pending } => ensure(
+                pending.is_none() && capture.read(&mut [0]).map_err(io)? == 0,
+                "trailing capture data",
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_records_are_bounded_and_exact() -> Result<()> {
+        let mut stream = Vec::new();
+        write_frame(&mut stream, b"first", 0)?;
+        write_frame(&mut stream, b"second", LAST)?;
+        write_frame(&mut stream, b"next", LAST)?;
+        let mut bytes = stream.as_slice();
+        assert_eq!(record(&mut bytes)?, b"firstsecond");
+        assert_eq!(record(&mut bytes)?, b"next");
+        assert!(bytes.is_empty());
+        assert!(record(&mut [0xff; 4].as_slice()).is_err());
+        assert!(record(&mut [0; 1024].as_slice()).is_err());
+        assert!(record(&mut [0x80, 0, 0, 4, 9].as_slice()).is_err());
+        Ok(())
+    }
+}

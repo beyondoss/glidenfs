@@ -1,0 +1,66 @@
+#!/bin/busybox sh
+# PID 1 in the dedicated restart fixture. Keep the working directory off vdb.
+set -eu
+test "$$" -eq 1
+cd /
+test -x /bin/glidenfs
+chmod 755 / /bin /run
+peers=10.0.2.2
+if [ -f /direct ]; then peers=10.0.2.2,10.0.2.3; fi
+touch /run/glidenfs-fixture
+mkdir /storage
+attach() {
+    mount -o nodev,nosuid,noexec -t ext4 /dev/vdb /storage
+    grep -q '^/dev/vdb /storage ext4 ' /proc/mounts
+}
+launch() {
+    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/glidenfs --recovery 10.0.2.15 2049 /storage/export "$peers" </dev/null &
+    server=$!
+}
+attach
+chmod 755 /storage
+umask 077
+mkdir -p /storage/export/v000/d000
+key=/storage/export/.glidenfs-key
+records=/storage/export/.glidenfs-clients
+file=/storage/export/v000/d000/shared/first
+head -c 32 /dev/urandom >"$key"
+chown -R 1000:1000 /storage/export
+sync
+launch
+while read -r command; do
+    case "$command" in
+        restart)
+            kill -KILL "$server"
+            status=0
+            wait "$server" || status=$?
+            test "$status" -eq 137
+            test "$(stat -c %s "$records")" -ge 72
+            cp "$key" /run/key
+            cp "$records" /run/clients
+            umount /storage
+            if grep -q ' /storage ' /proc/mounts; then exit 1; fi
+            attach
+            cmp "$key" /run/key
+            cmp "$records" /run/clients
+            echo 'OBSERVED REMOUNT'
+            launch
+            ;;
+        observe)
+            test -f "$file"
+            test ! -L "$file"
+            test "$(stat -c %h "$file")" = 1
+            sum=$(sha256sum "$file")
+            echo "OBSERVED FILE $(stat -c '%i %s' "$file") ${sum%% *}"
+            ;;
+        finish)
+            kill -TERM "$server"
+            wait "$server"
+            umount /storage
+            if grep -q ' /storage ' /proc/mounts; then exit 1; fi
+            echo 'OBSERVED STOPPED'
+            ;;
+        *) exit 1 ;;
+    esac
+done

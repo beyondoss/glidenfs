@@ -13,3 +13,41 @@ cargo test --workspace --locked --all-features
 cargo doc --workspace --locked --all-features --no-deps
 cargo build --workspace --locked --all-features --release
 """
+
+[tasks."verify:control"]
+description = "Calibrate the verifier with Linux nfsd only"
+run = '''
+set -eu
+cargo build --locked --target-dir target -p glidenfs-verify
+v=target/debug/glidenfs-verify
+"$v" suite replay
+"$v" conformance
+"$v" control
+"$v" mounted
+PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --extended "${PYNFS:-target/pynfs-src}"
+echo 'CONTROL ONLY. No candidate tested.'
+'''
+
+[tasks.verify]
+description = "Compare a trusted CANDIDATE binary with Linux nfsd on NFSv4.1"
+run = '''
+set -eu
+: "${CANDIDATE:?Set CANDIDATE to a trusted fixture executable. For Linux only use verify:control.}"
+test -f "$CANDIDATE" && test -x "$CANDIDATE" || exit 2
+cargo build --locked --target-dir target -p glidenfs-verify
+v=target/debug/glidenfs-verify
+snapshot=$(mktemp -d "$PWD/target/candidate.XXXXXXXX")
+trap 'rm -f "$snapshot/server" && rmdir "$snapshot"' EXIT
+install -m 500 -- "$CANDIDATE" "$snapshot/server"
+sum=$(sha256sum "$snapshot/server")
+echo "$sum"
+"$v" suite replay
+"$v" rpc "$snapshot/server"
+"$v" conformance "$snapshot/server"
+"$v" check "$snapshot/server"
+"$v" isolate "$snapshot/server"
+"$v" mounted "$snapshot/server"
+PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --extended "${PYNFS:-target/pynfs-src}" "$snapshot/server"
+echo "$sum" | sha256sum -c -
+echo 'MATCH on the tested NFSv4.1 profiles only.'
+'''

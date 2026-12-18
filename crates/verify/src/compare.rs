@@ -1,0 +1,333 @@
+//! Compare observations after independently validating each complete conversation.
+
+use crate::wire::{self, Report};
+use std::fmt::Write;
+use std::fs;
+use std::io::Cursor;
+use std::ops::Range;
+use std::path::Path;
+
+pub(crate) struct Evidence {
+    pub report: Report,
+    bytes: Vec<u8>,
+    replies: Vec<Range<usize>>,
+}
+
+// Index the unframed RPCs for byte diagnostics and offline controls.
+fn ranges(bytes: &[u8], pairs: usize) -> Result<Vec<Range<usize>>, String> {
+    let mut frames = Vec::new();
+    let mut pos: usize = 0;
+    for _ in 0..pairs * 2 {
+        let header = bytes.get(pos..pos + 4).ok_or("missing capture header")?;
+        let len = u32::from_be_bytes(header.try_into().map_err(|_| "short header")?);
+        pos += 4;
+        let end = pos.checked_add(len as usize).ok_or("capture overflow")?;
+        if len == 0 || end > bytes.len() {
+            return Err("short capture body".into());
+        }
+        frames.push(pos..end);
+        pos = end;
+    }
+    if pos != bytes.len() {
+        return Err("extra RPCs in trace".into());
+    }
+    Ok(frames)
+}
+
+pub(crate) fn read(path: &Path, iterations: u32) -> Result<Evidence, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+        return Err("expected a regular trace file up to 64 MiB".into());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let report = wire::replay(&mut Cursor::new(&bytes), iterations)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if report.pairs != 7 + 20 * iterations as usize
+        || report.replays != 5 * iterations as usize
+        || report.events.len() != report.pairs
+        || report.differences.is_empty()
+        || report.data.len() != 1 << 20
+    {
+        return Err("unexpected coverage or missing observations".into());
+    }
+    let replies = ranges(&bytes, report.pairs)?
+        .into_iter()
+        .skip(1)
+        .step_by(2)
+        .collect();
+    Ok(Evidence {
+        report,
+        bytes,
+        replies,
+    })
+}
+
+fn compare_lines(
+    what: &str,
+    a: &[String],
+    b: &[String],
+    out: &mut String,
+    events: &[String],
+) -> usize {
+    let mut diff = 0;
+    let mut callback_differences = 0;
+    let local = what == "field"
+        && a.first()
+            .is_some_and(|s| s == "pair.1.exchange.flags=0x20001")
+        && b.first()
+            .is_some_and(|s| s == "pair.1.exchange.flags=0x10000");
+    for i in 0..a.len().max(b.len()) {
+        let left = a.get(i);
+        let right = b.get(i);
+        // The Linux reference supports referrals and the pNFS MDS role.
+        // Our non-pNFS server must not advertise these to mimic its bytes.
+        if what == "field"
+            && i == 0
+            && left.is_some_and(|s| s == "pair.1.exchange.flags=0x20001")
+            && right.is_some_and(|s| s == "pair.1.exchange.flags=0x10000")
+        {
+            let _ = writeln!(
+                out,
+                "EXCHANGE_ID capabilities differ: Linux MDS+referrals 0x20001, candidate non-pNFS 0x10000 (RFC 8881 §18.35.3)"
+            );
+            continue;
+        }
+        // In this profile the candidate never has a callback connection.
+        // Linux clears CB_PATH_DOWN on a cached reply. §18.46.3 requires
+        // the bit to stay set until a path is available. Keep the raw bytes.
+        if local
+            && let Some(key) = left.and_then(|s| s.strip_suffix(".sequence.flags=0x0"))
+            && let Some(index) = key
+                .strip_prefix("pair.")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+            && events.get(index).is_some_and(|e| e.starts_with("REPLAY "))
+        {
+            if right.is_some_and(|s| s == &format!("{key}.sequence.flags=0x1")) {
+                callback_differences += 1;
+                continue;
+            }
+            if left == right {
+                diff += 1;
+                let _ = writeln!(out, "{key} lost CB_PATH_DOWN on replay");
+                continue;
+            }
+        }
+        if left != right {
+            diff += 1;
+            let _ = writeln!(
+                out,
+                "{what}[{i}] linux={} other={}",
+                left.map_or("<missing>", String::as_str),
+                right.map_or("<missing>", String::as_str)
+            );
+        }
+    }
+    if callback_differences > 0 {
+        let _ = writeln!(
+            out,
+            "CB_PATH_DOWN on {callback_differences} replay replies differs: Linux 0x0, unbound candidate 0x1 (RFC 8881 §18.46.3)"
+        );
+    }
+    diff
+}
+
+pub(crate) fn check_local_capabilities(fields: &[String]) -> Result<(), String> {
+    if fields
+        .first()
+        .is_none_or(|s| s != "pair.1.exchange.flags=0x10000")
+    {
+        return Err("expected a non-pNFS candidate without referrals".into());
+    }
+    if fields
+        .iter()
+        .filter_map(|s| s.split_once(".sequence.flags="))
+        .any(|(_, value)| value != "0x1")
+    {
+        return Err("unbound candidate must report CB_PATH_DOWN on every reply".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn judge(a: &Evidence, b: &Evidence, log: &mut String) -> Result<usize, String> {
+    if a.bytes == b.bytes || a.report.nonce == b.report.nonce {
+        return Err("need distinct captures from fresh client owners".into());
+    }
+    let mut identical = 0;
+    let mut first = None;
+    for (i, (x, y)) in a.replies.iter().zip(&b.replies).enumerate() {
+        let left = a.bytes.get(x.clone()).ok_or("invalid reference range")?;
+        let right = b.bytes.get(y.clone()).ok_or("invalid candidate range")?;
+        if left == right {
+            identical += 1;
+        } else if first.is_none() {
+            let offset = left
+                .iter()
+                .zip(right)
+                .position(|(l, r)| l != r)
+                .unwrap_or(left.len().min(right.len()));
+            first = Some((i + 1, offset));
+        }
+    }
+    let _ = writeln!(
+        log,
+        "validated {}/{} pairs, {}/{} replay checks, {identical}/{} byte-identical RPC replies",
+        a.report.pairs, b.report.pairs, a.report.replays, b.report.replays, a.report.pairs
+    );
+    if let Some((pair, offset)) = first {
+        let _ = writeln!(
+            log,
+            "first raw difference at reply {pair}, byte {offset} (zero-based offset)"
+        );
+    }
+    let actions = compare_lines("event", &a.report.events, &b.report.events, log, &[]);
+    let fields = compare_lines(
+        "field",
+        &a.report.differences,
+        &b.report.differences,
+        log,
+        &a.report.events,
+    );
+    if a.report.data != b.report.data || actions != 0 || fields != 0 {
+        return Err(format!(
+            "profile mismatch: {actions} events, {fields} fields, data_equal={}",
+            a.report.data == b.report.data
+        ));
+    }
+    Ok(identical)
+}
+
+pub(crate) fn files(a: &Path, b: &Path, iterations: u32, exact: bool) -> Result<(), String> {
+    let left = read(a, iterations)?;
+    let right = read(b, iterations)?;
+    let mut log = String::new();
+    let result = judge(&left, &right, &mut log);
+    print!("{log}");
+    let identical = result?;
+    if exact && identical != left.report.pairs {
+        return Err(format!(
+            "{} RPC replies differ byte-for-byte",
+            left.report.pairs - identical
+        ));
+    }
+    println!("MATCH recorded wire profile only. No live server or backing files verified.");
+    Ok(())
+}
+// Offline only. Deliberately damage a previously accepted trace.
+pub(crate) fn controls(good: &Evidence, iterations: u32) -> Result<(), String> {
+    let mut copy = good.bytes.clone();
+    let reject = |input: &[u8], reason: &str| -> Result<(), String> {
+        if wire::replay(&mut Cursor::new(input), iterations).is_ok() {
+            return Err(format!("verifier accepted altered {reason}"));
+        }
+        Ok(())
+    };
+    for (pair, reason) in [
+        (6, "GETATTR size"),
+        (7, "failed LOOKUP"),
+        (11, "COMMIT verifier"),
+        (13, "cached WRITE reply"),
+        (15, "READ data"),
+        (21, "created file data"),
+    ] {
+        let range = good
+            .replies
+            .get(pair - 1)
+            .ok_or("missing control reply")?
+            .clone();
+        let byte = range.last().ok_or("short control reply")?;
+        *copy.get_mut(byte).ok_or("control outside trace")? ^= 1;
+        reject(&copy, reason)?;
+        *copy.get_mut(byte).ok_or("control outside trace")? ^= 1;
+    }
+    // Downgrade the original and its replay equally to catch an equality-only check.
+    for pair in [12, 13] {
+        let end = good.replies.get(pair - 1).ok_or("missing WRITE")?.end;
+        let stable = copy
+            .get_mut(end.checked_sub(9).ok_or("short WRITE")?)
+            .ok_or("missing stability")?;
+        if *stable != 2 {
+            return Err("control expects FILE_SYNC".into());
+        }
+        *stable = 0;
+    }
+    reject(&copy, "write stability")?;
+    let (_, short) = good.bytes.split_last().ok_or("empty trace")?;
+    reject(short, "truncated trace")?;
+    if judge(good, good, &mut String::new()).is_ok() {
+        return Err("self-comparison passed".into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_length_and_order() {
+        let pair = [0, 0, 0, 1, 3, 0, 0, 0, 2, 4, 5];
+        assert_eq!(ranges(&pair, 1), Ok(vec![4..5, 9..11]));
+        for n in 0..pair.len() {
+            assert!(pair.get(..n).is_some_and(|p| ranges(p, 1).is_err()));
+        }
+        assert!(ranges(&pair, 0).is_err());
+        assert!(ranges(&[255; 8], 1).is_err());
+    }
+    #[test]
+    fn record_only_the_expected_non_pnfs_role_difference() {
+        let mut log = String::new();
+        let reference = ["pair.1.exchange.flags=0x20001".to_string()];
+        let candidate = ["pair.1.exchange.flags=0x10000".to_string()];
+        assert_eq!(
+            compare_lines("field", &reference, &candidate, &mut log, &[]),
+            0
+        );
+        assert!(log.contains("non-pNFS"));
+        for flag in ["0x0", "0x10001", "0x30000", "0x80010000"] {
+            let other = [format!("pair.1.exchange.flags={flag}")];
+            assert_eq!(compare_lines("field", &reference, &other, &mut log, &[]), 1);
+        }
+    }
+
+    #[test]
+    fn callback_flag_variance_only_on_a_recognized_cached_replay() {
+        let mut log = String::new();
+        let fields = |role, flag| {
+            [
+                format!("pair.1.exchange.flags={role}"),
+                "pair.2.sequence.flags=0x1".into(),
+                format!("pair.3.sequence.flags={flag}"),
+            ]
+        };
+        let linux = fields("0x20001", "0x0");
+        let candidate = fields("0x10000", "0x1");
+        let events = ["EXCHANGE_ID".into(), "WRITE".into(), "REPLAY WRITE".into()];
+        assert_eq!(
+            compare_lines("field", &linux, &candidate, &mut log, &events),
+            0
+        );
+        assert!(log.contains("CB_PATH_DOWN"));
+        assert!(check_local_capabilities(&candidate).is_ok());
+        assert!(check_local_capabilities(&linux).is_err());
+        assert!(check_local_capabilities(&fields("0x10000", "0x0")).is_err());
+        assert_eq!(compare_lines("field", &linux, &candidate, &mut log, &[]), 1);
+        for flag in ["0x0", "0x200", "0x201"] {
+            assert_eq!(
+                compare_lines("field", &linux, &fields("0x10000", flag), &mut log, &events),
+                1
+            );
+        }
+        assert_eq!(compare_lines("field", &linux, &linux, &mut log, &events), 0);
+    }
+
+    #[test]
+    fn missing_and_changed_fields_are_failures() {
+        let mut log = String::new();
+        let a = ["seq=1".into(), "size=42".into()];
+        assert_eq!(compare_lines("field", &a, &a, &mut log, &[]), 0);
+        assert_eq!(
+            compare_lines("field", &a, &["seq=2".into()], &mut log, &[]),
+            2
+        );
+        assert!(log.contains("<missing>"));
+    }
+}
