@@ -12,7 +12,6 @@ The [restart tests](verify/restart.md) exercise opt-in recovery of file
 handles, opens and byte-range locks on ext4. Production authentication,
 delegations and recovery after storage loss remain unfinished.
 See [architecture and limits](ARCHITECTURE.md).
-Publishing is disabled pending a license and release review.
 
 **Do not share a live SQLite database across ordinary NFS mounts.**
 After a writer died, another client read an uncommitted row on both
@@ -43,3 +42,7 @@ See the [verification loop](verify/README.md) for local setup, the [first measur
 * All project Rust code must compile with `unsafe_code = "forbid"`. This includes build scripts, tests, examples and binaries. Copy the `doc(test(...))` attribute from the library root into each new library so rustdoc applies the policy to its examples. Review dependencies separately because Cargo applies project lints only to workspace members.
 * Treat wire lengths, offsets and file handles as untrusted. Check bounds and use fallible conversions. Return a typed error for invalid input. Clippy rejects unchecked indexing, lossy integer casts and explicit panic shortcuts.
 * For a protocol change, identify the relevant specification section, add a failing case and check the result against an independent implementation. Keep benchmark shortcuts out of the server.
+
+## License
+
+GlideNFS is licensed under the [GNU Affero General Public License, version 3](LICENSE).

@@ -5,6 +5,7 @@ version = "0.1.0"
 description = "Independent local NFSv4.1 differential verification tools"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
