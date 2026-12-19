@@ -6,6 +6,52 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT storage at 7b7fec7
+
+**Incomplete.** Reproduce with the [build profile](duvet/README.md#recording-a-build)
+and [eight storage trials](linux/persistent.md#commit-range-recovery).
+The worklist rejected `evidence-grdcm5sx` because the storage profile
+failed. These are observations from that run, with no closure credit.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `72cd2f46a9b0cc2411be5fcc6a86f4426f923f561d458e55610d98e1942855cc` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `aa0b323e28dda0c36b2e4c8b6c5ae2958e6c3cb6ed576b1f3e4cfd598550754a` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Private results.json | `ee2e03964fb920d22c07c8e0e4f1a7dd11968b4fdb2a8f97562b67e498f0ae36` |
+
+The test roster ended with 278 passes and 23 ignored. The [Hegel
+property](methodology.md#overlapping-write-visibility) passed among
+19 passing properties. One cross-user property remained ignored.
+Verus verified 28 functions. Both peers passed 114 selected pynfs cases.
+The wire and restart readers reproduced the saved reports. The latter
+checked 22 exchanges and three distinct verifiers after simulated loss.
+Controls rejected missing COMMIT proofs and non-passing test outcomes.
+
+| Trial in `d0254ffd60be3ef9` | Linux nfsd | GlideNFS |
+| --- | --- | --- |
+| Nonzero offset, 4096 bytes to EOF | Pass | Pass |
+| Nonzero offset, count zero | Setup timeout | Pass |
+| Whole file, retry during sync | Pass | Retry deadline |
+| Interior range across two writes | Pass | Pass |
+
+The independent reader rechecked the six successful trials individually.
+For the interior range it also rejected missing endpoints and a changed
+clean guard, and accepted original, new and mixed side regions. Linux's
+count-zero case stopped inside the cache guest on a 20-second curl timeout
+during export setup. No NFS request was tested there.
+
+The GlideNFS whole-file case captured the same open sync twice, once
+before disconnect and again after a SEQUENCE-only DELAY. The client saw
+293 additional DELAY replies after storage resumed and no success within
+three seconds. Every retry matched the original request except for XID.
+The driver slept 10 ms between polls. There is no observation of the sync
+after resumption, no successful COMMIT and no recovery cut for this case.
+A standalone run on the same binaries saw three post-resume DELAYs and
+success. That does not resolve this failure. The [callback flag discrepancy](protocol.md#callback-flags-on-commit-retries)
+also remains open.
+
 ## Standalone recovery at 5c0d201
 
 The fresh build `evidence-8kyohcym` passed 268 ordinary Rust tests

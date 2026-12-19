@@ -9,8 +9,16 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** [COMMIT](#commit-obligations) has four paired source
-blocks. Check the [build profile](duvet/README.md#recording-a-build),
+**Resume here.** Resolve the [two incomplete storage trials](results.md#commit-storage-at-7b7fec7).
+Keep the three-second retry deadline. On failure, record the last poll
+and collect a bounded, read-only trace snapshot before guest teardown.
+An intact entry without an exit identifies a still-pending sync at the
+snapshot. An early exit with later DELAYs calls for checking when the
+server published the result. Keep the failure if timing is ambiguous.
+Separately reproduce the cache guest export-creation timeout.
+Require a fresh complete recording without combining runs.
+
+[COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
 [eight storage cuts](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
@@ -22,7 +30,7 @@ requires two observations of the same pending sync. The [three-instance test](re
 checks observed verifier changes under simulated loss. The [two-writer
 property](methodology.md#overlapping-write-visibility) checks visible bytes.
 The [interior range](linux/persistent.md#commit-range-recovery)
-crosses two writes with dirty bytes on either side. Next, require
+crosses two writes with dirty bytes on either side. After the rerun, require
 independent decoding of the COMMIT IO result and the following fenced
 operations in the delayed writeback fixture, including an unaffected
 neighboring export on this same build. The [batch model](methodology.md#commit-batch-histories)
