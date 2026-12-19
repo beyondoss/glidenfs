@@ -2,6 +2,39 @@
 
 This is a source review of the trusted fixture. **Partial** means there is an implementation path with open obligations. **Absent** means there is no implementation for that behavior. **Conditional** means the obligation depends on a feature, role or negotiation. The [run log](results.md) records observations for specific builds. None of these labels establishes conformance.
 
+## Current milestone — account for every RFC rule
+
+Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
+The baseline at [7f60750](results.md#build-evidence) has 1,195 extracted
+rows, 1,191 without both links and four with evidence to review. These
+are source rows. Several can describe one rule, and one can describe many.
+
+**Resume here.** Review the seven required definitions with no extracted
+rows, starting with COMMIT (§18.3). Reconcile the five repeated spans
+and 57 unmatched keyword occurrences. Work through the remaining sections
+in protocol order, including the updates, XDR, errata and unkeyed rules.
+Use the [operation inventory](operations.tsv) and [independent checks](#partial-paths-and-independent-acceptance-tests)
+to catch gaps beyond keyword extraction.
+
+**Done means** every source row has a reviewed disposition and every
+applicable behavior has a precise RFC reference, production path,
+independent check and passing [build evidence](duvet/README.md#recording-a-build),
+including relevant proofs. Split compound obligations. Explain exclusions
+from the standard and the server's actual capabilities. Keep refusal and
+negotiation rules for unsupported features. Preserve duplicate locations
+and point to the canonical rule. A missing test, failed run, stale proof
+or unresolved discrepancy stays open.
+
+Regenerate and independently review the same release and verifier before
+closing the milestone. The raw strict query also flags client-only and
+non-protocol text. Keep its findings visible. Do not add server links to
+make them disappear. Full conformance still requires all [266 upstream
+dispositions](suite.md) and the remaining integration and recovery checks.
+
+Commit and push each tested batch to `main`, verify the remote commit,
+and update the resume point with the next open rule. Keep raw evidence
+local and record reproducible results in [results.md](results.md).
+
 ## Reading the standard
 
 The [Duvet audit](duvet/README.md) compares tables 16 and 17 in the

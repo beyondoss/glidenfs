@@ -1,5 +1,7 @@
 # NFSv4.1 verification loop
 
+[Current milestone and restart point](protocol.md#current-milestone--account-for-every-rfc-rule)
+
 See [Proving an NFS decision](methodology.md) for the two checks connecting
 the standard, the model and the production server.
 Run `mise run verify:requirements` for the [Duvet source audit](duvet/README.md).
