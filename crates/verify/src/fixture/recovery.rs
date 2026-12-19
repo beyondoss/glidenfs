@@ -40,7 +40,12 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         Cut::Rename => vec!["data", "moved"],
         Cut::Create => vec!["data", "item", "newcase"],
         Cut::Fifo | Cut::Socket => vec!["data", "item", "special"],
-        Cut::FileSync | Cut::Commit | Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit => {
+        Cut::FileSync
+        | Cut::Commit
+        | Cut::AfterLoad
+        | Cut::GroupCommit
+        | Cut::FirstCommit
+        | Cut::CommitOverlap => {
             vec!["data", "item"]
         }
     };
@@ -62,6 +67,10 @@ fn observe_disk(store: &Path, model: &Path, cut: Cut, log: &mut File) -> Result<
     let entries = check_entries(&fs::read_to_string(store.join("entries"))?, cut, log);
     for name in ["data", "item"] {
         if name == "item" && cut == Cut::Remove {
+            continue;
+        }
+        // The overlap verifier judges the data file by class.
+        if name == "data" && cut == Cut::CommitOverlap {
             continue;
         }
         let expected = model.join("v000/d000").join(name);
@@ -235,6 +244,7 @@ fn trial(
     let count = match cut {
         Cut::AfterLoad => signed.map_or(16, |(sessions, _)| sessions),
         Cut::GroupCommit | Cut::FirstCommit => 16,
+        Cut::CommitOverlap => 2,
         Cut::AfterMount => 0,
         _ => 1,
     };
@@ -252,6 +262,9 @@ fn trial(
     instruct(&mut storage, b"arm\n")?;
     storage.wait_for("ARMED", 0)?;
     let mut writers = Vec::new();
+    let mut overlap: Option<wire::Overlap> = None;
+    let control = std::env::var("GLIDENFS_COMMIT_OVERLAP_CONTROL").ok();
+    let control = control.as_deref();
     let mut trigger = None;
     let mut failures = Vec::new();
     let (data, details) = if let Some(pair) = &mut clients {
@@ -287,6 +300,23 @@ fn trial(
             )?;
         }
         (group.image, None)
+    } else if cut == Cut::CommitOverlap {
+        writers.resize_with(streams.len(), Vec::new);
+        let skip = control == Some("skip-commit");
+        let cutter = || -> std::result::Result<(), String> {
+            instruct(&mut storage, b"crash\n").map_err(|e| e.to_string())?;
+            storage.wait_for("DEAD", 0).map_err(|e| e.to_string())
+        };
+        let found = wire::commit_overlap(&mut streams, &mut writers, nonce, skip, cutter)?;
+        writeln!(log, "control={}", control.unwrap_or("none"))?;
+        for fact in &found.facts {
+            writeln!(log, "{fact}")?;
+        }
+        writeln!(log, "overlap_evidenced={}", found.overlapped)?;
+        fs::write(dir.join("overlap"), found.timeline.join("\n") + "\n")?;
+        let data = found.plan.committed.clone();
+        overlap = Some(found);
+        (data, None)
     } else if cut == Cut::AfterLoad {
         let mut metrics = File::create_new(dir.join("measurements"))?;
         let image = if let Some((_, traffic)) = signed {
@@ -339,14 +369,16 @@ fn trial(
         let reply = wire::acknowledge(stream, &mut capture, nonce, cut)?;
         (reply.data, Some((reply.events, reply.differences)))
     };
-    if cut != Cut::FirstCommit {
+    if cut != Cut::FirstCommit && cut != Cut::CommitOverlap {
         instruct(&mut storage, b"crash\n")?;
-    } else if trigger.is_none() {
+    } else if cut == Cut::FirstCommit && trigger.is_none() {
         return Err("missing first COMMIT cut".into());
     }
     storage.wait_for("DEAD", 0)?;
-    if matches!(cut, Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit)
-        && guest.child.try_wait()?.is_some()
+    if matches!(
+        cut,
+        Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit | Cut::CommitOverlap
+    ) && guest.child.try_wait()?.is_some()
     {
         return Err("NFS guest exited before storage death".into());
     }
@@ -386,20 +418,113 @@ fn trial(
     }
     let operations = wait_recovery(&mut storage, &store)?;
     let witness = observe_disk(&store, &model, cut, &mut log);
+    let judged = overlap
+        .as_ref()
+        .map(|found| judge_overlap(&store, found, control, &mut log));
     let op_status = if operations {
         "PASS"
     } else {
         "FAIL (inspect stderr and daemon logs)"
     };
-    match witness {
-        Err(e) => Err(format!("storage=FAIL ({e}) operations={op_status}").into()),
-        Ok(()) if !failures.is_empty() => Err(format!(
+    if let Err(e) = witness {
+        return Err(format!("storage=FAIL ({e}) operations={op_status}").into());
+    }
+    if let Some(Err(e)) = &judged {
+        return Err(e.clone().into());
+    }
+    if !failures.is_empty() {
+        return Err(format!(
             "storage=PASS operations={op_status} {} additional failures (see manifest)",
             failures.len()
         )
-        .into()),
-        Ok(()) if !operations => Err(format!("storage=PASS operations={op_status}").into()),
-        Ok(()) => Ok(()),
+        .into());
+    }
+    if !operations {
+        return Err(format!("storage=PASS operations={op_status}").into());
+    }
+    if judged == Some(Ok(false)) {
+        return Err("INCONCLUSIVE no write was sent while the COMMIT was in flight".into());
+    }
+    Ok(())
+}
+
+// Judge the recovered data file by class (see wire/overlap.rs). Ok(true) is a
+// pass with overlap evidenced, Ok(false) means no overlap occurred, and Err is
+// a FINDING. A control run passes only when the verifier rejects the data.
+fn judge_overlap(
+    store: &Path,
+    found: &wire::Overlap,
+    control: Option<&str>,
+    log: &mut File,
+) -> std::result::Result<bool, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let path = store.join("data");
+    let recovered = fs::read(&path).map_err(io)?;
+    let real = found.plan.judge(&recovered)?;
+    writeln!(
+        log,
+        "recovered_data_sha256={} {}",
+        digest(&path).map_err(|e| e.to_string())?,
+        real.summary()
+    )
+    .map_err(io)?;
+    for (offset, outcome) in &real.racing {
+        let outcome = match outcome {
+            Ok(wire::Outcome::Old) => "old".to_owned(),
+            Ok(wire::Outcome::New) => "new".to_owned(),
+            Err(at) => format!("TORN first_bad_offset={at}"),
+        };
+        writeln!(log, "racing offset={offset} outcome={outcome}").map_err(io)?;
+    }
+    match control {
+        None => {
+            if !real.committed_ok() {
+                return Err(format!("FINDING committed data lost: {}", real.summary()));
+            }
+            if !real.racing_ok() {
+                return Err(format!("FAIL racing unit torn: {}", real.summary()));
+            }
+            Ok(found.overlapped)
+        }
+        Some("zero") => {
+            // Corrupt a copy, never the evidence: zero one committed block.
+            let racing = |block: usize| found.plan.racing.iter().any(|r| r.offset == block * 4096);
+            let victim = (5..).find(|b| !racing(*b)).unwrap_or(5) * 4096;
+            let mut copy = recovered;
+            copy.get_mut(victim..victim + 4096)
+                .ok_or("control block range")?
+                .fill(0);
+            let caught = found.plan.judge(&copy)?;
+            let at = caught.first_lost.map(|l| l.0);
+            writeln!(
+                log,
+                "control=zero victim_offset={victim} verifier: {}",
+                caught.summary()
+            )
+            .map_err(io)?;
+            if !real.committed_ok() || !real.racing_ok() {
+                return Err(format!(
+                    "FINDING in the uncorrupted data: {}",
+                    real.summary()
+                ));
+            }
+            match at {
+                Some(at) if (victim..victim + 4096).contains(&at) => Ok(true),
+                _ => Err(format!(
+                    "control not caught at {victim}: {}",
+                    caught.summary()
+                )),
+            }
+        }
+        Some("skip-commit") => {
+            // No COMMIT was sent, so the plan's covered bytes are not durable.
+            if real.committed_ok() {
+                return Err("control not caught: every uncommitted byte was recovered".into());
+            }
+            writeln!(log, "control=skip-commit caught: {}", real.summary()).map_err(io)?;
+            Ok(true)
+        }
+        Some(other) => Err(format!("unknown GLIDENFS_COMMIT_OVERLAP_CONTROL {other:?}")),
     }
 }
 
@@ -477,6 +602,7 @@ pub(crate) fn recovery(
             Some("after-load") => ("nfs", &[Cut::AfterLoad][..]),
             Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),
             Some("first-commit") => ("nfs", &[Cut::FirstCommit][..]),
+            Some("commit-overlap") => ("nfs", &[Cut::CommitOverlap][..]),
             _ => return Err("unknown recovery mode".into()),
         };
         let bin = fs::canonicalize(bin)?;
@@ -522,7 +648,11 @@ pub(crate) fn recovery(
                     Ok(()) => "PASS storage=PASS operations=PASS".to_owned(),
                     Err(e) => {
                         failed = true;
-                        format!("FAIL {e}")
+                        if e.to_string().starts_with("INCONCLUSIVE") {
+                            e.to_string()
+                        } else {
+                            format!("FAIL {e}")
+                        }
                     }
                 };
                 writeln!(verdict, "{name} {result}")?;
