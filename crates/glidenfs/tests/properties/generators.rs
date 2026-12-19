@@ -453,3 +453,35 @@ pub(crate) fn turn(tc: &TestCase) -> Turn {
 pub(crate) fn open_history(tc: &TestCase) -> Vec<Turn> {
     tc.draw(gs::vecs(turn()).max_size(16))
 }
+
+#[derive(Debug)]
+pub(crate) struct Extent {
+    pub offset: u16,
+    pub length: u8,
+    pub stability: u32,
+    pub through_eof: bool,
+}
+
+/// Cross a block boundary, overwrite part of that extent from the other
+/// client, then vary the order of further extensions, overwrites and no-ops.
+#[hegel::composite]
+pub(crate) fn extents(tc: &TestCase) -> Vec<Extent> {
+    let left = tc.draw(gs::integers::<u8>().min_value(1).max_value(64));
+    let right = tc.draw(gs::integers::<u8>().min_value(2).max_value(64));
+    let overlap = tc.draw(gs::integers::<u8>().min_value(1).max_value(right - 1));
+    let mut ranges = vec![(4096 - u16::from(left), left + right), (4096, overlap)];
+    for _ in 0..tc.draw(gs::integers::<usize>().max_value(4)) {
+        let offset = tc.draw(gs::integers::<u16>().min_value(3968).max_value(4352));
+        ranges.push((offset, tc.draw(gs::integers::<u8>())));
+    }
+    ranges.push((8192, 0));
+    ranges
+        .into_iter()
+        .map(|(offset, length)| Extent {
+            offset,
+            length,
+            stability: tc.draw(gs::integers::<u32>().max_value(2)),
+            through_eof: tc.draw(gs::booleans()),
+        })
+        .collect()
+}

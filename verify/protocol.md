@@ -19,8 +19,11 @@ Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
 The [reconnect case](methodology.md#commit-after-disconnect) covers
 an unread reply after a visible effect. The [blocked case](methodology.md#commit-during-a-sync)
 requires two observations of the same pending sync. The [three-instance test](restart.md#three-instance-recording)
-checks observed verifier changes under simulated loss. Next, check
-overlapping writes against the expected bytes after each operation. Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
+checks observed verifier changes under simulated loss. The [two-writer
+property](methodology.md#overlapping-write-visibility) checks visible bytes.
+Next, check an interior range with dirty bytes on both sides after a
+storage cut. Preserve each acknowledged stability promise and keep the
+control data distinguishable. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
 remain open.
@@ -774,8 +777,10 @@ retain the cache disk and MinIO.
 require count zero on success. Check that unchanged contents, including
 zero-length writes, normally preserve change and time_modify. After a
 partial write the server should report the actual count and the client
-sends the remainder (24901–09, 24937–40, 24995–25006). Follow successful
-WRITE with GETFH. Its handle rule at 24991 is separate from COMMIT at 21561.
+sends the remainder (24901–09, 24937–40, 24995–25006). The [Hegel test](methodology.md#overlapping-write-visibility) follows
+successful WRITE and COMMIT separately with GETFH. WRITE’s handle rule
+at 24991 is separate from COMMIT at 21561. Paired WRITE wire coverage
+of that rule remains open.
 
 Validate OPEN and LOCK stateids. Anonymous writes must respect share
 denials and applicable locks, including with an all-ones stateid

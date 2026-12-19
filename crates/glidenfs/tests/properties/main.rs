@@ -9,6 +9,7 @@
 //! framing, session setup and the operation encoders.
 
 mod codec;
+mod commit;
 mod generators;
 mod locks;
 mod sessions;

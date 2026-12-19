@@ -53,6 +53,33 @@ GlideFS and actual restarts. Break a rule privately and check that the
 intended tests fail for the expected reason. Record build identities,
 commands, discrepancies and limits in [results](results.md).
 
+### Overlapping WRITE visibility
+
+Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for variable
+offsets, lengths, stability levels and ranges. Run the property alone with
+a larger budget using
+
+```sh
+HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i --test properties commit::overlapping_writes_preserve_bytes -- --exact
+```
+
+The [generator](../crates/glidenfs/tests/properties/generators.rs) starts
+with a sparse extension across byte 4096. The other client overwrites
+a proper subset, retaining bytes on both sides. Alternate up to four
+additional writes, then issue a zero-length WRITE beyond EOF.
+Use distinct client IDs and sessions and one shared filehandle. Require
+full counts for these small local writes, the [Table 20 pairs](fixtures/write-stability.in),
+one verifier and a matching GETFH immediately after each WRITE and COMMIT.
+After each operation the other client reads the entire file in chunks.
+Compare every byte and EOF with a vector updated independently from
+the request data. Finish with a whole-file COMMIT before CLOSE.
+
+The test runs the Rust server over loopback. It checks sequential visibility.
+The fixed seed and engine record make failures easier to reproduce. The
+generated histories do not exhaust all inputs. Use Stateright for batch
+ordering and real storage cuts for persistence. Neither a correct read
+nor a reported stability level establishes which bytes reached storage.
+
 ### COMMIT batch histories
 
 The [production decision](../crates/kernels/src/commit.rs) runs after

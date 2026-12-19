@@ -20,6 +20,7 @@ SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
 WRITE_TESTS = (
+    "glidenfs::properties commit::overlapping_writes_preserve_bytes",
     "glidenfs-verify::bin/glidenfs-verify wire::tests::write_reply_matches_rfc_table_20",
     "glidenfs volume::writeback::tests::write_stability_and_zero_length_metadata",
     "glidenfs volume::writeback::tests::budget_exhaustion_requires_stable_writes_until_permits_return",

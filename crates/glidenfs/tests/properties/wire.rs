@@ -38,10 +38,12 @@ pub(crate) mod nfs {
     pub(crate) const MINOR_VERS_MISMATCH: u32 = 10021;
 
     pub(crate) const CLOSE: u32 = 4;
+    pub(crate) const COMMIT: u32 = 5;
     pub(crate) const CREATE: u32 = 6;
     pub(crate) const GETATTR: u32 = 9;
     pub(crate) const GETFH: u32 = 10;
     pub(crate) const LOCK: u32 = 12;
+    pub(crate) const READ: u32 = 25;
     pub(crate) const READDIR: u32 = 26;
     pub(crate) const LOCKT: u32 = 13;
     pub(crate) const LOCKU: u32 = 14;
@@ -52,6 +54,7 @@ pub(crate) mod nfs {
     pub(crate) const PUTROOTFH: u32 = 24;
     pub(crate) const REMOVE: u32 = 28;
     pub(crate) const SETATTR: u32 = 34;
+    pub(crate) const WRITE: u32 = 38;
     pub(crate) const EXCHANGE_ID: u32 = 42;
     pub(crate) const CREATE_SESSION: u32 = 43;
     pub(crate) const DESTROY_SESSION: u32 = 44;
