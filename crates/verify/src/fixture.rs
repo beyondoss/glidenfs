@@ -487,7 +487,7 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
         }
         Ok(()) if matches!(profile, Profile::Conformance) => {
             concat!(
-                "PASS Linux and GlideNFS met separate expectations. Roles, unsigned SP4_SSV rejection and six optional operation statuses differ. ",
+                "PASS Linux and GlideNFS met separate expectations. Roles, unsigned SP4_SSV rejection, attribute handling and optional operations differ. ",
                 "Linux responses outside the RFC 8881 error table include STALE_CLIENTID for RENEW, ",
                 "RESTOREFH for a missing saved handle, SYMLINK for SECINFO_NO_NAME and ",
                 "LAYOUTUNAVAILABLE for LAYOUTCOMMIT and LAYOUTRETURN."

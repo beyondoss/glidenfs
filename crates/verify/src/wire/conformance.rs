@@ -1,6 +1,7 @@
 //! Independent operation-level expectations for live fixtures.
 use super::*;
 
+mod attributes;
 mod declines;
 pub(crate) mod delegation;
 mod layouts;
@@ -111,6 +112,7 @@ impl Trace<'_> {
         let dir = self.confirm(client, first, 4096)?;
         let item = self.resolve(Some(&dir), "item")?;
         self.namespace(peer, &dir, &item, log)?;
+        self.attributes(peer, &dir, &item, log)?;
         self.access_rights(&dir, &item, client, log)?;
         self.declines(peer, &dir, &item, client, log)?;
         // RFC 8881 §§18.15 and 18.31. A successful comparison must preserve
@@ -121,6 +123,8 @@ impl Trace<'_> {
             ("type differs", &[1, 0x12, 12, 2, 0, 31], 10027, 0),
             ("rdattr_error", &[1, 1 << 11, 4, 0], 22, 22),
             ("time_access_set", &[2, 0, 1 << 16, 4, 0], 22, 22),
+            ("time_modify_set", &[2, 0, 1 << 22, 4, 0], 22, 22),
+            ("padded type", &[5, 2, 0, 0, 0, 0, 4, 1], 0, 10009),
         ] {
             for (op, status) in [(37, verify), (17, nverify)] {
                 let label = format!("op {op} {name}");

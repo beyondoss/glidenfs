@@ -77,16 +77,43 @@ fn enumerate(
     Ok(true)
 }
 
+// RFC 8881 §§5.5-5.7. These are set-only even on an export that
+// does not implement them.
+const SET_ONLY: u128 = (1 << 48) | (1 << 54) | (1 << 63) | (1 << 70) | (1 << 72) | (1 << 74);
+
+// bitmap4 is unbounded on the wire. Only GETATTR and READDIR may
+// discard unknown requested bits. Never truncate an update or comparison.
+struct Bitmap<'a> {
+    bits: u128,
+    extra: &'a [u8],
+}
+
+impl<'a> Bitmap<'a> {
+    fn read(x: &mut Input<'a>) -> Result<Self> {
+        let n = x.word()?;
+        let mut bits = 0;
+        for i in 0..n.min(4) {
+            bits |= u128::from(x.word()?) << (32 * i);
+        }
+        let words = usize::try_from(n.saturating_sub(4)).map_err(|_| BAD_XDR)?;
+        let extra = x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
+        Ok(Self { bits, extra })
+    }
+
+    fn exact(self) -> Option<u128> {
+        self.extra.iter().all(|&b| b == 0).then_some(self.bits)
+    }
+
+    fn readable(self) -> Result<u128> {
+        if self.bits & SET_ONLY != 0 {
+            return Err(INVAL);
+        }
+        Ok(self.bits)
+    }
+}
+
 pub(super) fn mask(x: &mut Input<'_>) -> Result<u128> {
-    let n = x.word()?;
-    if n > 4 {
-        return Err(BAD_XDR);
-    }
-    let mut bits = 0;
-    for i in 0..n {
-        bits |= u128::from(x.word()?) << (32 * i);
-    }
-    Ok(bits)
+    Bitmap::read(x)?.exact().ok_or(Status(10032))
 }
 pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
     let n = (128 - bits.leading_zeros()).div_ceil(32).max(1);
@@ -120,7 +147,7 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
         let attr = bits.trailing_zeros();
         bits &= bits - 1;
         same &= match attr {
-            0 | 75 => mask(&mut a)? == mask(&mut b)?,
+            0 | 75 => Some(mask(&mut a)?) == Bitmap::read(&mut b)?.exact(),
             5..=7 | 9 | 26 | 34 => a.boolean()? == b.boolean()?,
             1 | 2 | 10 | 28 | 29 | 35 => a.word()? == b.word()?,
             3 | 4 | 20..=23 | 27 | 30 | 31 | 41..=45 | 55 => a.quad()? == b.quad()?,
@@ -155,7 +182,7 @@ impl Files<'_> {
         let bits = mask(x)?;
         let expected = x.opaque(usize::MAX)?;
         let handle = self.handle()?;
-        if bits & ((1 << 11) | (1 << 48) | (1 << 54) | (1 << 74)) != 0 {
+        if bits & ((1 << 11) | SET_ONLY) != 0 {
             return Err(INVAL);
         }
         if bits & !supported() != 0 {
@@ -178,7 +205,7 @@ impl Files<'_> {
         }
     }
     pub(super) fn attrs(&self, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
-        let requested = mask(x)?;
+        let requested = Bitmap::read(x)?.readable()?;
         self.encode(self.handle()?, requested, out)
     }
     fn encode(&self, h: &Handle, requested: u128, out: &mut Output) -> Result<()> {
@@ -269,7 +296,7 @@ impl Files<'_> {
         let verifier = x.quad()?;
         let _dircount = x.word()?;
         let max = x.word()? as usize;
-        let attrs = mask(x)?;
+        let attrs = Bitmap::read(x)?.readable()?;
         let start = out.0.len();
         let channel = budget.available(x);
         // READDIR4resok always includes a cookie verifier, terminator and EOF.
@@ -466,6 +493,38 @@ mod tests {
         }
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn attribute_directions_reject_read_only_sets() -> Result<()> {
+        for bit in [
+            0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27,
+            28, 29, 30, 31, 34, 35, 38, 39, 40, 41, 42, 43, 44, 45, 47, 51, 52, 53, 55, 56, 57, 60,
+            61, 62, 64, 65, 66, 67, 68, 69, 71, 75, 76,
+        ] {
+            let mut arg = Output::default();
+            bitmap(&mut arg, 1u128 << bit)?;
+            arg.words(&[4, 1]);
+            assert_eq!(
+                namespace::Attributes::parse(&mut Input(&arg.0)).err(),
+                Some(INVAL),
+                "bit {bit}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extended_attribute_masks_preserve_unsupported_bits() {
+        assert_eq!(check(1, &[1, 7], &[5, 7, 0, 0, 0, 0]), Ok(true));
+        assert_eq!(check(1, &[1, 7], &[5, 7, 0, 0, 0, 1]), Ok(false));
+        assert_eq!(check(1, &[1, 7], &[5, 7, 0, 0, 0]), Err(BAD_XDR));
+        let mut arg = Output::default();
+        arg.words(&[5, 0, 2, 0, 0, 1, 4, 0o700]);
+        assert_eq!(
+            namespace::Attributes::parse(&mut Input(&arg.0)).err(),
+            Some(Status(10032))
+        );
     }
 
     #[test]

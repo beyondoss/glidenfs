@@ -1,5 +1,33 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Attribute direction and bitmap length
+
+Server `a1c509cc` rejected GETATTR with a five-word padded bitmap as
+BADXDR in `f3b902bfc0978c3e` and accepted time_access_set on GETATTR
+in `4a97bd4c9b9a6183`. The tests also reproduced the wrong status on
+read-only updates. Linux omitted layout_hint on GETATTR in
+`2806e0807af1d6af` and rejected a padded READDIR bitmap in
+`f6356b5e8934a1af`. See [the peer expectations](protocol.md#attribute-direction-and-bitmap-length).
+
+Server `643ef51fbf05b15de6e9584fb22812300da9256b96237413cf96cf10d77315ce`
+passed the paired checks in `472f9ce2dcf326de`. Run
+`glidenfs-verify conformance "$CANDIDATE"` and
+`cargo test --locked -p glidenfs volume::attrs::tests`.
+
+The staged release verifier
+`814963f51c16ac8457f45f8542134ed8a42ee0fa3ae5c970c245a9e90e0cbdf3`
+passed `conformance` in `de613fadf3a62ebd` and rechecked the paired
+extended (`pynfs.mSMzVRy3`), tree (`pynfs.oO19pLaX`), special
+(`pynfs.uy2of06G`) and XDR (`pynfs.wvJCh9I6`) cases. All 136 passed
+on each server. The special profile retains the Linux symlink mode
+discrepancy. The workspace check passed 135 server tests, 84 verifier
+tests and one doctest with 22 opt-in tests skipped.
+
+On the same server the debug verifier in `mise run verify` passed RPC,
+paired operations, 87 scripted requests with 20 replay checks, two-volume
+isolation and Linux mounts under both cache policies (`6fe6304a21b5de98`).
+The other profiles still need reruns for this binary.
+
 ## Pinned profiles and independent checks
 
 The release server was

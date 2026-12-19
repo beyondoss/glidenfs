@@ -24,6 +24,34 @@ Run each case against isolated candidate and Linux nfsd fixtures. Keep the exact
 
 [Uncached retries](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.3) retain NOTSUPP on prohibited v4.0 operations and OP_ILLEGAL for unknown operation numbers. The [operation tests](../crates/glidenfs/src/nfs/tests.rs) check original and retransmitted responses. Independent coverage of malformed and truncated argument streams remains incomplete.
 
+## Attribute direction and bitmap length
+
+[RFC 8881 §3.3.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-3.3.7)
+uses a counted bitmap. [The decoder](../crates/glidenfs/src/volume/attrs.rs)
+borrows words beyond the first four from the request. GETATTR and READDIR
+omit unknown requested fields. Comparisons and writes distinguish padding
+from additional set bits. An incomplete bitmap is BADXDR. The server
+tests also check comparison of bitmap-valued attributes and rejection of
+an unsupported extension in a SETATTR containing a mode change.
+
+The [wire checks](../crates/verify/src/wire/conformance/attributes.rs)
+send five words with either padding or attribute 128 in the last word.
+GETATTR and READDIR must return only the requested file type and preserve
+the current filehandle. For READDIR check both regular files, cookies and
+EOF. VERIFY and NVERIFY compare type with four trailing zero words.
+The [Linux READDIR decoder](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4xdr.c#L1192-L1210)
+returned BADXDR in both five-word cases. Its GETATTR, VERIFY and NVERIFY
+accepted padding.
+
+[§5.5](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.5) requires
+INVAL for a direction error. [§5.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.7)
+marks time_access_set, time_modify_set, layout_hint, retention_set,
+retentevt_set and mode_set_masked as write-only. On GETATTR and READDIR,
+GlideNFS rejects all six. Linux rejects the first two and omits the other
+four with success. Both reject SETATTR of type with an empty attrsset.
+The server tests check get-only fields individually. These results do
+not establish all attribute values or interactions between attributes.
+
 ## Namespace and security discovery
 
 The [paired client](../crates/verify/src/wire/conformance/namespace.rs)

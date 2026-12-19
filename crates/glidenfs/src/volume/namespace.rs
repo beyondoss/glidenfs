@@ -35,6 +35,24 @@ impl Attributes {
             let bit = left.trailing_zeros();
             left &= left - 1;
             match bit {
+                // RFC 8881 §§5.5-5.7. A get-only attribute is invalid even
+                // when this export does not advertise the attribute.
+                0..=3
+                | 5..=11
+                | 13
+                | 15..=24
+                | 26..=31
+                | 34
+                | 35
+                | 38..=45
+                | 47
+                | 51..=53
+                | 55..=57
+                | 60..=62
+                | 64..=69
+                | 71
+                | 75
+                | 76 => return Err(INVAL),
                 4 => result.size = Some(a.quad()?),
                 33 => {
                     let mode = a.word()?;
