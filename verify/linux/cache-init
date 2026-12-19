@@ -118,7 +118,7 @@ for i in $(seq 1 600); do
     usleep 100000
 done
 if [ "$phase" = first ]; then
-    code=$(curl -q --noproxy '*' --max-time 20 -sS -X PUT -H 'Content-Type: application/json' \
+    code=$(curl -q --noproxy '*' --max-time 30 -sS -X PUT -H 'Content-Type: application/json' \
         -d '{"size_gb":0.0625,"transport":"nbd"}' -o /tmp/create.json -w '%{http_code}' \
         'http://127.0.0.1:10810/api/exports/fixture?intent=create&holder=1:1&class=instance')
     echo "Holder API HTTP $code" >&2
