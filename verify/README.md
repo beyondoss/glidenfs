@@ -6,7 +6,9 @@ Run `mise run verify:requirements` for the [Duvet source audit](duvet/README.md)
 This enables the [automatic worklist](duvet/README.md#automatic-worklist)
 on each local `mise run check`. Start with `target/duvet/worklist.md` for
 source gaps, [protocol.md](protocol.md) for behavioral gaps and
-[results.md](results.md) for evidence tied to a build.
+[results.md](results.md) for historical runs.
+Run `mise run verify:evidence` for a [new build and evidence record](duvet/README.md#recording-a-build).
+The next worklist refresh rechecks the selected files and source identity.
 
 For the optional authenticated listener, run the separate
 [Kerberos integrity and revocation test](kerberos.md#signed-nfsv41-operations)

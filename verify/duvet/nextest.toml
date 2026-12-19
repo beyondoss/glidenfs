@@ -1,0 +1,7 @@
+[profile.evidence]
+retries = 0
+fail-fast = false
+
+[profile.evidence.junit]
+path = "results.xml"
+store-failure-output = true

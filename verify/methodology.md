@@ -23,6 +23,21 @@ use Stateright to explore enabled actions and record the bounds. Determinism
 of traversal says nothing about missing actions. Learn from the behavior
 of other servers, but keep reference deviations separate from RFC verdicts.
 
+## What can be generated?
+
+Extract wire constants, finite input domains and published algorithms
+from pinned sources. Compare regenerated cases byte for byte. For a
+reviewed transition table, mechanical translation to Verus predicates
+and case splits is possible. Keep an independent check of the translation.
+A generator that produces both implementation and expected answers can
+make the same mistake twice.
+
+The share matrix is generated today. The Rust contracts and invariants
+are written by hand. [Verus](https://verus-lang.github.io/verus/guide/)
+checks the code against those contracts. Review the premises, including
+which opens are visible, what survives restart and which interleavings
+the model permits. Repeating a proof does not validate those choices.
+
 ## Does production enforce the rule?
 
 Put the decision in the Rust that actually executes. Use Verus to prove

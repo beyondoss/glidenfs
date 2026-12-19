@@ -50,9 +50,55 @@ only after checking the report and source links. Strict mode still
 writes the worklist when its only failure is open rows. An explicit
 audit also saves the full run described below.
 
-A paired row still needs independent behavioral evidence. The worklist
-doesn't adjudicate exclusions, run [pynfs](../suite.md), validate proofs
-or update the [build results](../results.md). Keep those verdicts separate.
+## Recording a build
+
+Run on a trusted Linux host with the [KVM fixtures](../linux/README.md),
+[upstream client](../suite.md#live-comparison) and
+[workspace build dependencies](../../README.md). Put cargo-nextest
+(tested with 0.9.140) and cargo-verus 0.2026.11.02.8bf68ee on PATH.
+Install Rust 1.92.0 and the proof toolchain 1.99.1 with rustup. Use a
+temporary filesystem with room for two fresh Cargo builds and the guests.
+
+```sh
+python3 -B -m unittest discover -s verify/duvet -v
+TMPDIR=/dev/shm mise run verify:evidence
+```
+
+Read `target/duvet/worklist.md`. The build section links the private
+`results.json` and raw logs. The local directory also retains the exact
+server, verifier, mount probe, test executables and captures. Each run
+starts with a private source copy and empty build directories. It builds
+the release with the same Kerberos features as `mise run check`. To
+require a particular candidate, set `CANDIDATE` to that binary. A byte
+mismatch aborts recording. Without this variable, the recorded identity
+always refers to the retained server in that run.
+
+| Evidence | What it establishes |
+| --- | --- |
+| Nextest list and JUnit, Cargo doctests | Named tests ran against test builds from this source. Ignored tests stay visible. |
+| Stateright | The [replay model](../replay.md) and two-restart recovery model checked bounded histories. |
+| Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
+| Seven paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
+| Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |
+
+Each new recording clears the previous selection. A failure leaves an
+incomplete result with the command and available logs. A later local
+check validates the selected record, files, source and Duvet mapping
+again. The source digest covers Cargo manifests and lockfile, pinned
+toolchain, Mise file, local Cargo configuration and non-Markdown files
+in crates and verify, excluding Python caches. Keep behavioral inputs
+out of documentation. The report uses a local trust model. Hashes catch
+stale and damaged files. They cannot authenticate a host that controls
+both artifacts and hashes.
+
+Only `verify:evidence` assembles this record. Routine checks do not
+launch guests, rerun the proof toolchain or import unrelated results.
+An arbitrary external candidate can still use `mise run verify` for a
+separate comparison. The worklist only associates the current §9.7
+links with the share matrix, production scan and live OPEN tests.
+No rule automatically becomes conformant. Full upstream coverage,
+persistent GlideFS and the other [qualification gaps](../protocol.md)
+remain separate.
 
 ## Reading a run
 

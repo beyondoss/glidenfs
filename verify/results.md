@@ -1,5 +1,49 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Build evidence
+
+[Reproduce the evidence profile](duvet/README.md#recording-a-build) on
+tree `d69939c7ed75afc55806131c64f081d7102739b2` before the results update.
+The command ran on a private export. The working checkout independently
+matched the source digest, release executables and revalidated record.
+The source digest includes the verifier. Outputs stayed local.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `f3d350b5b1aa85914209e27146cbc9a684a2414c67a08ea6d4aa53998db603ec` |
+| Release server | `0a9e0e63ee54348f9936ff92fa6ef011d354afc518821b167b3f611fac4d59e4` |
+| Release verifier | `83bb9cdfa9f15dda85f5eefa0a6f120ae5b69999d41d42eefb5fe95dcb0782b0` |
+| Private `target/duvet/evidence-wxn77pla/results.json` | `193c25cd387af7e4769cd05700256146e0f1795a884f553f8b4c945995932f8b` |
+
+The profile recorded 239 ordinary Nextest cases, one doctest, the
+two-restart recovery model and seven paired ext4 checks. All 248 passed.
+Another 22 cases were ignored. Replay is part of the ordinary tests.
+Recovery visited 4,517 states with 2,048 terminal histories including
+the original 576. Verus reported 24 verified and zero errors for the
+kernel crate. Only the functions named in the report carry proof evidence.
+The three scan decisions have contracts. Selection of all applicable opens
+in the caller remains unproved. An independent decode rechecked all 576
+OPEN cases on each server.
+
+The release verifier also ran RPC, conformance, wire comparison,
+two-volume isolation and the two-client mounted profile. Both peers
+passed the 114 extended pynfs cases. The other 152 are unrun here.
+Linux discrepancies in OPEN, directory operations, ownership attributes
+and replay flags remain in the record. No new persistent GlideFS
+qualification is claimed. Strict Duvet mode still failed on 1,191 rows.
+
+All 33 local audit and evidence tests passed. The replay mutation
+failed Verus and the reader rejected its output. Changing the server,
+verifier, JUnit, proof, record, source or Duvet mapping invalidated the
+attachment in disposable copies. The previous collector's successful
+run became stale after adding failure capture retention.
+
+An earlier trial recorded 114 upstream passes per peer but failed its
+diagnostic check. Disabling Python bytecode caching caused the driver
+to repeat an upstream syntax warning during the captured runs. Restoring
+the pinned runner's normal cache behavior passed the original comparison
+without changing the diagnostic rules.
+
 ## Automatic verification worklist
 
 On tree `cd3e2eb409ad132cfd0eee4b883ebbc8581a9b77` before documentation,

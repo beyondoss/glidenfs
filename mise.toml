@@ -23,7 +23,11 @@ cargo build --workspace --locked --features "$features" --release
 
 [tasks."verify:requirements"]
 description = "Audit NFS requirement extraction and source links with Duvet"
-run = "python3 verify/duvet/audit.py"
+run = "python3 -B verify/duvet/audit.py"
+
+[tasks."verify:evidence"]
+description = "Build one release, record tests, paired Linux runs and kernel proofs"
+run = "python3 -B verify/duvet/audit.py --record"
 
 [tasks."verify:control"]
 description = "Calibrate the verifier with Linux nfsd only"

@@ -1,4 +1,4 @@
-"""Audit Duvet's NFS inputs and links. This does not run the server."""
+"""Audit Duvet's NFS inputs and links. Only --record starts disposable servers."""
 import argparse
 from collections import Counter, defaultdict
 from contextlib import nullcontext
@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import tomllib
 from xml.etree import ElementTree
+
+import evidence
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -357,6 +359,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true", help="refresh only the local worklist from cache")
     mode.add_argument("--refresh", action="store_true", help="redownload standards and errata")
+    parser.add_argument("--record", action="store_true", help="build and run the evidence profile")
     parser.add_argument("--strict", action="store_true", help="fail on any unpaired requirement")
     args = parser.parse_args(argv)
     OUT.mkdir(parents=True, exist_ok=True)
@@ -368,6 +371,8 @@ def main(argv=None):
 def update(args):
     current = OUT / "worklist.md"
     current.unlink(missing_ok=True)
+    if args.record:
+        (OUT / "evidence.current").unlink(missing_ok=True)
     tools = OUT / "tools"
     if not (tools / "bin/duvet").is_file():
         require(not args.offline, "incomplete Duvet cache, run mise run verify:requirements")
@@ -384,12 +389,22 @@ def update(args):
         if not args.offline:
             print(f"Duvet artifacts in {run}", flush=True)
         (run / "tool.sha256").write_text(sha256((tools / "bin/duvet").read_bytes()).hexdigest() + "\n")
+        source = evidence.source_id(ROOT)
         prepare(run, args.refresh, args.offline)
         check_operations(run)
         missing = report(run)
         # Publish only a complete audit. Strict mode can still report open work.
-        shutil.copyfile(run / "worklist.md", run / "current.tmp")
-        (run / "current.tmp").replace(current)
+        require(source == evidence.source_id(ROOT), "source changed while auditing")
+        try:
+            if args.record:
+                evidence.track(ROOT, OUT, source, run / "report.json")
+        finally:
+            require(source == evidence.source_id(ROOT), "source changed during verification")
+            info = evidence.summary(ROOT, OUT, run / "report.json")
+            print(info.splitlines()[0], flush=True)
+            title, body = (run / "worklist.md").read_text().split("\n", 1)
+            (run / "current.tmp").write_text(f"{title}\n\n{info}\n\n## Source review\n{body}")
+            (run / "current.tmp").replace(current)
     print(f"Verification worklist in {current}", flush=True)
     if args.strict and missing:
         raise SystemExit(f"unpaired Duvet requirements: {missing}")
