@@ -298,15 +298,13 @@ with open(sys.argv[1], 'rb') as f:
     #[test]
     #[ignore = "needs CANDIDATE, prlimit and Linux procfs"]
     fn live_cold_directory_moves() -> Result<()> {
-        use wire::moves::{PRESSURE, Pins};
+        use wire::moves::Pins;
 
         let (bin, dir, mut log, hash) = live_fixture()?;
         let root = dir.join("volume");
         seed(&root)?;
         let base = root.join("v000/d000");
-        for i in 0..PRESSURE {
-            File::create_new(base.join(format!("pressure-{i}")))?;
-        }
+        let original = local_observation(&root, None)?;
         let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
         let mut cmd = Command::new("prlimit");
         cmd.args(["--nofile=64:64", "--"])
@@ -320,6 +318,7 @@ with open(sys.argv[1], 'rb') as f:
         let clients = [
             (connect(&addr)?, File::create_new(dir.join("reader.wire"))?),
             (connect(&addr)?, File::create_new(dir.join("writer.wire"))?),
+            (connect(&addr)?, File::create_new(dir.join("churn.wire"))?),
         ];
         let mut identity = None;
         let mut observations = File::create_new(dir.join("inodes"))?;
@@ -351,6 +350,7 @@ with open(sys.argv[1], 'rb') as f:
                 [true, true, true] => Pins::Hot,
                 [false, false, false] => Pins::Cold,
                 [false, true, true] => Pins::ParentEvicted,
+                [_, _, false] => Pins::LeafEvicted,
                 _ => Pins::Other,
             })
         };
@@ -362,8 +362,7 @@ with open(sys.argv[1], 'rb') as f:
         )?;
         server.clean_stop("-TERM", &mut log)?;
         assert_eq!(digest(&bin)?, hash);
-        assert_eq!(fs::read_dir(&base)?.count(), PRESSURE + 2);
-        assert_eq!(fs::read(base.join("item"))?, MARKER);
+        assert_eq!(local_observation(&root, None)?, original);
         Ok(())
     }
 

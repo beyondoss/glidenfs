@@ -542,19 +542,34 @@ even when the candidate passes.
 
 ### Moving directories between parents
 
-The [move checks](protocol.md#renaming-directories) use two clients on
-each ext4 guest and repeat the sequence locally with a 64-descriptor
+The [move checks](protocol.md#renaming-directories) use three clients
+on each ext4 guest and repeat the sequence locally with a 64-descriptor
 limit. Use the same KVM prerequisites as above, Linux procfs and
-`prlimit`. The local test creates 32 extra files under the scratch export.
+`prlimit`. The third client creates and removes 32 scratch directories.
 
 ```sh
 CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify --bin glidenfs-verify directory_moves -- --ignored --nocapture --test-threads=1
 ```
 
-Inspect the reader and writer captures, the per-round parent observations
-in each manifest and the local `inodes` file for the three descriptor
-states. The standard conformance command separately checks conflicting
-replacements and their replays.
+Inspect `reader.wire`, `writer.wire` and `churn.wire`, the per-round
+parent observations in each manifest and the local `inodes` file for
+descriptor state. The standard conformance command separately checks
+conflicting replacements and their replays.
+
+To force eviction between the backing rename and the server's return
+from the syscall, install `strace` on the host and run the following
+additional check. Only the disposable candidate guest runs the tracer.
+
+```sh
+GLIDENFS_TRACE_MOVES=1 CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify --bin glidenfs-verify live_ext4_directory_moves -- --ignored --nocapture
+```
+
+The guest limits GlideNFS to 64 descriptors and uses
+[`delay_exit`](https://man7.org/linux/man-pages/man1/strace.1.html)
+to hold the writer for 150 ms after each successful rename. The
+[trace check](linux/moves.awk) requires all 16 interleavings. Inspect
+`candidate/stderr` for syscall evidence and `candidate/stdout` for
+`OBSERVED MOVES 16`. Keep this separate from ordinary runs and timings.
 
 ### Unequal load
 

@@ -15,7 +15,7 @@ Run each case against isolated candidate and Linux nfsd fixtures. Keep the exact
 | Area | Gap to close | Falsifiable check |
 | --- | --- | --- |
 | [Client identity and sessions](../crates/glidenfs/src/session.rs) | One fixture identity. Local tests exercise both directions. [Real principal transitions](identity.md) remain unproved. | [§§18.35–37](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.35.4) · Replace a pending ID. Change a confirmed verifier. The old session must work until successful confirmation, then return BADSESSION. Check old locks independently from another client. Retry CREATE_SESSION across standalone and sequenced forms and require the same result. |
-| [Namespace and security discovery](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.14) | LOOKUPP checks the observed parent against live or reopened directory handles under exclusive control of the export. Exercise concurrent moves during [eviction](restart.md#descriptor-churn). | Rename a directory across parents. LOOKUPP must reach the new parent and stop at the pseudoroot with NOENT. Check [SECINFO_NO_NAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45) on both paths. PARENT requires a directory per [erratum 2299 on RFC 5661](https://www.rfc-editor.org/errata/eid2299). After success GETFH must return NOFILEHANDLE. |
+| [Namespace and security discovery](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.14) | [Moves during eviction](#renaming-directories) cover one export under AUTH_SYS. Different parent security policies remain open. | Rename a directory across parents. LOOKUPP must reach the new parent and stop at the pseudoroot with NOENT. Check [SECINFO_NO_NAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45) on both paths. PARENT requires a directory per [erratum 2299 on RFC 5661](https://www.rfc-editor.org/errata/eid2299). After success GETFH must return NOFILEHANDLE. |
 | [Replay and size limits](../crates/glidenfs/src/nfs.rs) | [COMPOUND tests](../crates/glidenfs/src/nfs/tests.rs) check mutation boundaries, cached prefix replay and short reads. A second client witnesses RENAME before disconnect. Fresh connections replay both success and a cache size error. | [§2.10.6](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6) · Lose a cached RENAME reply, reconnect, retry and observe exactly one mutation. Repeat with a later oversized GETATTR. Preserve the successful prefix and cached error. Distinguish response and cache limits. On replay allow recomputation of SEQUENCE highest slot, target highest slot and status flags. |
 | [Opens, locks and current state](../crates/glidenfs/src/volume.rs) | [Exclusive OPEN](../crates/glidenfs/src/volume/creation.rs) stores a verifier on the inode. Verify its survival after interruption. Exercise stateid sequence zero after an upgrade, lock ownership and special stateids. | [§16.2.3.1.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3.1.2) · OPEN A, SAVEFH, switch to B, RESTOREFH, READ with current stateid. Require A's bytes. [§18.16](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16) · Retry exclusive create outside the original slot. A matching verifier must recover the creation and a different one must fail with EXIST. |
 | [Stateid lifetime](../crates/glidenfs/src/volume/state.rs) | Exercise parallel OPEN upgrades and [downgrade](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.18) under conflicting reservations. | After upgrading, use [TEST_STATEID](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.48) without a filehandle on the previous, current and all-zero stateids. Expect OLD_STATEID, OK and BAD_STATEID in order and overall success. Verify that another client can acquire access only after the corresponding denial is dropped. |
@@ -65,7 +65,7 @@ that all five handles, names and change values survive. A file used as
 either parent still yields NOTDIR. REMOVE of a nonempty directory
 still yields NOTEMPTY.
 
-The [two-client checks](README.md#moving-directories-between-parents)
+The [three-client checks](README.md#moving-directories-between-parents)
 overlap LOOKUPP with RENAME of a subtree. The first move replaces an
 empty directory. Its old handle must give STALE on both fixtures. Check
 both change_info results against GETATTR, then current and saved handles
@@ -76,13 +76,23 @@ d000, v000 and the pseudoroot, then return NOENT. Check the same boundary
 with [SECINFO_NO_NAME(PARENT)](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45)
 and check consumption of the current handle and restoration of the saved one.
 
+While the first two replies are unread, a third session checks 32
+unrelated names against their original handles, follows the leaf handle
+up one level and checks the 32 names again. The ordinary runs establish
+overlap at the clients. A separate guest run delays the writer as the
+successful rename syscall returns. During the delay another server thread
+must close the leaf, reopen it at the new path, traverse `..` from that
+descriptor to the moved directory and close it again. Require all four
+events within 100 ms of syscall entry and the writer's destination
+fsync at least 150 ms after entry. No server hooks are involved.
+
 After each move the local fixture witnesses eviction of the entire
 subtree, reopens it from the leaf handle and evicts the parent while both
 descendants remain resident. Alternate LOOKUPP and security discovery
 as the first traversal of the missing parent. The test observes descriptor
 state through procfs and checks both inode numbers and the old path.
-Eviction is controlled between moves. Simultaneous churn during the
-rename syscall and changes of security policy remain unverified.
+The trace covers one controlled ordering. Other interleavings and changes
+of security policy remain unverified.
 
 ## Resizing files
 

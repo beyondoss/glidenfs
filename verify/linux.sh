@@ -81,6 +81,11 @@ done
 if [[ -n ${2:-} ]]; then
     add_tool "$(realpath -e "$2")" glidenfs
     add_tool "$(command -v setpriv)" setpriv
+    if [[ ${GLIDENFS_TRACE_MOVES:-0} == 1 ]]; then
+        [[ $# == 2 && $fault == 0 && -z ${SUITE_DIR:-} && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
+        add_tool "$(command -v strace)" strace
+        install -m644 "$(dirname "$0")/linux/moves.awk" "$root/trace-moves"
+    fi
 fi
 modules=(virtio_blk ext4 nfsd)
 if [[ ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 1 ]]; then
@@ -177,6 +182,8 @@ elif [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then
     trap 'echo sqlite-raw >&"$input"' USR2
 elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
     trap 'echo trace-commit >&"$input"' USR2
+elif [[ -x $root/bin/strace ]]; then
+    trap 'echo trace-moves >&"$input"' USR2
 elif [[ $# == 2 && -z ${SUITE_DIR:-} ]]; then
     trap 'echo directory-name >&"$input"' USR2
 fi

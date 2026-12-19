@@ -1,5 +1,50 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Reopening a leaf during a cross-directory rename
+
+Server `851daea048ebbc196a3f6bf653f2570bac75cb93d6e350cc0568081812621781`
+and CLI `7e5ad46185d171270d75ab71f71b787eb10040bde44765f927d2af449866d26c`
+are unchanged. Test binary
+`19a6ad2bfb98e3f8a1c1dbf6475b5d06876f91747601c64cdf322025c3156abb`
+adds the third client. `mise run check` passed 138 server tests, 89
+verifier tests and one doctest with 26 opt-in tests skipped.
+
+The [move tests](README.md#moving-directories-between-parents) passed
+one ordinary ext4 pair (`b40450c711d938c0`), three pairs with tracing on
+GlideNFS (`872f6da1192b11fb`, `dd8936b5271c3c52`, `76c935ce587eb58d`)
+and three local runs (`42108a9b42b4b3ec`, `94f4c4d8b8303ef4`,
+`fea6b4be1e50e376`). The pinned pynfs decoder independently checked
+three distinct sessions and client IDs, both sweeps of 32 handles per
+move, the leaf's parent, the ancestry after each move and stale handles.
+
+All 48 delayed renames showed a second thread closing the leaf, reopening
+it at its new path, looking up its parent through that descriptor and
+closing it before the writer synced the destination. The first trace
+checker rejected `76bcbdb7be13927d` because it missed the explicit
+`..` lookup. The final version requires that lookup. BusyBox awk
+rejected 12 negative controls per trace, including missing or reordered
+operations, wrong paths, descriptor or thread substitutions and late
+traversal. This establishes the [controlled ordering](protocol.md#renaming-directories)
+on this build.
+
+The paired operation runs (`facfb2421483279b`, `8e12fd51fbb0782f`,
+`4d095156559a8bb3`) retain the reference replacement and link-count
+failures. READDIR (`2f1297111e440d0f`) retains the Linux page-size
+failure. `mise run verify` passed RPC, 87 wire pairs including 20 replay
+checks, isolation and both mount policies (`ac6eaddc2635d12f`).
+
+The release verifier rechecked 150 fresh paired upstream results.
+Both passed 145 cases in extended (`pynfs.EbomMX1c`), tree
+(`pynfs.WG0nrUQ7`), special (`pynfs.SPKaKipD`), XDR (`pynfs.EV6fT8eY`)
+and errors (`pynfs.br6Vygrq`). Both failed COMP3, RNM8 and RNM9
+(`pynfs.hxypIGXH`) and RNM1b and RNM1c (`pynfs.zgsQyyLt`). The
+independent [24-vector check](protocol.md#utf-8-tags-and-component-names)
+passed each fixture's documented policy (`ef4f8012ed86513b`). The
+[device cases](suite.md#creating-and-renaming-special-files) again stopped
+at CREATE. Neither result changes those five upstream failures.
+Private archive `target/churn-b2e4c96f9f9a906473654ad349d3674ef26f0a04.tar.gz`,
+SHA-256 `35c7d38ca19081c93a68c41c9b798e8d91fd93bef144a84f0bf973e5e6bf6cd6`.
+
 ## Directory replacements and parent lookup
 
 Release server `851daea048ebbc196a3f6bf653f2570bac75cb93d6e350cc0568081812621781`,

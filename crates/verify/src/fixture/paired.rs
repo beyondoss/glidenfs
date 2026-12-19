@@ -230,12 +230,21 @@ fn live_ext4_directory_changes() -> Result<()> {
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_directory_moves() -> Result<()> {
-    ext4_pair(|server, dir, _, nonce, log, _| {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
         let clients = [
             (link(server)?, File::create_new(dir.join("reader.wire"))?),
             (link(server)?, File::create_new(dir.join("writer.wire"))?),
+            (link(server)?, File::create_new(dir.join("churn.wire"))?),
         ];
         wire::moves::check(clients, nonce, log, None)?;
+        if peer == wire::Peer::GlideNfs
+            && std::env::var("GLIDENFS_TRACE_MOVES").as_deref() == Ok("1")
+        {
+            let offset = fs::metadata(&server.log)?.len();
+            server.signal("-USR2")?;
+            server.wait_for("OBSERVED MOVES 16", offset)?;
+            writeln!(log, "16 delayed renames with leaf eviction and reopen")?;
+        }
         Ok(())
     })
 }

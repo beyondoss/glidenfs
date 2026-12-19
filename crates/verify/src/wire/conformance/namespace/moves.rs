@@ -8,6 +8,7 @@ pub(crate) enum Pins {
     Hot,
     Cold,
     ParentEvicted,
+    LeafEvicted,
     Other,
 }
 
@@ -93,18 +94,43 @@ impl Trace<'_> {
 }
 
 pub(crate) fn check(
-    mut clients: [(TcpStream, File); 2],
+    clients: [(TcpStream, File); 3],
     nonce: u64,
     log: &mut impl Write,
     mut local: Option<Witness<'_>>,
 ) -> Result<()> {
+    let [first, second, (mut stream, mut capture)] = clients;
+    let mut clients = [first, second];
     let [mut reader, mut writer] = Trace::directory_clients(&mut clients, nonce);
+    let mut churn = Trace::new(
+        Channel::Live {
+            stream: &mut stream,
+            capture: &mut capture,
+        },
+        nonce ^ 1,
+        "churn".into(),
+    );
     let (a, _, base) = reader.setup()?;
     let (b, _, dir) = writer.setup()?;
     ensure(
         a != b && reader.session != writer.session && dir == base,
         "expected independent clients on one directory",
     )?;
+    let (c, _, shared) = churn.setup()?;
+    ensure(
+        c != a
+            && c != b
+            && churn.session != reader.session
+            && churn.session != writer.session
+            && shared == base,
+        "expected independent pressure client on the same directory",
+    )?;
+    let mut pressure = Vec::new();
+    for i in 0..32 {
+        let name = format!("pressure-{i}");
+        let fh = churn.mkdir(&shared, &name)?;
+        pressure.push((name, fh));
+    }
     let mut req = reader.sequence("root and volume handles", 5, true)?;
     req.args.words(&[24, 10, 15]);
     req.args.opaque(b"v000")?;
@@ -136,19 +162,44 @@ pub(crate) fn check(
     }
     let mut source = (&left, "left");
     let mut target = (&right, "right");
-    let mut pressure = Vec::new();
     for round in 0..16 {
         let (from, old) = source;
         let (to, new) = target;
         let before = [reader.object_change(from)?, reader.object_change(to)?];
         let rename = writer.move_request(from, "kid", to, "kid")?;
         let lookup = reader.up_request(&kid)?;
+        // Keep both replies unread. Reopen the original leaf between
+        // two sweeps and check its parent through the same third client.
+        let sweep = || -> Result<()> {
+            for pass in 0..2 {
+                for (name, fh) in &pressure {
+                    churn.entry(&shared, name, Some(fh))?;
+                }
+                if pass == 0 {
+                    let req = churn.up_request(&leaf)?;
+                    ensure(
+                        parent(&churn.rpc(req)?)? == kid,
+                        "wrong parent on leaf reopen",
+                    )?;
+                }
+            }
+            Ok(())
+        };
         let (reply, raced) = if round % 2 == 0 {
-            writer.overlap(rename, || reader.rpc(lookup))?
+            let (rename, (lookup, ())) =
+                writer.overlap(rename, || reader.overlap(lookup, sweep))?;
+            (rename, lookup)
         } else {
-            let (lookup, rename) = reader.overlap(lookup, || writer.rpc(rename))?;
+            let (lookup, (rename, ())) =
+                reader.overlap(lookup, || writer.overlap(rename, sweep))?;
             (rename, lookup)
         };
+        if let Some(check) = &mut local {
+            ensure(
+                matches!(check(new)?, Pins::Cold | Pins::LeafEvicted),
+                "pressure did not evict the original leaf",
+            )?;
+        }
         let seen = parent(&raced)?;
         ensure(seen == from || seen == to, "unrelated parent during RENAME")?;
         let [first, second] = before;
@@ -167,16 +218,8 @@ pub(crate) fn check(
         if let Some(check) = &mut local {
             reader.object_change(&leaf)?;
             ensure(check(new)? == Pins::Hot, "missing descriptors after RENAME")?;
-            if pressure.is_empty() {
-                for i in 0..PRESSURE {
-                    let name = format!("pressure-{i}");
-                    let fh = reader.resolve(Some(&base), &name)?;
-                    pressure.push((name, fh));
-                }
-            } else {
-                for (name, fh) in &pressure {
-                    reader.entry(&base, name, Some(fh))?;
-                }
+            for (name, fh) in &pressure {
+                reader.entry(&base, name, Some(fh))?;
             }
             ensure(check(new)? == Pins::Cold, "failed to evict subtree")?;
             // Reload the entire path via the original leaf, then force
@@ -220,8 +263,10 @@ pub(crate) fn check(
     reader.gone_directory(&kid)?;
     writer.rmdir(&dir, "left")?;
     writer.rmdir(&dir, "right")?;
+    for (name, _) in &pressure {
+        churn.rmdir(&shared, name)?;
+    }
+    churn.destroy(c)?;
     reader.destroy(a)?;
     writer.destroy(b)
 }
-
-pub(crate) const PRESSURE: usize = 32;
