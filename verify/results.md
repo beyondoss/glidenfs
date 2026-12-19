@@ -1,5 +1,18 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Published checkpoint 5ad723a
+
+This is a development checkpoint with outstanding conformance failures.
+The exact staged tree passed `mise run check` with 131 server tests,
+70 verifier tests and a doctest. It skipped 22 opt-in tests. The release
+server was `83f76bfcc27e35ae48bc275d2529f9434562fbee345c5bd6b376eaa61f0fc643`
+and verifier `f921f49724d90111e91f88b7861364e67db1695603118a5d199cecb7ceeffc6b`.
+The live `conformance` command passed both peer-specific profiles in
+`e2265e6459793cb7` including the [lock conflict during client replacement](notify.md).
+The [identity review](identity.md) records eleven cases still missing
+independent evidence with distinct principals. No full qualification run
+has passed for this checkpoint.
+
 ## Namespace, delegation and lease checks
 
 Server `83f76bfcc27e35ae48bc275d2529f9434562fbee345c5bd6b376eaa61f0fc643`
@@ -48,7 +61,7 @@ credit from that command.
   `--xdr`, `--errors` and `--session-errors` passed another 38 on both
   servers. DSESS9001, CSESS20 and CSESS21 passed on GlideNFS and failed
   on Linux. Keep the reference failures visible.
-* Paired lease cases (five), REBT1, REBT2a–c and REBT3a–c passed. Editing
+* Paired lease cases (five), REBT1, REBT2a–c, REBT3a–c and REBT4a passed. Editing
   the driver during execution interrupted its final comparison on the
   lease and REBT2a runs. Both captures were complete on each side.
   The saved release verifier passed `suite compare-lease` on

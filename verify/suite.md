@@ -442,10 +442,10 @@ The expanded list appends `seeded` to the baseline groups `smoke` and `normal`. 
 | --- | ---: | --- |
 | v4.2 | 18 | See the minor-version exclusions below. |
 | pNFS | 36 | [Case dispositions](conditional.md). EID1b runs with the session profile. Data servers, block, file or flex layouts and device discovery need a pNFS topology. FFLS1 reports via LAYOUTRETURN. |
-| delegation, callbacks | 13 + 1 | [Case dispositions](conditional.md). Grants, recalls and CALLBACK1 lock notification need CB_COMPOUND. DELEG4 asks for no grant. DELEG9 checks for refusal during a conflicting write open. Both run. |
-| cross-principal, GSS | 11 + 1 | Principal collisions need multiple identities. EID50 needs SSV. CSESS16 and CSESS16a run separately with placeholder handles. |
+| delegation, callbacks | 13 + 1 | [Case dispositions](conditional.md). Grants, recalls and [CALLBACK1 lock notification](notify.md) need CB_COMPOUND. DELEG4 asks for no grant. DELEG9 checks for refusal during a conflicting write open. Both run. |
+| cross-principal, GSS | 11 + 1 | [Principal collisions](identity.md) need multiple identities. EID50 needs SSV. CSESS16 and CSESS16a run separately with placeholder handles. |
 | stress | 1 | FFLG2 needs a flex file layout grant. |
-| stub | 1 | DSESS9006 creates a session but never performs the locking test its name describes. |
+| stub | 1 | DSESS9006 creates a session but never performs the [lock conflict](notify.md) its name describes. |
 
 ### Minor-version exclusions
 
