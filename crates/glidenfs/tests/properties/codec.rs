@@ -201,8 +201,9 @@ fn oversized_records_close_the_connection(tc: TestCase) {
     let by_count = tc.draw(gs::booleans());
     check(|| {
         let mut conn = Conn::open()?;
+        conn.wait_at_most(std::time::Duration::from_secs(3))?;
         if by_count {
-            conn.send_fragments(&[], &vec![0; fragments])?;
+            conn.send_empty_fragments(fragments)?;
         } else {
             conn.send_mark(claimed)?;
         }
@@ -401,7 +402,8 @@ fn setattr_values_round_trip(tc: TestCase) {
 
 /// RFC 8881 §18.35.4: the client owner string is an opaque the server
 /// compares byte for byte. Presenting the same owner and verifier again finds
-/// the same, now confirmed, client; a different owner is a different client.
+/// the same, now confirmed, client; a different owner is a different client
+/// and leaves the first client's session working.
 #[hegel::test(settings())]
 fn client_owner_round_trips(tc: TestCase) {
     let owner = tc.draw(g::opaque(1, 1024));
@@ -433,7 +435,8 @@ fn client_owner_round_trips(tc: TestCase) {
         if second.clientid == c.clientid {
             return fail("two owners share a client id");
         }
-        Ok(())
+        // The first client is untouched by the second one's arrival.
+        c.list().map(drop)
     });
 }
 

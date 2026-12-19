@@ -164,9 +164,11 @@ impl Rig {
                         "CLOSE {pick:?} sent {sent:?} current {current:?}: {got}, wanted {wanted}"
                     ));
                 }
-                if let (nfs::OK, Some(live)) = (got, self.owner_mut(owner)?.live.take()) {
-                    self.c.forget(live.id.other);
-                    self.owner_mut(owner)?.closed = Some(live.id);
+                if got == nfs::OK {
+                    if let Some(live) = self.owner_mut(owner)?.live.take() {
+                        self.c.forget(live.id.other);
+                        self.owner_mut(owner)?.closed = Some(live.id);
+                    }
                 }
             }
             Action::Downgrade { access, pick } => {

@@ -367,6 +367,13 @@ impl Conn {
         Ok(Self { stream, xid: 1 })
     }
 
+    /// Bound how long a read waits. Only a failing property reaches it.
+    pub(crate) fn wait_at_most(&mut self, limit: Duration) -> Res<()> {
+        self.stream
+            .set_read_timeout(Some(limit))
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn next_xid(&mut self) -> u32 {
         self.xid = self.xid.wrapping_add(1);
         self.xid
@@ -395,6 +402,13 @@ impl Conn {
     pub(crate) fn send_mark(&mut self, len: u32) -> Res<()> {
         self.stream
             .write_all(&(LAST | len).to_be_bytes())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Send `count` empty fragments, none of them the last of its record.
+    pub(crate) fn send_empty_fragments(&mut self, count: usize) -> Res<()> {
+        self.stream
+            .write_all(&vec![0; 4 * count])
             .map_err(|e| e.to_string())
     }
 
