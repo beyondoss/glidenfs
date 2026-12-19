@@ -171,6 +171,16 @@ releases the slot mutex during execution, then records the result before
 writing the reply. A COMPOUND stops at the first error. Earlier effects can
 remain visible. State and replies are in memory only.
 
+The [replay kernel](crates/kernels/src/session_replay.rs) holds that decision as a
+pure function of the slot's phase, the request's sequence ID and whether the
+request equals the recorded one. Verus proves it follows RFC 8881 §2.10.6.1:
+a request runs exactly when its ID is one more than the slot's (wrapping at
+2^32), and a retry replays, is refused as uncached, delayed, false or
+misordered. A [Stateright model](crates/kernels/tests/session_replay_model.rs)
+drives the same functions. See [the proof notes](verify/replay.md). `Slot::decide`
+and `Reservation::finish` in `session.rs` call the kernel and keep only the
+request-byte comparison and the wire error mapping.
+
 Each client has one [90-second lease](crates/glidenfs/src/session/lease.rs)
 across all its sessions. SEQUENCE admission pins it through reply transmission.
 Success renews the lease even on a replay or a later operation error. Failed

@@ -1,0 +1,201 @@
+//! Replay decisions for one sequence slot (RFC 8881 §2.10.6.1, §2.10.6.2).
+//!
+//! The caller holds the slot's lock from `decide` through the commit of the
+//! new phase. The kernel sees the slot's recorded sequence ID and whether a
+//! full reply is cached. It never sees request bytes: the caller compares
+//! them and passes the result, but only when `needs_identity` says it matters.
+// Verus generates undocumented accessors for variants that carry fields.
+#![allow(missing_docs)]
+use vstd::prelude::*;
+
+verus! {
+
+/// What one slot has recorded. The sequence ID is the last one accepted.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Phase {
+    /// Never used. The recorded ID is zero, so the first request must carry one.
+    New,
+    /// The server dropped the slot. Every request is refused.
+    Retired,
+    /// The request with this ID is executing and its reply is not yet cached.
+    Running {
+        /// The sequence ID being executed.
+        serial: u32,
+    },
+    /// The request with this ID finished and left a reply entry.
+    Done {
+        /// The sequence ID of the finished request.
+        serial: u32,
+        /// The whole reply is cached. Otherwise only SEQUENCE's result is.
+        replayable: bool,
+    },
+}
+
+/// What the server does with a request that names this slot.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Verdict {
+    /// A new request: execute it once and record the ID.
+    Run,
+    /// A retry of a finished request: return its cached reply.
+    Replay,
+    /// A retry whose reply was not cached: NFS4ERR_RETRY_UNCACHED_REP.
+    RetryUncached,
+    /// A retry of a request still executing: NFS4ERR_DELAY.
+    Delay,
+    /// The ID is neither the recorded one nor the next: NFS4ERR_SEQ_MISORDERED.
+    Misordered,
+    /// The recorded ID with a different request: NFS4ERR_SEQ_FALSE_RETRY.
+    FalseRetry,
+    /// The slot is gone: NFS4ERR_BADSLOT.
+    Retired,
+}
+
+/// The next sequence ID, wrapping from 0xFFFFFFFF to zero (§2.10.6.1).
+pub open spec fn succ(serial: u32) -> u32 {
+    ((serial as int + 1) % 0x1_0000_0000int) as u32
+}
+
+/// The ID the slot last accepted. A new slot counts as zero (§2.10.6.1: the
+/// first use must carry one). A retired slot accepts nothing.
+pub open spec fn last(slot: Phase) -> u32 {
+    match slot {
+        Phase::New => 0,
+        Phase::Retired => 0,
+        Phase::Running { serial } => serial,
+        Phase::Done { serial, .. } => serial,
+    }
+}
+
+/// A new request: one more than the recorded ID, and the previous request
+/// finished. A request cannot start while another executes on the slot.
+pub open spec fn is_new(slot: Phase, serial: u32) -> bool {
+    (slot is New || slot is Done) && serial == succ(last(slot))
+}
+
+/// A retransmission of a request the slot has accepted and finished.
+pub open spec fn is_retry(slot: Phase, serial: u32) -> bool {
+    slot is Done && serial == last(slot)
+}
+
+/// Only a retry of a finished request needs the request bytes compared.
+pub fn needs_identity(slot: Phase, serial: u32) -> (result: bool)
+    ensures
+        result == is_retry(slot, serial),
+{
+    match slot {
+        Phase::Done { serial: n, .. } => n == serial,
+        _ => false,
+    }
+}
+
+/// One more than `serial`, wrapping at 2^32.
+pub fn next(serial: u32) -> (result: u32)
+    ensures
+        result == succ(serial),
+{
+    if serial == u32::MAX { 0 } else { serial + 1 }
+}
+
+/// Decide what a request with sequence ID `serial` does to this slot.
+/// `same` says whether the request equals the one that recorded the ID. It
+/// matters only when `needs_identity` is true.
+pub fn decide(slot: Phase, serial: u32, same: bool) -> (verdict: Verdict)
+    ensures
+        // §2.10.6.1: a new request has the next ID; the replier executes it.
+        verdict is Run <==> is_new(slot, serial),
+        // A retry whose original finished returns its cached reply (§2.10.6.1),
+        // or NFS4ERR_RETRY_UNCACHED_REP when only SEQUENCE's result was kept
+        // (§2.10.6.1.3).
+        verdict is Replay <==> (is_retry(slot, serial) && same && slot->Done_replayable),
+        verdict is RetryUncached <==> (is_retry(slot, serial) && same && !slot->Done_replayable),
+        // §2.10.6.1.3.1: the ID is in the cache but the request differs.
+        verdict is FalseRetry <==> (is_retry(slot, serial) && !same),
+        // §2.10.6.2: a retry while the original executes gets NFS4ERR_DELAY.
+        verdict is Delay <==> (slot is Running && serial == last(slot)),
+        verdict is Retired <==> slot is Retired,
+        // §2.10.6.1: any other ID is misordered, including the next ID while
+        // the previous request still executes (§2.10.6.2) and a first
+        // request that carries zero.
+        verdict is Misordered <==> !(slot is Retired) && !is_new(slot, serial) && !is_retry(slot, serial)
+            && !(slot is Running && serial == last(slot)),
+{
+    match slot {
+        Phase::Retired => Verdict::Retired,
+        Phase::Running { serial: n } => if n == serial {
+            Verdict::Delay
+        } else {
+            Verdict::Misordered
+        },
+        #[cfg(feature = "mut_replay_executes_twice")]
+        Phase::Done { serial: n, .. } if n == serial && same => Verdict::Run,
+        Phase::Done { serial: n, replayable } if n == serial => if !same {
+            Verdict::FalseRetry
+        } else if replayable {
+            Verdict::Replay
+        } else {
+            Verdict::RetryUncached
+        },
+        Phase::New if serial == 1 => Verdict::Run,
+        Phase::Done { serial: n, .. } if next(n) == serial => Verdict::Run,
+        _ => Verdict::Misordered,
+    }
+}
+
+/// The slot after `decide` returned `Run` and the request began executing.
+pub fn started(serial: u32) -> (slot: Phase)
+    ensures
+        slot == (Phase::Running { serial }),
+{
+    Phase::Running { serial }
+}
+
+/// Whether the whole reply is cached. A request that asked for caching is
+/// (§2.10.6.1.3); a SEQUENCE alone always is (§2.10.6.1.1).
+pub fn replayable(cache: bool, ops: u32) -> (result: bool)
+    ensures
+        result == (cache || ops == 1),
+{
+    cache || ops == 1
+}
+
+/// The slot after the request finished. Whether the requester asked for
+/// caching does not change the ID (§2.10.6.1.3).
+pub fn finished(serial: u32, cache: bool, ops: u32) -> (slot: Phase)
+    ensures
+        slot == (Phase::Done { serial, replayable: cache || ops == 1 }),
+{
+    Phase::Done { serial, replayable: replayable(cache, ops) }
+}
+
+/// One execution per (slot, ID). After a request starts, or finishes, the
+/// same ID is not a new request again.
+pub proof fn executes_once(slot: Phase, serial: u32, cache: bool, ops: u32)
+    requires
+        is_new(slot, serial),
+    ensures
+        !is_new(Phase::Running { serial }, serial),
+        !is_new(Phase::Done { serial, replayable: cache || ops == 1 }, serial),
+{
+}
+
+/// Wraparound: after 0xFFFFFFFF the next request carries zero and nothing
+/// else starts. Below the top the next ID is one more.
+pub proof fn wraps(replayable: bool)
+    ensures
+        succ(0xFFFF_FFFFu32) == 0,
+        is_new(Phase::Done { serial: 0xFFFF_FFFFu32, replayable }, 0),
+        !is_new(Phase::Done { serial: 0xFFFF_FFFFu32, replayable }, 1),
+        forall|s: u32| s < 0xFFFF_FFFFu32 ==> succ(s) == s + 1,
+{
+}
+
+/// A first request carries one; zero is not a retry because nothing was cached.
+pub proof fn first_use()
+    ensures
+        is_new(Phase::New, 1),
+        !is_new(Phase::New, 0),
+        !is_retry(Phase::New, 0),
+{
+}
+
+} // verus!
