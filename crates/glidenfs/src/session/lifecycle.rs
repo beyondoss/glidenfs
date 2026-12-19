@@ -13,6 +13,66 @@ fn exchange(s: &Sessions, verifier: u64, flags: u32) -> Result<(ClientId, u32, u
 }
 
 #[test]
+fn ssv_requires_both_algorithm_lists_and_a_window_even_with_integrity() -> Result<()> {
+    for (hashes, ciphers, window) in [(0, 1, 4), (1, 0, 4), (1, 1, 0), (1, 1, 4)] {
+        let mut args = Output::default();
+        args.words(&[2, 0, 0]);
+        for count in [hashes, ciphers] {
+            args.word(count);
+            if count == 1 {
+                args.opaque(&[6, 1, 42])?;
+            }
+        }
+        args.words(&[window, 0]); // zero requested handles is legal
+        let mut x = Input(&args.0);
+        let offer = StateProtection::read(&mut x)?;
+        x.end()?;
+        if hashes == 0 || ciphers == 0 || window == 0 {
+            assert_eq!(offer.validate(true), Err(INVAL));
+        } else {
+            // Structural validation succeeded. Negotiation remains unsupported.
+            assert_eq!(offer.validate(true), Err(Status(10004)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exchange_rejects_invalid_offers_before_replacing_the_pending_client() -> Result<()> {
+    let s = Sessions::new()?;
+    let (pending, first, _) = exchange(&s, 1, 0)?;
+    for (tail, error) in [
+        (&[0, 0, 99][..], BAD_XDR), // complete SP4_NONE followed by trailing data
+        (&[3, 0], BAD_XDR),         // unknown union arm
+        (&[1, 2, 1], BAD_XDR),      // short enforcement bitmap
+        (&[2, 0, 0, 1, 12, 0], BAD_XDR), // short OID
+        (&[1, 0, 0, 0], INVAL),     // machine credential over AUTH_SYS
+        (&[2, 0, 0, 0, 0, 0, 0, 0], INVAL),
+        (&[0, 1, 0, 0, 0, 0, 1_000_000_000], INVAL),
+        (&[0, 1, 0, 1, 0xff00_0000, 0, 0, 0], INVAL),
+    ] {
+        let mut arg = Output::default();
+        arg.quad(2);
+        arg.opaque(b"client")?;
+        arg.word(0);
+        arg.words(tail);
+        let mut reply = Output::default();
+        assert_eq!(
+            s.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED),
+            Err(error),
+            "{tail:?}"
+        );
+        assert!(reply.0.is_empty());
+        let table = lock(&s.table)?;
+        assert_eq!(table.clients.len(), 1);
+        assert!(table.clients.contains_key(&pending));
+    }
+    let volume = Volume::new(std::path::Path::new("."))?;
+    create(&s, &volume, pending, first, 1)?;
+    Ok(())
+}
+
+#[test]
 fn update_requires_confirmation_and_retry_supersedes_pending_id() -> Result<()> {
     let s = Sessions::new()?;
     assert_eq!(exchange(&s, 1, 0x4000_0000), Err(Status(2)));

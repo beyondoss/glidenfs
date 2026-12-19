@@ -22,6 +22,12 @@ elif [[ ${1:-} == --special-nodes ]]; then
     # Both servers require disposable nodev guests and the clean-tree witness.
     seeded=3
     shift
+elif [[ ${1:-} == --protection ]]; then
+    selection=protection-cases
+    comparison=compare-protection
+    traffic=(--showtraffic)
+    seeded=6
+    shift
 elif [[ ${1:-} == --cross-fs ]]; then
     selection=cross-fs-cases
     comparison=compare-cross-fs
@@ -119,7 +125,7 @@ elif [[ ${1:-} == --baseline ]]; then
     shift
 fi
 if (( $# < 1 || $# > 2 || EUID == 0 )); then
-    echo "usage: bash verify/pynfs.sh [--baseline|--expanded|--extended|--tree|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
+    echo "usage: bash verify/pynfs.sh [--baseline|--expanded|--extended|--tree|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
     exit 2
 fi
 

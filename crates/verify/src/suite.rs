@@ -129,6 +129,7 @@ const XDR: Selection<'_> = &[
     ("CSESS19", "st_create_session.testRdmaArray2"),
     ("EID3", "st_exchange_id.testLongArray"),
 ];
+const PROTECTION: Selection<'_> = &[("EID50", "st_exchange_id.testSSV")];
 const CROSS_FS: Selection<'_> = &[("LKPP4", "st_lookupp.testXdev")];
 const SPECIAL_NODES: Selection<'_> = &[
     ("RNM1b", "st_rename.testValidBlock"),
@@ -457,6 +458,7 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         || selected == SPECIAL_NODES
         || selected == SPECIAL
         || selected == SESSION_LIMITS
+        || selected == PROTECTION
         || courtesy.is_some()
         || reboot.is_some();
     if !guest && !linux && !read(dir, "residue")?.is_empty() {
@@ -478,6 +480,7 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         || selected == UTF8
         || selected == SESSION_ERRORS
         || selected == SESSION_LIMITS
+        || selected == PROTECTION
         || courtesy.is_some()
     {
         " --showtraffic"
@@ -531,7 +534,10 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     });
     if guest {
         let log = read(dir, "fixture.log")?;
-        if (selected == SESSION_LIMITS || selected == CROSS_FS || courtesy.is_some())
+        if (selected == SESSION_LIMITS
+            || selected == PROTECTION
+            || selected == CROSS_FS
+            || courtesy.is_some())
             && log != "READY\n"
         {
             return Err("unexpected guest transcript".into());
@@ -558,13 +564,27 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     // Preserve traffic evidence even when pynfs stops before the target
     // operation or requires success on an RFC-permitted error.
     if selected == UTF8
+        || selected == PROTECTION
         || courtesy.is_some()
         || selected == SESSION_LIMITS
         || selected == CALLBACK_PARAMETERS
         || selected == SPECIAL_NODES
     {
         let role = if linux { "Linux" } else { "candidate" };
-        let trace = if let Some(id) = courtesy {
+        let trace = if selected == PROTECTION {
+            traffic::protection::check(&stderr, &argv).and_then(|status| {
+                println!(
+                    "{role} ({}) EID50 AUTH_SYS SP4_SSV returned {status}",
+                    digest.trim_end()
+                );
+                let detail = match status {
+                    "NFS4ERR_INVAL" => "invalid request for this security flavor",
+                    "NFS4ERR_ENCR_ALG_UNSUPP" => "no encryption algorithm accepted",
+                    _ => "status outside the EXCHANGE_ID error table",
+                };
+                Err(format!("EID50 {detail}, SET_SSV was never reached"))
+            })
+        } else if let Some(id) = courtesy {
             let elapsed = read(dir, "elapsed-centiseconds")?;
             traffic::courtesy::check(id, &stderr, &elapsed, scratch, linux).map(|details| {
                 println!("{role} ({}) {details}", digest.trim_end());
@@ -760,6 +780,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         [cmd] if cmd == "xdr-cases" => println!("{}", cases(XDR)),
         [cmd] if cmd == "special-node-cases" => println!("{}", cases(SPECIAL_NODES)),
         [cmd] if cmd == "special-cases" => println!("{}", cases(SPECIAL)),
+        [cmd] if cmd == "protection-cases" => println!("{}", cases(PROTECTION)),
+        [cmd, reference, candidate] if cmd == "compare-protection" => {
+            compare(Path::new(reference), Path::new(candidate), PROTECTION)?;
+        }
         [cmd] if cmd == "cross-fs-cases" => println!("{}", cases(CROSS_FS)),
         [cmd] if cmd == "cross-fs-sources" => print!("{}", cross_fs::HASHES),
         [cmd, reference, candidate] if cmd == "compare-cross-fs" => {
@@ -823,7 +847,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             compare(Path::new(reference), Path::new(candidate), selected)?;
             println!("Both captures passed {} pynfs NFSv4.1 cases.", selected.len());
         }
-        _ => return Err("suite pin | inventory | registry | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | callback-parameter-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-callback-parameters|compare-binding <nfsd-dir> <candidate-dir>".into()),
+        _ => return Err("suite pin | inventory | registry | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | protection-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | callback-parameter-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-protection|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-callback-parameters|compare-binding <nfsd-dir> <candidate-dir>".into()),
     }
     Ok(())
 }

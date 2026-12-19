@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BINDING, CALLBACK_PARAMETERS, CALLBACKS, CASES, COURTESY, CROSS_FS, ERRORS, REBOOT,
+    BINDING, CALLBACK_PARAMETERS, CALLBACKS, CASES, COURTESY, CROSS_FS, ERRORS, PROTECTION, REBOOT,
     SESSION_ERRORS, SESSION_LIMITS, SPECIAL, SPECIAL_NODES, TREE, UTF8, XDR,
 };
 
@@ -53,12 +53,13 @@ pub(super) fn load() -> Result<Inventory<'static>, String> {
 impl Inventory<'_> {
     pub(super) fn show(&self) {
         println!(
-            "{} registered, {} extended (including {} expanded and {} smoke), {} tree, {} cross-fs (adapted CLI), {} special, {} special node, {} UTF-8, {} XDR, {} error cases, {} session error cases, {} session limit cases, {} lease, {} courtesy, {} reboot, {} callback probe, {} callback parameter and {} binding cases. No tests executed.",
+            "{} registered, {} extended (including {} expanded and {} smoke), {} tree, {} protection, {} cross-fs (adapted CLI), {} special, {} special node, {} UTF-8, {} XDR, {} error cases, {} session error cases, {} session limit cases, {} lease, {} courtesy, {} reboot, {} callback probe, {} callback parameter and {} binding cases. No tests executed.",
             self.registry.lines().count(),
             self.extended.len(),
             self.expanded.len(),
             CASES.len(),
             TREE.len(),
+            PROTECTION.len(),
             CROSS_FS.len(),
             SPECIAL.len(),
             SPECIAL_NODES.len(),
@@ -96,6 +97,7 @@ fn parse(ledger: &str) -> Result<Inventory<'_>, String> {
     let mut binding = Vec::new();
     let mut tree = Vec::new();
     let mut cross_fs = Vec::new();
+    let mut protection = Vec::new();
     let mut special = Vec::new();
     let mut special_nodes = Vec::new();
     let mut utf8 = Vec::new();
@@ -138,6 +140,7 @@ fn parse(ledger: &str) -> Result<Inventory<'_>, String> {
             return Err(format!("unexpected smoke case {code}"));
         }
         match (group, code, dep, flags) {
+            ("GSS", "EID50", "-", "exchange_id") => protection.push((code, test)),
             // Only these two GSS cases use fixed handles and need no context.
             ("GSS", "CSESS16" | "CSESS16a", "-", "create_session all") => {
                 parameters.push((code, test))
@@ -196,6 +199,9 @@ fn parse(ledger: &str) -> Result<Inventory<'_>, String> {
     }
     if utf8 != UTF8 || xdr != XDR || errors != ERRORS || session_errors != SESSION_ERRORS {
         return Err("unexpected protocol error cases".into());
+    }
+    if protection != PROTECTION {
+        return Err("unexpected protection test".into());
     }
     if courtesy != COURTESY {
         return Err("unexpected lease courtesy tests".into());

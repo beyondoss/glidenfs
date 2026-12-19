@@ -1,5 +1,19 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## EXCHANGE_ID state protection
+
+The previous server `83f76bfc` accepted trailing data before changing the
+pending client record in a unit test. The new test checks the original
+client can still establish its session after each rejection. The independent
+wire check failed on the old binary in `e034fabecea7cab4` with NOTSUPP
+on an unsigned machine credential offer.
+
+Server `a1c509cc1db76f97ec1970d036653d4d044497d44e246b93ec2bc91e32b40107`
+passed the paired wire check in `aa768ab1680211d7`. The old and new
+[pinned EID50 comparisons](protection.md) in `pynfs.crfSUQAF` and
+`pynfs.nZTyxmcY` failed on both peers before SET_SSV. Neither proves
+authenticated state protection.
+
 ## Published checkpoint 5ad723a
 
 This is a development checkpoint with outstanding conformance failures.
@@ -61,7 +75,7 @@ credit from that command.
   `--xdr`, `--errors` and `--session-errors` passed another 38 on both
   servers. DSESS9001, CSESS20 and CSESS21 passed on GlideNFS and failed
   on Linux. Keep the reference failures visible.
-* Paired lease cases (five), REBT1, REBT2a–c, REBT3a–c and REBT4a passed. Editing
+* Paired lease cases (five), REBT1, REBT2a–c, REBT3a–c and REBT4a–b passed. Editing
   the driver during execution interrupted its final comparison on the
   lease and REBT2a runs. Both captures were complete on each side.
   The saved release verifier passed `suite compare-lease` on

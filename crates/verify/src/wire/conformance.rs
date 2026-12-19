@@ -30,9 +30,49 @@ pub(crate) fn conformance(
 }
 
 impl Trace<'_> {
+    // RFC 8881 §18.35.3 requires integrity or privacy for either protected
+    // mode. Keep the pending owner and change its verifier. If either
+    // rejection replaced the client, the following CREATE_SESSION will fail.
+    fn unsigned_protection(&mut self, peer: Peer, owner: &str, log: &mut impl Write) -> Result<()> {
+        for how in [1, 2] {
+            let mut req = Request::new("unsigned EXCHANGE_ID", 1)?;
+            req.args.words(&[42]);
+            req.args.quad(!self.report.nonce);
+            req.args.opaque(owner.as_bytes())?;
+            req.args.words(&[0, how, 2, 0, 0x0200_1b00, 1, 16]);
+            if how == 2 {
+                // One standard OID per list, without EID50's extra invalid OID.
+                req.args.words(&[1]);
+                req.args
+                    .opaque(&[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1])?;
+                req.args.words(&[1]);
+                req.args
+                    .opaque(&[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 1, 42])?;
+                req.args.words(&[4, 2]);
+            }
+            req.args.words(&[0]);
+            let status = match (peer, how) {
+                (Peer::Linux, 2) => 10079,
+                _ => 22,
+            };
+            let reply = self.exchange(&mut req, false)?;
+            let mut res = Xdr(self.response(&reply, &req, status, 1)?);
+            res.expect("EXCHANGE_ID", 42)?;
+            res.expect("unsigned protection", status)?;
+            res.end()?;
+            writeln!(
+                log,
+                "AUTH_SYS EXCHANGE_ID mode {how} rejected with {status}"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     fn conditions(&mut self, peer: Peer, log: &mut impl Write) -> Result<()> {
         let (client, first, owner, flags) = self.identify_with_flags()?;
         peer.check_role(flags, log)?;
+        self.unsigned_protection(peer, &owner, log)?;
         let dir = self.confirm(client, first, 4096)?;
         let item = self.resolve(Some(&dir), "item")?;
         self.namespace(peer, &dir, &item, log)?;

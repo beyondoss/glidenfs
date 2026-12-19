@@ -211,7 +211,7 @@ retransmission during an actual persistent-storage outage separately.
 
 ## Conditional behavior
 
-* [SET_SSV](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.47) is required. SP4_NONE alone leaves the SSV mechanism absent. A sequenced SET_SSV on the current SP4_NONE session returns INVAL per [§18.47.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.47.3). The fixture lacks SSV negotiation, update and GSS support.
+* [SET_SSV](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.47) is required. SP4_NONE alone leaves the SSV mechanism absent. A sequenced SET_SSV on the current SP4_NONE session returns INVAL per [§18.47.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.47.3). [Unsigned EXCHANGE_ID offers](protection.md) are rejected before client registration. Authenticated state protection, SSV negotiation and update are still missing.
 * With a nonpersistent reply cache, [Table 18](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16) requires EXCLUSIVE4_1 and, on a non-pNFS server, EXCLUSIVE4 as well.
 
 ### Optional operation refusals

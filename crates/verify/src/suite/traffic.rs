@@ -3,6 +3,7 @@ pub(super) mod courtesy;
 pub(super) mod limits;
 pub(super) mod nodes;
 pub(super) mod parameters;
+pub(super) mod protection;
 mod reclaim;
 pub(super) mod utf8;
 pub(super) use reclaim::check as reclamation;

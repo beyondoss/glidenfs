@@ -8,6 +8,7 @@ The independent [linux-nfs/pynfs client](https://github.com/linux-nfs/pynfs/tree
 | `--baseline` | 101 | Smoke plus 86 cases including client replacement, bounded channel limits, replay of RENAME, security info, locks, current stateids, anonymous I/O and share state | `compare-baseline` |
 | `--expanded` | 107 | Baseline plus six cases using a precreated directory and regular file for PUTFH, LOOKUPP, RENAME and VERIFY | `compare-expanded` |
 | `--extended` | 114 | Expanded plus LKPP1a, PUTFH1a, RNM2a and RNM3a on a symlink, COUR4 on compatible share reservations, DELEG9 on read delegation refusal during a conflicting write open and SEQ4 on implicit binding | `compare-extended` |
+| `--protection` | 1 | [EID50](protection.md) with AUTH_SYS, preserves upstream failure before SET_SSV | `compare-protection` |
 | `--lease` | 5 | Separate checks of expired locks, share reservations and unconfirmed client records | `compare-lease` |
 | `--courtesy COUR1` or `--courtesy COUR7` | 2, one per run | [Lock after two leases and conflicting OPEN after 1,000 clients](courtesy.md) | `compare-courtesy COUR1` or `compare-courtesy COUR7` |
 | `--reboot [REBT_ID]` | 11, one per run | OPEN reclaim across service restarts, duplicate and late recovery, capacity | `compare-reboot [REBT_ID]` |
@@ -67,6 +68,7 @@ To compare a candidate, pass a **trusted local executable** as the second argume
 bash verify/pynfs.sh "$src" "$CANDIDATE_BIN"
 bash verify/pynfs.sh --expanded "$src" "$CANDIDATE_BIN"
 bash verify/pynfs.sh --extended "$src" "$CANDIDATE_BIN"
+bash verify/pynfs.sh --protection "$src" "$CANDIDATE_BIN"
 bash verify/pynfs.sh --lease "$src" "$CANDIDATE_BIN"
 ```
 
@@ -418,6 +420,7 @@ target/debug/glidenfs-verify suite cases
 target/debug/glidenfs-verify suite baseline-cases
 target/debug/glidenfs-verify suite expanded-cases
 target/debug/glidenfs-verify suite extended-cases
+target/debug/glidenfs-verify suite protection-cases
 target/debug/glidenfs-verify suite lease-cases
 target/debug/glidenfs-verify suite courtesy-cases COUR1
 target/debug/glidenfs-verify suite courtesy-cases COUR7
@@ -436,14 +439,14 @@ target/debug/glidenfs-verify suite session-error-cases
 target/debug/glidenfs-verify suite session-limit-cases
 ```
 
-The expanded list appends `seeded` to the baseline groups `smoke` and `normal`. The extended list appends `extended`. The driver chooses execution order. The 114 extended, one cross-fs, 16 tree, three special, two special node, three UTF-8, three XDR, nine error, eight session setup and error, two session limit, five lease, two courtesy, two callback probe, two callback parameter, 11 reboot and one binding cases are disjoint. These 184 selections include one adapted CLI case and count all outcomes. **82 cases remain outside these profiles**. Of these, 18 target v4.2 and 64 need other fixtures, review or independent assertions. No excluded case earns a pass.
+The expanded list appends `seeded` to the baseline groups `smoke` and `normal`. The extended list appends `extended`. The driver chooses execution order. The 114 extended, one cross-fs, 16 tree, three special, two special node, three UTF-8, three XDR, nine error, eight session setup and error, two session limit, five lease, one protection, two courtesy, two callback probe, two callback parameter, 11 reboot and one binding cases are disjoint. These 185 selections include one adapted CLI case and count all outcomes. **81 cases remain outside these profiles**. Of these, 18 target v4.2 and 63 need other fixtures, review or independent assertions. No excluded case earns a pass.
 
 | Group | Count | Reason for exclusion |
 | --- | ---: | --- |
 | v4.2 | 18 | See the minor-version exclusions below. |
 | pNFS | 36 | [Case dispositions](conditional.md). EID1b runs with the session profile. Data servers, block, file or flex layouts and device discovery need a pNFS topology. FFLS1 reports via LAYOUTRETURN. |
 | delegation, callbacks | 13 + 1 | [Case dispositions](conditional.md). Grants, recalls and [CALLBACK1 lock notification](notify.md) need CB_COMPOUND. DELEG4 asks for no grant. DELEG9 checks for refusal during a conflicting write open. Both run. |
-| cross-principal, GSS | 11 + 1 | [Principal collisions](identity.md) need multiple identities. EID50 needs SSV. CSESS16 and CSESS16a run separately with placeholder handles. |
+| cross-principal | 11 | [Principal collisions](identity.md) need multiple identities. |
 | stress | 1 | FFLG2 needs a flex file layout grant. |
 | stub | 1 | DSESS9006 creates a session but never performs the [lock conflict](notify.md) its name describes. |
 

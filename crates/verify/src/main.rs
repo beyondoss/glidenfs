@@ -20,7 +20,7 @@ glidenfs-verify rpc [candidate-executable]
 glidenfs-verify mounted [candidate-executable]
 glidenfs-verify compare|exact <linux.wire> <candidate.wire> [iterations]
 glidenfs-verify suite <pin|registry|inventory|replay|cases|compare|PROFILE-cases|compare-PROFILE> ...
-    profiles: baseline, expanded, extended, tree, cross-fs, special, special-node(s), utf8, xdr, error(s), session-error(s), session-limit(s), lease, courtesy COUR1|COUR7, reboot, callback(s), callback-parameter(s), binding
+    profiles: baseline, expanded, extended, tree, cross-fs, protection, special, special-node(s), utf8, xdr, error(s), session-error(s), session-limit(s), lease, courtesy COUR1|COUR7, reboot, callback(s), callback-parameter(s), binding
 glidenfs-verify coverage
 
 control runs two disposable Linux servers. check additionally launches the

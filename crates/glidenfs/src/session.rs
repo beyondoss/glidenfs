@@ -314,6 +314,65 @@ impl Registry {
         })
     }
 }
+// RFC 8881 §18.35. Decode the complete union before deciding whether the
+// offer is usable. Counted lists borrow the RPC record and allocate nothing.
+enum StateProtection {
+    None,
+    Machine,
+    Ssv {
+        hashes: u32,
+        ciphers: u32,
+        window: u32,
+    },
+}
+
+impl StateProtection {
+    fn read(x: &mut Input<'_>) -> Result<Self> {
+        let how = match x.word()? {
+            0 => return Ok(Self::None),
+            mode @ (1 | 2) => mode,
+            _ => return Err(BAD_XDR),
+        };
+        for _ in 0..2 {
+            // spo_must_enforce and spo_must_allow are unbounded bitmap4s.
+            let words = usize::try_from(x.word()?).map_err(|_| BAD_XDR)?;
+            x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
+        }
+        if how == 1 {
+            return Ok(Self::Machine);
+        }
+        let mut algorithms = || -> Result<u32> {
+            let count = x.word()?;
+            for _ in 0..count {
+                x.opaque(usize::MAX)?;
+            }
+            Ok(count)
+        };
+        let hashes = algorithms()?;
+        let ciphers = algorithms()?;
+        let window = x.word()?;
+        x.word()?; // ssp_num_gss_handles may be zero
+        Ok(Self::Ssv {
+            hashes,
+            ciphers,
+            window,
+        })
+    }
+
+    fn validate(self, integrity: bool) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Ssv { hashes: 0, .. }
+            | Self::Ssv { ciphers: 0, .. }
+            | Self::Ssv { window: 0, .. } => Err(INVAL),
+            _ if !integrity => Err(INVAL),
+            // Authenticated state protection still needs negotiation and
+            // enforcement. Do not silently downgrade a protected offer.
+            Self::Machine | Self::Ssv { .. } => Err(Status(10004)),
+        }
+    }
+}
+
 impl Sessions {
     pub(crate) fn set_owner(&mut self, owner: [u8; 18]) {
         self.owner = owner;
@@ -340,21 +399,23 @@ impl Sessions {
     pub fn exchange(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         let verifier = x.quad()?;
         let owner = x.opaque(1024)?;
-        if owner.is_empty() {
-            return Err(Status(22));
-        }
         let flags = x.word()?;
-        if flags & !(UPDATE | 0x0007_0103) != 0 {
+        let protection = StateProtection::read(x)?;
+        let valid_impl = if x.boolean()? {
+            let domain = x.opaque(usize::MAX)?;
+            let name = x.opaque(usize::MAX)?;
+            x.quad()?;
+            x.word()? < 1_000_000_000
+                && std::str::from_utf8(domain).is_ok()
+                && std::str::from_utf8(name).is_ok()
+        } else {
+            true
+        };
+        budget.check_end(x)?;
+        if owner.is_empty() || flags & !(UPDATE | 0x0007_0103) != 0 || !valid_impl {
             return Err(INVAL);
         }
-        if x.word()? != 0 {
-            return Err(Status(10004));
-        }
-        if x.boolean()? {
-            x.opaque(1024)?;
-            x.opaque(1024)?;
-            x.take(12)?;
-        }
+        protection.validate(self.protected())?;
         // clientid, sequence, flags, SP4_NONE, owner, scope, no impl ID.
         budget.check(
             x,
