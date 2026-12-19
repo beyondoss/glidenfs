@@ -84,6 +84,14 @@ class Evidence(unittest.TestCase):
             for name in ("reader.wire", "writer.wire", "stdout", "manifest"):
                 path = f"{folder}/{name}"
                 files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "missing COMMIT control"):
+            ev.commit_links(report, data, files)
+        result["controls"] += ["saved pair", "saved range", "saved verifier", "current GETFH",
+                               "saved GETFH", "restored GETFH", "saved directory"]
+        with self.assertRaisesRegex(ValueError, "COMMIT observations"):
+            ev.commit_links(report, data, files)
+        for name in result["levels"]:
+            result["checks"][name] = [1] * 68
         for case in required:
             for status in (None, "IGNORED", "TIMEOUT", "FAILED"):
                 tests = data["tests"].copy()

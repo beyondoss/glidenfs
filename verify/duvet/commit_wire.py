@@ -4,6 +4,7 @@ Only the fixture RPC envelopes and the framing are local to this reader.
 Other windows deliberately contain malformed NFS requests.
 """
 from hashlib import sha256
+from itertools import permutations
 import json
 import re
 from pathlib import Path
@@ -63,7 +64,7 @@ WRITES = [(0, 0x45), (1048576 - 4096, 0xab), (1048576 - 4096, 0)]
 
 
 def positions(stream):
-    # Identify the three request forms before decoding. The separate
+    # Identify candidate request forms before decoding. The separate
     # whole-file COMMIT with no GETFH is outside the measured window.
     typed, main = [], []
     for i, (q, _) in enumerate(stream):
@@ -77,7 +78,13 @@ def positions(stream):
             pos = 124 + ((size + 3) & ~3)
         elif head == words(24):
             pos = 120
-        if q[pos:pos+16] == words(9, 1, 2, 5):
+        if q[pos:pos+8] == words(32, 22):
+            # SAVEFH, PUTFH and optionally RESTOREFH before COMMIT.
+            size = int.from_bytes(q[pos+8:pos+12], "big")
+            pos += 12 + ((size + 3) & ~3)
+            if q[pos:pos+4] == words(5) or q[pos:pos+8] == words(31, 5):
+                main.append(i)
+        elif q[pos:pos+16] == words(9, 1, 2, 5):
             typed.append(i)
         elif q[pos:pos+4] == words(5) and (n == 4 or head == words(5) or len(q) < pos + 16):
             main.append(i)
@@ -86,12 +93,12 @@ def positions(stream):
 
 def window(stream, writer):
     typed, main = positions(stream)
-    require(len(typed) == (6 if writer else 0) and len(main) == (26 if writer else 12),
+    require(len(typed) == (6 if writer else 0) and len(main) == (50 if writer else 12),
             "COMMIT roster")
     start = main[0] - int(writer)
     require(start > 0, "missing setup")
     # Writer interleaves three WRITE, COMMIT, retry, READ groups.
-    indices = [1, 2, 5, 6, 9, 10, *range(12, 32)] if writer else range(12)
+    indices = [1, 2, 5, 6, 9, 10, *range(12, 56)] if writer else range(12)
     require(main == [start + i for i in indices], "COMMIT order")
     require(all(0 < i == j - 1 < start - 1 for i, j in zip(typed[::2], typed[1::2])),
             "typed request order")
@@ -363,6 +370,35 @@ def invalid_writes(probes, sid, seq, candidate, file, state):
         require(snapshot(index+2, seq) == before, "invalid WRITE metadata")
 
 
+def saved_commits(call, file, item, directory, verifier):
+    # §§16.2.3.1.1 and 18.3.3. A directory distinguishes target selection
+    # by status. GETFH witnesses the current and restored handles on success.
+    for restore in (False, True):
+        for saved, current in permutations((file, item, directory), 2):
+            target = saved if restore else current
+            status = 21 if target == directory else 0
+            ops = [53, 22, 32, 22]
+            if restore:
+                ops.append(31)
+            index = len(ops)
+            ops.extend([5, 10])
+            if not restore and not status:
+                ops.extend([31, 10])
+            original = None
+            for _ in range(2):
+                args, res, original = call(ops, status, original)
+                require(args[1].opputfh.object == saved and args[3].opputfh.object == current,
+                        "saved pair")
+                arg = args[index].opcommit
+                require(arg.offset == arg.count == 0, "saved range")
+                if not status:
+                    require(res[index].opcommit.resok4.writeverf == verifier, "saved verifier")
+                    require(res[index+1].opgetfh.resok4.object == target,
+                            "restored GETFH" if restore else "current GETFH")
+                    if not restore:
+                        require(res[-1].opgetfh.resok4.object == saved, "saved GETFH")
+
+
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
@@ -460,15 +496,18 @@ def check(streams, candidate):
             commit(None, (0, 0), 10020)
             commit(directory, (0, 0), 21)
             commit(b"", (0, 0), 21)
+            saved_commits(call, file, item, directory, verifier)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
     return flags, levels
 
 
 def controls(streams):
-    # Mutate the first candidate successes and the last failure in memory.
+    # Mutate candidate requests and replies in memory.
     writer, observer = streams
     typed, _, start = window(writer, True)
+    # The final GETFH returns a variable-length, XDR-padded handle.
+    saved = decode(writer[start+32])[1].resarray[-1].opgetfh.resok4.object
     for reason, index, byte in [
         ("verifier", 1, 96), ("GETFH", 1, 116), ("SEQUENCE identity", 1, 44),
         ("callback flags", 2, 79), ("operation results", 30, 27),
@@ -478,6 +517,9 @@ def controls(streams):
         ("empty WRITE metadata", -21, 114), ("single-byte WRITE data", -15, -1),
         ("WRITE stability", -12, None),
         ("invalid WRITE roster", -8, None), ("invalid WRITE status", -4, None),
+        ("saved pair", 32, 124), ("saved range", 32, -13), ("saved verifier", 32, 112),
+        ("current GETFH", 32, 132), ("saved GETFH", 32, -((len(saved) + 3) & ~3)),
+        ("restored GETFH", 44, 140), ("saved directory", 52, None),
     ]:
         bad = writer.copy()
         pos = start + index
@@ -491,6 +533,9 @@ def controls(streams):
         elif reason == "invalid WRITE status":
             # Reproduce GlideNFS's original INVAL in both status fields.
             bad[pos] = request, reply[:24] + words(22) + reply[28:-4] + words(22)
+        elif reason == "saved directory":
+            # Replace ISDIR with NOTDIR in both the compound and COMMIT results.
+            bad[pos] = request, reply[:24] + words(20) + reply[28:-4] + words(20)
         elif reason == "short COMMIT":
             bad[pos] = request[:-4], reply
         elif reason == "error payload":
@@ -501,13 +546,14 @@ def controls(streams):
             xid = writer[pos-1][0][:4]
             bad[pos] = xid + request[4:], xid + reply[4:]
         else:
-            changed = bytearray(reply)
+            edit_call = reason in ("saved pair", "saved range")
+            changed = bytearray(request if edit_call else reply)
             changed[byte] ^= 1
-            bad[pos] = request, bytes(changed)
+            bad[pos] = (bytes(changed), reply) if edit_call else (request, bytes(changed))
         try:
             check([bad, observer], True)
         except ValueError as error:
-            expected = {"boundary": "range or status",
+            expected = {"boundary": "range or status", "saved directory": "operation results",
                         "invalid WRITE status": "operation results"}.get(reason, reason)
             require(str(error) == expected, f"unexpected control failure for {reason}")
             yield reason

@@ -136,6 +136,63 @@ impl Trace<'_> {
         )
     }
 
+    // RFC 8881 §§16.2.3.1.1, 18.3, 18.27 and 18.28. A directory in
+    // either position makes selection of the wrong handle observable.
+    fn saved_commit(
+        &mut self,
+        saved: &[u8],
+        current: &[u8],
+        dir: &[u8],
+        restore_first: bool,
+        verifier: u64,
+    ) -> Result<()> {
+        let target = if restore_first { saved } else { current };
+        let status = if target == dir { 21 } else { 0 };
+        // Always request GETFH after COMMIT. An error must suppress it.
+        let restore_after = !restore_first && status == 0;
+        let count = 6 + u32::from(restore_first) + 2 * u32::from(restore_after);
+        let mut req = self.sequence("COMMIT with saved handle", count, true)?;
+        req.args.putfh(saved)?;
+        req.args.words(&[32]);
+        req.args.putfh(current)?;
+        if restore_first {
+            req.args.words(&[31]);
+        }
+        req.args.words(&[5, 0, 0, 0, 10]);
+        if restore_after {
+            req.args.words(&[31, 10]);
+        }
+
+        let completed = count - u32::from(status != 0);
+        let reply = self.exchange(&mut req, false)?;
+        let body = self.response(&reply, &req, status, completed)?;
+        let mut res = Xdr(body);
+        res.op(22)?;
+        res.op(32)?;
+        res.op(22)?;
+        if restore_first {
+            res.op(31)?;
+        }
+        res.expect("COMMIT", 5)?;
+        res.expect("COMMIT status", status)?;
+        if status == 0 {
+            ensure(res.quad()? == verifier, "COMMIT verifier changed")?;
+            if restore_after {
+                res.op(10)?;
+                ensure(res.opaque(128)? == current, "COMMIT changed current handle")?;
+                res.op(31)?;
+            }
+            self.handle(res, Some(saved))?;
+        } else {
+            res.end()?;
+        }
+        let retry = self.exchange(&mut req, true)?;
+        ensure(
+            self.response(&retry, &req, status, completed)? == body,
+            "saved-handle COMMIT changed on retry",
+        )
+    }
+
     fn reject_write_stability(&mut self, file: &Open, stable: u32) -> Result<()> {
         let mut req = self.sequence(&format!("WRITE invalid stable_how4={stable}"), 4, true)?;
         req.args.putfh(&file.handle)?;
@@ -244,6 +301,27 @@ impl Trace<'_> {
         self.reject_commit(Target::Missing)?;
         self.reject_commit(Target::Directory(dir))?;
         self.reject_commit(Target::Root)?;
+        let data = file.handle.as_slice();
+        ensure(
+            data != item && data != dir && item != dir,
+            "aliased COMMIT handles",
+        )?;
+        ensure(
+            self.limits.ops >= 8,
+            "insufficient operations for saved COMMIT",
+        )?;
+        let handles = [data, item, dir];
+        for restore_first in [false, true] {
+            for saved in handles {
+                for current in handles {
+                    if saved != current {
+                        self.saved_commit(saved, current, dir, restore_first, verifier)?;
+                    }
+                }
+            }
+        }
+        writeln!(log, "COMMIT with six distinct ordered handle pairs, before and after RESTOREFH, replay matched")
+            .map_err(|e| e.to_string())?;
         writeln!(
             log,
             "COMMIT boundary ranges, short arguments 10036, missing FH 10020, directory and root 21, replay matched"

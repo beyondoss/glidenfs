@@ -705,7 +705,7 @@ and [wire observations](results.md#commit-wire-profile-at-f61f130) with the sepa
 | 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
 | 21544–48 | Server. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
-| 21561 | Server, paired. Preserve the current FH on success, witnessed by GETFH. |
+| 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |
 | 21565–74 | Server. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Exercise delayed storage errors. |
 | 21576–79 | Server. Support range flush as above. Client buffer reclamation explains its use. |
 | 21581–90 | Server. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |

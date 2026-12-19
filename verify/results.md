@@ -6,6 +6,22 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Saved filehandles after abe29ce
+
+The [twelve cases](methodology.md#commit-with-a-saved-filehandle)
+ran through the paired live ext4 operations test (`f27f7af779c47747`)
+and standalone conformance command (`9f3f7212d2db599f`). Each peer
+returned eight successes and four ISDIR errors, each with matching
+retries. Independent pynfs decoding rejected all seven new changes
+and each of the 34 original/retry pair omissions. The [callback flag
+difference](protocol.md#callback-flags-on-commit-retries) remains.
+
+These focused runs used the debug verifier and the previous release
+server. A separate standalone attempt (`08077a6fc333a322`) failed at
+pair 58 reading candidate file timestamps with OS error 11, before the
+new cases. Keep it incomplete. A successful rerun does not explain it.
+Use the complete build profile for evidence.
+
 ## Hegel reply limits after b5ec4ba
 
 The [focused property](methodology.md#commit-reply-limits) passed a

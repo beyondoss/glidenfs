@@ -80,6 +80,22 @@ generated histories do not exhaust all inputs. Use Stateright for batch
 ordering and real storage cuts for persistence. Neither a correct read
 nor a reported stability level establishes which bytes reached storage.
 
+### COMMIT with a saved filehandle
+
+Enumerate all six ordered pairs of distinct handles from the two regular
+files and their directory. Save the first, select the second, and try
+COMMIT both before and after RESTOREFH. Include GETFH after COMMIT.
+On a direct success, also restore and read the saved handle. Replay
+every request with a new XID. Require eight successes with the WRITE
+verifier and four ISDIR results ending at COMMIT on each peer.
+
+The [independent decoder](duvet/commit_wire.py) binds both PUTFHs to
+the setup handles. Compare selection, ranges, error arms, result count,
+current handle and restored handle against the entire matrix. Directory
+cases distinguish the two targets by status. Two regular files could
+both return success even if the wrong inode was synced. Keep that
+storage question separate from handle preservation.
+
 ### COMMIT reply limits
 
 Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for interacting
