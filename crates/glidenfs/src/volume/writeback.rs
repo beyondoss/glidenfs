@@ -121,7 +121,7 @@ enum Target {
 
 enum Commit {
     Covered,
-    Empty,
+    Empty(File),
     Flush(Witness),
 }
 
@@ -165,6 +165,10 @@ impl Node {
         let serial = lock(&self.sync)?;
         let mut pending = lock(&self.pending)?;
         export.ready()?;
+        // COMMIT has no open stateid. A retained error cursor or a
+        // completed flush cannot authorize a fresh request. Check before
+        // detaching anything so a denial leaves pending errors observable.
+        let access = reopen(self, 2)?;
         let covered = match target {
             Target::Waiting(seen) => seen != pending.taken,
             Target::InFlight => true,
@@ -172,10 +176,6 @@ impl Node {
         };
         let batch = if covered {
             // Another whole-file sync covered the writes we observed.
-            // Preserve the access check when no witness was available.
-            if pending.is_empty() || target == Target::InFlight {
-                reopen(self, 2)?;
-            }
             Commit::Covered
         } else if !pending.is_empty() {
             pending.flushing = Some(self.change()?);
@@ -184,7 +184,7 @@ impl Node {
             pending.taken = pending.taken.wrapping_add(1);
             Commit::Flush(witness)
         } else {
-            Commit::Empty
+            Commit::Empty(access)
         };
         Ok((serial, batch))
     }
@@ -199,7 +199,7 @@ impl Node {
         let (_serial, batch) = self.begin_commit(export, target)?;
         match batch {
             Commit::Covered => export.ready(),
-            Commit::Empty => export.sync(&reopen(self, 2)?),
+            Commit::Empty(file) => export.sync(&file),
             Commit::Flush(witness) => self.sync_batch(export, witness),
         }
     }

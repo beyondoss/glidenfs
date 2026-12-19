@@ -10,11 +10,9 @@ rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has four paired source
-blocks. Recheck the [current profile](duvet/README.md#recording-a-build)
-for both peers and keep any failure open.
-Resolve the [permission difference](#commit-error-review) on mode 0400
-with separate owner and non-owner cases, both clean and after an
-unstable WRITE. Check data and the write verifier after revocation.
+blocks. Promote the [permission probes](results.md#commit-permission-probes)
+to a paired guest test with independent readback and rebuild the evidence.
+Keep the [owner policy difference](#commit-permissions) visible.
 Add independent range crash cuts that change file size and metadata.
 Keep missing replies and trace failures visible. The pilot stays open
 through verification of batch selection, loss and replay and independent review.
@@ -717,6 +715,25 @@ Test it with count 1 and count 0. Test maximum count at offset zero.
 All ones for both fields is a separate robustness observation outside
 that offset domain. Its success on these peers sets no general requirement.
 
+#### COMMIT permissions
+
+COMMIT has no open stateid. [§15.1.6.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.6.1)
+and table 12 allow ACCESS. [§6.3.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-6.3.1.1)
+describes owner override as an implementation choice. The Linux fixture
+accepts the owner's COMMIT at mode 0400. GlideNFS requires current write
+access for every fresh COMMIT under the service's effective identity.
+The permission check occurs at reopen. An external chmod can race after it.
+An existing OPEN or another client's pending write cannot grant that right.
+A cached retry returns the prior result.
+
+This policy can cause a client to see an access error on fsync or close
+after revocation, even when SETATTR already drained the writes. External
+chmod can leave the pending descriptor live until authorized sync or drain.
+[The regression](../crates/glidenfs/src/volume/writeback/tests.rs) forces
+a sync error on that descriptor and checks that denial preserves the error.
+This adds a transient open on the dirty path. Its cost is unmeasured.
+The single-identity fixture does not demonstrate cross-principal enforcement.
+
 #### COMMIT error review
 
 [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
@@ -726,7 +743,7 @@ A failure at SEQUENCE or PUTFH cannot cover a COMMIT error arm.
 
 | Group | Statuses and remaining work |
 | --- | --- |
-| Target | NOFILEHANDLE, ISDIR, SYMLINK and WRONG_TYPE have paired checks. Resolve ACCESS, including an access change after WRITE. |
+| Target | NOFILEHANDLE, ISDIR, SYMLINK and WRONG_TYPE have paired checks. Check ACCESS after WRITE, including a new call when the first flush has completed. |
 | Handle lifetime | Compare STALE and FHEXPIRED against the advertised FH4_VOLATILE_ANY. Check before and after unlink and restart. MOVED depends on an absent or relocated filesystem. Verify the fixture's location behavior. |
 | Decode and session | The paired BADXDR check exercises the operation arm. Check OP_NOT_IN_SESSION, DEADSESSION and RETRY_UNCACHED_REP with the right failing opcode, sequence ID and replay behavior. |
 | Negotiated limits | Exercise REQ_TOO_BIG, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE and TOO_MANY_OPS. Check the budget before the sync. |

@@ -387,8 +387,14 @@ it only after acquiring the sync lock and checking for errors keeps a
 later write with its own batch. If the flush had already started, an
 observer may share it only if the inode generation still matches the
 start of the flush and no newer batch exists at observation time.
-The observer waits for the sync lock, checks the export and reopens
-the file to confirm access. Stable requests get FILE_SYNC.
+Every fresh COMMIT checks the export and reopens the pinned file for
+writing while holding the sync and pending locks. This checks current
+OS access before consuming a batch, even when sharing a completed sync.
+A clean sync uses that descriptor. A dirty sync keeps the original
+error cursor. A denial leaves the batch intact. Replay can return the
+original cached result. See [permission changes](verify/protocol.md#commit-permissions).
+
+Stable requests get FILE_SYNC.
 A positive short write reports its actual byte count.
 
 A process can retain 1,024 such descriptors, at most 128 per export.

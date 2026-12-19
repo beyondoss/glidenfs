@@ -267,6 +267,36 @@ fn metadata_change_prevents_sharing_an_older_sync() -> Result<()> {
 }
 
 #[test]
+fn revoked_commit_keeps_the_writeback_error_for_an_authorized_flush() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fixture(|volume, node, path| {
+        let export = &volume.writeback;
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        let queued = node.commit_target()?;
+        commit(volume, node)?;
+        assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
+        let target = node.commit_target()?;
+        // Only this descriptor fails fsync. Reopening it would lose the error.
+        lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
+        // External chmod skips the NFS SETATTR drain barrier.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
+        assert_eq!(commit(volume, node), Err(Status(13)));
+        // The older batch cannot confer access to an overtaken request.
+        assert_eq!(node.flush_commit(export, queued), Err(Status(13)));
+        assert_eq!(node.commit_target()?, target);
+        assert_eq!(lock(&node.pending)?.flushing, None);
+        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 1);
+        export.ready()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(commit(volume, node), Err(IO));
+        assert_eq!(export.ready(), Err(IO));
+        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+        Ok(())
+    })
+}
+
+#[test]
 fn queued_commit_never_consumes_a_later_batch() -> Result<()> {
     fixture(|volume, node, path| {
         assert_eq!(write(volume, node, 0, b"previous")?, 0);

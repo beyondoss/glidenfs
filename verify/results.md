@@ -1,5 +1,42 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## COMMIT wire profile at f61f130
+
+**Open.** [Reproduce the profile](duvet/README.md#recording-a-build).
+The server below predates the permission fix.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `ae38e5fb47002b0c9251e2652d02b8c42d0f6216710c00236057f9d799b59aac` |
+| Server | `c8fb28415d0edc9d86838f9f0099df908cfda3a37871a6d6ddf666e62c824d3b` |
+| Verifier | `9f0daefdd38c88de5d869a14f5bad6eb1d2505ed35157a4b8d706b0062aa5bf8` |
+| Private `evidence-h3xxe3b2/results.json` | `22a189e7c04ca5c9a9cc31365678b6cf8fa68d20f50c0c726f95edcc9db4efa7` |
+
+The profile recorded 270 passes, 23 ignored, 25 Verus functions verified
+and 114 of 114 selected upstream cases passing per peer. Both Stateright
+checks passed. The independent decoder reproduced the same JSON from
+176 COMMIT exchanges in eight streams. All eleven mutations and 22
+omissions failed as expected, including an error with a trailing verifier.
+Removing each of eight inputs independently or changing the selected
+server invalidated the evidence. Linux cleared the callback flag on all
+44 retries. Four §18.3 rows have wire observations. Strict audit reported
+1,201 unpaired rows. The broader pilot remains open.
+
+### COMMIT permission probes
+
+A temporary paired ext4 test used the server above. After UNSTABLE WRITE,
+an external chmod to 0400 let the first GlideNFS COMMIT use the retained
+descriptor. The next fresh call returned ACCESS. Linux granted both to the
+owner and denied both to a non-owner. An independent pynfs read confirmed
+the outcomes in both streams. Earlier attempts stopped at a wrong offset
+in the exploratory reader. The successful repeat retained both captures.
+
+After the [access change](protocol.md#commit-permissions), a debug rerun
+denied both fresh COMMITs on GlideNFS, with matching retries. Linux kept
+its owner override. All 15 writeback tests passed. The denied-flush
+regression failed before the fix with IO in place of ACCESS. These
+exploratory runs have no automatic evidence attachment.
+
 ## Hegel and the evidence runner
 
 The Hegel merge `da69399` invalidated the earlier source attachment.
