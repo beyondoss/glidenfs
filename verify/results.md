@@ -44,6 +44,25 @@ to repeat an upstream syntax warning during the captured runs. Restoring
 the pinned runner's normal cache behavior passed the original comparison
 without changing the diagnostic rules.
 
+## COMMIT capture review
+
+Rechecked the [recorded build](#build-evidence) using the pinned pynfs
+`FancyNFS4Unpacker`. In each `check/{linux,repeat,candidate}/rpc.wire`,
+decode the length-prefixed request and reply pairs, match transaction IDs
+and inspect COMMIT arguments and successful WRITE and COMMIT results.
+For this fixture, COMPOUND starts at byte 68 in a request and 24 in a
+reply. Check consumption of both XDR bodies and compare the preceding
+PUTFH to the last written handle.
+
+Each trace contained 87 pairs, four UNSTABLE4 and 16 FILE_SYNC4 WRITE
+successes and four whole-file COMMIT successes. All used one verifier per
+trace. The four FILE_SYNC4 replies in the candidate's separate
+`live_ext4_shares-capture/candidate/holder.wire` used another verifier.
+Two samples cannot establish uniqueness. The checks exclude malformed
+conformance traffic. They give no credit for nonzero ranges, filehandle
+retention after COMMIT, failure handling or crash persistence.
+See the [open obligations](protocol.md#commit-obligations).
+
 ## Automatic verification worklist
 
 On tree `cd3e2eb409ad132cfd0eee4b883ebbc8581a9b77` before documentation,

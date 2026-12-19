@@ -9,8 +9,10 @@ The baseline at [7f60750](results.md#build-evidence) has 1,195 extracted
 rows, 1,191 without both links and four with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Review the seven required definitions with no extracted
-rows, starting with COMMIT (§18.3). Reconcile the five repeated spans
+**Resume here.** [COMMIT](#commit-obligations) needs a paired nonzero
+range followed by GETFH. After COMMIT, review the other six required
+definitions without extracted rows, starting with FREE_STATEID (§18.38).
+Reconcile the five repeated spans
 and 57 unmatched keyword occurrences. Work through the remaining sections
 in protocol order, including the updates, XDR, errata and unkeyed rules.
 Use the [operation inventory](operations.tsv) and [independent checks](#partial-paths-and-independent-acceptance-tests)
@@ -653,6 +655,28 @@ also moves a write and a hard link across the sync boundary. A waiting
 caller may rely on a completed batch only if it covers the observed
 changes. The test checks which batch was used. The disk cuts check
 the recovered bytes with the GlideFS cache disk retained.
+
+### COMMIT obligations
+
+[§18.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3)
+yielded no keyword rows. [Files::commit](../crates/glidenfs/src/volume/writeback.rs)
+consumes the 64-bit offset and 32-bit count and requests whole-file sync.
+[Trace::commit](../crates/verify/src/wire.rs) sends zero for both fields
+and ends the compound at COMMIT. The [capture review](results.md#commit-capture-review)
+establishes only that shape.
+
+| Source | Required behavior | Open independent check |
+| --- | --- | --- |
+| §§18.3.1–3 and [XDR](https://www.rfc-editor.org/rfc/rfc5662.html#section-2) | Use the current file, return a verifier only on success and leave the filehandle unchanged on success. | Follow COMMIT with GETFH. Compare to the supplied handle. On error check the result arm and stopped compound. |
+| §§18.3.3–4 | Flush the requested range or from offset through EOF for count zero. A clean file can succeed. | Exercise both with nonzero offsets, repeat after sync and use a separate file as a control. Do not require unrelated dirty bytes to stay dirty. |
+| §18.3.4 | Persist associated metadata before replying, including for a range. | Cut persistent GlideFS after success, recover and compare the bytes, size and metadata. Repeat under a racing WRITE and a delayed storage error. |
+| §18.3.3 and §18.32.3 byte 1270984 | Keep one verifier during the instance. Change it across instances and whenever uncommitted data may have been lost. | Compare WRITE and COMMIT across independent clients. Exercise restart and non-restart loss. Check that a fenced export never acknowledges fresh data under the old verifier. |
+
+Byte 1271128 in [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
+assigns recovery of unstable writes after a changed verifier to the **client**.
+Use the Linux resend as a witness. The server's verifier obligations above
+remain open. Review the stability matrix separately, including DATA_SYNC4,
+and keep pNFS routing conditional on the negotiated role.
 
 ## Partial restart recovery
 
