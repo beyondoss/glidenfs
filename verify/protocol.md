@@ -13,7 +13,7 @@ are source rows. Several can describe one rule, and one can describe many.
 blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
 [four storage cuts](linux/persistent.md#commit-range-recovery).
-Next, resolve invalid WRITE stability values and check Table 20.
+Next, check the valid WRITE combinations from Table 20.
 Then exercise lost COMMIT replies on another connection in the same session.
 Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Formal coverage of selection remains open. The pilot stays open
@@ -716,6 +716,24 @@ The largest regular-file offset is 2⁶⁴ − 2 under
 Test it with count 1 and count 0. Test maximum count at offset zero.
 All ones for both fields is a separate robustness observation outside
 that offset domain. Its success on these peers sets no general requirement.
+
+#### WRITE inputs to COMMIT
+
+[§18.32.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.1)
+defines three values of stable_how4. [§15.1.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.1.1)
+covers invalid enumerations. With a valid OPEN and filehandle, both
+fixtures report BADXDR for values 3 and 0xffffffff. A server that
+pre-parses may reject the RPC. Check the failing opcode and absence
+of a GETFH result, then compare bytes, change, size, fileid, maxfilesize,
+mode and time_modify. The independent reader decodes this discriminator
+as a signed XDR integer only in these two negative cases.
+
+Still check all nine requested and returned stability combinations against
+[Table 20](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3),
+including whether returned durability is supported by recovery evidence.
+Keep [reported erratum 6308](https://www.rfc-editor.org/errata/eid6308)
+separate from verified corrections. Include a zero-length write, short
+writes, fallback when descriptor permits run out and overlapping ranges.
 
 #### COMMIT permissions
 

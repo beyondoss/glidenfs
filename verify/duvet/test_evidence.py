@@ -61,7 +61,7 @@ class Evidence(unittest.TestCase):
         # Older profiles have only range, missing-handle and directory cases.
         with self.assertRaisesRegex(ValueError, "COMMIT"):
             ev.commit_links(report, data, files)
-        result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "missing COMMIT pairs"]
+        result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs"]
         for name in result["checks"]:
             result["checks"][name] = [1] * 44
         with self.assertRaisesRegex(ValueError, "COMMIT"):

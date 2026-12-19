@@ -126,6 +126,32 @@ impl Trace<'_> {
         )
     }
 
+    fn reject_write_stability(&mut self, file: &Open, stable: u32) -> Result<()> {
+        let mut req = self.sequence(&format!("WRITE invalid stable_how4={stable}"), 4, true)?;
+        req.args.putfh(&file.handle)?;
+        req.args.words(&[38]);
+        req.args.0.extend_from_slice(&file.state);
+        req.args.quad(0);
+        req.args.words(&[stable]);
+        req.args.opaque(&[0x61; BLOCK])?;
+        req.args.words(&[10]);
+        // RFC 8881 §15.1.1.1 permits RPC rejection by a pre-parsing server.
+        // Both fixtures report BADXDR at WRITE and stop before GETFH.
+        let reply = self.exchange(&mut req, false)?;
+        let body = self.response(&reply, &req, 10036, 3)?;
+        let mut result = Xdr(body);
+        result.op(22)?;
+        result.expect("WRITE", 38)?;
+        result.expect("WRITE BADXDR", 10036)?;
+        result.end()?;
+        // Deliberate duplicate after a reply, a robustness probe only.
+        let retry = self.exchange(&mut req, true)?;
+        ensure(
+            self.response(&retry, &req, 10036, 3)? == body,
+            "WRITE error changed on duplicate",
+        )
+    }
+
     pub(super) fn commit_cases(
         &mut self,
         observer: &mut Trace<'_>,
@@ -134,6 +160,18 @@ impl Trace<'_> {
         file: &Open,
         log: &mut impl Write,
     ) -> Result<()> {
+        self.read(file, 0, BLOCK, None)?;
+        let before = self.size_attrs(&file.handle)?;
+        for stable in [3, u32::MAX] {
+            self.reject_write_stability(file, stable)?;
+            self.read(file, 0, BLOCK, None)?;
+            ensure(
+                self.size_attrs(&file.handle)? == before,
+                "invalid WRITE changed file attributes",
+            )?;
+            writeln!(log, "WRITE stable_how4={stable} BADXDR, robustness duplicate, bytes and attributes unchanged")
+                .map_err(|e| e.to_string())?;
+        }
         // Dirty a byte in each requested range before committing it.
         // A valid implementation may also flush bytes outside that range.
         for (start, byte, offset, count) in [

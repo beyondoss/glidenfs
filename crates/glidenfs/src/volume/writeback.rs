@@ -282,7 +282,8 @@ impl Files<'_> {
         let offset = x.quad()?;
         let requested = x.word()?;
         if requested > 2 {
-            return Err(INVAL);
+            // stable_how4 is an XDR enum (RFC 8881 §§15.1.1.1, 18.32.1).
+            return Err(BAD_XDR);
         }
         let bytes = x.opaque(65536)?;
         budget.check(x, 16)?;

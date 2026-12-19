@@ -37,12 +37,16 @@ def pairs(raw):
         yield call, reply
 
 
-def decode(pair):
+def decode(pair, *, invalid_write=False):
     from xdrdef.nfs4_pack import NFS4Unpacker, XDRError
     call, reply = pair
     require(call[4:32] == words(0, 2, 100003, 4, 1, 1, 28) and call[60:68] == words(0, 0)
             and reply[4:24] == words(1, 0, 0, 0, 0), "RPC envelope")
     x, y = NFS4Unpacker(call[68:]), NFS4Unpacker(reply[24:])
+    if invalid_write:
+        # Relax just the signed stable_how4 discriminator. Require its
+        # exact out-of-domain value below, with all other XDR checks on.
+        x.unpack_stable_how4 = x.unpack_int
     req, res = x.unpack_COMPOUND4args(), y.unpack_COMPOUND4res()
     x.done()
     try:
@@ -93,8 +97,12 @@ def window(stream, writer):
     return typed[::2], stream[start:main[-1]+1], start
 
 
+def stateid(value):
+    return value.seqid, value.other
+
+
 def setup(stream, session, writer, candidate):
-    client = None
+    client = state = None
     roles = {}
     handles = {}
     # Decode only successful exchanges, grants and lookup/open shapes used
@@ -133,15 +141,17 @@ def setup(stream, session, writer, candidate):
         require([a.argop for a in args] == [r.resop for r in res.resarray]
                 and res.resarray[0].opsequence.sr_resok4.sr_sessionid == session, "grant result")
         handles[name] = res.resarray[3].opgetfh.resok4.object
+        if name == b"data" and args[2].argop == 18 and args[2].opopen.share_access == 3:
+            state = stateid(res.resarray[2].opopen.resok4.stateid)
     require(client is not None, "missing session grant")
     if writer:
         require(len(set(handles.values())) == 4 and all(handles.values()), "missing handles")
-    return client, handles
+    return client, handles, state
 
 
 def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None):
     if short is None:
-        args, result = decode(pair)
+        args, result = decode(pair, invalid_write=status == 10036 and 38 in ops)
     else:
         # Require exact original bytes including the end of the RPC.
         # Complete only a scratch copy for the generated XDR reader.
@@ -183,7 +193,7 @@ def check_access(directory, reader, writer, candidate):
         ident = decode(stream[0])[0][0].opexchange_id.eia_clientowner
         require(ident.co_ownerid == f"bench-{owner}-0".encode(), "access client")
         sid = decode(stream[2])[0][0].opsequence.sa_sessionid
-        client, handles = setup(stream[:7], sid, stream is reader, candidate)
+        client, handles, _ = setup(stream[:7], sid, stream is reader, candidate)
         sessions.add(sid)
         clients.add(client)
         if stream is reader:
@@ -227,9 +237,6 @@ def check_access(directory, reader, writer, candidate):
     index, seq, verifier = 5, 4, None
     owner_status = 13 if candidate else 0
     rows = []
-
-    def stateid(value):
-        return value.seqid, value.other
 
     def next_call(ops, status=0, repeat=False):
         nonlocal index, seq
@@ -279,6 +286,46 @@ def check_access(directory, reader, writer, candidate):
     return flags
 
 
+def invalid_writes(probes, sid, seq, candidate, file, state):
+    # READ and GETATTR before the probes and after each duplicate pair.
+    # Each duplicate is a robustness check, not a simulated lost reply.
+    require(state is not None, "missing read-write OPEN")
+    require(len(probes) == 10, "invalid WRITE roster")
+    for i, stable in [(2, 3), (6, 2**32-1)]:
+        suffix = words(stable, 4096) + b"a" * 4096 + words(10)
+        require(probes[i][0].endswith(suffix), "invalid WRITE roster")
+    # Ten exchanges consume eight sequence IDs on slot zero.
+    seq -= 8
+
+    def snapshot(index, seq):
+        args, res = checked(probes[index], [53, 22, 25], sid, seq, candidate, [])
+        r, data = args[2].opread, res[2].opread.resok4
+        require(args[1].opputfh.object == file and stateid(r.stateid) == state
+                and r.offset == 0 and r.count == 4096 and not data.eof
+                and data.data == bytes(4096), "invalid WRITE bytes")
+        args, res = checked(probes[index+1], [53, 22, 9, 10], sid, seq+1, candidate, [])
+        attrs = res[2].opgetattr.resok4.obj_attributes
+        # change, size, fileid, maxfilesize, mode and time_modify.
+        mask = [24 | (1 << 20) | (1 << 27), 2 | (1 << 21)]
+        require(args[1].opputfh.object == res[-1].opgetfh.resok4.object == file
+                and args[2].opgetattr.attr_request == attrs.attrmask == mask
+                and len(attrs.attr_vals) == 48, "invalid WRITE attributes")
+        return attrs.attr_vals
+
+    before = snapshot(0, seq)
+    for index, stable in [(2, 3), (6, -1)]:
+        seq += 2
+        for i in [index, index+1]:
+            args, _ = checked(probes[i], [53, 22, 38, 10], sid, seq, candidate, [], 10036,
+                              probes[index] if i != index else None)
+            w = args[2].opwrite
+            require(args[0].opsequence.sa_cachethis and args[1].opputfh.object == file
+                    and stateid(w.stateid) == state and w.offset == 0 and w.stable == stable
+                    and w.data == b"a" * 4096, "invalid WRITE arguments")
+        seq += 1
+        require(snapshot(index+2, seq) == before, "invalid WRITE metadata")
+
+
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
@@ -288,11 +335,13 @@ def check(streams, candidate):
         typed, script, start = window(stream, writer)
         first = decode(script[0])[0][0].opsequence
         sid, seq = first.sa_sessionid, first.sa_sequenceid
-        client, handles = setup(stream[:start], sid, writer, candidate)
+        setup_end = start - 10 if writer else start
+        client, handles, state = setup(stream[:setup_end], sid, writer, candidate)
         sessions.add(sid)
         clients.add(client)
         if writer:
             file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
+            invalid_writes(stream[setup_end:start], sid, seq, candidate, file, state)
 
         def call(ops, status=0, retry=None, short=None):
             nonlocal seq
@@ -388,12 +437,18 @@ def controls(streams):
         ("error payload", 30, None),
         ("type", typed[0] - start, -9), ("short COMMIT", 22, None),
         ("boundary", 12, None), ("different retry", 2, None), ("COMMIT roster", 2, None),
+        ("invalid WRITE roster", -8, None), ("invalid WRITE status", -4, None),
     ]:
         bad = writer.copy()
         pos = start + index
         request, reply = bad[pos]
         if reason == "COMMIT roster":
             del bad[pos]
+        elif reason == "invalid WRITE roster":
+            del bad[pos:pos+2]
+        elif reason == "invalid WRITE status":
+            # Reproduce GlideNFS's original INVAL in both status fields.
+            bad[pos] = request, reply[:24] + words(22) + reply[28:-4] + words(22)
         elif reason == "short COMMIT":
             bad[pos] = request[:-4], reply
         elif reason == "error payload":
@@ -410,7 +465,8 @@ def controls(streams):
         try:
             check([bad, observer], True)
         except ValueError as error:
-            expected = "range or status" if reason == "boundary" else reason
+            expected = {"boundary": "range or status",
+                        "invalid WRITE status": "operation results"}.get(reason, reason)
             require(str(error) == expected, f"unexpected control failure for {reason}")
             yield reason
         else:

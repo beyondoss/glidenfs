@@ -388,7 +388,7 @@ def commit_links(report, data, files):
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
-        "error payload", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
+        "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}
     for profile in ("conformance", "live_ext4_operations-capture", "live_ext4_commit_access-capture"):
         access = profile == "live_ext4_commit_access-capture"
@@ -529,7 +529,9 @@ def summary(root, out, report):
           for offset, row in data["shares"].items()], "",
         "### COMMIT pilot · open", "", ranges, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. Fifteen mutations and 22 pair omissions rejected.", "",
+        "two clients per peer. Seventeen mutations and 22 pair omissions rejected.", "",
+        "WRITE · stable_how4 values 3 and 0xffffffff produced BADXDR on each peer. "
+        "No GETFH result followed. File bytes and the sampled attributes were unchanged.", "",
         "Each peer returned SYMLINK on the link and WRONG_TYPE on the FIFO and socket. "
         "Both stopped before GETFH. Both returned BADXDR at 0, 4 and 8 argument bytes. "
         "They accepted MAXFILEOFF with counts 1 and 0 and offset zero with maximum count. "
