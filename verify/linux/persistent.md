@@ -368,6 +368,87 @@ unmounts or asks the guest to sync before the cut. The test has already
 released the lock and held file description. It does not cover client
 reconnection or state reclaim.
 
+## Commit overlapped by later writes
+
+Use the same prerequisites and storage configuration as the
+[shared-volume cuts](#shared-volume-recovery). Each command runs Linux
+first and then GlideNFS on a fresh persistent volume. One command is one
+trial per server.
+
+```bash
+GLIDENFS_STORAGE_VM=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" commit-overlap
+```
+
+1. Session A writes 176 distinct 4 KiB blocks at offsets 0 to 704 KiB, all
+   UNSTABLE. Session B writes 16 more at 704 to 768 KiB. Every unit names
+   the run, the class, the block and its position, so a recovered unit
+   identifies the write that produced it. Every reply must say UNSTABLE
+   and carry one verifier.
+2. A sends a whole-file COMMIT (offset 0, count 0). B waits until A is
+   about to send it, then writes 32 new blocks at 768 to 896 KiB and
+   rewrites 16 of A's blocks, one at a time, until A's reply arrives.
+   The last 128 KiB are never written.
+3. The instant A's COMMIT succeeds, the driver kills the storage VM. No
+   CLOSE, unmount or sync precedes it. After storage is dead, A sends
+   one more COMMIT and the manifest records the answer.
+4. The recovered file is judged by class.
+
+| Class | Bytes | Required |
+| --- | --- | --- |
+| COMMITTED | Every write whose reply arrived before the COMMIT was sent, and every byte nobody wrote | Exactly the written bytes, or zero |
+| RACING | Each write sent while the COMMIT was in flight | The whole 4 KiB unit holds the old bytes or the new bytes |
+
+[RFC 8881 §18.3.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.3)
+flushes "that which was previously written with one or more WRITE
+operations" that returned UNSTABLE4. A write whose reply preceded the
+COMMIT request is therefore covered, from any session. A write sent
+before the COMMIT reply with no earlier reply carries no promise either
+way: the server may flush it with the file (§18.3.4 allows "normal
+periodic buffer synchronization") or not. A racing rewrite of a
+COMMITTED block must leave the committed bytes or the new bytes. Zeros,
+a mixture or anything else is a loss. Racing outcomes never count toward
+the pass. The manifest reports each as `old` or `new`, and a unit that
+holds neither is `TORN` and fails the run.
+
+The verdict is one of three. **FINDING** or **FAIL** means a covered byte
+is wrong (the manifest names the first offset and the count) or a racing
+unit is torn. **INCONCLUSIVE** means the covered bytes and racing units
+were fine, but no write was sent while the COMMIT was in flight. **PASS**
+needs the covered bytes exact and at least one such write.
+
+Read the evidence in the trial directory under `target/verification/`.
+
+* `overlap` lists every WRITE and the COMMIT by send time. Times are
+  nanoseconds from the COMMIT send, in the client's monotonic clock. Each
+  line has the reply time, the result and, for racing writes, the
+  relation: `Nested` (sent and answered inside the COMMIT), `Open` (sent
+  inside, answered after its reply), `Entering` (sent before it, answered
+  after it was sent), `Settled` (answered before it was sent, so
+  COMMITTED) or `After`. The last lines show the cut request and storage
+  death. The server's own receive order is not observed. Nested means the
+  server answered a write while the COMMIT's reply was still outstanding.
+* `manifest` has `overlap_evidenced`, the counts of each relation, the
+  gap between the COMMIT reply and the cut request, the write verifier and
+  the post-cut COMMIT status. The fixture never restarts the NFS
+  server, so the verifier cannot change across the cut. `COMPOUND status:
+  expected 0, got 5` is NFS4ERR_IO from a dead disk. After the line
+  `recovered_data_sha256=` come the committed result and each racing unit.
+* `writer-0.wire` is A and `writer-1.wire` is B, as saved by the other
+  group modes.
+
+Two controls show that the verifier can fail. Set
+`GLIDENFS_COMMIT_OVERLAP_CONTROL` for the same command. A control passes
+only when the verifier rejects the data.
+
+| Control | What it does | Expected |
+| --- | --- | --- |
+| `zero` | Zeroes one COMMITTED block in an in-memory copy of the recovered file | Fails at that block's first nonzero byte. The real data must still pass |
+| `skip-commit` | Sends no COMMIT. The server never promised these bytes, yet the plan claims them | Fails with `committed=LOST` at offset 0 |
+
+The unit tests in `wire/overlap.rs` check the same rejections, plus a
+torn racing unit, a wrong byte beside a racing unit and a stray byte in
+the unwritten tail.
+
 ## Two consecutive cache rotations
 
 Run these raw NBD probes separately. No NFS guest or ext4 filesystem is involved.
