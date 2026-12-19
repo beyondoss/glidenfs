@@ -326,14 +326,17 @@ fn getattr(c: &mut Client, fh: &[u8], request: &[u32]) -> Res<(Vec<u32>, Values)
     ops.word(nfs::PUTFH)
         .opaque(fh)
         .word(nfs::GETATTR)
-        .bitmap(request);
-    let done = c.run(&ops, 2)?;
+        .bitmap(request)
+        .word(nfs::GETFH);
+    let done = c.run(&ops, 3)?;
     let mut d = Dec(&done.rest);
     d.ok(nfs::PUTFH)?;
     d.ok(nfs::GETATTR)?;
     let got = trim(d.bitmap()?);
     let mut vals = Dec(d.opaque(1 << 16)?);
-    d.end()?;
+    // The operation after GETATTR must still parse: GETATTR consumed exactly
+    // its bitmap, however many words it had.
+    d.ok(nfs::GETFH)?;
     let mut values = BTreeMap::new();
     for attr in attrs_of(&got) {
         values.insert(attr, attr_value(&mut vals, attr)?.to_vec());
