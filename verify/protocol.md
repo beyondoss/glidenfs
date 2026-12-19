@@ -14,7 +14,8 @@ blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions). Next, extend the
 [persistent storage cuts](linux/persistent.md) to bounded and zero-count
 ranges that extend the file. Check recovered size, bytes and metadata.
-Keep missing replies and trace failures visible. The pilot stays open
+Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
+checks a bounded set of histories. Formal coverage of selection remains open. The pilot stays open
 through verification of batch selection, loss and replay and independent review.
 After COMMIT, review the other six required
 definitions without extracted rows, starting with FREE_STATEID (§18.38).
@@ -742,6 +743,11 @@ The non-owner case sets a different owner and mode 0666 before OPEN.
 Require an UNSTABLE reply, test an observer SETATTR separately from
 a local chmod, and replay a cached result after the next mode change.
 Restore permissions before the fresh successful COMMIT and readback.
+
+These same-connection duplicates exercise cached responses. [§2.10.6.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.2)
+requires the requester to wait for a disconnect before retrying. Still
+test a lost response and a new connection associated with the same
+session, both during a blocked sync and after completion.
 
 The [decoder](duvet/commit_wire.py) checks both histories against the guest
 observations, owner and file IDs, status arms, payloads, stateids and

@@ -74,6 +74,11 @@ class Evidence(unittest.TestCase):
             for name in ("reader.wire", "writer.wire", "stdout", "manifest"):
                 path = f"{folder}/{name}"
                 files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
+        for missing in [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED]:
+            data["tests"][missing] = "IGNORED"
+            with self.assertRaisesRegex(ValueError, "COMMIT"):
+                ev.commit_links(report, data, files)
+            data["tests"][missing] = "PASS"
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
         for name, flags in result["checks"].items():
             result["checks"][name] = flags[:-2]

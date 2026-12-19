@@ -428,96 +428,19 @@ fn concurrent_writers_and_committers_share_one_inode_barrier() -> Result<()> {
     })
 }
 
-// Enumerate the two mutations and a follower's arrival around the
-// leader's detach and completion. The oracle counts actual mutations,
-// without inspecting the server's batch number or change attribute.
 #[test]
-fn commit_coverage_under_reordering() -> Result<()> {
-    let mut checked = 0;
-    for arrive in 0..5 {
-        for store in (0..5).filter(|&s| s != arrive) {
-            for link in (0..5).filter(|&s| s != arrive && s != store) {
-                let mut cuts = (0..5).filter(|&s| s != arrive && s != store && s != link);
-                let start = cuts.next().ok_or(IO)?;
-                let finish = cuts.next().ok_or(IO)?;
-                check_order(start, finish, arrive, store, link, false)?;
-                if start < store && store < arrive {
-                    check_order(start, finish, arrive, store, link, true)?;
-                    checked += 1;
-                }
-                checked += 1;
-            }
-        }
-    }
-    assert_eq!(checked, 75);
-    Ok(())
-}
-
-fn check_order(
-    start: u8,
-    finish: u8,
-    arrive: u8,
-    store: u8,
-    link: u8,
-    overtake: bool,
-) -> Result<()> {
-    fixture(|volume, node, path| {
+fn clean_commit_checks_the_sync_result() -> Result<()> {
+    fixture(|volume, node, _| {
         let export = &volume.writeback;
-        assert_eq!(write(volume, node, 0, b"previous")?, 0);
-        let mut active = None;
-        let mut follower = None;
-        let mut mutations = 0;
-        let mut covered = 0;
-        for step in 0..5 {
-            if step == start {
-                let (guard, Commit::Flush(batch)) =
-                    node.begin_commit(export, node.commit_target()?)?
-                else {
-                    return Err(IO);
-                };
-                active = Some((guard, batch));
-                covered = mutations;
-            } else if step == finish {
-                let (_guard, batch) = active.take().ok_or(IO)?;
-                node.sync_batch(export, batch)?;
-            } else if step == arrive {
-                follower = Some((node.commit_target()?, mutations));
-            } else if step == store {
-                assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
-                mutations += 1;
-            } else {
-                node.modify(|| std::fs::hard_link(path, path.with_file_name("alias")))?;
-                mutations += 1;
-            }
-        }
-        let (target, observed) = follower.ok_or(IO)?;
-        // Another caller can finish the second batch first. The follower
-        // must still leave any subsequent writes to their own batch.
-        let expected = if overtake {
-            commit(volume, node)?;
-            assert_eq!(write(volume, node, 0, b"lastdata")?, 0);
-            b"lastdata"
-        } else {
-            b"nextdata"
+        let (guard, Commit::Empty(_)) = node.begin_commit(export, node.commit_target()?)? else {
+            return Err(IO);
         };
-        let (guard, batch) = node.begin_commit(export, target)?;
-        let share = overtake || (arrive < finish && observed <= covered);
-        let schedule = (start, finish, arrive, store, link, overtake);
-        assert_eq!(matches!(batch, Commit::Covered), share, "{schedule:?}");
-        assert_eq!(
-            matches!(batch, Commit::Flush(_)),
-            !share && store > start,
-            "{schedule:?}"
-        );
-        if let Commit::Flush(witness) = batch {
-            node.sync_batch(export, witness)?;
-        }
-        drop(guard);
-        let retained = share && store > start;
-        assert_eq!(!lock(&node.pending)?.is_empty(), retained, "{schedule:?}");
-        commit(volume, node)?;
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
-        assert_eq!(std::fs::read(path)?, expected);
+        // A real sync on this O_PATH descriptor must fail even on a clean file.
+        let bad = Commit::Empty(node.file.try_clone()?);
+        assert_eq!(node.finish_commit(export, (guard, bad)), Err(IO));
+        assert_eq!(export.ready(), Err(IO));
         Ok(())
     })
 }
+
+mod stateright;

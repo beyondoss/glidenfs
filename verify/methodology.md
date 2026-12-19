@@ -53,6 +53,27 @@ GlideFS and actual restarts. Break a rule privately and check that the
 intended tests fail for the expected reason. Record build identities,
 commands, discrepancies and limits in [results](results.md).
 
+### COMMIT batch histories
+
+Run `cargo test --locked -p glidenfs --lib volume::writeback -- --nocapture`
+under an unprivileged account. The [Stateright model](../crates/glidenfs/src/volume/writeback/tests/stateright.rs)
+replays each terminal history through the production snapshot, batch
+selection and completion code. Start with one pending write. Order leader
+begin and finish, follower observation, another write and a hard link.
+Count a successful sync only through the revision at its start. Track
+writes independently of the implementation's batch and generation counters.
+Check whether sharing was possible separately from whether the observed
+changes were covered.
+
+With begin before finish there are 60 orders. Another 15 add an overtaking
+COMMIT and write. Repeat those 75 with a permission denial. Force a failed
+leader sync last in the other 24 histories. The checker must finish and
+reach all 174 terminals. A clean sync must also propagate a real file
+descriptor error. These schedules expose transitions at lock boundaries.
+Use threaded tests for blocking, independent storage faults for delayed
+errors and recovered images for persistence. The model does not prove
+all interleavings or the underlying storage contract.
+
 ## Checking a wire claim independently
 
 For [COMMIT](protocol.md#commit-obligations), check the source positions

@@ -196,7 +196,14 @@ impl Node {
     }
 
     fn flush_commit(&self, export: &Writeback, target: Target) -> Result<()> {
-        let (_serial, batch) = self.begin_commit(export, target)?;
+        self.finish_commit(export, self.begin_commit(export, target)?)
+    }
+
+    fn finish_commit(
+        &self,
+        export: &Writeback,
+        (_serial, batch): (MutexGuard<'_, ()>, Commit),
+    ) -> Result<()> {
         match batch {
             Commit::Covered => export.ready(),
             Commit::Empty(file) => export.sync(&file),

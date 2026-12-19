@@ -19,6 +19,9 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
+BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
+CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
+REVOKED = "glidenfs volume::writeback::tests::revoked_commit_keeps_the_writeback_error_for_an_authorized_flush"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
@@ -249,7 +252,7 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE, ERROR_SET, BARRIER} <= expected and RECOVERY in tests
+    require({REPLAY, SHARE, ERROR_SET, BARRIER, BATCHES, CLEAN_SYNC, REVOKED} <= expected and RECOVERY in tests
             and live == {LIVE + name for name in LIVE_CASES}
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -356,6 +359,8 @@ def commit_links(report, data, files):
     # the entire storage contract require independent evidence.
     offsets = [1123092, 1123244, 1123314, 1124770]
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
+    require(all(data["tests"].get(case) == "PASS" for case in (BATCHES, CLEAN_SYNC, REVOKED)),
+            "missing COMMIT batch evidence")
     result = data.get("commit", {})
     require(result and data["profiles"].get("conformance")
             and all(data["tests"].get(LIVE + case) == "PASS" for case in ("operations", "commit_access")),
@@ -468,7 +473,8 @@ def summary(root, out, report):
         f"Hegel · {dict(Counter(properties.values()))}. [Engine lock]({run}/hegel/Cargo.lock).",
         *(f"- {status} · `{name}`" for name, status in properties.items() if status != "PASS"), "",
         "Release checks · " + ", ".join(f"[{key}]({run}/{key}.log)" for key in data["profiles"]) + ".",
-        f"Stateright · replay {tests[REPLAY]}, two restarts {tests[RECOVERY]}.",
+        f"Stateright · replay {tests[REPLAY]}, two restarts {tests[RECOVERY]}, "
+        f"COMMIT batches {tests[BATCHES]} (174 terminal histories).",
         f"Verus {VERUS} · {proof['summary']['verified']} verified, zero errors in "
         f"glidenfs-kernels. [Source proofs]({run}/proof.json) cover the listed functions.",
         "",
@@ -497,6 +503,10 @@ def summary(root, out, report):
         "| 1123314 | Success carries a verifier, errors carry no payload and stop the compound |",
         "| 1123244 | COMMIT success verifier encoding and equality with WRITE |",
         "| 1124770 | GETFH returned the supplied handle after success and retry |", "",
+        f"COMMIT access denial preserved the error cursor {tests[REVOKED]}. "
+        f"Clean sync failure {tests[CLEAN_SYNC]}. The batch model checks one inode and "
+        "a follower with up to one overtaking COMMIT. Thread scheduling, crash persistence "
+        "and real delayed errors are outside this model.", "",
         f"Storage errors · RFC table check {tests[ERROR_SET]}, first barrier {tests[BARRIER]}. "
         "Verus proved commit::storage_error for all codes and both fence states. The proof "
         "assumes the caller supplies the correct fence state.", "",

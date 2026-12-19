@@ -77,7 +77,7 @@ always refers to the retained server in that run.
 | --- | --- |
 | Nextest list and JUnit, Cargo doctests | Named tests ran against test builds from this source. Ignored tests stay visible. |
 | Hegel | The evidence profile runs the properties binary one test process at a time. It records the generated engine lock and shared library. Ignored properties remain visible. |
-| Stateright | The [replay model](../replay.md) and two-restart recovery model checked bounded histories. |
+| Stateright | The [replay model](../replay.md), two-restart recovery and [COMMIT batch model](../methodology.md#commit-batch-histories) check bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
 | [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 22 calls and 22 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. Require 15 individual mutations and 22 pair omissions to fail for the expected reason. |

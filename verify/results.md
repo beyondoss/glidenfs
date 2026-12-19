@@ -1,5 +1,29 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## COMMIT access at 0112993
+
+[Reproduce this profile](duvet/README.md#recording-a-build). This run
+predates the batch model and the range recovery driver.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `55027aa6f760d743ae697d7e86d3f42ab83d5abc83865922fe9133edb1b27a08` |
+| Server | `cd2b8aac511687ac46d7e94e44cd89f1ff31c04d1bb34ac9359177b33c984dcc` |
+| Verifier | `9f0daefdd38c88de5d869a14f5bad6eb1d2505ed35157a4b8d706b0062aa5bf8` |
+| Private `evidence-qvmu6v01/results.json` | `efefa49e5f41b9dd6e4b7a706724e0e5d67f812b631cb0a4a692c53e729894f1` |
+
+272 passes and 23 ignored, 25 Verus functions verified, 114 selected
+upstream passes per server. The access check failed on the preceding
+release. In this run the independent decode reproduced all 224 COMMIT
+exchanges. Linux denied two original COMMITs and GlideNFS denied seven
+in the permissions profile. Both peers denied the non-owner. Replays
+retained the original reply after permissions changed. The [owner
+policy difference](protocol.md#commit-permissions) remains intentional.
+The evidence reader rejected missing guest observations, reader wire,
+decoder results, proof and verifier, plus a different server binary.
+The 15 mutations included a contradictory CLOSE status that the
+original reader accepted. All 22 pair omissions failed as expected.
+
 ## COMMIT wire profile at f61f130
 
 **Open.** [Reproduce the profile](duvet/README.md#recording-a-build).
