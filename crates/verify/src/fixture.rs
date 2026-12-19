@@ -57,7 +57,12 @@ struct Service {
     addr: SocketAddr,
 }
 impl Service {
-    fn start(dir: &Path, mut command: Command, addr: SocketAddr, ready: &str) -> Result<Self> {
+    fn start(dir: &Path, command: Command, addr: SocketAddr, ready: &str) -> Result<Self> {
+        let mut service = Self::spawn(dir, command, addr)?;
+        service.wait_for(ready, 0)?;
+        Ok(service)
+    }
+    fn spawn(dir: &Path, mut command: Command, addr: SocketAddr) -> Result<Self> {
         let log = dir.join("stdout");
         let child = command
             .current_dir(dir)
@@ -65,9 +70,7 @@ impl Service {
             .stdout(File::create_new(&log)?)
             .stderr(File::create_new(dir.join("stderr"))?)
             .spawn()?;
-        let mut server = Self { child, log, addr };
-        server.wait_for(ready, 0)?;
-        Ok(server)
+        Ok(Self { child, log, addr })
     }
     fn signal(&self, signal: &str) -> Result<()> {
         let result = Command::new("kill")
@@ -102,10 +105,13 @@ impl Service {
         Ok(())
     }
     fn wait_for(&mut self, expected: &str, offset: u64) -> Result<()> {
+        self.wait_with_timeout(expected, offset, Duration::from_secs(40))
+    }
+    fn wait_with_timeout(&mut self, expected: &str, offset: u64, timeout: Duration) -> Result<()> {
         use std::io::{Seek, SeekFrom};
         let start = Instant::now();
         let mut output = File::open(&self.log)?;
-        while start.elapsed() < Duration::from_secs(40) {
+        while start.elapsed() < timeout {
             if let Some(status) = self.child.try_wait()? {
                 return Err(format!("fixture exited {status}, see {}", self.log.display()).into());
             }

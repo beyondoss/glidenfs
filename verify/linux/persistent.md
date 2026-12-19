@@ -512,6 +512,14 @@ the conditional DELETE adapter as above and export its absolute path in
 `MINIO_TEST_ADAPTER`. Preserve the original paths of the trial and the
 eight `target/persistent.*` trees referenced by its manifests.
 
+Storage preparation has a 180-second deadline including MinIO, the
+adapter controls, the cache VM boot, image transfer, comparison and drain.
+Require HTTP 200 on the single bucket creation attempt. Allow 30 seconds
+for that request and for each adapter setup request. Any transport error
+fails setup even if the expected status or body arrived. A lost reply
+can leave the bucket in place. Preserve that failure and start the next
+run on a fresh store. The deadline does not apply to NFS operations.
+
 ```sh
 export GLIDEFS=/absolute/path/to/glidefs MINIO=/absolute/path/to/minio
 GLIDENFS_RANGE_CUTS=1 TMPDIR=/dev/shm mise run verify:evidence

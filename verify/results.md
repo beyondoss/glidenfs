@@ -6,6 +6,39 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Overlapping WRITE and storage setup at f62f95d and 73725a7
+
+The [two-writer property](methodology.md#overlapping-write-visibility)
+passed with a 2,000-case budget. In a disposable copy, shifting only
+writes at offset 4096 forward by one byte caused the other client's
+READ to fail. Hegel reduced the failing prefix to three bytes at 4095
+and a one-byte overwrite at 4096. The zero-length operation in the
+generated input was never reached. The ordinary evidence profile
+uses 200 cases per property.
+
+Two fresh build recordings stayed incomplete.
+
+* At `f62f95d`, `evidence-yr8rpv7q` stopped at conformance. The
+  candidate's lock-retirement test measured zero client overlap.
+  The response checks alone could not establish a race.
+* At `73725a7`, `evidence-0dmql2iv` observed 133.402 µs of overlap
+  on Linux and 23.376 µs on GlideNFS. Both passed 114 selected upstream
+  cases. The [storage profile](linux/persistent.md#commit-range-recovery)
+  failed. One MinIO bucket PUT timed out and its retry got HTTP 409.
+  Three other trials failed with curl timeout and three more missed the
+  outer 40-second storage preparation deadline. None reached ARMED.
+  Only candidate InteriorCommit completed. Independent readback of
+  that single trial confirmed the committed slice and accepted all
+  three permitted side-region patterns. No paired result follows.
+
+The preparation change removes the repeated PUT, checks curl exit
+status before comparing the response, and gives setup its own deadline.
+Offline curl controls rejected a 409, a 204 and timeouts with apparently
+correct output at each adapter step. Separately, disposable failures
+after pausing the storage VM exercised controller shutdown, EOF and
+controller death. No stopped cache VM or listener for those trials was
+found afterward. One additional abort trial timed out before setup.
+
 ## COMMIT reconnect at 1f383db
 
 **Pilot open.** [Reproduce the build](duvet/README.md#recording-a-build)

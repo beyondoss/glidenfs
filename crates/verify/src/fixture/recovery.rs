@@ -287,7 +287,10 @@ pub(super) fn start(
         .args(["minio", profile])
         .env("GLIDEFS", glide);
     command.env("GLIDENFS_SQLITE_REPLAY", if sqlite { "1" } else { "0" });
-    let storage = Service::start(dir, command, (Ipv4Addr::LOCALHOST, 0).into(), "READY")?;
+    let mut storage = Service::spawn(dir, command, (Ipv4Addr::LOCALHOST, 0).into())?;
+    // Provisioning includes the cache VM's own 120-second boot budget,
+    // then the image transfer, comparison and seed drain. No NFS traffic yet.
+    storage.wait_with_timeout("READY", 0, Duration::from_secs(180))?;
     let stdout = fs::read_to_string(&storage.log)?;
     let store = Path::new(
         stdout

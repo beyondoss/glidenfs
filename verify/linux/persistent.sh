@@ -123,18 +123,31 @@ start_minio() {
     return 1
 }
 bucket() {
+    # A timed-out create can already have taken effect. Never replay it.
+    if [[ $# == 2 && $1 == -X && $2 == PUT ]]; then
+        local status
+        status=$(curl -q --noproxy '*' -fsS --max-time 30 --aws-sigv4 aws:amz:us-east-1:s3 \
+            --config - -X PUT -o /dev/null -w '%{http_code}' "$endpoint/fixture" \
+            <<<"user = \"fixture:$token\"") || return
+        [[ $status == 200 ]] || { echo "Bucket creation returned HTTP $status" >&2; return 1; }
+        return 0
+    fi
     curl -q --noproxy '*' -fsS --retry 2 --max-time 5 --aws-sigv4 aws:amz:us-east-1:s3 \
         --config - "$@" "$endpoint/fixture" <<<"user = \"fixture:$token\""
 }
 adapter_control() {
-    local url="$endpoint/fixture/etag-check" etag
-    local opts=(-q --noproxy '*' --max-time 5 --silent --show-error --aws-sigv4 aws:amz:us-east-1:s3 --config -)
-    etag=$(curl "${opts[@]}" --fail -X PUT --data-binary 'test' -o /dev/null -w '%header{etag}' "$url" <<<"user = \"fixture:$token\"")
-    [[ -n $etag ]]
-    [[ $(curl "${opts[@]}" -X DELETE -H 'If-Match: "stale"' -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") == 412 ]]
-    [[ $(curl "${opts[@]}" --fail "$url" <<<"user = \"fixture:$token\"") == test ]]
-    [[ $(curl "${opts[@]}" -X DELETE -H "If-Match: $etag" -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") == 204 ]]
-    [[ $(curl "${opts[@]}" -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") == 404 ]]
+    local url="$endpoint/fixture/etag-check" etag result
+    local opts=(-q --noproxy '*' --max-time 30 --silent --show-error --aws-sigv4 aws:amz:us-east-1:s3 --config -)
+    etag=$(curl "${opts[@]}" --fail -X PUT --data-binary 'test' -o /dev/null -w '%header{etag}' "$url" <<<"user = \"fixture:$token\"") || return
+    [[ -n $etag ]] || return 1
+    result=$(curl "${opts[@]}" -X DELETE -H 'If-Match: "stale"' -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") || return
+    [[ $result == 412 ]] || return 1
+    result=$(curl "${opts[@]}" --fail "$url" <<<"user = \"fixture:$token\"") || return
+    [[ $result == test ]] || return 1
+    result=$(curl "${opts[@]}" -X DELETE -H "If-Match: $etag" -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") || return
+    [[ $result == 204 ]] || return 1
+    result=$(curl "${opts[@]}" -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") || return
+    [[ $result == 404 ]] || return 1
     echo 'Adapter control passed' >"$adapter_log.control"
 }
 start_glide() {
