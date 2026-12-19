@@ -1,14 +1,20 @@
 //! Stateright drives `session_replay` against one slot and one client.
 //!
 //! Every server step calls the production kernel: `decide`, `needs_identity`,
-//! `started`, `finished`. The oracle is separate. It records each execution
-//! by what the server was asked to run, never by what the kernel decided.
+//! `started`, `finished`. As in production, the server performs the mutation
+//! exactly when the kernel returns `Run` (`Action::Execute`), so an
+//! `Execution` is recorded on that verdict and the model cannot see a double
+//! run the kernel does not order. What is independent of the kernel is the
+//! check: the log is keyed by the client's own sequence ID and request, and the
+//! properties compare it with what the client sent and received. The negative
+//! control (`mut_replay_executes_twice`) shows this catches a double run.
 //!
 //! Bounds. One slot, one client, three operations on the slot in order
 //! (slot reuse). Sequence IDs are the full 32 bits. Wraparound is reached by
 //! starting the slot at 0xFFFFFFFE, so the three operations carry 0xFFFFFFFF,
 //! 0, 1. The adversary has two lost messages, one duplicate of any message
-//! ever sent, and one changed request on the executing sequence ID.
+//! ever sent, and one changed request on the sequence ID the server has accepted
+//! (executing or finished).
 //! Not covered: more than one slot, retirement, other sessions, request
 //! bytes (the model supplies `same` from content equality), and a delayed
 //! duplicate that outlives 2^32 operations on the slot.
@@ -90,6 +96,8 @@ struct World {
     started: usize,
     pending: Option<Request>,
     outcomes: Vec<Outcome>,
+    /// The request each outcome answers, in the same order.
+    completed: Vec<Request>,
     losses: u8,
     duplicates: u8,
     changes: u8,
@@ -151,6 +159,7 @@ impl Model for Replay {
                 started: 0,
                 pending: None,
                 outcomes: Vec::new(),
+                completed: Vec::new(),
                 losses: 0,
                 duplicates: 0,
                 changes: 0,
@@ -327,6 +336,7 @@ impl Model for Replay {
                                 Body::Uncached => Outcome::Uncached,
                                 Body::Refused(_) => Outcome::Failed,
                             });
+                            n.completed.push(p);
                             n.pending = None;
                             n.next_serial = p.serial.wrapping_add(1);
                         }
@@ -353,10 +363,22 @@ impl Model for Replay {
                 !w.wrong_reply
             }),
             Property::always("the client sees the original result", |_, w: &World| {
-                w.outcomes.iter().all(|o| match o {
-                    Outcome::Result(r) => w.executions.iter().any(|e| e.result == *r),
+                w.outcomes.iter().zip(&w.completed).all(|(o, q)| match o {
+                    Outcome::Result(r) => w
+                        .executions
+                        .iter()
+                        .any(|e| e.serial == q.serial && e.content == q.content && e.result == *r),
                     _ => true,
                 })
+            }),
+            // §2.10.6.1.3: only a request that did not ask for caching may be
+            // answered RETRY_UNCACHED_REP. One that did (or a lone SEQUENCE,
+            // §2.10.6.1.1) must get its result.
+            Property::always("a cached request never ends uncached", |_, w: &World| {
+                w.outcomes
+                    .iter()
+                    .zip(&w.completed)
+                    .all(|(o, q)| *o != Outcome::Uncached || !(q.cache || q.ops == 1))
             }),
             // Coverage: each hazard in the brief is reachable, so the safety
             // properties above are not vacuous.

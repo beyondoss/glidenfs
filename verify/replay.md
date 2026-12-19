@@ -26,8 +26,14 @@ bytes, locking, or that the caller commits the phase it was told to.
 Stateright covers one slot and one client with three operations in order,
 starting at New or at 0xFFFFFFFE so the IDs wrap (0xFFFFFFFF, 0, 1). The
 network may duplicate one message and lose two. The adversary injects one
-changed request on the executing ID. It checks at most one execution per ID,
-that replies carry the original result, and that the client completes. It
+changed request on the ID the server has accepted, whether it is still
+executing or finished. It checks at most one execution per ID,
+that replies carry the original result, and that the client completes. Completion means a result for a request that
+asked for caching (or a lone SEQUENCE), and a result or NFS4ERR_RETRY_UNCACHED_REP
+for one that did not (§2.10.6.1.3). Executions are recorded when the server
+acts on a `Run` verdict, as production does; the properties check that log
+against the client's own requests and replies, and the negative control shows
+a double run is caught. It
 does not cover more than one slot or session, retirement, or a delayed
 duplicate that survives 2^32 operations on one slot.
 
