@@ -149,8 +149,9 @@ request equals the recorded one. Verus proves it follows RFC 8881 §2.10.6.1:
 a request runs exactly when its ID is one more than the slot's (wrapping at
 2^32), and a retry replays, is refused as uncached, delayed, false or
 misordered. A [Stateright model](crates/kernels/tests/session_replay_model.rs)
-drives the same functions. See [the proof notes](verify/replay.md). The server
-does not call the kernel yet; `Slot::decide` in `session.rs` still holds a copy.
+drives the same functions. See [the proof notes](verify/replay.md). `Slot::decide`
+and `Reservation::finish` in `session.rs` call the kernel and keep only the
+request-byte comparison and the wire error mapping.
 
 Each client has one [90-second lease](crates/glidenfs/src/session/lease.rs)
 across all its sessions. SEQUENCE admission pins it through reply transmission.

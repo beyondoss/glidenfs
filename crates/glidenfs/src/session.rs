@@ -8,6 +8,7 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use callback::{Backchannel, Callback, Offer};
+use glidenfs_kernels::session_replay::{self as replay, Phase, Verdict};
 pub(crate) use lease::{LEASE_SECONDS, Pin};
 pub(crate) use space::Partition;
 use std::time::Instant;
@@ -586,6 +587,7 @@ enum Slot {
 pub(crate) enum Decision {
     Run,
     Replay,
+    Uncached,
 }
 impl Slot {
     // Reserve before admitting a new operation. On failure the previous
@@ -607,25 +609,38 @@ impl Slot {
         Ok(std::mem::take(bytes))
     }
 
-    fn decide(&self, serial: u32, request: &[u8]) -> Result<Decision> {
+    fn phase(&self) -> Phase {
         match self {
-            Self::Retired => Err(Status(10053)),
-            Self::Running(n) if *n == serial => Err(DELAY),
+            Self::New => Phase::New,
+            Self::Retired => Phase::Retired,
+            Self::Running(serial) => Phase::Running { serial: *serial },
+            Self::Done { serial, reply, .. } => Phase::Done {
+                serial: *serial,
+                replayable: reply.is_some(),
+            },
+        }
+    }
+
+    // RFC 8881 §2.10.6.1. The kernel decides; this compares the request bytes
+    // only when it matters and maps its verdict to the wire error.
+    fn decide(&self, serial: u32, request: &[u8]) -> Result<Decision> {
+        let phase = self.phase();
+        let same = match self {
             Self::Done {
-                serial: n,
-                bytes,
-                request_len,
-                ..
-            } if *n == serial => {
-                if bytes.get(..*request_len) == Some(request) {
-                    Ok(Decision::Replay)
-                } else {
-                    Err(FALSE_RETRY)
-                }
+                bytes, request_len, ..
+            } if replay::needs_identity(phase, serial) => {
+                bytes.get(..*request_len) == Some(request)
             }
-            Self::New if serial == 1 => Ok(Decision::Run),
-            Self::Done { serial: n, .. } if n.wrapping_add(1) == serial => Ok(Decision::Run),
-            _ => Err(MISORDERED),
+            _ => false,
+        };
+        match replay::decide(phase, serial, same) {
+            Verdict::Run => Ok(Decision::Run),
+            Verdict::Replay => Ok(Decision::Replay),
+            Verdict::RetryUncached => Ok(Decision::Uncached),
+            Verdict::Delay => Err(DELAY),
+            Verdict::Misordered => Err(MISORDERED),
+            Verdict::FalseRetry => Err(FALSE_RETRY),
+            Verdict::Retired => Err(Status(10053)),
         }
     }
 }
@@ -652,7 +667,7 @@ impl Reservation<'_> {
             bytes: self.buffer,
             request_len,
             granted: self.granted,
-            reply: (self.seq.cache || count == 1).then_some(Reply { status, count }),
+            reply: replay::replayable(self.seq.cache, count).then_some(Reply { status, count }),
         };
         Ok(())
     }
@@ -740,9 +755,9 @@ impl Session {
                         count: r.count,
                     })
                 }
-                Slot::Done { reply: None, .. } => Ok(Action::Uncached),
                 _ => Err(MISORDERED),
             },
+            Decision::Uncached => Ok(Action::Uncached),
             Decision::Run => {
                 let suffix = if seq.cache {
                     self.fore.cached as usize
@@ -763,6 +778,7 @@ impl Session {
                     out.patch(out.0.len() - 8, window.target)?;
                 }
                 *state = Slot::Running(seq.serial);
+                debug_assert_eq!(state.phase(), replay::started(seq.serial));
                 Ok(Action::Execute(Reservation {
                     buffer,
                     granted: window.highest,
@@ -791,12 +807,26 @@ mod tests {
                 reply: None,
             };
             assert_eq!(running.decide(serial, &[4]), Err(DELAY));
-            assert_eq!(done.decide(serial, &[4]), Ok(Decision::Replay));
+            assert_eq!(done.decide(serial, &[4]), Ok(Decision::Uncached));
             assert_eq!(done.decide(serial, &[5]), Err(FALSE_RETRY));
             assert_eq!(done.decide(serial.wrapping_add(1), &[4]), Ok(Decision::Run));
             assert_eq!(done.decide(serial.wrapping_add(2), &[4]), Err(MISORDERED));
         }
         assert_eq!(Slot::New.decide(0, &[]), Err(MISORDERED));
+    }
+    #[test]
+    fn check_slot_phase_matches_kernel() {
+        assert_eq!(Slot::Running(7).phase(), replay::started(7));
+        for (cache, count) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let done = Slot::Done {
+                serial: 7,
+                bytes: Vec::new(),
+                request_len: 0,
+                granted: 0,
+                reply: replay::replayable(cache, count).then_some(Reply { status: 0, count }),
+            };
+            assert_eq!(done.phase(), replay::finished(7, cache, count));
+        }
     }
 }
 
