@@ -24,6 +24,34 @@ Run each case against isolated candidate and Linux nfsd fixtures. Keep the exact
 
 [Uncached retries](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.3) retain NOTSUPP on prohibited v4.0 operations and OP_ILLEGAL for unknown operation numbers. The [operation tests](../crates/glidenfs/src/nfs/tests.rs) check original and retransmitted responses. Independent coverage of malformed and truncated argument streams remains incomplete.
 
+## Hard links and file identity
+
+Run `glidenfs-verify conformance "$CANDIDATE"`. The [wire check](../crates/verify/src/wire/conformance/links.rs)
+uses a regular file in the seeded directory. It checks the saved source,
+current directory and atomic directory change after [LINK](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.9).
+Both names must yield the same handle on these exports. Repeating LINK
+must fail with EXIST and leave the observed file metadata unchanged.
+Removing the alias must leave the original handle usable.
+
+GETATTR and READDIR request all 39 attributes advertised by this fixture
+before, during and after the second name exists. Check identity, link
+counts (1, 2, 1), [change](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.1.4)
+and timestamps. Compare the candidate's responses with the local backing
+inode and both names. Capacity and maxima have consistency or range checks,
+not exhaustion tests. This covers one regular file under AUTH_SYS.
+An unchanged change value at identical ctime across link counts is a
+recorded Linux reference failure. The command continues to run the
+candidate and reports the discrepancy in the verdict even on exit zero.
+Any such collision fails the candidate.
+
+The [server](../crates/glidenfs/src/volume/namespace.rs) rejects a
+directory source with ISDIR. Across the pseudoroot boundary it returns
+XDEV for [LINK](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.9.4)
+and [RENAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.26.4).
+Linux returns ROFS on the tested paths through its read-only pseudoroot.
+Both errors appear in the [operation error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2).
+Require XDEV from GlideNFS because the two fsids differ.
+
 ## Attribute direction and bitmap length
 
 [RFC 8881 §3.3.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-3.3.7)

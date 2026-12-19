@@ -203,19 +203,21 @@ impl Files<'_> {
         change_info(out, before, dir.change()?);
         attrs::bitmap(out, applied)
     }
-    fn saved(&self) -> Result<Arc<Node>> {
-        match &self.saved {
-            Some((Handle::Real(node), _)) => Ok(node.clone()),
-            Some((Handle::Pseudo, _)) => Err(Status(30)),
-            None => Err(NO_FH),
+    // LINK and RENAME require both handles to be in the same filesystem
+    // (RFC 8881 §§18.9.4, 18.26.4). The pseudoroot has its own fsid.
+    fn namespace_pair(&self) -> Result<(Arc<Node>, Arc<Node>)> {
+        let (saved, _) = self.saved.as_ref().ok_or(NO_FH)?;
+        match (saved, self.handle()?) {
+            (Handle::Real(source), Handle::Real(target)) => Ok((source.clone(), target.clone())),
+            (Handle::Pseudo, Handle::Pseudo) => Err(Status(30)),
+            _ => Err(Status(18)),
         }
     }
     pub(super) fn rename(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         let old = component(x)?;
         let new = component(x)?;
         budget.check(x, 40)?;
-        let source = self.saved()?;
-        let dest = self.node()?;
+        let (source, dest) = self.namespace_pair()?;
         let (first, second) = if source.id < dest.id {
             (&source, &dest)
         } else {
@@ -284,8 +286,10 @@ impl Files<'_> {
     pub(super) fn link(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         let name = component(x)?;
         budget.check(x, 20)?;
-        let dir = self.node()?;
-        let file = self.saved()?;
+        let (file, dir) = self.namespace_pair()?;
+        if file.kind == fs::FileType::Directory {
+            return Err(Status(21));
+        }
         if file.kind != fs::FileType::RegularFile {
             return Err(NOTSUPP);
         }
@@ -308,6 +312,24 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_handles_and_read_only_pseudoroot() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("glidenfs-pair-{:x}", u64::from_be_bytes(random()?)));
+        std::fs::create_dir(&root)?;
+        let volume = Volume::new(&root)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Pseudo);
+        assert!(matches!(ops.namespace_pair(), Err(NO_FH)));
+        ops.saved = Some((Handle::Pseudo, None));
+        assert!(matches!(ops.namespace_pair(), Err(Status(30))));
+        ops.current = None;
+        assert!(matches!(ops.namespace_pair(), Err(NO_FH)));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn reject_undefined_mode_bits() {
         let mut args = Output::default();

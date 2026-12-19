@@ -28,7 +28,7 @@ impl Peer {
     }
 }
 
-fn bitmap(x: &mut Xdr<'_>) -> Result<u128> {
+pub(super) fn bitmap(x: &mut Xdr<'_>) -> Result<u128> {
     let count = x.word()?;
     ensure(count <= 4, "attribute bitmap exceeds fixture limits")?;
     let mut mask = 0;

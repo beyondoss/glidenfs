@@ -416,6 +416,7 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
     let dir = base.canonicalize()?.join(format!("{:016x}", random()?));
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     println!("Private artifacts: {}", dir.display());
+    let mut reference_failure = None;
     let result = match profile {
         Profile::Load(workload) => load::run(
             &dir,
@@ -426,7 +427,11 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
         Profile::Isolation => isolation(&dir, candidate.as_deref().ok_or("missing binary")?),
         Profile::Rpc | Profile::Conformance => {
             let probe = |peer| {
-                move |dir: &Path, server: &mut Service, _: &Path, log: &mut File| -> Result<()> {
+                move |dir: &Path,
+                      server: &mut Service,
+                      _: &Path,
+                      log: &mut File|
+                      -> Result<Option<&'static str>> {
                     let connect = || -> Result<TcpStream> {
                         let timeout = Duration::from_secs(5);
                         let stream = TcpStream::connect_timeout(&server.addr, timeout)?;
@@ -459,33 +464,53 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
                         )?;
                         let mut stream = connect()?;
                         let mut capture = File::create_new(dir.join("conformance.wire"))?;
-                        wire::conformance(&mut stream, &mut capture, random()?, peer, log)?;
-                    } else {
-                        wire::procedures(&mut connect()?, log)?;
+                        let backing =
+                            (peer == wire::Peer::GlideNfs).then(|| dir.join("volume/v000/d000"));
+                        return Ok(wire::conformance(
+                            &mut stream,
+                            &mut capture,
+                            random()?,
+                            peer,
+                            backing.as_deref(),
+                            log,
+                        )?);
                     }
-                    Ok(())
+                    wire::procedures(&mut connect()?, log)?;
+                    Ok(None)
                 }
             };
-            with_server(&dir, "linux", None, probe(wire::Peer::Linux)).and_then(|()| {
-                if let Some(bin) = candidate.as_deref() {
-                    with_server(&dir, "candidate", Some(bin), probe(wire::Peer::GlideNfs))?;
+            with_server(&dir, "linux", None, probe(wire::Peer::Linux)).and_then(|finding| {
+                reference_failure = finding;
+                if let Some(bin) = candidate.as_deref()
+                    && let Some(issue) =
+                        with_server(&dir, "candidate", Some(bin), probe(wire::Peer::GlideNfs))?
+                {
+                    return Err(issue.into());
                 }
                 Ok(())
             })
         }
         Profile::Mount => mounted::campaign(&dir, candidate.as_deref()),
     };
-    let status = match &result {
-        Err(e) => format!("FAIL {e}"),
-        Ok(()) if matches!(profile, Profile::Load(_)) => {
+    let status = match (&result, reference_failure) {
+        (Err(e), Some(issue)) => format!("FAIL {e}. {issue}"),
+        (Err(e), None) => format!("FAIL {e}"),
+        (Ok(()), Some(issue)) => {
+            if candidate.is_none() {
+                format!("CONTROL ONLY: {issue}")
+            } else {
+                format!("GlideNFS passed scripted operations. {issue}")
+            }
+        }
+        (Ok(()), None) if matches!(profile, Profile::Load(_)) => {
             format!(
                 "LOCAL ONLY: verified {profile:?} data. No Linux comparison or performance verdict."
             )
         }
-        Ok(()) if candidate.is_none() => {
+        (Ok(()), None) if candidate.is_none() => {
             format!("CONTROL ONLY: Linux reference passed {profile:?}, no candidate tested")
         }
-        Ok(()) if matches!(profile, Profile::Conformance) => {
+        (Ok(()), None) if matches!(profile, Profile::Conformance) => {
             concat!(
                 "PASS Linux and GlideNFS met separate expectations. Roles, unsigned SP4_SSV rejection, attribute handling and optional operations differ. ",
                 "Linux responses outside the RFC 8881 error table include STALE_CLIENTID for RENEW, ",
@@ -493,7 +518,7 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
                 "LAYOUTUNAVAILABLE for LAYOUTCOMMIT and LAYOUTRETURN."
             ).to_string()
         }
-        Ok(()) => format!("MATCH: candidate passed the scripted NFSv4.1 {profile:?} profile only"),
+        (Ok(()), None) => format!("MATCH: candidate passed the scripted NFSv4.1 {profile:?} profile only"),
     };
     fs::write(dir.join("verdict"), &status)?;
     result?;

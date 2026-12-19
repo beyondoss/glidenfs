@@ -5,6 +5,7 @@ mod attributes;
 mod declines;
 pub(crate) mod delegation;
 mod layouts;
+mod links;
 pub(crate) mod lock_retirement;
 mod namespace;
 mod optional;
@@ -20,8 +21,9 @@ pub(crate) fn conformance(
     capture: &mut impl Write,
     nonce: u64,
     peer: Peer,
+    backing: Option<&std::path::Path>,
     log: &mut impl Write,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     if peer == Peer::GlideNfs {
         let mut pending = Trace::new(
             Channel::Live { stream, capture },
@@ -33,13 +35,14 @@ pub(crate) fn conformance(
             .map_err(|e| format!("pending client {}: {e}", pending.step))?;
     }
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "ops".into());
-    trace
-        .conditions(peer, log)
+    let finding = trace
+        .conditions(peer, backing, log)
         .map_err(|e| format!("{}: {e}", trace.step))?;
     let mut small = Trace::new(trace.channel, nonce ^ 1, "overflow".into());
     small
         .overflow_rename(log)
-        .map_err(|e| format!("overflow {}: {e}", small.step))
+        .map_err(|e| format!("overflow {}: {e}", small.step))?;
+    Ok(finding)
 }
 
 impl Trace<'_> {
@@ -105,7 +108,12 @@ impl Trace<'_> {
         Ok(())
     }
 
-    fn conditions(&mut self, peer: Peer, log: &mut impl Write) -> Result<()> {
+    fn conditions(
+        &mut self,
+        peer: Peer,
+        backing: Option<&std::path::Path>,
+        log: &mut impl Write,
+    ) -> Result<Option<&'static str>> {
         let (client, first, owner, flags) = self.identify_with_flags()?;
         peer.check_role(flags, log)?;
         self.unsigned_protection(peer, &owner, log)?;
@@ -114,6 +122,7 @@ impl Trace<'_> {
         self.namespace(peer, &dir, &item, log)?;
         self.attributes(peer, &dir, &item, log)?;
         self.access_rights(&dir, &item, client, log)?;
+        let finding = self.hard_links(peer, &dir, &item, backing, log)?;
         self.declines(peer, &dir, &item, client, log)?;
         // RFC 8881 §§18.15 and 18.31. A successful comparison must preserve
         // current FH. On failure the final GETFH must be absent.
@@ -168,7 +177,8 @@ impl Trace<'_> {
         }
         writeln!(log, "OPEN upgrade, OPEN_DOWNGRADE, TEST_STATEID and CLOSE")
             .map_err(|e| e.to_string())?;
-        self.lost_rename(&dir, &item, rename::Tail::Plain, log)
+        self.lost_rename(&dir, &item, rename::Tail::Plain, log)?;
+        Ok(finding)
     }
 
     // RFC 8881 §18.1.3. Both fixtures map the caller to the owner.

@@ -1,5 +1,40 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Hard links and file identity
+
+Release server `62a792cf73ab69fa49e5abaeeb282a0fac8e0d77dba2014fe0a6bf37d1f94f97`
+passed the [link checks](protocol.md#hard-links-and-file-identity) in
+`88dc9cec1f45f3e3` with verifier
+`bdc143316f4cbaf396ed9639b59eb9cf41c55562595e7336e864821a9e869bd2`.
+The same verifier rejected the previous server `643ef51f` in
+`cfe8939068e2fe07` for NOTSUPP instead of ISDIR. Run
+`glidenfs-verify conformance "$CANDIDATE"`. The workspace check passed
+136 server tests, 86 verifier tests and one doctest. It skipped 22 tests.
+
+Linux reused change across a link count change in `a6a197188cef003b`,
+`792c3c363e7e1772` and the release run above. This is intermittent.
+Linux produced three distinct values in `74dedde0b6f4ae92`. In
+`8cd36c1c143a7cf2`, decoding GETATTR replies 92, 97 and 105 with
+pynfs FancyNFS4Unpacker confirmed the following for the same file
+on each server.
+
+| Server | Link counts | Change values | Metadata time |
+| --- | --- | --- | --- |
+| Linux | 1 → 2 → 1 | 1930227334304264966 throughout | 1797664290.620000000 throughout |
+| GlideNFS | 1 → 2 → 1 | 1797664291144373574 → 1797664291144373575 → 1797664291144373576 | 1797664291.416395644 then 1797664291.532405057 twice |
+
+The Linux result is a reference failure for change detection. The local
+inode witness applies only to GlideNFS. The cross-filesystem errors also
+differed (ROFS on Linux and XDEV on GlideNFS).
+
+On this server `mise run verify` passed RPC, 87 requests including 20
+replay checks, isolation and Linux mounts with both cache policies
+(`f8c44200765cdbc0`). Only two of 87 replies matched byte for byte.
+The release verifier rechecked the extended (`pynfs.3cIFwnDy`), tree
+(`pynfs.hOGawyab`), special (`pynfs.iQ7aYxSi`) and XDR (`pynfs.hMVBm31F`)
+profiles. Both peers passed those 136 cases. The Linux symlink mode
+discrepancy remains. This run does not qualify the other 130 cases.
+
 ## Attribute direction and bitmap length
 
 Server `a1c509cc` rejected GETATTR with a five-word padded bitmap as

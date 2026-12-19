@@ -95,7 +95,7 @@ impl Trace<'_> {
         Ok(change)
     }
 
-    fn entry(&mut self, dir: &[u8], name: &str, expected: Option<&[u8]>) -> Result<()> {
+    pub(super) fn entry(&mut self, dir: &[u8], name: &str, expected: Option<&[u8]>) -> Result<()> {
         let mut req = self.sequence(&format!("LOOKUP {name} GETFH"), 4, true)?;
         req.args.putfh(dir)?;
         req.args.words(&[15]);
