@@ -317,6 +317,18 @@ exact absolute link text. The [signed replay check](kerberos.md)
 reads the type and mode from the new filehandle before retrying the
 same slot.
 
+### Device metadata
+
+The [device check](suite.md#independent-device-checks) verifies rejection
+of both device kinds by CREATE, including replay, an unchanged directory
+change attribute and absence of a new name. It then checks successful
+[RENAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.26.3)
+and replay in both directions using preexisting inodes. A second client
+checks both names, stable handles and file IDs, parent change_info and
+GETATTR against READDIR. For [rawdev](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.2.31),
+VERIFY and NVERIFY compare major 1 and minor 2, then change each word
+independently. Check that a failed comparison stops before GETFH.
+
 ### Mode updates on pinned inodes
 
 The [SETATTR check](../crates/verify/src/wire/conformance/special.rs)

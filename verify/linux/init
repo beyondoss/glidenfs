@@ -294,6 +294,28 @@ while read -r command; do
             done
         )
         echo "OBSERVED CREATED ${suite##*/} symlink=777 fifo=755 socket=755"
+    elif [ "$command" = moved-device ] && [ "$tree_profile" = 3 ]; then
+        # Inspect the special inode without opening it or following a link.
+        (
+            cd "$suite"
+            test ! -L tmp
+            test ! -L tree
+            test "$(find tmp -mindepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 1
+            test "$(find tree -mindepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 3
+            set -- tmp/*
+            case "$1" in
+                tmp/block) test -b "$1" ;;
+                tmp/char) test -c "$1" ;;
+                *) exit 1 ;;
+            esac
+            name=${1#tmp/}
+            test ! -L "$1"
+            test ! -e "tree/$name"
+            test ! -L "tree/$name"
+            test "$(stat -c '%a %u:%g %h' "$1")" = '600 1000:1000 1'
+            grep -Fxq "$name $(stat -c '%i %f %t %T' "$1")" /tmp/tree-seed
+            echo "OBSERVED MOVED $name $(stat -c %i "$1")"
+        )
     elif [ "$command" = observe ] && [ "$tree_profile" = 3 ]; then
         tree_snapshot >/tmp/tree-final
         cmp /tmp/tree-seed /tmp/tree-final

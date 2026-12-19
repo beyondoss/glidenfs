@@ -9,7 +9,7 @@ mod links;
 pub(crate) mod lock_retirement;
 mod namespace;
 #[cfg(test)]
-pub(crate) use namespace::moves;
+pub(crate) use namespace::{devices, moves};
 mod optional;
 mod resize;
 mod special;

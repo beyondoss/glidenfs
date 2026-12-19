@@ -14,7 +14,7 @@ pub(crate) enum Pins {
 
 type Witness<'a> = &'a mut dyn FnMut(&str) -> Result<Pins>;
 
-fn parent(reply: &[u8]) -> Result<&[u8]> {
+pub(super) fn parent(reply: &[u8]) -> Result<&[u8]> {
     let mut res = Xdr(reply);
     for op in [22, 16, 10] {
         res.op(op)?;
@@ -24,7 +24,7 @@ fn parent(reply: &[u8]) -> Result<&[u8]> {
     Ok(handle)
 }
 
-fn moved(reply: &[u8], from: &[u8], to: &[u8], changes: [(u64, u64); 2]) -> Result<()> {
+pub(super) fn moved(reply: &[u8], from: &[u8], to: &[u8], changes: [(u64, u64); 2]) -> Result<()> {
     let mut res = Xdr(reply);
     for op in [22, 32, 22, 29] {
         res.op(op)?;
@@ -46,7 +46,7 @@ fn moved(reply: &[u8], from: &[u8], to: &[u8], changes: [(u64, u64); 2]) -> Resu
 }
 
 impl Trace<'_> {
-    fn up_request(&mut self, handle: &[u8]) -> Result<Request> {
+    pub(super) fn up_request(&mut self, handle: &[u8]) -> Result<Request> {
         let mut req = self.sequence("LOOKUPP during RENAME", 4, false)?;
         req.args.putfh(handle)?;
         req.args.words(&[16, 10]);

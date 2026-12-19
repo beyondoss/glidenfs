@@ -156,6 +156,24 @@ fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
 fn ext4_pair(
     run: impl Fn(&mut Service, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
 ) -> Result<()> {
+    with_pair(|base, name, exe, peer, nonce, hash| {
+        let mut server = guest(base, name, exe, None)?;
+        let dir = base.join(name);
+        let model = dir.join("model");
+        seed(&model)?;
+        let expected = local_observation(&model, None)?;
+        let mut log = File::create_new(dir.join("manifest"))?;
+        writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
+        witness(&mut server, None, &model, &mut log, None)?;
+        run(&mut server, &dir, peer, nonce, &mut log, &expected)?;
+        witness(&mut server, None, &model, &mut log, None)
+    })
+}
+
+#[cfg(test)]
+fn with_pair(
+    run: impl Fn(&Path, &str, Option<&Path>, wire::Peer, u64, &str) -> Result<()>,
+) -> Result<()> {
     let source = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
     let root = workspace().join("target/verification");
     fs::create_dir_all(&root)?;
@@ -165,21 +183,12 @@ fn ext4_pair(
     let bin = base.join("server");
     fs::copy(source, &bin)?;
     let hash = digest(&bin)?;
-    let model = base.join("model");
-    seed(&model)?;
-    let expected = local_observation(&model, None)?;
     let nonce = random()?;
     for (name, peer, exe) in [
         ("linux", wire::Peer::Linux, None),
         ("candidate", wire::Peer::GlideNfs, Some(bin.as_path())),
     ] {
-        let mut server = guest(&base, name, exe, None)?;
-        let dir = base.join(name);
-        let mut log = File::create_new(dir.join("manifest"))?;
-        writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
-        witness(&mut server, None, &model, &mut log, None)?;
-        run(&mut server, &dir, peer, nonce, &mut log, &expected)?;
-        witness(&mut server, None, &model, &mut log, None)?;
+        run(&base, name, exe, peer, nonce, &hash)?;
     }
     assert_eq!(digest(&bin)?, hash);
     Ok(())
@@ -245,6 +254,52 @@ fn live_ext4_directory_moves() -> Result<()> {
             server.wait_for("OBSERVED MOVES 16", offset)?;
             writeln!(log, "16 delayed renames with leaf eviction and reopen")?;
         }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires disposable nodev ext4 guests, KVM and a trusted CANDIDATE"]
+fn live_ext4_device_moves() -> Result<()> {
+    with_pair(|base, name, exe, peer, nonce, hash| {
+        let dir = base.join(name);
+        fs::create_dir(&dir)?;
+        let suite = format!("suite-{nonce:016x}");
+        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let mut cmd = Command::new("bash");
+        cmd.arg(workspace().join("verify/linux.sh").canonicalize()?)
+            .arg(addr.port().to_string())
+            .arg(exe.unwrap_or_else(|| Path::new("")))
+            .env("SUITE_DIR", &suite)
+            .env("SUITE_TREE", "3")
+            .env_remove("GLIDENFS_TRACE_MOVES");
+        let seed = format!("OBSERVED SEED {suite} nodev block char fifo socket");
+        let clean = format!("OBSERVED CLEAN {suite} nodev block char fifo socket");
+        let mut server = Service::start(&dir, cmd, addr, &seed)?;
+        assert_eq!(
+            fs::read_to_string(&server.log)?.lines().next(),
+            Some(seed.as_str())
+        );
+        server.wait_for("READY", u64::try_from(seed.len() + 1)?)?;
+        server.observe(&clean)?;
+        let mut log = File::create_new(dir.join("manifest"))?;
+        writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
+        let clients = [
+            (link(&server)?, File::create_new(dir.join("reader.wire"))?),
+            (link(&server)?, File::create_new(dir.join("writer.wire"))?),
+        ];
+        wire::devices::check(clients, nonce, peer, &suite, &mut log, |moved| {
+            let mut observe = || -> Result<()> {
+                if let Some((kind, ino)) = moved {
+                    let offset = fs::metadata(&server.log)?.len();
+                    server.signal("-USR2")?;
+                    server.wait_for(&format!("OBSERVED MOVED {kind} {ino}"), offset)
+                } else {
+                    server.observe(&clean)
+                }
+            };
+            observe().map_err(|e| e.to_string())
+        })?;
         Ok(())
     })
 }

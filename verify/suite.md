@@ -216,6 +216,25 @@ The verifier requires each fixture's specific error. **Both tests failed
 on both servers before RENAME.** Block device RENAME and character device
 CREATE remain untested by these cases.
 
+### Independent device checks
+
+Use the same KVM prerequisites as `--tree`, including `nc.openbsd`.
+
+```sh
+CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify --bin glidenfs-verify live_ext4_device_moves -- --ignored --nocapture
+```
+
+The [wire client](../crates/verify/src/wire/conformance/namespace/devices.rs)
+sends distinct NF4BLK and NF4CHR requests, replays each rejection and
+checks for side effects. To reach RENAME despite those rejections it
+uses two existing inodes on disposable `nodev` ext4 mounts. It moves
+each inode from `tree` to `tmp` and back. At the intermediate step the
+guest checks the old path is absent and matches the moved entry to
+the original inode, mode, type, owner, link count and device numbers.
+On return it checks the entire seed and empty scratch directory. Look
+for `OBSERVED MOVED` and `OBSERVED CLEAN` in each guest's stdout. The
+test uses metadata only and earns no additional upstream passes.
+
 ## UTF-8 cases
 
 Run `bash verify/pynfs.sh --utf8 "$src" "$CANDIDATE_BIN"` and recheck

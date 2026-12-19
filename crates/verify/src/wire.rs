@@ -9,7 +9,7 @@ pub(crate) mod backchannel;
 pub(crate) mod capacity;
 mod conformance;
 #[cfg(test)]
-pub(crate) use conformance::moves;
+pub(crate) use conformance::{devices, moves};
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;
 mod load;

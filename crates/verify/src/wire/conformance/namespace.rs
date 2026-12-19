@@ -8,6 +8,8 @@ const FSID: u32 = 1 << 8;
 const MAXNAME: u32 = 1 << 29;
 
 #[cfg(test)]
+pub(crate) mod devices;
+#[cfg(test)]
 pub(crate) mod moves;
 
 fn object<'a>(res: &mut Xdr<'a>, attrs: u32) -> Result<(&'a [u8], [u8; 16])> {

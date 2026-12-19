@@ -1,5 +1,39 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Device metadata and cross-directory moves
+
+Server `851daea048ebbc196a3f6bf653f2570bac75cb93d6e350cc0568081812621781`,
+CLI `7e5ad46185d171270d75ab71f71b787eb10040bde44765f927d2af449866d26c`,
+test executable `12b2b38a8ea455bbedf27d1f49d42b309703d22511bdf6d831280c6a6d5b59d4`.
+`mise run check` passed 138 server tests, 89 verifier tests and one
+doctest with 27 opt-in tests skipped.
+
+Three fresh [device pairs](suite.md#independent-device-checks)
+(`d1a4d040ff3ab7f7`, `62a8f6d8f6d25401`, `46a754b3520a192b`)
+passed on disposable ext4 guests. The pinned pynfs decoder independently
+checked all six sets of captures. Each contained both device types,
+four CREATE rejections and eight successful RENAME replies including
+replays, plus twelve rawdev comparisons. Both guests observed block
+inode 16 and character inode 17 under the new paths. A build swapping
+major and minor failed GETATTR in `e80efb8fe794a3b7`. A build comparing
+only the major number returned OK instead of NOT_SAME in
+`7c3fb7931cff3413`.
+
+The release verifier rechecked fresh runs of tree (`pynfs.0Tv4LK6C`,
+16 passes each), special (`pynfs.kDe1sO76`, three passes each) and
+special-nodes (`pynfs.rElIImwZ`, two failures each). RNM1b and RNM1c
+still stopped before RENAME. Both requests used NF4BLK. Linux denied
+CREATE with PERM and GlideNFS with BADTYPE. The new checks remain
+separate from those upstream results.
+
+The operation regressions (`ac9a437171ec4c0d`, `8db8be6e2d3a1ce7`)
+and directory listing run (`654453a8ea597002`) retain the Linux
+differences. Ordinary moves (`9282d173cba43986`), local eviction
+(`5a224c90ec354bbb`) and delayed moves (`761c7584bb7db262`) passed.
+Other upstream profiles were not rerun with this test executable.
+Private archive `target/devices-a22b8ef5838b26751bf7241a1fd8be4b3e50db42.tar.gz`,
+SHA-256 `70d88436d88d61462beb39d0f1f7b036accf424ba3c23f390b8bf128e95a1f25`.
+
 ## Reopening a leaf during a cross-directory rename
 
 Server `851daea048ebbc196a3f6bf653f2570bac75cb93d6e350cc0568081812621781`
