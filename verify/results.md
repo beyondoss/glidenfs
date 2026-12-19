@@ -14,6 +14,47 @@ engine version and a shadow library. A clean export passed `mise run check`
 with 262 tests and 31 ignored. The release server and verifier matched
 the [earlier COMMIT build](#commit-pilot-at-9fa1e44) byte for byte.
 
+### Fresh evidence at `25aaaaa`
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `988efee62bfc8ffc137854ef6e7aea510c555774073187c4904fbb6c697e6892` |
+| Private `evidence-auxqgpgs/results.json` | `f7b585409497499570aff93a39e3b166509725258b3f3173bcc49e924617baf6` |
+
+The profile recorded 270 passes and 23 ignored tests, including 18
+Hegel passes and one ignored case. Both peers passed the same 114 selected
+pynfs cases. Verus verified 25 functions. Stateright passed replay and two
+restarts. The independent COMMIT decoder reproduced the recorded JSON
+byte for byte and rejected seven capture mutations. Only two §18.3
+locations have paired wire observations in the worklist. Strict audit
+still failed with 1,203 unpaired rows across the inventory.
+
+In disposable copies, removing the Hegel library or engine lock invalidated
+the attachment. The previous missing-artifact and wrong-server controls
+also rejected the altered evidence.
+
+### Exploratory COMMIT calls outside the profile
+
+The same release server ran against a temporary debug verifier
+(`3590d9ea67f9b27981f5ace2985f978281acc41d932e957ac724ed4556a0431d`).
+One attempt stopped at file timestamps with OS error 11. The repeat
+reached both peers. An independent pynfs decode confirmed these replies.
+These observations grant no coverage. The separate Linux reference
+failures in the conformance script remain open.
+
+| COMMIT request | Linux nfsd | GlideNFS |
+| --- | --- | --- |
+| Symlink | SYMLINK | SYMLINK |
+| FIFO or socket | WRONG_TYPE | WRONG_TYPE |
+| 0, 4 or 8 argument bytes | BADXDR | BADXDR |
+| Maximum unsigned offset and count, then GETFH | OK, same handle | OK, same handle |
+| Whole file after owner sets `item` to 0400 | OK, GETFH ran | ACCESS, GETFH absent |
+
+The first shared ACCESS expectation failed on Linux. A repeat recorded
+the different outcomes. This case had no pending unstable write to
+`item`. It leaves open what happens if permissions change between an
+unstable WRITE and COMMIT.
+
 ## COMMIT pilot at 9fa1e44
 
 **Open.** [Reproduce the profile](duvet/README.md#recording-a-build).

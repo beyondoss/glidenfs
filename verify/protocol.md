@@ -10,12 +10,13 @@ rows, 1,203 without both links and six with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has paired range and
-GETFH observations. Next, exercise [remaining error paths](#commit-error-review)
-beginning with paired SYMLINK, WRONG_TYPE, ACCESS and truncated arguments.
-Candidate-only exploratory calls returned 10029 on a symlink, 10083 on a
-FIFO, 13 on a mode-0400 file and 10036 with 0, 4 or 8 argument bytes.
-Repeat the clean GETFH case with offset and count at their unsigned maxima.
-These exploratory calls have no build attachment or Linux comparison.
+GETFH observations. Next, promote the [paired probes](results.md#exploratory-commit-calls-outside-the-profile)
+for SYMLINK, WRONG_TYPE, BADXDR and maximum unsigned arguments into
+the release script and independent decoder. Require the exact request
+roster and test that removing any case invalidates the evidence.
+Resolve the [permission difference](#commit-error-review) on mode 0400
+with separate owner and non-owner cases, both clean and after an
+unstable WRITE. Check data and the write verifier after revocation.
 Add independent range crash cuts that change file size and metadata.
 Keep missing replies and trace failures visible. The pilot stays open
 through verification of batch selection, loss and replay and independent review.
