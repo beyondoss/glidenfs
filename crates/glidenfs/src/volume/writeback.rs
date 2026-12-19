@@ -2,6 +2,7 @@
 //! of failure. Keep an independent one from before the first UNSTABLE
 //! write until a whole-file sync. A duplicate FD shares the error cursor.
 use super::*;
+use glidenfs_kernels::commit::{Batch, Target, select};
 use std::sync::{MutexGuard, atomic::AtomicUsize};
 
 const IO: Status = Status(5);
@@ -112,13 +113,6 @@ pub(super) struct Pending {
     flushing: Option<u64>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Target {
-    Waiting(u64),
-    InFlight,
-    Empty,
-}
-
 enum Commit {
     Covered,
     Empty(File),
@@ -169,22 +163,15 @@ impl Node {
         // completed flush cannot authorize a fresh request. Check before
         // detaching anything so a denial leaves pending errors observable.
         let access = reopen(self, 2)?;
-        let covered = match target {
-            Target::Waiting(seen) => seen != pending.taken,
-            Target::InFlight => true,
-            Target::Empty => false,
-        };
-        let batch = if covered {
-            // Another whole-file sync covered the writes we observed.
-            Commit::Covered
-        } else if !pending.is_empty() {
-            pending.flushing = Some(self.change()?);
-            let witness = pending.witness.take().ok_or(IO)?;
-            // Equality after wrap can only cause an additional flush.
-            pending.taken = pending.taken.wrapping_add(1);
-            Commit::Flush(witness)
-        } else {
-            Commit::Empty(access)
+        let batch = match select(target, pending.taken, !pending.is_empty()) {
+            Batch::Covered => Commit::Covered,
+            Batch::Detach(next) => {
+                pending.flushing = Some(self.change()?);
+                let witness = pending.witness.take().ok_or(IO)?;
+                pending.taken = next;
+                Commit::Flush(witness)
+            }
+            Batch::Sync => Commit::Empty(access),
         };
         Ok((serial, batch))
     }

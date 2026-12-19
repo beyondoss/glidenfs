@@ -18,8 +18,9 @@ covers two ranges ending at EOF with a surviving cache disk.
 Next, check the valid WRITE combinations from Table 20.
 Then exercise lost COMMIT replies on another connection in the same session.
 Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
-checks a bounded set of histories. Formal coverage of selection remains open. The pilot stays open
-through verification of batch selection, loss and replay and independent review.
+checks a bounded set of histories. Verus covers batch selection given
+accurate inputs. Loss, replay, caller obligations and independent review
+remain open.
 After COMMIT, review the other six required
 definitions without extracted rows, starting with FREE_STATEID (§18.38).
 Reconcile the five repeated spans

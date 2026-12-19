@@ -19,6 +19,7 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
+SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
 REVOKED = "glidenfs volume::writeback::tests::revoked_commit_keeps_the_writeback_error_for_an_authorized_flush"
@@ -107,7 +108,7 @@ def proofs(raw):
             require(name.startswith("glidenfs_kernels::") and item["success"] is True,
                     f"unverified function {name}")
             functions.append(name.removeprefix("glidenfs_kernels::"))
-    required = {"commit::storage_error", "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
+    required = {"commit::select", "commit::storage_error", "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
     required.update("session_replay::" + name for name in (
         "needs_identity", "next", "decide", "started", "replayable", "finished",
@@ -252,7 +253,7 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE, ERROR_SET, BARRIER, BATCHES, CLEAN_SYNC, REVOKED} <= expected and RECOVERY in tests
+    require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED} <= expected and RECOVERY in tests
             and live == {LIVE + name for name in LIVE_CASES}
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -374,7 +375,7 @@ def commit_links(report, data, files):
     # the entire storage contract require independent evidence.
     offsets = [1123092, 1123244, 1123314, 1124770]
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
-    require(all(data["tests"].get(case) == "PASS" for case in (BATCHES, CLEAN_SYNC, REVOKED)),
+    require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
     result = data.get("commit", {})
     require(result and data["profiles"].get("conformance")
@@ -492,6 +493,8 @@ def summary(root, out, report):
         data = current(root, out, os.environ.get("CANDIDATE"))
         require(data["duvet"] == digest(report), "Duvet source mapping changed")
         if data["state"] == "collected":
+            require(proofs((out / data["run"] / "proof.json").read_text()) == data["verus"],
+                    "changed proof summary")
             ranges = range_summary(root, out / data["run"], data)
             require(commit_links(report, data, data["files"]) == data["commit_offsets"]
                     and json.loads((out / data["run"] / "commit.json").read_bytes()) == data["commit"],
@@ -547,7 +550,10 @@ def summary(root, out, report):
         "| 1123244 | COMMIT success verifier encoding and equality with WRITE |",
         "| 1124770 | GETFH returned the supplied handle after success and retry |", "",
         f"COMMIT access denial preserved the error cursor {tests[REVOKED]}. "
-        f"Clean sync failure {tests[CLEAN_SYNC]}. The batch model checks one inode and "
+        f"Clean sync failure {tests[CLEAN_SYNC]}. Batch boundary tests {tests[SELECTION]}. "
+        "Verus proved commit::select for every supplied target, counter and pending flag. "
+        "Snapshot accuracy, lock order and actual sync completion are caller obligations. "
+        "The batch model checks one inode and "
         "a follower with up to one overtaking COMMIT. Thread scheduling, crash persistence "
         "and real delayed errors are outside this model.", "",
         f"Storage errors · RFC table check {tests[ERROR_SET]}, first barrier {tests[BARRIER]}. "

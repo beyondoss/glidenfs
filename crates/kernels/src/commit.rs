@@ -1,7 +1,55 @@
-//! NFSv4.1 COMMIT storage failures (RFC 8881 §§15.1 and 15.2).
+//! NFSv4.1 COMMIT batch selection and storage failures (RFC 8881 §§15 and 18.3).
+// Verus generates undocumented accessors for variants with fields.
+#![allow(missing_docs)]
 use vstd::prelude::*;
 
 verus! {
+
+/// What the caller saw before waiting for the serial sync lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    /// A pending write, with the detach counter at observation time.
+    Waiting(u64),
+    /// A whole-file flush already covers this generation.
+    InFlight,
+    /// Neither a pending write nor a matching flush.
+    Empty,
+}
+
+/// Action after checking access and the export fence under the sync lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Batch {
+    /// A serialized predecessor flushed this request's writes.
+    Covered,
+    /// Take the current witness and publish the new detach counter.
+    Detach(u64),
+    /// Issue a fresh whole-file sync on the access descriptor.
+    Sync,
+}
+
+/// If a predecessor covered this request, leave any newer witness alone.
+/// Equality after counter wrap only causes an additional flush.
+pub fn select(target: Target, taken: u64, dirty: bool) -> (choice: Batch)
+    ensures
+        choice is Covered <==> (target is InFlight
+            || (target is Waiting && target->Waiting_0 != taken)),
+        choice is Detach <==> (!(choice is Covered) && dirty),
+        choice is Sync <==> (!(choice is Covered) && !dirty),
+        choice is Detach ==> choice->Detach_0 == (taken as int + 1) % 18446744073709551616,
+{
+    let covered = match target {
+        Target::Waiting(seen) => seen != taken,
+        Target::InFlight => true,
+        Target::Empty => false,
+    };
+    if covered {
+        Batch::Covered
+    } else if dirty {
+        Batch::Detach(taken.wrapping_add(1))
+    } else {
+        Batch::Sync
+    }
+}
 
 /// Only the storage path uses this subset of the operation's valid errors.
 /// Decoding, session, filehandle selection and reply budgets are separate.

@@ -55,6 +55,18 @@ commands, discrepancies and limits in [results](results.md).
 
 ### COMMIT batch histories
 
+The [production decision](../crates/kernels/src/commit.rs) runs after
+permission and export checks under both locks. Run
+`cargo test --locked -p glidenfs-kernels --test commit` and
+`mise run verify:evidence`. Verus proves when selection must return
+Covered, when the caller must sync directly and when to take the witness
+and advance the counter modulo 2⁶⁴. The caller must observe the correct
+generation, count only detached batches, and serialize each completion
+or fence the export on failure. A full counter cycle can force another
+sync. An unchanged counter alone can never justify skipping a sync for
+a waiting writer. The proof assumes accurate inputs and does not cover
+the locks or storage.
+
 Run `cargo test --locked -p glidenfs --lib volume::writeback -- --nocapture`
 under an unprivileged account. The [Stateright model](../crates/glidenfs/src/volume/writeback/tests/stateright.rs)
 replays each terminal history through the production snapshot, batch

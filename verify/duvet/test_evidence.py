@@ -74,7 +74,7 @@ class Evidence(unittest.TestCase):
             for name in ("reader.wire", "writer.wire", "stdout", "manifest"):
                 path = f"{folder}/{name}"
                 files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
-        for missing in [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED]:
+        for missing in [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION]:
             data["tests"][missing] = "IGNORED"
             with self.assertRaisesRegex(ValueError, "COMMIT"):
                 ev.commit_links(report, data, files)
