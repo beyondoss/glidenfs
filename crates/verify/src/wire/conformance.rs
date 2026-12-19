@@ -8,6 +8,8 @@ mod layouts;
 mod links;
 pub(crate) mod lock_retirement;
 mod namespace;
+#[cfg(test)]
+pub(crate) use namespace::moves;
 mod optional;
 mod resize;
 mod special;
@@ -25,7 +27,7 @@ pub(crate) fn conformance(
     peer: Peer,
     backing: Option<&std::path::Path>,
     log: &mut impl Write,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<String>> {
     if peer == Peer::GlideNfs {
         let mut pending = Trace::new(
             Channel::Live { stream, capture },
@@ -115,13 +117,14 @@ impl Trace<'_> {
         peer: Peer,
         backing: Option<&std::path::Path>,
         log: &mut impl Write,
-    ) -> Result<Option<&'static str>> {
+    ) -> Result<Option<String>> {
         let (client, first, owner, flags) = self.identify_with_flags()?;
         peer.check_role(flags, log)?;
         self.unsigned_protection(peer, &owner, log)?;
         let dir = self.confirm(client, first, 4096)?;
         let item = self.resolve(Some(&dir), "item")?;
         self.namespace(peer, &dir, &item, log)?;
+        let conflicts = self.rename_conflicts(peer, &dir, &item, log)?;
         self.attributes(peer, &dir, &item, log)?;
         self.access_rights(&dir, &item, client, log)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
@@ -182,7 +185,11 @@ impl Trace<'_> {
         writeln!(log, "OPEN upgrade, OPEN_DOWNGRADE, TEST_STATEID and CLOSE")
             .map_err(|e| e.to_string())?;
         self.lost_rename(&dir, &item, rename::Tail::Plain, log)?;
-        Ok(finding)
+        let issues = [conflicts.as_deref(), finding]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        Ok((!issues.is_empty()).then(|| issues.join(". ")))
     }
 
     // RFC 8881 §18.1.3. Both fixtures map the caller to the owner.

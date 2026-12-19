@@ -52,6 +52,38 @@ Linux returns ROFS on the tested paths through its read-only pseudoroot.
 Both errors appear in the [operation error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2).
 Require XDEV from GlideNFS because the two fsids differ.
 
+## Renaming directories
+
+[RFC 8881 §18.26.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.26.3)
+specifies EXIST when a file replaces a directory, a directory replaces a
+file or the destination directory is nonempty. The [operation error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+lists NOTDIR and NOTEMPTY for RENAME generally, but omits ISDIR. Use
+the specific rule for these three replacements. Linux returns ISDIR,
+NOTDIR and NOTEMPTY respectively. Require EXIST from GlideNFS on the
+original and replay. Verify that the operation stops the compound and
+that all five handles, names and change values survive. A file used as
+either parent still yields NOTDIR. REMOVE of a nonempty directory
+still yields NOTEMPTY.
+
+The [two-client checks](README.md#moving-directories-between-parents)
+overlap LOOKUPP with RENAME of a subtree. The first move replaces an
+empty directory. Its old handle must give STALE on both fixtures. Check
+both change_info results against GETATTR, then current and saved handles
+against the destination and source. During the move allow either parent.
+After the reply, [LOOKUPP](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.14)
+from the original leaf must follow the moved directory, its new parent,
+d000, v000 and the pseudoroot, then return NOENT. Check the same boundary
+with [SECINFO_NO_NAME(PARENT)](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45)
+and check consumption of the current handle and restoration of the saved one.
+
+After each move the local fixture witnesses eviction of the entire
+subtree, reopens it from the leaf handle and evicts the parent while both
+descendants remain resident. Alternate LOOKUPP and security discovery
+as the first traversal of the missing parent. The test observes descriptor
+state through procfs and checks both inode numbers and the old path.
+Eviction is controlled between moves. Simultaneous churn during the
+rename syscall and changes of security policy remain unverified.
+
 ## Resizing files
 
 Run the [wire sequence](../crates/verify/src/wire/conformance/resize.rs)

@@ -431,7 +431,7 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
                       server: &mut Service,
                       _: &Path,
                       log: &mut File|
-                      -> Result<Option<&'static str>> {
+                      -> Result<Option<String>> {
                     let connect = || -> Result<TcpStream> {
                         let timeout = Duration::from_secs(5);
                         let stream = TcpStream::connect_timeout(&server.addr, timeout)?;
@@ -492,7 +492,7 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
         }
         Profile::Mount => mounted::campaign(&dir, candidate.as_deref()),
     };
-    let status = match (&result, reference_failure) {
+    let status = match (&result, reference_failure.as_deref()) {
         (Err(e), Some(issue)) => format!("FAIL {e}. {issue}"),
         (Err(e), None) => format!("FAIL {e}"),
         (Ok(()), Some(issue)) => {

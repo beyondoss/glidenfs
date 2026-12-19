@@ -296,6 +296,78 @@ with open(sys.argv[1], 'rb') as f:
     }
 
     #[test]
+    #[ignore = "needs CANDIDATE, prlimit and Linux procfs"]
+    fn live_cold_directory_moves() -> Result<()> {
+        use wire::moves::{PRESSURE, Pins};
+
+        let (bin, dir, mut log, hash) = live_fixture()?;
+        let root = dir.join("volume");
+        seed(&root)?;
+        let base = root.join("v000/d000");
+        for i in 0..PRESSURE {
+            File::create_new(base.join(format!("pressure-{i}")))?;
+        }
+        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let mut cmd = Command::new("prlimit");
+        cmd.args(["--nofile=64:64", "--"])
+            .arg(&bin)
+            .arg("127.0.0.1")
+            .arg(addr.port().to_string())
+            .arg(&root)
+            .arg("127.0.0.1");
+        let mut server = Service::start(&dir, cmd, addr, "READY")?;
+        let descriptors = PathBuf::from(format!("/proc/{}/fd", server.child.id()));
+        let clients = [
+            (connect(&addr)?, File::create_new(dir.join("reader.wire"))?),
+            (connect(&addr)?, File::create_new(dir.join("writer.wire"))?),
+        ];
+        let mut identity = None;
+        let mut observations = File::create_new(dir.join("inodes"))?;
+        let nonce = random()?;
+        writeln!(log, "owner={nonce} nofile=64")?;
+        let mut inspect = |name: &str| -> Result<Pins> {
+            let parent = base.join(name);
+            let child = parent.join("kid");
+            let leaf = child.join("leaf");
+            let read = |p: &Path| -> std::io::Result<u64> {
+                let st = fs::symlink_metadata(p)?;
+                assert!(st.is_dir());
+                Ok(st.ino())
+            };
+
+            let targets = fs::read_dir(&descriptors)?
+                .map(|fd| fs::read_link(fd?.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let inodes = (read(&child)?, read(&leaf)?);
+            if identity.is_some() {
+                let old = if name == "left" { "right" } else { "left" };
+                assert!(!base.join(old).join("kid").try_exists()?);
+            }
+            let pins = [&parent, &child, &leaf].map(|p| targets.contains(p));
+
+            assert_eq!(*identity.get_or_insert(inodes), inodes);
+            writeln!(observations, "{name} {inodes:?} pinned={pins:?}")?;
+            Ok(match pins {
+                [true, true, true] => Pins::Hot,
+                [false, false, false] => Pins::Cold,
+                [false, true, true] => Pins::ParentEvicted,
+                _ => Pins::Other,
+            })
+        };
+        wire::moves::check(
+            clients,
+            nonce,
+            &mut log,
+            Some(&mut |name| inspect(name).map_err(|e| e.to_string())),
+        )?;
+        server.clean_stop("-TERM", &mut log)?;
+        assert_eq!(digest(&bin)?, hash);
+        assert_eq!(fs::read_dir(&base)?.count(), PRESSURE + 2);
+        assert_eq!(fs::read(base.join("item"))?, MARKER);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "needs CANDIDATE and a local 1002-entry directory"]
     fn live_readdir_pagination() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;

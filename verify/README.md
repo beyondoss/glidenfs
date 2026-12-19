@@ -18,7 +18,7 @@ mise run verify:control
 CANDIDATE=target/release/glidenfs mise run verify
 ```
 
-The first task calibrates the tests without any server under development. The second requires a candidate and runs a private copy through each stage, stopping at the first unexpected failure. Both require the pinned pynfs sources. A missing input, incomplete run, timeout or failed Linux control cannot yield a candidate match. Read the individual verdicts even after a successful exit. A [Linux change collision](protocol.md#hard-links-and-file-identity) produces a REFERENCE FAILURE verdict and allows the candidate checks to continue. It earns no agreement credit.
+The first task calibrates the tests without any server under development. The second requires a candidate and runs a private copy through each stage, stopping at the first unexpected failure. Both require the pinned pynfs sources. A missing input, incomplete run, timeout or failed Linux control cannot yield a candidate match. Read the individual verdicts even after a successful exit. The [Linux change collision](protocol.md#hard-links-and-file-identity) and [replacement errors](protocol.md#renaming-directories) produce REFERENCE FAILURE verdicts and allow the candidate checks to continue. They earn no agreement credit.
 
 The [special-file checks](protocol.md#mode-updates-on-pinned-inodes)
 can flush the filesystem containing `target/verification`. Use disposable
@@ -539,6 +539,22 @@ each disposable ext4 guest. The test saves both clients' wire captures
 and checks the backing files from inside the guest. Inspect stderr and the
 run log for the [known Linux page-size failure](protocol.md#directory-continuation)
 even when the candidate passes.
+
+### Moving directories between parents
+
+The [move checks](protocol.md#renaming-directories) use two clients on
+each ext4 guest and repeat the sequence locally with a 64-descriptor
+limit. Use the same KVM prerequisites as above, Linux procfs and
+`prlimit`. The local test creates 32 extra files under the scratch export.
+
+```sh
+CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify --bin glidenfs-verify directory_moves -- --ignored --nocapture --test-threads=1
+```
+
+Inspect the reader and writer captures, the per-round parent observations
+in each manifest and the local `inodes` file for the three descriptor
+states. The standard conformance command separately checks conflicting
+replacements and their replays.
 
 ### Unequal load
 

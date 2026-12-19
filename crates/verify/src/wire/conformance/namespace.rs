@@ -7,6 +7,9 @@ const NOTDIR: u32 = 20;
 const FSID: u32 = 1 << 8;
 const MAXNAME: u32 = 1 << 29;
 
+#[cfg(test)]
+pub(crate) mod moves;
+
 fn object<'a>(res: &mut Xdr<'a>, attrs: u32) -> Result<(&'a [u8], [u8; 16])> {
     res.op(10)?;
     let handle = res.opaque(128)?;
@@ -41,6 +44,123 @@ fn crossing(reply: &[u8]) -> Result<(&[u8], &[u8])> {
 }
 
 impl Trace<'_> {
+    fn mkdir(&mut self, dir: &[u8], name: &str) -> Result<Vec<u8>> {
+        self.last_change = Some(self.object_change(dir)?);
+        let mut req = self.sequence("CREATE directory", 4, true)?;
+        req.replay = true;
+        req.args.putfh(dir)?;
+        req.args.words(&[6, 2]);
+        req.args.opaque(name.as_bytes())?;
+        req.args.words(&[2, 0, 2, 4, 0o700, 10]);
+        let reply = self.rpc(req)?;
+        let mut res = Xdr(&reply);
+        res.op(22)?;
+        res.op(6)?;
+        self.change(&mut res, true)?;
+        ensure(
+            optional::bitmap(&mut res)? == 1 << 33,
+            "wrong mkdir attrset",
+        )?;
+        self.handle(res, None)
+    }
+
+    fn move_request(&mut self, from: &[u8], old: &str, to: &[u8], new: &str) -> Result<Request> {
+        let mut req = self.sequence(&format!("RENAME {old} over {new}"), 8, true)?;
+        req.args.putfh(from)?;
+        req.args.words(&[32]);
+        req.args.putfh(to)?;
+        req.args.words(&[29]);
+        req.args.opaque(old.as_bytes())?;
+        req.args.opaque(new.as_bytes())?;
+        req.args.words(&[10, 31, 10]);
+        Ok(req)
+    }
+
+    fn rejected_move(&mut self, mut req: Request) -> Result<u32> {
+        let reply = self.exchange(&mut req, false)?;
+        let mut rpc = Xdr(&reply);
+        rpc.take(20)?; // RPC header, validated by response below
+        let status = rpc.word()?;
+        let payload = self.response(&reply, &req, status, 5)?;
+        let mut res = Xdr(payload);
+        for op in [22, 32, 22] {
+            res.op(op)?;
+        }
+        res.expect("RENAME", 29)?;
+        res.expect("RENAME error", status)?;
+        res.end()?;
+        let replay = self.exchange(&mut req, true)?;
+        ensure(
+            self.response(&replay, &req, status, 5)? == payload,
+            "changed RENAME error on replay",
+        )?;
+        Ok(status)
+    }
+
+    // §18.26.3 specifies EXIST for all three conflicts. Check the names,
+    // the nested entry and the change attributes before doing any cleanup.
+    pub(super) fn rename_conflicts(
+        &mut self,
+        peer: Peer,
+        dir: &[u8],
+        item: &[u8],
+        log: &mut impl Write,
+    ) -> Result<Option<String>> {
+        let empty = self.mkdir(dir, "empty")?;
+        let full = self.mkdir(dir, "full")?;
+        let child = self.mkdir(&full, "child")?;
+        // Only replacement conflicts map to EXIST. A non-directory
+        // parent and a REMOVE of a nonempty directory are different.
+        for (source, dest) in [(item, dir), (dir, item)] {
+            let req = self.move_request(source, "empty", dest, "new")?;
+            ensure(
+                self.rejected_move(req)? == 20,
+                "expected NOTDIR for invalid RENAME parent",
+            )?;
+        }
+        self.namespace_error(Some(dir), &[28], Some(b"full"), 66)?;
+        let mut mismatches = Vec::new();
+        for (old, new, linux) in [
+            ("item", "empty", 21),
+            ("empty", "item", 20),
+            ("empty", "full", 66),
+        ] {
+            let nodes = [dir, item, &empty, &full, &child];
+            let before = nodes
+                .map(|h| self.object_change(h))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let req = self.move_request(dir, old, dir, new)?;
+            let status = self.rejected_move(req)?;
+            writeln!(log, "RENAME {old} over {new} status={status} expected=17")
+                .map_err(|e| e.to_string())?;
+            if status != 17 {
+                ensure(status == linux, "unexpected RENAME error")?;
+                mismatches.push((old, new, status));
+            }
+            for (name, fh) in [("item", item), ("empty", &empty), ("full", &full)] {
+                self.entry(dir, name, Some(fh))?;
+            }
+            self.entry(&full, "child", Some(&child))?;
+            for (node, prior) in nodes.into_iter().zip(before) {
+                ensure(
+                    self.object_change(node)? == prior,
+                    "failed RENAME changed metadata",
+                )?;
+            }
+        }
+        self.remove(&full, "child")?;
+        self.last_change = Some(self.object_change(dir)?);
+        self.remove(dir, "empty")?;
+        self.remove(dir, "full")?;
+        if mismatches.is_empty() {
+            return Ok(None);
+        }
+        let detail = format!("RENAME expected EXIST, got {mismatches:?}");
+        ensure(peer == Peer::Linux, &detail)?;
+        Ok(Some(format!("REFERENCE FAILURE: Linux {detail}")))
+    }
+
     pub(super) fn namespace(
         &mut self,
         peer: Peer,

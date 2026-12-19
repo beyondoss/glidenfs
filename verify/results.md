@@ -1,5 +1,49 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Directory replacements and parent lookup
+
+Release server `851daea048ebbc196a3f6bf653f2570bac75cb93d6e350cc0568081812621781`,
+verifier `7e5ad46185d171270d75ab71f71b787eb10040bde44765f927d2af449866d26c`
+and test executable `148abfe647795586b89df1d712bd1a5335e19a3568a8d6a9c2e343296b5177ac`.
+`mise run check` passed 138 server tests, 89 verifier tests and one
+doctest with 26 opt-in tests skipped.
+
+The [replacement checks](protocol.md#renaming-directories) rejected
+Linux in `cbededdb2448c0bb` and the previous release in `adf9f8e73d78ad4f`.
+Both returned ISDIR, NOTDIR and NOTEMPTY. The new server returned EXIST
+for all three conflicts and their replays on tmpfs (`330de1395446868d`,
+`cb3f644775b3a9a4`) and ext4 (`0b07c64e01d3358c`). Both fixtures
+returned NOTDIR for invalid parent handles and NOTEMPTY for REMOVE.
+The Linux replacement differences and link-count change collision are
+reported separately in the verdict.
+
+The [two-client move tests](README.md#moving-directories-between-parents)
+ran on four fresh ext4 pairs (`726247ab1085b04c`, `03f20a745e152880`,
+`18ea5e6fcf4fec57`, `ff2f46dc6bd6a3ae`). The pinned pynfs decoder
+independently checked both sides of each move. Overlapping LOOKUPP
+returned the old/new parent 63/1 times on GlideNFS and 44/20 on Linux.
+After each completed move both servers followed the original leaf through
+the new parent to the pseudoroot and stopped with NOENT.
+
+Three 64-descriptor runs (`89133ff9df9f0d42`, `567d1f32a1ecdc63`,
+`56bb21e6e709efe6`) preserved both inode identities over 48 moves with
+full subtree eviction followed by separate parent eviction. A modified
+GlideNFS returning the volume root for an evicted parent failed in
+`d45226c1d5e03b6a`. The decoded compound ended after nine operations
+instead of thirteen, skipping the actual parent and d000. The separate
+READDIR run (`71f5dead2e968f5d`) retained the Linux page-size failures.
+
+`mise run verify` passed RPC, 87 wire pairs including 20 replays,
+isolation and both Linux mount policies (`8655101522bafb26`).
+Both servers passed 145 distinct upstream cases across fresh extended
+(`pynfs.Fa8mfTpf`), tree (`pynfs.zRX0cJdP`), special (`pynfs.OdeC4wZt`),
+XDR (`pynfs.6hbmENTT`) and errors (`pynfs.mFtCLX25`) runs. The release
+verifier rechecked each capture. The separate cross-fs comparison
+(`pynfs.ZSRHTNxr`) failed on both unmodified drivers before LKPP4 ran.
+The adapted CLI passed LKPP4 on both, excluded from the 145.
+Private archive `target/parents-0c422a9c61d3a52dab54eb644822fd49225e2cfd.tar.gz`,
+SHA-256 `3114cca4eb34b68393af010620b631d7729b6e571f5c4f9d2452060c3e122a37`.
+
 ## Directory continuation during rename
 
 Release server `33702fb787b144d0b55996ef3b4f538d05659b44add310e9e7c85fea030ed6df`

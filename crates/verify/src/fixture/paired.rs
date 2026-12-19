@@ -226,3 +226,16 @@ fn live_ext4_directory_changes() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_directory_moves() -> Result<()> {
+    ext4_pair(|server, dir, _, nonce, log, _| {
+        let clients = [
+            (link(server)?, File::create_new(dir.join("reader.wire"))?),
+            (link(server)?, File::create_new(dir.join("writer.wire"))?),
+        ];
+        wire::moves::check(clients, nonce, log, None)?;
+        Ok(())
+    })
+}

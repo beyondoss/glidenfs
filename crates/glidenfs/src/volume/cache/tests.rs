@@ -96,6 +96,38 @@ fn saved_handle_blocks_cold_putfh_until_the_compound_finishes() -> Result<()> {
 }
 
 #[test]
+fn rejected_replacements_preserve_handles_across_eviction() -> Result<()> {
+    fixture(2, |volume, root| {
+        std::fs::create_dir(root.join("empty"))?;
+        std::fs::create_dir_all(root.join("full/nested"))?;
+        let mut files = volume.compound(ClientId(1));
+        files.set(Handle::Real(volume.root.clone()));
+        call(&mut files, 32, &[])?;
+        let mut handles = Vec::new();
+        for name in ["first", "empty", "full"] {
+            let node = volume.open_child(&volume.root, name.as_bytes())?;
+            handles.push((name, node.id.clone(), node.change()?));
+        }
+        let before = volume.root.change()?;
+        for (old, new) in [("first", "empty"), ("empty", "first"), ("empty", "full")] {
+            let mut args = Output::default();
+            args.opaque(old.as_bytes())?;
+            args.opaque(new.as_bytes())?;
+            assert_eq!(call(&mut files, 29, &args.0), Err(Status(17)));
+            assert_eq!(volume.root.change()?, before);
+            for (name, id, change) in &handles {
+                let node = volume.lookup(id)?;
+                assert!(!node.detached());
+                assert_eq!(node.change()?, *change);
+                assert!(node.key == Key::from(&std::fs::metadata(root.join(name))?));
+            }
+            assert!(root.join("full/nested").is_dir());
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn lookupp_resolves_an_evicted_parent_while_the_child_is_current() -> Result<()> {
     fixture(2, |volume, root| {
         std::fs::create_dir_all(root.join("parent/child"))?;

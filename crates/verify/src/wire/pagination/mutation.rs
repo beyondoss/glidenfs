@@ -231,27 +231,6 @@ impl Trace<'_> {
         }
         Ok(())
     }
-
-    // Send one RPC on this connection before issuing a second client's
-    // call. Leave the first reply unread until the other client returns.
-    fn overlap<T>(
-        &mut self,
-        mut req: Request,
-        during: impl FnOnce() -> Result<T>,
-    ) -> Result<(Vec<u8>, T)> {
-        let xid = self.number(&mut req, false)?;
-        let Channel::Live { stream, capture } = &mut self.channel else {
-            return Err("expected live directory client".into());
-        };
-        transport::write_frame(*capture, &req.args.0, 0)?;
-        transport::send_call(stream, &req.args.0)?;
-        let observed = during()?;
-        let reply = transport::record(*stream)?;
-        transport::write_frame(*capture, &reply, 0)?;
-        let mut res = Xdr(&reply);
-        res.expect("unread XID", xid)?;
-        Ok((self.envelope(res.0, &req)?.to_vec(), observed))
-    }
 }
 
 pub(crate) fn check(
@@ -261,23 +240,8 @@ pub(crate) fn check(
     log: &mut impl Write,
     mut witness: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let [(mut a, mut ac), (mut b, mut bc)] = clients;
-    let mut reader = Trace::new(
-        Channel::Live {
-            stream: &mut a,
-            capture: &mut ac,
-        },
-        nonce,
-        "reader".into(),
-    );
-    let mut writer = Trace::new(
-        Channel::Live {
-            stream: &mut b,
-            capture: &mut bc,
-        },
-        !nonce,
-        "writer".into(),
-    );
+    let mut clients = clients;
+    let [mut reader, mut writer] = Trace::directory_clients(&mut clients, nonce);
     let (left, _, dir) = reader.setup()?;
     let (right, owner, other) = writer.setup()?;
     ensure(

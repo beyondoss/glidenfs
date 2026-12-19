@@ -8,6 +8,8 @@ pub(crate) mod backchannel;
 #[cfg(test)]
 pub(crate) mod capacity;
 mod conformance;
+#[cfg(test)]
+pub(crate) use conformance::moves;
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;
 mod load;
@@ -183,6 +185,55 @@ impl Request {
             miss: false,
             replay: false,
         })
+    }
+}
+
+#[cfg(test)]
+impl<'a> Trace<'a> {
+    fn directory_clients(
+        clients: &'a mut [(TcpStream, std::fs::File); 2],
+        nonce: u64,
+    ) -> [Self; 2] {
+        let [(a, ac), (b, bc)] = clients;
+        [
+            Self::new(
+                Channel::Live {
+                    stream: a,
+                    capture: ac,
+                },
+                nonce,
+                "reader".into(),
+            ),
+            Self::new(
+                Channel::Live {
+                    stream: b,
+                    capture: bc,
+                },
+                !nonce,
+                "writer".into(),
+            ),
+        ]
+    }
+
+    // Send one RPC on this connection before issuing a second client's
+    // call. Leave the first reply unread until the other client returns.
+    fn overlap<T>(
+        &mut self,
+        mut req: Request,
+        during: impl FnOnce() -> Result<T>,
+    ) -> Result<(Vec<u8>, T)> {
+        let xid = self.number(&mut req, false)?;
+        let Channel::Live { stream, capture } = &mut self.channel else {
+            return Err("expected live directory client".into());
+        };
+        transport::write_frame(*capture, &req.args.0, 0)?;
+        transport::send_call(stream, &req.args.0)?;
+        let observed = during()?;
+        let reply = transport::record(*stream)?;
+        transport::write_frame(*capture, &reply, 0)?;
+        let mut res = Xdr(&reply);
+        res.expect("unread XID", xid)?;
+        Ok((self.envelope(res.0, &req)?.to_vec(), observed))
     }
 }
 

@@ -295,7 +295,16 @@ impl Files<'_> {
                 .map(|victim| victim.barrier(&self.volume.writeback))
                 .transpose()?;
             mutate_namespace([&source, &dest, &moved, target], || {
-                let rename = || fs::renameat(&source.file, old, &dest.file, new);
+                // Both parent handles are directories and each name is a
+                // single component. These errors describe an incompatible
+                // replacement, which RFC 8881 §18.26.3 maps to EXIST.
+                let rename = || {
+                    use rustix::io::Errno;
+                    fs::renameat(&source.file, old, &dest.file, new).map_err(|e| match e {
+                        Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY => Errno::EXIST,
+                        other => other,
+                    })
+                };
                 match &replaced {
                     Some(victim) => victim.remove_link(|_| rename())?,
                     None => rename()?,
