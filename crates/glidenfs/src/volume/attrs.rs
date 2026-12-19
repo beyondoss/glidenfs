@@ -468,7 +468,7 @@ mod tests {
             let node = volume.open_child(&volume.root, name)?;
             assert_eq!(reopen(&node, 1).err(), Some(WRONG_TYPE));
             assert_eq!(reopen(&node, 2).err(), Some(WRONG_TYPE));
-            ops.set(Handle::Real(node));
+            ops.set(Handle::Real(node.clone()));
             let run = |ops: &mut Files<'_>, op, words: &[u32]| -> Result<Vec<u8>> {
                 let mut request = Output::default();
                 request.words(words);
@@ -485,10 +485,22 @@ mod tests {
             fields.end()?;
             reply.end()?;
             assert_eq!(run(&mut ops, 3, &[63])?, [0; 8]);
+            for mode in [0, 0o640] {
+                let before = node.change()?;
+                let set = run(&mut ops, 34, &[0, 0, 0, 0, 2, 0, 2, 4, mode])?;
+                let mut result = Input(&set);
+                assert_eq!(mask(&mut result)?, 1 << 33);
+                result.end()?;
+                assert_eq!(node.file.metadata()?.mode() & 0o7777, mode);
+                assert_ne!(node.change()?, before);
+            }
+            let before = node.change()?;
             assert_eq!(
-                run(&mut ops, 34, &[0, 0, 0, 0, 2, 0, 2, 4, 0o600]),
+                run(&mut ops, 34, &[0, 0, 0, 0, 2, 16, 2, 12, 0, 1, 0o600]),
                 Err(WRONG_TYPE)
             );
+            assert_eq!(node.change()?, before);
+            assert_eq!(node.file.metadata()?.mode() & 0o7777, 0o640);
             assert_eq!(run(&mut ops, 25, &[0, 0, 0, 0, 0, 0, 1]), Err(WRONG_TYPE));
         }
         std::fs::remove_dir_all(root)?;

@@ -16,6 +16,13 @@ fn check_directory_mode(mode: u32) -> Result<()> {
     Ok(())
 }
 
+// Only for pinned non-symlinks. O_PATH cannot be passed to fchmod, and
+// opening a FIFO or socket for data is never part of a metadata update.
+fn chmod_pinned(file: &File, mode: Mode) -> io::Result<()> {
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    fs::chmodat(fs::CWD, path, mode, AtFlags::empty()).map_err(Into::into)
+}
+
 #[derive(Default)]
 pub(super) struct Attributes {
     pub mode: Option<u32>,
@@ -92,18 +99,22 @@ impl Files<'_> {
         let _guard = lock(&node.namespace)?;
         let mut applied = 0;
         let result = (|| -> Result<()> {
-            let mode_fd = if a.mode.is_some() {
-                // Never turn a metadata handle into a data descriptor for
-                // a FIFO, device or socket.
-                Some(match node.kind {
+            let mode_fd = if let Some(mode) = a.mode {
+                match node.kind {
                     fs::FileType::Directory => {
-                        check_directory_mode(a.mode.ok_or(INVAL)?)?;
-                        node.directory()?
+                        check_directory_mode(mode)?;
+                        Some(node.directory()?)
                     }
-                    fs::FileType::RegularFile => reopen(&node, 1)?,
+                    fs::FileType::RegularFile => match reopen(&node, 1) {
+                        Ok(file) => Some(file),
+                        // An owner can restore permissions even after chmod 000.
+                        Err(Status(13)) => None,
+                        Err(e) => return Err(e),
+                    },
+                    fs::FileType::Fifo | fs::FileType::Socket => None,
                     fs::FileType::Symlink => return Err(NOTSUPP),
                     _ => return Err(WRONG_TYPE),
-                })
+                }
             } else {
                 None
             };
@@ -113,10 +124,26 @@ impl Files<'_> {
                 node.modify(|| fd.set_len(len))?;
                 applied |= 1 << 4;
             }
-            if let (Some(mode), Some(fd)) = (a.mode, &mode_fd) {
-                node.modify(|| fs::fchmod(fd, Mode::from_bits_truncate(mode)).map_err(Into::into))?;
+            if let Some(mode) = a.mode {
+                let mode = Mode::from_bits_truncate(mode);
+                node.modify(|| match &mode_fd {
+                    Some(fd) => fs::fchmod(fd, mode).map_err(Into::into),
+                    None => chmod_pinned(&node.file, mode),
+                })?;
                 applied |= 1 << 33;
-                self.volume.writeback.sync(fd)?;
+                if let Some(fd) = mode_fd.as_ref().or(data_fd.as_deref()) {
+                    self.volume.writeback.sync(fd)?;
+                } else if node.kind == fs::FileType::RegularFile
+                    && let Ok(fd) = reopen(&node, if mode.bits() & 0o400 != 0 { 1 } else { 2 })
+                {
+                    // Restoring access from mode 000 allows a file-local sync.
+                    self.volume.writeback.sync(&fd)?;
+                } else {
+                    // O_PATH has no fsync. The export cannot cross mounts.
+                    self.volume
+                        .writeback
+                        .sync_filesystem(&self.volume.root.file)?;
+                }
             } else if let Some(fd) = data_fd {
                 self.volume.writeback.sync(&fd)?;
             }
@@ -188,8 +215,7 @@ impl Files<'_> {
             if Mode::from_raw_mode(stat.st_mode) != mode {
                 // A restrictive umask can mask requested bits. Correct the
                 // pinned inode without opening a FIFO or socket for I/O.
-                let path = format!("/proc/self/fd/{}", child.as_raw_fd());
-                fs::chmodat(fs::CWD, path, mode, AtFlags::empty())?;
+                chmod_pinned(&child, mode)?;
                 // O_PATH cannot be fsynced. The chmod can be in a later
                 // transaction than the directory entry.
                 self.volume.writeback.sync_filesystem(&parent)?;

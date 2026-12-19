@@ -20,6 +20,18 @@ CANDIDATE=target/release/glidenfs mise run verify
 
 The first task calibrates the tests without any server under development. The second requires a candidate and runs a private copy through each stage, stopping at the first unexpected failure. Both require the pinned pynfs sources. A missing input, incomplete run, timeout or failed Linux control cannot yield a candidate match. Read the individual verdicts even after a successful exit. A [Linux change collision](protocol.md#hard-links-and-file-identity) produces a REFERENCE FAILURE verdict and allows the candidate checks to continue. It earns no agreement credit.
 
+The [special-file checks](protocol.md#mode-updates-on-pinned-inodes)
+can flush the filesystem containing `target/verification`. Use disposable
+storage. For an additional run of the operation sequence on two separate
+ext4 guests, use the command below. The guests witness the seeded tree
+before and after the sequence. The host run also checks intermediate
+candidate inodes and exercises the delegation and lock witnesses.
+
+```sh
+CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify \
+  --bin glidenfs-verify live_ext4_operations -- --ignored --nocapture
+```
+
 The candidate must be a trusted, self-contained local executable. It runs with the developer's permissions and must accept `BIN 127.0.0.1 PORT VOLUME_ROOT 127.0.0.1`, serve the supplied directory as the export tree with `v000` beneath it, print and flush a line containing only `READY` after binding, and stay in the foreground until SIGTERM. Use a test adapter when the production CLI differs. Each launch gets a fresh directory and port. Use the same effective UID/GID mapping as the [reference](linux/README.md) for the test files. Never point a test at a production volume. The isolation stage supplies two such argument groups to one process. The fixture tests separation after listener selection. It does not authenticate tenants.
 
 For the short edit and rerun cycle, run the affected stage directly. The default verifier build has no external Rust dependencies. The optional signed load client uses libgssapi. Only the last command below uses the external Python client.

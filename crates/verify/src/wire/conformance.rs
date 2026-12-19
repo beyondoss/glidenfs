@@ -9,6 +9,7 @@ mod links;
 pub(crate) mod lock_retirement;
 mod namespace;
 mod optional;
+mod special;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Peer {
@@ -123,6 +124,7 @@ impl Trace<'_> {
         self.attributes(peer, &dir, &item, log)?;
         self.access_rights(&dir, &item, client, log)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
+        self.special_modes(peer, &dir, backing, log)?;
         self.declines(peer, &dir, &item, client, log)?;
         // RFC 8881 §§18.15 and 18.31. A successful comparison must preserve
         // current FH. On failure the final GETFH must be absent.
@@ -200,7 +202,7 @@ impl Trace<'_> {
         res.expect("ACCESS", 3)?;
         res.expect("INVAL", 22)?;
         res.end()?;
-        for (mode, granted) in [(0o400, 1), (0o700, 45), (0o600, 13)] {
+        for (mode, granted) in [(0o400, 1), (0o700, 45), (0, 0), (0o600, 13)] {
             let mut req = self.sequence("SETATTR and read back mode", 4, true)?;
             req.args.putfh(item)?;
             req.args

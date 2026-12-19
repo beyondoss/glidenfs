@@ -215,7 +215,28 @@ inodes. Block and character device creation returns BADTYPE. The
 cross-directory rename for each non-directory type, including the
 exact absolute link text. The [signed replay check](kerberos.md)
 reads the type and mode from the new filehandle before retrying the
-same slot. SETATTR on FIFOs and sockets still needs separate work.
+same slot.
+
+### Mode updates on pinned inodes
+
+The [SETATTR check](../crates/verify/src/wire/conformance/special.rs)
+creates a FIFO, renames it and reuses the old name for a Unix socket.
+For each handle, require mode 0600 → 0000 → 0640, a changed
+[change attribute](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.1.4),
+stable identity and the exact applied bitmap under replay. Both fixtures
+reject a mixed size and mode update with WRONG_TYPE and an empty bitmap.
+Require unchanged metadata in this case. In general the protocol permits
+partial updates with an accurate result bitmap. Check a fresh GETATTR and
+the candidate's backing inode. The regular-file ACCESS sequence also
+requires the owner to be able to restore mode 0600 from 0000.
+See [RFC 8881 §18.30](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.30).
+
+The [implementation](../crates/glidenfs/src/volume/namespace.rs) keeps
+the existing metadata descriptor pinned across chmod. It never reopens
+FIFOs or sockets for data. An ordinary file can use fsync after restoring
+access. Where no syncable descriptor is available, syncfs covers the
+export's filesystem, which can include unrelated writes on a shared disk.
+The ext4 guest test isolates this cost. Neither run simulates power loss.
 
 ## Write stability
 

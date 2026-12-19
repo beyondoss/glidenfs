@@ -151,3 +151,43 @@ fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+// Isolate metadata syncs on separate ext4 filesystems. The host-side
+// conformance run additionally checks each intermediate inode directly.
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_operations() -> Result<()> {
+    let bin = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
+    let root = workspace().join("target/verification");
+    fs::create_dir_all(&root)?;
+    let base = root.canonicalize()?.join(format!("{:016x}", random()?));
+    fs::DirBuilder::new().mode(0o700).create(&base)?;
+    eprintln!("Private artifacts: {}", base.display());
+    let model = base.join("model");
+    seed(&model)?;
+    let nonce = random()?;
+    for (name, peer, exe) in [
+        ("linux", wire::Peer::Linux, None),
+        ("candidate", wire::Peer::GlideNfs, Some(bin.as_path())),
+    ] {
+        let mut server = guest(&base, name, exe, None)?;
+        let dir = base.join(name);
+        let mut log = File::create_new(dir.join("manifest"))?;
+        writeln!(log, "owner={nonce} candidate_sha256={}", digest(&bin)?)?;
+        witness(&mut server, None, &model, &mut log, None)?;
+        let finding = wire::conformance(
+            &mut link(&server)?,
+            &mut File::create_new(dir.join("conformance.wire"))?,
+            nonce,
+            peer,
+            None,
+            &mut log,
+        )?;
+        witness(&mut server, None, &model, &mut log, None)?;
+        if let Some(issue) = finding {
+            assert_eq!(peer, wire::Peer::Linux);
+            eprintln!("{issue}");
+        }
+    }
+    Ok(())
+}

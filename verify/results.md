@@ -1,5 +1,64 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## SETATTR for special files and restoring owner permissions
+
+Release server `87a5ec84f3f08a6bf9ad1d330909f7fecff3103589b8e29749012d43c5f70ce5`
+and verifier `90209a3aeffc234959e4f636dec0744981bb246b641accd465f7ccc2b3ff7ea7`.
+The previous server returned WRONG_TYPE on the first FIFO mode change
+in `bdb503458ae9e428`. Adding the earlier mode 0000 → 0600 transition
+on a regular file exposed ACCESS in `d11c9bd3332f65e1`, reproduced by
+the release verifier in `2654125960444958`.
+
+The first fix timed out restoring 0600 on the shared host filesystem
+(`9c0a3723aedfc861`). After switching to a file-local flush where
+possible, that transition passed. The first FIFO change still timed
+out in `1da5bb2b8efa5de5`. Neither attempt counts as a pass.
+
+Run the [mode checks](protocol.md#mode-updates-on-pinned-inodes) with
+`glidenfs-verify conformance "$CANDIDATE"` and
+[live_ext4_operations](README.md). The release verifier checked the
+intermediate inodes on tmpfs in `1109e173954740c1`. The additional
+test ran the operation sequence on separate disposable ext4 guests
+in `9cd1c2a70a03ca41`. Both runs passed the new mode cases, including
+replays. Both recorded the Linux hard-link change collision. No
+shared-disk latency or crash durability claim follows from these runs.
+The workspace check passed 136 server tests, 87 verifier tests and one
+doctest with 23 opt-in tests skipped.
+
+The pinned pynfs decoder independently read XIDs 123–140 from each
+ext4 capture. Successful SETATTR replies returned only bit 33. Each
+replay preserved change. XIDs 130 and 139 returned status 10083 with
+no applied bits. The release verifier also rejected two deliberately
+modified debug builds from private copies of the same source.
+
+* `a363b0f1d83261ce` skipped the FIFO chmod in `chmod_pinned` but
+  returned success. The verifier detected the stale mode at pair 124.
+* `98cc03cfee83ce87` set the applied mode bit after a failed FIFO
+  update. The verifier rejected the incorrect bitmap at pair 130.
+
+An initial attempt at `mise run verify` stopped at pynfs setup
+(`pynfs.CW765Iz5`, missing setuptools). That attempt is uncredited.
+With the prepared Python environment and a tmpfs checkout the rerun
+completed RPC, 87 wire requests with 20 replay checks, two-volume
+isolation, both mount policies (`9c352f7f1d7ce761`) and extended pynfs.
+The operations verdict (`61743c6fc46d3bb3`) retains the Linux change
+failure. The release verifier rechecked 145 distinct passing cases
+per peer across extended (`pynfs.UV4HJgns`), tree (`pynfs.x5MlhmWN`),
+special (`pynfs.GunlXEUN`), XDR (`pynfs.G38kLSDd`) and errors
+(`pynfs.EuMJTOrM`). The Linux symlink mode discrepancy remains.
+See the [profile commands](suite.md) for reruns.
+
+The upstream failures on this server include the following.
+
+* `pynfs.UEoYaSOB` failed COMP3, RNM8 and RNM9 on both servers.
+  `live_utf8_vectors` checked all 24 vectors on each guest in
+  `51639ca0410d65d1` with zero deviations from the [byte-name and tag
+  policies](protocol.md#utf-8-tags-and-component-names).
+* `pynfs.he42IKT5` failed RNM1b and RNM1c before RENAME. Both asked
+  for a block device. Linux returned PERM and GlideNFS returned BADTYPE.
+* `pynfs.eyCkUJch` failed before LKPP4 with the stock Python CLI. The
+  adapted CLI passed LKPP4 on both peers.
+
 ## Hard links and file identity
 
 Release server `62a792cf73ab69fa49e5abaeeb282a0fac8e0d77dba2014fe0a6bf37d1f94f97`
