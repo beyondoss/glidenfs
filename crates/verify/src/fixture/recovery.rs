@@ -13,8 +13,15 @@ pub(super) fn instruct(store: &mut Service, command: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn snapshot_sync(guest: &mut Service, timeout: Duration) -> Result<()> {
+    let offset = fs::metadata(&guest.log)?.len();
+    guest.signal("-USR2")?;
+    guest.wait_with_timeout("OBSERVED SYNC", offset, timeout)
+}
+
 fn sync_step(
     step: wire::SyncStep<'_>,
+    timing: &mut Option<wire::RetryStats>,
     storage: &mut Service,
     guest: &mut Service,
     dir: &Path,
@@ -26,6 +33,7 @@ fn sync_step(
         Ok(())
     };
     match step {
+        wire::SyncStep::Polled(stats) => *timing = Some(stats),
         wire::SyncStep::Hold => {
             instruct(storage, b"hold\n")?;
             storage.wait_for("HELD", 0)?;
@@ -481,21 +489,48 @@ fn trial(
         (image, None)
     } else if range {
         let stream = streams.first_mut().ok_or("missing RPC stream")?;
+        let mut timing = None;
         let reply = wire::acknowledge(stream, &mut range_capture, nonce, cut, |step| {
-            sync_step(step, &mut storage, &mut guest, dir).map_err(|e| e.to_string())
+            sync_step(step, &mut timing, &mut storage, &mut guest, dir).map_err(|e| e.to_string())
         });
         // Send the cut request before touching the host filesystem.
         let acknowledged = std::time::Instant::now();
-        let command = if reply.is_ok() {
-            instruct(&mut storage, b"crash\n")
-        } else {
-            Ok(())
+        let save_wire = || File::create_new(dir.join("rpc.wire"))?.write_all(&range_capture);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(stats) = timing {
+                    // The trace can advance after the last reply. Keep the two intervals distinct.
+                    let started = Instant::now();
+                    let trace = snapshot_sync(&mut guest, Duration::from_secs(2));
+                    let _ = writeln!(
+                        log,
+                        "retry_failed polls={} delays={} elapsed_ns={} snapshot_ns={} trace={trace:?} error={error}",
+                        stats.polls,
+                        stats.delays,
+                        stats.elapsed.as_nanos(),
+                        started.elapsed().as_nanos()
+                    );
+                }
+                let _ = save_wire();
+                return Err(error.into());
+            }
         };
+        let command = instruct(&mut storage, b"crash\n");
         let elapsed = acknowledged.elapsed();
-        File::create_new(dir.join("rpc.wire"))?.write_all(&range_capture)?;
-        let reply = reply?;
+        save_wire()?;
         command?;
         writeln!(log, "validated_to_cut_request_ns={}", elapsed.as_nanos())?;
+        if cut == Cut::BlockedCommit {
+            let stats = timing.ok_or("missing COMMIT retry timing")?;
+            writeln!(
+                log,
+                "post_resume_polls={} post_resume_delays={} resumed_to_validated_ns={}",
+                stats.polls,
+                stats.delays,
+                stats.elapsed.as_nanos()
+            )?;
+        }
         (reply.data, Some((reply.events, reply.differences)))
     } else {
         let mut capture = File::create_new(dir.join("rpc.wire"))?;
@@ -525,12 +560,9 @@ fn trial(
     }
     if (range || matches!(cut, Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit))
         && std::env::var("GLIDENFS_TRACE_COMMIT").as_deref() == Ok("1")
+        && let Err(e) = snapshot_sync(&mut guest, Duration::from_secs(40))
     {
-        let offset = fs::metadata(&guest.log)?.len();
-        guest.signal("-USR2")?;
-        if let Err(e) = guest.wait_for("OBSERVED SYNC", offset) {
-            failures.push(format!("trace {e}"));
-        }
+        failures.push(format!("trace {e}"));
     }
     if let Some(pair) = &mut clients {
         check_live(pair, &mut guest)?;

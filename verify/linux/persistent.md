@@ -547,7 +547,12 @@ COMMIT with GETFH. The cache VM pauses until the retry sees DELAY.
 The controller allows eight seconds to request resumption. A timeout
 or controller exit aborts the trial. Linux setpriv parent-death signals
 let the guest wrapper terminate a paused QEMU even on controller loss.
-After resumption require a successful retry before the storage cut.
+After observing RESUMED, validate a successful retry in under three
+seconds before requesting the storage cut. The manifest records
+`post_resume_polls`, `post_resume_delays` and `resumed_to_validated_ns`.
+On failure inspect `retry_failed`, `rpc.wire` and the final `EXT4_SYNC`
+in `vm/stderr` when available. An incomplete sync may yield OBSERVED
+INVALID. Keep the trial failed even if the sync eventually finishes.
 
 In the fourth case keep the 1 MiB length and overwrite two adjacent
 4096-byte blocks starting at 524288. Each WRITE carries the trial nonce

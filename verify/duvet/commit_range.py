@@ -172,6 +172,23 @@ def sync_trace(trace, candidate, inode, held):
     require(snapshots == ([entry, entry] if held else []), "held sync snapshots")
 
 
+def retry_within_window(delays, elapsed_ns):
+    # A shorter final sleep consumes the remaining budget and precludes another poll.
+    return 0 < elapsed_ns < 3_000_000_000 and elapsed_ns >= delays * 10_000_000
+
+
+def blocked_timing(line, rpc_count):
+    match = re.fullmatch(r"post_resume_polls=([0-9]+) post_resume_delays=([0-9]+) "
+                         r"resumed_to_validated_ns=([0-9]+)", line)
+    require(match, "post-resume timing")
+    polls, delays, elapsed = map(int, match.groups())
+    # Seven setup RPCs and one DELAY while held precede the polls. Only the last poll succeeds.
+    require(polls == rpc_count - 8 and polls > 0, "post-resume polls")
+    require(delays == polls - 1, "post-resume delays")
+    require(retry_within_window(delays, elapsed), "post-resume deadline")
+    return {"post_resume_polls": polls, "post_resume_delays": delays, "resumed_to_validated_ns": elapsed}
+
+
 def trial(directory, candidate, nonce, cut, server, glide):
     held = cut == "BlockedCommit"
     count = CUTS[cut]
@@ -181,6 +198,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     ports = reconnect((directory / "ports").read_text()) if held else []
     original = (directory / "original.rpc").read_bytes() if held else None
     log = (directory / "manifest").read_text().splitlines()
+    require(len(log) >= 4, "trial manifest")
     first = re.fullmatch(r"store=(.+) owner=(\d+)", log[0])
     require(first and int(first[2]) == nonce, "peer nonce")
     store = Path(first[1]).resolve(strict=True)
@@ -188,12 +206,14 @@ def trial(directory, candidate, nonce, cut, server, glide):
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     payload, verifier, flags = wire(stream, candidate, nonce, count, original, interior)
+    timing = blocked_timing(log[3], len(stream)) if held else {}
     inode, hashes = disk(store, payload, interior)
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
     expected = (f"committed={sha256(payload[37:37 + BLOCK]).hexdigest()}" if interior
                 else f"expected={hashes['data']}")
-    require(log[1] == seed and delay and log[3:] == [
+    recovery = log[4:] if held else log[3:]
+    require(log[1] == seed and delay and recovery == [
         'expected=["data", "item"] actual=["data", "item"]',
         f"data {expected} actual={hashes['data']}",
         f"item expected={hashes['item']} actual={hashes['item']}"],
@@ -212,7 +232,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     sync_trace(trace, candidate, inode, held)
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
     return {"owner": nonce, "offset": START if interior else 0 if held else OFFSET, "count": count, "writeverf": verifier, "flags": flags,
-            "validated_to_cut_request_ns": int(delay[1]), "store": store.name, "disk": hashes,
+            "validated_to_cut_request_ns": int(delay[1]), **timing, "store": store.name, "disk": hashes,
             "inode": inode, "delays": len(stream) - 8 if held else 0, "ports": ports,
             "captures": {name: digest(directory / name) for name in files}}
 
@@ -238,6 +258,13 @@ def held_controls(directory, nonce, inode):
     changed[7] = (call[:-8] + words(1, 10), reply)
     yield reject("retry identity", wire, changed, True, nonce, 0, original)
     yield reject("TCP ports", reconnect, "3210 3210\n")
+    line = (directory / "manifest").read_text().splitlines()[3]
+    yield reject("post-resume timing", blocked_timing, "", len(stream))
+    for reason, key, value in (("polls", "post_resume_polls", len(stream)),
+                               ("delays", "post_resume_delays", len(stream)),
+                               ("deadline", "resumed_to_validated_ns", 3_000_000_000)):
+        changed = re.sub(rf"{key}=[0-9]+", f"{key}={value}", line)
+        yield reject(f"post-resume {reason}", blocked_timing, changed, len(stream))
     trace = (directory / "vm/stderr").read_text()
     yield reject("held sync snapshots", sync_trace, trace.replace("HELD_ENTRY", "HELD", 1),
                  True, inode, True)

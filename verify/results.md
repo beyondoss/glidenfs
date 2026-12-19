@@ -6,6 +6,36 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT retry deadline controls after 48b52e6
+
+The old verifier accepted a reply validated exactly at three seconds.
+The new clock test rejects that result and anything later. Both evidence
+readers require matching poll counts and enough time for each 10 ms sleep.
+The storage setup change at 48b52e6 passed five offline controls, including
+a modeled 22-second first-boot PUT and rejection at 31 seconds.
+
+In a private verifier copy, select only BlockedCommit from the four
+range cases. For the negative control replace the call to
+`resume_storage` in that copy of `verify/linux/recovery.sh` with
+`echo RESUMED`, leaving the disposable cache guest paused. Run the
+[isolated recovery command](linux/persistent.md#commit-range-recovery).
+Restore the script and repeat on fresh volumes. Never attach these
+reduced runs to the worklist.
+
+| Storage behavior | Linux nfsd | GlideNFS |
+| --- | --- | --- |
+| Left paused, DELAY replies after signal | 278 | 290 |
+| Resumed, DELAY replies before success | 5 | 2 |
+| Resume observed to reply validated | 55.54 ms | 21.16 ms |
+
+Both negative trials failed at the deadline with one sync entry and
+zero exits. The wire counts matched and neither trial requested a cut.
+With real resumption both passed recovery and independent readback.
+The reader rejected ten changes to the blocked trial. This diagnostic
+uses a debug verifier and the earlier release server. The earlier timeout
+remains unexplained. Next run the full profile including both peers and
+all four cuts on one fresh build.
+
 ## COMMIT storage at 7b7fec7
 
 **Incomplete.** Reproduce with the [build profile](duvet/README.md#recording-a-build)

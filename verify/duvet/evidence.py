@@ -12,6 +12,7 @@ import tempfile
 import tomllib
 from xml.etree import ElementTree
 
+from commit_range import retry_within_window
 from upstream import outcomes
 
 FEATURES = ["--locked", "--workspace", "--features", "glidenfs/krb5i,glidenfs-verify/krb5i"]
@@ -511,6 +512,13 @@ def restart_summary(root, run, data):
             "incomplete restart evidence")
 
 
+def timely_retry(row):
+    total, polls, delays, elapsed = (row.get(key) for key in (
+        "delays", "post_resume_polls", "post_resume_delays", "resumed_to_validated_ns"))
+    return (all(type(n) is int for n in (total, polls, delays, elapsed))
+            and total == polls == delays + 1 and total > 0 and retry_within_window(delays, elapsed))
+
+
 def range_summary(root, run, data):
     record = run / "ranges.json"
     if "range_trial" not in data:
@@ -526,17 +534,20 @@ def range_summary(root, run, data):
     peers = ("linux", "candidate")
     cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit")
     require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
-            and len(value["controls"]) == 18
+            and len(value["controls"]) == 22
+            and {"post-resume timing", "post-resume polls", "post-resume delays", "post-resume deadline"}
+            <= set(value["controls"])
             and value.get("positive_controls") == ["old sides", "new sides", "mixed sides"]
             and all(trials[f"{peer}-InteriorCommit"]["offset"] == 524325 and
                     trials[f"{peer}-InteriorCommit"]["count"] == 4096 for peer in peers)
-            and all(trials[f"{peer}-BlockedCommit"]["delays"] > 0 for peer in peers),
+            and all(timely_retry(trials[f"{peer}-BlockedCommit"]) for peer in peers),
             "incomplete range evidence")
     return (f"[Range recovery]({run.name}/ranges.json) · trial `{name}`, "
             f"GlideFS `{value['glidefs']}`. Both peers recovered a 4096-byte extension "
             "and the preceding 37-byte gap after storage VM loss, with count 4096 or 0. "
             "Both ranges ended at EOF. Both peers also delayed a reconnect retry at "
-            "SEQUENCE during a whole-file sync, then recovered after success. "
+            "SEQUENCE during a whole-file sync. The client validated each success less than "
+            "three seconds after observing storage resume. Both peers recovered after the cut. "
             "Both recovered the 4096-byte interior range spanning two writes. "
             "The cache disks survived.")
 

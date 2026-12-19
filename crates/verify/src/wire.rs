@@ -19,7 +19,7 @@ mod recovery;
 mod rename;
 pub(crate) use conformance::{Backing, Peer, conformance, delegation, lock_retirement};
 pub(crate) use load::{Auth, Traffic, load, shared_image, validate_load};
-pub(crate) use recovery::{Cut, SyncStep, acknowledge, group_commit};
+pub(crate) use recovery::{Cut, RetryStats, SyncStep, acknowledge, group_commit};
 mod transport;
 #[cfg(test)]
 pub(crate) mod utf8;

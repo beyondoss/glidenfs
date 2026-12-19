@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import commit_range as cr
 import evidence as ev
 
 
@@ -186,6 +187,37 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed"):
                     ev.recheck(self.root, self.run, kind)
 
+    def test_blocked_commit_timing_matches_wire(self):
+        line = "post_resume_polls=1 post_resume_delays=0 resumed_to_validated_ns=1"
+        self.assertEqual(cr.blocked_timing(line, 9), {
+            "post_resume_polls": 1, "post_resume_delays": 0, "resumed_to_validated_ns": 1})
+        delayed = "post_resume_polls=3 post_resume_delays=2 resumed_to_validated_ns="
+        self.assertEqual(cr.blocked_timing(delayed + "2999999999", 11)["post_resume_delays"], 2)
+        for bad in ("", line + " extra", line.replace("polls=1", "polls=2"),
+                    line.replace("delays=0", "delays=1")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "post-resume"):
+                cr.blocked_timing(bad, 9)
+        for elapsed in ("0", "-1", "1.0", "3000000000", "3000000001"):
+            with self.subTest(elapsed=elapsed), self.assertRaisesRegex(ValueError, "post-resume"):
+                cr.blocked_timing(delayed + elapsed, 11)
+
+    def test_retry_elapsed_includes_each_post_resume_sleep(self):
+        for delays, elapsed, valid in ((0, 1, True), (2, 19_999_999, False), (2, 20_000_000, True),
+                                       (299, 2_999_999_999, True), (300, 2_999_999_999, False)):
+            polls = delays + 1
+            line = (f"post_resume_polls={polls} post_resume_delays={delays} "
+                    f"resumed_to_validated_ns={elapsed}")
+            with self.subTest(reader="manifest", delays=delays, elapsed=elapsed):
+                if valid:
+                    cr.blocked_timing(line, polls + 8)
+                else:
+                    with self.assertRaisesRegex(ValueError, "post-resume deadline"):
+                        cr.blocked_timing(line, polls + 8)
+            with self.subTest(reader="summary", delays=delays, elapsed=elapsed):
+                self.assertEqual(ev.timely_retry({
+                    "delays": polls, "post_resume_polls": polls, "post_resume_delays": delays,
+                    "resumed_to_validated_ns": elapsed}), valid)
+
     def test_range_profile_requires_both_held_retries(self):
         name = "0123456789abcdef"
         (self.root / "target/verification" / name).mkdir(parents=True)
@@ -196,22 +228,32 @@ class Evidence(unittest.TestCase):
         with patch.object(ev, "recheck", return_value=old):
             with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                 ev.range_summary(self.root, self.run, {"range_trial": name})
-            old["controls"] = list(range(18))
+            old["controls"] = list(range(18)) + [
+                "post-resume timing", "post-resume polls", "post-resume delays", "post-resume deadline"]
             old["positive_controls"] = ["old sides", "new sides", "mixed sides"]
-            trials["linux-BlockedCommit"] = {"delays": 1}
-            trials["candidate-BlockedCommit"] = {"delays": 0}
-            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
-                ev.range_summary(self.root, self.run, {"range_trial": name})
-            trials["candidate-BlockedCommit"]["delays"] = 1
+            for peer in ("linux", "candidate"):
+                trials[peer + "-BlockedCommit"] = {
+                    "delays": 1, "post_resume_polls": 1, "post_resume_delays": 0,
+                    "resumed_to_validated_ns": 2_999_999_999}
             with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                 ev.range_summary(self.root, self.run, {"range_trial": name})
             for peer in ("linux", "candidate"):
                 trials[peer + "-InteriorCommit"] = {"offset": 524325, "count": 4096}
-            trials["candidate-BlockedCommit"]["delays"] = 0
-            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
-                ev.range_summary(self.root, self.run, {"range_trial": name})
-            trials["candidate-BlockedCommit"]["delays"] = 1
+            for peer in ("linux", "candidate"):
+                row = trials[peer + "-BlockedCommit"]
+                with patch.dict(row, {"delays": 1}, clear=True):
+                    with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                        ev.range_summary(self.root, self.run, {"range_trial": name})
+                for key, value in (("delays", 0), ("post_resume_polls", 2), ("post_resume_delays", 1),
+                                   ("resumed_to_validated_ns", 0), ("resumed_to_validated_ns", 3_000_000_000),
+                                   ("resumed_to_validated_ns", 3_000_000_001), ("resumed_to_validated_ns", True)):
+                    with self.subTest(peer=peer, key=key, value=value), patch.dict(row, {key: value}):
+                        with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                            ev.range_summary(self.root, self.run, {"range_trial": name})
             self.assertIn("whole-file", ev.range_summary(self.root, self.run, {"range_trial": name}))
+            with patch.dict(old, controls=old["controls"][:-1] + ["unrelated"]):
+                with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                    ev.range_summary(self.root, self.run, {"range_trial": name})
             old["positive_controls"].remove("old sides")
             with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                 ev.range_summary(self.root, self.run, {"range_trial": name})

@@ -1,5 +1,6 @@
 //! Stop after the acknowledged operation. Only the blocked case retries before the cut.
 use super::*;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cut {
@@ -34,6 +35,43 @@ pub(crate) enum SyncStep<'a> {
     Sent(&'a [u8]),
     Reconnected(u16, u16),
     Delayed,
+    Polled(RetryStats),
+}
+
+const RETRY_WINDOW: Duration = Duration::from_secs(3);
+#[derive(Debug, Default)]
+pub(crate) struct RetryStats {
+    pub(crate) polls: usize,
+    pub(crate) delays: usize,
+    pub(crate) elapsed: Duration,
+}
+impl RetryStats {
+    fn run(
+        &mut self,
+        elapsed: impl Fn() -> Duration,
+        mut poll: impl FnMut(Duration) -> Result<bool>,
+    ) -> Result<()> {
+        loop {
+            self.elapsed = elapsed();
+            ensure(
+                self.elapsed < RETRY_WINDOW,
+                "COMMIT retry remained in progress",
+            )?;
+            self.polls += 1;
+            let reply = poll(RETRY_WINDOW - self.elapsed);
+            self.elapsed = elapsed();
+            if reply? {
+                return ensure(
+                    !self.elapsed.is_zero() && self.elapsed < RETRY_WINDOW,
+                    "COMMIT retry validated outside deadline",
+                );
+            }
+            self.delays += 1;
+            std::thread::sleep(
+                Duration::from_millis(10).min(RETRY_WINDOW.saturating_sub(self.elapsed)),
+            );
+        }
+    }
 }
 
 impl Trace<'_> {
@@ -44,7 +82,6 @@ impl Trace<'_> {
         mut step: impl FnMut(SyncStep<'_>) -> Result<()>,
     ) -> Result<()> {
         use std::net::Shutdown;
-        use std::time::{Duration, Instant};
 
         let mut req = self.commit_request(handle, 0, 0)?;
         let Channel::Live { stream, .. } = &mut self.channel else {
@@ -57,7 +94,7 @@ impl Trace<'_> {
         transport::send_call(stream, &req.args.0)?;
         step(SyncStep::Sent(&req.args.0))?;
         stream.shutdown(Shutdown::Both).map_err(io)?;
-        let timeout = Duration::from_secs(3);
+        let timeout = RETRY_WINDOW;
         **stream = TcpStream::connect_timeout(&addr, timeout).map_err(io)?;
         stream.set_nodelay(true).map_err(io)?;
         stream.set_read_timeout(Some(timeout)).map_err(io)?;
@@ -80,19 +117,26 @@ impl Trace<'_> {
         // Slot publication can lag resumption. §15.1.1.3 requires the
         // entire original request on a SEQUENCE-only DELAY.
         let started = Instant::now();
-        loop {
-            ensure(
-                started.elapsed() < timeout,
-                "COMMIT retry remained in progress",
-            )?;
-            let reply = self.exchange(&mut req, true)?;
-            if reply == delay.0 {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            let body = self.response(&reply, &req, 0, 4)?;
-            return self.commit_success(body, handle, verifier);
-        }
+        let mut stats = RetryStats::default();
+        let result = stats.run(
+            || started.elapsed(),
+            |budget| {
+                let Channel::Live { stream, .. } = &mut self.channel else {
+                    return Err("retry requires a live connection".into());
+                };
+                stream.set_read_timeout(Some(budget)).map_err(io)?;
+                stream.set_write_timeout(Some(budget)).map_err(io)?;
+                let reply = self.exchange(&mut req, true)?;
+                if reply == delay.0 {
+                    return Ok(false);
+                }
+                let body = self.response(&reply, &req, 0, 4)?;
+                self.commit_success(body, handle, verifier)?;
+                Ok(true)
+            },
+        );
+        // Forward diagnostics on failure too, preserving the original error.
+        result.and(step(SyncStep::Polled(stats)))
     }
 }
 
@@ -304,4 +348,56 @@ pub(crate) fn group_commit(
             .collect();
         Ok(Group { image, replies })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    #[test]
+    fn retry_must_finish_before_deadline() {
+        for (elapsed, accepted) in [
+            (Duration::ZERO, false),
+            (RETRY_WINDOW - Duration::from_nanos(1), true),
+            (RETRY_WINDOW, false),
+            (RETRY_WINDOW + Duration::from_nanos(1), false),
+        ] {
+            let clock = Cell::new(Duration::ZERO);
+            let mut stats = RetryStats::default();
+            let result = stats.run(
+                || clock.get(),
+                |budget| {
+                    assert_eq!(budget, RETRY_WINDOW);
+                    clock.set(elapsed);
+                    Ok(true)
+                },
+            );
+            assert_eq!(result.is_ok(), accepted, "{stats:?}");
+            assert_eq!((stats.polls, stats.delays, stats.elapsed), (1, 0, elapsed));
+        }
+    }
+    #[test]
+    fn failed_retry_keeps_counts_and_original_error() {
+        let mut stats = RetryStats::default();
+        assert!(stats.run(|| RETRY_WINDOW, |_| Ok(true)).is_err());
+        assert_eq!(stats.polls, 0);
+        let clock = Cell::new(Duration::ZERO);
+        let result = stats.run(
+            || clock.get(),
+            |budget| {
+                if budget == RETRY_WINDOW {
+                    clock.set(Duration::from_millis(100));
+                    return Ok(false);
+                }
+                assert_eq!(budget, Duration::from_millis(2900));
+                clock.set(RETRY_WINDOW);
+                Err("incomplete RPC".into())
+            },
+        );
+        assert_eq!(result, Err("incomplete RPC".into()));
+        assert_eq!(
+            (stats.polls, stats.delays, stats.elapsed),
+            (2, 1, RETRY_WINDOW)
+        );
+    }
 }

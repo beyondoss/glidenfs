@@ -174,6 +174,19 @@ UNSTABLE WRITE. Keep the NFS VM running.
    the recovered ext4 image. Reject missing snapshots, changed requests,
    missing DELAY, a different response, and identical local ports.
 
+Time the retry from observation of RESUMED through validation of the
+entire successful reply. The local acceptance window is strictly under
+three seconds. This is a test bound. The RFC assigns no such deadline.
+A blocked socket may report a failure later. Count polls after resumption,
+excluding the original held DELAY and including the final success.
+Compare the counts to the decoded wire and require time for the 10 ms
+sleep after each additional DELAY.
+
+On failure keep the original error and attempt one final trace snapshot
+before teardown. Record snapshot time separately. A sync can finish
+during collection. The trace alone cannot date slot publication or
+explain a timeout. A failed retry never authorizes a recovery cut.
+
 The driver establishes order between logs. The observations cannot
 establish the original reply bytes, an internal cache hit, the number
 of logical executions, or whether the delay affected lease renewal.
