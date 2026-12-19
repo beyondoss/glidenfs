@@ -1,0 +1,788 @@
+//! A small NFSv4.1 client for the properties: XDR (RFC 4506), RPC record
+//! marking and calls (RFC 5531), and just enough of RFC 8881 to set up a
+//! session and issue the operations under test.
+//!
+//! Nothing here is shared with the server's own codec. The server is the
+//! public `glidenfs::serve_until` entry point on a loopback port.
+
+use std::{
+    ffi::OsString,
+    io::{ErrorKind, Read, Write},
+    net::TcpStream,
+    path::PathBuf,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+/// Every helper reports a failure as text so a property can fail with it.
+pub(crate) type Res<T> = Result<T, String>;
+
+pub(crate) fn fail<T>(why: impl Into<String>) -> Res<T> {
+    Err(why.into())
+}
+
+/// NFS4ERR codes (RFC 8881 §15.1) and operation numbers (§16.2.1) used here.
+pub(crate) mod nfs {
+    pub(crate) const OK: u32 = 0;
+    pub(crate) const INVAL: u32 = 22;
+    pub(crate) const BAD_STATEID: u32 = 10025;
+    pub(crate) const OLD_STATEID: u32 = 10024;
+    pub(crate) const DENIED: u32 = 10010;
+    pub(crate) const BADSLOT: u32 = 10053;
+    pub(crate) const SEQ_MISORDERED: u32 = 10063;
+    pub(crate) const RETRY_UNCACHED_REP: u32 = 10068;
+    pub(crate) const SEQ_FALSE_RETRY: u32 = 10076;
+    pub(crate) const MINOR_VERS_MISMATCH: u32 = 10021;
+
+    pub(crate) const CLOSE: u32 = 4;
+    pub(crate) const CREATE: u32 = 6;
+    pub(crate) const GETATTR: u32 = 9;
+    pub(crate) const GETFH: u32 = 10;
+    pub(crate) const LOCK: u32 = 12;
+    pub(crate) const READDIR: u32 = 26;
+    pub(crate) const LOCKT: u32 = 13;
+    pub(crate) const LOCKU: u32 = 14;
+    pub(crate) const LOOKUP: u32 = 15;
+    pub(crate) const OPEN: u32 = 18;
+    pub(crate) const OPEN_DOWNGRADE: u32 = 21;
+    pub(crate) const PUTFH: u32 = 22;
+    pub(crate) const PUTROOTFH: u32 = 24;
+    pub(crate) const REMOVE: u32 = 28;
+    pub(crate) const SETATTR: u32 = 34;
+    pub(crate) const EXCHANGE_ID: u32 = 42;
+    pub(crate) const CREATE_SESSION: u32 = 43;
+    pub(crate) const DESTROY_SESSION: u32 = 44;
+    pub(crate) const SEQUENCE: u32 = 53;
+    pub(crate) const TEST_STATEID: u32 = 55;
+    pub(crate) const DESTROY_CLIENT: u32 = 57;
+    pub(crate) const RECLAIM_COMPLETE: u32 = 58;
+}
+
+// ---------------------------------------------------------------- XDR
+
+/// XDR encoder. Every item is a multiple of four bytes (RFC 4506 §3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Enc(pub(crate) Vec<u8>);
+
+impl Enc {
+    pub(crate) fn word(&mut self, x: u32) -> &mut Self {
+        self.0.extend_from_slice(&x.to_be_bytes());
+        self
+    }
+    pub(crate) fn words(&mut self, xs: &[u32]) -> &mut Self {
+        for &x in xs {
+            self.word(x);
+        }
+        self
+    }
+    pub(crate) fn quad(&mut self, x: u64) -> &mut Self {
+        self.0.extend_from_slice(&x.to_be_bytes());
+        self
+    }
+    pub(crate) fn fixed(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(bytes);
+        self
+    }
+    /// A length-prefixed opaque, zero padded to a multiple of four.
+    pub(crate) fn opaque(&mut self, bytes: &[u8]) -> &mut Self {
+        self.word(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+        self.0.extend_from_slice(bytes);
+        self.0
+            .extend(std::iter::repeat_n(0, bytes.len().wrapping_neg() & 3));
+        self
+    }
+    pub(crate) fn append(&mut self, other: &Enc) -> &mut Self {
+        self.0.extend_from_slice(&other.0);
+        self
+    }
+    pub(crate) fn stateid(&mut self, id: StateId) -> &mut Self {
+        self.word(id.seq).fixed(&id.other)
+    }
+    /// A `bitmap4`: a counted array of words, bit `n` in word `n / 32`.
+    pub(crate) fn bitmap(&mut self, words: &[u32]) -> &mut Self {
+        self.word(u32::try_from(words.len()).unwrap_or(u32::MAX))
+            .words(words)
+    }
+}
+
+/// XDR decoder over a borrowed buffer. All failures are values.
+pub(crate) struct Dec<'a>(pub(crate) &'a [u8]);
+
+impl<'a> Dec<'a> {
+    pub(crate) fn take(&mut self, n: usize) -> Res<&'a [u8]> {
+        let (head, tail) = self
+            .0
+            .split_at_checked(n)
+            .ok_or_else(|| format!("truncated: wanted {n} bytes, have {}", self.0.len()))?;
+        self.0 = tail;
+        Ok(head)
+    }
+    pub(crate) fn fixed<const N: usize>(&mut self) -> Res<[u8; N]> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| "short fixed field".to_string())
+    }
+    pub(crate) fn word(&mut self) -> Res<u32> {
+        Ok(u32::from_be_bytes(self.fixed()?))
+    }
+    pub(crate) fn quad(&mut self) -> Res<u64> {
+        Ok(u64::from_be_bytes(self.fixed()?))
+    }
+    pub(crate) fn boolean(&mut self) -> Res<bool> {
+        match self.word()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            n => fail(format!("boolean {n}")),
+        }
+    }
+    pub(crate) fn opaque(&mut self, max: usize) -> Res<&'a [u8]> {
+        let n = usize::try_from(self.word()?).map_err(|e| e.to_string())?;
+        if n > max {
+            return fail(format!("opaque of {n} bytes exceeds {max}"));
+        }
+        let bytes = self.take(n)?;
+        if self.take(n.wrapping_neg() & 3)?.iter().any(|b| *b != 0) {
+            return fail("nonzero padding");
+        }
+        Ok(bytes)
+    }
+    pub(crate) fn bitmap(&mut self) -> Res<Vec<u32>> {
+        let n = self.word()?;
+        if n > 16 {
+            return fail(format!("bitmap of {n} words"));
+        }
+        (0..n).map(|_| self.word()).collect()
+    }
+    pub(crate) fn stateid(&mut self) -> Res<StateId> {
+        Ok(StateId {
+            seq: self.word()?,
+            other: self.fixed()?,
+        })
+    }
+    pub(crate) fn end(&self) -> Res<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            fail(format!("{} trailing bytes", self.0.len()))
+        }
+    }
+    /// Read an operation result header and return the operation's status.
+    pub(crate) fn op(&mut self, code: u32) -> Res<u32> {
+        let got = self.word()?;
+        if got != code {
+            return fail(format!("expected result of operation {code}, got {got}"));
+        }
+        self.word()
+    }
+    /// Like [`Self::op`], but the operation must have succeeded.
+    pub(crate) fn ok(&mut self, code: u32) -> Res<()> {
+        match self.op(code)? {
+            nfs::OK => Ok(()),
+            status => fail(format!("operation {code} failed with status {status}")),
+        }
+    }
+}
+
+/// A `stateid4` (RFC 8881 §8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StateId {
+    pub(crate) seq: u32,
+    pub(crate) other: [u8; 12],
+}
+
+// ---------------------------------------------------------------- server
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static DOWN: Mutex<Option<String>> = Mutex::new(None);
+static SERVER: OnceLock<Res<Server>> = OnceLock::new();
+
+struct Server {
+    port: u16,
+}
+
+fn start() -> Res<Server> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("glidenfs-properties");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {e}", root.display()))?;
+    }
+    std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    let args: Vec<OsString> = vec![
+        "127.0.0.1".into(),
+        port.to_string().into(),
+        root.into(),
+        "127.0.0.1".into(),
+    ];
+    std::thread::spawn(move || {
+        let ended = glidenfs::serve_until(&args, &STOP);
+        if let Ok(mut down) = DOWN.lock() {
+            *down = Some(format!("serve_until returned {ended:?}"));
+        }
+    });
+    // The listener binds on the server thread. Wait for it, bounded.
+    for _ in 0..400 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Ok(Server { port });
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fail("the server never accepted a connection")
+}
+
+fn server() -> Res<&'static Server> {
+    SERVER.get_or_init(start).as_ref().map_err(Clone::clone)
+}
+
+/// The server thread must still be running. A worker panic ends it.
+pub(crate) fn server_alive() -> Res<()> {
+    server()?;
+    match DOWN.lock().map_err(|e| e.to_string())?.as_ref() {
+        None => Ok(()),
+        Some(why) => fail(format!("the server stopped: {why}")),
+    }
+}
+
+// ---------------------------------------------------------------- RPC
+
+/// One TCP connection speaking RPC record marking (RFC 5531 §11).
+pub(crate) struct Conn {
+    stream: TcpStream,
+    xid: u32,
+}
+
+/// The accepted part of an RPC reply (RFC 5531 §9).
+#[derive(Debug)]
+pub(crate) struct Rpc {
+    pub(crate) accept: u32,
+    pub(crate) body: Vec<u8>,
+}
+
+/// A decoded COMPOUND4res (RFC 8881 §16.2).
+#[derive(Debug, Clone)]
+pub(crate) struct Compound {
+    pub(crate) status: u32,
+    pub(crate) tag: Vec<u8>,
+    pub(crate) count: u32,
+    pub(crate) results: Vec<u8>,
+}
+
+const LAST: u32 = 1 << 31;
+
+/// The fields of an RPC call header that the server dispatches on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Header {
+    pub(crate) rpcvers: u32,
+    pub(crate) prog: u32,
+    pub(crate) vers: u32,
+    pub(crate) proc_: u32,
+}
+
+impl Header {
+    /// NFS version 4, procedure `proc_`.
+    pub(crate) fn nfs4(proc_: u32) -> Self {
+        Self {
+            rpcvers: 2,
+            prog: 100003,
+            vers: 4,
+            proc_,
+        }
+    }
+}
+
+/// A complete RPC call record with AUTH_SYS credentials (RFC 5531 §8.2).
+pub(crate) fn call_record_with(xid: u32, header: Header, args: &[u8]) -> Vec<u8> {
+    let mut cred = Enc::default();
+    cred.word(0).opaque(b"props").words(&[1000, 1000, 0]);
+    let mut call = Enc::default();
+    call.words(&[
+        xid,
+        0,
+        header.rpcvers,
+        header.prog,
+        header.vers,
+        header.proc_,
+        1,
+    ])
+    .opaque(&cred.0)
+    .words(&[0, 0]);
+    call.0.extend_from_slice(args);
+    call.0
+}
+
+/// A call record for NFS version 4.
+pub(crate) fn call_record(xid: u32, proc_: u32, args: &[u8]) -> Vec<u8> {
+    call_record_with(xid, Header::nfs4(proc_), args)
+}
+
+/// COMPOUND4args with an empty tag and minor version 1.
+pub(crate) fn compound_args(ops: &Enc, count: u32) -> Enc {
+    let mut args = Enc::default();
+    args.opaque(b"").word(1).word(count).append(ops);
+    args
+}
+
+pub(crate) fn parse_reply(record: &[u8]) -> Res<Rpc> {
+    let mut d = Dec(record);
+    d.word()?;
+    if d.word()? != 1 {
+        return fail("not a reply");
+    }
+    if d.word()? != 0 {
+        return fail("call denied");
+    }
+    d.word()?;
+    d.opaque(400)?;
+    let accept = d.word()?;
+    Ok(Rpc {
+        accept,
+        body: d.0.to_vec(),
+    })
+}
+
+pub(crate) fn parse_compound(body: &[u8]) -> Res<Compound> {
+    let mut d = Dec(body);
+    Ok(Compound {
+        status: d.word()?,
+        tag: d.opaque(1024)?.to_vec(),
+        count: d.word()?,
+        results: d.0.to_vec(),
+    })
+}
+
+impl Conn {
+    pub(crate) fn open() -> Res<Self> {
+        let stream =
+            TcpStream::connect(("127.0.0.1", server()?.port)).map_err(|e| e.to_string())?;
+        let ok = stream
+            .set_nodelay(true)
+            .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(60))))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(60))));
+        ok.map_err(|e| e.to_string())?;
+        Ok(Self { stream, xid: 1 })
+    }
+
+    pub(crate) fn next_xid(&mut self) -> u32 {
+        self.xid = self.xid.wrapping_add(1);
+        self.xid
+    }
+
+    /// Send one record split into fragments at the given cut points.
+    pub(crate) fn send_fragments(&mut self, record: &[u8], cuts: &[usize]) -> Res<()> {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for cut in cuts.iter().copied().chain([record.len()]) {
+            let cut = cut.clamp(at, record.len());
+            let last = cut == record.len();
+            let piece = record.get(at..cut).ok_or("cut out of range")?;
+            let len = u32::try_from(piece.len()).map_err(|e| e.to_string())?;
+            out.extend_from_slice(&(if last { LAST | len } else { len }).to_be_bytes());
+            out.extend_from_slice(piece);
+            at = cut;
+            if last {
+                break;
+            }
+        }
+        self.stream.write_all(&out).map_err(|e| e.to_string())
+    }
+
+    /// Send only a record mark that claims a fragment of `len` bytes.
+    pub(crate) fn send_mark(&mut self, len: u32) -> Res<()> {
+        self.stream
+            .write_all(&(LAST | len).to_be_bytes())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn send(&mut self, record: &[u8]) -> Res<()> {
+        self.send_fragments(record, &[])
+    }
+
+    /// Read one record, joining its fragments. `None` means the server
+    /// closed the connection before a record began.
+    pub(crate) fn recv(&mut self) -> Res<Option<Vec<u8>>> {
+        let mut record = Vec::new();
+        loop {
+            let mut mark = [0; 4];
+            match self.stream.read_exact(&mut mark) {
+                Ok(()) => {}
+                Err(e) if record.is_empty() && is_closed(&e) => return Ok(None),
+                Err(e) => return fail(format!("read record mark: {e}")),
+            }
+            let mark = u32::from_be_bytes(mark);
+            let len = usize::try_from(mark & !LAST).map_err(|e| e.to_string())?;
+            let start = record.len();
+            record.resize(start + len, 0);
+            let tail = record.get_mut(start..).ok_or("fragment offset")?;
+            self.stream
+                .read_exact(tail)
+                .map_err(|e| format!("read fragment: {e}"))?;
+            if mark & LAST != 0 {
+                return Ok(Some(record));
+            }
+        }
+    }
+
+    /// Call a procedure and return the raw reply record.
+    pub(crate) fn rpc_raw(&mut self, proc_: u32, args: &[u8]) -> Res<Vec<u8>> {
+        let xid = self.next_xid();
+        self.send(&call_record(xid, proc_, args))?;
+        let reply = self.recv()?.ok_or("the server closed the connection")?;
+        let got = Dec(&reply).word()?;
+        if got != xid {
+            return fail(format!("reply xid {got}, expected {xid}"));
+        }
+        Ok(reply)
+    }
+
+    /// Run a COMPOUND without SEQUENCE.
+    pub(crate) fn compound(&mut self, ops: &Enc, count: u32) -> Res<Compound> {
+        let reply = self.rpc_raw(1, &compound_args(ops, count).0)?;
+        let rpc = parse_reply(&reply)?;
+        if rpc.accept != 0 {
+            return fail(format!("RPC accept status {}", rpc.accept));
+        }
+        parse_compound(&rpc.body)
+    }
+}
+
+fn is_closed(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+    )
+}
+
+// ---------------------------------------------------------------- client
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// The reply to one SEQUENCE-led COMPOUND.
+#[derive(Debug, Clone)]
+pub(crate) struct Reply {
+    /// The whole RPC reply record, XID included.
+    pub(crate) raw: Vec<u8>,
+    pub(crate) compound: Compound,
+    /// The SEQUENCE operation's own status.
+    pub(crate) sequence: u32,
+    /// Results after the SEQUENCE result, when it succeeded.
+    pub(crate) rest: Vec<u8>,
+}
+
+impl Reply {
+    /// The reply with its XID removed. A retry carries a new XID.
+    pub(crate) fn without_xid(&self) -> &[u8] {
+        self.raw.get(4..).unwrap_or_default()
+    }
+}
+
+/// How OPEN names the file.
+#[derive(Clone, Copy)]
+pub(crate) enum How<'a> {
+    Create(&'a [u8]),
+    Existing(&'a [u8]),
+}
+
+/// An open file the client tracks for cleanup.
+#[derive(Clone, Debug)]
+pub(crate) struct Open {
+    pub(crate) fh: Vec<u8>,
+    pub(crate) id: StateId,
+}
+
+/// One client with one session of `slots` slots and a private directory.
+pub(crate) struct Client {
+    pub(crate) conns: Vec<Conn>,
+    pub(crate) clientid: u64,
+    pub(crate) session: [u8; 16],
+    /// The last sequence id each slot accepted.
+    pub(crate) seq: Vec<u32>,
+    /// A directory this client owns, as a file handle.
+    pub(crate) dir: Vec<u8>,
+    /// The verifier sent in this client's EXCHANGE_ID.
+    pub(crate) exchange_verifier: u64,
+    name: String,
+    opens: Vec<(Vec<u8>, [u8; 12])>,
+}
+
+impl Client {
+    pub(crate) fn new(slots: u32) -> Res<Self> {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let owner = format!("props-{}-{n}", std::process::id());
+        Self::start(slots, owner.as_bytes(), n)
+    }
+
+    /// A client whose `co_ownerid` is exactly `owner` (RFC 8881 §18.35).
+    pub(crate) fn with_owner(slots: u32, owner: &[u8]) -> Res<Self> {
+        Self::start(slots, owner, NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn start(slots: u32, owner: &[u8], n: u64) -> Res<Self> {
+        server_alive()?;
+        let mut conn = Conn::open()?;
+
+        let mut ops = Enc::default();
+        ops.word(nfs::EXCHANGE_ID)
+            .quad(n)
+            .opaque(owner)
+            .words(&[0, 0, 0]);
+        let reply = conn.compound(&ops, 1)?;
+        let mut d = Dec(&reply.results);
+        d.ok(nfs::EXCHANGE_ID)?;
+        let clientid = d.quad()?;
+        let first = d.word()?;
+
+        let mut ops = Enc::default();
+        ops.word(nfs::CREATE_SESSION).quad(clientid).words(&[
+            first,
+            0,
+            0,
+            1 << 20,
+            1 << 20,
+            2128,
+            16,
+            slots,
+            0,
+            0,
+            4096,
+            4096,
+            0,
+            2,
+            1,
+            0,
+            0,
+            1,
+            0,
+        ]);
+        let reply = conn.compound(&ops, 1)?;
+        let mut d = Dec(&reply.results);
+        d.ok(nfs::CREATE_SESSION)?;
+        let session = d.fixed::<16>()?;
+        d.word()?;
+        d.word()?;
+        d.word()?; // fore channel: header pad
+        d.word()?;
+        d.word()?;
+        d.word()?;
+        d.word()?;
+        let granted = d.word()?;
+
+        let name = format!("c{n}");
+        let mut client = Self {
+            conns: vec![conn],
+            clientid,
+            session,
+            seq: vec![0; usize::try_from(granted).map_err(|e| e.to_string())?],
+            dir: Vec::new(),
+            exchange_verifier: n,
+            name,
+            opens: Vec::new(),
+        };
+        let mut ops = Enc::default();
+        ops.words(&[nfs::RECLAIM_COMPLETE, 0]);
+        let done = client.run(&ops, 1)?;
+        Dec(&done.rest).ok(nfs::RECLAIM_COMPLETE)?;
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTROOTFH)
+            .word(nfs::LOOKUP)
+            .opaque(b"v000")
+            .word(nfs::CREATE)
+            .words(&[2])
+            .opaque(client.name.as_bytes())
+            .words(&[2, 0, 2, 4, 0o755])
+            .word(nfs::GETFH);
+        let done = client.run(&ops, 4)?;
+        let mut d = Dec(&done.rest);
+        d.ok(nfs::PUTROOTFH)?;
+        d.ok(nfs::LOOKUP)?;
+        d.ok(nfs::CREATE)?;
+        d.take(20)?;
+        d.bitmap()?;
+        d.ok(nfs::GETFH)?;
+        client.dir = d.opaque(128)?.to_vec();
+        Ok(client)
+    }
+
+    /// One READDIR of the client's directory without attributes (RFC 8881
+    /// §18.23): the names in order, and whether the listing is complete.
+    pub(crate) fn list(&mut self) -> Res<(Vec<Vec<u8>>, bool)> {
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTFH).opaque(&self.dir);
+        ops.words(&[nfs::READDIR, 0, 0, 0, 0, 8192, 8192, 0]);
+        let done = self.run(&ops, 2)?;
+        let mut d = Dec(&done.rest);
+        d.ok(nfs::PUTFH)?;
+        d.ok(nfs::READDIR)?;
+        d.quad()?;
+        let mut names = Vec::new();
+        while d.boolean()? {
+            d.quad()?;
+            names.push(d.opaque(255)?.to_vec());
+            d.bitmap()?;
+            d.opaque(1 << 16)?;
+        }
+        Ok((names, d.boolean()?))
+    }
+
+    /// The directory this client owns, on the host.
+    pub(crate) fn host_dir(&self) -> PathBuf {
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("glidenfs-properties")
+            .join("v000")
+            .join(&self.name)
+    }
+
+    /// CLOSE a file this client opened. Returns the operation's status.
+    pub(crate) fn close(&mut self, open: &Open) -> Res<u32> {
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTFH).opaque(&open.fh);
+        ops.words(&[nfs::CLOSE, 0]).stateid(open.id);
+        let done = self.run(&ops, 2)?;
+        let mut d = Dec(&done.rest);
+        d.ok(nfs::PUTFH)?;
+        let status = d.op(nfs::CLOSE)?;
+        if status == nfs::OK {
+            self.forget(open.id.other);
+        }
+        Ok(status)
+    }
+
+    /// The number of slots the server granted.
+    pub(crate) fn slots(&self) -> u32 {
+        u32::try_from(self.seq.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn extra_conn(&mut self) -> Res<usize> {
+        self.conns.push(Conn::open()?);
+        Ok(self.conns.len() - 1)
+    }
+
+    /// The SEQUENCE operation (RFC 8881 §18.46).
+    pub(crate) fn sequence_op(&self, seqid: u32, slot: u32, highest: u32, cache: bool) -> Enc {
+        let mut e = Enc::default();
+        e.word(nfs::SEQUENCE)
+            .fixed(&self.session)
+            .words(&[seqid, slot, highest, u32::from(cache)]);
+        e
+    }
+
+    /// Send a COMPOUND led by SEQUENCE with explicit slot arguments.
+    pub(crate) fn call(
+        &mut self,
+        conn: usize,
+        seq: (u32, u32, u32, bool),
+        ops: &Enc,
+        count: u32,
+    ) -> Res<Reply> {
+        let (seqid, slot, highest, cache) = seq;
+        let mut all = self.sequence_op(seqid, slot, highest, cache);
+        all.append(ops);
+        let args = compound_args(&all, count + 1);
+        let c = self.conns.get_mut(conn).ok_or("no such connection")?;
+        let raw = c.rpc_raw(1, &args.0)?;
+        let rpc = parse_reply(&raw)?;
+        if rpc.accept != 0 {
+            return fail(format!("RPC accept status {}", rpc.accept));
+        }
+        let compound = parse_compound(&rpc.body)?;
+        let mut d = Dec(&compound.results);
+        let sequence = d.op(nfs::SEQUENCE)?;
+        let rest = if sequence == nfs::OK {
+            d.fixed::<16>()?;
+            for _ in 0..5 {
+                d.word()?;
+            }
+            if let Some(last) = self
+                .seq
+                .get_mut(usize::try_from(slot).unwrap_or(usize::MAX))
+            {
+                *last = seqid;
+            }
+            d.0.to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Reply {
+            raw,
+            compound,
+            sequence,
+            rest,
+        })
+    }
+
+    /// Send a COMPOUND on slot 0 with the next sequence id. SEQUENCE must succeed.
+    pub(crate) fn run(&mut self, ops: &Enc, count: u32) -> Res<Reply> {
+        let next = self.seq.first().copied().unwrap_or(0).wrapping_add(1);
+        let reply = self.call(0, (next, 0, 0, true), ops, count)?;
+        if reply.sequence != nfs::OK {
+            return fail(format!("SEQUENCE failed with status {}", reply.sequence));
+        }
+        Ok(reply)
+    }
+
+    /// OPEN a file in the client's directory (PUTFH, OPEN, GETFH).
+    pub(crate) fn open(&mut self, access: u32, deny: u32, owner: &[u8], how: How<'_>) -> Res<Open> {
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTFH).opaque(&self.dir);
+        ops.words(&[nfs::OPEN, 0, access, deny]).quad(self.clientid);
+        ops.opaque(owner);
+        let name = match how {
+            How::Create(name) => {
+                ops.words(&[1, 0, 2, 0, 2, 4, 0o600]);
+                name
+            }
+            How::Existing(name) => {
+                ops.word(0);
+                name
+            }
+        };
+        ops.word(0).opaque(name);
+        ops.word(nfs::GETFH);
+        let done = self.run(&ops, 3)?;
+        let mut d = Dec(&done.rest);
+        d.ok(nfs::PUTFH)?;
+        d.ok(nfs::OPEN)?;
+        let id = d.stateid()?;
+        d.take(20)?;
+        d.word()?;
+        d.bitmap()?;
+        d.word()?;
+        d.ok(nfs::GETFH)?;
+        let fh = d.opaque(128)?.to_vec();
+        self.opens.retain(|(_, other)| *other != id.other);
+        self.opens.push((fh.clone(), id.other));
+        Ok(Open { fh, id })
+    }
+
+    /// Stop tracking an open the property closed itself.
+    pub(crate) fn forget(&mut self, other: [u8; 12]) {
+        self.opens.retain(|(_, o)| *o != other);
+    }
+}
+
+impl Drop for Client {
+    // Best effort: a failing property may leave state the server refuses to
+    // drop. The server is shared, so close what we can.
+    fn drop(&mut self) {
+        for (fh, other) in std::mem::take(&mut self.opens) {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&fh);
+            ops.words(&[nfs::CLOSE, 0])
+                .stateid(StateId { seq: 0, other });
+            let _ = self.run(&ops, 2);
+        }
+        let mut ops = Enc::default();
+        ops.word(nfs::DESTROY_SESSION).fixed(&self.session);
+        if let Some(conn) = self.conns.first_mut() {
+            let _ = conn.compound(&ops, 1);
+            let mut ops = Enc::default();
+            ops.word(nfs::DESTROY_CLIENT).quad(self.clientid);
+            let _ = conn.compound(&ops, 1);
+        }
+        let _ = std::fs::remove_dir_all(self.host_dir());
+    }
+}
