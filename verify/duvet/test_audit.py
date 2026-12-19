@@ -1,0 +1,94 @@
+"""Negative controls run real Duvet on private, independent source copies."""
+from pathlib import Path
+import tempfile
+import unittest
+
+import audit
+
+
+class Traceability(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.run_dir = Path(directory.name)
+        audit.prepare(self.run_dir, False)
+
+    def change(self, name, before, after):
+        path = self.run_dir / name
+        text = path.read_text()
+        self.assertEqual(text.count(before), 1)
+        path.write_text(text.replace(before, after))
+
+    def test_baseline(self):
+        self.assertEqual(audit.report(self.run_dir), 1191)
+
+    def test_empty_source_selection(self):
+        self.change(".duvet/config.toml", "crates/**/*.rs", "absent/**/*.rs")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_missing_implementation(self):
+        self.change("crates/glidenfs/src/volume.rs", "//= " + audit.SECTION, "// disabled")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_todo_instead_of_test(self):
+        self.change("crates/verify/src/wire/conformance/shares.rs",
+                    "type=test\n    //# file_state", "type=todo\n    //# file_state")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_partial_quote(self):
+        self.change("crates/glidenfs/src/volume.rs",
+                    "        //# file_state used in the algorithm includes bits that reflect all\n", "")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_misplaced_link(self):
+        self.change("crates/glidenfs/src/volume.rs", "for other in opens\n",
+                    "let _unrelated = ();\n        for other in opens\n")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_unkeyed_rule_removed(self):
+        path = self.run_dir / "supplement.toml"
+        entries = path.read_text().split("[[spec]]")
+        keep = [entry for entry in entries if "return (NFS4ERR_OK)" not in entry]
+        self.assertEqual(len(entries), len(keep) + 1)
+        path.write_text("[[spec]]".join(keep))
+        with self.assertRaisesRegex(ValueError, "changed inventory"):
+            audit.report(self.run_dir)
+
+    def test_missing_xdr_operation(self):
+        self.change("rfc5662.txt", "OP_ACCESS              = 3,", "OP_UNKNOWN = 3,")
+        with self.assertRaisesRegex(ValueError, "XDR operation names"):
+            audit.check_operations(self.run_dir)
+
+    def test_valid_quote_at_the_wrong_decision(self):
+        self.change("crates/kernels/src/shares.rs", "//# return (NFS4ERR_OK);",
+                    "//# file_state used in the algorithm includes bits that reflect all\n"
+                    "        //# current opens, including those for the open-owner making the new OPEN request.")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_orphan_exception(self):
+        (self.run_dir / "crates/extra.rs").write_text(
+            "//= rfc8881.txt#section-9.7\n//= type=exception\n"
+            "//= reason=Control only\n//# return (NFS4ERR_OK);\n")
+        with self.assertRaisesRegex(ValueError, "uncredited"):
+            audit.report(self.run_dir)
+
+    def test_fuzzy_quote(self):
+        self.change("crates/glidenfs/src/volume.rs", "file_state used", "file_state useD")
+        with self.assertRaisesRegex(ValueError, "inexact quote"):
+            audit.report(self.run_dir)
+
+    def test_missing_correction(self):
+        self.change("rfc8881.txt", "CREATE_SESSION, DESTROY_SESSION, and DESTROY_CLIENTID, MUST NOT",
+                    "CREATE_SESSION, and DESTROY_SESSION, MUST NOT")
+        with self.assertRaisesRegex(ValueError, "changed inventory"):
+            audit.report(self.run_dir)
+
+
+if __name__ == "__main__":
+    unittest.main()

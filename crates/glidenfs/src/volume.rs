@@ -734,6 +734,9 @@ impl Files<'_> {
         // original request or READ|WRITE. Collect both in the deny scan.
         let mut requested_fd = None;
         let mut both_fd = None;
+        //= rfc8881.txt#section-9.7
+        //# file_state used in the algorithm includes bits that reflect all
+        //# current opens, including those for the open-owner making the new OPEN request.
         for other in opens
             .values()
             .filter(|o| current.as_ref().is_some_and(|n| Arc::ptr_eq(n, &o.node)))

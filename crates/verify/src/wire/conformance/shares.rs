@@ -71,6 +71,9 @@ impl<'a> Client<'a> {
             res.end()?;
             return Ok(None);
         }
+        //= rfc8881.txt#section-9.7
+        //= type=test
+        //# return (NFS4ERR_OK);
         let body = t.response(&reply, &req, 0, 4)?;
         let Some(first) = prior else {
             return t.open_result(body, false, Some(&self.data)).map(Some);
@@ -112,6 +115,10 @@ fn reservation<'a>(
         .attempt(OWNER, held, 0, None)?
         .ok_or("missing first OPEN")?;
     let owner = requester.owner();
+    //= rfc8881.txt#section-9.7
+    //= type=test
+    //# file_state used in the algorithm includes bits that reflect all
+    //# current opens, including those for the open-owner making the new OPEN request.
     if requester == Requester::SameOwner {
         let next = a.attempt(owner, request, expected, Some(&first))?;
         // Success merges both masks. A rejected upgrade must retain the
@@ -176,7 +183,16 @@ pub(crate) fn check(
         Requester::SameOwner,
     ] {
         for held in masks(1) {
+            //= rfc8881.txt#section-9.7
+            //= type=test
+            //# if (request.access == 0) {
+            //#   return (NFS4ERR_INVAL)
             for request in masks(0) {
+                //= rfc8881.txt#section-9.7
+                //= type=test
+                //# if ((request.access & file_state.deny)) ||
+                //#    (request.deny & file_state.access)) {
+                //#   return (NFS4ERR_SHARE_DENIED)
                 let rfc = share_spec::status(held.0, held.1, request.0, request.1);
                 let expected = match (peer, rfc) {
                     // nfsd4_decode_share_access rejects zero at decode.

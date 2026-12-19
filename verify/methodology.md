@@ -6,6 +6,11 @@ other paths through the code.
 
 ## Does the rule capture the standard?
 
+Run the [Duvet source audit](duvet/README.md) before extending a proof.
+Inspect its unmatched text and XML alongside the linked requirements.
+For example, the share algorithm below needs explicit entries because
+it has no RFC 2119 keywords.
+
 Start with the applicable paragraphs, updates, verified errata and XDR.
 Identify the inputs, prior state, allowed outcomes and effects on failure.
 When the RFC supplies a table or algorithm, derive expected results from

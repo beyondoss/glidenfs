@@ -1,0 +1,22 @@
+'$schema' = 'https://awslabs.github.io/duvet/config/v0.4.json'
+[[source]]
+pattern = "crates/**/*.rs"
+[[specification]]
+source = "rfc8881.txt"
+format = "ietf"
+[[specification]]
+source = "rfc5662.txt"
+format = "ietf"
+[[specification]]
+source = "rfc8178.txt"
+format = "ietf"
+[[specification]]
+source = "rfc8434.txt"
+format = "ietf"
+[report.html]
+enabled = true
+path = "report.html"
+[report.snapshot]
+enabled = false
+[[requirement]]
+pattern = 'supplement.toml'

@@ -1,0 +1,16 @@
+# RFC 8881 source lines before applying verified errata. Repeated sentences
+# need the field name in the quote to disambiguate the reference.
+# section   level  first  last
+4.2.3        MUST    4846  4848
+6.2.1.3.1    SHOULD  6556  6559
+9.7          MUST    9198  9199
+9.7          MUST    9201  9203
+9.7          MUST    9205  9205
+9.7          MUST    9208  9210
+18.16.3      MUST   23159 23168
+18.16.4      MUST   23448 23451
+18.18.3      MUST   23647 23650
+18.35.3      MAY    25735 25738
+18.36.3      MUST   26321 26325
+18.36.3      MUST   26350 26357
+18.36.3      MUST   26359 26363

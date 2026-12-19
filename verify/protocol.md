@@ -4,6 +4,11 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 
 ## Reading the standard
 
+The [Duvet audit](duvet/README.md) compares tables 16 and 17 in the
+original XML with the operation inventory and checks operation names
+against RFC 5662. Review the feature column separately. The audit
+retains the reported and predecessor errata for that review.
+
 Use [RFC 8881 §17](https://www.rfc-editor.org/rfc/rfc8881.html#section-17) for the [operation inventory](operations.tsv) and [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html) for XDR. The printed tables have 38 required fore-channel operations, plus 12 optional, one recommended and five prohibited. The callback table is separate. Operation counts omit protocol rules and conditional obligations.
 
 [RFC 8881 §1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-1.1) carries forward the updates on [versioning](https://www.rfc-editor.org/rfc/rfc8178.html) and [pNFS layouts](https://www.rfc-editor.org/rfc/rfc8434.html) from RFC 5661. Check the [RFC Editor record](https://www.rfc-editor.org/info/rfc8881) and [errata](https://www.rfc-editor.org/errata/rfc8881) when refreshing this map. Apply verified corrections [7324](https://www.rfc-editor.org/errata/eid7324) for `FH4_VOLATILE_ANY` and [7386](https://www.rfc-editor.org/errata/eid7386) permitting standalone DESTROY_CLIENTID. Treat reports still marked “Reported” as unresolved.

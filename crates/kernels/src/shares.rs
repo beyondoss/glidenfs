@@ -48,6 +48,9 @@ impl Scan {
             scan is Some <==> (1 <= request.access <= 3 && request.deny <= 3),
             scan is Some ==> scan.unwrap().prefix(request, Modes::empty(), Modes::empty()),
     {
+        //= rfc8881.txt#section-9.7
+        //# if (request.access == 0) {
+        //#   return (NFS4ERR_INVAL)
         if request.access == 0 || request.access > 3 || request.deny > 3 {
             return None;
         }
@@ -80,6 +83,10 @@ impl Scan {
                 associate(r.deny, owned.deny, held.deny);
             }
         }
+        //= rfc8881.txt#section-9.7
+        //# if ((request.access & file_state.deny)) ||
+        //#    (request.deny & file_state.access)) {
+        //#   return (NFS4ERR_SHARE_DENIED)
         if self.request.access & held.deny != 0 || self.request.deny & held.access != 0 {
             return false;
         }
@@ -87,6 +94,8 @@ impl Scan {
             self.result.access |= held.access;
             self.result.deny |= held.deny;
         }
+        //= rfc8881.txt#section-9.7
+        //# return (NFS4ERR_OK);
         true
     }
 

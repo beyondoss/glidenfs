@@ -1,5 +1,50 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Duvet source audit
+
+[Run locally](duvet/README.md) on source tree before documentation
+`5971ed06f72d7efeff9e4a8e502cbacde6667d3a`. Duvet 0.4.3 produced
+byte-identical v2 reports on a refreshed run and a separate cached run.
+Report SHA-256 `bb354c95a7142098a97a33bc1c3046449b0097e3d4dd72a4868f0ece92aade6e`.
+
+| RFC | Native rows | Added context or rules | Keyword occurrences outside native spans | Still outside |
+| --- | ---: | ---: | ---: | ---: |
+| 8881 | 1,126 | 13 | 33 | 23 |
+| 5662 | 4 | 0 | 10 | 10 |
+| 8178 | 28 | 0 | 9 | 9 |
+| 8434 | 24 | 0 | 15 | 15 |
+
+Of 1,449 uppercase keyword occurrences, the supplemental entries recover
+ten missed by the native text alignment. Repeated error sentences mapped
+to the wrong fields in OPEN and OPEN_DOWNGRADE. Other missed contexts
+included ACLs, state protection and channel limits. The [remaining 57](duvet/README.md#where-extraction-loses-information)
+are retained. All 68 named operations match the XML statuses and XDR
+names after separating ILLEGAL and CB_ILLEGAL. The review inputs also
+include 28 XML tables, 205 source blocks, 14 artwork blocks and 56 errata
+records, including 42 on the predecessor.
+
+Only the four explicit share checks in §9.7 have both exact source and
+test links. **Strict mode and Duvet's full query failed** on the other
+1,191 rows. Neither the rows nor the unmatched keywords are counts of
+missing server behaviors. The inventory still needs applicability review,
+separation of compound requirements and independent checks for unkeyed
+semantics. The 12 audit tests passed, including 11 negative controls.
+
+On this tree Verus verified 24 obligations with zero errors in the kernels
+crate. `mise run check` passed 240 tests including the doctest and left
+30 opt-in tests out. All seven paired ext4 checks passed separately.
+Reference failures remain visible in READDIR, RENAME, ownership attributes
+and OPEN. A separate pynfs decode of run `05a24feac83ec470` reproduced
+the [share matrix below](#open-share-reservations), including both Linux
+deviations. This did not rerun the full upstream suite.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Server | `0a9e0e63ee54348f9936ff92fa6ef011d354afc518821b167b3f611fac4d59e4` |
+| Verifier CLI | `7e0a74223a80021e5bd1e76b12697257e07db90b42d8c753e696bce6d255c6b2` |
+| Wire tests | `e0d0bf5fb1f41ee517d466f7264a11b44c9f1eed11c89591ee09358386f89977` |
+| Private `target/requirements-5971ed06f72d7efeff9e4a8e502cbacde6667d3a.tar.gz` | `379edb49842514443c3a552b1e6aeafd228abc320c0cf6b6dc31a1e513ffdc7a` |
+
 ## OPEN share reservations
 
 [Reproduction and proof boundary](methodology.md) · code tree before docs
