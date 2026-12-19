@@ -13,6 +13,8 @@ are source rows. Several can describe one rule, and one can describe many.
 blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
 [four storage cuts](linux/persistent.md#commit-range-recovery).
+The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
+covers two ranges ending at EOF with a surviving cache disk.
 Next, check the valid WRITE combinations from Table 20.
 Then exercise lost COMMIT replies on another connection in the same session.
 Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)

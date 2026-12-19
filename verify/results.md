@@ -1,5 +1,55 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## COMMIT range recovery and WRITE at bdbfa9d
+
+**Pilot open.** [Record the profile](duvet/README.md#recording-a-build)
+with `GLIDENFS_RANGE_CUTS=1` and the [local storage prerequisites](linux/persistent.md#commit-range-recovery).
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `e8b9c8644399d8873cdaef94b8adb5d87e8d02b32738b2e84fc6abb9ad4dbf61` |
+| Server | `b576c9f9b50a3c4d4adbeae1ac0eae5a6cccf2d9d34085b39bc63b8a9729d4ed` |
+| Verifier | `c0fe6c2e6751b8f9c62f1330da8f1fe4d3d77f1989b8432acd51f5c4d3dde77b` |
+| Mount probe | `1cb14e50337a41650aac6223890d2f4e8d65ecd5e181d00d158373030759d4ba` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Private `evidence-li6esnzo/results.json` | `a471eaf6302a8394123d38763ec8f9f14901bdd018bfc9c8bda7db38da5e81fb` |
+
+273 passes, 23 ignored, 25 Verus functions verified and 174 terminal
+COMMIT histories checked. Both peers passed the 114 selected upstream
+cases. The other 152 were outside this run. Invalid WRITE stability
+values 3 and 0xffffffff now return BADXDR on both peers. The first
+exploratory attempt stopped at file timestamps with OS error 11.
+A repeat before the fix showed INVAL on GlideNFS and BADXDR on Linux.
+
+In trial `2241def0ddf1432a`, each peer committed a 4096-byte extension
+at offset 1048613 with counts 4096 and zero in separate storage VMs.
+After each cut the reader checked the recovered data, zero gap, sizes,
+modes, owner, group and separate directory entries. All four passed.
+Both ranges ended at EOF. The cache disk survived and the local MinIO
+adapter emulated conditional delete. This leaves cache loss and an
+interior range open.
+
+Independent decoding reproduced both JSON reports byte for byte.
+All 17 wire mutations, 22 pair omissions and nine recovery controls
+were rejected. So were another trial's verifier, a different server
+and missing guest observations, wire, proof, verifier or decode.
+The 224 COMMIT exchanges included 56 Linux retries with the callback
+flag cleared. The [owner override difference](protocol.md#commit-permissions)
+also remains visible. The strict audit still failed on 1,201 unpaired
+source rows across the inventory.
+
+Separately, with `d=target/duvet/evidence-li6esnzo`, run
+
+```sh
+python3 -B verify/restart.py "$d/server" --unstable
+python3 -B verify/unstable.py "$d/server" --probe "$d/mount-probe"
+python3 -B verify/unstable.py "$d/server" --probe "$d/mount-probe" --disconnect
+```
+
+The simulated loss changed the verifier and the FILE_SYNC retry survived
+a second restart. Linux recovered both unstable blocks during fsync in
+both connection modes. These separate runs grant no worklist credit.
+
 ## COMMIT access at 0112993
 
 [Reproduce this profile](duvet/README.md#recording-a-build). This run
