@@ -11,13 +11,15 @@ mod conformance;
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;
 mod load;
+mod overlap;
 #[cfg(test)]
 pub(crate) mod pagination;
 mod recovery;
 mod rename;
 pub(crate) use conformance::{Peer, conformance, delegation, lock_retirement};
 pub(crate) use load::{Auth, Traffic, load, shared_image, validate_load};
-pub(crate) use recovery::{Cut, acknowledge, group_commit};
+pub(crate) use overlap::Outcome;
+pub(crate) use recovery::{Cut, Overlap, acknowledge, commit_overlap, group_commit};
 mod transport;
 #[cfg(test)]
 pub(crate) mod utf8;
@@ -146,6 +148,8 @@ struct Trace<'a> {
     verifier: Option<u64>,
     check_replays: bool,
     measuring: bool,
+    // Send and reply times of the latest exchange, for ordering evidence.
+    last_io: Option<(std::time::Instant, std::time::Instant)>,
 }
 
 struct Open {
@@ -210,6 +214,7 @@ impl<'a> Trace<'a> {
             verifier: None,
             check_replays: true,
             measuring: false,
+            last_io: None,
         }
     }
 
@@ -243,7 +248,9 @@ impl<'a> Trace<'a> {
             .get_mut(..4)
             .ok_or("missing XID")?
             .copy_from_slice(&xid.to_be_bytes());
+        let sent = std::time::Instant::now();
         let reply = self.channel.send(&req.args.0)?;
+        self.last_io = Some((sent, std::time::Instant::now()));
         let mut xdr = Xdr(&reply);
         xdr.expect("reply XID", xid)?;
         Ok(xdr.0.to_vec())
