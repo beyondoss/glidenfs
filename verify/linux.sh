@@ -184,6 +184,8 @@ elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
     trap 'echo trace-commit >&"$input"' USR2
 elif [[ -x $root/bin/strace ]]; then
     trap 'echo trace-moves >&"$input"' USR2
+elif [[ ${SUITE_TREE:-0} == 6 && -n ${SUITE_DIR:-} ]]; then
+    trap 'echo commit-access >&"$input"' USR2
 elif [[ ${SUITE_TREE:-0} == 3 && -n ${SUITE_DIR:-} ]]; then
     trap 'echo moved-device >&"$input"' USR2
 elif [[ $# == 2 && -z ${SUITE_DIR:-} ]]; then

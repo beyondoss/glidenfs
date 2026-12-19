@@ -10,10 +10,10 @@ rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has four paired source
-blocks. Promote the [permission probes](results.md#commit-permission-probes)
-to a paired guest test with independent readback and rebuild the evidence.
-Keep the [owner policy difference](#commit-permissions) visible.
-Add independent range crash cuts that change file size and metadata.
+blocks. Check the [build profile](duvet/README.md#recording-a-build),
+including [access and replay](#commit-permissions). Next, extend the
+[persistent storage cuts](linux/persistent.md) to bounded and zero-count
+ranges that extend the file. Check recovered size, bytes and metadata.
 Keep missing replies and trace failures visible. The pilot stays open
 through verification of batch selection, loss and replay and independent review.
 After COMMIT, review the other six required
@@ -733,6 +733,21 @@ chmod can leave the pending descriptor live until authorized sync or drain.
 a sync error on that descriptor and checks that denial preserves the error.
 This adds a transient open on the dirty path. Its cost is unmeasured.
 The single-identity fixture does not demonstrate cross-principal enforcement.
+
+Run `CANDIDATE=/absolute/path/to/glidenfs cargo test --locked -p glidenfs-verify --bin glidenfs-verify fixture::paired::live_ext4_commit_access -- --exact --ignored --nocapture`.
+The [driver](../crates/verify/src/wire/conformance/commit_access.rs)
+uses two sessions on each peer and ten independent guest stat samples.
+It checks a clean file and writes through a real OPEN before each change.
+The non-owner case sets a different owner and mode 0666 before OPEN.
+Require an UNSTABLE reply, test an observer SETATTR separately from
+a local chmod, and replay a cached result after the next mode change.
+Restore permissions before the fresh successful COMMIT and readback.
+
+The [decoder](duvet/commit_wire.py) checks both histories against the guest
+observations, owner and file IDs, status arms, payloads, stateids and
+verifiers. The driver establishes order across connections. Only the
+driver checks the final session teardown. The guest readback cannot
+establish survival after a crash.
 
 #### COMMIT error review
 

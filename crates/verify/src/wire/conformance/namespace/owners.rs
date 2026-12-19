@@ -52,6 +52,21 @@ impl Trace<'_> {
         Ok(val)
     }
 
+    pub(in crate::wire::conformance) fn commit_inode(
+        &mut self,
+        fh: &[u8],
+        uid: &str,
+        gid: &str,
+        mode: u32,
+    ) -> Result<u64> {
+        let value = self.ownership(fh)?;
+        ensure(
+            value.owner == uid.as_bytes() && value.group == gid.as_bytes() && value.mode == mode,
+            "unexpected COMMIT ownership or mode",
+        )?;
+        Ok(value.ino)
+    }
+
     fn ownership_listing(&mut self, tree: &[u8]) -> Result<BTreeMap<Vec<u8>, Entry>> {
         let mut req = self.sequence("READDIR ownership", 3, false)?;
         req.args.putfh(tree)?;

@@ -3,6 +3,8 @@ use super::*;
 
 mod attributes;
 mod commit;
+#[cfg(test)]
+pub(crate) mod commit_access;
 mod declines;
 pub(crate) mod delegation;
 mod exclusive;

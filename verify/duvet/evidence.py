@@ -21,6 +21,8 @@ ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
+LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
+              "operations", "orders", "owners", "shares"}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -247,8 +249,9 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE, ERROR_SET, BARRIER} <= expected and RECOVERY in tests and LIVE + "shares" in live
-            and len(live) == 7 and listing["test-count"] == len(tests), "unexpected test roster")
+    require({REPLAY, SHARE, ERROR_SET, BARRIER} <= expected and RECOVERY in tests
+            and live == {LIVE + name for name in LIVE_CASES}
+            and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
     require(len(properties) >= 19 and len(properties & expected) >= 18,
             "incomplete Hegel property roster")
@@ -355,7 +358,8 @@ def commit_links(report, data, files):
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     result = data.get("commit", {})
     require(result and data["profiles"].get("conformance")
-            and data["tests"].get(LIVE + "operations") == "PASS", "incomplete COMMIT profiles")
+            and all(data["tests"].get(LIVE + case) == "PASS" for case in ("operations", "commit_access")),
+            "incomplete COMMIT profiles")
     require(all(files.get(k) and result.get(k) == files[k] for k in ("server", "verifier")),
             "wrong COMMIT build")
     for module in BINDINGS:
@@ -364,17 +368,21 @@ def commit_links(report, data, files):
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
-        "error payload", "missing COMMIT pairs"]), "missing COMMIT control")
+        "error payload", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}
-    for profile in ("conformance", "live_ext4_operations-capture"):
+    for profile in ("conformance", "live_ext4_operations-capture", "live_ext4_commit_access-capture"):
+        access = profile == "live_ext4_commit_access-capture"
+        count = 24 if access else 44
+        expected = (("reader.wire", "writer.wire", "manifest", "stdout") if access
+                    else ("conformance.wire", "guard-observer.wire"))
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
             flags = result["checks"].get(directory, [])
-            require(len(flags) == 44 and all(type(f) is int and f in (0, 1) for f in flags)
-                    and (peer == "linux" or flags == [1] * 44),
+            require(len(flags) == count and all(type(f) is int and f in (0, 1) for f in flags)
+                    and (peer == "linux" or flags == [1] * count),
                     f"missing or invalid COMMIT observations for {directory}")
-            for name in ("conformance", "guard-observer"):
-                path = f"{directory}/{name}.wire"
+            for name in expected:
+                path = f"{directory}/{name}"
                 require(files.get(path), f"missing COMMIT capture {path}")
                 captures[path] = files[path]
     require(captures == result["captures"], "wrong COMMIT captures")
@@ -474,11 +482,16 @@ def summary(root, out, report):
           for offset, row in data["shares"].items()], "",
         "### COMMIT pilot · open", "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. Eleven single mutations and 22 pair omissions rejected.", "",
+        "two clients per peer. Fifteen mutations and 22 pair omissions rejected.", "",
         "Each peer returned SYMLINK on the link and WRONG_TYPE on the FIFO and socket. "
         "Both stopped before GETFH. Both returned BADXDR at 0, 4 and 8 argument bytes. "
         "They accepted MAXFILEOFF with counts 1 and 0 and offset zero with maximum count. "
         "The all-ones offset and count are an additional robustness observation.", "",
+        "Access · paired ext4, two sessions with UID 1000. The independent reader checked "
+        "GETATTR against ten guest stat observations per peer. Both denied the non-owner. "
+        "Linux permitted the owner at 0400 and GlideNFS denied access. Replays retained the "
+        "original responses. Fresh calls after restoration succeeded. The Rust driver "
+        "orders the changes between streams.", "",
         "| RFC 8881 byte | Checked on Linux and GlideNFS |", "|---|---|",
         "| 1123092 | Exact offset and count widths, short argument rejection and current handle |",
         "| 1123314 | Success carries a verifier, errors carry no payload and stop the compound |",
@@ -497,7 +510,7 @@ def summary(root, out, report):
         lines.append(f"| [{label}]({run}/{peer}/pynfs.log) | {dict(Counter(results.values()))} |")
     lines.extend(["", "### Reference discrepancies", ""])
     for name, flags in data["commit"]["checks"].items():
-        if name.endswith("/linux") and flags != [1] * 44:
+        if name.endswith("/linux") and any(f != 1 for f in flags):
             lines.append(f"- [COMMIT {name}]({run}/commit.json) · SEQUENCE flags "
                          f"original/retry {dict(Counter(zip(flags[::2], flags[1::2])))}. "
                          "No negotiated backchannel. See RFC 8881 §§2.10.6.1.1 and 18.46.3.")

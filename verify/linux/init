@@ -272,6 +272,7 @@ dmesg | grep NFSD || true
 echo READY
 fi
 if [ -f /suite-reboot ]; then . /suite-reboot; fi
+commit_step=0
 while read -r command; do
     if [ "$command" = trace-commit ] && [ -f /trace-commit ]; then
         # The storage VM has already exited. Only read guest trace memory.
@@ -297,6 +298,25 @@ while read -r command; do
         test "$(stat -c '%u:%g %a' "$1")" = '1000:1000 700'
         name=$(printf '%s' "${1##*/}" | od -An -tx1 -v | tr -d ' \n')
         echo "OBSERVED DIRECTORY $name"
+    elif [ "$command" = commit-access ] && [ "$tree_profile" = 6 ]; then
+        # Only the guest controls the external changes. No paths or
+        # ownership values are supplied by the network client.
+        commit_step=$((commit_step + 1))
+        name=data
+        if [ "$commit_step" -le 2 ]; then name=item; fi
+        test -f "$name" && test ! -L "$name" || exit 1
+        case "$commit_step" in
+            1|2|3|4) : ;; # Observe changes made via SETATTR.
+            5|8) chmod 400 data ;;
+            6) chmod 644 data ;;
+            7) chown 1111:37 data; chmod 666 data ;;
+            9) chmod 666 data ;;
+            10) chown 1000:1000 data; chmod 644 data ;;
+            *) exit 1 ;;
+        esac
+        peer=Linux
+        if [ -x /bin/glidenfs ]; then peer=GlideNfs; fi
+        stat -c "OBSERVED COMMIT $peer $commit_step %i %u:%g %a %h" "$name"
     elif [ "$command" = observe ] && [ "$tree_profile" = 6 ]; then
         owner_snapshot >/tmp/owner-final
         cmp /tmp/owner-seed /tmp/owner-final

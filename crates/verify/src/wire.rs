@@ -9,7 +9,7 @@ pub(crate) mod backchannel;
 pub(crate) mod capacity;
 mod conformance;
 #[cfg(test)]
-pub(crate) use conformance::{devices, moves, orders, owners, shares};
+pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;
 mod load;

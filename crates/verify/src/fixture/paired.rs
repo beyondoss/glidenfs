@@ -361,6 +361,19 @@ fn live_ext4_owners() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires disposable ext4 guests, KVM and a trusted CANDIDATE"]
+fn live_ext4_commit_access() -> Result<()> {
+    seeded_tree("6", "owners", |server, clients, nonce, peer, _, log| {
+        wire::commit_access::check(clients, nonce, peer, log, |expected| {
+            let offset = fs::metadata(&server.log).map_err(|e| e.to_string())?.len();
+            server.signal("-USR2").map_err(|e| e.to_string())?;
+            server.wait_for(expected, offset).map_err(|e| e.to_string())
+        })?;
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires disposable nodev ext4 guests, KVM and a trusted CANDIDATE"]
 fn live_ext4_device_moves() -> Result<()> {
     seeded_tree(

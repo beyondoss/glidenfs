@@ -64,6 +64,16 @@ class Evidence(unittest.TestCase):
         result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "missing COMMIT pairs"]
         for name in result["checks"]:
             result["checks"][name] = [1] * 44
+        with self.assertRaisesRegex(ValueError, "COMMIT"):
+            ev.commit_links(report, data, files)
+        result["controls"] += ["access roster", "access COMMIT", "access READ", "terminal status"]
+        data["tests"][ev.LIVE + "commit_access"] = "PASS"
+        for peer in ("linux", "candidate"):
+            folder = f"live_ext4_commit_access-capture/{peer}"
+            result["checks"][folder] = [1] * 24
+            for name in ("reader.wire", "writer.wire", "stdout", "manifest"):
+                path = f"{folder}/{name}"
+                files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
         for name, flags in result["checks"].items():
             result["checks"][name] = flags[:-2]

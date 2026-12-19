@@ -79,8 +79,8 @@ always refers to the retained server in that run.
 | Hegel | The evidence profile runs the properties binary one test process at a time. It records the generated engine lock and shared library. Ignored properties remain visible. |
 | Stateright | The [replay model](../replay.md) and two-restart recovery model checked bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
-| Seven paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
-| [COMMIT decoder](commit_wire.py) | Pinned pynfs XDR bindings recheck eight distinct writer and observer streams from release and ext4. For each peer in each profile, require 22 COMMIT calls and 22 retries. On the release candidate, reject eleven individual mutations and the removal of each original together with its retry. |
+| Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
+| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 22 calls and 22 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. Require 15 individual mutations and 22 pair omissions to fail for the expected reason. |
 | Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |
 
 Each Nextest process for `glidenfs::properties` clears the same temporary

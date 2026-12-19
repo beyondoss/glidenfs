@@ -13,7 +13,12 @@ pub(super) enum Target<'a> {
 }
 
 impl Trace<'_> {
-    fn commit_success(&mut self, body: &[u8], handle: &[u8], verifier: u64) -> Result<()> {
+    pub(super) fn commit_success(
+        &mut self,
+        body: &[u8],
+        handle: &[u8],
+        verifier: u64,
+    ) -> Result<()> {
         let mut result = Xdr(body);
         result.op(22)?;
         result.op(5)?;
@@ -30,7 +35,7 @@ impl Trace<'_> {
         Ok(())
     }
 
-    fn commit_range(
+    pub(super) fn commit_range(
         &mut self,
         handle: &[u8],
         offset: u64,

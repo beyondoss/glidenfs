@@ -139,6 +139,146 @@ def setup(stream, session, writer, candidate):
     return client, handles
 
 
+def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None):
+    if short is None:
+        args, result = decode(pair)
+    else:
+        # Require exact original bytes including the end of the RPC.
+        # Complete only a scratch copy for the generated XDR reader.
+        prefix = words(22, len(file)) + file + bytes(-len(file) % 4)
+        require(pair[0][116:] == prefix + words(5) + bytes(short), "short COMMIT")
+        args, result = decode((pair[0] + bytes(12-short), pair[1]))
+    res = result.resarray
+    require([a.argop for a in args] == ops and result.status == status
+            and [r.resop for r in res] == (ops[:-1] if status and ops[-1] == 10 else ops)
+            and res[0].opsequence.sr_status == 0
+            and all(r.switch.status == 0 for r in res[1:-1]), "operation results")
+    require(res[-1].switch.status == status, "terminal status")
+    a, r = args[0].opsequence, res[0].opsequence.sr_resok4
+    require(a.sa_sessionid == r.sr_sessionid == sid and a.sa_slotid == r.sr_slotid == 0
+            and a.sa_sequenceid == r.sr_sequenceid == seq, "SEQUENCE identity")
+    require(r.sr_status_flags in ((1,) if candidate else (0, 1)), "callback flags")
+    if 5 in ops:
+        require(a.sa_cachethis, "cachethis")
+        flags.append(r.sr_status_flags)
+    # 24-byte accepted RPC header, 12-byte compound header and
+    # 44-byte SEQUENCE result with a fixed-width session ID.
+    if retry:
+        require(pair[0][:4] != retry[0][:4] and pair[0][4:] == retry[0][4:]
+                and pair[1][80:] == retry[1][80:], "different retry")
+    return args, res
+
+
+def check_access(directory, reader, writer, candidate):
+    """Match the two RPC histories and the guest's ten inode observations."""
+    from xdrdef.nfs4_pack import NFS4Unpacker
+    require(len(reader) == 29 and len(writer) == 43, "access roster")
+    manifest = (directory / "manifest").read_text().splitlines()
+    nonce = int(manifest[0].split()[0].removeprefix("owner="))
+    guest = [line for line in (directory / "stdout").read_text().splitlines()
+             if line.startswith("OBSERVED ")]
+    require(guest[:1] == [f"OBSERVED SEED suite-{nonce:016x} owners"], "access trial")
+    sessions, clients = set(), set()
+    for stream, owner in ((reader, nonce), (writer, nonce ^ (2**64-1))):
+        ident = decode(stream[0])[0][0].opexchange_id.eia_clientowner
+        require(ident.co_ownerid == f"bench-{owner}-0".encode(), "access client")
+        sid = decode(stream[2])[0][0].opsequence.sa_sessionid
+        client, handles = setup(stream[:7], sid, stream is reader, candidate)
+        sessions.add(sid)
+        clients.add(client)
+        if stream is reader:
+            objects, observer = handles, sid
+    require(len(clients) == len(sessions) == 2, "access sessions")
+    item, data = objects[b"item"], objects[b"data"]
+    flags = []
+    peer = "GlideNfs" if candidate else "Linux"
+    index, seq = 7, 6
+    inodes, markers = {}, []
+    for step, mode in enumerate([0o644, 0o644, 0o400, 0o644, 0o400, 0o644,
+                                 0o400, 0o644, 0o666, 0o400, 0o666, 0o644], -1):
+        obj = item if step in (-1, 1, 2) else data
+        if 1 <= step <= 4:
+            for retry in [None, reader[index]]:
+                args, res = checked(reader[index], [53, 22, 34, 9, 10], observer, seq,
+                                    candidate, flags, retry=retry)
+                change = args[2].opsetattr.obj_attributes
+                require(args[1].opputfh.object == res[-1].opgetfh.resok4.object == obj
+                        and change.attrmask == [0, 2] and change.attr_vals == words(mode), "access SETATTR")
+                index += 1
+            seq += 1
+        args, res = checked(reader[index], [53, 22, 9], observer, seq, candidate, flags)
+        attr = res[2].opgetattr.resok4.obj_attributes
+        require(args[1].opputfh.object == obj
+                and args[2].opgetattr.attr_request == attr.attrmask == [0x10000a, 50], "access bitmap")
+        x = NFS4Unpacker(attr.attr_vals)
+        require(x.unpack_fattr4_type() == 1, "access regular file")
+        x.unpack_fattr4_change()
+        ino = x.unpack_fattr4_fileid()
+        uid, gid = ("1111", "37") if 7 <= step <= 9 else ("1000", "1000")
+        require(inodes.setdefault(obj, ino) == ino and x.unpack_fattr4_mode() == mode
+                and x.unpack_fattr4_owner() == uid.encode()
+                and x.unpack_fattr4_owner_group() == gid.encode(), "access ownership")
+        x.done()
+        if step > 0:
+            markers.append(f"OBSERVED COMMIT {peer} {step} {ino} {uid}:{gid} {mode:o} 1")
+        seq += 1
+        index += 1
+    require(len(set(inodes.values())) == 2 and guest[1:] == markers, "guest ownership")
+    index, seq, verifier = 5, 4, None
+    owner_status = 13 if candidate else 0
+    rows = []
+
+    def stateid(value):
+        return value.seqid, value.other
+
+    def next_call(ops, status=0, repeat=False):
+        nonlocal index, seq
+        result = checked(writer[index], [53, 22, *ops], sid, seq, candidate, flags, status,
+                         writer[index-1] if repeat else None)
+        index += 1
+        if repeat or 5 not in ops:
+            seq += 1
+        return result
+
+    def commits(target, statuses):
+        for status in statuses:
+            for repeat in (False, True):
+                args, res = next_call([5, 10], status, repeat)
+                arg, reply = args[2].opcommit, res[2].opcommit
+                require(args[1].opputfh.object == target and arg.offset == arg.count == 0
+                        and reply.status == status, "access COMMIT")
+                if not status:
+                    require(reply.resok4.writeverf == verifier
+                            and res[3].opgetfh.resok4.object == target, "access verifier or handle")
+
+    for case, byte, restricted in [("setattr", 0x49, owner_status), ("chmod", 0x51, owner_status),
+                                    ("nonowner", 0x61, 13)]:
+        args, res = next_call([18, 10])
+        require(args[1].opputfh.object == objects[b"d000"] and args[2].opopen.claim.file == b"data"
+                and res[3].opgetfh.resok4.object == data, "access OPEN")
+        state = stateid(res[2].opopen.resok4.stateid)
+        args, res = next_call([38])
+        w, done = args[2].opwrite, res[2].opwrite.resok4
+        block = bytes([byte]) * 4096
+        require(args[1].opputfh.object == data and w.offset == w.stable == done.committed == 0
+                and w.data == block and done.count == 4096 and stateid(w.stateid) == state, "access WRITE")
+        if verifier is None:
+            verifier = done.writeverf
+            commits(item, (0, owner_status, 0))
+        require(done.writeverf == verifier, "access WRITE verifier")
+        commits(data, (restricted, restricted, 0))
+        args, res = next_call([25])
+        read = args[2].opread
+        require(args[1].opputfh.object == data and stateid(read.stateid) == state
+                and read.offset == 0 and read.count == 4096 and res[2].opread.resok4.data == block,
+                "access READ")
+        args, _ = next_call([4])
+        require(args[1].opputfh.object == data and stateid(args[2].opclose.open_stateid) == state, "access CLOSE")
+        rows.append(f"COMMIT {case} restricted={restricted} restored=0")
+    require(manifest[1:] == rows, "access manifest")
+    return flags
+
+
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
@@ -157,31 +297,7 @@ def check(streams, candidate):
         def call(ops, status=0, retry=None, short=None):
             nonlocal seq
             pair = next(pending)
-            if short is None:
-                args, result = decode(pair)
-            else:
-                # Require exact original bytes including the end of the RPC.
-                # Complete only a scratch copy for the generated XDR reader.
-                prefix = words(22, len(file)) + file + bytes(-len(file) % 4)
-                require(pair[0][116:] == prefix + words(5) + bytes(short), "short COMMIT")
-                args, result = decode((pair[0] + bytes(12-short), pair[1]))
-            res = result.resarray
-            require([a.argop for a in args] == ops and result.status == status
-                    and [r.resop for r in res] == (ops[:-1] if status and ops[-1] == 10 else ops)
-                    and res[0].opsequence.sr_status == 0
-                    and all(r.switch.status == 0 for r in res[1:-1]), "operation results")
-            a, r = args[0].opsequence, res[0].opsequence.sr_resok4
-            require(a.sa_sessionid == r.sr_sessionid == sid and a.sa_slotid == r.sr_slotid == 0
-                    and a.sa_sequenceid == r.sr_sequenceid == seq, "SEQUENCE identity")
-            require(r.sr_status_flags in ((1,) if candidate else (0, 1)), "callback flags")
-            if 5 in ops:
-                require(a.sa_cachethis, "cachethis")
-                flags.append(r.sr_status_flags)
-            # 24-byte accepted RPC header, 12-byte compound header and
-            # 44-byte SEQUENCE result with a fixed-width session ID.
-            if retry:
-                require(pair[0][:4] != retry[0][:4] and pair[0][4:] == retry[0][4:]
-                        and pair[1][80:] == retry[1][80:], "different retry")
+            args, res = checked(pair, ops, sid, seq, candidate, flags, status, retry, short, file)
             if retry or 5 not in ops:
                 seq += 1
             return args, res, pair
@@ -316,6 +432,30 @@ def controls(streams):
     yield "missing COMMIT pairs"
 
 
+def access_controls(directory, reader, writer):
+    for reason in ("access roster", "access COMMIT", "access READ", "terminal status"):
+        bad = writer.copy()
+        if reason == "access roster":
+            del bad[35:37]
+        elif reason == "access COMMIT":
+            request, response = bad[33]
+            bad[33] = request[:-8] + words(1, 10), response
+        elif reason == "terminal status":
+            request, response = bad[40]
+            require(response[-24:-16] == words(4, 0), "missing CLOSE result")
+            bad[40] = request, response[:-20] + words(13)
+        else:
+            request, response = bad[39]
+            bad[39] = request, response[:-1] + bytes([response[-1] ^ 1])
+        try:
+            check_access(directory, reader, bad, True)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected control failure for {reason}")
+            yield reason
+        else:
+            raise ValueError(f"accepted mutation: {reason}")
+
+
 def main(run):
     sys.path.insert(0, str(run))
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
@@ -333,6 +473,16 @@ def main(run):
             checks[directory] = check(streams, peer == "candidate")
             if directory == "conformance/candidate":
                 rejected = list(controls(streams))
+    for peer in ("linux", "candidate"):
+        directory = f"live_ext4_commit_access-capture/{peer}"
+        for name in ("reader.wire", "writer.wire", "manifest", "stdout"):
+            path = f"{directory}/{name}"
+            captures[path] = sha256((run / path).read_bytes()).hexdigest()
+        reader, writer = [list(pairs((run / directory / name).read_bytes()))
+                          for name in ("reader.wire", "writer.wire")]
+        checks[directory] = check_access(run / directory, reader, writer, peer == "candidate")
+        if peer == "candidate":
+            rejected.extend(access_controls(run / directory, reader, writer))
     print(json.dumps({"server": sha256((run / "server").read_bytes()).hexdigest(),
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
