@@ -5,6 +5,7 @@ use crate::{
     session::{ClientId, lock, random},
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
+use glidenfs_kernels::shares::{Modes, Scan};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
 use std::{
     collections::HashMap,
@@ -655,9 +656,7 @@ impl Files<'_> {
             return Err(INVAL);
         }
         let deny = x.word()?;
-        if access == 0 || deny > 3 {
-            return Err(INVAL);
-        }
+        let mut shares = Scan::new(Modes { access, deny }).ok_or(INVAL)?;
         x.quad()?;
         let owner = x.opaque(1024)?;
         let (create, mut attrs) = Creation::decode(x)?;
@@ -730,38 +729,41 @@ impl Files<'_> {
         }
         let mut grants = Grants::default();
         grants.add(access, deny);
-        let mut access = access;
-        let mut deny = deny;
         let mut upgrade = None;
         // A union of the requested and previous modes can only be the
         // original request or READ|WRITE. Collect both in the deny scan.
         let mut requested_fd = None;
         let mut both_fd = None;
-        let initial = (access, deny);
         for other in opens
             .values()
             .filter(|o| current.as_ref().is_some_and(|n| Arc::ptr_eq(n, &o.node)))
         {
-            if other.deny & initial.0 != 0 || other.access & initial.1 != 0 {
+            let same = other.client == self.client && other.owner == owner;
+            let held = Modes {
+                access: other.access,
+                deny: other.deny,
+            };
+            if !shares.add(held, same) {
                 return Err(Status(10015));
             }
-            if other.access == initial.0 {
+            if other.access == access {
                 requested_fd = Some(&other.fd);
             }
             if other.access == 3 {
                 both_fd = Some(&other.fd);
             }
-            if other.client == self.client && other.owner == owner {
+            if same {
                 upgrade = Some((other.id.next(), &other.fd));
                 grants = other.grants;
                 grants.add(access, deny);
-                if other.access & !access != 0 {
-                    access |= other.access;
-                    fresh = reopen(&other.node, access)?;
-                }
-                deny |= other.deny;
             }
         }
+        // Only reopen for an upgrade after every reservation has passed.
+        let granted = shares.granted();
+        if granted.access != access {
+            fresh = reopen(current.as_ref().ok_or(BAD_STATE)?, granted.access)?;
+        }
+        let Modes { access, deny } = granted;
         let (state, replacing) = if let Some((next, old)) = upgrade {
             (next, Some(old))
         } else {

@@ -1,5 +1,52 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## OPEN share reservations
+
+[Reproduction and proof boundary](methodology.md) · code tree before docs
+`ba41f58e06fdf295dc9e34e9938af1f86da2b5bd`,
+server `3cb4ca5829d50250e2724f02547f4a0fb2184a927c4960cfa62bdf8e279efa04`,
+wire tests `1a8a539cfa997e9a6637143ebb0c54ac4e9cb75f4afc11d2a6327c781e1abace`.
+
+Independent set intersection agreed with all 256 cells derived from
+RFC 8881 §9.7 and RFC 5662. No verified erratum changed this rule.
+The Rust comparison covered 12,288 inputs including synthetic masks.
+Verus 0.2026.11.02.8bf68ee reported 24 verified and zero errors across
+the kernels crate after a clean package rebuild. `mise run check`
+passed 147 server tests, two kernel integration tests, 90 verifier tests
+and a doctest. The seven opt-in paired ext4 tests ran separately.
+
+Run `3f4964976d0f08de` exercised 12 held modes × 16 requests × three
+owner relationships. An independent pynfs decode checked 6,324 candidate
+and 6,298 reference RPC pairs against sets of READ and WRITE rights.
+
+| Primary requests | OK | SHARE_DENIED | INVAL | BADXDR |
+| --- | ---: | ---: | ---: | ---: |
+| RFC and GlideNFS | 75 | 357 | 144 | 0 |
+| Linux nfsd 6.12.74 | 86 | 346 | 0 | 144 |
+
+All 357 GlideNFS conflicts succeeded on a fresh request after CLOSE.
+The 192 same-owner attempts each had 12 competing probes before CLOSE,
+including after failures. Both complementary upgrades to DENY_BOTH
+also exercised WRITE, replay and READ on the upgraded stateid. The
+guests confirmed the seeded file hashes before and after the run.
+
+Linux [rejects zero access during decoding](https://github.com/gregkh/linux/blob/v6.12.74/fs/nfsd/nfs4xdr.c#L1032-L1092).
+It also [skips the existing deny check on some upgrades](https://github.com/gregkh/linux/blob/v6.12.74/fs/nfsd/nfs4state.c#L5661-L5688)
+when the exact access mode is already held. The 11 affected requests
+conflict with the holder's deny bits only. Both deviations remain
+reference failures. The candidate must satisfy the RFC.
+
+Three private negative controls distinguished the checks.
+
+| Change | Observed failure |
+| --- | --- |
+| Interpret the disjunction in the extractor as AND | 98 table cells disagreed with sets. The Rust comparison failed. |
+| Ignore incoming deny against held access | Verus rejected the step contract. The Rust comparison failed. Live run `3d07677a93f38529` caught OK instead of SHARE_DENIED at requester RPC 23. |
+| Compare only the first byte of same-client owner names | The kernel comparison still passed. Live run `cd421b95eecfb25d` caught an upgrade instead of a fresh stateid at holder RPC 404. |
+
+Local archive `target/share-ba41f58e06fdf295dc9e34e9938af1f86da2b5bd.tar.gz`
+has SHA-256 `76c6b2f61f26e99a4017c96ee77c1e2fa53243d3aa459c61a1e9c5ebc6bb5140`.
+
 ## Two-client exclusive OPEN schedules
 
 ### Rerun with the merged replay kernel

@@ -1,5 +1,8 @@
 # NFSv4.1 verification loop
 
+See [Proving an NFS decision](methodology.md) for the two checks connecting
+the standard, the model and the production server.
+
 For the optional authenticated listener, run the separate
 [Kerberos integrity and revocation test](kerberos.md#signed-nfsv41-operations)
 and [Linux kernel mount](kerberos.md#linux-kernel-mount).

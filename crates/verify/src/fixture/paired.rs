@@ -196,6 +196,23 @@ fn with_pair(
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_shares() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
+        wire::shares::check(
+            [
+                (link(server)?, File::create_new(dir.join("holder.wire"))?),
+                (link(server)?, File::create_new(dir.join("requester.wire"))?),
+            ],
+            nonce,
+            peer,
+            log,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_orders() -> Result<()> {
     let schedules = wire::orders::schedules();
     ext4_pair(|server, dir, peer, nonce, log, _| {

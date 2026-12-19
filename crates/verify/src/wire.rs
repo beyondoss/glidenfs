@@ -9,7 +9,7 @@ pub(crate) mod backchannel;
 pub(crate) mod capacity;
 mod conformance;
 #[cfg(test)]
-pub(crate) use conformance::{devices, moves, orders, owners};
+pub(crate) use conformance::{devices, moves, orders, owners, shares};
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;
 mod load;
@@ -962,7 +962,8 @@ impl<'a> Trace<'a> {
             self.observe("close.stateid", "invalid");
         } else {
             ensure(
-                seq == 2 && Some(other) == file.state.get(4..),
+                seq == Xdr(&file.state).word()?.wrapping_add(1).max(1)
+                    && Some(other) == file.state.get(4..),
                 "unrelated CLOSE stateid",
             )?;
             self.observe("close.stateid", "incremented");

@@ -15,6 +15,11 @@ mod namespace;
 pub(crate) use namespace::{devices, moves, owners};
 mod optional;
 mod resize;
+#[cfg(test)]
+#[path = "../../../../verify/fixtures/share_spec.rs"]
+mod share_spec;
+#[cfg(test)]
+pub(crate) mod shares;
 mod special;
 mod times;
 

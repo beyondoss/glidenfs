@@ -1,0 +1,95 @@
+# Proving an NFS decision
+
+Keep two claims separate. A proof can establish that code follows a rule even
+when the rule is wrong. A test can observe the right answer while missing
+other paths through the code.
+
+## Does the rule capture the standard?
+
+Start with the applicable paragraphs, updates, verified errata and XDR.
+Identify the inputs, prior state, allowed outcomes and effects on failure.
+When the RFC supplies a table or algorithm, derive expected results from
+pinned source and compare regenerated data byte for byte. Document every
+syntax repair and every interpretation of prose. Have a second reader
+derive the rule independently and look for missing dimensions.
+
+For a finite domain, count the combinations independently. For histories,
+use Stateright to explore enabled actions and record the bounds. Determinism
+of traversal says nothing about missing actions. Learn from the behavior
+of other servers, but keep reference deviations separate from RFC verdicts.
+
+## Does production enforce the rule?
+
+Put the decision in the Rust that actually executes. Use Verus to prove
+its contract. For a state transition, prove the initial relation, preservation
+through each step, rejection behavior and the final result. Exercise those
+same functions against the independent expectations. Keep the wire client
+free of production decision code.
+
+Name what remains outside the proof. Exercise those boundaries on the same
+build with independent clients, Linux nfsd and backing observations. Check
+the next operation after an error. For durability and recovery use persistent
+GlideFS and actual restarts. Break a rule privately and check that the
+intended tests fail for the expected reason. Record build identities,
+commands, discrepancies and limits in [results](results.md).
+
+## Worked example — OPEN share reservations
+
+[§9.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.7) compares
+the incoming access and deny bits against all existing grants on the file,
+including the requester's own. [§18.16.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.3-27)
+describes the same-owner upgrade. Check the incoming modes before combining
+them with the owner's prior grant. [§18.16.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.4-12)
+requires INVAL for zero base access.
+
+The [extractor](share_table.py) reads XML blocks 9.7-3 and 9.7-6 and
+checks the seven base masks against [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html).
+It takes the zero check, both intersections, their disjunction and the
+ordered status names from the published algorithm. Extracting the terms
+avoids unmatched parentheses and a missing brace. Map the pseudocode's
+`NFS4ERR_OK` to XDR `NFS4_OK`. The branch structure, meaning of nonzero
+and the selection of prior opens are human interpretations.
+
+Regenerate the [table](fixtures/share-status.in) locally. Rows are held
+masks and columns are requested masks. Both use `4 * access + deny`.
+
+```sh
+set -eu
+src=$(mktemp -d)
+for file in rfc8881.xml rfc5662.txt; do
+    curl -fsSL "https://www.rfc-editor.org/rfc/$file" -o "$src/$file"
+done
+python3 verify/share_table.py "$src" > "$src/share-status.in"
+cmp "$src/share-status.in" verify/fixtures/share-status.in
+```
+
+The [production scan](../crates/kernels/src/shares.rs) proves by induction
+that checking one reservation at a time gives the same answer as comparing
+against the aggregate masks. Its result includes only this owner's upgrades.
+The [finite test](../crates/kernels/tests/share.rs) compares the actual
+Rust to the table for every pair of prior masks, incoming mask and three
+owner placements. This includes synthetic states to exercise the algebra.
+The test and the [wire client](../crates/verify/src/wire/conformance/shares.rs)
+share the table. A separate cross-check treats READ and WRITE as sets
+and tests whether either side asks for a right the other denies.
+
+Use the [Verus toolchain](replay.md) and [Linux fixtures](README.md#run-locally).
+Keep the proof output for the exact source. A cached Cargo build alone
+doesn't show which obligations were checked.
+
+```sh
+RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR="$src/proof" \
+    cargo verus verify --locked -p glidenfs-kernels
+cargo test --locked -p glidenfs-kernels --test share
+mise run check
+CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked \
+    -p glidenfs-verify --bin glidenfs-verify live_ext4_shares -- --ignored --nocapture
+```
+
+[OPEN](../crates/glidenfs/src/volume.rs) still supplies the file and owner
+matches, walks the map under lock and publishes the result. Verus covers
+the entries supplied to the scan. The live test varies both components of
+owner identity and checks stateids, competing opens, release and retry.
+It cannot establish that every concurrent execution supplies all entries.
+Delegation preferences, downgrade, replay, expiry and recovery need
+separate evidence.
