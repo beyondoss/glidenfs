@@ -6,6 +6,42 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT profile at 840e740
+
+**No profile verdict.** The [storage-enabled recording](linux/persistent.md#commit-range-recovery)
+`evidence-km9pb1_b` stopped before the access comparison. Trial
+`0130585f3919a2ea` timed out waiting for the initial Linux owner snapshot.
+The setup deadline includes image creation and boot. The harness exited
+101 after 40.50 s. The initial guest stdout was empty. The retained
+stderr contained image hashes and termination of QEMU during cleanup.
+The cause remains unknown. The worklist rejected the incomplete run.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `e0c852db9b66bc744e675c2f3e867ac34b276b986cee322b3ddacfac8592726d` |
+| Server | `6d2eb4b046f9d2ad104ef472572780eee30dcca65360675301232c94a61b4d59` |
+| Verifier | `eedc898e1d569d18759206d6b952a79ee9d8967f46b855acd5b16748ccb77c1f` |
+| Fixture harness | `b49cedf729a88d475f30ede67cd51d3e0e58e5aa79acdb5d464f24dd5c361d91` |
+| Private results.json | `5cb3a2d97749969d842f704699afeb27587f347ae10628cf76444cb6ed209482` |
+
+Before that failure all 279 selected Rust tests passed and Verus verified
+29 functions, including `commit::observe`. Two [private changes](methodology.md#commit-batch-histories)
+to the counter and generation comparison each failed a postcondition.
+The 174 modeled histories now check exact counter values. Separate tests
+passed for the seeded wrap, the stable drain and the cross-inode fence.
+
+To isolate the setup failure, use the recorded harness with a matching
+source copy at its compiled workspace path. A different working directory
+alone left the fixture scripts unavailable in `b0d6523353e7e577`.
+After restoring that source path, trial `d134c58270a2e54a` passed in
+13.18 s with the same executables and deadlines. This standalone run
+does not complete the recording. Use the private directory as `dir`.
+
+```sh
+CANDIDATE="$dir/server" "$dir/glidenfs_verify-a06f05c0cc3f22ef" \
+  fixture::paired::live_ext4_commit_access --exact --ignored --nocapture --test-threads=1
+```
+
 ## COMMIT prefix and suffix at 430c93f
 
 **All twelve storage trials passed. Pilot open.** Reproduce with the
