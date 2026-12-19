@@ -1,5 +1,38 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Two-client exclusive OPEN schedules
+
+[Reproduce](README.md#run-locally) with `live_ext4_orders`.
+Code tree before documentation `721e9ccb40d1be825c2ad56d04d2e30e70d18c9f`,
+server `89cb5f9606b60fbe99e10df8bc838fa35e39db317661ba226a381ff0c83d4c05`,
+test executable `102ab60280d90b02a3b5905892c5b7ec780ec8c1ba6bf5bddc562264607e36fe`.
+`mise run check` passed 146 server tests, 90 verifier tests and a doctest
+with 29 opt-in tests omitted. All six `live_ext4_` tests passed separately.
+The earlier Linux reference failures in other operations still apply.
+
+Both guests ran all [60 histories](protocol.md#two-client-exclusive-open-schedules)
+in the same order (`867fb7dfcc0b821b`). The pinned pynfs decoder
+independently checked the OPEN requests, replay results, permissions
+and 420 stat observations on each side. Fresh OPEN results follow.
+
+| Guest | OK | ACCESS | EXIST |
+| --- | ---: | ---: | ---: |
+| GlideNFS | 15 | 15 | 30 |
+| Linux nfsd | 30 | 0 | 30 |
+
+Linux applied owner override on 15 matching retries. GlideNFS replayed
+seven denials after permission restoration and one success after
+revocation. All changed verifiers returned EXIST. This covers ordered
+requests under one UID on ext4.
+
+In a private build, return ACCESS before the verifier comparison
+when the requested mode is 0200 and the existing mode is 0600.
+The scripted operations passed (`fcb84b922ac8c720`). The generated
+test rejected this build (`496b29ccfcbeda04`) on zero-based schedule
+20 at creator RPC 152. B revoked and restored access before A's
+fresh matching READ open. Local capture archive SHA-256
+`4a985be4f4cdb727332d4d7d43ab59975813636aa460ea6bdc851233b8c352f8`.
+
 ## Exclusive retries after permission changes
 
 Server `89cb5f9606b60fbe99e10df8bc838fa35e39db317661ba226a381ff0c83d4c05`,

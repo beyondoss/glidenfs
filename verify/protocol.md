@@ -169,6 +169,37 @@ for older records. Fresh volume instances do not simulate a crash.
 Interruption during publication, persistent GlideFS recovery and
 different authenticated principals remain open.
 
+### Two-client exclusive OPEN schedules
+
+The [Stateright model](../crates/verify/src/wire/conformance/exclusive/orders.rs)
+starts after A creates an empty file with EXCLUSIVE4_1, mode 0200 and
+write access. A and B have separate client IDs, sessions and TCP
+connections under one effective UID. Each history uses a new file.
+
+| Client | Actions in program order |
+| --- | --- |
+| A | Replay creation, CLOSE, fresh exclusive OPEN, replay that OPEN |
+| B | SETATTR mode 0000, SETATTR mode 0600 |
+
+Keep the full history so exploration preserves distinct paths to the
+same permissions. B can occupy any two of six positions. A requests
+read or write access with a matching or changed verifier, giving 60
+histories. Run the same sorted histories against both guests.
+
+* For fresh requests apply [§18.16.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.4).
+  A changed verifier yields EXIST. A match uses the current permissions
+  and the [documented Linux owner override](#permission-changes-during-exclusive-creation).
+* For [slot replays](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6),
+  validate SEQUENCE separately and compare the remaining results byte
+  for byte, including denials. B's intervening chmod cannot change them.
+* After each action B checks GETATTR and ACCESS. Compare file ID, size,
+  mode, ownership and link count with the guest's stat. Require change to
+  advance on chmod and stable metadata otherwise. Avoid data I/O because
+  the Linux reference uses file timestamps to store the verifier.
+
+These histories order completed requests. They leave simultaneous
+execution, different principals and crashes to separate tests.
+
 ## Setting timestamps
 
 The [wire test](../crates/verify/src/wire/conformance/times.rs) checks

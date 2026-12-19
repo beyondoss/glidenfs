@@ -194,6 +194,28 @@ fn with_pair(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_orders() -> Result<()> {
+    let schedules = wire::orders::schedules();
+    ext4_pair(|server, dir, peer, nonce, log, _| {
+        wire::orders::check(
+            &schedules,
+            [
+                (link(server)?, File::create_new(dir.join("creator.wire"))?),
+                (link(server)?, File::create_new(dir.join("observer.wire"))?),
+            ],
+            nonce,
+            peer,
+            wire::Backing::Guest(&mut |expected| {
+                server.observe(expected).map_err(|e| e.to_string())
+            }),
+            log,
+        )?;
+        Ok(())
+    })
+}
+
 // Isolate metadata syncs on separate ext4 filesystems. The host-side
 // conformance run additionally checks each intermediate inode directly.
 #[test]

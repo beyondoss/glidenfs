@@ -5,6 +5,8 @@ mod attributes;
 mod declines;
 pub(crate) mod delegation;
 mod exclusive;
+#[cfg(test)]
+pub(crate) use exclusive::orders;
 mod layouts;
 mod links;
 pub(crate) mod lock_retirement;

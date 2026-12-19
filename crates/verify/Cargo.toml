@@ -16,3 +16,6 @@ krb5i = ["dep:libgssapi"]
 
 [dependencies]
 libgssapi = { version = "0.11.0", optional = true }
+
+[dev-dependencies]
+stateright = "=0.31.0"

@@ -32,6 +32,14 @@ CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify 
   --bin glidenfs-verify live_ext4_operations -- --ignored --nocapture
 ```
 
+Use `live_ext4_orders` in the same command for the
+[generated two-client schedules](protocol.md#two-client-exclusive-open-schedules).
+The ordinary tests check the Stateright model and its coverage. Only the
+opt-in test runs the schedules on both servers. In each guest's manifest,
+`creator` and `observer` are the last completed RPC numbers for each step,
+counting from one in `creator.wire` and `observer.wire`. The guest's
+`stdout` contains the independent `OBSERVED EXCLUSIVE` stat records.
+
 For the [ownership and sticky directory cases](protocol.md#file-ownership-and-sticky-directories),
 use `live_ext4_owners` in the same command. Both guests use a single
 effective caller. Inspect the Linux CREATE and OPEN reference failures

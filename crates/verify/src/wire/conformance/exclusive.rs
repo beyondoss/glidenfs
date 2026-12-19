@@ -1,6 +1,9 @@
 //! RFC 8881 §§18.16.3–4. Exclusive creation on nonpersistent sessions.
 use super::*;
 
+#[cfg(test)]
+pub(crate) mod orders;
+
 #[derive(Debug, Eq, PartialEq)]
 struct Inode {
     ino: u64,
