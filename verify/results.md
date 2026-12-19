@@ -6,6 +6,32 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT profile at 360c71c
+
+**No recovery verdict.** The [build profile](duvet/README.md#recording-a-build)
+with storage enabled stopped at `conformance`. Private recording
+`evidence-storv9vw`, comparison `28e6f98bdaec1316`, reported 0 ns of
+client overlap on GlideNFS in the [lock retirement race](notify.md).
+The waiter acquired the lock on poll. That ordering does not test a
+race. The 274 ordinary tests and 28 Verus verifications cannot supply
+the missing storage results. The worklist rejected the incomplete run.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `090d36af046c90bd65fed57284df674a0b9a7b40f88429565b936e2114569882` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `a3d31e5dca32595ae5f8623c5c02902e6cfea1e63b42210d5bc5f42557a41fee` |
+| Private results.json | `7df190a19ab0f5e3ee6c51008c0f20d63e3d10b5a2d7b8bc015446a6df2b3813` |
+
+A diagnostic invocation in an empty directory failed during Linux
+setup (`a3fbedaf7b587d0d`). Repeat from a tmpfs copy of the matching
+checkout with its fixture scripts and recorded mount probe in
+`target/release`. Run `"$dir/verifier" conformance "$dir/server"` with
+`dir` set to the absolute recording directory. With those inputs
+`c747e337f5e12d7b` measured 120.084 µs of overlap on Linux and 68.924 µs
+on GlideNFS. The existing Linux reference discrepancies remain. This
+standalone diagnostic cannot replace any part of the failed profile.
+
 ## COMMIT worklist at c4a650b
 
 **Recorded and rechecked. Pilot open.** Follow the [build instructions](duvet/README.md#recording-a-build)

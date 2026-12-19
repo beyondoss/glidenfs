@@ -23,6 +23,15 @@ use Stateright to explore enabled actions and record the bounds. Determinism
 of traversal says nothing about missing actions. Learn from the behavior
 of other servers, but keep reference deviations separate from RFC verdicts.
 
+Group cases by observable effect. A single COMMIT followed by GETFH
+can check verifier encoding, handle preservation and a recovered range
+for several paragraphs. Keep the assertion and outcome for each behavior.
+Use separate images when one action could hide another failure. Two
+COMMITs on a file before the same crash could both appear to pass because
+one flushed the entire file. Exercise the readers with saved captures
+during development, then record the related cases together on a fresh
+build. Only evidence that matches that build belongs in its worklist.
+
 ## What can be generated?
 
 Extract wire constants, finite input domains and published algorithms
@@ -213,7 +222,7 @@ Those require separate observations.
 
 ### COMMIT during a sync
 
-Use the [ten storage trials](linux/persistent.md#commit-range-recovery).
+Use the [twelve storage trials](linux/persistent.md#commit-range-recovery).
 For the whole-file pair, hold only the disposable storage VM after
 UNSTABLE WRITE. Keep the NFS VM running.
 

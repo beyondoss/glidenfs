@@ -22,7 +22,7 @@ SERVER = {
     "range": ((1123785, 1125539, 1125762, 1126457), "Flush the requested nonzero extent",
               "Vary the alignment and the relation of the range to EOF."),
     "eof": ((1123785, 1125762), "Count zero covers offset through EOF",
-            "Cover a nonzero offset inside existing dirty data and concurrent extension."),
+            "Cover an extension concurrent with COMMIT."),
     "whole": ((1125762, 1126457), "Flush the whole file for (0, 0)",
               "Cut after a sync covering several disjoint dirty extents."),
     "continuous": ((1124102,), "Keep one verifier within a server instance absent possible loss",
@@ -167,7 +167,7 @@ def wire_observations(report):
     return facts
 
 
-def prefix_timestamp(trial):
+def overwrite_timestamp(trial):
     record = trial.get("time_modify", {})
     values = [record.get(key) for key in ("before", "after", "recovered")]
     return (record.get("fileid") == trial.get("inode") and bool(trial.get("inode"))
@@ -180,7 +180,8 @@ def recovery_observations(trials):
     if trials is None:
         return {}
     cuts = {"InteriorCommit": (524325, 4096), "RangeCommit": (1048613, 4096),
-            "EofCommit": (1048613, 0), "BlockedCommit": (0, 0), "PrefixCommit": (0, 4133)}
+            "EofCommit": (1048613, 0), "BlockedCommit": (0, 0),
+            "PrefixCommit": (0, 4133), "SuffixCommit": (1040421, 0)}
     require(set(trials) == {peer + "-" + cut for peer in ("linux", "candidate") for cut in cuts},
             "incomplete COMMIT recovery roster")
     for cut, bounds in cuts.items():
@@ -188,19 +189,20 @@ def recovery_observations(trials):
             trial = trials[f"{peer}-{cut}"]
             require((trial["offset"], trial["count"]) == bounds and trial["data_attributes"] == {
                 "mode": "100644", "uid": 1000, "gid": 1000,
-                "size": 1048576 if cut in ("InteriorCommit", "PrefixCommit") else 1052709,
+                "size": 1048576 if cut in ("InteriorCommit", "PrefixCommit", "SuffixCommit") else 1052709,
             }, "missing recovered COMMIT attributes or wrong range")
-            if cut == "PrefixCommit":
-                require(prefix_timestamp(trial), "incomplete COMMIT time_modify evidence")
+            if cut in ("PrefixCommit", "SuffixCommit"):
+                require(overwrite_timestamp(trial), "incomplete COMMIT time_modify evidence")
     return {
         "start": "Both peers recovered 4133 bytes starting at zero across the WRITE boundary.",
         "unstable": "Both peers recovered a slice across two UNSTABLE writes by one writer.",
         "range": "Both recovered 4096 bytes at offset 524325 and a separate extending write.",
-        "eof": "Both recovered a 4096-byte extension starting at 1048613 with count zero.",
+        "eof": "With count zero both recovered the 4096-byte extension at 1048613 and, separately, "
+               "the last 8155 bytes of an existing file starting at 1040421.",
         "whole": "Both recovered the extension after a blocked whole-file sync and reconnect retry.",
         "dirty": "File bytes checked after journal replay. Cache disk and MinIO survived.",
         "metadata": "Mode 100644, UID/GID 1000/1000. Size grew to 1052709 in three cuts per peer "
-                    "and stayed 1048576 for both overwrites. In the prefix cut each recovered inode "
+                    "and stayed 1048576 for three overwrites. For prefix and suffix each recovered inode "
                     "matched the changed time_modify down to nanoseconds.",
     }
 

@@ -45,8 +45,17 @@ WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success 
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
               "operations", "orders", "owners", "shares"}
-REQUIRED_TESTS = {REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
-                  ISOLATION, *BUDGET_TESTS, *WRITE_TESTS}
+REPLAY_PROOFS = tuple("session_replay::" + name for name in (
+    "needs_identity", "next", "decide", "started", "replayable", "finished",
+    "executes_once", "wraps", "first_use"))
+REPLAY_CASES = (
+    REPLAY,
+    "glidenfs session::tests::check_sequence_transitions",
+    "glidenfs session::tests::check_slot_phase_matches_kernel",
+    "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error",
+)
+REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
+                  ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -130,9 +139,7 @@ def proofs(raw):
             functions.append(name.removeprefix("glidenfs_kernels::"))
     required = {"commit::select", "commit::storage_error", "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
-    required.update("session_replay::" + name for name in (
-        "needs_identity", "next", "decide", "started", "replayable", "finished",
-        "executes_once", "wraps", "first_use"))
+    required.update(REPLAY_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
             "missing kernel function proofs")
     return {"tool": doc["verus"], "summary": doc["verification-results"],
@@ -660,6 +667,25 @@ def timely_retry(row):
             and total == polls == delays + 1 and total > 0 and retry_within_window(delays, elapsed))
 
 
+# Two roster omissions and two distinct retry changes share diagnostics.
+# Keep their order and multiplicity when checking the independent reader.
+RANGE_CONTROLS = [
+    "RPC roster", "SEQUENCE identity", "UNSTABLE WRITE", "COMMIT range", "COMMIT verifier",
+    "COMMIT GETFH", "recovered data", "recovered item", "recovered metadata", "RPC roster",
+    "retry identity", "SEQUENCE DELAY", "retry identity", "TCP ports", "post-resume timing",
+    "post-resume polls", "post-resume delays", "post-resume deadline", "held sync snapshots",
+    "first committed byte", "last committed byte", "clean guard",
+    "first prefix byte", "last prefix byte", "corrupt suffix", "prefix guard", "unchanged time_modify",
+    "prefix fileid", "snapshot slot or cachethis", "recovered fileid", "recovered time_modify",
+    "first suffix byte", "last suffix byte", "corrupt prefix", "suffix guard",
+    "nonzero suffix count", "unchanged suffix time_modify",
+]
+
+
+def timestamped_range(row, offset, count):
+    return (row["offset"], row["count"]) == (offset, count) and commit_pilot.overwrite_timestamp(row)
+
+
 def range_summary(root, run, data):
     record = run / "ranges.json"
     if "range_trial" not in data:
@@ -673,18 +699,14 @@ def range_summary(root, run, data):
     value = recheck(root, run, "range", trial)
     trials = value["trials"]
     peers = ("linux", "candidate")
-    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit")
+    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit", "SuffixCommit")
     require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
-            and len(value["controls"]) == 31
-            and {"post-resume timing", "post-resume polls", "post-resume delays", "post-resume deadline",
-                 "first prefix byte", "last prefix byte", "corrupt suffix", "prefix guard",
-                 "unchanged time_modify", "prefix fileid", "snapshot slot or cachethis", "recovered fileid",
-                 "recovered time_modify"} <= set(value["controls"])
+            and value["controls"] == RANGE_CONTROLS
             and value.get("positive_controls") == ["old sides", "new sides", "mixed sides",
-                                                   "old suffix", "mixed suffix", "new suffix"]
-            and all(trials[f"{peer}-PrefixCommit"]["offset"] == 0 and
-                    trials[f"{peer}-PrefixCommit"]["count"] == 4133 and
-                    commit_pilot.prefix_timestamp(trials[f"{peer}-PrefixCommit"]) for peer in peers)
+                                                   "old suffix", "mixed suffix", "new suffix",
+                                                   "old prefix", "mixed prefix", "new prefix"]
+            and all(timestamped_range(trials[f"{peer}-PrefixCommit"], 0, 4133) and
+                    timestamped_range(trials[f"{peer}-SuffixCommit"], 1040421, 0) for peer in peers)
             and all(trials[f"{peer}-InteriorCommit"]["offset"] == 524325 and
                     trials[f"{peer}-InteriorCommit"]["count"] == 4096 for peer in peers)
             and all(timely_retry(trials[f"{peer}-BlockedCommit"]) for peer in peers),
@@ -696,7 +718,8 @@ def range_summary(root, run, data):
             "SEQUENCE during a whole-file sync. The client validated each success less than "
             "three seconds after observing storage resume. Both peers recovered after the cut. "
             "Both recovered the 4096-byte interior range spanning two writes. "
-            "Both recovered the 4133-byte prefix and its changed modification time. "
+            "Both recovered the 4133-byte prefix and 8155-byte suffix in separate trials, "
+            "including each changed modification time. "
             "The cache disks survived."), trials
 
 
@@ -709,6 +732,44 @@ def summary(root, out, report) -> tuple[bool, str]:
     if not attached:
         info += "\n\n" + commit_pilot.render()
     return attached, info
+
+
+def commit_decisions(run, functions, passed):
+    """Show the verified decisions separately from observations of server behavior."""
+    lines = ["#### COMMIT decisions and proof limits", "",
+             f"[Verus contracts]({run}/proof.json) and [individual test results]({run}/tests.xml) "
+             "apply to this build. The tests exercise specific callers and examples.", ""]
+
+    def decision(title, kernel, caller, names, cases, limit):
+        require(set(names) <= set(functions), "missing COMMIT proof")
+        require(all(passed.get(case) == "PASS" for case in cases), "missing or failed COMMIT test")
+        lines.extend([f"**{title}** · [contract](../../crates/kernels/src/{kernel}.rs) · "
+                      f"[caller](../../crates/glidenfs/src/{caller}.rs)", "", limit, "",
+                      "Verified functions · " + ", ".join(f"`{name}`" for name in names), "",
+                      *(f"- PASS `{case}`" for case in cases), ""])
+
+    decision("Outstanding writes and clean sync · §§18.3.3–4 · 1123474, 1124853",
+             "commit", "volume/writeback", ("commit::select",), (SELECTION, BATCHES, CLEAN_SYNC),
+             "Selection and counter wrap are proved for supplied snapshots. Stateright checks "
+             "174 terminal histories on one inode. Snapshot accuracy, scheduling and durability remain open.")
+    decision("Delayed errors · §18.3.4 · 1124853", "commit", "volume/writeback",
+             ("commit::storage_error",), (ERROR_SET, BARRIER, REVOKED, ISOLATION),
+             "The mapping covers every input status and supplied fence state. Tests inject errors "
+             "or substitute file descriptors. OS error conversion, fence races and delayed device "
+             "errors need separate evidence.")
+    decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
+             REPLAY_PROOFS, (*REPLAY_CASES, BUDGET_TESTS[0]),
+             "The proof covers slot decisions for supplied identity and cache inputs. Stateright "
+             "checks one slot and three operations. Concurrent slots use synthetic replies. "
+             "COMMIT reply limits are exercised separately. Caller locking, request identity, "
+             "physical sync counts and persistence remain open.")
+    witness = BUDGET_TESTS[1]
+    require(passed.get(witness) == "PASS", "missing or failed COMMIT test")
+    lines += ["**Reply space and the pending write · 1123244**", "",
+              "This caller test bypasses session handling. A short reply budget leaves the "
+              "pending write intact. No Verus proof covers the budget calculation.", "",
+              f"- PASS `{witness}`", ""]
+    return "\n".join(lines)
 
 
 def build_summary(root, out, report):
@@ -758,7 +819,8 @@ def build_summary(root, out, report):
         *[f"| {offset} | {', '.join('matrix' if t == SHARE else 'wire' for t in row['tests'])} "
           f"| {', '.join(row['functions']) or 'Caller selection remains unproved'} |"
           for offset, row in data["shares"].items()], "",
-        pilot, "", "#### Evidence and limitations", "", ranges, "", writeback, "",
+        pilot, "", commit_decisions(run, proof["functions"], passed),
+        "#### Evidence and limitations", "", ranges, "", writeback, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
         "two clients per peer. 38 mutations and 34 pair omissions rejected.", "",
         "Six ordered pairs of distinct handles exercised COMMIT before and after RESTOREFH. "

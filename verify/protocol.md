@@ -9,13 +9,14 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Recheck the new ten-trial recording against the
-[previous eight trials](results.md#commit-worklist-at-c4a650b). Require
-both peers to recover the bounded prefix and the changed modification
-time. Review the independent decoder and its controls. Then address
-byte 1123785 for count zero inside existing dirty data through EOF.
-The extension case starts 37 bytes beyond the original EOF. Test the
-last required byte and allow additional dirty bytes to persist.
+**Resume here.** Record and independently review the twelve storage
+trials after the [incomplete profile](results.md#incomplete-commit-profile-at-360c71c).
+Check both timestamped ranges, including count zero inside existing
+dirty data, and the named tests and proofs for selection, errors and
+replay. Verify that omissions remove observations. Next compare the
+caller’s actual witness selection and export fence with the assumptions
+of the two COMMIT contracts. The worklist must keep any unproved caller
+precondition open.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
@@ -24,7 +25,7 @@ review decisions before it can establish closure.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[ten storage cuts](linux/persistent.md#commit-range-recovery).
+[twelve storage cuts](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.

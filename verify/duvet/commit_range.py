@@ -15,10 +15,13 @@ SIZE, BLOCK = 1 << 20, 4096
 OFFSET = SIZE + 37
 MIDDLE = SIZE // 2
 START = MIDDLE + 37
+TAIL = SIZE - 2 * BLOCK
 ITEM = b"x" * 31
 CUTS = {"RangeCommit": (OFFSET, BLOCK), "EofCommit": (OFFSET, 0), "BlockedCommit": (0, 0),
-        "InteriorCommit": (START, BLOCK), "PrefixCommit": (0, BLOCK + 37)}
-OVERWRITES = {"InteriorCommit": MIDDLE, "PrefixCommit": 0}
+        "InteriorCommit": (START, BLOCK), "PrefixCommit": (0, BLOCK + 37),
+        "SuffixCommit": (TAIL + 37, 0)}
+OVERWRITES = {"InteriorCommit": MIDDLE, "PrefixCommit": 0, "SuffixCommit": TAIL}
+EDGES = ("PrefixCommit", "SuffixCommit")
 PEERS = ("linux", "candidate")
 
 
@@ -31,13 +34,13 @@ def modifications(before, after):
     def fields(raw):
         # write_attrs already checked the bitmaps and the 48-byte XDR body.
         _, size, inode, maximum, mode, seconds, nanos = struct.unpack(">QQQQIqI", raw)
-        require(maximum >= size == SIZE and mode == 0o644 and inode != 0, "prefix attributes")
-        require(nanos < 10**9, "prefix nanoseconds")
+        require(maximum >= size == SIZE and mode == 0o644 and inode != 0, "snapshot attributes")
+        require(nanos < 10**9, "snapshot nanoseconds")
         return str(inode), [seconds, nanos]
 
     inode, old = fields(before)
     current, new = fields(after)
-    require(current == inode, "prefix fileid")
+    require(current == inode, "snapshot fileid")
     require(new != old, "unchanged time_modify")
     return {"fileid": inode, "before": old, "after": new}
 
@@ -50,8 +53,7 @@ def verify_mtime(times, inode, recovered):
 def wire(stream, candidate, nonce, cut, original=None):
     start, count = CUTS[cut]
     held = cut == "BlockedCommit"
-    prefix = cut == "PrefixCommit"
-    shift = 1 if prefix else 0
+    shift = int(cut in EDGES)
     base = OVERWRITES.get(cut)
     writes = [(OFFSET, b"Z")] if base is None else [(base, b"A"), (base + BLOCK, b"B")]
     require((original is not None) == held, "retry request")
@@ -65,7 +67,7 @@ def wire(stream, candidate, nonce, cut, original=None):
     sid, handle, state = open_file(stream, candidate, nonce)
     flags = []
     payload, verifier, times = b"", None, None
-    if prefix:
+    if shift:
         before = write_attrs(stream[6], sid, 5, candidate, handle, single_slot=True)
     for sequence, (offset, fill) in enumerate(writes, 5 + shift):
         args, res = sequenced(stream[sequence + 1], [22, 38], sid, sequence, candidate, flags)
@@ -78,7 +80,7 @@ def wire(stream, candidate, nonce, cut, original=None):
         require(verifier is None or done.writeverf == verifier, "WRITE verifier")
         verifier = done.writeverf
         payload += write.data
-    if prefix:
+    if shift:
         after = write_attrs(stream[9], sid, 8, candidate, handle, single_slot=True)
         times = modifications(before, after)
     args, res = sequenced(stream[-1], [22, 5, 10], sid, 5 + len(writes) + 2 * shift, candidate, flags)
@@ -92,17 +94,21 @@ def wire(stream, candidate, nonce, cut, original=None):
 
 def committed(cut, payload):
     start, count = CUTS[cut]
-    delta = start - OVERWRITES[cut]
-    return payload[delta:delta + count]
+    base = OVERWRITES[cut]
+    # RFC 8881 §18.3.3. A zero count extends from the offset through EOF.
+    end = start + count if count else SIZE
+    require(base <= start < end <= base + len(payload) <= SIZE, "invalid committed extent")
+    return payload[start - base:end - base]
 
 
 def recovered(entries, data, item, payload, cut="RangeCommit"):
     base = OVERWRITES.get(cut)
     length = SIZE if base is not None else OFFSET + BLOCK
     if base is not None:
-        start, count = CUTS[cut]
+        start, _ = CUTS[cut]
         require(len(data) == SIZE and len(payload) == 2 * BLOCK, "overwrite lengths")
-        require(data[start:start + count] == committed(cut, payload), "committed slice")
+        expected = committed(cut, payload)
+        require(data[start:start + len(expected)] == expected, "committed slice")
         require(not any(data[:base]) and not any(data[base + 2 * BLOCK:]), "clean guard")
         # RFC 8881 §18.32.3 permits persistence of a subset of other UNSTABLE bytes.
         actual = data[base:base + 2 * BLOCK]
@@ -317,29 +323,45 @@ def interior_controls(directory, nonce, store, rejected):
     return accepted
 
 
-def prefix_controls(directory, nonce, store, rejected):
+def edge_controls(directory, nonce, store, rejected, cut):
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload, _, _, times = wire(stream, True, nonce, "PrefixCommit")
+    payload, _, _, times = wire(stream, True, nonce, cut)
     entries = (store / "entries").read_text()
-    old = bytearray(SIZE)
-    old[:4133] = payload[:4133]
-    mixed = old.copy()
-    mixed[4133:8192:2] = payload[4133::2]
+    # Fix the expected endpoints here independently of the reader's range calculation.
+    if cut == "PrefixCommit":
+        edge, side = "prefix", "suffix"
+        base, start, end = 0, 0, 4133
+        corrupt, guard = 4133, 8192
+    else:
+        edge, side = "suffix", "prefix"
+        base, start, end = 1040384, 1040421, 1048576
+        corrupt, guard = 1040420, 1040383
     full = bytearray(SIZE)
-    full[:8192] = payload
+    full[base:base + 8192] = payload
+    old = bytearray(SIZE)
+    old[start:end] = full[start:end]
+    mixed = old.copy()
+    mixed[base:base + 8192:2] = payload[::2]
     accepted = []
-    for label, image in (("old suffix", old), ("mixed suffix", mixed), ("new suffix", full)):
-        recovered(entries, image, ITEM, payload, "PrefixCommit")
-        accepted.append(label)
+    for label, image in (("old", old), ("mixed", mixed), ("new", full)):
+        recovered(entries, image, ITEM, payload, cut)
+        accepted.append(f"{label} {side}")
     for label, index, reason in (
-            ("first prefix byte", 0, "committed slice"),
-            ("last prefix byte", 4132, "committed slice"),
-            ("corrupt suffix", 4133, "unexpected side bytes"),
-            ("prefix guard", 8192, "clean guard")):
+            (f"first {edge} byte", start, "committed slice"),
+            (f"last {edge} byte", end - 1, "committed slice"),
+            (f"corrupt {side}", corrupt, "unexpected side bytes"),
+            (f"{edge} guard", guard, "clean guard")):
         bad = full.copy()
-        bad[index] = 0 if index < 4133 else 255
-        reject(reason, recovered, entries, bad, ITEM, payload, "PrefixCommit")
+        bad[index] = 0 if start <= index < end else 255
+        reject(reason, recovered, entries, bad, ITEM, payload, cut)
         rejected.append(label)
+
+    if cut == "SuffixCommit":
+        # The bounded equivalent covers the same bytes but does not exercise count zero.
+        request, reply = stream[-1]
+        bad = stream[:-1] + [(request[:-8] + words(8155, 10), reply)]
+        reject("COMMIT range", wire, bad, True, nonce, cut)
+        rejected.append("nonzero suffix count")
 
     # Replace only the timestamp in the second GETATTR, leaving all
     # other fields and RPC identity intact. Both use the same fixed bitmap.
@@ -348,13 +370,18 @@ def prefix_controls(directory, nonce, store, rejected):
     frozen = reply[:148] + struct.pack(">qI", *times["before"]) + reply[160:]
     bad = stream.copy()
     bad[9] = request, frozen
-    rejected.append(reject("unchanged time_modify", wire, bad, True, nonce, "PrefixCommit"))
+    reject("unchanged time_modify", wire, bad, True, nonce, cut)
+    if cut == "SuffixCommit":
+        rejected.append("unchanged suffix time_modify")
+        return accepted
+    rejected.append("unchanged time_modify")
     # fileid precedes maxfilesize, mode and the final nfstime4 field.
     require(int.from_bytes(reply[128:136], "big") == int(times["fileid"]), "fileid mutation offset")
     bad[9] = request, reply[:128] + struct.pack(">Q", int(times["fileid"]) + 1) + reply[136:]
-    rejected.append(reject("prefix fileid", wire, bad, True, nonce, "PrefixCommit"))
+    reject("snapshot fileid", wire, bad, True, nonce, cut)
+    rejected.append("prefix fileid")
     bad[9] = request[:112] + words(1) + request[116:], reply
-    rejected.append(reject("snapshot slot or cachethis", wire, bad, True, nonce, "PrefixCommit"))
+    rejected.append(reject("snapshot slot or cachethis", wire, bad, True, nonce, cut))
     rejected.append(reject("recovered fileid", verify_mtime, times, "0", times["after"]))
     rejected.append(reject("recovered time_modify", verify_mtime, times, times["fileid"], times["before"]))
     return accepted
@@ -391,9 +418,10 @@ def check(build, root):
     case = results["candidate-InteriorCommit"]
     accepted = interior_controls(root / "candidate-InteriorCommit", case["owner"],
                                  root.parents[1] / case["store"], rejected)
-    case = results["candidate-PrefixCommit"]
-    accepted.extend(prefix_controls(root / "candidate-PrefixCommit", case["owner"],
-                                    root.parents[1] / case["store"], rejected))
+    for cut in EDGES:
+        case = results[f"candidate-{cut}"]
+        accepted.extend(edge_controls(root / f"candidate-{cut}", case["owner"],
+                                      root.parents[1] / case["store"], rejected, cut))
     return {"controls": rejected, "positive_controls": accepted, "build": files,
             "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 

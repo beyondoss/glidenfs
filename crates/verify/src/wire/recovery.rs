@@ -11,6 +11,7 @@ pub(crate) enum Cut {
     BlockedCommit,
     InteriorCommit,
     PrefixCommit,
+    SuffixCommit,
     Create,
     Fifo,
     Socket,
@@ -141,7 +142,7 @@ impl Trace<'_> {
     }
 }
 
-fn prefix_block(byte: u8, nonce: u64) -> [u8; BLOCK] {
+fn overwrite_block(byte: u8, nonce: u64) -> [u8; BLOCK] {
     let mut payload = [byte; BLOCK];
     // A zero high byte of the nonce must not hide loss of byte zero.
     payload[1..9].copy_from_slice(&nonce.to_be_bytes());
@@ -196,30 +197,43 @@ pub(crate) fn acknowledge(
         res.end()?;
     } else {
         let file = trace.open(&dir, client, &owner, "data", false, None)?;
-        if cut == Cut::PrefixCommit {
+        let overwrite = match cut {
+            Cut::PrefixCommit => Some((0, 0, BLOCK + 37)),
+            Cut::SuffixCommit => {
+                let base = FILE - 2 * BLOCK;
+                Some((base, base + 37, 0))
+            }
+            _ => None,
+        };
+        if let Some((base, offset, count)) = overwrite {
             // Observe WRITE's time_modify without an independent SETATTR barrier.
             let before = trace.size_attrs(&file.handle)?;
-            for (offset, byte) in [(0, 0x41), (BLOCK, 0x42)] {
-                let payload = prefix_block(byte, nonce);
+            for (position, byte) in [(base, 0x41), (base + BLOCK, 0x42)] {
+                let payload = overwrite_block(byte, nonce);
                 ensure(
-                    trace.write_payload(&file, offset, 1, &payload)? == 0,
-                    "prefix cut requires two UNSTABLE4 replies",
+                    trace.write_payload(&file, position, 1, &payload)? == 0,
+                    "overwrite cut requires two UNSTABLE4 replies",
                 )?;
-                trace.update(offset, &payload)?;
+                trace.update(position, &payload)?;
             }
             let after = trace.size_attrs(&file.handle)?;
             ensure(
                 before.ino == after.ino
                     && before.len == after.len
                     && after.len == u64::from(size(FILE)?),
-                "prefix WRITE changed fileid or size",
+                "overwrite changed fileid or size",
             )?;
             ensure(
                 before.mtime != after.mtime,
-                "prefix WRITE did not change time_modify",
+                "overwrite did not change time_modify",
             )?;
             let verifier = trace.verifier.ok_or("missing WRITE verifier")?;
-            trace.commit_range(&file.handle, 0, size(BLOCK + 37)?, verifier)?;
+            trace.commit_range(
+                &file.handle,
+                u64::from(size(offset)?),
+                size(count)?,
+                verifier,
+            )?;
             return Ok(trace.report);
         }
         if cut == Cut::InteriorCommit {
@@ -392,10 +406,11 @@ mod tests {
     #[test]
     fn prefix_nonce_preserves_nonzero_endpoints() {
         for byte in [0x41, 0x42] {
-            let payload = prefix_block(byte, 0x0001_0203_0405_0607);
+            let payload = overwrite_block(byte, 0x0001_0203_0405_0607);
             assert_eq!(payload.first(), Some(&byte));
             assert_eq!(payload.get(1..9), Some([0, 1, 2, 3, 4, 5, 6, 7].as_slice()));
             assert_eq!(payload.get(36), Some(&byte));
+            assert_eq!(payload.get(37), Some(&byte));
             assert_eq!(payload.last(), Some(&byte));
         }
     }

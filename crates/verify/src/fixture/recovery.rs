@@ -95,6 +95,7 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         | Cut::BlockedCommit
         | Cut::InteriorCommit
         | Cut::PrefixCommit
+        | Cut::SuffixCommit
         | Cut::AfterLoad
         | Cut::GroupCommit
         | Cut::FirstCommit => {
@@ -122,6 +123,10 @@ fn partial_commit(cut: Cut) -> Option<PartialCommit> {
         Cut::PrefixCommit => Some(PartialCommit {
             dirty: 0..8192,
             committed: 0..4133,
+        }),
+        Cut::SuffixCommit => Some(PartialCommit {
+            dirty: 1_040_384..1_048_576,
+            committed: 1_040_421..1_048_576,
         }),
         _ => None,
     }
@@ -219,6 +224,44 @@ fn recovered_prefix_commit_requires_the_first_4133_bytes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn recovered_suffix_commit_requires_the_last_8155_bytes() -> Result<()> {
+    let suffix = partial_commit(Cut::SuffixCommit).ok_or("missing suffix cut")?;
+    assert_eq!(suffix.committed, 1_040_421..1_048_576);
+    let mut written = vec![0; 1 << 20];
+    written
+        .get_mut(1_040_384..1_044_480)
+        .ok_or("first WRITE")?
+        .fill(0x41);
+    written
+        .get_mut(1_044_480..)
+        .ok_or("second WRITE")?
+        .fill(0x42);
+    assert!(suffix.matches(&written, &written));
+
+    let mut actual = written.clone();
+    actual
+        .get_mut(1_040_384..1_040_421)
+        .ok_or("fringe")?
+        .fill(0);
+    assert!(suffix.matches(&written, &actual));
+    *actual.get_mut(1_040_420).ok_or("last outside byte")? = 0x41;
+    assert!(suffix.matches(&written, &actual));
+    for pos in [1_040_421, 1_044_479, 1_044_480, 1_048_575] {
+        let mut missing = actual.clone();
+        *missing.get_mut(pos).ok_or("committed byte")? = 0;
+        assert!(!suffix.matches(&written, &missing), "lost byte {pos}");
+    }
+    for pos in [0, 1_040_383, 1_040_384, 1_040_420] {
+        let mut corrupt = actual.clone();
+        *corrupt.get_mut(pos).ok_or("outside byte")? = 0xff;
+        assert!(!suffix.matches(&written, &corrupt), "bad byte {pos}");
+    }
+    actual.push(0);
+    assert!(!suffix.matches(&written, &actual));
+    Ok(())
+}
+
 fn observe_disk(store: &Path, model: &Path, cut: Cut, log: &mut File) -> Result<()> {
     if cut == Cut::AfterMount {
         let journal = fs::read_to_string(store.join("journal.log"))?;
@@ -292,6 +335,8 @@ fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
     assert!(check_entries(&extended, Cut::InteriorCommit, &mut std::io::sink()).is_err());
     check_entries(seed, Cut::PrefixCommit, &mut std::io::sink())?;
     assert!(check_entries(&extended, Cut::PrefixCommit, &mut std::io::sink()).is_err());
+    check_entries(seed, Cut::SuffixCommit, &mut std::io::sink())?;
+    assert!(check_entries(&extended, Cut::SuffixCommit, &mut std::io::sink()).is_err());
     assert!(check_entries(&extended, Cut::Commit, &mut std::io::sink()).is_err());
     let shared = format!("{seed}/16/040755/1000/1000/shared//\n");
     for (cut, mode) in [(Cut::Fifo, "010666"), (Cut::Socket, "140666")] {
@@ -751,6 +796,7 @@ pub(crate) fn recovery(
                         Cut::BlockedCommit,
                         Cut::InteriorCommit,
                         Cut::PrefixCommit,
+                        Cut::SuffixCommit,
                     ][..],
                 )
             }

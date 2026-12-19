@@ -59,6 +59,12 @@ against the RFC tables and XDR. Read each remaining check alongside
 the observation. A linked outcome applies only to the case it names.
 Client duties have their own rows. They do not create server citations.
 
+The decisions section lists the individual Verus contracts and caller
+tests for batch selection, delayed errors and session replay. It requires
+each named proof and its corresponding passing test cases on the same
+build. Read the stated limits before using a result. In particular, the
+test for pending writes under a short reply budget bypasses the session.
+
 An audit without a valid build lists the same obligations with no
 observations. Each attachment rechecks the retained Nextest selection,
 JUnit results, executables, proofs and independent decodes. Omitting
@@ -103,14 +109,14 @@ The [three-start recovery test](../restart.md#three-instance-recording)
 needs an ext4 checkout target even when the build runs on tmpfs. Each
 audit rechecks its exchanges and backing observations.
 
-For the [ten storage-VM cuts](../linux/persistent.md#commit-range-recovery),
+For the [twelve storage-VM cuts](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before
 recording. Without this option the worklist explicitly reports unrecorded
 range recovery. The [reader](commit_range.py) reopens the trial's private
-images and captures on each audit. The prefix pair needs
+images and captures on each audit. The prefix and suffix pairs need
 `/usr/sbin/debugfs` to compare the captured modification times with the
 recovered inodes. Controls change the file ID and timestamp, drop required
-bytes and exercise permitted suffix values. Retain the original paths. Changing
+bytes and exercise permitted values outside each range. Retain the original paths. Changing
 or losing these artifacts invalidates the attachment.
 
 Check for `## Exact build evidence` in `target/duvet/worklist.md` and

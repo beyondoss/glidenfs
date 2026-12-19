@@ -23,6 +23,29 @@ class Pilot(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "COMMIT dispositions"):
                 pilot.check_sources(offsets)
 
+    def test_commit_decisions_need_named_results(self):
+        functions = ["commit::select", "commit::storage_error"] + [
+            "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
+                "replayable", "finished", "executes_once", "wraps", "first_use")]
+        cases = [ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
+                 ev.REVOKED, ev.REPLAY, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
+                 "glidenfs session::tests::check_slot_phase_matches_kernel",
+                 "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error"]
+        passed = dict.fromkeys(cases, "PASS")
+        report = ev.commit_decisions("run", functions, passed)
+        self.assertIn("run/tests.xml", report)
+        self.assertIn("run/proof.json", report)
+        for name in functions:
+            self.assertIn(name, report)
+            with self.assertRaisesRegex(ValueError, "COMMIT proof"):
+                ev.commit_decisions("run", [f for f in functions if f != name] + ["other"], passed)
+        for case in cases:
+            self.assertIn(case, report)
+            for status in ("TIMEOUT", "IGNORED", "FAILED", None):
+                with patch.dict(passed, {case: status}), self.assertRaisesRegex(ValueError, "COMMIT test"):
+                    ev.commit_decisions("run", functions, passed)
+        self.assertNotIn("proof.json", pilot.render())
+
     def test_unattached(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -86,12 +109,25 @@ class Pilot(unittest.TestCase):
             trials[peer + "-PrefixCommit"] = dict(offset=0, count=4133, inode="14",
                 data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
                 time_modify=dict(fileid="14", before=[1, 1], after=[1, 2], recovered=[1, 2]))
+        with self.assertRaisesRegex(ValueError, "recovery roster"):
+            pilot.recovery_observations(trials)
+        for peer in ("linux", "candidate"):
+            trials[peer + "-SuffixCommit"] = dict(offset=1040421, count=0, inode="14",
+                data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
+                time_modify=dict(fileid="14", before=[2, 1], after=[2, 2], recovered=[2, 2]))
+        for peer in ("linux", "candidate"):
+            row = trials[peer + "-SuffixCommit"]
+            with patch.dict(row, count=8155), self.assertRaisesRegex(ValueError, "wrong range"):
+                pilot.recovery_observations(trials)
         facts = pilot.recovery_observations(trials)
         self.assertIn("4133", facts["start"])
+        self.assertIn("8155", facts["eof"])
         self.assertIn("time_modify", facts["metadata"])
-        for peer in ("linux", "candidate"):
-            stamp = trials[peer + "-PrefixCommit"]["time_modify"]
-            for key, value in [("fileid", "15"), ("before", [1, 2]), ("recovered", [1, 1]),
+        for trial in trials.values():
+            if "time_modify" not in trial:
+                continue
+            stamp = trial["time_modify"]
+            for key, value in [("fileid", "15"), ("before", stamp["after"]), ("recovered", stamp["before"]),
                                ("before", [1, 10**9]), ("after", [True, 2])]:
                 with patch.dict(stamp, {key: value}), self.assertRaisesRegex(ValueError, "time_modify"):
                     pilot.recovery_observations(trials)
