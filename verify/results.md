@@ -1,5 +1,43 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Directory continuation during rename
+
+Release server `33702fb787b144d0b55996ef3b4f538d05659b44add310e9e7c85fea030ed6df`
+(unchanged from the resize run), verifier
+`4d0cb9e38e92a2ce5d801af088d0cbc1d50def09d06ee4fe88b569d8bf613f4e`
+and test executable `8104cac84972b716a5ea7efc4da5f430009df1c384dc75bab55fa9d7a02e726c`.
+`mise run check` passed 137 server tests, 89 verifier tests and one
+doctest. It skipped 24 opt-in tests.
+
+The [two-client test](README.md#full-slots-and-paginated-directories)
+ran on four fresh pairs of ext4 guests (`82204c8af40659cc`,
+`8a855a1ce9b553e5`, `31cb199ebce8ba10`, `4e1b92bdb46ded6f`). The pinned
+pynfs decoder independently checked all eight reader captures. Across
+64 overlapping READDIR and RENAME requests per server, GlideNFS returned
+48 pre-rename and 16 post-rename listings. Linux returned 29 and 35.
+No listing mixed names. Guest observations checked the marker's size,
+link count, content hash and final removal.
+
+In each run GlideNFS rejected 18 stale continuations and one altered
+verifier with NOT_SAME. All 112 undersized requests returned TOOSMALL.
+Each Linux run had 32 [page-size failures](protocol.md#directory-continuation).
+The initial Linux captures retain the UINT64_MAX cookie difference
+(`702d0396e8b2f992`), altered verifier (`f544eb42fa3fd9ce`) and first
+size failure (`9842347236de04b9`). The verifier rejected two deliberately
+broken servers, one accepting stale cookies (`743fd7ab5d40f299`) and
+one returning the old name after a rename (`8d8709c26a2a4086`).
+
+The 1002-name local pagination test passed (`aba8ef38768931d6`).
+The tmpfs and ext4 operations runs (`bccf293b66ecaca7`, `04ef829efd2d70d6`)
+retain the Linux link-count change discrepancy. `mise run verify` passed
+RPC, 87 wire pairs with 20 replay checks, isolation and both Linux mount
+policies (`6d5d65ea60025c0b`). Both servers passed the 114 extended cases
+(`pynfs.VpJlkWFD`). Rechecking the tree, special, XDR and error captures
+from the [resize run](#guarded-resize-and-file-size-limits) adds 31 distinct
+paired passes on this server binary. Those 31 were not rerun live.
+Private archive `target/readdir-d92e6a2679a9a8dfefd2d36bcfae0a88a5492292.tar.gz`,
+SHA-256 `bb1043b85edb149b8c17c63d1355b59994e9faf91ea0eaa50274fd688f88aaae`.
+
 ## Guarded resize and file-size limits
 
 Release server `33702fb787b144d0b55996ef3b4f538d05659b44add310e9e7c85fea030ed6df`

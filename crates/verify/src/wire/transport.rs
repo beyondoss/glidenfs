@@ -47,7 +47,7 @@ fn read_frame(reader: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_frame(writer: &mut dyn Write, bytes: &[u8], mask: u32) -> Result<()> {
+pub(super) fn write_frame(writer: &mut dyn Write, bytes: &[u8], mask: u32) -> Result<()> {
     ensure(bytes.len() <= MAX, "RPC exceeds 1 MiB")?;
     let len = u32::try_from(bytes.len()).map_err(|_| "invalid frame length")?;
     writer.write_all(&(mask | len).to_be_bytes()).map_err(io)?;

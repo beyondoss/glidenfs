@@ -152,19 +152,22 @@ fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
     Ok(())
 }
 
-// Isolate metadata syncs on separate ext4 filesystems. The host-side
-// conformance run additionally checks each intermediate inode directly.
-#[test]
-#[ignore = "requires KVM and a trusted CANDIDATE"]
-fn live_ext4_operations() -> Result<()> {
-    let bin = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
+#[cfg(test)]
+fn ext4_pair(
+    run: impl Fn(&mut Service, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
+) -> Result<()> {
+    let source = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
     let root = workspace().join("target/verification");
     fs::create_dir_all(&root)?;
     let base = root.canonicalize()?.join(format!("{:016x}", random()?));
     fs::DirBuilder::new().mode(0o700).create(&base)?;
     eprintln!("Private artifacts: {}", base.display());
+    let bin = base.join("server");
+    fs::copy(source, &bin)?;
+    let hash = digest(&bin)?;
     let model = base.join("model");
     seed(&model)?;
+    let expected = local_observation(&model, None)?;
     let nonce = random()?;
     for (name, peer, exe) in [
         ("linux", wire::Peer::Linux, None),
@@ -173,21 +176,53 @@ fn live_ext4_operations() -> Result<()> {
         let mut server = guest(&base, name, exe, None)?;
         let dir = base.join(name);
         let mut log = File::create_new(dir.join("manifest"))?;
-        writeln!(log, "owner={nonce} candidate_sha256={}", digest(&bin)?)?;
+        writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
         witness(&mut server, None, &model, &mut log, None)?;
+        run(&mut server, &dir, peer, nonce, &mut log, &expected)?;
+        witness(&mut server, None, &model, &mut log, None)?;
+    }
+    assert_eq!(digest(&bin)?, hash);
+    Ok(())
+}
+
+// Isolate metadata syncs on separate ext4 filesystems. The host-side
+// conformance run additionally checks each intermediate inode directly.
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_operations() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
         let finding = wire::conformance(
-            &mut link(&server)?,
+            &mut link(server)?,
             &mut File::create_new(dir.join("conformance.wire"))?,
             nonce,
             peer,
             None,
-            &mut log,
+            log,
         )?;
-        witness(&mut server, None, &model, &mut log, None)?;
         if let Some(issue) = finding {
             assert_eq!(peer, wire::Peer::Linux);
             eprintln!("{issue}");
         }
-    }
-    Ok(())
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_directory_changes() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, expected| {
+        let marker = dir.join("content");
+        fs::write(&marker, [0x5a; 4096])?;
+        let hash = digest(&marker)?;
+        let clients = [
+            (link(server)?, File::create_new(dir.join("reader.wire"))?),
+            (link(server)?, File::create_new(dir.join("writer.wire"))?),
+        ];
+        wire::pagination::mutation::check(clients, nonce, peer, log, |entry| {
+            server
+                .observe(&format!("{expected} {entry}={hash}"))
+                .map_err(|e| e.to_string())
+        })?;
+        Ok(())
+    })
 }

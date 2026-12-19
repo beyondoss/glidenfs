@@ -527,6 +527,19 @@ It includes result decoding and checking every name. Creation and cleanup
 are outside the timed section. Use a scratch filesystem with room for
 16,384 files.
 
+For concurrent directory changes, use the same release candidate and
+[KVM setup](linux/README.md) as the paired operations test.
+
+```sh
+CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify --bin glidenfs-verify live_ext4_directory_changes -- --ignored --nocapture
+```
+
+Two TCP clients issue READDIR and RENAME against a shared directory in
+each disposable ext4 guest. The test saves both clients' wire captures
+and checks the backing files from inside the guest. Inspect stderr and the
+run log for the [known Linux page-size failure](protocol.md#directory-continuation)
+even when the candidate passes.
+
 ### Unequal load
 
 An optional last argument multiplies the cycle count and rate on volume

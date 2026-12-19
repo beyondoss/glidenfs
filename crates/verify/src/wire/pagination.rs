@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::HashMap;
 
+pub(crate) mod mutation;
+
 const BAD_COOKIE: u32 = 10003;
 const NOT_SAME: u32 = 10027;
 const TOO_SMALL: u32 = 10005;
@@ -32,7 +34,18 @@ impl Trace<'_> {
         max: u32,
         attributes: u32,
     ) -> Result<Request> {
-        let mut req = self.sequence("READDIR", 3, true)?;
+        self.page_request(dir, pos, max, attributes, true)
+    }
+
+    fn page_request(
+        &mut self,
+        dir: &[u8],
+        pos: Cursor,
+        max: u32,
+        attributes: u32,
+        cache: bool,
+    ) -> Result<Request> {
+        let mut req = self.sequence("READDIR", 3, cache)?;
         req.args.putfh(dir)?;
         req.args.words(&[26]);
         req.args.quad(pos.cookie);

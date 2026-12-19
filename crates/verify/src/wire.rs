@@ -232,7 +232,7 @@ impl<'a> Trace<'a> {
         Ok(req)
     }
 
-    fn exchange(&mut self, req: &mut Request, replay: bool) -> Result<Vec<u8>> {
+    fn number(&mut self, req: &mut Request, replay: bool) -> Result<u32> {
         self.report.pairs += 1;
         self.pair = self.report.pairs;
         let xid = size(self.pair)?;
@@ -243,6 +243,11 @@ impl<'a> Trace<'a> {
             .get_mut(..4)
             .ok_or("missing XID")?
             .copy_from_slice(&xid.to_be_bytes());
+        Ok(xid)
+    }
+
+    fn exchange(&mut self, req: &mut Request, replay: bool) -> Result<Vec<u8>> {
+        let xid = self.number(req, replay)?;
         let reply = self.channel.send(&req.args.0)?;
         let mut xdr = Xdr(&reply);
         xdr.expect("reply XID", xid)?;

@@ -189,8 +189,29 @@ requires NOT_SAME when the directory verifier has gone stale. The
 [local TCP test](README.md#full-slots-and-paginated-directories) checks
 continuation after RENAME separately from BAD_COOKIE for reserved
 cookies 1 and 2. The server validates ordinal cookies against the current
-listing. The directory change counter is volatile. Concurrent mutations,
-restart and migration need independent coverage.
+listing. The [two-client ext4 test](../crates/verify/src/wire/pagination/mutation.rs)
+keeps a cursor across CREATE, 16 alternating renames and REMOVE. GlideNFS
+must reject each old generation. Linux ext4 uses a zero verifier and
+accepts continuation. Check that the unchanged names appear exactly once
+across the two pages and allow a moved name to cross the cursor. With an
+altered verifier on an issued cookie, Linux echoes it and GlideNFS returns
+NOT_SAME. Both reject cookies 1 and 2. For UINT64_MAX the fixture expects
+INVAL from Linux and BAD_COOKIE from GlideNFS. Both appear in the
+[READDIR error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2).
+
+For a nonempty directory, §18.23.3 requires TOOSMALL when maxcount
+cannot hold one entry. Check each byte limit through the first exact
+fit, including the verifier, XDR padding and list trailer. At 16–31
+bytes Linux instead reports REP_TOO_BIG_TO_CACHE with caching enabled
+and REP_TOO_BIG otherwise. Keep this as a reference failure. This is
+consistent with the [Linux v6.12 encoder](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4xdr.c#L4235-L4265)
+subtracting the 16-byte overhead again in an unsigned comparison and the
+[session error mapping](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4xdr.c#L5429-L5435).
+
+The overlapping requests test whole listings before or after a single
+rename. They do not force simultaneous execution inside the server.
+The directory change counter is volatile. Restart, migration and more
+general concurrent mutations remain open.
 
 ## Connections and session lifetime
 
