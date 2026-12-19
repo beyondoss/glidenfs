@@ -6,6 +6,21 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Hegel reply limits after b5ec4ba
+
+The [focused property](methodology.md#commit-reply-limits) passed a
+2,000-case run. The debug log recorded 2,000 COMMIT errors for each
+limit. On the fitting side, each cache mode reached 659 GETFH errors,
+659 SETATTR errors and 682 final COMMIT successes. Each draw included
+a retry of each original request. Sampling can repeat inputs.
+
+In a disposable copy, make `nfs/budget.rs::error_size` reserve eight
+bytes for SETATTR in place of twelve. Hegel found a reply over the
+limit and reduced the example to a 256-byte cache, 336-byte response,
+no READ padding and a SETATTR suffix. Restore the production function
+before collecting evidence. The attachment test separately rejected
+missing, ignored, timed-out and failed results for the named property.
+
 ## COMMIT retry deadline controls after 48b52e6
 
 The old verifier accepted a reply validated exactly at three seconds.

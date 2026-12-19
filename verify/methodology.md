@@ -80,6 +80,35 @@ generated histories do not exhaust all inputs. Use Stateright for batch
 ordering and real storage cuts for persistence. Neither a correct read
 nor a reported stability level establishes which bytes reached storage.
 
+### COMMIT reply limits
+
+Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for interacting
+session grants, READ padding and following operations. Each draw exercises
+both cache modes, the largest fitting READ and the next XDR word. Run a
+larger sample with
+
+```sh
+HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i --test properties commit::reply_budget -- --exact --test-threads=1
+```
+
+Use the granted limits. Count 24 bytes for the RPC reply, 12 for COMPOUND,
+44 for SEQUENCE, 8 for PUTFH, 16 for the READ header and 16 for a successful
+COMMIT. Reserve 0, 8 or 12 bytes for no following operation, a GETFH error
+or a SETATTR error with its empty bitmap. Compare the full READ bytes and
+the remaining results. On overflow check the precise operation and final
+status. Cache overflow must still fit the full response limit.
+
+Change byte zero in the fixture before replay. Repeating READ would now
+return different bytes. Require the original cached reply apart from XID.
+For uncached requests also allow RETRY_UNCACHED_REP on PUTFH. Advance the
+slot and check the final file to detect an unintended truncation.
+
+These expectations exercise GlideNFS's full READ and operation-level
+error path. [RFC 8881 §2.10.6.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.4)
+allows other choices, including rejection at SEQUENCE. The property
+samples inputs and shrinks failures. Reply bytes alone cannot establish
+whether a rejected COMMIT issued a sync.
+
 ### COMMIT batch histories
 
 The [production decision](../crates/kernels/src/commit.rs) runs after

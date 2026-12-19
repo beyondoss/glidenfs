@@ -94,7 +94,7 @@ always refers to the retained server in that run.
 | Evidence | What it establishes |
 | --- | --- |
 | Nextest list and JUnit, Cargo doctests | Named tests ran against test builds from this source. Ignored tests stay visible. |
-| Hegel | The evidence profile runs the properties binary one test process at a time. It records the generated engine lock and shared library. The [two-writer property](../methodology.md#overlapping-write-visibility) must pass for the COMMIT attachment. Ignored properties remain visible. |
+| Hegel | The evidence profile runs the properties binary one test process at a time. It records the generated engine lock and shared library. Both [overlapping writes](../methodology.md#overlapping-write-visibility) and [reply limits](../methodology.md#commit-reply-limits) must pass for the COMMIT attachment. Ignored properties remain visible. |
 | Stateright | The [replay model](../replay.md), two-restart recovery and [COMMIT batch model](../methodology.md#commit-batch-histories) check bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |

@@ -9,14 +9,15 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Resolve the [two incomplete storage trials](results.md#commit-storage-at-7b7fec7).
-Keep the three-second retry deadline. On failure, record the last poll
-and collect a bounded, read-only trace snapshot before guest teardown.
+**Resume here.** Run a fresh complete profile with
+[the eight cuts](linux/persistent.md#commit-range-recovery) and the
+[reply limit property](methodology.md#commit-reply-limits). Keep the
+[earlier failures](results.md#commit-storage-at-7b7fec7) visible. The
+[deadline controls](results.md#commit-retry-deadline-controls-after-48b52e6)
+now record when a retry failed and collect a final trace snapshot.
 An intact entry without an exit identifies a still-pending sync at the
-snapshot. An early exit with later DELAYs calls for checking when the
-server published the result. Keep the failure if timing is ambiguous.
-Separately reproduce the cache guest export-creation timeout.
-Require a fresh complete recording without combining runs.
+snapshot. A later exit alone cannot establish slot publication time.
+Keep the failure if timing is ambiguous. Never combine runs.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
@@ -893,8 +894,8 @@ The following cases remain open or depend on negotiated features.
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks request size at SEQUENCE. Verify the slot stays unchanged. A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
-| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. Test exact fit and overflow at COMMIT before sync (§2.10.6.4). |
-| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. Verify no sync and replay of the successful prefix and error (§2.10.6.4). |
+| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Verify the storage effect separately. |
+| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). Verify no sync independently. |
 | STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. Test known removal after a handle was set, recording whether COMMIT sees it. |
 | FHEXPIRED (10014) | With FH4_VOLATILE_ANY, check expiry for a surviving object after restart (§4.2.3). Distinguish rejection at PUTFH from expiry at COMMIT. |
 | MOVED (10019) | Conditional on a filesystem absent or inaccessible at this address. If COMMIT returns MOVED, check required fs_locations support (§11.3). |

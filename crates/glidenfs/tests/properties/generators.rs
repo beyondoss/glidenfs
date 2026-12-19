@@ -3,6 +3,7 @@
 //! The strategies favour the edges of the encodings: lengths on both sides of
 //! a padding boundary and of a limit, huge counts, bits in every bitmap word.
 
+use super::wire::ReplyLimits;
 use hegel::TestCase;
 use hegel::generators as gs;
 
@@ -484,4 +485,28 @@ pub(crate) fn extents(tc: &TestCase) -> Vec<Extent> {
             through_eof: tc.draw(gs::booleans()),
         })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitTail {
+    Last,
+    Getfh,
+    Setattr,
+}
+
+/// Vary the reply budget, XDR padding on the preceding READ and the
+/// minimum error result that must still fit after COMMIT.
+#[hegel::composite]
+pub(crate) fn commit_budget(tc: &TestCase) -> (ReplyLimits, u32, CommitTail) {
+    // The cache limit fits exactly. The response limit can fall inside
+    // an XDR word. Even the largest cached case fits the full channel.
+    let response = tc.draw(gs::integers::<u32>().min_value(336).max_value(368));
+    let cached = 4 * tc.draw(gs::integers::<u32>().min_value(64).max_value(76));
+    let padding = tc.draw(gs::integers::<u32>().max_value(3));
+    let tail = tc.draw(gs::sampled_from(vec![
+        CommitTail::Last,
+        CommitTail::Getfh,
+        CommitTail::Setattr,
+    ]));
+    (ReplyLimits { response, cached }, padding, tail)
 }

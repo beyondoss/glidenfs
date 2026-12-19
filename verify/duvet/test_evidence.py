@@ -43,6 +43,9 @@ class Evidence(unittest.TestCase):
         (self.run / "links.tsv").write_text("".join(
             f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1123092, 1123244, 1123314, 1124770)))
         data = {"profiles": {"conformance": "passed"}, "tests": {ev.LIVE + "operations": "PASS"}}
+        budget = "glidenfs::properties commit::reply_budget"
+        required = [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget]
+        data["tests"].update(dict.fromkeys(required, "PASS"))
         files = {"server": "s", "verifier": "v"}
         with self.assertRaisesRegex(ValueError, "COMMIT"):
             ev.commit_links(report, data, files)
@@ -81,11 +84,15 @@ class Evidence(unittest.TestCase):
             for name in ("reader.wire", "writer.wire", "stdout", "manifest"):
                 path = f"{folder}/{name}"
                 files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
-        for missing in [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS]:
-            data["tests"][missing] = "IGNORED"
-            with self.assertRaisesRegex(ValueError, "COMMIT"):
-                ev.commit_links(report, data, files)
-            data["tests"][missing] = "PASS"
+        for case in required:
+            for status in (None, "IGNORED", "TIMEOUT", "FAILED"):
+                tests = data["tests"].copy()
+                if status is None:
+                    del tests[case]
+                else:
+                    tests[case] = status
+                with self.subTest(case=case, status=status), self.assertRaisesRegex(ValueError, "COMMIT"):
+                    ev.commit_links(report, {**data, "tests": tests}, files)
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
         for name in result["levels"]:
             with self.assertRaisesRegex(ValueError, "reconnect"):

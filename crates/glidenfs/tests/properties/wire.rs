@@ -33,6 +33,8 @@ pub(crate) mod nfs {
     pub(crate) const DENIED: u32 = 10010;
     pub(crate) const BADSLOT: u32 = 10053;
     pub(crate) const SEQ_MISORDERED: u32 = 10063;
+    pub(crate) const REP_TOO_BIG: u32 = 10066;
+    pub(crate) const REP_TOO_BIG_TO_CACHE: u32 = 10067;
     pub(crate) const RETRY_UNCACHED_REP: u32 = 10068;
     pub(crate) const SEQ_FALSE_RETRY: u32 = 10076;
     pub(crate) const MINOR_VERS_MISMATCH: u32 = 10021;
@@ -515,11 +517,24 @@ pub(crate) struct Open {
     pub(crate) id: StateId,
 }
 
+/// Fore channel reply sizes in bytes, including the RPC header (§18.36).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplyLimits {
+    pub response: u32,
+    pub cached: u32,
+}
+
+const LIMITS: ReplyLimits = ReplyLimits {
+    response: 1 << 20,
+    cached: 2128,
+};
+
 /// One client with one session of `slots` slots and a private directory.
 pub(crate) struct Client {
     pub(crate) conns: Vec<Conn>,
     pub(crate) clientid: u64,
     pub(crate) session: [u8; 16],
+    pub(crate) limits: ReplyLimits,
     /// The last sequence id each slot accepted.
     pub(crate) seq: Vec<u32>,
     /// A directory this client owns, as a file handle.
@@ -532,17 +547,21 @@ pub(crate) struct Client {
 
 impl Client {
     pub(crate) fn new(slots: u32) -> Res<Self> {
+        Self::with_limits(slots, LIMITS)
+    }
+
+    pub(crate) fn with_limits(slots: u32, limits: ReplyLimits) -> Res<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let owner = format!("props-{}-{n}", std::process::id());
-        Self::start(slots, owner.as_bytes(), n)
+        Self::start(slots, owner.as_bytes(), n, limits)
     }
 
     /// A client whose `co_ownerid` is exactly `owner` (RFC 8881 §18.35).
     pub(crate) fn with_owner(slots: u32, owner: &[u8]) -> Res<Self> {
-        Self::start(slots, owner, NEXT.fetch_add(1, Ordering::Relaxed))
+        Self::start(slots, owner, NEXT.fetch_add(1, Ordering::Relaxed), LIMITS)
     }
 
-    fn start(slots: u32, owner: &[u8], n: u64) -> Res<Self> {
+    fn start(slots: u32, owner: &[u8], n: u64, limits: ReplyLimits) -> Res<Self> {
         server_alive()?;
         let mut conn = Conn::open()?;
 
@@ -563,8 +582,8 @@ impl Client {
             0,
             0,
             1 << 20,
-            1 << 20,
-            2128,
+            limits.response,
+            limits.cached,
             16,
             slots,
             0,
@@ -586,9 +605,14 @@ impl Client {
         d.word()?;
         d.word()?;
         d.word()?; // fore channel: header pad
-        d.word()?;
-        d.word()?;
-        d.word()?;
+        d.word()?; // request size
+        let granted_limits = ReplyLimits {
+            response: d.word()?,
+            cached: d.word()?,
+        };
+        if granted_limits.response > limits.response || granted_limits.cached > limits.cached {
+            return fail("CREATE_SESSION increased a reply limit");
+        }
         d.word()?;
         let granted = d.word()?;
 
@@ -597,6 +621,7 @@ impl Client {
             conns: vec![conn],
             clientid,
             session,
+            limits: granted_limits,
             seq: vec![0; usize::try_from(granted).map_err(|e| e.to_string())?],
             dir: Vec::new(),
             exchange_verifier: n,
