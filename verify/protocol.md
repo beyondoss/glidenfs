@@ -786,6 +786,27 @@ verifiers. The driver establishes order across connections. Only the
 driver checks the final session teardown. The guest readback cannot
 establish survival after a crash.
 
+#### Callback flags on COMMIT retries
+
+A successful SEQUENCE carries its own status even when a later operation
+fails. Under [§2.10.6.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.1)
+the cached identity includes session, slot and sequence ID. A server
+can recompute the status flags. Check whether the path state actually
+changed. [§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3)
+distinguishes client-wide CB_PATH_DOWN (0x1) from the session-specific
+flag (0x200). Once set, the former should persist until a backchannel
+becomes available on some session for that client. Loss of the last
+path and never having requested one are distinct situations.
+
+In the [reconnect fixture](methodology.md#commit-after-disconnect)
+SP4_NONE permits the new forechannel connection to bind implicitly
+through SEQUENCE under [§2.10.3.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.3.1).
+This alone creates no callback path. No comparison with the first
+response is possible when the client discarded it. For duplicates
+where both responses exist, report a 1→0 change without a corresponding
+path transition separately from the COMMIT result. Do not generalize
+an exact flag mask from the fixture to sessions with other conditions.
+
 #### COMMIT error review
 
 [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)

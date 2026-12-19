@@ -1,8 +1,66 @@
 # GlideNFS local results · 2026-12-19 UTC
 
 For historical profiles use a clean checkout of the revision in the
-heading and that revision's recording procedure. Private evidence IDs
-identify the original runs. A fresh invocation generates new names.
+heading. Apply the [current setup instructions](duvet/README.md#recording-a-build)
+before following that revision's recording procedure. Earlier instructions
+omitted installation steps. Private evidence IDs identify the original
+runs. A fresh invocation generates new names.
+
+## COMMIT reconnect at 1f383db
+
+**Pilot open.** [Reproduce the build](duvet/README.md#recording-a-build)
+with [range recovery](linux/persistent.md#commit-range-recovery) enabled.
+The [reconnect method](methodology.md#commit-after-disconnect) describes
+the two clients and the boundary between driver and captured evidence.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `916a36b3275ec759d4b86604b648167057e304dd2463591fe1101a48630050dd` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `f9780d2b77ea33fc10dad52f0f642dc7dcea7215b5dac24ac2c33f86c583174a` |
+| Private `evidence-jbwtvjtu/results.json` | `7a83f9dce027a428726fea0330677b7387858f2360a00694dcc93784ed67e0e2` |
+
+The release and paired ext4 profiles each recorded one reconnect on
+each peer. In all four, another client saw the renamed file before the
+retry. The retry returned the WRITE verifier, preserved the filehandle
+and matched the observed directory change. The separate 224 COMMIT
+exchanges include same-connection duplicates. All 26 wire mutations,
+22 pair omissions and nine range recovery controls were rejected.
+The reader also rejected a changed reconnect flag even when the local
+summary and file digests were updated to agree with the incorrect value.
+
+Both Linux reconnect results had SEQUENCE flags 0. Both GlideNFS
+reconnect results had 1. The driver discarded the initial reply, so
+these are single observations. The 56 Linux same-connection duplicates
+showed 1→0. A separate inspection of the retained successful
+EXCHANGE_ID and CREATE_SESSION replies found SP4_NONE and a single
+session with no backchannel for each COMMIT client. No recorded
+BIND_CONN_TO_SESSION was found. The [flag difference](protocol.md#callback-flags-on-commit-retries)
+remains open. The retained streams cannot exclude unrecorded connections.
+
+The release profile recorded 276 passes, 23 ignored, 28 Verus functions
+and 174 terminal COMMIT histories. Both peers passed 114 selected
+upstream cases. Another 152 cases remain outside that profile.
+All four ordinary storage cuts passed in `37b49d785111246c`.
+They end at EOF with the cache disk retained. The separate access
+policy difference remains visible. The strict source audit still
+failed with 1,201 unpaired rows and 57 unmatched keyword occurrences.
+
+### Exploratory reconnect with storage tracing
+
+A private verifier variant (SHA-256
+`9ba0613ab4ccb6aa264717e7c29a51990053f29b241ee611179d3fe25edaeef7`)
+used the same server and GlideFS as the release run. The first trial
+stopped before boot because the temporary filesystem did not fully
+allocate the cache disk. Trial `c51856ffb6603d48` used disk storage.
+It combined the two extension ranges with the RENAME marker. It
+restored the marker and read back the data before the storage cut.
+All four recovered images matched. Each data inode had exactly one
+successful ext4 sync entry and exit in its intact trace. This says
+nothing about the number of physical device writes. The timing
+differs from the ordinary cuts. This exploratory verifier is outside
+the published profile and grants no coverage. Reproduce the approach
+in the standard driver before relying on it.
 
 ## WRITE stability at 51a8155
 
