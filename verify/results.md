@@ -1,5 +1,19 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Hegel and the evidence runner
+
+The Hegel merge `da69399` invalidated the earlier source attachment.
+When Nextest ran four properties at once, 11 of 18 failed. The test
+processes clear the same scratch export. The suite passed with one
+worker, then passed with four workers and a [single shared group](duvet/nextest.toml)
+for the properties binary. The one ignored cross-user retry case
+remains open. The seed and 200-case default are unchanged. Reproduce
+with the [evidence profile](duvet/README.md#recording-a-build).
+All 39 audit and evidence tests passed, including checks for a different
+engine version and a shadow library. A clean export passed `mise run check`
+with 262 tests and 31 ignored. The release server and verifier matched
+the [earlier COMMIT build](#commit-pilot-at-9fa1e44) byte for byte.
+
 ## COMMIT pilot at 9fa1e44
 
 **Open.** [Reproduce the profile](duvet/README.md#recording-a-build).

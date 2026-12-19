@@ -76,11 +76,21 @@ always refers to the retained server in that run.
 | Evidence | What it establishes |
 | --- | --- |
 | Nextest list and JUnit, Cargo doctests | Named tests ran against test builds from this source. Ignored tests stay visible. |
+| Hegel | The evidence profile runs the properties binary one test process at a time. It records the generated engine lock and shared library. Ignored properties remain visible. |
 | Stateright | The [replay model](../replay.md) and two-restart recovery model checked bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Seven paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
 | [COMMIT decoder](commit_wire.py) | Pinned pynfs XDR bindings recheck eight distinct writer and observer streams from release and ext4. Seven in-memory mutations must fail for the intended reason. |
 | Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |
+
+Each Nextest process for `glidenfs::properties` clears the same temporary
+export at startup. Only that binary is serialized by the [profile](nextest.toml).
+Other tests still run in parallel. The collector clears inherited
+`HEGEL_*` overrides and uses the suite's settings. The pinned frontend
+builds hegeltest-c 0.49.0 in a nested Cargo invocation. Its dependency
+lock is recorded at build time. The workspace lock alone cannot
+reproduce the engine. The collector checks the version, retains the
+library and checks the hashes again after testing.
 
 Each new recording clears the previous selection. A failure leaves an
 incomplete result with the command and available logs. A later local

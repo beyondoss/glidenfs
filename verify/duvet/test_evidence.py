@@ -71,6 +71,25 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "COMMIT"):
             ev.commit_links(report, data, files)
 
+    def test_properties_engine_identity(self):
+        output = self.root / "debug/build/hegeltest-test/out"
+        library = output / "lib/libhegel_c.so"
+        lock = output / "engine-shim/Cargo.lock"
+        for path in [library, lock]:
+            path.parent.mkdir(parents=True)
+        library.write_bytes(b"selected")
+        lock.write_text('[[package]]\nname="hegeltest-c"\nversion="0.49.0"\n'
+                        'source="registry+https://github.com/rust-lang/crates.io-index"\n')
+        binary = self.root / "debug/deps/properties"
+        binary.parent.mkdir()
+        self.assertEqual(ev.engine_files(self.root, binary), [library, lock])
+        lock.write_text(lock.read_text().replace("0.49.0", "0.48.0"))
+        with self.assertRaisesRegex(ValueError, "engine version"):
+            ev.engine_files(self.root, binary)
+        (binary.parent / library.name).write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "shadow"):
+            ev.engine_files(self.root, binary)
+
     def test_original_failure_retained(self):
         path = self.run / "tests.xml"
         path.write_text("<testsuites tests='1' failures='1' errors='0'><testsuite name='a'>"

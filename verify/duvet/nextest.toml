@@ -5,3 +5,11 @@ fail-fast = false
 [profile.evidence.junit]
 path = "results.xml"
 store-failure-output = true
+
+# Each properties process clears the same CARGO_TARGET_TMPDIR export.
+[test-groups.properties]
+max-threads = 1
+
+[[profile.evidence.overrides]]
+filter = 'package(glidenfs) & binary(properties)'
+test-group = 'properties'

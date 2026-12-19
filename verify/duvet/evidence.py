@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from xml.etree import ElementTree
 
 from upstream import outcomes
@@ -173,6 +174,20 @@ def paired(run, src, text, name, candidate):
     require(headers[0] == headers[1], "different Linux and candidate trial identities")
 
 
+def engine_files(target, binary):
+    # The pinned frontend builds its engine with a separate Cargo invocation.
+    # An adjacent library takes precedence over the build script's output.
+    require(not (binary.parent / "libhegel_c.so").exists(), "shadow Hegel engine")
+    library, = target.glob("debug/build/hegeltest-*/out/lib/libhegel_c.so")
+    lock = library.parents[1] / "engine-shim/Cargo.lock"
+    packages = tomllib.loads(lock.read_text())["package"]
+    engine, = (p for p in packages if p["name"] == "hegeltest-c")
+    require(engine["version"] == "0.49.0" and
+            engine["source"] == "registry+https://github.com/rust-lang/crates.io-index",
+            "unexpected Hegel engine version")
+    return [library, lock]
+
+
 def collect(root, out, run, src, data):
     for path in inputs(root):
         copy = src / path.relative_to(root)
@@ -180,7 +195,7 @@ def collect(root, out, run, src, data):
         shutil.copy(path, copy)
     require(source_id(src) == data["source"], "source changed during copy")
     env = {k: v for k, v in os.environ.items() if not k.startswith(
-        ("RUST", "VERUS", "CARGO_", "GLIDENFS_", "NEXTEST", "CANDIDATE", "SUITE_"))}
+        ("RUST", "VERUS", "CARGO_", "GLIDENFS_", "NEXTEST", "CANDIDATE", "SUITE_", "HEGEL_", "DOCS_RS"))}
     for key in ("CARGO_HOME", "CARGO_NET_OFFLINE", "CARGO_BUILD_JOBS", "RUSTUP_HOME"):
         if key in os.environ:
             env[key] = os.environ[key]
@@ -234,6 +249,13 @@ def collect(root, out, run, src, data):
     live = {key for key in tests if key.startswith(LIVE)}
     require({REPLAY, SHARE, ERROR_SET, BARRIER} <= expected and RECOVERY in tests and LIVE + "shares" in live
             and len(live) == 7 and listing["test-count"] == len(tests), "unexpected test roster")
+    properties = {key for key in tests if key.startswith("glidenfs::properties ")}
+    require(len(properties) >= 19 and len(properties & expected) >= 18,
+            "incomplete Hegel property roster")
+    engine = run / "hegel"
+    engine.mkdir()
+    for path in engine_files(target, binaries["glidenfs::properties"]):
+        shutil.copyfile(path, engine / path.name)
     data["tests"] = tests
     data["harnesses"] = {suite: path.name for suite, path in binaries.items()}
     try:
@@ -310,6 +332,8 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
+    for path in engine_files(target, binaries["glidenfs::properties"]):
+        require(digest(path) == digest(engine / path.name), "changed Hegel engine")
     for path in binaries.values():
         require(digest(path) == digest(run / path.name), f"changed test executable {path.name}")
     require(digest(run / "mount-probe") == digest(target / "release/mount-probe"), "changed mount probe")
@@ -423,12 +447,16 @@ def summary(root, out, report):
     if data["state"] != "collected":
         return f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
     files, tests, proof = data["files"], data["tests"], data["verus"]
+    properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
+                  if key.startswith("glidenfs::properties ")}
     lines = [
         "## Exact build evidence", "",
         f"Server `{files['server']}` · verifier `{files['verifier']}`",
         f"Source `{data['source']}` · {details}", "",
         f"Rust and live tests · {dict(Counter(tests.values()))}. "
         f"[Nextest JUnit]({run}/tests.xml) covers the ordinary Rust tests.",
+        f"Hegel · {dict(Counter(properties.values()))}. [Engine lock]({run}/hegel/Cargo.lock).",
+        *(f"- {status} · `{name}`" for name, status in properties.items() if status != "PASS"), "",
         "Release checks · " + ", ".join(f"[{key}]({run}/{key}.log)" for key in data["profiles"]) + ".",
         f"Stateright · replay {tests[REPLAY]}, two restarts {tests[RECOVERY]}.",
         f"Verus {VERUS} · {proof['summary']['verified']} verified, zero errors in "

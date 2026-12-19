@@ -11,7 +11,11 @@ are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has paired range and
 GETFH observations. Next, exercise [remaining error paths](#commit-error-review)
-beginning with SYMLINK, WRONG_TYPE, ACCESS and truncated arguments.
+beginning with paired SYMLINK, WRONG_TYPE, ACCESS and truncated arguments.
+Candidate-only exploratory calls returned 10029 on a symlink, 10083 on a
+FIFO, 13 on a mode-0400 file and 10036 with 0, 4 or 8 argument bytes.
+Repeat the clean GETFH case with offset and count at their unsigned maxima.
+These exploratory calls have no build attachment or Linux comparison.
 Add independent range crash cuts that change file size and metadata.
 Keep missing replies and trace failures visible. The pilot stays open
 through verification of batch selection, loss and replay and independent review.
