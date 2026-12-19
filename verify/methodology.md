@@ -124,6 +124,33 @@ This tests one visible directory mutation. It cannot establish the number
 of sync calls, internal cache use, durability or retry during a blocked sync.
 Those require separate observations.
 
+### COMMIT during a sync
+
+Use the [six storage trials](linux/persistent.md#commit-range-recovery).
+For the whole-file pair, hold only the disposable storage VM after
+UNSTABLE WRITE. Keep the NFS VM running.
+
+1. Send a cacheable SEQUENCE, PUTFH, COMMIT(0, 0), GETFH. Save the
+   original call without consuming a reply. Require a trace of one
+   data-inode sync entry with no exit before closing the connection.
+2. Reconnect from a distinct local port. Preserve all bytes except XID.
+   Require DELAY as the only result, at SEQUENCE. Another snapshot must
+   still show the same task, timestamp, device and inode with no exit.
+   A permitted misordered reply would leave this scenario unverified.
+3. Resume storage. Repeat the original request with fresh XIDs until
+   success or the deadline. A DELAY at COMMIT would require a new slot
+   or sequence under [§15.1.1.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.1.3).
+   That case needs separate evidence.
+4. Check the WRITE verifier and handle, then request the storage cut.
+   Match both snapshots to the entry in the final trace and require
+   one successful exit. Independently decode the exchanges and read
+   the recovered ext4 image. Reject missing snapshots, changed requests,
+   missing DELAY, a different response, and identical local ports.
+
+The driver establishes order between logs. The observations cannot
+establish the original reply bytes, an internal cache hit, the number
+of logical executions, or whether the delay affected lease renewal.
+
 ## Checking a wire claim independently
 
 For [COMMIT](protocol.md#commit-obligations), check the source positions

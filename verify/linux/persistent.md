@@ -510,7 +510,7 @@ or hyphen. The storage guest needs writable `/dev/shm` and the NFS guest
 needs the ext4 sync trace events. With the recorded MinIO build, build
 the conditional DELETE adapter as above and export its absolute path in
 `MINIO_TEST_ADAPTER`. Preserve the original paths of the trial and the
-four `target/persistent.*` trees referenced by its manifests.
+six `target/persistent.*` trees referenced by its manifests.
 
 ```sh
 export GLIDEFS=/absolute/path/to/glidefs MINIO=/absolute/path/to/minio
@@ -523,20 +523,27 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_range.py "$dir" "$trial" 
 
 For an isolated run with built executables, use
 `GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" range-commit`.
-Every peer and count gets a fresh volume. Write exactly 4096 bytes
-at 1048613 to a 1 MiB zero file. Require UNSTABLE4 and issue COMMIT
+Each peer runs three cases on fresh volumes. Write exactly 4096 bytes
+at 1048613 to a 1 MiB zero file. Require UNSTABLE4. In the first two cases issue COMMIT
 at that offset with count 4096 or zero, followed by GETFH in the same
 compound. Check the verifier and handle before requesting storage VM
 death, keeping the connection and server live. No CLOSE, replay or
-client-side drain precedes this cut. The manifest interval measures
+client-side drain precedes these two cuts. The manifest interval measures
 the time from validation to sending the command. VM exit occurs later.
+
+The [third case](../methodology.md#commit-during-a-sync) uses a whole-file
+COMMIT with GETFH. The cache VM pauses until the retry sees DELAY.
+The controller allows eight seconds to request resumption. A timeout
+or controller exit aborts the trial. Linux setpriv parent-death signals
+let the guest wrapper terminate a paused QEMU even on controller loss.
+After resumption require a successful retry before the storage cut.
 
 The [independent reader](../duvet/commit_range.py) starts from the
 trial nonce and original request bytes. It checks the returned verifier,
 file identity, completed ext4 sync on that inode, guest and storage logs,
 and the recovered filesystem with read-only debugfs. Require 1,052,709
 bytes including a 37-byte zero gap, the expected ownership and modes,
-and an unchanged control file. Both requests end at EOF. The test
+and an unchanged control file. The two nonzero-offset ranges end at EOF. The test
 permits a whole-file flush. It cannot establish the behavior of an
 interior range, attribute every completed sync to an individual RPC,
 or establish physical power-loss safety. The cache disk and MinIO survive.

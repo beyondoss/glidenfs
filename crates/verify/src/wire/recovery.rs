@@ -1,4 +1,4 @@
-//! Stop after the acknowledged operation. No replay, CLOSE or teardown.
+//! Stop after the acknowledged operation. Only the blocked case retries before the cut.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +7,7 @@ pub(crate) enum Cut {
     Commit,
     RangeCommit,
     EofCommit,
+    BlockedCommit,
     Create,
     Fifo,
     Socket,
@@ -18,11 +19,88 @@ pub(crate) enum Cut {
     AfterMount,
 }
 
+impl Cut {
+    pub(crate) fn extension(self) -> bool {
+        matches!(
+            self,
+            Self::RangeCommit | Self::EofCommit | Self::BlockedCommit
+        )
+    }
+}
+
+pub(crate) enum SyncStep<'a> {
+    Hold,
+    Sent(&'a [u8]),
+    Reconnected(u16, u16),
+    Delayed,
+}
+
+impl Trace<'_> {
+    fn blocked_commit(
+        &mut self,
+        handle: &[u8],
+        verifier: u64,
+        mut step: impl FnMut(SyncStep<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use std::net::Shutdown;
+        use std::time::{Duration, Instant};
+
+        let mut req = self.commit_request(handle, 0, 0)?;
+        let Channel::Live { stream, .. } = &mut self.channel else {
+            return Err("blocked COMMIT requires a live connection".into());
+        };
+        let io = |e: std::io::Error| e.to_string();
+        let addr = stream.peer_addr().map_err(io)?;
+        let old = stream.local_addr().map_err(io)?.port();
+        step(SyncStep::Hold)?;
+        transport::send_call(stream, &req.args.0)?;
+        step(SyncStep::Sent(&req.args.0))?;
+        stream.shutdown(Shutdown::Both).map_err(io)?;
+        let timeout = Duration::from_secs(3);
+        **stream = TcpStream::connect_timeout(&addr, timeout).map_err(io)?;
+        stream.set_nodelay(true).map_err(io)?;
+        stream.set_read_timeout(Some(timeout)).map_err(io)?;
+        stream.set_write_timeout(Some(timeout)).map_err(io)?;
+        let new = stream.local_addr().map_err(io)?.port();
+        ensure(old != new, "expected distinct TCP ports")?;
+        step(SyncStep::Reconnected(old, new))?;
+
+        // §2.10.6.2 recommends DELAY. A misordered response cannot
+        // establish the in-progress DELAY behavior this fixture tests.
+        let mut delay = Call::default();
+        delay.words(&[1, 0, 0, 0, 0, 10008, 0, 1, 53, 10008]);
+        let first = self.exchange(&mut req, true)?;
+        ensure(
+            first == delay.0,
+            &format!("blocked COMMIT expected SEQUENCE DELAY, got {first:02x?}"),
+        )?;
+        step(SyncStep::Delayed)?;
+
+        // Slot publication can lag resumption. §15.1.1.3 requires the
+        // entire original request on a SEQUENCE-only DELAY.
+        let started = Instant::now();
+        loop {
+            ensure(
+                started.elapsed() < timeout,
+                "COMMIT retry remained in progress",
+            )?;
+            let reply = self.exchange(&mut req, true)?;
+            if reply == delay.0 {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let body = self.response(&reply, &req, 0, 4)?;
+            return self.commit_success(body, handle, verifier);
+        }
+    }
+}
+
 pub(crate) fn acknowledge(
     stream: &mut TcpStream,
     capture: &mut impl Write,
     nonce: u64,
     cut: Cut,
+    step: impl FnMut(SyncStep<'_>) -> Result<()>,
 ) -> Result<Report> {
     ensure(
         !matches!(
@@ -65,7 +143,7 @@ pub(crate) fn acknowledge(
         res.end()?;
     } else {
         let file = trace.open(&dir, client, &owner, "data", false, None)?;
-        if matches!(cut, Cut::RangeCommit | Cut::EofCommit) {
+        if cut.extension() {
             // A gap and an unaligned extension exercise size as well as data.
             let start = FILE + 37;
             let mut payload = [0x5a; BLOCK];
@@ -82,7 +160,11 @@ pub(crate) fn acknowledge(
                 0
             };
             let verifier = trace.verifier.ok_or("missing WRITE verifier")?;
-            trace.commit_range(&file.handle, u64::from(size(start)?), count, verifier)?;
+            if cut == Cut::BlockedCommit {
+                trace.blocked_commit(&file.handle, verifier, step)?;
+            } else {
+                trace.commit_range(&file.handle, u64::from(size(start)?), count, verifier)?;
+            }
             return Ok(trace.report);
         }
         let phase = if cut == Cut::Commit { 1 } else { 2 };

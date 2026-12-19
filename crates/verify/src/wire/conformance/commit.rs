@@ -13,7 +13,7 @@ pub(super) enum Target<'a> {
 }
 
 impl Trace<'_> {
-    pub(super) fn commit_success(
+    pub(in crate::wire) fn commit_success(
         &mut self,
         body: &[u8],
         handle: &[u8],
@@ -42,6 +42,17 @@ impl Trace<'_> {
         count: u32,
         verifier: u64,
     ) -> Result<()> {
+        let req = self.commit_request(handle, offset, count)?;
+        let body = self.rpc(req)?;
+        self.commit_success(&body, handle, verifier)
+    }
+
+    pub(in crate::wire) fn commit_request(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        count: u32,
+    ) -> Result<Request> {
         let mut req = self.sequence(&format!("COMMIT {offset}+{count} GETFH"), 4, true)?;
         req.replay = true;
         req.args.putfh(handle)?;
@@ -55,8 +66,7 @@ impl Trace<'_> {
         req.args.words(&[5]);
         req.args.quad(offset);
         req.args.words(&[count, 10]);
-        let body = self.rpc(req)?;
-        self.commit_success(&body, handle, verifier)
+        Ok(req)
     }
 
     pub(super) fn reject_commit(&mut self, target: Target<'_>) -> Result<()> {

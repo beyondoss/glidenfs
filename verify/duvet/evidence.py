@@ -504,12 +504,19 @@ def range_summary(root, run, data):
     trial = root / "target/verification" / name
     require(trial.is_dir() and not trial.is_symlink(), "missing range evidence directory")
     value = recheck(root, run, "range", trial)
-    require(len(value["trials"]) == 4 and len(value["controls"]) == 9,
+    trials = value["trials"]
+    peers = ("linux", "candidate")
+    require(set(trials) == {f"{peer}-{cut}" for peer in peers
+                            for cut in ("RangeCommit", "EofCommit", "BlockedCommit")}
+            and len(value["controls"]) == 15
+            and all(trials[f"{peer}-BlockedCommit"]["delays"] > 0 for peer in peers),
             "incomplete range evidence")
     return (f"[Range recovery]({run.name}/ranges.json) · trial `{name}`, "
             f"GlideFS `{value['glidefs']}`. Both peers recovered a 4096-byte extension "
             "and the preceding 37-byte gap after storage VM loss, with count 4096 or 0. "
-            "The cache disk survived. Both ranges ended at EOF.")
+            "Both ranges ended at EOF. Both peers also delayed a reconnect retry at "
+            "SEQUENCE during a whole-file sync, then recovered after success. "
+            "The cache disks survived.")
 
 
 def summary(root, out, report) -> tuple[bool, str]:

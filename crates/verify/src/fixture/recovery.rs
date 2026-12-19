@@ -13,8 +13,41 @@ pub(super) fn instruct(store: &mut Service, command: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn sync_step(
+    step: wire::SyncStep<'_>,
+    storage: &mut Service,
+    guest: &mut Service,
+    dir: &Path,
+) -> Result<()> {
+    let mut snapshot = || -> Result<()> {
+        let offset = fs::metadata(&guest.log)?.len();
+        guest.signal("-URG")?;
+        guest.wait_for("OBSERVED HELD", offset)?;
+        Ok(())
+    };
+    match step {
+        wire::SyncStep::Hold => {
+            instruct(storage, b"hold\n")?;
+            storage.wait_for("HELD", 0)?;
+        }
+        wire::SyncStep::Sent(call) => {
+            File::create_new(dir.join("original.rpc"))?.write_all(call)?;
+            snapshot()?;
+        }
+        wire::SyncStep::Reconnected(old, new) => {
+            writeln!(File::create_new(dir.join("ports"))?, "{old} {new}")?;
+        }
+        wire::SyncStep::Delayed => {
+            snapshot()?;
+            instruct(storage, b"resume\n")?;
+            storage.wait_for("RESUMED", 0)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
-    let data_size = if matches!(cut, Cut::RangeCommit | Cut::EofCommit) {
+    let data_size = if cut.extension() {
         "1052709"
     } else {
         "1048576"
@@ -51,6 +84,7 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         | Cut::Commit
         | Cut::RangeCommit
         | Cut::EofCommit
+        | Cut::BlockedCommit
         | Cut::AfterLoad
         | Cut::GroupCommit
         | Cut::FirstCommit => {
@@ -101,7 +135,7 @@ fn observe_disk(store: &Path, model: &Path, cut: Cut, log: &mut File) -> Result<
 fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
     let seed = "/14/100644/1000/1000/item/31/\n/15/100644/1000/1000/data/1048576/\n";
     let extended = seed.replace("1048576", "1052709");
-    for cut in [Cut::RangeCommit, Cut::EofCommit] {
+    for cut in [Cut::RangeCommit, Cut::EofCommit, Cut::BlockedCommit] {
         check_entries(&extended, cut, &mut std::io::sink())?;
         for wrong in [
             seed.to_owned(),
@@ -280,7 +314,7 @@ fn trial(
     let mut writers = Vec::new();
     let mut trigger = None;
     let mut failures = Vec::new();
-    let range = matches!(cut, Cut::RangeCommit | Cut::EofCommit);
+    let range = cut.extension();
     let mut range_capture = Vec::new();
     let (data, details) = if let Some(pair) = &mut clients {
         mounted::through_rename(pair, &mut log)?;
@@ -363,7 +397,9 @@ fn trial(
         (image, None)
     } else if range {
         let stream = streams.first_mut().ok_or("missing RPC stream")?;
-        let reply = wire::acknowledge(stream, &mut range_capture, nonce, cut);
+        let reply = wire::acknowledge(stream, &mut range_capture, nonce, cut, |step| {
+            sync_step(step, &mut storage, &mut guest, dir).map_err(|e| e.to_string())
+        });
         // Send the cut request before touching the host filesystem.
         let acknowledged = std::time::Instant::now();
         let command = if reply.is_ok() {
@@ -380,7 +416,9 @@ fn trial(
     } else {
         let mut capture = File::create_new(dir.join("rpc.wire"))?;
         let stream = streams.first_mut().ok_or("missing RPC stream")?;
-        let reply = wire::acknowledge(stream, &mut capture, nonce, cut)?;
+        let reply = wire::acknowledge(stream, &mut capture, nonce, cut, |_| {
+            Err("unexpected storage hold".into())
+        })?;
         (reply.data, Some((reply.events, reply.differences)))
     };
     if !range && cut != Cut::FirstCommit {
@@ -532,7 +570,10 @@ pub(crate) fn recovery(
                         return Err(format!("range-commit requires {name}=1").into());
                     }
                 }
-                ("nfs", &[Cut::RangeCommit, Cut::EofCommit][..])
+                (
+                    "nfs",
+                    &[Cut::RangeCommit, Cut::EofCommit, Cut::BlockedCommit][..],
+                )
             }
             Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),
             Some("first-commit") => ("nfs", &[Cut::FirstCommit][..]),

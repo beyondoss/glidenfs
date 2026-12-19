@@ -1,4 +1,4 @@
-# BusyBox awk, after tracing stops. Inputs are per-CPU stats then trace.
+# BusyBox awk, at a held barrier or after tracing stops. Inputs are per-CPU stats then trace.
 # Only ext4 sync entry and exit are enabled. A task may migrate mid-call.
 /^(overrun|commit overrun|dropped events):/ {
     if ($NF != "0") bad = 1
@@ -23,7 +23,10 @@
     split($4, stamp, /[.:]/)
     us = stamp[1] * 1000000 + stamp[2]
     if ($5 == "ext4_sync_file_enter:") {
-        if (!starts++) print
+        if (!starts++) {
+            if (held) print "HELD_ENTRY", $1, $4, key
+            else print
+        }
         if (pid in begin) bad = 1
         begin[pid] = us
         next
@@ -47,6 +50,10 @@ function quantile(p) {
 }
 END {
     intact = intact && events == size[1] && counters == 3 * (ARGC - 2) && !bad
+    if (held) {
+        if (!intact || starts != 1 || ends || failed) exit 1
+        exit 0
+    }
     print "EXT4_SYNC", key, "enter", starts+0, "exit", ends+0, "failed", failed+0, "intact", intact+0
     if (!intact || !starts || starts != ends || failed) exit 1
     printf "EXT4_TIME total_us %.0f max_us %d p50_us %d p95_us %d p99_us %d\n", \

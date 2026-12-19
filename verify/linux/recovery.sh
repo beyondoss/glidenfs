@@ -45,7 +45,14 @@ fi
 if [[ $storage_vm == 1 ]]; then check_link; fi
 start=$(wc -l <first/glide.log)
 echo ARMED
-read -rt 60 command && [[ $command == crash ]] || exit 1
+read -rt 60 command || exit 1
+if [[ $command == hold && $storage_vm == 1 ]]; then
+    hold_storage
+    read -rt 8 command && [[ $command == resume ]] || exit 1
+    resume_storage
+    read -rt 30 command || exit 1
+fi
+[[ $command == crash ]] || exit 1
 if [[ $storage_vm == 1 ]]; then
     signal_cut
     wait_cut

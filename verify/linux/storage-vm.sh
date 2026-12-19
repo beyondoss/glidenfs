@@ -2,6 +2,11 @@
 # Sourced by persistent.sh. Only a crash replay reuses the original disk.
 # shellcheck disable=SC2154
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Only the first cache VM is ever held. A stopped QEMU cannot handle TERM.
+owned_cache_vm() {
+    [[ $phase == first && $vm =~ ^[0-9]+$ && /proc/$vm/exe -ef /usr/bin/qemu-system-x86_64 ]] &&
+        grep -Eq "^PPid:[[:space:]]+$guest_pid$" "/proc/$vm/status"
+}
 stop_fixture() {
     if [[ -n ${mount_pid:-} ]]; then
         kill -TERM "$mount_pid" 2>/dev/null || true
@@ -51,7 +56,7 @@ start_storage() {
     check_disk
     nbd_port=$(shuf -i 24000-29999 -n1)
     coproc CACHE {
-        exec env -i PATH="$PATH" GLIDENFS_TEST_TOKEN="$token" bash "$source_dir/cache-guest.sh" \
+        exec env -i PATH="$PATH" GLIDENFS_TEST_TOKEN="$token" setpriv --pdeathsig TERM bash "$source_dir/cache-guest.sh" \
             "$glide" "$disk" "${endpoint##*:}" "$nbd_port" "$phase" "${GLIDENFS_STALE_WAL_PID:-0}"
     }
     guest_pid=$CACHE_PID
@@ -71,7 +76,7 @@ start_storage() {
         if [[ $phase == first ]]; then mkdir first/state; fi
         socket=$tmp/first/state/nbd
         [[ ! -e $socket ]]
-        systemd-socket-activate --listen="$socket" --accept --inetd \
+        setpriv --pdeathsig TERM systemd-socket-activate --listen="$socket" --accept --inetd \
             /usr/bin/nc -N -n 127.0.0.1 "$nbd_port" 2>"$phase/forwarder.log" &
         client=$!
         for _ in {1..100}; do
@@ -163,6 +168,32 @@ check_link() {
     [[ $(grep -c 'NBD client connected' first/glide.log) == 3 ]]
     ss -H -ntp "src 127.0.0.1 sport = :$nbd_port" | grep -q "pid=$vm,"
     grep -Eq "^PPid:[[:space:]]+$guest_pid$" "/proc/$vm/status"
+}
+hold_storage() {
+    check_link
+    owned_cache_vm
+    kill -STOP "$vm"
+    for _ in {1..100}; do
+        if grep -Eq '^State:[[:space:]]+T ' "/proc/$vm/status"; then
+            echo HELD
+            return
+        fi
+        sleep 0.01
+    done
+    return 1
+}
+resume_storage() {
+    owned_cache_vm
+    grep -Eq '^State:[[:space:]]+T ' "/proc/$vm/status"
+    kill -CONT "$vm"
+    for _ in {1..100}; do
+        if grep -Eq '^State:[[:space:]]+[RSD] ' "/proc/$vm/status"; then
+            echo RESUMED
+            return
+        fi
+        sleep 0.01
+    done
+    return 1
 }
 signal_cut() {
     [[ /proc/$vm/exe -ef /usr/bin/qemu-system-x86_64 ]]

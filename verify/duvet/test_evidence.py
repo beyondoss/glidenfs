@@ -186,6 +186,24 @@ class Evidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed"):
                     ev.recheck(self.root, self.run, kind)
 
+    def test_range_profile_requires_both_held_retries(self):
+        name = "0123456789abcdef"
+        (self.root / "target/verification" / name).mkdir(parents=True)
+        (self.run / "ranges.json").write_text("{}")
+        trials = {peer + "-" + cut: {} for peer in ("linux", "candidate")
+                  for cut in ("RangeCommit", "EofCommit")}
+        old = {"glidefs": "fixture", "trials": trials, "controls": list(range(9))}
+        with patch.object(ev, "recheck", return_value=old):
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
+            old["controls"] = list(range(15))
+            trials["linux-BlockedCommit"] = {"delays": 1}
+            trials["candidate-BlockedCommit"] = {"delays": 0}
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
+            trials["candidate-BlockedCommit"]["delays"] = 1
+            self.assertIn("whole-file", ev.range_summary(self.root, self.run, {"range_trial": name}))
+
     def test_range_storage_requires_complete_live_record(self):
         self.assertIn("unrecorded", ev.range_summary(self.root, self.run, {}))
         data = {"range_trial": "0123456789abcdef"}

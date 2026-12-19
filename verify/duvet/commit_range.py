@@ -1,4 +1,4 @@
-"""Independent read-only check of the four persistent range-commit cuts."""
+"""Independent read-only check of the persistent range and blocked COMMIT cuts."""
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ from commit_wire import checked, decode, pairs, require, words
 SIZE, BLOCK = 1 << 20, 4096
 OFFSET = SIZE + 37
 ITEM = b"x" * 31
-CUTS = {"RangeCommit": BLOCK, "EofCommit": 0}
+CUTS = {"RangeCommit": BLOCK, "EofCommit": 0, "BlockedCommit": 0}
 PEERS = ("linux", "candidate")
 
 
@@ -21,8 +21,15 @@ def digest(path):
         return file_digest(f, "sha256").hexdigest()
 
 
-def wire(stream, candidate, nonce, count):
-    require(len(stream) == 8, "RPC roster")
+def wire(stream, candidate, nonce, count, original=None):
+    held = original is not None
+    require(len(stream) >= 9 if held else len(stream) == 8, "RPC roster")
+    if held:
+        require(original == words(0) + stream[-1][0][4:]
+                and all(call[4:] == original[4:] for call, _ in stream[7:-1]), "retry identity")
+        for call, reply in stream[7:-1]:
+            require(reply == call[:4] + words(1, 0, 0, 0, 0, 10008, 0, 1, 53, 10008),
+                    "SEQUENCE DELAY")
     for xid, (call, _) in enumerate(stream, 1):
         require(call[:4] == words(xid) and call[32:60] == words(0, 5) + b"bench\0\0\0"
                 + words(1000, 1000, 0), "RPC identity")
@@ -80,9 +87,12 @@ def wire(stream, candidate, nonce, count):
             and (write.stateid.seqid, write.stateid.other) == (state.seqid, state.other)
             and write.stable == done.committed == 0 and done.count == BLOCK
             and write.data == nonce.to_bytes(8, "big") + b"Z" * (BLOCK - 8), "UNSTABLE WRITE")
-    args, res = call(6, 22, 5, 10)
+    args, res = checked(stream[-1], [53, 22, 5, 10], sid, 6, candidate, flags)
+    seq = res[0].opsequence.sr_resok4
+    require(args[0].opsequence.sa_highest_slotid == seq.sr_highest_slotid
+            == seq.sr_target_highest_slotid == 0, "COMMIT slot limits")
     commit = args[2].opcommit
-    require(args[1].opputfh.object == handle and (commit.offset, commit.count) == (OFFSET, count),
+    require(args[1].opputfh.object == handle and (commit.offset, commit.count) == (0 if held else OFFSET, count),
             "COMMIT range")
     require(res[2].opcommit.resok4.writeverf == done.writeverf, "COMMIT verifier")
     require(res[3].opgetfh.resok4.object == handle, "COMMIT GETFH")
@@ -120,7 +130,35 @@ def disk(store, payload):
     return inode, hashes
 
 
-def trial(directory, candidate, nonce, count, server, glide):
+def reconnect(ports):
+    match = re.fullmatch(r"([1-9]\d{0,4}) ([1-9]\d{0,4})\n", ports)
+    require(match and match[1] != match[2] and max(map(int, match.groups())) <= 65535, "TCP ports")
+    return list(map(int, match.groups()))
+
+
+def sync_trace(trace, candidate, inode, held):
+    actor = "glidenfs" if candidate else "nfsd"
+    sync = re.findall(r"^EXT4_SYNC (dev \d+,\d+) ino (\d+) +enter 1 exit 1 failed 0 intact 1$",
+                      trace, re.M)
+    require(len(sync) == 1 and sync[0][1] == inode, "ext4 sync")
+    key = f"{sync[0][0]} ino {inode}"
+    events = re.findall(rf"^ *({actor}-\d+) .*? (\d+\.\d{{6}}:) ext4_sync_file_(enter|exit): "
+                        rf"{key} (.+)$", trace, re.M)
+    require(len(events) == 2 and events[0][0] == events[1][0] and events[0][2] == "enter"
+            and re.fullmatch(r"parent \d+ datasync 0 *", events[0][3])
+            and events[1][2:] == ("exit", "ret 0"), "ext4 trace")
+    entry = f"HELD_ENTRY {events[0][0]} {events[0][1]} {key}"
+    snapshots = [line.rstrip() for line in trace.splitlines() if line.startswith("HELD_ENTRY")]
+    require(snapshots == ([entry, entry] if held else []), "held sync snapshots")
+
+
+def trial(directory, candidate, nonce, cut, server, glide):
+    held = cut == "BlockedCommit"
+    count = CUTS[cut]
+    extra = ("ports", "original.rpc")
+    require(all((directory / name).exists() == held for name in extra), "reconnect artifacts")
+    ports = reconnect((directory / "ports").read_text()) if held else []
+    original = (directory / "original.rpc").read_bytes() if held else None
     log = (directory / "manifest").read_text().splitlines()
     first = re.fullmatch(r"store=(.+) owner=(\d+)", log[0])
     require(first and int(first[2]) == nonce, "peer nonce")
@@ -128,7 +166,7 @@ def trial(directory, candidate, nonce, count, server, glide):
     require(store.parent == directory.parents[2] and re.fullmatch(r"persistent\.\w{8}", store.name),
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload, verifier, flags = wire(stream, candidate, nonce, count)
+    payload, verifier, flags = wire(stream, candidate, nonce, count, original)
     inode, hashes = disk(store, payload)
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
@@ -137,43 +175,54 @@ def trial(directory, candidate, nonce, count, server, glide):
         *[f"{n} expected={hashes[n]} actual={hashes[n]}" for n in ("data", "item")]],
         "trial manifest")
     storage = (directory / "stdout").read_text().splitlines()
+    phases = ["ARMED", "HELD", "RESUMED", "Storage QEMU exited 137 after SIGKILL",
+              "DEAD", "replay READY", "replay STOPPED"]
     require(storage[0] == f"Evidence {store} (minio nfs)" and storage[1].startswith(glide + "  ")
-            and [s for s in storage if s in ("ARMED", "DEAD", "Storage QEMU exited 137 after SIGKILL",
-                                              "replay READY", "replay STOPPED")] ==
-            ["ARMED", "Storage QEMU exited 137 after SIGKILL", "DEAD", "replay READY", "replay STOPPED"]
+            and [s for s in storage if s in phases] == (phases if held else phases[:1] + phases[3:])
             and f"{hashes['replay/read.img']}  replay/read.img" in storage, "storage cut")
-    require((directory / "vm/stdout").read_text().splitlines() == ["READY", seed, "OBSERVED SYNC"],
-            "guest observations")
+    expected = ["READY", seed] + ["OBSERVED HELD"] * (2 if held else 0) + ["OBSERVED SYNC"]
+    require((directory / "vm/stdout").read_text().splitlines() == expected, "guest observations")
     trace = (directory / "vm/stderr").read_text()
     require(re.findall(r"^([a-f0-9]{64})  .*/root/bin/glidenfs$", trace, re.M)
             == ([server] if candidate else []), "guest server")
-    sync = re.findall(r"^EXT4_SYNC (dev \d+,\d+) ino (\d+) +enter 1 exit 1 failed 0 intact 1$",
-                      trace, re.M)
-    require(len(sync) == 1 and sync[0][1] == inode, "ext4 sync")
-    actor = "glidenfs" if candidate else "nfsd"
-    events = re.findall(rf"^ *({actor}-\d+) .*ext4_sync_file_(enter|exit): "
-                        rf"{sync[0][0]} ino {inode} (.+)$", trace, re.M)
-    require(len(events) == 2 and events[0][0] == events[1][0] and events[0][1] == "enter"
-            and re.fullmatch(r"parent \d+ datasync 0 *", events[0][2])
-            and events[1][1:] == ("exit", "ret 0"), "ext4 trace")
-    return {"owner": nonce, "offset": OFFSET, "count": count, "writeverf": verifier, "flags": flags,
+    sync_trace(trace, candidate, inode, held)
+    files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
+    return {"owner": nonce, "offset": 0 if held else OFFSET, "count": count, "writeverf": verifier, "flags": flags,
             "validated_to_cut_request_ns": int(delay[1]), "store": store.name, "disk": hashes,
-            "captures": {name: digest(directory / name) for name in
-                         ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr")}}
+            "inode": inode, "delays": len(stream) - 8, "ports": ports,
+            "captures": {name: digest(directory / name) for name in files}}
+
+
+def reject(reason, function, *args):
+    try:
+        function(*args)
+    except ValueError as error:
+        require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+        return reason
+    raise ValueError(f"accepted mutation: {reason}")
+
+
+def held_controls(directory, nonce, inode):
+    stream = list(pairs((directory / "rpc.wire").read_bytes()))
+    original = (directory / "original.rpc").read_bytes()
+    yield reject("RPC roster", wire, stream[:7] + stream[-1:], True, nonce, 0, original)
+    yield reject("retry identity", wire, stream, True, nonce, 0, original[:-1])
+    call, reply = stream[7]
+    changed = stream.copy()
+    changed[7] = (call, call[:4] + words(1, 0, 0, 0, 0, 10063, 0, 1, 53, 10063))
+    yield reject("SEQUENCE DELAY", wire, changed, True, nonce, 0, original)
+    changed[7] = (call[:-8] + words(1, 10), reply)
+    yield reject("retry identity", wire, changed, True, nonce, 0, original)
+    yield reject("TCP ports", reconnect, "3210 3210\n")
+    trace = (directory / "vm/stderr").read_text()
+    yield reject("held sync snapshots", sync_trace, trace.replace("HELD_ENTRY", "HELD", 1),
+                 True, inode, True)
 
 
 def controls(directory, nonce, store):
     # Mutations stay in memory. A rejection at an unrelated check is a failure.
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     payload = wire(stream, True, nonce, BLOCK)[0]
-
-    def reject(reason, function, *args):
-        try:
-            function(*args)
-        except ValueError as error:
-            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
-            return reason
-        raise ValueError(f"accepted mutation: {reason}")
 
     yield reject("RPC roster", wire, stream + [stream[-1]], True, nonce, BLOCK)
     for reason, pair, side, byte in (
@@ -212,17 +261,19 @@ def check(build, root):
         f"{peer}-{cut} PASS storage=PASS operations=PASS" for cut in CUTS for peer in PEERS],
         "incomplete storage verdict")
     results = {}
-    for cut, count in CUTS.items():
+    for cut in CUTS:
         first = (root / f"linux-{cut}/manifest").read_text().splitlines()[0]
         nonce = int(first.rsplit("owner=", 1)[-1])
         for peer in PEERS:
             name = f"{peer}-{cut}"
-            results[name] = trial(root / name, peer == "candidate", nonce, count, *identity.groups())
-    require(len({r["store"] for r in results.values()}) == 4
-            and len({r["disk"]["replay/read.img"] for r in results.values()}) == 4, "reused volume")
+            results[name] = trial(root / name, peer == "candidate", nonce, cut, *identity.groups())
+    require(len({r["store"] for r in results.values()}) == len(results)
+            and len({r["disk"]["replay/read.img"] for r in results.values()}) == len(results), "reused volume")
     control = results["candidate-RangeCommit"]
     rejected = list(controls(root / "candidate-RangeCommit", control["owner"],
                              root.parents[1] / control["store"]))
+    held = results["candidate-BlockedCommit"]
+    rejected.extend(held_controls(root / "candidate-BlockedCommit", held["owner"], held["inode"]))
     return {"controls": rejected, "build": files, "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 
 

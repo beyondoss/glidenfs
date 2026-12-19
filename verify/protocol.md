@@ -12,14 +12,15 @@ are source rows. Several can describe one rule, and one can describe many.
 **Resume here.** [COMMIT](#commit-obligations) has four paired source
 blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[four storage cuts](linux/persistent.md#commit-range-recovery).
+[six storage cuts](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
 The [reconnect case](methodology.md#commit-after-disconnect) covers
-an unread reply after a visible effect. Next, hold the original sync in
-progress for the retry and count actual data-file syncs on both peers.
-Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
+an unread reply after a visible effect. The [blocked case](methodology.md#commit-during-a-sync)
+requires two observations of the same pending sync. Next, attach the
+three-instance verifier test and check overlapping writes with a byte
+oracle. Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
 remain open.
@@ -695,20 +696,27 @@ and [wire observations](results.md#commit-wire-profile-at-f61f130) with the sepa
 | 21576–79 | Server. Support range flush as above. Client buffer reclamation explains its use. |
 | 21581–90 | Server. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
 | 21592–21605 | Mixed. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |
-| 21607–14 | Client. Keep unstable buffers dirty until COMMIT or a sufficiently stable rewrite. The server cannot retain client memory. |
-| 21616–29 | Client. Resend after verifier change. Single and multiple buffer strategies and repeated-change fallback concern the client's pending data. Observe Linux recovery. |
+| 21607–14 | Client. Retain dirty buffers after an UNSTABLE4 result until a successful COMMIT with the expected verifier or a rewrite returning DATA_SYNC4 or FILE_SYNC4. |
+| 21616–29 | Client. A verifier change on WRITE or COMMIT calls for resending all uncommitted buffers. Use FILE_SYNC4 for a single buffer or repeated mismatches. Multiple buffers can use UNSTABLE4 followed by COMMIT. |
 | 21631–33 | Client. The same guidance applies to page and buffer caches. Neither is controlled by this server. |
 
-[§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
-byte 1270984 also requires stability within an instance and uniqueness
-across instances. Check both separately. A fenced export must never
-acknowledge fresh data under a verifier that could hide loss.
+**Server verifier.** [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
+lines 24964–73 (byte 1270984) require one verifier within an instance
+and uniqueness across instances. Check both separately. A fenced export
+must never acknowledge fresh data under a verifier that could hide loss.
 
-Byte 1271128 in [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
-assigns recovery of unstable writes after a changed verifier to the **client**.
-Use the Linux resend as a witness. The server's verifier obligations above
-remain open. Review the stability matrix separately, including DATA_SYNC4,
-and keep pNFS routing conditional on the negotiated role.
+**Client recovery.** Byte 1271128 and lines 25019–30 assign recovery of
+old-verifier UNSTABLE4 results to the client. Observe the Linux resend.
+For an UNSTABLE4 request returning DATA_SYNC4 or UNSTABLE4, expect a
+later COMMIT for outstanding data or metadata unless the client fails
+(24975–81). A DATA_SYNC4 result lets the client release the data buffer
+even if metadata remains outstanding.
+
+**Client ordering.** Without an OPEN delegation, stabilize modified data
+before CLOSE on a file opened for writing (§10.3.1, 9657–59, 9690–99).
+Before releasing a WRITE_LT lock, stabilize the modified bytes in that
+range using synchronous writes or WRITE followed by COMMIT (§10.3.2,
+9733–38, 9752–57).
 
 The [independent decoder](duvet/commit_wire.py) binds each special
 file to its CREATE reply and checks GETATTR(type) in the same compound
@@ -739,11 +747,41 @@ and generates the six [allowed pairs](fixtures/write-stability.in) from
 Test the Rust verifier on all nine pairs. Exercise each request level on
 both peers with zero bytes beyond EOF and one byte at offset zero.
 Check unchanged attributes for the former and read back the latter.
-Follow the same write verifier into COMMIT. A stronger reply is allowed.
-The permit fallback is a separate Rust test. These tests cannot establish
-the durability of a returned level. Still check recovery for each promise,
-short writes and overlapping ranges. Keep [reported erratum 6308](https://www.rfc-editor.org/errata/eid6308)
+Follow the same write verifier into COMMIT. The permit fallback has a
+separate Rust test. These checks cannot establish durability.
+
+**Server durability.** Test recovery before any later COMMIT, including
+overlapping writes and stronger replies (24911–28, 24942–57). Keep
+[reported erratum 6308](https://www.rfc-editor.org/errata/eid6308)
 separate from verified corrections.
+
+| WRITE result | Required by the time the server replies |
+| --- | --- |
+| FILE_SYNC4 | Written data and all filesystem metadata are stable. |
+| DATA_SYNC4 | Written data and enough metadata to retrieve it are stable. |
+| UNSTABLE4 | No deadline for eventual flush. The server cannot discard data without changing the verifier. |
+
+A server that commits every WRITE to stable storage should report
+FILE_SYNC4 (25035–42). Stable storage must survive repeated power failures,
+hardware failures and repeated software crashes and restarts. Failure of
+the storage module itself is excluded (25008–17). The [range cuts](linux/persistent.md#commit-range-recovery)
+retain the cache disk and MinIO.
+
+**Further WRITE checks.** Check permissions even for zero bytes and
+require count zero on success. Check that unchanged contents, including
+zero-length writes, normally preserve change and time_modify. After a
+partial write the server should report the actual count and the client
+sends the remainder (24901–09, 24937–40, 24995–25006). Follow successful
+WRITE with GETFH. Its handle rule at 24991 is separate from COMMIT at 21561.
+
+Validate OPEN and LOCK stateids. Anonymous writes must respect share
+denials and applicable locks, including with an all-ones stateid
+(24930–35, 24983–89). With mandatory locking, another owner's conflicting
+lock requires LOCKED. The client checks for its own conflicting read lock.
+If present, report the error to the application. Otherwise, try LOCK before
+retrying WRITE and LOCKU after success (25053–76). If another client has
+a delegation, recall it and wait for return or revocation even for a
+special stateid (25078–87).
 
 #### COMMIT permissions
 
@@ -775,10 +813,11 @@ Restore permissions before the fresh successful COMMIT and readback.
 
 These same-connection duplicates exercise cached responses. [§2.10.6.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.2)
 requires the requester to wait for a disconnect before retrying.
-The [separate reconnect case](methodology.md#commit-after-disconnect)
-uses the same session after a second client has observed success.
-Retries during a blocked sync and after a permission change on another
-connection remain open.
+In the [separate reconnect case](methodology.md#commit-after-disconnect),
+a second client observes the RENAME following COMMIT. The requester
+disconnects without reading the reply and retries on the same session.
+The [blocked sync](methodology.md#commit-during-a-sync) is separate.
+Reconnect after a permission change remains open.
 
 The [decoder](duvet/commit_wire.py) checks both histories against the guest
 observations, owner and file IDs, status arms, payloads, stateids and
@@ -809,40 +848,75 @@ an exact flag mask from the fixture to sessions with other conditions.
 
 #### COMMIT error review
 
-[§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
-lists 19 permitted errors. A permitted result alone does not require a
-server to generate it. Check the responsible operation and stop point.
-A failure at SEQUENCE or PUTFH cannot cover a COMMIT error arm.
+[Table 12](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+and [Table 14](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.4)
+allow 19 errors. Their conditions determine which can occur. Seven have
+direct observations at COMMIT. Check the successful prefix, failing opcode,
+empty error arm and absence of later results. A SEQUENCE or PUTFH failure
+leaves COMMIT unexecuted.
 
-| Group | Statuses and remaining work |
+| Direct result | Where observed and remaining scope |
 | --- | --- |
-| Target | NOFILEHANDLE, ISDIR, SYMLINK and WRONG_TYPE have paired checks. Check ACCESS after WRITE, including a new call when the first flush has completed. |
-| Handle lifetime | Compare STALE and FHEXPIRED against the advertised FH4_VOLATILE_ANY. Check before and after unlink and restart. MOVED depends on an absent or relocated filesystem. Verify the fixture's location behavior. |
-| Decode and session | The paired BADXDR check exercises the operation arm. Check OP_NOT_IN_SESSION, DEADSESSION and RETRY_UNCACHED_REP with the right failing opcode, sequence ID and replay behavior. |
-| Negotiated limits | Exercise REQ_TOO_BIG, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE and TOO_MANY_OPS. Check the budget before the sync. |
-| Server and storage | Check DELAY, SERVERFAULT and IO. The COMMIT-specific storage mapping is proved below. Pair the remaining faults and check the fence and neighboring exports on the same build. |
+| NOFILEHANDLE (10020) | COMMIT immediately after SEQUENCE, without a current handle. |
+| ISDIR (21) | COMMIT after PUTFH of a directory or PUTROOTFH. |
+| SYMLINK (10029) | COMMIT after GETATTR confirms a symlink. |
+| WRONG_TYPE (10083) | COMMIT after GETATTR confirms a FIFO or socket. More specific type errors take precedence. |
+| BADXDR (10036) | COMMIT ends after 0, 4 or 8 argument bytes. Both peers return the operation error. A pre-parser may reject the RPC (§15.1.1.1). |
+| ACCESS (13) | [COMMIT after PUTFH](#commit-permissions) on clean and previously written files. Check reconnect across revocation and distinct principals. |
+| IO (5) | [Delayed writeback](results.md#linux-clients-and-delayed-writeback) failed at COMMIT on GlideNFS, including a duplicate and a fresh call. Check independent decoding, fencing and neighboring exports together on the same build. |
+
+The [wire decoder](duvet/commit_wire.py) checks the first six results.
+The following cases remain open or depend on negotiated features.
+
+| Other permitted error | Failing operation and remaining check |
+| --- | --- |
+| OP_NOT_IN_SESSION (10071) | Put COMMIT first. Require this error at COMMIT before any handle check (§18.46.3). |
+| RETRY_UNCACHED_REP (10068) | Send SEQUENCE (cachethis false), COMMIT. Disconnect before reading NOFILEHANDLE and retry. If uncached, check operation two (COMMIT here, PUTFH in the usual case). Servers may cache anyway (§2.10.6.1.3). |
+| DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
+| REQ_TOO_BIG (10065) | GlideNFS checks request size at SEQUENCE. Verify the slot stays unchanged. A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
+| TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
+| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. Test exact fit and overflow at COMMIT before sync (§2.10.6.4). |
+| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. Verify no sync and replay of the successful prefix and error (§2.10.6.4). |
+| STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. Test known removal after a handle was set, recording whether COMMIT sees it. |
+| FHEXPIRED (10014) | With FH4_VOLATILE_ANY, check expiry for a surviving object after restart (§4.2.3). Distinguish rejection at PUTFH from expiry at COMMIT. |
+| MOVED (10019) | Conditional on a filesystem absent or inaccessible at this address. If COMMIT returns MOVED, check required fs_locations support (§11.3). |
+| DELAY (10008) | Induce transient resource exhaustion at COMMIT reopen. Retry with a different slot or sequence. DELAY at SEQUENCE instead retains both (§15.1.1.3). |
+| SERVERFAULT (10006) | Exercise an unmapped storage status at COMMIT before fencing and check recovery on a fresh call. |
 
 [RFC 8178 §8.2](https://www.rfc-editor.org/rfc/rfc8178.html#section-8.2)
-byte 46516 applies to every operation. This check covers the storage
-part of COMMIT only. Keep the broader rule open. The audit compares
-tables 12 and 14, resolves the names against RFC 5662 and regenerates
+byte 46516 requires errors valid for the operation and minor version in use.
+The audit resolves both tables against RFC 5662 and regenerates
 [the 19 statuses](fixtures/commit-errors.in). The
-[finite test](../crates/kernels/tests/commit.rs) checks the output of the
-[production mapping](../crates/kernels/src/commit.rs) against that set.
-Verus checks all 32-bit input codes. A fenced export reports IO. Other
-mapped storage errors retain their meaning, including transient DELAY.
-An unmapped failure becomes SERVERFAULT. Decoding, budget and missing
-filehandle failures bypass this mapping. The proof assumes the caller
-observes the right fence state. It does not model kernel writeback,
-fence publication, or whether a particular error should occur.
+[finite test](../crates/kernels/tests/commit.rs) checks the
+[COMMIT storage mapping](../crates/kernels/src/commit.rs) against that set.
+Verus covers all 32-bit input statuses. A fenced export returns IO.
+Otherwise the mapping preserves eight storage statuses, converts PERM to
+ACCESS and maps remaining statuses to SERVERFAULT. The earlier
+[OS error conversion](../crates/glidenfs/src/volume.rs) defaults to IO.
+Decoding, budget and missing handle errors bypass the storage mapping.
+The proof assumes the correct fence state. Kernel writeback, fence
+publication and the choice of error for each condition remain open.
 
-The [independent decode](duvet/commit_wire.py) checks both clients'
-EXCHANGE_ID results. The candidate must advertise USE_NON_PNFS and
-the Linux fixture USE_PNFS_MDS. The latter is a fixture check only.
-[§13.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-13.7)
-file-layout routing and cross-data-server verifier agreement are conditional
-on file layouts. Neither client acquired a layout for these writes.
-Do not infer unsupported-feature refusal coverage from these COMMITs.
+#### Conditional COMMIT behavior
+
+The [independent decoder](duvet/commit_wire.py) checks USE_NON_PNFS for
+GlideNFS and USE_PNFS_MDS for this Linux fixture. Neither client acquired
+a layout. These calls establish no layout or feature-refusal coverage.
+
+* **Client routing.** With a file layout, send COMMIT for data-server
+  writes to the corresponding data server when NFL4_UFLG_COMMIT_THRU_MDS
+  is false and to the metadata server when true. Check dense-layout offsets
+  and compare the metadata server's verifier with every WRITE verifier
+  (§13.7, 16963–17025).
+* **Server duties.** With that flag true, all data servers for the layout
+  and the metadata server must agree on the verifier and coordinate changes
+  on possible loss (16993–17005). For writes through the metadata server,
+  ensure stable data and storage-device visibility on synchronous WRITE
+  or COMMIT. If that cannot be guaranteed, recall layouts before replying
+  to WRITE (§12.5.7, 15663–79).
+* **Filesystem transitions.** Clients treat verifiers from different
+  write-verifier classes as unequal even when the bytes match
+  (§11.11.6, 12180–92).
 
 ## Partial restart recovery
 

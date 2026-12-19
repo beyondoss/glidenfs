@@ -181,6 +181,7 @@ elif [[ $fault == 1 ]]; then
 elif [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then
     trap 'echo sqlite-raw >&"$input"' USR2
 elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
+    trap 'echo trace-held >&"$input"' URG
     trap 'echo trace-commit >&"$input"' USR2
 elif [[ -x $root/bin/strace ]]; then
     trap 'echo trace-moves >&"$input"' USR2
