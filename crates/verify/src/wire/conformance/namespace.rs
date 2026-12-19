@@ -248,6 +248,7 @@ impl Trace<'_> {
             res.expect("empty symlink attrset", 0)?;
         }
         let link = self.handle(res, None)?;
+        self.link_times(&link, item)?;
         self.namespace_error(Some(&link), &[16], None, 10029)?;
         let parent_error = match peer {
             Peer::Linux => 10029,

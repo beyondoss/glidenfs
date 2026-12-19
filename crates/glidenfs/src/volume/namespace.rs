@@ -30,6 +30,35 @@ pub(super) struct Attributes {
     pub bits: u128,
     owner: Option<u32>,
     group: Option<u32>,
+    times: Option<fs::Timestamps>,
+}
+
+const SET_TIMES: u128 = (1 << 48) | (1 << 54);
+const OMIT: fs::Timespec = fs::Timespec {
+    tv_sec: 0,
+    tv_nsec: fs::UTIME_OMIT,
+};
+
+// RFC 8881 §§3.3.1–3.3.3. Only the server may supply utimensat sentinels.
+fn set_time(x: &mut Input<'_>) -> Result<fs::Timespec> {
+    match x.word()? {
+        0 => Ok(fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: fs::UTIME_NOW,
+        }),
+        1 => {
+            let tv_sec = i64::from_be_bytes(x.fixed()?);
+            let nanos = x.word()?;
+            if nanos >= 1_000_000_000 {
+                return Err(INVAL);
+            }
+            Ok(fs::Timespec {
+                tv_sec,
+                tv_nsec: i64::from(nanos),
+            })
+        }
+        _ => Err(BAD_XDR),
+    }
 }
 
 // RFC 8881 §5.9. Use canonical decimal and exclude the POSIX
@@ -91,8 +120,8 @@ impl Attributes {
 
     pub(super) fn for_create(x: &mut Input<'_>) -> Result<Self> {
         let bits = attrs::mask(x)?;
-        // RFC 8881 §6.2.5 restricts mode_set_masked to SETATTR.
-        if bits & (1 << 74) != 0 {
+        // RFC 8881 §§5.8.2.38, 5.8.2.44 and 6.2.5 restrict these to SETATTR.
+        if bits & ((1 << 74) | SET_TIMES) != 0 {
             return Err(INVAL);
         }
         Self::parse(bits, x)
@@ -146,6 +175,17 @@ impl Attributes {
                 }
                 36 => result.owner = Some(local_id(a.opaque(usize::MAX)?)?),
                 37 => result.group = Some(local_id(a.opaque(usize::MAX)?)?),
+                48 | 54 => {
+                    let times = result.times.get_or_insert(fs::Timestamps {
+                        last_access: OMIT,
+                        last_modification: OMIT,
+                    });
+                    if bit == 48 {
+                        times.last_access = set_time(&mut a)?;
+                    } else {
+                        times.last_modification = set_time(&mut a)?;
+                    }
+                }
                 74 => {
                     // Validate both words even where the mask selects no bits.
                     let value = a.word()?;
@@ -186,60 +226,84 @@ impl Files<'_> {
         let _guard = lock(&node.namespace)?;
         a.check_ownership(&node.file)?;
         let mut applied = 0;
-        let result = (|| -> Result<()> {
-            let mode_fd = if let Some(mode) = a.mode {
-                match node.kind {
-                    fs::FileType::Directory => {
+        let metadata_fd = if a.mode.is_some() || a.times.is_some() {
+            match node.kind {
+                fs::FileType::Directory => {
+                    if let Some(mode) = a.mode {
                         check_directory_mode(mode)?;
-                        Some(node.directory()?)
                     }
-                    fs::FileType::RegularFile => match reopen(&node, 1) {
-                        Ok(file) => Some(file),
-                        // An owner can restore permissions even after chmod 000.
-                        Err(Status(13)) => None,
-                        Err(e) => return Err(e),
-                    },
-                    fs::FileType::Fifo | fs::FileType::Socket => None,
-                    fs::FileType::Symlink => return Err(Status(10032)),
-                    _ => return Err(WRONG_TYPE),
+                    Some(node.directory()?)
                 }
-            } else {
-                None
-            };
-            let data_fd = a.size.map(|_| self.fd(&mut state, 2)).transpose()?;
-            let _barrier = node.barrier(&self.volume.writeback)?;
+                fs::FileType::RegularFile => match reopen(&node, 1) {
+                    Ok(file) => Some(file),
+                    // An owner can restore permissions even after chmod 000.
+                    Err(Status(13)) => None,
+                    Err(e) => return Err(e),
+                },
+                fs::FileType::Symlink if a.mode.is_some() => return Err(Status(10032)),
+                fs::FileType::Fifo | fs::FileType::Socket | fs::FileType::Symlink => None,
+                fs::FileType::BlockDevice | fs::FileType::CharacterDevice if a.mode.is_none() => {
+                    None
+                }
+                _ => return Err(WRONG_TYPE),
+            }
+        } else {
+            None
+        };
+        let data_fd = a.size.map(|_| self.fd(&mut state, 2)).transpose()?;
+        let _barrier = node.barrier(&self.volume.writeback)?;
+        let mutation = (|| -> Result<()> {
             if let (Some(len), Some(fd)) = (a.size, &data_fd) {
                 node.modify(|| fd.set_len(len))?;
                 applied |= 1 << 4;
             }
             if let Some(mode) = a.mode {
                 let mode = Mode::from_bits_truncate(mode);
-                node.modify(|| match &mode_fd {
+                node.modify(|| match &metadata_fd {
                     Some(fd) => fs::fchmod(fd, mode).map_err(Into::into),
                     None => chmod_pinned(&node.file, mode),
                 })?;
                 applied |= 1 << 33;
-                if let Some(fd) = mode_fd.as_ref().or(data_fd.as_deref()) {
-                    self.volume.writeback.sync(fd)?;
-                } else if node.kind == fs::FileType::RegularFile
-                    && let Ok(fd) = reopen(&node, if mode.bits() & 0o400 != 0 { 1 } else { 2 })
-                {
-                    // Restoring access from mode 000 allows a file-local sync.
-                    self.volume.writeback.sync(&fd)?;
-                } else {
-                    // O_PATH has no fsync. The export cannot cross mounts.
-                    self.volume
-                        .writeback
-                        .sync_filesystem(&self.volume.root.file)?;
-                }
-            } else if let Some(fd) = data_fd {
-                self.volume.writeback.sync(&fd)?;
             }
-            applied = a.bits;
+            if let Some(times) = &a.times {
+                // Truncation changes mtime, so apply explicit times last.
+                // The pinned O_PATH descriptor also names the symlink itself.
+                node.modify(|| {
+                    fs::utimensat(
+                        &node.file,
+                        c"",
+                        times,
+                        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                    )
+                    .map_err(Into::into)
+                })?;
+                applied |= a.bits & SET_TIMES;
+            }
             Ok(())
         })();
-        attrs::bitmap(out, applied)?;
-        result
+        attrs::bitmap(out, if mutation.is_ok() { a.bits } else { applied })?;
+        // Sync any successful prefix even if a subsequent attribute failed.
+        if applied != 0 {
+            let access = if a.mode.is_some_and(|m| m & 0o400 != 0) {
+                1
+            } else {
+                2
+            };
+            if let Some(fd) = metadata_fd.as_ref().or(data_fd.as_deref()) {
+                self.volume.writeback.sync(fd)?;
+            } else if node.kind == fs::FileType::RegularFile
+                && let Ok(fd) = reopen(&node, access)
+            {
+                // Restoring access from mode 000 allows a file-local sync.
+                self.volume.writeback.sync(&fd)?;
+            } else {
+                // O_PATH has no fsync. The export cannot cross mounts.
+                self.volume
+                    .writeback
+                    .sync_filesystem(&self.volume.root.file)?;
+            }
+        }
+        mutation
     }
     pub(super) fn create(
         &mut self,
@@ -525,6 +589,43 @@ mod tests {
         for bit in 12..32 {
             assert_eq!(parse(0o1700 | (1 << bit)), Err(INVAL));
         }
+    }
+
+    #[test]
+    fn settime_requires_valid_client_nanoseconds_and_setattr() -> Result<()> {
+        for bit in [16, 22] {
+            let mut args = Output::default();
+            args.words(&[2, 0, 1 << bit, 4, 0]);
+            assert_eq!(
+                Attributes::for_create(&mut Input(&args.0)).err(),
+                Some(INVAL)
+            );
+            let times = Attributes::for_setattr(&mut Input(&args.0))?
+                .times
+                .ok_or(INVAL)?;
+            assert_eq!(
+                times.last_access.tv_nsec,
+                if bit == 16 {
+                    fs::UTIME_NOW
+                } else {
+                    fs::UTIME_OMIT
+                }
+            );
+            assert_eq!(
+                times.last_modification.tv_nsec,
+                if bit == 22 {
+                    fs::UTIME_NOW
+                } else {
+                    fs::UTIME_OMIT
+                }
+            );
+        }
+        for nanos in [1_000_000_000, 0x3fff_fffe, 0x3fff_ffff, u32::MAX] {
+            let mut args = Output::default();
+            args.words(&[1, 0, 0, nanos]);
+            assert_eq!(set_time(&mut Input(&args.0)).err(), Some(INVAL));
+        }
+        Ok(())
     }
 
     #[test]

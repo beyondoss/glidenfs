@@ -119,6 +119,13 @@ Each server supplies its own opaque values. The client binds later requests to t
 
 The mounted scenario runs twice with fresh fixtures. It covers exclusive creation, lock conflict and release across clients, replacement under lock, close and reopen visibility, an open descriptor across rename, hard link identity, symbolic link resolution, enumeration and removal. The two [cache settings](linux/README.md) distinguish forced lookups from ordinary cached behavior. The elapsed time is diagnostic.
 
+For [timestamps](protocol.md#setting-timestamps), B creates and syncs a
+file and A opens it before B calls `File::set_times`. This forces the
+server to deal with any conflicting write delegation first. B checks
+both timestamps, then A reopens and checks them to nanosecond precision
+before reading the contents. See the [run log](results.md) for an
+earlier observation with an outstanding Linux write delegation.
+
 ## UTF-8 tags and byte-preserving names
 
 Run the independent Rust probe on disposable KVM guests with a trusted candidate.

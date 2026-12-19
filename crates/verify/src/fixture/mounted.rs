@@ -26,7 +26,7 @@ pub(super) fn client(
     Service::start(&path, cmd, addr, "MOUNT READY")
 }
 
-const STEPS: [(&str, &str); 11] = [
+const STEPS: [(&str, &str); 15] = [
     ("A", "create"),
     ("B", "read-exclusive"),
     ("A", "hold-lock"),
@@ -36,6 +36,10 @@ const STEPS: [(&str, &str); 11] = [
     ("A", "reopen"),
     ("B", "links-rename"),
     ("A", "check-rename"),
+    ("B", "create-timed"),
+    ("A", "share-timed"),
+    ("B", "set-times"),
+    ("A", "check-times"),
     ("A", "unlink"),
     ("B", "cleanup"),
 ];

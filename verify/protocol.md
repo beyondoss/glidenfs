@@ -33,7 +33,7 @@ Both names must yield the same handle on these exports. Repeating LINK
 must fail with EXIST and leave the observed file metadata unchanged.
 Removing the alias must leave the original handle usable.
 
-GETATTR and READDIR request all 39 attributes advertised by this fixture
+GETATTR and READDIR request all 40 readable attributes advertised by this fixture
 before, during and after the second name exists. Check identity, link
 counts (1, 2, 1), [change](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.1.4)
 and timestamps. Compare the candidate's responses with the local backing
@@ -94,6 +94,30 @@ state through procfs and checks both inode numbers and the old path.
 The trace covers one controlled ordering. Other interleavings and changes
 of security policy remain unverified.
 
+## Setting timestamps
+
+The [wire test](../crates/verify/src/wire/conformance/times.rs) checks
+both [settime4 choices](https://www.rfc-editor.org/rfc/rfc8881.html#section-3.3.3).
+Require [cansettime](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.2.2)
+and both set-only attributes in supported_attrs. Use SETATTR for
+[access](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.2.38) and
+[modification](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.2.44)
+times. The two fields carry distinct values, including half a second
+before the epoch. Check the applied bitmap, GETATTR, VERIFY, NVERIFY,
+change and replay on a file, directory, symlink, FIFO and Unix socket.
+The symlink target must stay unchanged. Compare the regular file with
+its local inode when available. For single-field updates, check the
+omitted value. Both Linux fixtures use the same filesystem clock for
+server-supplied times and ctime. That equality is a fixture expectation.
+
+After a valid access time, supply an invalid modification time.
+Require INVAL for a billion nanoseconds and BADXDR for an unknown
+discriminant or a truncated client time. Both servers reject these
+requests before any mutation, including on replay. A fresh GETATTR
+must agree. The [implementation](../crates/glidenfs/src/volume/namespace.rs)
+rejects both setters on CREATE and OPEN. Filesystem-specific date limits,
+precision loss, alternate credentials and delegated writes remain open.
+
 ## Resizing files
 
 Run the [wire sequence](../crates/verify/src/wire/conformance/resize.rs)
@@ -101,7 +125,8 @@ with `glidenfs-verify conformance "$CANDIDATE"` and
 [live_ext4_operations](README.md). [SETATTR](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.30)
 uses a read/write OPEN stateid. The test shrinks a patterned block, extends
 through a block boundary, truncates to zero and extends again. Check the
-applied mode and size bitmap, current handle, bytes and EOF, fileid,
+applied mode, size and modification time bitmap, exact requested mtime
+after truncation, current handle, bytes and EOF, fileid,
 GETATTR and READDIR change, and local backing metadata and contents.
 Replay the cached compound. Repeat the old [VERIFY](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.31)
 guard in a fresh sequence and require NOT_SAME before SETATTR. This

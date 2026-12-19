@@ -117,6 +117,7 @@ impl Trace<'_> {
                 "failed SETATTR changed metadata",
             )?;
             prior.check(kind, 0o640, backing, name)?;
+            self.explicit_times(fh)?;
             writeln!(
                 log,
                 "{peer:?} type={kind} fileid={} mode=0600/0000/0640 size+mode rejected",

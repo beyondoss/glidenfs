@@ -42,12 +42,24 @@ const SECOND: &[u8] = b"client B locked replacement\n";
 const MARKER: &[u8] = b"client A cutproof\n";
 const RECOVERED: &[u8] = b"client A recovery\n";
 
+fn check_times(fd: &File) -> Result<()> {
+    let st = fd.metadata()?;
+    let atime = (st.atime(), st.atime_nsec());
+    let mtime = (st.mtime(), st.mtime_nsec());
+    if atime != (1_234_567_890, 123_456_789) || mtime != (1_345_678_901, 987_654_321) {
+        return Err(format!("unexpected atime={atime:?} mtime={mtime:?}").into());
+    }
+    println!("TIMES atime={atime:?} mtime={mtime:?}");
+    Ok(())
+}
+
 fn step(op: &str, held: &mut Option<File>) -> Result<()> {
     let dir = Path::new("/mnt/d000/shared");
     let file = dir.join("first");
     let alias = dir.join("alias");
     let moved = dir.join("moved");
     let pointer = dir.join("symbolic");
+    let timed = dir.join("timed");
     let open = || OpenOptions::new().read(true).write(true).open(&file);
     match op {
         "create" => {
@@ -180,6 +192,35 @@ fn step(op: &str, held: &mut Option<File>) -> Result<()> {
                 names == ["alias", "moved", "symbolic"],
                 "directory enumeration",
             )?;
+        }
+        "create-timed" => {
+            let mut fd = File::create_new(&timed)?;
+            fd.write_all(SECOND)?;
+            fd.sync_all()?;
+        }
+        "share-timed" => {
+            // Force any write delegation back before testing exact times.
+            require(held.is_none(), "descriptor already held")?;
+            *held = Some(File::open(&timed)?);
+        }
+        "set-times" => {
+            use std::time::{Duration, UNIX_EPOCH};
+            let fd = File::open(&timed)?;
+            fd.set_times(
+                fs::FileTimes::new()
+                    .set_accessed(UNIX_EPOCH + Duration::new(1_234_567_890, 123_456_789))
+                    .set_modified(UNIX_EPOCH + Duration::new(1_345_678_901, 987_654_321)),
+            )?;
+            check_times(&fd)?;
+        }
+        "check-times" => {
+            drop(held.take().ok_or("missing shared file")?);
+            // Revalidate on open. Check atime before any data read.
+            let mut fd = File::open(&timed)?;
+            check_times(&fd)?;
+            read_verified(&mut fd, SECOND)?;
+            drop(fd);
+            fs::remove_file(timed)?;
         }
         "unlink" => {
             fs::remove_file(&pointer)?;

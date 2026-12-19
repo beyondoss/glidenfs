@@ -50,6 +50,7 @@ impl Trace<'_> {
         self.listed_mode(dir, "sticky", &created)?;
         self.test_mode(&tmp, 0o1700, 0, 10009)?;
         self.test_mode(&tmp, 0o700, 10027, 0)?;
+        self.explicit_times(&tmp)?;
         self.last_change = Some(self.object_change(&tmp)?);
         let req = self.open_request(&tmp, client, owner, "child", Some(0o1640))?;
         let reply = self.rpc(req)?;

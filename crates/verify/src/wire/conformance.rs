@@ -13,6 +13,7 @@ pub(crate) use namespace::{devices, moves, owners};
 mod optional;
 mod resize;
 mod special;
+mod times;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Peer {
@@ -132,6 +133,7 @@ impl Trace<'_> {
         self.unsigned_protection(peer, &owner, log)?;
         let dir = self.confirm(client, first, 4096)?;
         let item = self.resolve(Some(&dir), "item")?;
+        self.time_updates(&item, backing, log)?;
         self.namespace(peer, &dir, &item, log)?;
         let conflicts = self.rename_conflicts(peer, &dir, &item, log)?;
         self.attributes(peer, &dir, &item, log)?;

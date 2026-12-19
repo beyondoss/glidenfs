@@ -139,8 +139,8 @@ pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
 }
 fn supported() -> u128 {
     [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 33, 34,
-        35, 36, 37, 41, 42, 43, 44, 45, 47, 51, 52, 53, 55, 75,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 33,
+        34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 48, 51, 52, 53, 54, 55, 75,
     ]
     .into_iter()
     .fold(0, |bits, i| bits | (1u128 << i))
@@ -161,7 +161,7 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
         bits &= bits - 1;
         same &= match attr {
             0 | 75 => Some(mask(&mut a)?) == Bitmap::read(&mut b)?.exact(),
-            5..=7 | 9 | 26 | 34 => a.boolean()? == b.boolean()?,
+            5..=7 | 9 | 15 | 26 | 34 => a.boolean()? == b.boolean()?,
             1 | 2 | 10 | 28 | 29 | 35 => a.word()? == b.word()?,
             3 | 4 | 20..=23 | 27 | 30 | 31 | 41..=45 | 55 => a.quad()? == b.quad()?,
             8 => a.take(16)? == b.take(16)?,
@@ -252,7 +252,7 @@ impl Files<'_> {
                 2 => out.word(2), // FH4_VOLATILE_ANY
                 3 => out.quad(generation),
                 4 => out.quad(m.len()),
-                5 | 6 | 9 | 17 | 18 | 26 | 34 => out.word(1),
+                5 | 6 | 9 | 15 | 17 | 18 | 26 | 34 => out.word(1),
                 7 | 11 => out.word(0),
                 8 => {
                     out.quad(u64::from(!pseudo));

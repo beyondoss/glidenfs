@@ -64,6 +64,17 @@ group. Directory CREATE preserves the kernel's inherited setgid bit when
 the requested permissions are already present. The caller cannot request
 new set-ID privileges. See the [live tests and limitations](verify/protocol.md#file-ownership-and-sticky-directories).
 
+### How do file timestamps change?
+
+The server advertises [writable timestamps](verify/protocol.md#setting-timestamps).
+Linux clients use that advertisement to decide which changes to send.
+SETATTR applies a size change before explicit timestamps so truncation
+cannot overwrite the requested mtime. A single `utimensat` on the pinned
+descriptor targets the object itself, including a symlink. The kernel
+supplies the current time or preserves an omitted field. The server
+validates both inputs before mutation and syncs successful changes even
+if a later filesystem operation fails.
+
 ### Kerberos integrity experiment
 
 The separate [local RPCSEC_GSS mode](verify/kerberos.md) requires one

@@ -1,5 +1,52 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Setting access and modification times
+
+Server `66121e9339a6eaaa7daf46ed633c25d317275b952c11cbbe976e3a2ee08aa04c`,
+release CLI `24fcc5eae44716fac2fb72a9248cfe023c36b09fa6f13836f7366c3aac9a81b2`,
+debug CLI `6a044fb75e7430da87f957172e2d043f2aa4a9bbe6454f0917e38353b12c6c5f`,
+test executable `74c1b3dad30851e48a2d703db9358ccd240ed2a4ac5b749f21c1361586b146c6`.
+`mise run check` passed 141 server tests, 89 verifier tests and a doctest.
+It omitted 28 opt-in tests. The five `live_ext4_` tests passed separately
+using the [paired setup](README.md#run-locally).
+
+The previous server returned ATTRNOTSUPP on the direct request
+(`5bcb1080e8b9204f`). With that server mounted, B's set_times succeeded
+but both clients saw the original times (`18d2d3182228e920`). B's
+SETATTR bitmap was empty. The server did not advertise the setters.
+The new [timestamp tests](protocol.md#setting-timestamps) rejected two
+deliberate regressions, updating an omitted field (`66f46a82fc8d908c`)
+and omitting a changed field from attrsset (`7e3a42c416f79fc3`).
+
+On both servers the pinned pynfs decoder independently matched 24
+successful timestamp updates including retries per operation run
+(`db21398bdfa2222b`, `8119113c32b1ef3b`, `90bca294c2684bc5`).
+The last used guest ext4 on both sides. Each client observed the exact
+times on both servers under both cache policies (`b3cd48c10dc6b48f`).
+All four runs passed 15 ordered steps. In a separate earlier variant
+(`41c4c711443b6f12`), Linux granted B a write delegation, returned
+the expected mtime to B, sent CB_GETATTR and reported a newer mtime
+to A. [RFC 8881 §10.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-10.4.3)
+describes delegated timestamp handling. That discrepancy remains open.
+The passing test opens the file on A before B sets the times.
+
+RPC, 87 wire pairs, 20 replays and two-volume isolation passed.
+Linux reference findings remain for RENAME, link counts, modes,
+ownership and READDIR. The release CLI rechecked 150 upstream results
+per server. Each passed 145 across extended (`pynfs.D9eODbba`), tree
+(`pynfs.tyFejqTn`), special (`pynfs.bRfRyy7u`), XDR (`pynfs.jVDb50G0`)
+and errors (`pynfs.9AE06Cx9`). Both failed COMP3, RNM8 and RNM9
+(`pynfs.0b8Ocdni`) and RNM1b and RNM1c (`pynfs.uGCaZfn3`).
+
+Follow up on exclusive OPEN. The decoder showed Linux reporting
+time_access and time_modify on both creates and retries. GlideNFS
+stores the verifier separately and reported neither. Both reported
+mode for EXCLUSIVE4_1. The scripted test currently checks the length
+of this bitmap and skips its contents.
+
+Private archive `target/time-1de8f94fe14787fb033ab118f30baf6c389034ec.tar.gz`,
+SHA-256 `3ece2afd3b1335770eb60943c870ccc17bc9b4817385bc5cc50c0b8494ba6618`.
+
 ## File ownership, permissions and group inheritance
 
 Server `302b3735681b109f4387e3657e4e68798858868cd321911c09dffd4c8f1f6954`,

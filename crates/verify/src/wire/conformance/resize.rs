@@ -120,12 +120,27 @@ impl Trace<'_> {
         len: usize,
         mode: u32,
     ) -> Result<Snapshot> {
-        let mut req = self.sequence("VERIFY change then SETATTR size+mode", 6, true)?;
+        let mut req = self.sequence("VERIFY change then SETATTR size+mode+mtime", 6, true)?;
         req.replay = true;
         req.args.putfh(&file.handle)?;
         req.args.words(&[37, 1, 8, 8]);
         req.args.quad(guard);
-        setattr(&mut req.args, &file.state, u64::from(size(len)?), mode);
+        // Preserve explicit mtime even when truncation would set it to now.
+        req.args.words(&[34]);
+        req.args.0.extend_from_slice(&file.state);
+        req.args.words(&[
+            2,
+            16,
+            2 | (1 << 22),
+            28,
+            0,
+            size(len)?,
+            mode,
+            1,
+            0,
+            1234,
+            size(len)?,
+        ]);
         req.args.words(&[9, 2, LOW, HIGH, 10]);
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
@@ -133,10 +148,14 @@ impl Trace<'_> {
         res.op(37)?;
         res.op(34)?;
         ensure(
-            optional::bitmap(&mut res)? == 16 | (1 << 33),
+            optional::bitmap(&mut res)? == 16 | (1 << 33) | (1 << 54),
             "incorrect applied resize bitmap",
         )?;
         let after = Snapshot::read(&mut res)?;
+        ensure(
+            after.mtime == (1234, size(len)?),
+            "resize lost explicit mtime",
+        )?;
         self.handle(res, Some(&file.handle))?;
         let mut stale = self.sequence("stale VERIFY must stop before resize", 5, true)?;
         stale.args.putfh(&file.handle)?;

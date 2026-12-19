@@ -188,9 +188,9 @@ impl Trace<'_> {
     }
 }
 
-// All 39 attributes independently enumerated for the current GlideNFS profile.
+// All 40 readable attributes independently enumerated for the current GlideNFS profile.
 // Linux supports additional attributes outside this request.
-const MASK: [u32; 3] = [0xfcf8_0fff, 0x00b8_be3e, 0x800];
+const MASK: [u32; 3] = [0xfcf8_8fff, 0x00b8_be3e, 0x800];
 type Stamp = (i64, u32);
 pub(super) fn stamp(x: &mut Xdr<'_>) -> Result<Stamp> {
     let seconds = i64::from_be_bytes(x.fixed()?);
@@ -227,6 +227,7 @@ impl Object {
         ensure(requested == expected, "incomplete GETATTR reply")?;
         let mut x = Xdr(res.opaque(2048)?);
         let supported = optional::bitmap(&mut x)?;
+        let expected = expected | (1 << 48) | (1 << 54);
         ensure(
             supported & expected == expected,
             "returned unadvertised attributes",
@@ -247,6 +248,7 @@ impl Object {
         ensure(x.boolean()?, "expected unique_handles")?;
         x.expect("lease_time", if local { 90 } else { 12 })?;
         x.expect("rdattr_error", 0)?;
+        ensure(x.boolean()?, "expected cansettime")?;
         ensure(x.opaque(128)? == handle, "filehandle differs from GETFH")?;
         let ino = x.quad()?;
         capacity(&mut x)?;
