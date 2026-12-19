@@ -41,6 +41,13 @@ fn ensure(ok: bool, why: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(why.to_owned()) }
 }
 
+fn check_stability(requested: u32, committed: u32) -> Result<()> {
+    ensure(
+        (requested..=2).contains(&committed),
+        "WRITE stability downgraded or invalid",
+    )
+}
+
 fn size(n: usize) -> Result<u32> {
     u32::try_from(n).map_err(|_| "length exceeds u32".to_owned())
 }
@@ -844,13 +851,30 @@ impl<'a> Trace<'a> {
         phase: u32,
         payload: &[u8],
     ) -> Result<u32> {
-        let stability = if phase == 1 { 0 } else { 2 };
+        self.write_request(
+            file,
+            off,
+            if phase == 1 { 0 } else { 2 },
+            phase != 1,
+            payload,
+        )
+    }
+
+    fn write_request(
+        &mut self,
+        file: &Open,
+        off: usize,
+        stability: u32,
+        replay: bool,
+        payload: &[u8],
+    ) -> Result<u32> {
+        let count = size(payload.len())?;
         let mut req = self.sequence(
-            &format!("WRITE phase={phase} offset={off} count={BLOCK}"),
+            &format!("WRITE stable={stability} offset={off} count={count}"),
             3,
             true,
         )?;
-        req.replay = phase != 1;
+        req.replay = replay;
         req.args.putfh(&file.handle)?;
         req.args.words(&[38]);
         req.args.0.extend_from_slice(&file.state);
@@ -861,12 +885,9 @@ impl<'a> Trace<'a> {
         let mut res = Xdr(&reply);
         res.op(22)?;
         res.op(38)?;
-        res.expect("WRITE count", size(BLOCK)?)?;
+        res.expect("WRITE count", count)?;
         let committed = res.word()?;
-        ensure(
-            (stability..=2).contains(&committed),
-            "WRITE stability downgraded or invalid",
-        )?;
+        check_stability(stability, committed)?;
         self.observe("write.committed", committed);
         let verifier = res.quad()?;
         ensure(
@@ -1044,6 +1065,20 @@ pub(crate) use isolation::isolate;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_reply_matches_rfc_table_20() {
+        const ALLOWED: [(u32, u32); 6] = include!("../../../verify/fixtures/write-stability.in");
+        for requested in [0, 1, 2, 3, u32::MAX] {
+            for committed in [0, 1, 2, 3, u32::MAX] {
+                assert_eq!(
+                    check_stability(requested, committed).is_ok(),
+                    ALLOWED.contains(&(requested, committed)),
+                    "stable={requested} committed={committed}"
+                );
+            }
+        }
+    }
 
     // A complete cached RECLAIM_COMPLETE pair with a new XID and mutable
     // SEQUENCE fields. Construct the response independently of rpc().

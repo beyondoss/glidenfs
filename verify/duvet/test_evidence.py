@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import evidence as ev
 
@@ -62,6 +63,8 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "COMMIT"):
             ev.commit_links(report, data, files)
         result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs"]
+        result["controls"] += ["WRITE stability", "empty WRITE metadata", "single-byte WRITE data"]
+        result["levels"] = {name: [0, 1, 2, 0, 2, 2] for name in result["checks"]}
         for name in result["checks"]:
             result["checks"][name] = [1] * 44
         with self.assertRaisesRegex(ValueError, "COMMIT"):
@@ -74,12 +77,18 @@ class Evidence(unittest.TestCase):
             for name in ("reader.wire", "writer.wire", "stdout", "manifest"):
                 path = f"{folder}/{name}"
                 files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
-        for missing in [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION]:
+        for missing in [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS]:
             data["tests"][missing] = "IGNORED"
             with self.assertRaisesRegex(ValueError, "COMMIT"):
                 ev.commit_links(report, data, files)
             data["tests"][missing] = "PASS"
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
+        for name, levels in result["levels"].items():
+            for replacement in [levels[:-1], [0] * 6, [True] * 6, [3] * 6]:
+                result["levels"][name] = replacement
+                with self.assertRaisesRegex(ValueError, "WRITE"):
+                    ev.commit_links(report, data, files)
+            result["levels"][name] = levels
         for name, flags in result["checks"].items():
             result["checks"][name] = flags[:-2]
             with self.assertRaisesRegex(ValueError, "COMMIT"):
@@ -155,6 +164,20 @@ class Evidence(unittest.TestCase):
         (self.run / "proof.json").unlink()
         with self.assertRaisesRegex(ValueError, "proof.json"):
             ev.current(self.root, self.out)
+
+    def test_require_fresh_decode(self):
+        for kind, report in [("range", "ranges.json"), ("wire", "commit.json")]:
+            (self.run / report).write_bytes(b"{}")
+            with self.subTest(kind=kind), patch.object(ev.subprocess, "run") as run:
+                run.return_value.stdout = b"{}"
+                run.return_value.returncode = 1
+                with self.assertRaisesRegex(ValueError, "decoder failed"):
+                    ev.recheck(self.root, self.run, kind)
+                run.return_value.returncode = 0
+                self.assertEqual(ev.recheck(self.root, self.run, kind), {})
+                run.return_value.stdout = b"[]"
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    ev.recheck(self.root, self.run, kind)
 
     def test_range_storage_requires_complete_live_record(self):
         self.assertIn("unrecorded", ev.range_summary(self.root, self.run, {}))

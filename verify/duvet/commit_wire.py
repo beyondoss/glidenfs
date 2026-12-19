@@ -286,6 +286,48 @@ def check_access(directory, reader, writer, candidate):
     return flags
 
 
+def write_attrs(pair, sid, seq, candidate, file):
+    args, res = checked(pair, [53, 22, 9, 10], sid, seq, candidate, [])
+    attrs = res[2].opgetattr.resok4.obj_attributes
+    # change, size, fileid, maxfilesize, mode and time_modify.
+    mask = [24 | (1 << 20) | (1 << 27), 2 | (1 << 21)]
+    require(args[1].opputfh.object == res[-1].opgetfh.resok4.object == file
+            and args[2].opgetattr.attr_request == attrs.attrmask == mask
+            and len(attrs.attr_vals) == 48, "WRITE attributes")
+    return attrs.attr_vals
+
+
+def valid_writes(probes, sid, seq, candidate, file, state):
+    # Six calls in request order, interleaved with metadata or byte checks.
+    # A one-byte request admits no smaller positive successful count.
+    require(len(probes) == 13 and state is not None, "valid WRITE roster")
+    before = write_attrs(probes[0], sid, seq, candidate, file)
+    verifier, levels = None, []
+    for n, payload in enumerate((b"", b"", b"", b"A", b"B", bytes(1))):
+        index = n * 2 + 1
+        args, res = checked(probes[index], [53, 22, 38], sid, seq+index, candidate, [])
+        w, done = args[2].opwrite, res[2].opwrite.resok4
+        require(args[1].opputfh.object == file and stateid(w.stateid) == state
+                and w.stable == n % 3 and w.offset == (0 if payload else 1048613)
+                and w.data == payload and done.count == len(payload), "valid WRITE arguments")
+        require(done.committed in ((2, 1, 0), (2, 1), (2,))[w.stable], "WRITE stability")
+        levels.append(done.committed)
+        if verifier is None:
+            verifier = done.writeverf
+        require(done.writeverf == verifier, "valid WRITE verifier")
+        pair = probes[index+1]
+        if not payload:
+            require(write_attrs(pair, sid, seq+index+1, candidate, file) == before,
+                    "empty WRITE metadata")
+            continue
+        args, res = checked(pair, [53, 22, 25], sid, seq+index+1, candidate, [])
+        r, data = args[2].opread, res[2].opread.resok4
+        require(args[1].opputfh.object == file and stateid(r.stateid) == state and r.offset == 0
+                and r.count == 4096 and not data.eof and data.data == payload + bytes(4095),
+                "single-byte WRITE data")
+    return verifier, levels
+
+
 def invalid_writes(probes, sid, seq, candidate, file, state):
     # READ and GETATTR before the probes and after each duplicate pair.
     # Each duplicate is a robustness check, not a simulated lost reply.
@@ -303,14 +345,7 @@ def invalid_writes(probes, sid, seq, candidate, file, state):
         require(args[1].opputfh.object == file and stateid(r.stateid) == state
                 and r.offset == 0 and r.count == 4096 and not data.eof
                 and data.data == bytes(4096), "invalid WRITE bytes")
-        args, res = checked(probes[index+1], [53, 22, 9, 10], sid, seq+1, candidate, [])
-        attrs = res[2].opgetattr.resok4.obj_attributes
-        # change, size, fileid, maxfilesize, mode and time_modify.
-        mask = [24 | (1 << 20) | (1 << 27), 2 | (1 << 21)]
-        require(args[1].opputfh.object == res[-1].opgetfh.resok4.object == file
-                and args[2].opgetattr.attr_request == attrs.attrmask == mask
-                and len(attrs.attr_vals) == 48, "invalid WRITE attributes")
-        return attrs.attr_vals
+        return write_attrs(probes[index+1], sid, seq+1, candidate, file)
 
     before = snapshot(0, seq)
     for index, stable in [(2, 3), (6, -1)]:
@@ -335,13 +370,16 @@ def check(streams, candidate):
         typed, script, start = window(stream, writer)
         first = decode(script[0])[0][0].opsequence
         sid, seq = first.sa_sessionid, first.sa_sequenceid
-        setup_end = start - 10 if writer else start
+        # 13 successful exchanges, then 10 invalid-input probes including
+        # two duplicates. Together they use 21 consecutive sequence IDs.
+        setup_end = start - 23 if writer else start
         client, handles, state = setup(stream[:setup_end], sid, writer, candidate)
         sessions.add(sid)
         clients.add(client)
         if writer:
             file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
-            invalid_writes(stream[setup_end:start], sid, seq, candidate, file, state)
+            invalid_writes(stream[start-10:start], sid, seq, candidate, file, state)
+            verifier, levels = valid_writes(stream[setup_end:start-10], sid, seq-21, candidate, file, state)
 
         def call(ops, status=0, retry=None, short=None):
             nonlocal seq
@@ -401,9 +439,7 @@ def check(streams, candidate):
             w, done = args[2].opwrite, res[2].opwrite.resok4
             require(args[1].opputfh.object == file and w.offset == offset and w.data == bytes([byte]) * 4096
                     and w.stable == done.committed == 0 and done.count == 4096, "unstable WRITE")
-            if verifier is None:
-                verifier = done.writeverf
-            require(done.writeverf == verifier, "WRITE verifier")
+            require(done.writeverf == verifier and stateid(w.stateid) == state, "WRITE verifier or state")
             commit(file, bounds)
             args, res, _ = call([53, 22, 25])
             read = args[2].opread
@@ -424,7 +460,7 @@ def check(streams, candidate):
             commit(b"", (0, 0), 21)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
-    return flags
+    return flags, levels
 
 
 def controls(streams):
@@ -437,6 +473,8 @@ def controls(streams):
         ("error payload", 30, None),
         ("type", typed[0] - start, -9), ("short COMMIT", 22, None),
         ("boundary", 12, None), ("different retry", 2, None), ("COMMIT roster", 2, None),
+        ("empty WRITE metadata", -21, 114), ("single-byte WRITE data", -15, -1),
+        ("WRITE stability", -12, None),
         ("invalid WRITE roster", -8, None), ("invalid WRITE status", -4, None),
     ]:
         bad = writer.copy()
@@ -446,6 +484,8 @@ def controls(streams):
             del bad[pos]
         elif reason == "invalid WRITE roster":
             del bad[pos:pos+2]
+        elif reason == "WRITE stability":
+            bad[pos] = request, reply[:-12] + words(1) + reply[-8:]
         elif reason == "invalid WRITE status":
             # Reproduce GlideNFS's original INVAL in both status fields.
             bad[pos] = request, reply[:24] + words(22) + reply[28:-4] + words(22)
@@ -516,7 +556,7 @@ def main(run):
     sys.path.insert(0, str(run))
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
-    captures, checks = {}, {}
+    captures, checks, levels = {}, {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -526,7 +566,7 @@ def main(run):
                 raw = (run / path).read_bytes()
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
-            checks[directory] = check(streams, peer == "candidate")
+            checks[directory], levels[directory] = check(streams, peer == "candidate")
             if directory == "conformance/candidate":
                 rejected = list(controls(streams))
     for peer in ("linux", "candidate"):
@@ -542,7 +582,7 @@ def main(run):
     print(json.dumps({"server": sha256((run / "server").read_bytes()).hexdigest(),
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
-                      "checks": checks, "controls": rejected}, sort_keys=True))
+                      "checks": checks, "controls": rejected, "levels": levels}, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -19,6 +19,11 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
+WRITE_TESTS = (
+    "glidenfs-verify::bin/glidenfs-verify wire::tests::write_reply_matches_rfc_table_20",
+    "glidenfs volume::writeback::tests::write_stability_and_zero_length_metadata",
+    "glidenfs volume::writeback::tests::budget_exhaustion_requires_stable_writes_until_permits_return",
+)
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
@@ -253,7 +258,8 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED} <= expected and RECOVERY in tests
+    require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
+             *WRITE_TESTS} <= expected and RECOVERY in tests
             and live == {LIVE + name for name in LIVE_CASES}
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -377,6 +383,7 @@ def commit_links(report, data, files):
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
+    require(all(data["tests"].get(case) == "PASS" for case in WRITE_TESTS), "missing COMMIT WRITE tests")
     result = data.get("commit", {})
     require(result and data["profiles"].get("conformance")
             and all(data["tests"].get(LIVE + case) == "PASS" for case in ("operations", "commit_access")),
@@ -389,6 +396,7 @@ def commit_links(report, data, files):
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
+        "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
         "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}
     for profile in ("conformance", "live_ext4_operations-capture", "live_ext4_commit_access-capture"):
@@ -398,6 +406,11 @@ def commit_links(report, data, files):
                     else ("conformance.wire", "guard-observer.wire"))
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
+            if not access:
+                levels = result.get("levels", {}).get(directory, [])
+                require(len(levels) == 6 and all(type(level) is int and i % 3 <= level <= 2
+                                                 for i, level in enumerate(levels)),
+                        f"missing or invalid WRITE levels for {directory}")
             flags = result["checks"].get(directory, [])
             require(len(flags) == count and all(type(f) is int and f in (0, 1) for f in flags)
                     and (peer == "linux" or flags == [1] * count),
@@ -461,6 +474,18 @@ def track(root, out, source, report):
         publish(out, run, data)
 
 
+def recheck(root, run, name, *args):
+    # Re-decode private captures on every audit, even if the recorded
+    # digest and summary agree with one another.
+    reader = root / f"verify/duvet/commit_{name}.py"
+    check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
+                            reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    record = run / ("ranges.json" if name == "range" else "commit.json")
+    require(check.returncode == 0 and check.stdout == record.read_bytes(),
+            f"changed {name} evidence or decoder failed")
+    return json.loads(check.stdout)
+
+
 def range_summary(root, run, data):
     record = run / "ranges.json"
     if "range_trial" not in data:
@@ -471,13 +496,7 @@ def range_summary(root, run, data):
     require(re.fullmatch(r"[a-f0-9]{16}", name) and record.is_file(), "missing range evidence")
     trial = root / "target/verification" / name
     require(trial.is_dir() and not trial.is_symlink(), "missing range evidence directory")
-    # Re-read the RPCs, storage logs and filesystem images on every audit.
-    check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
-                            root / "verify/duvet/commit_range.py", run, trial],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    require(check.returncode == 0 and check.stdout == record.read_bytes(),
-            f"changed range evidence for {name}")
-    value = json.loads(check.stdout)
+    value = recheck(root, run, "range", trial)
     require(len(value["trials"]) == 4 and len(value["controls"]) == 9,
             "incomplete range evidence")
     return (f"[Range recovery]({run.name}/ranges.json) · trial `{name}`, "
@@ -497,7 +516,7 @@ def summary(root, out, report):
                     "changed proof summary")
             ranges = range_summary(root, out / data["run"], data)
             require(commit_links(report, data, data["files"]) == data["commit_offsets"]
-                    and json.loads((out / data["run"] / "commit.json").read_bytes()) == data["commit"],
+                    and recheck(root, out / data["run"], "wire") == data["commit"],
                     "changed COMMIT evidence")
     except (OSError, ValueError, KeyError, TypeError) as error:
         return f"**Build evidence unavailable** — {error}"
@@ -532,7 +551,13 @@ def summary(root, out, report):
           for offset, row in data["shares"].items()], "",
         "### COMMIT pilot · open", "", ranges, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. Seventeen mutations and 22 pair omissions rejected.", "",
+        "two clients per peer. Twenty mutations and 22 pair omissions rejected.", "",
+        "WRITE · Table 20, zero-length metadata and permit fallback tests passed. "
+        "Observed committed levels in request order UNSTABLE, DATA_SYNC, FILE_SYNC. "
+        "Each one-byte write was read back. These levels alone do not establish durability.", "",
+        "| Capture | Empty | One byte |", "|---|---|---|",
+        *[f"| {name} | {levels[:3]} | {levels[3:]} |"
+          for name, levels in sorted(data["commit"]["levels"].items())], "",
         "WRITE · stable_how4 values 3 and 0xffffffff produced BADXDR on each peer. "
         "No GETFH result followed. File bytes and the sampled attributes were unchanged.", "",
         "Each peer returned SYMLINK on the link and WRONG_TYPE on the FIFO and socket. "

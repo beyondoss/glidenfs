@@ -118,7 +118,8 @@ def check_xdr(xml, xdr):
                 f"RFC 8881 and RFC 5662 differ for {name}")
         return right[0]
 
-    for name in ("COMMIT4args", "COMMIT4resok", "COMMIT4res"):
+    for name in ("COMMIT4args", "COMMIT4resok", "COMMIT4res",
+                 "stable_how4", "WRITE4args", "WRITE4resok", "WRITE4res"):
         declaration(name)
     numbers = {}
     for prefix in ("nfs_", "nfs_cb_"):
@@ -152,13 +153,38 @@ def commit_errors(xml, xdr):
     return str(numbers) + "\n"
 
 
+def write_stability(xml, xdr):
+    # Obtain allowed pairs from Table 20 without assuming enum ordering.
+    enum, = re.findall(r"enum stable_how4\s*\{([^}]+)\};", xdr)
+    fields = re.findall(r"(\w+)\s*=\s*(\d+)", enum)
+    levels = {name: int(code) for name, code in fields}
+    require(len(fields) == len(levels) == 3 and set(levels.values()) == {0, 1, 2},
+            "unexpected stable_how4 values")
+    table, = xml.findall(".//table[@pn='table-20']")
+    require([c.text for c in table.findall("thead/tr/th")] == ["stable", "committed"],
+            "Table 20 columns changed")
+    seen, pairs = set(), []
+    for row in table.findall("tbody/tr"):
+        key, values = (" ".join("".join(c.itertext()).split()) for c in row)
+        options = values.split(", ")
+        require(key in levels and key not in seen and len(set(options)) == len(options)
+                and set(options) <= levels.keys(), "invalid Table 20 row")
+        seen.add(key)
+        pairs.extend((levels[key], levels[reply]) for reply in options)
+    require(seen == levels.keys() and len(pairs) == 6, "incomplete Table 20")
+    return str(sorted(pairs)) + "\n"
+
+
 def check_operations(run):
     # Duvet flattens table cells and cannot infer XDR declarations.
     xml = ElementTree.parse(run / "rfc8881.xml")
-    errors = commit_errors(xml, (run / "rfc5662.txt").read_text())
-    (run / "commit-errors.in").write_text(errors)
-    require(errors == (HERE.parent / "fixtures/commit-errors.in").read_text(),
-            "regenerate COMMIT error fixture from commit-errors.in")
+    xdr = (run / "rfc5662.txt").read_text()
+    numbers = check_xdr(xml, xdr)
+    for name, generate in (("commit-errors.in", commit_errors), ("write-stability.in", write_stability)):
+        fixture = generate(xml, xdr)
+        (run / name).write_text(fixture)
+        require(fixture == (HERE.parent / "fixtures" / name).read_text(),
+                f"regenerate fixture from {name}")
     with (run / "structure.tsv").open("w") as out:
         for node in xml.iter():
             if node.tag in {"section", "t", "sourcecode", "artwork", "table", "dt"} and "pn" in node.attrib:
@@ -166,7 +192,6 @@ def check_operations(run):
                 print(node.attrib["pn"], node.tag, node.get("type", ""),
                       " ".join("".join(content.itertext()).split()), sep="\t", file=out)
 
-    numbers = check_xdr(xml, (run / "rfc5662.txt").read_text())
     sections = {s.get("anchor"): s.get("pn").removeprefix("section-")
                 for s in xml.iter("section") if s.get("anchor")}
     headings = []

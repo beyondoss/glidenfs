@@ -160,6 +160,26 @@ impl Trace<'_> {
         file: &Open,
         log: &mut impl Write,
     ) -> Result<()> {
+        // A zero-length request beyond EOF should preserve size, change and mtime.
+        let initial = self.size_attrs(&file.handle)?;
+        for stable in 0..=2 {
+            let level = self.write_request(file, FILE + 37, stable, false, &[])?;
+            ensure(
+                self.size_attrs(&file.handle)? == initial,
+                "zero-length WRITE changed attributes",
+            )?;
+            writeln!(log, "WRITE stable={stable} count=0 committed={level}")
+                .map_err(|e| e.to_string())?;
+        }
+        // One byte cannot yield a successful short write. Restore the initial
+        // contents before testing invalid requests and dirty COMMIT ranges.
+        for (stable, byte) in [(0, 0x41), (1, 0x42), (2, 0)] {
+            let level = self.write_request(file, 0, stable, false, &[byte])?;
+            self.update(0, &[byte])?;
+            self.read(file, 0, BLOCK, None)?;
+            writeln!(log, "WRITE stable={stable} count=1 committed={level}")
+                .map_err(|e| e.to_string())?;
+        }
         self.read(file, 0, BLOCK, None)?;
         let before = self.size_attrs(&file.handle)?;
         for stable in [3, u32::MAX] {

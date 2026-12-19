@@ -73,6 +73,19 @@ class Traceability(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 
+    def test_write_stability(self):
+        xml = audit.ElementTree.parse(self.run_dir / "rfc8881.xml")
+        xdr = (self.run_dir / "rfc5662.txt").read_text()
+        self.assertEqual(audit.write_stability(xml, xdr).strip(),
+                         "[(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]")
+        with self.assertRaisesRegex(ValueError, "stable_how4"):
+            audit.check_xdr(xml, xdr.replace("DATA_SYNC4      = 1", "DATA_SYNC4      = 9"))
+        row = xml.find(".//table[@pn='table-20']/tbody/tr[2]/td[2]")
+        for invalid in ("FILE_SYNC4", "FILE_SYNC4, FILE_SYNC4", "FILE_SYNC4, BAD"):
+            row.text = invalid
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "Table 20"):
+                audit.write_stability(xml, xdr)
+
     def test_commit_error_tables(self):
         xml = audit.ElementTree.parse(self.run_dir / "rfc8881.xml")
         inverse = xml.find(".//table[@pn='table-14']/tbody/tr/td[2]")

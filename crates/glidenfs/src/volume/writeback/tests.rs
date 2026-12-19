@@ -28,7 +28,8 @@ fn write(volume: &Volume, node: &Arc<Node>, stable: u32, data: &[u8]) -> Result<
     let mut x = Input(&out.0);
     assert_eq!(x.word()? as usize, data.len());
     let committed = x.word()?;
-    assert!(committed >= stable && committed <= 2);
+    const ALLOWED: [(u32, u32); 6] = include!("../../../../../verify/fixtures/write-stability.in");
+    assert!(ALLOWED.contains(&(stable, committed)));
     assert_eq!(x.fixed::<8>()?, volume.verifier);
     x.end()?;
     Ok(committed)
@@ -103,6 +104,25 @@ fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
         }
         volume.release_clients(|client| client == ClientId(2))?;
         files.fd(&mut Input(&[0; 16]), 2)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn write_stability_and_zero_length_metadata() -> Result<()> {
+    fixture(|volume, node, path| {
+        for (level, byte) in [(0, b'a'), (1, b'b'), (2, b'c')] {
+            let payload = [byte; 8];
+            write(volume, node, level, &payload)?;
+            let (before, change) = node.snapshot()?;
+            write(volume, node, level, &[])?;
+            let (after, revision) = node.snapshot()?;
+            assert_eq!(change, revision);
+            assert_eq!(before.modified()?, after.modified()?);
+            assert_eq!(before.len(), after.len());
+            assert_eq!(std::fs::read(path)?, payload);
+            commit(volume, node)?;
+        }
         Ok(())
     })
 }

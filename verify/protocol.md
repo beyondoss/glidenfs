@@ -15,8 +15,8 @@ including [access and replay](#commit-permissions) and the
 [four storage cuts](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
-Next, check the valid WRITE combinations from Table 20.
-Then exercise lost COMMIT replies on another connection in the same session.
+Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
+Next, exercise lost COMMIT replies on another connection in the same session.
 Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
@@ -731,12 +731,17 @@ of a GETFH result, then compare bytes, change, size, fileid, maxfilesize,
 mode and time_modify. The independent reader decodes this discriminator
 as a signed XDR integer only in these two negative cases.
 
-Still check all nine requested and returned stability combinations against
-[Table 20](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3),
-including whether returned durability is supported by recovery evidence.
-Keep [reported erratum 6308](https://www.rfc-editor.org/errata/eid6308)
-separate from verified corrections. Include a zero-length write, short
-writes, fallback when descriptor permits run out and overlapping ranges.
+The [audit](duvet/audit.py) checks both published XDR declarations
+and generates the six [allowed pairs](fixtures/write-stability.in) from
+[Table 20](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3).
+Test the Rust verifier on all nine pairs. Exercise each request level on
+both peers with zero bytes beyond EOF and one byte at offset zero.
+Check unchanged attributes for the former and read back the latter.
+Follow the same write verifier into COMMIT. A stronger reply is allowed.
+The permit fallback is a separate Rust test. These tests cannot establish
+the durability of a returned level. Still check recovery for each promise,
+short writes and overlapping ranges. Keep [reported erratum 6308](https://www.rfc-editor.org/errata/eid6308)
+separate from verified corrections.
 
 #### COMMIT permissions
 
