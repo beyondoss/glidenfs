@@ -150,6 +150,10 @@ printf '%031d' 0 | tr 0 x >item
 dd if=/dev/zero of=data bs=1M count=1 2>/dev/null
 chown 1000:1000 . .. item data
 chmod 700 . ..
+if [ -f /fault-neighbor ]; then
+    . /fault-neighbor
+    neighbor_seed
+fi
 if [ -f /trace-commit ]; then
     mkdir /tracing
     mount -t tracefs tracefs /tracing
@@ -202,7 +206,11 @@ if [ -x /bin/glidenfs ]; then
     touch /run/glidenfs-fixture
     if [ ! -f /suite-reboot ]; then
         set -- 10.0.2.15 2049 /export 10.0.2.2
-        if [ "$security" = krb5i ]; then
+        if [ -f /fault-neighbor ]; then
+            neighbor_relays
+            set -- 127.0.0.1 3049 /export 127.0.0.1 \
+                   127.0.0.1 3050 /export/healthy 127.0.0.1
+        elif [ "$security" = krb5i ]; then
             chmod 755 /etc
             head -c 32 /dev/urandom >/export/.glidenfs-key
             chmod 600 /export/.glidenfs-key
@@ -217,8 +225,15 @@ if [ -x /bin/glidenfs ]; then
             set -- /bin/strace -qq -f -y -ttt -z -e trace=renameat,openat2,close,fsync \
                 -e inject=renameat:delay_exit=150ms -o /run/moves "$@"
         fi
-        /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs "$@" </dev/null &
-        server=$!
+        set -- /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs "$@"
+        if [ -f /fault-neighbor ]; then
+            "$@" </dev/null >/run/fault-ready &
+            server=$!
+            neighbor_ready
+        else
+            "$@" </dev/null &
+            server=$!
+        fi
         (while kill -0 "$server" 2>/dev/null; do sleep 1; done; poweroff -f) &
     fi
 else
@@ -300,6 +315,7 @@ while read -r command; do
         awk -f /trace-moves /run/moves || { echo "OBSERVED INVALID"; continue; }
         echo "OBSERVED MOVES 16"
     elif [ -f /fault ]; then
+        if [ -f /fault-neighbor ] && [ "$command" = observe ]; then neighbor_observe; fi
         fault_command "$command"
     elif [ "$command" = sqlite-raw ] && [ -x /bin/sqlite-raw ]; then
         sqlite-raw || echo 'OBSERVED INVALID'

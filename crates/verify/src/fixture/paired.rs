@@ -44,8 +44,11 @@ pub(super) fn launch_as(
     Service::start(&instance, cmd, addr, "READY")
 }
 pub(super) fn link(s: &Service) -> Result<TcpStream> {
+    connect(&s.addr)
+}
+pub(super) fn connect(addr: &SocketAddr) -> Result<TcpStream> {
     let t = Duration::from_secs(8);
-    let stream = TcpStream::connect_timeout(&s.addr, t)?;
+    let stream = TcpStream::connect_timeout(addr, t)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(t))?;
     stream.set_write_timeout(Some(t))?;

@@ -20,6 +20,16 @@ if [[ $fault != 0 && ( $fault != 1 || $# -gt 2 || -n ${SUITE_DIR:-} ) ]]; then
     echo 'Writeback fault tests require GLIDENFS_FAULT=1 and a disposable raw volume.' >&2
     exit 2
 fi
+neighbor=${GLIDENFS_FAULT_NEIGHBOR_PORT:-}
+if [[ $fault == 1 && -n ${2:-} ]]; then
+    if [[ ! $neighbor =~ ^[1-9][0-9]{3,4}$ ]] || ((neighbor < 1024 || neighbor > 65535 || neighbor == port)); then
+        echo 'Candidate writeback faults require a distinct GLIDENFS_FAULT_NEIGHBOR_PORT.' >&2
+        exit 2
+    fi
+elif [[ -v GLIDENFS_FAULT_NEIGHBOR_PORT ]]; then
+    echo 'The neighbor port is only for candidate writeback faults.' >&2
+    exit 2
+fi
 # shellcheck source=verify/linux/image.sh
 source "$(dirname "$0")/linux/image.sh"
 if [[ $storage_cut != 0 ]]; then
@@ -31,6 +41,11 @@ if [[ $crash != 0 ]]; then
     add_tool "$(command -v dumpe2fs)" dumpe2fs
 fi
 network=(-netdev "user,id=net,restrict=on,hostfwd=tcp:127.0.0.1:$port-:2049")
+if [[ -n $neighbor ]]; then
+    network[1]+=",hostfwd=tcp:127.0.0.1:$neighbor-:2050"
+    install -m644 "$(dirname "$0")/linux/fault-neighbor" "$root/fault-neighbor"
+    sha256sum "$root/fault-neighbor" >&2
+fi
 if [[ -n $link_dir ]]; then
     [[ $restart == 1 ]] || exit 2
     touch "$root/direct"
@@ -129,7 +144,7 @@ elif [[ -n ${3:-} ]]; then
     start_glide "$(realpath -e "$3")"
 fi
 
-# A private Ethernet hub or a single loopback forward, never both.
+# A private Ethernet hub or loopback forwards, never both.
 boot_vm() {
     local trace=()
     local writer_trace=0

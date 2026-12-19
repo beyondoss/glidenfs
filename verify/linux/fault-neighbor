@@ -1,0 +1,90 @@
+# Sourced only by PID 1 in a fresh disposable writeback guest.
+[ "$$" -eq 1 ] && [ -f /fault ] && [ -x /bin/glidenfs ] || exit 2
+
+neighbor_seed() {
+    grep -q '^/dev/vda /export ext4 ' /proc/mounts
+    grep -q '^/dev/dm-0 /export/v000 ext4 ' /proc/mounts
+    healthy=/export/healthy/v000/d000
+    mkdir -m 755 /export/healthy
+    mkdir -m 700 /export/healthy/v000 "$healthy"
+    cp item data "$healthy/"
+    chown 1000:1000 "$healthy" "$healthy/.." "$healthy/item" "$healthy/data"
+    test "$(stat -c %s "$healthy/item")" = 31
+    test "$(stat -c %s "$healthy/data")" = 1048576
+}
+
+neighbor_relays() {
+    # One connection each. Inspect LISTEN without consuming either one.
+    set -- /bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs /bin/nc -l -p
+    "$@" 2049 -e /bin/nc 127.0.0.1 3049 </dev/null &
+    fault_relay=$!
+    "$@" 2050 -e /bin/nc 127.0.0.1 3050 </dev/null &
+    healthy_relay=$!
+    for _ in $(seq 1 200); do
+        kill -0 "$fault_relay" "$healthy_relay"
+        if awk '$4 == "0A" && $8 == 65534 && $2 ~ /:080[12]$/ {seen[$2]++}
+                END {exit (length(seen) != 2)}' /proc/net/tcp*; then return; fi
+        usleep 10000
+    done
+    echo 'Missing fault relays'
+    exit 1
+}
+
+neighbor_socket() {
+    socket=$(awk -v addr="0100007F:$1" '$2 == addr && $4 == "0A" && $8 == 1000 {print $10}' /proc/net/tcp)
+    test "$socket" -gt 0 || exit 1
+    for fd in /proc/"$server"/fd/*; do
+        if [ "$(readlink "$fd")" = "socket:[$socket]" ]; then echo "$socket"; return; fi
+    done
+    exit 1
+}
+
+neighbor_identity() {
+    test "$(readlink "/proc/$server/exe")" = /bin/glidenfs
+    start=$(awk '{print $22}' "/proc/$server/stat")
+    boot=$(cat /proc/sys/kernel/random/boot_id)
+    # 127.0.0.1:3049 and :3050 in /proc/net/tcp on x86_64.
+    first_socket=$(neighbor_socket 0BE9)
+    second_socket=$(neighbor_socket 0BEA)
+    test "$first_socket" != "$second_socket"
+    bad_file=$(stat -c '%d:%i' data)
+    good_file=$(stat -c '%d:%i' "$healthy/data")
+    test "${bad_file%:*}" != "${good_file%:*}"
+    current="boot=$boot pid=$server start=$start sockets=$first_socket:$second_socket fault=$bad_file healthy=$good_file"
+}
+
+neighbor_ready() {
+    for _ in $(seq 1 300); do
+        kill -0 "$server"
+        if grep -qx READY /run/fault-ready; then
+            neighbor_identity
+            identity=$current
+            phase=before
+            echo READY
+            return
+        fi
+        usleep 10000
+    done
+    echo 'Missing two-export server'
+    exit 1
+}
+
+neighbor_observe() {
+    neighbor_identity
+    test "$identity" = "$current"
+    test "$(stat -c %s "$healthy/data")" = 1048576
+    fault-dd if="$healthy/data" iflag=direct bs=4096 count=1 of=/run/healthy status=none
+    test "$(stat -c %s /run/healthy)" = 4096
+    digest=$(sha256sum /run/healthy)
+    case "$phase" in
+        before)
+            fault-dd if=/dev/zero of=/run/healthy-zero bs=4096 count=1 status=none
+            cmp /run/healthy-zero /run/healthy
+            next_phase=after
+            ;;
+        after) next_phase=done ;;
+        *) exit 1 ;;
+    esac
+    echo "FAULT NEIGHBOR phase=$phase $current sha256=${digest%% *}" >&2
+    phase=$next_phase
+}

@@ -4,7 +4,8 @@ use wire::writeback::Commit;
 
 fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Commit; 2]> {
     fs::create_dir(dir)?;
-    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    let primary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = primary.local_addr()?;
     let mut cmd = Command::new("bash");
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../verify/linux.sh")
@@ -12,13 +13,22 @@ fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Com
     cmd.arg(script)
         .arg(addr.port().to_string())
         .env_remove("SUITE_DIR")
+        .env_remove("GLIDENFS_FAULT_NEIGHBOR_PORT")
         .env("GLIDENFS_FAULT", "1");
-    if let Some(bin) = bin {
-        cmd.arg(bin);
-    }
+    let healthy = if let Some(bin) = bin {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let other = listener.local_addr()?;
+        cmd.arg(bin)
+            .env("GLIDENFS_FAULT_NEIGHBOR_PORT", other.port().to_string());
+        Some(other)
+    } else {
+        None
+    };
+    drop(primary);
     let mut server = Service::start(dir, cmd, addr, "READY")?;
     let mut socket = paired::link(&server)?;
-    let mut capture = File::create_new(dir.join("client.wire"))?;
+    let mut neighbor = healthy.as_ref().map(paired::connect).transpose()?;
+    let capture = File::create_new(dir.join("client.wire"))?;
     let mut inject = || -> Result<()> {
         let offset = fs::metadata(&server.log)?.len();
         server.signal("-USR2")?;
@@ -27,10 +37,10 @@ fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Com
     };
     let result = wire::writeback::exercise(
         &mut socket,
-        &mut capture,
+        neighbor.as_mut(),
+        &capture,
         nonce,
         close,
-        bin.is_some(),
         || inject().map_err(|e| e.to_string()),
     )?;
     server.observe("FAULT OLD")?;
@@ -69,7 +79,7 @@ fn check(server: Option<&Path>) -> Result<()> {
     let mut failed = false;
     for close in [false, true] {
         let label = format!("{name}-close-{close}");
-        let observation = trial(&dir.join(&label), server, close, nonce);
+        let observation = trial(&dir.join(&label), server, close, nonce ^ u64::from(close));
         writeln!(log, "{label} {observation:?}")?;
         eprintln!("{label} {observation:?}");
         match observation {

@@ -70,7 +70,27 @@ test, including when Linux is the server. See [the measured result](../results.m
    on a fresh stable WRITE. A storage status, timeout or missing observation
    outside the tested outcomes cannot establish a pass.
 
-The private run directory includes each guest's `client.wire`, `stdout`
-and `stderr`. The manifest records both COMMIT outcomes by scenario.
+In the candidate guest one unmodified server starts two loopback listeners.
+The restricted QEMU network forwards two local connections via one-shot
+[guest relays](fault-neighbor). The healthy export uses a separate ext4
+device. Open both files before inducing the failure. Between the first
+COMMIT replay and the next fresh COMMIT, require an UNSTABLE write on the
+healthy export, COMMIT with a matching verifier, GETFH and a full READ.
+After the second failed COMMIT and its retry, send a FILE_SYNC write
+of four bytes at offset 4096 to the fenced export. GETFH follows each
+tested COMMIT and the refused WRITE. Errors must terminate the compound.
+
+The guest records both listening sockets, PID, process start and device
+and inode identities before and after this sequence. Its healthy file
+readback covers the first 4096 bytes. The faulted file and its underlying
+device must match across the first 8192 bytes at all four observations.
+The error mapping covers only the first 4096 bytes. Linux runs the
+single-export comparison without a neighbor or the extra fenced WRITE.
+
+Each guest's `client.wire` preserves issue order across connections.
+Each connection numbers its own XIDs starting at one. Use the manifest
+nonce for the open case, flip its low bit for the CLOSE case and invert
+all 64 bits for the healthy session. Keep each guest's `stdout`,
+`stderr` and the manifest with the capture.
 This test does not exercise a real failing GlideFS device or establish
 recovery after a whole-host crash.

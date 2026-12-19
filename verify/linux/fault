@@ -17,10 +17,14 @@ fault_create() {
 }
 
 first_block() {
-    fault-filefrag -b4096 -v data >/run/extent
-    awk '$1 == "0:" && $2 == "0.." && $4 ~ /^[0-9]+[.][.]$/ &&
+    # Both the unstable overwrite and the later fenced WRITE must be
+    # inside this one allocated extent, starting at logical block zero.
+    fault-filefrag -b4096 -v data >/run/extent || return 1
+    awk '$1 == "0:" && $2 == "0.." && $3 ~ /^[0-9]+:$/ &&
+        $4 ~ /^[0-9]+[.][.]$/ && $5 ~ /^[0-9]+:$/ && $6 ~ /^[0-9]+:$/ &&
         !/delalloc|unwritten|unknown_loc/ {
-        sub(/[.][.]$/, "", $4); print $4
+        sub(/[.][.]$/, "", $4)
+        if ($6 + 0 >= 2 && $3 + 1 == $6 + 0 && $5 + 1 == $4 + $6) print $4
     }' /run/extent
 }
 
@@ -28,10 +32,11 @@ first_block() {
 # block caches. A stale mapping or short read cannot count as old data.
 fault_read() {
     test "$(first_block)" = "$block"
-    fault-dd if=/dev/vdb iflag=direct bs=4096 skip="$block" count=1 \
+    fault-dd if=/dev/vdb iflag=direct bs=4096 skip="$block" count=2 \
         of=/run/actual status=none
-    test "$(stat -c %s /run/actual)" = 4096
-    fault-dd if=data iflag=direct bs=4096 count=1 of=/run/file-bytes status=none
+    test "$(stat -c %s /run/actual)" = 8192
+    fault-dd if=data iflag=direct bs=4096 count=2 of=/run/file-bytes status=none
+    test "$(stat -c %s /run/file-bytes)" = 8192
     cmp /run/actual /run/file-bytes
     sha256sum /run/actual /run/file-bytes
 }
@@ -43,8 +48,8 @@ fault_arm() {
     test "$block" -gt 0
     first=$((block * 8))
     next=$((first + 8))
-    test "$next" -lt "$sectors"
-    fault-dd if=/dev/zero bs=4096 count=1 of=/run/zero status=none
+    test "$((next + 8))" -le "$sectors"
+    fault-dd if=/dev/zero bs=4096 count=2 of=/run/zero status=none
     fault_read
     cmp /run/actual /run/zero
 
