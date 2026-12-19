@@ -6,6 +6,38 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT operation grants at 2684599
+
+**Profile collected. Pilot open.** Run the [build profile](duvet/README.md#recording-a-build)
+with [all eight storage trials](linux/persistent.md#commit-range-recovery).
+Recording `evidence-hdyx0q4w` and trial `278ec11212f26f8e` are independent
+of the [preceding run](#commit-range-recovery-and-reply-limits-at-bbc3e02).
+The Rust server, verifier and GlideFS binary hashes match that run.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `7497f8aba5b4db5f1507c942a0e7ddbde0db5d3841a81c3a00e0916d817fd964` |
+| Private results.json | `d680db579272f39bd3f786bbc44868bcbdcb5ebca327c5fd5738c8a6292f2267` |
+
+Both peers passed four storage trials each. After storage resumed,
+GlideNFS returned two DELAYs and validated in 22.77 ms. Linux returned
+three and validated in 32.20 ms. Each trace showed one complete sync.
+The earlier deadline failure remains unexplained.
+
+The saved-handle decoder rejected both undersized grants among 35
+individual changes. It rejected all 34 pair omissions. Rechecking
+detected missing proofs, missing capture files, the wrong executable
+and a changed callback flag even with matching summary digests.
+The restart reader checked 22 exchanges across three instances.
+The range reader passed 22 negative and three positive controls.
+
+The roster finished with 282 passes and 23 ignored, including 20
+Hegel passes and one ignored cross-user property. Verus verified 28
+functions. Both peers passed 114 selected upstream cases, leaving 152
+unselected. The strict source audit exited 1 with 1,201 unpaired rows.
+The [next check](protocol.md)
+concerns delayed writeback and neighboring exports.
+
 ## COMMIT range recovery and reply limits at bbc3e02
 
 **Profile collected. Pilot open.** Use the [build profile](duvet/README.md#recording-a-build)

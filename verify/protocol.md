@@ -9,11 +9,10 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [complete storage profile at bbc3e02](results.md#commit-range-recovery-and-reply-limits-at-bbc3e02)
-passed all eight cuts. Repeat on the revised decoder with both
-[operation grant controls](methodology.md#commit-with-a-saved-filehandle).
-Keep the earlier retry timeout open. Retain the [deadline controls](results.md#commit-retry-deadline-controls-at-b5ec4ba).
-Then check delayed writeback using the same build for every observation.
+**Resume here.** Independently decode delayed writeback and demonstrate
+isolation on one build. The [latest recording](results.md#commit-operation-grants-at-2684599)
+passed all eight recovery cuts and the [operation grant controls](methodology.md#commit-with-a-saved-filehandle).
+Keep the earlier retry timeout open and retain the [deadline controls](results.md#commit-retry-deadline-controls-at-b5ec4ba).
 Verify both the original block and the rejected WRITE at offset 4096.
 Require a separate export in the same server to complete WRITE, COMMIT
 and READ while the failed export stays fenced. A second client reading
@@ -31,10 +30,7 @@ requires two observations of the same pending sync. The [three-instance test](re
 checks observed verifier changes under simulated loss. The [two-writer
 property](methodology.md#overlapping-write-visibility) checks visible bytes.
 The [interior range](linux/persistent.md#commit-range-recovery)
-crosses two writes with dirty bytes on either side. After the rerun, require
-independent decoding of the COMMIT IO result and the following fenced
-operations in the delayed writeback fixture, including an unaffected
-neighboring export on this same build. The [batch model](methodology.md#commit-batch-histories)
+crosses two writes with dirty bytes on either side. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
 remain open.
