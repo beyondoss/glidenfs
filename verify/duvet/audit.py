@@ -30,8 +30,8 @@ ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "90c6260d550557dc56cc21fbe160f9d0115c92c179e8cbf5f6a8e630bffa9497"
-LINKS = "8376e0dade307fbefbed60b000d1a4065af4ba7914ed6acb0312c26b26a8e207"
+INVENTORY = "c59d790f6b93640edae71c0531ddeb3d24ccaf42973ad87b2b869b22bacb5fc6"
+LINKS = "8d770fc814b037cb6c82971881962c73e437de9cb83d1ef0fdecb6e3652a1519"
 
 
 def require(condition, reason):
@@ -88,7 +88,12 @@ def prepare(run, refresh, offline=False):
                 quote = quote[:quote.index("  If,")]
             for old, new in fixes.items():
                 quote = quote.replace(old, new)
-            require(text.count(quote) == 1, f"ambiguous supplement {start}")
+            # The same sentence can describe multiple operations. Match
+            # within the named subsection, never the first global hit.
+            heading = re.search(rf"(?m)^{re.escape(section)}\.  ", text)
+            require(heading, f"unknown supplement section {section}")
+            body = re.split(r"(?m)^\d+(?:\.\d+)*\.  ", text[heading.end():], maxsplit=1)[0]
+            require(body.count(quote) == 1, f"missing or ambiguous supplement {start}")
             print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'
                   f'level = "{level}"\nquote = {json.dumps(quote)}', file=out)
     (run / ".duvet").mkdir()
@@ -105,17 +110,24 @@ def check_xdr(xml, xdr):
                     if line.lstrip().startswith("///"))
     raw = re.sub(r"(?m)^[ \t]*%", "", raw)
     published = "\n".join("".join(node.itertext()) for node in xml.iter("sourcecode"))
+
+    def declaration(name):
+        pattern = rf"(?:enum|union|struct) {name}\s[^}}]+\}};"
+        left, right = (re.findall(pattern, source) for source in (published, raw))
+        require(len(left) == len(right) == 1 and left[0].split() == right[0].split(),
+                f"RFC 8881 and RFC 5662 differ for {name}")
+        return right[0]
+
+    for name in ("COMMIT4args", "COMMIT4resok", "COMMIT4res"):
+        declaration(name)
     numbers = {}
     for prefix in ("nfs_", "nfs_cb_"):
         for suffix in ("opnum4", "argop4", "resop4"):
             name = prefix + suffix
-            pattern = rf"(?:enum|union) {name}\s[^}}]+\}};"
-            left, right = (re.findall(pattern, source) for source in (published, raw))
-            require(len(left) == len(right) == 1 and left[0].split() == right[0].split(),
-                    f"RFC 8881 and RFC 5662 differ for {name}")
+            body = declaration(name)
             if suffix == "opnum4":
                 used = set()
-                for op, value in re.findall(r"OP_(\w+)\s*=\s*(\d+)", right[0]):
+                for op, value in re.findall(r"OP_(\w+)\s*=\s*(\d+)", body):
                     require(op not in numbers and int(value) not in used, f"duplicate {name} {op}")
                     require(op.startswith("CB_") == (prefix == "nfs_cb_"), f"wrong channel {op}")
                     numbers[op] = value

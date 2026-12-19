@@ -44,6 +44,20 @@ to repeat an upstream syntax warning during the captured runs. Restoring
 the pinned runner's normal cache behavior passed the original comparison
 without changing the diagnostic rules.
 
+## COMMIT source review
+
+The [source inventory](protocol.md#commit-obligations) adds 14 AUTO rows.
+The first test saw none and a change to the RFC 5662 verifier type
+went undetected. After the fix all 36 audit and evidence tests passed,
+including the same-sentence link to CLOSE. `mise run check` passed
+242 tests with 30 ignored. Both release hashes below were unchanged.
+`mise run verify:requirements -- --strict` rejected 1,203 of 1,209 rows
+without both links. Two new pairs concern verifier encoding and FH
+preservation. They have no automated behavioral verdict yet. The prior
+evidence record is stale. Six required definitions still lack extracted
+rows, starting with FREE_STATEID. The 57 unmatched keyword occurrences
+and five repeated spans remain.
+
 ## COMMIT wire cases
 
 Run the [release conformance and paired ext4 commands](README.md)
@@ -70,7 +84,12 @@ Nine successes used one verifier and returned the supplied handle.
 Missing FH (10020), directory (21) and pseudo-root (21) ended at the
 COMMIT status. All post-SEQUENCE results repeated exactly. Linux
 changed SEQUENCE flags from 1 to 0 on each replay. GlideNFS repeated
-the flags. Keep that discrepancy open for replay review.
+the flags. The decoded session grants had zero flags, with two distinct
+client IDs for the COMMIT cases and no backchannel negotiated.
+[§2.10.6.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.1)
+permits recomputing these flags. [§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3)
+still requires CB_PATH_DOWN while no path is available. Retain the
+Linux difference and check the candidate flag on both responses.
 
 The observer issued whole-file COMMIT on a clean control and then
 COMMIT on the written file. The writer repeated the latter and read

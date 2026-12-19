@@ -5,13 +5,13 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The baseline at [7f60750](results.md#build-evidence) has 1,195 extracted
-rows, 1,191 without both links and four with evidence to review. These
+The [COMMIT audit](results.md#commit-source-review) has 1,209 extracted
+rows, 1,203 without both links and six with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has paired range and
-GETFH observations. Recover §18.3 in Duvet, split the rules and bind
-the independent decode to the recorded build. The pilot stays open
+GETFH observations. Bind the independent wire decode to the recorded
+build for the two paired §18.3 rows and exercise broken captures. The pilot stays open
 through persistent crash cuts, proofs and independent review.
 After COMMIT, review the other six required
 definitions without extracted rows, starting with FREE_STATEID (§18.38).
@@ -662,19 +662,37 @@ the recovered bytes with the GlideFS cache disk retained.
 ### COMMIT obligations
 
 [§18.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3)
-yielded no keyword rows. [Files::commit](../crates/glidenfs/src/volume/writeback.rs)
-consumes the 64-bit offset and 32-bit count and requests whole-file sync.
-[Trace::commit](../crates/verify/src/wire.rs) sends zero for both fields
-and ends the compound at COMMIT. The separate
-[paired cases](../crates/verify/src/wire/conformance/commit.rs)
-exercise ranges and a trailing GETFH. See [observations and limits](results.md#commit-wire-cases).
+yielded no native keyword rows. Duvet now tracks all 14 source blocks.
+Lines below refer to the original RFC before errata. The
+[worklist](duvet/README.md#automatic-worklist) uses corrected byte offsets.
+Every server behavior remains open. “Paired” means exact source links only.
 
-| Source | Required behavior | Open independent check |
-| --- | --- | --- |
-| §§18.3.1–3 and [XDR](https://www.rfc-editor.org/rfc/rfc5662.html#section-2) | Use the current file, return a verifier only on success and leave the filehandle unchanged on success. | Observed on both peers including missing FH and two directories. Bind the decoded captures to the build and cover the remaining error table. |
-| §§18.3.3–4 | Flush the requested range or from offset through EOF for count zero. A clean file can succeed. | Both shapes, clean control and repeat succeeded. Verify the requested bytes after a crash. Unrelated bytes may also persist. |
-| §18.3.4 | Persist associated metadata before replying, including for a range. | Cut persistent GlideFS after success, recover and compare the bytes, size and metadata. Repeat under a racing WRITE and a delayed storage error. |
-| §18.3.3 and §18.32.3 byte 1270984 | Keep one verifier during the instance. Change it across instances and whenever uncommitted data may have been lost. | Compare WRITE and COMMIT across independent clients. Exercise restart and non-restart loss. Check that a fenced export never acknowledges fresh data under the old verifier. |
+[Files::commit](../crates/glidenfs/src/volume/writeback.rs) requests
+whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wire/conformance/commit.rs)
+and [wire observations](results.md#commit-wire-cases) with the separate
+[storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
+
+| §18.3 lines | Disposition and checks |
+| --- | --- |
+| 21517–21 | Server. Decode offset4 and count4 on the current file. Check truncation, field boundaries and wrong or missing FH. |
+| 21525–27 | Server, paired. Check exactly one verifier4 on success. |
+| 21529–34 | Server. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
+| 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
+| 21544–48 | Server. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
+| 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
+| 21561 | Server, paired. Preserve the current FH on success, witnessed by GETFH. |
+| 21565–74 | Server. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Exercise delayed storage errors. |
+| 21576–79 | Server. Support range flush as above. Client buffer reclamation explains its use. |
+| 21581–90 | Server. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
+| 21592–21605 | Mixed. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |
+| 21607–14 | Client. Keep unstable buffers dirty until COMMIT or a sufficiently stable rewrite. The server cannot retain client memory. |
+| 21616–29 | Client. Resend after verifier change. Single and multiple buffer strategies and repeated-change fallback concern the client's pending data. Observe Linux recovery. |
+| 21631–33 | Client. The same guidance applies to page and buffer caches. Neither is controlled by this server. |
+
+[§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
+byte 1270984 also requires stability within an instance and uniqueness
+across instances. Check both separately. A fenced export must never
+acknowledge fresh data under a verifier that could hide loss.
 
 Byte 1271128 in [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
 assigns recovery of unstable writes after a changed verifier to the **client**.

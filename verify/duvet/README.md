@@ -161,7 +161,12 @@ still require checking the [RFC Editor record](https://www.rfc-editor.org/info/r
 
 The [supplements](supplements.txt) select text from the original line
 numbers. They restore context around repeated sentences and add unkeyed
-rules such as share conflicts. Their levels are review judgments. The
+rules such as share conflicts. Explicit levels are review judgments.
+For [COMMIT](../protocol.md#commit-obligations), AUTO preserves the
+absence of normative keywords. The audit compares the three XDR
+declarations to RFC 5662. A separate control compares each corrected
+paragraph with the non-whitespace byte positions Duvet selected.
+Repeated wording must match in the intended subsection. The
 original XML in `structure.tsv` exposes paragraphs, definitions, tables,
 pseudocode and XDR for separate review. In table 18, for example, the
 client's negative recommendation for EXCLUSIVE4 spans two lines mixed

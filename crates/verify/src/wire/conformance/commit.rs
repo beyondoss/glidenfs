@@ -13,7 +13,15 @@ impl Trace<'_> {
         let mut result = Xdr(body);
         result.op(22)?;
         result.op(5)?;
+        //= rfc8881.txt#section-18.3.2
+        //= type=test
+        //# struct COMMIT4resok {
+        //#     verifier4 writeverf;
+        //# };
         ensure(result.quad()? == verifier, "COMMIT verifier changed")?;
+        //= rfc8881.txt#section-18.3.3
+        //= type=test
+        //# On success, the current filehandle retains its value.
         self.handle(result, Some(handle))?;
         Ok(())
     }

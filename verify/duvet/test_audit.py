@@ -1,6 +1,7 @@
 """Negative controls run real Duvet on private, independent source copies."""
 from pathlib import Path
 import json
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,21 +24,60 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1191)
+        self.assertEqual(audit.report(self.run_dir), 1203)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Review applicability"), 1191)
-        self.assertEqual(report.count("Check behavioral evidence"), 4)
+        self.assertEqual(report.count("Review applicability"), 1203)
+        self.assertEqual(report.count("Check behavioral evidence"), 6)
         self.assertEqual(report.count("Review unmatched"), 57)
         self.assertEqual(report.count("Repeated source span"), 11)
         self.assertIn("| ACCESS | REQ | 18.1 | 13 |", report)
+        self.assertIn("| COMMIT | REQ | 18.3 | 14 |", report)
         self.assertIn("| SECINFO_NO_NAME | REC | 18.45,13.12 | 8 |", report)
         self.assertIn("| OPEN_CONFIRM | MNI | N/A |", report)
-        self.assertEqual(report.count("Read unkeyed prose"), 11)
+        self.assertEqual(report.count("Read unkeyed prose"), 10)
         self.assertEqual(report.count("| REQ |"), 39)
-        self.assertIn("COMMIT, FREE_STATEID, LOOKUP, PUTROOTFH, RESTOREFH, SAVEFH, TEST_STATEID.", report)
+        self.assertIn("FREE_STATEID, LOOKUP, PUTROOTFH, RESTOREFH, SAVEFH, TEST_STATEID.", report)
         audit.audit(self.run_dir)
         self.assertEqual(report, (self.run_dir / "worklist.md").read_text())
+
+    def test_commit_source_blocks(self):
+        audit.report(self.run_dir)
+        data = json.loads((self.run_dir / "report.json").read_bytes())
+        inline = next(v for k, v in data["sources"].items() if k.endswith("#inline"))
+        key, = (k for k, v in inline.items() if v["file_name"] == "rfc8881.txt")
+        text = inline[key]["contents"].encode()
+        start, end = text.index(b"\n18.3.1.  "), text.index(b"\n18.4.  ")
+
+        def positions(left, right):
+            return [i for i in range(left, right) if text[i] not in b" \t\n"]
+
+        # Compare each paragraph separately, including repeated prose and
+        # each XDR declaration. A union would hide merged or duplicated rows.
+        blocks = [positions(start + m.start(), start + m.end())
+                  for m in re.finditer(rb"(?m)(?:^   [^\n]+\n)+", text[start:end])]
+        self.assertEqual(len(blocks), 14)
+        rows = next(v for k, v in data["annotations"].items() if k.endswith("#requirement"))
+        actual = []
+        for row in rows.values():
+            origin = row["origin"]
+            if origin["src"] == key and start <= origin["ranges"][0]["start"] < end:
+                self.assertEqual(row["level"], "AUTO")
+                actual.append([i for r in origin["ranges"] for i in positions(r["start"], r["end"])])
+        self.assertEqual(sorted(actual), blocks)
+
+    def test_commit_handle_link_points_to_close(self):
+        # The sentence appears verbatim in both operation descriptions.
+        self.change("crates/verify/src/wire/conformance/commit.rs",
+                    "#section-18.3.3", "#section-18.2.3")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_commit_verifier_type(self):
+        self.change("rfc5662.txt", "struct COMMIT4resok {\n   ///         verifier4",
+                    "struct COMMIT4resok {\n   ///         uint32_t")
+        with self.assertRaisesRegex(ValueError, "COMMIT4resok"):
+            audit.check_operations(self.run_dir)
 
     def test_incomplete_cache(self):
         target = self.run_dir / "worklist.md"

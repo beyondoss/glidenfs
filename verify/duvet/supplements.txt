@@ -14,3 +14,19 @@
 18.36.3      MUST   26321 26325
 18.36.3      MUST   26350 26357
 18.36.3      MUST   26359 26363
+# Unkeyed COMMIT definitions and prose. AUTO preserves the lack of
+# uppercase keywords. These include client and mixed-role paragraphs.
+18.3.1       AUTO   21517 21521
+18.3.2       AUTO   21525 21527
+18.3.2       AUTO   21529 21534
+18.3.3       AUTO   21538 21542
+18.3.3       AUTO   21544 21548
+18.3.3       AUTO   21550 21559
+18.3.3       AUTO   21561 21561
+18.3.4       AUTO   21565 21574
+18.3.4       AUTO   21576 21579
+18.3.4       AUTO   21581 21590
+18.3.4       AUTO   21592 21605
+18.3.4       AUTO   21607 21614
+18.3.4       AUTO   21616 21629
+18.3.4       AUTO   21631 21633

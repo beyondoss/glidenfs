@@ -240,11 +240,17 @@ impl Files<'_> {
         x.take(12)?; // A whole-file flush covers every requested byte range.
         budget.check(x, 8)?;
         // The pseudo-root is a directory. COMMIT has no ROFS error arm.
+        //= rfc8881.txt#section-18.3.3
+        //# On success, the current filehandle retains its value.
         let Handle::Real(node) = self.handle()? else {
             return Err(Status(21));
         };
         let export = &self.volume.writeback;
         node.flush_commit(export, node.commit_target()?)?;
+        //= rfc8881.txt#section-18.3.2
+        //# struct COMMIT4resok {
+        //#     verifier4 writeverf;
+        //# };
         out.0.extend_from_slice(&self.volume.verifier);
         Ok(())
     }
