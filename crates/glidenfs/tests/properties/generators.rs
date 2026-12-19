@@ -35,7 +35,7 @@ pub(crate) fn bad_utf8(tc: &TestCase) -> Vec<u8> {
     bytes
 }
 
-/// A `bitmap4` of up to `words` words (RFC 8881 §3.3.7): any bits, in any
+/// A `bitmap4` of up to `words` words (RFC 8881 §3.2): any bits, in any
 /// word, with trailing zero words allowed.
 #[hegel::composite]
 pub(crate) fn bitmap(tc: &TestCase, words: usize) -> Vec<u32> {
@@ -53,14 +53,16 @@ pub(crate) fn bitmap(tc: &TestCase, words: usize) -> Vec<u32> {
         .collect()
 }
 
-/// A `bitmap` for GETATTR: the set-only attributes of RFC 8881 §5.7
-/// (time_access_set 48, time_modify_set 54, layout_hint 63, retention_set 70,
-/// retentevt_set 72, mode_set_masked 74) are cleared, because §5.5 makes
-/// asking for one a direction error.
+/// The set-only attributes of RFC 8881 §5.7: time_access_set 48,
+/// time_modify_set 54, layout_hint 63, retention_set 70, retentevt_set 72 and
+/// mode_set_masked 74. §5.5 makes asking for one a direction error.
+pub(crate) const SET_ONLY: [usize; 6] = [48, 54, 63, 70, 72, 74];
+
+/// A `bitmap` for GETATTR with every set-only attribute cleared.
 #[hegel::composite]
 pub(crate) fn gettable_bitmap(tc: &TestCase, words: usize) -> Vec<u32> {
     let mut bits = tc.draw(bitmap(words));
-    for attr in [48usize, 54, 63, 70, 72, 74] {
+    for attr in SET_ONLY {
         if let Some(w) = bits.get_mut(attr / 32) {
             *w &= !(1 << (attr % 32));
         }
@@ -133,6 +135,31 @@ pub(crate) fn garbage(tc: &TestCase) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// One XDR item (RFC 4506 §4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    Word(u32),
+    Quad(u64),
+    Boolean(bool),
+    Opaque(Vec<u8>),
+    Bitmap(Vec<u32>),
+}
+
+/// A sequence of XDR items, with opaques on both sides of every padding
+/// boundary.
+#[hegel::composite]
+pub(crate) fn items(tc: &TestCase) -> Vec<Item> {
+    let one = |tc: &TestCase| match tc.draw(gs::integers::<u8>().max_value(4)) {
+        0 => Item::Word(tc.draw(word())),
+        1 => Item::Quad(tc.draw(gs::integers::<u64>())),
+        2 => Item::Boolean(tc.draw(gs::booleans())),
+        3 => Item::Opaque(tc.draw(gs::binary().max_size(70))),
+        _ => Item::Bitmap(tc.draw(bitmap(16))),
+    };
+    let n = tc.draw(gs::integers::<usize>().max_value(8));
+    (0..n).map(|_| one(tc)).collect()
 }
 
 /// The minor version a COMPOUND asks for: mostly the one served.
@@ -362,6 +389,9 @@ pub(crate) enum Pick {
     Future(u32),
     /// An `other` the server never issued, with any seqid.
     Unknown([u8; 12], u32),
+    /// The last stateid of an open that was closed earlier, picked by index
+    /// among the owner's closed opens. It is never current again.
+    Retired(usize),
 }
 
 /// One step of an open/downgrade/close history over two open-owners.
@@ -391,8 +421,9 @@ pub(crate) struct Turn {
 
 #[hegel::composite]
 pub(crate) fn pick(tc: &TestCase) -> Pick {
-    match tc.draw(gs::integers::<u8>().max_value(6)) {
+    match tc.draw(gs::integers::<u8>().max_value(7)) {
         0 | 1 => Pick::Current,
+        7 => Pick::Retired(tc.draw(gs::integers::<usize>().max_value(3))),
         2 => Pick::Zero,
         3 => Pick::Old(tc.draw(gs::integers::<u32>().min_value(1).max_value(4))),
         4 => Pick::Future(tc.draw(gs::sampled_from(vec![1_u32, 2, 3, 1 << 30, (1 << 31) - 1]))),

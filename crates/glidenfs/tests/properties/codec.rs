@@ -67,6 +67,64 @@ fn non_utf8_tag_is_rejected_as_inval(tc: TestCase) {
     });
 }
 
+fn encode_item(e: &mut Enc, item: &g::Item) {
+    match item {
+        g::Item::Word(x) => e.word(*x),
+        g::Item::Quad(x) => e.quad(*x),
+        g::Item::Boolean(b) => e.word(u32::from(*b)),
+        g::Item::Opaque(b) => e.opaque(b),
+        g::Item::Bitmap(w) => e.bitmap(w),
+    };
+}
+
+fn decode_item(d: &mut Dec<'_>, like: &g::Item) -> Res<g::Item> {
+    Ok(match like {
+        g::Item::Word(_) => g::Item::Word(d.word()?),
+        g::Item::Quad(_) => g::Item::Quad(d.quad()?),
+        g::Item::Boolean(_) => g::Item::Boolean(d.boolean()?),
+        g::Item::Opaque(_) => g::Item::Opaque(d.opaque(usize::MAX)?.to_vec()),
+        g::Item::Bitmap(_) => g::Item::Bitmap(d.bitmap()?),
+    })
+}
+
+/// RFC 4506 §3, §4.1 to §4.4 and §4.10, RFC 8881 §3.2 (bitmap4): the codec the
+/// other properties read replies with. Decoding what was encoded gives the
+/// original items; the encoding is a multiple of four bytes with zero
+/// padding; and any strict prefix of it is a typed error, never a panic or a
+/// short read taken for a value.
+#[hegel::test(settings())]
+fn xdr_items_round_trip(tc: TestCase) {
+    let items = tc.draw(g::items());
+    check(|| {
+        let mut e = Enc::default();
+        for item in &items {
+            encode_item(&mut e, item);
+        }
+        if e.0.len() % 4 != 0 {
+            return fail(format!("{} bytes is not a multiple of four", e.0.len()));
+        }
+        let mut d = Dec(&e.0);
+        for item in &items {
+            let back = decode_item(&mut d, item)?;
+            if &back != item {
+                return fail(format!("{item:?} came back as {back:?}"));
+            }
+        }
+        d.end()?;
+        for cut in 0..e.0.len() {
+            let prefix = e.0.get(..cut).ok_or("cut")?;
+            let mut d = Dec(prefix);
+            let whole = items
+                .iter()
+                .try_for_each(|i| decode_item(&mut d, i).map(drop));
+            if whole.is_ok() && d.end().is_ok() {
+                return fail(format!("a {cut}-byte prefix decoded as the whole"));
+            }
+        }
+        Ok(())
+    });
+}
+
 /// RFC 5531 §11: a record split into any number of fragments, including empty
 /// ones, is the same message as the record sent whole.
 #[hegel::test(settings())]
@@ -186,10 +244,12 @@ fn undecodable_arguments_get_a_typed_reply(tc: TestCase) {
     });
 }
 
-/// RFC 5531 §11: records are bounded. A fragment that claims more than the
-/// server accepts, or a record of too many fragments, closes the connection
-/// without a reply and without the server reading or allocating what was
-/// claimed.
+/// RFC 5531 §11 leaves the size of a record open, so this is server policy
+/// (1 MiB per fragment, 256 fragments per record): a fragment that claims
+/// more, or a record of more fragments, closes the connection without a reply
+/// and without the server reading or allocating what was claimed. A server
+/// that fails this does not close; the connection's 60 s read timeout then
+/// ends the test with an error.
 #[hegel::test(settings())]
 fn oversized_records_close_the_connection(tc: TestCase) {
     let claimed = tc.draw(
@@ -201,7 +261,6 @@ fn oversized_records_close_the_connection(tc: TestCase) {
     let by_count = tc.draw(gs::booleans());
     check(|| {
         let mut conn = Conn::open()?;
-        conn.wait_at_most(std::time::Duration::from_secs(3))?;
         if by_count {
             conn.send_empty_fragments(fragments)?;
         } else {
@@ -283,6 +342,36 @@ fn getattr(c: &mut Client, fh: &[u8], request: &[u32]) -> Res<(Vec<u32>, Values)
     Ok((got, values))
 }
 
+/// RFC 8881 §5.5 (a MUST): an attribute that is set-only cannot be read, so a
+/// GETATTR that names one, with any other attributes beside it and any number
+/// of bitmap words, is NFS4ERR_INVAL and returns nothing.
+#[hegel::test(settings())]
+fn getattr_of_a_set_only_attribute_is_inval(tc: TestCase) {
+    let attr = tc.draw(gs::sampled_from(g::SET_ONLY.to_vec()));
+    let mut request = tc.draw(g::bitmap(12));
+    request.resize(request.len().max(attr / 32 + 1), 0);
+    if let Some(w) = request.get_mut(attr / 32) {
+        *w |= 1 << (attr % 32);
+    }
+    check(|| {
+        let mut c = Client::new(2)?;
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTFH)
+            .opaque(&c.dir)
+            .word(nfs::GETATTR)
+            .bitmap(&request);
+        let done = c.run(&ops, 2)?;
+        let mut d = Dec(&done.rest);
+        d.ok(nfs::PUTFH)?;
+        let got = d.op(nfs::GETATTR)?;
+        if got == nfs::INVAL && d.0.is_empty() {
+            Ok(())
+        } else {
+            fail(format!("asked {request:x?} (attribute {attr}): {got}"))
+        }
+    });
+}
+
 /// Attributes whose value changes with the filesystem, not the object.
 const VOLATILE: [u32; 6] = [21, 22, 23, 42, 43, 44];
 
@@ -293,7 +382,7 @@ const VOLATILE: [u32; 6] = [21, 22, 23, 42, 43, 44];
 /// are not requested (§5.5, §5.7).
 #[hegel::test(settings())]
 fn getattr_returns_the_requested_supported_attributes(tc: TestCase) {
-    let request = tc.draw(g::gettable_bitmap(4));
+    let request = tc.draw(g::gettable_bitmap(12));
     check(|| {
         let mut c = Client::new(2)?;
         let dir = c.dir.clone();
@@ -320,7 +409,7 @@ fn getattr_returns_the_requested_supported_attributes(tc: TestCase) {
 /// third return, between them, the third's values.
 #[hegel::test(settings())]
 fn getattr_values_do_not_depend_on_the_bitmap(tc: TestCase) {
-    let request = tc.draw(g::gettable_bitmap(4));
+    let request = tc.draw(g::gettable_bitmap(12));
     let mask = tc.draw(g::bitmap(4));
     check(|| {
         let mut c = Client::new(2)?;
@@ -443,7 +532,7 @@ fn client_owner_round_trips(tc: TestCase) {
     });
 }
 
-/// RFC 8881 §14.4, §18.23 and §18.14: a component name is an opaque that
+/// RFC 8881 §14.4, §18.23 and §18.13: a component name is an opaque that
 /// reaches the filesystem exactly as sent. After OPEN creates files under
 /// generated names, the names on disk, in READDIR and in LOOKUP are the names
 /// sent, and LOOKUP finds the file OPEN returned.

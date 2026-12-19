@@ -254,6 +254,8 @@ pub(crate) fn server_alive() -> Res<()> {
 pub(crate) struct Conn {
     stream: TcpStream,
     xid: u32,
+    /// The user in the AUTH_SYS credential of every call.
+    pub(crate) uid: u32,
 }
 
 /// The accepted part of an RPC reply (RFC 5531 §9).
@@ -295,10 +297,15 @@ impl Header {
     }
 }
 
-/// A complete RPC call record with AUTH_SYS credentials (RFC 5531 §8.2).
+/// A complete RPC call record with AUTH_SYS credentials (RFC 5531 §8.2 and Appendix A).
 pub(crate) fn call_record_with(xid: u32, header: Header, args: &[u8]) -> Vec<u8> {
+    call_record_as(1000, xid, header, args)
+}
+
+/// A call record whose AUTH_SYS credential names user `uid`.
+pub(crate) fn call_record_as(uid: u32, xid: u32, header: Header, args: &[u8]) -> Vec<u8> {
     let mut cred = Enc::default();
-    cred.word(0).opaque(b"props").words(&[1000, 1000, 0]);
+    cred.word(0).opaque(b"props").words(&[uid, uid, 0]);
     let mut call = Enc::default();
     call.words(&[
         xid,
@@ -364,14 +371,11 @@ impl Conn {
             .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(60))))
             .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(60))));
         ok.map_err(|e| e.to_string())?;
-        Ok(Self { stream, xid: 1 })
-    }
-
-    /// Bound how long a read waits. Only a failing property reaches it.
-    pub(crate) fn wait_at_most(&mut self, limit: Duration) -> Res<()> {
-        self.stream
-            .set_read_timeout(Some(limit))
-            .map_err(|e| e.to_string())
+        Ok(Self {
+            stream,
+            xid: 1,
+            uid: 1000,
+        })
     }
 
     pub(crate) fn next_xid(&mut self) -> u32 {
@@ -444,7 +448,7 @@ impl Conn {
     /// Call a procedure and return the raw reply record.
     pub(crate) fn rpc_raw(&mut self, proc_: u32, args: &[u8]) -> Res<Vec<u8>> {
         let xid = self.next_xid();
-        self.send(&call_record(xid, proc_, args))?;
+        self.send(&call_record_as(self.uid, xid, Header::nfs4(proc_), args))?;
         let reply = self.recv()?.ok_or("the server closed the connection")?;
         let got = Dec(&reply).word()?;
         if got != xid {

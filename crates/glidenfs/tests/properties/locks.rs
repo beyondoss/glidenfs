@@ -1,4 +1,4 @@
-//! Area 2: byte-range locks (RFC 8881 §12.2 and §18.10 to §18.12).
+//! Area 2: byte-range locks (RFC 8881 §9.1.2 and §18.10 to §18.12).
 //!
 //! The reference model is a map from byte to the kind of lock each owner
 //! holds there. It is deliberately naive: no ranges, no splitting, no
@@ -35,7 +35,7 @@ impl Model {
             .flatten()
     }
 
-    /// RFC 8881 §12.2.3: a lock conflicts with a lock of another owner that
+    /// RFC 8881 §9.1.2 and §18.10.3: a lock conflicts with a lock of another owner that
     /// overlaps it, unless both are read locks. Returns that owner.
     fn conflict(&self, owner: usize, kind: Kind, span: Span) -> Option<usize> {
         cells(span).find_map(|cell| {
@@ -343,7 +343,7 @@ impl Rig {
     }
 }
 
-/// RFC 8881 §12.2.3 and §18.10 to §18.12: after any history of LOCK, LOCKT
+/// RFC 8881 §9.1.2 and §18.10 to §18.12: after any history of LOCK, LOCKT
 /// and LOCKU by several lock-owners, a byte is locked by an owner exactly as
 /// a per-byte map says, a denial names a real conflicting lock, and the lock
 /// stateid advances by one on every change. The history covers conflict,

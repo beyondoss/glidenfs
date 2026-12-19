@@ -9,6 +9,7 @@ use crate::generators::{self as g, Event, Mutation};
 use crate::wire::{Client, Dec, Enc, Reply, Res, fail, nfs};
 use crate::{check, settings};
 use hegel::TestCase;
+use hegel::generators as gs;
 use std::collections::BTreeSet;
 
 const EXIST: u32 = 17;
@@ -37,6 +38,23 @@ fn name(index: u8) -> Vec<u8> {
     format!("d{index}").into_bytes()
 }
 
+fn encode(dir: &[u8], op: Mutation) -> Enc {
+    let mut ops = Enc::default();
+    ops.word(nfs::PUTFH).opaque(dir);
+    match op {
+        Mutation::Mkdir(n) => {
+            ops.word(nfs::CREATE)
+                .word(2)
+                .opaque(&name(n))
+                .words(&[2, 0, 2, 4, 0o755]);
+        }
+        Mutation::Rmdir(n) => {
+            ops.word(nfs::REMOVE).opaque(&name(n));
+        }
+    }
+    ops
+}
+
 impl Rig {
     fn new() -> Res<Self> {
         let c = Client::new(5)?;
@@ -51,20 +69,7 @@ impl Rig {
     }
 
     fn encode(&self, op: Mutation) -> Enc {
-        let mut ops = Enc::default();
-        ops.word(nfs::PUTFH).opaque(&self.c.dir);
-        match op {
-            Mutation::Mkdir(n) => {
-                ops.word(nfs::CREATE)
-                    .word(2)
-                    .opaque(&name(n))
-                    .words(&[2, 0, 2, 4, 0o755]);
-            }
-            Mutation::Rmdir(n) => {
-                ops.word(nfs::REMOVE).opaque(&name(n));
-            }
-        }
-        ops
+        encode(&self.c.dir, op)
     }
 
     /// What running the operation does, given the directories that exist.
@@ -307,5 +312,85 @@ fn slot_table_replays_and_rejects_as_the_rfc_requires(tc: TestCase) {
             rig.event(event)?;
         }
         Ok(())
+    });
+}
+
+/// RFC 8881 §2.10.6.1.3.1 (a MUST): a retry of a request in the reply cache
+/// by a different user is NFS4ERR_SEQ_FALSE_RETRY, whatever the request says
+/// and whether or not the reply was cached. It runs nothing and leaves the
+/// cached reply for the original user, whose own retry still returns the
+/// original reply.
+#[hegel::test(settings())]
+#[ignore = "bug: a retry by another AUTH_SYS user replays the cached reply instead of SEQ_FALSE_RETRY, see PR"]
+fn a_retry_by_another_user_is_a_false_retry(tc: TestCase) {
+    let (op, cache) = (tc.draw(g::mutation()), tc.draw(gs::booleans()));
+    let other = tc.draw(gs::integers::<u32>().min_value(1001).max_value(70000));
+    check(|| {
+        let mut rig = Rig::new()?;
+        let ops = rig.encode(op);
+        let first = rig.c.call(0, (1, 1, 4, cache), &ops, 2)?;
+        if first.sequence != nfs::OK {
+            return fail(format!("new request: SEQUENCE {}", first.sequence));
+        }
+        let wanted = rig.outcome(op);
+        if Rig::mutation_status(&first)? != wanted {
+            return fail(format!("{op:?} gave a status other than {wanted}"));
+        }
+        rig.apply(op);
+        let conn = rig.c.extra_conn()?;
+        rig.c.conns.get_mut(conn).ok_or("conn")?.uid = other;
+        let by_other = rig.c.call(conn, (1, 1, 4, cache), &ops, 2)?;
+        if by_other.sequence != nfs::SEQ_FALSE_RETRY {
+            return fail(format!(
+                "user {other} retried {op:?}: SEQUENCE {}",
+                by_other.sequence
+            ));
+        }
+        let again = rig.c.call(0, (1, 1, 4, cache), &ops, 2)?;
+        let same = again.without_xid() == first.without_xid();
+        let uncached = !cache
+            && again.sequence == nfs::OK
+            && Dec(&again.rest).op(nfs::PUTFH) == Ok(nfs::RETRY_UNCACHED_REP);
+        if !(same || uncached) {
+            return fail("the original user's retry lost its reply");
+        }
+        rig.check_namespace()
+    });
+}
+
+/// RFC 8881 §2.10.6.1: the slot table belongs to the session. Two clients
+/// that send the same slot and sequence id each run their own request, and a
+/// retry on either returns that client's reply, not the other's.
+#[hegel::test(settings())]
+fn slot_tables_are_per_session(tc: TestCase) {
+    let (a_op, b_op) = (tc.draw(g::mutation()), tc.draw(g::mutation()));
+    let (a_cache, b_cache) = (tc.draw(gs::booleans()), tc.draw(gs::booleans()));
+    check(|| {
+        let mut a = Client::new(2)?;
+        let mut b = Client::new(2)?;
+        let (a_ops, b_ops) = (encode(&a.dir, a_op), encode(&b.dir, b_op));
+        let first = a.call(0, (1, 1, 1, a_cache), &a_ops, 2)?;
+        let second = b.call(0, (1, 1, 1, b_cache), &b_ops, 2)?;
+        for (who, reply, op) in [("A", &first, a_op), ("B", &second, b_op)] {
+            let status = Rig::mutation_status(reply);
+            let wanted = if matches!(op, Mutation::Mkdir(_)) {
+                nfs::OK
+            } else {
+                NOENT
+            };
+            if reply.sequence != nfs::OK || status != Ok(wanted) {
+                return fail(format!("client {who} ran {op:?} as new: {status:?}"));
+            }
+        }
+        let again = a.call(0, (1, 1, 1, a_cache), &a_ops, 2)?;
+        let same = again.without_xid() == first.without_xid();
+        let uncached = !a_cache
+            && again.sequence == nfs::OK
+            && Dec(&again.rest).op(nfs::PUTFH) == Ok(nfs::RETRY_UNCACHED_REP);
+        if same || uncached {
+            Ok(())
+        } else {
+            fail("client A's retry did not return A's reply")
+        }
     });
 }

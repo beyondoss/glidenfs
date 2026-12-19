@@ -23,8 +23,10 @@ struct Live {
 struct Owner {
     /// The open in effect, if any.
     live: Option<Live>,
-    /// The last stateid of a closed open, to name it again.
+    /// The last stateid of the latest closed open, to name it again.
     closed: Option<StateId>,
+    /// The last stateid of every open closed so far.
+    retired: Vec<StateId>,
 }
 
 struct Rig {
@@ -53,8 +55,11 @@ fn within(modes: u8, access: u32) -> impl Iterator<Item = u32> {
     (1..=3_u32).filter(move |m| modes & (1 << m) != 0 && m & !access == 0)
 }
 
-/// RFC 8881 §18.18.3: the new access SHOULD be the union of the access of
-/// some subset of the opens in effect.
+/// RFC 8881 §18.18.3 says the new access SHOULD be the union of the access of
+/// some subset of the opens in effect, and that the server SHOULD answer
+/// NFS4ERR_INVAL when it is not. The RFC does not require it. Linux nfsd does
+/// (fs/nfsd/nfs4state.c, nfsd4_open_downgrade: `test_access` after the stateid
+/// check), and so does this server, so the property holds it to that.
 fn downgrade_allowed(modes: u8, access: u32) -> bool {
     within(modes, access).fold(0, |acc, m| acc | m) == access
 }
@@ -88,6 +93,7 @@ impl Rig {
                 ..current
             },
             Pick::Unknown(other, seq) => StateId { seq, other },
+            Pick::Retired(i) => *o.retired.get(i % o.retired.len().max(1))?,
         };
         Some((sent, current))
     }
@@ -168,7 +174,9 @@ impl Rig {
                     && let Some(live) = self.owner_mut(owner)?.live.take()
                 {
                     self.c.forget(live.id.other);
-                    self.owner_mut(owner)?.closed = Some(live.id);
+                    let o = self.owner_mut(owner)?;
+                    o.closed = Some(live.id);
+                    o.retired.push(live.id);
                 }
             }
             Action::Downgrade { access, pick } => {
@@ -182,10 +190,8 @@ impl Rig {
                     .and_then(|o| o.live.as_ref())
                     .map_or(0, |l| l.modes);
                 let allowed = downgrade_allowed(modes, access);
-                // Which of two errors comes first is the server's choice.
-                if judged != nfs::OK && !allowed {
-                    return Ok(());
-                }
+                // A stateid error is required by §8.2.2, INVAL only by a SHOULD,
+                // so a bad stateid gets its own error whatever the modes.
                 let wanted = if judged != nfs::OK {
                     judged
                 } else if allowed {
@@ -247,7 +253,8 @@ impl Rig {
 /// OPEN, OPEN_DOWNGRADE, CLOSE and TEST_STATEID by two open-owners, a stateid
 /// that names the open's current state, or has seqid zero, is accepted; one
 /// with a lower seqid is NFS4ERR_OLD_STATEID; one with a higher seqid, an
-/// unknown `other`, or one of a closed open is NFS4ERR_BAD_STATEID. A repeat
+/// unknown `other`, or one of a closed open (even after the owner opens
+/// again) is NFS4ERR_BAD_STATEID. A repeat
 /// OPEN or a downgrade returns the same `other` with the seqid one higher,
 /// and a downgrade to modes that were never opened is NFS4ERR_INVAL.
 #[hegel::test(settings())]
