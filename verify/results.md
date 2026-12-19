@@ -1,5 +1,30 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## COMMIT batch selection at 2525743
+
+**Pilot open.** [Reproduce with the range option](duvet/README.md#recording-a-build).
+This run precedes the Table 20 wire cases.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `df950b58f46c2931514a43e063258ab431edd10f276296a63d1d2439d80365dc` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `c0fe6c2e6751b8f9c62f1330da8f1fe4d3d77f1989b8432acd51f5c4d3dde77b` |
+| Private `evidence-clspsri1/results.json` | `dfd84f31b56a28fd46dbafaf6c6c640b254a2b8ad65f6fa5d074bea3a0e961a4` |
+
+274 passes, 23 ignored, 28 Verus functions verified, 174 terminal
+COMMIT histories checked, 114 selected upstream passes per peer and
+four storage cuts passed in `cf53a832d5801013`. The wire reader reproduced
+224 COMMIT exchanges. The same owner and callback differences remain.
+Strict audit failed with 1,201 unpaired source rows.
+
+[Batch selection](methodology.md#commit-batch-histories) now runs through
+the proved Rust function. In a private copy, reversing the waiting
+counter comparison failed both its Verus postcondition and the Stateright
+history check. The evidence reader rejected a missing proof of selection
+or storage errors, and skipped, timed out or failed batch tests. These
+checks do not prove lock scheduling or storage behavior.
+
 ## COMMIT range recovery and WRITE at bdbfa9d
 
 **Pilot open.** [Record the profile](duvet/README.md#recording-a-build)
