@@ -11,7 +11,8 @@ const ATTRS: u32 = (1 << 1) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 10);
 const TOO_BIG_TO_CACHE: u32 = 10067;
 
 #[derive(Clone, Copy)]
-pub(super) enum Tail {
+pub(super) enum Scenario<'a> {
+    AfterCommit(&'a [u8]),
     Plain,
     OversizedGetattr,
 }
@@ -50,30 +51,35 @@ impl Trace<'_> {
             self.limits.cached, self.limits.response
         )
         .map_err(|e| e.to_string())?;
-        self.lost_rename(&dir, &item, Tail::OversizedGetattr, log)
+        self.lost_rename(&dir, &item, Scenario::OversizedGetattr, log)
     }
 
     pub(super) fn rename_request(&mut self, dir: &[u8], from: &str, to: &str) -> Result<Request> {
-        self.rename_with_tail(dir, from, to, Tail::Plain)
+        self.rename_scenario(dir, from, to, Scenario::Plain)
     }
 
-    fn rename_with_tail(
+    fn rename_scenario(
         &mut self,
         dir: &[u8],
         from: &str,
         to: &str,
-        tail: Tail,
+        scenario: Scenario<'_>,
     ) -> Result<Request> {
-        let count = match tail {
-            Tail::Plain => 4,
-            Tail::OversizedGetattr => 6,
+        let count = match scenario {
+            Scenario::AfterCommit(_) => 7,
+            Scenario::Plain => 4,
+            Scenario::OversizedGetattr => 6,
         };
         let mut req = self.sequence(&format!("RENAME {from} to {to}"), count, true)?;
+        if let Scenario::AfterCommit(file) = scenario {
+            req.args.putfh(file)?;
+            req.args.words(&[5, 0, 37, 601, 10]);
+        }
         req.args.putfh(dir)?;
         req.args.words(&[32, 29]);
         req.args.opaque(from.as_bytes())?;
         req.args.opaque(to.as_bytes())?;
-        if let Tail::OversizedGetattr = tail {
+        if let Scenario::OversizedGetattr = scenario {
             req.args.words(&[9, 1, ATTRS, 10]);
         }
         Ok(req)
@@ -142,7 +148,7 @@ impl Trace<'_> {
         &mut self,
         dir: &[u8],
         item: &[u8],
-        tail: Tail,
+        scenario: Scenario<'_>,
         log: &mut impl Write,
     ) -> Result<()> {
         self.entry(dir, "moved", None)?;
@@ -151,13 +157,14 @@ impl Trace<'_> {
             self.last_change == Some(before),
             "unexpected pre-RENAME directory change",
         )?;
-        let mut req = self.rename_with_tail(dir, "item", "moved", tail)?;
+        let mut req = self.rename_scenario(dir, "item", "moved", scenario)?;
         self.step = "RENAME lost reply".into();
         let Channel::Live { stream, capture } = &mut self.channel else {
             return Err("reconnect requires a live fixture".into());
         };
         let io = |e: std::io::Error| e.to_string();
         let addr = stream.peer_addr().map_err(io)?;
+        let original_port = stream.local_addr().map_err(io)?.port();
         let connect = || -> Result<TcpStream> {
             let socket = TcpStream::connect_timeout(&addr, TIMEOUT).map_err(io)?;
             socket.set_nodelay(true).map_err(io)?;
@@ -204,14 +211,30 @@ impl Trace<'_> {
         stream.shutdown(Shutdown::Both).map_err(io)?;
         writeln!(log, "RENAME disconnected after witness without reading").map_err(io)?;
         **stream = connect()?;
+        let commit = matches!(scenario, Scenario::AfterCommit(_));
+        if commit {
+            let retry_port = stream.local_addr().map_err(io)?.port();
+            ensure(
+                original_port != retry_port,
+                "expected a distinct fixture connection",
+            )?;
+            writeln!(log, "COMMIT reconnect ports {original_port} {retry_port}").map_err(io)?;
+        }
         // The directory entry can become visible while the original call
-        // still syncs it. Only a SEQUENCE-only DELAY permits this retry
-        // with identical slot and sequence (RFC 8881 §15.1.1.3).
+        // still syncs it. Retry SEQUENCE-only DELAY with identical slot and
+        // sequence (§15.1.1.3). A misordered response during this race
+        // (§2.10.6.2) cannot establish the cached success this test needs.
         let mut delay = Call::default();
         delay.words(&[1, 0, 0, 0, 0, 10008, 0, 1, 53, 10008]);
+        let mut misordered = Call::default();
+        misordered.words(&[1, 0, 0, 0, 0, 10063, 0, 1, 53, 10063]);
         let started = Instant::now();
         let first = loop {
             let reply = self.exchange(&mut req, true)?;
+            ensure(
+                reply != misordered.0,
+                "inconclusive replay: SEQUENCE misordered after reconnect",
+            )?;
             if reply != delay.0 {
                 break reply;
             }
@@ -222,17 +245,25 @@ impl Trace<'_> {
             )?;
             std::thread::sleep(Duration::from_millis(10));
         };
-        let (status, count) = match tail {
-            Tail::Plain => (0, 4),
-            Tail::OversizedGetattr => (TOO_BIG_TO_CACHE, 5),
+        let (status, count) = match scenario {
+            Scenario::AfterCommit(_) => (0, 7),
+            Scenario::Plain => (0, 4),
+            Scenario::OversizedGetattr => (TOO_BIG_TO_CACHE, 5),
         };
         let result = self.response(&first, &req, status, count)?;
-        self.cached_rename_result(result, after, tail)?;
-        let second = self.exchange(&mut req, true)?;
-        ensure(
-            self.response(&second, &req, status, count)? == result,
-            "cached RENAME result changed after SEQUENCE",
-        )?;
+        self.cached_rename_result(result, after, scenario)?;
+        // §2.10.6.2 limits client retries to a lost connection. The older
+        // RENAME cases separately probe unsolicited duplicates for robustness.
+        let observed = if commit {
+            "COMMIT replay"
+        } else {
+            let second = self.exchange(&mut req, true)?;
+            ensure(
+                self.response(&second, &req, status, count)? == result,
+                "cached RENAME result changed after SEQUENCE",
+            )?;
+            "cached results twice"
+        };
         self.entry(dir, "moved", Some(item))?;
         self.entry(dir, "item", None)?;
         ensure(
@@ -241,7 +272,7 @@ impl Trace<'_> {
         )?;
         writeln!(
             log,
-            "RENAME reconnected, cached results twice, status={status} completed={count} directory unchanged at {after}"
+            "RENAME reconnected, {observed}, status={status} completed={count} directory unchanged at {after}"
         )
         .map_err(io)?;
 
@@ -251,11 +282,26 @@ impl Trace<'_> {
         self.rename_result(&reply, None)
     }
 
-    fn cached_rename_result(&mut self, reply: &[u8], after: u64, tail: Tail) -> Result<()> {
+    fn cached_rename_result(
+        &mut self,
+        reply: &[u8],
+        after: u64,
+        scenario: Scenario<'_>,
+    ) -> Result<()> {
         let mut res = Xdr(reply);
+        if let Scenario::AfterCommit(handle) = scenario {
+            res.op(22)?;
+            res.op(5)?;
+            ensure(
+                self.verifier == Some(res.quad()?),
+                "replayed COMMIT verifier",
+            )?;
+            res.op(10)?;
+            ensure(res.opaque(128)? == handle, "replayed COMMIT filehandle")?;
+        }
         // PUTFH and SAVEFH are 8 bytes each. RENAME includes two change_info4.
         self.rename_result(res.take(8 + 8 + 48)?, Some(after))?;
-        if let Tail::OversizedGetattr = tail {
+        if let Scenario::OversizedGetattr = scenario {
             res.expect("GETATTR", 9)?;
             res.expect("GETATTR cache overflow", TOO_BIG_TO_CACHE)?;
         }
@@ -310,7 +356,7 @@ mod tests {
                 reply.words(&[1, 0, 10, 0, 17]);
             }
             reply.words(tail);
-            trace.cached_rename_result(&reply.0, 17, Tail::OversizedGetattr)
+            trace.cached_rename_result(&reply.0, 17, Scenario::OversizedGetattr)
         };
         check(&[9, 10067])?;
         for bad in [&[][..], &[9], &[9, 10066], &[10, 10067], &[9, 10067, 10, 0]] {

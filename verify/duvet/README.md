@@ -94,7 +94,8 @@ always refers to the retained server in that run.
 | Stateright | The [replay model](../replay.md), two-restart recovery and [COMMIT batch model](../methodology.md#commit-batch-histories) check bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
-| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 22 calls and 22 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. Re-decode on each audit. Require 20 individual mutations and 22 pair omissions to fail for the expected reason. |
+| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 22 calls and 22 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. Re-decode on each audit. Require 26 individual mutations and 22 pair omissions to fail for the expected reason. |
+| [Reconnect](../methodology.md#commit-after-disconnect) | Check one separate COMMIT and its subsequent RENAME marker per peer in each profile, with independent observation before the retry. Only the driver sees the original send and socket close. |
 | [WRITE stability](../protocol.md#write-inputs-to-commit) | Regenerate Table 20 and check nine possible pairs. Decode empty and one-byte writes for all three levels in both paired profiles. |
 | Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |
 

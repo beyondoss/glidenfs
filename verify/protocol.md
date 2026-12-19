@@ -16,7 +16,9 @@ including [access and replay](#commit-permissions) and the
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
-Next, exercise lost COMMIT replies on another connection in the same session.
+The [reconnect case](methodology.md#commit-after-disconnect) covers
+an unread reply after a visible effect. Next, hold the original sync in
+progress for the retry and count actual data-file syncs on both peers.
 Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
@@ -772,9 +774,11 @@ a local chmod, and replay a cached result after the next mode change.
 Restore permissions before the fresh successful COMMIT and readback.
 
 These same-connection duplicates exercise cached responses. [§2.10.6.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.2)
-requires the requester to wait for a disconnect before retrying. Still
-test a lost response and a new connection associated with the same
-session, both during a blocked sync and after completion.
+requires the requester to wait for a disconnect before retrying.
+The [separate reconnect case](methodology.md#commit-after-disconnect)
+uses the same session after a second client has observed success.
+Retries during a blocked sync and after a permission change on another
+connection remain open.
 
 The [decoder](duvet/commit_wire.py) checks both histories against the guest
 observations, owner and file IDs, status arms, payloads, stateids and

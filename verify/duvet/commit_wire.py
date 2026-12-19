@@ -5,6 +5,7 @@ Other windows deliberately contain malformed NFS requests.
 """
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 import struct
 import sys
@@ -163,7 +164,8 @@ def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=N
             and [r.resop for r in res] == (ops[:-1] if status and ops[-1] == 10 else ops)
             and res[0].opsequence.sr_status == 0
             and all(r.switch.status == 0 for r in res[1:-1]), "operation results")
-    require(res[-1].switch.status == status, "terminal status")
+    terminal = res[-1].switch
+    require((terminal.rcr_status if res[-1].resop == 58 else terminal.status) == status, "terminal status")
     a, r = args[0].opsequence, res[0].opsequence.sr_resok4
     require(a.sa_sessionid == r.sr_sessionid == sid and a.sa_slotid == r.sr_slotid == 0
             and a.sa_sequenceid == r.sr_sequenceid == seq, "SEQUENCE identity")
@@ -552,11 +554,148 @@ def access_controls(directory, reader, writer):
             raise ValueError(f"accepted mutation: {reason}")
 
 
+def reconnect(stream, manifest, candidate):
+    # Only the fixture can report when it closed its first socket. The
+    # original request is recorded without a response. Match it byte for
+    # byte except for the XID against the reply-bearing stream.
+    pattern = (r"^RENAME sent unread seq=(\d+) slot=0 call=\[([0-9a-f, ]+)\]\n"
+               r"RENAME witnessed item absent, moved original FH, directory (\d+) -> (\d+)\n"
+               r"RENAME disconnected after witness without reading\n"
+               r"COMMIT reconnect ports (\d+) (\d+)\n"
+               r"((?:RENAME SEQUENCE DELAY xid=\d+\n)*)"
+               r"RENAME reconnected, COMMIT replay, status=0 completed=7 directory unchanged at (\d+)$")
+    entries = re.findall(pattern, manifest, re.M)
+    require(len(entries) == 1, "reconnect log")
+    seq, raw, before, after, old, new, waits, final = entries[0]
+    require(0 < int(old) <= 65535 and 0 < int(new) <= 65535 and int(old) != int(new),
+            "reconnect transport")
+    seq, before, after = int(seq), int(before), int(after)
+    require(0 <= before < 2**64 and 0 <= after < 2**64 and before != after == int(final),
+            "reconnect directory")
+    original = bytes.fromhex(raw.replace(",", ""))
+    require(original[:4] == words(0) and original[76:84] == words(7, 53), "unanswered call")
+    positions = [i for i, (q, _) in enumerate(stream) if q[4:] == original[4:]]
+    delays = [int(s) for s in re.findall(r"xid=(\d+)", waits)]
+    require(len(positions) == 1 + len(delays) and positions[-1] - positions[0] == len(delays),
+            "reconnect retry roster")
+    retry = positions[-1]
+    xids = [int.from_bytes(stream[i][0][:4], "big") for i in positions]
+    require(xids[:-1] == delays and 0 not in xids and len(set(xids)) == len(xids), "reconnect XIDs")
+    for index in positions[:-1]:
+        require(stream[index][1][4:] == words(1, 0, 0, 0, 0, 10008, 0, 1, 53, 10008),
+                "reconnect DELAY")
+    sid = original[84:100]
+    flags = []
+    a, r = checked(stream[retry], [53, 22, 5, 10, 22, 32, 29], sid, seq, candidate, flags)
+    _, _, start = window(stream, True)
+    client, handles, state = setup(stream[:start-23], sid, True, candidate)
+    file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
+    require(a[1].opputfh.object == r[3].opgetfh.resok4.object == file
+            and (a[2].opcommit.offset, a[2].opcommit.count) == (37, 601)
+            and a[4].opputfh.object == directory and a[6].oprename.oldname == b"item"
+            and a[6].oprename.newname == b"moved", "reconnect compound")
+    rename = r[6].oprename.resok4
+    for change in (rename.source_cinfo, rename.target_cinfo):
+        require((change.before, change.after) == (before, after), "reconnect change info")
+
+    # The second client is created after dispatch and destroyed before
+    # disconnect. It can poll GETATTR while RENAME is still in progress.
+    end = positions[0]
+    grants = [i for i in range(start, end) if stream[i][0][76:84] == words(1, 42)]
+    require(len(grants) == 1 and grants[0] >= start+4 and end >= grants[0]+10,
+            "reconnect observer roster")
+    begin = grants[0]
+    observer = decode(stream[end-4])[0][0].opsequence.sa_sessionid
+    other, _, _ = setup(stream[begin:end], observer, False, candidate)
+    require(other != client and sid != observer, "reconnect observer identity")
+    checked(stream[begin+2], [53, 58], observer, 1, candidate, [])
+    for offset, name, op in [(3, b"v000", 24), (4, b"d000", 22)]:
+        args, res = checked(stream[begin+offset], [53, op, 15, 10], observer, offset-1, candidate, [])
+        require((op == 24 or args[1].opputfh.object == handles[b"v000"])
+                and args[2].oplookup.objname == name and res[3].opgetfh.resok4.object == handles[name],
+                "reconnect observer path")
+    args, res = checked(stream[begin-4], [53, 22, 38], sid, seq-4, candidate, [])
+    w, done = args[2].opwrite, res[2].opwrite.resok4
+    require(args[1].opputfh.object == file and stateid(w.stateid) == state
+            and w.offset == w.stable == done.committed == 0 and w.data == b"y" * 4096
+            and done.count == 4096, "reconnect WRITE")
+    require(done.writeverf == r[2].opcommit.resok4.writeverf, "reconnect verifier")
+
+    def revision(i, session, number, expected):
+        args, res = checked(stream[i], [53, 22, 9], session, number, candidate, [])
+        attrs = res[2].opgetattr.resok4.obj_attributes
+        require(args[1].opputfh.object == directory and args[2].opgetattr.attr_request ==
+                attrs.attrmask == [8] and attrs.attr_vals == struct.pack(">Q", expected),
+                "reconnect revision")
+
+    def entry(i, session, number, name, expected):
+        args, res = checked(stream[i], [53, 22, 15, 10], session, number, candidate, [],
+                            0 if expected else 2)
+        require(args[1].opputfh.object == directory and args[2].oplookup.objname == name
+                and (not expected or res[-1].opgetfh.resok4.object == item), "reconnect entry")
+
+    revision(begin-3, sid, seq-3, before)
+    entry(begin-2, sid, seq-2, b"moved", False)
+    revision(begin-1, sid, seq-1, before)
+    for index in range(begin+5, end-4):
+        revision(index, observer, index-begin-1, after if index == end-5 else before)
+    for i, session, number in [(end-4, observer, end-begin-5), (retry+1, sid, seq+1)]:
+        entry(i, session, number, b"moved", True)
+        entry(i+1, session, number+1, b"item", False)
+    for index, op, field, expected in [(end-2, 44, "dsa_sessionid", observer),
+                                       (end-1, 57, "dca_clientid", other)]:
+        args, res = decode(stream[index])
+        require([o.argop for o in args] == [op] and getattr(args[0].switch, field) == expected
+                and res.status == 0 and [o.resop for o in res.resarray] == [op]
+                and getattr(res.resarray[0].switch, "dsr_status" if op == 44 else "dcr_status") == 0,
+                "reconnect observer teardown")
+    revision(retry+3, sid, seq+3, after)
+    args, _ = checked(stream[retry+4], [53, 22, 32, 29], sid, seq+4, candidate, [])
+    require(args[1].opputfh.object == directory and args[3].oprename.oldname == b"moved"
+            and args[3].oprename.newname == b"item", "reconnect restore")
+    args, res = checked(stream[retry+5], [53, 22, 25], sid, seq+5, candidate, [])
+    read = args[2].opread
+    require(args[1].opputfh.object == file and stateid(read.stateid) == state
+            and read.offset == 0 and read.count == 4096 and res[2].opread.resok4.data == w.data,
+            "reconnect readback")
+    return flags[0]
+
+
+def reconnect_controls(stream, manifest):
+    retry, = [i for i, (q, r) in enumerate(stream)
+              if q[76:84] == words(7, 53) and q[116:120] == words(22)
+              and q.endswith(words(5) + b"moved\0\0\0") and r[24:28] == words(0)]
+    first = retry - manifest.split("COMMIT reconnect ports ")[1].split("RENAME reconnected")[0].count("DELAY")
+    for reason in ("reconnect log", "reconnect transport", "reconnect retry roster",
+                   "reconnect verifier", "reconnect entry", "reconnect revision"):
+        log, bad = manifest, stream.copy()
+        if reason == "reconnect log":
+            log =  manifest.replace("RENAME disconnected after witness without reading", "")
+        elif reason == "reconnect transport":
+            log = re.sub(r"COMMIT reconnect ports \d+ \d+", "COMMIT reconnect ports 1 1", log)
+        elif reason == "reconnect retry roster":
+            del bad[retry]
+        else:
+            index, offset = {"reconnect verifier": (retry, 96), "reconnect entry": (first-4, -1),
+                             "reconnect revision": (retry+3, -1)}[reason]
+            req, res = bad[index]
+            changed = bytearray(res)
+            changed[offset] ^= 1
+            bad[index] = req, bytes(changed)
+        try:
+            reconnect(bad, log, True)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected control failure for {reason}: {error}")
+            yield reason
+        else:
+            raise ValueError(f"accepted mutation: {reason}")
+
+
 def main(run):
     sys.path.insert(0, str(run))
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
-    captures, checks, levels = {}, {}, {}
+    captures, checks, levels, reconnects = {}, {}, {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -567,8 +706,13 @@ def main(run):
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
             checks[directory], levels[directory] = check(streams, peer == "candidate")
+            path = f"{directory}/manifest"
+            raw = (run / path).read_bytes()
+            captures[path] = sha256(raw).hexdigest()
+            reconnects[directory] = reconnect(streams[0], raw.decode(), peer == "candidate")
             if directory == "conformance/candidate":
                 rejected = list(controls(streams))
+                rejected.extend(reconnect_controls(streams[0], raw.decode()))
     for peer in ("linux", "candidate"):
         directory = f"live_ext4_commit_access-capture/{peer}"
         for name in ("reader.wire", "writer.wire", "manifest", "stdout"):
@@ -582,7 +726,8 @@ def main(run):
     print(json.dumps({"server": sha256((run / "server").read_bytes()).hexdigest(),
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
-                      "checks": checks, "controls": rejected, "levels": levels}, sort_keys=True))
+                      "checks": checks, "controls": rejected, "levels": levels,
+                      "reconnect": reconnects}, sort_keys=True))
 
 
 if __name__ == "__main__":

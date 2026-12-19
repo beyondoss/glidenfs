@@ -399,16 +399,21 @@ def commit_links(report, data, files):
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
         "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
+        "reconnect log", "reconnect transport", "reconnect retry roster",
+        "reconnect verifier", "reconnect entry", "reconnect revision",
         "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}
     for profile in ("conformance", "live_ext4_operations-capture", "live_ext4_commit_access-capture"):
         access = profile == "live_ext4_commit_access-capture"
         count = 24 if access else 44
         expected = (("reader.wire", "writer.wire", "manifest", "stdout") if access
-                    else ("conformance.wire", "guard-observer.wire"))
+                    else ("conformance.wire", "guard-observer.wire", "manifest"))
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
             if not access:
+                flag = result.get("reconnect", {}).get(directory)
+                require(type(flag) is int and flag in ((0, 1) if peer == "linux" else (1,)),
+                        f"missing COMMIT reconnect for {directory}")
                 levels = result.get("levels", {}).get(directory, [])
                 require(len(levels) == 6 and all(type(level) is int and i % 3 <= level <= 2
                                                  for i, level in enumerate(levels)),
@@ -553,7 +558,13 @@ def summary(root, out, report) -> tuple[bool, str]:
           for offset, row in data["shares"].items()], "",
         "### COMMIT pilot · open", "", ranges, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. Twenty mutations and 22 pair omissions rejected.", "",
+        "two clients per peer. 26 mutations and 22 pair omissions rejected.", "",
+        "Reconnect · the driver closed before reading the reply. A separate session "
+        "observed the following RENAME before the retry. The retry on a new connection "
+        "returned the original WRITE verifier, current handle and matching directory change. "
+        "The wire evidence cannot count storage syncs.", "",
+        *[f"- {name} · SEQUENCE flags on reconnect {flag}"
+          for name, flag in sorted(data["commit"]["reconnect"].items())], "",
         "WRITE · Table 20, zero-length metadata and permit fallback tests passed. "
         "Observed committed levels in request order UNSTABLE, DATA_SYNC, FILE_SYNC. "
         "Each one-byte write was read back. These levels alone do not establish durability.", "",

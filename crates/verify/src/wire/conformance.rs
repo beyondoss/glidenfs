@@ -193,6 +193,22 @@ impl Trace<'_> {
         self.layouts(peer, &dir, &file, log)?;
         self.commit_cases(observer, &dir, &item, &file, log)?;
         observer.destroy(other)?;
+        // The second client can only observe this RENAME once the preceding
+        // COMMIT and GETFH have succeeded. Preserve the dirty file for READ.
+        let payload = [0x79; BLOCK];
+        ensure(
+            self.write_payload(&file, 0, 1, &payload)? == 0,
+            "need unstable WRITE",
+        )?;
+        self.update(0, &payload)?;
+        self.last_change = Some(self.object_change(&dir)?);
+        self.lost_rename(
+            &dir,
+            &item,
+            rename::Scenario::AfterCommit(&file.handle),
+            log,
+        )?;
+        self.read(&file, 0, BLOCK, None)?;
         self.file_changes(&dir, &file)?;
         self.close(&file, false)?;
         writeln!(
@@ -203,7 +219,7 @@ impl Trace<'_> {
         let exclusion = self.exclusive_creates(peer, &dir, client, &owner, witness, log)?;
         writeln!(log, "OPEN upgrade, OPEN_DOWNGRADE, TEST_STATEID and CLOSE")
             .map_err(|e| e.to_string())?;
-        self.lost_rename(&dir, &item, rename::Tail::Plain, log)?;
+        self.lost_rename(&dir, &item, rename::Scenario::Plain, log)?;
         let issues = [conflicts.as_deref(), finding, modes, exclusion.as_deref()]
             .into_iter()
             .flatten()

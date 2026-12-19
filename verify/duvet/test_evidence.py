@@ -54,8 +54,8 @@ class Evidence(unittest.TestCase):
         for profile in ("conformance", "live_ext4_operations-capture"):
             for peer in ("linux", "candidate"):
                 result["checks"][f"{profile}/{peer}"] = [1] * 24
-                for name in ("conformance", "guard-observer"):
-                    path = f"{profile}/{peer}/{name}.wire"
+                for name in ("conformance.wire", "guard-observer.wire", "manifest"):
+                    path = f"{profile}/{peer}/{name}"
                     files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
         result["controls"] = ["verifier", "GETFH", "SEQUENCE identity", "callback flags",
                               "operation results", "different retry", "COMMIT roster"]
@@ -64,6 +64,9 @@ class Evidence(unittest.TestCase):
             ev.commit_links(report, data, files)
         result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs"]
         result["controls"] += ["WRITE stability", "empty WRITE metadata", "single-byte WRITE data"]
+        result["controls"] += ["reconnect log", "reconnect transport", "reconnect retry roster",
+                               "reconnect verifier", "reconnect entry", "reconnect revision"]
+        result["reconnect"] = dict.fromkeys(result["checks"], 1)
         result["levels"] = {name: [0, 1, 2, 0, 2, 2] for name in result["checks"]}
         for name in result["checks"]:
             result["checks"][name] = [1] * 44
@@ -83,6 +86,10 @@ class Evidence(unittest.TestCase):
                 ev.commit_links(report, data, files)
             data["tests"][missing] = "PASS"
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
+        for name in result["levels"]:
+            with self.assertRaisesRegex(ValueError, "reconnect"):
+                ev.commit_links(report, {**data, "commit": {**result, "reconnect":
+                                {k: 1 for k in result["levels"] if k != name}}}, files)
         for name, levels in result["levels"].items():
             for replacement in [levels[:-1], [0] * 6, [True] * 6, [3] * 6]:
                 result["levels"][name] = replacement

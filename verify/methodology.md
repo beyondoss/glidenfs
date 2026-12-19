@@ -90,6 +90,40 @@ Use threaded tests for blocking, independent storage faults for delayed
 errors and recovered images for persistence. The model does not prove
 all interleavings or the underlying storage contract.
 
+### COMMIT after disconnect
+
+Use the [recording profile](duvet/README.md#recording-a-build) on both
+peers. Keep same-connection duplicate probes separate. [§2.9.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.9.2)
+and [§2.10.6.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.2)
+limit client retries to connection loss. The [driver](../crates/verify/src/wire/rename.rs)
+records the unanswered request before waiting for a second client.
+
+1. Require an unstable write on the open data file. Send a cacheable
+   compound with COMMIT at offset 37 for 601 bytes, GETFH, then a
+   same-directory RENAME of a separate marker. Ordered execution under
+   [§2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.3)
+   makes the rename visible only after success of the preceding operations.
+2. On another client and session observe a changed directory, the original
+   marker handle at its new name and absence at the old name. Close the
+   original connection without reading the response. Reconnect from a
+   different port. The fixture records these events. It cannot establish
+   whether reply bytes reached the TCP stack.
+3. Keep the original request bytes except for the XID. Require the same
+   session, slot, sequence, arguments and principal. For a SEQUENCE-only
+   DELAY, [§15.1.1.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.1.3)
+   permits another full attempt at the same slot and sequence. An in-progress
+   misordered response leaves this test inconclusive. The prose in §2.10.6.2
+   uses NFS4ERR_MISORDERED. The XDR name is NFS4ERR_SEQ_MISORDERED (10063).
+4. Validate the returned verifier and data filehandle. Match both change
+   records to the observed directory transition. Check the same names,
+   handle and directory change afterward. Undo the marker and read back
+   the written block. The [reader](duvet/commit_wire.py) checks the
+   manifests and paired wire records independently of the Rust decoder.
+
+This tests one visible directory mutation. It cannot establish the number
+of sync calls, internal cache use, durability or retry during a blocked sync.
+Those require separate observations.
+
 ## Checking a wire claim independently
 
 For [COMMIT](protocol.md#commit-obligations), check the source positions
