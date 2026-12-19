@@ -7,7 +7,13 @@ fn inventory(text: &str) -> Result<BTreeMap<&str, &str>, String> {
     let mut ops = BTreeMap::new();
     let mut counts = BTreeMap::new();
     for line in text.lines() {
-        let (name, level) = line.split_once('\t').ok_or("bad operation row")?;
+        let fields: Vec<_> = line.split('\t').collect();
+        let [name, level, opcode, feature, definition] = fields[..] else {
+            return Err("bad operation row".into());
+        };
+        if opcode.parse::<u32>().is_err() || feature.is_empty() || definition.is_empty() {
+            return Err(format!("bad operation details for {name}"));
+        }
         if name.is_empty() || ops.insert(name, level).is_some() {
             return Err(format!("empty or duplicate operation {name}"));
         }
@@ -55,9 +61,13 @@ pub(crate) fn show() -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
-    fn inventory_is_complete() {
+    fn inventory_is_complete() -> Result<(), String> {
         assert!(inventory(OPS).is_ok());
-        assert!(inventory(&format!("{OPS}READ\tREQ\n")).is_err());
-        assert!(inventory(&OPS.replace("READ\tREQ\n", "")).is_err());
+        let first = OPS.lines().next().ok_or("empty inventory")?;
+        assert!(inventory(&format!("{OPS}{first}\n")).is_err());
+        assert!(inventory(&OPS.replace(first, "ACCESS\tREQ")).is_err());
+        assert!(inventory(&OPS.replace("ACCESS\tREQ\t3", "ACCESS\tREQ\t?")).is_err());
+        assert!(inventory(&OPS.replace(&format!("{first}\n"), "")).is_err());
+        Ok(())
     }
 }

@@ -1,5 +1,37 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Operation inventory audit
+
+On tree `06b5b8a026f8a15e612fd98caf60aaac59bb737f` before documentation,
+[the audit](duvet/README.md#operation-inventory) matched all 68 operation
+rows, 65 headings including the two illegal operations, two XDR enums
+and four XDR unions. Twenty rows have feature conditions. Sixteen become
+required under the conditions listed and four remain optional. A second
+reader checked all 68 numbers against RFC 5662 and all 63 primary definition
+sections against the plain RFC 8881 headings. These checks cover the
+declarations. They leave referenced type bodies and dispatch behavior open.
+
+The previous operation comparison accepted changes to a retired opcode,
+a callback result type, a feature requirement and a definition target.
+All four mutations now fail. The baseline and 17 negative controls passed.
+Fresh and cached reports reproduced the [source audit](#duvet-source-audit)
+hash. Strict mode still failed on 1,191 rows. The static coverage CLI
+preserved all 68 names and statuses. Its scenario touches parts of 17
+required forechannel operations.
+
+`mise run check` passed 240 tests with 30 ignored. The release conformance
+scenario and all seven paired ext4 tests passed for GlideNFS. The server
+hash was unchanged from the source audit. The independent decode of
+`9fbfa29b59fa31e0` reproduced all 576 share cases per server, including
+the 155 Linux differences. The other reference failures remain in the
+capture logs. This run did not requalify the upstream suite or persistence.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Verifier CLI | `83bb9cdfa9f15dda85f5eefa0a6f120ae5b69999d41d42eefb5fe95dcb0782b0` |
+| Wire tests | `14eb7d9213f2b1fb98a9a8e24d8361f7d734b27f5d762bf36862f52f647662b1` |
+| Private `target/operations-06b5b8a026f8a15e612fd98caf60aaac59bb737f.tar.gz` | `d11281aa1411b364cb3fc667114da10f297f2b78b0a4939a5e88ba30cd6aa1c8` |
+
 ## Duvet source audit
 
 [Run locally](duvet/README.md) on source tree before documentation

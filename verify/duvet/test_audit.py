@@ -20,6 +20,7 @@ class Traceability(unittest.TestCase):
         path.write_text(text.replace(before, after))
 
     def test_baseline(self):
+        audit.check_operations(self.run_dir)
         self.assertEqual(audit.report(self.run_dir), 1191)
 
     def test_empty_source_selection(self):
@@ -61,7 +62,42 @@ class Traceability(unittest.TestCase):
 
     def test_missing_xdr_operation(self):
         self.change("rfc5662.txt", "OP_ACCESS              = 3,", "OP_UNKNOWN = 3,")
-        with self.assertRaisesRegex(ValueError, "XDR operation names"):
+        with self.assertRaisesRegex(ValueError, "nfs_opnum4"):
+            audit.check_operations(self.run_dir)
+
+    def test_retired_opcode(self):
+        self.change("rfc5662.txt", "OP_OPEN_CONFIRM        = 20,", "OP_OPEN_CONFIRM        = 21,")
+        with self.assertRaisesRegex(ValueError, "nfs_opnum4"):
+            audit.check_operations(self.run_dir)
+
+    def test_callback_result(self):
+        self.change("rfc5662.txt", "CB_SEQUENCE4res opcbsequence", "CB_RECALL4res opcbsequence")
+        with self.assertRaisesRegex(ValueError, "nfs_cb_resop4"):
+            audit.check_operations(self.run_dir)
+
+    def test_wrong_heading_number(self):
+        self.change("rfc8881.xml", ">Operation 3: ACCESS - Check Access Rights</name>",
+                    ">Operation 4: ACCESS - Check Access Rights</name>")
+        with self.assertRaisesRegex(ValueError, "operation headings"):
+            audit.check_operations(self.run_dir)
+
+    def test_duplicate_union(self):
+        with (self.run_dir / "rfc5662.txt").open("a") as xdr:
+            print("\n   /// union nfs_argop4 switch (nfs_opnum4 argop) { case OP_ACCESS: void; };",
+                  file=xdr)
+        with self.assertRaisesRegex(ValueError, "nfs_argop4"):
+            audit.check_operations(self.run_dir)
+
+    def test_feature_obligation(self):
+        self.change("rfc8881.xml", ">pNFS file layout (REQ)</td>", ">pNFS file layout (OPT)</td>")
+        with self.assertRaisesRegex(ValueError, "operation inventory"):
+            audit.check_operations(self.run_dir)
+
+    def test_definition_target(self):
+        self.change("rfc8881.xml", 'target="OP_SECINFO_NO_NAME" format="default" '
+                    'sectionFormat="of" derivedContent="Section 18.45"/>,',
+                    'target="OP_SECINFO" derivedContent="Section 18.45"/>,')
+        with self.assertRaisesRegex(ValueError, "definition"):
             audit.check_operations(self.run_dir)
 
     def test_valid_quote_at_the_wrong_decision(self):

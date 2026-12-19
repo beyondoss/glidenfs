@@ -93,6 +93,30 @@ def prepare(run, refresh):
         shutil.copy(src, dst)
 
 
+def check_xdr(xml, xdr):
+    # RFC 5662 marks embedded XDR with /// and rpcgen passthrough with %.
+    raw = "\n".join(line.partition("///")[2] for line in xdr.splitlines()
+                    if line.lstrip().startswith("///"))
+    raw = re.sub(r"(?m)^[ \t]*%", "", raw)
+    published = "\n".join("".join(node.itertext()) for node in xml.iter("sourcecode"))
+    numbers = {}
+    for prefix in ("nfs_", "nfs_cb_"):
+        for suffix in ("opnum4", "argop4", "resop4"):
+            name = prefix + suffix
+            pattern = rf"(?:enum|union) {name}\s[^}}]+\}};"
+            left, right = (re.findall(pattern, source) for source in (published, raw))
+            require(len(left) == len(right) == 1 and left[0].split() == right[0].split(),
+                    f"RFC 8881 and RFC 5662 differ for {name}")
+            if suffix == "opnum4":
+                used = set()
+                for op, value in re.findall(r"OP_(\w+)\s*=\s*(\d+)", right[0]):
+                    require(op not in numbers and int(value) not in used, f"duplicate {name} {op}")
+                    require(op.startswith("CB_") == (prefix == "nfs_cb_"), f"wrong channel {op}")
+                    numbers[op] = value
+                    used.add(int(value))
+    return numbers
+
+
 def check_operations(run):
     # Duvet flattens table cells and cannot infer XDR declarations.
     xml = ElementTree.parse(run / "rfc8881.xml")
@@ -103,18 +127,41 @@ def check_operations(run):
                 print(node.attrib["pn"], node.tag, node.get("type", ""),
                       " ".join("".join(content.itertext()).split()), sep="\t", file=out)
 
-    operations = []
+    numbers = check_xdr(xml, (run / "rfc5662.txt").read_text())
+    sections = {s.get("anchor"): s.get("pn").removeprefix("section-")
+                for s in xml.iter("section") if s.get("anchor")}
+    headings = []
+    for node in xml.iter("section"):
+        if re.fullmatch(r"section-(18|20)\.\d+", node.get("pn")):
+            match = re.match(r"Operation (\d+): (\w+)", node.findtext("name"))
+            require(match and node.get("anchor") == "OP_" + match[2], "bad operation heading")
+            headings.append((match[2], match[1]))
+
+    operations, retired = [], set()
     for number in (16, 17):
         for row in xml.findall(f".//table[@pn='table-{number}']/tbody/tr"):
-            name, status, *_ = [" ".join("".join(cell.itertext()).split()) for cell in row]
-            operations.append((name, status))
-    inventory = (HERE.parent / "operations.tsv").read_text().splitlines()
-    require(sorted(operations) == sorted(tuple(line.split()) for line in inventory),
-            "operation inventory differs from RFC 8881 tables 16 and 17")
-    xdr = (run / "rfc5662.txt").read_text()
-    names = re.findall(r"///\s+OP_([A-Z0-9_]+)\s*=", xdr)
-    require(sorted(names) == sorted([op for op, _ in operations] + ["ILLEGAL", "CB_ILLEGAL"]),
+            name, status, feature, definition = [" ".join("".join(c.itertext()).split()) for c in row]
+            require(name.startswith("CB_") == (number == 17), f"wrong operation table {name}")
+            refs = row[3].findall("xref")
+            if status == "MNI":
+                require(definition == "N/A" and not refs, f"retired definition {name}")
+                retired.add(name)
+            else:
+                require(refs and refs[0].get("target") == "OP_" + name, f"wrong definition {name}")
+                for ref in refs:
+                    section = sections.get(ref.get("target"))
+                    require(section and ref.get("derivedContent") == "Section " + section,
+                            f"bad definition reference {name}")
+                definition = ",".join(sections[x.get("target")] for x in refs)
+            operations.append((name, status, numbers[name], feature or "-", definition))
+
+    require(sorted(headings) == sorted((op, n) for op, n in numbers.items() if op not in retired),
+            "operation headings differ from XDR opcodes")
+    require(set(numbers) == {row[0] for row in operations} | {"ILLEGAL", "CB_ILLEGAL"},
             "XDR operation names differ from the operation tables")
+    inventory = (HERE.parent / "operations.tsv").read_text().splitlines()
+    require(sorted(operations) == sorted(tuple(line.split("\t")) for line in inventory),
+            "operation inventory differs from RFC 8881 tables 16 and 17")
 
 
 def audit(run):

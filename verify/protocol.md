@@ -5,9 +5,10 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Reading the standard
 
 The [Duvet audit](duvet/README.md) compares tables 16 and 17 in the
-original XML with the operation inventory and checks operation names
-against RFC 5662. Review the feature column separately. The audit
-retains the reported and predecessor errata for that review.
+original XML with the operation inventory, including feature conditions
+and references. It checks operation numbers and the XDR unions against
+RFC 5662. Review [applicability](duvet/README.md#operation-inventory)
+against the operation descriptions and retained errata.
 
 Use [RFC 8881 §17](https://www.rfc-editor.org/rfc/rfc8881.html#section-17) for the [operation inventory](operations.tsv) and [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html) for XDR. The printed tables have 38 required fore-channel operations, plus 12 optional, one recommended and five prohibited. The callback table is separate. Operation counts omit protocol rules and conditional obligations.
 

@@ -21,6 +21,7 @@ mise run verify:requirements -- --strict
 * The controls run Duvet against disposable copies. They include an
   empty source selection, absent or partial links, an adjacent unrelated
   statement, a wrong rule, a one-character quote error and removed inputs.
+  Additional controls change the XDR, headings and feature conditions.
 * **Strict mode currently fails.** It requires both kinds of link on
   every extracted row. It does not classify applicability or run the
   server. Keep the actual gaps visible. A client obligation or license
@@ -42,6 +43,34 @@ from their citations. The link fingerprint includes the file and next
 Rust line. When adding links, compare the affected entries and their
 actual behavior before changing the fingerprint. A source position
 cannot establish reachability, the truth of an annotation or a passing test.
+
+## Operation inventory
+
+The five tab-separated fields in [operations.tsv](../operations.tsv) are
+name, baseline status, decimal opcode, conditional feature status and
+definition sections. A dash means the feature cell is blank. Keep the
+five prohibited v4.0 operations with their numbers and `N/A` definitions.
+The two ILLEGAL sentinels have their own headings outside the tables.
+
+Compare the two operation enums and four argument and result unions in
+[RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html) with the XML in
+[RFC 8881 §16](https://www.rfc-editor.org/rfc/rfc8881.html#section-16)
+and [§19](https://www.rfc-editor.org/rfc/rfc8881.html#section-19).
+Strip XDR line markers and leading rpcgen passthrough markers and compare
+whitespace-separated tokens. Numbers must be unique within each channel.
+Check the operation headings against those numbers. Resolve each table
+reference to its XML anchor, preserving both [§18.45](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45)
+and [§13.12](https://www.rfc-editor.org/rfc/rfc8881.html#section-13.12)
+for SECINFO_NO_NAME.
+
+[Section 17](https://www.rfc-editor.org/rfc/rfc8881.html#section-17) is a
+summary. Read each operation's prose before deciding applicability. For
+example, table 17 lists CB_SEQUENCE as optional with conditional requirements.
+[Section 20.9.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-20.9.3)
+still requires it exactly once at the start of every CB_COMPOUND. The
+[slot recall consumer](../../crates/verify/src/wire/backchannel/recall.rs)
+checks that order for a particular callback. Matching declarations cannot
+prove what a server sends.
 
 ## Where extraction loses information
 
