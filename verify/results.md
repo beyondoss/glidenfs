@@ -6,6 +6,22 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Standalone recovery at 5c0d201
+
+The fresh build `evidence-8kyohcym` passed 268 ordinary Rust tests
+before SIGTERM interrupted the collector during proof verification.
+No full record was published. A standalone invocation of its release
+verifier and server produced trial `9f47265c69064de9`. Seven of eight
+storage trials passed. The candidate RangeCommit trial exited 124
+during offline extraction, leaving 1,005,568 of 1,052,709 bytes.
+
+An additional read-only debugfs pass on the eight recovered images
+matched the decoded WRITE payloads, the required COMMIT ranges, directory
+entries, sizes, control file and observed inode syncs. The incomplete
+extraction matched a prefix of that independent read. This diagnostic
+does not turn the timed-out trial into a pass. The new file extraction
+limit matches the 30 seconds already allowed for offline e2fsck.
+
 ## Overlapping WRITE and storage setup at f62f95d and 73725a7
 
 The [two-writer property](methodology.md#overlapping-write-visibility)

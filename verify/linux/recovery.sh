@@ -111,7 +111,8 @@ for marker in item moved; do
     if grep -q "/$marker/" entries; then names+=("$marker"); fi
 done
 for name in "${names[@]}"; do
-    timeout 10 debugfs -R "cat /d000/$name" replay.img >"$name"
+    # Bound offline extraction like the preceding filesystem check.
+    timeout 30 debugfs -R "cat /d000/$name" replay.img >"$name"
 done
 sha256sum replay.img entries "${names[@]}" >>hashes
 
