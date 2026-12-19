@@ -439,6 +439,15 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
                         let client = |name: &str| -> Result<_> {
                             Ok((connect()?, File::create_new(dir.join(name))?))
                         };
+                        wire::delegation::check(
+                            [
+                                client("delegation-holder.wire")?,
+                                client("delegation-peer.wire")?,
+                            ],
+                            random()?,
+                            peer,
+                            log,
+                        )?;
                         wire::lock_retirement::check(
                             [
                                 client("holder.wire")?,

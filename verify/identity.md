@@ -1,9 +1,59 @@
 # Client identity in NFSv4.1
 
-**All 11 [cross-principal cases](pynfs.tsv) remain unproved with two
-authenticated callers on the same export.** This is a source review. No
-sessions were run for it. A matching status alone cannot establish which
-identity the server recognized.
+**All 11 [cross-principal cases](pynfs.tsv) executed on both servers under
+AUTH_SYS. Authenticated cross-principal behavior remains unproved.**
+Linux passed all eleven. GlideNFS passed six, failed four and skipped
+CSESS6 in the group. Running CSESS6 independently produced a fifth failure.
+Both comparisons remain red.
+
+## Reproduce the two observations
+
+Use the [paired disposable guests](suite.md#live-comparison) and the
+unmodified pinned tests. The group preserves the CSESS9 dependency.
+The second command selects the driver's built-in [`--force` option](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/testserver.py#L94-L98)
+only for the independent case. Preserve the private run directory from
+each command as `group` and `single` respectively.
+
+```sh
+bash verify/pynfs.sh --identity "$src" "$CANDIDATE_BIN"
+bash verify/pynfs.sh --case CSESS6 "$src" "$CANDIDATE_BIN"
+target/debug/glidenfs-verify suite compare-identity "$group/linux" "$group/second"
+target/debug/glidenfs-verify suite compare-probe CSESS6 "$single/linux" "$single/second"
+```
+
+Both pairs used Linux fixture
+`508ec98a9c3eb91a9d3ab6d5231887c20d7279056a13720eeebd12a90c607c36`
+and GlideNFS binary
+`a1c509cc1db76f97ec1970d036653d4d044497d44e246b93ec2bc91e32b40107`.
+Each pair had distinct loopback ports, a common private scratch name
+and two zero driver exit codes. The tables and traces determine the result.
+
+| Case | Linux | GlideNFS |
+| --- | --- | --- |
+| CSESS9 | CLID_INUSE | FAILURE. First CREATE_SESSION succeeded. |
+| CSESS6 | Identical CLID_INUSE twice in each run | OMIT after CSESS9. Independent FAILURE. First CREATE_SESSION succeeded, so pynfs stopped before repeating it. |
+| CSESS10 | Identical OK results | Identical OK results |
+| EID5a, EID5c | Fresh pending ID | Fresh pending ID |
+| EID5e | Fresh ID, old ID returned STALE_CLIENTID | FAILURE. Fresh ID, old ID still accepted. |
+| EID5g | Fresh ID, destroyed session returned BADSESSION | FAILURE. Same confirmed ID, no SEQUENCE sent. |
+| EID6a, EID6c | NOENT | NOENT |
+| EID6e | PERM | NOT_SAME |
+| EID6g | PERM | FAILURE. OK with same confirmed ID. |
+
+The [checker](../crates/verify/src/suite/traffic/identity.rs) matches each
+case to its owner and verifier, update flag, SP4_NONE, client ID and
+confirmation flag, session and sequence relationships, and operation
+and compound results. For repeated CREATE_SESSION it compares the complete
+requests and responses. The trace starts at COMPOUND, above RPC credentials.
+It cannot independently identify the caller.
+
+Offline negative controls changed only private copies of the Linux traces.
+The checker rejected all 71 group and 10 independent mutations. For each
+test operation, remove its pair or change its result opcode. Also alter
+the first applicable client ID, sequence, flag, session ID or slot.
+Require an explicit Linux-side error because the candidate result is already
+red. The Rust unit tests also cover mismatched owners, verifiers, protection
+choices, statuses, confirmation bits and an omission relabeled as a pass.
 
 ## What the driver sends
 

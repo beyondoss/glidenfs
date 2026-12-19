@@ -1,7 +1,7 @@
 # Lock conflicts during client retirement
 
 The [independent Rust case](../crates/verify/src/wire/conformance/lock_retirement.rs)
-runs on the existing local fixtures as the first part of `conformance`.
+runs on the existing local fixtures during `conformance`.
 Linux nfsd runs in a disposable guest. GlideNFS runs as the invoking user
 against a fresh local tree. Run from the workspace root with a trusted
 candidate executable and the [Linux fixture prerequisites](linux/README.md).
@@ -61,6 +61,20 @@ on forechannels only. It does not test actual expiry, callback delivery,
 or suppression of callbacks to an expired waiter.
 
 ## Local observations
+
+The pinned `--case DSESS9006` run returned PASS on both peers. Both
+case traces contain only EXCHANGE_ID, CREATE_SESSION and SEQUENCE with
+RECLAIM_COMPLETE. The verifier rejects this as a lock conflict witness.
+
+The pinned `--case CALLBACK1` run allows 300 seconds per peer and supplies
+EOF at the manual expiry prompt. Both peers granted a WRITE_LT through
+EOF, denied the first READW_LT, and saw three 60-second waits. Linux
+reported a conflicting length of 2^63. GlideNFS reported 2^64 − 1.
+Linux accepted both CLOSE calls and the test failed on the second.
+GlideNFS returned BADSESSION at the second CLOSE compound, then accepted
+the next CLOSE. Its test failed while waiting for CB_NOTIFY_LOCK.
+Neither capture proves targeted expiry. The raw manual prompt is retained
+before the upstream failure table. Both comparisons stay red.
 
 Four paired runs with Linux 6.12.74+deb13+1-amd64 and GlideNFS SHA-256
 `83f76bfcc27e35ae48bc275d2529f9434562fbee345c5bd6b376eaa61f0fc643`

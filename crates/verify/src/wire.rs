@@ -15,7 +15,7 @@ mod load;
 pub(crate) mod pagination;
 mod recovery;
 mod rename;
-pub(crate) use conformance::{Peer, conformance, lock_retirement};
+pub(crate) use conformance::{Peer, conformance, delegation, lock_retirement};
 pub(crate) use load::{Auth, Traffic, load, shared_image, validate_load};
 pub(crate) use recovery::{Cut, acknowledge, group_commit};
 mod transport;

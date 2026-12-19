@@ -3,13 +3,35 @@
 # Only --cross-fs retries the rejected CLI with a private path adapter.
 set -euo pipefail
 umask 077
+minor=1
 case_arg=()
+root=$(cd "$(dirname "$0")/.." && pwd)
+verify=$root/target/debug/glidenfs-verify
+if (( EUID == 0 )); then echo "Run unprivileged" >&2; exit 2; fi
+(cd "$root" && cargo build --locked -p glidenfs-verify --target-dir "$root/target")
+if [[ ${1:-} == --case ]]; then
+    route=$("$verify" suite route "${2:-}")
+    read -r -a options <<<"$route"
+    shift 2
+    set -- "${options[@]}" "$@"
+fi
 selection=cases
 comparison=compare
 seeded=0
 driver_seconds=180
 traffic=()
-if [[ ${1:-} == --special ]]; then
+if [[ ${1:-} == --conditional || ${1:-} == --minor-two || ${1:-} == --independent ]]; then
+    [[ $("$verify" suite route "${2:-}") == "$1 ${2:-}" ]] || exit 2
+    case_arg=("$2")
+    selection=probe
+    comparison=compare-probe
+    traffic=(--showtraffic)
+    seeded=6
+    if [[ $1 == --independent ]]; then traffic+=(--force); fi
+    if [[ $1 == --minor-two ]]; then minor=2; fi
+    if [[ $2 == CALLBACK1 ]]; then driver_seconds=300; fi
+    shift 2
+elif [[ ${1:-} == --special ]]; then
     selection=special-cases
     comparison=compare-special
     traffic=(--showtraffic --nocleanup)
@@ -21,6 +43,12 @@ elif [[ ${1:-} == --special-nodes ]]; then
     traffic=(--showtraffic)
     # Both servers require disposable nodev guests and the clean-tree witness.
     seeded=3
+    shift
+elif [[ ${1:-} == --identity ]]; then
+    selection=identity-cases
+    comparison=compare-identity
+    traffic=(--showtraffic)
+    seeded=6
     shift
 elif [[ ${1:-} == --protection ]]; then
     selection=protection-cases
@@ -125,12 +153,11 @@ elif [[ ${1:-} == --baseline ]]; then
     shift
 fi
 if (( $# < 1 || $# > 2 || EUID == 0 )); then
-    echo "usage: bash verify/pynfs.sh [--baseline|--expanded|--extended|--tree|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
+    echo "usage: bash verify/pynfs.sh [--case ID|--baseline|--expanded|--extended|--tree|--identity|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
     exit 2
 fi
 
 repo=$(realpath -e "$1")
-root=$(cd "$(dirname "$0")/.." && pwd)
 fixture="$root/verify/linux.sh"
 other=$fixture
 if (( $# == 2 )); then
@@ -138,11 +165,13 @@ if (( $# == 2 )); then
     [[ -f $other && -x $other && ! $other -ef $fixture ]] || { echo "Expected a separate candidate executable" >&2; exit 2; }
 fi
 cd "$root"
-cargo build --locked -p glidenfs-verify --target-dir "$root/target"
-verify=$root/target/debug/glidenfs-verify
 pin=$("$verify" suite pin)
-cases=$("$verify" suite "$selection" "${case_arg[@]}")
-read -r -a tests <<<"$cases"
+if [[ $selection == probe ]]; then
+    tests=("${case_arg[@]}")
+else
+    cases=$("$verify" suite "$selection" "${case_arg[@]}")
+    read -r -a tests <<<"$cases"
+fi
 run=$(mktemp -d "$root/target/pynfs.XXXXXXXX")
 echo "Private run directory $run"
 cd "$run"
@@ -186,7 +215,7 @@ capture() {
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     print(s.getsockname()[1])')
-    local args=("127.0.0.1:$port/v000/$scratch" --minorversion=1 --uid=1000 --gid=1000 --showomit "${traffic[@]}" "${tests[@]}")
+    local args=("127.0.0.1:$port/v000/$scratch" --minorversion="$minor" --uid=1000 --gid=1000 --showomit "${traffic[@]}" "${tests[@]}")
     mkdir "$output"
     echo "$pin" >"$output/revision"
     echo "${args[*]}" >"$output/argv"
@@ -257,7 +286,7 @@ with socket.socket() as s:
      if (( seeded == 4 )); then
          export SUITE_TIMEOUT=$pid SUITE_SIDE=$1
      fi
-     timeout -k 5 "$driver_seconds" python3 -u "$driver" "${args[@]}") \
+     timeout -k 5 "$driver_seconds" python3 -u "$driver" "${args[@]}" </dev/null) \
         >"$output/pynfs.log" 2>"$output/stderr" || rc=$?
     read -r ended _ </proc/uptime
     # Linux reports boot time in seconds with two fractional digits.

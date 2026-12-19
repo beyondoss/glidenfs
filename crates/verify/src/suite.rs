@@ -1,6 +1,7 @@
 //! Independent, pinned pynfs NFSv4.1 results.
 mod cross_fs;
 mod inventory;
+mod selection;
 mod traffic;
 
 use std::collections::BTreeMap;
@@ -128,6 +129,19 @@ const XDR: Selection<'_> = &[
     ("COMP5", "st_compound.testUndefined"),
     ("CSESS19", "st_create_session.testRdmaArray2"),
     ("EID3", "st_exchange_id.testLongArray"),
+];
+const IDENTITY: Selection<'_> = &[
+    ("CSESS10", "st_create_session.testPrincipalCollision2"),
+    ("CSESS6", "st_create_session.testReplay2"),
+    ("CSESS9", "st_create_session.testPrincipalCollision1"),
+    ("EID5a", "st_exchange_id.testNoUpdate000"),
+    ("EID5c", "st_exchange_id.testNoUpdate010"),
+    ("EID5e", "st_exchange_id.testNoUpdate100"),
+    ("EID5g", "st_exchange_id.testNoUpdate110"),
+    ("EID6a", "st_exchange_id.testUpdate000"),
+    ("EID6c", "st_exchange_id.testUpdate010"),
+    ("EID6e", "st_exchange_id.testUpdate100"),
+    ("EID6g", "st_exchange_id.testUpdate110"),
 ];
 const PROTECTION: Selection<'_> = &[("EID50", "st_exchange_id.testSSV")];
 const CROSS_FS: Selection<'_> = &[("LKPP4", "st_lookupp.testXdev")];
@@ -425,6 +439,8 @@ fn read_limited(dir: &Path, name: &str, limit: u64) -> Result<String, String> {
 }
 
 struct Capture {
+    argv: String,
+    guest: bool,
     endpoint: SocketAddrV4,
     scratch: String,
     digest: String,
@@ -435,7 +451,7 @@ fn hex_digit(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String> {
+fn metadata(dir: &Path, selected: Selection<'_>) -> Result<Capture, String> {
     if read(dir, "revision")? != format!("{PIN}\n") {
         return Err("wrong pynfs revision".into());
     }
@@ -453,11 +469,14 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     }
     let reboot = selected_id(REBOOT, selected);
     let courtesy = selected_id(COURTESY, selected);
+    let probe = selection::probe(selected);
     let guest = selected == TREE
+        || probe.is_some()
         || selected == CROSS_FS
         || selected == SPECIAL_NODES
         || selected == SPECIAL
         || selected == SESSION_LIMITS
+        || selected == IDENTITY
         || selected == PROTECTION
         || courtesy.is_some()
         || reboot.is_some();
@@ -465,7 +484,9 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         return Err("candidate cleanup left entries behind".into());
     }
     let argv = read(dir, "argv")?;
-    let traffic = if reboot.is_some() {
+    let traffic = if let Some(mode) = probe {
+        mode.traffic()
+    } else if reboot.is_some() {
         " --showtraffic --serverhelper=../../reboot"
     } else if selected == CROSS_FS {
         " --showtraffic --usespecial=/v000"
@@ -480,6 +501,7 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         || selected == UTF8
         || selected == SESSION_ERRORS
         || selected == SESSION_LIMITS
+        || selected == IDENTITY
         || selected == PROTECTION
         || courtesy.is_some()
     {
@@ -487,8 +509,13 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     } else {
         ""
     };
+    let flags = if probe == Some(selection::Probe::MinorTwo) {
+        "--minorversion=2 --uid=1000 --gid=1000 --showomit"
+    } else {
+        FLAGS
+    };
     let target = argv
-        .strip_suffix(&format!(" {FLAGS}{traffic} {}\n", cases(selected)))
+        .strip_suffix(&format!(" {flags}{traffic} {}\n", cases(selected)))
         .ok_or("wrong profile or case list")?;
     let (address, scratch) = target
         .split_once("/v000/suite-")
@@ -503,9 +530,34 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     {
         return Err("expected a loopback fixture with a fresh scratch directory".into());
     }
-    match read(dir, "status")?.as_str() {
+    Ok(Capture {
+        endpoint,
+        scratch: scratch.into(),
+        digest,
+        linux,
+        guest,
+        argv,
+    })
+}
+
+fn check_capture(dir: &Path, selected: Selection<'_>, capture: &Capture) -> Result<(), String> {
+    let Capture {
+        endpoint,
+        scratch,
+        digest,
+        linux,
+        guest,
+        argv,
+    } = capture;
+    let (endpoint, linux, guest) = (*endpoint, *linux, *guest);
+    let reboot = selected_id(REBOOT, selected);
+    let courtesy = selected_id(COURTESY, selected);
+    let probe = selection::probe(selected);
+    let status = read(dir, "status")?;
+    match status.as_str() {
         "0\n" => {}
-        "124\n" => return Err("pynfs driver timed out".into()),
+        "1\n" if probe == Some(selection::Probe::MinorTwo) => {}
+        "124\n" | "137\n" => return Err("pynfs driver timed out".into()),
         _ => return Err("pynfs driver did not exit cleanly".into()),
     }
     let stderr = if selected == SESSION_LIMITS || courtesy.is_some() {
@@ -534,7 +586,9 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     });
     if guest {
         let log = read(dir, "fixture.log")?;
-        if (selected == SESSION_LIMITS
+        if (probe.is_some()
+            || selected == SESSION_LIMITS
+            || selected == IDENTITY
             || selected == PROTECTION
             || selected == CROSS_FS
             || courtesy.is_some())
@@ -561,9 +615,17 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         }
         tree_binary(&guest_log, (!linux).then(|| digest.trim_end()))?;
     }
+    if probe == Some(selection::Probe::MinorTwo) {
+        selection::minor_two(&status, &stderr, &log, endpoint)?;
+        return Err(
+            "v4.2 initialization rejected with MINOR_VERS_MISMATCH. No test body ran".into(),
+        );
+    }
     // Preserve traffic evidence even when pynfs stops before the target
     // operation or requires success on an RFC-permitted error.
-    if selected == UTF8
+    if probe.is_some()
+        || selected == UTF8
+        || selected == IDENTITY
         || selected == PROTECTION
         || courtesy.is_some()
         || selected == SESSION_LIMITS
@@ -571,8 +633,17 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         || selected == SPECIAL_NODES
     {
         let role = if linux { "Linux" } else { "candidate" };
-        let trace = if selected == PROTECTION {
-            traffic::protection::check(&stderr, &argv).and_then(|status| {
+        let trace = if probe.is_some() {
+            selection::observe(selected, argv, &stderr, &log, linux)
+        } else if selected == IDENTITY {
+            traffic::identity::check(&stderr, &log, linux).map(|report| {
+                println!(
+                    "{role} ({}) AUTH_SYS assertions only\n{report}",
+                    digest.trim_end()
+                );
+            })
+        } else if selected == PROTECTION {
+            traffic::protection::check(&stderr, argv).and_then(|status| {
                 println!(
                     "{role} ({}) EID50 AUTH_SYS SP4_SSV returned {status}",
                     digest.trim_end()
@@ -621,7 +692,7 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         diagnostics(&stderr, endpoint, selected)?;
     }
     if selected == CROSS_FS {
-        cross_fs::check(dir, &argv, &stderr)?;
+        cross_fs::check(dir, argv, &stderr)?;
     } else if selected == CALLBACKS {
         traffic::callbacks(&stderr, &log)?;
     } else if selected == BINDING {
@@ -645,12 +716,7 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
             .map_err(|e| format!("lease table passed but driver duration is unavailable: {e}"))?;
         lease_timing(&stderr, &elapsed)?;
     }
-    Ok(Capture {
-        endpoint,
-        scratch: scratch.into(),
-        digest,
-        linux,
-    })
+    Ok(())
 }
 
 fn restart_count(id: &str) -> usize {
@@ -717,9 +783,18 @@ fn tree_binary(log: &str, expected: Option<&str>) -> Result<(), String> {
 }
 
 fn compare(nfsd: &Path, second: &Path, selected: Selection<'_>) -> Result<(), String> {
+    // Check the pairing even when either upstream table reports failures.
+    let left = metadata(nfsd, selected)?;
+    let right = metadata(second, selected)?;
+    if !left.linux || left.endpoint == right.endpoint || left.scratch != right.scratch {
+        return Err("expected a matched pair with a Linux reference on a distinct port".into());
+    }
+    if right.linux != (left.digest == right.digest) {
+        return Err("fixture hashes disagree with recorded roles".into());
+    }
     let captures = (
-        check_capture(nfsd, selected),
-        check_capture(second, selected),
+        check_capture(nfsd, selected, &left),
+        check_capture(second, selected, &right),
     );
     if selected == CALLBACKS
         || selected == BINDING
@@ -730,8 +805,11 @@ fn compare(nfsd: &Path, second: &Path, selected: Selection<'_>) -> Result<(), St
         || selected_id(COURTESY, selected).is_some()
         || selected_id(REBOOT, selected).is_some()
     {
-        for (name, result) in [("reference", &captures.0), ("second", &captures.1)] {
-            if let Ok(capture) = result {
+        for (name, capture, result) in [
+            ("reference", &left, &captures.0),
+            ("second", &right, &captures.1),
+        ] {
+            if result.is_ok() {
                 let role = if capture.linux { "Linux" } else { "candidate" };
                 println!(
                     "{name} ({role}) passed individual capture checks for {}. Fixture SHA-256 {}",
@@ -741,18 +819,12 @@ fn compare(nfsd: &Path, second: &Path, selected: Selection<'_>) -> Result<(), St
             }
         }
     }
-    let (left, right) = match captures {
-        (Ok(left), Ok(right)) => (left, right),
+    match captures {
+        (Ok(()), Ok(())) => {}
         (Err(a), Err(b)) => return Err(format!("Linux reference: {a}\nsecond fixture: {b}")),
         (Err(e), _) => return Err(format!("Linux reference: {e}")),
         (_, Err(e)) => return Err(format!("second fixture: {e}")),
     };
-    if !left.linux || left.endpoint == right.endpoint || left.scratch != right.scratch {
-        return Err("expected a matched pair with a Linux reference on a distinct port".into());
-    }
-    if right.linux != (left.digest == right.digest) {
-        return Err("fixture hashes disagree with recorded roles".into());
-    }
     if right.linux {
         println!("Linux control only. No candidate server tested.");
     } else {
@@ -767,6 +839,12 @@ const GRACE: &str = include_str!("../../../verify/fixtures/suite/ganesha-grace.t
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [cmd, id] if cmd == "route" => println!("{}", selection::route(id)?),
+        [cmd, id, reference, candidate] if cmd == "compare-probe" => {
+            let case = selection::single(id)?;
+            compare(Path::new(reference), Path::new(candidate), &[case])?;
+            println!("Both upstream tables passed {id}. Check operation coverage separately.");
+        }
         [cmd] if cmd == "pin" => println!("{PIN}"),
         [cmd] if cmd == "cases" => println!("{}", cases(CASES)),
         [cmd] if cmd == "baseline-cases" => println!("{}", cases(&inventory::load()?.baseline)),
@@ -780,6 +858,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         [cmd] if cmd == "xdr-cases" => println!("{}", cases(XDR)),
         [cmd] if cmd == "special-node-cases" => println!("{}", cases(SPECIAL_NODES)),
         [cmd] if cmd == "special-cases" => println!("{}", cases(SPECIAL)),
+        [cmd] if cmd == "identity-cases" => println!("{}", cases(IDENTITY)),
+        [cmd, reference, candidate] if cmd == "compare-identity" => {
+            compare(Path::new(reference), Path::new(candidate), IDENTITY)?;
+        }
         [cmd] if cmd == "protection-cases" => println!("{}", cases(PROTECTION)),
         [cmd, reference, candidate] if cmd == "compare-protection" => {
             compare(Path::new(reference), Path::new(candidate), PROTECTION)?;
@@ -847,7 +929,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             compare(Path::new(reference), Path::new(candidate), selected)?;
             println!("Both captures passed {} pynfs NFSv4.1 cases.", selected.len());
         }
-        _ => return Err("suite pin | inventory | registry | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | protection-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | callback-parameter-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-protection|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-callback-parameters|compare-binding <nfsd-dir> <candidate-dir>".into()),
+        _ => return Err("suite pin | inventory | registry | route ID | compare-probe ID <nfsd-dir> <candidate-dir> | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | identity-cases | protection-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | callback-parameter-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-identity|compare-protection|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-callback-parameters|compare-binding <nfsd-dir> <candidate-dir>".into()),
     }
     Ok(())
 }

@@ -1,5 +1,51 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Pinned profiles and independent checks
+
+The release server was
+`a1c509cc1db76f97ec1970d036653d4d044497d44e246b93ec2bc91e32b40107`.
+At `bdd0cd6`, `mise run verify` passed RPC, both operation profiles, the
+87-pair script with 20 replays, two-listener isolation, two Linux mounts
+under each cache policy and the 114 extended cases. Two of 87 replies
+were byte-identical. The fresh REBT5 run `pynfs.iIFP16bw` passed on both
+peers. Earlier `pynfs.ljy366hf` had a Linux PASS row but lacked a driver
+status and a second capture. That interrupted attempt earns no credit.
+
+The [identity profile](identity.md) ran eleven cases on the same build.
+Linux passed all eleven. GlideNFS had six passes, four failures and one
+dependency omission. Running CSESS6 independently exposed a fifth failure.
+The AUTH_SYS fixture cannot prove authenticated caller separation.
+
+The [case selector](suite.md#selection-and-gaps) has a route for every
+registered ID. The additional 70 standalone runs used the same server
+and Linux fixture `508ec98a9c3eb91a9d3ab6d5231887c20d7279056a13720eeebd12a90c607c36`.
+The local capture index is `target/remaining.VHIgFLpU/done`. The driver
+used a private working snapshot of the verifier with SHA-256
+`2d202ee101a6faef6daaf2c759c17ba8a8aa9e2614505f9da2bd6a438a16f883`.
+The checks evolved after capture. The raw results did not change.
+
+* All 18 minor-version-2 runs stopped at EXCHANGE_ID on both fixtures
+  with MINOR_VERS_MISMATCH and zero operation results. No case body ran.
+* [37 layout cases](layouts.md) stopped before a grant, including two
+  Linux PASS rows without device operations.
+* [13 delegation cases](delegation.md) produced no GlideNFS grants.
+  The [two lock cases](notify.md) exposed a stub and a missing expiry
+  witness. None of these 70 comparisons establishes a positive feature
+  result on GlideNFS.
+
+These observations span multiple test runs. A complete rerun of one
+release candidate and verifier is still required.
+
+Release verifier
+`07e4eb42ee660c4eee793fff3b1a98d2b83cf279dca21ce599c5c92b4fb25b1b`
+passed paired `conformance` in `a1691dd8a39ef6c5`. It rechecked all 70
+standalone pairs, both identity runs and EID50, preserving their negative
+results. It rejected five altered DSESS9006 capture pairs for the expected
+reasons, including wrong port, scratch path, role, executable hash and
+missing tagged requests. It also accepted the saved extended, REBT4c
+and REBT5 pairs. `mise run check` passed 133 server tests, 83 verifier
+tests and one doctest with 22 opt-in tests skipped.
+
 ## EXCHANGE_ID state protection
 
 The previous server `83f76bfc` accepted trailing data before changing the
@@ -91,7 +137,7 @@ credit from that command.
   `--xdr`, `--errors` and `--session-errors` passed another 38 on both
   servers. DSESS9001, CSESS20 and CSESS21 passed on GlideNFS and failed
   on Linux. Keep the reference failures visible.
-* Paired lease cases (five), REBT1, REBT2a–c, REBT3a–c and REBT4a–b passed. Editing
+* Paired lease cases (five), REBT1, REBT2a–c, REBT3a–c and REBT4a–c passed. Editing
   the driver during execution interrupted its final comparison on the
   lease and REBT2a runs. Both captures were complete on each side.
   The saved release verifier passed `suite compare-lease` on

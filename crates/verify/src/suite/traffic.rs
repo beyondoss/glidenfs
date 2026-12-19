@@ -1,5 +1,8 @@
 //! Additional evidence from pynfs --showtraffic.
 pub(super) mod courtesy;
+pub(super) mod delegations;
+pub(super) mod identity;
+pub(super) mod layouts;
 pub(super) mod limits;
 pub(super) mod nodes;
 pub(super) mod parameters;
@@ -25,7 +28,7 @@ pub(super) fn field<'a>(line: &'a str, key: &str, end: &str) -> Result<&'a str, 
         .ok_or_else(|| format!("missing {key}"))
 }
 
-fn messages(stderr: &str) -> impl Iterator<Item = &str> {
+pub(super) fn messages(stderr: &str) -> impl Iterator<Item = &str> {
     stderr
         .lines()
         .filter_map(|line| line.strip_prefix("INFO   :nfs.client.cb:"))

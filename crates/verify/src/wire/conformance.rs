@@ -2,6 +2,8 @@
 use super::*;
 
 mod declines;
+pub(crate) mod delegation;
+mod layouts;
 pub(crate) mod lock_retirement;
 mod namespace;
 mod optional;
@@ -144,6 +146,7 @@ impl Trace<'_> {
         self.state_changes(&dir, client, &owner, &item)?;
         let file = self.open(&dir, client, &owner, "data", false, None)?;
         self.operation_support(peer, &dir, &file, log)?;
+        self.layouts(peer, &dir, &file, log)?;
         self.file_changes(&dir, &file)?;
         self.close(&file, false)?;
         writeln!(

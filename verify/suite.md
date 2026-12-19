@@ -1,6 +1,6 @@
 # Upstream NFSv4.1 conformance tests
 
-The independent [linux-nfs/pynfs client](https://github.com/linux-nfs/pynfs/tree/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e) checks both servers over TCP using AUTH_SYS with UID and GID 1000. Matching verdicts establish agreement on these assertions only. They cannot establish identical replies, full RFC coverage, restart behavior or compatibility with every NFS client.
+The independent [linux-nfs/pynfs client](https://github.com/linux-nfs/pynfs/tree/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e) checks both servers over TCP using AUTH_SYS with default UID and GID 1000. The identity cases use a second asserted identity as well. Matching verdicts establish agreement on these assertions only. They cannot establish identical replies, full RFC coverage, restart behavior or compatibility with every NFS client.
 
 | Runner option | Cases | What it covers | Recheck command after `suite` |
 | --- | ---: | --- | --- |
@@ -8,6 +8,8 @@ The independent [linux-nfs/pynfs client](https://github.com/linux-nfs/pynfs/tree
 | `--baseline` | 101 | Smoke plus 86 cases including client replacement, bounded channel limits, replay of RENAME, security info, locks, current stateids, anonymous I/O and share state | `compare-baseline` |
 | `--expanded` | 107 | Baseline plus six cases using a precreated directory and regular file for PUTFH, LOOKUPP, RENAME and VERIFY | `compare-expanded` |
 | `--extended` | 114 | Expanded plus LKPP1a, PUTFH1a, RNM2a and RNM3a on a symlink, COUR4 on compatible share reservations, DELEG9 on read delegation refusal during a conflicting write open and SEQ4 on implicit binding | `compare-extended` |
+| `--identity` | 11 | [Client identity comparisons](identity.md) with two AUTH_SYS assertions | `compare-identity` |
+| `--case ID` | Any registered ID | [Choose its fixture](#selection-and-gaps), including standalone conditional probes | Profile command or `compare-probe ID` |
 | `--protection` | 1 | [EID50](protection.md) with AUTH_SYS, preserves upstream failure before SET_SSV | `compare-protection` |
 | `--lease` | 5 | Separate checks of expired locks, share reservations and unconfirmed client records | `compare-lease` |
 | `--courtesy COUR1` or `--courtesy COUR7` | 2, one per run | [Lock after two leases and conflicting OPEN after 1,000 clients](courtesy.md) | `compare-courtesy COUR1` or `compare-courtesy COUR7` |
@@ -420,6 +422,7 @@ target/debug/glidenfs-verify suite cases
 target/debug/glidenfs-verify suite baseline-cases
 target/debug/glidenfs-verify suite expanded-cases
 target/debug/glidenfs-verify suite extended-cases
+target/debug/glidenfs-verify suite identity-cases
 target/debug/glidenfs-verify suite protection-cases
 target/debug/glidenfs-verify suite lease-cases
 target/debug/glidenfs-verify suite courtesy-cases COUR1
@@ -439,16 +442,34 @@ target/debug/glidenfs-verify suite session-error-cases
 target/debug/glidenfs-verify suite session-limit-cases
 ```
 
-The expanded list appends `seeded` to the baseline groups `smoke` and `normal`. The extended list appends `extended`. The driver chooses execution order. The 114 extended, one cross-fs, 16 tree, three special, two special node, three UTF-8, three XDR, nine error, eight session setup and error, two session limit, five lease, one protection, two courtesy, two callback probe, two callback parameter, 11 reboot and one binding cases are disjoint. These 185 selections include one adapted CLI case and count all outcomes. **81 cases remain outside these profiles**. Of these, 18 target v4.2 and 63 need other fixtures, review or independent assertions. No excluded case earns a pass.
+Use `--case ID` to select any of the 266 pinned IDs. Existing grouped
+profiles keep their complete fixture and assertions. For example, selecting
+a smoke case runs the extended profile that contains it. Print the
+selection with `suite route` before running. In the examples below, set
+`run` to the private directory printed by the corresponding live command.
 
-| Group | Count | Reason for exclusion |
+```sh
+target/debug/glidenfs-verify suite route DELEG1
+bash verify/pynfs.sh --case DELEG1 "$src" "$CANDIDATE_BIN"
+target/debug/glidenfs-verify suite compare-probe DELEG1 "$run/linux" "$run/second"
+```
+
+The previous profiles cover 185 distinct IDs. The identity profile adds
+11. The remaining 70 each have a standalone invocation in fresh paired
+guests with traffic recording. **Selection counts include failures**.
+For each of the five cases with a declared dependency, `--case` uses the
+pinned driver's `--force` to exercise the body independently. It cannot
+prove the dependency. Keep the original grouped CSESS6 result as well.
+The checker rejects mismatched roles, ports, scratch paths or fixture
+identities even if an upstream row failed.
+
+| Standalone cases | Count | What to inspect |
 | --- | ---: | --- |
-| v4.2 | 18 | See the minor-version exclusions below. |
-| pNFS | 36 | [Case dispositions](conditional.md). EID1b runs with the session profile. Data servers, block, file or flex layouts and device discovery need a pNFS topology. FFLS1 reports via LAYOUTRETURN. |
-| delegation, callbacks | 13 + 1 | [Case dispositions](conditional.md). Grants, recalls and [CALLBACK1 lock notification](notify.md) need CB_COMPOUND. DELEG4 asks for no grant. DELEG9 checks for refusal during a conflicting write open. Both run. |
-| cross-principal | 11 | [Principal collisions](identity.md) need multiple identities. |
-| stress | 1 | FFLG2 needs a flex file layout grant. |
-| stub | 1 | DSESS9006 creates a session but never performs the [lock conflict](notify.md) its name describes. |
+| pNFS and flex layout stress | 37 | [Case dispositions](conditional.md) and [wire checks](layouts.md). Inspect the MDS role, layout types, OPEN and LAYOUTGET. EID1b remains in session errors. |
+| Delegation | 13 | [Backchannel checks](delegation.md). Separate a denied grant from a working recall. |
+| CALLBACK1 | 1 | [Lock notification](notify.md). The driver gets 300 seconds. EOF at the manual prompt cannot establish targeted expiry. |
+| DSESS9006 | 1 | Both peers can pass without a single LOCK. The verifier records the stub and rejects that as proof of a conflict. |
+| v4.2 | 18 | Request minor version 2 explicitly. Both v4.1 fixtures reject initialization before the case body. |
 
 ### Minor-version exclusions
 
