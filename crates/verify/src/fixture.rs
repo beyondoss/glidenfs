@@ -462,13 +462,10 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
                             random()?,
                             log,
                         )?;
-                        let mut stream = connect()?;
-                        let mut capture = File::create_new(dir.join("conformance.wire"))?;
                         let backing =
                             (peer == wire::Peer::GlideNfs).then(|| dir.join("volume/v000/d000"));
                         return Ok(wire::conformance(
-                            &mut stream,
-                            &mut capture,
+                            [client("conformance.wire")?, client("guard-observer.wire")?],
                             random()?,
                             peer,
                             backing.as_deref(),

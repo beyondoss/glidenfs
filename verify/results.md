@@ -1,5 +1,46 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Conditional updates and masked mode errors
+
+Server `a1f594fb1b708f370412753f050f605df05c0d3c10ac93d8ccddd68c067a68bd`,
+release CLI `382241cecc2d894a2b472b1c92a4bfc8dbc54a56832065a59907e4b2075f6054`,
+debug CLI `1bdd0df6c402055d028239b78a0236c6c1fdd447c58cef23fe42775136130767`,
+test executable `7ee60b2fe0eb0309921ab18f09a353248313b664cb75b8443273f9681799e6c2`.
+`mise run check` passed 139 server tests, 89 verifier tests and one
+doctest. Of 27 opt-in tests omitted there, all four `live_ext4_` tests
+passed separately with the [paired setup](README.md#run-locally).
+
+The release CLI (`530860831e29673b`), separate ext4 guests
+(`d63fb2505ed67cbc`) and `mise run verify` (`ed338050ef0ad4f0`) passed
+the [twelve two-client cases](protocol.md#conditional-updates-within-a-compound)
+on both servers. The pinned pynfs decoder checked each original request,
+retry and second client's observations. The ten failures in each set
+preserved mode 0400. The two successes reached 0700. All twelve retries
+left the other client's 0600 update and change value intact.
+
+For [masked mode](protocol.md#masked-mode-errors), including retries,
+GlideNFS returned INVAL 16 times and ATTRNOTSUPP twice per run. Linux
+returned ATTRNOTSUPP all 18 times. Retain this discrepancy alongside
+the previously observed RENAME, link-count, undefined mode bit and
+READDIR size failures.
+
+The old server failed CREATE (`3895f749e38888db`). Two builds omitting
+validation of the mask (`3e86e10cb706414d`) or the value outside that
+mask (`5b6a58b67c5c1287`) failed SETATTR. A third build executed the
+next SETATTR after NVERIFY failed (`fa7362474e3eb3da`). The decoder
+confirmed the reply ended correctly at SAME with prefix mode 0400.
+The second client caught the same inode at 0700.
+
+RPC, 87 wire pairs with 20 replay checks, isolation and both Linux
+mount policies (`a70ae3b8ee77cc17`) passed.
+The release verifier rechecked 150 distinct upstream cases on both
+servers. Each passed 145 across extended (`pynfs.E9CZKBel`), tree
+(`pynfs.86SVs8xI`), special (`pynfs.wFEDXi8t`), XDR (`pynfs.FUtdC3DD`)
+and errors (`pynfs.EPbYHBfe`). Both failed COMP3, RNM8 and RNM9
+(`pynfs.sjVa1v0j`) and RNM1b and RNM1c (`pynfs.Z0beMNSr`).
+Private archive `target/guard-8e1c817f1a9a766832da00d48370350ad7203049.tar.gz`,
+SHA-256 `50cc45cfc734ea323af2d2a35af5edea4d71810e1765128ed37d6fe479c980ca`.
+
 ## Sticky modes and undefined bits
 
 Server `1cf9c3b957207d0cf64d78ace80acd3ef641b171366fea5af49805149b285e08`,

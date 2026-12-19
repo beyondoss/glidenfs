@@ -37,8 +37,24 @@ impl Attributes {
         Ok(())
     }
 
-    pub fn parse(x: &mut Input<'_>) -> Result<Self> {
+    pub(super) fn for_create(x: &mut Input<'_>) -> Result<Self> {
         let bits = attrs::mask(x)?;
+        // RFC 8881 §6.2.5 restricts mode_set_masked to SETATTR.
+        if bits & (1 << 74) != 0 {
+            return Err(INVAL);
+        }
+        Self::parse(bits, x)
+    }
+
+    pub(super) fn for_setattr(x: &mut Input<'_>) -> Result<Self> {
+        let bits = attrs::mask(x)?;
+        if bits & (1 << 74) != 0 && bits & (1 << 33) != 0 {
+            return Err(INVAL);
+        }
+        Self::parse(bits, x)
+    }
+
+    fn parse(bits: u128, x: &mut Input<'_>) -> Result<Self> {
         let mut a = Input(x.opaque(4096)?);
         let mut result = Self {
             bits,
@@ -81,6 +97,15 @@ impl Attributes {
                         return Err(Status(10039));
                     }
                 }
+                74 => {
+                    // Validate both words even where the mask selects no bits.
+                    let value = a.word()?;
+                    let mask = a.word()?;
+                    if (value | mask) & !0o7777 != 0 {
+                        return Err(INVAL);
+                    }
+                    return Err(Status(10032)); // valid but not advertised
+                }
                 _ => {
                     #[cfg(debug_assertions)]
                     crate::server::report(format_args!("unsupported attribute {bit}"));
@@ -101,7 +126,7 @@ impl Files<'_> {
     ) -> Result<()> {
         let node = self.node()?;
         let mut state = Input(x.take(16)?);
-        let a = Attributes::parse(x)?;
+        let a = Attributes::for_setattr(x)?;
         budget.setattr(x, a.bits)?;
         // Validate before any mode change. SETATTR's error set includes
         // WRONG_TYPE, but neither ISDIR nor SYMLINK (RFC 8881 §15.2).
@@ -180,7 +205,7 @@ impl Files<'_> {
             _ => return Err(Status(10007)), // NFS4ERR_BADTYPE, including devices
         };
         let name = component(x)?;
-        let a = Attributes::parse(x)?;
+        let a = Attributes::for_create(x)?;
         if a.size.is_some() {
             return Err(INVAL);
         }
@@ -413,7 +438,7 @@ mod tests {
         let parse = |mode| {
             let mut args = Output::default();
             args.words(&[2, 0, 2, 4, mode]);
-            Attributes::parse(&mut Input(&args.0)).map(|attrs| attrs.mode)
+            Attributes::for_setattr(&mut Input(&args.0)).map(|attrs| attrs.mode)
         };
         for mode in 0..=0o7777 {
             assert_eq!(parse(mode), Ok(Some(mode & !0o6000)));
@@ -421,5 +446,35 @@ mod tests {
         for bit in 12..32 {
             assert_eq!(parse(0o1700 | (1 << bit)), Err(INVAL));
         }
+    }
+
+    #[test]
+    fn masked_mode_validity_precedes_support() {
+        let set = |value, mask| {
+            let mut args = Output::default();
+            args.words(&[3, 0, 0, 1024, 8, value, mask]);
+            assert_eq!(
+                Attributes::for_create(&mut Input(&args.0)).err(),
+                Some(INVAL)
+            );
+            Attributes::for_setattr(&mut Input(&args.0)).err()
+        };
+        for bit in 0..32 {
+            let expected = Some(if bit < 12 { Status(10032) } else { INVAL });
+            assert_eq!(set(1 << bit, 0), expected);
+            assert_eq!(set(0, 1 << bit), expected);
+        }
+        let mut args = Output::default();
+        args.words(&[3, 0, 2, 1024, 12, 0o700, 0, 0]);
+        assert_eq!(
+            Attributes::for_setattr(&mut Input(&args.0)).err(),
+            Some(INVAL)
+        );
+        let mut short = Output::default();
+        short.words(&[3, 0, 0, 1024, 4, 0]);
+        assert_eq!(
+            Attributes::for_setattr(&mut Input(&short.0)).err(),
+            Some(BAD_XDR)
+        );
     }
 }

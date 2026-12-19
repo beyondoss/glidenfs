@@ -201,8 +201,16 @@ fn with_pair(
 fn live_ext4_operations() -> Result<()> {
     ext4_pair(|server, dir, peer, nonce, log, _| {
         let finding = wire::conformance(
-            &mut link(server)?,
-            &mut File::create_new(dir.join("conformance.wire"))?,
+            [
+                (
+                    link(server)?,
+                    File::create_new(dir.join("conformance.wire"))?,
+                ),
+                (
+                    link(server)?,
+                    File::create_new(dir.join("guard-observer.wire"))?,
+                ),
+            ],
             nonce,
             peer,
             None,

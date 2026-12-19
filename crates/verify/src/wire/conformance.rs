@@ -21,13 +21,21 @@ pub(crate) enum Peer {
 }
 
 pub(crate) fn conformance(
-    stream: &mut TcpStream,
-    capture: &mut impl Write,
+    mut clients: [(TcpStream, impl Write); 2],
     nonce: u64,
     peer: Peer,
     backing: Option<&std::path::Path>,
     log: &mut impl Write,
 ) -> Result<Option<String>> {
+    let [(stream, capture), (other, witness)] = &mut clients;
+    let mut observer = Trace::new(
+        Channel::Live {
+            stream: other,
+            capture: witness,
+        },
+        nonce ^ 3,
+        "guard-observer".into(),
+    );
     if peer == Peer::GlideNfs {
         let mut pending = Trace::new(
             Channel::Live { stream, capture },
@@ -40,7 +48,7 @@ pub(crate) fn conformance(
     }
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "ops".into());
     let finding = trace
-        .conditions(peer, backing, log)
+        .conditions(peer, &mut observer, backing, log)
         .map_err(|e| format!("{}: {e}", trace.step))?;
     let mut small = Trace::new(trace.channel, nonce ^ 1, "overflow".into());
     small
@@ -115,6 +123,7 @@ impl Trace<'_> {
     fn conditions(
         &mut self,
         peer: Peer,
+        observer: &mut Trace<'_>,
         backing: Option<&std::path::Path>,
         log: &mut impl Write,
     ) -> Result<Option<String>> {
@@ -127,6 +136,7 @@ impl Trace<'_> {
         let conflicts = self.rename_conflicts(peer, &dir, &item, log)?;
         self.attributes(peer, &dir, &item, log)?;
         self.access_rights(&dir, &item, client, log)?;
+        self.guarded_updates(observer, client, &dir, &item, backing, log)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
         self.special_modes(peer, &dir, backing, log)?;
         let modes = self.sticky_modes(peer, &dir, client, &owner, backing, log)?;

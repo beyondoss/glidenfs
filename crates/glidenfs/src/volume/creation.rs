@@ -32,7 +32,7 @@ impl Creation {
             }
             _ => return Err(INVAL),
         };
-        Ok((mode, Attributes::parse(x)?))
+        Ok((mode, Attributes::for_create(x)?))
     }
 
     pub(super) fn existing(&self, node: &Node, a: &mut Attributes) -> Result<()> {

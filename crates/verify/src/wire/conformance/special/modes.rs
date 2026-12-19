@@ -124,13 +124,13 @@ impl Trace<'_> {
         Ok(finding)
     }
 
-    fn reject_mode(&mut self, mut req: Request, op: u32) -> Result<()> {
+    fn reject_mode(&mut self, mut req: Request, op: u32, status: u32) -> Result<()> {
         for replay in [false, true] {
             let reply = self.exchange(&mut req, replay)?;
-            let mut res = Xdr(self.response(&reply, &req, 22, 3)?);
+            let mut res = Xdr(self.response(&reply, &req, status, 3)?);
             res.op(22)?;
             res.expect("operation", op)?;
-            res.expect("INVAL", 22)?;
+            res.expect("mode error", status)?;
             if op == 34 {
                 ensure(optional::bitmap(&mut res)? == 0, "SETATTR reported changes")?;
             }
@@ -174,11 +174,11 @@ impl Trace<'_> {
             } else {
                 self.test_mode(dir, compare, 22, 22)?;
                 let create = self.create_mode_request(dir, "bad-dir", 2, mode)?;
-                self.reject_mode(create, 6)?;
+                self.reject_mode(create, 6, 22)?;
                 let open = self.open_request(dir, client, owner, "bad-file", Some(mode))?;
-                self.reject_mode(open, 18)?;
+                self.reject_mode(open, 18, 22)?;
                 let set = self.mode_request(dir, Some(mode))?;
-                self.reject_mode(set, 34)?;
+                self.reject_mode(set, 34, 22)?;
                 ensure(
                     self.mode_metadata(dir, None)? == before,
                     "invalid mode changed directory",
@@ -190,8 +190,77 @@ impl Trace<'_> {
             writeln!(log, "{peer:?} undefined mode bit {bit} checked")
                 .map_err(|e| e.to_string())?;
         }
+        self.masked_modes(peer, dir, client, log)?;
         Ok((peer == Peer::Linux).then_some(
-            "REFERENCE FAILURE: Linux accepted undefined mode bits on CREATE, OPEN and SETATTR and compared them on VERIFY and NVERIFY",
+            "REFERENCE FAILURE: Linux accepted undefined mode bits on CREATE, OPEN and SETATTR and compared them on VERIFY and NVERIFY. Linux returned ATTRNOTSUPP for invalid uses of mode_set_masked",
         ))
+    }
+
+    // RFC 8881 §6.2.5. Attribute 74 is not advertised by either fixture.
+    fn masked_modes(
+        &mut self,
+        peer: Peer,
+        dir: &[u8],
+        client: u64,
+        log: &mut impl Write,
+    ) -> Result<()> {
+        const MASKED: u32 = 1 << (74 - 64);
+        let attrs = [3, 0, 0, MASKED, 8, 0, 0o1000];
+        let invalid = if peer == Peer::Linux { 10032 } else { 22 };
+        let before = self.mode_metadata(dir, None)?;
+        let mut create = self.sequence("CREATE masked mode", 4, true)?;
+        create.args.putfh(dir)?;
+        create.args.words(&[6, 2]);
+        create.args.opaque(b"masked-dir")?;
+        create.args.words(&attrs);
+        create.args.words(&[10]);
+        self.reject_mode(create, 6, invalid)?;
+        self.entry(dir, "masked-dir", None)?;
+        for how in [0, 1, 3] {
+            let mut open = self.sequence(&format!("OPEN how={how} masked mode"), 4, true)?;
+            open.args.putfh(dir)?;
+            open.args.words(&[18, 0, 3, 0]);
+            open.args.quad(client);
+            open.args.opaque(b"masked")?;
+            open.args.words(&[1, how]);
+            if how == 3 {
+                open.args.quad(2345);
+            }
+            open.args.words(&attrs);
+            open.args.words(&[0]);
+            open.args.opaque(b"masked-file")?;
+            open.args.words(&[10]);
+            self.reject_mode(open, 18, invalid)?;
+            self.entry(dir, "masked-file", None)?;
+        }
+        for op in [37, 17] {
+            self.predicate("masked mode predicate", dir, op, &attrs, invalid)?;
+        }
+        for (label, value, status) in [
+            ("unsupported", &attrs[..], 10032),
+            ("mixed", &[3, 0, 2, MASKED, 12, 0o500, 0, 0o1000], invalid),
+            (
+                "undefined value outside mask",
+                &[3, 0, 0, MASKED, 8, 1 << 12, 0],
+                invalid,
+            ),
+            ("undefined mask", &[3, 0, 0, MASKED, 8, 0, 1 << 31], invalid),
+        ] {
+            let mut set = self.sequence(&format!("SETATTR masked mode {label}"), 4, true)?;
+            set.args.putfh(dir)?;
+            set.args.words(&[34, 0, 0, 0, 0]);
+            set.args.words(value);
+            set.args.words(&[10]);
+            self.reject_mode(set, 34, status)?;
+            ensure(
+                self.mode_metadata(dir, None)? == before,
+                "masked mode changed directory",
+            )?;
+        }
+        writeln!(
+            log,
+            "{peer:?} mode_set_masked invalid={invalid} valid=10032"
+        )
+        .map_err(|e| e.to_string())
     }
 }

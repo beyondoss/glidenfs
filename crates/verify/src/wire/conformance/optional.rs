@@ -16,6 +16,10 @@ impl Peer {
     }
 
     fn check_attributes(self, supported: u128, returned: u128) -> Result<()> {
+        ensure(
+            supported & ((1 << 32) | (1 << 74)) == 0,
+            "guard tests require unadvertised mimetype and mode_set_masked",
+        )?;
         let layouts = match self {
             Self::GlideNfs => 0,
             Self::Linux => (1 << 62) | (3 << 64),
@@ -191,7 +195,7 @@ mod tests {
             assert!(fixture.check_role(flags, &mut log).is_err());
         }
         fixture.check_attributes(0x81 | (1 << 67), 0x81)?;
-        for bit in [62, 63, 64, 65, 66, 68] {
+        for bit in [32, 62, 63, 64, 65, 66, 68, 74] {
             let extra = 0x81 | (1 << bit);
             assert!(fixture.check_attributes(extra, 0x81).is_err());
             assert!(fixture.check_attributes(0x81, extra).is_err());

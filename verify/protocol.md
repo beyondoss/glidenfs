@@ -159,6 +159,49 @@ four with success. Both reject SETATTR of type with an empty attrsset.
 The server tests check get-only fields individually. These results do
 not establish all attribute values or interactions between attributes.
 
+### Conditional updates within a compound
+
+The [two-client check](../crates/verify/src/wire/conformance/special/compounds.rs)
+starts each case with a file owned by the caller at mode 0600. In one
+[COMPOUND](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3),
+change to 0400, read the metadata, evaluate the operation under test,
+change to 0700 and return the handle. The two permission changes make
+the execution order visible. A comparison against 0600 matches only
+before the first SETATTR.
+
+| Operation in the middle | Expected result | Mode seen by a second client |
+| --- | --- | --- |
+| [VERIFY](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.31) of type and 0400, [NVERIFY](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.15) of type and 0600 | OK and original handle | 0700 |
+| VERIFY of type and 0600 | NOT_SAME | 0400 |
+| NVERIFY of type and 0400 | SAME | 0400 |
+| Either comparison with rdattr_error or time_access_set | INVAL | 0400 |
+| Either comparison with unadvertised mimetype | ATTRNOTSUPP | 0400 |
+| SETATTR of type and mode | INVAL with empty attrsset | 0400 |
+| PUTFH of parent then OPEN for writing | ACCESS | 0400 |
+
+On failure require the exact metadata from the first GETATTR and
+termination at the failing operation. A separate session restores 0600
+before the sender retries with a fresh XID. Require the same results
+after SEQUENCE and unchanged fileid, mode and change value on the second
+client. Check the candidate inode directly in the host run. These tests
+order the clients explicitly. They do not require compound atomicity.
+
+### Masked mode errors
+
+Neither fixture advertises attribute 74. A valid SETATTR requesting it
+alone returns ATTRNOTSUPP. The [parser](../crates/glidenfs/src/volume/namespace.rs)
+rejects the combinations prohibited by
+[§6.2.5](https://www.rfc-editor.org/rfc/rfc8881.html#section-6.2.5)
+with INVAL. The [wire tests](../crates/verify/src/wire/conformance/special/modes.rs)
+check directory CREATE, OPEN with UNCHECKED4, GUARDED4 and EXCLUSIVE4_1,
+SETATTR combining mode and mode_set_masked, and an undefined bit in
+either word, including a value bit outside the mask. VERIFY and NVERIFY
+also require INVAL for this set-only field under §§18.31 and 18.15.
+Require an empty SETATTR result bitmap on failure and no changes to
+names or parent metadata. Linux returned ATTRNOTSUPP throughout. Record
+the disagreement for invalid requests separately from the valid refusal.
+The tests cover refusal behavior only.
+
 ## Namespace and security discovery
 
 The [paired client](../crates/verify/src/wire/conformance/namespace.rs)

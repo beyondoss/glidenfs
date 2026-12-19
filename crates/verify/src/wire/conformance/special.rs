@@ -2,6 +2,7 @@
 use super::*;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
+mod compounds;
 mod modes;
 
 const MODE: u128 = 1 << 33;

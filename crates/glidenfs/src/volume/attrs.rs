@@ -531,7 +531,7 @@ mod tests {
             bitmap(&mut arg, 1u128 << bit)?;
             arg.words(&[4, 1]);
             assert_eq!(
-                namespace::Attributes::parse(&mut Input(&arg.0)).err(),
+                namespace::Attributes::for_setattr(&mut Input(&arg.0)).err(),
                 Some(INVAL),
                 "bit {bit}"
             );
@@ -547,7 +547,7 @@ mod tests {
         let mut arg = Output::default();
         arg.words(&[5, 0, 2, 0, 0, 1, 4, 0o700]);
         assert_eq!(
-            namespace::Attributes::parse(&mut Input(&arg.0)).err(),
+            namespace::Attributes::for_setattr(&mut Input(&arg.0)).err(),
             Some(Status(10032))
         );
     }
