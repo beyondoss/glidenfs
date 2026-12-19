@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Invoked synchronously by pynfs. Signal only this capture's VM controller.
+set -euo pipefail
+[[ $# == 1 && $1 == reboot && $PWD == */target/pynfs.????????/pynfs/nfs4.1 ]]
+[[ $SUITE_SIDE == linux || $SUITE_SIDE == second ]]
+dir=../../$SUITE_SIDE
+[[ $SUITE_TIMEOUT =~ ^[0-9]+$ && /proc/$SUITE_TIMEOUT/exe -ef /usr/bin/timeout ]]
+children=$(cat "/proc/$SUITE_TIMEOUT/task/$SUITE_TIMEOUT/children")
+[[ $children =~ ^([1-9][0-9]*)[[:space:]]*$ ]]
+launcher=${BASH_REMATCH[1]}
+[[ /proc/$launcher/exe -ef /usr/bin/bash && /proc/$launcher/fd/1 -ef $dir/fixture.log ]]
+ready=2
+if [[ -f $dir/restarted ]]; then
+    cmp "$dir/restarted" "$dir/fixture.log"
+    grep -Eq '^OBSERVED STOPPED .* REBT3[abc] ' "$dir/restarted"
+    ready=3
+else
+    [[ $(cat "$dir/fixture.log") == READY ]]
+fi
+kill -USR1 "$launcher"
+for _ in {1..300}; do
+    kill -0 "$launcher"
+    if [[ $(grep -cx READY "$dir/fixture.log") == "$ready" ]]; then
+        grep -q '^OBSERVED STOPPED ' "$dir/fixture.log"
+        cp "$dir/fixture.log" "$dir/restarted"
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 1

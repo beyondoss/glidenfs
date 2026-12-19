@@ -7,6 +7,25 @@ test -x /bin/glidenfs
 chmod 755 / /bin /run
 peers=10.0.2.2
 if [ -f /direct ]; then peers=10.0.2.2,10.0.2.3; fi
+if [ -f /server.keytab ]; then
+    # The acceptor needs only its disposable service key. Keep both the
+    # key and the MIT replay cache off the filesystem being tested.
+    mkdir -m 700 /run/krb5
+    mv /server.keytab /run/krb5/service
+    chown -R 1000:1000 /run/krb5
+    export KRB5_CONFIG=/run/krb5.conf KRB5_KTNAME=FILE:/run/krb5/service
+    cat >"$KRB5_CONFIG" <<'EOF'
+[libdefaults]
+    default_realm = GLIDENFS.TEST
+    dns_lookup_kdc = false
+    dns_lookup_realm = false
+    dns_canonicalize_hostname = false
+    rdns = false
+    default_rcache_name = file2:/run/krb5/replay
+EOF
+    chmod 644 "$KRB5_CONFIG"
+    peers=nfs/client-a.glidenfs.test@GLIDENFS.TEST
+fi
 touch /run/glidenfs-fixture
 mkdir /storage
 attach() {
@@ -14,20 +33,73 @@ attach() {
     grep -q '^/dev/vdb /storage ext4 ' /proc/mounts
 }
 launch() {
+    set -- --recovery
+    if [ -n "${KRB5_KTNAME:-}" ]; then
+        set -- "$@" --krb5i nfs/server.glidenfs.test@GLIDENFS.TEST
+    fi
     /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-        /bin/glidenfs --recovery 10.0.2.15 2049 /storage/export "$peers" </dev/null &
+        /bin/glidenfs "$@" 10.0.2.15 2049 /storage/export "$peers" </dev/null &
     server=$!
 }
-attach
-chmod 755 /storage
 umask 077
-mkdir -p /storage/export/v000/d000
 key=/storage/export/.glidenfs-key
 records=/storage/export/.glidenfs-clients
 file=/storage/export/v000/d000/shared/first
-head -c 32 /dev/urandom >"$key"
-chown -R 1000:1000 /storage/export
-sync
+resume=0
+if grep -qw 'glidenfs.resume=1' /proc/cmdline; then resume=1; fi
+snapshot() {
+    test ! -L "$key" && test ! -L "$records" || exit 1
+    test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:1000:1:32"
+    size=$(stat -c %s "$records")
+    case "$(head -c 8 "$records")" in
+        GNFSCL01) width=32 ;;
+        GNFSCL02) width=33 ;;
+        *) exit 1 ;;
+    esac
+    test "$size" -ge "$((40+width))"
+    test "$size" -le "$((40+1024*width))"
+    test "$(((size-40)%width))" -eq 0
+    if [ -n "${KRB5_KTNAME:-}" ]; then
+        # Two eligible client owners, checked independently of the server.
+        test "$width:$size" = 33:106
+        for offset in 40 73; do
+            test "$(od -An -tu1 -j "$offset" -N 1 "$records" | tr -d ' ')" = 1
+        done
+        dd if="$records" of=/run/owner1 bs=1 skip=8 count=24 2>/dev/null
+        dd if="$records" of=/run/owner2 bs=1 skip=41 count=24 2>/dev/null
+        ! cmp -s /run/owner1 /run/owner2 || exit 1
+    fi
+    sha256sum "$key" "$records" >/run/digests
+    hash=$(sha256sum /run/digests)
+    echo "STATE $boot $uuid $size ${hash%% *}"
+}
+if [ -x /bin/dumpe2fs ]; then
+    boot=$(cat /proc/sys/kernel/random/boot_id)
+    dumpe2fs -h /dev/vdb >/run/header
+    uuid=$(awk '/^Filesystem UUID:/ {print $3}' /run/header)
+    if [ "$resume" = 1 ]; then
+        grep -q '^Filesystem features:.* needs_recovery' /run/header
+    fi
+fi
+attach
+if [ "$resume" = 1 ]; then
+    # Check before serving a single client request. No repair or reseeding.
+    if [ -f /storage-cut ]; then
+        printf 'client A creation\nclient A cutproof\n' | cmp - "$file"
+    else
+        printf 'client A cutproof\n' | cmp - "$file"
+    fi
+    snapshot
+    read -r command
+    test "$command" = resume
+    echo 'OBSERVED REBOOT'
+else
+    chmod 755 /storage
+    mkdir -p /storage/export/v000/d000
+    head -c 32 /dev/urandom >"$key"
+    chown -R 1000:1000 /storage/export
+    sync
+fi
 launch
 while read -r command; do
     case "$command" in
@@ -48,6 +120,7 @@ while read -r command; do
             launch
             ;;
         observe)
+            if [ -x /bin/dumpe2fs ] && [ "$resume" = 0 ]; then snapshot; fi
             test -f "$file"
             test ! -L "$file"
             test "$(stat -c %h "$file")" = 1

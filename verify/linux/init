@@ -17,7 +17,17 @@ ip addr add 10.0.2.15/24 dev eth0
 ip link set eth0 up
 if [ -x /restart-init ]; then exec /restart-init; fi
 mkdir -p /export /run/rpc_pipefs /var/lib/nfs/nfsdcld /proc/fs/nfsd
-mount -t ext4 /dev/vda /export
+if [ -f /load.keytab ]; then
+    mkdir /private
+    mount -t ext4 /dev/vda /private
+    mkdir /private/export /private/state
+    mount -o bind /private/export /export
+    mount -o bind /private/state /var/lib/nfs/nfsdcld
+    test "$(stat -c %d /export)" = "$(stat -c %d /var/lib/nfs/nfsdcld)"
+    grep -q '^/dev/vda /private ext4 ' /proc/mounts
+else
+    mount -t ext4 /dev/vda /export
+fi
 mkdir /export/v000
 disk=/dev/vdb
 if [ -f /fault ]; then
@@ -27,11 +37,16 @@ if [ -f /fault ]; then
 fi
 tree_profile=0
 if [ -f /suite-tree ]; then tree_profile=$(cat /suite-tree); fi
-if [ "$tree_profile" = 3 ]; then
+if [ "$tree_profile" = 3 ] || [ "$tree_profile" = 5 ]; then
     mount -t ext4 -o nodev "$disk" /export/v000
     grep -q '^/dev/vdb /export/v000 ext4 [^ ]*nodev' /proc/mounts
 else
     mount -t ext4 "$disk" /export/v000
+fi
+# The disposable mkfs may add an empty, root-only recovery directory.
+# Both servers expose a tree fully traversable by the fixture identity.
+if [ -e /export/v000/lost+found ] || [ -L /export/v000/lost+found ]; then
+    rmdir /export/v000/lost+found
 fi
 tree_snapshot() {
     (
@@ -82,6 +97,9 @@ if [ -s /suite-dir ]; then
         tree_snapshot >/tmp/tree-seed
         cat /tmp/tree-seed
         echo "OBSERVED SEED ${suite##*/} nodev block char fifo socket"
+    elif [ "$tree_profile" = 5 ]; then
+        # Exercise CREATE even when the server inherits a restrictive umask.
+        umask 077
     elif [ -f /suite-tree ]; then
         mkdir -m 700 "$suite/tree" "$suite/tree/dir"
         touch "$suite/tree/file"
@@ -98,20 +116,65 @@ printf '%031d' 0 | tr 0 x >item
 dd if=/dev/zero of=data bs=1M count=1 2>/dev/null
 chown 1000:1000 . .. item data
 chmod 700 . ..
+if [ -f /trace-commit ]; then
+    mkdir /tracing
+    mount -t tracefs tracefs /tracing
+    echo mono >/tracing/trace_clock
+    grep -Fq '[mono]' /tracing/trace_clock
+    sync_key="dev $(tr : , </sys/class/block/vdb/dev) ino $(stat -c %i data) "
+    echo 1 >/tracing/events/ext4/ext4_sync_file_enter/enable
+    echo 1 >/tracing/events/ext4/ext4_sync_file_exit/enable
+fi
 if [ -f /fault ]; then fault_arm; fi
 ln -s /proc/mounts /etc/mtab
 echo 'root:x:0:0:root:/:/bin/sh' >/etc/passwd
 echo 'root:x:0:' >/etc/group
 echo 'tcp tpi_cots_ord v inet tcp - -' >/etc/netconfig
+security=sys
+if [ -f /load.keytab ]; then
+    security=krb5i
+    echo '127.0.0.1 localhost' >/etc/hosts
+    echo '10.0.2.15 glidenfs-reference' >>/etc/hosts
+    echo 'alice:x:1000:1000:alice:/:/bin/sh' >>/etc/passwd
+    echo 'alice:x:1000:' >>/etc/group
+    printf '[General]\nDomain = glidenfs.test\nLocal-Realms = GLIDENFS.TEST\n[Translation]\nMethod = nsswitch\n' >/etc/idmapd.conf
+    export KRB5_CONFIG=/run/krb5.conf
+    cat >"$KRB5_CONFIG" <<'EOF'
+[libdefaults]
+    default_realm = GLIDENFS.TEST
+    dns_lookup_kdc = false
+    dns_lookup_realm = false
+    dns_canonicalize_hostname = false
+    rdns = false
+    default_rcache_name = file2:/run/test/replay
+EOF
+    chmod 644 "$KRB5_CONFIG"
+    mkdir -m 700 /run/test
+    mv /load.keytab /run/test/service
+    export KRB5_KTNAME=FILE:/run/test/service
+    echo "SIGNED LOAD sec=$security state=ext4 data=ext4"
+fi
+# Inherit the same soft descriptor limit in each reboot guest's daemons.
+if [ -f /suite-reboot ]; then ulimit -Sn 4096; fi
 if [ -x /bin/glidenfs ]; then
     # The private image builder uses umask 077. Let the unprivileged server reach its dynamic loader.
     chmod 755 / /bin /run /export
     touch /run/glidenfs-fixture
-    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs /bin/glidenfs 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
-    server=$!
-    (while kill -0 "$server" 2>/dev/null; do sleep 1; done; poweroff -f) &
+    if [ ! -f /suite-reboot ]; then
+        set -- 10.0.2.15 2049 /export 10.0.2.2
+        if [ "$security" = krb5i ]; then
+            chmod 755 /etc
+            head -c 32 /dev/urandom >/export/.glidenfs-key
+            chmod 600 /export/.glidenfs-key
+            chown 1000:1000 /export /export/.glidenfs-key /run/test /run/test/service
+            set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST 10.0.2.15 2049 /export alice@GLIDENFS.TEST
+        fi
+        /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs /bin/glidenfs "$@" </dev/null &
+        server=$!
+        (while kill -0 "$server" 2>/dev/null; do sleep 1; done; poweroff -f) &
+    fi
 else
-opts=sync,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,sec=sys
+opts=sync,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,sec=$security
 echo "/export 10.0.2.2(ro,fsid=0,$opts)" >/etc/exports
 echo "/export/v000 10.0.2.2(rw,fsid=1,$opts)" >>/etc/exports
 mount -t nfsd nfsd /proc/fs/nfsd
@@ -131,19 +194,32 @@ wait_for_fd() {
 }
 # Wait for nfsdcld to watch rpc_pipefs before nfsd creates its upcall pipe.
 wait_for_fd "$cld" anon_inode:inotify
+if [ "$security" = krb5i ]; then
+    rpc.svcgssd -f -v -p nfs/localhost@GLIDENFS.TEST </dev/null &
+    wait_for_fd "$!" /auth.rpcsec.init/channel
+fi
 # In the first second after boot Linux 6.12 can report NFS4ERR_EXPIRED
 # immediately after CREATE_SESSION. Keep this separate from the grace check.
 while grep -q '^0\.' /proc/uptime; do usleep 50000; done
-echo '-3 +4 -4.0 +4.1 -4.2' >/proc/fs/nfsd/versions
-echo 12 >/proc/fs/nfsd/nfsv4gracetime
-echo 12 >/proc/fs/nfsd/nfsv4leasetime
-echo 'tcp 2049' >/proc/fs/nfsd/portlist
-echo 4 >/proc/fs/nfsd/threads
+# Reboot comparisons exercise up to 1,000 clients. Use the same lease
+# and initial grace as GlideNFS on both sides of the Linux restart.
+lease=12
+if [ -f /suite-reboot ] || [ "$security" = krb5i ]; then lease=90; fi
+start_nfsd() {
+    echo '-3 +4 -4.0 +4.1 -4.2' >/proc/fs/nfsd/versions
+    echo "$lease" >/proc/fs/nfsd/nfsv4gracetime
+    echo "$lease" >/proc/fs/nfsd/nfsv4leasetime
+    grep -qx "$lease" /proc/fs/nfsd/nfsv4gracetime
+    grep -qx "$lease" /proc/fs/nfsd/nfsv4leasetime
+    echo 'tcp 2049' >/proc/fs/nfsd/portlist
+    echo 4 >/proc/fs/nfsd/threads
+}
+start_nfsd
 rpc.mountd -F -N 2 -N 3 &
 mountd=$!
 wait_for_fd "$cld" /nfsd/cld
 wait_for_fd "$mountd" /rpc/nfsd.fh/channel
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "$((lease+18))"); do
     grep -qx Y /proc/fs/nfsd/v4_end_grace && break
     sleep 1
 done
@@ -153,11 +229,60 @@ cat /proc/fs/nfsd/versions
 dmesg | grep NFSD || true
 echo READY
 fi
+if [ -f /suite-reboot ]; then . /suite-reboot; fi
 while read -r command; do
-    if [ -f /fault ]; then
+    if [ "$command" = trace-commit ] && [ -f /trace-commit ]; then
+        # The storage VM has already exited. Only read guest trace memory.
+        echo 0 >/tracing/tracing_on
+        awk -v key="$sync_key" -f /trace-commit /tracing/per_cpu/cpu*/stats /tracing/trace ||
+            { echo "OBSERVED INVALID"; continue; }
+        echo "OBSERVED SYNC"
+    elif [ -f /fault ]; then
         fault_command "$command"
     elif [ "$command" = sqlite-raw ] && [ -x /bin/sqlite-raw ]; then
         sqlite-raw || echo 'OBSERVED INVALID'
+    elif [ "$command" = directory-name ]; then
+        # PID 1 keeps its original d000 working directory pinned over RENAME.
+        test "$(find /export/v000 -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 1
+        set -- /export/v000/*
+        test "$#" -eq 1
+        test ! -L "$1"
+        test -d "$1"
+        test "$(stat -c '%d:%i' "$1")" = "$(stat -c '%d:%i' .)"
+        test "$(stat -c '%u:%g %a' "$1")" = '1000:1000 700'
+        name=$(printf '%s' "${1##*/}" | od -An -tx1 -v | tr -d ' \n')
+        echo "OBSERVED DIRECTORY $name"
+    elif [ "$command" = observe ] && [ "$tree_profile" = 5 ]; then
+        (
+            test ! -L "$suite"
+            test ! -L "$suite/tmp"
+            cd "$suite/tmp"
+            # Three case roots, each with dir1, dir2 and only dir2/bar.
+            test "$(find . -mindepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 12
+            set -- RNM1a_*
+            stamp=${1#RNM1a_}
+            case $stamp in ''|*[!0-9]*) exit 1 ;; esac
+            for kind in a f s; do
+                base=RNM1${kind}_$stamp
+                for dir in "$base" "$base/dir1" "$base/dir2"; do
+                    test ! -L "$dir"
+                    test -d "$dir"
+                done
+                path=$base/dir2/bar
+                test "$(stat -c '%u:%g %h' "$path")" = '1000:1000 1'
+                if [ "$kind" = a ]; then
+                    test -L "$path"
+                    test "$(stat -c %a "$path")" = 777
+                    readlink -n "$path" >/tmp/special-target
+                    printf /etc/X11 | cmp - /tmp/special-target
+                else
+                    test ! -L "$path"
+                    test "$(stat -c %a "$path")" = 755
+                    if [ "$kind" = f ]; then test -p "$path"; else test -S "$path"; fi
+                fi
+            done
+        )
+        echo "OBSERVED CREATED ${suite##*/} symlink=777 fifo=755 socket=755"
     elif [ "$command" = observe ] && [ "$tree_profile" = 3 ]; then
         tree_snapshot >/tmp/tree-final
         cmp /tmp/tree-seed /tmp/tree-final

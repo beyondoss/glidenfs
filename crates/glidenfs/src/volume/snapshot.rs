@@ -1,8 +1,8 @@
-//! The export's single recovery writer replaces the entire eligibility set.
+//! The export's single recovery writer replaces the entire client map.
 //! Only the committed name is authoritative, even after an interrupted rename.
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
@@ -11,10 +11,14 @@ use std::{
 
 const FILE: &str = ".glidenfs-clients";
 const TEMP: &str = ".glidenfs-clients.tmp";
-const VERSION: &[u8; 8] = b"GNFSCL01";
-const LIMIT: usize = 1024;
-const MAX_BYTES: usize = VERSION.len() + LIMIT * 32 + blake3::OUT_LEN;
-type Records = BTreeSet<[u8; 32]>;
+const LEGACY: &[u8; 8] = b"GNFSCL01";
+const VERSION: &[u8; 8] = b"GNFSCL02";
+const WIDTH: usize = 33;
+pub(super) const LIMIT: usize = 1024;
+const MAX_BYTES: usize = VERSION.len() + LIMIT * WIDTH + blake3::OUT_LEN;
+pub(super) type Records = BTreeMap<[u8; 32], Kind>;
+
+pub(super) use glidenfs_kernels::grace::Kind;
 
 pub(super) struct Snapshot {
     dir: File,
@@ -41,7 +45,7 @@ fn private(file: &File) -> io::Result<()> {
 }
 
 // The first 24 bytes identify the owner. Exactly one incarnation per owner.
-fn validate<'a>(records: impl Iterator<Item = &'a [u8; 32]>) -> io::Result<()> {
+fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
     if !records.is_sorted_by(|a, b| a.first_chunk::<24>() < b.first_chunk::<24>()) {
         return Err(invalid());
     }
@@ -84,26 +88,40 @@ impl Snapshot {
         if bytes.len() > MAX_BYTES || blake3::keyed_hash(key, body) != *tag {
             return Err(invalid());
         }
-        let (records, tail) = body
-            .strip_prefix(VERSION)
-            .ok_or_else(invalid)?
-            .as_chunks::<32>();
-        if !tail.is_empty() {
+        let (payload, width) = if let Some(bytes) = body.strip_prefix(VERSION) {
+            (bytes, WIDTH)
+        } else {
+            (body.strip_prefix(LEGACY).ok_or_else(invalid)?, 32)
+        };
+        let chunks = payload.chunks_exact(width);
+        if !chunks.remainder().is_empty() || chunks.len() > LIMIT {
             return Err(invalid());
         }
-        validate(records.iter())?;
-        Ok((snapshot, records.iter().copied().collect()))
+        // Check order and duplicates before collection can normalize them.
+        validate(chunks.clone())?;
+        let mut records = Records::new();
+        for chunk in chunks {
+            let (record, tag) = chunk.split_first_chunk::<32>().ok_or_else(invalid)?;
+            let kind = match tag {
+                [] | [1] => Kind::Eligible,
+                [0] => Kind::Participant,
+                _ => return Err(invalid()),
+            };
+            records.insert(*record, kind);
+        }
+        Ok((snapshot, records))
     }
 
     pub(super) fn store(&self, records: &Records) -> io::Result<()> {
         if records.len() > LIMIT {
             return Err(invalid());
         }
-        validate(records.iter())?;
-        let mut bytes = Vec::with_capacity(VERSION.len() + records.len() * 32 + blake3::OUT_LEN);
+        validate(records.keys().map(<[u8; 32]>::as_slice))?;
+        let mut bytes = Vec::with_capacity(VERSION.len() + records.len() * WIDTH + blake3::OUT_LEN);
         bytes.extend_from_slice(VERSION);
-        for record in records {
+        for (record, kind) in records {
             bytes.extend_from_slice(record);
+            bytes.push(*kind as u8);
         }
         bytes.extend_from_slice(blake3::keyed_hash(&self.key, &bytes).as_bytes());
 
@@ -152,12 +170,40 @@ mod tests {
         *blake3::hash(&i.to_be_bytes()).as_bytes()
     }
 
+    fn tagged(mut body: Vec<u8>) -> Vec<u8> {
+        body.extend_from_slice(blake3::keyed_hash(&KEY, &body).as_bytes());
+        body
+    }
+
+    #[test]
+    fn legacy_clients_stay_eligible_and_upgrade_only_on_store() -> io::Result<()> {
+        fixture(|root, snapshot| {
+            snapshot.store(&Records::new())?;
+            let path = root.join(FILE);
+            let legacy = tagged([b"GNFSCL01".as_slice(), &[1; 32], &[2; 32]].concat());
+            fs::write(&path, &legacy)?;
+            let (restarted, records) = Snapshot::load(root, &KEY)?;
+            assert_eq!(records.len(), 2);
+            assert_eq!(fs::read(&path)?, legacy);
+            restarted.store(&records)?;
+            assert_eq!(
+                fs::read(path)?,
+                tagged([b"GNFSCL02".as_slice(), &[1; 32], &[1], &[2; 32], &[1]].concat())
+            );
+            Ok(())
+        })
+    }
+
     #[test]
     fn restart_after_interrupted_replacement_and_removal() -> io::Result<()> {
         fixture(|root, snapshot| {
-            let records = Records::from([record(3), record(1)]);
+            let records = Records::from([([2; 32], Kind::Participant), ([1; 32], Kind::Eligible)]);
             snapshot.store(&records)?;
             let path = root.join(FILE);
+            assert_eq!(
+                fs::read(&path)?,
+                tagged([b"GNFSCL02".as_slice(), &[1; 32], &[1], &[2; 32], &[0]].concat())
+            );
             let old = fs::metadata(&path)?;
             assert_eq!(old.mode() & 0o7777, 0o600);
             OpenOptions::new()
@@ -178,7 +224,7 @@ mod tests {
     #[test]
     fn reject_wrong_identity_damage_and_truncation() -> io::Result<()> {
         fixture(|root, snapshot| {
-            snapshot.store(&Records::from([record(1)]))?;
+            snapshot.store(&Records::from([(record(1), Kind::Eligible)]))?;
             assert!(Snapshot::load(root, &[1; 32]).is_err());
             let path = root.join(FILE);
             let mut bytes = fs::read(&path)?;
@@ -195,15 +241,17 @@ mod tests {
     #[test]
     fn reject_overflow_and_duplicate_incarnations_before_replacing() -> io::Result<()> {
         fixture(|root, snapshot| {
-            let records: Records = (0..LIMIT).map(record).collect();
+            let records: Records = (0..LIMIT).map(|i| (record(i), Kind::Eligible)).collect();
             snapshot.store(&records)?;
             let mut excess = records.clone();
-            excess.insert(record(LIMIT));
+            excess.insert(record(LIMIT), Kind::Participant);
             assert!(snapshot.store(&excess).is_err());
             let mut other = record(0);
             let verifier = other.last_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
             *verifier ^= 1;
-            assert!(snapshot.store(&Records::from([record(0), other])).is_err());
+            let duplicate =
+                Records::from([(record(0), Kind::Eligible), (other, Kind::Participant)]);
+            assert!(snapshot.store(&duplicate).is_err());
             assert_eq!(Snapshot::load(root, &KEY)?.1, records);
             Ok(())
         })
@@ -213,20 +261,33 @@ mod tests {
     fn reject_noncanonical_snapshots_even_with_valid_tag() -> io::Result<()> {
         fixture(|root, snapshot| {
             snapshot.store(&Records::new())?;
-            let oversized: Records = (0..=LIMIT).map(record).collect();
-            for mut body in [
+            let oversized: std::collections::BTreeSet<_> = (0..=LIMIT).map(record).collect();
+            let mut other = [1; 32];
+            *other.last_mut().ok_or(io::ErrorKind::UnexpectedEof)? = 2;
+            for body in [
                 b"GNFSCL00".to_vec(),
+                [LEGACY.as_slice(), &[1]].concat(),
+                [LEGACY.as_slice(), &[1; 32], &[1; 32]].concat(),
+                [LEGACY.as_slice(), &[1; 32], &other].concat(),
+                [LEGACY.as_slice(), &[2; 32], &[1; 32]].concat(),
                 [VERSION.as_slice(), &[1]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[1; 32]].concat(),
-                [VERSION.as_slice(), &[2; 32], &[1; 32]].concat(),
+                [VERSION.as_slice(), &[1; 32]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[2]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[0], &[1; 32], &[1]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[1], &other, &[0]].concat(),
+                [VERSION.as_slice(), &[2; 32], &[0], &[1; 32], &[1]].concat(),
+                LEGACY
+                    .iter()
+                    .copied()
+                    .chain(oversized.iter().flatten().copied())
+                    .collect(),
                 VERSION
                     .iter()
                     .copied()
-                    .chain(oversized.into_iter().flatten())
+                    .chain(oversized.into_iter().flat_map(|r| r.into_iter().chain([1])))
                     .collect(),
             ] {
-                body.extend_from_slice(blake3::keyed_hash(&KEY, &body).as_bytes());
-                fs::write(root.join(FILE), body)?;
+                fs::write(root.join(FILE), tagged(body))?;
                 assert!(Snapshot::load(root, &KEY).is_err());
             }
             Ok(())

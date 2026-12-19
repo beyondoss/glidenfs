@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -188,6 +189,25 @@ class Client:
             r.end()
         return session
 
+    def create_special(self, session, kind):
+        # Slot one last committed WRITE sequence 1. A repeated CREATE
+        # must return the cached change_info, never a fresh EXIST.
+        ops = (words(53) + session + words(2, 1, 1, 1), words(24),
+               words(15) + opaque(b"v000"),
+               words(6, kind) + opaque(b"special") + words(2, 0, 2, 4, 0o666),
+               words(9, 2, 2, 2))
+        saved = None
+        for _ in range(2):
+            r = self.call(*ops)
+            require(saved is None or saved == r.data, "special CREATE replay changed")
+            saved = r.data
+            r.expect(53, 0)
+            require(r.take(16) == session, "session changed")
+            r.expect(2, 1, 1, 1, 1, 24, 0, 15, 0, 6, 0, 1)
+            require(r.take(8) != r.take(8), "unchanged directory after CREATE")
+            r.expect(2, 0, 2, 9, 0, 2, 2, 2, 8, kind, 0o666)
+            r.end()
+
     def secinfo(self, session):
         # SECINFO_NO_NAME on the current pseudo-root. The Kerberos mechanism
         # is 1.2.840.113554.1.2.2, encoded without the DER tag and length.
@@ -279,6 +299,11 @@ def verify(binary):
                     require(rebound.write(sessions[i], 3, original[i]) == verifier, "verifier changed")
                     require([p.read_bytes() for p in paths] == expected, "replay rewrote the file")
                     clients[i] = (rebound, expected[i])
+                for (client, _), sid, kind in zip(clients, sessions, (7, 6), strict=True):
+                    client.create_special(sid, kind)
+                for path, kind in zip(paths, (stat.S_IFIFO, stat.S_IFSOCK), strict=True):
+                    mode = path.with_name("special").lstat().st_mode
+                    require(mode == kind | 0o666, "wrong special inode or mode on backing export")
                 port, creds, _ = users["alice"]
                 server.stdin.write(f"REVOKE {port}\n".encode())
                 server.stdin.flush()
@@ -303,7 +328,8 @@ def verify(binary):
                     raise
             require(server.returncode == 0, "unclean server shutdown")
     print("PASS two Kerberos grants, two cross-export denials, AUTH_SYS refusals,"
-          " signed reads and writes, reconnect replay, SECINFO_NO_NAME, live revocation and DESTROY")
+          " signed reads and writes, reconnect replay, FIFO and socket CREATE replay,"
+          " SECINFO_NO_NAME, live revocation and DESTROY")
 
 
 def mounted(binary):

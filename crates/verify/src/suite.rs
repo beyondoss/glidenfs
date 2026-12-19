@@ -1,4 +1,5 @@
 //! Independent, pinned pynfs NFSv4.1 results.
+mod cross_fs;
 mod inventory;
 mod traffic;
 
@@ -36,6 +37,108 @@ const CALLBACKS: Selection<'_> = &[
     ("CSESS21", "st_create_session.testCallbackVersion"),
 ];
 const BINDING: Selection<'_> = &[("DSESS9001", "st_destroy_session.testDestroy")];
+const REBOOT: Selection<'_> = &[
+    ("REBT1", "st_reboot.testRebootValid"),
+    ("REBT2a", "st_reboot.testRebootWithManyClients"),
+    ("REBT2b", "st_reboot.testRebootWithManyManyClients"),
+    ("REBT2c", "st_reboot.testRebootWithManyManyManyClients"),
+    ("REBT3a", "st_reboot.testDoubleRebootWithManyClients"),
+    ("REBT3b", "st_reboot.testDoubleRebootWithManyManyClients"),
+    (
+        "REBT3c",
+        "st_reboot.testDoubleRebootWithManyManyManyClients",
+    ),
+    ("REBT4a", "st_reboot.testRebootWithManyClientsDoubleReclaim"),
+    (
+        "REBT4b",
+        "st_reboot.testRebootWithManyManyClientsDoubleReclaim",
+    ),
+    (
+        "REBT4c",
+        "st_reboot.testRebootWithManyManyManyClientsDoubleReclaim",
+    ),
+    ("REBT5", "st_reboot.testRebootWithLateReclaim"),
+];
+
+const COURTESY: Selection<'_> = &[
+    ("COUR1", "st_courtesy.testLockSleepLockU"),
+    ("COUR7", "st_courtesy.testExpiringManyClients"),
+];
+
+fn single_case(group: Selection<'static>, id: &str) -> Result<Selection<'static>, String> {
+    group
+        .iter()
+        .find(|case| case.0 == id)
+        .map(std::slice::from_ref)
+        .ok_or_else(|| format!("unknown case {id} in selected profile"))
+}
+
+fn selected_id<'a>(group: Selection<'_>, selected: Selection<'a>) -> Option<&'a str> {
+    match selected {
+        [case] if group.contains(case) => Some(case.0),
+        _ => None,
+    }
+}
+
+fn reboot_files(id: &str) -> usize {
+    match id {
+        "REBT1" => 1,
+        "REBT5" => 42,
+        _ if id.ends_with('c') => 1000,
+        _ if id.ends_with('b') => 100,
+        _ => 10,
+    }
+}
+
+const CALLBACK_PARAMETERS: Selection<'_> = &[
+    ("CSESS16", "st_create_session.testCbSecParms"),
+    ("CSESS16a", "st_create_session.testCbSecParmsDec"),
+];
+const SESSION_LIMITS: Selection<'_> = &[
+    ("CSESS22", "st_create_session.testMaxreqs"),
+    ("CSESS29", "st_create_session.testDRCMemLeak"),
+];
+const SESSION_ERRORS: Selection<'_> = &[
+    ("CSESS15", "st_create_session.testBadFlag"),
+    ("CSESS3", "st_create_session.testNoExchange"),
+    ("EID1b", "st_exchange_id.testSupported2"),
+    ("EID4", "st_exchange_id.testBadFlags"),
+    ("EID7", "st_exchange_id.testSupported1a"),
+    ("PUTFH2", "st_putfh.testBadHandle"),
+    ("SEQ5", "st_sequence.testBadSession"),
+    ("SEQ6", "st_sequence.testRequestTooBig"),
+];
+const ERRORS: Selection<'_> = &[
+    ("COMP4a", "st_compound.testInvalidMinor"),
+    ("COMP4b", "st_compound.testInvalidMinor2"),
+    ("RNM10", "st_rename.testDotsOldname"),
+    ("RNM11", "st_rename.testDotsNewname"),
+    ("RNM6", "st_rename.testZeroLengthOldname"),
+    ("RNM7", "st_rename.testZeroLengthNewname"),
+    ("SEQ9c", "st_sequence.testReplayCache003"),
+    ("SEQ9d", "st_sequence.testReplayCache004"),
+    ("SEQ9e", "st_sequence.testReplayCache005"),
+];
+const UTF8: Selection<'_> = &[
+    ("COMP3", "st_compound.testBadTags"),
+    ("RNM8", "st_rename.testBadutf8Oldname"),
+    ("RNM9", "st_rename.testBadutf8Newname"),
+];
+const XDR: Selection<'_> = &[
+    ("COMP5", "st_compound.testUndefined"),
+    ("CSESS19", "st_create_session.testRdmaArray2"),
+    ("EID3", "st_exchange_id.testLongArray"),
+];
+const CROSS_FS: Selection<'_> = &[("LKPP4", "st_lookupp.testXdev")];
+const SPECIAL_NODES: Selection<'_> = &[
+    ("RNM1b", "st_rename.testValidBlock"),
+    ("RNM1c", "st_rename.testValidChar"),
+];
+const SPECIAL: Selection<'_> = &[
+    ("RNM1a", "st_rename.testValidLink"),
+    ("RNM1f", "st_rename.testValidFifo"),
+    ("RNM1s", "st_rename.testValidSocket"),
+];
 const TREE: Selection<'_> = &[
     ("LKPP1b", "st_lookupp.testBlock"),
     ("LKPP1c", "st_lookupp.testChar"),
@@ -75,6 +178,18 @@ fn table_for(log: &str, selected: Selection<'_>) -> Result<(), String> {
     let mut lines = log.split_terminator('\n');
     if selected == CALLBACKS {
         traffic::markers(lines.next(), lines.next())?;
+    }
+    if selected == XDR {
+        // EID3 and CSESS19 print their async results before the table.
+        // Validate both against the corresponding requests in traffic::xdr.
+        for _ in 0..2 {
+            if !lines
+                .next()
+                .is_some_and(|s| s.starts_with("COMPOUND4res(status=NFS4ERR_BADXDR,"))
+            {
+                return Err("missing asynchronous BADXDR reply".into());
+            }
+        }
     }
     if selected.iter().any(|(code, _)| *code == "SECNN2") {
         let printed = [lines.next(), lines.next()];
@@ -148,6 +263,12 @@ fn courtesy_records(selected: Selection<'_>) -> Vec<&'static str> {
     let mut expected = Vec::new();
     for &(code, _) in selected {
         let records: &[&str] = match code {
+            "COUR7" => &[
+                "opening",
+                "waiting for lease",
+                "conflicting open",
+                "conflicting open done",
+            ],
             "COUR3" => &[
                 "local open conflict detected - PASSED",
                 "2nd client open conflict detected - PASSED",
@@ -197,7 +318,21 @@ fn diagnostics(
         if logger != "test.env" {
             continue;
         }
-        if let Some(i) = expected.iter().position(|&text| message == text) {
+        // COUR7 prefixes its four INFO lines with datetime.now().
+        let event = if selected_id(COURTESY, selected) == Some("COUR7") {
+            message
+                .split_once(": ")
+                .filter(|(timestamp, _)| {
+                    matches!(timestamp.len(), 19 | 26)
+                        && timestamp
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || b"- :.".contains(&b))
+                })
+                .map(|(_, event)| event)
+        } else {
+            Some(message)
+        };
+        if let Some(i) = expected.iter().position(|&text| event == Some(text)) {
             if level != "INFO   " || listings == 0 || lines.next() != Some("") {
                 return Err(format!("invalid courtesy diagnostic: {line}"));
             }
@@ -226,7 +361,9 @@ fn diagnostics(
     if !expected.is_empty() {
         return Err(format!("missing courtesy diagnostics: {expected:?}"));
     }
-    if !stderr.ends_with('\n') || listing || listings < 2 {
+    // The special profile retains the objects for direct guest inspection.
+    let minimum = if selected == SPECIAL { 1 } else { 2 };
+    if !stderr.ends_with('\n') || listing || listings < minimum {
         return Err("missing diagnostics for fixture setup or cleanup".into());
     }
     Ok(())
@@ -272,13 +409,16 @@ fn lease_timing(stderr: &str, elapsed: &str) -> Result<(), String> {
 }
 
 fn read(dir: &Path, name: &str) -> Result<String, String> {
-    const LIMIT: u64 = 1 << 20;
+    read_limited(dir, name, 1 << 20)
+}
+
+fn read_limited(dir: &Path, name: &str, limit: u64) -> Result<String, String> {
     let mut data = String::new();
     File::open(dir.join(name))
-        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut data))
+        .and_then(|file| file.take(limit + 1).read_to_string(&mut data))
         .map_err(|e| format!("{name}: {e}"))?;
-    if data.len() > 1 << 20 {
-        return Err(format!("{name} exceeds 1 MiB"));
+    if !u64::try_from(data.len()).is_ok_and(|n| n <= limit) {
+        return Err(format!("{name} exceeds {limit} bytes"));
     }
     Ok(data)
 }
@@ -310,11 +450,36 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     {
         return Err("invalid fixture SHA-256".into());
     }
-    if selected != TREE && !linux && !read(dir, "residue")?.is_empty() {
+    let reboot = selected_id(REBOOT, selected);
+    let courtesy = selected_id(COURTESY, selected);
+    let guest = selected == TREE
+        || selected == CROSS_FS
+        || selected == SPECIAL_NODES
+        || selected == SPECIAL
+        || selected == SESSION_LIMITS
+        || courtesy.is_some()
+        || reboot.is_some();
+    if !guest && !linux && !read(dir, "residue")?.is_empty() {
         return Err("candidate cleanup left entries behind".into());
     }
     let argv = read(dir, "argv")?;
-    let traffic = if selected == CALLBACKS || selected == BINDING {
+    let traffic = if reboot.is_some() {
+        " --showtraffic --serverhelper=../../reboot"
+    } else if selected == CROSS_FS {
+        " --showtraffic --usespecial=/v000"
+    } else if selected == SPECIAL {
+        " --showtraffic --nocleanup"
+    } else if selected == CALLBACKS
+        || selected == BINDING
+        || selected == CALLBACK_PARAMETERS
+        || selected == SPECIAL_NODES
+        || selected == ERRORS
+        || selected == XDR
+        || selected == UTF8
+        || selected == SESSION_ERRORS
+        || selected == SESSION_LIMITS
+        || courtesy.is_some()
+    {
         " --showtraffic"
     } else {
         ""
@@ -335,33 +500,125 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
     {
         return Err("expected a loopback fixture with a fresh scratch directory".into());
     }
-    if selected == TREE {
-        tree_witness(&read(dir, "fixture.log")?, scratch)?;
-        tree_binary(
-            &read(dir, "fixture.stderr")?,
-            (!linux).then(|| digest.trim_end()),
-        )?;
-    }
     match read(dir, "status")?.as_str() {
         "0\n" => {}
         "124\n" => return Err("pynfs driver timed out".into()),
         _ => return Err("pynfs driver did not exit cleanly".into()),
     }
+    let stderr = if selected == SESSION_LIMITS || courtesy.is_some() {
+        read_limited(dir, "stderr", 64 << 20)?
+    } else if let Some(id) = reboot {
+        read_limited(
+            dir,
+            "stderr",
+            if reboot_files(id) == 1000 {
+                64 << 20
+            } else {
+                16 << 20
+            },
+        )?
+    } else {
+        read(dir, "stderr")?
+    };
     let log = read(dir, "pynfs.log")?;
-    table_for(&log, selected).map_err(|e| {
+    let table_result = table_for(&log, selected).map_err(|e| {
         let ids = nonpassing(&log, selected);
         if ids.is_empty() {
             e
         } else {
             format!("{e}. {} non-passing rows: {}", ids.len(), ids.join(" "))
         }
-    })?;
-    let stderr = read(dir, "stderr")?;
-    diagnostics(&stderr, endpoint, selected)?;
-    if selected == CALLBACKS {
+    });
+    if guest {
+        let log = read(dir, "fixture.log")?;
+        if (selected == SESSION_LIMITS || selected == CROSS_FS || courtesy.is_some())
+            && log != "READY\n"
+        {
+            return Err("unexpected guest transcript".into());
+        }
+        if selected == TREE || selected == SPECIAL_NODES {
+            tree_witness(&log, scratch)?;
+        } else if selected == SPECIAL {
+            if log
+                != format!(
+                    "READY\nOBSERVED CREATED suite-{scratch} symlink=777 fifo=755 socket=755\n"
+                )
+            {
+                return Err("missing independent check of the renamed special files".into());
+            }
+        } else if let Some(id) = reboot {
+            reboot_witness(&log, &read(dir, "restarted")?, scratch, linux, id)?;
+        }
+        let guest_log = read(dir, "fixture.stderr")?;
+        if let Some(id) = reboot.filter(|id| reboot_files(id) == 1000) {
+            reboot_limits(&guest_log, linux, id)?;
+        }
+        tree_binary(&guest_log, (!linux).then(|| digest.trim_end()))?;
+    }
+    // Preserve traffic evidence even when pynfs stops before the target
+    // operation or requires success on an RFC-permitted error.
+    if selected == UTF8
+        || courtesy.is_some()
+        || selected == SESSION_LIMITS
+        || selected == CALLBACK_PARAMETERS
+        || selected == SPECIAL_NODES
+    {
+        let role = if linux { "Linux" } else { "candidate" };
+        let trace = if let Some(id) = courtesy {
+            let elapsed = read(dir, "elapsed-centiseconds")?;
+            traffic::courtesy::check(id, &stderr, &elapsed, scratch, linux).map(|details| {
+                println!("{role} ({}) {details}", digest.trim_end());
+            })
+        } else if selected == UTF8 {
+            traffic::utf8::check(&stderr)
+        } else if selected == SPECIAL_NODES {
+            traffic::nodes::check(&stderr, scratch, linux).and_then(|status| {
+                println!("{role} ({}) RNM1b and RNM1c both returned {status} on NF4BLK CREATE, allowed by RFC 8881 §15.2.", digest.trim_end());
+                Err("neither test reached RENAME, pynfs requires CREATE success".into())
+            })
+        } else if selected == CALLBACK_PARAMETERS {
+            traffic::parameters::check(&stderr).map(|()| {
+                println!("{role} ({}) CSESS16 and CSESS16a returned NFS4ERR_NOENT per RFC 8881 §18.36.3.", digest.trim_end());
+            })
+        } else {
+            traffic::limits::check(&stderr).and_then(|report| {
+                println!("{role} ({}) {report}", digest.trim_end());
+                if report.final_ok {
+                    Ok(())
+                } else {
+                    Err("final CREATE_SESSION returned TOOSMALL, pynfs requires OK".into())
+                }
+            })
+        };
+        let trace = trace.and(diagnostics(&stderr, endpoint, selected));
+        if let (Err(table), Err(traffic)) = (&table_result, &trace) {
+            return Err(format!("{table}. {traffic}"));
+        }
+        trace?;
+        table_result?;
+    } else {
+        table_result?;
+        diagnostics(&stderr, endpoint, selected)?;
+    }
+    if selected == CROSS_FS {
+        cross_fs::check(dir, &argv, &stderr)?;
+    } else if selected == CALLBACKS {
         traffic::callbacks(&stderr, &log)?;
     } else if selected == BINDING {
         traffic::binding(&stderr)?;
+    } else if selected == SESSION_ERRORS {
+        traffic::session_errors(&stderr, linux)?;
+    } else if selected == XDR {
+        traffic::xdr(&stderr, &log)?;
+    } else if selected == SPECIAL {
+        traffic::special(&stderr, scratch, linux)?;
+    } else if let Some(id) = reboot {
+        let elapsed = read(dir, "elapsed-centiseconds")?;
+        if id == "REBT1" {
+            traffic::reboot(&stderr, &elapsed)?;
+        } else {
+            traffic::reclamation(id, &stderr, &elapsed)?;
+        }
     }
     if selected.iter().any(|(code, _)| *code == "EID9") {
         let elapsed = read(dir, "elapsed-centiseconds")
@@ -374,6 +631,45 @@ fn check_capture(dir: &Path, selected: Selection<'_>) -> Result<Capture, String>
         digest,
         linux,
     })
+}
+
+fn restart_count(id: &str) -> usize {
+    if id.starts_with("REBT3") { 2 } else { 1 }
+}
+
+fn reboot_limits(log: &str, linux: bool, id: &str) -> Result<(), String> {
+    let entry = if linux {
+        "NOFILE nfsd 4096"
+    } else {
+        "NOFILE glidenfs 4096"
+    };
+    let observed = log.lines().filter(|line| line.starts_with("NOFILE "));
+    if !observed.eq(std::iter::repeat_n(entry, restart_count(id) + 1)) {
+        return Err("missing or wrong guest file descriptor limit".into());
+    }
+    Ok(())
+}
+
+fn reboot_witness(
+    log: &str,
+    helper: &str,
+    scratch: &str,
+    linux: bool,
+    id: &str,
+) -> Result<(), String> {
+    let server = if linux { "nfsd" } else { "glidenfs" };
+    let note = if id == "REBT1" {
+        String::new()
+    } else {
+        format!(" {id} {}", reboot_files(id))
+    };
+    let stop = format!("OBSERVED STOPPED suite-{scratch} {server}{note}\nREADY\n");
+    if helper != format!("READY\n{}", stop.repeat(restart_count(id)))
+        || log != format!("{helper}OBSERVED CLEAN suite-{scratch} reboot\n")
+    {
+        return Err("expected service restart and independent cleanup on the same guest".into());
+    }
+    Ok(())
 }
 
 fn tree_witness(log: &str, scratch: &str) -> Result<(), String> {
@@ -405,7 +701,15 @@ fn compare(nfsd: &Path, second: &Path, selected: Selection<'_>) -> Result<(), St
         check_capture(nfsd, selected),
         check_capture(second, selected),
     );
-    if selected == CALLBACKS || selected == BINDING {
+    if selected == CALLBACKS
+        || selected == BINDING
+        || selected == CALLBACK_PARAMETERS
+        || selected == SPECIAL_NODES
+        || selected == UTF8
+        || selected == SESSION_LIMITS
+        || selected_id(COURTESY, selected).is_some()
+        || selected_id(REBOOT, selected).is_some()
+    {
         for (name, result) in [("reference", &captures.0), ("second", &captures.1)] {
             if let Ok(capture) = result {
                 let role = if capture.linux { "Linux" } else { "candidate" };
@@ -449,9 +753,35 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         [cmd] if cmd == "expanded-cases" => println!("{}", cases(&inventory::load()?.expanded)),
         [cmd] if cmd == "extended-cases" => println!("{}", cases(&inventory::load()?.extended)),
         [cmd] if cmd == "lease-cases" => println!("{}", cases(&inventory::load()?.lease)),
+        [cmd] if cmd == "callback-parameter-cases" => println!("{}", cases(CALLBACK_PARAMETERS)),
         [cmd] if cmd == "callback-cases" => println!("{}", cases(CALLBACKS)),
         [cmd] if cmd == "binding-cases" => println!("{}", cases(BINDING)),
+        [cmd] if cmd == "utf8-cases" => println!("{}", cases(UTF8)),
+        [cmd] if cmd == "xdr-cases" => println!("{}", cases(XDR)),
+        [cmd] if cmd == "special-node-cases" => println!("{}", cases(SPECIAL_NODES)),
+        [cmd] if cmd == "special-cases" => println!("{}", cases(SPECIAL)),
+        [cmd] if cmd == "cross-fs-cases" => println!("{}", cases(CROSS_FS)),
+        [cmd] if cmd == "cross-fs-sources" => print!("{}", cross_fs::HASHES),
+        [cmd, reference, candidate] if cmd == "compare-cross-fs" => {
+            compare(Path::new(reference), Path::new(candidate), CROSS_FS)?;
+            println!("Both fixtures passed LKPP4 with the adapted CLI only.");
+            return Err("unmodified testserver.py rejected --usespecial=/v000 on both fixtures before LKPP4 ran".into());
+        }
         [cmd] if cmd == "tree-cases" => println!("{}", cases(TREE)),
+        [cmd, id] if cmd == "courtesy-cases" => println!("{}", cases(single_case(COURTESY, id)?)),
+        [cmd, id, reference, candidate] if cmd == "compare-courtesy" => {
+            compare(Path::new(reference), Path::new(candidate), single_case(COURTESY, id)?)?;
+            println!("Both captures passed {id}.");
+        },
+        [cmd] if cmd == "reboot-cases" => println!("{}", cases(REBOOT)),
+        [cmd, id] if cmd == "reboot-cases" => println!("{}", cases(single_case(REBOOT, id)?)),
+        [cmd, id, reference, candidate] if cmd == "compare-reboot" => {
+            compare(Path::new(reference), Path::new(candidate), single_case(REBOOT, id)?)?;
+            println!("Both captures passed {id}.");
+        },
+        [cmd] if cmd == "session-limit-cases" => println!("{}", cases(SESSION_LIMITS)),
+        [cmd] if cmd == "session-error-cases" => println!("{}", cases(SESSION_ERRORS)),
+        [cmd] if cmd == "error-cases" => println!("{}", cases(ERRORS)),
         [cmd] if cmd == "inventory" => inventory::load()?.show(),
         [cmd] if cmd == "registry" => print!("{}", inventory::load()?.registry),
         [cmd] if cmd == "replay" => {
@@ -470,12 +800,21 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 "Both captures passed the same 15 pynfs NFSv4.1 cases. This checks smoke verdicts only."
             );
         }
-        [cmd, reference, candidate] if matches!(cmd.as_str(), "compare-expanded" | "compare-baseline" | "compare-extended" | "compare-lease" | "compare-callbacks" | "compare-binding" | "compare-tree") => {
+        [cmd, reference, candidate] if matches!(cmd.as_str(), "compare-expanded" | "compare-baseline" | "compare-extended" | "compare-lease" | "compare-callbacks" | "compare-callback-parameters" | "compare-binding" | "compare-tree" | "compare-special" | "compare-special-nodes" | "compare-utf8" | "compare-xdr" | "compare-errors" | "compare-session-errors" | "compare-session-limits" | "compare-reboot") => {
             let inventory = inventory::load()?;
             let selected: Selection<'_> = match cmd.as_str() {
                 "compare-callbacks" => CALLBACKS,
+                "compare-callback-parameters" => CALLBACK_PARAMETERS,
                 "compare-binding" => BINDING,
                 "compare-tree" => TREE,
+                "compare-special" => SPECIAL,
+                "compare-special-nodes" => SPECIAL_NODES,
+                "compare-utf8" => UTF8,
+                "compare-xdr" => XDR,
+                "compare-reboot" => single_case(REBOOT, "REBT1")?,
+                "compare-errors" => ERRORS,
+                "compare-session-limits" => SESSION_LIMITS,
+                "compare-session-errors" => SESSION_ERRORS,
                 "compare-extended" => &inventory.extended,
                 "compare-lease" => &inventory.lease,
                 "compare-expanded" => &inventory.expanded,
@@ -484,7 +823,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             compare(Path::new(reference), Path::new(candidate), selected)?;
             println!("Both captures passed {} pynfs NFSv4.1 cases.", selected.len());
         }
-        _ => return Err("suite pin | inventory | registry | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | lease-cases | callback-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-lease|compare-callbacks|compare-binding <nfsd-dir> <candidate-dir>".into()),
+        _ => return Err("suite pin | inventory | registry | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | callback-parameter-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-callback-parameters|compare-binding <nfsd-dir> <candidate-dir>".into()),
     }
     Ok(())
 }
@@ -492,6 +831,78 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_large_recovery_limits_on_each_launch() -> Result<(), String> {
+        let entry = "NOFILE glidenfs 4096\n";
+        let trace = entry.repeat(3);
+        reboot_limits(&trace, false, "REBT3c")?;
+        reboot_limits(&entry.replace("glidenfs", "nfsd").repeat(2), true, "REBT4c")?;
+        assert!(reboot_limits(&trace, true, "REBT3c").is_err());
+        assert!(reboot_limits(&entry.repeat(2), false, "REBT3c").is_err());
+        assert!(reboot_limits(&trace.replacen("4096", "1024", 1), false, "REBT3c").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn large_recovery_cases_require_all_files_and_stops() -> Result<(), String> {
+        for id in ["REBT2c", "REBT3c", "REBT4c"] {
+            assert_eq!(cases(single_case(REBOOT, id)?), id);
+            assert_eq!(reboot_files(id), 1000);
+            let count = if id == "REBT3c" { 2 } else { 1 };
+            let stop = format!("OBSERVED STOPPED suite-demo nfsd {id} 1000\nREADY\n");
+            let helper = format!("READY\n{}", stop.repeat(count));
+            let log = format!("{helper}OBSERVED CLEAN suite-demo reboot\n");
+            reboot_witness(&log, &helper, "demo", true, id)?;
+            assert!(
+                reboot_witness(&log.replace("1000", "100"), &helper, "demo", true, id).is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reboot_cases_are_independent_and_double_restart_requires_both_stops() -> Result<(), String> {
+        let case = single_case(REBOOT, "REBT3a")?;
+        assert_eq!(cases(case), "REBT3a");
+        assert!(single_case(REBOOT, "REBT1 REBT3a").is_err());
+        let once = "READY\nOBSERVED STOPPED suite-demo nfsd REBT3a 10\nREADY\n";
+        let twice = format!("{once}OBSERVED STOPPED suite-demo nfsd REBT3a 10\nREADY\n");
+        let clean = "OBSERVED CLEAN suite-demo reboot\n";
+        let log = format!("{twice}{clean}");
+        reboot_witness(&log, &twice, "demo", true, "REBT3a")?;
+        assert!(reboot_witness(&log, once, "demo", true, "REBT3a").is_err());
+        assert!(reboot_witness(&format!("{once}{clean}"), once, "demo", true, "REBT3a").is_err());
+        assert!(reboot_witness(&log, &twice, "demo", true, "REBT3b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn require_reboot_and_cleanup_on_the_selected_guest() -> Result<(), String> {
+        let id = "0123456789abcdef";
+        let stop = format!("OBSERVED STOPPED suite-{id} nfsd");
+        let log = format!("READY\n{stop}\nREADY\nOBSERVED CLEAN suite-{id} reboot\n");
+        let helper = format!("READY\n{stop}\nREADY\n");
+        reboot_witness(&log, &helper, id, true, "REBT1")?;
+        reboot_witness(
+            &log.replace("nfsd", "glidenfs"),
+            &helper.replace("nfsd", "glidenfs"),
+            id,
+            false,
+            "REBT1",
+        )?;
+        assert!(reboot_witness(&log, &helper, id, false, "REBT1").is_err());
+        assert!(reboot_witness(&log, "", id, true, "REBT1").is_err());
+        for bad in [
+            log.replace(&stop, ""),
+            log.replace("READY\nOBSERVED CLEAN", "OBSERVED CLEAN"),
+            log.replacen(id, "different", 1),
+            log.repeat(2),
+        ] {
+            assert!(reboot_witness(&bad, &helper, id, true, "REBT1").is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn special_file_observations_must_bracket_the_same_run() -> Result<(), String> {

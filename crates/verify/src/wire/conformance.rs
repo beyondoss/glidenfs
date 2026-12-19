@@ -1,15 +1,27 @@
 //! Independent operation-level expectations for live fixtures.
 use super::*;
 
+mod declines;
+pub(crate) mod lock_retirement;
+mod namespace;
+mod optional;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Peer {
+    Linux,
+    GlideNfs,
+}
+
 pub(crate) fn conformance(
     stream: &mut TcpStream,
     capture: &mut impl Write,
     nonce: u64,
+    peer: Peer,
     log: &mut impl Write,
 ) -> Result<()> {
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "ops".into());
     trace
-        .conditions(log)
+        .conditions(peer, log)
         .map_err(|e| format!("{}: {e}", trace.step))?;
     let mut small = Trace::new(trace.channel, nonce ^ 1, "overflow".into());
     small
@@ -18,9 +30,14 @@ pub(crate) fn conformance(
 }
 
 impl Trace<'_> {
-    fn conditions(&mut self, log: &mut impl Write) -> Result<()> {
-        let (client, owner, dir) = self.setup()?;
+    fn conditions(&mut self, peer: Peer, log: &mut impl Write) -> Result<()> {
+        let (client, first, owner, flags) = self.identify_with_flags()?;
+        peer.check_role(flags, log)?;
+        let dir = self.confirm(client, first, 4096)?;
         let item = self.resolve(Some(&dir), "item")?;
+        self.namespace(peer, &dir, &item, log)?;
+        self.access_rights(&dir, &item, client, log)?;
+        self.declines(peer, &dir, &item, client, log)?;
         // RFC 8881 §§18.15 and 18.31. A successful comparison must preserve
         // current FH. On failure the final GETFH must be absent.
         for (name, attrs, verify, nverify) in [
@@ -52,7 +69,10 @@ impl Trace<'_> {
             }
         }
         self.state_changes(&dir, client, &owner, &item)?;
-        self.file_changes(&dir, client, &owner)?;
+        let file = self.open(&dir, client, &owner, "data", false, None)?;
+        self.operation_support(peer, &dir, &file, log)?;
+        self.file_changes(&dir, &file)?;
+        self.close(&file, false)?;
         writeln!(
             log,
             "32 rapid overwrites, contents and GETATTR/READDIR change matched"
@@ -71,23 +91,122 @@ impl Trace<'_> {
         self.lost_rename(&dir, &item, rename::Tail::Plain, log)
     }
 
+    // RFC 8881 §18.1.3. Both fixtures map the caller to the owner.
+    // Reuse the handle through permission changes to catch stale grants.
+    fn access_rights(
+        &mut self,
+        dir: &[u8],
+        item: &[u8],
+        client: u64,
+        log: &mut impl Write,
+    ) -> Result<()> {
+        self.access_mask(dir, 63, 31, 31, log)?;
+        let mut req = self.sequence("invalid ACCESS flag", 4, false)?;
+        req.args.putfh(item)?;
+        req.args.words(&[3, 1 << 31, 10]);
+        let reply = self.exchange(&mut req, false)?;
+        let mut res = Xdr(self.response(&reply, &req, 22, 3)?);
+        res.op(22)?;
+        res.expect("ACCESS", 3)?;
+        res.expect("INVAL", 22)?;
+        res.end()?;
+        for (mode, granted) in [(0o400, 1), (0o700, 45), (0o600, 13)] {
+            let mut req = self.sequence("SETATTR and read back mode", 4, true)?;
+            req.args.putfh(item)?;
+            req.args
+                .words(&[34, 0, 0, 0, 0, 2, 0, 2, 4, mode, 9, 2, 0, 2]);
+            let reply = self.rpc(req)?;
+            let mut res = Xdr(&reply);
+            res.op(22)?;
+            for op in [34, 9] {
+                res.op(op)?;
+                res.expect("mode bitmap length", 2)?;
+                res.expect("mode low bits", 0)?;
+                res.expect("mode high bits", 2)?;
+            }
+            res.expect("mode length", 4)?;
+            res.expect("mode", mode)?;
+            res.end()?;
+            writeln!(log, "owner mode={mode:o}").map_err(|e| e.to_string())?;
+            self.access_mask(item, 63, 45, granted, log)?;
+            for request in [0, 1, 2, 4, 8, 16, 32] {
+                self.access_mask(item, request, request & 45, request & granted, log)?;
+            }
+            if mode == 0o400 {
+                // Verify the operation as well as the advisory mask. No prior
+                // open, delegation or share reservation may supply access.
+                let mut read = self.sequence("read-only READ", 3, false)?;
+                read.args.putfh(item)?;
+                read.args.words(&[25, 0, 0, 0, 0, 0, 0, 31]);
+                let reply = self.rpc(read)?;
+                let mut res = Xdr(&reply);
+                res.op(22)?;
+                res.op(25)?;
+                ensure(
+                    res.boolean()? && res.opaque(31)? == [b'x'; 31],
+                    "read-only READ",
+                )?;
+                res.end()?;
+                let mut write = self.sequence("read-only OPEN for write", 4, true)?;
+                write.args.putfh(dir)?;
+                write.args.words(&[18, 0, 2, 0]);
+                write.args.quad(client);
+                write.args.opaque(b"read-only-check")?;
+                write.args.words(&[0, 0]);
+                write.args.opaque(b"item")?;
+                write.args.words(&[10]);
+                let reply = self.exchange(&mut write, false)?;
+                let mut res = Xdr(self.response(&reply, &write, 13, 3)?);
+                res.op(22)?;
+                res.expect("OPEN", 18)?;
+                res.expect("ACCESS", 13)?;
+                res.end()?;
+                writeln!(log, "READ succeeded, write OPEN denied").map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn access_mask(
+        &mut self,
+        handle: &[u8],
+        request: u32,
+        supported: u32,
+        granted: u32,
+        log: &mut impl Write,
+    ) -> Result<()> {
+        let mut req = self.sequence("ACCESS GETFH", 4, false)?;
+        req.args.putfh(handle)?;
+        req.args.words(&[3, request, 10]);
+        let reply = self.rpc(req)?;
+        let mut res = Xdr(&reply);
+        res.op(22)?;
+        res.op(3)?;
+        let actual = (res.word()?, res.word()?);
+        writeln!(log, "ACCESS {request} returned {actual:?}").map_err(|e| e.to_string())?;
+        ensure(
+            actual == (supported, granted),
+            "unexpected supported or granted rights",
+        )?;
+        self.handle(res, Some(handle))?;
+        Ok(())
+    }
+
     // RFC 8881 §5.8.1.4. A timestamp alone may repeat for different
     // data. Keep size fixed and verify the bytes before judging the value.
-    fn file_changes(&mut self, dir: &[u8], client: u64, owner: &str) -> Result<()> {
-        let file = self.open(dir, client, owner, "data", false, None)?;
+    fn file_changes(&mut self, dir: &[u8], file: &Open) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         seen.insert(self.object_change(&file.handle)?);
         for value in (1..=31).chain([0]) {
             let block = [value; BLOCK];
-            self.write_payload(&file, 0, 1, &block)?;
+            self.write_payload(file, 0, 1, &block)?;
             self.update(0, &block)?;
-            self.read(&file, 0, BLOCK, None)?;
+            self.read(file, 0, BLOCK, None)?;
             let change = self.object_change(&file.handle)?;
             ensure(seen.insert(change), "same-size overwrite reused change")?;
             self.check_listed_change(dir, change)?;
         }
-        self.commit(&file)?;
-        self.close(&file, false)
+        self.commit(file)
     }
 
     fn check_listed_change(&mut self, dir: &[u8], expected: u64) -> Result<()> {

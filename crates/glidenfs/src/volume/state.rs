@@ -14,7 +14,7 @@ impl StateId {
     pub(super) fn new() -> Result<Self> {
         let other = random()?;
         if other == [0; 12] || other == [0xff; 12] {
-            return Err(RESOURCE);
+            return Err(DELAY);
         }
         Ok(Self {
             seq: 1,
@@ -113,15 +113,29 @@ impl Files<'_> {
         }
         let node = self.node()?;
         let mut opens = lock(&self.volume.opens)?;
-        let open = opens.get_mut(&id.other).ok_or(BAD_STATE)?;
+        let open = opens.get(&id.other).ok_or(BAD_STATE)?;
         if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
             return Err(BAD_STATE);
         }
         id.check(open.id)?;
         let remaining = open.grants.downgrade(access, deny)?;
         budget.check(x, 16)?;
-        if open.access != access {
-            open.fd = Arc::new(reopen(&node, access)?);
+        let replacement = if open.access != access {
+            let compatible = opens
+                .values()
+                .find(|o| Arc::ptr_eq(&o.node, &node) && o.access == access)
+                .map(|o| &o.fd);
+            Some(self.volume.data_slots.retain(
+                reopen(&node, access)?,
+                compatible,
+                Some(&open.fd),
+            )?)
+        } else {
+            None
+        };
+        let open = opens.get_mut(&id.other).ok_or(BAD_STATE)?;
+        if let Some(fd) = replacement {
+            open.fd = fd;
         }
         open.grants = remaining;
         open.access = access;

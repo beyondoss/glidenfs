@@ -6,35 +6,52 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 phase=first
 start_minio
 bucket -X PUT
-start_glide
+if [[ $storage_vm == 1 ]]; then
+    if [[ -n ${adapter_pid:-} ]]; then adapter_control; fi
+    start_storage
+    original_disk=$(disk_identity)
+else
+    start_glide
+fi
 truncate -s 64M blank.img
 mkfs.ext4 -q blank.img
 timeout 30 qemu-img convert -n -f raw -O raw blank.img "$volume"
 timeout 30 qemu-img compare -f raw -F raw blank.img "$volume"
-kill -USR1 "$glide_pid"
-for _ in {1..300}; do
-    grep -q 'Drain complete' first/glide.log && break
-    sleep 0.1
-done
-grep -q 'Drain complete' first/glide.log
+drain_seed() {
+    if [[ $storage_vm == 1 ]]; then
+        echo drain >&"$input"
+        expect_guest DRAINED
+    else
+        local offset
+        offset=$(wc -l <first/glide.log)
+        kill -USR1 "$glide_pid"
+        for _ in {1..300}; do
+            tail -n "+$((offset+1))" first/glide.log >first/seed-drain
+            grep -q "Drain complete" first/seed-drain && break
+            sleep 0.1
+        done
+        grep -q "Drain complete" first/seed-drain
+    fi
+}
+if [[ $storage_vm == 1 ]]; then wait_seed; fi
+drain_seed
 echo READY
 # Distinguish initial image transfer disconnects from the live QEMU link.
 read -rt 90 command && [[ $command == arm ]] || exit 1
 if [[ $mode == nfs-drained ]]; then
     # Drain the mounted, synchronized seed once before testing the ACK.
-    offset=$(wc -l <first/glide.log)
-    kill -USR1 "$glide_pid"
-    for _ in {1..300}; do
-        tail -n "+$((offset+1))" first/glide.log >first/seed-drain
-        grep -q "Drain complete" first/seed-drain && break
-        sleep 0.1
-    done
-    grep -q "Drain complete" first/seed-drain
+    drain_seed
 fi
+if [[ $storage_vm == 1 ]]; then check_link; fi
 start=$(wc -l <first/glide.log)
 echo ARMED
 read -rt 60 command && [[ $command == crash ]] || exit 1
-kill_glide
+if [[ $storage_vm == 1 ]]; then
+    signal_cut
+    wait_cut
+else
+    kill_glide
+fi
 echo DEAD
 tail -n "+$((start+1))" first/glide.log >first/after-arm
 if grep -Ei 'disconnect|Draining export|Shutdown complete' first/after-arm >&2; then
@@ -49,15 +66,26 @@ case "$command" in
         ;;
     *) exit 1 ;;
 esac
-bucket >first.list.xml
-phase=second
-start_glide
-readback
-stop "$worker" "$glide_pid"
-worker=
-bucket >final.list.xml
-stop "$store" "$store_pid"
-store=
+if [[ $storage_vm == 1 ]]; then
+    save_cache
+    phase=replay
+    start_storage
+    readback
+    # The offline journal witness expects this path. One image, two names.
+    mkdir second
+    ln replay/read.img second/read.img
+    sha256sum -c first/before.sha256
+else
+    bucket >first.list.xml
+    phase=second
+    start_glide
+    readback
+    stop "$worker" "$glide_pid"
+    worker=
+    bucket >final.list.xml
+    stop "$store" "$store_pid"
+    store=
+fi
 
 # Never let a broken primary superblock fall back to repair via a backup.
 # Preserve the image. Let a fresh Linux guest recover a copy, then check offline.
@@ -69,15 +97,7 @@ fi
 sha256sum -c hashes
 bash "$source_dir/replay.sh"
 sha256sum -c hashes
-timeout 10 debugfs -R stats replay.img >superblock.log
-grep -q '^Filesystem magic number:  *0xEF53' superblock.log
-grep -q '^Filesystem state:  *clean$' superblock.log
-if grep -Eq 'needs_recovery|orphan_present' superblock.log; then exit 1; fi
-timeout 30 e2fsck -fn replay.img >fsck.log 2>&1
-# e2fsck can exit zero even with discrepancies in free-space counters.
-grep -q '^Pass 5: Checking group summary information$' fsck.log
-grep -q '^replay.img: .* files .* blocks$' fsck.log
-if grep -Ev '^(e2fsck [0-9]|Pass [1-5]: Checking |replay.img: [0-9]+/[0-9]+ files .* blocks$)' fsck.log >&2; then exit 1; fi
+check_ext4 replay.img
 timeout 10 debugfs -R 'ls -p /d000' replay.img >entries
 names=(data)
 for marker in item moved; do
@@ -90,7 +110,16 @@ sha256sum replay.img entries "${names[@]}" >>hashes
 
 # Keep the byte witness even on a separate operational failure. The driver
 # reports both checks and fails the command if either one failed.
-if grep -E 'Drain incomplete|Drain error|Failed to drain|ERROR' first/glide.log second/glide.log >&2 ||
+if [[ $storage_vm == 1 ]]; then
+    set -E
+    trap 'exit 42' ERR
+    finish_storage
+    # Reclaim preallocated zeroes only after verified shutdown.
+    sha256sum "$disk" >replay/closed.sha256
+    fallocate --dig-holes "$disk"
+    sha256sum -c replay/closed.sha256
+    trap - ERR
+elif grep -E 'Drain incomplete|Drain error|Failed to drain|ERROR' first/glide.log second/glide.log >&2 ||
     ! grep -qF 'cache drained and closed' second/glide.log ||
     ! grep -qF 'Shutdown complete' second/glide.log; then
     exit 42

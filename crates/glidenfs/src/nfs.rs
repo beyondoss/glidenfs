@@ -54,6 +54,10 @@ pub(crate) fn compound(
     if minor != 1 {
         return out.patch(status_pos, 10021);
     }
+    // RFC 8881 §§16.2.3–4. Reject the tag before SEQUENCE admission.
+    if std::str::from_utf8(tag).is_err() {
+        return out.patch(status_pos, 22);
+    }
     if count == 0 {
         return x.end();
     }

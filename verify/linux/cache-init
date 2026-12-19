@@ -18,6 +18,12 @@ ip link set lo up
 ip addr add 10.0.2.15/24 dev eth0
 ip link set eth0 up
 mkdir /cache /run/glidefs
+phase=$(cat /phase)
+if [ "$phase" = replay ]; then
+    dumpe2fs -h /dev/vda >/run/header
+    grep -q '^Filesystem features:.* needs_recovery' /run/header
+    grep -E '^Filesystem (UUID|features):' /run/header
+fi
 mount -t ext4 -o rw,errors=remount-ro /dev/vda /cache
 capacity() {
     grep -q '^/dev/vda /cache ext4 rw,' /proc/mounts
@@ -26,8 +32,36 @@ capacity() {
         END {exit !ok}' >&2
 }
 capacity
-test ! -e /cache/state
-phase=$(cat /phase)
+if [ "$phase" = replay ]; then
+    # Opening the cache can rewrite the WAL. Capture the post-journal,
+    # pre-GlideFS evidence before starting the daemon.
+    test -d /cache/state
+    test ! -L /cache/state
+    for file in /cache/state/fixture.cache /cache/state/fixture.wal; do
+        test -f "$file"
+        test ! -L "$file"
+        stat -c 'CACHE %n bytes=%s blocks=%b inode=%i' "$file"
+    done
+    test "$(stat -c %s /cache/state/fixture.cache)" = 67108864
+    printf 'GLWAL\000v2' >/run/expected
+    head -c 8 /cache/state/fixture.wal >/run/observed
+    cmp /run/expected /run/observed
+    sha256sum /cache/state/fixture.wal
+    if [ -f /stale-pid ]; then
+        # Simulate PID reuse in a fresh kernel without changing WAL bytes.
+        hint=/cache/state/fixture.wal.lock
+        test -f "$hint"
+        test ! -L "$hint"
+        test "$(stat -c %h "$hint")" = 1
+        sleep 420 &
+        unrelated=$!
+        echo "$unrelated" >"$hint"
+        echo "CACHE injected unrelated PID $unrelated"
+        sha256sum /cache/state/fixture.wal
+    fi
+else
+    test ! -e /cache/state
+fi
 cat >/tmp/glide.toml <<'EOF'
 [cache]
 dir="/cache/state"
@@ -42,7 +76,7 @@ addresses=["10.0.2.15:10809"]
 EOF
 case "$phase" in
     first) echo 'api_address="127.0.0.1:10810"' >>/tmp/glide.toml ;;
-    second)
+    second|replay)
         cat >>/tmp/glide.toml <<'EOF'
 [[servers.nbd.exports]]
 name="fixture"
@@ -78,7 +112,7 @@ healthy() {
 for i in $(seq 1 600); do
     healthy
     if grep -q ':2A39 .* 0A ' /proc/net/tcp && grep -q 'Send SIGUSR1' /tmp/glide.log; then
-        if [ "$phase" = second ] || grep -q ':2A3A .* 0A ' /proc/net/tcp; then break; fi
+        if [ "$phase" != first ] || grep -q ':2A3A .* 0A ' /proc/net/tcp; then break; fi
     fi
     test "$i" != 600
     usleep 100000
@@ -89,9 +123,24 @@ if [ "$phase" = first ]; then
         'http://127.0.0.1:10810/api/exports/fixture?intent=create&holder=1:1&class=instance')
     echo "Holder API HTTP $code" >&2
     case "$code" in 200|201) ;; *) exit 1 ;; esac
+else
+    grep -qF '1 export(s) serving, 0 withheld' /tmp/glide.log
+    grep -qF 'cache opened, transitioning to Recovering' /tmp/glide.log
+    if [ "$phase" = replay ]; then
+        # A checkpoint may leave no entries above the replay floor.
+        if ! grep -F 'replaying WAL entries' /tmp/glide.log; then
+            echo 'CACHE no WAL entries reported replayed'
+        fi
+        grep -F 'cache opened, transitioning to Recovering' /tmp/glide.log
+    fi
 fi
 healthy
 capacity
+if [ -f /stale-pid ]; then
+    kill -0 "$unrelated"
+    test "$(cat "/proc/$unrelated/comm")" = sleep
+    echo "CACHE unrelated PID $unrelated alive through recovery"
+fi
 echo READY
 while read -r command; do
     healthy

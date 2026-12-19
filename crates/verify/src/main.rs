@@ -11,15 +11,16 @@ use std::process::ExitCode;
 const USAGE: &str = "glidenfs-verify control [iterations]
 glidenfs-verify check <candidate-executable> [iterations]
 glidenfs-verify shared <candidate-executable> <glidefs-executable>
-glidenfs-verify load <candidate-executable> <sessions> <volumes> <cycles-per-second> <cycles-per-session> [volume-zero-multiplier]
+glidenfs-verify load <candidate-executable> <sessions> <volumes> <cycles-per-second> <cycles-per-session> [volume-zero-multiplier] [--recovery] [--krb5i]
 glidenfs-verify paired <candidate-executable> [glidefs-executable]
-glidenfs-verify recovery <candidate-executable> <glidefs-executable> [pre-drained|after-load|after-mount]
+glidenfs-verify recovery <candidate-executable> <glidefs-executable> [pre-drained|special|after-load|after-mount|group-commit|first-commit|signed-single|signed-single-low|signed-shared]
 glidenfs-verify isolate <candidate-executable>
 glidenfs-verify conformance [candidate-executable]
 glidenfs-verify rpc [candidate-executable]
 glidenfs-verify mounted [candidate-executable]
 glidenfs-verify compare|exact <linux.wire> <candidate.wire> [iterations]
-glidenfs-verify suite <replay|compare|cases|pin|inventory|baseline-cases|compare-baseline|expanded-cases|compare-expanded|extended-cases|compare-extended|lease-cases|compare-lease|callback-cases|compare-callbacks|binding-cases|compare-binding> ...
+glidenfs-verify suite <pin|registry|inventory|replay|cases|compare|PROFILE-cases|compare-PROFILE> ...
+    profiles: baseline, expanded, extended, tree, cross-fs, special, special-node(s), utf8, xdr, error(s), session-error(s), session-limit(s), lease, courtesy COUR1|COUR7, reboot, callback(s), callback-parameter(s), binding
 glidenfs-verify coverage
 
 control runs two disposable Linux servers. check additionally launches the
@@ -46,6 +47,19 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     match (cmd.as_str(), rest) {
         ("load", [bin, sessions, volumes, rate, cycles, extra @ ..]) => {
+            let (extra, auth) = match extra {
+                #[cfg(feature = "krb5i")]
+                [rest @ .., flag] if flag == "--krb5i" => (rest, wire::Auth::Krb5i),
+                #[cfg(not(feature = "krb5i"))]
+                [.., flag] if flag == "--krb5i" => {
+                    return Err("build glidenfs-verify with --features krb5i".into());
+                }
+                _ => (extra, wire::Auth::Sys),
+            };
+            let (extra, recovery) = match extra {
+                [rest @ .., flag] if flag == "--recovery" => (rest, true),
+                _ => (extra, false),
+            };
             let hot = match extra {
                 [] => 1,
                 [factor] => factor.parse().map_err(|_| USAGE)?,
@@ -58,13 +72,17 @@ fn run(args: &[String]) -> Result<(), String> {
             wire::validate_load(sessions, volumes, rate, cycles, hot)?;
             fixture::run(
                 Some(bin),
-                fixture::Profile::Load {
+                fixture::Profile::Load(fixture::Workload {
                     sessions,
-                    volumes,
-                    rate,
-                    cycles,
-                    hot,
-                },
+                    traffic: wire::Traffic {
+                        volumes,
+                        rate,
+                        cycles,
+                        hot,
+                        auth,
+                    },
+                    recovery,
+                }),
             )
         }
         ("control", args) => fixture::run(None, fixture::Profile::Wire(iterations(args)?)),

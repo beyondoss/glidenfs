@@ -1,0 +1,17 @@
+[package]
+name = "glidenfs-kernels"
+version = "0.1.0"
+description = "NFSv4.1 state decisions shared by GlideNFS and its proofs"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vstd = "=0.0.0-2026-11-01-0251"
+
+[package.metadata.verus]
+verify = true

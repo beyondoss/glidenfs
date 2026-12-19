@@ -147,7 +147,7 @@ fn one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest() -> R
         assert_eq!(write(volume, &second, 0, b"second")?, 0);
         // Substitute an O_PATH descriptor to produce one real fsync
         // error. The KVM test separately exercises actual delayed EIO.
-        lock(&node.pending)?.0.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
+        lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
         assert_eq!(commit(volume, node), Err(IO));
         assert_eq!(commit(volume, node), Err(IO));
         assert_eq!(commit(volume, &second), Err(IO));
@@ -184,12 +184,158 @@ fn last_unlink_drains_before_retiring_and_detached_writes_are_stable() -> Result
         )?;
         assert!(!path.try_exists()?);
         assert!(node.detached());
-        assert!(lock(&node.pending)?.0.is_none());
+        assert!(lock(&node.pending)?.witness.is_none());
         assert_eq!(write(volume, node, 0, b"b")?, 2);
         assert_eq!(
             volume.writeback.available.load(Ordering::Relaxed),
             PER_EXPORT
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn next_unstable_write_keeps_its_own_witness_during_commit() -> Result<()> {
+    fixture(|volume, node, path| {
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        let export = &volume.writeback;
+        let queued = node.commit_target()?;
+        let (serial, Commit::Flush(batch)) = node.begin_commit(export, queued)? else {
+            return Err(IO);
+        };
+        assert!(
+            node.pending.try_lock().is_ok(),
+            "COMMIT blocks the next WRITE"
+        );
+        let during = node.commit_target()?;
+        assert_eq!(during, Target::InFlight);
+        assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
+        assert!(matches!(node.commit_target()?, Target::Waiting(_)));
+        assert_eq!(descriptors(path)?, 3);
+        node.sync_batch(export, batch)?;
+        drop(serial);
+        node.flush_commit(export, during)?;
+        assert_eq!(descriptors(path)?, 2);
+        assert!(!lock(&node.pending)?.is_empty());
+        commit(volume, node)?;
+        assert_eq!(descriptors(path)?, 1);
+        assert_eq!(std::fs::read(path)?, b"nextdata");
+        Ok(())
+    })
+}
+
+#[test]
+fn metadata_change_prevents_sharing_an_older_sync() -> Result<()> {
+    fixture(|volume, node, path| {
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        let export = &volume.writeback;
+        let (serial, Commit::Flush(batch)) = node.begin_commit(export, node.commit_target()?)?
+        else {
+            return Err(IO);
+        };
+        assert_eq!(node.commit_target()?, Target::InFlight);
+        node.modify(|| std::fs::hard_link(path, path.with_file_name("link")))?;
+        assert_eq!(node.commit_target()?, Target::Empty);
+        node.sync_batch(export, batch)?;
+        drop(serial);
+        assert_eq!(node.commit_target()?, Target::Empty);
+        commit(volume, node)
+    })
+}
+
+#[test]
+fn queued_commit_never_consumes_a_later_batch() -> Result<()> {
+    fixture(|volume, node, path| {
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        let queued = node.commit_target()?;
+        commit(volume, node)?;
+        assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
+        let next = node.commit_target()?;
+        node.flush_commit(&volume.writeback, queued)?;
+        assert_eq!(descriptors(path)?, 2);
+        assert!(!lock(&node.pending)?.is_empty());
+        node.flush_commit(&volume.writeback, next)?;
+        assert_eq!(descriptors(path)?, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn followers_wait_for_the_leader_and_share_its_failure() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+
+    fixture(|volume, node, _| {
+        std::thread::scope(|scope| -> Result<()> {
+            let export = &volume.writeback;
+            assert_eq!(write(volume, node, 0, b"previous")?, 0);
+            let queued = node.commit_target()?;
+            let (serial, Commit::Flush(mut batch)) = node.begin_commit(export, queued)? else {
+                return Err(IO);
+            };
+            let during = node.commit_target()?;
+            assert_eq!(during, Target::InFlight);
+            let (started, arrivals) = mpsc::channel();
+            let (finished, replies) = mpsc::channel();
+            for target in [queued, during, queued, during] {
+                let started = started.clone();
+                let finished = finished.clone();
+                scope.spawn(move || {
+                    let _ = started.send(());
+                    let _ = finished.send(node.flush_commit(export, target));
+                });
+            }
+            drop(started);
+            drop(finished);
+            for _ in 0..4 {
+                arrivals
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| IO)?;
+            }
+            assert_eq!(
+                replies.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            batch.file = node.file.try_clone()?;
+            assert_eq!(node.sync_batch(export, batch), Err(IO));
+            drop(serial);
+            for _ in 0..4 {
+                assert_eq!(replies.recv_timeout(Duration::from_secs(5)), Ok(Err(IO)));
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result<()> {
+    fixture(|volume, node, path| {
+        let export = &volume.writeback;
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        let queued = node.commit_target()?;
+        let (serial, Commit::Flush(batch)) = node.begin_commit(export, queued)? else {
+            return Err(IO);
+        };
+        assert!(node.sync.try_lock().is_err());
+        let during = node.commit_target()?;
+        assert_eq!(during, Target::InFlight);
+        assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
+        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 2);
+        let mut batch = batch;
+        batch.file = node.file.try_clone()?;
+        assert_eq!(node.sync_batch(export, batch), Err(IO));
+        drop(serial);
+        assert_eq!(node.flush_commit(export, queued), Err(IO));
+        assert_eq!(node.flush_commit(export, during), Err(IO));
+        assert_eq!(commit(volume, node), Err(IO));
+        for requested in 0..=2 {
+            assert_eq!(write(volume, node, requested, b"rejected"), Err(IO));
+        }
+        assert!(matches!(node.barrier(export), Err(IO)));
+        assert_eq!(std::fs::read(path)?, b"nextdata");
+        assert_eq!(descriptors(path)?, 2);
+        assert!(volume.drain().is_err());
+        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+        assert_eq!(descriptors(path)?, 1);
         Ok(())
     })
 }
@@ -225,6 +371,100 @@ fn concurrent_writers_and_committers_share_one_inode_barrier() -> Result<()> {
         let data = std::fs::read(path)?;
         assert_eq!(data.len(), 8);
         assert!(data.iter().all(|v| Some(v) == data.first()));
+        Ok(())
+    })
+}
+
+// Enumerate the two mutations and a follower's arrival around the
+// leader's detach and completion. The oracle counts actual mutations,
+// without inspecting the server's batch number or change attribute.
+#[test]
+fn commit_coverage_under_reordering() -> Result<()> {
+    let mut checked = 0;
+    for arrive in 0..5 {
+        for store in (0..5).filter(|&s| s != arrive) {
+            for link in (0..5).filter(|&s| s != arrive && s != store) {
+                let mut cuts = (0..5).filter(|&s| s != arrive && s != store && s != link);
+                let start = cuts.next().ok_or(IO)?;
+                let finish = cuts.next().ok_or(IO)?;
+                check_order(start, finish, arrive, store, link, false)?;
+                if start < store && store < arrive {
+                    check_order(start, finish, arrive, store, link, true)?;
+                    checked += 1;
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 75);
+    Ok(())
+}
+
+fn check_order(
+    start: u8,
+    finish: u8,
+    arrive: u8,
+    store: u8,
+    link: u8,
+    overtake: bool,
+) -> Result<()> {
+    fixture(|volume, node, path| {
+        let export = &volume.writeback;
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        let mut active = None;
+        let mut follower = None;
+        let mut mutations = 0;
+        let mut covered = 0;
+        for step in 0..5 {
+            if step == start {
+                let (guard, Commit::Flush(batch)) =
+                    node.begin_commit(export, node.commit_target()?)?
+                else {
+                    return Err(IO);
+                };
+                active = Some((guard, batch));
+                covered = mutations;
+            } else if step == finish {
+                let (_guard, batch) = active.take().ok_or(IO)?;
+                node.sync_batch(export, batch)?;
+            } else if step == arrive {
+                follower = Some((node.commit_target()?, mutations));
+            } else if step == store {
+                assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
+                mutations += 1;
+            } else {
+                node.modify(|| std::fs::hard_link(path, path.with_file_name("alias")))?;
+                mutations += 1;
+            }
+        }
+        let (target, observed) = follower.ok_or(IO)?;
+        // Another caller can finish the second batch first. The follower
+        // must still leave any subsequent writes to their own batch.
+        let expected = if overtake {
+            commit(volume, node)?;
+            assert_eq!(write(volume, node, 0, b"lastdata")?, 0);
+            b"lastdata"
+        } else {
+            b"nextdata"
+        };
+        let (guard, batch) = node.begin_commit(export, target)?;
+        let share = overtake || (arrive < finish && observed <= covered);
+        let schedule = (start, finish, arrive, store, link, overtake);
+        assert_eq!(matches!(batch, Commit::Covered), share, "{schedule:?}");
+        assert_eq!(
+            matches!(batch, Commit::Flush(_)),
+            !share && store > start,
+            "{schedule:?}"
+        );
+        if let Commit::Flush(witness) = batch {
+            node.sync_batch(export, witness)?;
+        }
+        drop(guard);
+        let retained = share && store > start;
+        assert_eq!(!lock(&node.pending)?.is_empty(), retained, "{schedule:?}");
+        commit(volume, node)?;
+        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+        assert_eq!(std::fs::read(path)?, expected);
         Ok(())
     })
 }

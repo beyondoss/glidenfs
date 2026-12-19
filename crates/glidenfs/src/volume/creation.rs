@@ -77,6 +77,7 @@ impl Creation {
         &self,
         parent: &Node,
         a: &Attributes,
+        access: u32,
         export: &writeback::Writeback,
     ) -> Result<File> {
         let staged = File::from(fs::openat2(
@@ -95,11 +96,16 @@ impl Creation {
         if let Some(size) = a.size {
             staged.set_len(size)?;
         }
+        // O_TMPFILE requires write access. Narrow the data descriptor
+        // before applying a final mode that may disallow any later OPEN.
+        let narrow = (access != 3)
+            .then(|| reopen_file(&staged, access))
+            .transpose()?;
         if let Some(mode) = a.mode {
             fs::fchmod(&staged, Mode::from_bits_truncate(mode))?;
         }
         export.sync(&staged)?;
-        Ok(staged)
+        Ok(narrow.unwrap_or(staged))
     }
 }
 

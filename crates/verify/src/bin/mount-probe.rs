@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{FileExt, MetadataExt, symlink};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -39,6 +39,8 @@ fn read_verified(file: &mut File, expected: &[u8]) -> Result<()> {
 
 const FIRST: &[u8] = b"client A creation\n";
 const SECOND: &[u8] = b"client B locked replacement\n";
+const MARKER: &[u8] = b"client A cutproof\n";
+const RECOVERED: &[u8] = b"client A recovery\n";
 
 fn step(op: &str, held: &mut Option<File>) -> Result<()> {
     let dir = Path::new("/mnt/d000/shared");
@@ -66,25 +68,58 @@ fn step(op: &str, held: &mut Option<File>) -> Result<()> {
             fd.try_lock()?;
             *held = Some(fd);
         }
+        "sync-two-blocks" => {
+            // Larger than wsize so that writeback can use UNSTABLE.
+            // The controller checks what the kernel actually sent.
+            let fd = held.as_ref().ok_or("missing held lock")?;
+            fd.write_all_at(&vec![0x39; 65536], 0)?;
+            fd.write_all_at(&vec![0x53; 65536], 65536)?;
+            fd.sync_all()?;
+        }
+        "check-two-blocks" => {
+            let mut fd = File::open(&file)?;
+            read_verified(&mut fd, &[vec![0x39; 65536], vec![0x53; 65536]].concat())?;
+        }
         "conflict" => require(
             matches!(open()?.try_lock(), Err(TryLockError::WouldBlock)),
             "lock exclusion missing",
         )?,
+        "cut-sync" | "cut-append" => {
+            let fd = held.as_ref().ok_or("missing held lock")?;
+            let offset = if op == "cut-append" {
+                fd.metadata()?.len()
+            } else {
+                0
+            };
+            fd.write_all_at(MARKER, offset)?;
+            fd.sync_all()?;
+        }
         "held-sync" => {
             // A clean fsync can complete locally. Dirty the pre-crash
             // descriptor so the host can witness the write independently.
             let fd = held.as_mut().ok_or("missing held lock")?;
-            fd.write_all(b"client A recovery\n")?;
+            fd.write_all(RECOVERED)?;
             fd.sync_all()?;
         }
         "unlock" => held.take().ok_or("missing held lock")?.unlock()?,
-        "acquire-write" => {
+        "acquire-write" | "acquire-append" => {
             let mut fd = open()?;
             fd.try_lock()?;
-            fd.set_len(0)?;
-            fd.write_all(SECOND)?;
+            if op == "acquire-append" {
+                read_verified(&mut fd, &[RECOVERED, MARKER].concat())?;
+                fd.write_all(SECOND)?;
+            } else {
+                fd.set_len(0)?;
+                fd.write_all(SECOND)?;
+            }
             fd.sync_all()?;
             fd.unlock()?;
+        }
+        "check-appended" => {
+            read_verified(
+                &mut File::open(&file)?,
+                &[RECOVERED, MARKER, SECOND].concat(),
+            )?;
         }
         "reopen" | "reopen-check" => {
             read_verified(&mut File::open(&file)?, SECOND)?;

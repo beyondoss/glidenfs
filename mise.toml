@@ -49,5 +49,5 @@ echo "$sum"
 "$v" mounted "$snapshot/server"
 PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --extended "${PYNFS:-target/pynfs-src}" "$snapshot/server"
 echo "$sum" | sha256sum -c -
-echo 'MATCH on the tested NFSv4.1 profiles only.'
+echo 'PASS for the tested NFSv4.1 profiles only. See individual results for differences.'
 '''

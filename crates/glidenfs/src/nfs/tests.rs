@@ -94,6 +94,43 @@ impl Fixture {
 }
 
 #[test]
+fn malformed_tag_neither_executes_remove_nor_consumes_the_slot() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"untouched")?;
+    let mut valid = f.request(256, 1)?;
+    valid.word(28);
+    valid.opaque(b"file")?;
+    for (minor, expected) in [(2, 10021), (1, 22)] {
+        let mut request = Output::default();
+        let tag = b"\xc0\xc1";
+        request.opaque(tag)?;
+        request.word(minor);
+        request
+            .0
+            .extend_from_slice(valid.0.get(8..).ok_or(BAD_XDR)?);
+        let mut out = Output::default();
+        out.words(&[0, 1, 1, 0, 0, 0, 0]);
+        compound(
+            &mut Input(&request.0),
+            &mut out,
+            &f.export,
+            &mut Call::new(request.0.len() + 64, &mut Bindings::default()),
+        )?;
+        let mut reply = Input(&out.0);
+        reply.take(28)?;
+        assert_eq!(reply.word()?, expected);
+        assert_eq!(reply.opaque(1024)?, tag);
+        assert_eq!(reply.word()?, 0);
+        reply.end()?;
+        assert_eq!(fs::read(&path)?, b"untouched");
+    }
+    f.run(&valid, 0, 4)?;
+    assert!(!path.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn remove_is_rejected_before_unlink_and_exact_fit_succeeds() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.root.join("file");

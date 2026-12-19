@@ -157,7 +157,15 @@ ACK B 1 2"
             } >/tmp/work
             ;;
         run)
-            sqlite3 -batch -bail "$db" </tmp/work &
+            set --
+            if [ -x /bin/writer-trace ]; then
+                # Keep $! as SQLite for the independent held-fd check. The
+                # private virtio port preserves output even on a failed run.
+                test -c /dev/vport0p1
+                set -- writer-trace -D -ttt -T -s 0 -y -o /dev/vport0p1 \
+                    -e trace=fcntl,fsync,fdatasync,pwrite64,openat,close,unlink,ftruncate,clock_nanosleep
+            fi
+            "$@" sqlite3 -batch -bail "$db" </tmp/work &
             writer=$!
             until test -f /tmp/committed; do kill -0 "$writer"; usleep 10000; done
             test "$(head -n 3 /tmp/receipts)" = "$expected"

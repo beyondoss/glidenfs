@@ -16,6 +16,12 @@ QEMU forwards one TCP port on 127.0.0.1 to guest port 2049 with restricted user 
 * When the client is idle, send `kill -USR1 "$pid"` and wait for the next stdout line `OBSERVED data=<sha256> item=<sha256>` before proceeding. The [guest init](init) syncs and inspects the files directly in the guest, requiring the two regular single-link files with the expected names and lengths. When the scenario creates a third file, the guest also reports its name and SHA-256 and requires a 4096-byte regular file with one link. The controller checks all three against the expected state. It never takes a digest from an NFS response. This check observes current file contents. It cannot prove replay executed exactly once or that data survives a crash.
 * Send `kill -TERM "$pid"` and wait for the child on every exit path. The launcher reaps QEMU and removes its temporary directory. The guest also requests poweroff after ten minutes. A guest exit before intentional teardown invalidates the run.
 
+The guest removes `/export/v000/lost+found` only if mkfs left an empty
+directory there. A nonempty entry fails startup. This keeps the fresh
+export traversable by UID 1000, including during recovery indexing.
+The [REBT1 profile](../suite.md#reclaim-after-service-restart) uses a
+dedicated observation sequence for service restart and cleanup.
+
 ## Guest clients
 
 [client.sh](../client.sh) builds a separate guest with a dedicated NFS client ID for each actor. An isolated TCP forward connects each guest to the local fixture. The [client init](client-init) checks negotiated mount options, runs the Rust probe on a hard TCP NFSv4.1 mount with remote locks and requires a clean unmount. The two clients share neither a kernel nor a cache. They do share the same source IP as seen by the server. Local TCP forwarding and QEMU timing make this a correctness test. Do performance measurements separately.

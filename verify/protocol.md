@@ -15,7 +15,7 @@ Run each case against isolated candidate and Linux nfsd fixtures. Keep the exact
 | Area | Gap to close | Falsifiable check |
 | --- | --- | --- |
 | [Client identity and sessions](../crates/glidenfs/src/session.rs) | One fixture identity. Local tests exercise both directions. Real principal transitions remain unproved. | [§§18.35–37](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.35.4) · Replace a pending ID. Change a confirmed verifier. The old session must work until successful confirmation, then return BADSESSION. Check old locks independently from another client. Retry CREATE_SESSION across standalone and sequenced forms and require the same result. |
-| [Namespace and security discovery](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.14) | Upward traversal depends on pinned directories and exclusive control of the export. | Rename a directory across parents. LOOKUPP must reach the new parent and stop at the pseudoroot with NOENT. Check [SECINFO_NO_NAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45) on both paths. PARENT requires a directory per [erratum 2299 on RFC 5661](https://www.rfc-editor.org/errata/eid2299). After success GETFH must return NOFILEHANDLE. |
+| [Namespace and security discovery](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.14) | LOOKUPP checks the observed parent against live or reopened directory handles under exclusive control of the export. Exercise concurrent moves during [eviction](restart.md#descriptor-churn). | Rename a directory across parents. LOOKUPP must reach the new parent and stop at the pseudoroot with NOENT. Check [SECINFO_NO_NAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.45) on both paths. PARENT requires a directory per [erratum 2299 on RFC 5661](https://www.rfc-editor.org/errata/eid2299). After success GETFH must return NOFILEHANDLE. |
 | [Replay and size limits](../crates/glidenfs/src/nfs.rs) | [COMPOUND tests](../crates/glidenfs/src/nfs/tests.rs) check mutation boundaries, cached prefix replay and short reads. A second client witnesses RENAME before disconnect. Fresh connections replay both success and a cache size error. | [§2.10.6](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6) · Lose a cached RENAME reply, reconnect, retry and observe exactly one mutation. Repeat with a later oversized GETATTR. Preserve the successful prefix and cached error. Distinguish response and cache limits. On replay allow recomputation of SEQUENCE highest slot, target highest slot and status flags. |
 | [Opens, locks and current state](../crates/glidenfs/src/volume.rs) | [Exclusive OPEN](../crates/glidenfs/src/volume/creation.rs) stores a verifier on the inode. Verify its survival after interruption. Exercise stateid sequence zero after an upgrade, lock ownership and special stateids. | [§16.2.3.1.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3.1.2) · OPEN A, SAVEFH, switch to B, RESTOREFH, READ with current stateid. Require A's bytes. [§18.16](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16) · Retry exclusive create outside the original slot. A matching verifier must recover the creation and a different one must fail with EXIST. |
 | [Stateid lifetime](../crates/glidenfs/src/volume/state.rs) | Exercise parallel OPEN upgrades and [downgrade](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.18) under conflicting reservations. | After upgrading, use [TEST_STATEID](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.48) without a filehandle on the previous, current and all-zero stateids. Expect OLD_STATEID, OK and BAD_STATEID in order and overall success. Verify that another client can acquire access only after the corresponding denial is dropped. |
@@ -23,6 +23,71 @@ Run each case against isolated candidate and Linux nfsd fixtures. Keep the exact
 | [VERIFY](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.31) and [NVERIFY](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.15) | Compare typed values, including bitmaps with redundant zero words. A successful predicate retains the current filehandle. | Use independently encoded size and mode. On equality expect OK and SAME respectively. Change one field and expect NOT_SAME and OK. Check invalid [mode bits](https://www.rfc-editor.org/rfc/rfc8881.html#section-6.2.4), rdattr_error and set-only attributes for INVAL, unsupported recommended attributes for ATTRNOTSUPP. Surround each predicate with visible effects. On error only the prefix may execute. |
 
 [Uncached retries](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.3) retain NOTSUPP on prohibited v4.0 operations and OP_ILLEGAL for unknown operation numbers. The [operation tests](../crates/glidenfs/src/nfs/tests.rs) check original and retransmitted responses. Independent coverage of malformed and truncated argument streams remains incomplete.
+
+## Namespace and security discovery
+
+The [paired client](../crates/verify/src/wire/conformance/namespace.rs)
+checks distinct filesystem IDs and handles across the v000 mount, then
+requires LOOKUPP to restore the original pseudoroot. It checks PUTPUBFH
+and PUTROOTFH agree on this export. With no saved handle, RESTOREFH
+must return NOFILEHANDLE under [§18.27](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.27).
+Linux returned the [superseded RESTOREFH error](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.16.4).
+
+The [volume operations](../crates/glidenfs/src/volume.rs) return a single
+AUTH_SYS flavor on the test export. The client tests SECINFO and both
+SECINFO_NO_NAME styles. Success consumes the current handle but leaves a
+saved handle usable. The tests require NOENT above the root and NOTDIR
+for a regular file with PARENT. For a symlink the [error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+permits SYMLINK for LOOKUPP but excludes it for SECINFO_NO_NAME.
+GlideNFS returns NOTDIR for the latter. Linux returned SYMLINK for both.
+These tests do not exercise changes in security policy between exports.
+
+GETATTR reports maxname 255. For LOOKUP and SECINFO a missing 255-byte
+component returns NOENT. A complete 256-byte component returns
+[NAMETOOLONG](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.7.3).
+The server checks the filesystem limit after decoding the unbounded XDR
+string. An incomplete component still returns BADXDR.
+
+## UTF-8 tags and component names
+
+The [pinned pynfs cases](suite.md#utf-8-cases) expect INVAL for every
+[vector](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/environment.py#L334-L363).
+Only 23 of 24 are malformed under [RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629.html#section-4).
+Vector eight, `EF BF BE`, encodes U+FFFE. This noncharacter belongs to
+[RFC 3454 table C.4](https://www.rfc-editor.org/rfc/rfc3454.html#appendix-C.4).
+[RFC 8881 §14.1.5](https://www.rfc-editor.org/rfc/rfc8881.html#section-14.1.5)
+recommends excluding C.5 and C.6 from case-sensitive output. It does
+not exclude C.4. Accept U+FFFE in this profile. A server that disallows
+the character has a BADCHAR case under [§14.5](https://www.rfc-editor.org/rfc/rfc8881.html#section-14.5).
+That section says servers should return INVAL for malformed encodings.
+These checks define the current GlideNFS policy.
+
+* **COMP3.** The tag is a protocol string. Apply
+  [§16.2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3)
+  and [Table 15](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.4).
+  Give an unsupported minor version precedence. For v4.1, return
+  INVAL with zero results for malformed tags before admitting any
+  operation. Echo the original bytes. Expect OK for an empty COMPOUND
+  with a valid tag. Check a nonempty request too, including the absence
+  of side effects and reuse of the unconsumed session sequence number.
+* **RNM8 and RNM9.** Preserve byte names on ext4 so clients can still
+  address existing objects. This deliberately departs from the UTF-8-only
+  recommendation in [§14.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-14.4).
+  [Attribute 76](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.2.11)
+  is unadvertised. Never claim UTF-8-only support for this behavior.
+  Require NOENT and unchanged entries for an absent source. With an
+  existing source, require successful [RENAME](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.26)
+  in both directions, exact name bytes and preserved object identity.
+
+Keep upstream failures, Linux agreement and these acceptance checks separate.
+The [raw probes](../crates/verify/src/wire/utf8.rs) exercise files and
+directories. Each directory operation checks READDIR and a guest
+observation of the backing name and inode. The
+[RFC record](https://www.rfc-editor.org/rfc/rfc8881.json)
+and [verified errata](https://www.rfc-editor.org/rfc/inline-errata/rfc8881.html)
+show no published change to these rules. The
+[internationalization proposal](https://datatracker.ietf.org/doc/draft-ietf-nfsv4-internationalization/)
+remains a draft.
 
 ## Directory continuation
 
@@ -46,6 +111,16 @@ on the same export. [§18.36.4](https://www.rfc-editor.org/rfc/rfc8881.html#sect
 requires preserving the incumbent on failed replacement. Tests exercise
 busy and undersized replacements, failed cleanup, and space returned on
 the final drop of an expired session.
+
+The [channel check](../crates/glidenfs/src/session.rs) rejects backchannel
+offers below one operation, 96 request bytes or 76 reply bytes with
+TOOSMALL. These are local minima for a single AUTH_NONE CB_SEQUENCE,
+including RPC headers. A slot recall needs additional space.
+The CREATE_SESSION cache is independent of the enclosing SEQUENCE slot.
+In [§18.36.4 phase 2](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.4)
+the server recognizes a retry by the client record and CREATE_SESSION
+sequence even if the enclosing COMPOUND changes. GlideNFS follows that
+ordering for failed channel negotiation. See the [CSESS29 discrepancy](results.md#create_session-channel-negotiation).
 
 [Local COMPOUND tests](../crates/glidenfs/src/nfs/tests.rs) require a
 connection associated with the target for both forms of DESTROY_SESSION
@@ -72,6 +147,20 @@ and pinned CSESS21. AUTH_NONE and AUTH_SYS are supported. A valid
 [AUTH_SHORT verifier](https://www.rfc-editor.org/rfc/rfc5531.html#appendix-A)
 can confirm AUTH_SYS, but the server never reuses the shorthand.
 
+## CREATE and special inodes
+
+[RFC 8881 §18.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.4.3)
+requires the new object to become the current filehandle and the
+reply to identify attributes actually set. [§15.1.4.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.4.1)
+defines BADTYPE for unsupported and inappropriate object types.
+CREATE permits directories, symlinks, FIFOs and unbound Unix socket
+inodes. Block and character device creation returns BADTYPE. The
+[guest checks](suite.md#creating-and-renaming-special-files) verify a
+cross-directory rename for each non-directory type, including the
+exact absolute link text. The [signed replay check](kerberos.md)
+reads the type and mode from the new filehandle before retrying the
+same slot. SETATTR on FIFOs and sockets still needs separate work.
+
 ## Write stability
 
 [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
@@ -82,9 +171,19 @@ even for a subrange. A [delayed writeback test](linux/README.md#delayed-writebac
 requires the error to survive a retry and a fresh COMMIT. The failing
 export cannot issue fresh write successes under its current verifier.
 A new instance generates a new verifier. [§18.3.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.3)
-requires a change when uncommitted data might have been lost. Still verify
-a client actually detects a restart, resends the data and recovers its
-state with a durable backing store.
+requires a change when uncommitted data might have been lost. The
+[local loss tests](restart.md#loss-of-uncommitted-writes) check a
+wire client's stable retry and a Linux kernel's automatic resend of
+two ranges during fsync. Both simulate loss on the same ext4 inode.
+
+The [shared-file cuts](linux/persistent.md#shared-volume-recovery)
+check persistence after the first successful whole-file COMMIT and
+after all 16 successful replies. Every WRITE finishes before COMMIT
+starts. The [bounded test](../crates/glidenfs/src/volume/writeback/tests.rs)
+also moves a write and a hard link across the sync boundary. A waiting
+caller may rely on a completed batch only if it covers the observed
+changes. The test checks which batch was used. The disk cuts check
+the recovered bytes with the GlideFS cache disk retained.
 
 ## Partial restart recovery
 
@@ -95,11 +194,15 @@ server crashes. The default listener still rejects all reclaims.
 The opt-in mode records eligible clients as described in
 [§8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4).
 Two Kerberos principals on separate exports have passed the independent
-wire recovery test. Authenticated kernel recovery, exact claim validation, lost-reply races,
-concurrent expiration, failures while publishing state, reboot profiles
-against independent servers and recovery after actual backing-store
-interruption remain open. Verify acknowledged data and metadata after
-storage loss and unstable write retransmission on verifier change.
+wire recovery test. [Two Linux kernels](kerberos.md#signed-recovery-after-loss-of-both-vms)
+also exercise reclaim with a shared machine principal. The
+[reboot cases](suite.md) check recovery on GlideNFS and Linux independently.
+Exact claim validation, lost-reply races, concurrent expiration and
+crashes during publication of recovery state still need evidence.
+The [double crash](linux/persistent.md#losing-both-vms-with-the-cache-disk-intact)
+keeps both clients mounted and restores the original cache disk.
+Verify recovery after device failure, object-only failover and automatic
+retransmission during an actual persistent-storage outage separately.
 
 ## Absent requirements
 
@@ -109,4 +212,42 @@ storage loss and unstable write retransmission on verifier change.
 ## Conditional behavior
 
 * [SET_SSV](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.47) is required. SP4_NONE alone leaves the SSV mechanism absent. A sequenced SET_SSV on the current SP4_NONE session returns INVAL per [§18.47.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.47.3). The fixture lacks SSV negotiation, update and GSS support.
-* Check the [EXCHANGE_ID role](https://www.rfc-editor.org/rfc/rfc8881.html#section-13.1) against actual layout support. The fixture has no pNFS layouts or delegations. A Linux role difference must remain visible. With a nonpersistent reply cache, [Table 18](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16) requires EXCLUSIVE4_1 and, on a non-pNFS server, EXCLUSIVE4 as well.
+* With a nonpersistent reply cache, [Table 18](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16) requires EXCLUSIVE4_1 and, on a non-pNFS server, EXCLUSIVE4 as well.
+
+### Optional operation refusals
+
+The [conformance client](../crates/verify/src/wire/conformance/optional.rs)
+checks [EXCHANGE_ID roles](https://www.rfc-editor.org/rfc/rfc8881.html#section-13.1)
+and [layout attributes](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.12).
+GlideNFS advertises NON_PNFS and omits layout attributes. The Linux
+fixture advertises MDS, returns two empty layout type lists and supplies a
+layout block size. Both report named_attr false.
+
+GlideNFS returns [NOTSUPP](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.1.5)
+through the [volume dispatcher](../crates/glidenfs/src/volume.rs) for each
+operation below. The client checks the opcode, error, completed count
+and absence of the trailing GETFH after failure. Linux expectations describe
+this kernel and export. They do not define acceptable GlideNFS errors.
+
+| Operation | Linux observation |
+| --- | --- |
+| DELEGPURGE, OPENATTR, GETDEVICELIST, WANT_DELEGATION | NOTSUPP |
+| DELEGRETURN | BAD_STATEID for the OPEN stateid |
+| GET_DIR_DELEGATION | OK with GDD4_UNAVAIL, no future signal and unchanged GETFH |
+| GETDEVICEINFO | NOENT for the unknown device |
+| LAYOUTGET | LAYOUTUNAVAILABLE |
+| LAYOUTCOMMIT, LAYOUTRETURN | LAYOUTUNAVAILABLE, absent from the [valid error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2) for these two operations |
+
+The file layout probe uses a real OPEN stateid. It cannot exercise a
+successful delegation return or layout commit without a grant. The Linux
+[layout handlers](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4proc.c#L2204-L2305)
+check layout support before processing those requests. An independent
+negative control rejects mixed roles and every stray layout attribute.
+
+The same client sends OPEN_CONFIRM, RENEW, SETCLIENTID,
+SETCLIENTID_CONFIRM and RELEASE_LOCKOWNER in separate COMPOUNDs
+with a valid filehandle. [§8.8](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.8)
+prohibits all five. GlideNFS returns NOTSUPP for each and stops before
+GETFH. Linux does the same except for RENEW with client ID zero,
+which returned STALE_CLIENTID. [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+permits only NOTSUPP for RENEW.

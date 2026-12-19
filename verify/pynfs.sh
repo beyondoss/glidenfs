@@ -1,16 +1,91 @@
 #!/usr/bin/env bash
-# Run unmodified pynfs against two fresh, local, disposable fixtures.
+# Run pinned pynfs against two fresh, local, disposable fixtures.
+# Only --cross-fs retries the rejected CLI with a private path adapter.
 set -euo pipefail
 umask 077
+case_arg=()
 selection=cases
 comparison=compare
 seeded=0
 driver_seconds=180
 traffic=()
-if [[ ${1:-} == --tree ]]; then
+if [[ ${1:-} == --special ]]; then
+    selection=special-cases
+    comparison=compare-special
+    traffic=(--showtraffic --nocleanup)
+    seeded=5
+    shift
+elif [[ ${1:-} == --special-nodes ]]; then
+    selection=special-node-cases
+    comparison=compare-special-nodes
+    traffic=(--showtraffic)
+    # Both servers require disposable nodev guests and the clean-tree witness.
+    seeded=3
+    shift
+elif [[ ${1:-} == --cross-fs ]]; then
+    selection=cross-fs-cases
+    comparison=compare-cross-fs
+    traffic=(--showtraffic --usespecial=/v000)
+    seeded=6
+    shift
+elif [[ ${1:-} == --tree ]]; then
     selection='tree-cases'
     comparison=compare-tree
     seeded=3
+    shift
+elif [[ ${1:-} == --courtesy ]]; then
+    selection=courtesy-cases
+    comparison=compare-courtesy
+    [[ ${2:-} == COUR1 || ${2:-} == COUR7 ]] || { echo "Expected COUR1 or COUR7" >&2; exit 2; }
+    case_arg=("$2")
+    driver_seconds=300
+    seeded=6
+    traffic=(--showtraffic)
+    shift 2
+elif [[ ${1:-} == --reboot ]]; then
+    selection=reboot-cases
+    comparison=compare-reboot
+    driver_seconds=300
+    if [[ ${2:-} == REBT* ]]; then
+        case_arg=("$2")
+        shift
+    else
+        case_arg=(REBT1)
+    fi
+    seeded=4
+    traffic=(--showtraffic --serverhelper=../../reboot)
+    shift
+elif [[ ${1:-} == --utf8 ]]; then
+    selection=utf8-cases
+    comparison=compare-utf8
+    traffic=(--showtraffic)
+    shift
+elif [[ ${1:-} == --xdr ]]; then
+    selection=xdr-cases
+    comparison=compare-xdr
+    traffic=(--showtraffic)
+    shift
+elif [[ ${1:-} == --session-limits ]]; then
+    selection=session-limit-cases
+    comparison=compare-session-limits
+    # Run both sides in disposable guests without a seeded tree.
+    seeded=6
+    traffic=(--showtraffic)
+    shift
+elif [[ ${1:-} == --session-errors ]]; then
+    selection=session-error-cases
+    comparison=compare-session-errors
+    traffic=(--showtraffic)
+    shift
+elif [[ ${1:-} == --errors ]]; then
+    selection=error-cases
+    comparison=compare-errors
+    traffic=(--showtraffic)
+    shift
+elif [[ ${1:-} == --callback-parameters ]]; then
+    selection=callback-parameter-cases
+    comparison=compare-callback-parameters
+    traffic=(--showtraffic)
     shift
 elif [[ ${1:-} == --callbacks ]]; then
     selection=callback-cases
@@ -44,7 +119,7 @@ elif [[ ${1:-} == --baseline ]]; then
     shift
 fi
 if (( $# < 1 || $# > 2 || EUID == 0 )); then
-    echo "usage: bash verify/pynfs.sh [--baseline|--expanded|--extended|--tree|--lease|--callbacks|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
+    echo "usage: bash verify/pynfs.sh [--baseline|--expanded|--extended|--tree|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
     exit 2
 fi
 
@@ -60,11 +135,12 @@ cd "$root"
 cargo build --locked -p glidenfs-verify --target-dir "$root/target"
 verify=$root/target/debug/glidenfs-verify
 pin=$("$verify" suite pin)
-cases=$("$verify" suite "$selection")
+cases=$("$verify" suite "$selection" "${case_arg[@]}")
 read -r -a tests <<<"$cases"
 run=$(mktemp -d "$root/target/pynfs.XXXXXXXX")
 echo "Private run directory $run"
 cd "$run"
+if (( seeded == 4 )); then install -m700 "$root/verify/linux/suite-helper" reboot; fi
 
 # Ignore changes in the checkout, including any pre-generated bindings.
 export PYTHONNOUSERSITE=1 GIT_NO_REPLACE_OBJECTS=1
@@ -86,7 +162,6 @@ cmp registry reviewed-registry
 
 # The suite clears its tmp subtree. Only the two fixtures we launch get this path.
 scratch=suite-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-readarray -t ports < <(shuf -i 20000-59999 -n 2)
 cleanup() {
     if [[ -n ${pid:-} ]]; then
         kill -TERM "$pid" 2>/dev/null || true
@@ -98,7 +173,13 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 capture() {
-    local output=$run/$1 executable=$2 port=$3 rc=0
+    local output=$run/$1 executable=$2 port rc=0
+    # Ask the kernel for a free loopback port separately on each launch.
+    # The fixture still has to bind successfully before the driver can run.
+    port=$(python3 -I -c 'import socket
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])')
     local args=("127.0.0.1:$port/v000/$scratch" --minorversion=1 --uid=1000 --gid=1000 --showomit "${traffic[@]}" "${tests[@]}")
     mkdir "$output"
     echo "$pin" >"$output/revision"
@@ -108,7 +189,7 @@ capture() {
     if [[ $executable -ef $fixture ]]; then
         echo linux >"$output/role"
         cmd+=("$port")
-    elif (( seeded == 3 )); then
+    elif (( seeded >= 3 )); then
         echo candidate >"$output/role"
         cmd=("$fixture" "$port" "$executable")
     else
@@ -126,7 +207,9 @@ capture() {
     : >"$output/fixture.log"
     SUITE_DIR=$scratch SUITE_TREE=$seeded timeout -k 5 "$((driver_seconds + 120))" "${cmd[@]}" >"$output/fixture.log" 2>"$output/fixture.stderr" &
     pid=$!
-    for _ in {1..450}; do
+    local ready_checks=450
+    if ((seeded == 4)); then ready_checks=1200; fi
+    for ((attempt=0; attempt<ready_checks; attempt++)); do
         if grep -qx READY "$output/fixture.log"; then break; fi
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
@@ -135,9 +218,40 @@ capture() {
         echo "Fixture failed to start. See $output/fixture.stderr" >&2
         exit 1
     fi
+    local driver=testserver.py
+    if [[ $selection == cross-fs-cases ]]; then
+        # Keep the exact upstream parser rejection with the same fixture and arguments.
+        local original=0
+        cp "$output/argv" "$output/original.argv"
+        (cd pynfs/nfs4.1 && timeout -k 5 20 python3 -u testserver.py "${args[@]}") \
+            >"$output/original.log" 2>"$output/original.stderr" || original=$?
+        echo "$original" >"$output/original.status"
+        echo "$1 unmodified testserver.py exited $original"
+        [[ $original == 2 && ! -s $output/original.log ]]
+        grep -Fx 'testserver.py: error: Need to use absolute path for --usespecial' "$output/original.stderr"
+        driver=testserver-lkpp4.py
+        (
+            cd pynfs/nfs4.1
+            sed -e 's/if path\[0\]/path = os.fsencode(path)\n                if path[:1]/' \
+                -e 's/if path\[-1\]/if path[-1:]/' testserver.py >"$driver"
+            sha256sum testserver.py "$driver" server41tests/st_lookupp.py >"$output/cli.sha256"
+            "$verify" suite cross-fs-sources | cmp "$output/cli.sha256" -
+            diff -U0 --label testserver.py --label "$driver" testserver.py "$driver" \
+                >"$output/cli.diff" || [[ $? == 1 ]]
+        )
+        echo "$1 adapted CLI only, unchanged LKPP4 test"
+    fi
     local started ended
     read -r started _ </proc/uptime
-    (cd pynfs/nfs4.1 && timeout -k 5 "$driver_seconds" python3 -u testserver.py "${args[@]}") \
+    (cd pynfs/nfs4.1
+     if (( seeded == 4 || seeded == 6 )); then
+         # Bound each evidence stream even on a repeated retry.
+         ulimit -Sf 65536
+     fi
+     if (( seeded == 4 )); then
+         export SUITE_TIMEOUT=$pid SUITE_SIDE=$1
+     fi
+     timeout -k 5 "$driver_seconds" python3 -u "$driver" "${args[@]}") \
         >"$output/pynfs.log" 2>"$output/stderr" || rc=$?
     read -r ended _ </proc/uptime
     # Linux reports boot time in seconds with two fractional digits.
@@ -148,14 +262,29 @@ capture() {
         exit 1
     fi
     kill -0 "$pid" || { echo "Fixture exited early" >&2; exit 1; }
+    local witness='' observation=CLEAN
     if (( seeded == 3 )); then
+        witness="nodev block char fifo socket"
+    elif (( seeded == 5 && rc == 0 )); then
+        observation=CREATED
+        witness="symlink=777 fifo=755 socket=755"
+    elif (( seeded == 4 )) && [[ -s $output/restarted ]]; then
+        # A failed setup may never call the helper. A cleanup signal
+        # before the last restart would itself trigger another restart.
+        local stops=1
+        if [[ ${case_arg[0]} == REBT3* ]]; then stops=2; fi
+        if [[ $(grep -c '^OBSERVED STOPPED ' "$output/restarted") == "$stops" ]]; then
+            witness=reboot
+        fi
+    fi
+    if [[ -n $witness ]]; then
         # Signal the guest controller, not its GNU timeout supervisor.
         local children
         children=$(cat "/proc/$pid/task/$pid/children")
         [[ $children =~ ^([1-9][0-9]*)[[:space:]]*$ ]] || exit 1
         kill -USR1 "${BASH_REMATCH[1]}"
         for _ in {1..100}; do
-            if grep -qx "OBSERVED CLEAN $scratch nodev block char fifo socket" "$output/fixture.log"; then break; fi
+            if grep -qx "OBSERVED $observation $scratch $witness" "$output/fixture.log"; then break; fi
             kill -0 "$pid" 2>/dev/null || break
             sleep 0.1
         done
@@ -186,6 +315,6 @@ capture() {
     echo "$1 results"
     tail -2 "$output/pynfs.log"
 }
-capture linux "$fixture" "${ports[0]}"
-capture second "$other" "${ports[1]}"
-"$verify" suite "$comparison" linux second
+capture linux "$fixture"
+capture second "$other"
+"$verify" suite "$comparison" "${case_arg[@]}" linux second

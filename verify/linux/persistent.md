@@ -1,5 +1,12 @@
 # GlideFS recovery probe
 
+For a signed two-client run with simultaneous storage and NFS guest
+loss, see [Kerberos recovery](../kerberos.md#signed-recovery-after-loss-of-both-vms).
+When the unmounted filesystem's last write time is ahead of the host
+by up to two seconds, the fixture logs the skew and waits for the host
+clock before running the read-only filesystem check. Larger differences
+and unexpected checker output still fail the run.
+
 Run [persistent.sh](persistent.sh) from the repository root as an unprivileged Linux user. It needs Bash, Bubblewrap with user namespaces enabled, coreutils, awk, grep, cmp, jq, qemu-io with NBD tracing and qemu-img. The S3 case also needs MinIO, OpenSSL, curl with AWS SigV4 and ss. Use installed executables on PATH or supply absolute binary paths in GLIDEFS and MINIO.
 
 ```bash
@@ -48,6 +55,7 @@ Keep native and adapted results separate.
 export GLIDEFS=/absolute/path/to/glidefs MINIO=/absolute/path/to/minio
 export CANDIDATE="$PWD/target/release/glidenfs" PROBE="$PWD/target/debug/mount-probe"
 bash verify/linux/persistent.sh minio remount
+GLIDENFS_CRASH_VM=1 GLIDENFS_TRACE_RESTART=1 bash verify/linux/persistent.sh minio remount
 ```
 
 The [driver](persistent-remount.sh) gives the [storage VM](cache-guest.sh)
@@ -66,7 +74,86 @@ storage service stays up across the NFS crash. This tests clean
 publication and reopen only. It cannot show that a cold cache can
 recover a write acknowledged immediately before a storage crash.
 
+The second command [kills the NFS VM](../restart.md#losing-the-nfs-server-vm)
+after a successful client fsync. Both paths require an untruncated
+empty multipart upload listing and no remaining MinIO multipart files
+after each storage stop. Each MinIO process gets its own adapter and
+conditional DELETE controls when configured. Proxy errors, unexpected
+upstream 5xx responses, storage cleanup failures and metadata startup
+retries fail the run. The guest does not register a kernel NBD device.
+QEMU consumes the NBD export directly.
+
+In this test the adapter opens a new upstream connection per MinIO
+request. Its listener can keep an idle guest connection for nine
+minutes, longer than the storage guest's lifetime. This avoids relying
+on the relay to notify the guest promptly of an idle close. Read and
+write deadlines remain 45 seconds.
+
+Three independent diagnostic switches help investigate failures.
+`GLIDENFS_DIAGNOSE_IO=1` allows 90 seconds for ordinary mounted steps
+instead of 15. `GLIDENFS_FRESH_HTTP=1` disables HTTP keep-alive between
+the guest and the test adapter. `GLIDENFS_IDLE_PROBE=1` waits 55
+seconds between seeding the disk and launching the NFS test. Check
+the actual interval between PUTs in the first adapter log. Keep these
+diagnostics separate from ordinary comparisons and retain failures.
+
+## Losing both VMs with the cache disk intact
+
+Use the same environment as the mounted restart test, with QEMU's
+`nbd_send_request` and `nbd_receive_simple_reply` log events available.
+The local replay check uses a temporary copy of the 512 MiB cache disk
+and a 64 MiB extraction in /dev/shm. Run from the workspace root.
+
+```bash
+GLIDENFS_CRASH_VM=1 GLIDENFS_CRASH_STORAGE=1 GLIDENFS_LOCAL_REPLAY=1 \
+    GLIDENFS_TRACE_RESTART=1 bash verify/linux/persistent.sh minio remount
+```
+
+1. Seed and compare a fresh ext4 volume. Wait for both disconnect
+   drains. [Read every object](objects.py) directly from MinIO. Require a
+   single complete listing, an unversioned bucket and no multipart
+   uploads. Record the keys, sizes, modification times, ETags and
+   SHA-256 of each body.
+2. Client A creates and locks the file. B checks exclusion. A appends
+   a marker and calls fsync. On receipt of success, signal the storage
+   QEMU process with SIGKILL first, then kill the NFS VM. Require both
+   exit statuses to be 137. Reject evidence of a disconnect drain
+   between arming the cut and killing storage.
+3. Save and compare the entire unmounted cache disk as `first/before.img`.
+   Stop the adapter, if configured. Repeat the MinIO inventory before
+   restarting storage. Require identical objects, an empty multipart
+   list and, with the adapter, an unchanged count of mutating requests.
+4. Boot storage with the original disk. Check for unclean ext4, the
+   cache data file and V2 WAL. Require positive WAL replay and dirty
+   block counts with zero recovery warnings. Boot the NFS guest and
+   [check bytes before serving](../restart.md#losing-both-guests).
+   Require client recovery, handoff, clean shutdown, fresh-cache
+   reopen and the normal full-image and filesystem checks.
+5. [Verify the saved disk independently](barrier.py). Replay only its
+   ext4 journal on a temporary copy. Extract the cache without starting
+   GlideFS. Locate the unique pre-crash file contents and compare the
+   offset with debugfs's block mapping on the cold image. Require a
+   successful NBD write covering the marker in `first/marker.trace`.
+   Each write needs FUA or a successful FLUSH issued after its reply.
+
+Omitting `GLIDENFS_LOCAL_REPLAY=1` permits asynchronous publication and
+skips the two object inventories, positive replay counters and direct
+cache extraction. A changed inventory makes the stronger test
+inconclusive about local recovery. Neither variant simulates physical
+power loss or loss of the cache device. The host kernel and MinIO survive.
+
 ## NFS acknowledgement cuts
+
+The optional `special` profile makes a separate storage cut for each
+of NF4FIFO and NF4SOCK. The client requests mode 0666, checks the
+CREATE change information and MODE acknowledgment and stops there.
+After replay, the verifier checks the type, mode, owner, group and
+size in the recovered ext4 directory and verifies both seed files.
+It never opens the special inode for data.
+
+```bash
+GLIDENFS_STORAGE_VM=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" special
+```
 
 ```bash
 MINIO=/absolute/path/to/minio cargo run -p glidenfs-verify -- recovery /absolute/path/to/glidenfs /absolute/path/to/glidefs
@@ -89,6 +176,107 @@ A [fresh Linux guest](replay.sh) mounts a writable copy and immediately unmounts
 
 The verdict under `target/verification/` records the binary hashes and each cut. Its per-case directories preserve the exact RPC exchange, decoded events and fields, guest logs and a manifest with the storage evidence path. The storage directory contains daemon logs, the raw image, journal replay and filesystem check logs, directory listing, recovered files and hashes. A storage mismatch or a separate daemon error fails the command. A setup or timeout failure yields no claim about recovery. The evidence covers these five live acknowledgements and this specific failure sequence. It does not exercise client reconnect, lease reclaim, verifier changes after NFS reboot, complete node failure or object-only failover.
 
+### Dedicated cache disk for acknowledgement cuts
+
+Set `GLIDENFS_STORAGE_VM=1` for a separate KVM storage guest instead
+of a cache directory on the host filesystem. This also applies to
+`after-load`, `after-mount` and the [SQLite recovery cases](../README.md#competing-batches-and-storage-death).
+Use the same binaries as the [mounted test](#mounted-restart-and-clean-reopen).
+The guest always uses the holder API. If an adapter is required, build
+and export it before the run. Do not combine this option with the
+separate `minio remount` controller.
+
+```bash
+export GLIDENFS_STORAGE_VM=1 TMPDIR=/dev/shm
+cargo build --locked --release -p glidenfs-verify
+v=target/release/glidenfs-verify
+"$v" recovery "$CANDIDATE" "$GLIDEFS"
+"$v" recovery "$CANDIDATE" "$GLIDEFS" pre-drained
+```
+
+The [storage VM](storage-vm.sh) uses a new preallocated 512 MiB
+ext4 disk per trial with QEMU host caching disabled. The driver
+waits for both image transfer disconnect drains. A later explicit
+drain after seeding the mounted filesystem is specific to
+`pre-drained`. The controller checks a live NBD connection before
+arming the cut and kills the entire storage VM on the crash command.
+It requires exit 137, rejects a disconnect or drain during the armed
+interval and signals death to the Rust driver before saving a copy
+of the cache disk.
+
+The new storage guest checks the original disk identity, an unclean
+ext4 filesystem and the V2 WAL header. It reads the restored NBD image
+once. `second/read.img` is a hard link to `replay/read.img` for the
+offline journal test. The pre-restart disk copy and the readback
+each have their own digest. After verifying the offline contents,
+the test checks drain, shutdown, clean cache unmount, read-only fsck
+and multipart cleanup. It reclaims preallocated zeroes on the closed
+disk and checks its digest again. Keep failed runs for diagnosis.
+Allow additional disk space for the saved images.
+
+These cuts keep MinIO alive and permit publication while the workload
+runs. They cannot distinguish data in local cache from data already
+published. Use the [separate object inventory test](#losing-both-vms-with-the-cache-disk-intact)
+for that distinction.
+
+## Signed server comparison on persistent storage
+
+Use the [private Kerberos realm](../kerberos.md) and the
+[storage VM setup](#dedicated-cache-disk-for-acknowledgement-cuts).
+Set absolute paths for `GLIDEFS`, `MINIO` and, if required,
+`MINIO_TEST_ADAPTER`. The Linux image also needs
+[rpc.svcgssd](https://man7.org/linux/man-pages/man8/rpc.svcgssd.8.html)
+and the Debian x86-64 libnfsidmap nsswitch plugin. Run as a regular
+user with KVM access. Each pair gets fresh storage for each side.
+The driver copies the candidate into the private run directory before
+starting Linux and records the digest of that copy in `verdict`.
+
+```bash
+cargo build --locked --release --workspace --all-features
+export TMPDIR=/dev/shm GLIDENFS_STORAGE_VM=1
+v=$PWD/target/release/glidenfs-verify
+bin=$PWD/target/release/glidenfs
+for mode in signed-single-low signed-shared signed-single; do
+    bash verify/kerberos.sh "$v" recovery "$bin" "$GLIDEFS" "$mode" || exit 1
+done
+```
+
+| Profile | Sessions | Total cycles/s | Cycles per session |
+| --- | ---: | ---: | ---: |
+| signed-single-low | 1 | 8 | 120 |
+| signed-shared | 16 | 64 | 60 |
+| signed-single | 1 | 64 | 960 |
+
+Each trial uses the [signed six-RPC cycle](../README.md#signed-multiplexing)
+with a 15-second schedule on one file. Sessions write distinct 64 KiB
+regions. Both servers get two vCPUs, 512 MiB, a local ext4 disk for
+recovery state, the same QEMU network forwarding and a 90-second lease.
+Linux uses four nfsd threads and
+[sec=krb5i](https://man7.org/linux/man-pages/man5/exports.5.html).
+The unsigned control requires an RPC authentication refusal or an
+explicit NFS4ERR_WRONGSEC in the path to the export. Linux squashes
+allowed identities to UID 1000. GlideNFS requires the test realm's
+Alice principal and runs as UID 1000. This matches the exercised
+identity and protection, leaving policy equivalence open.
+
+The driver drains the mounted seed before session setup. It checks the
+final page generation at every offset and unused extents independently.
+Only after readback, client destruction and metrics collection does it
+kill the storage VM. It checks that the NFS guest process is still
+running when storage death is confirmed. The server guest receives no
+sync request after the load. Replay and comparison use the same retained-cache checks as
+the other cuts. A failure before the cut proves nothing about recovery.
+
+Compare `measurements` in both trial directories, including the scheduled
+count, dispatch and completion counts, late cycles and returned write
+stability. Inspect `manifest` for the VM and client CPU ticks, clock
+rate and process memory. The VM numbers include the guest kernel,
+network and block device emulation. The storage guest is separate.
+The accounting interval includes setup, warmup, teardown and metrics.
+VmHWM covers the process lifetime through sampling. The storage verdict
+requires the expected bytes, directory and successful operations.
+Throughput and p99 still need separate qualification on dedicated hosts.
+
 ## Shared-volume recovery
 
 Use the same prerequisites and storage configuration as for the immediate
@@ -101,6 +289,8 @@ cargo build --locked --release -p glidenfs-verify
 v=target/release/glidenfs-verify
 "$v" recovery "$CANDIDATE" "$GLIDEFS" after-load
 "$v" recovery "$CANDIDATE" "$GLIDEFS" after-mount
+GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" group-commit
+GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" first-commit
 ```
 
 **After load** uses 16 independent NFS sessions on one file. Each has
@@ -114,6 +304,56 @@ image must match it exactly. This mode saves `measurements` instead of
 per-RPC captures. Check actual stability counts there. One client's
 COMMIT could flush another's data. This test supplements the immediate
 single-request cuts.
+
+**Group commit** opens the same file from 16 independent client IDs
+and sessions. Each writes its own 4 KiB block at the beginning of a
+separate 64 KiB extent. All 16 WRITE replies must say UNSTABLE and
+agree on the verifier. The driver then releases all 16 workers to issue
+whole-file COMMIT. Every reply must succeed with the same verifier.
+The driver orders storage death while retaining the connections. No
+subsequent data operations, CLOSE, client teardown or guest sync occur
+before the cut. The recovered 1 MiB file must match every changed block
+and every untouched byte. Each writer's RPC capture is saved after
+storage death. The gate synchronizes the clients. It cannot force the
+server to process two requests concurrently.
+
+**First commit** uses the same 16 writers. The first worker to
+validate a successful COMMIT and take the trigger requests storage
+death directly. One whole-file COMMIT covers all 16 completed writes.
+Later replies cannot cancel that obligation. The manifest records
+the trigger writer, nanoseconds between the first validated success
+and sending the crash command, and how many successes were observed by
+then. Other workers can race the trigger. This interval ends at the
+controller pipe write. Actual storage death can be later. A failed
+later COMMIT or trace still fails the comparison. The driver retains
+the captures and checks the recovered image independently.
+
+For a second check on a successful run, keep its disposable store and
+run the following with the artifact directory printed by the driver.
+
+```sh
+python3 -B verify/commit_capture.py "$artifacts"/candidate-*
+```
+
+This decoder checks the setup RPC pairings, then parses the final WRITE
+and COMMIT requests and replies in each capture. It requires 16 distinct
+sessions, one filehandle and one verifier. It reconstructs the full image
+from the validated stripes and zero gaps, compares it to the recovered
+bytes and checks both digests in the manifest. A missing or failed
+COMMIT will fail this additional check even if the image is intact.
+
+Set `GLIDENFS_TRACE_COMMIT=1` with `group-commit`, `first-commit` or `after-load` to
+count ext4 sync calls in each NFS guest. The test uses tracefs events
+`ext4_sync_file_enter` and `ext4_sync_file_exit`. It reads trace memory
+only after the storage cut. Inspect the `EXT4_SYNC` line in each
+`vm/stderr` for the data file's device, inode and counts. The run
+requires a complete trace buffer, matching nonzero counts and zero
+sync errors. A call may complete without issuing physical I/O. These
+counts include warmup in `after-load` and the signed load profiles.
+`EXT4_TIME` pairs entry and exit by task ID on the guest monotonic clock.
+The total sums individual call durations, which can overlap. The
+percentiles are for file syncs, not whole COMMIT requests. The parser
+rejects missing pairs, overruns and dropped events. Keep timing trials separate.
 
 **After mount** uses two fresh Linux client kernels with forced
 revalidation. It runs the first nine [mounted steps](../README.md)
@@ -160,6 +400,50 @@ The two-rotation failure shows why the simple same-cache success above is insuff
 ## NFS observations on that storage build
 
 For candidate SHA-256 `c4a98accc5b919cbb1fd590d492a0062cf9fc6617dc7772513ee8bb66c9480d2`, the pre-drained profile passed all three acknowledgements against both servers. In a default-profile run, the candidate CREATE case returned an image with zero primary superblock magic. Its logs showed a second flush interrupted at sequence 526 and recovery skipping 14 blocks with rotation sequence 513. The raw diagnostic above reproduces loss independently of the NFS server. The NFS case alone cannot establish the exact cause. Both FILE_SYNC cases recovered the expected bytes but reported Foyer flusher errors after shutdown. Both COMMIT cases passed. These observations are specific to the recorded binaries and schedule.
+
+## Rechecking the GlideFS ownership change
+
+Use clean source trees at `0a9a63aa` (v0.10.2) and
+[`962e820d`](https://github.com/beyondoss/glidefs/pull/367).
+Keep the control and patched binaries in separate files. Set
+`GLIDEFS_SRC` to the absolute path to the patched tree. Build the
+control with the same Cargo profile and toolchain.
+
+```bash
+(
+    set -eu
+    cd "${GLIDEFS_SRC:?set GLIDEFS_SRC to the tested checkout}"
+    test "$(git rev-parse HEAD)" = 962e820d932d45009349c17c1f865dc0631508ac
+    test -z "$(git status --porcelain)"
+    git rev-parse HEAD
+    git diff --binary | sha256sum
+    export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+    cargo test --offline --locked -j 1 -p glidefs-kernels --test detach_handoff --test wal_lock
+    cargo test --offline --locked -j 1 -p glidefs --features test-utils --lib -- \
+        purge resize handoff::predecessor:: block::write_cache::tests::test_wal_lockfile \
+        test_set_handoff_phase fresh_open wal_ownership block::wal::tests --test-threads=2
+    cargo build --locked --offline -j 1 --bin glidefs
+    source scripts/verus-version.env
+    export PATH="${VERUS_HOME:-$HOME/.cache/verus}/verus-$VERUS_VERSION/verus-x86-linux:$PATH"
+    export CARGO_TARGET_DIR="$PWD/target/purge-verus"
+    cd kernels
+    cargo verus focus -- --verify-module detach_handoff --verify-module wal_lock
+)
+mkdir -p target/backend
+install -m 500 "${CARGO_TARGET_DIR:-$GLIDEFS_SRC/target}/debug/glidefs" target/backend/wal-claim
+sha256sum target/backend/wal-claim
+```
+
+Add `--features mut_wal_live_pid` after `focus` to check that a false
+cold refusal breaks the proof. With `--features mut_c2_purge_keeps_strand`
+the proof that purge preserves outstanding holders must fail.
+Kernel file locks and guest reboots still require independent runtime tests.
+
+Use the same fresh bucket, adapter and VM settings for both binaries.
+For the patched daemon set `GLIDEFS=$PWD/target/backend/wal-claim`
+after the baseline setup below. Repeat the [competing writer test](../README.md#competing-batches-and-storage-death)
+with and without PID reuse, always with `GLIDENFS_STORAGE_VM=1`. Do not
+mix the two daemon versions on a live volume.
 
 ## Repeating with GlideFS revision 457387d7
 

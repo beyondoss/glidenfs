@@ -8,7 +8,10 @@ if [[ $EUID == 0 || $# -gt 2 || ! ${1:-}:$mode =~ ^(file:clean|minio:(clean|cras
     exit 2
 fi
 backend=$1
+storage_vm=${GLIDENFS_STORAGE_VM:-0}
+[[ $storage_vm == 0 || ( $storage_vm == 1 && $mode == nfs* ) ]] || exit 2
 if [[ $mode == remount ]]; then
+    storage_vm=1
     candidate=$(realpath -e "${CANDIDATE:?Set CANDIDATE to the development server}")
     probe=$(realpath -e "${PROBE:-target/debug/mount-probe}")
 fi
@@ -70,6 +73,33 @@ if [[ $backend == minio ]]; then
     endpoint=http://127.0.0.1:$port
     token=$(openssl rand -hex 24)
 fi
+start_adapter() {
+    if [[ -n ${adapter:-} && -z ${adapter_pid:-} ]]; then
+        echo 'TEST ONLY: serialized conditional DELETE adapter'
+        adapter_log=adapter
+        local guest=
+        if [[ $storage_vm == 1 ]]; then
+            adapter_log=$phase.adapter
+            guest=remount
+        fi
+        sha256sum "$adapter" | tee "$adapter_log.sha256"
+        "${clean[@]}" FIXTURE_SECRET="$token" FIXTURE_GUEST="$guest" FIXTURE_CLOSE="${GLIDENFS_FRESH_HTTP:-0}" \
+            "${sandbox[@]}" --ro-bind "$adapter" /adapter \
+            --info-fd 3 -- /adapter "$port" 3>"$adapter_log.pid" >"$adapter_log.addr" 2>"$adapter_log.log" &
+        adapter_pid=$!
+        for _ in {1..100}; do
+            kill -0 "$adapter_pid"
+            if [[ -s $adapter_log.addr ]]; then
+                endpoint=$(<"$adapter_log.addr")
+                [[ $endpoint =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || exit 1
+                return
+            fi
+            sleep 0.1
+        done
+        echo 'Adapter startup timed out' >&2
+        return 1
+    fi
+}
 start_minio() {
     "${clean[@]}" MINIO_BROWSER=off MINIO_UPDATE=off MINIO_CALLHOME_ENABLE=off \
         MINIO_ROOT_USER=fixture MINIO_ROOT_PASSWORD="$token" "${sandbox[@]}" \
@@ -83,24 +113,7 @@ start_minio() {
             store_pid=$(jq -er '."child-pid"' "$phase.minio.pid")
             if ss -H -lntp "src 127.0.0.1 sport = :$port" | grep -q "pid=$store_pid," &&
                 curl -q --noproxy '*' -fs --max-time 1 "http://127.0.0.1:$port/minio/health/cluster" -o /dev/null; then
-                if [[ -n ${adapter:-} && -z ${adapter_pid:-} ]]; then
-                    echo 'TEST ONLY: serialized conditional DELETE adapter'
-                    sha256sum "$adapter" | tee adapter.sha256
-                    "${clean[@]}" FIXTURE_SECRET="$token" FIXTURE_GUEST="$mode" "${sandbox[@]}" --ro-bind "$adapter" /adapter \
-                        -- /adapter "$port" >adapter.addr 2>adapter.log &
-                    adapter_pid=$!
-                    for _ in {1..100}; do
-                        kill -0 "$adapter_pid"
-                        if [[ -s adapter.addr ]]; then
-                            endpoint=$(<adapter.addr)
-                            [[ $endpoint =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || exit 1
-                            return
-                        fi
-                        sleep 0.1
-                    done
-                    echo 'Adapter startup timed out' >&2
-                    return 1
-                fi
+                start_adapter
                 return
             fi
         fi
@@ -122,7 +135,7 @@ adapter_control() {
     [[ $(curl "${opts[@]}" --fail "$url" <<<"user = \"fixture:$token\"") == test ]]
     [[ $(curl "${opts[@]}" -X DELETE -H "If-Match: $etag" -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") == 204 ]]
     [[ $(curl "${opts[@]}" -o /dev/null -w '%{http_code}' "$url" <<<"user = \"fixture:$token\"") == 404 ]]
-    echo 'Adapter control passed' >adapter.control
+    echo 'Adapter control passed' >"$adapter_log.control"
 }
 start_glide() {
     if [[ $phase == first && -n ${adapter_pid:-} ]]; then adapter_control; fi
@@ -195,6 +208,33 @@ EOF
     echo 'GlideFS startup timed out' >&2
     return 1
 }
+check_ext4() {
+    local image=$1 written ahead
+    local -x LC_ALL=C TZ=UTC0
+    timeout 10 debugfs -R stats "$image" >superblock.log
+    grep -q '^Filesystem magic number:  *0xEF53' superblock.log
+    grep -q '^Filesystem state:  *clean$' superblock.log
+    if grep -Eq 'needs_recovery|orphan_present' superblock.log; then return 1; fi
+    # A guest RTC can round into the next second at unmount. Wait only
+    # for that small skew before the first read-only check. A larger
+    # difference fails, and every e2fsck diagnostic still fails below.
+    written=$(date -d "$(sed -n 's/^Last write time: *//p' superblock.log)" +%s)
+    ahead=$((written - $(date +%s)))
+    if ((ahead > 0)); then
+        echo "Guest filesystem timestamp ahead by ${ahead}s" >&2
+        ((ahead <= 2)) || return 1
+        sleep "$ahead"
+    fi
+    timeout 30 e2fsck -fn "$image" >fsck.log 2>&1
+    # Free-space discrepancies can still yield a zero exit code.
+    awk -v label="$image:" '
+        /^e2fsck [0-9]/ { next }
+        /^Pass [1-5]: Checking / { pass[$2]=1; next }
+        $1==label && $2~/^[0-9]+\/[0-9]+$/ && $3=="files" && $NF=="blocks" { summary++; next }
+        { print >"/dev/stderr"; bad=1 }
+        END { exit (bad || length(pass)!=5 || summary!=1) }
+    ' fsck.log
+}
 readback() {
     timeout 30 qemu-img convert -f raw -O raw "$volume" "$phase/read.img"
     sha256sum "$phase/read.img" | tee -a hashes
@@ -247,6 +287,10 @@ stop_glide() {
     fi
 }
 
+if [[ $storage_vm == 1 ]]; then
+    # shellcheck source=verify/linux/storage-vm.sh
+    source "$source_dir/storage-vm.sh"
+fi
 if [[ $mode == remount ]]; then
     # shellcheck source=verify/linux/persistent-remount.sh
     source "$source_dir/persistent-remount.sh"

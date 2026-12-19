@@ -1,6 +1,21 @@
 //! Directory mutations. Take both directory locks in handle order for rename.
 use super::*;
 use crate::nfs::Budget;
+
+enum Create<'a> {
+    Directory,
+    Link(&'a [u8]),
+    Special(fs::FileType),
+}
+
+// Both startup scans need to list and traverse every directory as its owner.
+fn check_directory_mode(mode: u32) -> Result<()> {
+    if mode & 0o500 != 0o500 {
+        return Err(Status(13));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Attributes {
     pub mode: Option<u32>,
@@ -64,7 +79,7 @@ impl Files<'_> {
                 // a FIFO, device or socket.
                 Some(match node.kind {
                     fs::FileType::Directory => {
-                        self.volume.check_directory_mode(a.mode.ok_or(INVAL)?)?;
+                        check_directory_mode(a.mode.ok_or(INVAL)?)?;
                         node.directory()?
                     }
                     fs::FileType::RegularFile => reopen(&node, 1)?,
@@ -100,29 +115,44 @@ impl Files<'_> {
         budget: Budget,
     ) -> Result<()> {
         let target = match x.word()? {
-            2 => None,
-            5 => Some(x.opaque(4096)?),
-            _ => return Err(NOTSUPP),
+            2 => Create::Directory,
+            5 => Create::Link(x.opaque(4096)?),
+            6 => Create::Special(fs::FileType::Socket),
+            7 => Create::Special(fs::FileType::Fifo),
+            _ => return Err(Status(10007)), // NFS4ERR_BADTYPE, including devices
         };
         let name = component(x)?;
         let a = Attributes::parse(x)?;
         if a.size.is_some() {
             return Err(INVAL);
         }
-        let applied = if target.is_none() { a.bits } else { 0 };
+        let applied = if matches!(target, Create::Link(_)) {
+            0
+        } else {
+            a.bits
+        };
         budget.create(x, applied)?;
         let dir = self.node()?;
         let _guard = lock(&dir.namespace)?;
         let before = dir.change()?;
         let parent = dir.directory()?;
-        if let Some(target) = target {
-            self.volume
-                .publish(|| mutate_namespace([&dir], || fs::symlinkat(target, &dir.file, name)))?;
-        } else {
-            let mode = Mode::from_bits_truncate(a.mode.unwrap_or(0o700));
-            self.volume.check_directory_mode(mode.bits())?;
-            self.volume
-                .publish(|| mutate_namespace([&dir], || fs::mkdirat(&dir.file, name, mode)))?;
+        let slot = self.volume.reserve_slot()?;
+        let mode = Mode::from_bits_truncate(a.mode.unwrap_or(0o700));
+        self.volume.publish(&dir, name, || {
+            mutate_namespace([&dir], || {
+                match target {
+                    Create::Link(target) => fs::symlinkat(target, &dir.file, name)?,
+                    Create::Directory => {
+                        check_directory_mode(mode.bits())?;
+                        fs::mkdirat(&dir.file, name, mode)?;
+                    }
+                    Create::Special(kind) => fs::mknodat(&dir.file, name, kind, mode, 0)?,
+                }
+                Ok(())
+            })
+        })?;
+        let child = Volume::child_descriptor(&dir, name)?;
+        if matches!(target, Create::Directory) {
             let fd = fs::openat2(
                 &dir.file,
                 name,
@@ -132,9 +162,26 @@ impl Files<'_> {
             )?;
             fs::fchmod(&fd, mode)?;
             self.volume.writeback.sync(&File::from(fd))?;
+        } else if let Create::Special(kind) = target {
+            let stat = fs::fstat(&child)?;
+            if fs::FileType::from_raw_mode(stat.st_mode) != kind {
+                return Err(STALE);
+            }
+            if Mode::from_raw_mode(stat.st_mode) != mode {
+                // A restrictive umask can mask requested bits. Correct the
+                // pinned inode without opening a FIFO or socket for I/O.
+                let path = format!("/proc/self/fd/{}", child.as_raw_fd());
+                fs::chmodat(fs::CWD, path, mode, AtFlags::empty())?;
+                // O_PATH cannot be fsynced. The chmod can be in a later
+                // transaction than the directory entry.
+                self.volume.writeback.sync_filesystem(&parent)?;
+            }
         }
         self.volume.writeback.sync(&parent)?;
-        self.set(Handle::Real(self.volume.open_child(&dir, name)?));
+        self.set(Handle::Real(
+            self.volume
+                .pin(child, cache::Source::Created(&dir, name, slot))?,
+        ));
         change_info(out, before, dir.change()?);
         attrs::bitmap(out, applied)
     }
@@ -191,9 +238,17 @@ impl Files<'_> {
             mutate_namespace([&source, &dest, &moved, target], || {
                 let rename = || fs::renameat(&source.file, old, &dest.file, new);
                 match &replaced {
-                    Some(victim) => victim.remove_link(self.volume, |_| rename()),
-                    None => rename(),
+                    Some(victim) => victim.remove_link(|_| rename())?,
+                    None => rename()?,
                 }
+                let mut handles = lock(&self.volume.handles)?;
+                if let Some(victim) = &replaced {
+                    handles.catalog.unlink(victim, &dest, new)?;
+                }
+                handles.catalog.unlink(&moved, &source, old)?;
+                handles
+                    .catalog
+                    .remember(&moved.id, moved.key.1, cache::Route::new(&dest.id, new))
             })?;
             drop(barrier);
             if let Some(node) = replaced {
@@ -220,8 +275,11 @@ impl Files<'_> {
         let before = dir.change()?;
         let path = format!("/proc/self/fd/{}", file.file.as_raw_fd());
         let parent = dir.directory()?;
-        mutate_namespace([&dir, &file], || {
-            fs::linkat(fs::CWD, path, &dir.file, name, AtFlags::SYMLINK_FOLLOW)
+        self.volume.publish(&dir, name, || {
+            mutate_namespace([&dir, &file], || {
+                fs::linkat(fs::CWD, path, &dir.file, name, AtFlags::SYMLINK_FOLLOW)?;
+                self.volume.remember(&file, &dir, name)
+            })
         })?;
         self.volume.writeback.sync(&parent)?;
         change_info(out, before, dir.change()?);

@@ -11,10 +11,30 @@ cargo build --locked -p glidenfs-verify --bin mount-probe
 server=$PWD/target/release/glidenfs
 python3 -B verify/restart.py "$server"
 python3 -B verify/restart.py "$server" --namespace
+python3 -B verify/restart.py "$server" --deep
+TMPDIR=/dev/shm python3 -B verify/restart.py "$server" --deep --ephemeral
 python3 -B verify/restart.py "$server" --edges
+python3 -B verify/restart.py "$server" --isolation
 python3 -B verify/restart.py "$server" --expiry
+python3 -B verify/restart.py "$server" --enrollment
+python3 -B verify/restart.py "$server" --unstable
+python3 -B verify/unstable.py "$server" --probe target/debug/mount-probe
+python3 -B verify/unstable.py "$server" --probe target/debug/mount-probe --disconnect
 python3 -B verify/restart_mount.py "$server"
 ```
+
+The deep test gives the server 32 descriptors and a 128-level tree
+with a sibling at each level. It checks the leaf inode, kills the server
+and presents the saved handle before walking the tree again. Recovery
+must preserve the handle. Ephemeral mode must return STALE for it.
+After the second walk, eight client IDs on one connection each OPEN
+the leaf for read and write. They must receive distinct state IDs. The
+first client must get BAD_STATEID when reading with the second client's
+state. Every owner must still read the original bytes and CLOSE its
+own state. The driver checks the server's file descriptors through
+Linux procfs. It requires one shared read/write descriptor for that
+inode until the final CLOSE and none afterward. This exercises lifetime
+and isolation for compatible opens, with no concurrent I/O.
 
 For signed wire tests, use the [disposable Kerberos realm](kerberos.md)
 with the same release binary. Each server restart creates fresh GSS
@@ -22,10 +42,39 @@ contexts for both users and checks refusal on the other user's listener.
 
 ```sh
 bash verify/kerberos.sh /usr/bin/python3 -B verify/restart.py "$server" --krb5i
-for case in --edges --namespace --expiry; do
+for case in --edges --isolation --namespace --expiry --unstable; do
     bash verify/kerberos.sh /usr/bin/python3 -B verify/restart.py "$server" --krb5i "$case"
 done
 ```
+
+## Loss of uncommitted writes
+
+Both tests use a disposable local export. Killing only the NFS process
+leaves dirty pages in the host cache. While the process is dead, the test
+restores the last synced contents on the same inode and verifies the bytes.
+This models loss before COMMIT. It cannot demonstrate actual device failure.
+
+* The [wire client](restart.py) uses AUTH_SYS or krb5i. After reclaim it
+  checks that COMMIT reports a new verifier, resends the overwrite with
+  FILE_SYNC and verifies the bytes after a second restart.
+* The [mounted test](unstable.py) calls fsync once on a locked file.
+  A loopback relay waits for two successful 64 KiB UNSTABLE replies and
+  holds the first whole-file COMMIT. It keeps the Linux connection open
+  and forwards that request unchanged to the replacement server. The
+  server must reject the old session. The kernel must reclaim the open
+  and lock, retry COMMIT, receive a different verifier, resend both
+  ranges and commit them with that verifier. The test checks the RPC
+  sequence, the kernel trace, the original inode and every byte before
+  unlocking. It uses AUTH_SYS and the fixture kernel's single-fragment
+  RPC records.
+* With `--disconnect`, the relay discards the first COMMIT and closes
+  the connection instead. It waits up to 125 seconds for a new guest
+  connection. The kernel trace must show TCP_CLOSE_WAIT and a new
+  established connection before BADSESSION. The same write, verifier,
+  lock and byte checks apply. Allow time for the QEMU forwarding path
+  to propagate the disconnect.
+
+## Independent wire client
 
 [The wire client](restart.py) launches one server with two exports.
 It holds a real OPEN and byte-range lock, verifies that another client
@@ -41,13 +90,101 @@ expectations, including fileid equal to the backing inode on real files.
 * `--namespace` moves a directory after recovery indexing and before
   resolving descendant handles. It checks LOOKUPP, hard links, a
   symlink and a FIFO.
-* `--edges` tests refusal of premature opens and reads, unknown owners,
-  changed verifiers, attempts after global completion and a second
-  crash while grace is still active.
+* `--edges` tests premature opens and reads, unknown owners, changed
+  verifiers, clients with no prior OPEN, attempts after global completion
+  and a second crash during grace. A staging failure during a client's
+  first OPEN must leave the previous contents intact on truncate and
+  the new name absent on create. Restart must refuse that reclaim.
+* `--upgrade-from "$previous"` starts a trusted V1 executable, kills
+  it with a live lock, then starts the specified V2 server. It checks
+  that the holder recovers and the second client is recorded as a
+  participant. Add `--krb5i` inside the realm for the signed variant.
+* `--enrollment` times global completion, first OPEN and another OPEN
+  from each of 64 new clients on the same export. It records elapsed
+  nanoseconds on the caller, excluding setup and the initial lookup.
+  Use alternating executable order to compare changes. This sequential
+  loopback diagnostic measures registration cost only.
+* `--isolation` uses identical client owner names, verifiers and lock
+  ranges on two exports. After a crash, one export must resume writes
+  while the other waits in grace. Two workers then attempt first OPEN
+  together while only the first export has a blocked staging path. Its
+  holder must receive IO on WRITE. The second export must install a lock
+  and persist a write. After another crash, the verifier checks both
+  files directly before restart. Only the successful newcomer may reclaim.
+  A start barrier aligns the workers but cannot force a kernel schedule.
 * `--expiry` waits 92 seconds, lets another client acquire the file,
   then kills the server again. Only the successor may reclaim.
-* `--ephemeral` omits recovery for the negative control. A failure is
-  expected. `--identity-only` skips reclamation and cannot qualify it.
+* `--ephemeral` omits recovery. The restart checks expect a failure in
+  this mode. `--identity-only` skips reclamation and cannot qualify it.
+
+## Recovery state exploration
+
+Run the [Stateright model](../crates/glidenfs/src/volume/grace/tests/stateright.rs)
+with scratch space for disposable snapshots. Run the separate proof with
+Verus `0.2026.11.02.8bf68ee` on PATH and its Rust 1.99.1 toolchain.
+The ordinary build uses the workspace Rust pin. Keep the two target
+directories separate.
+
+```sh
+TMPDIR=/dev/shm cargo test --locked -p glidenfs --lib two_restarts -- --ignored --nocapture
+RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR="$PWD/target/verus" \
+    cargo verus verify --locked -p glidenfs-kernels
+```
+
+The server calls [completion and admit](../crates/kernels/src/grace.rs)
+under the recovery book lock. Verus checks their decisions for all
+combinations of record, completion, grace and request inputs. The caller
+is responsible for finding the right incarnation, holding the lock,
+observing live state and publishing the change durably.
+
+Stateright explores both client orders. Each starts absent, enrolled
+without state, after a failed first installation, or eligible. Between
+boots each stays silent, completes recovery, retires or changes verifier.
+Expiry can happen before, between or after those events, or the second
+restart can intervene. The test checks 2,048 distinct terminal histories
+including all 576 in the previous check. Each history drives the actual
+admission, completion, withdrawal, snapshot and reload paths on a fresh
+directory. Expected grace and reclaim rights come from client actions.
+
+The test substitutes success or failure at the installation callback
+and explicitly advances the deadline. It checks serial orderings across
+committed snapshots. It does not check thread interleavings inside an
+operation, partial lock reclaims or interrupted disk writes. Run the
+real client and crash tests separately.
+
+## Descriptor churn
+
+```sh
+TMPDIR=/dev/shm python3 -B verify/restart.py "$server" --churn --ephemeral
+python3 -B verify/restart.py "$server" --churn
+```
+
+Both commands require success within a single server lifetime. The first
+uses temporary storage and the second uses recovery-enabled ext4 under
+`target/`. The driver sets a soft limit of 4,096 file descriptors before
+launching the server. The hard limit must allow this. It samples the
+server's descriptor count via Linux procfs every 512 files. The reported
+peak covers those samples only.
+
+Pass one saves 32,768 distinct handles through LOOKUP. Pass two presents
+each saved handle through PUTFH and checks its fileid against the inode
+recorded before startup. During both passes another client must see the
+original byte-range lock and the second export must return its own bytes.
+
+Before each pass ends, the driver checks that the server released the
+descriptors for a moved directory, a subdirectory and a file whose only
+remaining name is a hard link. It checks their old handles, LOOKUPP, the
+file's bytes and the change attributes through GETATTR and READDIR. The
+old name now refers to a different file. A separate rename victim must
+return STALE. The original lock state must still allow FILE_SYNC, and
+each export must reject the other's handle. No lease expiry is needed.
+In recovery mode the fixture then kills the server with the lock held,
+reclaims OPEN and LOCK and checks that a second client stays excluded
+until LOCKU. It checks the moved alias, overwritten victim, neighbor,
+three saved walk handles, FILE_SYNC data and changed write verifier
+against the restarted server.
+
+## Mounted restart
 
 [The mounted test](restart_mount.py) keeps two independent Linux guests
 mounted. It requires an update through the original locked descriptor,
@@ -93,6 +230,44 @@ the run if GlideFS exits unsuccessfully or reports a storage error,
 even after both client unmounts. For a separate storage guest and
 independent readback, use the [disk-backed test](linux/persistent.md#mounted-restart-and-clean-reopen).
 
+## Losing the NFS server VM
+
+```sh
+python3 -B verify/restart_mount.py "$server" --glidefs "$GLIDEFS" --direct --crash-vm
+```
+
+This variant requires QEMU stream socket reconnection and dumpe2fs.
+Client A locks a file and client B checks exclusion. The controller
+records the original boot ID, filesystem UUID, inode and a digest of
+the key and client snapshot. A overwrites the file through the held
+descriptor and calls fsync. On success the controller kills the NFS
+QEMU process and checks exit 137. No sync or unmount is requested in
+the server guest before that cut.
+
+The replacement boots the same kernel and initrd against the same NBD
+export. Before mounting, it checks the ext4 needs_recovery flag. Before
+starting GlideNFS it verifies the synchronized bytes, changed boot ID
+and unchanged UUID and recovery artifacts. The flag establishes an
+unclean mount. It does not identify which transactions needed replay.
+Both client kernels stay up, reconnect and complete the same held-write,
+exclusion and handoff checks as in the clean remount test.
+
+GlideFS survives the cut and may drain on NBD disconnect. Use the
+[persistent variant](linux/persistent.md#mounted-restart-and-clean-reopen)
+to check publication after clean storage shutdown.
+
+## Losing both guests
+
+The [double crash test](linux/persistent.md#losing-both-vms-with-the-cache-disk-intact)
+keeps both Linux clients mounted. A extends the file beyond EOF, then
+syncs it. The replacement must see the original prefix and appended
+marker on ext4 before it starts GlideNFS. After reclaim, A updates
+the prefix through the held descriptor and B appends under the lock
+after handoff. Each checks the combined file. Linux may resend an
+entire page on a later write. Final bytes alone cannot prove what
+survived the cut. The early check and the independent cache extraction
+with `GLIDENFS_LOCAL_REPLAY=1` avoid relying on those later writes.
+
 ## Server contract
 
 The optional `--recovery` flag precedes all other server arguments.
@@ -101,11 +276,18 @@ For each trusted private ROOT directory the launcher provisions
 owned by the server UID and mode 0600. The server manages
 `.glidenfs-clients` and its staging file next to the export. Keep the
 entire directory together. A missing snapshot authorizes no reclaims.
-An invalid snapshot prevents startup. Never reuse a key for a clone,
+An invalid snapshot prevents startup. The server reads `GNFSCL01`
+records as eligible and writes `GNFSCL02` on the next update. Each
+32-byte owner and verifier record now carries one additional byte
+indicating participation (0) or reclaim eligibility (1). Older builds
+cannot load the new format. Never reuse a key for a clone,
 rollback or replacement. Fence competing writers before activation.
 The advisory lock on the export directory provides only local exclusion.
 Do not alternate between ephemeral and recovery servers on the same data.
 
-Mounted tests use trusted AUTH_SYS clients. See [architecture](../ARCHITECTURE.md#restart-on-ext4)
+Mounted tests default to trusted AUTH_SYS clients. The
+[signed variants](kerberos.md#two-mounted-clients-across-a-restart)
+share one temporary Kerberos machine grant across two Linux kernels.
+See [architecture](../ARCHITECTURE.md#restart-on-ext4)
 for admission limits and the assumption of honest reclaim requests.
 See [measured outcomes](results.md) for build-specific evidence.

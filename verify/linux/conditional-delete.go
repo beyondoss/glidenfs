@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -12,9 +13,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,12 +35,27 @@ func main() {
 		log.Fatal("missing synthetic fixture identity")
 	}
 	proxy := httputil.NewSingleHostReverseProxy(origin)
-	proxy.Transport = &http.Transport{ResponseHeaderTimeout: 30 * time.Second}
+	transport := &http.Transport{ResponseHeaderTimeout: 30 * time.Second}
+	proxy.Transport = transport
 	addr, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
 	}
 	guest := os.Getenv("FIXTURE_GUEST") == "remount"
+	if guest {
+		// Isolate each test request to MinIO. Guest-side HTTP reuse remains
+		// independent, as do all conditional checks and response statuses.
+		transport.DisableKeepAlives = true
+		proxy.ModifyResponse = func(r *http.Response) error {
+			if r.StatusCode >= 500 {
+				log.Printf("upstream failure HTTP %d", r.StatusCode)
+			}
+			if r.Request.Method == http.MethodPut {
+				log.Printf("PUT upstream HTTP %d", r.StatusCode)
+			}
+			return nil
+		}
+	}
 	var serial sync.Mutex
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// QEMU forwards only this synthetic S3 endpoint. Keep Host intact for SigV4.
@@ -46,9 +64,15 @@ func main() {
 			w.WriteHeader(400)
 			return
 		}
+		if guest && r.Method == http.MethodPut {
+			log.Print("PUT arrived")
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			serial.Lock()
 			defer serial.Unlock()
+			if guest {
+				log.Printf("mutation %s", r.Method)
+			}
 		}
 		if r.Method == http.MethodDelete && len(r.Header.Values("If-Match")) != 0 {
 			match := r.Header.Get("If-Match")
@@ -90,5 +114,32 @@ func main() {
 	})
 	fmt.Println("http://" + addr.Addr().String())
 	srv := http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, WriteTimeout: 45 * time.Second}
-	log.Fatal(srv.Serve(addr))
+	if guest {
+		// The guestfwd relay can delay EOF. Let the client retire an idle
+		// socket first. The storage guest itself lives at most eight minutes.
+		srv.IdleTimeout = 9 * time.Minute
+	}
+	if guest && os.Getenv("FIXTURE_CLOSE") == "1" {
+		log.Print("Diagnostic: guest HTTP keep-alive disabled")
+		srv.SetKeepAlivesEnabled(false)
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(addr) }()
+	select {
+	case err := <-done:
+		log.Fatal(err)
+	case <-ctx.Done():
+	}
+	stop, release := context.WithTimeout(context.Background(), 10*time.Second)
+	defer release()
+	if err := srv.Shutdown(stop); err != nil {
+		log.Fatal(err)
+	}
+	if err := <-done; err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+	transport.CloseIdleConnections()
+	log.Print("adapter stopped")
 }

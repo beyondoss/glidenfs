@@ -240,14 +240,21 @@ impl Registry {
         if flags & !7 != 0 {
             return Err(INVAL);
         }
-        if fore.request < 256 || fore.response < 256 || fore.slots == 0 || fore.ops == 0 {
+        // Even a solo CB_SEQUENCE with AUTH_NONE needs 40 + 16 + 40
+        // request bytes and 24 + 12 + 40 reply bytes (RPC, compound, op).
+        // Check here so an unusable offer participates in CREATE_SESSION replay.
+        if fore.request < 256
+            || fore.response < 256
+            || fore.slots == 0
+            || fore.ops == 0
+            || back.request < 96
+            || back.response < 76
+            || back.ops == 0
+        {
             return Err(Status(10005));
         }
         let c = self.clients.get(&client).ok_or(STALE_CLIENT)?;
         let old = self.by_owner(&c.owner, true).filter(|id| *id != client);
-        if self.sessions.len() >= 256 && !self.sessions.values().any(|s| Some(s.client) == old) {
-            return Err(NO_SPACE);
-        }
         let id = random()?;
         if self.sessions.contains_key(&id) {
             return Err(DELAY);
@@ -255,6 +262,7 @@ impl Registry {
         let reclaim = Arc::clone(&c.complete);
         let paths = Arc::clone(&c.paths);
         let mut refund = 0;
+        let mut live = self.sessions.len();
         if let Some(old) = old {
             // The table mutex blocks new find() calls. If an admitted RPC
             // still owns an old session, leave its state intact and delay
@@ -267,15 +275,18 @@ impl Registry {
                     return Err(DELAY);
                 }
                 refund += session.charge.bytes();
+                live -= 1;
             }
         }
         // §18.36.3–4. Only the forechannel grant is adjustable. A failed
         // grant leaves the previous confirmed incarnation and cache intact.
         fore.ops = fore.ops.min(16);
-        let bytes = self.space.plan(&mut fore, refund).inspect_err(|_| {
+        let bytes = self.space.plan(&mut fore, refund, live).inspect_err(|_| {
             // Preserve this CREATE_SESSION result for replay. A later
             // create can spend space actually returned by another session.
-            self.request_slots();
+            if live < self.space.sessions {
+                self.request_slots();
+            }
         })?;
         if !c.confirmed {
             volume.confirm(client, &c.owner, c.verifier, old)?;

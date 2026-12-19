@@ -11,6 +11,22 @@ mod plan;
 pub(crate) use plan::validate_load;
 use plan::{EXTENT, Plan};
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Auth {
+    Sys,
+    #[cfg(feature = "krb5i")]
+    Krb5i,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Traffic {
+    pub volumes: usize,
+    pub rate: u32,
+    pub cycles: u32,
+    pub hot: u32,
+    pub auth: Auth,
+}
+
 struct Ready {
     client: u64,
     session: Id,
@@ -27,6 +43,7 @@ struct Sample {
 #[derive(Default)]
 struct Outcome {
     samples: Vec<Sample>,
+    stages: [metrics::Stage; 6],
     data: Vec<u8>,
     failure: Option<String>,
 }
@@ -45,16 +62,27 @@ fn page(index: usize, generation: u32) -> [u8; BLOCK] {
     block
 }
 
-fn cycle(trace: &mut Trace<'_>, dir: &[u8], file: &Open, p: Plan, generation: u32) -> Result<u32> {
+fn cycle(
+    trace: &mut Trace<'_>,
+    dir: &[u8],
+    file: &Open,
+    p: Plan,
+    generation: u32,
+    stages: &mut [metrics::Stage; 6],
+) -> Result<u32> {
     let offset = p.base + ((generation as usize * 11) % (EXTENT / BLOCK)) * BLOCK;
-    trace.lookup(dir, None)?;
-    trace.lookup(dir, Some(generation))?;
-    trace.read(file, offset, BLOCK, None)?;
-    let bytes = page(p.index, generation);
-    let committed = trace.write_payload(file, offset, 1, &bytes)?;
-    trace.update(offset, &bytes)?;
-    trace.commit(file)?;
-    trace.read(file, p.base, EXTENT, None)?;
+    let [hit, miss, small, write, commit, large] = stages;
+    hit.measure(|| trace.lookup(dir, None))?;
+    miss.measure(|| trace.lookup(dir, Some(generation)))?;
+    small.measure(|| trace.read(file, offset, BLOCK, None))?;
+    let committed = write.measure(|| {
+        let bytes = page(p.index, generation);
+        let level = trace.write_payload(file, offset, 1, &bytes)?;
+        trace.update(offset, &bytes)?;
+        Ok(level)
+    })?;
+    commit.measure(|| trace.commit(file))?;
+    large.measure(|| trace.read(file, p.base, EXTENT, None))?;
     Ok(committed)
 }
 
@@ -62,14 +90,20 @@ fn worker(
     mut stream: TcpStream,
     p: Plan,
     nonce: u64,
+    auth: Auth,
     ready: mpsc::Sender<(Plan, Ready)>,
 ) -> Result<Outcome> {
     let mut sink = std::io::sink();
-    let mut trace = Trace::new(
-        Channel::Live {
+    let channel = match auth {
+        Auth::Sys => Channel::Live {
             stream: &mut stream,
             capture: &mut sink,
         },
+        #[cfg(feature = "krb5i")]
+        Auth::Krb5i => Channel::Signed(Box::new(integrity::Client::connect(&mut stream)?)),
+    };
+    let mut trace = Trace::new(
+        channel,
         nonce.wrapping_add(p.index as u64),
         format!("ld{:03}", p.index),
     );
@@ -88,7 +122,7 @@ fn worker(
     // Validate the zero seed before a full warmup cycle, including a unique
     // write and readback. No measured call begins until all sessions are ready.
     trace.read(&file, p.base, EXTENT, None)?;
-    cycle(&mut trace, &dir, &file, p, 0)?;
+    cycle(&mut trace, &dir, &file, p, 0, &mut Default::default())?;
     let mut outcome = Outcome {
         samples: Vec::with_capacity(p.cycles as usize),
         ..Outcome::default()
@@ -118,7 +152,7 @@ fn worker(
             return Ok(outcome);
         }
         let sent = epoch.elapsed();
-        let committed = cycle(&mut trace, &dir, &file, p, i + 1);
+        let committed = cycle(&mut trace, &dir, &file, p, i + 1, &mut outcome.stages);
         let finished = epoch.elapsed();
         outcome.failure = committed.as_ref().err().cloned();
         outcome.samples.push(Sample {
@@ -137,6 +171,7 @@ fn worker(
     outcome.failure = trace
         .close(&file, false)
         .and_then(|()| trace.destroy(client))
+        .and_then(|()| trace.channel.finish())
         .err();
     outcome.data = trace
         .report
@@ -149,15 +184,20 @@ fn worker(
 
 pub(crate) fn load(
     streams: Vec<TcpStream>,
-    volumes: usize,
     nonce: u64,
-    rate: u32,
-    cycles: u32,
-    hot: u32,
+    traffic: Traffic,
     log: &mut dyn Write,
 ) -> Result<Vec<Vec<u8>>> {
+    let Traffic {
+        volumes,
+        rate,
+        cycles,
+        hot,
+        auth,
+    } = traffic;
     let sessions = streams.len();
     validate_load(sessions, volumes, rate, cycles, hot)?;
+    let setup = Instant::now();
     let (ready, inbox) = mpsc::channel();
     let mut jobs = Vec::with_capacity(sessions);
     for (i, stream) in streams.into_iter().enumerate() {
@@ -165,7 +205,7 @@ pub(crate) fn load(
         let tx = ready.clone();
         let job = thread::Builder::new()
             .name(format!("session-{i}"))
-            .spawn(move || worker(stream, plan, nonce, tx));
+            .spawn(move || worker(stream, plan, nonce, auth, tx));
         jobs.push((plan, job));
     }
     drop(ready);
@@ -179,6 +219,7 @@ pub(crate) fn load(
         && connected.iter().all(|(p, c)| {
             clients.insert((p.volume, c.client)) && ids.insert((p.volume, c.session))
         });
+    let setup_time = setup.elapsed();
     if started {
         let epoch = Instant::now() + Duration::from_millis(100);
         for (_, c) in &connected {
@@ -200,6 +241,7 @@ pub(crate) fn load(
             }),
         ));
     }
+    writeln!(log, "session_setup_ns={}", setup_time.as_nanos()).map_err(|e| e.to_string())?;
     metrics::report(log, &connected, &outcomes, volumes, rate, hot, started)
         .map_err(|e| e.to_string())?;
     ensure(
@@ -244,19 +286,77 @@ fn check_load_image(image: &[u8]) -> Result<()> {
 pub(crate) fn shared_image(
     streams: Vec<TcpStream>,
     nonce: u64,
+    traffic: Traffic,
     log: &mut dyn Write,
 ) -> Result<Vec<u8>> {
-    ensure(streams.len() == 16, "expected sixteen owners")?;
-    let [image]: [Vec<u8>; 1] = load(streams, 1, nonce, 64, 8, 1, log)?
+    let sessions = streams.len();
+    let Traffic { auth, cycles, .. } = traffic;
+    match auth {
+        Auth::Sys => ensure(
+            sessions == 16 && cycles == 8,
+            "unexpected shared image schedule",
+        )?,
+        #[cfg(feature = "krb5i")]
+        Auth::Krb5i => ensure(matches!(sessions, 1 | 16), "unexpected signed owner count")?,
+    }
+    let [image]: [Vec<u8>; 1] = load(streams, nonce, traffic, log)?
         .try_into()
         .map_err(|_| "expected one shared volume")?;
-    check_load_image(&image)?;
+    match auth {
+        Auth::Sys => check_load_image(&image)?,
+        #[cfg(feature = "krb5i")]
+        Auth::Krb5i => check_signed_image(&image, sessions, cycles)?,
+    }
     Ok(image)
+}
+
+#[cfg(feature = "krb5i")]
+fn check_signed_image(image: &[u8], sessions: usize, cycles: u32) -> Result<()> {
+    ensure(
+        image.len() == FILE && cycles >= 16,
+        "incomplete signed image",
+    )?;
+    for (owner, extent) in image.chunks_exact(EXTENT).enumerate() {
+        if owner >= sessions {
+            ensure(extent.iter().all(|b| *b == 0), "unused extent was changed")?;
+            continue;
+        }
+        for (index, block) in extent.chunks_exact(BLOCK).enumerate() {
+            // 3 is the inverse of the 11-page stride modulo 16.
+            let generation = cycles - (cycles + 16 - (size(index)? * 3 % 16)) % 16;
+            ensure(block == page(owner, generation), "wrong final signed page")?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "krb5i")]
+    #[test]
+    fn signed_image_checks_all_pages_and_unused_extents() -> Result<()> {
+        for (owners, cycles) in [(1, 120), (1, 960), (16, 60)] {
+            let mut image = vec![0; FILE];
+            for (index, extent) in image.chunks_exact_mut(EXTENT).take(owners).enumerate() {
+                for generation in 0..=cycles {
+                    let offset = (generation * 11 % 16) * BLOCK;
+                    extent
+                        .get_mut(offset..offset + BLOCK)
+                        .ok_or("invalid test offset")?
+                        .copy_from_slice(&page(index, size(generation)?));
+                }
+            }
+            check_signed_image(&image, owners, size(cycles)?)?;
+            for offset in [0, BLOCK * 11, FILE - 1] {
+                let mut wrong = image.clone();
+                *wrong.get_mut(offset).ok_or("bad page")? ^= 1;
+                assert!(check_signed_image(&wrong, owners, size(cycles)?).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn page_identity_covers_session_and_generation() {

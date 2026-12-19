@@ -77,15 +77,26 @@ for name in alice bob nfs/localhost; do
     kadmin.local addprinc -randkey "$name@$realm" >/dev/null
     kadmin.local ktadd -k "$dir/${name%%/*}.keytab" -norandkey "$name@$realm" >/dev/null
 done
-if [[ $1 == --mount ]]; then
-    [[ $# == 2 && -x $2 ]] || exit 2
+if [[ $1 == --mount || $1 == --restart-mount || $1 == --persistent-restart ]]; then
+    case $1 in
+        --mount) [[ $# == 2 && -x $2 ]] || exit 2 ;;
+        --restart-mount) [[ $# == 3 && -x $2 && -x $3 ]] || exit 2 ;;
+        --persistent-restart) [[ $# == 1 && -x ${CANDIDATE:-} ]] || exit 2 ;;
+    esac
     for name in server client-a; do
         principal=nfs/$name.glidenfs.test@$realm
         kadmin.local addprinc -randkey "$principal" >/dev/null
         kadmin.local ktadd -k "$dir/$name.keytab" -norandkey "$principal" >/dev/null
     done
     export GLIDENFS_KDC_PORT=$port GLIDENFS_GUEST_REALM=$dir
-    set -- /usr/bin/python3 "$(dirname "$0")/krb5i.py" --mount "$2"
+    if [[ $1 == --persistent-restart ]]; then
+        export GLIDENFS_SIGNED_RESTART=1
+        set -- env -u LD_LIBRARY_PATH bash "$(dirname "$0")/linux/persistent.sh" minio remount
+    elif [[ $1 == --restart-mount ]]; then
+        set -- /usr/bin/python3 -B "$(dirname "$0")/restart_mount.py" "$2" --krb5i --probe "$3"
+    else
+        set -- /usr/bin/python3 -B "$(dirname "$0")/krb5i.py" --mount "$2"
+    fi
 fi
 krb5kdc -n >"$dir/kdc.log" 2>&1 &
 kdc_pid=$!

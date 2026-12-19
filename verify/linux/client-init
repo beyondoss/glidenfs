@@ -35,15 +35,24 @@ echo 'root:x:0:0:root:/:/bin/sh' >/etc/passwd
 echo 'root:x:0:' >/etc/group
 echo 'tcp tpi_cots_ord v inet tcp - -' >/etc/netconfig
 printf "tcp 6 TCP\nudp 17 UDP\n" >/etc/protocols
+security=sys
 if [ -x /bin/rpc.gssd ]; then
+    # Both restart guests share the machine grant. The NFS owner prefix
+    # above remains different in each kernel.
     hostname client-a.glidenfs.test
-    cat >/etc/hosts <<'EOF'
+    kdc=10.0.2.101
+    if [ -f /direct ]; then
+        ip addr add 10.0.3.15/24 dev eth1
+        ip link set eth1 up
+        kdc=10.0.3.101
+    fi
+    cat >/etc/hosts <<EOF
 127.0.0.1 localhost
-10.0.2.100 server.glidenfs.test
-10.0.2.15 client-a.glidenfs.test
+$server_ip server.glidenfs.test
+$client_ip client-a.glidenfs.test
 EOF
     echo 'hosts: files' >/etc/nsswitch.conf
-    cat >/etc/krb5.conf <<'EOF'
+    cat >/etc/krb5.conf <<EOF
 [libdefaults]
     default_realm = GLIDENFS.TEST
     dns_lookup_kdc = false
@@ -53,7 +62,7 @@ EOF
     udp_preference_limit = 1
 [realms]
     GLIDENFS.TEST = {
-        kdc = 10.0.2.101:88
+        kdc = $kdc:88
     }
 [domain_realm]
     .glidenfs.test = GLIDENFS.TEST
@@ -84,21 +93,8 @@ EOF
     daemon=$!
     sleep 1
     kill -0 "$daemon"
-    mount.nfs -n -o vers=4.1,proto=tcp,hard,sec=krb5i,local_lock=none,port=2049,retry=0,nodev,nosuid,noexec server.glidenfs.test:/v000 /mnt
-    line=$(grep '^server.glidenfs.test:/v000 /mnt nfs4 ' /proc/mounts)
-    echo "$line"
-    for option in vers=4.1 proto=tcp hard sec=krb5i local_lock=none; do
-        case "${line% 0 0}," in *",$option,"*) ;; *) exit 1 ;; esac
-    done
-    test "$(cat /mnt/input)" = 'hello from the server'
-    echo 'hello from Linux' >/mnt/output
-    sync -d /mnt/output
-    umount /mnt
-    kill "$daemon" "$proxy"
-    echo PROBE_OK
-    trap - EXIT
-    poweroff -f
-    exit 0
+    security=krb5i
+    server_ip=server.glidenfs.test
 fi
 profile=$(cat /cache-profile)
 case "$profile" in
@@ -109,14 +105,17 @@ case "$profile" in
     *) exit 1 ;;
 esac
 if [ -f /timeo ]; then extra="$extra,timeo=$(cat /timeo)"; fi
-mount.nfs -n -o vers=4.1,proto=tcp,hard,sec=sys,local_lock=none,port=2049,retry=0,nodev,nosuid,noexec"$extra" "$server_ip:/v000" /mnt
+mount.nfs -n -o vers=4.1,proto=tcp,hard,sec="$security",local_lock=none,port=2049,retry=0,nodev,nosuid,noexec"$extra" "$server_ip:/v000" /mnt
 line=$(grep -F "$server_ip:/v000 /mnt nfs4 " /proc/mounts)
 case "$line" in "$server_ip:/v000 /mnt nfs4 "*) ;; *) exit 1 ;; esac
 echo "$name $line"
+if [ "$security" = krb5i ]; then
+    echo "$name nfs4_unique_id=$(cat /sys/module/nfs/parameters/nfs4_unique_id)"
+fi
 if [ -f /timeo ]; then
     case "$line" in *",timeo=$(cat /timeo),"*) ;; *) exit 1 ;; esac
 fi
-for option in vers=4.1 proto=tcp hard sec=sys local_lock=none; do
+for option in vers=4.1 proto=tcp hard "sec=$security" local_lock=none; do
     case "${line% 0 0}," in *",$option,"*) ;; *) exit 1 ;; esac
 done
 case ",$line," in
@@ -142,13 +141,20 @@ if [ -f /trace-restart ]; then
     done
     echo 1 >/tmp/tracing/tracing_on
 fi
-probe /mnt >/dev/ttyS0
+if [ "$security" = krb5i ] && [ ! -x /bin/probe ]; then
+    test "$(cat /mnt/input)" = 'hello from the server'
+    echo 'hello from Linux' >/mnt/output
+    sync -d /mnt/output
+else
+    probe /mnt >/dev/ttyS0
+fi
 if [ -f /trace-restart ]; then
     echo 0 >/tmp/tracing/tracing_on
     cat /tmp/tracing/trace
     umount /tmp/tracing
 fi
 umount /mnt
+if [ "$security" = krb5i ]; then kill "$daemon" "$proxy"; fi
 echo PROBE_OK
 trap - EXIT
 poweroff -f

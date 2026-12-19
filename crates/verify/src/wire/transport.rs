@@ -59,6 +59,8 @@ pub(super) fn send_call(stream: &mut TcpStream, req: &[u8]) -> Result<()> {
 }
 
 pub(super) enum Channel<'a> {
+    #[cfg(feature = "krb5i")]
+    Signed(Box<super::integrity::Client<'a>>),
     Live {
         stream: &'a mut TcpStream,
         capture: &'a mut dyn Write,
@@ -78,12 +80,14 @@ impl Channel<'_> {
                 let bytes = read_frame(*capture)?;
                 Ok(pending.insert(bytes))
             }
-            Self::Live { .. } => Err("missing live request parameters".into()),
+            _ => Err("missing live request parameters".into()),
         }
     }
 
     pub(super) fn send(&mut self, req: &[u8]) -> Result<Vec<u8>> {
         match self {
+            #[cfg(feature = "krb5i")]
+            Self::Signed(_) => Err("raw RPC unavailable on signed channel".into()),
             Self::Live { stream, capture } => {
                 write_frame(*capture, req, 0)?;
                 send_call(stream, req)?;
@@ -107,6 +111,8 @@ impl Channel<'_> {
 
     pub(super) fn finish(self) -> Result<()> {
         match self {
+            #[cfg(feature = "krb5i")]
+            Self::Signed(mut client) => client.destroy(),
             Self::Live { capture, .. } => capture.flush().map_err(io),
             Self::Replay { capture, pending } => ensure(
                 pending.is_none() && capture.read(&mut [0]).map_err(io)? == 0,

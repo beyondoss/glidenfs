@@ -8,15 +8,19 @@ pub(crate) mod backchannel;
 #[cfg(test)]
 pub(crate) mod capacity;
 mod conformance;
+#[cfg(feature = "krb5i")]
+pub(crate) mod integrity;
 mod load;
 #[cfg(test)]
 pub(crate) mod pagination;
 mod recovery;
 mod rename;
-pub(crate) use conformance::conformance;
-pub(crate) use load::{load, shared_image, validate_load};
-pub(crate) use recovery::{Cut, acknowledge};
+pub(crate) use conformance::{Peer, conformance, lock_retirement};
+pub(crate) use load::{Auth, Traffic, load, shared_image, validate_load};
+pub(crate) use recovery::{Cut, acknowledge, group_commit};
 mod transport;
+#[cfg(test)]
+pub(crate) mod utf8;
 mod xdr;
 
 use std::collections::HashSet;
@@ -155,7 +159,8 @@ fn compound(count: u32) -> Result<Call> {
     let mut call = Call::default();
     call.words(&[0, 0, 2, 100003, 4, 1, 1, 28, 0]);
     call.opaque(b"bench")?;
-    call.words(&[1000, 1000, 0, 0, 0, 0, 1, count]);
+    call.words(&[1000, 1000, 0, 0, 0]);
+    call.words(&[0, 1, count]);
     Ok(call)
 }
 
@@ -269,6 +274,27 @@ impl<'a> Trace<'a> {
             ("AUTH_NONE", 0),
             ("verifier length", 0),
             ("RPC success", 0),
+        ] {
+            res.expect(field, value)?;
+        }
+        self.compound_result(
+            res,
+            req,
+            status,
+            completed,
+            (req.args.0.len(), reply.len() + 4),
+        )
+    }
+
+    fn compound_result<'r>(
+        &mut self,
+        mut res: Xdr<'r>,
+        req: &Request,
+        status: u32,
+        completed: u32,
+        (request_len, reply_len): (usize, usize),
+    ) -> Result<&'r [u8]> {
+        for (field, value) in [
             ("COMPOUND status", status),
             ("empty tag", 0),
             ("returned operations", completed),
@@ -299,9 +325,9 @@ impl<'a> Trace<'a> {
                 flags & !0x201 == 0,
                 "SEQUENCE flags beyond callback unavailability",
             )?;
-            let len = size(reply.len() + 4)?;
+            let len = size(reply_len)?;
             ensure(
-                size(req.args.0.len())? <= self.limits.request
+                size(request_len)? <= self.limits.request
                     && len <= self.limits.response
                     && (!cached || len <= self.limits.cached),
                 "negotiated channel size exceeded",
@@ -311,6 +337,18 @@ impl<'a> Trace<'a> {
     }
 
     fn rpc(&mut self, mut req: Request) -> Result<Vec<u8>> {
+        #[cfg(feature = "krb5i")]
+        if let Channel::Signed(client) = &mut self.channel {
+            let result = client.compound(&req.args)?;
+            let body = self.compound_result(
+                Xdr(&result.body),
+                &req,
+                if req.miss { NOENT } else { 0 },
+                req.count - u32::from(req.miss),
+                result.wire_lengths,
+            )?;
+            return Ok(body.to_vec());
+        }
         let reply = self.exchange(&mut req, false)?;
         let payload = self.envelope(&reply, &req)?;
         if self.measuring {
@@ -345,6 +383,11 @@ impl<'a> Trace<'a> {
     }
 
     fn identify(&mut self) -> Result<(u64, u32, String)> {
+        let (client, first, owner, _) = self.identify_with_flags()?;
+        Ok((client, first, owner))
+    }
+
+    fn identify_with_flags(&mut self) -> Result<(u64, u32, String, u32)> {
         let owner = format!("bench-{}-0", self.report.nonce);
         let mut req = Request::new("EXCHANGE_ID", 1)?;
         req.args.words(&[42]);
@@ -352,7 +395,12 @@ impl<'a> Trace<'a> {
         req.args.opaque(owner.as_bytes())?;
         req.args.words(&[0, 0, 0]);
         let reply = self.rpc(req)?;
-        let mut res = Xdr(&reply);
+        let (client, first, flags) = self.identity_reply(&reply)?;
+        Ok((client, first, owner, flags))
+    }
+
+    fn identity_reply(&mut self, reply: &[u8]) -> Result<(u64, u32, u32)> {
+        let mut res = Xdr(reply);
         res.op(42)?;
         let client = res.quad()?;
         let first = res.word()?;
@@ -384,7 +432,7 @@ impl<'a> Trace<'a> {
             self.observe("exchange.name_length", "absent");
         }
         res.end()?;
-        Ok((client, first, owner))
+        Ok((client, first, flags))
     }
 
     fn setup_with_cache(&mut self, offer: u32) -> Result<(u64, String, Vec<u8>)> {

@@ -10,8 +10,9 @@ aliases. Only a trusted launcher should supply these paths.
 
 The [direct remount test](verify/restart.md#live-glidefs-remount)
 allows two fixed addresses on a private guest network. This requires
-the guest marker, a single AUTH_SYS export and restart mode. Both
-clients are trusted and share the same OS identity.
+the guest marker, a single export and restart mode. In the signed
+variant, the two addresses must also present the granted Kerberos
+principal. Both clients are trusted and share the same OS identity.
 
 A connection inherits its listener's export before the first RPC. Sessions,
 slot caches, file handles, opens and locks belong to that export. A client
@@ -23,6 +24,28 @@ both volumes. The fixture maps every request to the server's OS identity.
 AUTH_SYS, source addresses and port numbers alone are insufficient for
 production access control. Production needs a trusted client-to-export grant,
 revocation and containment. A process compromise could affect every export.
+
+### What ACCESS reports
+
+[ACCESS](crates/glidenfs/src/volume/access.rs) reports supported rights
+separately from those available to the server's effective OS identity.
+It asks the kernel about the pinned inode through the server's own
+`/proc/self/fd` entry. This keeps permission checks on the same object
+after a rename. A new request checks permissions again. A protocol retry
+can receive its original cached response.
+
+Read and execute checks are independent. Directory updates require
+write and search. The append-only flag excludes modification and deletion.
+The synthetic root grants read and lookup. Special device, socket and
+FIFO handles grant no data access. ACCESS is advisory. Filesystem
+operations still depend on OS checks and the rights of existing opens.
+
+This is the single-identity model in both authentication modes. It
+does not map distinct users to OS credentials. Execute-only files need
+separate work to satisfy the [NFS read rules](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.1.3).
+The kernel's effective-access check can also deny execute on a
+`noexec` mount. These cases and append-only inodes still need live
+comparisons before claiming parity.
 
 ### Kerberos integrity experiment
 
@@ -52,6 +75,24 @@ context cleanup. The last call's lease renewal can finish after that
 acknowledgment. Transient NFS state expires on the ordinary lease schedule.
 Revocation cannot retract previously transmitted bytes or invalidate
 client caches. The server keeps the listener until shutdown.
+
+Every controlled listener writes a terminal revocation marker in
+the private export directory, even when open and lock recovery is
+disabled. One worker per revoked export at most
+syncs the file and directory while calls drain. Both must succeed
+before acknowledgment. A failure leaves the live grant closed and
+returns `REVOKE_FAILED`. Losing the controller stops admission before
+waiting for outstanding syncs. Hung storage can still delay process exit.
+
+At startup, the server locks each volume before checking the marker.
+Even a malformed marker disables that listener. It closes incoming
+connections without creating any RPC workers or loading client state.
+All authentication modes check the marker. The launcher must preserve
+the private directory and prevent concurrent writers, rollback,
+alternate paths to the data and downgrade to an unaware binary.
+The [restart witnesses](verify/kerberos.md#revocation-across-restart)
+cover process loss and storage VM death with the cache disk intact.
+They leave loss of that disk unproven.
 
 Only the integrity service is implemented. The launcher, its inherited
 pipe, the kernel, MIT GSS and server process are trusted. Traffic contents
@@ -185,9 +226,29 @@ storage owner's responsibility.
 
 ## Files and locks
 
+CREATE supports directories, symlinks, FIFOs and unbound Unix socket
+inodes. Block and character device creation is disabled. For FIFOs and
+sockets the server checks the new inode through its pinned `O_PATH`
+descriptor. If umask removed requested permission bits, the server
+corrects them via that descriptor's procfs entry. It syncs the filesystem
+after such a correction because the metadata descriptor cannot be
+fsynced. This can stall unrelated work on the same filesystem. Use
+separate filesystems when measuring containment between volumes.
+The ordinary creation path syncs the parent directory.
+
 The server operates on a mounted filesystem. A separate owner provisions
-GlideFS and mounts ext4 once for all clients of a volume. File handles
-reference pinned descriptors. READDIR without a requested filehandle and
+GlideFS and mounts ext4 once for all clients of a volume. A filehandle
+identifies an object independently of its resident descriptor. Both
+modes require native file handles and birth times and check the root
+before reporting READY. Both walk the whole tree once at startup to
+record all names, including hard links. The walk retains ancestor
+identities and pending child names, checks parent identities on ascent
+and uses a constant number of open directories regardless of depth.
+An unreadable directory, a link outside the export or a tree exceeding
+the name budget prevents startup. Until traversal can run independently
+of the fixture identity, both modes reject directory CREATE and SETATTR
+that would remove owner read or search permission. This limits POSIX
+compatibility. READDIR without a requested filehandle and
 SECINFO use transient descriptors for name inspection. Component lookup uses Linux openat2 beneath a
 directory descriptor with mount traversal disabled. The server opens regular
 files through its own live descriptors in /proc/self/fd. Directory changes
@@ -216,7 +277,10 @@ the previous value. Metadata and generation are sampled together. Multi-inode
 changes lock generations in handle order after namespace and state locks.
 The same object appears at most once in that lock set. READDIR uses this
 generation for known children even when filehandles were not requested.
-Unpinned entries use the initial ctime seed. The counters are volatile.
+The [handle cache](crates/glidenfs/src/volume/cache.rs) saves the
+generation before evicting an idle object. A cold READDIR rechecks the
+generation across stat. Entries never issued use the initial ctime
+seed. Counters remain volatile across restarts.
 
 OPEN stages a new file with Linux O_TMPFILE. On exclusive creation, a
 private extended attribute stores the verifier and applied attribute mask
@@ -253,9 +317,22 @@ A descriptor opened only at COMMIT can miss a prior failure that another
 description has already reported. A duplicated descriptor shares its error
 cursor. Before the first nonempty UNSTABLE write, [writeback](crates/glidenfs/src/volume/writeback.rs)
 opens one independent descriptor on the pinned inode. It survives hard links,
-renames, CLOSE and lease expiry. Writes and syncs on that inode serialize.
-COMMIT flushes the entire file, including metadata. Stable requests get
-FILE_SYNC. A positive short write reports its actual byte count.
+renames, CLOSE and lease expiry. COMMIT takes that descriptor and flushes
+the entire file, including metadata. Subsequent UNSTABLE writes may
+proceed during the flush using a second independent descriptor. The
+first COMMIT cannot clear the second descriptor. Both count against
+the same permit budgets. Another COMMIT, a stable write or a destructive
+metadata change waits for the first sync and checks its outcome before
+proceeding. A COMMIT that observed a pending batch can share a
+successful flush that took that batch while it waited. A per-inode
+counter advances on each such take under the pending lock. Comparing
+it only after acquiring the sync lock and checking for errors keeps a
+later write with its own batch. If the flush had already started, an
+observer may share it only if the inode generation still matches the
+start of the flush and no newer batch exists at observation time.
+The observer waits for the sync lock, checks the export and reopens
+the file to confirm access. Stable requests get FILE_SYNC.
+A positive short write reports its actual byte count.
 
 A process can retain 1,024 such descriptors, at most 128 per export.
 If a permit or separate descriptor is unavailable, the writer flushes
@@ -284,32 +361,47 @@ It never passes client handles to the kernel for reopening. Separate
 domains give the pseudoroot and EXCHANGE_ID owner their stable IDs.
 The write verifier and transient client and session IDs are fresh.
 
-At startup, walk the tree under exclusive control. Retain one parent
-ID, byte name and inode per distinct object. Cold PUTFH descends from
-the nearest pinned ancestor. It rechecks each child ID before publication
-and serializes with directory mutations. Renaming a directory pins it,
-so descendants remain reachable through the moved ancestor. Lookup of an
-already pinned ID requires no walk. The index costs a full scan at startup.
-It allows at most 131,072 child objects per export and divides a budget
+At recovery startup, walk the tree under exclusive control. Retain all
+parent IDs and byte names per object. The ordinary fixture learns names
+on demand with a per-boot key. Both modes update the catalog on LINK,
+RENAME and REMOVE while holding the relevant directory locks. Reserve
+name capacity before publication. A failed sync after publication still
+leaves the name charged. Cold PUTFH descends from the nearest resident
+ancestor, rechecking each edge under the directory lock and each child
+identity before use. A changed route can restart descent up to three
+times. LOOKUPP verifies the observed parent against the resident table
+or a trusted descent. The catalog allows at most 131,072 names including
+hard links per export and divides a budget
 of 1,048,576 across the invocation. Changing the export count can change
 admission. Directories must remain readable and searchable by the fixture
 owner. The service still reports volatile handles.
 
 The [grace logic](crates/glidenfs/src/volume/grace.rs) follows
 [RFC 8881 §8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4).
-Before a first normal OPEN can grant state, the export records the client
-owner digest and verifier in a [snapshot](crates/glidenfs/src/volume/snapshot.rs).
+Global RECLAIM_COMPLETE records the client owner digest and verifier
+as a participant in a [snapshot](crates/glidenfs/src/volume/snapshot.rs).
+The first ordinary OPEN reserves eligibility before it can truncate
+an existing file or publish a new name. If installation fails, the
+server restores participant status before releasing the lock. A crash
+between persistence and installation can leave an eligible client
+with no corresponding OPEN. A new client that opens a file costs two snapshot
+updates. A participant alone cannot reclaim. The map holds 1,024 client
+incarnations, including prior clients still in grace. When full it
+delays new enrollment without displacing any prior client.
 The authentication mode, principal, service and root bind the snapshot
 to its intended export. Changes use file sync, atomic rename and directory
 sync. A failed update stops new grants. Confirmation of a replacement,
 expiry and client destruction withdraw old eligibility before state release.
 
-After restart, only listed client incarnations may reclaim. The server
+After restart, only eligible client incarnations may reclaim. The server
 trusts their description of previous opens and byte ranges and rechecks
 current permissions and conflicts. The grace mutex covers each reclaim
 through publication. Ordinary opens, lock requests, reads, writes and
 conflicting namespace changes wait for global RECLAIM_COMPLETE from all
-eligible clients or the 90-second deadline. Before ending grace at the
+prior participants or an initial 90-second deadline. Successful OPEN
+and LOCK reclaims leave at least one second for further requests,
+capped at 180 seconds after startup. New clients cannot extend grace
+by joining. Before ending grace at the
 deadline the server persists withdrawal of incomplete clients. Another
 crash during grace can still recover the previous set if competing
 access has not resumed. The snapshot records clients, not specific
@@ -317,16 +409,42 @@ grants. This assumption needs review before accepting untrusted clients.
 
 ## Limits of this implementation
 
+- An export can hold 4,096 lock owners and 65,536 ranges, with up to
+  4,096 ranges per lock state. Splitting a range on partial LOCKU can
+  require another entry. If that would exceed either range limit,
+  the server preserves the old state and returns LOCK_RANGE. Check
+  client behavior under saturation before relying on partial unlocks.
 - Test fixtures use one effective identity. POSIX permission translation,
   delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
-- Live handles and open state each have a per-export limit of 16,384. Most
-  handles remain pinned for the export lifetime. Eviction of linked objects is missing. Open conflict checks scan the export's opens.
+- Each export budgets one quarter of the soft descriptor limit divided
+  by the number of exports, clamped to 4–1,024 resident children. A
+  separate pool of the same size holds OPEN data descriptors. After
+  a fresh permission check, owners of one inode with the same access
+  mode can share a descriptor. Each retains independent OPEN state.
+  In-flight I/O retains the slot after CLOSE or expiry. The OPEN state
+  limit is 65,536 divided by the export count, capped at 1,024 per export.
+  FIFO eviction skips
+  active references, detached nodes, entries without a known path and
+  outstanding unstable writes. Temporary exhaustion returns DELAY.
+  [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html#page-7) excludes
+  RESOURCE from v4.1. This budget alone cannot bound total descriptor
+  demand from sockets, writes and temporary opens.
+  At 256 exports and a 4,096 descriptor limit each export gets only
+  four resident children, four data descriptors, 256 OPEN records and
+  4,096 catalog names. The catalog allows 1,048,576 names divided by
+  the export count, capped at 131,072 per export. Aliases count separately.
+  Conflict checks scan the export's opens. See the [churn test](verify/restart.md#descriptor-churn).
 - Namespace changes can hold directory locks over I/O. Open upgrades and
   truncation, downgrade and create publication can hold the per-export
   open table lock during I/O. There is no cross-export
   table lock. Slow-storage and overload behavior need multi-client measurements.
-- Each export has at most 256 sessions with at most 16 slots each. The replay
+- Each export allows one session per 8 KiB of replay budget up to 2,048
+  sessions. The 256-export case allows 256 sessions per export. Grants
+  still require enough bytes to reserve complete slots. The first 64
+  sessions can obtain up to 16 slots each. Subsequent grants divide
+  remaining slots over available session positions with a minimum of
+  one if it fits. Existing grants are unchanged. The replay
   reservation covers retained payloads and slot state only. Allocator
   overhead, connection buffers, stacks, client records, CREATE_SESSION
   results and filesystem state still need separate resource budgets.

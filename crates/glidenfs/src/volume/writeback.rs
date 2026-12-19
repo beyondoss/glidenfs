@@ -35,7 +35,15 @@ impl Writeback {
     // fsync can consume an error just once. Never return a new success
     // under this export's write verifier after a failed durability barrier.
     pub(super) fn sync(&self, file: &File) -> Result<()> {
-        if let Err(err) = file.sync_all() {
+        self.finish_sync(file.sync_all())
+    }
+
+    pub(super) fn sync_filesystem(&self, parent: &File) -> Result<()> {
+        self.finish_sync(fs::syncfs(parent).map_err(Into::into))
+    }
+
+    fn finish_sync(&self, result: io::Result<()>) -> Result<()> {
+        if let Err(err) = result {
             if !self.failed.swap(true, Ordering::AcqRel) {
                 crate::server::report(format_args!(
                     "export writeback failed, recovery required: {err}"
@@ -91,10 +99,31 @@ impl Witness {
 }
 
 #[derive(Default)]
-pub(super) struct Pending(Option<Witness>);
+pub(super) struct Pending {
+    witness: Option<Witness>,
+    taken: u64,
+    flushing: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Target {
+    Waiting(u64),
+    InFlight,
+    Empty,
+}
+
+enum Commit {
+    Covered,
+    Empty,
+    Flush(Witness),
+}
+
 impl Pending {
+    pub(super) fn is_empty(&self) -> bool {
+        self.witness.is_none()
+    }
     fn drain(&mut self, export: &Writeback) -> Result<()> {
-        if let Some(witness) = self.0.take() {
+        if let Some(witness) = self.witness.take() {
             export.sync(&witness.file)?;
         }
         Ok(())
@@ -102,9 +131,76 @@ impl Pending {
 }
 
 impl Node {
-    // Lock order is namespace, anonymous, opens, writeback, generation. Release
-    // writeback before retire() takes the open table again.
+    // Never hold pending while waiting for sync. A new write always
+    // wins over an active flush. LINK and RENAME can also advance the
+    // inode generation while that flush is running.
+    fn commit_target(&self) -> Result<Target> {
+        let pending = lock(&self.pending)?;
+        if !pending.is_empty() {
+            return Ok(Target::Waiting(pending.taken));
+        }
+        if let Some(generation) = pending.flushing
+            && self.change()? == generation
+        {
+            return Ok(Target::InFlight);
+        }
+        Ok(Target::Empty)
+    }
+
+    // Lock order is namespace, anonymous, opens, sync, pending, generation.
+    // Hold sync from detach until the flush succeeds or fences the export.
+    // The next UNSTABLE write gets its own independent error cursor.
+    fn begin_commit(
+        &self,
+        export: &Writeback,
+        target: Target,
+    ) -> Result<(MutexGuard<'_, ()>, Commit)> {
+        let serial = lock(&self.sync)?;
+        let mut pending = lock(&self.pending)?;
+        export.ready()?;
+        let covered = match target {
+            Target::Waiting(seen) => seen != pending.taken,
+            Target::InFlight => true,
+            Target::Empty => false,
+        };
+        let batch = if covered {
+            // Another whole-file sync covered the writes we observed.
+            // Preserve the access check when no witness was available.
+            if pending.is_empty() || target == Target::InFlight {
+                reopen(self, 2)?;
+            }
+            Commit::Covered
+        } else if !pending.is_empty() {
+            pending.flushing = Some(self.change()?);
+            let witness = pending.witness.take().ok_or(IO)?;
+            // Equality after wrap can only cause an additional flush.
+            pending.taken = pending.taken.wrapping_add(1);
+            Commit::Flush(witness)
+        } else {
+            Commit::Empty
+        };
+        Ok((serial, batch))
+    }
+
+    fn sync_batch(&self, export: &Writeback, witness: Witness) -> Result<()> {
+        export.sync(&witness.file)?;
+        lock(&self.pending)?.flushing = None;
+        Ok(())
+    }
+
+    fn flush_commit(&self, export: &Writeback, target: Target) -> Result<()> {
+        let (_serial, batch) = self.begin_commit(export, target)?;
+        match batch {
+            Commit::Covered => export.ready(),
+            Commit::Empty => export.sync(&reopen(self, 2)?),
+            Commit::Flush(witness) => self.sync_batch(export, witness),
+        }
+    }
+
+    // Once pending is held, no new commit can take a batch. Release
+    // this barrier before retire() takes the open table again.
     pub(super) fn barrier(&self, export: &Writeback) -> Result<MutexGuard<'_, Pending>> {
+        let _serial = lock(&self.sync)?;
         let mut pending = lock(&self.pending)?;
         export.ready()?;
         pending.drain(export)?;
@@ -123,7 +219,7 @@ impl Volume {
         drop(handles);
         let mut failed = false;
         for node in nodes {
-            let pending = lock(&node.pending).map(|mut p| p.0.take());
+            let pending = lock(&node.pending).map(|mut p| p.witness.take());
             match pending {
                 Ok(Some(w)) => failed |= self.writeback.sync(&w.file).is_err(),
                 Ok(None) => {}
@@ -144,14 +240,8 @@ impl Files<'_> {
         x.take(12)?; // A whole-file flush covers every requested byte range.
         budget.check(x, 8)?;
         let node = self.node()?;
-        let mut pending = lock(&node.pending)?;
         let export = &self.volume.writeback;
-        export.ready()?;
-        if pending.0.is_some() {
-            pending.drain(export)?;
-        } else {
-            export.sync(&reopen(&node, 2)?)?;
-        }
+        node.flush_commit(export, node.commit_target()?)?;
         out.0.extend_from_slice(&self.volume.verifier);
         Ok(())
     }
@@ -167,45 +257,51 @@ impl Files<'_> {
         budget.check(x, 16)?;
         let node = self.node()?;
         let export = &self.volume.writeback;
-        let mut pending = lock(&node.pending)?;
         export.ready()?;
-
-        let mut committed = requested;
-        let count = if bytes.is_empty() {
-            0
-        } else {
-            // Reserve first. Publish the witness only if bytes were written.
-            let witness = if requested == 0 && pending.0.is_none() && !node.detached() {
-                Witness::open(&node, export)
+        let store = || -> Result<u32> {
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            let mut generation = lock(&node.generation)?;
+            let n = fd.write_at(bytes, offset)?;
+            if n == 0 {
+                return Err(IO);
+            }
+            *generation = generation.wrapping_add(1);
+            u32::try_from(n).map_err(|_| BAD_XDR)
+        };
+        let unstable = if requested == 0 {
+            let mut pending = lock(&node.pending)?;
+            export.ready()?;
+            if bytes.is_empty() || !pending.is_empty() {
+                Some(store()?)
+            } else if !node.detached()
+                && let Some(witness) = Witness::open(&node, export)
+            {
+                let n = store()?;
+                pending.witness = Some(witness);
+                Some(n)
             } else {
                 None
-            };
-            let n = {
-                let mut generation = lock(&node.generation)?;
-                let n = fd.write_at(bytes, offset)?;
-                if n == 0 {
-                    return Err(IO);
-                }
-                *generation = generation.wrapping_add(1);
-                n
-            };
-            if let Some(witness) = witness {
-                pending.0 = Some(witness);
             }
-            if pending.0.is_none() {
-                committed = 2;
-            }
-            n
+        } else {
+            None
         };
-        if committed != 0 {
-            // Return FILE_SYNC4 for either stable request. A prior witness
-            // can report an older error even if this writer is newly opened.
+        let (count, committed) = if let Some(n) = unstable {
+            (n, 0)
+        } else {
+            // A failed reservation falls back before any write. Recheck
+            // the export after waiting for earlier batches to complete.
+            let _serial = lock(&node.sync)?;
+            let mut pending = lock(&node.pending)?;
+            export.ready()?;
+            let n = store()?;
             export.sync(&fd)?;
             pending.drain(export)?;
-            committed = 2;
-        }
+            (n, 2)
+        };
         export.ready()?;
-        out.words(&[u32::try_from(count).map_err(|_| BAD_XDR)?, committed]);
+        out.words(&[count, committed]);
         out.0.extend_from_slice(&self.volume.verifier);
         Ok(())
     }

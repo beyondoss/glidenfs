@@ -21,8 +21,11 @@ use std::{
     },
 };
 
+mod access;
 mod attrs;
+mod cache;
 mod creation;
+mod data;
 mod grace;
 mod snapshot;
 use creation::Creation;
@@ -36,7 +39,7 @@ const BAD_STATE: Status = Status(10025);
 const NO_FH: Status = Status(10020);
 const NOTSUPP: Status = Status(10004);
 const INVAL: Status = Status(22);
-const RESOURCE: Status = Status(10018);
+const DELAY: Status = Status(10008);
 const NOENT: Status = Status(2);
 const STALE: Status = Status(70);
 const WRONG_TYPE: Status = Status(10083);
@@ -53,7 +56,7 @@ impl From<io::Error> for Status {
             Some(39) => Self(66),
             Some(36) => Self(63),
             Some(40) => Self(10029),
-            Some(24 | 23 | 12) => RESOURCE,
+            Some(24 | 23 | 12) => DELAY,
             _ => Self(5),
         }
     }
@@ -80,6 +83,7 @@ struct Node {
     detached: AtomicBool,
     // Special stateids have no OPEN protecting their access (RFC 8881 §9.1).
     anonymous: RwLock<()>,
+    sync: Mutex<()>,
     pending: Mutex<writeback::Pending>,
     id: Vec<u8>,
     file: File,
@@ -93,7 +97,6 @@ impl Node {
     // victim after a successful destructive syscall.
     fn remove_link(
         &self,
-        volume: &Volume,
         op: impl FnOnce(bool) -> rustix::io::Result<()>,
     ) -> rustix::io::Result<()> {
         let st = fs::fstat(&self.file)?;
@@ -101,7 +104,6 @@ impl Node {
         op(directory)?;
         if st.st_nlink == 1 || directory {
             self.detached.store(true, Ordering::Release);
-            volume.removed();
         }
         Ok(())
     }
@@ -130,7 +132,7 @@ impl Node {
 // Aliases must advance once. Never hold these locks across a durability wait.
 fn mutate_namespace<const N: usize>(
     mut nodes: [&Node; N],
-    op: impl FnOnce() -> rustix::io::Result<()>,
+    op: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut guards = Vec::with_capacity(N);
@@ -156,8 +158,12 @@ fn seed_change(m: &Metadata) -> u64 {
         .wrapping_mul(1_000_000_000)
         .wrapping_add(u64::try_from(m.ctime_nsec()).unwrap_or_default())
 }
-#[derive(Default)]
 struct Handles {
+    catalog: cache::Catalog,
+    limit: usize,
+    reservations: usize,
+    evicted: bool,
+    order: std::collections::VecDeque<Key>,
     objects: HashMap<Key, Arc<Node>>,
     by_id: HashMap<Vec<u8>, Arc<Node>>,
 }
@@ -168,6 +174,7 @@ impl Handles {
             .get(&node.key)
             .is_some_and(|current| Arc::ptr_eq(current, node))
         {
+            self.order.retain(|k| *k != node.key);
             self.objects.remove(&node.key);
             self.by_id.remove(&node.id);
         }
@@ -179,23 +186,32 @@ struct Open {
     owner: Vec<u8>,
     client: ClientId,
     node: Arc<Node>,
-    fd: Arc<File>,
+    fd: Arc<data::Descriptor>,
     access: u32,
     deny: u32,
 }
-struct IoFile<'a> {
-    file: Arc<File>,
-    _shares: Option<RwLockReadGuard<'a, ()>>,
+enum IoFile<'a> {
+    Open(Arc<data::Descriptor>),
+    Anonymous {
+        file: File,
+        _shares: RwLockReadGuard<'a, ()>,
+    },
 }
 impl std::ops::Deref for IoFile<'_> {
     type Target = File;
     fn deref(&self) -> &File {
-        &self.file
+        match self {
+            Self::Open(fd) => fd,
+            Self::Anonymous { file, .. } => file,
+        }
     }
 }
 pub(crate) struct Volume {
     root: Arc<Node>,
     recovery: Option<recovery::Index>,
+    identity_key: [u8; 32],
+    open_limit: usize,
+    data_slots: data::Slots,
     grace: Option<grace::Grace>,
     pseudo: Vec<u8>,
     handles: Mutex<Handles>,
@@ -204,11 +220,10 @@ pub(crate) struct Volume {
     verifier: [u8; 8],
     writeback: writeback::Writeback,
 }
-impl Volume {
-    pub fn new(path: &Path) -> io::Result<Self> {
-        Self::build(path, None)
-    }
-    fn build(path: &Path, exports: Option<usize>) -> io::Result<Self> {
+pub(crate) struct LockedRoot(File);
+
+impl LockedRoot {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -218,32 +233,64 @@ impl Volume {
                     .map_err(io::Error::other)?,
             )
             .open(path)?;
+        // Cooperative exclusion on this host only. The launcher must fence
+        // other writers before attaching persistent storage on another host.
+        fs::flock(&file, fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self(file))
+    }
+}
+
+impl Volume {
+    #[cfg(test)]
+    pub fn new(path: &Path) -> io::Result<Self> {
+        Self::build(path, 1, false)
+    }
+    #[cfg(test)]
+    fn build(path: &Path, exports: usize, persistent: bool) -> io::Result<Self> {
+        // Unit fixtures share a directory without serving it.
+        Self::from_root(File::open(path)?, path, exports, persistent)
+    }
+    fn from_root(file: File, path: &Path, exports: usize, persistent: bool) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let key = Key::from(&metadata);
-        let recovery = exports
-            .map(|n| recovery::Index::load(path, &file, &metadata, n))
-            .transpose()?;
-        let (root_id, pseudo) = match &recovery {
-            Some(index) => (index.root.to_vec(), index.pseudo.to_vec()),
-            None => (random::<8>()?.to_vec(), random::<16>()?.to_vec()),
+        if exports == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (recovery, catalog) = if persistent {
+            let (index, catalog) = recovery::Index::load(path, &file, &metadata, exports)?;
+            (Some(index), catalog)
+        } else {
+            (None, cache::Catalog::new(exports))
         };
+        let (root_id, pseudo, identity_key) = match &recovery {
+            Some(index) => (index.root.to_vec(), index.pseudo.to_vec(), index.key),
+            None => (random::<8>()?.to_vec(), random::<16>()?.to_vec(), random()?),
+        };
+        // Fail before READY if the filesystem cannot validate cold identities.
+        if !persistent {
+            recovery::object_id(&identity_key, &file, &metadata)?;
+        }
         let root = Arc::new(Node {
             key,
             kind: fs::FileType::Directory,
             detached: AtomicBool::new(false),
             anonymous: RwLock::default(),
+            sync: Mutex::default(),
             pending: Mutex::default(),
             id: root_id,
             file,
             namespace: Mutex::new(None),
             generation: Mutex::new(seed_change(&metadata)),
         });
-        let mut handles = Handles::default();
+        let mut handles = Handles::new(exports, catalog);
         handles.by_id.insert(root.id.clone(), root.clone());
         handles.objects.insert(key, root.clone());
         Ok(Self {
             root,
             recovery,
+            identity_key,
+            open_limit: data::state_limit(exports),
+            data_slots: data::Slots::new(handles.limit),
             grace: None,
             pseudo,
             handles: Mutex::new(handles),
@@ -270,50 +317,48 @@ impl Volume {
         }
         Ok(st)
     }
-    fn pin(&self, file: File) -> Result<Arc<Node>> {
-        self.pin_checked(file, None)
-    }
-    fn pin_checked(&self, file: File, expected: Option<&[u8]>) -> Result<Arc<Node>> {
+    fn pin(&self, file: File, source: cache::Source<'_>) -> Result<Arc<Node>> {
         let metadata = Self::metadata(&file)?;
         let key = Key::from(&metadata);
-        if let Some(node) = lock(&self.handles)?.objects.get(&key) {
-            return node.check_id(expected);
+        if let Some(node) = lock(&self.handles)?.resident(key, &source)? {
+            return Ok(node);
         }
         // Never enter the kernel for identity while holding the handle table.
-        let id = match &self.recovery {
-            Some(index) => index.id(&file, &metadata)?.to_vec(),
-            None => random::<CHILD_ID_BYTES>()?.to_vec(),
-        };
-        if expected.is_some_and(|wanted| wanted != id) {
-            return Err(STALE);
-        }
+        let id = recovery::object_id(&self.identity_key, &file, &metadata)?.to_vec();
         let mut handles = lock(&self.handles)?;
-        if let Some(node) = handles.objects.get(&key) {
-            return node.check_id(expected);
-        }
-        if handles.by_id.len() >= 16384 {
-            return Err(RESOURCE);
+        if let Some(node) = handles.resident(key, &source)? {
+            return Ok(node);
         }
         if id == self.pseudo || handles.by_id.contains_key(&id) {
-            return Err(RESOURCE);
+            return Err(DELAY);
         }
         let node = Arc::new(Node {
             key,
             kind: fs::FileType::from_raw_mode(metadata.mode()),
             detached: AtomicBool::new(false),
             anonymous: RwLock::default(),
+            sync: Mutex::default(),
             pending: Mutex::default(),
             id: id.clone(),
             file,
             namespace: Mutex::new(None),
-            generation: Mutex::new(seed_change(&metadata)),
+            generation: Mutex::new(
+                handles
+                    .catalog
+                    .change(&id)
+                    .unwrap_or_else(|| seed_change(&metadata)),
+            ),
         });
-        handles.by_id.insert(id, node.clone());
-        handles.objects.insert(key, node.clone());
+        let retired = handles.admit(&node, &source)?;
+        drop(handles);
+        drop(retired);
         Ok(node)
     }
     fn open_child(&self, parent: &Node, name: &[u8]) -> Result<Arc<Node>> {
-        self.pin(Self::child_descriptor(parent, name)?)
+        self.pin(
+            Self::child_descriptor(parent, name)?,
+            cache::Source::Child(parent, name),
+        )
     }
     fn child_descriptor(parent: &Node, name: &[u8]) -> Result<File> {
         let fd = fs::openat2(
@@ -337,10 +382,14 @@ impl Volume {
         Ok(())
     }
     fn lookup(&self, id: &[u8]) -> Result<Arc<Node>> {
+        // An impossible encoding differs from a valid handle whose object disappeared.
+        if id.len() != CHILD_ID_BYTES && id.len() != self.root.id.len() {
+            return Err(Status(10001));
+        }
         if let Some(node) = self.pinned(id)? {
             return Ok(node);
         }
-        self.recovery.as_ref().ok_or(STALE)?.resolve(self, id)
+        self.resolve(id)
     }
     fn pinned(&self, id: &[u8]) -> Result<Option<Arc<Node>>> {
         Ok(lock(&self.handles)?.by_id.get(id).cloned())
@@ -359,10 +408,18 @@ pub(crate) struct Files<'a> {
     state: Option<StateId>,
     saved: Option<(Handle, Option<StateId>)>,
 }
+const MAX_NAME: u32 = 255;
+
 fn component<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
-    let name = x.opaque(255)?;
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
-    {
+    // component4 has no XDR bound. Check maxname only after decoding.
+    let name = x.opaque(usize::MAX)?;
+    if name.len() > MAX_NAME as usize {
+        return Err(Status(63));
+    }
+    if name.is_empty() {
+        return Err(INVAL);
+    }
+    if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
         return Err(Status(10041));
     }
     Ok(name)
@@ -374,9 +431,12 @@ fn reopen(node: &Node, access: u32) -> Result<File> {
         fs::FileType::Symlink => return Err(Status(10029)),
         _ => return Err(WRONG_TYPE),
     }
+    reopen_file(&node.file, access)
+}
+fn reopen_file(file: &File, access: u32) -> Result<File> {
     // The path is formed solely from our still-live descriptor to a regular
     // file. Reopening this descriptor preserves identity across renames.
-    let name = format!("/proc/self/fd/{}", node.file.as_raw_fd());
+    let name = format!("/proc/self/fd/{}", file.as_raw_fd());
     Ok(OpenOptions::new()
         .read(access & 1 != 0)
         .write(access & 2 != 0)
@@ -431,9 +491,8 @@ impl Files<'_> {
         if meta.nlink() == 0 {
             return Err(STALE);
         }
-        // Observe the actual parent across directory renames. Never import a
-        // new capability through '..'. A parent must already be pinned by a
-        // downward lookup or be the root of this export.
+        // Never add authority via "..". Match the observed parent against
+        // a live capability or a verified descent through the catalog.
         let parent = File::from(fs::openat2(
             &dir.file,
             c"..",
@@ -442,12 +501,7 @@ impl Files<'_> {
             ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
         )?);
         let key = Key::from(&parent.metadata()?);
-        lock(&self.volume.handles)?
-            .objects
-            .get(&key)
-            .cloned()
-            .map(Handle::Real)
-            .ok_or(STALE)
+        self.volume.cold_parent(dir, key).map(Handle::Real)
     }
     pub fn operation(
         &mut self,
@@ -459,6 +513,8 @@ impl Files<'_> {
         // Leave state release and exact replay available after storage loss.
         if matches!(op, 11 | 13 | 25 | 28 | 29 | 34 | 38) {
             self.volume.ordinary_io()?;
+        } else if op == 6 {
+            self.volume.recovery_ready()?;
         }
         if matches!(op, 5 | 6 | 11 | 25 | 28 | 29 | 34 | 38) {
             self.volume.writeback.ready()?;
@@ -497,6 +553,12 @@ impl Files<'_> {
                             self.handle()?;
                         }
                         1 => {
+                            // §15.2 permits SYMLINK for LOOKUPP but only
+                            // NOTDIR for this SECINFO_NO_NAME type error.
+                            if matches!(self.handle()?, Handle::Real(dir) if dir.kind == fs::FileType::Symlink)
+                            {
+                                return Err(Status(20));
+                            }
                             self.parent()?;
                         }
                         _ => return Err(INVAL),
@@ -534,16 +596,8 @@ impl Files<'_> {
             17 | 37 => self.verify(op, x, out)?,
             26 => self.list(x, out, budget)?,
             3 => {
-                let requested = x.word()? & 0x3f;
-                let allowed = match self.handle()? {
-                    Handle::Pseudo => 3,
-                    Handle::Real(n) => match n.kind {
-                        fs::FileType::Directory => 31,
-                        fs::FileType::RegularFile | fs::FileType::Symlink => 45,
-                        _ => 0,
-                    },
-                };
-                out.words(&[requested & allowed, requested & allowed]);
+                let requested = x.word()?;
+                out.words(&self.handle()?.access(requested)?);
             }
             21 => self.downgrade(x, out, budget)?,
             55 => self.test_stateids(x, out)?,
@@ -561,14 +615,17 @@ impl Files<'_> {
                 let parent = dir.directory()?;
                 let barrier = child.barrier(&self.volume.writeback)?;
                 mutate_namespace([&dir, &child], || {
-                    child.remove_link(self.volume, |directory| {
+                    child.remove_link(|directory| {
                         let flags = if directory {
                             AtFlags::REMOVEDIR
                         } else {
                             AtFlags::empty()
                         };
                         fs::unlinkat(&dir.file, name, flags)
-                    })
+                    })?;
+                    lock(&self.volume.handles)?
+                        .catalog
+                        .unlink(&child, &dir, name)
                 })?;
                 drop(barrier);
                 self.volume.retire(&child)?;
@@ -605,7 +662,7 @@ impl Files<'_> {
         if claim != 1 && !complete {
             return Err(Status(10013));
         }
-        let _reclaim = self.volume.grant(self.client, claim == 1)?;
+        let grant = self.volume.grant(self.client, claim == 1)?;
         if claim == 1 {
             if !matches!(create, Creation::Existing) {
                 return Err(INVAL);
@@ -643,10 +700,10 @@ impl Files<'_> {
         };
         // Preflight the reply before staging or changing a file.
         budget.open(x, attrs.bits, requested)?;
-        let mut fd = Arc::new(match &current {
+        let mut fresh = match &current {
             Some(node) => reopen(node, access)?,
-            None => create.stage(&parent, &attrs, &self.volume.writeback)?,
-        });
+            None => create.stage(&parent, &attrs, access, &self.volume.writeback)?,
+        };
         // Serialize new denies and truncation with outstanding anonymous
         // I/O, including through hard links. Do not wait with the parent
         // directory locked. A newly staged file has no other users.
@@ -672,6 +729,10 @@ impl Files<'_> {
         let mut access = access;
         let mut deny = deny;
         let mut upgrade = None;
+        // A union of the requested and previous modes can only be the
+        // original request or READ|WRITE. Collect both in the deny scan.
+        let mut requested_fd = None;
+        let mut both_fd = None;
         let initial = (access, deny);
         for other in opens
             .values()
@@ -680,71 +741,86 @@ impl Files<'_> {
             if other.deny & initial.0 != 0 || other.access & initial.1 != 0 {
                 return Err(Status(10015));
             }
+            if other.access == initial.0 {
+                requested_fd = Some(&other.fd);
+            }
+            if other.access == 3 {
+                both_fd = Some(&other.fd);
+            }
             if other.client == self.client && other.owner == owner {
-                upgrade = Some(other.id.next());
+                upgrade = Some((other.id.next(), &other.fd));
                 grants = other.grants;
                 grants.add(access, deny);
                 if other.access & !access != 0 {
                     access |= other.access;
-                    fd = Arc::new(reopen(&other.node, access)?);
+                    fresh = reopen(&other.node, access)?;
                 }
                 deny |= other.deny;
             }
         }
-        let state = if let Some(next) = upgrade {
-            next
+        let (state, replacing) = if let Some((next, old)) = upgrade {
+            (next, Some(old))
         } else {
             let fresh = StateId::new()?;
-            if opens.len() >= 16384
+            if opens.len() >= self.volume.open_limit
                 || opens.contains_key(&fresh.other)
                 || lock(&self.volume.locks)?
                     .iter()
                     .any(|o| o.has_key(fresh.other))
             {
-                return Err(RESOURCE);
+                return Err(DELAY);
             }
-            fresh
+            (fresh, None)
         };
-        let node = if let Some(node) = &current {
-            if let Some(size) = attrs.size {
-                let _barrier = node.barrier(&self.volume.writeback)?;
-                node.modify(|| fd.set_len(size))?;
-                self.volume.writeback.sync(&fd)?;
+        let fd = self.volume.data_slots.retain(
+            fresh,
+            if access == 3 { both_fd } else { requested_fd },
+            replacing,
+        )?;
+        let (node, after) = grace::Grant::install(grant, || {
+            let node = if let Some(node) = &current {
+                if let Some(size) = attrs.size {
+                    let _barrier = node.barrier(&self.volume.writeback)?;
+                    node.modify(|| fd.set_len(size))?;
+                    self.volume.writeback.sync(&fd)?;
+                }
+                node.clone()
+            } else {
+                let name = publish.ok_or(INVAL)?;
+                let node = self.volume.pin(fd.try_clone()?, cache::Source::Staged)?;
+                let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
+                if let Err(e) = self.volume.publish(&parent, name, || {
+                    mutate_namespace([&parent, &node], || {
+                        fs::linkat(fs::CWD, staged, &parent.file, name, AtFlags::SYMLINK_FOLLOW)?;
+                        self.volume.remember(&node, &parent, name)
+                    })
+                }) {
+                    node.detached.store(true, Ordering::Release);
+                    drop(opens);
+                    self.volume.retire(&node)?;
+                    return Err(e);
+                }
+                node
+            };
+            if let Some(dir) = sync_parent {
+                self.volume.writeback.sync(&dir)?;
             }
-            node.clone()
-        } else {
-            let name = publish.ok_or(INVAL)?;
-            let node = self.volume.pin(fd.try_clone()?)?;
-            let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
-            if let Err(e) = self.volume.publish(|| {
-                mutate_namespace([&parent, &node], || {
-                    fs::linkat(fs::CWD, staged, &parent.file, name, AtFlags::SYMLINK_FOLLOW)
-                })
-            }) {
-                node.detached.store(true, Ordering::Release);
-                drop(opens);
-                self.volume.retire(&node)?;
-                return Err(e);
-            }
-            node
-        };
-        if let Some(dir) = sync_parent {
-            self.volume.writeback.sync(&dir)?;
-        }
-        let after = parent.change()?;
-        opens.insert(
-            state.other,
-            Open {
-                id: state,
-                grants,
-                owner: owner.to_vec(),
-                client: self.client,
-                node: node.clone(),
-                fd,
-                access,
-                deny,
-            },
-        );
+            let after = parent.change()?;
+            opens.insert(
+                state.other,
+                Open {
+                    id: state,
+                    grants,
+                    owner: owner.to_vec(),
+                    client: self.client,
+                    node: node.clone(),
+                    fd,
+                    access,
+                    deny,
+                },
+            );
+            Ok((node, after))
+        })?;
         self.set(Handle::Real(node));
         self.state = Some(state);
         state.encode(out);
@@ -776,9 +852,9 @@ impl Files<'_> {
             {
                 return Err(Status(10012));
             }
-            return Ok(IoFile {
-                file: Arc::new(reopen(node, access)?),
-                _shares: Some(shares),
+            return Ok(IoFile::Anonymous {
+                file: reopen(node, access)?,
+                _shares: shares,
             });
         }
         let opens = lock(&self.volume.opens)?;
@@ -798,10 +874,7 @@ impl Files<'_> {
         if open.access & access == 0 {
             return Err(Status(10038));
         }
-        Ok(IoFile {
-            file: open.fd.clone(),
-            _shares: None,
-        })
+        Ok(IoFile::Open(open.fd.clone()))
     }
     fn close(&mut self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         x.word()?;
@@ -849,6 +922,20 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_limits_apply_after_xdr_decoding() -> Result<()> {
+        let mut args = Output::default();
+        args.opaque(&[b'a'; 255])?;
+        assert_eq!(component(&mut Input(&args.0))?, &[b'a'; 255]);
+        args.0.clear();
+        args.opaque(&[b'a'; 256])?;
+        assert_eq!(component(&mut Input(&args.0)), Err(Status(63)));
+        args.0.pop();
+        assert_eq!(component(&mut Input(&args.0)), Err(crate::xdr::BAD_XDR));
+        Ok(())
+    }
+
     fn trial_open(root: &Path, how: u32, verifier: u64, size: u64) -> Result<()> {
         // Fresh tables on every call, independent of the original session.
         let vol = Volume::new(root)?;
@@ -902,11 +989,34 @@ mod tests {
     }
 
     #[test]
+    fn putfh_rejects_impossible_handle_lengths() -> Result<()> {
+        let volume = Volume::new(&std::env::temp_dir())?;
+        let mut files = volume.compound(ClientId(11));
+        let mut put = |id: &[u8]| -> Result<()> {
+            let mut args = Output::default();
+            args.opaque(id)?;
+            files.operation(
+                22,
+                &mut Input(&args.0),
+                &mut Output::default(),
+                Budget::UNLIMITED,
+            )
+        };
+        for len in [0, 3, 7, 9, 15, 17, 128] {
+            assert_eq!(put(&vec![0; len]), Err(Status(10001)));
+        }
+        put(&volume.pseudo)?;
+        put(&volume.root.id)?;
+        Ok(())
+    }
+
+    #[test]
     fn name_is_one_component() {
-        for name in [b"..".as_slice(), b".", b"/", b"other/path", b"x\0y", b""] {
+        assert_eq!(component(&mut Input(&[0; 4])), Err(INVAL));
+        for name in [b"..".as_slice(), b".", b"/", b"other/path", b"x\0y"] {
             let mut wire = Output::default();
             assert!(wire.opaque(name).is_ok());
-            assert!(component(&mut Input(&wire.0)).is_err());
+            assert_eq!(component(&mut Input(&wire.0)), Err(Status(10041)));
         }
     }
 
@@ -964,6 +1074,15 @@ mod tests {
             std::os::unix::fs::symlink("a/kid", root.join("link"))?;
             ops.set(Handle::Real(volume.open_child(&volume.root, b"link")?));
             assert_eq!(ops.parent().err(), Some(Status(10029)));
+            assert_eq!(
+                ops.operation(
+                    52,
+                    &mut Input(&1u32.to_be_bytes()),
+                    &mut Output::default(),
+                    Budget::UNLIMITED,
+                ),
+                Err(Status(20))
+            );
             ops.set(Handle::Real(kid.clone()));
             let mut invoke = |code, args: &[u8]| -> Result<Vec<u8>> {
                 let mut out = Output::default();

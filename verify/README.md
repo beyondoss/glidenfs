@@ -22,7 +22,7 @@ The first task calibrates the tests without any server under development. The se
 
 The candidate must be a trusted, self-contained local executable. It runs with the developer's permissions and must accept `BIN 127.0.0.1 PORT VOLUME_ROOT 127.0.0.1`, serve the supplied directory as the export tree with `v000` beneath it, print and flush a line containing only `READY` after binding, and stay in the foreground until SIGTERM. Use a test adapter when the production CLI differs. Each launch gets a fresh directory and port. Use the same effective UID/GID mapping as the [reference](linux/README.md) for the test files. Never point a test at a production volume. The isolation stage supplies two such argument groups to one process. The fixture tests separation after listener selection. It does not authenticate tenants.
 
-For the short edit and rerun cycle, run the affected stage directly. The native verifier has no external Rust dependencies. Only the last command uses the external Python client.
+For the short edit and rerun cycle, run the affected stage directly. The default verifier build has no external Rust dependencies. The optional signed load client uses libgssapi. Only the last command below uses the external Python client.
 
 ```sh
 cargo build --locked -p glidenfs-verify --target-dir target
@@ -45,6 +45,15 @@ sequence and reject a changed verifier. For 32 rapid same-size overwrites the
 verifier checks bytes, distinct GETATTR change values and a matching
 READDIR value without requesting filehandles.
 
+The same command checks [ten unsupported optional operations](protocol.md#optional-operation-refusals)
+and each fixture's role, layout attributes and named attribute support.
+The manifest records the Linux and candidate results separately.
+It also sends the five operations prohibited in v4.1 and checks
+[filehandle and security discovery](protocol.md#namespace-and-security-discovery)
+across the exported filesystem boundary. The verdict identifies
+different roles, operation statuses and Linux responses outside the RFC
+error table.
+
 In two separate RENAME trials a second client observes the namespace
 transition. The sender closes its connection without reading the reply,
 then resends with a new RPC XID on a fresh connection, keeping the slot,
@@ -55,7 +64,9 @@ second, GETATTR after the rename exceeds the negotiated 192-byte cache.
 RENAME must succeed, GETATTR must return REP_TOO_BIG_TO_CACHE and the
 following GETFH must stay unexecuted. The initial unanswered request is
 in the manifest. The wire capture records completed RPC pairs. The local Mise tasks select all
-113 cases in the extended profile. Run the [five lease cases](suite.md) separately. See the [protocol review](protocol.md) for outstanding work.
+114 cases in the extended profile. Run the [tree, lease, reboot, callback, binding
+and error profiles](suite.md) separately. See the [protocol review](protocol.md)
+for outstanding work.
 
 ## What has to agree
 
@@ -85,6 +96,37 @@ The scripted client uses one TCP connection, AUTH_SYS, one session and slot zero
 Each server supplies its own opaque values. The client binds later requests to that server's results. It checks relationships such as handle reuse for the same file, state transitions, write verifier continuity and directory change continuity. It compares observations including lengths, flags, channel limits, returned attribute masks, write stability and change indicators. It does not require independent servers to allocate the same opaque IDs or return identical implementation strings and timestamps. On replay it validates the RPC and SEQUENCE results independently, records slot limits and flags, and requires the rest of the cached operation results to match byte for byte. See [RFC 8881 section 2.10.6.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.1).
 
 The mounted scenario runs twice with fresh fixtures. It covers exclusive creation, lock conflict and release across clients, replacement under lock, close and reopen visibility, an open descriptor across rename, hard link identity, symbolic link resolution, enumeration and removal. The two [cache settings](linux/README.md) distinguish forced lookups from ordinary cached behavior. The elapsed time is diagnostic.
+
+## UTF-8 tags and byte-preserving names
+
+Run the independent Rust probe on disposable KVM guests with a trusted candidate.
+
+```sh
+CANDIDATE="$PWD/target/release/glidenfs" TMPDIR=/dev/shm \
+  cargo test --locked -p glidenfs-verify --bin glidenfs-verify \
+  fixture::utf8::live_utf8_vectors -- --ignored --exact --nocapture
+```
+
+The probe sends all 24 [pinned byte sequences](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/environment.py#L334)
+as COMPOUND tags. The Linux control expects OK for all 24. The candidate
+must accept the well-formed U+FFFE and reject the 23 malformed tags with
+INVAL. Both must echo the exact bytes and return MINOR_VERS_MISMATCH
+for minor version 99. Empty calls and tag or version errors must have no
+operation results. A tagged RENAME checks for side effects. After rejection,
+LOOKUP must reuse the sequence ID successfully and find the original file
+under its original name alone.
+
+Separately, both ext4 guests must preserve those same bytes as names.
+A missing RENAME source must yield NOENT. Renaming a file to each byte
+sequence and back must preserve GETFH identity and remove the old name.
+The probe repeats the missing source and round trip on the directory
+itself. Each time, LOOKUP must still resolve the correct handle and
+READDIR must list exactly one name with the expected bytes. Independently,
+the guest reports the hex name after matching its device and inode with
+the working directory pinned at boot. Trailing spaces must survive.
+The verifier checks the backing tree before and after the run. Each guest's
+manifest and wire capture stay in the printed private directory. These
+observations are separate from the [pynfs results](suite.md).
 
 ## Callback probes
 
@@ -158,6 +200,7 @@ cargo build --locked --release -p glidenfs
 export CANDIDATE=$PWD/target/release/glidenfs TMPDIR=/dev/shm
 cargo test --locked --release -p glidenfs-verify live_sqlite_writers -- --ignored --nocapture
 # First configure GLIDEFS, MINIO and the matching fixture options described below.
+# For a dedicated disk and a whole storage guest crash, export GLIDENFS_STORAGE_VM=1.
 cargo test --locked --release -p glidenfs-verify live_sqlite_recovery -- --ignored --nocapture
 cargo test --locked --release -p glidenfs-verify live_sqlite_persistent_takeover -- --ignored --nocapture
 cargo test --locked --release -p glidenfs-verify live_sqlite_spill_cut -- --ignored --nocapture
@@ -262,6 +305,32 @@ Treat missing receipts, timeouts and failed controls as failures. These
 checks do not cover a lost lease, a network partition, a hot journal
 mid-transaction, loss of the storage host or other VFS configurations.
 
+To locate delays, add `GLIDENFS_TRACE_WRITERS=1` to the persistent
+`live_sqlite_recovery` command. The client images need host strace
+and guest virtio console support. Keep the private directory printed
+by the verifier and run
+
+```sh
+python3 -B verify/linux/sqlite-profile.py "$TRIAL"
+```
+
+This reports each writer's syscall times, including failed lock attempts,
+retry sleeps and journal and database syncs. It also pairs QEMU NBD
+requests and replies by cookie, using host log arrival times. Those
+intervals include setup and logging delays. Unanswered requests at the
+cut are counted separately. Guest and host clocks are independent.
+Tracing changes scheduling. Use the untraced run for performance work
+and the verifier's verdict for recovery.
+
+For a separate PID reuse control add `GLIDENFS_STORAGE_VM=1` and
+`GLIDENFS_STALE_WAL_PID=1` to the recovery command. After ext4 journal
+replay, the disposable guest replaces the PID hint in `fixture.wal.lock`
+with that of an unrelated sleep process. The original disk snapshot
+remains untouched. Compare the two WAL hashes in `replay/serial.log`.
+The guest must serve the volume while that process is alive. The
+verifier records the injection in its verdict. Always run an unmodified
+recovery separately.
+
 ## Local multiplexing exercise
 
 `load` accepts an executable, a session count, a volume count, an aggregate
@@ -274,7 +343,20 @@ v=target/release/glidenfs-verify
 bin=target/release/glidenfs
 "$v" load "$bin" 64 4 64 4
 "$v" load "$bin" 256 256 256 4
+"$v" load "$bin" 64 4 64 4 --recovery
+"$v" load "$bin" 256 256 256 4 --recovery
 ```
+
+The optional `--recovery` uses fresh private keys, the server's
+recovery path and the same workload. Run it on disposable ext4 as for the
+[restart tests](restart.md). Each export must end with an empty V2 client
+snapshot and no staging file after all clients have been destroyed. The
+verifier checks the header and length. The independent restart tests
+cover actual reload. The `session_setup_ns` line measures wall time
+from launching client threads through the last session's verified warmup.
+It excludes key generation, server startup and TCP connects. Scheduled
+latencies exclude each worker's setup and teardown. A worker starts
+teardown after its last cycle, which can overlap other workers' samples.
 
 The test starts one disposable process, with one listener per volume and
 one TCP connection and one outstanding slot per session. Sessions use
@@ -284,9 +366,18 @@ session-specific data. Each scheduled cycle includes two LOOKUPs, one
 The harness checks the final backing file of every volume against the
 client model. The runner sends SIGINT after these checks and requires exit status zero within five seconds. An error, unissued cycle, mismatch or failed shutdown fails the run.
 
-`measurements` includes queueing in scheduled-arrival latency. The process
+`measurements` includes queueing in scheduled-arrival latency. Each
+`stage=` row reports attempted calls, failures, total and maximum time
+inside one step of measured cycles. These client-side durations include
+RPC, scheduling and verification. WRITE includes payload generation and
+updating the expected image. Concurrent durations overlap. Warmup and
+unissued calls are excluded. The process
 statistics in `manifest` include setup and teardown of client sessions.
-The CPU ticks belong to the server process. The filesystem is the one
+The manifest records server and client CPU ticks separately, along with
+the clock rate, authentication mode and both executable digests. Client
+ticks also include the work of reporting metrics. Late cycles finish
+outside the offered window. A worker still running cycles more than ten
+seconds beyond the window fails the trial. The filesystem is the one
 under the working directory's `target/`. The client shares its host with
 the server. These runs give no matched nfsd comparison, persistent GlideFS
 result or evidence of production tenant authentication.
@@ -295,6 +386,46 @@ For an active-client check across two 90-second lease intervals, use
 `"$v" load "$bin" 64 4 640 2100` and `"$v" load "$bin" 256 256 256 210`.
 Each lasts 210 seconds. The [shared-volume recovery trials](linux/persistent.md#shared-volume-recovery)
 use one persistent volume and a separate recovery guest.
+
+### Signed multiplexing
+
+Add `--krb5i` last to run the same schedule with one independent
+Kerberos context per TCP connection. Use the [test realm](kerberos.md)
+and a fresh working directory on disposable ext4. The examples exercise
+15-second windows. The unsigned control runs under the same launcher.
+
+```bash
+cargo build --release --locked --workspace --all-features
+bash verify/kerberos.sh cargo test --locked -p glidenfs-verify --features krb5i \
+    --bin glidenfs-verify signed_load_replies -- --ignored
+ulimit -Sn 4096
+v=$PWD/target/release/glidenfs-verify
+bin=$PWD/target/release/glidenfs
+realm=$PWD/verify/kerberos.sh
+cd "$(mktemp -d "$PWD/target/load.XXXXXXXX")"
+for profile in '64 4 640 150' '256 256 1024 60'; do
+    read -r -a args <<<"$profile"
+    for mode in signed sys sys signed; do
+        flags=()
+        if [[ $mode == signed ]]; then flags=(--krb5i); fi
+        bash "$realm" "$v" load "$bin" "${args[@]}" --recovery "${flags[@]}" || exit 1
+    done
+done
+```
+
+The [Rust client](../crates/verify/src/wire/integrity.rs) uses
+[RPCSEC_GSS v1](https://www.rfc-editor.org/rfc/rfc2203.html) with
+integrity and mutual authentication. It checks the identities,
+window verifier, reply verifier, protected sequence and body signature.
+The NFS decoder checks negotiated sizes using the complete signed RPC
+lengths. Closing the NFS session and client precedes GSS context
+destruction. The library hides the returned quality of protection.
+The [Python verifier](krb5i.py) separately checks the default value.
+
+All grants in this profile use Alice's principal. Signed timers include
+the client's encoding and verification work. The controls use a different
+RPC envelope and client code path. These are whole-workload measurements.
+Use the two-principal tests for authorization and revocation.
 
 ### Delayed writeback
 

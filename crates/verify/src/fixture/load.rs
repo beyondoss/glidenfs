@@ -1,6 +1,14 @@
 //! Local multi-export exercise. Real RPC traffic, disposable host filesystem.
 //! The client and server share a host. Never compare the rates with a VM.
 use super::*;
+use std::os::unix::fs::OpenOptionsExt;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Workload {
+    pub sessions: usize,
+    pub traffic: wire::Traffic,
+    pub recovery: bool,
+}
 
 fn cpu_ticks(stat: &str) -> Result<u64> {
     let (_, tail) = stat.rsplit_once(')').ok_or("missing process name")?;
@@ -12,7 +20,7 @@ fn cpu_ticks(stat: &str) -> Result<u64> {
         .ok_or_else(|| "CPU tick overflow".into())
 }
 
-fn observe_process(proc: &Path, label: &str, log: &mut File) -> Result<u64> {
+pub(super) fn observe_process(proc: &Path, label: &str, log: &mut File) -> Result<u64> {
     let ticks = cpu_ticks(&fs::read_to_string(proc.join("stat"))?)?;
     let status = fs::read_to_string(proc.join("status"))?;
     let descriptors = fs::read_dir(proc.join("fd"))?
@@ -33,20 +41,46 @@ fn launch_exports(
     dir: &Path,
     bin: &Path,
     volumes: usize,
+    recovery: bool,
+    auth: wire::Auth,
 ) -> Result<(Service, Vec<SocketAddr>, Vec<PathBuf>)> {
     let mut cmd = Command::new(bin);
+    if recovery {
+        cmd.arg("--recovery");
+    }
+    let peer = match auth {
+        wire::Auth::Sys => "127.0.0.1",
+        #[cfg(feature = "krb5i")]
+        wire::Auth::Krb5i => {
+            wire::integrity::check_realm()?;
+            cmd.args(["--krb5i", wire::integrity::SERVICE]);
+            wire::integrity::PRINCIPAL
+        }
+    };
     let mut ports = Vec::new();
     let mut addresses = Vec::new();
     let mut roots = Vec::new();
     for index in 0..volumes {
         let root = dir.join(format!("export-{index}"));
         seed(&root)?;
+        if recovery {
+            let mut key = [0; 32];
+            File::open("/dev/urandom")?.read_exact(&mut key)?;
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join(".glidenfs-key"))?;
+            file.write_all(&key)?;
+            file.sync_all()?;
+            File::open(&root)?.sync_all()?;
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let addr = listener.local_addr()?;
         cmd.arg("127.0.0.1")
             .arg(addr.port().to_string())
             .arg(&root)
-            .arg("127.0.0.1");
+            .arg(peer);
         ports.push(listener);
         addresses.push(addr);
         roots.push(root);
@@ -56,15 +90,19 @@ fn launch_exports(
     Ok((server, addresses, roots))
 }
 
-pub(super) fn run(
-    dir: &Path,
-    binary: &Path,
-    sessions: usize,
-    volumes: usize,
-    rate: u32,
-    cycles: u32,
-    hot: u32,
-) -> Result<()> {
+pub(super) fn run(dir: &Path, binary: &Path, workload: Workload) -> Result<()> {
+    let Workload {
+        sessions,
+        traffic,
+        recovery,
+    } = workload;
+    let wire::Traffic {
+        volumes,
+        rate,
+        cycles,
+        hot,
+        auth,
+    } = traffic;
     wire::validate_load(sessions, volumes, rate, cycles, hot)?;
     let mut manifest = File::create_new(dir.join("manifest"))?;
     let mut metrics = File::create_new(dir.join("measurements"))?;
@@ -74,9 +112,14 @@ pub(super) fn run(
     let nonce = random()?;
     writeln!(
         manifest,
-        "candidate_sha256={expected_hash} nonce={nonce} sessions={sessions} volumes={volumes} rate={rate} cycles={cycles} volume_zero_multiplier={hot}"
+        "candidate_sha256={expected_hash} nonce={nonce} sessions={sessions} volumes={volumes} rate={rate} cycles={cycles} volume_zero_multiplier={hot} recovery={recovery}"
     )?;
-    let (mut server, addresses, roots) = launch_exports(dir, &bin, volumes)?;
+    writeln!(
+        manifest,
+        "auth={auth:?} verifier_sha256={}",
+        digest(Path::new("/proc/self/exe"))?
+    )?;
+    let (mut server, addresses, roots) = launch_exports(dir, &bin, volumes, recovery, auth)?;
     let proc = PathBuf::from(format!("/proc/{}", server.child.id()));
     let hz = Command::new("getconf").arg("CLK_TCK").output()?;
     if !hz.status.success() {
@@ -88,6 +131,8 @@ pub(super) fn run(
         std::str::from_utf8(&hz.stdout)?.trim()
     )?;
     let before = observe_process(&proc, "ready", &mut manifest)?;
+    let client = Path::new("/proc/self");
+    let client_before = observe_process(client, "client_ready", &mut manifest)?;
     let start = Instant::now();
     let mut streams = Vec::with_capacity(sessions);
     for address in addresses.iter().cycle().take(sessions) {
@@ -98,9 +143,17 @@ pub(super) fn run(
         stream.set_write_timeout(Some(timeout))?;
         streams.push(stream);
     }
-    let outcome = wire::load(streams, volumes, nonce, rate, cycles, hot, &mut metrics);
+    let outcome = wire::load(streams, nonce, traffic, &mut metrics);
     let elapsed = start.elapsed();
     let after = observe_process(&proc, "after", &mut manifest)?;
+    let client_after = observe_process(client, "client_after", &mut manifest)?;
+    writeln!(
+        manifest,
+        "client_cpu_ticks={}",
+        client_after
+            .checked_sub(client_before)
+            .ok_or("client CPU ticks decreased")?
+    )?;
     writeln!(
         manifest,
         "including_setup_elapsed_ns={} server_cpu_ticks={}",
@@ -112,6 +165,19 @@ pub(super) fn run(
         return Err("incomplete volume model".into());
     }
     for (i, (root, image)) in roots.iter().zip(images).enumerate() {
+        if recovery {
+            // Every client completed DESTROY_CLIENTID. An empty V2
+            // snapshot consists only of the header and the 32-byte tag.
+            let snapshot = fs::read(root.join(".glidenfs-clients"))?;
+            if snapshot.len() != 40
+                || !snapshot.starts_with(b"GNFSCL02")
+                || root.join(".glidenfs-clients.tmp").try_exists()?
+            {
+                return Err(
+                    format!("export {i} has unexpected recovery state after teardown").into(),
+                );
+            }
+        }
         let obs = local_observation(root, None)?;
         let path = root.join("v000/d000");
         if fs::read(path.join("data"))? != image || fs::read(path.join("item"))? != MARKER {
@@ -164,7 +230,7 @@ mod tests {
     #[ignore = "needs CANDIDATE, python3 and Linux file leases"]
     fn live_anonymous_progress() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;
-        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 1)?;
+        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 1, false, wire::Auth::Sys)?;
         let ([addr], [root]) = (addresses.as_slice(), roots.as_slice()) else {
             return Err("expected a single export".into());
         };
@@ -301,7 +367,7 @@ with open(sys.argv[1], 'rb') as f:
     #[ignore = "needs CANDIDATE and room for 64 MiB of live replay data"]
     fn live_replay_payload_occupancy() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;
-        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 2)?;
+        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 2, false, wire::Auth::Sys)?;
         let proc = PathBuf::from(format!("/proc/{}", server.child.id()));
         let ([first, second], [left, right]) = (addresses.as_slice(), roots.as_slice()) else {
             return Err("missing replay exports".into());
@@ -337,7 +403,8 @@ with open(sys.argv[1], 'rb') as f:
         for volumes in [2, 16] {
             let dir = base.join(format!("exports-{volumes}"));
             fs::create_dir(&dir)?;
-            let (mut server, addresses, _) = launch_exports(&dir, &bin, volumes)?;
+            let (mut server, addresses, _) =
+                launch_exports(&dir, &bin, volumes, false, wire::Auth::Sys)?;
             let proc = PathBuf::from(format!("/proc/{}", server.child.id()));
             let [first, second, ..] = addresses.as_slice() else {
                 return Err("missing listeners".into());
@@ -371,7 +438,7 @@ with open(sys.argv[1], 'rb') as f:
     #[ignore = "needs CANDIDATE, four exports and room for 512 worker threads"]
     fn live_admission_releases_and_reserves_slots() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;
-        let (mut server, addresses, _) = launch_exports(&dir, &bin, 4)?;
+        let (mut server, addresses, _) = launch_exports(&dir, &bin, 4, false, wire::Auth::Sys)?;
         let [a, b, c, d] = addresses.as_slice() else {
             return Err("bad export count".into());
         };

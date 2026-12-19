@@ -120,6 +120,42 @@ fn create_on(
 }
 
 #[test]
+fn undersized_callback_offer_is_replayed_until_the_next_create_sequence() -> Result<()> {
+    let s = Sessions::new()?;
+    let volume = Volume::new(std::path::Path::new("."))?;
+    let (client, ..) = exchange(&s, 1, 0)?;
+    let original = create(&s, &volume, client, 1, 1)?;
+    let offer = |seq, request, response, ops| -> Result<SessionId> {
+        let mut arg = Output::default();
+        arg.quad(client.0);
+        arg.words(&[seq, 0, 0, 8192, 8192, 8192, 128, 8, 0]);
+        arg.words(&[0, request, response, 0, ops, 1, 0, 123, 0]);
+        let mut reply = Output::default();
+        s.create(
+            &mut Input(&arg.0),
+            &mut reply,
+            &volume,
+            Budget::UNLIMITED,
+            &mut Bindings::default(),
+        )?;
+        Input(&reply.0).fixed()
+    };
+    let too_small = Err(Status(10005));
+    assert_eq!(offer(2, 10, 8192, 128), too_small);
+    assert_eq!(offer(2, 8192, 8192, 128), too_small);
+    assert_eq!(offer(3, 95, 76, 1), too_small);
+    assert_eq!(offer(4, 96, 75, 1), too_small);
+    assert_eq!(offer(5, 96, 76, 0), too_small);
+    assert_eq!(lock(&s.table)?.sessions.len(), 1);
+    assert!(lock(&s.table)?.sessions.contains_key(&original));
+    let second = offer(6, 96, 76, 1)?;
+    assert_ne!(second, original);
+    assert_eq!(offer(6, 10, 8192, 128)?, second);
+    assert_eq!(lock(&s.table)?.sessions.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn reconnect_and_churn_do_not_retain_destroyed_sessions() -> Result<()> {
     let s = Sessions::new()?;
     let volume = Volume::new(std::path::Path::new("."))?;
@@ -994,4 +1030,105 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         seq.serial += 1;
     }
     Ok(())
+}
+
+#[test]
+fn crowded_export_can_reconnect_without_exceeding_replay_space() -> Result<()> {
+    let s = Sessions::new()?;
+    let volume = Volume::new(std::path::Path::new("."))?;
+    let mut clients = Vec::new();
+    let mut links = Bindings::default();
+    for owner in 0_u32..1001 {
+        let client = lock(&s.table)?.exchange(&owner.to_be_bytes(), 1, false)?;
+        create_on(&s, &volume, client, 1, 1, 2128, &mut links)?;
+        clients.push(client);
+    }
+    for client in clients.iter().take(501) {
+        let id = create_on(&s, &volume, *client, 2, 1, 2128, &mut links)?;
+        assert_eq!(id, create_on(&s, &volume, *client, 2, 1, 2128, &mut links)?);
+    }
+    let table = lock(&s.table)?;
+    assert_eq!(table.sessions.len(), 1502);
+    assert_eq!(table.clients.len(), 1001);
+    let mut bytes = 0;
+    for session in table.sessions.values() {
+        assert!((1..=8).contains(&session.slots.len()));
+        let charged = session.slots.len() * (8192 + 2128 + size_of::<Mutex<Slot>>());
+        assert_eq!(session.charge.bytes(), charged);
+        bytes += charged;
+    }
+    assert!(bytes <= 64 << 20);
+    Ok(())
+}
+
+#[test]
+fn small_offers_cannot_exceed_object_limit_and_replacement_reuses_positions() -> Result<()> {
+    let s = Sessions::with_space(2 << 20)?;
+    let volume = Volume::new(std::path::Path::new("."))?;
+    let mut link = Bindings::default();
+    let (first, ..) = exchange(&s, 1, 0)?;
+    let small = |client: ClientId, seq, link: &mut Bindings| -> Result<SessionId> {
+        let mut arg = Output::default();
+        arg.quad(client.0);
+        arg.words(&[seq, 0]);
+        for _ in 0..2 {
+            arg.words(&[0, 512, 512, 256, 4, 1, 0]);
+        }
+        arg.words(&[1, 1, 0]);
+        let mut reply = Output::default();
+        s.create(
+            &mut Input(&arg.0),
+            &mut reply,
+            &volume,
+            Budget::UNLIMITED,
+            link,
+        )?;
+        Input(&reply.0).fixed()
+    };
+    let first_id = small(first, 1, &mut link)?;
+    for seq in 2..=256 {
+        small(first, seq, &mut link)?;
+    }
+    assert_eq!(small(first, 257, &mut link), Err(NO_SPACE));
+    assert_eq!(small(first, 257, &mut link), Err(NO_SPACE));
+    let (replacement, ..) = exchange(&s, 2, 0)?;
+    let active = s.find(first_id)?;
+    assert_eq!(small(replacement, 1, &mut link), Err(DELAY));
+    drop(active);
+    let new = small(replacement, 2, &mut link)?;
+    assert_eq!(s.find(first_id).err(), Some(BAD_SESSION));
+    assert_eq!(s.find(new)?.client, replacement);
+    assert_eq!(lock(&s.table)?.sessions.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
+    let path = std::env::temp_dir().join(format!(
+        "glidenfs-expire-{:x}",
+        u64::from_be_bytes(random()?)
+    ));
+    std::fs::create_dir(&path)?;
+    let result = (|| {
+        let s = Sessions::new()?;
+        let mut volume = Volume::new(std::path::Path::new("."))?;
+        volume.test_grace(&path)?;
+        let (client, ..) = exchange(&s, 1, 0)?;
+        let id = create(&s, &volume, client, 1, 123)?;
+        volume.complete(client, || s.find(id)?.reclaim(false))?;
+        std::fs::create_dir(path.join(".glidenfs-clients.tmp"))?;
+        let now = Instant::now();
+        {
+            let mut table = lock(&s.table)?;
+            *lock(&table.clients.get(&client).ok_or(STALE_CLIENT)?.last_renewal)? =
+                now - std::time::Duration::from_secs(91);
+            table.next_expiry = Some(now);
+        }
+        assert_eq!(s.expire(&volume, now), Err(Status(5)));
+        assert!(s.admit(id, &volume).is_err());
+        assert!(s.expire(&volume, Instant::now()).is_err());
+        Ok(())
+    })();
+    std::fs::remove_dir_all(path)?;
+    result
 }

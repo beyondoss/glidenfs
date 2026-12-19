@@ -9,6 +9,8 @@ if [[ $# -lt 1 || $# -gt 4 || ! $port =~ ^[1-9][0-9]{3,4}$ ]] || ((port < 1024 |
 fi
 fault=${GLIDENFS_FAULT:-0}
 restart=${GLIDENFS_RESTART:-0}
+crash=${GLIDENFS_CRASH_VM:-0}
+storage_cut=${GLIDENFS_CRASH_STORAGE:-0}
 if [[ $restart != 0 && ( $restart != 1 || $# -lt 3 || -z $2 || ( $# == 3 && -z $3 ) ||
     $fault != 0 || -n ${SUITE_DIR:-} || ${GLIDENFS_SQLITE:-0} != 0 ) ]]; then
     echo 'Restart requires a disposable candidate guest with GlideFS backing.' >&2
@@ -20,6 +22,14 @@ if [[ $fault != 0 && ( $fault != 1 || $# -gt 2 || -n ${SUITE_DIR:-} ) ]]; then
 fi
 # shellcheck source=verify/linux/image.sh
 source "$(dirname "$0")/linux/image.sh"
+if [[ $storage_cut != 0 ]]; then
+    [[ $storage_cut == 1 && $crash == 1 && $# == 4 ]] || exit 2
+    touch "$root/storage-cut"
+fi
+if [[ $crash != 0 ]]; then
+    [[ $crash == 1 && $restart == 1 && -n $link_dir ]] || exit 2
+    add_tool "$(command -v dumpe2fs)" dumpe2fs
+fi
 network=(-netdev "user,id=net,restrict=on,hostfwd=tcp:127.0.0.1:$port-:2049")
 if [[ -n $link_dir ]]; then
     [[ $restart == 1 ]] || exit 2
@@ -31,15 +41,32 @@ if [[ -n $link_dir ]]; then
     done
 fi
 install -m755 "$(dirname "$0")/linux/init" "$root/init"
+if [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
+    [[ $# == 4 && $restart == 0 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
+    install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-commit"
+fi
 if [[ $restart == 1 ]]; then
     install -m755 "$(dirname "$0")/linux/restart-init" "$root/restart-init"
     sha256sum "$root/restart-init" >&2
+    if [[ ${GLIDENFS_SIGNED_RESTART:-0} == 1 ]]; then
+        [[ $# == 4 && $tmp == /dev/shm/* && -n $link_dir &&
+           ${GLIDENFS_GUEST_REALM:-} =~ ^/dev/shm/glidenfs-kerberos\.[[:alnum:]]{8}$ &&
+           $(stat -c '%u:%a' "$GLIDENFS_GUEST_REALM") == "$EUID:700" ]] || exit 2
+        install -m600 "$GLIDENFS_GUEST_REALM/server.keytab" "$root/server.keytab"
+    fi
 fi
 if [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then add_sqlite; fi
 if [[ -n ${SUITE_DIR:-} ]]; then
     [[ $SUITE_DIR =~ ^suite-[0-9a-f]{16}$ ]] || { echo "Invalid SUITE_DIR" >&2; exit 2; }
     echo "$SUITE_DIR" >"$root/suite-dir"
-    if [[ ${SUITE_TREE:-0} == 3 ]]; then
+    if [[ ${SUITE_TREE:-0} == 4 ]]; then
+        [[ $# -le 2 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
+        install -m644 "$(dirname "$0")/linux/suite-reboot" "$root/suite-reboot"
+        sha256sum "$root/suite-reboot" >&2
+    elif [[ ${SUITE_TREE:-0} == 5 ]]; then
+        [[ $# -le 2 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
+        echo 5 >"$root/suite-tree"
+    elif [[ ${SUITE_TREE:-0} == 3 ]]; then
         # Special inodes are created only on a disposable raw guest disk.
         [[ $# -le 2 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
         add_tool "$(command -v nc.openbsd)" tree-socket
@@ -56,6 +83,18 @@ if [[ -n ${2:-} ]]; then
     add_tool "$(command -v setpriv)" setpriv
 fi
 modules=(virtio_blk ext4 nfsd)
+if [[ ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 1 ]]; then
+    [[ $# == 4 && $restart == 0 && $fault == 0 && -z ${SUITE_DIR:-} &&
+       ${GLIDENFS_SQLITE:-0} == 0 && $tmp == /dev/shm/* &&
+       ${KRB5_KTNAME:-} =~ ^FILE:/dev/shm/glidenfs-kerberos\.[[:alnum:]]{8}/nfs\.keytab$ ]] || exit 2
+    install -m600 "${KRB5_KTNAME#FILE:}" "$root/load.keytab"
+    modules+=(cts rpcsec_gss_krb5)
+    if [[ -z $2 ]]; then
+        add_tool "$(command -v rpc.svcgssd)" rpc.svcgssd
+        lib=/usr/lib/x86_64-linux-gnu/libnfsidmap/nsswitch.so
+        install -Dm755 "$lib" "$root$lib"
+    fi
+fi
 format=()
 if [[ $fault == 1 ]]; then
     modules+=(dm_mod)
@@ -86,32 +125,99 @@ elif [[ -n ${3:-} ]]; then
 fi
 
 # A private Ethernet hub or a single loopback forward, never both.
-coproc VM {
-    exec qemu-system-x86_64 -nodefaults -no-user-config -display none -monitor none \
-        -no-reboot -accel kvm -cpu host -m 512 -smp 2 -serial stdio \
-        -kernel "$kernel" -initrd "$tmp/initrd" -append 'console=ttyS0 panic=1 quiet' \
-        -drive "file=$tmp/root.img,format=raw,if=virtio" \
-        -drive "file=$volume,format=raw,if=virtio" \
-        "${network[@]}" \
-        -device virtio-net-pci,netdev=net
+boot_vm() {
+    local trace=()
+    local writer_trace=0
+    if [[ $storage_cut == 1 && -z ${1:-} ]]; then
+        trace=(-trace enable=nbd_send_request -trace enable=nbd_receive_simple_reply -D "$link_dir/nbd.trace")
+    elif [[ ${GLIDENFS_TRACE_WRITERS:-0} == 1 && $volume == nbd+unix:* ]]; then
+        trace=(-trace enable=nbd_send_request -trace enable=nbd_receive_simple_reply)
+        writer_trace=1
+    fi
+    if [[ -n ${glide_pid:-} ]]; then kill -0 "$glide_pid"; fi
+    coproc VM {
+        if ((writer_trace)); then
+            # QEMU emits one line per event, without a clock. Keep other
+            # diagnostics on stderr and the control protocol on stdout.
+            exec 2> >(python3 -u -c '
+import sys, time
+with open("nbd.trace", "x") as log:
+    for line in sys.stdin:
+        if line.startswith(("nbd_send_request ", "nbd_receive_simple_reply ")):
+            print(time.monotonic_ns(), line, end="", file=log)
+        else:
+            sys.stderr.write(line)
+')
+        fi
+        exec qemu-system-x86_64 -nodefaults -no-user-config -display none -monitor none \
+            -no-reboot -accel kvm -cpu host -m 512 -smp 2 -serial stdio \
+            -kernel "$kernel" -initrd "$tmp/initrd" -append "console=ttyS0 panic=1 quiet${1:-}" \
+            -drive "file=$tmp/root.img,format=raw,if=virtio" \
+            -drive "file=$volume,format=raw,if=virtio" \
+            "${trace[@]}" "${network[@]}" \
+            -device virtio-net-pci,netdev=net
+    }
+    pid=$VM_PID
+    input=${VM[1]}
+    output=${VM[0]}
 }
-pid=$VM_PID
-input=${VM[1]}
-output=${VM[0]}
+boot_vm
+cut=0
+before=
 trap 'echo observe >&"$input"' USR1
-if [[ $restart == 1 ]]; then
+if [[ $crash == 1 ]]; then
+    # Bash can resume a blocked serial read after a trap. Kill the VM here
+    # so that its output pipe closes even if the guest never speaks again.
+    trap '[[ -n $before && $cut == 0 ]] || exit 1; cut=1; kill -KILL "$pid"' USR2
+elif [[ $restart == 1 ]]; then
     trap 'echo restart >&"$input"' USR2
 elif [[ $fault == 1 ]]; then
     trap 'echo writeback >&"$input"' USR2
 elif [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then
     trap 'echo sqlite-raw >&"$input"' USR2
+elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
+    trap 'echo trace-commit >&"$input"' USR2
+elif [[ $# == 2 && -z ${SUITE_DIR:-} ]]; then
+    trap 'echo directory-name >&"$input"' USR2
 fi
 while :; do
+    if [[ $cut == 1 ]]; then
+        status=0
+        wait "$pid" 2>/dev/null || status=$?
+        pid=
+        [[ $status == 137 ]]
+        echo 'Server QEMU exited 137 after SIGKILL' >&2
+        cut=2
+        if [[ $storage_cut == 1 ]]; then
+            echo 'OBSERVED NFS_DEAD'
+            read -rt 230 command
+            [[ $command == resume && -S $4 ]]
+        fi
+        boot_vm ' glidenfs.resume=1'
+    fi
     if IFS= read -r -u "$output" line; then
         line=${line%$'\r'}
+        if [[ $restart == 1 && $line =~ (EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O\ error ]]; then
+            echo "$line" >&2
+            exit 1
+        fi
         case "$line" in
+            STATE\ *)
+                [[ $crash == 1 && $line =~ ^STATE\ ([0-9a-f-]{36})\ ([0-9a-f-]{36}\ [0-9]+\ [0-9a-f]{64})$ ]] || exit 1
+                if [[ $cut == 0 && -z $before ]]; then
+                    original_boot=${BASH_REMATCH[1]}
+                    before=${BASH_REMATCH[2]}
+                else
+                    [[ $cut == 2 && $original_boot != "${BASH_REMATCH[1]}" && $before == "${BASH_REMATCH[2]}" ]] || exit 1
+                    echo 'New boot, unclean ext4, same UUID, key, client snapshot and synced marker' >&2
+                    echo resume >&"$input"
+                fi ;;
+            'OBSERVED REBOOT')
+                [[ $cut == 2 ]] || exit 1
+                trap 'echo finish >&"$input"' USR2
+                echo "$line" ;;
             'OBSERVED REMOUNT')
-                [[ $restart == 1 ]] || exit 1
+                [[ $restart == 1 && $crash == 0 ]] || exit 1
                 trap 'echo finish >&"$input"' USR2
                 echo "$line" ;;
             READY|OBSERVED\ *) echo "$line" ;;
@@ -120,7 +226,7 @@ while :; do
         esac
     else
         status=$?
-        ((status > 128)) && continue
+        ((status > 128 || cut == 1)) && continue
         echo 'Linux reference guest exited unexpectedly' >&2
         exit 1
     fi

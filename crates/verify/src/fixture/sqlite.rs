@@ -166,7 +166,7 @@ fn require_live(pair: &mut [Service; 2], server: &mut Service) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Cut {
     AfterCommits,
     AfterTakeoverScans,
@@ -331,6 +331,7 @@ fn campaign(scenario: Scenario<'_>) -> Result<()> {
         Scenario::Writers => &["normal", "lookup", "revalidate"][..],
         Scenario::StorageCrash(g, cut) => {
             writeln!(verdict, "glidefs_sha256={}", digest(g)?)?;
+            writeln!(verdict, "cut={cut:?} {}", recovery::storage_setup()?)?;
             match cut {
                 Cut::AfterCommits => &["normal"][..],
                 Cut::AfterTakeoverScans | Cut::DuringSpill => &["lookup"][..],

@@ -72,18 +72,39 @@ impl Drop for Charge {
 }
 
 #[derive(Default)]
-pub(super) struct Space(Arc<AtomicUsize>);
+pub(super) struct Space {
+    free: Arc<AtomicUsize>,
+    // Thread and transport limits are separate. Bound the number of
+    // session objects even when a client negotiates tiny replay buffers.
+    pub(super) sessions: usize,
+}
 
 impl Space {
     pub(super) fn new(bytes: usize) -> Self {
-        Self(Arc::new(AtomicUsize::new(bytes)))
+        Self {
+            free: Arc::new(AtomicUsize::new(bytes)),
+            sessions: (bytes / 8192).min(2048),
+        }
     }
     // Only the registry holding this budget can spend it. Between planning
     // and charging, the only possible concurrent update is a refund.
-    pub(super) fn plan(&self, fore: &mut Channel, reclaim: usize) -> Result<usize> {
+    pub(super) fn plan(&self, fore: &mut Channel, reclaim: usize, live: usize) -> Result<usize> {
         let each = fore.request as usize + fore.cached as usize + size_of::<Mutex<Slot>>();
-        let available = self.0.load(Ordering::Relaxed) + reclaim;
-        let slots = (fore.slots as usize).min(16).min(available / each);
+        let available = self.free.load(Ordering::Relaxed) + reclaim;
+        let capacity = available / each;
+        // Preserve parallelism on lightly shared exports. Under pressure,
+        // divide remaining capacity across the remaining session positions.
+        // A grant always needs enough space for one entire slot.
+        let remaining = self.sessions.saturating_sub(live);
+        if remaining == 0 {
+            return Err(NO_SPACE);
+        }
+        let limit = if live < 64 {
+            16
+        } else {
+            (capacity / remaining).clamp(1, 16)
+        };
+        let slots = (fore.slots as usize).min(limit).min(capacity);
         if slots == 0 {
             return Err(NO_SPACE);
         }
@@ -92,13 +113,13 @@ impl Space {
     }
 
     pub(super) fn charge(&self, bytes: usize) -> Result<Charge> {
-        self.0
+        self.free
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(bytes)
             })
             .map_err(|_| NO_SPACE)?;
         Ok(Charge {
-            free: Arc::clone(&self.0),
+            free: Arc::clone(&self.free),
             bytes: AtomicUsize::new(bytes),
         })
     }

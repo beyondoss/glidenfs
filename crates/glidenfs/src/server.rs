@@ -2,6 +2,7 @@
 mod admission;
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
+mod revocation;
 use crate::{rpc, session::Sessions};
 use std::{
     ffi::OsString,
@@ -40,6 +41,16 @@ enum Peers {
 }
 
 impl Peers {
+    // The principal is checked separately on each signed RPC. The
+    // disposable restart guest has only the two fixed client addresses.
+    fn signed(guest: bool, recovery: bool) -> io::Result<Self> {
+        match (guest, recovery) {
+            (false, _) => Ok(Self::Single(Ipv4Addr::LOCALHOST)),
+            (true, true) => Ok(Self::RestartGuests),
+            (true, false) => Err(invalid()),
+        }
+    }
+
     fn fixture(guest: bool, recovery: bool, peer: &str) -> io::Result<Self> {
         match (guest, recovery, peer) {
             (true, true, "10.0.2.2,10.0.2.3") => Ok(Self::RestartGuests),
@@ -93,14 +104,14 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     #[cfg(feature = "krb5i")]
     let mut grants = Vec::new();
     // Only the disposable, restricted QEMU fixture binds the guest interface.
-    let guest =
-        service.is_none() && args.len() == 4 && Path::new("/run/glidenfs-fixture").is_file();
+    let guest = args.len() == 4 && Path::new("/run/glidenfs-fixture").is_file();
     let local = if guest {
         Ipv4Addr::new(10, 0, 2, 15)
     } else {
         Ipv4Addr::LOCALHOST
     };
     let mut roots = Vec::new();
+    let mut retired = Vec::new();
     let mut identities = std::collections::HashSet::new();
     for group in args.chunks(4) {
         let [addr, port, root, peer] = group else {
@@ -108,7 +119,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         };
         let allowed = match service {
             None => Peers::fixture(guest, recovery, peer.to_str().ok_or_else(invalid)?)?,
-            Some(_) => Peers::Single(Ipv4Addr::LOCALHOST),
+            Some(_) => Peers::signed(guest, recovery)?,
         };
         if addr.to_str().and_then(|s| s.parse().ok()) != Some(local)
             || !Path::new(root).join("v000").is_dir()
@@ -128,40 +139,53 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             return Err(invalid());
         }
         roots.push(path);
-        let mut sessions = replay.sessions()?;
         let path = Path::new(root).join("v000");
-        let volume = if recovery {
-            let (volume, owner) = crate::volume::Volume::recover(
-                &path,
-                args.len() / 4,
-                service,
-                peer.to_str().ok_or_else(invalid)?,
-            )?;
-            if !identities.insert(owner) {
-                return Err(io::Error::other("duplicate export identity"));
-            }
-            sessions.set_owner(owner);
-            volume
+        let locked = crate::volume::LockedRoot::open(&path)?;
+        let state = revocation::Directory::open(Path::new(root))?;
+        // Check under the export lock, including unsigned restarts. Retired
+        // volumes never consume catalog space, keys, GSS contexts or sessions.
+        let export = if state.revoked()? {
+            retired.push(locked);
+            None
         } else {
-            crate::volume::Volume::new(&path)?
-        };
-        #[cfg(feature = "krb5i")]
-        let sessions = match service {
-            None => sessions,
-            Some(name) => {
-                let mut sessions = sessions;
-                sessions.integrity = Some(rpc::krb5i::Acceptor::new(
-                    name,
+            let mut sessions = replay.sessions()?;
+            let mut volume =
+                crate::volume::Volume::attach(locked, &path, args.len() / 4, recovery)?;
+            if recovery {
+                let owner = volume.configure_recovery(
+                    &path,
+                    service,
                     peer.to_str().ok_or_else(invalid)?,
-                )?);
-                sessions
+                )?;
+                if !identities.insert(owner) {
+                    return Err(io::Error::other("duplicate export identity"));
+                }
+                sessions.set_owner(owner);
             }
+            #[cfg(feature = "krb5i")]
+            let sessions = match service {
+                None => sessions,
+                Some(name) => {
+                    let mut sessions = sessions;
+                    sessions.integrity = Some(rpc::krb5i::Acceptor::new(
+                        name,
+                        peer.to_str().ok_or_else(invalid)?,
+                    )?);
+                    sessions
+                }
+            };
+            Some(Arc::new(Export { sessions, volume }))
         };
-        let export = Export { sessions, volume };
-        let export = Arc::new(export);
         #[cfg(feature = "krb5i")]
         if controlled {
-            grants.push((port, Arc::clone(&export)))
+            // A controller gets the same durable cutoff regardless of
+            // whether the server also supports reclaiming open files.
+            state.require_local_volume()?;
+            grants.push(control::Target {
+                port,
+                export: export.clone(),
+                directory: state,
+            });
         }
         listeners.push((TcpListener::bind((local, port))?, export, allowed));
     }
@@ -171,12 +195,14 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         let mut workers = Vec::new();
         let pool = &pool;
         for (index, (listener, export, allowed)) in listeners.into_iter().enumerate() {
-            export.volume.start_grace();
+            if let Some(export) = &export {
+                export.volume.start_grace();
+            }
             workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let _stop = StopOnExit(stop);
-                let result = accept(listener, &export, allowed, stop, pool, index);
+                let result = accept(listener, export.as_deref(), allowed, stop, pool, index);
                 stop.store(true, Ordering::Release);
-                let drained = export.volume.drain();
+                let drained = export.map_or(Ok(()), |export| export.volume.drain());
                 result.and(drained)
             })?);
         }
@@ -232,7 +258,7 @@ const RETRY: Duration = Duration::from_millis(100);
 
 fn accept(
     listener: TcpListener,
-    export: &Export,
+    export: Option<&Export>,
     allowed: Peers,
     stop: &AtomicBool,
     pool: &admission::Pool,
@@ -255,7 +281,9 @@ fn accept(
         while !stop.load(Ordering::Acquire) {
             if last.elapsed() >= Duration::from_secs(1) {
                 last = Instant::now();
-                if let Err(e) = export.sessions.expire(&export.volume, last) {
+                if let Some(export) = export
+                    && let Err(e) = export.sessions.expire(&export.volume, last)
+                {
                     report(format_args!("lease cleanup failed with status {}", e.0));
                 }
             }
@@ -289,6 +317,9 @@ fn accept(
             if stop.load(Ordering::Acquire) {
                 break;
             }
+            let Some(export) = export else {
+                continue;
+            };
             if !matches!(peer.ip(), std::net::IpAddr::V4(addr) if allowed.contains(addr)) {
                 continue;
             }
@@ -352,6 +383,15 @@ fn paired_peers_are_explicit_and_recovery_guest_only() {
     let a = Ipv4Addr::new(10, 0, 2, 2);
     let b = Ipv4Addr::new(10, 0, 2, 3);
     let other = Ipv4Addr::new(10, 0, 2, 4);
+    for recovery in [false, true] {
+        assert!(Peers::signed(false, recovery).is_ok_and(|p| {
+            p.contains(Ipv4Addr::LOCALHOST) && !p.contains(a) && !p.contains(b)
+        }));
+    }
+    assert!(Peers::signed(true, false).is_err());
+    assert!(Peers::signed(true, true).is_ok_and(|p| {
+        p.contains(a) && p.contains(b) && !p.contains(other) && !p.contains(Ipv4Addr::LOCALHOST)
+    }));
     assert!(
         Peers::fixture(true, true, pair)
             .is_ok_and(|p| p.contains(a) && p.contains(b) && !p.contains(other))

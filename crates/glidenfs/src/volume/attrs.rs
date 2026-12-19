@@ -243,7 +243,7 @@ impl Files<'_> {
                 }
                 27 => out.quad(i64::MAX.unsigned_abs()),
                 28 => out.word(65000),
-                29 => out.word(255),
+                29 => out.word(MAX_NAME),
                 30 | 31 => out.quad(65536),
                 33 => out.word(if pseudo { 0o555 } else { m.mode() & 0o7777 }),
                 35 => out.word(u32::try_from(m.nlink()).unwrap_or(u32::MAX)),
@@ -304,22 +304,9 @@ impl Files<'_> {
             } else if let Some(dir) = dir {
                 // Leave unknown children unpinned until their entry fits.
                 let file = Volume::child_descriptor(dir, name)?;
-                let m = Volume::metadata(&file)?;
-                let known = if attrs & ((1 << 3) | (1 << 19)) != 0 {
-                    lock(&self.volume.handles)?
-                        .objects
-                        .get(&Key::from(&m))
-                        .cloned()
-                } else {
-                    None
-                };
-                if let Some(node) = known {
-                    self.encode(&Handle::Real(node), attrs, out)?;
-                } else {
-                    let seed = seed_change(&m);
-                    if let Some(range) = self.encode_metadata((m, seed), false, None, attrs, out)? {
-                        issue = Some((file, range));
-                    }
+                let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
+                if let Some(range) = self.encode_metadata(snapshot, false, None, attrs, out)? {
+                    issue = Some((file, range));
                 }
             } else {
                 self.encode(&Handle::Real(self.volume.root.clone()), attrs, out)?;
@@ -336,7 +323,9 @@ impl Files<'_> {
                 return Ok(false);
             }
             if let Some((file, range)) = issue {
-                let node = self.volume.pin(file)?;
+                let node = self
+                    .volume
+                    .pin(file, cache::Source::Child(dir.ok_or(STALE)?, name))?;
                 let bytes = out.0.get_mut(range).ok_or(BAD_XDR)?;
                 if node.id.len() != bytes.len() {
                     return Err(BAD_XDR);
@@ -387,16 +376,69 @@ mod tests {
     }
 
     #[test]
-    fn special_handles_carry_metadata_without_reopening_for_data() -> Result<()> {
-        // Anonymous kernel objects. Do not create device nodes in the host tree.
-        let (pipe, _writer) = std::io::pipe()?;
-        let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
-        let volume = Volume::new(Path::new("."))?;
+    fn create_sets_special_type_mode_and_current_handle() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "glidenfs-create-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        std::fs::create_dir(&root)?;
+        let volume = Volume::new(&root)?;
         let mut ops = volume.compound(ClientId(1));
-        for (fd, kind) in [(pipe.as_raw_fd(), 7), (socket.as_raw_fd(), 6)] {
-            let path = format!("/proc/self/fd/{fd}");
-            let file = fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
-            let node = volume.pin(file.into())?;
+        let create = |ops: &mut Files<'_>, kind, name: &[u8]| -> Result<()> {
+            ops.set(Handle::Real(volume.root.clone()));
+            let mut arg = Output::default();
+            arg.word(kind);
+            if matches!(kind, 3 | 4) {
+                arg.words(&[1, 2]);
+            }
+            arg.opaque(name)?;
+            arg.words(&[2, 0, 2, 4, 0o666]);
+            let mut out = Output::default();
+            ops.operation(6, &mut Input(&arg.0), &mut out, Budget::UNLIMITED)?;
+            let mut reply = Input(&out.0);
+            reply.take(20)?;
+            assert_eq!(mask(&mut reply)?, 1 << 33);
+            reply.end()
+        };
+        for kind in [1, 3, 4, 8, 9] {
+            assert_eq!(create(&mut ops, kind, b"other"), Err(Status(10007)));
+        }
+        assert_eq!(std::fs::read_dir(&root)?.count(), 0);
+        for (name, kind) in [(b"pipe", 7), (b"sock", 6)] {
+            create(&mut ops, kind, name)?;
+            let node = ops.node()?;
+            assert_eq!(node.id, volume.open_child(&volume.root, name)?.id);
+            assert_eq!(nfs_type(node.kind)?, kind);
+            assert_eq!(node.file.metadata()?.mode() & 0o7777, 0o666);
+            assert_eq!(reopen(&node, 1).err(), Some(WRONG_TYPE));
+            assert_eq!(reopen(&node, 2).err(), Some(WRONG_TYPE));
+            assert_eq!(create(&mut ops, kind, name), Err(Status(17)));
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn special_handles_carry_metadata_without_reopening_for_data() -> Result<()> {
+        // Use named objects on the export filesystem so the same native
+        // identity checks run as in LOOKUP.
+        let root = std::env::temp_dir().join(format!(
+            "glidenfs-special-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        std::fs::create_dir(&root)?;
+        let volume = Volume::new(&root)?;
+        fs::mknodat(
+            &volume.root.file,
+            "pipe",
+            fs::FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )?;
+        let _listener = std::os::unix::net::UnixListener::bind(root.join("sock"))?;
+        let mut ops = volume.compound(ClientId(1));
+        for (name, kind) in [(b"pipe", 7), (b"sock", 6)] {
+            let node = volume.open_child(&volume.root, name)?;
             assert_eq!(reopen(&node, 1).err(), Some(WRONG_TYPE));
             assert_eq!(reopen(&node, 2).err(), Some(WRONG_TYPE));
             ops.set(Handle::Real(node));
@@ -422,6 +464,7 @@ mod tests {
             );
             assert_eq!(run(&mut ops, 25, &[0, 0, 0, 0, 0, 0, 1]), Err(WRONG_TYPE));
         }
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

@@ -1,0 +1,98 @@
+#!/bin/busybox sh
+# Sourced only by the disposable guest's PID 1 for the reboot profiles.
+test "$$" -eq 1
+test -s /suite-dir
+check_nofile() {
+    # nfsd holds opens in the kernel. Its mount helper can lower its
+    # own limit after exec, so report that value separately.
+    if [ "$1" = nfsd ]; then
+        echo "rpc.mountd $(grep '^Max open files' "/proc/$mountd/limits")"
+    fi
+    for pid in 1 "$2"; do
+        grep -Eq '^Max open files +4096 ' "/proc/$pid/limits"
+    done
+    printf '\nNOFILE %s 4096\n' "$1"
+}
+launch_recovery() {
+    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/glidenfs --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
+    server=$!
+    for _ in $(seq 1 100); do
+        grep -qx glidenfs "/proc/$server/comm" && break
+        usleep 10000
+    done
+    grep -qx glidenfs "/proc/$server/comm"
+    check_nofile glidenfs "$server"
+}
+if [ -x /bin/glidenfs ]; then
+    umask 077
+    head -c 32 /dev/urandom >/export/.glidenfs-key
+    chown 1000:1000 /export /export/.glidenfs-key
+    chmod 700 /export
+    launch_recovery
+else
+    check_nofile nfsd "$cld"
+fi
+read -r command
+test "$command" = observe
+set -- "$suite"/tmp/owner_REBT*
+code=${1##*/owner_}
+code=${code%%_*}
+note=" $code $#"
+case "$code" in
+    REBT1) test "$#" -eq 1; note= ;;
+    REBT[234]a) test "$#" -eq 10 ;;
+    REBT[234]b) test "$#" -eq 100 ;;
+    REBT[234]c) test "$#" -eq 1000 ;;
+    REBT5) test "$#" -eq 42 ;;
+    *) exit 1 ;;
+esac
+for path; do
+    test -f "$path" && test ! -L "$path" || exit 1
+done
+stat -c '%n %d:%i' "$@" >/tmp/reboot-inodes
+round=1
+while :; do
+    if [ -x /bin/glidenfs ]; then
+        test "$(stat -c %s /export/.glidenfs-clients)" -ge 72
+        kill -KILL "$server"
+        status=0
+        wait "$server" || status=$?
+        test "$status" = 137
+        echo "OBSERVED STOPPED ${suite##*/} glidenfs$note"
+        launch_recovery
+    else
+        # Preserve the nfsdcld database and the underlying filesystems.
+        kill -0 "$cld" "$mountd"
+        test -s /var/lib/nfs/nfsdcld/main.sqlite
+        echo 0 >/proc/fs/nfsd/threads
+        grep -qx 0 /proc/fs/nfsd/threads
+        # Let mountd drain client detach messages on the shared console.
+        sleep 1
+        printf '\nOBSERVED STOPPED %s nfsd%s\n' "${suite##*/}" "$note"
+        exportfs -ra
+        start_nfsd
+        kill -0 "$cld" "$mountd"
+        wait_for_fd "$cld" /nfsd/cld
+        grep -qx 4 /proc/fs/nfsd/threads
+        grep -qx N /proc/fs/nfsd/v4_end_grace
+        check_nofile nfsd "$cld"
+        echo READY
+    fi
+    stat -c '%n %d:%i' "$@" >/tmp/current-inodes
+    cmp /tmp/reboot-inodes /tmp/current-inodes
+    read -r command
+    test "$command" = observe
+    case "$code:$round" in
+        REBT3*:1) round=2 ;;
+        *) break ;;
+    esac
+done
+test -d "$suite/tmp"
+test ! -L "$suite/tmp"
+find "$suite/tmp" -mindepth 1 -print0 >/tmp/reboot-residue
+test ! -s /tmp/reboot-residue
+if [ -x /bin/glidenfs ]; then kill -0 "$server"; else grep -qx 4 /proc/fs/nfsd/threads; fi
+printf '\nOBSERVED CLEAN %s reboot\n' "${suite##*/}"
+read -r command
+exit 1

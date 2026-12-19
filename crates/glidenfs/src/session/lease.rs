@@ -58,6 +58,9 @@ impl Registry {
         {
             return Ok(());
         }
+        // A failed withdrawal must leave the scan due. This also covers
+        // scans triggered solely by a previously pinned overdue client.
+        self.next_expiry = Some(now);
         self.overdue.clear();
         let mut expired = std::collections::HashSet::new();
         let mut next = None;
@@ -76,7 +79,6 @@ impl Registry {
                 next = Some(next.map_or(due, |t: Instant| t.min(due)));
             }
         }
-        self.next_expiry = next;
         if !expired.is_empty() {
             volume.withdraw(|id| expired.contains(&id))?;
             // Invalidate first. A later metadata error during handle cleanup
@@ -87,6 +89,7 @@ impl Registry {
                 volume.release_clients(|id| expired.contains(&id))?;
             }
         }
+        self.next_expiry = next;
         Ok(())
     }
 }

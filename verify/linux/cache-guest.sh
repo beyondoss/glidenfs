@@ -3,7 +3,7 @@
 set +x
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/dev/shm
-[[ $# == 5 && ${GLIDENFS_TEST_TOKEN:-} =~ ^[a-f0-9]{48}$ ]] || exit 2
+[[ $# == 6 && $6 =~ ^[01]$ && ${GLIDENFS_TEST_TOKEN:-} =~ ^[a-f0-9]{48}$ ]] || exit 2
 token=$GLIDENFS_TEST_TOKEN
 unset GLIDENFS_TEST_TOKEN GLIDENFS_RESTART_NET
 glide=$(realpath -e "$1")
@@ -11,9 +11,14 @@ disk=$2
 adapter_port=$3
 port=$4
 phase=$5
-[[ $phase == first || $phase == second ]] || exit 2
+case $phase in
+    first|second) image=$phase ;;
+    replay) image=first ;;
+    *) exit 2 ;;
+esac
 [[ $PWD =~ ^/[a-zA-Z0-9./_-]+/target/persistent\.[[:alnum:]]{8}$ &&
-   $disk == "$PWD/$phase/cache.img" && $disk == "$(realpath -e "$disk")" &&
+   -d $phase && ! -L $phase &&
+   $disk == "$PWD/$image/cache.img" && $disk == "$(realpath -e "$disk")" &&
    -f $disk && -O $disk && -x $glide && ! -e $phase/glide.log &&
    ! -L $phase/glide.log ]] || exit 2
 for number in "$adapter_port" "$port"; do
@@ -27,6 +32,8 @@ trap 'exit 1' TERM INT HUP
 install -m755 "$src/cache-init" "$root/init"
 add_tool "$glide" glidefs
 add_tool /usr/bin/curl curl
+if [[ $phase == replay ]]; then add_tool /usr/sbin/dumpe2fs dumpe2fs; fi
+if [[ $phase == replay && $6 == 1 ]]; then touch "$root/stale-pid"; fi
 echo "$phase" >"$root/phase"
 printf '%s\n' "$token" >"$root/token"
 unset token
@@ -41,15 +48,27 @@ env -i PATH="$PATH" qemu-system-x86_64 -nodefaults -no-user-config -display none
     -drive "file=$disk,format=raw,if=virtio,cache=none,discard=ignore" \
     -netdev "user,id=net,restrict=on,$forward" -device virtio-net-pci,netdev=net <&3 &
 pid=$!
-wait "$pid"
+status=0
+wait "$pid" || status=$?
 pid=
-grep -q '^CACHE_UNMOUNTED' "$tmp/diagnostics"
-if grep -Eiq '(EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O error|kernel panic' "$tmp/diagnostics"; then
+[[ -s $tmp/diagnostics && -s $phase/glide.log ]]
+if grep -Eiq '(EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O error|kernel panic|Cache guest failed' "$tmp/diagnostics"; then
     exit 1
 fi
+if grep -Eq 'Drain incomplete|Drain error|Failed to drain|Shutdown drain failed|ERROR|glidefs::failloud|metadata store unreachable|durability weakened|WAL replay failed' "$phase/glide.log"; then
+    echo "GlideFS reported a storage error during $phase" >&2
+    exit 1
+fi
+# Only the first VM may be cut. The controller checks that it sent SIGKILL.
+if [[ $phase == first && $status == 137 ]]; then
+    grep -Eq '^Holder API HTTP (200|201)' "$tmp/diagnostics"
+    if grep -q '^CACHE_UNMOUNTED' "$tmp/diagnostics" || grep -qF 'Shutdown complete' "$phase/glide.log"; then
+        exit 1
+    fi
+    exit 137
+fi
+(( status == 0 )) || exit 1
+grep -q '^CACHE_UNMOUNTED' "$tmp/diagnostics"
 grep -qF 'cache drained and closed' "$phase/glide.log"
 grep -qF 'Shutdown complete' "$phase/glide.log"
-if grep -Eq 'Drain incomplete|Drain error|Failed to drain|ERROR' "$phase/glide.log"; then
-    exit 1
-fi
 echo STOPPED

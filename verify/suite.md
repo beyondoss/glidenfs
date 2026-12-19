@@ -7,18 +7,31 @@ The independent [linux-nfs/pynfs client](https://github.com/linux-nfs/pynfs/tree
 | No option (smoke) | 15 | COMPOUND, EXCHANGE_ID, session lifecycle, SEQUENCE, replay, reclaim completion, OPEN and RENAME | `compare` |
 | `--baseline` | 101 | Smoke plus 86 cases including client replacement, bounded channel limits, replay of RENAME, security info, locks, current stateids, anonymous I/O and share state | `compare-baseline` |
 | `--expanded` | 107 | Baseline plus six cases using a precreated directory and regular file for PUTFH, LOOKUPP, RENAME and VERIFY | `compare-expanded` |
-| `--extended` | 113 | Expanded plus LKPP1a, PUTFH1a, RNM2a and RNM3a on a symlink, COUR4 on compatible share reservations and SEQ4 on implicit binding | `compare-extended` |
+| `--extended` | 114 | Expanded plus LKPP1a, PUTFH1a, RNM2a and RNM3a on a symlink, COUR4 on compatible share reservations, DELEG9 on read delegation refusal during a conflicting write open and SEQ4 on implicit binding | `compare-extended` |
 | `--lease` | 5 | Separate checks of expired locks, share reservations and unconfirmed client records | `compare-lease` |
+| `--courtesy COUR1` or `--courtesy COUR7` | 2, one per run | [Lock after two leases and conflicting OPEN after 1,000 clients](courtesy.md) | `compare-courtesy COUR1` or `compare-courtesy COUR7` |
+| `--reboot [REBT_ID]` | 11, one per run | OPEN reclaim across service restarts, duplicate and late recovery, capacity | `compare-reboot [REBT_ID]` |
 | `--callbacks` | 2 | CB_NULL with a transient program number and the registered callback version | `compare-callbacks` |
+| `--callback-parameters` | 2 | CREATE_SESSION with mixed callback flavors and a nonexistent server handle | `compare-callback-parameters` |
 | `--binding` | 1 | DESTROY_SESSION on a second connection before and after SEQUENCE | `compare-binding` |
+| `--cross-fs` | 1 | LKPP4 crossing from the pseudoroot to v000 and back. Requires a Python 3 CLI adapter. | `compare-cross-fs` |
 | `--tree` | 16 | LOOKUPP, PUTFH and RENAME checks with preexisting FIFOs, sockets and device inodes | `compare-tree` |
+| `--special` | 3 | CREATE and cross-directory RENAME of a symlink, FIFO and socket | `compare-special` |
+| `--special-nodes` | 2 | Block device CREATE attempts in RNM1b and RNM1c | `compare-special-nodes` |
+| `--utf8` | 3 | COMPOUND tags and both RENAME components | `compare-utf8` |
+| `--xdr` | 3 | Unknown operation numbers and oversized EXCHANGE_ID and CREATE_SESSION arrays | `compare-xdr` |
+| `--errors` | 9 | Minor version precedence, empty and reserved components, replay of failed operations | `compare-errors` |
+| `--session-limits` | 2 | Forechannel slot negotiation and repeated CREATE_SESSION errors | `compare-session-limits` |
+| `--session-errors` | 8 | EXCHANGE_ID roles, session setup flags, unknown client and session IDs, filehandle format and negotiated request limits | `compare-session-errors` |
 
 ## Live comparison
 
 Each server has a 300-second lifetime limit. Each driver has a 180-second
-wall-clock deadline, including cleanup. The optional `--lease` profile raises
-those bounds to 780 and 660 seconds per side. Timeouts fail the run and do
-not count as latency measurements.
+wall-clock deadline, including cleanup. The `--lease` profile raises those
+bounds to 780 and 660 seconds per side. The `--reboot` profile uses 420
+and 300 seconds and limits each driver output stream to 64 MiB. Rechecking
+accepts up to 16 MiB of decoded traffic, or 64 MiB for the 1,000-file cases. Timeouts or
+truncated records fail the run.
 
 Run as an unprivileged user from the project root. Use the [Linux fixture prerequisites](linux/README.md). The external suite needs Git, GNU coreutils and Python with setuptools, gssapi, ply and either xdrlib or xdrlib3. On Python 3.13 use xdrlib3. These dependencies are specific to the upstream driver. Offline replay and normal Cargo checks need no Python.
 
@@ -59,7 +72,7 @@ bash verify/pynfs.sh --lease "$src" "$CANDIDATE_BIN"
 
 The runner verifies the archived source and registry hashes, builds the xdr, rpc and nfs4.1 components separately and runs the same test list against each fixture. Both `--expanded` and `--extended` seed `tree/file` and `tree/dir` alongside `tmp`. The latter adds a relative symlink `tree/link` pointing to `file`. The runner checks these objects on the candidate after shutdown. Preserve rejected runs. Evidence is private and includes server and client logs, scratch files, the generated bindings and the pinned source under the printed `target/pynfs.*` directory.
 
-Both `mise run verify:control` and `mise run verify` use the **113-case extended profile**. The 107-case list remains available to reproduce earlier comparisons. COUR4 checks two clients holding compatible write opens that deny reads. SEQ4 uses the same client's new TCP connection. It checks acceptance of SEQUENCE on that connection, leaving explicit binding, principal changes and reconnect recovery untested.
+Both `mise run verify:control` and `mise run verify` use the **114-case extended profile**. The 107-case list remains available to reproduce earlier comparisons. COUR4 checks two clients holding compatible write opens that deny reads. SEQ4 uses the same client's new TCP connection. It checks acceptance of SEQUENCE on that connection, leaving explicit binding, principal changes and reconnect recovery untested.
 
 Run `--lease` separately. Each case waits for the server's advertised lease plus ten seconds. With Linux at 12 seconds and a candidate at 90 seconds, the two drivers spend about 612 seconds asleep in total. Both servers must keep the transport open during each wait. COUR2 checks a conflicting lock after expiry. COUR3, COUR5 and COUR6 check conflicting opens after expiry. EID9 checks that CREATE_SESSION works inside the lease and returns STALE_CLIENTID for a separate unconfirmed record after expiry. These cases check outcomes after a delay. They cannot establish the precise expiry instant, renewal under concurrent traffic or recovery across restarts.
 
@@ -73,7 +86,7 @@ To recheck a pair from that directory without starting either server, set `RUN` 
 target/debug/glidenfs-verify suite compare-extended "$RUN/linux" "$RUN/second"
 ```
 
-Choose the recheck command in the table for the profile you ran. The [upstream driver](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/testserver.py#L353-L374) can return zero when tests fail. The Rust verifier requires one PASS for every selected ID and function on both sides, exact totals, complete setup and cleanup diagnostics, matching scratch names, distinct ports and consistent roles. Even matching failures, warnings or skips reject the run. SECNN2 and CSESS26 print two extra records, checked strictly for the AUTH_SYS fixture. The verifier accepts blank diagnostic lines only immediately after the expected COUR3–6 messages. A candidate must leave its scratch directory empty. The logs and hashes are local evidence. Anyone able to edit them can change the record. The Linux launcher hash does not identify a kernel image.
+Choose the recheck command in the table for the profile you ran. The [upstream driver](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/testserver.py#L353-L374) can return zero when tests fail. The Rust verifier requires one PASS for every selected ID and function on both sides, exact totals, complete diagnostics for the selected profile, matching scratch names, distinct ports and consistent roles. Even matching failures, warnings or skips reject the run. SECNN2 and CSESS26 print two extra records, checked strictly for the AUTH_SYS fixture. The verifier accepts blank diagnostic lines only immediately after the expected COUR3–6 messages. A candidate must leave its scratch directory empty except in the special-file profile, which verifies the retained objects directly. The logs and hashes are local evidence. Anyone able to edit them can change the record. The Linux launcher hash does not identify a kernel image.
 
 ## Callback probes and connection binding
 
@@ -88,6 +101,60 @@ These opt-in profiles run the unchanged driver with `--showtraffic`. Both compar
 
 [DSESS9001](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_destroy_session.py) checks both DESTROY_SESSION replies. The verifier additionally checks the intervening SEQUENCE result. [RFC 8881 §18.37.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.37.3) requires an associated connection. [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2) lists CONN_NOT_BOUND_TO_SESSION as a valid error for DESTROY_SESSION. The gate retains that upstream expectation despite the Linux result.
 
+## Mixed callback parameters
+
+Run `bash verify/pynfs.sh --callback-parameters "$src" "$CANDIDATE_BIN"` and
+recheck with `target/debug/glidenfs-verify suite compare-callback-parameters "$RUN/linux" "$RUN/second"`.
+
+[CSESS16 and CSESS16a](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_create_session.py#L245-L275)
+use AUTH_SYS on the forechannel. They offer AUTH_NONE first, then AUTH_SYS
+and RPCSEC_GSS in opposite orders. The verifier checks both arrays including
+the five versus zero supplementary groups and both placeholder handles.
+It matches each CREATE_SESSION to the client and sequence from EXCHANGE_ID.
+Neither fixture has issued the fore handle `Handle from server`.
+[RFC 8881 §18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)
+requires NFS4ERR_NOENT for this case, even with other flavors available.
+The verifier requires that status on both the operation and COMPOUND.
+The unchanged driver expects NFS4_OK.
+
+| Fixture | CREATE_SESSION in both cases | Upstream | RFC check |
+| --- | --- | --- | --- |
+| Linux nfsd 6.12.74+deb13+1-amd64 | NFS4_OK | 2/2 | 0/2 |
+| GlideNFS SHA-256 `492288f5358fd2fa27cecd112c31614f4f8046ce66fd8bb48ccf7463e8027de8` | NFS4ERR_NOENT | 0/2 | 2/2 |
+
+The paired comparison **failed**. Both verdicts remain visible. This profile
+does not exercise an established GSS context or a callback RPC.
+
+## LOOKUPP across filesystems
+
+Run `bash verify/pynfs.sh --cross-fs "$src" "$CANDIDATE_BIN"` and recheck with
+`target/debug/glidenfs-verify suite compare-cross-fs "$RUN/linux" "$RUN/second"`.
+Each disposable KVM guest mounts `v000` separately. Both attempts use
+`--usespecial=/v000` with the usual private `/v000/suite-<random>` scratch path.
+
+**The original CLI exits 2 before LKPP4 runs.** On Python 3.13.5 the pinned
+[option parser](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/testserver.py#L266-L285)
+compares a text character with a byte string, rejecting the absolute path.
+Each side keeps the original arguments, output and exit status in `original.*`.
+A private `testserver-lkpp4.py` encodes that path with `os.fsencode` and
+uses one-byte slices at both ends. The [verifier](../crates/verify/src/suite/cross_fs.rs)
+pins the exact diff and SHA-256 of both CLIs and the unchanged
+[LKPP4 test](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_lookupp.py#L124-L142).
+The adapted attempt must use the same arguments.
+
+With the adapter, Linux nfsd 6.12.74+deb13+1-amd64 and GlideNFS
+`492288f5358fd2fa27cecd112c31614f4f8046ce66fd8bb48ccf7463e8027de8` each
+passed the test. The verifier requires a successful SEQUENCE, PUTROOTFH,
+GETFH, LOOKUP of `v000`, GETFH, LOOKUPP and GETFH in one request.
+The middle handle must differ and the last must equal the first
+([RFC 8881 §18.14.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.14.3)).
+**The comparison remains nonzero.** An adapted run earns no unmodified pass.
+
+LKPP4 does not query filesystem IDs. The separate [wire test](../crates/verify/src/wire/conformance/namespace.rs)
+also checks the FSID change and MAXNAME. Both manifests in local capture
+`2e6c2f755c4b499f` recorded the crossing and MAXNAME 255. The overall wire
+run failed later on the candidate's response to a 256-byte LOOKUP.
+
 ## Existing special files
 
 Run `bash verify/pynfs.sh --tree "$src" "$CANDIDATE_BIN"` with a trusted
@@ -97,6 +164,249 @@ The guest creates the four special inodes and verifies their identity
 and attributes after the suite. The candidate permits metadata lookup
 and rejects data opens for these types. Creation of special files
 over NFS remains outside this profile.
+
+## Creating and renaming special files
+
+Run `bash verify/pynfs.sh --special "$src" "$CANDIDATE_BIN"`. Each
+server gets a fresh ext4 guest mounted with `nodev`. The unmodified
+driver runs RNM1a, RNM1f and RNM1s with `--showtraffic --nocleanup`.
+Skipping the final deletion lets the guest inspect the actual result.
+It requires three case directories with the same timestamp, each
+containing only an empty `dir1` and `dir2/bar`. It checks inode type,
+owner, link count, mode and exact symlink contents without following
+the link or opening a socket or FIFO. The candidate inherits umask
+077. The guest disks are disposable.
+
+The [traffic check](../crates/verify/src/suite/traffic.rs) ties each
+CREATE to a successful RENAME on the same session. Both special nodes
+must acknowledge MODE and have mode 0755. Linux reports MODE set on
+a symlink even though its mode is 0777. This is reported separately.
+The candidate must leave that bit clear. Recheck the pair with
+`target/debug/glidenfs-verify suite compare-special "$RUN/linux" "$RUN/second"`.
+
+## Block device CREATE attempts
+
+Run `bash verify/pynfs.sh --special-nodes "$src" "$CANDIDATE_BIN"` and recheck
+with `target/debug/glidenfs-verify suite compare-special-nodes "$RUN/linux" "$RUN/second"`.
+Both sides use the disposable KVM guests from `--tree`. The export is mounted
+with `nodev`. The guest checks the seed metadata and an empty scratch directory
+after cleanup. Neither test opens a device.
+
+[RNM1b and RNM1c](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_rename.py#L55-L90)
+both send NF4BLK with device numbers 1 and 2, despite RNM1c's character
+device label. The [traffic check](../crates/verify/src/suite/traffic/nodes.rs)
+ties each request to its client, session and `dir1/foo` path, requires
+success before CREATE, and checks the final operation and COMPOUND status.
+
+| Fixture | CREATE in both cases | Upstream |
+| --- | --- | --- |
+| Linux nfsd 6.12.74+deb13+1-amd64 | NFS4ERR_PERM | 0/2 |
+| GlideNFS SHA-256 `492288f5358fd2fa27cecd112c31614f4f8046ce66fd8bb48ccf7463e8027de8` | NFS4ERR_BADTYPE | 0/2 |
+
+[RFC 8881 §15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+permits both outcomes. Linux denied the operation for the unprivileged
+fixture identity ([§15.1.6](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.6)).
+GlideNFS does not support creating this type
+([§15.1.4.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.4.1)).
+The verifier requires each fixture's specific error. **Both tests failed
+on both servers before RENAME.** Block device RENAME and character device
+CREATE remain untested by these cases.
+
+## UTF-8 cases
+
+Run `bash verify/pynfs.sh --utf8 "$src" "$CANDIDATE_BIN"` and recheck
+with `target/debug/glidenfs-verify suite compare-utf8 "$RUN/linux" "$RUN/second"`.
+The upstream `negative` group covers COMP3, RNM8 and RNM9. The verifier
+checks all 24 entries of the [pinned list](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/environment.py#L334)
+in order for each case against pynfs's decoded traffic. It requires
+INVAL for the empty tagged COMPOUND, including the echoed tag, and
+for the final RENAME after a successful prefix in the same directory.
+
+Each loop stops at its first unexpected reply. In the local run against
+Linux and GlideNFS `72ad09ea`, both returned OK for COMP3, NOENT for RNM8
+and OK for RNM9 on the first vector. All three cases failed on both
+servers. The unexecuted vectors remain untested by that run. The list
+includes U+FFFE, a noncharacter with a well-formed encoding under
+[RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629.html#section-4).
+Keep the upstream verdict separate from [RFC 8881 §14.5](https://www.rfc-editor.org/rfc/rfc8881.html#section-14.5).
+
+On `05f40a8b`, COMP3 reached vector eight and failed on U+FFFE. RNM8
+and RNM9 still stopped at vector one. The [wire tests](README.md#utf-8-tags-and-byte-preserving-names)
+exercise all vectors even where pynfs stops. See the [tag and component
+policy](protocol.md#utf-8-tags-and-component-names) for the distinct verdicts.
+
+## Protocol errors and replay
+
+Run `bash verify/pynfs.sh --xdr "$src" "$CANDIDATE_BIN"` for COMP5,
+CSESS19 and EID3. The upstream tests permit RPC GARBAGE_ARGS. This
+comparison requires the same NFS-level errors observed with Linux.
+A different permitted outcome still fails the comparison and needs
+separate review under [RFC 8881 §16.2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3).
+
+The verifier checks all five illegal-opcode requests in order and
+requires OP_ILLEGAL and NFS4ERR_OP_ILLEGAL in the results. The other
+two tests issue asynchronous requests. Their BADXDR results appear
+in stdout before the summary. The verifier matches each to the
+corresponding request in stderr, including the tag and operation.
+The tag alone cannot identify these tests because an asynchronous
+call can reuse the tag from the last synchronous call.
+
+Run `bash verify/pynfs.sh --errors "$src" "$CANDIDATE_BIN"`. Inspect the
+decoded requests and responses in each fixture's `stderr` alongside
+the upstream table. The table checks these outcomes.
+
+* COMP4a and COMP4b require MINOR_VERS_MISMATCH and no operation
+  results for minor version 50, including a request with OP_ILLEGAL.
+* RNM6 and RNM7 require INVAL for an empty source or target. RNM7 also
+  has a missing source, so it checks error precedence. RNM10 and RNM11
+  require BADNAME for `.` and `..` in either position. A warning fails
+  the profile even when pynfs permits the alternative response.
+* SEQ9c, SEQ9d and SEQ9e request cached replies for a failed LOOKUP,
+  RENAME and OP_ILLEGAL, respectively. The first two require INVAL
+  for empty components under [RFC 8881 §18.13.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.13.3)
+  and [§18.26.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.26.3).
+  The driver retries with the same sequence number, removes the
+  successful SEQUENCE result and clears both tags before comparing
+  re-encoded results. Check session, sequence and slot IDs in the
+  trace. [§2.10.6.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.1)
+  permits recomputing status flags and highest slot limits.
+  Matching results alone cannot distinguish a cache hit from re-execution.
+
+Run `bash verify/pynfs.sh --session-errors "$src" "$CANDIDATE_BIN"`
+separately. This profile also requires matching decoded requests and
+replies. A lost response, wrong operation or earlier failure fails the run.
+
+* CSESS3 requires STALE_CLIENTID for an unissued client ID. CSESS15
+  offers flags 15 on a newly exchanged ID. The latter checks the Linux
+  and upstream INVAL expectation for a reserved bit. [§18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)
+  defines three bits without specifying this rejection explicitly.
+* [EID1b](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_exchange_id.py#L54-L69)
+  establishes a session without requesting a role. On that session
+  another owner requests USE_PNFS_DS. Require a distinct client ID,
+  the original session and a successful SEQUENCE. Check the role bits on
+  both replies. The Linux fixture advertises USE_PNFS_MDS, while GlideNFS
+  advertises USE_NON_PNFS. Both roles appear in
+  [RFC 8881 §13.1, Table 8](https://www.rfc-editor.org/rfc/rfc8881.html#section-13.1).
+  The request is a hint. This case exercises no data server or layout.
+* EID4 and EID7 require INVAL for [EXCHANGE_ID](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.35.3)
+  with an undefined flag and a response-only flag, respectively.
+* PUTFH2 expects [BADHANDLE](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.2.1)
+  for the three-byte handle `abc`. SEQ5 expects BADSESSION on an unknown session.
+* SEQ6 negotiates a 512-byte request limit and sends a LOOKUP with
+  a 500-byte name. The request exceeds the limit including protocol
+  headers. [§2.10.6.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.4)
+  permits REQ_TOO_BIG on SEQUENCE or a later operation.
+
+## Session limits
+
+Run `bash verify/pynfs.sh --session-limits "$src" "$CANDIDATE_BIN"` and
+recheck with `target/debug/glidenfs-verify suite compare-session-limits "$RUN/linux" "$RUN/second"`.
+Both servers run in disposable 512 MiB KVM guests using the trusted
+AUTH_SYS fixture and unseeded scratch directories. The ordinary deadlines
+apply. Each driver output stream is limited to 64 MiB. The verifier checks
+the guest binary against the candidate digest and requires its absence
+on the Linux side.
+
+* [CSESS22](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_create_session.py#L389)
+  offers 2,049 forechannel slots. Require 1–2,048 in the reply for this
+  test. [RFC 8881 §18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)
+  does not set a universal limit of 2,048.
+* [CSESS29](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_create_session.py#L513)
+  creates one valid session. Check all 10,000 SEQUENCE successes on
+  slot zero in order. Each is followed by CREATE_SESSION with a 10-byte
+  backchannel request limit and must receive TOOSMALL for the test.
+  The final standalone offer restores the limit to 8,192 bytes.
+
+All 10,000 attempts and the corrected request reuse the same
+**CREATE_SESSION sequence ID**. Only the outer SEQUENCE advances.
+[§18.36.4 phase 2](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.4)
+calls for replaying the cached error when the ID matches. The verifier
+reports the final wire result separately. A cached TOOSMALL fails
+pynfs, which expects OK. A fresh OK disagrees with the replay rule.
+Neither result proves that the server releases memory after 10,000
+distinct allocation attempts. That requires fresh CREATE_SESSION
+sequence IDs and independent resource observations.
+
+## Reclaim after service restart
+
+Select one [upstream reboot test](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_reboot.py) per invocation.
+Omitting the ID selects REBT1. Each test uses fresh disposable guests.
+
+```sh
+id=REBT3a
+bash verify/pynfs.sh --reboot "$id" "$src" "$CANDIDATE_BIN"
+# Set RUN to the printed private directory for the same ID.
+target/debug/glidenfs-verify suite compare-reboot "$id" "$RUN/linux" "$RUN/second"
+```
+
+| ID | Recovery under test |
+| --- | --- |
+| REBT1 | One client reclaims one OPEN using its original handle. |
+| REBT2a, REBT2b, REBT2c | 10, 100 or 1,000 clients each reclaim one OPEN. One extra client holds no files and completes last. |
+| REBT3a, REBT3b, REBT3c | 10, 100 or 1,000 clients. Restart again after half have reclaimed and closed their files, then reclaim all. |
+| REBT4a, REBT4b, REBT4c | 10, 100 or 1,000 clients. The first half try again and must receive NO_GRACE for OPEN and COMPLETE_ALREADY for RECLAIM_COMPLETE. |
+| REBT5 | One client waits until five seconds before the advertised lease ends, then reclaims 42 files with a 250 ms pause after each OPEN. |
+
+Pynfs reconnects when the [helper](linux/suite-helper) returns and
+ignores its exit status. Each restart requires a helper record aligned
+with independent [guest observations](linux/suite-reboot) of startup,
+service stop and replacement readiness. The guest checks the file count,
+device and inode identities across each restart and an empty test directory
+after cleanup.
+
+For reboot comparisons the guest sets the Linux lease and initial
+grace to 90 seconds when the reboot helper is present. The verifier
+requires a 90-second lease in every sampled GETATTR on both sides.
+Earlier captures with a 12-second Linux lease fail that check.
+With a 12-second Linux grace the 1,000-client
+workload sometimes got a successful OPEN where pynfs expected GRACE.
+That is consistent with expiry, though the capture lacks per-RPC
+timestamps. Other Linux profiles retain their 12-second configuration.
+
+Linux stops all nfsd threads and starts four again while retaining
+nfsdcld, its database and the mounts. The fixture checks that grace is
+active on restart. The candidate guest requires exit 137 after SIGKILL
+and relaunches the same executable with `--recovery`, retaining its key,
+client snapshot and backing filesystem.
+
+The decoded requests must show rejection of the old client ID, a fresh
+exchange, successful CLAIM_PREVIOUS using the original filehandle and
+RECLAIM_COMPLETE. REBT2–5 also check BADSESSION on stale sessions and
+match each client's recovery sequence and CLOSE replies. The verifier
+checks that total driver time covers the expected waits, including the
+final lease plus five seconds. It cannot time individual RPCs. Both
+kernels and disks remain online. See [mounted recovery](restart.md)
+for locks and VM loss.
+
+REBT2–4 require GRACE on ordinary opens until the extra client completes,
+then expect successful opens. Pynfs warns on delayed release and the
+verifier rejects warnings. REBT5 expects grace to extend while reclaims
+keep arriving. [RFC 8881 §8.4.2.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.2.1)
+allows additional recovery time and some earlier safe grants. A mismatch
+with these tests requires investigation of the server's prior state and
+conflict guarantees before concluding that it violates the RFC.
+
+REBT3 reclaims the first half's files again **after** a successful
+CLOSE before the second restart. Its expected result reflects tracking
+at the client level. Passing this case cannot demonstrate that each
+reclaimed OPEN existed immediately before the last restart.
+
+REBT2c, REBT3c and REBT4c each need 1,001 simultaneous sessions on
+one export during setup. After restart REBT4c creates 500 additional
+sessions for duplicate reclaims. The driver starts cleanup with another
+session before destroying the others, so budget for 1,502 sessions on
+that export. With a 256-session limit the extra client and 255
+file holders exhaust capacity. CREATE_SESSION then returns NOSPC before
+the helper runs. Cleanup can hit the same limit. [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+lists NOSPC for CREATE_SESSION. These failures supply no candidate
+recovery evidence.
+
+Each reboot guest sets its soft file descriptor limit to 4,096. The
+1,000-file comparisons require a `NOFILE` record in `fixture.stderr`
+at startup and after each restart. The guest checks PID 1 and the
+GlideNFS process or nfsdcld in `/proc`. Linux nfsd holds open files in
+the kernel. The guest reports the separate limit for rpc.mountd, which
+can lower its own limit to 1,024. Host limits stay unchanged.
 
 ## Selection and gaps
 
@@ -109,24 +419,47 @@ target/debug/glidenfs-verify suite baseline-cases
 target/debug/glidenfs-verify suite expanded-cases
 target/debug/glidenfs-verify suite extended-cases
 target/debug/glidenfs-verify suite lease-cases
+target/debug/glidenfs-verify suite courtesy-cases COUR1
+target/debug/glidenfs-verify suite courtesy-cases COUR7
+target/debug/glidenfs-verify suite reboot-cases
 target/debug/glidenfs-verify suite callback-cases
+target/debug/glidenfs-verify suite callback-parameter-cases
 target/debug/glidenfs-verify suite binding-cases
 target/debug/glidenfs-verify suite tree-cases
+target/debug/glidenfs-verify suite cross-fs-cases
+target/debug/glidenfs-verify suite special-cases
+target/debug/glidenfs-verify suite special-node-cases
+target/debug/glidenfs-verify suite utf8-cases
+target/debug/glidenfs-verify suite xdr-cases
+target/debug/glidenfs-verify suite error-cases
+target/debug/glidenfs-verify suite session-error-cases
+target/debug/glidenfs-verify suite session-limit-cases
 ```
 
-The expanded list appends `seeded` to the baseline groups `smoke` and `normal`. The extended list appends `extended`. The driver chooses execution order. The 113 extended, 16 tree, five lease, two callback probe and one binding cases are disjoint. **129 cases remain outside these profiles**. Of these, 18 target v4.2 and 111 need other fixtures, review or independent assertions. No excluded case earns a pass.
+The expanded list appends `seeded` to the baseline groups `smoke` and `normal`. The extended list appends `extended`. The driver chooses execution order. The 114 extended, one cross-fs, 16 tree, three special, two special node, three UTF-8, three XDR, nine error, eight session setup and error, two session limit, five lease, two courtesy, two callback probe, two callback parameter, 11 reboot and one binding cases are disjoint. These 184 selections include one adapted CLI case and count all outcomes. **82 cases remain outside these profiles**. Of these, 18 target v4.2 and 64 need other fixtures, review or independent assertions. No excluded case earns a pass.
 
 | Group | Count | Reason for exclusion |
 | --- | ---: | --- |
-| v4.2 | 18 | ALLOC and XATT declare version 2 or later. COPY5 uses COPY and FFLS2–4 call LAYOUTSTATS without a version filter. |
-| pNFS | 37 | Data-server roles, block, file or flex layouts and device discovery need a pNFS topology. FFLS1 reports via LAYOUTRETURN. |
-| delegation, callbacks | 14 + 1 | Grants, recalls and CALLBACK1 lock notification need CB_COMPOUND. DELEG4 explicitly requests no grant and runs. |
-| cross-principal, GSS | 11 + 3 | A single squashed identity cannot test principal collisions, mixed callback credentials or SSV. |
-| courtesy, recovery | 1 + 11 | COUR1 expects an uncontested lock to survive two lease periods. Reboot tests require a restart helper and persistent server state. |
-| special-node, cross-fs | 5 + 1 | Creation of sockets, devices and FIFOs or a separate mount. RNM1a creates an absolute symlink. |
-| stress | 4 | Large slot allocations, repeated client creation or layout stress require separate resource limits. |
-| negative | 22 | Outside ordinary operation tests. Includes invalid encodings, version and flag errors, fabricated identifiers, reserved names and excessive requests. |
+| v4.2 | 18 | See the minor-version exclusions below. |
+| pNFS | 36 | [Case dispositions](conditional.md). EID1b runs with the session profile. Data servers, block, file or flex layouts and device discovery need a pNFS topology. FFLS1 reports via LAYOUTRETURN. |
+| delegation, callbacks | 13 + 1 | [Case dispositions](conditional.md). Grants, recalls and CALLBACK1 lock notification need CB_COMPOUND. DELEG4 asks for no grant. DELEG9 checks for refusal during a conflicting write open. Both run. |
+| cross-principal, GSS | 11 + 1 | Principal collisions need multiple identities. EID50 needs SSV. CSESS16 and CSESS16a run separately with placeholder handles. |
+| stress | 1 | FFLG2 needs a flex file layout grant. |
 | stub | 1 | DSESS9006 creates a session but never performs the locking test its name describes. |
+
+### Minor-version exclusions
+
+The pinned [case inventory](pynfs.tsv) names each test. The 18 cases
+below require features outside the [v4.1 operation set](https://www.rfc-editor.org/rfc/rfc8881.html#section-17).
+They cannot qualify a v4.1 server by succeeding or failing. The last
+two rows need source review because they lack a minor-version filter.
+
+| Case IDs | Pinned client behavior | Specification |
+| --- | --- | --- |
+| ALLOC1, ALLOC2, ALLOC3 | [st_sparse](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_sparse.py) selects minor 2 or later and issues ALLOCATE | [RFC 7862 §15.1](https://www.rfc-editor.org/rfc/rfc7862.html#section-15.1) |
+| XATT1–XATT11 | [st_xattr](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_xattr.py) selects minor 2 or later and requires xattr_support or extended attribute operations | [RFC 8276](https://www.rfc-editor.org/rfc/rfc8276.html) |
+| COPY5 | [st_copy](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_copy.py#L12-L29) issues COPY with length zero | [RFC 7862 §15.2](https://www.rfc-editor.org/rfc/rfc7862.html#section-15.2) |
+| FFLS2, FFLS3, FFLS4 | [st_flex](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_flex.py#L412-L603) calls LAYOUTSTATS through the shared helper | [RFC 7862 §15.7](https://www.rfc-editor.org/rfc/rfc7862.html#section-15.7) |
 
 ## Historical controls
 

@@ -3,7 +3,8 @@
 //! No new conflicting state until every eligible client has finished or
 //! remaining eligibility has been durably withdrawn at the deadline.
 use super::*;
-use snapshot::Snapshot;
+use glidenfs_kernels::grace::{Admission, admit, completion};
+use snapshot::{Kind, Records, Snapshot};
 use std::{
     collections::BTreeSet,
     sync::{MutexGuard, OnceLock},
@@ -22,7 +23,8 @@ struct Client {
 
 pub(super) struct Book {
     clients: HashMap<ClientId, Client>,
-    eligible: BTreeSet<Record>,
+    records: Records,
+    extension: Option<Instant>,
     pending: BTreeSet<Record>,
 }
 
@@ -37,17 +39,18 @@ pub(super) struct Grace {
 
 impl Grace {
     pub(super) fn load(root: &Path, key: [u8; 32]) -> io::Result<Self> {
-        let (snapshot, eligible) = Snapshot::load(root, &key)?;
+        let (snapshot, records) = Snapshot::load(root, &key)?;
         Ok(Self {
             key,
             snapshot,
-            waiting: AtomicBool::new(!eligible.is_empty()),
+            waiting: AtomicBool::new(!records.is_empty()),
             failed: AtomicBool::new(false),
             deadline: OnceLock::new(),
             book: Mutex::new(Book {
                 clients: HashMap::new(),
-                pending: eligible.clone(),
-                eligible,
+                pending: records.keys().copied().collect(),
+                records,
+                extension: None,
             }),
         })
     }
@@ -65,7 +68,7 @@ impl Grace {
     }
 
     fn persist(&self, book: &Book) -> Result<()> {
-        self.snapshot.store(&book.eligible).map_err(|_| {
+        self.snapshot.store(&book.records).map_err(|_| {
             // A failure after rename has an uncertain outcome. Never try
             // to recover by overwriting it with later in-memory changes.
             self.failed.store(true, Ordering::Release);
@@ -79,14 +82,19 @@ impl Grace {
         }
     }
 
-    fn enter(&self, now: Instant) -> Result<MutexGuard<'_, Book>> {
+    fn enter(&self, now: impl FnOnce() -> Instant) -> Result<MutexGuard<'_, Book>> {
         let mut book = lock(&self.book)?;
         if self.failed.load(Ordering::Acquire) {
             return Err(IO);
         }
-        if !book.pending.is_empty() && self.deadline.get().is_some_and(|end| now >= *end) {
+        if !book.pending.is_empty()
+            && book
+                .extension
+                .or_else(|| self.deadline.get().copied())
+                .is_some_and(|end| now() >= end)
+        {
             for id in std::mem::take(&mut book.pending) {
-                book.eligible.remove(&id);
+                book.records.remove(&id);
             }
             self.persist(&book)?;
             self.finish_if_empty(&book);
@@ -94,20 +102,77 @@ impl Grace {
         Ok(book)
     }
 
-    fn enroll(&self, book: &mut Book, id: Record) -> Result<()> {
-        if book.eligible.insert(id) {
-            self.persist(book)?;
+    fn enroll(&self, book: &mut Book, id: Record, kind: Kind) -> Result<()> {
+        match book.records.get(&id) {
+            Some(Kind::Eligible) => return Ok(()),
+            Some(Kind::Participant) if kind == Kind::Participant => return Ok(()),
+            None if book.records.len() >= snapshot::LIMIT => return Err(DELAY),
+            _ => {}
         }
-        Ok(())
+        book.records.insert(id, kind);
+        self.persist(book)
+    }
+}
+
+const LEASE: Duration = Duration::from_secs(crate::session::LEASE_SECONDS as u64);
+
+// Keep the recovery decision serialized through publication. Failed
+// operations drop this guard without recording any recovery progress.
+pub(super) enum Grant<'a> {
+    First(&'a Grace, MutexGuard<'a, Book>, Record),
+    Reclaim(MutexGuard<'a, Book>, Instant),
+}
+
+impl Grant<'_> {
+    pub(super) fn install<T>(grant: Option<Self>, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+        match grant {
+            None => apply(),
+            Some(Self::First(grace, mut book, record)) => {
+                // Make the recovery reservation durable before changing file
+                // contents or names. Keep the book locked until installation.
+                grace.enroll(&mut book, record, Kind::Eligible)?;
+                match apply() {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        // No OPEN was installed. Undo this promotion before
+                        // admitting a peer. Uncertain persistence stops grants.
+                        book.records.insert(record, Kind::Participant);
+                        grace.persist(&book)?;
+                        Err(error)
+                    }
+                }
+            }
+            Some(Self::Reclaim(mut book, initial)) => {
+                let value = apply()?;
+                book.progress(initial, Instant::now());
+                Ok(value)
+            }
+        }
+    }
+}
+
+impl Book {
+    fn progress(&mut self, initial: Instant, now: Instant) {
+        // Keep one second available after a successful reclaim, never
+        // beyond two leases from startup even under continuous traffic.
+        let next = (now + Duration::from_secs(1)).min(initial + LEASE);
+        if next > self.extension.unwrap_or(initial) {
+            self.extension = Some(next);
+        }
     }
 }
 
 impl Volume {
+    #[cfg(test)]
+    pub(crate) fn test_grace(&mut self, root: &Path) -> Result<()> {
+        self.grace = Some(Grace::load(root, [7; 32])?);
+        self.start_grace();
+        Ok(())
+    }
+
     pub(crate) fn start_grace(&self) {
         if let Some(grace) = &self.grace {
-            grace.deadline.get_or_init(|| {
-                Instant::now() + Duration::from_secs(u64::from(crate::session::LEASE_SECONDS))
-            });
+            grace.deadline.get_or_init(|| Instant::now() + LEASE);
         }
     }
 
@@ -124,14 +189,14 @@ impl Volume {
             return Ok(());
         };
         let record = grace.record(owner, verifier);
-        let mut book = grace.enter(Instant::now())?;
+        let mut book = grace.enter(Instant::now)?;
         if let Some(previous) = book
-            .eligible
-            .iter()
+            .records
+            .keys()
             .find(|r| r.first_chunk::<24>() == record.first_chunk::<24>() && **r != record)
             .copied()
         {
-            book.eligible.remove(&previous);
+            book.records.remove(&previous);
             book.pending.remove(&previous);
             grace.persist(&book)?;
             grace.finish_if_empty(&book);
@@ -153,16 +218,17 @@ impl Volume {
         let Some(grace) = &self.grace else {
             return Ok(());
         };
-        let mut book = grace.enter(Instant::now())?;
+        let mut book = grace.enter(Instant::now)?;
         let Book {
             clients,
-            eligible,
+            records,
             pending,
+            ..
         } = &mut *book;
         let mut changed = false;
         for (_, client) in clients.extract_if(|id, _| retired(*id)) {
             pending.remove(&client.record);
-            changed |= eligible.remove(&client.record);
+            changed |= records.remove(&client.record).is_some();
         }
         if changed {
             grace.persist(&book)?;
@@ -179,13 +245,22 @@ impl Volume {
         let Some(grace) = &self.grace else {
             return finish();
         };
-        let mut book = grace.enter(Instant::now())?;
-        let record = book.clients.get(&client).ok_or(NO_GRACE)?.record;
-        // Late completion can leave an already reclaimed OPEN eligible for
-        // normal LOCK without a further OPEN. Restore its enrollment first.
-        if !book.eligible.contains(&record) && self.has_state(client)? {
-            grace.enroll(&mut book, record)?;
+        let fault = |_| Status(10006);
+        let mut book = grace.enter(Instant::now).map_err(fault)?;
+        let active = book.clients.get(&client).ok_or(Status(10006))?;
+        if active.complete {
+            return Err(Status(10054));
         }
+        let record = active.record;
+        // A client with no prior grant participates in the next restart
+        // but gains no reclaim authority. A late completion can still have
+        // state reclaimed before expiry. Restore that enrollment first.
+        let previous = book.records.get(&record).copied();
+        let has_state = previous.is_none() && self.has_state(client).map_err(fault)?;
+        let kind = completion(previous, has_state);
+        grace
+            .enroll(&mut book, record, kind)
+            .map_err(|e| if e == DELAY { e } else { fault(e) })?;
         finish()?;
         book.clients.get_mut(&client).ok_or(NO_GRACE)?.complete = true;
         book.pending.remove(&record);
@@ -197,11 +272,18 @@ impl Volume {
         let Some(grace) = &self.grace else {
             return Ok(());
         };
-        if grace.waiting.load(Ordering::Acquire) && !grace.enter(Instant::now())?.pending.is_empty()
-        {
+        if grace.waiting.load(Ordering::Acquire) && !grace.enter(Instant::now)?.pending.is_empty() {
             return Err(GRACE);
         }
-        if grace.failed.load(Ordering::Acquire) {
+        self.recovery_ready()
+    }
+
+    pub(super) fn recovery_ready(&self) -> Result<()> {
+        if self
+            .grace
+            .as_ref()
+            .is_some_and(|g| g.failed.load(Ordering::Acquire))
+        {
             return Err(IO);
         }
         Ok(())
@@ -209,28 +291,27 @@ impl Volume {
 
     // Hold the guard through the reclaim mutation. Otherwise a racing
     // RECLAIM_COMPLETE or timeout could let an ordinary request run first.
-    pub(super) fn grant(
-        &self,
-        client: ClientId,
-        reclaim: bool,
-    ) -> Result<Option<MutexGuard<'_, Book>>> {
+    pub(super) fn grant(&self, client: ClientId, reclaim: bool) -> Result<Option<Grant<'_>>> {
         let Some(grace) = &self.grace else {
             return if reclaim { Err(NO_GRACE) } else { Ok(None) };
         };
-        let mut book = grace.enter(Instant::now())?;
+        let book = grace.enter(Instant::now)?;
         let active = book.clients.get(&client).ok_or(NO_GRACE)?;
         let record = active.record;
-        if reclaim {
-            if active.complete || !book.pending.contains(&record) {
-                return Err(NO_GRACE);
-            }
-            return Ok(Some(book));
+        match admit(
+            book.records.get(&record).copied(),
+            active.complete,
+            reclaim && book.pending.contains(&record),
+            !book.pending.is_empty(),
+            reclaim,
+        ) {
+            Admission::NoGrace => Err(NO_GRACE),
+            Admission::Wait => Err(GRACE),
+            Admission::Inconsistent => Err(IO),
+            Admission::Reclaim => Ok(Some(Grant::Reclaim(book, *grace.deadline.get().ok_or(IO)?))),
+            Admission::First => Ok(Some(Grant::First(grace, book, record))),
+            Admission::Ordinary => Ok(None),
         }
-        if !active.complete || !book.pending.is_empty() {
-            return Err(GRACE);
-        }
-        grace.enroll(&mut book, record)?;
-        Ok(None)
     }
 }
 
@@ -244,8 +325,7 @@ mod tests {
 
     fn server(path: &Path) -> Result<Volume> {
         let mut v = Volume::new(&path.join("v000"))?;
-        v.grace = Some(Grace::load(path, KEY)?);
-        v.start_grace();
+        v.test_grace(path)?;
         Ok(v)
     }
 
@@ -265,7 +345,7 @@ mod tests {
         let v = server(path)?;
         v.confirm(A, b"first", 1, None)?;
         v.complete(A, || Ok(()))?;
-        assert!(v.grant(A, false)?.is_none());
+        Grant::install(v.grant(A, false)?, || Ok(()))?;
         Ok(())
     }
 
@@ -285,11 +365,174 @@ mod tests {
             assert!(v.grant(A, true)?.is_some());
             assert!(matches!(v.grant(B, true), Err(NO_GRACE)));
             v.withdraw(|id| id == A)?;
+            assert_eq!(v.ordinary_io(), Err(GRACE));
+            v.complete(B, || Ok(()))?;
             v.ordinary_io()?;
             drop(v);
             let v = server(path)?;
             v.confirm(A, b"first", 1, None)?;
             assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
+            Ok(())
+        })
+    }
+
+    mod stateright;
+
+    #[test]
+    fn prior_completion_holds_grace_without_granting_reclaim() -> Result<()> {
+        fixture(|path| {
+            let v = server(path)?;
+            v.confirm(A, b"first", 1, None)?;
+            v.complete(A, || Ok(()))?;
+            v.confirm(B, b"next", 2, None)?;
+            v.complete(B, || Ok(()))?;
+            Grant::install(v.grant(A, false)?, || Ok(()))?;
+            drop(v);
+            let v = server(path)?;
+            v.confirm(A, b"first", 1, None)?;
+            assert!(v.grant(A, true)?.is_some());
+            v.complete(A, || Ok(()))?;
+            assert!(matches!(v.grant(A, false), Err(GRACE)));
+            v.confirm(B, b"next", 2, None)?;
+            assert!(matches!(v.grant(B, true), Err(NO_GRACE)));
+            v.complete(B, || Ok(()))?;
+            assert!(v.grant(A, false)?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_enrollment_leaves_existing_bytes_and_new_names_untouched() -> Result<()> {
+        for create in [false, true] {
+            fixture(|path| {
+                let target = path.join("v000/item");
+                if !create {
+                    std::fs::write(&target, b"keep these bytes")?;
+                }
+                let v = server(path)?;
+                v.confirm(A, b"first", 1, None)?;
+                v.complete(A, || Ok(()))?;
+                std::fs::create_dir(path.join(".glidenfs-clients.tmp"))?;
+                let mut files = v.compound(A);
+                files.set(Handle::Real(v.root.clone()));
+                let mut args = Output::default();
+                args.words(&[0, 3, 0, 0, 0]);
+                args.opaque(b"writer")?;
+                if create {
+                    args.words(&[1, 1, 0, 0, 0]); // GUARDED, no attrs, CLAIM_NULL
+                } else {
+                    args.words(&[1, 0, 1, 16, 8, 0, 0, 0]); // UNCHECKED, size 0
+                }
+                args.opaque(b"item")?;
+                assert_eq!(
+                    files.open(
+                        &mut Input(&args.0),
+                        &mut Output::default(),
+                        true,
+                        Budget::UNLIMITED
+                    ),
+                    Err(IO)
+                );
+                assert!(lock(&v.opens)?.is_empty());
+                if create {
+                    assert!(!target.try_exists()?);
+                } else {
+                    assert_eq!(std::fs::read(target)?, b"keep these bytes");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_first_open_stays_a_participant_after_restart() -> Result<()> {
+        fixture(|path| {
+            let v = server(path)?;
+            v.confirm(A, b"first", 1, None)?;
+            v.complete(A, || Ok(()))?;
+            let grant = v.grant(A, false)?.ok_or(IO)?;
+            assert_eq!(
+                Grant::install(Some(grant), || Err::<(), _>(DELAY)),
+                Err(DELAY)
+            );
+            drop(v);
+            let v = server(path)?;
+            v.confirm(A, b"first", 1, None)?;
+            assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
+            assert_eq!(v.ordinary_io(), Err(GRACE));
+            v.complete(A, || Ok(()))?;
+            v.ordinary_io()
+        })
+    }
+
+    #[test]
+    fn progress_extends_recovery_but_cannot_hold_it_indefinitely() -> Result<()> {
+        fixture(|path| {
+            eligible(path)?;
+            let v = server(path)?;
+            v.confirm(A, b"first", 1, None)?;
+            let grace = v.grace.as_ref().ok_or(IO)?;
+            let end = *grace.deadline.get().ok_or(IO)?;
+            drop(v.grant(A, true)?);
+            let delta = Duration::from_millis(250);
+            let mut now = end - delta;
+            let mut book = grace.enter(|| now)?;
+            assert!(book.extension.is_none());
+            book.progress(end, now);
+            assert_eq!(book.extension, Some(end + 3 * delta));
+            drop(book);
+            while now < end + LEASE - delta {
+                now += delta;
+                let mut book = grace.enter(|| now)?;
+                assert_eq!(book.pending.len(), 1);
+                book.progress(end, now);
+            }
+            assert!(grace.enter(|| end + LEASE)?.pending.is_empty());
+            assert!(Snapshot::load(path, &KEY)?.1.is_empty());
+            v.ordinary_io()
+        })
+    }
+
+    #[test]
+    fn full_snapshot_delays_new_completions_without_losing_prior_records() -> Result<()> {
+        fixture(|path| {
+            let grace = Grace::load(path, KEY)?;
+            let records: Records = (0..snapshot::LIMIT)
+                .map(|n| (grace.record(&n.to_be_bytes(), 1), Kind::Eligible))
+                .collect();
+            grace.snapshot.store(&records)?;
+            let v = server(path)?;
+            v.confirm(B, b"next", 2, None)?;
+            assert_eq!(v.complete(B, || Err(INVAL)), Err(DELAY));
+            assert_eq!(Snapshot::load(path, &KEY)?.1, records);
+            v.confirm(A, &0_usize.to_be_bytes(), 1, None)?;
+            assert!(v.grant(A, true)?.is_some());
+            v.withdraw(|id| id == A)?;
+            v.complete(B, || Ok(()))?;
+            assert_eq!(Snapshot::load(path, &KEY)?.1.len(), snapshot::LIMIT);
+            assert_eq!(v.ordinary_io(), Err(GRACE));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failed_completion_is_never_reported_to_the_session() -> Result<()> {
+        fixture(|path| {
+            let v = server(path)?;
+            v.confirm(A, b"first", 1, None)?;
+            let staging = path.join(".glidenfs-clients.tmp");
+            std::fs::create_dir(&staging)?;
+            let mut finished = false;
+            let result = v.complete(A, || {
+                finished = true;
+                Ok(())
+            });
+            assert_eq!(result, Err(Status(10006)));
+            assert!(!finished);
+            assert_eq!(v.ordinary_io(), Err(IO));
+            std::fs::remove_dir(&staging)?;
+            assert!(Snapshot::load(path, &KEY)?.1.is_empty());
             Ok(())
         })
     }
@@ -301,8 +544,11 @@ mod tests {
             let v = server(path)?;
             let grace = v.grace.as_ref().ok_or(IO)?;
             let end = *grace.deadline.get().ok_or(IO)?;
-            assert_eq!(grace.enter(end - Duration::from_nanos(1))?.pending.len(), 1);
-            assert!(grace.enter(end)?.pending.is_empty());
+            assert_eq!(
+                grace.enter(|| end - Duration::from_nanos(1))?.pending.len(),
+                1
+            );
+            assert!(grace.enter(|| end)?.pending.is_empty());
             assert!(Snapshot::load(path, &KEY)?.1.is_empty());
             v.ordinary_io()
         })
@@ -323,7 +569,7 @@ mod tests {
             std::fs::remove_dir(&staging)?;
             assert_eq!(v.ordinary_io(), Err(IO));
             assert!(matches!(v.grant(B, false), Err(IO)));
-            assert_eq!(Snapshot::load(path, &KEY)?.1.len(), 1);
+            assert_eq!(Snapshot::load(path, &KEY)?.1.len(), 2);
             Ok(())
         })
     }

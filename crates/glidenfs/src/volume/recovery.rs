@@ -3,27 +3,14 @@
 //! with open_by_handle_at or interpret it as a pathname.
 use super::*;
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
-use std::{io::Read, sync::atomic::AtomicUsize, time::UNIX_EPOCH};
+use std::{io::Read, time::UNIX_EPOCH};
 
 type Id = [u8; CHILD_ID_BYTES];
 
-// Bound the startup index separately from the live descriptor table.
-// Count distinct objects. An arbitrary number of links share one entry.
-const PROCESS_OBJECTS: usize = 1 << 20;
-const EXPORT_OBJECTS: usize = 1 << 17;
-
-struct Entry {
-    parent: Id,
-    name: Box<[u8]>,
-    inode: u64,
-}
-
 pub(super) struct Index {
-    key: [u8; 32],
+    pub(super) key: [u8; 32],
     pub(super) root: Id,
     pub(super) pseudo: Id,
-    entries: HashMap<Id, Entry>,
-    remaining: AtomicUsize,
 }
 
 fn read_key(path: &Path) -> io::Result<[u8; 32]> {
@@ -58,7 +45,7 @@ fn derive<const N: usize>(key: &[u8; 32], domain: &[u8]) -> [u8; N] {
     bytes
 }
 
-fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result<Id> {
+pub(super) fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result<Id> {
     let (native, _) = name_to_handle_at(file, Path::new(""), AT_EMPTY_PATH)?;
     let created = m
         .created()?
@@ -81,10 +68,7 @@ impl Index {
         file: &File,
         metadata: &Metadata,
         exports: usize,
-    ) -> io::Result<Self> {
-        // Cooperative exclusion on this host only. The launcher must fence
-        // other writers before attaching persistent storage on another host.
-        fs::flock(file, fs::FlockOperation::NonBlockingLockExclusive)?;
+    ) -> io::Result<(Self, cache::Catalog)> {
         if fs::fstatfs(file)?.f_type != 0xef53 {
             return Err(io::Error::other("recovery requires an ext4 export"));
         }
@@ -94,125 +78,149 @@ impl Index {
         if root == pseudo {
             return Err(io::Error::other("reserved file handle collision"));
         }
-        let limit = PROCESS_OBJECTS
-            .checked_div(exports)
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .min(EXPORT_OBJECTS);
-        let mut entries = HashMap::<Id, Entry>::new();
-        let mut stack = vec![(root, fs::Dir::read_from(file)?)];
-        while let Some((parent, dir)) = stack.last_mut() {
-            let Some(next) = dir.next() else {
-                stack.pop();
-                continue;
-            };
+        let catalog = scan(&key, file, &root, &pseudo, exports)?;
+        Ok((Self { key, root, pseudo }, catalog))
+    }
+}
+
+// Keep only names and identities on the stack. A deep tree must not need
+// one open directory per level, especially when starting many exports.
+struct Directory {
+    id: Vec<u8>,
+    children: Vec<(Id, Vec<u8>)>,
+}
+
+fn scan(
+    key: &[u8; 32],
+    file: &File,
+    root: &[u8],
+    pseudo: &[u8],
+    exports: usize,
+) -> io::Result<cache::Catalog> {
+    let mut catalog = cache::Catalog::new(exports);
+    let mut missing = HashMap::<Id, u64>::new();
+    let mut parents = Vec::<Directory>::new();
+    let mut current = Directory {
+        id: root.to_vec(),
+        children: Vec::new(),
+    };
+    let mut here = file.try_clone()?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    loop {
+        for next in fs::Dir::read_from(&here)? {
             let next = next?;
             let name = next.file_name().to_bytes();
             if matches!(name, b"." | b"..") {
                 continue;
             }
             let child = File::from(fs::openat2(
-                dir.fd()?,
+                &here,
                 name,
                 OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
                 RESOLVE,
             )?);
             let m = child.metadata()?;
-            let id = object_id(&key, &child, &m)?;
-            if let Some(entry) = entries.get(&id) {
-                if entry.inode == m.ino() && !m.is_dir() {
-                    continue;
-                }
-                return Err(io::Error::other("duplicate object identity"));
-            }
+            let id = object_id(key, &child, &m)?;
             if id == root || id == pseudo {
                 return Err(io::Error::other("reserved file handle collision"));
             }
-            if entries.len() >= limit {
-                return Err(io::Error::other("recovery index exhausted"));
-            }
-            entries.insert(
-                id,
-                Entry {
-                    parent: *parent,
-                    name: name.into(),
-                    inode: m.ino(),
-                },
-            );
             if m.is_dir() {
-                let directory = fs::openat2(
-                    &child,
-                    c".",
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    RESOLVE,
-                )?;
-                stack.push((id, fs::Dir::new(directory)?));
+                current.children.push((id, name.to_vec()));
+            } else if m.nlink() > 1 {
+                let count = missing.entry(id).or_insert(m.nlink());
+                *count = count
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("inconsistent link count"))?;
             }
+            catalog
+                .remember(&id, m.ino(), cache::Route::new(&current.id, name))
+                .map_err(|_| io::Error::other("duplicate identity or export name limit"))?;
         }
-        Ok(Self {
-            key,
-            root,
-            pseudo,
-            remaining: AtomicUsize::new(limit - entries.len()),
-            entries,
-        })
-    }
-
-    pub(super) fn id(&self, file: &File, m: &Metadata) -> io::Result<Id> {
-        object_id(&self.key, file, m)
-    }
-
-    // Parent IDs survive a rename. Mutations pin their source and victim
-    // before changing the namespace. Restart descent at the deepest pinned
-    // ancestor and recheck after acquiring each directory's mutation lock.
-    pub(super) fn resolve(&self, volume: &Volume, id: &[u8]) -> Result<Arc<Node>> {
-        let mut current: Id = id.try_into().map_err(|_| STALE)?;
-        let mut route = Vec::new();
-        let mut node = loop {
-            if let Some(known) = volume.pinned(&current)? {
-                break known;
-            }
-            let entry = self.entries.get(&current).ok_or(STALE)?;
-            route.push((current, &entry.name));
-            current = entry.parent;
-        };
-        for (expected, name) in route.into_iter().rev() {
-            let parent = node;
-            let _guard = lock(&parent.namespace)?;
-            node = if let Some(known) = volume.pinned(&expected)? {
-                known
-            } else {
-                let child = Volume::child_descriptor(&parent, name)
-                    .map_err(|e| if e == NOENT { STALE } else { e })?;
-                volume.pin_checked(child, Some(&expected))?
+        while current.children.is_empty() {
+            let Some(parent) = parents.pop() else {
+                if missing.values().any(|n| *n != 0) {
+                    return Err(io::Error::other("hard link outside export"));
+                }
+                return Ok(catalog);
             };
+            // Return only to previously verified ancestors. Reuse the pinned
+            // root directly. Never enumerate an unverified ".." directory.
+            here = if parents.is_empty() {
+                file.try_clone()?
+            } else {
+                let up = File::from(fs::openat2(
+                    &here,
+                    c"..",
+                    flags,
+                    Mode::empty(),
+                    ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+                )?);
+                if object_id(key, &up, &up.metadata()?)? != parent.id.as_slice() {
+                    return Err(io::Error::other("directory moved during export scan"));
+                }
+                up
+            };
+            current = parent;
         }
-        Ok(node)
-    }
-}
-
-impl Node {
-    pub(super) fn check_id(self: &Arc<Self>, expected: Option<&[u8]>) -> Result<Arc<Self>> {
-        if expected.is_some_and(|id| id != self.id) {
-            return Err(STALE);
+        let (id, name) = current.children.pop().ok_or(io::ErrorKind::InvalidData)?;
+        here = File::from(fs::openat2(
+            &here,
+            name.as_slice(),
+            flags,
+            Mode::empty(),
+            RESOLVE,
+        )?);
+        if object_id(key, &here, &here.metadata()?)? != id {
+            return Err(io::Error::other("directory changed during export scan"));
         }
-        Ok(self.clone())
+        parents.push(current);
+        current = Directory {
+            id: id.to_vec(),
+            children: Vec::new(),
+        };
     }
 }
 
 impl Volume {
-    pub(crate) fn recover(
+    #[cfg(test)]
+    pub(crate) fn ephemeral(path: &Path, exports: usize) -> io::Result<Self> {
+        Self::attach(LockedRoot::open(path)?, path, exports, false)
+    }
+
+    pub(crate) fn attach(
+        locked: LockedRoot,
         path: &Path,
         exports: usize,
+        recovery: bool,
+    ) -> io::Result<Self> {
+        let mut volume = Self::from_root(locked.0, path, exports, recovery)?;
+        if recovery {
+            return Ok(volume);
+        }
+        let root = &volume.root;
+        let catalog = scan(
+            &volume.identity_key,
+            &root.file,
+            &root.id,
+            &volume.pseudo,
+            exports,
+        )?;
+        volume
+            .handles
+            .get_mut()
+            .map_err(|_| io::Error::other("handle table poisoned"))?
+            .catalog = catalog;
+        Ok(volume)
+    }
+
+    pub(crate) fn configure_recovery(
+        &mut self,
+        path: &Path,
         service: Option<&str>,
         peer: &str,
-    ) -> io::Result<(Self, [u8; 18])> {
-        let mut volume = Self::build(path, Some(exports))?;
-        let index = volume
-            .recovery
-            .as_ref()
-            .ok_or(io::ErrorKind::InvalidInput)?;
+    ) -> io::Result<[u8; 18]> {
+        let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");
         let mut binding = blake3::Hasher::new_keyed(&index.key);
         binding.update(b"glidenfs/reclaims/v1").update(&index.root);
@@ -225,42 +233,10 @@ impl Volume {
         } else {
             binding.update(b"trusted fixture");
         }
-        volume.grace = Some(grace::Grace::load(
+        self.grace = Some(grace::Grace::load(
             path.parent().ok_or(io::ErrorKind::InvalidInput)?,
             binding.finalize().into(),
         )?);
-        Ok((volume, owner))
-    }
-
-    // Reserve before namespace publication, refund on syscall failure.
-    // A failure in the following durability barrier cannot undo publication.
-    pub(super) fn publish(&self, op: impl FnOnce() -> Result<()>) -> Result<()> {
-        let Some(index) = &self.recovery else {
-            return op();
-        };
-        index
-            .remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
-                free.checked_sub(1)
-            })
-            .map_err(|_| RESOURCE)?;
-        let result = op();
-        if result.is_err() {
-            index.remaining.fetch_add(1, Ordering::Relaxed);
-        }
-        result
-    }
-
-    pub(super) fn removed(&self) {
-        if let Some(index) = &self.recovery {
-            index.remaining.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn check_directory_mode(&self, mode: u32) -> Result<()> {
-        if self.recovery.is_some() && mode & 0o500 != 0o500 {
-            return Err(Status(13));
-        }
-        Ok(())
+        Ok(owner)
     }
 }

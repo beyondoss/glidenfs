@@ -4,6 +4,8 @@ mod backchannel;
 #[cfg(test)]
 mod sqlite;
 #[cfg(test)]
+mod utf8;
+#[cfg(test)]
 mod writeback;
 use crate::compare::{self, Evidence};
 use crate::wire;
@@ -415,42 +417,49 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     println!("Private artifacts: {}", dir.display());
     let result = match profile {
-        Profile::Load {
-            sessions,
-            volumes,
-            rate,
-            cycles,
-            hot,
-        } => load::run(
+        Profile::Load(workload) => load::run(
             &dir,
             candidate.as_deref().ok_or("missing binary")?,
-            sessions,
-            volumes,
-            rate,
-            cycles,
-            hot,
+            workload,
         ),
         Profile::Wire(iterations) => campaign(&dir, candidate.as_deref(), iterations),
         Profile::Isolation => isolation(&dir, candidate.as_deref().ok_or("missing binary")?),
         Profile::Rpc | Profile::Conformance => {
-            let probe =
-                |dir: &Path, server: &mut Service, _: &Path, log: &mut File| -> Result<()> {
-                    let mut stream =
-                        TcpStream::connect_timeout(&server.addr, Duration::from_secs(5))?;
-                    stream.set_nodelay(true)?;
-                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            let probe = |peer| {
+                move |dir: &Path, server: &mut Service, _: &Path, log: &mut File| -> Result<()> {
+                    let connect = || -> Result<TcpStream> {
+                        let timeout = Duration::from_secs(5);
+                        let stream = TcpStream::connect_timeout(&server.addr, timeout)?;
+                        stream.set_nodelay(true)?;
+                        stream.set_read_timeout(Some(timeout))?;
+                        stream.set_write_timeout(Some(timeout))?;
+                        Ok(stream)
+                    };
                     if matches!(profile, Profile::Conformance) {
+                        let client = |name: &str| -> Result<_> {
+                            Ok((connect()?, File::create_new(dir.join(name))?))
+                        };
+                        wire::lock_retirement::check(
+                            [
+                                client("holder.wire")?,
+                                client("waiter.wire")?,
+                                client("observer.wire")?,
+                            ],
+                            random()?,
+                            log,
+                        )?;
+                        let mut stream = connect()?;
                         let mut capture = File::create_new(dir.join("conformance.wire"))?;
-                        wire::conformance(&mut stream, &mut capture, random()?, log)?;
+                        wire::conformance(&mut stream, &mut capture, random()?, peer, log)?;
                     } else {
-                        wire::procedures(&mut stream, log)?;
+                        wire::procedures(&mut connect()?, log)?;
                     }
                     Ok(())
-                };
-            with_server(&dir, "linux", None, probe).and_then(|()| {
+                }
+            };
+            with_server(&dir, "linux", None, probe(wire::Peer::Linux)).and_then(|()| {
                 if let Some(bin) = candidate.as_deref() {
-                    with_server(&dir, "candidate", Some(bin), probe)?;
+                    with_server(&dir, "candidate", Some(bin), probe(wire::Peer::GlideNfs))?;
                 }
                 Ok(())
             })
@@ -459,13 +468,21 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
     };
     let status = match &result {
         Err(e) => format!("FAIL {e}"),
-        Ok(()) if matches!(profile, Profile::Load { .. }) => {
+        Ok(()) if matches!(profile, Profile::Load(_)) => {
             format!(
                 "LOCAL ONLY: verified {profile:?} data. No Linux comparison or performance verdict."
             )
         }
         Ok(()) if candidate.is_none() => {
             format!("CONTROL ONLY: Linux reference passed {profile:?}, no candidate tested")
+        }
+        Ok(()) if matches!(profile, Profile::Conformance) => {
+            concat!(
+                "PASS Linux and GlideNFS met separate expectations. Roles and six optional operation statuses differ. ",
+                "Linux responses outside the RFC 8881 error table include STALE_CLIENTID for RENEW, ",
+                "RESTOREFH for a missing saved handle, SYMLINK for SECINFO_NO_NAME and ",
+                "LAYOUTUNAVAILABLE for LAYOUTCOMMIT and LAYOUTRETURN."
+            ).to_string()
         }
         Ok(()) => format!("MATCH: candidate passed the scripted NFSv4.1 {profile:?} profile only"),
     };
@@ -480,6 +497,7 @@ mod recovery;
 pub(crate) use paired::paired;
 pub(crate) use recovery::recovery;
 mod load;
+pub(crate) use load::Workload;
 mod mounted;
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Profile {
@@ -487,13 +505,7 @@ pub(crate) enum Profile {
     Conformance,
     Isolation,
     Wire(u32),
-    Load {
-        sessions: usize,
-        volumes: usize,
-        rate: u32,
-        cycles: u32,
-        hot: u32,
-    },
+    Load(Workload),
     Mount,
 }
 

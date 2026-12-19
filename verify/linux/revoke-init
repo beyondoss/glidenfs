@@ -1,0 +1,218 @@
+#!/bin/busybox sh
+# PID 1. Inject only into the unprivileged GlideNFS child in this guest.
+set -eu
+[ "$$" -eq 1 ] || exit 2
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/null >/dev/ttyS0 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+while read -r module; do insmod "$module"; done </modules
+ip link set lo up
+mkdir /storage
+mount -o nodev,nosuid,noexec -t ext4 /dev/vda /storage
+chmod 755 / /bin /run
+umask 077
+mkdir /run/test
+mv /server.keytab /run/test/service
+chown -R 1000:1000 /run/test
+export KRB5_CONFIG=/run/krb5.conf KRB5_KTNAME=FILE:/run/test/service
+cat >"$KRB5_CONFIG" <<'CONFIG'
+[libdefaults]
+    default_realm = GLIDENFS.TEST
+    dns_lookup_kdc = false
+    dns_lookup_realm = false
+    dns_canonicalize_hostname = false
+    rdns = false
+CONFIG
+chmod 644 "$KRB5_CONFIG"
+mkfifo /run/control
+diagnose() {
+    echo "FAIL ${phase:-setup}"
+    cat /run/replies /run/errors /run/test/trace /proc/net/tcp
+    poweroff -f
+}
+trap diagnose EXIT
+
+# Bound each observation separately. Require both sockets to be in LISTEN
+# before testing that they leave it even while the writer is blocked.
+listeners() {
+    awk '$2 ~ /^0100007F:080[12]$/ && $4=="0A" {n++} END {print n+0}' /proc/net/tcp
+}
+pending_sync() {
+    # strace writes the decoded descriptor before delaying the syscall.
+    # A live tracer alone would not prove the target sync is outstanding.
+    kill -0 "$tracer"
+    grep -Fq "<$1>" /run/test/trace
+    ! grep -q ' = ' /run/test/trace
+}
+replies() {
+    test "$(wc -l </run/replies)" -eq "$1"
+}
+# An NFS NULL call gets RPC SUCCESS when admitted and AUTH_BADCRED after
+# cutoff. Compare the full record, so a timeout or disconnect cannot pass.
+echo '80000028 00000001 00000000 00000002 000186a3 00000004
+      00000000 00000000 00000000 00000000 00000000' | tr -d ' \n' | xxd -r -p >/run/null
+probe() {
+    case $2 in
+        allowed) expected=80000018000000010000000100000000000000000000000000000000 ;;
+        revoked) expected=800000140000000100000001000000010000000100000001 ;;
+        *) exit 1 ;;
+    esac
+    actual=$(timeout 2 nc 127.0.0.1 "$1" 3>&- </run/null | xxd -p)
+    test "$actual" = "$expected" || { echo "NULL on $1 expected $2, got $actual"; exit 1; }
+}
+await() {
+    attempts=$1
+    shift
+    until "$@"; do
+        attempts=$((attempts - 1))
+        test "$attempts" -gt 0 || return 1
+        usleep 10000
+    done
+}
+start() {
+    phase=$1
+    action=$2
+    shift 2
+    echo "Testing $phase"
+    base=/storage/$phase
+    mkdir "$base"
+    chmod 755 "$base"
+    for name in first second; do
+        mkdir -p "$base/$name/v000"
+        head -c 32 /dev/urandom >"$base/$name/.glidenfs-key"
+        chown -R 1000:1000 "$base/$name"
+    done
+    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/strace --kill-on-exit -qq -f -yy -T -o /run/test/trace -e trace=fsync \
+        -e "inject=fsync:$action" "$@" /bin/glidenfs --recovery \
+        --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
+        127.0.0.1 2049 "$base/first" alice@GLIDENFS.TEST \
+        127.0.0.1 2050 "$base/second" bob@GLIDENFS.TEST \
+        </run/control >/run/replies 2>/run/errors &
+    tracer=$!
+    exec 3>/run/control
+    await 200 grep -qx READY /run/replies
+    test "$(listeners)" -eq 2
+    probe 2049 allowed
+    probe 2050 allowed
+    echo "REVOKE 2049" >&3
+}
+finish() {
+    exec 3>&-
+    status=0
+    wait "$tracer" || status=$?
+    test "$status" -eq 1
+    grep -qx 'grant controller closed' /run/errors
+    cat /run/replies
+    grep fsync /run/test/trace
+}
+
+storage_cut() {
+    phase=$1
+    if [ "$phase" = cut ]; then
+        chmod 755 /storage
+        for name in d000 second; do
+            mkdir -p "/storage/$name/v000"
+            head -c 32 /dev/urandom >"/storage/$name/.glidenfs-key"
+            chown -R 1000:1000 "/storage/$name"
+        done
+        head -c 32 /dev/urandom >/storage/d000/data
+        sync
+    fi
+    cd /storage
+    sha256sum d000/data d000/.glidenfs-key second/.glidenfs-key
+    set -- /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/glidenfs --recovery --krb5i nfs/localhost@GLIDENFS.TEST
+    if [ "$phase" = cut ]; then set -- "$@" --control-stdin; fi
+    set -- "$@" 127.0.0.1 2049 /storage/d000 alice@GLIDENFS.TEST \
+        127.0.0.1 2050 /storage/second bob@GLIDENFS.TEST
+    if [ "$phase" = cut ]; then
+        test ! -e d000/.glidenfs-revoked
+        "$@" </run/control &
+        exec 3>/run/control
+        await 200 test_listeners
+        probe 2049 allowed
+        probe 2050 allowed
+        echo SEED
+        read -r cmd </dev/ttyS0
+        test "$cmd" = go
+        echo "REVOKE 2049" >&3
+        wait
+        exit 1
+    fi
+    # Inspect the replayed copy before the server can modify it.
+    test "$(stat -c '%f %u:%g %h %s' d000/.glidenfs-revoked)" = '8180 1000:1000 1 0'
+    test ! -e second/.glidenfs-revoked && test ! -L second/.glidenfs-revoked || exit 1
+    "$@" </dev/null &
+    server=$!
+    await 200 test_listeners
+    probe 2050 allowed
+    status=0
+    timeout 2 nc 127.0.0.1 2049 </run/null >/run/closed || status=$?
+    test "$status" -le 1
+    test ! -s /run/closed
+    test_listeners
+    kill -TERM "$server"
+    wait "$server"
+    cd /
+    umount /storage
+    trap - EXIT
+    echo VERIFIED
+    poweroff -f
+}
+test_listeners() {
+    test "$(listeners)" -eq 2
+}
+case " $(cat /proc/cmdline) " in
+    *" revoke=cut "*) storage_cut cut; exit 1 ;;
+    *" revoke=replay "*) storage_cut replay; exit 1 ;;
+esac
+chmod 755 /storage
+start controller delay_enter=5s:when=1
+exec 3>&-
+await 100 test -f "$base/first/.glidenfs-revoked"
+sleep 1.5
+test "$(listeners)" -eq 0 || { echo 'admission remained open after controller EOF'; exit 1; }
+pending_sync "$base/first/.glidenfs-revoked"
+test "$(cat /run/replies)" = READY
+finish
+grep -Eq '= 0 +[(]DELAYED[)] +<[5-9]\.' /run/test/trace
+
+for nth in 1 2; do
+    start "error$nth" "error=EIO:when=$nth"
+    await 200 grep -qx 'REVOKE_FAILED 2049' /run/replies
+    echo 'REVOKE 2049' >&3
+    await 200 replies 3
+    probe 2049 revoked
+    probe 2050 allowed
+    finish
+    test "$(grep -cx 'REVOKE_FAILED 2049' /run/replies)" -eq 2
+    replies 3
+    expected=$base/first
+    if [ "$nth" -eq 1 ]; then expected=$expected/.glidenfs-revoked; fi
+    grep -F "<$expected>" /run/test/trace | grep -q 'EIO.*INJECTED'
+    test "$(grep -c 'fsync(' /run/test/trace)" -eq "$nth"
+done
+
+# Path filtering delays only A's directory fsync. B must finish first.
+start parallel delay_enter=5s:when=1 -P /storage/parallel/first
+await 100 grep -Fq "<$base/first>" /run/test/trace
+probe 2049 revoked
+probe 2050 allowed
+echo 'REVOKE 2050' >&3
+await 200 grep -qx 'REVOKED 2050' /run/replies
+probe 2050 revoked
+replies 2
+pending_sync "$base/first"
+test -f "$base/second/.glidenfs-revoked"
+await 600 grep -qx 'REVOKED 2049' /run/replies
+finish
+replies 3
+grep -Eq '= 0 +[(]DELAYED[)] +<[5-9]\.' /run/test/trace
+umount /storage
+trap - EXIT
+echo GLIDENFS_REVOCATION_PASS
+poweroff -f

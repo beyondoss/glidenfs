@@ -3,6 +3,28 @@
 use super::*;
 use std::io;
 
+// Fixed storage per worker, including time spent in unsuccessful calls.
+#[derive(Default)]
+pub(super) struct Stage {
+    calls: u64,
+    failed: u64,
+    total: Duration,
+    max: Duration,
+}
+
+impl Stage {
+    pub(super) fn measure<T>(&mut self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let result = run();
+        let elapsed = start.elapsed();
+        self.calls += 1;
+        self.failed += u64::from(result.is_err());
+        self.total += elapsed;
+        self.max = self.max.max(elapsed);
+        result
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     scheduled: u64,
@@ -112,8 +134,15 @@ pub(super) fn report(
         )?;
     }
     let mut total = Stats::default();
+    let mut stages: [Stage; 6] = Default::default();
     for (p, outcome) in outcomes {
         total.add(*p, outcome);
+        for (all, worker) in stages.iter_mut().zip(&outcome.stages) {
+            all.calls += worker.calls;
+            all.failed += worker.failed;
+            all.total += worker.total;
+            all.max = all.max.max(worker.max);
+        }
         if let Some(failure) = &outcome.failure {
             writeln!(
                 log,
@@ -123,6 +152,24 @@ pub(super) fn report(
         }
     }
     total.write(&mut log, "all", window)?;
+    let names = [
+        "lookup_hit",
+        "lookup_miss",
+        "read_4k",
+        "write_4k",
+        "commit",
+        "read_64k",
+    ];
+    for (name, stage) in names.into_iter().zip(stages) {
+        writeln!(
+            log,
+            "stage={name} calls={} failed={} total_ns={} max_ns={}",
+            stage.calls,
+            stage.failed,
+            stage.total.as_nanos(),
+            stage.max.as_nanos()
+        )?;
+    }
     // Normalize by each volume's offered work. Waiting for the drain
     // would hide backlogs. A perfect score can still hide uniform overload.
     if hot > 1 {
@@ -176,6 +223,30 @@ pub(super) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_counts_distinguish_failures_from_unissued_work() -> io::Result<()> {
+        let mut outcome = Outcome::default();
+        let [hit, miss, ..] = &mut outcome.stages;
+        hit.measure(|| Ok(())).map_err(io::Error::other)?;
+        let failure: Result<()> = miss.measure(|| Err("timeout".into()));
+        assert_eq!(failure, Err("timeout".into()));
+        let mut log = Vec::new();
+        report(
+            &mut log,
+            &[],
+            &[(Plan::new(0, 1, 1, 1, 1, 1), outcome)],
+            1,
+            1,
+            1,
+            true,
+        )?;
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.contains("stage=lookup_hit calls=1 failed=0"));
+        assert!(text.contains("stage=lookup_miss calls=1 failed=1"));
+        assert!(text.contains("stage=read_4k calls=0 failed=0"));
+        Ok(())
+    }
 
     #[test]
     fn fairness_measures_fraction_served_at_unequal_demand() -> io::Result<()> {

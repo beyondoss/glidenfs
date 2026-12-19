@@ -70,7 +70,7 @@ impl Owner {
     pub(super) fn matching(&self, client: ClientId, other: Other) -> Option<StateId> {
         (self.client == client && self.has_key(other)).then_some(self.state)
     }
-    fn changed_ranges(&self, range: Region, acquire: bool) -> Result<Vec<Region>> {
+    fn changed_ranges(&self, range: Region, acquire: bool) -> Vec<Region> {
         let mut next = Vec::with_capacity(self.held.len() + 2);
         for &region in &self.held {
             region.subtract(range, &mut next);
@@ -87,10 +87,7 @@ impl Owner {
                 }
             });
         }
-        if next.len() > MAX_RANGES_PER_STATE {
-            return Err(RESOURCE);
-        }
-        Ok(next.into_boxed_slice().into_vec())
+        next.into_boxed_slice().into_vec()
     }
 
     // RFC 8881 §9.5. A lock-owner can span several opens. Transactions
@@ -99,7 +96,14 @@ impl Owner {
     fn modify(owners: &mut [Self], active: usize, range: Region, acquire: bool) -> Result<StateId> {
         let (before, tail) = owners.split_at_mut_checked(active).ok_or(BAD_STATE)?;
         let (current, after) = tail.split_first_mut().ok_or(BAD_STATE)?;
-        let held = current.changed_ranges(range, acquire)?;
+        // Only a strict subrange unlock can grow the interval set.
+        // RFC 8881 §18.12.4 permits LOCK_RANGE for a non-exact unlock.
+        // Retain every lock and stateid so an exact release remains possible.
+        let full = if acquire { DELAY } else { Status(10028) };
+        let held = current.changed_ranges(range, acquire);
+        if held.len() > MAX_RANGES_PER_STATE {
+            return Err(full);
+        }
         let mut total = held.len();
         let mut changes = Vec::new();
         for sibling in before.iter_mut().chain(after) {
@@ -108,7 +112,10 @@ impl Owner {
                 && sibling.name == current.name
                 && sibling.held.iter().any(|r| r.overlaps(range))
             {
-                let remaining = sibling.changed_ranges(range, false)?;
+                let remaining = sibling.changed_ranges(range, false);
+                if remaining.len() > MAX_RANGES_PER_STATE {
+                    return Err(full);
+                }
                 total += remaining.len();
                 changes.push((sibling, remaining));
             } else {
@@ -116,7 +123,7 @@ impl Owner {
             }
         }
         if total > MAX_RANGES {
-            return Err(RESOURCE);
+            return Err(full);
         }
         for (sibling, remaining) in changes {
             sibling.held = remaining;
@@ -230,8 +237,12 @@ impl Files<'_> {
             self.state = Some(updated);
             return Ok(());
         }
-        let _reclaim = if op == 12 {
-            self.volume.grant(self.client, x.boolean()?)?
+        let grant = if op == 12 {
+            match self.volume.grant(self.client, x.boolean()?)? {
+                // A LOCK needs an OPEN. Its first grant can only be OPEN.
+                Some(grace::Grant::First(..)) => return Err(BAD_STATE),
+                grant => grant,
+            }
         } else {
             None
         };
@@ -308,11 +319,11 @@ impl Files<'_> {
             index
         } else {
             if owners.len() >= MAX_OWNERS {
-                return Err(RESOURCE);
+                return Err(DELAY);
             }
             let mut state = StateId::new()?;
             if opens.contains_key(&state.other) || owners.iter().any(|o| o.has_key(state.other)) {
-                return Err(RESOURCE);
+                return Err(DELAY);
             }
             state.seq = 0;
             let index = owners.len();
@@ -326,7 +337,8 @@ impl Files<'_> {
             });
             index
         };
-        let change = Owner::modify(&mut owners, active, region, true);
+        let change =
+            grace::Grant::install(grant, || Owner::modify(&mut owners, active, region, true));
         if change.is_err() && prior.is_none() {
             owners.pop();
         }
@@ -490,7 +502,23 @@ mod tests {
                 .collect();
             lock(&volume.locks)?.first_mut().ok_or(BAD_STATE)?.held = full.clone();
             // Transferring the middle byte would split A's first range.
-            assert_eq!(acquire(&mut files, b, 2, 1, 1), Err(RESOURCE));
+            assert_eq!(acquire(&mut files, b, 2, 1, 1), Err(DELAY));
+            // A LOCKU in the middle also needs an extra range. Waiting
+            // cannot help a single owner blocked on its own unlock.
+            let mut args = Output::default();
+            args.words(&[2, 0]);
+            state.encode(&mut args);
+            args.quad(1);
+            args.quad(1);
+            assert_eq!(
+                files.locks(
+                    14,
+                    &mut Input(&args.0),
+                    &mut Output::default(),
+                    Budget::UNLIMITED
+                ),
+                Err(Status(10028))
+            );
             {
                 let owners = lock(&volume.locks)?;
                 assert_eq!(owners.len(), 1);
@@ -498,7 +526,7 @@ mod tests {
                 assert_eq!(owner.state, state);
                 assert_eq!(owner.held, full);
             }
-            // Bridging two adjacent ranges reduces fragmentation.
+            // Bridging two adjacent ranges frees room for the same unlock.
             assert_eq!(acquire(&mut files, a, 2, 3, 1)?, state.next());
             let owners = lock(&volume.locks)?;
             let owner = owners.first().ok_or(BAD_STATE)?;
@@ -511,6 +539,19 @@ mod tests {
                     write: true
                 })
             );
+            drop(owners);
+            let mut args = Output::default();
+            args.words(&[2, 0]);
+            state.next().encode(&mut args);
+            args.quad(1);
+            args.quad(1);
+            files.locks(
+                14,
+                &mut Input(&args.0),
+                &mut Output::default(),
+                Budget::UNLIMITED,
+            )?;
+            assert_eq!(files.state, Some(state.next().next()));
             Ok(())
         })
     }

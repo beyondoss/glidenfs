@@ -14,9 +14,13 @@ workspace = true
 krb5i = ["dep:libgssapi"]
 
 [dependencies]
+glidenfs-kernels = { path = "../kernels" }
 blake3 = "1.8.5"
 name-to-handle-at = "0.1.0"
 libgssapi = { version = "0.11.0", optional = true }
 getrandom = "0.4.3"
 signal-hook = { version = "0.4.4", default-features = false }
 rustix = { version = "1.1.6", features = ["fs", "event", "process"] }
+
+[dev-dependencies]
+stateright = "=0.31.0"

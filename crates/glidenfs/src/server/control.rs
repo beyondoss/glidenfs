@@ -31,18 +31,71 @@ impl Drop for Permit<'_> {
     }
 }
 
-pub(super) fn run(exports: &[(u16, Arc<Export>)], stop: &AtomicBool) -> io::Result<()> {
+pub(super) struct Target {
+    pub port: u16,
+    pub export: Option<Arc<Export>>,
+    pub directory: revocation::Directory,
+}
+
+enum Persistence<'a> {
+    Failed(io::Error),
+    Writing(thread::ScopedJoinHandle<'a, io::Result<()>>),
+}
+
+impl Persistence<'_> {
+    fn ready(&self) -> bool {
+        match self {
+            Self::Failed(_) => true,
+            Self::Writing(worker) => worker.is_finished(),
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Failed(error) => Err(error),
+            Self::Writing(worker) => worker
+                .join()
+                .map_err(|_| io::Error::other("revocation worker stopped"))?,
+        }
+    }
+}
+
+fn reply(port: u16, success: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    let status = if success { "REVOKED" } else { "REVOKE_FAILED" };
+    writeln!(out, "{status} {port}")?;
+    out.flush()
+}
+
+pub(super) fn run(exports: &[Target], stop: &AtomicBool) -> io::Result<()> {
+    thread::scope(|scope| {
+        // Stop admission on controller loss before joining any blocked sync.
+        let _stop = StopOnExit(stop);
+        pump(scope, exports, stop)
+    })
+}
+
+fn pump<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    exports: &'scope [Target],
+    stop: &AtomicBool,
+) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let stdin = io::stdin();
     let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-    let mut pending: Vec<(u16, &rpc::krb5i::Acceptor)> = Vec::new();
+    let mut pending: Vec<(u16, Option<&rpc::krb5i::Acceptor>, Persistence<'_>)> = Vec::new();
+    let mut completed = std::collections::HashMap::new();
     let mut line = Vec::with_capacity(12);
     while !stop.load(Ordering::Acquire) {
-        for (port, acceptor) in pending.extract_if(.., |(_, a)| a.grant.drained()) {
-            acceptor.clear()?;
-            let mut out = io::stdout().lock();
-            writeln!(out, "REVOKED {port}")?;
-            out.flush()?;
+        for (port, acceptor, job) in pending.extract_if(.., |(_, a, job)| {
+            a.is_none_or(|a| a.grant.drained()) && job.ready()
+        }) {
+            let result = job.finish().and(acceptor.map_or(Ok(()), |a| a.clear()));
+            if let Err(error) = &result {
+                report(format_args!("revoking port {port}: {error}"));
+            }
+            completed.insert(port, result.is_ok());
+            reply(port, result.is_ok())?;
         }
         let timeout = Timespec {
             tv_sec: 0,
@@ -76,16 +129,34 @@ pub(super) fn run(exports: &[(u16, Arc<Export>)], stop: &AtomicBool) -> io::Resu
                 .and_then(|s| std::str::from_utf8(s).ok())
                 .and_then(|s| s.parse::<u16>().ok())
                 .ok_or_else(invalid)?;
-            let (_, export) = exports
-                .iter()
-                .find(|(p, _)| *p == port)
-                .ok_or_else(invalid)?;
-            let acceptor = export.sessions.integrity.as_ref().ok_or_else(invalid)?;
-            acceptor.grant.revoke();
-            if !pending.iter().any(|(p, _)| *p == port) {
-                pending.push((port, acceptor))
-            }
             line.clear();
+            if let Some(&success) = completed.get(&port) {
+                reply(port, success)?;
+                continue;
+            }
+            if pending.iter().any(|(p, _, _)| *p == port) {
+                continue;
+            }
+            let target = exports
+                .iter()
+                .find(|target| target.port == port)
+                .ok_or_else(invalid)?;
+            let acceptor = target
+                .export
+                .as_ref()
+                .map(|export| export.sessions.integrity.as_ref().ok_or_else(invalid))
+                .transpose()?;
+            if let Some(a) = acceptor {
+                a.grant.revoke();
+            }
+            // One write per export at most. A slow sync must not hold up
+            // admission cutoff or acknowledgement on another volume.
+            let job =
+                match thread::Builder::new().spawn_scoped(scope, || target.directory.persist()) {
+                    Ok(worker) => Persistence::Writing(worker),
+                    Err(error) => Persistence::Failed(error),
+                };
+            pending.push((port, acceptor, job));
         }
     }
     Ok(())

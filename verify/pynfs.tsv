@@ -10,9 +10,9 @@ CALLBACK1	st_callback.testCbNotifyLockExpiredClient	callbacks	-	callback
 COMP1	st_compound.testZeroOps	smoke	-	compound all
 COMP2	st_compound.testGoodTag	smoke	-	compound all
 COMP3	st_compound.testBadTags	negative	-	compound utf8 ganesha
-COMP4a	st_compound.testInvalidMinor	negative	-	compound all
-COMP4b	st_compound.testInvalidMinor2	negative	-	compound all
-COMP5	st_compound.testUndefined	negative	-	compound all
+COMP4a	st_compound.testInvalidMinor	errors	-	compound all
+COMP4b	st_compound.testInvalidMinor2	errors	-	compound all
+COMP5	st_compound.testUndefined	xdr	-	compound all
 COPY5	st_copy.testZeroLengthCopy	v4.2	-	copy
 COUR1	st_courtesy.testLockSleepLockU	courtesy	-	courteous
 COUR2	st_courtesy.testLockSleepLock	lease	-	courteous all
@@ -23,12 +23,12 @@ COUR6	st_courtesy.testShareReservationDB03	lease	-	courteous all
 COUR7	st_courtesy.testExpiringManyClients	stress	-	courteous
 CSESS1	st_create_session.testSupported1	smoke	-	create_session all
 CSESS10	st_create_session.testPrincipalCollision2	cross-principal	-	create_session all
-CSESS15	st_create_session.testBadFlag	negative	-	create_session all
+CSESS15	st_create_session.testBadFlag	session-errors	-	create_session all
 CSESS16	st_create_session.testCbSecParms	GSS	-	create_session all
 CSESS16a	st_create_session.testCbSecParmsDec	GSS	-	create_session all
 CSESS17	st_create_session.testRdmaArray0	normal	-	create_session all
 CSESS18	st_create_session.testRdmaArray1	normal	-	create_session all
-CSESS19	st_create_session.testRdmaArray2	negative	-	create_session all
+CSESS19	st_create_session.testRdmaArray2	xdr	-	create_session all
 CSESS2	st_create_session.testSupported2	normal	-	create_session all
 CSESS20	st_create_session.testCallbackProgram	callbacks	-	ganesha
 CSESS200	st_create_session.testManyClients	normal	-	create_session all
@@ -42,7 +42,7 @@ CSESS27	st_create_session.testRepTooBigToCache	normal	-	create_session all
 CSESS28	st_create_session.testTooSmallMaxReq	normal	-	create_session all
 CSESS29	st_create_session.testDRCMemLeak	stress	-	create_session all
 CSESS2b	st_create_session.testSupported2b	normal	-	create_session all
-CSESS3	st_create_session.testNoExchange	negative	-	create_session all
+CSESS3	st_create_session.testNoExchange	session-errors	-	create_session all
 CSESS4	st_create_session.testContrivedReplay	normal	-	create_session all
 CSESS5	st_create_session.testReplay1	smoke	-	create_session all
 CSESS5a	st_create_session.testReplay1a	normal	-	create_session all
@@ -73,7 +73,7 @@ DELEG5	st_delegation.testCBSecParms	delegation	-	create_session open deleg all
 DELEG6	st_delegation.testCBSecParmsNull	delegation	-	create_session open deleg all
 DELEG7	st_delegation.testCBSecParmsChange	delegation	-	create_session open deleg backchannel_ctl all
 DELEG8	st_delegation.testDelegRevocation	delegation	-	deleg all
-DELEG9	st_delegation.testWriteOpenvsReadDeleg	delegation	-	deleg all
+DELEG9	st_delegation.testWriteOpenvsReadDeleg	extended	-	deleg all
 DESCID1	st_destroy_clientid.testSupported	normal	-	destroy_clientid all
 DESCID2	st_destroy_clientid.testDestroyCIDWS	normal	-	destroy_clientid all
 DESCID3	st_destroy_clientid.testDestroyBadCIDWS	normal	-	destroy_clientid all
@@ -92,8 +92,8 @@ DSESS9006	st_destroy_session.testDestroyLockConfRace	stub	-	destroy_session
 EID1	st_exchange_id.testSupported	smoke	-	exchange_id all
 EID1b	st_exchange_id.testSupported2	pNFS	-	exchange_id all
 EID2	st_exchange_id.testNoImplId	normal	-	exchange_id all
-EID3	st_exchange_id.testLongArray	negative	-	exchange_id all
-EID4	st_exchange_id.testBadFlags	negative	-	exchange_id all
+EID3	st_exchange_id.testLongArray	xdr	-	exchange_id all
+EID4	st_exchange_id.testBadFlags	session-errors	-	exchange_id all
 EID50	st_exchange_id.testSSV	GSS	-	exchange_id
 EID5a	st_exchange_id.testNoUpdate000	cross-principal	-	exchange_id all
 EID5b	st_exchange_id.testNoUpdate001	normal	-	exchange_id all
@@ -113,7 +113,7 @@ EID6e	st_exchange_id.testUpdate100	cross-principal	-	exchange_id all
 EID6f	st_exchange_id.testUpdate101	normal	-	exchange_id all
 EID6g	st_exchange_id.testUpdate110	cross-principal	-	exchange_id all
 EID6h	st_exchange_id.testUpdate111	normal	-	exchange_id all
-EID7	st_exchange_id.testSupported1a	negative	-	exchange_id all
+EID7	st_exchange_id.testSupported1a	session-errors	-	exchange_id all
 EID8	st_exchange_id.testNotOnlyOp	normal	-	exchange_id all
 EID9	st_exchange_id.testLeasePeriod	lease	-	exchange_id all
 FFGDI1	st_flex.testFlexGetDevInfo	pNFS	-	flex
@@ -175,24 +175,24 @@ PUTFH1d	st_putfh.testDir	seeded	-	putfh getfh lookup dir all
 PUTFH1f	st_putfh.testFifo	tree	-	putfh getfh lookup fifo all
 PUTFH1r	st_putfh.testFile	seeded	-	putfh getfh lookup file all
 PUTFH1s	st_putfh.testSocket	tree	-	putfh getfh lookup socket all
-PUTFH2	st_putfh.testBadHandle	negative	-	putfh all
-REBT1	st_reboot.testRebootValid	recovery	-	reboot
-REBT2a	st_reboot.testRebootWithManyClients	recovery	-	reboot
-REBT2b	st_reboot.testRebootWithManyManyClients	recovery	-	reboot
-REBT2c	st_reboot.testRebootWithManyManyManyClients	recovery	-	reboot
-REBT3a	st_reboot.testDoubleRebootWithManyClients	recovery	-	reboot
-REBT3b	st_reboot.testDoubleRebootWithManyManyClients	recovery	-	reboot
-REBT3c	st_reboot.testDoubleRebootWithManyManyManyClients	recovery	-	reboot
-REBT4a	st_reboot.testRebootWithManyClientsDoubleReclaim	recovery	-	reboot
-REBT4b	st_reboot.testRebootWithManyManyClientsDoubleReclaim	recovery	-	reboot
-REBT4c	st_reboot.testRebootWithManyManyManyClientsDoubleReclaim	recovery	-	reboot
-REBT5	st_reboot.testRebootWithLateReclaim	recovery	-	reboot
+PUTFH2	st_putfh.testBadHandle	session-errors	-	putfh all
+REBT1	st_reboot.testRebootValid	reboot	-	reboot
+REBT2a	st_reboot.testRebootWithManyClients	reboot	-	reboot
+REBT2b	st_reboot.testRebootWithManyManyClients	reboot	-	reboot
+REBT2c	st_reboot.testRebootWithManyManyManyClients	reboot	-	reboot
+REBT3a	st_reboot.testDoubleRebootWithManyClients	reboot	-	reboot
+REBT3b	st_reboot.testDoubleRebootWithManyManyClients	reboot	-	reboot
+REBT3c	st_reboot.testDoubleRebootWithManyManyManyClients	reboot	-	reboot
+REBT4a	st_reboot.testRebootWithManyClientsDoubleReclaim	reboot	-	reboot
+REBT4b	st_reboot.testRebootWithManyManyClientsDoubleReclaim	reboot	-	reboot
+REBT4c	st_reboot.testRebootWithManyManyManyClientsDoubleReclaim	reboot	-	reboot
+REBT5	st_reboot.testRebootWithLateReclaim	reboot	-	reboot
 RECC1	st_reclaim_complete.testSupported	smoke	-	reclaim_complete all
 RECC2	st_reclaim_complete.testReclaimAfterRECC	normal	-	reclaim_complete all
 RECC3	st_reclaim_complete.testOpenBeforeRECC	normal	-	reclaim_complete all
 RECC4	st_reclaim_complete.testDoubleRECC	normal	-	reclaim_complete all
-RNM10	st_rename.testDotsOldname	negative	-	rename dots all
-RNM11	st_rename.testDotsNewname	negative	-	rename dots all
+RNM10	st_rename.testDotsOldname	errors	-	rename dots all
+RNM11	st_rename.testDotsNewname	errors	-	rename dots all
 RNM12	st_rename.testDirToObj	normal	-	rename all
 RNM13	st_rename.testDirToDir	normal	-	rename all
 RNM14	st_rename.testFileToDir	normal	-	rename all
@@ -201,13 +201,13 @@ RNM16	st_rename.testDirToFullDir	normal	-	rename all
 RNM17	st_rename.testFileToFullDir	normal	-	rename all
 RNM18	st_rename.testSelfRenameDir	normal	-	rename all
 RNM19	st_rename.testSelfRenameFile	normal	-	rename all
-RNM1a	st_rename.testValidLink	special-node	-	rename symlink all
+RNM1a	st_rename.testValidLink	special	-	rename symlink all
 RNM1b	st_rename.testValidBlock	special-node	-	rename block all
 RNM1c	st_rename.testValidChar	special-node	-	rename char all
 RNM1d	st_rename.testValidDir	normal	-	rename dir all
-RNM1f	st_rename.testValidFifo	special-node	-	rename fifo all
+RNM1f	st_rename.testValidFifo	special	-	rename fifo all
 RNM1r	st_rename.testValidFile	smoke	-	rename file all
-RNM1s	st_rename.testValidSocket	special-node	-	rename socket all
+RNM1s	st_rename.testValidSocket	special	-	rename socket all
 RNM20	st_rename.testLinkRename	normal	-	rename all
 RNM21	st_rename.testStaleRename	normal	-	rename all
 RNM2a	st_rename.testSfhLink	extended	-	rename symlink all
@@ -224,8 +224,8 @@ RNM3r	st_rename.testCfhFile	seeded	-	rename file all
 RNM3s	st_rename.testCfhSocket	tree	-	rename socket all
 RNM4	st_rename.testNoSfh	normal	-	rename emptyfh all
 RNM5	st_rename.testNonExistent	normal	-	rename all
-RNM6	st_rename.testZeroLengthOldname	negative	-	rename all
-RNM7	st_rename.testZeroLengthNewname	negative	-	rename all
+RNM6	st_rename.testZeroLengthOldname	errors	-	rename all
+RNM7	st_rename.testZeroLengthNewname	errors	-	rename all
 RNM8	st_rename.testBadutf8Oldname	negative	-	rename utf8 ganesha
 RNM9	st_rename.testBadutf8Newname	negative	-	rename utf8 ganesha
 SEC1	st_secinfo.testSupported	normal	-	all
@@ -241,15 +241,15 @@ SEQ12	st_sequence.testSessionidSequenceidSlotid	normal	-	sequence all
 SEQ13	st_sequence.testBadSequenceidAtSlot	normal	-	sequence all
 SEQ2	st_sequence.testNotFirst	smoke	-	sequence all
 SEQ4	st_sequence.testImplicitBind	extended	-	sequence all
-SEQ5	st_sequence.testBadSession	negative	-	sequence all
-SEQ6	st_sequence.testRequestTooBig	negative	-	sequence all
+SEQ5	st_sequence.testBadSession	session-errors	-	sequence all
+SEQ6	st_sequence.testRequestTooBig	session-errors	-	sequence all
 SEQ7	st_sequence.testTooManyOps	normal	-	sequence all
 SEQ8	st_sequence.testBadSlot	normal	-	sequence all
 SEQ9a	st_sequence.testReplayCache001	smoke	-	sequence all
 SEQ9b	st_sequence.testReplayCache002	normal	-	sequence all
-SEQ9c	st_sequence.testReplayCache003	negative	-	sequence all
-SEQ9d	st_sequence.testReplayCache004	negative	-	sequence all
-SEQ9e	st_sequence.testReplayCache005	negative	-	sequence all
+SEQ9c	st_sequence.testReplayCache003	errors	-	sequence all
+SEQ9d	st_sequence.testReplayCache004	errors	-	sequence all
+SEQ9e	st_sequence.testReplayCache005	errors	-	sequence all
 SEQ9f	st_sequence.testReplayCache006	normal	-	sequence all
 TRUNK1	st_trunking.testTwoSessions	normal	-	trunking all
 TRUNK2	st_trunking.testUseTwoSessions	normal	-	trunking all

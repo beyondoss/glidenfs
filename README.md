@@ -7,7 +7,8 @@ exercise ext4 on both a raw image and a GlideFS NBD export.
 **Use disposable data on a trusted machine.** The current server implements a
 subset of NFSv4.1. Anyone who can reach a default listener has access to
 its export. The optional [Kerberos integrity test](verify/kerberos.md)
-restricts each listener to one principal and exercises live revocation.
+restricts each listener to one principal and exercises live revocation
+and restart with a revoked export.
 The [restart tests](verify/restart.md) exercise opt-in recovery of file
 handles, opens and byte-range locks on ext4. Production authentication,
 delegations and recovery after storage loss remain unfinished.

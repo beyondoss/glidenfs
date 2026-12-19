@@ -11,6 +11,17 @@ pub(super) fn launch(
     glide: Option<&Path>,
     socket: Option<&Path>,
 ) -> Result<Service> {
+    launch_as(dir, name, bin, glide, socket, wire::Auth::Sys)
+}
+
+pub(super) fn launch_as(
+    dir: &Path,
+    name: &str,
+    bin: Option<&Path>,
+    glide: Option<&Path>,
+    socket: Option<&Path>,
+    auth: wire::Auth,
+) -> Result<Service> {
     let instance = dir.join(name);
     fs::create_dir(&instance)?;
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
@@ -18,6 +29,11 @@ pub(super) fn launch(
     cmd.arg(workspace().join("verify/linux.sh").canonicalize()?)
         .arg(addr.port().to_string())
         .env_remove("SUITE_DIR");
+    match auth {
+        wire::Auth::Sys => cmd.env_remove("GLIDENFS_GUEST_SIGNED_LOAD"),
+        #[cfg(feature = "krb5i")]
+        wire::Auth::Krb5i => cmd.env("GLIDENFS_GUEST_SIGNED_LOAD", "1"),
+    };
     cmd.arg(bin.unwrap_or_else(|| Path::new("")));
     if let Some(glide) = glide {
         cmd.arg(glide);
