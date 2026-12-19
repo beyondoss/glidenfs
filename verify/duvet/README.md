@@ -57,9 +57,13 @@ Run on a trusted Linux host with the [KVM fixtures](../linux/README.md),
 [workspace build dependencies](../../README.md). Put cargo-nextest
 (tested with 0.9.140) and cargo-verus 0.2026.11.02.8bf68ee on PATH.
 Install Rust 1.92.0 and the proof toolchain 1.99.1 with rustup. Use a
-temporary filesystem with room for two fresh Cargo builds and the guests.
+temporary filesystem that permits execution and has room for two fresh
+Cargo builds and the guests. Use the [virtual environment](../suite.md#live-comparison)
+at `target/pynfs-env` even if the system Python can run pynfs. Both
+independent readers use its interpreter.
 
 ```sh
+mise run verify:requirements
 python3 -B -m unittest discover -s verify/duvet -v
 TMPDIR=/dev/shm mise run verify:evidence
 ```
@@ -71,7 +75,10 @@ range recovery. The [reader](commit_range.py) reopens the trial's private
 images and captures on each audit. Retain the original paths. Changing
 or losing these artifacts invalidates the attachment.
 
-Read `target/duvet/worklist.md`. The build section links the private
+Check for `## Exact build evidence` in `target/duvet/worklist.md` and
+the range trial if requested. Recording must fail when the readers
+cannot reproduce the results. An ordinary source audit can still publish
+a worklist explaining why evidence is unavailable. The build section links the private
 `results.json` and raw logs. The local directory also retains the exact
 server, verifier, mount probe, test executables and captures. Each run
 starts with a private source copy and empty build directories. It builds
@@ -114,7 +121,7 @@ Only `verify:evidence` assembles this record. Routine checks do not
 launch guests, rerun the proof toolchain or import unrelated results.
 An arbitrary external candidate can still use `mise run verify` for a
 separate comparison. The worklist associates §9.7 links with the share
-matrix, production scan and live OPEN tests. Two §18.3 links identify
+matrix, production scan and live OPEN tests. Four §18.3 links identify
 wire observations. Reproduce the latter in the same pynfs environment
 with the private evidence directory as the argument. Only run this on
 a trusted local build, since it imports the retained generated bindings.
@@ -122,7 +129,7 @@ a trusted local build, since it imports the retained generated bindings.
 ```sh
 read -r run hash <target/duvet/evidence.current
 dir="target/duvet/$run"
-python3 -I -B verify/duvet/commit_wire.py "$dir" | cmp - "$dir/commit.json"
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_wire.py "$dir" | cmp - "$dir/commit.json"
 ```
 
 No rule automatically becomes conformant. Full upstream coverage,

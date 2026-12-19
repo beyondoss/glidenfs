@@ -64,8 +64,12 @@ and advance the counter modulo 2⁶⁴. The caller must observe the correct
 generation, count only detached batches, and serialize each completion
 or fence the export on failure. A full counter cycle can force another
 sync. An unchanged counter alone can never justify skipping a sync for
-a waiting writer. The proof assumes accurate inputs and does not cover
-the locks or storage.
+a waiting writer. This reasoning applies only to the detach counter.
+The separate inode generation must advance on every relevant mutation
+and must never repeat during an active flush. Otherwise a follower
+could mistake a later change for a generation already being flushed.
+That generation also uses wrapping arithmetic. The proof assumes those
+snapshot properties and does not cover the locks or storage.
 
 Run `cargo test --locked -p glidenfs --lib volume::writeback -- --nocapture`
 under an unprivileged account. The [Stateright model](../crates/glidenfs/src/volume/writeback/tests/stateright.rs)

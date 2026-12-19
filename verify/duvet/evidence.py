@@ -200,6 +200,8 @@ def engine_files(target, binary):
 
 
 def collect(root, out, run, src, data):
+    require(os.access(root / "target/pynfs-env/bin/python3", os.X_OK),
+            "missing target/pynfs-env/bin/python3, follow verify/suite.md")
     for path in inputs(root):
         copy = src / path.relative_to(root)
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -505,9 +507,9 @@ def range_summary(root, run, data):
             "The cache disk survived. Both ranges ended at EOF.")
 
 
-def summary(root, out, report):
+def summary(root, out, report) -> tuple[bool, str]:
     if not (out / "evidence.current").exists():
-        return "No build evidence attached. Run `mise run verify:evidence`."
+        return False, "No build evidence attached. Run `mise run verify:evidence`."
     try:
         data = current(root, out, os.environ.get("CANDIDATE"))
         require(data["duvet"] == digest(report), "Duvet source mapping changed")
@@ -519,11 +521,11 @@ def summary(root, out, report):
                     and recheck(root, out / data["run"], "wire") == data["commit"],
                     "changed COMMIT evidence")
     except (OSError, ValueError, KeyError, TypeError) as error:
-        return f"**Build evidence unavailable** — {error}"
+        return False, f"**Build evidence unavailable** — {error}"
     run = data["run"]
     details = f"[Per-test results and artifact hashes]({run}/results.json)"
     if data["state"] != "collected":
-        return f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
+        return False, f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}
@@ -601,4 +603,4 @@ def summary(root, out, report):
     for test, messages in data["references"].items():
         log = test + (".log" if test in data["profiles"] else ".stderr")
         lines.extend(f"- [{test}]({run}/{log}) · {message}" for message in messages)
-    return "\n".join(lines)
+    return True, "\n".join(lines)

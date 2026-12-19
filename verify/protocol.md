@@ -5,7 +5,7 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#commit-source-review) has 1,209 extracted
+The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extracted
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
@@ -677,7 +677,7 @@ Every server behavior remains open. “Paired” means exact source links only.
 
 [Files::commit](../crates/glidenfs/src/volume/writeback.rs) requests
 whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wire/conformance/commit.rs)
-and [wire observations](results.md#commit-wire-cases) with the separate
+and [wire observations](results.md#commit-wire-profile-at-f61f130) with the separate
 [storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
 
 | §18.3 lines | Disposition and checks |

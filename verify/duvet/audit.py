@@ -458,12 +458,14 @@ def update(args):
                 evidence.track(ROOT, OUT, source, run / "report.json")
         finally:
             require(source == evidence.source_id(ROOT), "source changed during verification")
-            info = evidence.summary(ROOT, OUT, run / "report.json")
+            attached, info = evidence.summary(ROOT, OUT, run / "report.json")
             print(info.splitlines()[0], flush=True)
             title, body = (run / "worklist.md").read_text().split("\n", 1)
             (run / "current.tmp").write_text(f"{title}\n\n{info}\n\n## Source review\n{body}")
             (run / "current.tmp").replace(current)
     print(f"Verification worklist in {current}", flush=True)
+    if args.record:
+        require(attached, "recorded evidence did not pass independent readback")
     if args.strict and missing:
         raise SystemExit(f"unpaired Duvet requirements: {missing}")
     print(f"Checked source links for {SECTION}. Server conformance remains open.")

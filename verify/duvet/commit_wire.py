@@ -299,7 +299,7 @@ def write_attrs(pair, sid, seq, candidate, file):
 
 def valid_writes(probes, sid, seq, candidate, file, state):
     # Six calls in request order, interleaved with metadata or byte checks.
-    # A one-byte request admits no smaller positive successful count.
+    # This readback fixture requires a full one-byte write.
     require(len(probes) == 13 and state is not None, "valid WRITE roster")
     before = write_attrs(probes[0], sid, seq, candidate, file)
     verifier, levels = None, []

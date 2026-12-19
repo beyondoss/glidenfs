@@ -1,5 +1,39 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+For historical profiles use a clean checkout of the revision in the
+heading and that revision's recording procedure. Private evidence IDs
+identify the original runs. A fresh invocation generates new names.
+
+## WRITE stability at 51a8155
+
+**COMMIT open.** [Record the profile](duvet/README.md#recording-a-build)
+with `GLIDENFS_RANGE_CUTS=1`. Confirm both decoders reproduce their JSON
+and the worklist shows the identified build. This revision predates the
+change that makes failed readback stop the recording command.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `92e4dfb470e474c31e54af987f61518b18c5e3446af6e7b4f6246ce58838bec4` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `af860017ba1d9ba625fb014f33875609e19fc4bfbae513ed61833896b84e1e95` |
+| Private `evidence-8wwn2fv2/results.json` | `bef79c296fdb6f8da200281c87c5c942487bce98023e4f3c2b7f08294c213b31` |
+
+Both paired profiles agreed for zero and one byte. For requests in
+order UNSTABLE, DATA_SYNC and FILE_SYNC, Linux returned levels 0, 1, 2.
+GlideNFS returned 0, 2, 2. [Table 20](protocol.md#write-inputs-to-commit)
+allows both. The six valid and three invalid combinations passed the
+finite check. An independent source review confirmed the mapping.
+Requiring a one-byte write to make progress is a fixture condition.
+Short writes and recovery for each level remain open.
+
+276 passes, 23 ignored, 28 Verus functions verified, 174 terminal histories
+checked, 114 selected upstream passes per peer. The reader reproduced
+224 COMMIT exchanges. It rejected 20 wire mutations and 22 pair omissions.
+All four range cuts passed in `333cf88e9bb87d3a`. Both COMMIT proofs were
+required. Failed, timed out and ignored batch and WRITE checks lost credit.
+Strict audit failed with 1,201 unpaired source rows. The callback flag
+and owner policy differences remain visible.
+
 ## COMMIT batch selection at 2525743
 
 **Pilot open.** [Reproduce with the range option](duvet/README.md#recording-a-build).
@@ -63,9 +97,11 @@ flag cleared. The [owner override difference](protocol.md#commit-permissions)
 also remains visible. The strict audit still failed on 1,201 unpaired
 source rows across the inventory.
 
-Separately, with `d=target/duvet/evidence-li6esnzo`, run
+For the separate retry checks after recording this profile, run
 
 ```sh
+read -r run _ < target/duvet/evidence.current
+d="$PWD/target/duvet/$run"
 python3 -B verify/restart.py "$d/server" --unstable
 python3 -B verify/unstable.py "$d/server" --probe "$d/mount-probe"
 python3 -B verify/unstable.py "$d/server" --probe "$d/mount-probe" --disconnect

@@ -501,9 +501,16 @@ not cover device failure, object-only recovery or multiple writers.
 
 ## COMMIT range recovery
 
-Use the same local prerequisites as [shared-volume recovery](#shared-volume-recovery).
-With a MinIO build requiring the adapter, also export `MINIO_TEST_ADAPTER`
-as the absolute path of the local conditional DELETE adapter.
+Start with the [build profile](../duvet/README.md#recording-a-build)
+and [shared-volume recovery prerequisites](#shared-volume-recovery).
+Use the [GlideFS revision and binary identities for COMMIT](../results.md#commit-storage-cuts).
+Fetch locked dependencies before building offline. Use a short absolute
+checkout path containing only ASCII letters, digits, slash, dot, underscore
+or hyphen. The storage guest needs writable `/dev/shm` and the NFS guest
+needs the ext4 sync trace events. With the recorded MinIO build, build
+the conditional DELETE adapter as above and export its absolute path in
+`MINIO_TEST_ADAPTER`. Preserve the original paths of the trial and the
+four `target/persistent.*` trees referenced by its manifests.
 
 ```sh
 export GLIDEFS=/absolute/path/to/glidefs MINIO=/absolute/path/to/minio

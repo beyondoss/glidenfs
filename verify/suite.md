@@ -44,7 +44,7 @@ The Mise tasks look for a Git object store under `target/pynfs-src` or the path 
 cargo build --locked -p glidenfs-verify
 pin=$(target/debug/glidenfs-verify suite pin)
 src=$PWD/target/pynfs-src
-git -C "$src" init -q
+git init -q "$src"
 git -C "$src" fetch --depth=1 https://github.com/linux-nfs/pynfs.git "$pin"
 ```
 

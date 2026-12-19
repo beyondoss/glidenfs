@@ -171,8 +171,8 @@ impl Trace<'_> {
             writeln!(log, "WRITE stable={stable} count=0 committed={level}")
                 .map_err(|e| e.to_string())?;
         }
-        // One byte cannot yield a successful short write. Restore the initial
-        // contents before testing invalid requests and dirty COMMIT ranges.
+        // Require one byte of progress for this readback fixture. Test short
+        // writes separately. Restore the original contents before later probes.
         for (stable, byte) in [(0, 0x41), (1, 0x42), (2, 0)] {
             let level = self.write_request(file, 0, stable, false, &[byte])?;
             self.update(0, &[byte])?;

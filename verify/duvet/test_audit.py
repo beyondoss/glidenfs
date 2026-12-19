@@ -100,6 +100,21 @@ class Traceability(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "COMMIT4resok"):
             audit.check_operations(self.run_dir)
 
+    def test_record_requires_a_readable_result(self):
+        out = self.run_dir / "out"
+        out.mkdir()
+        (out / "tools").symlink_to(audit.OUT / "tools", target_is_directory=True)
+        (out / "inputs").symlink_to(audit.OUT / "inputs", target_is_directory=True)
+
+        def bad_record(*_):
+            (out / "evidence.current").write_text("evidence-missing " + "0" * 64)
+
+        with patch.object(audit, "OUT", out), patch.object(audit.evidence, "track", bad_record):
+            with self.assertRaisesRegex(ValueError, "evidence"):
+                audit.main(["--record", "--offline"])
+            self.assertIn("Build evidence unavailable", (out / "worklist.md").read_text())
+            audit.main(["--offline"])
+
     def test_incomplete_cache(self):
         target = self.run_dir / "worklist.md"
         target.write_text("old results")
