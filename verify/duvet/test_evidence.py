@@ -156,6 +156,21 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "proof.json"):
             ev.current(self.root, self.out)
 
+    def test_range_storage_requires_complete_live_record(self):
+        self.assertIn("unrecorded", ev.range_summary(self.root, self.run, {}))
+        data = {"range_trial": "0123456789abcdef"}
+        with self.assertRaisesRegex(ValueError, "range evidence"):
+            ev.range_summary(self.root, self.run, data)
+        (self.run / "ranges.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "range evidence"):
+            ev.range_summary(self.root, self.run, data)
+        data["range_trial"] = "../other"
+        with self.assertRaisesRegex(ValueError, "range evidence"):
+            ev.range_summary(self.root, self.run, data)
+        data.pop("range_trial")
+        with self.assertRaisesRegex(ValueError, "range evidence"):
+            ev.range_summary(self.root, self.run, data)
+
     def test_modified_record(self):
         ev.publish(self.out, self.run, {"source": ev.source_id(self.root), "state": "failed"})
         (self.run / "results.json").write_text("{}")

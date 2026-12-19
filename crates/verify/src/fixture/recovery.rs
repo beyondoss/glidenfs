@@ -14,6 +14,11 @@ pub(super) fn instruct(store: &mut Service, command: &[u8]) -> Result<()> {
 }
 
 fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
+    let data_size = if matches!(cut, Cut::RangeCommit | Cut::EofCommit) {
+        "1052709"
+    } else {
+        "1048576"
+    };
     let mut names = Vec::new();
     for line in entries.lines().filter(|s| !s.is_empty()) {
         let fields: Vec<_> = line.split('/').collect();
@@ -26,7 +31,9 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
             ["", _, "140666", "1000", "1000", "special", "0", ""] if cut == Cut::Socket => {
                 names.push("special")
             }
-            ["", _, "100644", "1000", "1000", "data", "1048576", ""] => names.push("data"),
+            ["", _, "100644", "1000", "1000", "data", size, ""] if *size == data_size => {
+                names.push("data")
+            }
             ["", _, "100644", "1000", "1000", "item", "31", ""] => names.push("item"),
             ["", _, "100644", "1000", "1000", "moved", "31", ""] => names.push("moved"),
             ["", _, "040755", "1000", "1000", "shared", "", ""] => names.push("shared"),
@@ -40,7 +47,13 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         Cut::Rename => vec!["data", "moved"],
         Cut::Create => vec!["data", "item", "newcase"],
         Cut::Fifo | Cut::Socket => vec!["data", "item", "special"],
-        Cut::FileSync | Cut::Commit | Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit => {
+        Cut::FileSync
+        | Cut::Commit
+        | Cut::RangeCommit
+        | Cut::EofCommit
+        | Cut::AfterLoad
+        | Cut::GroupCommit
+        | Cut::FirstCommit => {
             vec!["data", "item"]
         }
     };
@@ -87,6 +100,19 @@ fn observe_disk(store: &Path, model: &Path, cut: Cut, log: &mut File) -> Result<
 #[test]
 fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
     let seed = "/14/100644/1000/1000/item/31/\n/15/100644/1000/1000/data/1048576/\n";
+    let extended = seed.replace("1048576", "1052709");
+    for cut in [Cut::RangeCommit, Cut::EofCommit] {
+        check_entries(&extended, cut, &mut std::io::sink())?;
+        for wrong in [
+            seed.to_owned(),
+            extended.replace("1052709", "1052708"),
+            extended.replace("100644", "100600"),
+            extended.replace("1000", "1001"),
+        ] {
+            assert!(check_entries(&wrong, cut, &mut std::io::sink()).is_err());
+        }
+    }
+    assert!(check_entries(&extended, Cut::Commit, &mut std::io::sink()).is_err());
     let shared = format!("{seed}/16/040755/1000/1000/shared//\n");
     for (cut, mode) in [(Cut::Fifo, "010666"), (Cut::Socket, "140666")] {
         let special = format!("{seed}/16/{mode}/1000/1000/special/0/\n");
@@ -254,6 +280,8 @@ fn trial(
     let mut writers = Vec::new();
     let mut trigger = None;
     let mut failures = Vec::new();
+    let range = matches!(cut, Cut::RangeCommit | Cut::EofCommit);
+    let mut range_capture = Vec::new();
     let (data, details) = if let Some(pair) = &mut clients {
         mounted::through_rename(pair, &mut log)?;
         check_live(pair, &mut guest)?;
@@ -333,24 +361,47 @@ fn trial(
             return Err("guest exited before the storage cut".into());
         }
         (image, None)
+    } else if range {
+        let stream = streams.first_mut().ok_or("missing RPC stream")?;
+        let reply = wire::acknowledge(stream, &mut range_capture, nonce, cut);
+        // Send the cut request before touching the host filesystem.
+        let acknowledged = std::time::Instant::now();
+        let command = if reply.is_ok() {
+            instruct(&mut storage, b"crash\n")
+        } else {
+            Ok(())
+        };
+        let elapsed = acknowledged.elapsed();
+        File::create_new(dir.join("rpc.wire"))?.write_all(&range_capture)?;
+        let reply = reply?;
+        command?;
+        writeln!(log, "validated_to_cut_request_ns={}", elapsed.as_nanos())?;
+        (reply.data, Some((reply.events, reply.differences)))
     } else {
         let mut capture = File::create_new(dir.join("rpc.wire"))?;
         let stream = streams.first_mut().ok_or("missing RPC stream")?;
         let reply = wire::acknowledge(stream, &mut capture, nonce, cut)?;
         (reply.data, Some((reply.events, reply.differences)))
     };
-    if cut != Cut::FirstCommit {
+    if !range && cut != Cut::FirstCommit {
         instruct(&mut storage, b"crash\n")?;
-    } else if trigger.is_none() {
+    } else if cut == Cut::FirstCommit && trigger.is_none() {
         return Err("missing first COMMIT cut".into());
     }
     storage.wait_for("DEAD", 0)?;
-    if matches!(cut, Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit)
+    if range
+        && !fs::read_to_string(&storage.log)?
+            .lines()
+            .any(|line| line == "Storage QEMU exited 137 after SIGKILL")
+    {
+        return Err("missing storage VM death".into());
+    }
+    if (range || matches!(cut, Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit))
         && guest.child.try_wait()?.is_some()
     {
         return Err("NFS guest exited before storage death".into());
     }
-    if matches!(cut, Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit)
+    if (range || matches!(cut, Cut::AfterLoad | Cut::GroupCommit | Cut::FirstCommit))
         && std::env::var("GLIDENFS_TRACE_COMMIT").as_deref() == Ok("1")
     {
         let offset = fs::metadata(&guest.log)?.len();
@@ -475,6 +526,14 @@ pub(crate) fn recovery(
             Some("special") => ("nfs", &[Cut::Fifo, Cut::Socket][..]),
             Some("after-mount") => ("nfs", &[Cut::AfterMount][..]),
             Some("after-load") => ("nfs", &[Cut::AfterLoad][..]),
+            Some("range-commit") => {
+                for name in ["GLIDENFS_STORAGE_VM", "GLIDENFS_TRACE_COMMIT"] {
+                    if std::env::var(name).as_deref() != Ok("1") {
+                        return Err(format!("range-commit requires {name}=1").into());
+                    }
+                }
+                ("nfs", &[Cut::RangeCommit, Cut::EofCommit][..])
+            }
             Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),
             Some("first-commit") => ("nfs", &[Cut::FirstCommit][..]),
             _ => return Err("unknown recovery mode".into()),
@@ -487,7 +546,12 @@ pub(crate) fn recovery(
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         println!("Private artifacts: {}", dir.display());
         let mut verdict = File::create_new(dir.join("verdict"))?;
-        let bin = if let Some((sessions, traffic)) = signed {
+        let bin = if mode == Some("range-commit") {
+            let snapshot = dir.join("glidenfs");
+            fs::copy(&bin, &snapshot)?;
+            writeln!(verdict, "verifier={}", digest(Path::new("/proc/self/exe"))?)?;
+            snapshot
+        } else if let Some((sessions, traffic)) = signed {
             // A rebuild during the Linux half must not change the candidate.
             let snapshot = dir.join("glidenfs");
             fs::copy(&bin, &snapshot)?;

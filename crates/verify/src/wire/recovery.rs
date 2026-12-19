@@ -5,6 +5,8 @@ use super::*;
 pub(crate) enum Cut {
     FileSync,
     Commit,
+    RangeCommit,
+    EofCommit,
     Create,
     Fifo,
     Socket,
@@ -63,6 +65,26 @@ pub(crate) fn acknowledge(
         res.end()?;
     } else {
         let file = trace.open(&dir, client, &owner, "data", false, None)?;
+        if matches!(cut, Cut::RangeCommit | Cut::EofCommit) {
+            // A gap and an unaligned extension exercise size as well as data.
+            let start = FILE + 37;
+            let mut payload = [0x5a; BLOCK];
+            payload[..8].copy_from_slice(&nonce.to_be_bytes());
+            ensure(
+                trace.write_payload(&file, start, 1, &payload)? == 0,
+                "range cut requires UNSTABLE4",
+            )?;
+            trace.report.data.resize(start, 0);
+            trace.report.data.extend_from_slice(&payload);
+            let count = if cut == Cut::RangeCommit {
+                size(BLOCK)?
+            } else {
+                0
+            };
+            let verifier = trace.verifier.ok_or("missing WRITE verifier")?;
+            trace.commit_range(&file.handle, u64::from(size(start)?), count, verifier)?;
+            return Ok(trace.report);
+        }
         let phase = if cut == Cut::Commit { 1 } else { 2 };
         let seed = u32::try_from(nonce & u64::from(u32::MAX)).map_err(|_| "bad seed")?;
         let bytes = trace.write(&file, seed, BLOCK, phase)?;

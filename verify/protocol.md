@@ -11,9 +11,10 @@ are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has four paired source
 blocks. Check the [build profile](duvet/README.md#recording-a-build),
-including [access and replay](#commit-permissions). Next, extend the
-[persistent storage cuts](linux/persistent.md) to bounded and zero-count
-ranges that extend the file. Check recovered size, bytes and metadata.
+including [access and replay](#commit-permissions) and the
+[four storage cuts](linux/persistent.md#commit-range-recovery).
+Next, resolve invalid WRITE stability values and check Table 20.
+Then exercise lost COMMIT replies on another connection in the same session.
 Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Formal coverage of selection remains open. The pilot stays open
 through verification of batch selection, loss and replay and independent review.

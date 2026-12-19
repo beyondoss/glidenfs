@@ -498,3 +498,38 @@ skipped both blocks and returned zeros. The adapter SHA-256 was
 `23fbf4930be6e1242a5e408250a6b7027ca863247f10e80465f1bf335d19f6ec`.
 These results concern daemon crashes with intact local storage. They do
 not cover device failure, object-only recovery or multiple writers.
+
+## COMMIT range recovery
+
+Use the same local prerequisites as [shared-volume recovery](#shared-volume-recovery).
+With a MinIO build requiring the adapter, also export `MINIO_TEST_ADAPTER`
+as the absolute path of the local conditional DELETE adapter.
+
+```sh
+export GLIDEFS=/absolute/path/to/glidefs MINIO=/absolute/path/to/minio
+GLIDENFS_RANGE_CUTS=1 TMPDIR=/dev/shm mise run verify:evidence
+read -r run _ < target/duvet/evidence.current
+dir="$PWD/target/duvet/$run"
+trial=$(awk '/^Private artifacts: / {print $NF}' "$dir/ranges.log")
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_range.py "$dir" "$trial" | cmp - "$dir/ranges.json"
+```
+
+For an isolated run with built executables, use
+`GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" range-commit`.
+Every peer and count gets a fresh volume. Write exactly 4096 bytes
+at 1048613 to a 1 MiB zero file. Require UNSTABLE4 and issue COMMIT
+at that offset with count 4096 or zero, followed by GETFH in the same
+compound. Check the verifier and handle before requesting storage VM
+death, keeping the connection and server live. No CLOSE, replay or
+client-side drain precedes this cut. The manifest interval measures
+the time from validation to sending the command. VM exit occurs later.
+
+The [independent reader](../duvet/commit_range.py) starts from the
+trial nonce and original request bytes. It checks the returned verifier,
+file identity, completed ext4 sync on that inode, guest and storage logs,
+and the recovered filesystem with read-only debugfs. Require 1,052,709
+bytes including a 37-byte zero gap, the expected ownership and modes,
+and an unchanged control file. Both requests end at EOF. The test
+permits a whole-file flush. It cannot establish the behavior of an
+interior range, attribute every completed sync to an individual RPC,
+or establish physical power-loss safety. The cache disk and MinIO survive.

@@ -35,7 +35,7 @@ impl Trace<'_> {
         Ok(())
     }
 
-    pub(super) fn commit_range(
+    pub(in crate::wire) fn commit_range(
         &mut self,
         handle: &[u8],
         offset: u64,

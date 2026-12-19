@@ -13,7 +13,7 @@ glidenfs-verify check <candidate-executable> [iterations]
 glidenfs-verify shared <candidate-executable> <glidefs-executable>
 glidenfs-verify load <candidate-executable> <sessions> <volumes> <cycles-per-second> <cycles-per-session> [volume-zero-multiplier] [--recovery] [--krb5i]
 glidenfs-verify paired <candidate-executable> [glidefs-executable]
-glidenfs-verify recovery <candidate-executable> <glidefs-executable> [pre-drained|special|after-load|after-mount|group-commit|first-commit|signed-single|signed-single-low|signed-shared]
+glidenfs-verify recovery <candidate-executable> <glidefs-executable> [pre-drained|special|after-load|after-mount|range-commit|group-commit|first-commit|signed-single|signed-single-low|signed-shared]
 glidenfs-verify isolate <candidate-executable>
 glidenfs-verify conformance [candidate-executable]
 glidenfs-verify rpc [candidate-executable]

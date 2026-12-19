@@ -213,12 +213,12 @@ def collect(root, out, run, src, data):
     target = src / "target"
     commands = data["commands"] = []
 
-    def execute(log, *args, **overrides):
+    def execute(log, *args, cwd=src, **overrides):
         print(f"Collecting {log}", flush=True)
         step = {"log": log, "argv": list(map(str, args))}
         commands.append(step)
         with (run / log).open("xb") as stdout, (run / (log + ".stderr")).open("xb") as stderr:
-            result = subprocess.run(args, cwd=src, env={**env, **overrides},
+            result = subprocess.run(args, cwd=cwd, env={**env, **overrides},
                                     stdout=stdout, stderr=stderr)
         step["exit"] = result.returncode
         if result.returncode:
@@ -338,6 +338,21 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
+    if os.environ.get("GLIDENFS_RANGE_CUTS") == "1":
+        # Keep private disks and logs outside the temporary Cargo build.
+        # Record the new trial directly from this invocation, never a glob.
+        glide = Path(os.environ["GLIDEFS"]).resolve(strict=True)
+        before = digest(glide)
+        output = execute("ranges.log", verifier, "recovery", server, glide, "range-commit",
+                         cwd=root, GLIDENFS_STORAGE_VM="1", GLIDENFS_TRACE_COMMIT="1")
+        folder, = re.findall(r"^Private artifacts: (.+)$", output, re.M)
+        trial = Path(folder)
+        require(trial.parent == root / "target/verification" and not trial.is_symlink()
+                and re.fullmatch(r"[a-f0-9]{16}", trial.name), "wrong range evidence directory")
+        result = json.loads(execute("ranges.json", "python3", "-I", "-B",
+                                    "verify/duvet/commit_range.py", run, trial))
+        require(result["glidefs"] == before == digest(glide), "changed GlideFS executable")
+        data["range_trial"] = trial.name
     for path in engine_files(target, binaries["glidenfs::properties"]):
         require(digest(path) == digest(engine / path.name), "changed Hegel engine")
     for path in binaries.values():
@@ -445,6 +460,31 @@ def track(root, out, source, report):
         publish(out, run, data)
 
 
+def range_summary(root, run, data):
+    record = run / "ranges.json"
+    if "range_trial" not in data:
+        require(not record.exists() and not (run / "ranges.log").exists(),
+                "unattached range evidence")
+        return "Range recovery · unrecorded. Run the storage profile to check persistence."
+    name = data["range_trial"]
+    require(re.fullmatch(r"[a-f0-9]{16}", name) and record.is_file(), "missing range evidence")
+    trial = root / "target/verification" / name
+    require(trial.is_dir() and not trial.is_symlink(), "missing range evidence directory")
+    # Re-read the RPCs, storage logs and filesystem images on every audit.
+    check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
+                            root / "verify/duvet/commit_range.py", run, trial],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    require(check.returncode == 0 and check.stdout == record.read_bytes(),
+            f"changed range evidence for {name}")
+    value = json.loads(check.stdout)
+    require(len(value["trials"]) == 4 and len(value["controls"]) == 9,
+            "incomplete range evidence")
+    return (f"[Range recovery]({run.name}/ranges.json) · trial `{name}`, "
+            f"GlideFS `{value['glidefs']}`. Both peers recovered a 4096-byte extension "
+            "and the preceding 37-byte gap after storage VM loss, with count 4096 or 0. "
+            "The cache disk survived. Both ranges ended at EOF.")
+
+
 def summary(root, out, report):
     if not (out / "evidence.current").exists():
         return "No build evidence attached. Run `mise run verify:evidence`."
@@ -452,6 +492,7 @@ def summary(root, out, report):
         data = current(root, out, os.environ.get("CANDIDATE"))
         require(data["duvet"] == digest(report), "Duvet source mapping changed")
         if data["state"] == "collected":
+            ranges = range_summary(root, out / data["run"], data)
             require(commit_links(report, data, data["files"]) == data["commit_offsets"]
                     and json.loads((out / data["run"] / "commit.json").read_bytes()) == data["commit"],
                     "changed COMMIT evidence")
@@ -486,7 +527,7 @@ def summary(root, out, report):
         *[f"| {offset} | {', '.join('matrix' if t == SHARE else 'wire' for t in row['tests'])} "
           f"| {', '.join(row['functions']) or 'Caller selection remains unproved'} |"
           for offset, row in data["shares"].items()], "",
-        "### COMMIT pilot · open", "",
+        "### COMMIT pilot · open", "", ranges, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
         "two clients per peer. Fifteen mutations and 22 pair omissions rejected.", "",
         "Each peer returned SYMLINK on the link and WRONG_TYPE on the FIFO and socket. "
