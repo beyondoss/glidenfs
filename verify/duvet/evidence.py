@@ -13,6 +13,7 @@ import tomllib
 from xml.etree import ElementTree
 
 import commit_pilot
+import mounted
 from commit_range import retry_within_window
 from upstream import outcomes
 
@@ -31,6 +32,10 @@ WRITE_TESTS = (
     "glidenfs volume::writeback::tests::write_stability_and_zero_length_metadata",
     "glidenfs volume::writeback::tests::budget_exhaustion_requires_stable_writes_until_permits_return",
 )
+SNAPSHOT = "glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation"
+WRAP = "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap"
+DRAIN = "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain"
+ADMITTED = "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode"
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
@@ -55,7 +60,7 @@ REPLAY_CASES = (
     "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error",
 )
 REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
-                  ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS}
+                  SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -137,7 +142,8 @@ def proofs(raw):
             require(name.startswith("glidenfs_kernels::") and item["success"] is True,
                     f"unverified function {name}")
             functions.append(name.removeprefix("glidenfs_kernels::"))
-    required = {"commit::select", "commit::storage_error", "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
+    required = {"commit::observe", "commit::select", "commit::storage_error",
+                "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
     required.update(REPLAY_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -734,6 +740,14 @@ def summary(root, out, report) -> tuple[bool, str]:
     return attached, info
 
 
+def mount_observation(directory, files, kernel):
+    paths = mounted.check(directory, files["server"], files["mount-probe"], kernel)
+    require(paths and paths | {"mounted.log"} <= files.keys(), "missing mounted artifacts")
+    return (f"[Linux client B]({directory.name}/mounted.log) used explicit fsync before unlock. "
+            "Client A reopened and read the new bytes on both servers under both cache "
+            "policies. COMMIT on the wire remains unverified by this observation.")
+
+
 def commit_decisions(run, functions, passed):
     """Show the verified decisions separately from observations of server behavior."""
     lines = ["#### COMMIT decisions and proof limits", "",
@@ -749,13 +763,17 @@ def commit_decisions(run, functions, passed):
                       *(f"- PASS `{case}`" for case in cases), ""])
 
     decision("Outstanding writes and clean sync · §§18.3.3–4 · 1123474, 1124853",
-             "commit", "volume/writeback", ("commit::select",), (SELECTION, BATCHES, CLEAN_SYNC),
-             "Selection and counter wrap are proved for supplied snapshots. Stateright checks "
-             "174 terminal histories on one inode. Snapshot accuracy, scheduling and durability remain open.")
+             "commit", "volume/writeback", ("commit::observe", "commit::select"),
+             (SNAPSHOT, SELECTION, BATCHES, CLEAN_SYNC, WRAP, DRAIN),
+             "Target classification, selection and detach counter wrap are proved for supplied inputs. "
+             "Stateright checks "
+             "174 histories on one inode. Stable drains and a seeded wrap are separate tests. "
+             "Sampling, generation reuse, scheduling and durability remain open.")
     decision("Delayed errors · §18.3.4 · 1124853", "commit", "volume/writeback",
-             ("commit::storage_error",), (ERROR_SET, BARRIER, REVOKED, ISOLATION),
-             "The mapping covers every input status and supplied fence state. Tests inject errors "
-             "or substitute file descriptors. OS error conversion, fence races and delayed device "
+             ("commit::storage_error",), (ERROR_SET, BARRIER, REVOKED, ISOLATION, ADMITTED),
+             "The mapping covers every status and supplied fence state. Tests inject errors "
+             "or substitute file descriptors. Another inode fails after admission and before completion. "
+             "OS error conversion, fence races and delayed device "
              "errors need separate evidence.")
     decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
              REPLAY_PROOFS, (*REPLAY_CASES, BUDGET_TESTS[0]),
@@ -793,7 +811,9 @@ def build_summary(root, out, report):
     require(commit_links(report, data, data["files"]) == data["commit_offsets"]
             and recheck(root, directory, "wire") == data["commit"],
             "changed COMMIT evidence")
-    pilot = commit_pilot.render(commit_pilot.observations(data, trials))
+    observations = commit_pilot.observations(data, trials)
+    observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
+    pilot = commit_pilot.render(observations)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}

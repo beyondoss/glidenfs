@@ -24,10 +24,14 @@ class Pilot(unittest.TestCase):
                 pilot.check_sources(offsets)
 
     def test_commit_decisions_need_named_results(self):
-        functions = ["commit::select", "commit::storage_error"] + [
+        functions = ["commit::observe", "commit::select", "commit::storage_error"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "finished", "executes_once", "wraps", "first_use")]
-        cases = [ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
+        cases = ["glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation",
+                 "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode",
+                 "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
+                 "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
+                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
                  ev.REVOKED, ev.REPLAY, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
                  "glidenfs session::tests::check_slot_phase_matches_kernel",
                  "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error"]
@@ -45,6 +49,22 @@ class Pilot(unittest.TestCase):
                 with patch.dict(passed, {case: status}), self.assertRaisesRegex(ValueError, "COMMIT test"):
                     ev.commit_decisions("run", functions, passed)
         self.assertNotIn("proof.json", pilot.render())
+
+    def test_client_mount_evidence(self):
+        directory = Path("example")
+        paths = {"mounted/candidate-normal/manifest", "mounted/linux-normal/manifest"}
+        files = {"server": "s", "mount-probe": "p", "mounted.log": "l", **dict.fromkeys(paths, "m")}
+        self.assertNotIn("explicit fsync", pilot.render())
+        with patch.object(ev.mounted, "check", return_value=paths) as check:
+            text = pilot.render({"mounted": ev.mount_observation(directory, files, "linux")})
+            check.assert_called_once_with(directory, "s", "p", "linux")
+            line, = [line for line in text.splitlines() if "explicit fsync" in line]
+            self.assertIn("1126457", line)
+            self.assertIn("example/mounted.log", line)
+            self.assertIn("COMMIT on the wire remains unverified", line)
+            for path in [*paths, "mounted.log"]:
+                with self.assertRaisesRegex(ValueError, "mounted"):
+                    ev.mount_observation(directory, {k: v for k, v in files.items() if k != path}, "linux")
 
     def test_unattached(self):
         with tempfile.TemporaryDirectory() as temp:

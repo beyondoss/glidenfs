@@ -65,6 +65,13 @@ each named proof and its corresponding passing test cases on the same
 build. Read the stated limits before using a result. In particular, the
 test for pending writes under a short reply budget bypasses the session.
 
+The [mounted reader](mounted.py) compares all 15 controller steps with
+the ordered results from each Linux guest on both servers under both
+cache profiles. It checks probe and kernel identities, mount options and
+clean completion. This supports the application observation at 1126457.
+The file data is visible on reopen after explicit fsync. RPC selection,
+implicit close behavior and persistence across a crash remain open.
+
 An audit without a valid build lists the same obligations with no
 observations. Each attachment rechecks the retained Nextest selection,
 JUnit results, executables, proofs and independent decodes. Omitting

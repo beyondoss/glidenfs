@@ -260,7 +260,9 @@ def render(facts=None):
               " This isolation check is separate from §18.3.", "",
               "#### Client responsibilities", "",
               "These decisions belong to the client. Server observations cannot establish them.", ""]
-    lines.extend(f"- Byte {offset} · {reason}" for offset, reason in CLIENT.items())
+    for offset, reason in CLIENT.items():
+        detail = " " + facts["mounted"] if offset == 1126457 and "mounted" in facts else ""
+        lines.append(f"- Byte {offset} · {reason}{detail}")
     lines += ["", "#### COMMIT errors · Tables 12 and 14", "",
               "An allowed status needs a matching condition. An earlier failure at SEQUENCE or PUTFH "
               "does not count as a COMMIT result. Counts exclude reconnect and storage trials.", "",

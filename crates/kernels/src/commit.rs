@@ -16,6 +16,27 @@ pub enum Target {
     Empty,
 }
 
+/// Classify one snapshot before waiting for the serial sync lock.
+/// The pair contains the active flush generation and current inode generation.
+pub fn observe(dirty: bool, taken: u64, generations: Option<(u64, u64)>) -> (target: Target)
+    ensures
+        target is Waiting <==> dirty,
+        target is Waiting ==> target->Waiting_0 == taken,
+        target is InFlight <==> (!dirty && generations is Some
+            && generations->Some_0.0 == generations->Some_0.1),
+        target is Empty <==> (!dirty && (generations is None
+            || generations->Some_0.0 != generations->Some_0.1)),
+{
+    if dirty {
+        Target::Waiting(taken)
+    } else {
+        match generations {
+            Some((active, current)) if active == current => Target::InFlight,
+            _ => Target::Empty,
+        }
+    }
+}
+
 /// Action after checking access and the export fence under the sync lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Batch {

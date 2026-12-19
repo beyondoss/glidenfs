@@ -10,11 +10,13 @@ rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [twelve recorded trials](results.md#commit-prefix-and-suffix-at-430c93f)
-cover both timestamped ranges. Next prove how the caller selects the
-COMMIT target, check the exact detach counter in the model, and test an
-admitted COMMIT when another inode fails before completion. Attach the
-mounted client observations only where they show application behavior.
-They cannot establish the RPC order or kernel resend policy.
+precede the target classification proof and mounted reader. Record a
+fresh build with storage enabled. Require `commit::observe`, exact counter
+checks, both stable drain paths, the seeded wrap, the cross-inode failure
+and both mounted cache profiles. Then bring the two Linux resend cases
+in [unstable.py](unstable.py) into the recording. Independently decode
+the before and after exchanges and check same-inode readback. Account
+for the held and disconnected COMMIT separately.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
@@ -34,8 +36,8 @@ checks observed verifier changes under simulated loss. The [two-writer
 property](methodology.md#overlapping-write-visibility) checks visible bytes.
 The [interior range](linux/persistent.md#commit-range-recovery)
 crosses two writes with dirty bytes on either side. The [batch model](methodology.md#commit-batch-histories)
-checks a bounded set of histories. Verus covers batch selection given
-accurate inputs. Loss, replay, caller obligations and independent review
+checks a bounded set of histories. Verus covers target classification and batch
+selection given accurate inputs. Loss, replay, caller obligations and independent review
 remain open.
 After COMMIT, review the other six required
 definitions without extracted rows, starting with FREE_STATEID (§18.38).
@@ -920,6 +922,12 @@ Otherwise the mapping preserves eight storage statuses, converts PERM to
 ACCESS and maps remaining statuses to SERVERFAULT. The earlier
 [OS error conversion](../crates/glidenfs/src/volume.rs) defaults to IO.
 Decoding, budget and missing handle errors bypass the storage mapping.
+The [ordered caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
+admits a COMMIT, forces another inode on the export to fail a sync
+and then completes the admitted COMMIT. Require IO for a clean sync,
+a pending batch and a batch covered by a predecessor. This tests a
+failure published before completion. A failure published after the
+last fence check and before encoding the verifier is outside the test.
 The proof assumes the correct fence state. Kernel writeback, fence
 publication and the choice of error for each condition remain open.
 

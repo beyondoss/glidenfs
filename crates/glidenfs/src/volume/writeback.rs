@@ -2,7 +2,7 @@
 //! of failure. Keep an independent one from before the first UNSTABLE
 //! write until a whole-file sync. A duplicate FD shares the error cursor.
 use super::*;
-use glidenfs_kernels::commit::{Batch, Target, select};
+use glidenfs_kernels::commit::{Batch, Target, observe, select};
 use std::sync::{MutexGuard, atomic::AtomicUsize};
 
 const IO: Status = Status(5);
@@ -137,15 +137,12 @@ impl Node {
     // inode generation while that flush is running.
     fn commit_target(&self) -> Result<Target> {
         let pending = lock(&self.pending)?;
-        if !pending.is_empty() {
-            return Ok(Target::Waiting(pending.taken));
-        }
-        if let Some(generation) = pending.flushing
-            && self.change()? == generation
-        {
-            return Ok(Target::InFlight);
-        }
-        Ok(Target::Empty)
+        let dirty = !pending.is_empty();
+        let generations = match (dirty, pending.flushing) {
+            (false, Some(active)) => Some((active, self.change()?)),
+            _ => None,
+        };
+        Ok(observe(dirty, pending.taken, generations))
     }
 
     // Lock order is namespace, anonymous, opens, sync, pending, generation.

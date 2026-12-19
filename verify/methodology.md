@@ -151,13 +151,21 @@ descriptor identity or count filesystem calls.
 
 ### COMMIT batch histories
 
-The [production decision](../crates/kernels/src/commit.rs) runs after
-permission and export checks under both locks. Run
-`cargo test --locked -p glidenfs-kernels --test commit` and
-`mise run verify:evidence`. Verus proves when selection must return
-Covered, when the caller must sync directly and when to take the witness
-and advance the counter modulo 2⁶⁴. The caller must observe the correct
-generation, count only detached batches, and serialize each completion
+Run `cargo test --locked -p glidenfs-kernels --test commit` and
+`mise run verify:evidence`. The [production decisions](../crates/kernels/src/commit.rs)
+operate at two points in the [caller](../crates/glidenfs/src/volume/writeback.rs).
+
+1. Under the pending lock, take a snapshot. Verus proves that a pending
+   write takes priority and records the exact detach counter. With no
+   pending write, sharing requires an active flush with a matching inode
+   generation. The caller reads the generation only in this last case.
+2. Under both the sync and pending locks, after permission and export
+   checks, choose the batch. Verus proves when to reuse a completed sync,
+   when to sync directly and when to take the retained file descriptor
+   and advance the counter modulo 2⁶⁴.
+
+The caller must observe the correct generation, count only detached
+batches and serialize each completion
 or fence the export on failure. A full counter cycle can force another
 sync. An unchanged counter alone can never justify skipping a sync for
 a waiting writer. This reasoning applies only to the detach counter.
@@ -166,6 +174,13 @@ and must never repeat during an active flush. Otherwise a follower
 could mistake a later change for a generation already being flushed.
 That generation also uses wrapping arithmetic. The proof assumes those
 snapshot properties and does not cover the locks or storage.
+
+For a focused check run
+`verus --crate-type=lib --verify-module commit crates/kernels/src/lib.rs`.
+In separate temporary copies of the module, change only the executable
+branch to return `Waiting(0)` or invert the generation equality guard.
+Require a failed postcondition in each copy. The full profile still
+requires verification of the entire crate.
 
 Run `cargo test --locked -p glidenfs --lib volume::writeback -- --nocapture`
 under an unprivileged account. The [Stateright model](../crates/glidenfs/src/volume/writeback/tests/stateright.rs)
@@ -176,6 +191,12 @@ Count a successful sync only through the revision at its start. Track
 writes independently of the implementation's batch and generation counters.
 Check whether sharing was possible separately from whether the observed
 changes were covered.
+
+Derive the exact counter from expected detachments in each history.
+Two separate caller tests cover an intervening FILE_SYNC4 drain with
+and without another UNSTABLE4 write, and a detach across the counter
+boundary. Seed the latter at the maximum and require the queued COMMIT
+to preserve the next write across the wrap. This exercises one wrap.
 
 With begin before finish there are 60 orders. Another 15 add an overtaking
 COMMIT and write. Repeat those 75 with a permission denial. Force a failed

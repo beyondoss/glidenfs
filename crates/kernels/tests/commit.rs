@@ -1,6 +1,7 @@
-//! Independently derived from RFC 8881 tables 12 and 14 and RFC 5662.
+//! COMMIT status table and boundary cases for local batch decisions.
 use glidenfs_kernels::commit::storage_error;
 
+// Generated from RFC 8881 tables 12 and 14 and RFC 5662.
 const ALLOWED: [u32; 19] = include!("../../../verify/fixtures/commit-errors.in");
 
 #[test]
@@ -15,6 +16,24 @@ fn storage_failures_stay_within_commit_errors() {
     }
     assert_eq!(storage_error(1, false), 13);
     assert_eq!(storage_error(0, false), 10006);
+}
+
+#[test]
+fn observed_target_tracks_the_dirty_counter_and_flush_generation() {
+    use glidenfs_kernels::commit::{Target, observe};
+    for taken in [0, 1, u64::MAX - 1, u64::MAX] {
+        let other = taken.wrapping_add(1);
+        for (generations, clean) in [
+            (None, Target::Empty),
+            (Some((taken, taken)), Target::InFlight),
+            (Some((other, other)), Target::InFlight),
+            (Some((taken, other)), Target::Empty),
+            (Some((other, taken)), Target::Empty),
+        ] {
+            assert_eq!(observe(true, taken, generations), Target::Waiting(taken));
+            assert_eq!(observe(false, taken, generations), clean);
+        }
+    }
 }
 
 #[test]

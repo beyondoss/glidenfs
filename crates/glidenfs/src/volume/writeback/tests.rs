@@ -213,6 +213,49 @@ fn first_commit_barrier_failure_reports_io() {
 }
 
 #[test]
+fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Empty,
+        Flush,
+        Covered,
+    }
+
+    for case in [Case::Empty, Case::Flush, Case::Covered] {
+        fixture(|volume, first, path| {
+            let export = &volume.writeback;
+            std::fs::write(path.with_file_name("other"), b"original")?;
+            let second = volume.open_child(&volume.root, b"other")?;
+            assert!(first.key != second.key);
+            assert_eq!(write(volume, first, 0, b"first")?, 0);
+            if !matches!(case, Case::Empty) {
+                assert_eq!(write(volume, &second, 0, b"second")?, 0);
+            }
+            let target = second.commit_target()?;
+            if matches!(case, Case::Covered) {
+                // A predecessor flushes the batch the follower just observed.
+                commit(volume, &second)?;
+            }
+            let admitted = second.begin_commit(export, target)?;
+            assert!(matches!(
+                (case, &admitted.1),
+                (Case::Empty, Commit::Empty(_))
+                    | (Case::Flush, Commit::Flush(_))
+                    | (Case::Covered, Commit::Covered)
+            ));
+            // Keep the second inode's sync lock while the first fails fsync on O_PATH.
+            export.ready()?;
+            lock(&first.pending)?.witness.as_mut().ok_or(IO)?.file = first.file.try_clone()?;
+            assert_eq!(commit(volume, first), Err(IO));
+            assert_eq!(export.ready(), Err(IO));
+            assert_eq!(second.finish_commit(export, admitted), Err(IO), "{case:?}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest() -> Result<()> {
     fixture(|volume, node, path| {
         let other = path.with_file_name("other");
