@@ -10,10 +10,11 @@ rows, 1,203 without both links and six with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has paired range and
-GETFH observations. Check the latest build attachment for the
-two paired §18.3 rows. Next, test whether late storage failures can
-escape as statuses outside §15.2 and cover the other error paths. The pilot stays open
-through persistent crash cuts, proofs and independent review.
+GETFH observations. Next, exercise [remaining error paths](#commit-error-review)
+beginning with SYMLINK, WRONG_TYPE, ACCESS and truncated arguments.
+Add independent range crash cuts that change file size and metadata.
+Keep missing replies and trace failures visible. The pilot stays open
+through verification of batch selection, loss and replay and independent review.
 After COMMIT, review the other six required
 definitions without extracted rows, starting with FREE_STATEID (§18.38).
 Reconcile the five repeated spans
@@ -714,7 +715,21 @@ A failure at SEQUENCE or PUTFH cannot cover a COMMIT error arm.
 | Handle lifetime | Compare STALE and FHEXPIRED against the advertised FH4_VOLATILE_ANY. Check before and after unlink and restart. MOVED depends on an absent or relocated filesystem. Verify the fixture's location behavior. |
 | Decode and session | Check BADXDR, OP_NOT_IN_SESSION, DEADSESSION and RETRY_UNCACHED_REP with the right failing opcode, sequence ID and replay behavior. |
 | Negotiated limits | Exercise REQ_TOO_BIG, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE and TOO_MANY_OPS. Check the budget before the sync. |
-| Server and storage | Check DELAY, SERVERFAULT and IO. The shared [errno conversion](../crates/glidenfs/src/volume.rs) can return NOSPC or ROFS. Neither is listed for COMMIT. Drive a late error through the return path and check the export fence. |
+| Server and storage | Check DELAY, SERVERFAULT and IO. The COMMIT-specific storage mapping is proved below. Pair the remaining faults and check the fence and neighboring exports on the same build. |
+
+[RFC 8178 §8.2](https://www.rfc-editor.org/rfc/rfc8178.html#section-8.2)
+byte 46516 applies to every operation. This check covers the storage
+part of COMMIT only. Keep the broader rule open. The audit compares
+tables 12 and 14, resolves the names against RFC 5662 and regenerates
+[the 19 statuses](fixtures/commit-errors.in). The
+[finite test](../crates/kernels/tests/commit.rs) checks the output of the
+[production mapping](../crates/kernels/src/commit.rs) against that set.
+Verus checks all 32-bit input codes. A fenced export reports IO. Other
+mapped storage errors retain their meaning, including transient DELAY.
+An unmapped failure becomes SERVERFAULT. Decoding, budget and missing
+filehandle failures bypass this mapping. The proof assumes the caller
+observes the right fence state. It does not model kernel writeback,
+fence publication, or whether a particular error should occur.
 
 The [independent decode](duvet/commit_wire.py) checks both clients'
 EXCHANGE_ID results. The candidate must advertise USE_NON_PNFS and

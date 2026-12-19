@@ -135,9 +135,30 @@ def check_xdr(xml, xdr):
     return numbers
 
 
+def commit_errors(xml, xdr):
+    # RFC 8881 gives both operation -> errors and the inverse mapping.
+    def rows(number):
+        for row in xml.findall(f".//table[@pn='table-{number}']/tbody/tr"):
+            key, values = (" ".join("".join(c.itertext()).split()) for c in row)
+            yield key, values.split(", ")
+
+    allowed, = [errors for op, errors in rows(12) if op == "COMMIT"]
+    inverse = [error for error, ops in rows(14) if "COMMIT" in ops]
+    require(sorted(allowed) == sorted(inverse) and len(set(allowed)) == 19,
+            "COMMIT error tables disagree")
+    codes = dict(re.findall(r"\b(NFS4ERR_\w+)\s*=\s*(\d+)", xdr))
+    numbers = sorted(int(codes[name]) for name in allowed)
+    require(len(set(numbers)) == len(allowed), "duplicate COMMIT error code")
+    return str(numbers) + "\n"
+
+
 def check_operations(run):
     # Duvet flattens table cells and cannot infer XDR declarations.
     xml = ElementTree.parse(run / "rfc8881.xml")
+    errors = commit_errors(xml, (run / "rfc5662.txt").read_text())
+    (run / "commit-errors.in").write_text(errors)
+    require(errors == (HERE.parent / "fixtures/commit-errors.in").read_text(),
+            "regenerate COMMIT error fixture from commit-errors.in")
     with (run / "structure.tsv").open("w") as out:
         for node in xml.iter():
             if node.tag in {"section", "t", "sourcecode", "artwork", "table", "dt"} and "pn" in node.attrib:

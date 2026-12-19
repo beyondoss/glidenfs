@@ -73,6 +73,14 @@ class Traceability(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 
+    def test_commit_error_tables(self):
+        xml = audit.ElementTree.parse(self.run_dir / "rfc8881.xml")
+        inverse = xml.find(".//table[@pn='table-14']/tbody/tr/td[2]")
+        self.assertIn("COMMIT,", inverse.text)
+        inverse.text = inverse.text.replace("COMMIT,", "")
+        with self.assertRaisesRegex(ValueError, "COMMIT error tables"):
+            audit.commit_errors(xml, (self.run_dir / "rfc5662.txt").read_text())
+
     def test_commit_verifier_type(self):
         self.change("rfc5662.txt", "struct COMMIT4resok {\n   ///         verifier4",
                     "struct COMMIT4resok {\n   ///         uint32_t")

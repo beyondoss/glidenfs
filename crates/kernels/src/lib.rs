@@ -2,6 +2,7 @@
 //! across observation, decision and publication.
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 
+pub mod commit;
 pub mod grace;
 pub mod session_replay;
 pub mod shares;

@@ -151,6 +151,16 @@ fn budget_exhaustion_requires_stable_writes_until_permits_return() -> Result<()>
 }
 
 #[test]
+fn first_commit_barrier_failure_reports_io() {
+    for errno in [5, 13, 24, 28, 30, 122] {
+        let export = Writeback::default();
+        let failure = export.finish_sync(Err(io::Error::from_raw_os_error(errno)));
+        assert_eq!(failure.map_err(|e| export.commit_error(e)), Err(IO));
+        assert_eq!(export.ready(), Err(IO));
+    }
+}
+
+#[test]
 fn one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest() -> Result<()> {
     fixture(|volume, node, path| {
         let other = path.with_file_name("other");

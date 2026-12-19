@@ -32,6 +32,13 @@ impl Writeback {
         }
     }
 
+    fn commit_error(&self, error: Status) -> Status {
+        Status(glidenfs_kernels::commit::storage_error(
+            error.0,
+            self.failed.load(Ordering::Acquire),
+        ))
+    }
+
     // fsync can consume an error just once. Never return a new success
     // under this export's write verifier after a failed durability barrier.
     pub(super) fn sync(&self, file: &File) -> Result<()> {
@@ -246,7 +253,9 @@ impl Files<'_> {
             return Err(Status(21));
         };
         let export = &self.volume.writeback;
-        node.flush_commit(export, node.commit_target()?)?;
+        node.commit_target()
+            .and_then(|target| node.flush_commit(export, target))
+            .map_err(|error| export.commit_error(error))?;
         //= rfc8881.txt#section-18.3.2
         //# struct COMMIT4resok {
         //#     verifier4 writeverf;

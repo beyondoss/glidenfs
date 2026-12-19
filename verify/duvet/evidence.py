@@ -16,6 +16,8 @@ from upstream import outcomes
 FEATURES = ["--locked", "--workspace", "--features", "glidenfs/krb5i,glidenfs-verify/krb5i"]
 REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
+ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
+BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -99,7 +101,7 @@ def proofs(raw):
             require(name.startswith("glidenfs_kernels::") and item["success"] is True,
                     f"unverified function {name}")
             functions.append(name.removeprefix("glidenfs_kernels::"))
-    required = {"shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
+    required = {"commit::storage_error", "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
     required.update("session_replay::" + name for name in (
         "needs_identity", "next", "decide", "started", "replayable", "finished",
@@ -230,7 +232,7 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE} <= expected and RECOVERY in tests and LIVE + "shares" in live
+    require({REPLAY, SHARE, ERROR_SET, BARRIER} <= expected and RECOVERY in tests and LIVE + "shares" in live
             and len(live) == 7 and listing["test-count"] == len(tests), "unexpected test roster")
     data["tests"] = tests
     data["harnesses"] = {suite: path.name for suite, path in binaries.items()}
@@ -446,7 +448,10 @@ def summary(root, out, report):
         "| RFC 8881 byte | Checked on Linux and GlideNFS |", "|---|---|",
         "| 1123244 | COMMIT success verifier encoding and equality with WRITE |",
         "| 1124770 | GETFH returned the supplied handle after success and retry |", "",
-        "These observations do not establish persistence, cross-stream ordering, "
+        f"Storage errors · RFC table check {tests[ERROR_SET]}, first barrier {tests[BARRIER]}. "
+        "Verus proved commit::storage_error for all codes and both fence states. The proof "
+        "assumes the caller supplies the correct fence state.", "",
+        "The wire observations do not establish persistence, cross-stream ordering, "
         "loss handling, proof coverage or complete error behavior.", "",
         "### Upstream outcomes", "",
         "Only the extended profile ran. The other 152 cases have no result from this run.", "",

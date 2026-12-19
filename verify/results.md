@@ -44,6 +44,33 @@ to repeat an upstream syntax warning during the captured runs. Restoring
 the pinned runner's normal cache behavior passed the original comparison
 without changing the diagnostic rules.
 
+## COMMIT storage errors
+
+The shared error conversion can surface NOSPC or ROFS after fsync.
+[Neither is valid here](protocol.md#commit-error-review). In a private
+copy, replace the `file.sync_all()` argument to `finish_sync` with
+`file.sync_all().map_err(|_| io::Error::from_raw_os_error(28))`.
+Repeat with 30. Run the following for each variant.
+
+```sh
+cargo test --locked --features krb5i -p glidenfs --lib \
+  volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest -- --exact
+```
+
+Only the failed syscall result changes. The test's independent healthy
+export still syncs normally. On `1bac352` the first COMMIT returned
+28 or 30. Both variants passed with the COMMIT-local mapping. These
+are synthetic errors, not physical space exhaustion. The ordinary
+first-barrier test covers the conversion and fence directly. The
+private variants additionally checked the handler's use of the mapping.
+
+Returning the input code on a fenced export in a disposable copy
+failed the Verus contract and the evidence reader rejected the failed
+proof. The original passed with 25 verified functions including
+`commit::storage_error`. The audit rejected a missing inverse table
+entry. All 38 audit and evidence tests passed and `mise run check`
+passed 244 tests with 30 ignored.
+
 ## COMMIT source review
 
 The [source inventory](protocol.md#commit-obligations) adds 14 AUTO rows.
