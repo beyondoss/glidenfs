@@ -9,17 +9,15 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Attach the [delayed writeback pair](linux/README.md#delayed-writeback)
-to a fresh build. Confirm the [independent readback](methodology.md#delayed-writeback-evidence)
-reproduces both sessions. Require a specific
-Linux verdict from the wire and disk checks. Never infer a reference
-discrepancy from a failed test exit alone. The [latest recording](results.md#commit-operation-grants-at-2684599)
-passed all eight recovery cuts and the [operation grant controls](methodology.md#commit-with-a-saved-filehandle).
-Keep the earlier retry timeout open and retain the [deadline controls](results.md#commit-retry-deadline-controls-at-b5ec4ba).
-Verify both the original block and the rejected WRITE at offset 4096.
-Require a separate export in the same server to complete WRITE, COMMIT
-and READ while the failed export stays fenced. A second client reading
-the original export cannot establish isolation. Never combine runs.
+**Resume here.** Turn the [COMMIT dispositions](#commit-obligations) into
+per-behavior entries in the generated worklist. Start with byte 1124853.
+Show the [observed delayed error](results.md#commit-delayed-writeback-at-706fc8b)
+separately from clean success, dirty data and metadata recovery. Require
+the specific rechecked evidence for each behavior. Keep the Linux
+failure visible and track neighboring-export isolation separately.
+Missing, stale or skipped evidence must leave the corresponding entry
+open. Check the [prior timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
+and unresolved comparison differences before any closure decision.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
@@ -696,22 +694,28 @@ whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wi
 and [wire observations](results.md#commit-wire-profile-at-f61f130) with the separate
 [storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
 
-| §18.3 lines | Disposition and checks |
-| --- | --- |
-| 21517–21 | Server, paired. Consume exactly 12 bytes for offset4 and count4 on the current file. A whole-file flush need not distinguish their values. Test each field boundary, a following operation, and wrong or missing FH. |
-| 21525–27 | Server, paired. Check exactly one verifier4 on success. |
-| 21529–34 | Server, paired. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
-| 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
-| 21544–48 | Server. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
-| 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
-| 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |
-| 21565–74 | Server. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Exercise delayed storage errors. |
-| 21576–79 | Server. Support range flush as above. Client buffer reclamation explains its use. |
-| 21581–90 | Server. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
-| 21592–21605 | Mixed. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |
-| 21607–14 | Client. Retain dirty buffers after an UNSTABLE4 result until a successful COMMIT with the expected verifier or a rewrite returning DATA_SYNC4 or FILE_SYNC4. |
-| 21616–29 | Client. A verifier change on WRITE or COMMIT calls for resending all uncommitted buffers. Use FILE_SYNC4 for a single buffer or repeated mismatches. Multiple buffers can use UNSTABLE4 followed by COMMIT. |
-| 21631–33 | Client. The same guidance applies to page and buffer caches. Neither is controlled by this server. |
+Of the ten unpaired blocks here, seven describe at least one server
+behavior. The last three apply to client memory management and recovery.
+For example, one recovered interior range can supply the byte observations
+for 1123785, 1125539, 1125762 and 1126457. It leaves the zero-count case,
+metadata checks and client decisions separate.
+
+| Byte | §18.3 lines | Disposition and checks |
+| --- | --- | --- |
+| 1123092 | 21517–21 | Server, paired. Consume exactly 12 bytes for offset4 and count4 on the current file. A whole-file flush need not distinguish their values. Test each field boundary, a following operation, and wrong or missing FH. |
+| 1123244 | 21525–27 | Server, paired. Check exactly one verifier4 on success. |
+| 1123314 | 21529–34 | Server, paired. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
+| 1123474 | 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
+| 1123785 | 21544–48 | Server. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
+| 1124102 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
+| 1124770 | 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |
+| 1124853 | 21565–74 | Server. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Observe [delayed storage errors](methodology.md#delayed-writeback-evidence) separately from successful flushes. |
+| 1125539 | 21576–79 | Server. Support range flush as above. Client buffer reclamation explains its use. |
+| 1125762 | 21581–90 | Server. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
+| 1126457 | 21592–21605 | Mixed. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |
+| 1127384 | 21607–14 | Client. Retain dirty buffers after an UNSTABLE4 result until a successful COMMIT with the expected verifier or a rewrite returning DATA_SYNC4 or FILE_SYNC4. |
+| 1127898 | 21616–29 | Client. A verifier change on WRITE or COMMIT calls for resending all uncommitted buffers. Use FILE_SYNC4 for a single buffer or repeated mismatches. Multiple buffers can use UNSTABLE4 followed by COMMIT. |
+| 1128863 | 21631–33 | Client. The same guidance applies to page and buffer caches. Neither is controlled by this server. |
 
 **Server verifier.** [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
 lines 24964–73 (byte 1270984) require one verifier within an instance
@@ -881,7 +885,7 @@ leaves COMMIT unexecuted.
 | WRONG_TYPE (10083) | COMMIT after GETATTR confirms a FIFO or socket. More specific type errors take precedence. |
 | BADXDR (10036) | COMMIT ends after 0, 4 or 8 argument bytes. Both peers return the operation error. A pre-parser may reject the RPC (§15.1.1.1). |
 | ACCESS (13) | [COMMIT after PUTFH](#commit-permissions) on clean and previously written files. Check reconnect across revocation and distinct principals. |
-| IO (5) | [Delayed writeback](results.md#linux-clients-and-delayed-writeback) failed at COMMIT on GlideNFS, including a duplicate and a fresh call. Check independent decoding, fencing and neighboring exports together on the same build. |
+| IO (5) | [Delayed writeback](results.md#commit-delayed-writeback-at-706fc8b) returned IO on GlideNFS through retries and a fresh call. A second export in the same server completed WRITE, COMMIT and READ. Linux returned success with the original verifier after loss. |
 
 The [wire decoder](duvet/commit_wire.py) checks the first six results.
 The following cases remain open or depend on negotiated features.

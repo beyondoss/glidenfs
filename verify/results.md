@@ -6,6 +6,48 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT delayed writeback at 706fc8b
+
+**Profile collected. Linux comparison failed. Pilot open.** Repeat the
+[build profile](duvet/README.md#recording-a-build) with the eight storage
+cuts enabled. Private recording `evidence-qxo4crj4` and storage trial
+`a5dc9a3d8ac9e68c` used Linux 6.12.74+deb13+1-amd64.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `47c45f4c333c6eee39fd98d14cd5c396c0d9eed323506a1b0ace70513c9d368d` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `d0cfce6f634bdf80a73c13d4921a463938b457b06b6bc13ec67b7443352c1d49` |
+| Fixture harness | `1d790ce070199db02e626c7859959d134bf60d13232edd6cbc30f4d0fea06770` |
+| Guest kernel | `7cea037020729ded30667b7002bdadd24ced6e4f93456f62ad2a3922d56b7cc3` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Private results.json | `e3e2546385421cfe8e7ba9a7bada78368d0d59cdc961ef0a6c77e6878478a7b7` |
+
+Four [disposable guests](linux/README.md#delayed-writeback) observed
+writeback EIO. The file and raw device retained the original 8192 zero
+bytes at all four checks per guest. With and without CLOSE, GlideNFS
+returned IO on both fresh COMMITs, both retries and the stable WRITE at
+4096. Its other export committed and read back the expected 4096 bytes
+in the same server process. Linux nfsd returned success with the original
+verifier on every COMMIT despite the observed loss. That would give a
+client no indication to resend under [§18.3.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.3).
+Keep the Linux test FAILED. This experiment covers two ext4 cases per
+server. It cannot establish how a failed GlideFS device recovers.
+
+The [independent readers](methodology.md#delayed-writeback-evidence)
+reproduced both verdicts. Before the fixes, reusing a Linux guest log
+and changing an OPEN state ID escaped the reader. The new controls
+reject both, including a guest log from the other CLOSE case. The
+writeback reader runs 38 controls. A separate review matched the four
+guest logs and both test outputs to the decoded observations.
+
+Rust and live tests recorded 283 passes, 21 ignored and one failure.
+Verus verified 28 functions. Both peers passed the 114 selected upstream
+cases and four storage cuts each. The audit rejected altered writeback
+verdicts, missing proofs, missing captures and a different executable.
+Strict mode still exits 1 with 1,201 unpaired rows. The prior retry
+timeout, SEQUENCE flag differences and permissions questions remain open.
+
 ## COMMIT operation grants at 2684599
 
 **Profile collected. Pilot open.** Run the [build profile](duvet/README.md#recording-a-build)
