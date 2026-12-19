@@ -19,6 +19,16 @@ pub(crate) fn conformance(
     peer: Peer,
     log: &mut impl Write,
 ) -> Result<()> {
+    if peer == Peer::GlideNfs {
+        let mut pending = Trace::new(
+            Channel::Live { stream, capture },
+            nonce ^ 2,
+            "pending".into(),
+        );
+        pending
+            .pending_after_bad_xdr(log)
+            .map_err(|e| format!("pending client {}: {e}", pending.step))?;
+    }
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "ops".into());
     trace
         .conditions(peer, log)
@@ -30,6 +40,29 @@ pub(crate) fn conformance(
 }
 
 impl Trace<'_> {
+    // The old server already reported BADXDR. Only confirming the original
+    // client distinguishes a clean rejection from a late decode error.
+    fn pending_after_bad_xdr(&mut self, log: &mut impl Write) -> Result<()> {
+        let (client, first, owner, _) = self.identify_with_flags()?;
+        let mut req = Request::new("EXCHANGE_ID with trailing word", 1)?;
+        req.args.words(&[42]);
+        req.args.quad(!self.report.nonce);
+        req.args.opaque(owner.as_bytes())?;
+        req.args.words(&[0, 0, 0, 99]);
+        let reply = self.exchange(&mut req, false)?;
+        let mut res = Xdr(self.response(&reply, &req, 10036, 1)?);
+        res.expect("EXCHANGE_ID", 42)?;
+        res.expect("trailing word", 10036)?;
+        res.end()?;
+        self.confirm(client, first, 4096)?;
+        self.destroy(client)?;
+        writeln!(
+            log,
+            "EXCHANGE_ID trailing word returned BADXDR, pending client confirmed and retired"
+        )
+        .map_err(|e| e.to_string())
+    }
+
     // RFC 8881 §18.35.3 requires integrity or privacy for either protected
     // mode. Keep the pending owner and change its verifier. If either
     // rejection replaced the client, the following CREATE_SESSION will fail.

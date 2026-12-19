@@ -14,6 +14,22 @@ passed the paired wire check in `aa768ab1680211d7`. The old and new
 `pynfs.nZTyxmcY` failed on both peers before SET_SSV. Neither proves
 authenticated state protection.
 
+At `21c05ee`, the release verifier
+`0edbf26c5b1e57bad5702be6b2f9df6b71f9f348243cf03b20ffd8b390e95246`
+passed `conformance` in `a2aec8964f515ef1` with the same `a1c509cc` server.
+The verifier replayed both failing EID50 runs and accepted all 114
+`--extended` cases in `pynfs.KKe0JvA0` and all three `--xdr` cases in
+`pynfs.my9KNtOo` on both peers. `mise run check` passed 133 server tests,
+72 verifier tests and one doctest. It skipped 22 opt-in tests.
+
+The follow-up `conformance` check adds a GlideNFS-only regression for
+an extra word after the final EXCHANGE_ID argument. The old server
+returned BADXDR and then STALE_CLIENTID on the original client's
+CREATE_SESSION in `4bb6bb679169d24d`. On the same request sequence
+in `570ee910f4914f2a`, the revised server returned BADXDR, confirmed
+the original client and allowed clean session and client teardown.
+No Linux trailing-data behavior is inferred from this comparison.
+
 ## Published checkpoint 5ad723a
 
 This is a development checkpoint with outstanding conformance failures.
