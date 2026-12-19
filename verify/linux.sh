@@ -63,9 +63,9 @@ if [[ -n ${SUITE_DIR:-} ]]; then
         [[ $# -le 2 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
         install -m644 "$(dirname "$0")/linux/suite-reboot" "$root/suite-reboot"
         sha256sum "$root/suite-reboot" >&2
-    elif [[ ${SUITE_TREE:-0} == 5 ]]; then
+    elif [[ ${SUITE_TREE:-0} == 5 || ${SUITE_TREE:-0} == 6 ]]; then
         [[ $# -le 2 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
-        echo 5 >"$root/suite-tree"
+        echo "$SUITE_TREE" >"$root/suite-tree"
     elif [[ ${SUITE_TREE:-0} == 3 ]]; then
         # Special inodes are created only on a disposable raw guest disk.
         [[ $# -le 2 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2

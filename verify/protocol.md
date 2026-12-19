@@ -372,6 +372,48 @@ GETATTR against READDIR. For [rawdev](https://www.rfc-editor.org/rfc/rfc8881.htm
 VERIFY and NVERIFY compare major 1 and minor 2, then change each word
 independently. Check that a failed comparison stops before GETFH.
 
+### File ownership and sticky directories
+
+[RFC 8881 §5.9](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.9)
+allows numeric identities where there is no name translation. The
+[server](../crates/glidenfs/src/volume/namespace.rs) rejects noncanonical
+IDs and the POSIX sentinel with BADOWNER. The [guest test](../crates/verify/src/wire/conformance/namespace/owners.rs)
+matches GETATTR, READDIR, VERIFY and NVERIFY against the numeric UID/GID
+and mode seeded by [guest init](linux/init). Two separate clients run as
+1000:1000. Compare [ACCESS](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.1)
+to anonymous READ and a fresh write OPEN. These modes exercise the
+[selection of permission bits](https://www.rfc-editor.org/rfc/rfc8881.html#section-6.2.4).
+
+| Entry | UID:GID | Mode | Applicable bits | READ | Write OPEN |
+| --- | --- | --- | --- | --- | --- |
+| owner | 1000:37 | 0466 | owner | OK | ACCESS |
+| group | 1111:1000 | 0646 | group | OK | ACCESS |
+| other | 1111:37 | 0660 | other | ACCESS | ACCESS |
+| public | 123456:234567 | 0604 | other | OK | ACCESS |
+
+The parent is 1111:37 with mode 1777. Require PERM for removal of a
+foreign file, moving it and replacing it with an owned file. Check the
+same errors on replay, unchanged entries and change values, successful
+rename of the owned file and removal of a new owned file. The guest
+checks bytes, inode numbers, link counts, modes and ownership. A setgid
+parent at 1000:37 also passes its group to a directory and nested file.
+
+The fixture forbids transfers. Require PERM and empty attrsset for
+SETATTR trying to claim another owner's file or group. On owned
+objects repeat the assigned IDs successfully, then combine a mode change
+with a forbidden transfer and check neither takes effect.
+[§18.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.4.3)
+requires PERM for unauthorized assignments during CREATE and OPEN.
+Linux acknowledges UID 1111 or GID 37 on the ordinary test parent yet
+stores 1000:1000. Record a reference failure for each combination.
+Check both the returned bitmap and actual inode. GlideNFS must reject
+all four requests without publishing a name.
+
+This leaves [authenticated multi-user mapping](identity.md), domain
+translation and alternate mount policies such as grpid unverified.
+A restrictive umask requiring corrective chmod may also affect inherited
+setgid when the caller lacks group membership.
+
 ### Mode updates on pinned inodes
 
 The [mode checks](../crates/verify/src/wire/conformance/special/modes.rs)
@@ -380,8 +422,9 @@ OPEN. Change only the sticky bit on the file and vary write permission
 on the directory. Check applied bitmaps, stable fileids, changing metadata,
 GETATTR, READDIR, VERIFY, NVERIFY and the host candidate's backing inodes.
 The owner must see ACCESS denied for removal at 01500 and 0500, including
-on replay, and succeed at 01700. All requests use the same owner. This
-leaves sticky directory enforcement between different owners open.
+on replay, and succeed at 01700. This sequence uses the same owner.
+The [foreign inode cases](#file-ownership-and-sticky-directories) run
+separately.
 The [parser](../crates/glidenfs/src/volume/namespace.rs) preserves sticky
 and filters both set-ID bits. Its unit test covers every combination of
 the twelve defined bits. The wire checks do not qualify set-ID semantics.

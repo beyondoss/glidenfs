@@ -32,6 +32,11 @@ CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify 
   --bin glidenfs-verify live_ext4_operations -- --ignored --nocapture
 ```
 
+For the [ownership and sticky directory cases](protocol.md#file-ownership-and-sticky-directories),
+use `live_ext4_owners` in the same command. Both guests use a single
+effective caller. Inspect the Linux CREATE and OPEN reference failures
+even when the test succeeds.
+
 The candidate must be a trusted, self-contained local executable. It runs with the developer's permissions and must accept `BIN 127.0.0.1 PORT VOLUME_ROOT 127.0.0.1`, serve the supplied directory as the export tree with `v000` beneath it, print and flush a line containing only `READY` after binding, and stay in the foreground until SIGTERM. Use a test adapter when the production CLI differs. Each launch gets a fresh directory and port. Use the same effective UID/GID mapping as the [reference](linux/README.md) for the test files. Never point a test at a production volume. The isolation stage supplies two such argument groups to one process. The fixture tests separation after listener selection. It does not authenticate tenants.
 
 For the short edit and rerun cycle, run the affected stage directly. The default verifier build has no external Rust dependencies. The optional signed load client uses libgssapi. Only the last command below uses the external Python client.

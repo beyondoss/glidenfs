@@ -287,7 +287,10 @@ impl Files<'_> {
                 30 | 31 => out.quad(65536),
                 33 => out.word(if pseudo { 0o555 } else { m.mode() & 0o7777 }),
                 35 => out.word(u32::try_from(m.nlink()).unwrap_or(u32::MAX)),
-                36 | 37 => out.opaque(b"1000")?,
+                // RFC 8881 §5.9. Report the same numeric IDs used by the
+                // filesystem for permission checks, including foreign inodes.
+                36 => out.opaque(rustix::path::DecInt::new(m.uid()).as_bytes())?,
+                37 => out.opaque(rustix::path::DecInt::new(m.gid()).as_bytes())?,
                 41 => out.words(&[fs::major(m.rdev()), fs::minor(m.rdev())]),
                 45 => out.quad(m.blocks().saturating_mul(512)),
                 47 => time(out, m.atime(), m.atime_nsec())?,

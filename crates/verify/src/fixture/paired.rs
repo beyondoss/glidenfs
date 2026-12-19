@@ -266,9 +266,19 @@ fn live_ext4_directory_moves() -> Result<()> {
     })
 }
 
-#[test]
-#[ignore = "requires disposable nodev ext4 guests, KVM and a trusted CANDIDATE"]
-fn live_ext4_device_moves() -> Result<()> {
+#[cfg(test)]
+fn seeded_tree(
+    profile: &str,
+    description: &str,
+    exercise: impl Fn(
+        &mut Service,
+        [(TcpStream, File); 2],
+        u64,
+        wire::Peer,
+        &str,
+        &mut File,
+    ) -> Result<()>,
+) -> Result<()> {
     with_pair(|base, name, exe, peer, nonce, hash| {
         let dir = base.join(name);
         fs::create_dir(&dir)?;
@@ -279,35 +289,58 @@ fn live_ext4_device_moves() -> Result<()> {
             .arg(addr.port().to_string())
             .arg(exe.unwrap_or_else(|| Path::new("")))
             .env("SUITE_DIR", &suite)
-            .env("SUITE_TREE", "3")
+            .env("SUITE_TREE", profile)
             .env_remove("GLIDENFS_TRACE_MOVES");
-        let seed = format!("OBSERVED SEED {suite} nodev block char fifo socket");
-        let clean = format!("OBSERVED CLEAN {suite} nodev block char fifo socket");
+        let seed = format!("OBSERVED SEED {suite} {description}");
         let mut server = Service::start(&dir, cmd, addr, &seed)?;
         assert_eq!(
             fs::read_to_string(&server.log)?.lines().next(),
             Some(seed.as_str())
         );
         server.wait_for("READY", u64::try_from(seed.len() + 1)?)?;
-        server.observe(&clean)?;
         let mut log = File::create_new(dir.join("manifest"))?;
         writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
         let clients = [
             (link(&server)?, File::create_new(dir.join("reader.wire"))?),
             (link(&server)?, File::create_new(dir.join("writer.wire"))?),
         ];
-        wire::devices::check(clients, nonce, peer, &suite, &mut log, |moved| {
-            let mut observe = || -> Result<()> {
-                if let Some((kind, ino)) = moved {
-                    let offset = fs::metadata(&server.log)?.len();
-                    server.signal("-USR2")?;
-                    server.wait_for(&format!("OBSERVED MOVED {kind} {ino}"), offset)
-                } else {
-                    server.observe(&clean)
-                }
-            };
-            observe().map_err(|e| e.to_string())
+        exercise(&mut server, clients, nonce, peer, &suite, &mut log)
+    })
+}
+
+#[test]
+#[ignore = "requires disposable ext4 guests, KVM and a trusted CANDIDATE"]
+fn live_ext4_owners() -> Result<()> {
+    seeded_tree("6", "owners", |server, clients, nonce, peer, suite, log| {
+        wire::owners::check(clients, nonce, peer, suite, log, |expected| {
+            server.observe(expected).map_err(|e| e.to_string())
         })?;
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires disposable nodev ext4 guests, KVM and a trusted CANDIDATE"]
+fn live_ext4_device_moves() -> Result<()> {
+    seeded_tree(
+        "3",
+        "nodev block char fifo socket",
+        |server, clients, nonce, peer, suite, log| {
+            let clean = format!("OBSERVED CLEAN {suite} nodev block char fifo socket");
+            server.observe(&clean)?;
+            wire::devices::check(clients, nonce, peer, suite, log, |moved| {
+                let mut observe = || -> Result<()> {
+                    if let Some((kind, ino)) = moved {
+                        let offset = fs::metadata(&server.log)?.len();
+                        server.signal("-USR2")?;
+                        server.wait_for(&format!("OBSERVED MOVED {kind} {ino}"), offset)
+                    } else {
+                        server.observe(&clean)
+                    }
+                };
+                observe().map_err(|e| e.to_string())
+            })?;
+            Ok(())
+        },
+    )
 }

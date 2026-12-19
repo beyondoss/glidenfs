@@ -70,6 +70,19 @@ tree_snapshot() {
         stat -c '%n %i %f %t %T' block char fifo socket
     )
 }
+owner_snapshot() {
+    (
+        cd "$suite/tree"
+        test ! -L "$suite/tree"
+        test "$(stat -c '%a %u:%g' .)" = '1777 1111:37'
+        test "$(find . -mindepth 1 -print0 | tr -cd '\000' | wc -c)" -eq 4
+        for name in owner group other public; do
+            test ! -L "$name" && test -f "$name" || exit 1
+            printf '%s' "$name" | cmp - "$name"
+        done
+        stat -c '%a %u:%g %i %h' owner group other public
+    )
+}
 mkdir /export/v000/d000
 if [ -s /suite-dir ]; then
     suite=/export/v000/$(cat /suite-dir)
@@ -97,6 +110,27 @@ if [ -s /suite-dir ]; then
         tree_snapshot >/tmp/tree-seed
         cat /tmp/tree-seed
         echo "OBSERVED SEED ${suite##*/} nodev block char fifo socket"
+    elif [ "$tree_profile" = 6 ]; then
+        mkdir "$suite/inherit"
+        chown 1000:37 "$suite/inherit"
+        chmod 2700 "$suite/inherit"
+        (
+            mkdir "$suite/tree"
+            cd "$suite/tree"
+            for name in owner group other public; do printf '%s' "$name" >"$name"; done
+            chown 1111:37 . other
+            chown 1000:37 owner
+            chown 1111:1000 group
+            chown 123456:234567 public
+            chmod 0466 owner
+            chmod 0646 group
+            chmod 0660 other
+            chmod 0604 public
+            chmod 1777 .
+        )
+        owner_snapshot >/tmp/owner-seed
+        cat /tmp/owner-seed
+        echo "OBSERVED SEED ${suite##*/} owners"
     elif [ "$tree_profile" = 5 ]; then
         # Exercise CREATE even when the server inherits a restrictive umask.
         umask 077
@@ -263,6 +297,29 @@ while read -r command; do
         test "$(stat -c '%u:%g %a' "$1")" = '1000:1000 700'
         name=$(printf '%s' "${1##*/}" | od -An -tx1 -v | tr -d ' \n')
         echo "OBSERVED DIRECTORY $name"
+    elif [ "$command" = observe ] && [ "$tree_profile" = 6 ]; then
+        owner_snapshot >/tmp/owner-final
+        cmp /tmp/owner-seed /tmp/owner-final
+        (
+            cd "$suite"
+            test "$(stat -c '%a %u:%g' inherit)" = '2700 1000:37'
+            count=$(find tmp inherit -mindepth 1 -print0 | tr -cd '\000' | wc -c)
+            if [ "$count" -eq 0 ]; then
+                cd tree
+                echo "OBSERVED OWNERS $(stat -c '%a %u:%g %i %h' owner group other public | tr '\n' ' ')"
+            elif [ "$count" -eq 2 ]; then
+                test ! -L inherit/named
+                test ! -L inherit/named/named
+                test -f inherit/named/named
+                echo "OBSERVED NESTED $(stat -c '%a %u:%g' inherit/named/named)"
+            else
+                test "$count" -eq 1
+                if [ -e inherit/named ]; then cd inherit; else cd tmp; fi
+                test ! -L named
+                if [ -d named ]; then kind=dir; else test -f named; kind=file; fi
+                echo "OBSERVED NEW $kind $(stat -c '%a %u:%g' named)"
+            fi
+        )
     elif [ "$command" = observe ] && [ "$tree_profile" = 5 ]; then
         (
             test ! -L "$suite"

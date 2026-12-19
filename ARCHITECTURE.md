@@ -47,6 +47,23 @@ The kernel's effective-access check can also deny execute on a
 `noexec` mount. These cases and append-only inodes still need live
 comparisons before claiming parity.
 
+### Whose files are these?
+
+The [ownership attributes](crates/glidenfs/src/volume/attrs.rs) expose
+the backing inode's numeric UID and GID using canonical decimal strings.
+The fixture assumes a common numeric ID namespace and has no name service.
+The effective caller can own a file, match only its group or match neither.
+The kernel enforces those distinctions and sticky directory restrictions.
+
+This export disallows ownership transfers. SETATTR can repeat an owned
+inode's existing IDs. A different assignment returns PERM before changing
+size or mode. The server checks a new regular file before publication
+and checks the parent before CREATE. On the tested ext4 mount new objects
+use the effective UID and GID except that a setgid directory supplies the
+group. Directory CREATE preserves the kernel's inherited setgid bit when
+the requested permissions are already present. The caller cannot request
+new set-ID privileges. See the [live tests and limitations](verify/protocol.md#file-ownership-and-sticky-directories).
+
 ### Kerberos integrity experiment
 
 The separate [local RPCSEC_GSS mode](verify/kerberos.md) requires one

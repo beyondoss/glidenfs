@@ -11,6 +11,8 @@ const MAXNAME: u32 = 1 << 29;
 pub(crate) mod devices;
 #[cfg(test)]
 pub(crate) mod moves;
+#[cfg(test)]
+pub(crate) mod owners;
 
 fn object<'a>(res: &mut Xdr<'a>, attrs: u32) -> Result<(&'a [u8], [u8; 16])> {
     res.op(10)?;

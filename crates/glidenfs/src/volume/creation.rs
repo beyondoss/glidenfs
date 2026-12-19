@@ -87,6 +87,7 @@ impl Creation {
             Mode::from_bits_truncate(0o600),
             RESOLVE,
         )?);
+        a.check_ownership(&staged)?;
         if let Self::Exclusive(verifier) = self {
             let mut record = Output::default();
             record.0.extend_from_slice(verifier);

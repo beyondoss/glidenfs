@@ -28,8 +28,60 @@ pub(super) struct Attributes {
     pub mode: Option<u32>,
     pub size: Option<u64>,
     pub bits: u128,
+    owner: Option<u32>,
+    group: Option<u32>,
 }
+
+// RFC 8881 §5.9. Use canonical decimal and exclude the POSIX
+// "leave unchanged" sentinel.
+fn local_id(name: &[u8]) -> Result<u32> {
+    std::str::from_utf8(name)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&id| id != u32::MAX && rustix::path::DecInt::new(id).as_bytes() == name)
+        .ok_or(Status(10039)) // BADOWNER
+}
+
 impl Attributes {
+    // The export permits keeping assigned identities, never transferring
+    // ownership. Check the pinned inode before any size or mode mutation.
+    pub(super) fn check_ownership(&self, file: &File) -> Result<()> {
+        if self.owner.is_none() && self.group.is_none() {
+            return Ok(());
+        }
+        let m = file.metadata()?;
+        if m.uid() != rustix::process::geteuid().as_raw()
+            || self.owner.is_some_and(|id| id != m.uid())
+            || self.group.is_some_and(|id| id != m.gid())
+        {
+            return Err(Status(1)); // PERM
+        }
+        Ok(())
+    }
+
+    // CREATE publishes immediately. Reject unauthorized requests first.
+    // A setgid directory passes its group to newly created children.
+    fn check_parent(&self, dir: &File) -> Result<()> {
+        if self
+            .owner
+            .is_some_and(|id| id != rustix::process::geteuid().as_raw())
+        {
+            return Err(Status(1));
+        }
+        if let Some(group) = self.group {
+            let m = dir.metadata()?;
+            let inherited = if m.mode() & 0o2000 != 0 {
+                m.gid()
+            } else {
+                rustix::process::getegid().as_raw()
+            };
+            if group != inherited {
+                return Err(Status(1));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_size(&self, maximum: u64) -> Result<()> {
         if self.size.is_some_and(|len| len > maximum) {
             return Err(Status(27)); // NFS4ERR_FBIG
@@ -92,11 +144,8 @@ impl Attributes {
                     // Preserve sticky and rwx, but never grant set-ID privileges.
                     result.mode = Some(mode & 0o1777);
                 }
-                36 | 37 => {
-                    if a.opaque(255)? != b"1000" {
-                        return Err(Status(10039));
-                    }
-                }
+                36 => result.owner = Some(local_id(a.opaque(usize::MAX)?)?),
+                37 => result.group = Some(local_id(a.opaque(usize::MAX)?)?),
                 74 => {
                     // Validate both words even where the mask selects no bits.
                     let value = a.word()?;
@@ -135,6 +184,7 @@ impl Files<'_> {
         }
         a.check_size(self.volume.max_file_size)?;
         let _guard = lock(&node.namespace)?;
+        a.check_ownership(&node.file)?;
         let mut applied = 0;
         let result = (|| -> Result<()> {
             let mode_fd = if let Some(mode) = a.mode {
@@ -219,6 +269,7 @@ impl Files<'_> {
         let _guard = lock(&dir.namespace)?;
         let before = dir.change()?;
         let parent = dir.directory()?;
+        a.check_parent(&parent)?;
         let slot = self.volume.reserve_slot()?;
         let mode = Mode::from_bits_truncate(a.mode.unwrap_or(0o700));
         self.volume.publish(&dir, name, || {
@@ -235,6 +286,7 @@ impl Files<'_> {
             })
         })?;
         let child = Volume::child_descriptor(&dir, name)?;
+        a.check_ownership(&child)?;
         if matches!(target, Create::Directory) {
             let fd = fs::openat2(
                 &dir.file,
@@ -243,7 +295,13 @@ impl Files<'_> {
                 Mode::empty(),
                 RESOLVE,
             )?;
-            fs::fchmod(&fd, mode)?;
+            // mkdir inherits SGID from a setgid parent. Even a redundant
+            // chmod can clear it when the caller is outside that group.
+            let actual = Mode::from_raw_mode(fs::fstat(&fd)?.st_mode);
+            let intended = mode | (actual & Mode::SGID);
+            if actual != intended {
+                fs::fchmod(&fd, intended)?;
+            }
             self.volume.writeback.sync(&File::from(fd))?;
         } else if let Create::Special(kind) = target {
             let stat = fs::fstat(&child)?;
@@ -431,6 +489,27 @@ mod tests {
         assert!(matches!(ops.namespace_pair(), Err(NO_FH)));
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn numeric_ids_round_trip_and_reject_noncanonical_names() {
+        for id in [0, 37, 1000, 123456, u32::MAX - 1] {
+            assert_eq!(local_id(id.to_string().as_bytes()), Ok(id));
+        }
+        for name in [
+            "",
+            "00",
+            "01000",
+            "+1",
+            "-1",
+            "1 ",
+            "4294967295",
+            "4294967296",
+            "alice@example.org",
+        ] {
+            assert_eq!(local_id(name.as_bytes()), Err(Status(10039)));
+        }
+        assert_eq!(local_id(&[0xff]), Err(Status(10039)));
     }
 
     #[test]

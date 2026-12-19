@@ -1,5 +1,43 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## File ownership, permissions and group inheritance
+
+Server `302b3735681b109f4387e3657e4e68798858868cd321911c09dffd4c8f1f6954`,
+release CLI `382241cecc2d894a2b472b1c92a4bfc8dbc54a56832065a59907e4b2075f6054`,
+debug CLI `312048a3b642f27f587334f931b428d585226fc6002e25cea5e212473c4a8129`,
+test executable `b197597e10014e716b95ee202546ad8a0656597d5ef8e0fc7fe87c071eff2360`.
+`mise run check` passed 140 server tests, 89 verifier tests and one
+doctest with 28 opt-in tests omitted. All five `live_ext4_` tests
+passed separately using the [paired setup](README.md#run-locally).
+
+The [ownership checks](protocol.md#file-ownership-and-sticky-directories)
+ran three times (`e363755b19024ad5`, `a8bff2b868e85874`, `a2e0986671200dcb`).
+The pinned pynfs decoder independently checked reader and writer captures
+and guest observations for each side. All four ownership pairs matched
+the inodes. The effective caller could read three files, open none for
+write and remove only its own file in the sticky directory. The setgid
+child directory and nested file both inherited group 37. Linux reported
+success on four unauthorized assignments but stored 1000:1000 each time.
+GlideNFS returned PERM, including on replay. Retain those four reference
+failures. The two clients use a single effective identity.
+
+The old server reported group 1000 instead of 37 (`832d3f45c7409b6a`).
+Omitting the inode ownership check let a foreign SETATTR return success
+(`cc41ec9469008947`). Unconditionally resetting directory mode lost
+inherited setgid (`ec9bb2da22eef956`). The verifier rejected all three.
+
+RPC, 87 wire pairs with 20 replays, isolation and both Linux mount
+policies (`a78725c30d1d1c2b`) passed. Operation runs (`23a990823cc590e1`,
+`8e0f64c462089d03`, `f840ef2df4bb91eb`) kept the Linux RENAME,
+link-count and mode discrepancies. READDIR (`8c88bd077d6db603`) retained
+the reference size failure. The release CLI rechecked 150 fresh upstream
+results on each side. Both passed 145 across extended (`pynfs.MZhwwPG7`),
+tree (`pynfs.9RzbQ8Ck`), special (`pynfs.Hla4FOa9`), XDR (`pynfs.PWTf9jdx`)
+and errors (`pynfs.oRzhGHjN`). Both failed COMP3, RNM8 and RNM9
+(`pynfs.nlxgrKTJ`) and RNM1b and RNM1c (`pynfs.gN24UQaz`).
+Private archive `target/owner-f35b2138946b3faebbfe5568cd8a46a7f1a35025.tar.gz`,
+SHA-256 `4085c8d516a75b57e40840c3f44bc6af88ccb2fdb140cd1c7099d132df23fff2`.
+
 ## Conditional updates and masked mode errors
 
 Server `a1f594fb1b708f370412753f050f605df05c0d3c10ac93d8ccddd68c067a68bd`,
