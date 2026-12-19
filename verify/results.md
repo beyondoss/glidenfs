@@ -6,6 +6,74 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT worklist at c4a650b
+
+**Recorded and rechecked. Pilot open.** Follow the [build instructions](duvet/README.md#recording-a-build)
+with [eight recovery trials](linux/persistent.md#commit-range-recovery)
+enabled. Recording `evidence-h9kfqfbz` and storage trial `5816c176addfd003`
+used the same kernel, server and GlideFS executable as the preceding
+[writeback recording](#commit-delayed-writeback-at-706fc8b). The verifier
+and harness changed.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `660e8c43cfadf3ecf9cb501bc83eac5de3530fc1e453e9700a2c2f1eed48cb55` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `d6e64ee41321bd571b20e62651d3f92ed821d970c083a179aa4a7aec2c80ef6f` |
+| Fixture harness | `a0c95a8e2348dcfc69429658bdbdaa646f63fde8a97ed5914c0c7a094f4973fd` |
+| Private results.json | `43369ef633507169d924467dd01b8db7a16f15f0a9ab359e3dbeef27cb2f87d4` |
+
+The [worklist](duvet/README.md#commit-worklist) shows 17 server behaviors,
+six client dispositions and 19 error conditions. The decoder rejected
+both earlier writer histories without the new case. An independent
+review of the final raw calls and replies confirmed exactly one first-position
+COMMIT per peer in each profile. COMMIT (37, 601) followed by GETFH
+returned only OP_NOT_IN_SESSION (10071) at COMMIT, as required by
+[§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3).
+The connection already carried session traffic. No slot was consumed by
+the fixture for this call.
+
+The 80 original and retry pairs per peer are separate from those calls.
+GlideNFS and Linux respectively returned 47 and 52 successes, seven and
+two ACCESS errors, and the same remaining errors. The [permission policy](protocol.md#commit-permissions)
+needs separate review. The clean-file observation refers only to the
+decoded windows. It does not establish the absence of every dirty byte.
+The client recovery summary is abbreviated. A single buffer also calls
+for FILE_SYNC4 under [§18.3.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.4).
+
+Both peers passed all four storage cuts. The decoded directory attributes
+included size, mode, UID and GID. Only size changed. After storage resumed,
+the blocked COMMIT retry took 918.809 ms to validate on GlideNFS and
+12.548 ms on Linux. Both met the three-second deadline. One sample under
+host load cannot explain that difference or clear the earlier timeout.
+
+Rust and live tests recorded 283 passes, 21 ignored and one failure.
+Linux again returned the original verifier after observed writeback loss.
+Verus verified 28 functions. Both peers passed the 114 selected upstream
+cases. All 53 verifier unit tests passed. Controls on private copies
+rejected stale source, altered or missing results, missing proofs, missing
+captures, a different executable and missing per-peer outcomes even after
+updating the recorded hashes. Omitting the storage profile removed the
+recovery observations while leaving the wire observations. Strict mode
+still exits 1 with 1,201 unpaired source rows.
+
+### Incomplete standalone timestamp probes
+
+On the checkout filesystem, standalone comparison `ffe7d5f8b9b83ab4`
+ended at XID 58 during symlink SETATTR before the new COMMIT case.
+The request was recorded without a complete reply. The stored mtime
+matched the request. A subsequent tmpfs run `58d420c504e257b6` reached
+the new case on both peers without changing the five-second deadline.
+
+Host syscall tracing was unavailable. In a private diagnostic build,
+time the client send and receive in `Channel::send` and the filesystem
+sync in `setattrs` with monotonic clocks. Repeat the standalone
+[conformance command](README.md) from the checkout. Run `11f85232d8aeae26`
+measured 3.630 s in syncfs during a 3.634 s receive at XID 58. The call
+succeeded. A later write-only exclusive creation timed out at XID 222.
+These observations cannot establish the cause of either timeout. Keep
+both failures separate from the recorded build and leave them open.
+
 ## COMMIT delayed writeback at 706fc8b
 
 **Profile collected. Linux comparison failed. Pilot open.** Repeat the

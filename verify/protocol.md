@@ -9,14 +9,22 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Run the [COMMIT worklist](duvet/README.md#commit-worklist)
-with all eight recovery cuts. Confirm that each profile contains the
-first-position COMMIT and that the reader retains all 19 error conditions.
-Check that an absent or stale recording removes observations while leaving
-the dispositions visible. Preserve the failed Linux writeback result,
-the [prior timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
-and other open discrepancies. Recheck the incomplete standalone probe
-`ffe7d5f8b9b83ab4` at the earlier file timestamp step.
+**Resume here.** The [rechecked worklist](results.md#commit-worklist-at-c4a650b)
+leaves the bounded prefix at byte 1123785 without a recovery observation.
+Add a failing paired storage case for COMMIT (0, 4133) and GETFH across
+two 4096-byte UNSTABLE writes. Require a nonzero first byte and the exact
+committed prefix. Permit either old or new bytes outside the prefix.
+Capture time_modify before and after WRITE, before COMMIT. Require a
+change and compare the latter value with the recovered ext4 timestamp.
+Avoid SETATTR because it independently syncs. Check the control file,
+tail, size and sync trace on both peers. Keep the other eight trials.
+Narrow the clean-file wording to the decoded windows and include the
+single-buffer FILE_SYNC4 guidance in the generated client row.
+
+Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
+[earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
+and open comparisons. The worklist still needs per-behavior proof and
+review decisions before it can establish closure.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
