@@ -12,7 +12,7 @@ are source rows. Several can describe one rule, and one can describe many.
 **Resume here.** [COMMIT](#commit-obligations) has four paired source
 blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[six storage cuts](linux/persistent.md#commit-range-recovery).
+[eight storage cuts](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
@@ -21,9 +21,11 @@ an unread reply after a visible effect. The [blocked case](methodology.md#commit
 requires two observations of the same pending sync. The [three-instance test](restart.md#three-instance-recording)
 checks observed verifier changes under simulated loss. The [two-writer
 property](methodology.md#overlapping-write-visibility) checks visible bytes.
-Next, check an interior range with dirty bytes on both sides after a
-storage cut. Preserve each acknowledged stability promise and keep the
-control data distinguishable. The [batch model](methodology.md#commit-batch-histories)
+The [interior range](linux/persistent.md#commit-range-recovery)
+crosses two writes with dirty bytes on either side. Next, require
+independent decoding of the COMMIT IO result and the following fenced
+operations in the delayed writeback fixture, including an unaffected
+neighboring export on this same build. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
 remain open.

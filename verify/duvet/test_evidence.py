@@ -196,13 +196,25 @@ class Evidence(unittest.TestCase):
         with patch.object(ev, "recheck", return_value=old):
             with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                 ev.range_summary(self.root, self.run, {"range_trial": name})
-            old["controls"] = list(range(15))
+            old["controls"] = list(range(18))
+            old["positive_controls"] = ["old sides", "new sides", "mixed sides"]
             trials["linux-BlockedCommit"] = {"delays": 1}
             trials["candidate-BlockedCommit"] = {"delays": 0}
             with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                 ev.range_summary(self.root, self.run, {"range_trial": name})
             trials["candidate-BlockedCommit"]["delays"] = 1
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
+            for peer in ("linux", "candidate"):
+                trials[peer + "-InteriorCommit"] = {"offset": 524325, "count": 4096}
+            trials["candidate-BlockedCommit"]["delays"] = 0
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
+            trials["candidate-BlockedCommit"]["delays"] = 1
             self.assertIn("whole-file", ev.range_summary(self.root, self.run, {"range_trial": name}))
+            old["positive_controls"].remove("old sides")
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
 
     def test_range_storage_requires_complete_live_record(self):
         self.assertIn("unrecorded", ev.range_summary(self.root, self.run, {}))

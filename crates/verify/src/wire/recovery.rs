@@ -8,6 +8,7 @@ pub(crate) enum Cut {
     RangeCommit,
     EofCommit,
     BlockedCommit,
+    InteriorCommit,
     Create,
     Fifo,
     Socket,
@@ -143,6 +144,27 @@ pub(crate) fn acknowledge(
         res.end()?;
     } else {
         let file = trace.open(&dir, client, &owner, "data", false, None)?;
+        if cut == Cut::InteriorCommit {
+            // Cross the WRITE boundary with uncommitted bytes on both sides.
+            let start = FILE / 2;
+            for (offset, byte) in [(start, 0x41), (start + BLOCK, 0x42)] {
+                let mut payload = [byte; BLOCK];
+                payload[..8].copy_from_slice(&nonce.to_be_bytes());
+                ensure(
+                    trace.write_payload(&file, offset, 1, &payload)? == 0,
+                    "interior cut requires two UNSTABLE4 replies",
+                )?;
+                trace.update(offset, &payload)?;
+            }
+            let verifier = trace.verifier.ok_or("missing WRITE verifier")?;
+            trace.commit_range(
+                &file.handle,
+                u64::from(size(start + 37)?),
+                size(BLOCK)?,
+                verifier,
+            )?;
+            return Ok(trace.report);
+        }
         if cut.extension() {
             // A gap and an unaligned extension exercise size as well as data.
             let start = FILE + 37;

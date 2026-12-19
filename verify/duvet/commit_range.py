@@ -11,8 +11,10 @@ from commit_wire import checked, decode, pairs, require, words
 
 SIZE, BLOCK = 1 << 20, 4096
 OFFSET = SIZE + 37
+MIDDLE = SIZE // 2
+START = MIDDLE + 37
 ITEM = b"x" * 31
-CUTS = {"RangeCommit": BLOCK, "EofCommit": 0, "BlockedCommit": 0}
+CUTS = {"RangeCommit": BLOCK, "EofCommit": 0, "BlockedCommit": 0, "InteriorCommit": BLOCK}
 PEERS = ("linux", "candidate")
 
 
@@ -21,9 +23,10 @@ def digest(path):
         return file_digest(f, "sha256").hexdigest()
 
 
-def wire(stream, candidate, nonce, count, original=None):
+def wire(stream, candidate, nonce, count, original=None, interior=False):
     held = original is not None
-    require(len(stream) >= 9 if held else len(stream) == 8, "RPC roster")
+    writes = [(MIDDLE, b"A"), (MIDDLE + BLOCK, b"B")] if interior else [(OFFSET, b"Z")]
+    require(len(stream) >= 9 if held else len(stream) == 7 + len(writes), "RPC roster")
     if held:
         require(original == words(0) + stream[-1][0][4:]
                 and all(call[4:] == original[4:] for call, _ in stream[7:-1]), "retry identity")
@@ -81,36 +84,53 @@ def wire(stream, candidate, nonce, count, original=None):
             and op.owner.owner == owner and op.share_access == 3 and op.share_deny == 0
             and op.openhow.opentype == op.claim.claim == 0 and op.claim.file == b"data"
             and all((volume, directory, handle)) and len({volume, directory, handle}) == 3, "OPEN")
-    args, res = call(5, 22, 38)
-    write, done = args[2].opwrite, res[2].opwrite.resok4
-    require(args[1].opputfh.object == handle and write.offset == OFFSET
-            and (write.stateid.seqid, write.stateid.other) == (state.seqid, state.other)
-            and write.stable == done.committed == 0 and done.count == BLOCK
-            and write.data == nonce.to_bytes(8, "big") + b"Z" * (BLOCK - 8), "UNSTABLE WRITE")
-    args, res = checked(stream[-1], [53, 22, 5, 10], sid, 6, candidate, flags)
+    payload, verifier = b"", None
+    for sequence, (offset, fill) in enumerate(writes, 5):
+        args, res = call(sequence, 22, 38)
+        write, done = args[2].opwrite, res[2].opwrite.resok4
+        require(args[1].opputfh.object == handle and write.offset == offset
+                and (write.stateid.seqid, write.stateid.other) == (state.seqid, state.other)
+                and write.stable == done.committed == 0 and done.count == BLOCK
+                and write.data == nonce.to_bytes(8, "big") + fill * (BLOCK - 8), "UNSTABLE WRITE")
+        require(verifier is None or done.writeverf == verifier, "WRITE verifier")
+        verifier = done.writeverf
+        payload += write.data
+    args, res = checked(stream[-1], [53, 22, 5, 10], sid, 5 + len(writes), candidate, flags)
     seq = res[0].opsequence.sr_resok4
     require(args[0].opsequence.sa_highest_slotid == seq.sr_highest_slotid
             == seq.sr_target_highest_slotid == 0, "COMMIT slot limits")
     commit = args[2].opcommit
-    require(args[1].opputfh.object == handle and (commit.offset, commit.count) == (0 if held else OFFSET, count),
+    start = START if interior else 0 if held else OFFSET
+    require(args[1].opputfh.object == handle and (commit.offset, commit.count) == (start, count),
             "COMMIT range")
-    require(res[2].opcommit.resok4.writeverf == done.writeverf, "COMMIT verifier")
+    require(res[2].opcommit.resok4.writeverf == verifier, "COMMIT verifier")
     require(res[3].opgetfh.resok4.object == handle, "COMMIT GETFH")
-    return write.data, done.writeverf.hex(), flags[0]
+    return payload, verifier.hex(), flags[0]
 
 
-def recovered(entries, data, item, payload):
-    require(data == bytes(OFFSET) + payload, "recovered data")
+def recovered(entries, data, item, payload, interior=False):
+    length = SIZE if interior else OFFSET + BLOCK
+    if interior:
+        require(len(data) == SIZE and len(payload) == 2 * BLOCK, "interior lengths")
+        require(data[START:START + BLOCK] == payload[37:37 + BLOCK], "committed slice")
+        require(not any(data[:MIDDLE]) and not any(data[MIDDLE + 2 * BLOCK:]), "clean guard")
+        # RFC 8881 §18.32.3 allows persistence of any subset of other
+        # UNSTABLE bytes. A value from neither image is a storage discrepancy.
+        actual = data[MIDDLE:MIDDLE + 2 * BLOCK]
+        require(all(got in (0, sent) for got, sent in zip(actual, payload, strict=True)),
+                "unexpected side bytes")
+    else:
+        require(data == bytes(OFFSET) + payload, "recovered data")
     require(item == ITEM, "recovered item")
     rows = re.fullmatch(
         rf"/(\d+)/040700/1000/1000/\.//\n/(\d+)/040700/1000/1000/\.\.//\n"
-        rf"/(\d+)/100644/1000/1000/item/31/\n/(\d+)/100644/1000/1000/data/{OFFSET + BLOCK}/\n+",
+        rf"/(\d+)/100644/1000/1000/item/31/\n/(\d+)/100644/1000/1000/data/{length}/\n+",
         entries)
     require(rows and len(set(rows.groups())) == 4, "recovered metadata")
     return rows[4]
 
 
-def disk(store, payload):
+def disk(store, payload, interior):
     hashes = {name: digest(store / name)
               for name in ("replay/read.img", "replay.img", "entries", "data", "item")}
     require((store / "hashes").read_text().splitlines() ==
@@ -126,7 +146,7 @@ def disk(store, payload):
         return raw
 
     inode = recovered(extract("entries", "ls -p /d000").decode(), extract("data", "cat /d000/data"),
-                      extract("item", "cat /d000/item"), payload)
+                      extract("item", "cat /d000/item"), payload, interior)
     return inode, hashes
 
 
@@ -155,6 +175,7 @@ def sync_trace(trace, candidate, inode, held):
 def trial(directory, candidate, nonce, cut, server, glide):
     held = cut == "BlockedCommit"
     count = CUTS[cut]
+    interior = cut == "InteriorCommit"
     extra = ("ports", "original.rpc")
     require(all((directory / name).exists() == held for name in extra), "reconnect artifacts")
     ports = reconnect((directory / "ports").read_text()) if held else []
@@ -166,13 +187,16 @@ def trial(directory, candidate, nonce, cut, server, glide):
     require(store.parent == directory.parents[2] and re.fullmatch(r"persistent\.\w{8}", store.name),
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload, verifier, flags = wire(stream, candidate, nonce, count, original)
-    inode, hashes = disk(store, payload)
+    payload, verifier, flags = wire(stream, candidate, nonce, count, original, interior)
+    inode, hashes = disk(store, payload, interior)
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
+    expected = (f"committed={sha256(payload[37:37 + BLOCK]).hexdigest()}" if interior
+                else f"expected={hashes['data']}")
     require(log[1] == seed and delay and log[3:] == [
         'expected=["data", "item"] actual=["data", "item"]',
-        *[f"{n} expected={hashes[n]} actual={hashes[n]}" for n in ("data", "item")]],
+        f"data {expected} actual={hashes['data']}",
+        f"item expected={hashes['item']} actual={hashes['item']}"],
         "trial manifest")
     storage = (directory / "stdout").read_text().splitlines()
     phases = ["ARMED", "HELD", "RESUMED", "Storage QEMU exited 137 after SIGKILL",
@@ -187,9 +211,9 @@ def trial(directory, candidate, nonce, cut, server, glide):
             == ([server] if candidate else []), "guest server")
     sync_trace(trace, candidate, inode, held)
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
-    return {"owner": nonce, "offset": 0 if held else OFFSET, "count": count, "writeverf": verifier, "flags": flags,
+    return {"owner": nonce, "offset": START if interior else 0 if held else OFFSET, "count": count, "writeverf": verifier, "flags": flags,
             "validated_to_cut_request_ns": int(delay[1]), "store": store.name, "disk": hashes,
-            "inode": inode, "delays": len(stream) - 8, "ports": ports,
+            "inode": inode, "delays": len(stream) - 8 if held else 0, "ports": ports,
             "captures": {name: digest(directory / name) for name in files}}
 
 
@@ -246,6 +270,32 @@ def controls(directory, nonce, store):
                  ITEM, payload)
 
 
+def interior_controls(directory, nonce, store, rejected):
+    stream = list(pairs((directory / "rpc.wire").read_bytes()))
+    payload = wire(stream, True, nonce, BLOCK, interior=True)[0]
+    entries = (store / "entries").read_text()
+    # Construct the three permitted images independently of the observed
+    # one. The old-side case must pass even on a whole-file-sync server.
+    old = bytearray(SIZE)
+    old[524325:528421] = payload[37:4133]
+    new = bytearray(SIZE)
+    new[524288:532480] = payload
+    mixed = old.copy()
+    mixed[524288:532480:2] = payload[::2]
+    accepted = []
+    for label, image in (("old sides", old), ("new sides", new), ("mixed sides", mixed)):
+        recovered(entries, image, ITEM, payload, True)
+        accepted.append(label)
+    for label, offset in (("first committed byte", 524325), ("last committed byte", 528420),
+                          ("clean guard", 524287)):
+        broken = new.copy()
+        broken[offset] = 0 if offset != 524287 else 1
+        reject("clean guard" if offset == 524287 else "committed slice",
+               recovered, entries, broken, ITEM, payload, True)
+        rejected.append(label)
+    return accepted
+
+
 def check(build, root):
     files = {n: digest(build / n) for n in ("server", "verifier", "xdrdef/__init__.py",
              "xdrdef/nfs4_pack.py", "xdrdef/nfs4_type.py", "xdrdef/nfs4_const.py")}
@@ -274,7 +324,11 @@ def check(build, root):
                              root.parents[1] / control["store"]))
     held = results["candidate-BlockedCommit"]
     rejected.extend(held_controls(root / "candidate-BlockedCommit", held["owner"], held["inode"]))
-    return {"controls": rejected, "build": files, "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
+    case = results["candidate-InteriorCommit"]
+    accepted = interior_controls(root / "candidate-InteriorCommit", case["owner"],
+                                 root.parents[1] / case["store"], rejected)
+    return {"controls": rejected, "positive_controls": accepted, "build": files,
+            "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 
 
 if __name__ == "__main__":

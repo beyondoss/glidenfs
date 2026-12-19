@@ -524,9 +524,12 @@ def range_summary(root, run, data):
     value = recheck(root, run, "range", trial)
     trials = value["trials"]
     peers = ("linux", "candidate")
-    require(set(trials) == {f"{peer}-{cut}" for peer in peers
-                            for cut in ("RangeCommit", "EofCommit", "BlockedCommit")}
-            and len(value["controls"]) == 15
+    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit")
+    require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
+            and len(value["controls"]) == 18
+            and value.get("positive_controls") == ["old sides", "new sides", "mixed sides"]
+            and all(trials[f"{peer}-InteriorCommit"]["offset"] == 524325 and
+                    trials[f"{peer}-InteriorCommit"]["count"] == 4096 for peer in peers)
             and all(trials[f"{peer}-BlockedCommit"]["delays"] > 0 for peer in peers),
             "incomplete range evidence")
     return (f"[Range recovery]({run.name}/ranges.json) · trial `{name}`, "
@@ -534,6 +537,7 @@ def range_summary(root, run, data):
             "and the preceding 37-byte gap after storage VM loss, with count 4096 or 0. "
             "Both ranges ended at EOF. Both peers also delayed a reconnect retry at "
             "SEQUENCE during a whole-file sync, then recovered after success. "
+            "Both recovered the 4096-byte interior range spanning two writes. "
             "The cache disks survived.")
 
 

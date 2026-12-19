@@ -85,6 +85,7 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         | Cut::RangeCommit
         | Cut::EofCommit
         | Cut::BlockedCommit
+        | Cut::InteriorCommit
         | Cut::AfterLoad
         | Cut::GroupCommit
         | Cut::FirstCommit => {
@@ -95,6 +96,68 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
     if names != expected {
         return Err(format!("expected {expected:?}, recovered {names:?}").into());
     }
+    Ok(())
+}
+
+const INTERIOR: std::ops::Range<usize> = 524_325..528_421;
+
+// The two WRITEs overwrite a zero seed. Outside the requested interval,
+// any subset of the written bytes may have reached stable storage.
+fn interior_data_matches(written: &[u8], recovered: &[u8]) -> bool {
+    written.len() == 1 << 20
+        && recovered.len() == written.len()
+        && written
+            .iter()
+            .zip(recovered)
+            .enumerate()
+            .all(|(pos, (&new, &actual))| {
+                if !(524_288..532_480).contains(&pos) {
+                    actual == 0
+                } else {
+                    actual == new || (actual == 0 && !INTERIOR.contains(&pos))
+                }
+            })
+}
+
+#[test]
+fn recovered_interior_commit_requires_only_the_requested_bytes() -> Result<()> {
+    let mut written = vec![0; 1 << 20];
+    written
+        .get_mut(524_288..528_384)
+        .ok_or("first WRITE")?
+        .fill(0x41);
+    written
+        .get_mut(528_384..532_480)
+        .ok_or("second WRITE")?
+        .fill(0x42);
+    assert!(interior_data_matches(&written, &written));
+
+    // A range-only flush and a mixture of old and new bytes outside it are legal.
+    let mut actual = written.clone();
+    actual.get_mut(524_288..524_325).ok_or("prefix")?.fill(0);
+    actual.get_mut(528_421..532_480).ok_or("suffix")?.fill(0);
+    assert!(interior_data_matches(&written, &actual));
+    *actual.get_mut(524_324).ok_or("prefix end")? = 0x41;
+    *actual.get_mut(528_421).ok_or("suffix start")? = 0x42;
+    assert!(interior_data_matches(&written, &actual));
+
+    for pos in [524_325, 528_383, 528_384, 528_420] {
+        let mut missing = actual.clone();
+        *missing.get_mut(pos).ok_or("committed byte")? = 0;
+        assert!(
+            !interior_data_matches(&written, &missing),
+            "lost byte {pos}"
+        );
+    }
+    for pos in [0, 524_287, 524_324, 528_421, 532_480, 1_048_575] {
+        let mut corrupt = actual.clone();
+        *corrupt.get_mut(pos).ok_or("outside byte")? = 0xff;
+        assert!(!interior_data_matches(&written, &corrupt), "bad byte {pos}");
+    }
+    actual.push(0);
+    assert!(!interior_data_matches(&written, &actual));
+    actual.truncate((1 << 20) - 1);
+    assert!(!interior_data_matches(&written, &actual));
     Ok(())
 }
 
@@ -118,6 +181,22 @@ fn observe_disk(store: &Path, model: &Path, cut: Cut, log: &mut File) -> Result<
             name
         };
         let actual = store.join(name);
+        if cut == Cut::InteriorCommit && name == "data" {
+            let written = fs::read(expected)?;
+            let committed = model.join("committed");
+            File::create_new(&committed)?
+                .write_all(written.get(INTERIOR).ok_or("missing COMMIT range")?)?;
+            writeln!(
+                log,
+                "data committed={} actual={}",
+                digest(&committed)?,
+                digest(&actual)?
+            )?;
+            if !interior_data_matches(&written, &fs::read(actual)?) {
+                return Err("invalid recovered interior COMMIT data".into());
+            }
+            continue;
+        }
         writeln!(
             log,
             "{name} expected={} actual={}",
@@ -146,6 +225,8 @@ fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
             assert!(check_entries(&wrong, cut, &mut std::io::sink()).is_err());
         }
     }
+    check_entries(seed, Cut::InteriorCommit, &mut std::io::sink())?;
+    assert!(check_entries(&extended, Cut::InteriorCommit, &mut std::io::sink()).is_err());
     assert!(check_entries(&extended, Cut::Commit, &mut std::io::sink()).is_err());
     let shared = format!("{seed}/16/040755/1000/1000/shared//\n");
     for (cut, mode) in [(Cut::Fifo, "010666"), (Cut::Socket, "140666")] {
@@ -314,7 +395,7 @@ fn trial(
     let mut writers = Vec::new();
     let mut trigger = None;
     let mut failures = Vec::new();
-    let range = cut.extension();
+    let range = cut.extension() || cut == Cut::InteriorCommit;
     let mut range_capture = Vec::new();
     let (data, details) = if let Some(pair) = &mut clients {
         mounted::through_rename(pair, &mut log)?;
@@ -572,7 +653,12 @@ pub(crate) fn recovery(
                 }
                 (
                     "nfs",
-                    &[Cut::RangeCommit, Cut::EofCommit, Cut::BlockedCommit][..],
+                    &[
+                        Cut::RangeCommit,
+                        Cut::EofCommit,
+                        Cut::BlockedCommit,
+                        Cut::InteriorCommit,
+                    ][..],
                 )
             }
             Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),

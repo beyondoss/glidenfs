@@ -72,7 +72,7 @@ The [three-start recovery test](../restart.md#three-instance-recording)
 needs an ext4 checkout target even when the build runs on tmpfs. Each
 audit rechecks its exchanges and backing observations.
 
-For the [six storage-VM cuts](../linux/persistent.md#commit-range-recovery),
+For the [eight storage-VM cuts](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before
 recording. Without this option the worklist explicitly reports unrecorded
 range recovery. The [reader](commit_range.py) reopens the trial's private
