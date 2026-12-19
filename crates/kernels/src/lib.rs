@@ -3,3 +3,4 @@
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 
 pub mod grace;
+pub mod session_replay;
