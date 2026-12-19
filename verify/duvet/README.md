@@ -5,7 +5,7 @@ requirements and connects quoted text to source. A link makes a claim
 that needs [independent behavioral evidence](../methodology.md). Neither
 the number of links nor a green report establishes conformance.
 
-Run from the repository root with Python 3.11+, curl, Cargo and Mise.
+Run on Linux or macOS from the repository root with Python 3.11+, curl, Cargo and Mise.
 The first run installs Duvet 0.4.3 under `target/duvet/tools` with its
 published lockfile and caches RFC Editor inputs. The lockfile includes
 yanked transitive versions. This tool stays outside the server workspace.
@@ -26,6 +26,33 @@ mise run verify:requirements -- --strict
   every extracted row. It does not classify applicability or run the
   server. Keep the actual gaps visible. A client obligation or license
   clause needs classification, never an invented Rust link.
+
+## Automatic worklist
+
+Run `mise run verify:requirements` once per checkout. Each subsequent
+`mise run check` refreshes **`target/duvet/worklist.md`** before Rust
+checks. The audit uses the cache offline and discards its temporary
+directory. A new checkout prints a setup hint and runs the Rust checks.
+Missing or changed inputs after setup fail the audit. Run
+`mise run verify:requirements -- --refresh` to download the inputs again.
+
+Start with required operations whose definition sections have no
+extracted rules. Read their prose and check cross-cutting requirements.
+The table counts only the listed sections and their subsections.
+Use the source list below it to check applicability, add missing links
+and inspect unmatched keywords. Repeated spans keep the distinct Duvet
+extraction locations. Compare them to the original text before assigning
+a rule to a field. The section numbers are checked against the headings.
+
+The file reflects the last audit. Edits require another run. Audits in
+one checkout take a file lock, remove the old worklist and replace it
+only after checking the report and source links. Strict mode still
+writes the worklist when its only failure is open rows. An explicit
+audit also saves the full run described below.
+
+A paired row still needs independent behavioral evidence. The worklist
+doesn't adjudicate exclusions, run [pynfs](../suite.md), validate proofs
+or update the [build results](../results.md). Keep those verdicts separate.
 
 ## Reading a run
 

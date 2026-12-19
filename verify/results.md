@@ -1,5 +1,28 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Automatic verification worklist
+
+On tree `cd3e2eb409ad132cfd0eee4b883ebbc8581a9b77` before documentation,
+`mise run check` and both [manual audit modes](duvet/README.md#automatic-worklist)
+produced identical worklists with SHA-256
+`854376285824e4650471d032481c8eb6f94e8282db81c689bc5435b5f2d6dc04`.
+Strict mode failed on 1,191 unpaired rows. Of 1,195 rows, 11 share five
+repeated spans. A separate count from the text headings agreed on all
+68 operations. Seven required and four optional definitions yielded no
+extracted rows. Their prose needs review.
+
+All 21 audit tests passed. Removing section metadata or moving a section
+to the wrong numbered heading failed the audit. In a disposable checkout
+a cold cache printed setup instructions. Removing or corrupting the cached
+RFC 8881 text removed the prior worklist and failed offline. Restoring the
+input reproduced the worklist.
+
+The local Rust check passed 240 tests with 30 ignored. Server and verifier
+CLI hashes matched the [previous run](#operation-inventory-audit). No new
+live or upstream results are claimed. Private logs and worklist in
+`target/worklist-cd3e2eb409ad132cfd0eee4b883ebbc8581a9b77.tar.gz` have
+archive SHA-256 `6b1dd54b5f2069a3756f69f311feb19068fa62fa7db3e99479aada0c042cfeb6`.
+
 ## Operation inventory audit
 
 On tree `06b5b8a026f8a15e612fd98caf60aaac59bb737f` before documentation,

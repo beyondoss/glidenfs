@@ -37,6 +37,10 @@ The check enables Kerberos on the server and verifier. Avoid
 
 The task checks formatting, runs Clippy across all targets, tests documentation examples alongside the test suite, generates API documentation and builds in release mode. Warnings fail the check. Release builds keep integer overflow checks enabled.
 
+Run `mise run verify:requirements` once to enable the [NFS verification
+worklist](verify/duvet/README.md#automatic-worklist). After setup, each
+`mise run check` refreshes `target/duvet/worklist.md` from cached standards.
+
 ## Comparing with Linux nfsd
 
 See the [verification loop](verify/README.md) for local setup, the [first measurements](verify/results.md) and the [qualification criteria](ARCHITECTURE.md#what-would-qualify-a-release). With the Linux fixtures and pinned upstream client installed, run `mise run verify:control` to calibrate against Linux alone. After `mise run check`, run `CANDIDATE=target/release/glidenfs mise run verify` for an actual comparison. The candidate runs locally with your permissions. Use a trusted development binary.

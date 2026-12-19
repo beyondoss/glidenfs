@@ -1,7 +1,9 @@
 """Negative controls run real Duvet on private, independent source copies."""
 from pathlib import Path
+import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import audit
 
@@ -22,6 +24,53 @@ class Traceability(unittest.TestCase):
     def test_baseline(self):
         audit.check_operations(self.run_dir)
         self.assertEqual(audit.report(self.run_dir), 1191)
+
+        report = (self.run_dir / "worklist.md").read_text()
+        self.assertEqual(report.count("Review applicability"), 1191)
+        self.assertEqual(report.count("Check behavioral evidence"), 4)
+        self.assertEqual(report.count("Review unmatched"), 57)
+        self.assertEqual(report.count("Repeated source span"), 11)
+        self.assertIn("| ACCESS | REQ | 18.1 | 13 |", report)
+        self.assertIn("| SECINFO_NO_NAME | REC | 18.45,13.12 | 8 |", report)
+        self.assertIn("| OPEN_CONFIRM | MNI | N/A |", report)
+        self.assertEqual(report.count("Read unkeyed prose"), 11)
+        self.assertEqual(report.count("| REQ |"), 39)
+        self.assertIn("COMMIT, FREE_STATEID, LOOKUP, PUTROOTFH, RESTOREFH, SAVEFH, TEST_STATEID.", report)
+        audit.audit(self.run_dir)
+        self.assertEqual(report, (self.run_dir / "worklist.md").read_text())
+
+    def test_incomplete_cache(self):
+        target = self.run_dir / "worklist.md"
+        target.write_text("old results")
+        with patch.object(audit, "OUT", self.run_dir), patch.object(audit.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "incomplete Duvet cache"):
+                audit.main(["--offline"])
+            self.assertFalse(target.exists())
+            run.assert_not_called()
+
+    def test_relabelled_section(self):
+        audit.report(self.run_dir)
+        path = self.run_dir / "report.json"
+        data = json.loads(path.read_bytes())
+        for name, items in data["annotations"].items():
+            if name.endswith("#section"):
+                for section in items.values():
+                    if section["short_name"] == "section-18.1.3":
+                        section["short_name"] = "section-18.10.3"
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "wrong section number"):
+            audit.audit(self.run_dir)
+
+    def test_missing_sections(self):
+        audit.report(self.run_dir)
+        path = self.run_dir / "report.json"
+        data = json.loads(path.read_bytes())
+        for name in data["annotations"]:
+            if name.endswith("#section"):
+                data["annotations"][name] = {}
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "ambiguous or missing section"):
+            audit.audit(self.run_dir)
 
     def test_empty_source_selection(self):
         self.change(".duvet/config.toml", "crates/**/*.rs", "absent/**/*.rs")

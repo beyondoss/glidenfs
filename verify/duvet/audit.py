@@ -1,5 +1,8 @@
 """Audit Duvet's NFS inputs and links. This does not run the server."""
 import argparse
+from collections import Counter, defaultdict
+from contextlib import nullcontext
+import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -34,9 +37,10 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def fetch(name, refresh=False):
+def fetch(name, refresh, offline):
     path = OUT / "inputs" / name
     if refresh or not path.exists():
+        require(not offline, f"incomplete Duvet cache, run mise run verify:requirements for {name}")
         url = EDITOR + (name if name == "errata.json" else "rfc/" + name)
         data = subprocess.check_output(["curl", "-fsSL", "--max-time", "90", url])
         path.parent.mkdir(exist_ok=True)
@@ -44,16 +48,16 @@ def fetch(name, refresh=False):
     return path.read_bytes()
 
 
-def prepare(run, refresh):
+def prepare(run, refresh, offline=False):
     for name, digest in SOURCES.items():
-        data = fetch(name, refresh)
+        data = fetch(name, refresh, offline)
         require(sha256(data).hexdigest() == digest, f"unreviewed source {name}")
         (run / name).write_bytes(data)
 
     # Keep the predecessor's errata visible. Never patch 8881 with 5661 text.
     keys = ("doc-id", "errata_id", "errata_status_code", "section",
             "orig_text", "correct_text", "notes")
-    rows = sorted([[row[key] for key in keys] for row in json.loads(fetch("errata.json", refresh))
+    rows = sorted([[row[key] for key in keys] for row in json.loads(fetch("errata.json", refresh, offline))
                    if row["doc-id"] in {"RFC5661", "RFC5662", "RFC8178", "RFC8434", "RFC8881"}])
     (run / "errata.json").write_text(json.dumps([dict(zip(keys, row)) for row in rows], indent=2))
     require(sha256(json.dumps(rows).encode()).hexdigest() == ERRATA, "review changed errata.json")
@@ -164,6 +168,83 @@ def check_operations(run):
             "operation inventory differs from RFC 8881 tables 16 and 17")
 
 
+def worklist(run, sections, texts, rows, missing):
+    # Keep repeated matches distinct, including Duvet aligning several
+    # different sentences to the exact same text in one section.
+    spans = Counter((name, bounds) for name, bounds, *_ in rows)
+    by_section = defaultdict(list)
+    locations = set()
+
+    def locate(name, start, end):
+        matches = [label for left, right, label in sections[name] if left <= start and end <= right]
+        require(len(matches) == 1, f"ambiguous or missing section for {name} at {start}")
+        return matches[0]
+
+    definitions = Counter()
+    for name, bounds, level, origin, kinds, links in sorted(rows):
+        require(origin not in locations, f"duplicate extraction location {origin}")
+        locations.add(origin)
+        offset = bounds[0][0]
+        section = locate(name, offset, bounds[-1][1])
+        if name == "rfc8881.txt":
+            definitions[section.removeprefix("section-")] += 1
+        words = " ".join(texts[name][a:b].decode() for a, b in bounds).split()
+        need = [label for kind, label in (("CITATION", "implementation"), ("TEST", "test"))
+                if kind not in kinds]
+        action = ("Review applicability, missing " + " and ".join(need)
+                  if need else "Check behavioral evidence")
+        if spans[name, bounds] > 1:
+            action += f". Repeated source span (`{origin}`)"
+        detail = f" {links}" if links else ""
+        by_section[name, section].append((offset, f"{action}.{detail} {level}", " ".join(words)))
+
+    unmatched = (run / "unmatched.tsv").read_text().splitlines()
+    for row in unmatched:
+        name, line, pos, word = row.split("\t")
+        section = locate(name, int(pos), int(pos) + len(word))
+        by_section[name, section].append((int(pos), f"Review unmatched {word} on line {line}", ""))
+
+    table, blind = [], []
+    for line in (HERE.parent / "operations.tsv").read_text().splitlines():
+        name, status, _, feature, refs = line.split("\t")
+        count = sum(n for section, n in definitions.items()
+                  if any(section == ref or section.startswith(ref + ".") for ref in refs.split(",")))
+        action = "Review prose"
+        if status == "MNI":
+            action = "Check refusal"
+        elif not count:
+            action = "Read unkeyed prose"
+            if status == "REQ":
+                blind.append(name)
+        if feature != "-":
+            action += f" · {feature}"
+        table.append(f"| {name} | {status} | {refs} | {count} | {action} |")
+
+    with (run / "worklist.md").open("w") as out:
+        print("# NFSv4.1 verification worklist\n", file=out)
+        print(f"{len(rows)} extracted rows. {missing} missing one or both links. "
+              f"{len(rows)-missing} awaiting behavioral evidence review.\n", file=out)
+        print(f"{len(unmatched)} unmatched keyword occurrences. "
+              f"{sum(n > 1 for n in spans.values())} repeated spans.\n", file=out)
+        if blind:
+            print("**Read these required definitions with no extracted rules first.** "
+                  + ", ".join(blind) + ".\n", file=out)
+        print("Counts cover definition sections only. Review cross-cutting rules separately. "
+              "No behavior or upstream result is certified here.\n", file=out)
+        print("| Operation | Status | Sections | Rows | Review |\n|---|---|---|---:|---|", file=out)
+        print(*table, sep="\n", file=out)
+
+        print("\n## Review by source\n\nOffsets refer to the corrected UTF-8 text.\n", file=out)
+        for (name, section), items in sorted(by_section.items(), key=lambda x: (x[0][0], min(x[1]))):
+            rfc = name.removesuffix(".txt")
+            print(f"### [{rfc} {section}]({EDITOR}rfc/{rfc}.html#{section})\n", file=out)
+            for offset, action, quote in sorted(items):
+                print(f"- Byte {offset} · {action}", file=out)
+                if quote:
+                    print(f"\n      {quote}\n", file=out)
+            print(file=out)
+
+
 def audit(run):
     report = json.loads((run / "report.json").read_bytes())
     require(report["version"] == "2.0", "expected Duvet JSON v2")
@@ -178,6 +259,16 @@ def audit(run):
 
     # A Duvet reference may be partial, fuzzy, TODO or an exception. Only
     # credit exact, full implementation and test annotations separately.
+    sections = defaultdict(list)
+    for section in ann["section"].values():
+        source = section["source"]
+        name = inputs[source["src"]]
+        label = section["short_name"]
+        if label.startswith("section-"):
+            text, start = texts[name], source["start"]
+            number = text[text.rfind(b"\n", 0, start)+1:start].strip().rstrip(b".")
+            require(number == label.removeprefix("section-").encode(), f"wrong section number {label}")
+        sections[name].append((source["start"], source["end"], label))
     inventory, links, rows = [], [], []
     credited = set()
     matched = {name: bytearray(len(text)) for name, text in texts.items()}
@@ -218,18 +309,21 @@ def audit(run):
             evidence.append(f"{kind} {path}:{loc['line']}")
             kinds.add(kind)
         missing += kinds != {"CITATION", "TEST"}
-        rows.append((name, ranges[0][0], req["level"], ", ".join(sorted(evidence)) or "UNPAIRED"))
+        source = req["source"]
+        location = src["linked"][source["src"]]["file_name"] + ":" + str(source["line"])
+        rows.append((name, tuple(ranges), req["level"], location, kinds, ", ".join(sorted(evidence))))
 
     def fingerprint(items):
         return sha256(json.dumps(sorted(items)).encode()).hexdigest()
 
     with (run / "links.tsv").open("w") as out:
-        for row in sorted(rows):
-            print(*row, sep="\t", file=out)
+        for name, bounds, level, _, _, evidence in sorted(rows):
+            print(name, bounds[0][0], level, evidence or "UNPAIRED", sep="\t", file=out)
     require(fingerprint(inventory) == INVENTORY, f"review changed inventory {fingerprint(inventory)}")
     require(fingerprint(links) == LINKS, f"review changed links {fingerprint(links)}")
     require(credited == set(ann["cite"]), "uncredited Duvet annotations")
     check_keywords(run, texts, matched)
+    worklist(run, sections, texts, rows, missing)
     print(f"{len(inventory)} Duvet rows, {len(inventory)-missing} exact link pairs, {missing} unpaired")
     return missing
 
@@ -258,26 +352,45 @@ def report(run):
     return missing
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--refresh", action="store_true", help="redownload standards and errata")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="refresh only the local worklist from cache")
+    mode.add_argument("--refresh", action="store_true", help="redownload standards and errata")
     parser.add_argument("--strict", action="store_true", help="fail on any unpaired requirement")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     OUT.mkdir(parents=True, exist_ok=True)
+    with (OUT / ".audit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        update(args)
+
+
+def update(args):
+    current = OUT / "worklist.md"
+    current.unlink(missing_ok=True)
     tools = OUT / "tools"
     if not (tools / "bin/duvet").is_file():
+        require(not args.offline, "incomplete Duvet cache, run mise run verify:requirements")
         subprocess.run(["cargo", "install", "--locked", "--root", tools,
                         "--version", "=0.4.3", "duvet"], check=True)
     installed = tomllib.loads((tools / ".crates.toml").read_text())["v1"]
     package = "duvet 0.4.3 (registry+https://github.com/rust-lang/crates.io-index)"
     require(installed.get(package) == ["duvet"],
             "expected Duvet 0.4.3 under target/duvet/tools")
-    run = Path(tempfile.mkdtemp(prefix="run-", dir=OUT))
-    print(f"Duvet artifacts in {run}", flush=True)
-    (run / "tool.sha256").write_text(sha256((tools / "bin/duvet").read_bytes()).hexdigest() + "\n")
-    prepare(run, args.refresh)
-    check_operations(run)
-    missing = report(run)
+    directory = (tempfile.TemporaryDirectory(dir=OUT) if args.offline
+                 else nullcontext(tempfile.mkdtemp(prefix="run-", dir=OUT)))
+    with directory as path:
+        run = Path(path)
+        if not args.offline:
+            print(f"Duvet artifacts in {run}", flush=True)
+        (run / "tool.sha256").write_text(sha256((tools / "bin/duvet").read_bytes()).hexdigest() + "\n")
+        prepare(run, args.refresh, args.offline)
+        check_operations(run)
+        missing = report(run)
+        # Publish only a complete audit. Strict mode can still report open work.
+        shutil.copyfile(run / "worklist.md", run / "current.tmp")
+        (run / "current.tmp").replace(current)
+    print(f"Verification worklist in {current}", flush=True)
     if args.strict and missing:
         raise SystemExit(f"unpaired Duvet requirements: {missing}")
     print(f"Checked source links for {SECTION}. Server conformance remains open.")

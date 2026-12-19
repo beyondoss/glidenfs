@@ -5,6 +5,11 @@ rust = { version = "1.92.0", components = "rustfmt,clippy" }
 description = "Check formatting, lints, tests, docs and the release build"
 run = """
 set -eu
+if [ -e target/duvet/tools ] || [ -e target/duvet/inputs ] || [ -e target/duvet/worklist.md ]; then
+    python3 -B verify/duvet/audit.py --offline
+else
+    echo "NFS worklist not generated. Run mise run verify:requirements once to enable it."
+fi
 export RUSTFLAGS="${RUSTFLAGS:-} -Dwarnings"
 export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -Dwarnings"
 cargo fmt --all --check
