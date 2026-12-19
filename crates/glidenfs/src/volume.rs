@@ -208,6 +208,7 @@ impl std::ops::Deref for IoFile<'_> {
 }
 pub(crate) struct Volume {
     root: Arc<Node>,
+    max_file_size: u64,
     recovery: Option<recovery::Index>,
     identity_key: [u8; 32],
     open_limit: usize,
@@ -252,6 +253,7 @@ impl Volume {
     }
     fn from_root(file: File, path: &Path, exports: usize, persistent: bool) -> io::Result<Self> {
         let metadata = file.metadata()?;
+        let max_file_size = attrs::max_file_size(&file)?;
         let key = Key::from(&metadata);
         if exports == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -287,6 +289,7 @@ impl Volume {
         handles.objects.insert(key, root.clone());
         Ok(Self {
             root,
+            max_file_size,
             recovery,
             identity_key,
             open_limit: data::state_limit(exports),
@@ -700,6 +703,7 @@ impl Files<'_> {
         };
         // Preflight the reply before staging or changing a file.
         budget.open(x, attrs.bits, requested)?;
+        attrs.check_size(self.volume.max_file_size)?;
         let mut fresh = match &current {
             Some(node) => reopen(node, access)?,
             None => create.stage(&parent, &attrs, access, &self.volume.writeback)?,

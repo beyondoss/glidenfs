@@ -52,6 +52,43 @@ Linux returns ROFS on the tested paths through its read-only pseudoroot.
 Both errors appear in the [operation error table](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2).
 Require XDEV from GlideNFS because the two fsids differ.
 
+## Resizing files
+
+Run the [wire sequence](../crates/verify/src/wire/conformance/resize.rs)
+with `glidenfs-verify conformance "$CANDIDATE"` and
+[live_ext4_operations](README.md). [SETATTR](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.30)
+uses a read/write OPEN stateid. The test shrinks a patterned block, extends
+through a block boundary, truncates to zero and extends again. Check the
+applied mode and size bitmap, current handle, bytes and EOF, fileid,
+GETATTR and READDIR change, and local backing metadata and contents.
+Replay the cached compound. Repeat the old [VERIFY](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.31)
+guard in a fresh sequence and require NOT_SAME before SETATTR. This
+checks sequential behavior. It does not establish isolation between
+operations against a concurrent writer.
+
+* [Server size checks](../crates/glidenfs/src/volume/namespace.rs)
+  reject a read-only OPEN with OPENMODE and sizes above
+  [maxfilesize](https://www.rfc-editor.org/rfc/rfc8881.html#section-5.8.2.17)
+  with [FBIG](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.4.4).
+  Check the empty result bitmap, unchanged change value and absence
+  of the trailing GETFH. For [GUARDED4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16)
+  require no new name or directory change on GlideNFS. Linux returned
+  FBIG but left an empty file. Observe it before cleaning up.
+* For directories and symlinks, the [SETATTR error list](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+  permits WRONG_TYPE. Linux returned ISDIR and SYMLINK respectively,
+  outside that list. For mode alone Linux acknowledged the change on a
+  symlink but returned the old mode. GlideNFS returns ATTRNOTSUPP with
+  an empty bitmap. Verify mode and link text and check the target.
+* The [limit](../crates/glidenfs/src/volume/attrs.rs) follows
+  [Linux ext4_max_size](https://github.com/torvalds/linux/blob/v6.12/fs/ext4/super.c#L3178-L3220)
+  for the fixture format with extents and huge_file enabled. Other
+  formats sharing the ext4 magic, including legacy non-extent files,
+  are unverified. The signed offset fallback was tested on tmpfs only.
+  Run `cargo test --locked -p glidenfs maximum_matches_backing_offset_limit`
+  with TMPDIR on each target filesystem. Seeking checks the kernel bound
+  without allocating a large file. A seek cannot prove a maximum-size
+  allocation will succeed.
+
 ## Attribute direction and bitmap length
 
 [RFC 8881 §3.3.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-3.3.7)

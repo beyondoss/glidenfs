@@ -1,6 +1,19 @@
 //! NFS attribute bitmaps, fattr4 and directory enumeration.
 use super::*;
 
+// Linux ext4_max_size on the extent + huge_file format used by the
+// export images. One logical block number is reserved. Cache per mount.
+pub(super) fn max_file_size(root: &File) -> io::Result<u64> {
+    let stat = fs::fstatfs(root)?;
+    if stat.f_type == 0xef53 {
+        let block = u64::try_from(stat.f_bsize).map_err(io::Error::other)?;
+        return block
+            .checked_mul(u64::from(u32::MAX))
+            .ok_or_else(|| io::Error::other("invalid ext4 block size"));
+    }
+    Ok(i64::MAX.unsigned_abs())
+}
+
 // RFC 8881 §5.8.1.2. GETATTR, VERIFY and READDIR use this same mapping.
 fn nfs_type(kind: fs::FileType) -> Result<u32> {
     match kind {
@@ -268,7 +281,7 @@ impl Files<'_> {
                         _ => st.f_blocks.saturating_mul(st.f_frsize),
                     });
                 }
-                27 => out.quad(i64::MAX.unsigned_abs()),
+                27 => out.quad(self.volume.max_file_size),
                 28 => out.word(65000),
                 29 => out.word(MAX_NAME),
                 30 | 31 => out.quad(65536),

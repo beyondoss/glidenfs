@@ -30,6 +30,13 @@ pub(super) struct Attributes {
     pub bits: u128,
 }
 impl Attributes {
+    pub(super) fn check_size(&self, maximum: u64) -> Result<()> {
+        if self.size.is_some_and(|len| len > maximum) {
+            return Err(Status(27)); // NFS4ERR_FBIG
+        }
+        Ok(())
+    }
+
     pub fn parse(x: &mut Input<'_>) -> Result<Self> {
         let bits = attrs::mask(x)?;
         let mut a = Input(x.opaque(4096)?);
@@ -96,6 +103,12 @@ impl Files<'_> {
         let mut state = Input(x.take(16)?);
         let a = Attributes::parse(x)?;
         budget.setattr(x, a.bits)?;
+        // Validate before any mode change. SETATTR's error set includes
+        // WRONG_TYPE, but neither ISDIR nor SYMLINK (RFC 8881 §15.2).
+        if a.size.is_some() && node.kind != fs::FileType::RegularFile {
+            return Err(WRONG_TYPE);
+        }
+        a.check_size(self.volume.max_file_size)?;
         let _guard = lock(&node.namespace)?;
         let mut applied = 0;
         let result = (|| -> Result<()> {
@@ -112,7 +125,7 @@ impl Files<'_> {
                         Err(e) => return Err(e),
                     },
                     fs::FileType::Fifo | fs::FileType::Socket => None,
-                    fs::FileType::Symlink => return Err(NOTSUPP),
+                    fs::FileType::Symlink => return Err(Status(10032)),
                     _ => return Err(WRONG_TYPE),
                 }
             } else {
@@ -338,6 +351,36 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Linux ext4 and tmpfs validate SEEK_SET against the regular file
+    // offset limit without growing the inode or allocating any data.
+    #[test]
+    fn maximum_matches_backing_offset_limit() -> Result<()> {
+        let dir = File::open(std::env::temp_dir())?;
+        let max = attrs::max_file_size(&dir)?;
+        let file = fs::openat(
+            &dir,
+            c".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        assert_eq!(fs::seek(&file, fs::SeekFrom::Start(max))?, max);
+        assert_eq!(
+            fs::seek(&file, fs::SeekFrom::Start(max + 1)),
+            Err(rustix::io::Errno::INVAL)
+        );
+        assert_eq!(fs::fstat(&file)?.st_size, 0);
+        let mut attrs = Attributes {
+            size: Some(max),
+            ..Attributes::default()
+        };
+        attrs.check_size(max)?;
+        for len in [max + 1, u64::MAX] {
+            attrs.size = Some(len);
+            assert_eq!(attrs.check_size(max), Err(Status(27)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_handles_and_read_only_pseudoroot() -> Result<()> {

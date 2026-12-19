@@ -839,9 +839,11 @@ impl<'a> Trace<'a> {
         res.op(22)?;
         res.op(25)?;
         let image = created.unwrap_or(&self.report.data);
-        ensure(res.boolean()? == (off + count == image.len()), "READ EOF")?;
+        let start = off.min(image.len());
+        let end = off.saturating_add(count).min(image.len());
+        ensure(res.boolean()? == (end == image.len()), "READ EOF")?;
         let actual = res.opaque(count)?;
-        let expected = image.get(off..off + count).ok_or("bad read model offset")?;
+        let expected = image.get(start..end).ok_or("bad read model offset")?;
         if actual != expected {
             let pos = actual
                 .iter()

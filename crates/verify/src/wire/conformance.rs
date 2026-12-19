@@ -9,6 +9,7 @@ mod links;
 pub(crate) mod lock_retirement;
 mod namespace;
 mod optional;
+mod resize;
 mod special;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +160,7 @@ impl Trace<'_> {
             }
         }
         self.state_changes(&dir, client, &owner, &item)?;
+        self.resize_cases(peer, &dir, client, &owner, backing, log)?;
         let file = self.open(&dir, client, &owner, "data", false, None)?;
         self.operation_support(peer, &dir, &file, log)?;
         self.layouts(peer, &dir, &file, log)?;
@@ -296,12 +298,12 @@ impl Trace<'_> {
             self.read(file, 0, BLOCK, None)?;
             let change = self.object_change(&file.handle)?;
             ensure(seen.insert(change), "same-size overwrite reused change")?;
-            self.check_listed_change(dir, change)?;
+            self.check_listed_change(dir, b"data", change)?;
         }
         self.commit(file)
     }
 
-    fn check_listed_change(&mut self, dir: &[u8], expected: u64) -> Result<()> {
+    fn check_listed_change(&mut self, dir: &[u8], target: &[u8], expected: u64) -> Result<()> {
         let mut req = self.sequence("READDIR change without filehandle", 3, false)?;
         req.args.putfh(dir)?;
         req.args.words(&[26, 0, 0, 0, 0, 2048, 4096, 1, 1 << 3]);
@@ -318,7 +320,7 @@ impl Trace<'_> {
             res.expect("change bitmap", 1 << 3)?;
             res.expect("change width", 8)?;
             let change = res.quad()?;
-            if name == b"data" {
+            if name == target {
                 ensure(
                     !found && expected == change,
                     "READDIR disagrees with GETATTR change",
@@ -432,6 +434,7 @@ impl Trace<'_> {
         )?;
         self.handle(res, Some(item))?;
         self.test_ids(&next, &[0, 0, 10025, 10025])?;
+        self.reject_size("SETATTR on read-only OPEN", item, &next, 0, 10038)?;
         self.close(
             &Open {
                 state: next,

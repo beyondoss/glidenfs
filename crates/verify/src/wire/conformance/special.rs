@@ -90,17 +90,13 @@ impl Trace<'_> {
                 )?;
                 prior = updated;
             }
-            let mut req = self.sequence("SETATTR size and mode on special file", 4, true)?;
-            req.args.putfh(fh)?;
-            req.args
-                .words(&[34, 0, 0, 0, 0, 2, 16, 2, 12, 0, 1, 0o444, 10]);
-            let reply = self.exchange(&mut req, false)?;
-            let mut res = Xdr(self.response(&reply, &req, 10083, 3)?);
-            res.op(22)?;
-            res.expect("SETATTR", 34)?;
-            res.expect("WRONG_TYPE", 10083)?;
-            ensure(optional::bitmap(&mut res)? == 0, "partial SETATTR")?;
-            res.end()?;
+            self.reject_size(
+                "SETATTR size and mode on special file",
+                fh,
+                &[0; 16],
+                1,
+                10083,
+            )?;
             ensure(
                 prior == self.special_metadata(fh, None)?,
                 "failed SETATTR changed metadata",

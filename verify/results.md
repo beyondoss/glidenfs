@@ -1,5 +1,47 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Guarded resize and file-size limits
+
+Release server `33702fb787b144d0b55996ef3b4f538d05659b44add310e9e7c85fea030ed6df`
+and verifier `35803bcc5d9e7f94395bb0d6ca05c13d289a8ca59b68eae19dc1031c6418eb50`.
+The workspace check passed 137 server tests, 88 verifier tests and one
+doctest with 23 opt-in tests skipped.
+
+Before the fix, the server returned IO on an over-limit SETATTR
+(`a7d0170ef8b83378`), ISDIR for a directory (`7780e449772c6f95`) and
+NOTSUPP for a symlink (`5364e62dce40b1a5`). The intermediate version
+still returned IO for an oversized guarded create (`301bfdb2bc705d3f`).
+The final verifier rejected the previous release at the symlink check
+in `a8750a989caf0ec0`. It rejected a modified build that wrote 0xa5
+at offset 37 immediately after extension to 4105 in `e9ab0c3cb8ad98e3`.
+
+The [resize sequence](protocol.md#resizing-files) passed with direct
+tmpfs witnesses (`56a0fdb82c9d5e76`) and on the two ext4 guests
+(`10a99d9b06dbcacc`). Both runs retain the Linux link-count change
+collision. The pinned pynfs decoder independently checked both guest
+captures. READ reply 239 returned the original 37 bytes and 4068 zeros.
+Reply 253 after truncation and re-extension contained 4096 zeros.
+Both reported maxfilesize 4398046510080 and returned FBIG for the
+next byte, UINT64_MAX and oversized OPEN (268, 271 and 280). Linux
+left a mode-0000 file after OPEN and acknowledged an ineffective symlink
+mode update. GlideNFS did neither. The local offset-limit test also
+passed on 4096-byte-block ext4 and tmpfs.
+
+The separate `live_readdir_pagination` test (`3cd79cc12e56e618`)
+enumerated 1002 entries in 334 and 167 pages. It checked retries,
+continuations, stale verifiers after rename and descriptor use.
+
+`mise run verify` on the staged tmpfs checkout passed RPC, 87 request
+pairs including 20 replays, isolation and both Linux mount policies
+(`1cc08715a46a4dac`). The operations verdict (`679d935adc0813de`) retains
+the Linux reference failure. The release verifier rechecked 145 distinct
+upstream passes per server across extended (`pynfs.tBfjgo3G`), tree
+(`pynfs.CxBTovO5`), special (`pynfs.DHNJkZ2n`), XDR (`pynfs.FBv96cYF`)
+and errors (`pynfs.3mekOhNF`). Other profiles require reruns. Local
+wire and driver evidence is in
+`target/resize-2c1556a3217366e353775a6e03361fd3e0fa26e4.tar.gz`,
+SHA-256 `506f821db8c66b08f0985c4dca064cc468fab2e805bd7ed93cc711fbedc4b2d8`.
+
 ## SETATTR for special files and restoring owner permissions
 
 Release server `87a5ec84f3f08a6bf9ad1d330909f7fecff3103589b8e29749012d43c5f70ce5`

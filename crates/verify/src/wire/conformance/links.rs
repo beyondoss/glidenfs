@@ -192,7 +192,7 @@ impl Trace<'_> {
 // Linux supports additional attributes outside this request.
 const MASK: [u32; 3] = [0xfcf8_0fff, 0x00b8_be3e, 0x800];
 type Stamp = (i64, u32);
-fn stamp(x: &mut Xdr<'_>) -> Result<Stamp> {
+pub(super) fn stamp(x: &mut Xdr<'_>) -> Result<Stamp> {
     let seconds = i64::from_be_bytes(x.fixed()?);
     let nanos = x.word()?;
     ensure(nanos < 1_000_000_000, "invalid nfstime4")?;
