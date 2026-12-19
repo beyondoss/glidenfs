@@ -53,6 +53,24 @@ GlideFS and actual restarts. Break a rule privately and check that the
 intended tests fail for the expected reason. Record build identities,
 commands, discrepancies and limits in [results](results.md).
 
+## Checking a wire claim independently
+
+For [COMMIT](protocol.md#commit-obligations), check the source positions
+of the unkeyed paragraphs and XDR declarations before linking code.
+Use a decoder that shares no encoding routines with either Rust peer.
+For each capture, connect the actual session to the client and negotiated
+role, then follow the filehandle from its grant through the operation
+and its retry. Check every result arm and consume the entire XDR body.
+A final success status cannot reveal a missing operation.
+
+Keep the original streams, the generated decoder, the exact build and
+the [checks that tie them together](duvet/README.md#recording-a-build).
+Break one field or remove a replay and require the expected failure.
+Check that substituting the first trial for the second also fails.
+Report discrepancies even when both sides returned success. Separate
+connections establish only per-stream order. For persistence, compare
+recovered bytes and metadata after an independent storage cut.
+
 ## Worked example — OPEN share reservations
 
 [§9.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.7) compares

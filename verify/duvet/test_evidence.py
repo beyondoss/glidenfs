@@ -36,6 +36,41 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "share links changed"):
             ev.share_links(report, data)
 
+    def test_commit_requires_both_profiles_and_builds(self):
+        report = self.run / "report.json"
+        (self.run / "links.tsv").write_text("".join(
+            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1123244, 1124770)))
+        data = {"profiles": {"conformance": "passed"}, "tests": {ev.LIVE + "operations": "PASS"}}
+        files = {"server": "s", "verifier": "v"}
+        with self.assertRaisesRegex(ValueError, "COMMIT"):
+            ev.commit_links(report, data, files)
+        bindings = {f"xdrdef/{name}.py": ev.sha256(name.encode()).hexdigest()
+                    for name in ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")}
+        files.update(bindings)
+        result = {"server": "s", "verifier": "v", "bindings": bindings, "captures": {}}
+        data["commit"] = result
+        result["checks"] = {}
+        for profile in ("conformance", "live_ext4_operations-capture"):
+            for peer in ("linux", "candidate"):
+                result["checks"][f"{profile}/{peer}"] = [1] * 24
+                for name in ("conformance", "guard-observer"):
+                    path = f"{profile}/{peer}/{name}.wire"
+                    files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
+        result["controls"] = ["verifier", "GETFH", "SEQUENCE identity", "callback flags",
+                              "operation results", "different retry", "COMMIT roster"]
+        self.assertEqual(ev.commit_links(report, data, files), [1123244, 1124770])
+        for key in list(files):
+            with self.assertRaisesRegex(ValueError, "COMMIT"):
+                ev.commit_links(report, data, {**files, key: "changed"})
+        copied = dict(result["captures"])
+        for key in copied:
+            copied[key] = copied[key.replace("live_ext4_operations-capture", "conformance")]
+        with self.assertRaisesRegex(ValueError, "duplicate COMMIT"):
+            ev.commit_links(report, {**data, "commit": {**result, "captures": copied}}, {**files, **copied})
+        data["tests"][ev.LIVE + "operations"] = "IGNORED"
+        with self.assertRaisesRegex(ValueError, "COMMIT"):
+            ev.commit_links(report, data, files)
+
     def test_original_failure_retained(self):
         path = self.run / "tests.xml"
         path.write_text("<testsuites tests='1' failures='1' errors='0'><testsuite name='a'>"

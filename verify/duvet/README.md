@@ -79,6 +79,7 @@ always refers to the retained server in that run.
 | Stateright | The [replay model](../replay.md) and two-restart recovery model checked bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Seven paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
+| [COMMIT decoder](commit_wire.py) | Pinned pynfs XDR bindings recheck eight distinct writer and observer streams from release and ext4. Seven in-memory mutations must fail for the intended reason. |
 | Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |
 
 Each new recording clears the previous selection. A failure leaves an
@@ -94,8 +95,18 @@ both artifacts and hashes.
 Only `verify:evidence` assembles this record. Routine checks do not
 launch guests, rerun the proof toolchain or import unrelated results.
 An arbitrary external candidate can still use `mise run verify` for a
-separate comparison. The worklist only associates the current §9.7
-links with the share matrix, production scan and live OPEN tests.
+separate comparison. The worklist associates §9.7 links with the share
+matrix, production scan and live OPEN tests. Two §18.3 links identify
+wire observations. Reproduce the latter in the same pynfs environment
+with the private evidence directory as the argument. Only run this on
+a trusted local build, since it imports the retained generated bindings.
+
+```sh
+read -r run hash <target/duvet/evidence.current
+dir="target/duvet/$run"
+python3 -I -B verify/duvet/commit_wire.py "$dir" | cmp - "$dir/commit.json"
+```
+
 No rule automatically becomes conformant. Full upstream coverage,
 persistent GlideFS and the other [qualification gaps](../protocol.md)
 remain separate.

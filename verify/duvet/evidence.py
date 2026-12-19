@@ -18,6 +18,7 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
+BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
 
@@ -301,6 +302,12 @@ def collect(root, out, run, src, data):
     shutil.copy(target / "debug/glidenfs-verify", run / "suite-verifier")
     execute("compare.log", verifier, "suite", "compare-extended", run / "linux", run / "second")
     require("upstream" in data, "missing upstream captures")
+    bindings, = target.glob("pynfs.*/pynfs/nfs4.1")
+    (run / "xdrdef").mkdir()
+    for module in BINDINGS:
+        shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
+    data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
+                                        "verify/duvet/commit_wire.py", run))
     for path in binaries.values():
         require(digest(path) == digest(run / path.name), f"changed test executable {path.name}")
     require(digest(run / "mount-probe") == digest(target / "release/mount-probe"), "changed mount probe")
@@ -309,13 +316,49 @@ def collect(root, out, run, src, data):
     require(data["source"] == source_id(src) == source_id(root), "changed verification source")
 
 
+def paired_offsets(report):
+    links = (report.parent / "links.tsv").read_text().splitlines()
+    return {int(fields[1]) for row in links if (fields := row.split("\t"))[0] == "rfc8881.txt"
+              and "CITATION " in fields[3] and "TEST " in fields[3]}
+
+
+def commit_links(report, data, files):
+    # Wire observations only. The paragraph about verifier turnover and
+    # the entire storage contract require independent evidence.
+    offsets = [1123244, 1124770]
+    require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
+    result = data.get("commit", {})
+    require(result and data["profiles"].get("conformance")
+            and data["tests"].get(LIVE + "operations") == "PASS", "incomplete COMMIT profiles")
+    require(all(files.get(k) and result.get(k) == files[k] for k in ("server", "verifier")),
+            "wrong COMMIT build")
+    for module in BINDINGS:
+        key = f"xdrdef/{module}.py"
+        require(files.get(key) and files[key] == result["bindings"].get(key), "wrong COMMIT binding")
+    require(sorted(result["controls"]) == sorted([
+        "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
+        "different retry", "COMMIT roster"]), "missing COMMIT control")
+    captures = {}
+    for profile in ("conformance", "live_ext4_operations-capture"):
+        for peer in ("linux", "candidate"):
+            directory = f"{profile}/{peer}"
+            flags = result["checks"].get(directory, [])
+            require(len(flags) == 24 and (peer == "linux" or flags == [1] * 24),
+                    f"missing or invalid COMMIT observations for {directory}")
+            for name in ("conformance", "guard-observer"):
+                path = f"{directory}/{name}.wire"
+                require(files.get(path), f"missing COMMIT capture {path}")
+                captures[path] = files[path]
+    require(captures == result["captures"], "wrong COMMIT captures")
+    require(len(set(captures.values())) == len(captures), "duplicate COMMIT capture")
+    return offsets
+
+
 def share_links(report, data):
     # The audited citations pin these offsets in the corrected text. Selection
     # of the input set belongs to the caller, outside the scan contract.
     decisions = {461890: ["new"], 461986: ["add"], 462152: ["add", "granted"], 462248: []}
-    links = (report.parent / "links.tsv").read_text().splitlines()
-    paired = {int(fields[1]) for row in links if (fields := row.split("\t"))[0] == "rfc8881.txt"
-              and "CITATION " in fields[3] and "TEST " in fields[3]}
+    paired = paired_offsets(report)
     require(decisions.keys() <= paired, "share links changed")
     results = {}
     for offset, methods in decisions.items():
@@ -351,6 +394,8 @@ def track(root, out, source, report):
                 preserve_failure(src, run)
                 raise
         data["shares"] = share_links(report, data)
+        selected = ["server", "verifier", *data["commit"]["captures"], *data["commit"]["bindings"]]
+        data["commit_offsets"] = commit_links(report, data, {k: digest(run / k) for k in selected})
         data["state"] = "collected"
     except (Exception, KeyboardInterrupt) as error:
         data["error"] = str(error) or type(error).__name__
@@ -365,7 +410,11 @@ def summary(root, out, report):
     try:
         data = current(root, out, os.environ.get("CANDIDATE"))
         require(data["duvet"] == digest(report), "Duvet source mapping changed")
-    except (OSError, ValueError, KeyError) as error:
+        if data["state"] == "collected":
+            require(commit_links(report, data, data["files"]) == data["commit_offsets"]
+                    and json.loads((out / data["run"] / "commit.json").read_bytes()) == data["commit"],
+                    "changed COMMIT evidence")
+    except (OSError, ValueError, KeyError, TypeError) as error:
         return f"**Build evidence unavailable** — {error}"
     run = data["run"]
     details = f"[Per-test results and artifact hashes]({run}/results.json)"
@@ -391,6 +440,14 @@ def summary(root, out, report):
         *[f"| {offset} | {', '.join('matrix' if t == SHARE else 'wire' for t in row['tests'])} "
           f"| {', '.join(row['functions']) or 'Caller selection remains unproved'} |"
           for offset, row in data["shares"].items()], "",
+        "### COMMIT pilot · open", "",
+        f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
+        "two clients per peer. Seven capture mutations rejected.", "",
+        "| RFC 8881 byte | Checked on Linux and GlideNFS |", "|---|---|",
+        "| 1123244 | COMMIT success verifier encoding and equality with WRITE |",
+        "| 1124770 | GETFH returned the supplied handle after success and retry |", "",
+        "These observations do not establish persistence, cross-stream ordering, "
+        "loss handling, proof coverage or complete error behavior.", "",
         "### Upstream outcomes", "",
         "Only the extended profile ran. The other 152 cases have no result from this run.", "",
         "| Peer | Original outcomes |", "|---|---|"]
@@ -398,6 +455,11 @@ def summary(root, out, report):
         label = "GlideNFS" if peer == "second" else "Linux"
         lines.append(f"| [{label}]({run}/{peer}/pynfs.log) | {dict(Counter(results.values()))} |")
     lines.extend(["", "### Reference discrepancies", ""])
+    for name, flags in data["commit"]["checks"].items():
+        if name.endswith("/linux") and flags != [1] * 24:
+            lines.append(f"- [COMMIT {name}]({run}/commit.json) · SEQUENCE flags "
+                         f"original/retry {dict(Counter(zip(flags[::2], flags[1::2])))}. "
+                         "No negotiated backchannel. See RFC 8881 §§2.10.6.1.1 and 18.46.3.")
     for test, messages in data["references"].items():
         log = test + (".log" if test in data["profiles"] else ".stderr")
         lines.extend(f"- [{test}]({run}/{log}) · {message}" for message in messages)

@@ -10,8 +10,9 @@ rows, 1,203 without both links and six with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** [COMMIT](#commit-obligations) has paired range and
-GETFH observations. Bind the independent wire decode to the recorded
-build for the two paired §18.3 rows and exercise broken captures. The pilot stays open
+GETFH observations. Check the latest build attachment for the
+two paired §18.3 rows. Next, test whether late storage failures can
+escape as statuses outside §15.2 and cover the other error paths. The pilot stays open
 through persistent crash cuts, proofs and independent review.
 After COMMIT, review the other six required
 definitions without extracted rows, starting with FREE_STATEID (§18.38).
@@ -699,6 +700,29 @@ assigns recovery of unstable writes after a changed verifier to the **client**.
 Use the Linux resend as a witness. The server's verifier obligations above
 remain open. Review the stability matrix separately, including DATA_SYNC4,
 and keep pNFS routing conditional on the negotiated role.
+
+#### COMMIT error review
+
+[§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+lists 19 permitted errors. A permitted result alone does not require a
+server to generate it. Check the responsible operation and stop point.
+A failure at SEQUENCE or PUTFH cannot cover a COMMIT error arm.
+
+| Group | Statuses and remaining work |
+| --- | --- |
+| Target | NOFILEHANDLE and ISDIR observed. Pair SYMLINK, WRONG_TYPE and ACCESS, including an access change after WRITE. |
+| Handle lifetime | Compare STALE and FHEXPIRED against the advertised FH4_VOLATILE_ANY. Check before and after unlink and restart. MOVED depends on an absent or relocated filesystem. Verify the fixture's location behavior. |
+| Decode and session | Check BADXDR, OP_NOT_IN_SESSION, DEADSESSION and RETRY_UNCACHED_REP with the right failing opcode, sequence ID and replay behavior. |
+| Negotiated limits | Exercise REQ_TOO_BIG, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE and TOO_MANY_OPS. Check the budget before the sync. |
+| Server and storage | Check DELAY, SERVERFAULT and IO. The shared [errno conversion](../crates/glidenfs/src/volume.rs) can return NOSPC or ROFS. Neither is listed for COMMIT. Drive a late error through the return path and check the export fence. |
+
+The [independent decode](duvet/commit_wire.py) checks both clients'
+EXCHANGE_ID results. The candidate must advertise USE_NON_PNFS and
+the Linux fixture USE_PNFS_MDS. The latter is a fixture check only.
+[§13.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-13.7)
+file-layout routing and cross-data-server verifier agreement are conditional
+on file layouts. Neither client acquired a layout for these writes.
+Do not infer unsupported-feature refusal coverage from these COMMITs.
 
 ## Partial restart recovery
 
