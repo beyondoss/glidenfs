@@ -9,6 +9,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import resource
@@ -34,11 +35,16 @@ def put(handle):
     return words(22) + opaque(handle)
 
 
-def rpc(sock, *ops, status=0):
+def rpc(sock, *ops, status=0, capture=None):
     if isinstance(sock, Client):
         return sock.call(*ops, status=status)
     body = words(0, 1, len(ops)) + b"".join(ops)
-    result = exchange(sock, header(1, 1, AUTH_SYS) + words(0, 0) + body)
+    call = header(1, 1, AUTH_SYS) + words(0, 0) + body
+    result = exchange(sock, call)
+    if capture is not None:
+        # exchange checked and consumed the XID and REPLY discriminator.
+        reply = call[:4] + words(1) + result.data
+        capture.extend(words(len(call)) + call + words(len(reply)) + reply)
     result.expect(0, 0, 0, 0)  # ACCEPTED, empty AUTH_NONE verifier, SUCCESS
     actual = result.word()
     require(actual == status, f"NFS status {actual}, expected {status}")
@@ -47,9 +53,10 @@ def rpc(sock, *ops, status=0):
 
 
 class Session:
-    def __init__(self, sock, verifier, owner=b"client"):
+    def __init__(self, sock, verifier, owner=b"client", *, capture=None):
         self.sock = sock
-        result = rpc(sock, words(42) + verifier + opaque(owner) + words(0, 0, 0))
+        self.capture = capture
+        result = rpc(sock, words(42) + verifier + opaque(owner) + words(0, 0, 0), capture=capture)
         result.expect(42, 0)
         self.client = result.take(8)
         first = result.word()
@@ -61,7 +68,8 @@ class Session:
         result.end()
         fore = words(0, 65536, 65536, 2128, 8, 2, 0)
         back = words(0, 4096, 4096, 0, 2, 1, 0)
-        result = rpc(sock, words(43) + self.client + words(first, 0) + fore + back + words(0, 1, 0))
+        result = rpc(sock, words(43) + self.client + words(first, 0) + fore + back + words(0, 1, 0),
+                     capture=capture)
         result.expect(43, 0)
         self.id = result.take(16)
         result.expect(first, 0)
@@ -74,7 +82,7 @@ class Session:
         return words(53) + self.id + words(self.seq, 0, 1, 1)
 
     def request(self, *ops, status=0):
-        result = rpc(self.sock, self.sequence(), *ops, status=status)
+        result = rpc(self.sock, self.sequence(), *ops, status=status, capture=self.capture)
         result.expect(53, 0)
         require(result.take(16) == self.id, "unexpected session")
         result.expect(self.seq, 0, 1, 1)
@@ -795,21 +803,30 @@ def expiry(base, command):
     print("PASS late reclaim rejected after second crash, successor retained lock")
 
 
-def unstable(base, command):
+def unstable(base, command, record=None):
     """Inject lost uncommitted bytes on a disposable inode between server processes."""
+    capture = bytearray() if record else None
+    observations = {}
+
+    def backing(stage):
+        data = path.read_bytes()
+        if record:
+            observations[stage] = [path.stat().st_ino, hashlib.sha256(data).hexdigest()]
+        return data
+
     ports = prepare(base, command)
     path = base / "first/v000/old/item"
     owner = os.urandom(8)
     stable, pending = os.urandom(32), os.urandom(32)
     with running(command, ports, crash=True) as (sock, _):
-        client = Session(sock, owner)
+        client = Session(sock, owner, capture=capture)
         client.complete()
         item = client.lookup(b"v000", b"old", b"item")
         lock = client.acquire(item, False)
         first = client.write(item, lock, stable)
-        require(path.read_bytes() == stable, "FILE_SYNC baseline missing")
+        require(backing("baseline") == stable, "FILE_SYNC baseline missing")
         old = client.write(item, lock, pending, stability=0)
-        require(old == first and path.read_bytes() == pending, "missing unstable update")
+        require(old == first and backing("pending") == pending, "missing unstable update")
         inode = path.stat().st_ino
 
     # SIGKILL leaves the host page cache intact. Deliberately model loss of
@@ -817,22 +834,33 @@ def unstable(base, command):
     with path.open("r+b", buffering=0) as file:
         require(file.write(stable) == len(stable), "short rollback")
         os.fsync(file.fileno())
-    require(path.stat().st_ino == inode and path.read_bytes() == stable, "rollback failed")
+    require(path.stat().st_ino == inode and backing("rollback") == stable, "rollback failed")
     with running(command, ports, crash=True) as (sock, _):
-        client = Session(sock, owner)
+        client = Session(sock, owner, capture=capture)
         lock = client.acquire(item, True)
         client.complete()
         current = client.commit(item)
         require(current != old, "COMMIT left a lost write indistinguishable from stable data")
-        require(path.read_bytes() == stable, "unexpected bytes before retransmission")
+        require(backing("before_resend") == stable, "unexpected bytes before retransmission")
         require(client.write(item, lock, pending) == current, "unstable server incarnation")
-        require(path.read_bytes() == pending, "retransmission missing")
+        require(backing("resent") == pending, "retransmission missing")
     with running(command, ports) as (sock, _):
-        client = Session(sock, owner)
+        client = Session(sock, owner, capture=capture)
         lock = client.acquire(item, True)
         client.complete()
-        require(client.observe(item, pending) != current, "verifier unchanged on second restart")
+        # RFC 8881 §18.32.3 requires uniqueness across all three instances.
+        final = client.observe(item, pending)
+        require(final not in (old, current), "write verifier reused on second restart")
         client.release(item, lock)
+    if record:
+        require(backing("recovered") == pending, "unexpected bytes on final shutdown")
+        with (record / "restart.wire").open("xb") as wire:
+            wire.write(capture)
+        with (record / "restart-observations.json").open("x") as report:
+            json.dump({"server": hashlib.sha256(command[0].read_bytes()).hexdigest(),
+                       "wire": hashlib.sha256(capture).hexdigest(), "backing": observations},
+                      report, sort_keys=True)
+            report.write("\n")
     print("PASS simulated UNSTABLE loss, COMMIT verifier change, FILE_SYNC retry and second restart")
 
 
@@ -959,6 +987,8 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--krb5i", action="store_true", help="use two test realm identities and signed requests")
     parser.add_argument("--ephemeral", action="store_true", help="omit --recovery for a negative control")
+    parser.add_argument("--record-unstable", type=Path, metavar="DIRECTORY",
+                        help="save the AUTH_SYS restart exchanges and local backing observations")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--identity-only", action="store_true", help="skip the OPEN and LOCK reclaim gate")
     mode.add_argument("--edges", action="store_true", help="test grace, client eligibility and repeated crashes")
@@ -971,6 +1001,8 @@ if __name__ == "__main__":
     mode.add_argument("--churn", action="store_true", help="exercise handle eviction under a 4096 FD limit")
     mode.add_argument("--deep", action="store_true", help="restart a 128-level tree under a 32 FD limit")
     args = parser.parse_args()
+    if args.record_unstable and (not args.unstable or args.krb5i or args.ephemeral):
+        parser.error("--record-unstable requires --unstable with AUTH_SYS and recovery")
     if args.upgrade_from:
         if args.ephemeral:
             parser.error("upgrade requires persistent recovery")
@@ -1005,7 +1037,7 @@ if __name__ == "__main__":
             elif args.isolation:
                 isolation(Path(private), command)
             elif args.unstable:
-                unstable(Path(private), command)
+                unstable(Path(private), command, args.record_unstable)
             elif args.enrollment:
                 enrollment(Path(private), command)
             elif args.edges:

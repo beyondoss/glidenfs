@@ -18,9 +18,9 @@ covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
 The [reconnect case](methodology.md#commit-after-disconnect) covers
 an unread reply after a visible effect. The [blocked case](methodology.md#commit-during-a-sync)
-requires two observations of the same pending sync. Next, attach the
-three-instance verifier test and check overlapping writes with a byte
-oracle. Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
+requires two observations of the same pending sync. The [three-instance test](restart.md#three-instance-recording)
+checks observed verifier changes under simulated loss. Next, check
+overlapping writes against the expected bytes after each operation. Keep missing replies and trace failures visible. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers batch selection given
 accurate inputs. Loss, replay, caller obligations and independent review
 remain open.
@@ -702,7 +702,10 @@ and [wire observations](results.md#commit-wire-profile-at-f61f130) with the sepa
 
 **Server verifier.** [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
 lines 24964–73 (byte 1270984) require one verifier within an instance
-and uniqueness across instances. Check both separately. A fenced export
+and uniqueness across instances. Check both separately. The
+[three-instance test](restart.md#three-instance-recording) rejects
+reuse including A→B→A. A fresh random draw per volume is probabilistic.
+Check the mapping from volume to server identity and loss without restart. A fenced export
 must never acknowledge fresh data under a verifier that could hide loss.
 
 **Client recovery.** Byte 1271128 and lines 25019–30 assign recovery of

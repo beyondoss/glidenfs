@@ -347,6 +347,11 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
+    # Recovery needs the checkout's ext4 target, even with a tmpfs build.
+    execute("restart.log", sys.executable, "-B", src / "verify/restart.py", server,
+            "--unstable", "--record-unstable", run, cwd=root)
+    data["restart"] = json.loads(execute("restart.json", "python3", "-I", "-B",
+                                         "verify/duvet/commit_restart.py", run))
     if os.environ.get("GLIDENFS_RANGE_CUTS") == "1":
         # Keep private disks and logs outside the temporary Cargo build.
         # Record the new trial directly from this invocation, never a glob.
@@ -487,10 +492,22 @@ def recheck(root, run, name, *args):
     reader = root / f"verify/duvet/commit_{name}.py"
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    record = run / ("ranges.json" if name == "range" else "commit.json")
+    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
             f"changed {name} evidence or decoder failed")
     return json.loads(check.stdout)
+
+
+def restart_summary(root, run, data):
+    result = recheck(root, run, "restart")
+    files = data["files"]
+    require(result == data.get("restart") and result["server"] == files["server"]
+            and result["bindings"] == data["commit"]["bindings"]
+            and result["exchanges"] == 22 and len(set(result["verifiers"])) == 3
+            and len(result["controls"]) == 12 and "verifier reuse" in result["controls"]
+            and result["captures"] == {name: files[name] for name in
+                                       ("restart.wire", "restart-observations.json", "restart.log")},
+            "incomplete restart evidence")
 
 
 def range_summary(root, run, data):
@@ -528,6 +545,7 @@ def summary(root, out, report) -> tuple[bool, str]:
         if data["state"] == "collected":
             require(proofs((out / data["run"] / "proof.json").read_text()) == data["verus"],
                     "changed proof summary")
+            restart_summary(root, out / data["run"], data)
             ranges = range_summary(root, out / data["run"], data)
             require(commit_links(report, data, data["files"]) == data["commit_offsets"]
                     and recheck(root, out / data["run"], "wire") == data["commit"],
@@ -606,6 +624,10 @@ def summary(root, out, report) -> tuple[bool, str]:
         "assumes the caller supplies the correct fence state.", "",
         "The wire observations do not establish persistence, cross-stream ordering, "
         "loss handling, proof coverage or complete error behavior.", "",
+        f"[Simulated loss]({run}/restart.json) · 22 AUTH_SYS exchanges with GlideNFS on "
+        "three starts. The verifiers were distinct and a FILE_SYNC resend survived restart. "
+        "The driver reports process death and rollback of the same inode. "
+        "This does not prove lifetime uniqueness or power-loss recovery.", "",
         "### Upstream outcomes", "",
         "Only the extended profile ran. The other 152 cases have no result from this run.", "",
         "| Peer | Original outcomes |", "|---|---|"]

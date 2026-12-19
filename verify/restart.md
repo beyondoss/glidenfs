@@ -74,6 +74,30 @@ This models loss before COMMIT. It cannot demonstrate actual device failure.
   lock and byte checks apply. Allow time for the QEMU forwarding path
   to propagate the disconnect.
 
+## Three-instance recording
+
+The [build profile](duvet/README.md#recording-a-build) runs the AUTH_SYS
+case against its retained server on ext4. The [reader](duvet/commit_restart.py)
+rechecks 22 RPC exchanges, including the two reclaims, the resend and
+the final READ. Require three distinct write verifiers across the three
+starts, including the first and last. Compare the driver’s observations
+of the inode and byte hashes with the WRITE payloads. The driver alone
+observes process death and performs the rollback. This cannot establish
+lifetime uniqueness or prove that storage lost data.
+
+To reproduce separately, use a new private directory on each attempt.
+Keep the recorded build and its pinned bindings together.
+
+```sh
+set -eu
+umask 077
+read -r run _ < target/duvet/evidence.current
+dir=$(mktemp -d "$PWD/target/restart-record.XXXXXXXX")
+cp -r "target/duvet/$run/server" "target/duvet/$run/xdrdef" "$dir/"
+python3 -B verify/restart.py "$dir/server" --unstable --record-unstable "$dir" >"$dir/restart.log"
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_restart.py "$dir" >"$dir/restart.json"
+```
+
 ## Independent wire client
 
 [The wire client](restart.py) launches one server with two exports.

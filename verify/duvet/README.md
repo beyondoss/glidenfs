@@ -68,6 +68,10 @@ python3 -B -m unittest discover -s verify/duvet -v
 TMPDIR=/dev/shm mise run verify:evidence
 ```
 
+The [three-start recovery test](../restart.md#three-instance-recording)
+needs an ext4 checkout target even when the build runs on tmpfs. Each
+audit rechecks its exchanges and backing observations.
+
 For the [six storage-VM cuts](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before
 recording. Without this option the worklist explicitly reports unrecorded
