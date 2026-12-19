@@ -44,6 +44,39 @@ to repeat an upstream syntax warning during the captured runs. Restoring
 the pinned runner's normal cache behavior passed the original comparison
 without changing the diagnostic rules.
 
+## COMMIT wire cases
+
+Run the [release conformance and paired ext4 commands](README.md)
+with the same release candidate. SHA-256 of the server was
+`7654c8aed67d5215b9dea341336a066d2b2e6772c8d666054c77ca52b515b57f`
+and of the release verifier
+`d0d4b155df423fd068abc2be1cd2702dd1ecae9d4d175c5ebc94d6088d24ce5b`.
+The ext4 run used the Cargo test harness. These are targeted results.
+The older [build record](#build-evidence) does not cover these changes.
+
+The pseudo-root unit test and release pair 615 both failed before
+the fix. The previous server returned ROFS (30) after PUTROOTFH.
+Linux returned ISDIR (21). [RFC 8881 §15.1.2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.2.3)
+describes the directory error and [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
+omits ROFS for COMMIT. Both runs passed after changing only COMMIT.
+Existing Linux RENAME, link count, mode and exclusive creation findings remain.
+`mise run check` passed 242 tests including the doctest, with 30 ignored.
+
+Repeat the [pynfs decode](#commit-capture-review) in `conformance.wire`
+and `guard-observer.wire`. Select COMMIT followed by GETFH, with
+(offset, count) of (37, 601), (4097, 0) or (0, 0). Each peer in
+each run had 12 originals and 12 fresh-XID retries across two sessions.
+Nine successes used one verifier and returned the supplied handle.
+Missing FH (10020), directory (21) and pseudo-root (21) ended at the
+COMMIT status. All post-SEQUENCE results repeated exactly. Linux
+changed SEQUENCE flags from 1 to 0 on each replay. GlideNFS repeated
+the flags. Keep that discrepancy open for replay review.
+
+The observer issued whole-file COMMIT on a clean control and then
+COMMIT on the written file. The writer repeated the latter and read
+back the changed block. This checks visible data and reply semantics.
+Only storage cuts can establish what reached stable storage.
+
 ## COMMIT capture review
 
 Rechecked the [recorded build](#build-evidence) using the pinned pynfs

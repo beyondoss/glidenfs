@@ -78,7 +78,11 @@ The conformance profile sends live VERIFY and NVERIFY requests, checks
 that an error stops the compound, and validates filehandle preservation.
 The [conditional update cases](protocol.md#conditional-updates-within-a-compound)
 record the original calls in `conformance.wire` and the second client's
-intervening updates in `guard-observer.wire`. Inspect the Linux
+intervening updates in `guard-observer.wire`. The same captures contain
+[COMMIT](protocol.md#commit-obligations) across two sessions, including
+ranges followed by GETFH and cached retries. This fixture needs an
+UNSTABLE4 response. Stronger stability is legal and leaves that path untested.
+Inspect the Linux
 [masked mode errors](protocol.md#masked-mode-errors) even when the
 GlideNFS checks pass.
 It also checks OPEN upgrades, OPEN_DOWNGRADE and TEST_STATEID before and

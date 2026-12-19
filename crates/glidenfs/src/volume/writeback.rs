@@ -239,7 +239,10 @@ impl Files<'_> {
     pub(super) fn commit(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         x.take(12)?; // A whole-file flush covers every requested byte range.
         budget.check(x, 8)?;
-        let node = self.node()?;
+        // The pseudo-root is a directory. COMMIT has no ROFS error arm.
+        let Handle::Real(node) = self.handle()? else {
+            return Err(Status(21));
+        };
         let export = &self.volume.writeback;
         node.flush_commit(export, node.commit_target()?)?;
         out.0.extend_from_slice(&self.volume.verifier);

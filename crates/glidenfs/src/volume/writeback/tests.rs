@@ -43,6 +43,19 @@ fn commit(volume: &Volume, node: &Arc<Node>) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn commit_on_pseudo_root_is_a_directory_error() -> Result<()> {
+    fixture(|volume, _, _| {
+        let mut files = volume.compound(ClientId(1));
+        let mut out = Output::default();
+        files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
+        let result = files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED);
+        assert_eq!(result, Err(Status(21)));
+        assert!(out.0.is_empty());
+        Ok(())
+    })
+}
+
 fn descriptors(path: &Path) -> Result<usize> {
     let path = path.canonicalize()?;
     Ok(std::fs::read_dir("/proc/self/fd")?

@@ -2,6 +2,7 @@
 use super::*;
 
 mod attributes;
+mod commit;
 mod declines;
 pub(crate) mod delegation;
 mod exclusive;
@@ -162,7 +163,6 @@ impl Trace<'_> {
         )?;
         self.guarded_updates(observer, client, &dir, &item, backing, log)?;
         self.exclusive_permissions(peer, &dir, client, observer, &mut witness, log)?;
-        observer.destroy(other)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
         self.special_modes(peer, &dir, backing, log)?;
         let modes = self.sticky_modes(peer, &dir, client, &owner, backing, log)?;
@@ -189,6 +189,8 @@ impl Trace<'_> {
         let file = self.open(&dir, client, &owner, "data", false, None)?;
         self.operation_support(peer, &dir, &file, log)?;
         self.layouts(peer, &dir, &file, log)?;
+        self.commit_cases(observer, &dir, &item, &file, log)?;
+        observer.destroy(other)?;
         self.file_changes(&dir, &file)?;
         self.close(&file, false)?;
         writeln!(
