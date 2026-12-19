@@ -53,6 +53,21 @@ pub(crate) fn bitmap(tc: &TestCase, words: usize) -> Vec<u32> {
         .collect()
 }
 
+/// A `bitmap` for GETATTR: the set-only attributes of RFC 8881 §5.7
+/// (time_access_set 48, time_modify_set 54, layout_hint 63, retention_set 70,
+/// retentevt_set 72, mode_set_masked 74) are cleared, because §5.5 makes
+/// asking for one a direction error.
+#[hegel::composite]
+pub(crate) fn gettable_bitmap(tc: &TestCase, words: usize) -> Vec<u32> {
+    let mut bits = tc.draw(bitmap(words));
+    for attr in [48usize, 54, 63, 70, 72, 74] {
+        if let Some(w) = bits.get_mut(attr / 32) {
+            *w &= !(1 << (attr % 32));
+        }
+    }
+    bits
+}
+
 /// One component name (RFC 8881 §14.4, §14.5): valid UTF-8, 1 to 255 bytes,
 /// no `/`, no NUL, not `.` or `..`.
 #[hegel::composite]

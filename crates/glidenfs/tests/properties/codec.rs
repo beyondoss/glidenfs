@@ -223,11 +223,13 @@ fn attr_value<'a>(d: &mut Dec<'a>, attr: u32) -> Res<&'a [u8]> {
     match attr {
         0 | 75 => drop(d.bitmap()?),
         1 | 2 | 10 | 11 | 28 | 29 | 33 | 35 | 41 => {
-            drop(d.take(4 * if attr == 41 { 2 } else { 1 })?)
+            d.take(4 * if attr == 41 { 2 } else { 1 })?;
         }
-        5..=7 | 9 | 26 | 34 => drop(d.boolean()?),
+        5..=7 | 9 | 15 | 26 | 34 => drop(d.boolean()?),
         3 | 4 | 20..=23 | 27 | 30 | 31 | 42..=45 | 55 => drop(d.quad()?),
-        8 => drop(d.take(16)?),
+        8 => {
+            d.take(16)?;
+        }
         19 => drop(d.opaque(128)?),
         36 | 37 => drop(d.opaque(1024)?),
         47 | 51..=53 => drop(d.take(12)?),
@@ -287,10 +289,11 @@ const VOLATILE: [u32; 6] = [21, 22, 23, 42, 43, 44];
 /// RFC 8881 §5.8 and §18.7.3: GETATTR returns exactly the requested
 /// attributes the server supports, in a bitmap of its own, and the values
 /// decode to exactly the length of `attr_vals`. Bits for unknown attributes,
-/// in any word, are left out of the reply, not an error.
+/// in any word, are left out of the reply, not an error. Set-only attributes
+/// are not requested (§5.5, §5.7).
 #[hegel::test(settings())]
 fn getattr_returns_the_requested_supported_attributes(tc: TestCase) {
-    let request = tc.draw(g::bitmap(4));
+    let request = tc.draw(g::gettable_bitmap(4));
     check(|| {
         let mut c = Client::new(2)?;
         let dir = c.dir.clone();
@@ -317,7 +320,7 @@ fn getattr_returns_the_requested_supported_attributes(tc: TestCase) {
 /// third return, between them, the third's values.
 #[hegel::test(settings())]
 fn getattr_values_do_not_depend_on_the_bitmap(tc: TestCase) {
-    let request = tc.draw(g::bitmap(4));
+    let request = tc.draw(g::gettable_bitmap(4));
     let mask = tc.draw(g::bitmap(4));
     check(|| {
         let mut c = Client::new(2)?;
