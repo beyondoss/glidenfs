@@ -1,5 +1,59 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Exclusive creation and attribute reporting
+
+Server `16707b296057d48f3eb2ceeb35185b9d1502e421a5e996ed602557f549068659`,
+release CLI `9a800142c26e29419018b2efb01cbcdb8068f97ff275870a978442908fb5bf82`,
+debug CLI `a7a65bdcd5ac9bd422535aa00c39a42641a52af5bfa9e5b4aed9d5dca1366eca`,
+test executable `cffb9b729e8993a416d6e61c0e72aedd0943012f6204f0b9801ed3be08b3dade`.
+`mise run check` passed 142 server tests, 89 verifier tests and a doctest,
+with 28 opt-in tests omitted. All five `live_ext4_` tests passed separately
+using the [paired setup](README.md#run-locally).
+
+The [exclusive creation checks](protocol.md#exclusive-creation) failed
+against the previous server at attribute 128 (`710e61d3a28b1a9c`).
+The new server returned INVAL for all six forbidden masks, including
+replays, and left the directory intact. Removing the saved attribute
+mask failed on the mode-only retry (`18edac1e1cf4f9be`). Reapplying
+size zero on retry failed the read of the written block
+(`89f0e3099a87e119`). Omitting the initial resize failed the first
+GETATTR (`5a8d849de6b9517e`).
+
+Two earlier reference runs (`57c4419302b4b865`, `b182f81eb1dbf307`)
+stopped on a different change value for the same Linux fileid.
+The revised check reads time_metadata as well. In the paired guest
+run (`8261249e869128a8`), Linux advanced both change and ctime on
+the fresh size-bearing OPEN. Both stayed fixed on GlideNFS.
+Linux set the requested nonzero size only on that second OPEN.
+The independent guest stat sequence was 0, 37, 37, 4096, 4096 on Linux
+and 37, 37, 37, 4096, 4096 on GlideNFS. Linux also created two files
+with unadvertised bits and rejected two requests with BADXDR.
+Retain both reference findings.
+
+The pinned pynfs decoder independently checked each side in the guest
+run and both host runs (`ffd9f561534e5eb3`, `b9b6558cb4df1ca0`).
+It checked the four creation cases and six rejection cases, including
+request masks, returned masks, retries, changed verifiers, handles,
+size and inode identity. Guest logs supplied 22 stat observations per
+Linux run and 20 for the candidate on guest ext4. Host runs checked
+the candidate's inodes and bytes directly.
+
+RPC, 87 wire pairs with 20 replays, two-volume isolation and both
+Linux mount policies passed (`fcacb7942d80e1ce`). Earlier Linux findings
+for RENAME, link counts, modes, READDIR and ownership remain. The release
+CLI rechecked 150 distinct upstream results per server. Each passed
+145 across extended (`pynfs.CWLkoZpY`), tree (`pynfs.Bp52Yjio`),
+special (`pynfs.XfItBzaw`), XDR (`pynfs.asRB5Nov`) and errors
+(`pynfs.ld8v2yQ5`). Both failed COMP3, RNM8 and RNM9
+(`pynfs.q6HnCbHl`) and RNM1b and RNM1c (`pynfs.N8gvHgIL`).
+
+Reproduce with [the paired commands](README.md#run-locally) and
+the [upstream profiles](suite.md) above. The negative controls used
+separate copies of the server sources. Their diffs, capture decoder,
+raw evidence and earlier stopped reference runs are private in
+`target/excl-9f62661025463e6a41d83f73c237a1d8453721a9.tar.gz`,
+SHA-256 `5682aac88dd0e5a72b24669992e282946c61dff465da648c303194aaf53ec088`.
+
 ## Setting access and modification times
 
 Server `66121e9339a6eaaa7daf46ed633c25d317275b952c11cbbe976e3a2ee08aa04c`,

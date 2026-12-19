@@ -312,7 +312,9 @@ seed. Counters remain volatile across restarts.
 
 OPEN stages a new file with Linux O_TMPFILE. On exclusive creation, a
 private extended attribute stores the verifier and applied attribute mask
-on that inode. After file sync, linkat publishes the name and the server
+on that inode. A matching [retry](verify/protocol.md#exclusive-creation)
+reports the original mask without resetting the file's size or mode.
+After file sync, linkat publishes the name and the server
 syncs its parent directory. This requires an exclusive writable filesystem
 supporting anonymous temporary files, hard links, user extended attributes
 and directory fsync. The server assumes sole control of the backing tree

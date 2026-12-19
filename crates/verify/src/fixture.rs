@@ -464,11 +464,17 @@ fn launch(candidate: Option<&str>, profile: Profile) -> Result<()> {
                         )?;
                         let backing =
                             (peer == wire::Peer::GlideNfs).then(|| dir.join("volume/v000/d000"));
+                        let streams = [client("conformance.wire")?, client("guard-observer.wire")?];
+                        let mut observe =
+                            |expected: &str| server.observe(expected).map_err(|e| e.to_string());
                         return Ok(wire::conformance(
-                            [client("conformance.wire")?, client("guard-observer.wire")?],
+                            streams,
                             random()?,
                             peer,
-                            backing.as_deref(),
+                            match backing.as_deref() {
+                                Some(path) => wire::Backing::Local(path),
+                                None => wire::Backing::Guest(&mut observe),
+                            },
                             log,
                         )?);
                     }

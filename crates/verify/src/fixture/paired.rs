@@ -213,7 +213,9 @@ fn live_ext4_operations() -> Result<()> {
             ],
             nonce,
             peer,
-            None,
+            wire::Backing::Guest(&mut |expected| {
+                server.observe(expected).map_err(|e| e.to_string())
+            }),
             log,
         )?;
         if let Some(issue) = finding {

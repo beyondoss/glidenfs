@@ -128,6 +128,15 @@ impl<'a> Bitmap<'a> {
 pub(super) fn mask(x: &mut Input<'_>) -> Result<u128> {
     Bitmap::read(x)?.exact().ok_or(Status(10032))
 }
+
+// RFC 8881 §18.16.3. Any bit outside suppattr_exclcreat is INVAL,
+// including a nonzero word beyond the local representation.
+pub(super) fn exclusive_mask(x: &mut Input<'_>) -> Result<u128> {
+    Bitmap::read(x)?
+        .exact()
+        .filter(|bits| bits & !creation::EXCLUSIVE_ATTRS == 0)
+        .ok_or(INVAL)
+}
 pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
     let n = (128 - bits.leading_zeros()).div_ceil(32).max(1);
     out.word(n);

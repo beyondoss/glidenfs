@@ -25,10 +25,8 @@ impl Creation {
             2 => return Ok((Self::Exclusive(x.fixed()?), Attributes::default())),
             3 => {
                 let verifier = x.fixed()?;
-                if attrs::mask(&mut Input(x.0))? & !EXCLUSIVE_ATTRS != 0 {
-                    return Err(INVAL);
-                }
-                Self::Exclusive(verifier)
+                let bits = attrs::exclusive_mask(x)?;
+                return Ok((Self::Exclusive(verifier), Attributes::parse(bits, x)?));
             }
             _ => return Err(INVAL),
         };
@@ -120,5 +118,32 @@ impl Node {
             Mode::empty(),
             RESOLVE,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_mask_accepts_zero_extension_only() -> Result<()> {
+        let decode = |extra: u32, how: u32| {
+            let mut args = Output::default();
+            args.words(&[1, how]);
+            if how == 3 {
+                args.quad(88);
+            }
+            args.words(&[5, 0, 2, 0, 0, extra, 4, 0o640]);
+            Creation::decode(&mut Input(&args.0)).map(|(_, a)| (a.bits, a.mode))
+        };
+        assert_eq!(decode(0, 3)?, (1 << 33, Some(0o640)));
+        for extra in [1, 1 << 31, u32::MAX] {
+            assert_eq!(decode(extra, 3), Err(INVAL));
+            assert_eq!(decode(extra, 1), Err(Status(10032)));
+        }
+        let mut short = Output::default();
+        short.words(&[1, 3, 0, 88, 5, 0, 2, 0, 0]);
+        assert_eq!(Creation::decode(&mut Input(&short.0)).err(), Some(BAD_XDR));
+        Ok(())
     }
 }

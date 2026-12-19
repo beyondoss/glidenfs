@@ -17,7 +17,7 @@ mod load;
 pub(crate) mod pagination;
 mod recovery;
 mod rename;
-pub(crate) use conformance::{Peer, conformance, delegation, lock_retirement};
+pub(crate) use conformance::{Backing, Peer, conformance, delegation, lock_retirement};
 pub(crate) use load::{Auth, Traffic, load, shared_image, validate_load};
 pub(crate) use recovery::{Cut, acknowledge, group_commit};
 mod transport;
@@ -787,6 +787,16 @@ impl<'a> Trace<'a> {
     }
 
     fn open_result(&mut self, reply: &[u8], create: bool, prior: Option<&[u8]>) -> Result<Open> {
+        self.open_with_attrs(reply, create, prior, if create { 1 << 33 } else { 0 })
+    }
+
+    fn open_with_attrs(
+        &mut self,
+        reply: &[u8],
+        create: bool,
+        prior: Option<&[u8]>,
+        expected: u128,
+    ) -> Result<Open> {
         let mut res = Xdr(reply);
         res.op(22)?;
         res.op(18)?;
@@ -805,16 +815,14 @@ impl<'a> Trace<'a> {
         ensure(words <= 3, "oversize OPEN attrset")?;
         let attrs = (0..words).map(|_| res.word()).collect::<Result<Vec<_>>>()?;
         self.observe("open.attrset", format_args!("{attrs:?}"));
-        if create {
-            ensure(
-                matches!(attrs.as_slice(), [0, 2] | [0, 2, 0]),
-                "missing create mode acknowledgment",
-            )?;
-        } else {
-            ensure(
-                attrs.iter().all(|word| *word == 0),
-                "unexpected OPEN attrset",
-            )?;
+        let actual = attrs
+            .iter()
+            .rev()
+            .fold(0_u128, |mask, &word| (mask << 32) | u128::from(word));
+        if actual != expected {
+            return Err(format!(
+                "OPEN attrset expected {expected:#x}, got {actual:#x}"
+            ));
         }
         res.expect("no delegation", 0)?;
         let handle = self.handle(res, prior)?;

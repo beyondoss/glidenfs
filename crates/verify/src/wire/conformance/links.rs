@@ -281,15 +281,17 @@ impl Object {
         let modified = stamp(&mut x)?;
         ensure(x.quad()? == ino, "non-mountpoint mounted_on_fileid")?;
         let exclusive = optional::bitmap(&mut x)?;
+        let required = 1 << 4 | 1 << 33 | 1 << 36 | 1 << 37;
+        ensure(
+            exclusive & required == required && exclusive & (1 << 48 | 1 << 54) == 0,
+            "exclusive fixture attribute assumptions",
+        )?;
         ensure(
             exclusive & !supported == 0,
             "exclusive mask exceeds supported attributes",
         )?;
         if local {
-            ensure(
-                exclusive == (1 << 4 | 1 << 33 | 1 << 36 | 1 << 37),
-                "exclusive-create attributes",
-            )?;
+            ensure(exclusive == required, "exclusive-create attributes")?;
         }
         x.end()?;
         Ok(Self {

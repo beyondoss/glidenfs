@@ -135,7 +135,7 @@ impl Attributes {
         Self::parse(bits, x)
     }
 
-    fn parse(bits: u128, x: &mut Input<'_>) -> Result<Self> {
+    pub(super) fn parse(bits: u128, x: &mut Input<'_>) -> Result<Self> {
         let mut a = Input(x.opaque(4096)?);
         let mut result = Self {
             bits,

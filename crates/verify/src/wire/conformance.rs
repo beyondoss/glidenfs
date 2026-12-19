@@ -4,6 +4,7 @@ use super::*;
 mod attributes;
 mod declines;
 pub(crate) mod delegation;
+mod exclusive;
 mod layouts;
 mod links;
 pub(crate) mod lock_retirement;
@@ -21,11 +22,16 @@ pub(crate) enum Peer {
     GlideNfs,
 }
 
+pub(crate) enum Backing<'a> {
+    Local(&'a std::path::Path),
+    Guest(&'a mut dyn FnMut(&str) -> Result<()>),
+}
+
 pub(crate) fn conformance(
     mut clients: [(TcpStream, impl Write); 2],
     nonce: u64,
     peer: Peer,
-    backing: Option<&std::path::Path>,
+    backing: Backing<'_>,
     log: &mut impl Write,
 ) -> Result<Option<String>> {
     let [(stream, capture), (other, witness)] = &mut clients;
@@ -125,7 +131,7 @@ impl Trace<'_> {
         &mut self,
         peer: Peer,
         observer: &mut Trace<'_>,
-        backing: Option<&std::path::Path>,
+        witness: Backing<'_>,
         log: &mut impl Write,
     ) -> Result<Option<String>> {
         let (client, first, owner, flags) = self.identify_with_flags()?;
@@ -133,6 +139,10 @@ impl Trace<'_> {
         self.unsigned_protection(peer, &owner, log)?;
         let dir = self.confirm(client, first, 4096)?;
         let item = self.resolve(Some(&dir), "item")?;
+        let backing = match &witness {
+            Backing::Local(path) => Some(*path),
+            Backing::Guest(_) => None,
+        };
         self.time_updates(&item, backing, log)?;
         self.namespace(peer, &dir, &item, log)?;
         let conflicts = self.rename_conflicts(peer, &dir, &item, log)?;
@@ -172,18 +182,11 @@ impl Trace<'_> {
             "32 rapid overwrites, contents and GETATTR/READDIR change matched"
         )
         .map_err(|e| e.to_string())?;
-        for how in [2, 3] {
-            self.exclusive(&dir, client, &owner, how)?;
-            writeln!(
-                log,
-                "exclusive mode {how} retry outside original slot and changed verifier"
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        let exclusion = self.exclusive_creates(peer, &dir, client, &owner, witness, log)?;
         writeln!(log, "OPEN upgrade, OPEN_DOWNGRADE, TEST_STATEID and CLOSE")
             .map_err(|e| e.to_string())?;
         self.lost_rename(&dir, &item, rename::Tail::Plain, log)?;
-        let issues = [conflicts.as_deref(), finding, modes]
+        let issues = [conflicts.as_deref(), finding, modes, exclusion.as_deref()]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
@@ -361,58 +364,6 @@ impl Trace<'_> {
         }
         ensure(found && res.boolean()?, "incomplete fixture enumeration")?;
         res.end()
-    }
-
-    fn exclusive(&mut self, dir: &[u8], client: u64, owner: &str, how: u32) -> Result<()> {
-        let mut original: Option<Vec<u8>> = None;
-        let name = format!("exclusive{how}");
-        for retry in 0..3 {
-            let mut req = self.sequence(&format!("exclusive {how} attempt {retry}"), 4, true)?;
-            req.args.putfh(dir)?;
-            req.args.words(&[18, 0, 3, 0]);
-            req.args.quad(client);
-            req.args.opaque(owner.as_bytes())?;
-            req.args.words(&[1, how]);
-            req.args.quad(self.report.nonce ^ u64::from(retry == 2));
-            if how == 3 {
-                req.args.words(&[2, 0, 2, 4, 0o600]);
-            }
-            req.args.words(&[0]);
-            req.args.opaque(name.as_bytes())?;
-            req.args.words(&[10]);
-            if retry == 2 {
-                let reply = self.exchange(&mut req, false)?;
-                let mut res = Xdr(self.response(&reply, &req, 17, 3)?);
-                res.op(22)?;
-                res.expect("OPEN", 18)?;
-                res.expect("changed verifier", 17)?;
-                res.end()?;
-                break;
-            }
-            let reply = self.rpc(req)?;
-            let mut res = Xdr(&reply);
-            res.op(22)?;
-            res.op(18)?;
-            let state = res.fixed()?;
-            self.change(&mut res, retry == 0)?;
-            res.word()?;
-            let words = res.word()?;
-            ensure(words <= 4, "oversized creation attrset")?;
-            for _ in 0..words {
-                res.word()?;
-            }
-            res.expect("no delegation", 0)?;
-            let handle = self.handle(res, original.as_deref())?;
-            self.close(
-                &Open {
-                    state,
-                    handle: handle.clone(),
-                },
-                false,
-            )?;
-            original = Some(handle);
-        }
-        self.remove(dir, &name)
     }
 
     fn state_changes(&mut self, dir: &[u8], client: u64, owner: &str, item: &[u8]) -> Result<()> {

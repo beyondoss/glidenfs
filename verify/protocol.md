@@ -94,6 +94,51 @@ state through procfs and checks both inode numbers and the old path.
 The trace covers one controlled ordering. Other interleavings and changes
 of security policy remain unverified.
 
+## Exclusive creation
+
+Run `glidenfs-verify conformance "$CANDIDATE"` and the paired
+[`live_ext4_operations` test](README.md). The
+[wire checks](../crates/verify/src/wire/conformance/exclusive.rs)
+use nonpersistent sessions on ordinary exports. For EXCLUSIVE4_1,
+[RFC 8881 §18.16.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.3)
+requires INVAL for any attribute outside suppattr_exclcreat. Test
+both time setters and bits 127 and 128 mixed with a valid mode. Vary
+the opaque list length for the unassigned bits. GETFH must not execute,
+the name must remain absent and the directory change must hold on both
+attempts. A fifth zero word is valid padding. The
+[decoder](../crates/glidenfs/src/volume/attrs.rs) checks the whole
+mask before parsing values. A truncated mask still yields BADXDR.
+
+Check EXCLUSIVE4, mode alone and all four advertised EXCLUSIVE4_1
+attributes with sizes 0 and 37. Compare OPEN attrset with the requested
+attributes plus the fields used for the verifier per
+[§18.16.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.4).
+Linux reports access and modification times. GlideNFS uses a private
+extended attribute. Both choices are permitted. Inspect the created
+file through LOOKUP, GETATTR and an independent stat of the backing
+inode. Check both cached retransmission and a fresh sequence after
+CLOSE. A changed verifier must yield EXIST without modifying the file.
+
+After the retry, restore both timestamps in a separate compound, write
+and read a 4096-byte block and close the file. Linux now returns EXIST
+for the original verifier. Its timestamp fields were overwritten.
+GlideNFS must still recognize the verifier, report the original mask
+and return all 4096 bytes without reapplying the creation size.
+
+The tested Linux reference created files for bits 127 and 128 when the
+values contained only mode. It returned BADXDR with an extra value word.
+It acknowledged size 37 while creating an empty file, then set its size
+on the fresh retry. The [Linux 6.12 OPEN implementation](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4proc.c#L314-L349)
+sets verifier timestamps on creation and processes attributes again
+on an EXCLUSIVE4_1 match. Record the mask and size discrepancies as
+reference failures. Allow a Linux retry with explicit size to advance
+change only with a later metadata timestamp on the same inode.
+GlideNFS must preserve both and apply the initial size immediately.
+
+These checks use readable files on GlideNFS. They leave permission
+loss between attempts, interruption during publication and recovery
+on a persistent GlideFS volume open.
+
 ## Setting timestamps
 
 The [wire test](../crates/verify/src/wire/conformance/times.rs) checks
