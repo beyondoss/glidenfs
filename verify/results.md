@@ -1,5 +1,155 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## COMMIT pilot at 9fa1e44
+
+**Open.** [Reproduce the profile](duvet/README.md#recording-a-build).
+The [remaining work](protocol.md#commit-obligations) includes additional
+errors, dirty metadata and range crash cuts, write stability, verifier
+loss, concurrent batch coverage, automatic evidence and final review.
+The separate storage, client and fault trials below use the same
+release server. They are outside the automatic attachment.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `7fe9a3f8a56b57bab2cd3caf23696cf76b96d8d4b30c77d2ee791291b06826b9` |
+| Release server | `0a4c5174a08dad0777ab406f73cf4ff04e7065295be61420fe68a7c2c220f736` |
+| Release verifier | `d0d4b155df423fd068abc2be1cd2702dd1ecae9d4d175c5ebc94d6088d24ce5b` |
+| Release mount probe | `1cb14e50337a41650aac6223890d2f4e8d65ecd5e181d00d158373030759d4ba` |
+| Separate fault test executable | `d748cf094b9d7fe1c7e363d677427b429f32cd4e5fd9bcda6a351c8133b5c977` |
+
+The private `evidence-jryv0slc/results.json` digest is
+`288cd2bccf07f3f391e928f11c5ea261a780967793d8dcf17e0ece92476e32a6`.
+The automatic profile recorded 252 passes and 22 ignored tests.
+The extended upstream profile passed 114 of 114 selected cases on
+each peer. It did not run the other 152. Verus reported 25 verified
+and zero errors. The Stateright checks cover session replay and
+recovery, with no new COMMIT batch model in this run.
+
+The [COMMIT readback](duvet/README.md#recording-a-build) reproduced
+the same JSON from eight distinct streams. It checked 96 COMMIT
+request/reply pairs across four peer/profile combinations and rejected
+seven deliberate capture changes. Linux cleared the callback flag
+on all 24 duplicate responses. The worklist attached the two §18.3
+observations and the storage-error contract. In disposable copies,
+removing either peer's selected stream, a generated XDR module,
+the release verifier, the proof or the decoded results invalidated the
+attachment. Selecting the earlier `7654c8ae` server also failed.
+A fresh strict audit retained the build evidence and reported 1,203
+unpaired rows across the full inventory. The review of this checkpoint
+covered the wire checks, error mapping and storage observations.
+Full pilot acceptance remains outstanding.
+
+### Linux clients and delayed writeback
+
+Run [restart under a live lock](restart.md#loss-of-uncommitted-writes)
+with the release mount probe. The wire test observed a verifier change,
+retried with FILE_SYNC and checked the result after another restart.
+The mounted Linux client recovered both unstable 64 KiB writes during
+one fsync. This passed with the first COMMIT held across restart and
+with that request and the connection discarded. Restoring the synced
+bytes on the same inode models loss. The process kill alone would
+have left dirty pages in the host cache.
+
+Use the [delayed-writeback fixture](linux/README.md) with the release
+server and both ignored tests. The exact harness here was built with
+`cargo test --locked --features krb5i -p glidenfs-verify --bin glidenfs-verify`
+and each filter followed by `-- --ignored --nocapture --test-threads=1`.
+Both tests observed EIO through a separate file description and verified
+the old bytes remained on disk. Decode each `client.wire` with the
+pynfs bindings, comparing the WRITE handle and verifier with COMMIT.
+
+| Test and private run | File held open | CLOSE before COMMIT |
+| --- | --- | --- |
+| live_delayed_writeback · b3e0a69647d3bee5 | IO, IO | IO, IO |
+| linux_delayed_writeback · 5651110ace55920d | OK, OK with old verifier | OK, OK with old verifier |
+
+Each column shows two fresh sequence IDs. Every post-SEQUENCE COMMIT
+result repeated exactly. Linux cleared CB_PATH_DOWN on each replay.
+GlideNFS retained it. The same-connection duplicates deliberately
+exercise the replay cache. The mounted disconnect case separately
+checks retry behavior of a real client.
+The candidate also refused a fresh stable WRITE. Linux failed both
+variants. The second variant deliberately stresses abnormal client
+ordering. The first reproduces the false success without CLOSE.
+Under [§18.3.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.3),
+the stale verifier hides potential loss from the client. Keep this
+reference failure. These faults target an ext4 block in a guest,
+separately from the persistent GlideFS cuts.
+
+## COMMIT storage cuts
+
+For the [shared-volume tests](linux/persistent.md#shared-volume-recovery),
+use a private export of GlideFS `dd558d5c41f90a2dcee200fd4f741fa28abd2a20`.
+Build with Rust 1.92.0 and `cargo build --locked --offline --bin glidefs`
+and run `strip -o "$GLIDEFS" target/debug/glidefs` there.
+Local MinIO used the single-writer conditional DELETE adapter built with
+Go 1.26 from `verify/linux/conditional-delete.go`. These are adapted
+storage results on disposable volumes. Both storage VM cuts used
+`GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1`. The cache disk and
+MinIO survived. This does not exercise physical power loss.
+
+| Input | SHA-256 |
+| --- | --- |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| MinIO | `7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f` |
+| Adapter | `a3aca222acf721a6c61fb2ca38610e618e75543440fe2b192cd9a8813e719a84` |
+
+On `9fa1e44`, each peer received 16 unstable writes to disjoint offsets
+on the same 1 MiB file. Each writer requested a whole-file COMMIT.
+
+| Trigger | Linux nfsd | GlideNFS |
+| --- | --- | --- |
+| All replies, `9f54f19a4dc20830` | PASS, 16 completed ext4 syncs | PASS, one completed ext4 sync |
+| First reply, `bc066e367e40f193` | FAIL, 12 missing replies and unfinished sync calls | PASS, one completed ext4 sync |
+
+The first-reply cut requests storage death on the first acknowledgment.
+Another Linux reply was observed by the time the request went out.
+Linux had eight sync entries, four exits and no lost trace records.
+The other four calls were still outstanding when the trace stopped.
+The Linux capture decoder rejected a missing reply. The same failure
+occurred with the earlier paired build in `13c15c3affcb94cf`. Neither
+failure establishes that Linux lost acknowledged data. Keep both failed
+runs. The first-reply profile requires every writer and a complete trace.
+
+`python3 -B verify/commit_capture.py` on each complete peer directory
+reconstructed the 16 stripes and zero gaps. Both group captures gave
+`b116502c1236429582ca21b22b7a1d14bc33f4c222c594befd1e3bc73187d4d0`.
+The candidate first-reply capture gave
+`6ea67d27dbad2d51b3f83294024705fd83a6957d7d7e0a758b4d479e9c701adc`.
+Recovered data and control bytes matched the model even on the failed
+Linux run. In each of the four storage directories, `sha256sum -c hashes`
+passed. Using read-only `debugfs` on `replay.img`, compare `cat /d000/data`
+and `cat /d000/item` to the extracted files. The data file had one link,
+mode 0644, UID and GID 1000 and size 1048576. These were preexisting
+attributes. Dirty size and metadata across range cuts remain open.
+
+## COMMIT storage errors
+
+The shared error conversion can surface NOSPC or ROFS after fsync.
+[Neither is valid here](protocol.md#commit-error-review). In a private
+copy, replace the `file.sync_all()` argument to `finish_sync` with
+`file.sync_all().map_err(|_| io::Error::from_raw_os_error(28))`.
+Repeat with 30. Run the following for each variant.
+
+```sh
+cargo test --locked --features krb5i -p glidenfs --lib \
+  volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest -- --exact
+```
+
+Only the failed syscall result changes. The test's independent healthy
+export still syncs normally. On `1bac352` the first COMMIT returned
+28 or 30. Both variants passed with the COMMIT-local mapping. These
+are synthetic errors, not physical space exhaustion. The ordinary
+first-barrier test covers the conversion and fence directly. The
+private variants additionally checked the handler's use of the mapping.
+
+Returning the input code on a fenced export in a disposable copy
+failed the Verus contract and the evidence reader rejected the failed
+proof. The original passed with 25 verified functions including
+`commit::storage_error`. The audit rejected a missing inverse table
+entry. All 38 audit and evidence tests passed and `mise run check`
+passed 244 tests with 30 ignored.
+
 ## Build evidence
 
 [Reproduce the evidence profile](duvet/README.md#recording-a-build) on
@@ -43,33 +193,6 @@ diagnostic check. Disabling Python bytecode caching caused the driver
 to repeat an upstream syntax warning during the captured runs. Restoring
 the pinned runner's normal cache behavior passed the original comparison
 without changing the diagnostic rules.
-
-## COMMIT storage errors
-
-The shared error conversion can surface NOSPC or ROFS after fsync.
-[Neither is valid here](protocol.md#commit-error-review). In a private
-copy, replace the `file.sync_all()` argument to `finish_sync` with
-`file.sync_all().map_err(|_| io::Error::from_raw_os_error(28))`.
-Repeat with 30. Run the following for each variant.
-
-```sh
-cargo test --locked --features krb5i -p glidenfs --lib \
-  volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest -- --exact
-```
-
-Only the failed syscall result changes. The test's independent healthy
-export still syncs normally. On `1bac352` the first COMMIT returned
-28 or 30. Both variants passed with the COMMIT-local mapping. These
-are synthetic errors, not physical space exhaustion. The ordinary
-first-barrier test covers the conversion and fence directly. The
-private variants additionally checked the handler's use of the mapping.
-
-Returning the input code on a fenced export in a disposable copy
-failed the Verus contract and the evidence reader rejected the failed
-proof. The original passed with 25 verified functions including
-`commit::storage_error`. The audit rejected a missing inverse table
-entry. All 38 audit and evidence tests passed and `mise run check`
-passed 244 tests with 30 ignored.
 
 ## COMMIT source review
 
