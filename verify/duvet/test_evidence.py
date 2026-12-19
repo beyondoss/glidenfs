@@ -44,7 +44,8 @@ class Evidence(unittest.TestCase):
             f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1123092, 1123244, 1123314, 1124770)))
         data = {"profiles": {"conformance": "passed"}, "tests": {ev.LIVE + "operations": "PASS"}}
         budget = "glidenfs::properties commit::reply_budget"
-        required = [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget]
+        pending = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
+        required = [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget, pending]
         data["tests"].update(dict.fromkeys(required, "PASS"))
         files = {"server": "s", "verifier": "v"}
         with self.assertRaisesRegex(ValueError, "COMMIT"):

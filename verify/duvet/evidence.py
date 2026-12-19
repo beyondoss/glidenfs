@@ -20,7 +20,10 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
-REPLY_BUDGET = "glidenfs::properties commit::reply_budget"
+BUDGET_TESTS = (
+    "glidenfs::properties commit::reply_budget",
+    "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness",
+)
 WRITE_TESTS = (
     "glidenfs::properties commit::overlapping_writes_preserve_bytes",
     "glidenfs-verify::bin/glidenfs-verify wire::tests::write_reply_matches_rfc_table_20",
@@ -264,7 +267,7 @@ def collect(root, out, run, src, data):
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
     require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
-             REPLY_BUDGET, *WRITE_TESTS} <= expected and RECOVERY in tests
+             *BUDGET_TESTS, *WRITE_TESTS} <= expected and RECOVERY in tests
             and live == {LIVE + name for name in LIVE_CASES}
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -394,7 +397,8 @@ def commit_links(report, data, files):
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
     require(all(data["tests"].get(case) == "PASS" for case in WRITE_TESTS), "missing COMMIT WRITE tests")
-    require(data["tests"].get(REPLY_BUDGET) == "PASS", "missing COMMIT reply budget property")
+    require(all(data["tests"].get(case) == "PASS" for case in BUDGET_TESTS),
+            "missing COMMIT reply budget tests")
     result = data.get("commit", {})
     require(result and data["profiles"].get("conformance")
             and all(data["tests"].get(LIVE + case) == "PASS" for case in ("operations", "commit_access")),
@@ -613,9 +617,10 @@ def summary(root, out, report) -> tuple[bool, str]:
         "The wire evidence cannot count storage syncs.", "",
         *[f"- {name} · SEQUENCE flags on reconnect {flag}"
           for name, flag in sorted(data["commit"]["reconnect"].items())], "",
-        f"COMMIT reply sizes · {tests[REPLY_BUDGET]} for `commit::reply_budget`. "
+        "COMMIT reply sizes · both tests passed. "
         "The loopback property checks the success and error arms at the negotiated "
-        "limits and tests replay after changing the READ data. It cannot observe sync calls.", "",
+        "limits and tests replay after changing the READ data. The writeback test requires "
+        "a pending witness after rejection and none after exact fit. Neither counts sync calls.", "",
         "WRITE · Table 20, zero-length metadata and permit fallback tests passed. "
         "Observed committed levels in request order UNSTABLE, DATA_SYNC, FILE_SYNC. "
         "Each one-byte write was read back. These levels alone do not establish durability.", "",

@@ -6,6 +6,20 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT reply preflight after b72302a
+
+Run the [writeback check](methodology.md#commit-reply-limits) directly.
+
+```sh
+cargo test --locked -p glidenfs --features krb5i --lib volume::writeback::tests::short_commit_reply_keeps_the_pending_witness -- --exact
+```
+
+All six short and exact-fit pairs passed. Removing only the initial
+`budget.check(x, 8)` from `Files::commit` in a disposable copy left
+the target empty where the test required `Waiting(0)`. Checking the
+final encoded reply alone can miss this regression. The COMMIT evidence
+gate requires both this test and the Hegel property.
+
 ## Saved filehandles after abe29ce
 
 The [twelve cases](methodology.md#commit-with-a-saved-filehandle)

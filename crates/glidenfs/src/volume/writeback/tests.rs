@@ -45,6 +45,38 @@ fn commit(volume: &Volume, node: &Arc<Node>) -> Result<()> {
 }
 
 #[test]
+fn short_commit_reply_keeps_the_pending_witness() -> Result<()> {
+    fixture(|volume, node, _| {
+        let mut files = volume.compound(ClientId(2));
+        files.set(Handle::Real(node.clone()));
+        for overflow in [10066, 10067] {
+            // After opcode and status, reserve the verifier and the next
+            // operation's error. SETATTR includes an empty attrsset bitmap.
+            for (next, fit) in [(None, 8), (Some(10), 16), (Some(34), 20)] {
+                assert_eq!(write(volume, node, 0, b"unstable")?, 0);
+                let before = node.commit_target()?;
+                assert!(matches!(before, Target::Waiting(_)));
+                let mut args = Output::default();
+                args.words(&[0; 3]);
+                if let Some(op) = next {
+                    args.word(op);
+                }
+                let budget = |room| Budget::for_test(room, u32::from(next.is_some()), overflow);
+                let mut out = Output::default();
+                let short = files.operation(5, &mut Input(&args.0), &mut out, budget(fit - 4));
+                assert_eq!(node.commit_target()?, before);
+                assert_eq!(short, Err(Status(overflow)));
+                assert!(out.0.is_empty());
+                files.operation(5, &mut Input(&args.0), &mut out, budget(fit))?;
+                assert_eq!(out.0, volume.verifier);
+                assert_eq!(node.commit_target()?, Target::Empty);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn commit_on_pseudo_root_is_a_directory_error() -> Result<()> {
     fixture(|volume, _, _| {
         let mut files = volume.compound(ClientId(1));

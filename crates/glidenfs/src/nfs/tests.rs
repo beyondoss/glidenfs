@@ -8,6 +8,12 @@ use crate::{
 };
 use std::{fs, path::PathBuf};
 
+impl Budget {
+    pub(crate) fn for_test(room: usize, following: u32, overflow: u32) -> Self {
+        Self::new(room, following, overflow)
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     export: Export,

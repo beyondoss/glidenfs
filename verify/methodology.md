@@ -125,6 +125,14 @@ allows other choices, including rejection at SEQUENCE. The property
 samples inputs and shrinks failures. Reply bytes alone cannot establish
 whether a rejected COMMIT issued a sync.
 
+Pair that property with the [writeback test](../crates/glidenfs/src/volume/writeback/tests.rs).
+For each of the two errors and all three suffixes, start with a pending
+UNSTABLE write. Leave one word too little for success and require the
+same pending writeback generation, an empty payload and the expected
+error. Supply the exact space and require the verifier and no pending
+write. This calls the production operation directly. It observes the
+pending descriptor state without counting filesystem calls.
+
 ### COMMIT batch histories
 
 The [production decision](../crates/kernels/src/commit.rs) runs after
