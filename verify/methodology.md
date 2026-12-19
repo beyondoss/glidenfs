@@ -269,6 +269,25 @@ Report discrepancies even when both sides returned success. Separate
 connections establish only per-stream order. For persistence, compare
 recovered bytes and metadata after an independent storage cut.
 
+### COMMIT worklist observations
+
+Start from a corrected source offset. Split distinct obligations in the
+same paragraph, and keep the offsets of every paragraph that restates a
+rule. Record the client decision separately when a paragraph mixes roles.
+Use the independent reader to identify the operation that actually
+failed. For instance, a DELAY at SEQUENCE during a stalled whole-file
+sync supplies no observation of DELAY at COMMIT.
+
+Count same-connection pairs only after matching the original and retry
+results in each profile. Report first-position COMMIT separately because
+it has no slot. Read size, mode and ownership from the recovered directory
+listing. An unchanged mode can confirm the observed value but cannot show
+that an update persisted. Keep the remaining check visible in either case.
+
+The [worklist](duvet/README.md#commit-worklist) still needs explicit
+decisions on applicable proof scope, outstanding differences and review
+before it can close any row. The source-link count measures a separate task.
+
 ### Delayed writeback evidence
 
 Run the [two fixtures](linux/README.md#delayed-writeback) against the

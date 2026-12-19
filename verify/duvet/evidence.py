@@ -12,6 +12,7 @@ import tempfile
 import tomllib
 from xml.etree import ElementTree
 
+import commit_pilot
 from commit_range import retry_within_window
 from upstream import outcomes
 
@@ -44,6 +45,8 @@ WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success 
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
               "operations", "orders", "owners", "shares"}
+REQUIRED_TESTS = {REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
+                  ISOLATION, *BUDGET_TESTS, *WRITE_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -153,6 +156,24 @@ def junit(path, expected, observed=None):
             and set(rows.values()) == {"PASS"},
             "JUnit results do not match the selected tests")
     return rows
+
+
+def recheck_tests(run, data):
+    # Use the retained selection to reconstruct the JUnit roster. An ignored
+    # case executed separately has its own log outside this report.
+    listing = json.loads((run / "list.json").read_bytes())
+    suites = listing["rust-suites"]
+    binaries = {name: Path(spec["binary-path"]).name for name, spec in suites.items()}
+    require(binaries == data["harnesses"]
+            and {"list.json", "tests.xml", *binaries.values()} <= data["files"].keys()
+            and all(spec["status"] == "listed" for spec in suites.values()), "changed test binaries")
+    selected = {f"{name} {case}": not info["ignored"] for name, spec in suites.items()
+                for case, info in spec["testcases"].items()}
+    outcomes = junit(run / "tests.xml", {key for key, run_case in selected.items() if run_case})
+    require(len(selected) == listing["test-count"]
+            and all(data["tests"].get(key) == status for key, status in outcomes.items()),
+            "changed JUnit verdicts")
+    return outcomes
 
 
 def share_capture(directory, peer):
@@ -333,8 +354,7 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED, ISOLATION,
-             *BUDGET_TESTS, *WRITE_TESTS} <= expected and RECOVERY in tests
+    require(REQUIRED_TESTS <= expected and RECOVERY in tests
             and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
                     for name in WRITEBACK.values())
             and live == {LIVE + name for name in LIVE_CASES}
@@ -499,6 +519,7 @@ def commit_links(report, data, files):
         require(files.get(key) and files[key] == result["bindings"].get(key), "wrong COMMIT binding")
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
+        "first COMMIT roster", "first COMMIT arguments", "first COMMIT status",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
         "writer operation grant", "observer operation grant",
         "saved pair", "saved range", "saved verifier", "current GETFH",
@@ -644,7 +665,7 @@ def range_summary(root, run, data):
     if "range_trial" not in data:
         require(not record.exists() and not (run / "ranges.log").exists(),
                 "unattached range evidence")
-        return "Range recovery · unrecorded. Run the storage profile to check persistence."
+        return "Range recovery · unrecorded. Run the storage profile to check persistence.", None
     name = data["range_trial"]
     require(re.fullmatch(r"[a-f0-9]{16}", name) and record.is_file(), "missing range evidence")
     trial = root / "target/verification" / name
@@ -669,30 +690,42 @@ def range_summary(root, run, data):
             "SEQUENCE during a whole-file sync. The client validated each success less than "
             "three seconds after observing storage resume. Both peers recovered after the cut. "
             "Both recovered the 4096-byte interior range spanning two writes. "
-            "The cache disks survived.")
+            "The cache disks survived."), trials
 
 
 def summary(root, out, report) -> tuple[bool, str]:
+    try:
+        attached, info = build_summary(root, out, report)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+            ElementTree.ParseError) as error:
+        attached, info = False, f"**Build evidence unavailable** — {error}"
+    if not attached:
+        info += "\n\n" + commit_pilot.render()
+    return attached, info
+
+
+def build_summary(root, out, report):
     if not (out / "evidence.current").exists():
         return False, "No build evidence attached. Run `mise run verify:evidence`."
-    try:
-        data = current(root, out, os.environ.get("CANDIDATE"))
-        require(data["duvet"] == digest(report), "Duvet source mapping changed")
-        if data["state"] == "collected":
-            require(proofs((out / data["run"] / "proof.json").read_text()) == data["verus"],
-                    "changed proof summary")
-            restart_summary(root, out / data["run"], data)
-            writeback = writeback_summary(root, out / data["run"], data)
-            ranges = range_summary(root, out / data["run"], data)
-            require(commit_links(report, data, data["files"]) == data["commit_offsets"]
-                    and recheck(root, out / data["run"], "wire") == data["commit"],
-                    "changed COMMIT evidence")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        return False, f"**Build evidence unavailable** — {error}"
+    data = current(root, out, os.environ.get("CANDIDATE"))
+    require(data["duvet"] == digest(report), "Duvet source mapping changed")
     run = data["run"]
     details = f"[Per-test results and artifact hashes]({run}/results.json)"
     if data["state"] != "collected":
         return False, f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
+    directory = out / run
+    passed = recheck_tests(directory, data)
+    require(REQUIRED_TESTS <= passed.keys(), "missing named JUnit result")
+    require({"proof.json", "commit.json", "restart.json"} <= data["files"].keys()
+            and proofs((directory / "proof.json").read_text()) == data["verus"],
+            "missing reports or changed proof summary")
+    restart_summary(root, directory, data)
+    writeback = writeback_summary(root, directory, data)
+    ranges, trials = range_summary(root, directory, data)
+    require(commit_links(report, data, data["files"]) == data["commit_offsets"]
+            and recheck(root, directory, "wire") == data["commit"],
+            "changed COMMIT evidence")
+    pilot = commit_pilot.render(commit_pilot.observations(data, trials))
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}
@@ -718,9 +751,9 @@ def summary(root, out, report) -> tuple[bool, str]:
         *[f"| {offset} | {', '.join('matrix' if t == SHARE else 'wire' for t in row['tests'])} "
           f"| {', '.join(row['functions']) or 'Caller selection remains unproved'} |"
           for offset, row in data["shares"].items()], "",
-        "### COMMIT pilot · open", "", ranges, "", writeback, "",
+        pilot, "", "#### Evidence and limitations", "", ranges, "", writeback, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. 35 mutations and 34 pair omissions rejected.", "",
+        "two clients per peer. 38 mutations and 34 pair omissions rejected.", "",
         "Six ordered pairs of distinct handles exercised COMMIT before and after RESTOREFH. "
         "Directory targets returned ISDIR at COMMIT. File successes returned the WRITE "
         "verifier and the expected GETFH values. These replies cannot identify the inode synced.", "",
@@ -751,11 +784,6 @@ def summary(root, out, report) -> tuple[bool, str]:
         "Linux permitted the owner at 0400 and GlideNFS denied access. Replays retained the "
         "original responses. Fresh calls after restoration succeeded. The Rust driver "
         "orders the changes between streams.", "",
-        "| RFC 8881 byte | Checked on Linux and GlideNFS |", "|---|---|",
-        "| 1123092 | Exact offset and count widths, short argument rejection and current handle |",
-        "| 1123314 | Success carries a verifier, errors carry no payload and stop the compound |",
-        "| 1123244 | COMMIT success verifier encoding and equality with WRITE |",
-        "| 1124770 | GETFH returned the supplied handle after success and retry |", "",
         f"COMMIT access denial preserved the error cursor {tests[REVOKED]}. "
         f"Clean sync failure {tests[CLEAN_SYNC]}. Batch boundary tests {tests[SELECTION]}. "
         "Verus proved commit::select for every supplied target, counter and pending flag. "

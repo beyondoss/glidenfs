@@ -78,7 +78,8 @@ def recovered(entries, data, item, payload, interior=False):
         rf"/(\d+)/100644/1000/1000/item/31/\n/(\d+)/100644/1000/1000/data/{length}/\n+",
         entries)
     require(rows and len(set(rows.groups())) == 4, "recovered metadata")
-    return rows[4]
+    _, _, mode, uid, gid, _, size, _ = entries.splitlines()[3].split("/")
+    return rows[4], {"mode": mode, "uid": int(uid), "gid": int(gid), "size": int(size)}
 
 
 def disk(store, payload, interior):
@@ -96,9 +97,10 @@ def disk(store, payload, interior):
         require(sha256(raw).hexdigest() == hashes[name], f"image differs from {name}")
         return raw
 
-    inode = recovered(extract("entries", "ls -p /d000").decode(), extract("data", "cat /d000/data"),
-                      extract("item", "cat /d000/item"), payload, interior)
-    return inode, hashes
+    inode, attributes = recovered(extract("entries", "ls -p /d000").decode(),
+                                  extract("data", "cat /d000/data"),
+                                  extract("item", "cat /d000/item"), payload, interior)
+    return inode, attributes, hashes
 
 
 def reconnect(ports):
@@ -158,7 +160,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     payload, verifier, flags = wire(stream, candidate, nonce, count, original, interior)
     timing = blocked_timing(log[3], len(stream)) if held else {}
-    inode, hashes = disk(store, payload, interior)
+    inode, attributes, hashes = disk(store, payload, interior)
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
     expected = (f"committed={sha256(payload[37:37 + BLOCK]).hexdigest()}" if interior
@@ -184,7 +186,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
     return {"owner": nonce, "offset": START if interior else 0 if held else OFFSET, "count": count, "writeverf": verifier, "flags": flags,
             "validated_to_cut_request_ns": int(delay[1]), **timing, "store": store.name, "disk": hashes,
-            "inode": inode, "delays": len(stream) - 8 if held else 0, "ports": ports,
+            "inode": inode, "data_attributes": attributes, "delays": len(stream) - 8 if held else 0, "ports": ports,
             "captures": {name: digest(directory / name) for name in files}}
 
 

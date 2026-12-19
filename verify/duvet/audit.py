@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 from xml.etree import ElementTree
 
+import commit_pilot
 import evidence
 
 HERE = Path(__file__).resolve().parent
@@ -148,6 +149,8 @@ def commit_errors(xml, xdr):
     require(sorted(allowed) == sorted(inverse) and len(set(allowed)) == 19,
             "COMMIT error tables disagree")
     codes = dict(re.findall(r"\b(NFS4ERR_\w+)\s*=\s*(\d+)", xdr))
+    require(set(commit_pilot.ERRORS) == {(name, int(codes[name])) for name in allowed},
+            "COMMIT error dispositions differ from RFC tables")
     numbers = sorted(int(codes[name]) for name in allowed)
     require(len(set(numbers)) == len(allowed), "duplicate COMMIT error code")
     return str(numbers) + "\n"
@@ -258,6 +261,9 @@ def worklist(run, sections, texts, rows, missing):
         detail = f" {links}" if links else ""
         by_section[name, section].append((offset, f"{action}.{detail} {level}", " ".join(words)))
 
+    commit_pilot.check_sources([offset for (name, section), items in by_section.items()
+                                if name == "rfc8881.txt" and section.startswith("section-18.3.")
+                                for offset, _, _ in items])
     unmatched = (run / "unmatched.tsv").read_text().splitlines()
     for row in unmatched:
         name, line, pos, word = row.split("\t")

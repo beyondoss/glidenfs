@@ -1,0 +1,111 @@
+"""COMMIT dispositions and observation controls."""
+from pathlib import Path
+import json
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import evidence as ev
+import commit_pilot as pilot
+
+
+class Pilot(unittest.TestCase):
+    def test_dispositions(self):
+        offsets = [1123092, 1123244, 1123314, 1123474, 1123785, 1124102, 1124770,
+                   1124853, 1125539, 1125762, 1126457, 1127384, 1127898, 1128863]
+        pilot.check_sources(offsets)
+        for changed in [offsets[1:], offsets + offsets[-1:], offsets + [1123000]]:
+            with self.assertRaisesRegex(ValueError, "COMMIT dispositions"):
+                pilot.check_sources(changed)
+        # Still covers every paragraph, but loses a distinct obligation.
+        with patch.dict(pilot.SERVER):
+            del pilot.SERVER["clean"]
+            with self.assertRaisesRegex(ValueError, "COMMIT dispositions"):
+                pilot.check_sources(offsets)
+
+    def test_unattached(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = root / "report.json"
+            report.write_text("{}")
+            results = [ev.summary(root, root, report)]
+            (root / "evidence.current").write_text("evidence-missing 0")
+            results.append(ev.summary(root, root, report))
+            for state in ("failed", "collected"):
+                data = {"duvet": ev.digest(report), "run": "missing", "state": state}
+                with patch.object(ev, "current", return_value=data):
+                    results.append(ev.summary(root, root, report))
+            for attached, info in results:
+                self.assertFalse(attached)
+                self.assertIn("COMMIT pilot · open", info)
+                self.assertEqual(info.count("1124853"), 4)
+                self.assertEqual(info.count("| NFS4ERR_"), 19)
+                self.assertIn("Neighboring export", info)
+                self.assertNotIn("writeback.json", info)
+                self.assertNotIn("commit.json", info)
+
+    def test_wire_counts_require_original_and_retry(self):
+        statuses = [0] * 42 + [21] * 12 + [10020] * 2 + [10029] * 2 + [10036] * 6 + [10083] * 4
+        access = [13] * 14 + [0] * 10
+        self.assertEqual(pilot.counts(statuses, False, True)[21], 6)
+        self.assertEqual(pilot.counts(access, True, True)[13], 7)
+        for bad in [statuses[:-1], statuses[:-2], [False] * 42 + statuses[42:],
+                    [21] + statuses[1:42] + [0] + statuses[43:], [0] * 68]:
+            with self.assertRaisesRegex(ValueError, "COMMIT status"):
+                pilot.counts(bad, False, True)
+        with self.assertRaisesRegex(ValueError, "COMMIT status"):
+            pilot.counts(access, True, False)
+
+
+    def test_four_first_position_replies(self):
+        report = {"statuses": {}, "first": {}}
+        for peer, denied in (("linux", 2), ("candidate", 7)):
+            report["statuses"]["live_ext4_commit_access-capture/" + peer] = (
+                [13, 13] * denied + [0, 0] * (12 - denied))
+            for profile in ("conformance", "live_ext4_operations-capture"):
+                key = f"{profile}/{peer}"
+                report["statuses"][key] = (
+                    [0] * 42 + [21] * 12 + [10020] * 2 + [10029] * 2 + [10036] * 6 + [10083] * 4)
+                report["first"][key] = 10071
+        report["checks"] = dict.fromkeys(report["statuses"])
+        self.assertIn(10071, pilot.wire_observations(report))
+        for key in report["first"]:
+            with patch.dict(report["first"], {key: 10020}), self.assertRaisesRegex(ValueError, "first COMMIT"):
+                pilot.wire_observations(report)
+
+    def test_range_attributes_are_per_cut(self):
+        self.assertEqual(pilot.recovery_observations(None), {})
+        cases = {"InteriorCommit": (524325, 4096), "RangeCommit": (1048613, 4096),
+                 "EofCommit": (1048613, 0), "BlockedCommit": (0, 0)}
+        trials = {peer + "-" + cut: dict(offset=start, count=n, data_attributes=dict(
+            mode="100644", uid=1000, gid=1000, size=1048576 if cut == "InteriorCommit" else 1052709))
+            for peer in ("linux", "candidate") for cut, (start, n) in cases.items()}
+        facts = pilot.recovery_observations(trials)
+        self.assertIn("metadata", facts)
+        self.assertNotIn("clean", facts)
+        for trial in trials.values():
+            for key in trial["data_attributes"].copy():
+                with patch.dict(trial["data_attributes"], {key: 0}), self.assertRaises(ValueError):
+                    pilot.recovery_observations(trials)
+
+    def test_recheck_junit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            suite = {"binary-path": "/tmp/real", "status": "listed",
+                     "testcases": {"a": {"ignored": False}, "b": {"ignored": True}}}
+            (root / "list.json").write_text(json.dumps({"rust-suites": {"s": suite}, "test-count": 2}))
+            xml = ('<testsuites tests="1" failures="0" errors="0"><testsuite name="s">'
+                   '<testcase classname="s" name="a"/></testsuite></testsuites>')
+            path = root / "tests.xml"
+            path.write_text(xml)
+            data = dict(files=dict.fromkeys(["list.json", "tests.xml", "real"]),
+                        tests={"s a": "PASS", "s b": "IGNORED"}, harnesses={"s": "real"})
+            ev.recheck_tests(root, data)
+            for status in ("IGNORED", "TIMEOUT", "FAILED"):
+                with patch.dict(data["tests"], {"s a": status}), self.assertRaises(ValueError):
+                    ev.recheck_tests(root, data)
+            with patch.dict(data["harnesses"], s="other"), self.assertRaises(ValueError):
+                ev.recheck_tests(root, data)
+            path.write_text(xml.replace('name="a"', 'name="b"'))
+            with self.assertRaises(ValueError):
+                ev.recheck_tests(root, data)

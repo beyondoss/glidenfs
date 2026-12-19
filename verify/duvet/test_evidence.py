@@ -118,7 +118,8 @@ class Evidence(unittest.TestCase):
             ev.commit_links(report, data, files)
         result["controls"] += ["saved pair", "saved range", "saved verifier", "current GETFH",
                                "saved GETFH", "restored GETFH", "saved directory"]
-        result["controls"] += ["writer operation grant", "observer operation grant"]
+        result["controls"] += ["writer operation grant", "observer operation grant",
+                               "first COMMIT roster", "first COMMIT arguments", "first COMMIT status"]
         with self.assertRaisesRegex(ValueError, "COMMIT observations"):
             ev.commit_links(report, data, files)
         for name in result["levels"]:
@@ -300,7 +301,7 @@ class Evidence(unittest.TestCase):
                     with self.subTest(peer=peer, key=key, value=value), patch.dict(row, {key: value}):
                         with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                             ev.range_summary(self.root, self.run, {"range_trial": name})
-            self.assertIn("whole-file", ev.range_summary(self.root, self.run, {"range_trial": name}))
+            self.assertIn("whole-file", ev.range_summary(self.root, self.run, {"range_trial": name})[0])
             with patch.dict(old, controls=old["controls"][:-1] + ["unrelated"]):
                 with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                     ev.range_summary(self.root, self.run, {"range_trial": name})
@@ -309,7 +310,7 @@ class Evidence(unittest.TestCase):
                 ev.range_summary(self.root, self.run, {"range_trial": name})
 
     def test_range_storage_requires_complete_live_record(self):
-        self.assertIn("unrecorded", ev.range_summary(self.root, self.run, {}))
+        self.assertIn("unrecorded", ev.range_summary(self.root, self.run, {})[0])
         data = {"range_trial": "0123456789abcdef"}
         with self.assertRaisesRegex(ValueError, "range evidence"):
             ev.range_summary(self.root, self.run, data)

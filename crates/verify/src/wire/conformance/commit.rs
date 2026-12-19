@@ -328,6 +328,25 @@ impl Trace<'_> {
         )
         .map_err(|e| e.to_string())
     }
+
+    // RFC 8881 §18.46.3. A first-position COMMIT must fail before
+    // checking the missing filehandle, even on a session's connection.
+    pub(super) fn sessionless_commit(&mut self, log: &mut impl Write) -> Result<()> {
+        let mut req = Request::new("COMMIT without SEQUENCE", 2)?;
+        req.args.words(&[5]);
+        req.args.quad(37);
+        req.args.words(&[601, 10]);
+        let reply = self.exchange(&mut req, false)?;
+        let mut res = Xdr(self.response(&reply, &req, 10071, 1)?);
+        res.expect("COMMIT", 5)?;
+        res.expect("OP_NOT_IN_SESSION", 10071)?;
+        res.end()?;
+        writeln!(
+            log,
+            "COMMIT first returned OP_NOT_IN_SESSION (10071), no GETFH"
+        )
+        .map_err(|e| e.to_string())
+    }
 }
 
 #[test]

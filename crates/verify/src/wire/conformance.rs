@@ -71,6 +71,9 @@ pub(crate) fn conformance(
     small
         .overflow_rename(log)
         .map_err(|e| format!("overflow {}: {e}", small.step))?;
+    small
+        .sessionless_commit(log)
+        .map_err(|e| format!("{}: {e}", small.step))?;
     Ok(finding)
 }
 

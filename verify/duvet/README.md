@@ -50,6 +50,23 @@ only after checking the report and source links. Strict mode still
 writes the worklist when its only failure is open rows. An explicit
 audit also saves the full run described below.
 
+### COMMIT worklist
+
+The [pilot table](commit_pilot.py) groups the 14 source blocks by
+behavior. The audit checks their corrected offsets, the number of
+dispositions at each one, and the names and codes of all 19 errors
+against the RFC tables and XDR. Read each remaining check alongside
+the observation. A linked outcome applies only to the case it names.
+Client duties have their own rows. They do not create server citations.
+
+An audit without a valid build lists the same obligations with no
+observations. Each attachment rechecks the retained Nextest selection,
+JUnit results, executables, proofs and independent decodes. Omitting
+the optional storage profile leaves the recovery observations empty.
+A broken recorded storage profile invalidates the attachment. The
+[method](../methodology.md#commit-worklist-observations) distinguishes
+these cases. Automatic closure is still open.
+
 ## Recording a build
 
 Run on a trusted Linux host with the [KVM fixtures](../linux/README.md),
@@ -112,7 +129,7 @@ always refers to the retained server in that run.
 | Stateright | The [replay model](../replay.md), two-restart recovery and [COMMIT batch model](../methodology.md#commit-batch-histories) check bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
-| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 34 calls and 34 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. Re-decode on each audit. Require 35 individual mutations and 34 pair omissions to fail for the expected reason. |
+| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 34 calls and 34 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. One first-position COMMIT per peer and profile checks OP_NOT_IN_SESSION. Re-decode on each audit. Require 38 individual controls and 34 pair omissions to fail for the expected reason. |
 | [Reconnect](../methodology.md#commit-after-disconnect) | Check one separate COMMIT and its subsequent RENAME marker per peer in each profile, with independent observation before the retry. Only the driver sees the original send and socket close. |
 | [WRITE stability](../protocol.md#write-inputs-to-commit) | Regenerate Table 20 and check nine possible pairs. Decode empty and one-byte writes for all three levels in both paired profiles. |
 | Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |

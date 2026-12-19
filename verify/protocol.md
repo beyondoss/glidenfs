@@ -9,15 +9,14 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Turn the [COMMIT dispositions](#commit-obligations) into
-per-behavior entries in the generated worklist. Start with byte 1124853.
-Show the [observed delayed error](results.md#commit-delayed-writeback-at-706fc8b)
-separately from clean success, dirty data and metadata recovery. Require
-the specific rechecked evidence for each behavior. Keep the Linux
-failure visible and track neighboring-export isolation separately.
-Missing, stale or skipped evidence must leave the corresponding entry
-open. Check the [prior timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
-and unresolved comparison differences before any closure decision.
+**Resume here.** Run the [COMMIT worklist](duvet/README.md#commit-worklist)
+with all eight recovery cuts. Confirm that each profile contains the
+first-position COMMIT and that the reader retains all 19 error conditions.
+Check that an absent or stale recording removes observations while leaving
+the dispositions visible. Preserve the failed Linux writeback result,
+the [prior timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
+and other open discrepancies. Recheck the incomplete standalone probe
+`ffe7d5f8b9b83ab4` at the earlier file timestamp step.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
@@ -886,13 +885,15 @@ leaves COMMIT unexecuted.
 | BADXDR (10036) | COMMIT ends after 0, 4 or 8 argument bytes. Both peers return the operation error. A pre-parser may reject the RPC (§15.1.1.1). |
 | ACCESS (13) | [COMMIT after PUTFH](#commit-permissions) on clean and previously written files. Check reconnect across revocation and distinct principals. |
 | IO (5) | [Delayed writeback](results.md#commit-delayed-writeback-at-706fc8b) returned IO on GlideNFS through retries and a fresh call. A second export in the same server completed WRITE, COMMIT and READ. Linux returned success with the original verifier after loss. |
+| OP_NOT_IN_SESSION (10071) | The [last writer call](../crates/verify/src/wire/conformance/commit.rs) starts with COMMIT (37, 601) before GETFH. Require this error before any handle check (§18.46.3). |
 
-The [wire decoder](duvet/commit_wire.py) checks the first six results.
+The [wire decoder](duvet/commit_wire.py) checks the first six results and
+the first-position COMMIT. The [writeback reader](duvet/commit_writeback.py)
+checks the delayed IO case.
 The following cases remain open or depend on negotiated features.
 
 | Other permitted error | Failing operation and remaining check |
 | --- | --- |
-| OP_NOT_IN_SESSION (10071) | Put COMMIT first. Require this error at COMMIT before any handle check (§18.46.3). |
 | RETRY_UNCACHED_REP (10068) | Send SEQUENCE (cachethis false), COMMIT. Disconnect before reading NOFILEHANDLE and retry. If uncached, check operation two (COMMIT here, PUTFH in the usual case). Servers may cache anyway (§2.10.6.1.3). |
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks request size at SEQUENCE. Verify the slot stays unchanged. A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |

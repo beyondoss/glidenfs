@@ -305,6 +305,7 @@ def check_access(directory, reader, writer, candidate):
         index += 1
     require(len(set(inodes.values())) == 2 and guest[1:] == markers, "guest ownership")
     index, seq, verifier = 5, 4, None
+    outcomes = []
     owner_status = 13 if candidate else 0
     rows = []
 
@@ -322,6 +323,7 @@ def check_access(directory, reader, writer, candidate):
             for repeat in (False, True):
                 args, res = next_call([5, 10], status, repeat)
                 arg, reply = args[2].opcommit, res[2].opcommit
+                outcomes.append(reply.status)
                 require(args[1].opputfh.object == target and arg.offset == arg.count == 0
                         and reply.status == status, "access COMMIT")
                 if not status:
@@ -353,7 +355,7 @@ def check_access(directory, reader, writer, candidate):
         require(args[1].opputfh.object == data and stateid(args[2].opclose.open_stateid) == state, "access CLOSE")
         rows.append(f"COMMIT {case} restricted={restricted} restored=0")
     require(manifest[1:] == rows, "access manifest")
-    return flags
+    return flags, outcomes
 
 
 def write_attrs(pair, sid, seq, candidate, file):
@@ -463,7 +465,7 @@ def saved_commits(call, file, item, directory, verifier):
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
-    clients, sessions, flags = set(), set(), []
+    clients, sessions, flags, outcomes = set(), set(), [], []
     verifier = None
     for writer, stream in zip((True, False), streams, strict=True):
         typed, script, start = window(stream, writer)
@@ -486,6 +488,8 @@ def check(streams, candidate):
             nonlocal seq
             pair = next(pending)
             args, res = checked(pair, ops, sid, seq, candidate, flags, status, retry, short, file)
+            if 5 in ops:
+                outcomes.append(res[ops.index(5)].opcommit.status)
             if retry or 5 not in ops:
                 seq += 1
             return args, res, pair
@@ -562,7 +566,7 @@ def check(streams, candidate):
             saved_commits(call, file, item, directory, verifier)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
-    return flags, levels
+    return flags, levels, outcomes
 
 
 def controls(streams):
@@ -817,11 +821,46 @@ def reconnect_controls(stream, manifest):
             raise ValueError(f"accepted mutation: {reason}")
 
 
+def first_commit(stream):
+    # This call is deliberately outside a slot. Do not count it as a
+    # SEQUENCE failure or pair it with an unrelated session retry.
+    require(len(stream) >= 2 and [i for i, (q, _) in enumerate(stream) if q[80:84] == words(5)]
+            == [len(stream) - 1], "first COMMIT roster")
+    previous, result = decode(stream[-2])
+    request, reply = stream[-1]
+    require([arg.argop for arg in previous] == [53, 22, 32, 29] and result.status == 0
+            and int.from_bytes(request[:4], "big") == int.from_bytes(stream[-2][0][:4], "big") + 1
+            and request[32:60] == words(0, 5) + b"bench\0\0\0" + words(1000, 1000, 0),
+            "first COMMIT transport")
+    args, result = decode((request, reply))
+    require([arg.argop for arg in args] == [5, 10] and args[0].opcommit.offset == 37
+            and args[0].opcommit.count == 601, "first COMMIT arguments")
+    require([op.resop for op in result.resarray] == [5]
+            and result.status == result.resarray[0].opcommit.status == 10071,
+            "first COMMIT status")
+    return result.status
+
+
+def first_controls(stream):
+    request, reply = stream[-1]
+    for reason, bad in (
+            ("first COMMIT roster", stream[:-1]),
+            ("first COMMIT arguments", stream[:-1] + [(request[:-8] + words(0, 10), reply)]),
+            ("first COMMIT status", stream[:-1] + [(request, reply[:24] + words(10020, 0, 1, 5, 10020))])):
+        try:
+            first_commit(bad)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+            yield reason
+        else:
+            raise ValueError(f"accepted mutation: {reason}")
+
+
 def main(run):
     sys.path.insert(0, str(run))
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
-    captures, checks, levels, reconnects = {}, {}, {}, {}
+    captures, checks, levels, reconnects, statuses, first = {}, {}, {}, {}, {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -831,13 +870,15 @@ def main(run):
                 raw = (run / path).read_bytes()
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
-            checks[directory], levels[directory] = check(streams, peer == "candidate")
+            checks[directory], levels[directory], statuses[directory] = check(streams, peer == "candidate")
             path = f"{directory}/manifest"
             raw = (run / path).read_bytes()
             captures[path] = sha256(raw).hexdigest()
+            first[directory] = first_commit(streams[0])
             reconnects[directory] = reconnect(streams[0], raw.decode(), peer == "candidate")
             if directory == "conformance/candidate":
                 rejected = list(controls(streams))
+                rejected.extend(first_controls(streams[0]))
                 rejected.extend(reconnect_controls(streams[0], raw.decode()))
     for peer in ("linux", "candidate"):
         directory = f"live_ext4_commit_access-capture/{peer}"
@@ -846,14 +887,14 @@ def main(run):
             captures[path] = sha256((run / path).read_bytes()).hexdigest()
         reader, writer = [list(pairs((run / directory / name).read_bytes()))
                           for name in ("reader.wire", "writer.wire")]
-        checks[directory] = check_access(run / directory, reader, writer, peer == "candidate")
+        checks[directory], statuses[directory] = check_access(run / directory, reader, writer, peer == "candidate")
         if peer == "candidate":
             rejected.extend(access_controls(run / directory, reader, writer))
     print(json.dumps({"server": sha256((run / "server").read_bytes()).hexdigest(),
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
-                      "checks": checks, "controls": rejected, "levels": levels,
-                      "reconnect": reconnects}, sort_keys=True))
+                      "checks": checks, "statuses": statuses, "controls": rejected, "levels": levels,
+                      "reconnect": reconnects, "first": first}, sort_keys=True))
 
 
 if __name__ == "__main__":
