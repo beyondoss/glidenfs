@@ -21,6 +21,35 @@ class Evidence(unittest.TestCase):
         (self.run / "proof.json").write_bytes(b"results")
         (self.root / "Cargo.lock").write_text("locked")
 
+    def test_writeback_failure_requires_exact_linux_result(self):
+        name = "linux_delayed_writeback"
+        test = "fixture::writeback::" + name
+        stdout = (f"\nrunning 1 test\ntest {test} ... FAILED\n\nfailures:\n\nfailures:\n    {test}\n\n"
+                  "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; "
+                  "120 filtered out; finished in 6.31s\n\n")
+        rows = ("linux-close-false Ok([SameVerifier, SameVerifier])\n"
+                "linux-close-true Ok([SameVerifier, SameVerifier])\n")
+        stderr = ("Private artifacts: /src/target/verification/0123456789abcdef\n" + rows
+                  + 'Error: "delayed writeback proof failed, see manifest"\n')
+        base = self.run / (name + "-capture")
+        base.mkdir()
+        (base / "manifest").write_text("nonce=4\n" + rows)
+
+        def check(out=stdout, err=stderr, code=101, verdict="FAILED"):
+            (self.run / name).write_text(out)
+            (self.run / (name + ".stderr")).write_text(err)
+            return ev.writeback_log(self.run, name, code, verdict)
+
+        self.assertEqual(check(), Path("/src/target/verification/0123456789abcdef"))
+        for change in (dict(code=0), dict(code=1), dict(verdict="PASS"),
+                       dict(out=stdout.replace(test, "another")),
+                       dict(out=stdout.replace("0 ignored", "1 ignored")),
+                       dict(err=stderr.replace("SameVerifier", "Error(5)", 1)),
+                       dict(err=stderr.replace("proof failed", "aborted")),
+                       dict(err=stderr + "thread panicked\n")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(**change)
+
     def test_share_proof_boundary(self):
         offsets = [461890, 461986, 462152, 462248]
         links = self.run / "links.tsv"

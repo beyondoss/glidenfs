@@ -269,6 +269,24 @@ Report discrepancies even when both sides returned success. Separate
 connections establish only per-stream order. For persistence, compare
 recovered bytes and metadata after an independent storage cut.
 
+### Delayed writeback evidence
+
+Run the [two fixtures](linux/README.md#delayed-writeback) against the
+same kernel. Bind each guest's serial log to its wire nonce, CLOSE choice
+and distinct boot ID. The [wire reader](duvet/commit_writeback.py) checks
+the original issue order, splits the two sessions and uses the same OPEN
+and SEQUENCE checks as the recovery reader. The [guest reader](duvet/writeback_guest.py)
+checks the error mapping, fsync witness, direct reads and the neighboring
+export's process, listeners and payload. The streams establish order
+within each recording. The fixture coordinates their relative timing.
+
+Compare the decoded outcomes to the manifest, named test, process exit
+and diagnostics. Preserve Linux's failure only when all four original
+COMMITs and retries succeed with the original verifier despite observed
+loss. Reject a mixed result for review. Never count a failed test as a
+pass. A successful guest test covers these ext4 cases only. It leaves
+GlideFS writeback failures and whole-host loss open.
+
 ## Worked example — OPEN share reservations
 
 [§9.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.7) compares

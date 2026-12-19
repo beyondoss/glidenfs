@@ -189,6 +189,66 @@ def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=N
     return args, res
 
 
+def sequenced(pair, ops, sid, seq, candidate, flags, status=0, retry=None):
+    args, res = checked(pair, [53, *ops], sid, seq, candidate, flags, status, retry)
+    a, r = args[0].opsequence, res[0].opsequence.sr_resok4
+    require(a.sa_highest_slotid == r.sr_highest_slotid == r.sr_target_highest_slotid == 0
+            and a.sa_cachethis == (25 not in ops), "slot limits or cachethis")
+    return args, res
+
+
+def open_file(stream, candidate, nonce):
+    require(len(stream) >= 6, "RPC roster")
+    for xid, (request, reply) in enumerate(stream, 1):
+        require(request[:4] == reply[:4] == words(xid) and request[32:60] ==
+                words(0, 5) + b"bench\0\0\0" + words(1000, 1000, 0), "RPC identity")
+
+    args, res = decode(stream[0])
+    require([a.argop for a in args] == [r.resop for r in res.resarray] == [42]
+            and res.status == res.resarray[0].opexchange_id.eir_status == 0, "EXCHANGE_ID")
+    offer, client = args[0].opexchange_id, res.resarray[0].opexchange_id.eir_resok4
+    owner = f"bench-{nonce}-0".encode()
+    require(offer.eia_clientowner.co_ownerid == owner
+            and offer.eia_clientowner.co_verifier == nonce.to_bytes(8, "big")
+            and offer.eia_flags == offer.eia_state_protect.spa_how == 0, "EXCHANGE_ID")
+    require(client.eir_flags & 0x70000 == (0x10000 if candidate else 0x20000)
+            and client.eir_state_protect.spr_how == 0, "server role")
+    args, res = decode(stream[1])
+    require([a.argop for a in args] == [r.resop for r in res.resarray] == [43]
+            and res.status == res.resarray[0].opcreate_session.csr_status == 0, "CREATE_SESSION")
+    req, grant = args[0].opcreate_session, res.resarray[0].opcreate_session.csr_resok4
+    fore = grant.csr_fore_chan_attrs
+    require(req.csa_clientid == client.eir_clientid
+            and req.csa_sequence == client.eir_sequenceid == grant.csr_sequence
+            and req.csa_flags == grant.csr_flags == 0
+            and req.csa_fore_chan_attrs.ca_maxrequests == fore.ca_maxrequests == 1
+            and 4 <= fore.ca_maxoperations <= req.csa_fore_chan_attrs.ca_maxoperations == 16,
+            "CREATE_SESSION")
+    sid = grant.csr_sessionid
+
+    def call(seq, *ops):
+        return sequenced(stream[seq+1], ops, sid, seq, candidate, [])
+
+    args, _ = call(1, 58)
+    require(not args[1].opreclaim_complete.rca_one_fs, "RECLAIM_COMPLETE")
+    args, res = call(2, 24, 15, 10)
+    volume = res[3].opgetfh.resok4.object
+    require(args[2].oplookup.objname == b"v000", "volume")
+    args, res = call(3, 22, 15, 10)
+    directory = res[3].opgetfh.resok4.object
+    require(args[1].opputfh.object == volume and args[2].oplookup.objname == b"d000", "directory")
+    args, res = call(4, 22, 18, 10)
+    op, opened = args[2].opopen, res[2].opopen.resok4
+    handle = res[3].opgetfh.resok4.object
+    require(args[1].opputfh.object == directory and op.owner.clientid == client.eir_clientid
+            and op.owner.owner == owner and op.share_access == 3 and op.share_deny == 0
+            and op.seqid == op.openhow.opentype == op.claim.claim == 0 and op.claim.file == b"data"
+            and opened.stateid.seqid == 1 and opened.stateid.other not in (bytes(12), b"\xff"*12)
+            and not (opened.rflags & 2)
+            and all((volume, directory, handle)) and len({volume, directory, handle}) == 3, "OPEN")
+    return sid, handle, stateid(opened.stateid)
+
+
 def check_access(directory, reader, writer, candidate):
     """Match the two RPC histories and the guest's ten inode observations."""
     from xdrdef.nfs4_pack import NFS4Unpacker

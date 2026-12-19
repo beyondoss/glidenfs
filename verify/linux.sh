@@ -124,6 +124,8 @@ if [[ $fault == 1 ]]; then
     done
     install -m644 "$(dirname "$0")/linux/fault" "$root/fault"
     sha256sum "$root/fault" >&2
+    [[ ${GLIDENFS_FAULT_TRIAL:-} =~ ^[0-9]+-(true|false)$ ]] || exit 2
+    echo "$GLIDENFS_FAULT_TRIAL" >"$root/fault-trial"
 fi
 build_image "${modules[@]}"
 for disk in root volume; do

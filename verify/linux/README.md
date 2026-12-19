@@ -81,13 +81,16 @@ of four bytes at offset 4096 to the fenced export. GETFH follows each
 tested COMMIT and the refused WRITE. Errors must terminate the compound.
 
 The guest records both listening sockets, PID, process start and device
-and inode identities before and after this sequence. Its healthy file
+and inode identities immediately before the first COMMIT and after the
+refused stable WRITE. The first observation follows mapping restoration. Its healthy file
 readback covers the first 4096 bytes. The faulted file and its underlying
 device must match across the first 8192 bytes at all four observations.
 The error mapping covers only the first 4096 bytes. Linux runs the
 single-export comparison without a neighbor or the extra fenced WRITE.
 
-Each guest's `client.wire` preserves issue order across connections.
+The fixture supplies `GLIDENFS_FAULT_TRIAL` with the wire nonce and CLOSE
+choice. Each guest echoes this value and its boot ID before arming the
+fault. Each guest's `client.wire` preserves issue order across connections.
 Each connection numbers its own XIDs starting at one. Use the manifest
 nonce for the open case, flip its low bit for the CLOSE case and invert
 all 64 bits for the healthy session. Keep each guest's `stdout`,

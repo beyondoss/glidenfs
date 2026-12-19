@@ -10,7 +10,8 @@ rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** Attach the [delayed writeback pair](linux/README.md#delayed-writeback)
-to a fresh build. Decode both sessions independently. Require a specific
+to a fresh build. Confirm the [independent readback](methodology.md#delayed-writeback-evidence)
+reproduces both sessions. Require a specific
 Linux verdict from the wire and disk checks. Never infer a reference
 discrepancy from a failed test exit alone. The [latest recording](results.md#commit-operation-grants-at-2684599)
 passed all eight recovery cuts and the [operation grant controls](methodology.md#commit-with-a-saved-filehandle).

@@ -36,6 +36,12 @@ CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_re
 REVOKED = "glidenfs volume::writeback::tests::revoked_commit_keeps_the_writeback_error_for_an_authorized_flush"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
+WRITEBACK_SUITE = LIVE.split()[0]
+WRITEBACK = {"linux": "linux_delayed_writeback", "candidate": "live_delayed_writeback"}
+WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
+WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
+                     "verifier after observed writeback loss in both CLOSE variants.")
+ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
               "operations", "orders", "owners", "shares"}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -205,6 +211,62 @@ def engine_files(target, binary):
     return [library, lock]
 
 
+def writeback_log(run, name, code, verdict):
+    # A libtest failure alone cannot distinguish a storage discrepancy
+    # from a panic, a timeout, or a partially observed second trial.
+    failed = verdict == "FAILED"
+    require((verdict == "PASS" and code == 0) or
+            (failed and name == "linux_delayed_writeback" and code == 101), "writeback exit")
+    test = "fixture::writeback::" + name
+    status = "FAILED" if failed else "ok"
+    header = f"\nrunning 1 test\ntest {test} ... {status}\n\n"
+    if failed:
+        header += f"failures:\n\nfailures:\n    {test}\n\n"
+    header += (f"test result: {status}. {int(not failed)} passed; {int(failed)} failed; "
+               "0 ignored; 0 measured; ")
+    require(re.fullmatch(re.escape(header) + r"\d+ filtered out; finished in \d+\.\d+s\n\n",
+                         (run / name).read_text()), "writeback libtest result")
+    log = (run / (name + ".stderr")).read_text()
+    location, _, body = log.partition("\n")
+    match = re.fullmatch(r"Private artifacts: (/.+/target/verification/[0-9a-f]{16})", location)
+    rows = (run / (name + "-capture") / "manifest").read_text().splitlines()[-2:]
+    suffix = 'Error: "delayed writeback proof failed, see manifest"\n' if failed else ""
+    require(match and len(rows) == 2 and body == "\n".join(rows) + "\n" + suffix,
+            "writeback test diagnostics")
+    return Path(match[1])
+
+
+def writeback_checks(run, data, decoded):
+    suite = data["harnesses"][WRITEBACK_SUITE]
+    require(decoded["server"] == digest(run / "server") and decoded["kernel"] == data["linux"]["image"]
+            and len(decoded["captures"]) == 14 and len(decoded["trials"]) == 4
+            and len(set(decoded["controls"])) == len(decoded["controls"]) == 38
+            and decoded["verdicts"].keys() == WRITEBACK.keys(), "incomplete writeback evidence")
+    paths = set()
+    for peer, name in WRITEBACK.items():
+        steps = [step for step in data["commands"] if step["log"] == name]
+        require(len(steps) == 1, "writeback invocation")
+        step = steps[0]
+        verdict = decoded["verdicts"][peer]
+        observed = [v for close in ("false", "true")
+                    for v in decoded["trials"][f"{peer}-close-{close}"]["outcomes"]]
+        if peer == "candidate":
+            require(verdict == "PASS" and observed == ["Error(5)"] * 4, "candidate writeback")
+        elif verdict == "FAILED":
+            require(observed == ["SameVerifier"] * 4, "unclassified Linux writeback failure")
+        else:
+            require(len(observed) == 4 and set(observed) <= {"Error(5)", "NewVerifier"},
+                    "unexpected Linux writeback success")
+        trial = writeback_log(run, name, step["exit"], verdict)
+        paths.add(trial)
+        # The fixture locates its private directory relative to the same
+        # scratch checkout that Cargo used to build the test executable.
+        binary = trial.parents[1] / "debug/deps" / suite
+        require(step["argv"] == [str(binary), "fixture::writeback::" + name, *WRITEBACK_ARGS],
+                "wrong writeback harness")
+    require(len(paths) == 2, "reused writeback directory")
+
+
 def collect(root, out, run, src, data):
     require(os.access(root / "target/pynfs-env/bin/python3", os.X_OK),
             "missing target/pynfs-env/bin/python3, follow verify/suite.md")
@@ -235,7 +297,12 @@ def collect(root, out, run, src, data):
             result = subprocess.run(args, cwd=cwd, env={**env, **overrides},
                                     stdout=stdout, stderr=stderr)
         step["exit"] = result.returncode
-        if result.returncode:
+        # Only this exact reference assertion may produce a recorded
+        # failure. Later require the precise wire, disk and libtest evidence.
+        reference = (result.returncode == 101 and log == WRITEBACK["linux"]
+                     and args == (binaries[WRITEBACK_SUITE], "fixture::writeback::" + log,
+                                  *WRITEBACK_ARGS))
+        if result.returncode and not reference:
             raise ValueError(f"{log} failed ({result.returncode}), see {run / log} and its stderr")
         return (run / log).read_text()
 
@@ -266,8 +333,10 @@ def collect(root, out, run, src, data):
             tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
     expected = {key for key, status in tests.items() if status == "PENDING"}
     live = {key for key in tests if key.startswith(LIVE)}
-    require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
+    require({REPLAY, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED, ISOLATION,
              *BUDGET_TESTS, *WRITE_TESTS} <= expected and RECOVERY in tests
+            and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
+                    for name in WRITEBACK.values())
             and live == {LIVE + name for name in LIVE_CASES}
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -353,6 +422,26 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
+    for name in WRITEBACK.values():
+        key = WRITEBACK_SUITE + " fixture::writeback::" + name
+        tests[key] = "INCOMPLETE"
+        execute(name, binaries[WRITEBACK_SUITE], "fixture::writeback::" + name,
+                *WRITEBACK_ARGS, CANDIDATE=str(server))
+        text = (run / (name + ".stderr")).read_text()
+        folder, = re.findall(r"^Private artifacts: (.+)$", text, re.M)
+        base = Path(folder)
+        require(base.parent == target / "verification" and not base.is_symlink()
+                and re.fullmatch(r"[a-f0-9]{16}", base.name), "wrong writeback directory")
+        shutil.copytree(base, run / (name + "-capture"))
+    decoded = json.loads(execute("writeback.json", "python3", "-I", "-B",
+                                 "verify/duvet/commit_writeback.py", run, data["linux"]["image"]))
+    writeback_checks(run, data, decoded)
+    data["writeback"] = decoded
+    for peer, name in WRITEBACK.items():
+        verdict = decoded["verdicts"][peer]
+        tests[WRITEBACK_SUITE + " fixture::writeback::" + name] = verdict
+        if verdict == "FAILED":
+            references[name] = [WRITEBACK_FAILURE]
     # Recovery needs the checkout's ext4 target, even with a tmpfs build.
     execute("restart.log", sys.executable, "-B", src / "verify/restart.py", server,
             "--unstable", "--record-unstable", run, cwd=root)
@@ -503,10 +592,32 @@ def recheck(root, run, name, *args):
     reader = root / f"verify/duvet/commit_{name}.py"
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json"}[name]
+    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
+                    "writeback": "writeback.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
             f"changed {name} evidence or decoder failed")
     return json.loads(check.stdout)
+
+
+def writeback_summary(root, run, data):
+    result = recheck(root, run, "writeback", data["linux"]["image"])
+    files = data["files"]
+    writeback_checks(run, data, result)
+    tests = data["tests"]
+    require(result == data["writeback"] and files["server"] == result["server"]
+            and data["harnesses"][WRITEBACK_SUITE] in files and "writeback.json" in files
+            and all(files[name] == value for name, value in result["captures"].items())
+            and tests[ISOLATION] == "PASS", "incomplete writeback evidence")
+    for peer, name in WRITEBACK.items():
+        verdict = result["verdicts"][peer]
+        require(name in files and name + ".stderr" in files
+                and tests[WRITEBACK_SUITE + " fixture::writeback::" + name] == verdict
+                and data["references"].get(name, []) == ([WRITEBACK_FAILURE] if verdict == "FAILED" else []),
+                "changed writeback verdict")
+    return (f"[Delayed writeback]({run.name}/writeback.json) · GlideNFS PASS, "
+            f"Linux **{result['verdicts']['linux']}**. Four guests, file held open and closed, "
+            "38 controls. GlideNFS returned IO on COMMIT and retry while a second export on "
+            "the same server completed WRITE, COMMIT and READ.")
 
 
 def restart_summary(root, run, data):
@@ -571,6 +682,7 @@ def summary(root, out, report) -> tuple[bool, str]:
             require(proofs((out / data["run"] / "proof.json").read_text()) == data["verus"],
                     "changed proof summary")
             restart_summary(root, out / data["run"], data)
+            writeback = writeback_summary(root, out / data["run"], data)
             ranges = range_summary(root, out / data["run"], data)
             require(commit_links(report, data, data["files"]) == data["commit_offsets"]
                     and recheck(root, out / data["run"], "wire") == data["commit"],
@@ -606,7 +718,7 @@ def summary(root, out, report) -> tuple[bool, str]:
         *[f"| {offset} | {', '.join('matrix' if t == SHARE else 'wire' for t in row['tests'])} "
           f"| {', '.join(row['functions']) or 'Caller selection remains unproved'} |"
           for offset, row in data["shares"].items()], "",
-        "### COMMIT pilot · open", "", ranges, "",
+        "### COMMIT pilot · open", "", ranges, "", writeback, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
         "two clients per peer. 35 mutations and 34 pair omissions rejected.", "",
         "Six ordered pairs of distinct handles exercised COMMIT before and after RESTOREFH. "

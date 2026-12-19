@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import checked, decode, pairs, require, words
+from commit_wire import checked, open_file, pairs, require, stateid, words
 
 SIZE, BLOCK = 1 << 20, 4096
 OFFSET = SIZE + 37
@@ -33,63 +33,14 @@ def wire(stream, candidate, nonce, count, original=None, interior=False):
         for call, reply in stream[7:-1]:
             require(reply == call[:4] + words(1, 0, 0, 0, 0, 10008, 0, 1, 53, 10008),
                     "SEQUENCE DELAY")
-    for xid, (call, _) in enumerate(stream, 1):
-        require(call[:4] == words(xid) and call[32:60] == words(0, 5) + b"bench\0\0\0"
-                + words(1000, 1000, 0), "RPC identity")
-
-    def initial(index, ops):
-        args, reply = decode(stream[index])
-        require([a.argop for a in args] == [r.resop for r in reply.resarray] == ops
-                and reply.status == 0, "setup operations")
-        return args, reply.resarray
-
-    args, res = initial(0, [42])
-    owner = f"bench-{nonce}-0".encode()
-    identity, exchange = args[0].opexchange_id, res[0].opexchange_id
-    require(identity.eia_clientowner.co_ownerid == owner
-            and identity.eia_clientowner.co_verifier == nonce.to_bytes(8, "big")
-            and identity.eia_state_protect.spa_how == exchange.eir_status == 0, "EXCHANGE_ID")
-    grant = exchange.eir_resok4
-    require(grant.eir_flags & 0x70000 == (0x10000 if candidate else 0x20000)
-            and grant.eir_state_protect.spr_how == 0, "server role")
-    args, res = initial(1, [43])
-    req, reply = args[0].opcreate_session, res[0].opcreate_session
-    session = reply.csr_resok4
-    require(req.csa_clientid == grant.eir_clientid
-            and req.csa_sequence == grant.eir_sequenceid == session.csr_sequence
-            and req.csa_flags == session.csr_flags == reply.csr_status == 0
-            and session.csr_fore_chan_attrs.ca_maxrequests == 1, "CREATE_SESSION")
-    sid = session.csr_sessionid
-    args, res = initial(2, [53, 58])
-    a, r = args[0].opsequence, res[0].opsequence.sr_resok4
-    require(a.sa_sessionid == sid == r.sr_sessionid and a.sa_sequenceid == r.sr_sequenceid == 1
-            and a.sa_slotid == r.sr_slotid == res[0].opsequence.sr_status == 0
-            and not args[1].opreclaim_complete.rca_one_fs
-            and res[1].opreclaim_complete.rcr_status == 0, "RECLAIM_COMPLETE")
+    sid, handle, state = open_file(stream, candidate, nonce)
     flags = []
-
-    def call(sequence, *ops):
-        return checked(stream[sequence + 1], [53, *ops], sid, sequence, candidate, flags)
-
-    args, res = call(2, 24, 15, 10)
-    volume = res[3].opgetfh.resok4.object
-    require(args[2].oplookup.objname == b"v000", "volume")
-    args, res = call(3, 22, 15, 10)
-    directory = res[3].opgetfh.resok4.object
-    require(args[1].opputfh.object == volume and args[2].oplookup.objname == b"d000", "directory")
-    args, res = call(4, 22, 18, 10)
-    op, state = args[2].opopen, res[2].opopen.resok4.stateid
-    handle = res[3].opgetfh.resok4.object
-    require(args[1].opputfh.object == directory and op.owner.clientid == grant.eir_clientid
-            and op.owner.owner == owner and op.share_access == 3 and op.share_deny == 0
-            and op.openhow.opentype == op.claim.claim == 0 and op.claim.file == b"data"
-            and all((volume, directory, handle)) and len({volume, directory, handle}) == 3, "OPEN")
     payload, verifier = b"", None
     for sequence, (offset, fill) in enumerate(writes, 5):
-        args, res = call(sequence, 22, 38)
+        args, res = checked(stream[sequence + 1], [53, 22, 38], sid, sequence, candidate, flags)
         write, done = args[2].opwrite, res[2].opwrite.resok4
         require(args[1].opputfh.object == handle and write.offset == offset
-                and (write.stateid.seqid, write.stateid.other) == (state.seqid, state.other)
+                and stateid(write.stateid) == state
                 and write.stable == done.committed == 0 and done.count == BLOCK
                 and write.data == nonce.to_bytes(8, "big") + fill * (BLOCK - 8), "UNSTABLE WRITE")
         require(verifier is None or done.writeverf == verifier, "WRITE verifier")

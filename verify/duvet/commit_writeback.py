@@ -1,0 +1,234 @@
+"""Check the AUTH_SYS exchanges for the delayed-writeback fixture with pynfs."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from commit_wire import open_file, pairs, require, sequenced, stateid, words
+from writeback_guest import guest, guest_controls
+
+
+def wire(stream, candidate, nonce, close):
+    require(len(stream) == 12 + int(close) + int(candidate), "RPC roster")
+    sid, handle, state = open_file(stream, candidate, nonce)
+    flags = []
+
+    def call(index, seq, ops, status=0, retry=None):
+        args, res = sequenced(stream[index], [22, *ops], sid, seq, candidate, flags, status, retry)
+        require(args[1].opputfh.object == handle, "filehandle")
+        return args[2].switch, res[2:]
+
+    write, res = call(6, 5, [38])
+    done = res[0].opwrite.resok4
+    require(stateid(write.stateid) == state and write.offset == write.stable == done.committed == 0
+            and write.data == b"M" * 4096 and done.count == 4096, "UNSTABLE WRITE")
+    read, res = call(7, 6, [25])
+    data = res[0].opread.resok4
+    require(stateid(read.stateid) == state and read.offset == 0 and read.count == 4096
+            and not data.eof and data.data == write.data, "READ payload")
+    if close:
+        op, res = call(8, 7, [4])
+        closed = stateid(res[0].opclose.open_stateid)
+        require(op.seqid == 0 and stateid(op.open_stateid) == state
+                and closed in ((0xffffffff, bytes(12)), (state[0] % 0xffffffff + 1, state[1])), "CLOSE")
+
+    outcomes = []
+    for n in range(2):
+        index = 8 + int(close) + 2*n
+        # For the reference, classify only IO or a complete successful COMMIT and GETFH.
+        status = int.from_bytes(stream[index][1][24:28], "big")
+        require(status == 5 or (not candidate and status == 0), "COMMIT status")
+        for i in range(2):
+            commit, res = call(index+i, 7+int(close)+n, [5, 10], status, stream[index] if i else None)
+            require(commit.offset == commit.count == 0, "COMMIT range")
+            if not status:
+                require(res[1].opgetfh.resok4.object == handle, "COMMIT GETFH")
+        if status:
+            outcomes.append("Error(5)")
+        else:
+            verifier = res[0].opcommit.resok4.writeverf
+            outcomes.append("SameVerifier" if verifier == done.writeverf else "NewVerifier")
+    if candidate:
+        fenced, _ = call(-1, 9 + int(close), [38, 10], 5)
+        require(stateid(fenced.stateid) == (0, bytes(12)) and fenced.offset == 4096
+                and fenced.stable == 2 and fenced.data == b"next", "fenced WRITE")
+    return {"session": sid.hex(), "fh": handle.hex(), "writeverf": done.writeverf.hex(),
+            "flags": flags, "outcomes": outcomes, "verdict": "FAIL" if "SameVerifier" in outcomes else "PASS"}
+
+
+def wire_controls(stream, nonce):
+    # Candidate with CLOSE. Each mutation must reach its intended check.
+    def reject(reason, bad, seed=nonce):
+        try:
+            wire(bad, True, seed, True)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+            return reason
+        raise ValueError(f"accepted mutation: {reason}")
+
+    request, reply = stream[5]
+    for label, change in (("OPEN sequence", words(8) + reply[100:112]),
+                          ("OPEN state", words(1) + b"\xff"*12)):
+        reject("OPEN", stream[:5] + [(request, reply[:96] + change + reply[112:])] + stream[6:])
+        yield label
+    yield reject("RPC roster", stream[:12] + stream[13:])
+    yield reject("EXCHANGE_ID", stream, nonce ^ 1)
+    bad = stream.copy()
+    request, reply = stream[1]
+    bad[1] = request, reply[:84] + words(3) + reply[88:]
+    yield reject("CREATE_SESSION", bad)
+    for reason, index, side, offset in (
+        ("UNSTABLE WRITE", 6, 1, -9), ("READ payload", 7, 1, -1), ("CLOSE", 8, 0, -1),
+        ("filehandle", 9, 0, 124), ("COMMIT range", 9, 0, -5), ("different retry", 10, 0, -5),
+        ("SEQUENCE identity", 11, 0, 103), ("COMMIT status", 11, 1, 27), ("cachethis", 9, 0, 115),
+        ("fenced WRITE", 13, 0, -17), ("terminal status", 13, 1, -1),
+    ):
+        bad = stream.copy()
+        pair = list(bad[index])
+        frame = bytearray(pair[side])
+        frame[offset] ^= 4 if reason in ("terminal status", "COMMIT status") else 1
+        pair[side] = bytes(frame)
+        bad[index] = tuple(pair)
+        yield reject(reason, bad)
+    bad = stream.copy()
+    request, reply = stream[9]
+    bad[9] = request, reply + bytes(8)
+    yield reject("error payload", bad)
+    for index, label in ((9, "COMMIT sentinel"), (13, "WRITE sentinel")):
+        bad = stream.copy()
+        request, reply = stream[index]
+        bad[index] = request[:76] + words(3) + request[80:-4], reply
+        reject("operation results", bad)
+        yield label
+    bad = stream.copy()
+    request, reply = stream[9]
+    bad[9] = request, reply[:32] + words(4) + reply[36:] + words(10, 5)
+    reject("operation results", bad)
+    yield "result after IO"
+
+
+def split_stream(stream, close):
+    # Two six-RPC opens precede WRITE, READ, optional CLOSE, COMMIT and
+    # duplicate. The neighbor's three operations precede the fresh COMMIT.
+    require(len(stream) == 22 + int(close), "interleaved roster")
+    pos = 16 + int(close)
+    return stream[:6] + stream[12:pos] + stream[pos+3:], stream[6:12] + stream[pos:pos+3]
+
+
+def neighbor(stream, seed, primary):
+    sid, handle, state = open_file(stream, True, seed)
+    require(sid.hex() != primary["session"] and handle.hex() != primary["fh"], "neighbor export")
+
+    def call(seq, *ops):
+        args, res = sequenced(stream[seq+1], [22, *ops], sid, seq, True, [])
+        require(args[1].opputfh.object == handle, "neighbor handle")
+        return args[2].switch, res[2:]
+
+    write, res = call(5, 38)
+    done = res[0].opwrite.resok4
+    require(write.offset == write.stable == done.committed == 0 and done.count == 4096
+            and stateid(write.stateid) == state
+            and write.data == seed.to_bytes(8, "big") + b"r"*4088, "neighbor WRITE")
+    commit, res = call(6, 5, 10)
+    require(commit.offset == commit.count == 0 and res[1].opgetfh.resok4.object == handle
+            and res[0].opcommit.resok4.writeverf == done.writeverf, "neighbor COMMIT")
+    read, res = call(7, 25)
+    data = res[0].opread.resok4
+    require(read.offset == 0 and read.count == 4096 and stateid(read.stateid) == state
+            and not data.eof and data.data == write.data, "neighbor READ")
+    return data.data
+
+
+def neighbor_controls(stream, seed, primary):
+    for reason, index, side, offset in [
+        ("neighbor WRITE", 6, 0, -1), ("neighbor handle", 7, 0, 124),
+        ("neighbor COMMIT", 7, 1, 96), ("neighbor READ", 8, 1, -1)
+    ]:
+        bad = stream.copy()
+        pair = list(bad[index])
+        altered = bytearray(pair[side])
+        altered[offset] ^= 1
+        pair[side] = bytes(altered)
+        bad[index] = tuple(pair)
+        try:
+            neighbor(bad, seed, primary)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+            yield reason
+        else:
+            raise ValueError(f"accepted mutation: {reason}")
+
+
+def readback(run, kernel):
+    sys.path.insert(0, str(run))
+    server = sha256((run / "server").read_bytes()).hexdigest()
+    trials, verdicts, controls, captures = {}, {}, [], {}
+
+    def record(path):
+        raw = path.read_bytes()
+        captures[str(path.relative_to(run))] = sha256(raw).hexdigest()
+        return raw
+
+    for name, peer in (("live_delayed_writeback", "candidate"), ("linux_delayed_writeback", "linux")):
+        candidate = peer == "candidate"
+        base = run / (name + "-capture")
+        lines = record(base / "manifest").decode().splitlines()
+        if candidate:
+            require(lines and lines.pop(0) == "candidate_sha256=" + server, "writeback build")
+        require(len(lines) == 3 and re.fullmatch(r"nonce=\d+", lines[0]), "writeback manifest")
+        nonce = int(lines[0][6:])
+        require(0 <= nonce < 2**64, "writeback nonce")
+        outcomes = []
+        for close in (False, True):
+            label = f"{peer}-close-{str(close).lower()}"
+            directory = base / label
+            seed = nonce ^ int(close)
+            stream = list(pairs(record(directory / "client.wire")))
+            trial = f"{seed}-{str(close).lower()}"
+            if candidate and close:
+                # Move the fresh COMMIT and retry ahead of the neighboring I/O.
+                bad = stream[:17] + stream[20:22] + stream[17:20] + stream[22:]
+                try:
+                    wire(split_stream(bad, True)[0], True, seed, True)
+                except ValueError as error:
+                    require(str(error) == "RPC identity", "unexpected interleaving failure")
+                    controls.append("neighbor ordering")
+                else:
+                    raise ValueError("accepted reordered neighbor")
+            payload = None
+            if candidate:
+                stream, other = split_stream(stream, close)
+            row = wire(stream, candidate, seed, close)
+            outcomes.extend(row["outcomes"])
+            require(lines[1 + int(close)] == f"{label} Ok([{', '.join(row['outcomes'])}])",
+                    "writeback outcome")
+            if candidate:
+                healthy_seed = seed ^ (2**64 - 1)
+                payload = neighbor(other, healthy_seed, row)
+            for path in ("stdout", "stderr"):
+                record(directory / path)
+            row["guest"] = guest(directory, server if candidate else None, kernel, payload, trial)
+            trials[label] = row
+            if candidate and close:
+                controls.extend(wire_controls(stream, seed))
+                controls.extend(neighbor_controls(other, healthy_seed, row))
+                controls.extend(guest_controls(directory, server, kernel, payload, trial))
+        # Only a complete, independently explained reference failure is
+        # reportable. Never infer it from a nonzero test exit.
+        if "SameVerifier" in outcomes:
+            require(not candidate and outcomes == ["SameVerifier"]*4, "mixed writeback failure")
+            verdicts[peer] = "FAILED"
+        else:
+            verdicts[peer] = "PASS"
+    require(len({row["guest"]["boot"] for row in trials.values()}) == 4,
+            "reused writeback guest")
+    require(len({v for k, v in captures.items() if k.endswith(".wire")}) == 4, "reused writeback capture")
+    return {"server": server, "kernel": kernel, "verdicts": verdicts, "trials": trials,
+            "controls": controls, "captures": captures}
+
+
+if __name__ == "__main__":
+    print(json.dumps(readback(Path(sys.argv[1]), sys.argv[2]), sort_keys=True))

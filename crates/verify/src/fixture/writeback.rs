@@ -14,7 +14,8 @@ fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Com
         .arg(addr.port().to_string())
         .env_remove("SUITE_DIR")
         .env_remove("GLIDENFS_FAULT_NEIGHBOR_PORT")
-        .env("GLIDENFS_FAULT", "1");
+        .env("GLIDENFS_FAULT", "1")
+        .env("GLIDENFS_FAULT_TRIAL", format!("{nonce}-{close}"));
     let healthy = if let Some(bin) = bin {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let other = listener.local_addr()?;

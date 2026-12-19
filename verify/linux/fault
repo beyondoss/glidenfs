@@ -42,6 +42,7 @@ fault_read() {
 }
 
 fault_arm() {
+    echo "FAULT TRIAL $(cat /fault-trial) boot=$(cat /proc/sys/kernel/random/boot_id)"
     sync
     block=$(first_block)
     cat /run/extent

@@ -68,6 +68,20 @@ python3 -B -m unittest discover -s verify/duvet -v
 TMPDIR=/dev/shm mise run verify:evidence
 ```
 
+The [delayed writeback pair](../linux/README.md#delayed-writeback) needs
+the device-mapper fixture tools. A collected profile may contain a
+**FAILED** Linux comparison. It records that verdict only after checking
+all four original COMMITs, their retries and the two Linux guest logs. Any
+incomplete run, unexpected failure or failing candidate blocks attachment.
+To repeat just the [independent readback](../methodology.md#delayed-writeback-evidence)
+without starting guests, use the recorded kernel digest.
+
+```sh
+dir=target/duvet/$(cut -d' ' -f1 target/duvet/evidence.current)
+kernel=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["linux"]["image"])' "$dir/results.json")
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_writeback.py "$dir" "$kernel" | cmp - "$dir/writeback.json"
+```
+
 The [three-start recovery test](../restart.md#three-instance-recording)
 needs an ext4 checkout target even when the build runs on tmpfs. Each
 audit rechecks its exchanges and backing observations.
@@ -112,7 +126,7 @@ lock is recorded at build time. The workspace lock alone cannot
 reproduce the engine. The collector checks the version, retains the
 library and checks the hashes again after testing.
 
-Each new recording clears the previous selection. A failure leaves an
+Each new recording clears the previous selection. An interrupted or invalid run leaves an
 incomplete result with the command and available logs. A later local
 check validates the selected record, files, source and Duvet mapping
 again. The source digest covers Cargo manifests and lockfile, pinned
