@@ -89,10 +89,15 @@ class Evidence(unittest.TestCase):
             ev.commit_links(report, data, files)
         result["controls"] += ["saved pair", "saved range", "saved verifier", "current GETFH",
                                "saved GETFH", "restored GETFH", "saved directory"]
+        result["controls"] += ["writer operation grant", "observer operation grant"]
         with self.assertRaisesRegex(ValueError, "COMMIT observations"):
             ev.commit_links(report, data, files)
         for name in result["levels"]:
             result["checks"][name] = [1] * 68
+        for name in ("writer operation grant", "observer operation grant"):
+            without = [item for item in result["controls"] if item != name]
+            with self.assertRaisesRegex(ValueError, "missing COMMIT control"):
+                ev.commit_links(report, {**data, "commit": {**result, "controls": without}}, files)
         for case in required:
             for status in (None, "IGNORED", "TIMEOUT", "FAILED"):
                 tests = data["tests"].copy()

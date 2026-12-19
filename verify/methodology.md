@@ -90,7 +90,12 @@ every request with a new XID. Require eight successes with the WRITE
 verifier and four ISDIR results ending at COMMIT on each peer.
 
 The [independent decoder](duvet/commit_wire.py) binds both PUTFHs to
-the setup handles. Compare selection, ranges, error arms, result count,
+the setup handles. Check the CREATE_SESSION grant matching each session.
+The COMMIT window requires at least eight operations for the writer and
+four for the observer. Count the entire request, including operations
+suppressed by an error. Lower each grant independently by one from
+these minima and require the decoder to reject the capture for that
+reason. Compare selection, ranges, error arms, result count,
 current handle and restored handle against the entire matrix. Directory
 cases distinguish the two targets by status. Two regular files could
 both return success even if the wrong inode was synced. Keep that

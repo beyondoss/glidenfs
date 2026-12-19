@@ -411,6 +411,7 @@ def commit_links(report, data, files):
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
+        "writer operation grant", "observer operation grant",
         "saved pair", "saved range", "saved verifier", "current GETFH",
         "saved GETFH", "restored GETFH", "saved directory",
         "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
@@ -607,7 +608,7 @@ def summary(root, out, report) -> tuple[bool, str]:
           for offset, row in data["shares"].items()], "",
         "### COMMIT pilot · open", "", ranges, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. 33 mutations and 34 pair omissions rejected.", "",
+        "two clients per peer. 35 mutations and 34 pair omissions rejected.", "",
         "Six ordered pairs of distinct handles exercised COMMIT before and after RESTOREFH. "
         "Directory targets returned ISDIR at COMMIT. File successes returned the WRITE "
         "verifier and the expected GETFH values. These replies cannot identify the inode synced.", "",

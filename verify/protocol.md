@@ -10,9 +10,9 @@ rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [complete storage profile at bbc3e02](results.md#commit-range-recovery-and-reply-limits-at-bbc3e02)
-passed all eight cuts. Require independent decoding of the granted
-operation count in the saved-handle matrix. Keep the earlier retry
-timeout open. Retain the [deadline controls](results.md#commit-retry-deadline-controls-at-b5ec4ba).
+passed all eight cuts. Repeat on the revised decoder with both
+[operation grant controls](methodology.md#commit-with-a-saved-filehandle).
+Keep the earlier retry timeout open. Retain the [deadline controls](results.md#commit-retry-deadline-controls-at-b5ec4ba).
 Then check delayed writeback using the same build for every observation.
 Verify both the original block and the rejected WRITE at offset 4096.
 Require a separate export in the same server to complete WRITE, COMMIT

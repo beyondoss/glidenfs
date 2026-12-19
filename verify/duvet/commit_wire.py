@@ -109,7 +109,7 @@ def stateid(value):
     return value.seqid, value.other
 
 
-def setup(stream, session, writer, candidate):
+def setup(stream, session, writer, candidate, *, min_ops=0):
     client = state = None
     roles = {}
     handles = {}
@@ -129,6 +129,7 @@ def setup(stream, session, writer, candidate):
             if grant.csr_sessionid == session:
                 req = args[0].opcreate_session
                 require(client is None and req.csa_flags == grant.csr_flags == 0, "session grant")
+                require(grant.csr_fore_chan_attrs.ca_maxoperations >= min_ops, "COMMIT operation grant")
                 client = req.csa_clientid
                 require(roles.get(client) == (0x10000 if candidate else 0x20000), "server role")
         if not writer or call[76:84] != words(4, 53) or call[84:100] != session:
@@ -411,7 +412,9 @@ def check(streams, candidate):
         # 13 successful exchanges, then 10 invalid-input probes including
         # two duplicates. Together they use 21 consecutive sequence IDs.
         setup_end = start - 23 if writer else start
-        client, handles, state = setup(stream[:setup_end], sid, writer, candidate)
+        # §18.36.3 counts the entire request, even after a failing operation.
+        client, handles, state = setup(stream[:setup_end], sid, writer, candidate,
+                                       min_ops=8 if writer else 4)
         sessions.add(sid)
         clients.add(client)
         if writer:
@@ -559,6 +562,23 @@ def controls(streams):
             yield reason
         else:
             raise ValueError(f"accepted mutation: {reason}")
+
+    # Lower only the matched CREATE_SESSION fore channel's ca_maxoperations.
+    for source, (role, maximum) in enumerate((("writer", 8), ("observer", 4))):
+        stream = streams[source]
+        sid = decode(stream[positions(stream)[1][0]])[0][0].opsequence.sa_sessionid
+        i, = [i for i, (q, r) in enumerate(stream)
+              if q[76:84] == words(1, 43) and r[44:60] == sid]
+        request, reply = stream[i]
+        bad = [stream.copy() for stream in streams]
+        bad[source][i] = request, reply[:84] + words(maximum - 1) + reply[88:]
+        try:
+            check(bad, True)
+        except ValueError as error:
+            require(str(error) == "COMMIT operation grant", "unexpected grant failure")
+            yield f"{role} operation grant"
+        else:
+            raise ValueError("accepted undersized grant")
 
     # Drop each original together with its retry, including the observer.
     # A different error could mask a hole in the roster itself.
