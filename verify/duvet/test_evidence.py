@@ -39,7 +39,7 @@ class Evidence(unittest.TestCase):
     def test_commit_requires_both_profiles_and_builds(self):
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
-            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1123244, 1124770)))
+            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1123092, 1123244, 1123314, 1124770)))
         data = {"profiles": {"conformance": "passed"}, "tests": {ev.LIVE + "operations": "PASS"}}
         files = {"server": "s", "verifier": "v"}
         with self.assertRaisesRegex(ValueError, "COMMIT"):
@@ -58,7 +58,18 @@ class Evidence(unittest.TestCase):
                     files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
         result["controls"] = ["verifier", "GETFH", "SEQUENCE identity", "callback flags",
                               "operation results", "different retry", "COMMIT roster"]
-        self.assertEqual(ev.commit_links(report, data, files), [1123244, 1124770])
+        # Older profiles have only range, missing-handle and directory cases.
+        with self.assertRaisesRegex(ValueError, "COMMIT"):
+            ev.commit_links(report, data, files)
+        result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "missing COMMIT pairs"]
+        for name in result["checks"]:
+            result["checks"][name] = [1] * 44
+        self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
+        for name, flags in result["checks"].items():
+            result["checks"][name] = flags[:-2]
+            with self.assertRaisesRegex(ValueError, "COMMIT"):
+                ev.commit_links(report, data, files)
+            result["checks"][name] = flags
         for key in list(files):
             with self.assertRaisesRegex(ValueError, "COMMIT"):
                 ev.commit_links(report, data, {**files, key: "changed"})

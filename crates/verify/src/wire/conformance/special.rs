@@ -77,10 +77,12 @@ impl Trace<'_> {
     ) -> Result<()> {
         let (pipe, created) = self.make_special(dir, "pipe", 7, 0o600)?;
         created.check(7, 0o600, backing, "pipe")?;
+        self.reject_commit(commit::Target::Fifo(&pipe))?;
         let rename = self.rename_request(dir, "pipe", "moved")?;
         let reply = self.rpc(rename)?;
         self.rename_result(&reply, None)?;
         let (socket, original) = self.make_special(dir, "pipe", 6, 0o600)?;
+        self.reject_commit(commit::Target::Socket(&socket))?;
         self.entry(dir, "moved", Some(&pipe))?;
         self.entry(dir, "pipe", Some(&socket))?;
         for (fh, name, kind) in [(&pipe, "moved", 7), (&socket, "pipe", 6)] {

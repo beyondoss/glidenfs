@@ -38,14 +38,17 @@ def pairs(raw):
 
 
 def decode(pair):
-    from xdrdef.nfs4_pack import NFS4Unpacker
+    from xdrdef.nfs4_pack import NFS4Unpacker, XDRError
     call, reply = pair
     require(call[4:32] == words(0, 2, 100003, 4, 1, 1, 28) and call[60:68] == words(0, 0)
             and reply[4:24] == words(1, 0, 0, 0, 0), "RPC envelope")
     x, y = NFS4Unpacker(call[68:]), NFS4Unpacker(reply[24:])
     req, res = x.unpack_COMPOUND4args(), y.unpack_COMPOUND4res()
     x.done()
-    y.done()
+    try:
+        y.done()
+    except XDRError as error:
+        raise ValueError("error payload" if res.status else "success payload") from error
     require(req.minorversion == 1 and req.tag == res.tag == b"", "COMPOUND header")
     return req.argarray, res
 
@@ -54,15 +57,40 @@ RANGES = [(37, 601), (4097, 0), (0, 0)]
 WRITES = [(0, 0x45), (1048576 - 4096, 0xab), (1048576 - 4096, 0)]
 
 
+def positions(stream):
+    # Identify the three request forms before decoding. The separate
+    # whole-file COMMIT with no GETFH is outside the measured window.
+    typed, main = [], []
+    for i, (q, _) in enumerate(stream):
+        if q[80:84] != words(53):
+            continue
+        n = int.from_bytes(q[76:80], "big")
+        head = q[116:120]
+        pos = 116
+        if head == words(22):
+            size = int.from_bytes(q[120:124], "big")
+            pos = 124 + ((size + 3) & ~3)
+        elif head == words(24):
+            pos = 120
+        if q[pos:pos+16] == words(9, 1, 2, 5):
+            typed.append(i)
+        elif q[pos:pos+4] == words(5) and (n == 4 or head == words(5) or len(q) < pos + 16):
+            main.append(i)
+    return typed, main
+
+
 def window(stream, writer):
-    # Locate the first request, then require the complete contiguous script.
-    # The older whole-file COMMIT has no GETFH and is outside this window.
-    matches = [i for i, (call, _) in enumerate(stream)
-               if any(call.endswith(words(5, 0, off, count, 10)) for off, count in RANGES)]
-    require(len(matches) == 12, "COMMIT roster")
-    start = matches[0] - int(writer)
+    typed, main = positions(stream)
+    require(len(typed) == (6 if writer else 0) and len(main) == (26 if writer else 12),
+            "COMMIT roster")
+    start = main[0] - int(writer)
     require(start > 0, "missing setup")
-    return start, stream[start:start + (18 if writer else 12)]
+    # Writer interleaves three WRITE, COMMIT, retry, READ groups.
+    indices = [1, 2, 5, 6, 9, 10, *range(12, 32)] if writer else range(12)
+    require(main == [start + i for i in indices], "COMMIT order")
+    require(all(0 < i == j - 1 < start - 1 for i, j in zip(typed[::2], typed[1::2])),
+            "typed request order")
+    return typed[::2], stream[start:main[-1]+1], start
 
 
 def setup(stream, session, writer, candidate):
@@ -117,7 +145,7 @@ def check(streams, candidate):
     clients, sessions, flags = set(), set(), []
     verifier = None
     for writer, stream in zip((True, False), streams, strict=True):
-        start, script = window(stream, writer)
+        typed, script, start = window(stream, writer)
         first = decode(script[0])[0][0].opsequence
         sid, seq = first.sa_sessionid, first.sa_sequenceid
         client, handles = setup(stream[:start], sid, writer, candidate)
@@ -125,22 +153,27 @@ def check(streams, candidate):
         clients.add(client)
         if writer:
             file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
-        pending = iter(script)
 
-        def call(ops, status=0, retry=None):
+        def call(ops, status=0, retry=None, short=None):
             nonlocal seq
             pair = next(pending)
-            args, result = decode(pair)
+            if short is None:
+                args, result = decode(pair)
+            else:
+                # Require exact original bytes including the end of the RPC.
+                # Complete only a scratch copy for the generated XDR reader.
+                prefix = words(22, len(file)) + file + bytes(-len(file) % 4)
+                require(pair[0][116:] == prefix + words(5) + bytes(short), "short COMMIT")
+                args, result = decode((pair[0] + bytes(12-short), pair[1]))
             res = result.resarray
             require([a.argop for a in args] == ops and result.status == status
-                    and [r.resop for r in res] == (ops[:-1] if status else ops), "operation results")
+                    and [r.resop for r in res] == (ops[:-1] if status and ops[-1] == 10 else ops)
+                    and res[0].opsequence.sr_status == 0
+                    and all(r.switch.status == 0 for r in res[1:-1]), "operation results")
             a, r = args[0].opsequence, res[0].opsequence.sr_resok4
             require(a.sa_sessionid == r.sr_sessionid == sid and a.sa_slotid == r.sr_slotid == 0
                     and a.sa_sequenceid == r.sr_sequenceid == seq, "SEQUENCE identity")
-            if args[1].argop == 22:
-                require(res[1].opputfh.status == 0, "PUTFH")
-            if candidate:
-                require(r.sr_status_flags == 1, "callback flags")
+            require(r.sr_status_flags in ((1,) if candidate else (0, 1)), "callback flags")
             if 5 in ops:
                 require(a.sa_cachethis, "cachethis")
                 flags.append(r.sr_status_flags)
@@ -153,11 +186,17 @@ def check(streams, candidate):
                 seq += 1
             return args, res, pair
 
-        def commit(handle, bounds, status=0):
+        def commit(handle, bounds, status=0, kind=None):
             prefix = [] if handle is None else [24] if handle == b"" else [22]
+            if kind:
+                prefix.append(9)
             original = None
             for _ in range(2):
                 args, res, original = call([53, *prefix, 5, 10], status, original)
+                if kind:
+                    attrs = res[2].opgetattr.resok4.obj_attributes
+                    require(args[2].opgetattr.attr_request == attrs.attrmask == [2]
+                            and attrs.attr_vals == words(kind), "type")
                 arg, reply = args[-2].opcommit, res[len(args)-2].opcommit
                 require((arg.offset, arg.count) == bounds and reply.status == status, "range or status")
                 if handle:
@@ -168,6 +207,26 @@ def check(streams, candidate):
                     require(reply.resok4.writeverf == verifier, "verifier")
                     require(res[-1].opgetfh.resok4.object == handle, "GETFH")
 
+        if writer:
+            fifo = None
+            for index, kind in zip(typed, [5, 7, 6], strict=True):
+                # Bind each special object to its immediately preceding
+                # CREATE, before any rename, replacement or unlink.
+                pending = iter(stream[index-1:index+2])
+                seq = decode(stream[index-1])[0][0].opsequence.sa_sequenceid
+                args, res, _ = call([53, 22, 6, 10] if kind == 5 else [53, 22, 6, 9, 10])
+                create = args[2].opcreate
+                require(args[1].opputfh.object == directory and create.objtype.type == kind
+                        and create.objname == (b"link" if kind == 5 else b"pipe"), "CREATE type")
+                target = res[-1].opgetfh.resok4.object
+                require(target and target not in handles.values(), "special handle")
+                if kind == 7:
+                    fifo = target
+                elif kind == 6:
+                    require(target != fifo, "live FIFO and socket share a handle")
+                commit(target, (0, 0), 10029 if kind == 5 else 10083, kind)
+        pending = iter(script)
+        seq = first.sa_sequenceid
         for bounds, (offset, byte) in zip(RANGES, WRITES, strict=True):
             if not writer:
                 commit(item, (0, 0))
@@ -186,6 +245,15 @@ def check(streams, candidate):
             require(args[1].opputfh.object == file and read.offset == offset and read.count == 4096
                     and res[2].opread.resok4.data == w.data, "READ")
         if writer:
+            from xdrdef.nfs4_const import NFS4_MAXFILEOFF
+            for bounds in [(NFS4_MAXFILEOFF, 1), (NFS4_MAXFILEOFF, 0),
+                           (0, 2**32-1), (2**64-1, 2**32-1)]:
+                commit(file, bounds)
+            for size in (0, 4, 8):
+                original = None
+                for _ in range(2):
+                    _, res, original = call([53, 22, 5], 10036, original, size)
+                    require(res[-1].opcommit.status == 10036, "BADXDR")
             commit(None, (0, 0), 10020)
             commit(directory, (0, 0), 21)
             commit(b"", (0, 0), 21)
@@ -197,17 +265,25 @@ def check(streams, candidate):
 def controls(streams):
     # Mutate the first candidate successes and the last failure in memory.
     writer, observer = streams
-    start, _ = window(writer, True)
+    typed, _, start = window(writer, True)
     for reason, index, byte in [
         ("verifier", 1, 96), ("GETFH", 1, 116), ("SEQUENCE identity", 1, 44),
-        ("callback flags", 2, 79), ("operation results", 16, 27),
-        ("different retry", 2, None), ("COMMIT roster", 2, None),
+        ("callback flags", 2, 79), ("operation results", 30, 27),
+        ("error payload", 30, None),
+        ("type", typed[0] - start, -9), ("short COMMIT", 22, None),
+        ("boundary", 12, None), ("different retry", 2, None), ("COMMIT roster", 2, None),
     ]:
         bad = writer.copy()
         pos = start + index
         request, reply = bad[pos]
         if reason == "COMMIT roster":
             del bad[pos]
+        elif reason == "short COMMIT":
+            bad[pos] = request[:-4], reply
+        elif reason == "error payload":
+            bad[pos] = request, reply + bytes(8)
+        elif reason == "boundary":
+            bad[pos] = request[:-8] + words(2, 10), reply
         elif reason == "different retry":
             xid = writer[pos-1][0][:4]
             bad[pos] = xid + request[4:], xid + reply[4:]
@@ -218,10 +294,26 @@ def controls(streams):
         try:
             check([bad, observer], True)
         except ValueError as error:
-            require(str(error) == reason, f"unexpected control failure for {reason}")
+            expected = "range or status" if reason == "boundary" else reason
+            require(str(error) == expected, f"unexpected control failure for {reason}")
             yield reason
         else:
             raise ValueError(f"accepted mutation: {reason}")
+
+    # Drop each original together with its retry, including the observer.
+    # A different error could mask a hole in the roster itself.
+    for source, stream in enumerate(streams):
+        for indices in positions(stream):
+            for i in indices[::2]:
+                changed = list(streams)
+                changed[source] = stream[:i] + stream[i+2:]
+                try:
+                    check(changed, True)
+                except ValueError as error:
+                    require(str(error) == "COMMIT roster", "unexpected omission failure")
+                else:
+                    raise ValueError("accepted missing COMMIT pair")
+    yield "missing COMMIT pairs"
 
 
 def main(run):

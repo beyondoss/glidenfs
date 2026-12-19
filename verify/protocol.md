@@ -6,14 +6,12 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
 The [COMMIT audit](results.md#commit-source-review) has 1,209 extracted
-rows, 1,203 without both links and six with evidence to review. These
+rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** [COMMIT](#commit-obligations) has paired range and
-GETFH observations. Next, promote the [paired probes](results.md#exploratory-commit-calls-outside-the-profile)
-for SYMLINK, WRONG_TYPE, BADXDR and maximum unsigned arguments into
-the release script and independent decoder. Require the exact request
-roster and test that removing any case invalidates the evidence.
+**Resume here.** [COMMIT](#commit-obligations) has four paired source
+blocks. Recheck the [current profile](duvet/README.md#recording-a-build)
+for both peers and keep any failure open.
 Resolve the [permission difference](#commit-error-review) on mode 0400
 with separate owner and non-owner cases, both clean and after an
 unstable WRITE. Check data and the write verifier after revocation.
@@ -681,9 +679,9 @@ and [wire observations](results.md#commit-wire-cases) with the separate
 
 | §18.3 lines | Disposition and checks |
 | --- | --- |
-| 21517–21 | Server. Decode offset4 and count4 on the current file. Check truncation, field boundaries and wrong or missing FH. |
+| 21517–21 | Server, paired. Consume exactly 12 bytes for offset4 and count4 on the current file. A whole-file flush need not distinguish their values. Test each field boundary, a following operation, and wrong or missing FH. |
 | 21525–27 | Server, paired. Check exactly one verifier4 on success. |
-| 21529–34 | Server. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
+| 21529–34 | Server, paired. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
 | 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
 | 21544–48 | Server. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
@@ -707,6 +705,18 @@ Use the Linux resend as a witness. The server's verifier obligations above
 remain open. Review the stability matrix separately, including DATA_SYNC4,
 and keep pNFS routing conditional on the negotiated role.
 
+The [independent decoder](duvet/commit_wire.py) binds each special
+file to its CREATE reply and checks GETATTR(type) in the same compound
+as COMMIT. Errors must stop execution before GETFH. Short calls end
+immediately after 0, 4 or 8 bytes of arguments. Both fixtures expect
+operation-level BADXDR and replay. [§15.1.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.1.1)
+also allows an RPC rejection when a server parses the entire call first.
+The largest regular-file offset is 2⁶⁴ − 2 under
+[§3.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-3.1).
+Test it with count 1 and count 0. Test maximum count at offset zero.
+All ones for both fields is a separate robustness observation outside
+that offset domain. Its success on these peers sets no general requirement.
+
 #### COMMIT error review
 
 [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
@@ -716,9 +726,9 @@ A failure at SEQUENCE or PUTFH cannot cover a COMMIT error arm.
 
 | Group | Statuses and remaining work |
 | --- | --- |
-| Target | NOFILEHANDLE and ISDIR observed. Pair SYMLINK, WRONG_TYPE and ACCESS, including an access change after WRITE. |
+| Target | NOFILEHANDLE, ISDIR, SYMLINK and WRONG_TYPE have paired checks. Resolve ACCESS, including an access change after WRITE. |
 | Handle lifetime | Compare STALE and FHEXPIRED against the advertised FH4_VOLATILE_ANY. Check before and after unlink and restart. MOVED depends on an absent or relocated filesystem. Verify the fixture's location behavior. |
-| Decode and session | Check BADXDR, OP_NOT_IN_SESSION, DEADSESSION and RETRY_UNCACHED_REP with the right failing opcode, sequence ID and replay behavior. |
+| Decode and session | The paired BADXDR check exercises the operation arm. Check OP_NOT_IN_SESSION, DEADSESSION and RETRY_UNCACHED_REP with the right failing opcode, sequence ID and replay behavior. |
 | Negotiated limits | Exercise REQ_TOO_BIG, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE and TOO_MANY_OPS. Check the budget before the sync. |
 | Server and storage | Check DELAY, SERVERFAULT and IO. The COMMIT-specific storage mapping is proved below. Pair the remaining faults and check the fence and neighboring exports on the same build. |
 

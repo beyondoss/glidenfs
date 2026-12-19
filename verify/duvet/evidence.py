@@ -351,7 +351,7 @@ def paired_offsets(report):
 def commit_links(report, data, files):
     # Wire observations only. The paragraph about verifier turnover and
     # the entire storage contract require independent evidence.
-    offsets = [1123244, 1124770]
+    offsets = [1123092, 1123244, 1123314, 1124770]
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     result = data.get("commit", {})
     require(result and data["profiles"].get("conformance")
@@ -363,13 +363,15 @@ def commit_links(report, data, files):
         require(files.get(key) and files[key] == result["bindings"].get(key), "wrong COMMIT binding")
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
-        "different retry", "COMMIT roster"]), "missing COMMIT control")
+        "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
+        "error payload", "missing COMMIT pairs"]), "missing COMMIT control")
     captures = {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
             flags = result["checks"].get(directory, [])
-            require(len(flags) == 24 and (peer == "linux" or flags == [1] * 24),
+            require(len(flags) == 44 and all(type(f) is int and f in (0, 1) for f in flags)
+                    and (peer == "linux" or flags == [1] * 44),
                     f"missing or invalid COMMIT observations for {directory}")
             for name in ("conformance", "guard-observer"):
                 path = f"{directory}/{name}.wire"
@@ -472,8 +474,14 @@ def summary(root, out, report):
           for offset, row in data["shares"].items()], "",
         "### COMMIT pilot · open", "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. Seven capture mutations rejected.", "",
+        "two clients per peer. Eleven single mutations and 22 pair omissions rejected.", "",
+        "Each peer returned SYMLINK on the link and WRONG_TYPE on the FIFO and socket. "
+        "Both stopped before GETFH. Both returned BADXDR at 0, 4 and 8 argument bytes. "
+        "They accepted MAXFILEOFF with counts 1 and 0 and offset zero with maximum count. "
+        "The all-ones offset and count are an additional robustness observation.", "",
         "| RFC 8881 byte | Checked on Linux and GlideNFS |", "|---|---|",
+        "| 1123092 | Exact offset and count widths, short argument rejection and current handle |",
+        "| 1123314 | Success carries a verifier, errors carry no payload and stop the compound |",
         "| 1123244 | COMMIT success verifier encoding and equality with WRITE |",
         "| 1124770 | GETFH returned the supplied handle after success and retry |", "",
         f"Storage errors · RFC table check {tests[ERROR_SET]}, first barrier {tests[BARRIER]}. "
@@ -489,7 +497,7 @@ def summary(root, out, report):
         lines.append(f"| [{label}]({run}/{peer}/pynfs.log) | {dict(Counter(results.values()))} |")
     lines.extend(["", "### Reference discrepancies", ""])
     for name, flags in data["commit"]["checks"].items():
-        if name.endswith("/linux") and flags != [1] * 24:
+        if name.endswith("/linux") and flags != [1] * 44:
             lines.append(f"- [COMMIT {name}]({run}/commit.json) · SEQUENCE flags "
                          f"original/retry {dict(Counter(zip(flags[::2], flags[1::2])))}. "
                          "No negotiated backchannel. See RFC 8881 §§2.10.6.1.1 and 18.46.3.")

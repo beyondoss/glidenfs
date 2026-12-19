@@ -244,6 +244,12 @@ impl Volume {
 
 impl Files<'_> {
     pub(super) fn commit(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        //= rfc8881.txt#section-18.3.1
+        //# struct COMMIT4args {
+        //#     /* CURRENT_FH: file */
+        //#     offset4 offset;
+        //#     count4 count;
+        //# };
         x.take(12)?; // A whole-file flush covers every requested byte range.
         budget.check(x, 8)?;
         // The pseudo-root is a directory. COMMIT has no ROFS error arm.

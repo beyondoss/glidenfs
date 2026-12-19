@@ -231,6 +231,13 @@ fn execute(
             }
             Err(e) => Err(e),
         };
+        //= rfc8881.txt#section-18.3.2
+        //# union COMMIT4res switch (nfsstat4 status) {
+        //# case NFS4_OK:
+        //#     COMMIT4resok resok4;
+        //# default:
+        //#     void;
+        //# };
         if let Err(e) = result {
             #[cfg(debug_assertions)]
             crate::server::report(format_args!("operation={op} status={}", e.0));

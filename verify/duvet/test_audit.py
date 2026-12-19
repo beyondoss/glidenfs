@@ -24,11 +24,11 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1203)
+        self.assertEqual(audit.report(self.run_dir), 1201)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Review applicability"), 1203)
-        self.assertEqual(report.count("Check behavioral evidence"), 6)
+        self.assertEqual(report.count("Review applicability"), 1201)
+        self.assertEqual(report.count("Check behavioral evidence"), 8)
         self.assertEqual(report.count("Review unmatched"), 57)
         self.assertEqual(report.count("Repeated source span"), 11)
         self.assertIn("| ACCESS | REQ | 18.1 | 13 |", report)
