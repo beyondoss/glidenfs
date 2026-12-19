@@ -941,12 +941,16 @@ mod tests {
     }
 
     fn trial_open(root: &Path, how: u32, verifier: u64, size: u64) -> Result<()> {
+        trial_access(root, how, verifier, size, 3)
+    }
+
+    fn trial_access(root: &Path, how: u32, verifier: u64, size: u64, access: u32) -> Result<()> {
         // Fresh tables on every call, independent of the original session.
         let vol = Volume::new(root)?;
         let mut files = vol.compound(ClientId(11));
         files.set(Handle::Real(vol.root.clone()));
         let mut args = Output::default();
-        args.words(&[0, 3, 0, 0, 11]);
+        args.words(&[0, access, 0, 0, 11]);
         args.opaque(b"owner")?;
         args.words(&[1, how]);
         if how >= 2 {
@@ -965,6 +969,37 @@ mod tests {
             true,
             Budget::UNLIMITED,
         )
+    }
+
+    #[test]
+    fn exclusive_retry_after_revoking_read_and_reopening_volume() -> Result<()> {
+        for how in [2, 3] {
+            let root = std::env::temp_dir().join(format!(
+                "glidenfs-write-only-{:x}",
+                u64::from_be_bytes(random()?)
+            ));
+            std::fs::create_dir(&root)?;
+            let run = || -> Result<()> {
+                trial_access(&root, how, 88, 0, 2)?;
+                let path = root.join("item");
+                std::fs::write(&path, b"do not truncate")?;
+                let file = File::open(&path)?;
+                fs::fchmod(&file, Mode::WUSR)?;
+                trial_access(&root, how, 88, 0, 2)?;
+                assert_eq!(trial_access(&root, how, 89, 0, 2), Err(Status(17)));
+                assert_eq!(std::fs::metadata(&path)?.mode() & 0o777, 0o200);
+                if !rustix::process::geteuid().is_root() {
+                    assert_eq!(trial_access(&root, how, 88, 0, 1), Err(Status(13)));
+                }
+                fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+                assert_eq!(std::fs::read(&path)?, b"do not truncate");
+                Ok(())
+            };
+            let result = run();
+            std::fs::remove_dir_all(&root)?;
+            result?;
+        }
+        Ok(())
     }
 
     #[test]

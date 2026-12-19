@@ -310,16 +310,33 @@ generation before evicting an idle object. A cold READDIR rechecks the
 generation across stat. Entries never issued use the initial ctime
 seed. Counters remain volatile across restarts.
 
-OPEN stages a new file with Linux O_TMPFILE. On exclusive creation, a
-private extended attribute stores the verifier and applied attribute mask
-on that inode. A matching [retry](verify/protocol.md#exclusive-creation)
+### Exclusive creation
+
+OPEN stages a new file with Linux O_TMPFILE. On exclusive creation, the
+server records the verifier and applied attribute mask in the name of
+an empty user extended attribute on that inode. A matching
+[retry](verify/protocol.md#exclusive-creation)
 reports the original mask without resetting the file's size or mode.
 After file sync, linkat publishes the name and the server
 syncs its parent directory. This requires an exclusive writable filesystem
 supporting anonymous temporary files, hard links, user extended attributes
 and directory fsync. The server assumes sole control of the backing tree
-and does not expose the verifier attribute over NFS. A retry on an inode
-whose permissions prevent reading the attribute can still fail. Verify
+and does not expose the verifier attribute over NFS.
+
+The name is `user.glidenfs.create_verifier.v1.<verifier>.<mask>`, using
+16 and 32 lowercase hex digits respectively. Anyone able to list
+attributes locally can see it. The verifier only identifies a creation.
+Fresh OPENs still need the requested access to the file.
+[Linux user xattr values](https://man7.org/linux/man-pages/man7/xattr.7.html)
+require read permission. On the tested filesystems the server can
+enumerate names even for a write-only file. Qualify this property on
+each backend because [listxattr](https://man7.org/linux/man-pages/man2/listxattr.2.html)
+can omit names. Conflicting or malformed records fail with IO.
+
+Existing files with a 24-byte `user.glidenfs.create_verifier` value
+remain readable when permissions allow. Legacy retries can still fail
+with ACCESS if the value is unreadable. There is no implicit migration.
+Older binaries cannot recognize the new records on downgrade. Verify
 [filesystem and cache recovery](verify/linux/persistent.md) separately.
 
 ## Anonymous I/O and share reservations

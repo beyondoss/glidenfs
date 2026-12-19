@@ -135,9 +135,39 @@ reference failures. Allow a Linux retry with explicit size to advance
 change only with a later metadata timestamp on the same inode.
 GlideNFS must preserve both and apply the initial size immediately.
 
-These checks use readable files on GlideNFS. They leave permission
-loss between attempts, interruption during publication and recovery
-on a persistent GlideFS volume open.
+### Permission changes during exclusive creation
+
+The [two-client check](../crates/verify/src/wire/conformance/exclusive.rs)
+uses separate sessions and the same effective owner. A creates a file
+with EXCLUSIVE4_1, write access and mode 0200. B sets mode 0000.
+Resending the original slot and sequence must reproduce A's OPEN result
+without undoing B's chmod. A closes the open before fresh attempts.
+Changing the verifier must yield EXIST at both 0000 and 0200.
+
+[RFC 8881 §18.16.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.4)
+distinguishes verifier matching and authorization. A new request must
+return ACCESS for unauthorized reads or writes. The GlideNFS export
+enforces current permissions on every fresh open. Require ACCESS for
+a new WRITE open at 0000 and a READ open at 0200, even with a matching
+verifier. Require a successful WRITE open at 0200. Write 4096 bytes,
+restore read permission and verify all bytes through a new open.
+Inspect ACCESS, GETATTR and the backing inode between attempts.
+
+The Linux fixture returned OK for both fresh matching OPENs despite
+the narrower ACCESS masks. Its [matching verifier path](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4proc.c#L304-L322)
+marks the file as created, which enables
+[owner override](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4proc.c#L444-L449).
+[RFC 8881 §6](https://www.rfc-editor.org/rfc/rfc8881.html#section-6)
+recognizes owner override. Record this policy difference. These probes
+close the additional Linux opens without using them for data access.
+
+Run `cargo test --locked -p glidenfs exclusive_` as an unprivileged
+user to exercise both exclusive creation modes across fresh volume
+instances, legacy records, conflicting records and large name lists.
+See the [storage constraints](../ARCHITECTURE.md#exclusive-creation)
+for older records. Fresh volume instances do not simulate a crash.
+Interruption during publication, persistent GlideFS recovery and
+different authenticated principals remain open.
 
 ## Setting timestamps
 

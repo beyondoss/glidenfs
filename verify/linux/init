@@ -377,8 +377,8 @@ while read -r command; do
         tree_snapshot >/tmp/tree-final
         cmp /tmp/tree-seed /tmp/tree-final
         echo "OBSERVED CLEAN ${suite##*/} nodev block char fifo socket"
-    elif [ "$command" = observe ] && { [ -f forbidden ] || [ -f exclusive2 ] || [ -f exclusive3 ] || [ -f exclusive-all ] || [ -f exclusive-sized ]; }; then
-        for name in forbidden exclusive2 exclusive3 exclusive-all exclusive-sized; do
+    elif [ "$command" = observe ] && { [ -f forbidden ] || [ -f exclusive2 ] || [ -f exclusive3 ] || [ -f exclusive-all ] || [ -f exclusive-sized ] || [ -f exclusive-write ]; }; then
+        for name in forbidden exclusive2 exclusive3 exclusive-all exclusive-sized exclusive-write; do
             if [ -f "$name" ]; then
                 stat -c 'OBSERVED EXCLUSIVE %n %i %s %f %u:%g %h' "$name"
             fi

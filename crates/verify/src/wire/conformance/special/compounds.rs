@@ -21,12 +21,7 @@ impl Trace<'_> {
         backing: Option<&Path>,
         log: &mut impl Write,
     ) -> Result<()> {
-        let (other, _, parent) = observer.setup()?;
-        ensure(
-            client != other && self.session != observer.session && parent == dir,
-            "guard observer must be a second client of the same directory",
-        )?;
-        observer.entry(&parent, "item", Some(item))?;
+        observer.entry(dir, "item", Some(item))?;
         let mut before = observer.mode_metadata(item, None)?;
         before.check(1, 0o600, backing, "item")?;
         let equal = &[2, 2, 2, 8, 1, 0o400][..]; // type, mode
@@ -139,6 +134,6 @@ impl Trace<'_> {
             .map_err(|e| e.to_string())?;
             before = restored;
         }
-        observer.destroy(other)
+        Ok(())
     }
 }

@@ -14,13 +14,14 @@ struct Exclusive<'a> {
     owner: &'a str,
     name: &'a str,
     verifier: u64,
+    access: u32,
 }
 
 impl Exclusive<'_> {
     fn request(&self, t: &mut Trace<'_>, label: &str, attrs: Option<&[u32]>) -> Result<Request> {
         let mut req = t.sequence(label, 4, true)?;
         req.args.putfh(self.dir)?;
-        req.args.words(&[18, 0, 3, 0]);
+        req.args.words(&[18, 0, self.access, 0]);
         req.args.quad(self.client);
         req.args.opaque(self.owner.as_bytes())?;
         req.args.words(&[1, if attrs.is_some() { 3 } else { 2 }]);
@@ -126,6 +127,117 @@ impl Trace<'_> {
         })
     }
 
+    pub(super) fn exclusive_permissions(
+        &mut self,
+        peer: Peer,
+        dir: &[u8],
+        client: u64,
+        observer: &mut Trace<'_>,
+        backing: &mut Backing<'_>,
+        log: &mut impl Write,
+    ) -> Result<()> {
+        let storage = if peer == Peer::Linux {
+            (1 << 47) | (1 << 53)
+        } else {
+            0
+        };
+        let name = "exclusive-write";
+        let case = Exclusive {
+            dir,
+            client,
+            owner: "write-only",
+            name,
+            verifier: self.report.nonce ^ 32,
+            access: 2,
+        };
+        let attrs = Some(&[2, 0, 2, 4, 0o200][..]);
+        let mask = storage | (1 << 33);
+        let mut req = case.request(self, "exclusive write-only creation", attrs)?;
+        let reply = self.exchange(&mut req, false)?;
+        let body = self.response(&reply, &req, 0, 4)?;
+        let first = self.open_with_attrs(body, true, None, mask)?;
+        let fh = &first.handle;
+        observer.entry(dir, name, Some(fh))?;
+        let original = observer.exclusive_inode(fh, 0o200, 0, name, backing)?;
+        observer.set_regular_mode(fh, 0)?;
+        let revoked = observer.exclusive_inode(fh, 0, 0, name, backing)?;
+        ensure(
+            original.ino == revoked.ino && original.change != revoked.change,
+            "chmod during exclusive retry",
+        )?;
+        let replay = self.exchange(&mut req, true)?;
+        ensure(
+            self.response(&replay, &req, 0, 4)? == body,
+            "cached OPEN changed after chmod",
+        )?;
+        ensure(
+            observer.exclusive_inode(fh, 0, 0, name, backing)? == revoked,
+            "replay reset permissions",
+        )?;
+        self.close(&first, false)?;
+        observer.access_mask(fh, 63, 45, 0, log)?;
+        let other = Exclusive {
+            verifier: case.verifier ^ 1,
+            ..case
+        };
+        let req = other.request(self, "mode zero changed verifier", attrs)?;
+        self.reject_exclusive(req, 17)?;
+        ensure(
+            observer.exclusive_inode(fh, 0, 0, name, backing)? == revoked,
+            "changed verifier reset mode zero",
+        )?;
+        let req = case.request(self, "mode zero fresh exclusive write", attrs)?;
+        if peer == Peer::Linux {
+            let reopened = self.accept_exclusive(req, mask, Some(fh))?;
+            self.close(&reopened, false)?;
+            observer.exclusive_inode(fh, 0, 0, name, backing)?;
+        } else {
+            self.reject_exclusive(req, 13)?;
+            ensure(
+                observer.exclusive_inode(fh, 0, 0, name, backing)? == revoked,
+                "denied fresh OPEN modified file",
+            )?;
+        }
+        observer.set_regular_mode(fh, 0o200)?;
+        let restored = observer.exclusive_inode(fh, 0o200, 0, name, backing)?;
+        observer.access_mask(fh, 63, 45, 12, log)?;
+        let req = other.request(self, "write-only changed verifier", attrs)?;
+        self.reject_exclusive(req, 17)?;
+        ensure(
+            observer.exclusive_inode(fh, 0o200, 0, name, backing)? == restored,
+            "wrong verifier modified file",
+        )?;
+        let read = Exclusive { access: 1, ..case };
+        let req = read.request(self, "write-only matching verifier read", attrs)?;
+        if peer == Peer::Linux {
+            let reopened = self.accept_exclusive(req, mask, Some(fh))?;
+            self.close(&reopened, false)?;
+        } else {
+            self.reject_exclusive(req, 13)?;
+        }
+        let observed = observer.exclusive_inode(fh, 0o200, 0, name, backing)?;
+        ensure(
+            observed.ino == restored.ino && (peer == Peer::Linux || observed == restored),
+            "read OPEN changed write-only inode",
+        )?;
+        let req = case.request(self, "write-only matching verifier", attrs)?;
+        let retry = self.accept_exclusive(req, mask, Some(fh))?;
+        let block = self.write(&retry, 4, 0, 2)?;
+        self.close(&retry, false)?;
+        observer.exclusive_inode(fh, 0o200, BLOCK as u64, name, backing)?;
+        observer.set_regular_mode(fh, 0o600)?;
+        let reader = self.open(dir, client, "readback", name, false, Some(fh))?;
+        self.read(&reader, 0, BLOCK + 1, Some(&block))?;
+        self.close(&reader, false)?;
+        self.remove(dir, name)?;
+        writeln!(
+            log,
+            "EXCLUSIVE4_1 cached replay preserved mode 000, changed verifier EXIST, fresh WRITE at 000 and READ at 200 returned {}, WRITE at 200 wrote {} bytes",
+            if peer==Peer::Linux {"OK"} else {"ACCESS"}, block.len()
+        )
+        .map_err(|e| e.to_string())
+    }
+
     pub(super) fn exclusive_creates(
         &mut self,
         peer: Peer,
@@ -141,6 +253,7 @@ impl Trace<'_> {
             owner,
             name: "forbidden",
             verifier: self.report.nonce,
+            access: 3,
         };
         let mut failures = Vec::new();
         let storage = if peer == Peer::Linux {

@@ -131,7 +131,7 @@ impl Trace<'_> {
         &mut self,
         peer: Peer,
         observer: &mut Trace<'_>,
-        witness: Backing<'_>,
+        mut witness: Backing<'_>,
         log: &mut impl Write,
     ) -> Result<Option<String>> {
         let (client, first, owner, flags) = self.identify_with_flags()?;
@@ -148,7 +148,14 @@ impl Trace<'_> {
         let conflicts = self.rename_conflicts(peer, &dir, &item, log)?;
         self.attributes(peer, &dir, &item, log)?;
         self.access_rights(&dir, &item, client, log)?;
+        let (other, _, parent) = observer.setup()?;
+        ensure(
+            client != other && self.session != observer.session && parent == dir,
+            "observer must be a second client of the same directory",
+        )?;
         self.guarded_updates(observer, client, &dir, &item, backing, log)?;
+        self.exclusive_permissions(peer, &dir, client, observer, &mut witness, log)?;
+        observer.destroy(other)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
         self.special_modes(peer, &dir, backing, log)?;
         let modes = self.sticky_modes(peer, &dir, client, &owner, backing, log)?;

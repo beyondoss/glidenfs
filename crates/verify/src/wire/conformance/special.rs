@@ -182,6 +182,11 @@ impl Trace<'_> {
         Ok(req)
     }
 
+    pub(super) fn set_regular_mode(&mut self, fh: &[u8], mode: u32) -> Result<()> {
+        self.mode_metadata(fh, Some(mode))?
+            .check(1, mode, None, "exclusive file")
+    }
+
     fn mode_metadata(&mut self, fh: &[u8], mode: Option<u32>) -> Result<Metadata> {
         let req = self.mode_request(fh, mode)?;
         let reply = self.rpc(req)?;

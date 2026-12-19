@@ -6,6 +6,90 @@ use namespace::Attributes;
 pub(super) const EXCLUSIVE_ATTRS: u128 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37);
 const VERIFIER: &str = "user.glidenfs.create_verifier";
 
+// Reading a user xattr value requires file read permission. The supported
+// Linux exports can enumerate names even on write-only files. Keep the
+// immutable creation record in one name, separate from access decisions.
+struct Record {
+    verifier: [u8; 8],
+    bits: u128,
+}
+
+impl Record {
+    fn name(&self) -> String {
+        format!(
+            "{VERIFIER}.v1.{:016x}.{:032x}",
+            u64::from_be_bytes(self.verifier),
+            self.bits
+        )
+    }
+
+    fn read(file: &File) -> Result<Self> {
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let mut small = [0; 256];
+        let mut large;
+        let names = match fs::listxattr(&path, &mut small[..]) {
+            Ok(n) => small.get(..n),
+            Err(rustix::io::Errno::RANGE) => {
+                // Linux caps the list at 64 KiB. Do not loop on a changing list.
+                large = vec![0; 65536];
+                let n = fs::listxattr(&path, &mut large[..])?;
+                large.get(..n)
+            }
+            Err(e) => return Err(e.into()),
+        }
+        .ok_or(Status(5))?;
+        let mut records = names
+            .split(|&b| b == 0)
+            .filter_map(|name| name.strip_prefix(VERIFIER.as_bytes()))
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with(b"."));
+        let suffix = records.next().ok_or(Status(17))?;
+        if records.next().is_some() {
+            return Err(Status(5));
+        }
+        let record = if suffix.is_empty() {
+            // Legacy records have a 24-byte value. Never change permissions
+            // to recover an unreadable one.
+            let mut bytes = [0; 24];
+            if fs::getxattr(path, VERIFIER, &mut bytes[..])? != bytes.len() {
+                return Err(Status(5));
+            }
+            let mut fields = Input(&bytes);
+            Self {
+                verifier: fields.fixed()?,
+                bits: u128::from_be_bytes(fields.fixed()?),
+            }
+        } else {
+            Self::decode(suffix)?
+        };
+        if record.bits & !EXCLUSIVE_ATTRS != 0 {
+            return Err(Status(5));
+        }
+        Ok(record)
+    }
+
+    fn decode(suffix: &[u8]) -> Result<Self> {
+        let fields = suffix.strip_prefix(b".v1.").ok_or(Status(5))?;
+        let (id, tail) = fields.split_at_checked(16).ok_or(Status(5))?;
+        let mask = tail.strip_prefix(b".").ok_or(Status(5))?;
+        if mask.len() != 32
+            || !id
+                .iter()
+                .chain(mask)
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Status(5));
+        }
+        let id = std::str::from_utf8(id).map_err(|_| Status(5))?;
+        let mask = std::str::from_utf8(mask).map_err(|_| Status(5))?;
+        Ok(Self {
+            verifier: u64::from_str_radix(id, 16)
+                .map_err(|_| Status(5))?
+                .to_be_bytes(),
+            bits: u128::from_str_radix(mask, 16).map_err(|_| Status(5))?,
+        })
+    }
+}
+
 pub(super) enum Creation {
     Existing,
     Unchecked,
@@ -49,23 +133,12 @@ impl Creation {
                 if !node.file.metadata()?.is_file() {
                     return Err(Status(17));
                 }
-                let mut record = [0; 24];
-                let path = format!("/proc/self/fd/{}", node.file.as_raw_fd());
-                match fs::getxattr(path, VERIFIER, &mut record[..]) {
-                    Err(rustix::io::Errno::NODATA) => return Err(Status(17)),
-                    Err(e) => return Err(e.into()),
-                    Ok(24) => {}
-                    Ok(_) => return Err(Status(5)),
-                }
-                let mut fields = Input(&record);
-                if fields.fixed::<8>()? != *verifier {
+                let record = Record::read(&node.file)?;
+                if record.verifier != *verifier {
                     return Err(Status(17));
                 }
                 *a = Attributes::default();
-                a.bits = u128::from_be_bytes(fields.fixed()?);
-                if a.bits & !EXCLUSIVE_ATTRS != 0 {
-                    return Err(Status(5));
-                }
+                a.bits = record.bits;
             }
         }
         Ok(())
@@ -87,10 +160,11 @@ impl Creation {
         )?);
         a.check_ownership(&staged)?;
         if let Self::Exclusive(verifier) = self {
-            let mut record = Output::default();
-            record.0.extend_from_slice(verifier);
-            record.0.extend_from_slice(&a.bits.to_be_bytes());
-            fs::fsetxattr(&staged, VERIFIER, &record.0, fs::XattrFlags::CREATE)?;
+            let record = Record {
+                verifier: *verifier,
+                bits: a.bits,
+            };
+            fs::fsetxattr(&staged, record.name(), &[], fs::XattrFlags::CREATE)?;
         }
         if let Some(size) = a.size {
             staged.set_len(size)?;
@@ -124,6 +198,75 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporary_inode() -> Result<File> {
+        let dir = File::open(std::env::temp_dir())?;
+        Ok(File::from(fs::openat(
+            &dir,
+            c".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?))
+    }
+
+    #[test]
+    fn exclusive_record_survives_a_large_attribute_list() -> Result<()> {
+        let file = temporary_inode()?;
+        let record = Record {
+            verifier: [0, 1, 0xff, 3, 0x80, 5, 6, 7],
+            bits: EXCLUSIVE_ATTRS,
+        };
+        fs::fsetxattr(&file, record.name(), &[], fs::XattrFlags::CREATE)?;
+        fs::fsetxattr(&file, c"user.unrelated.\xff", &[], fs::XattrFlags::CREATE)?;
+        let padding = format!("user.{}", "z".repeat(200));
+        fs::fsetxattr(&file, padding, &[], fs::XattrFlags::CREATE)?;
+        assert!(fs::flistxattr_query(&file)? > 256);
+        fs::fchmod(&file, Mode::empty())?;
+        let decoded = Record::read(&file)?;
+        assert_eq!(decoded.verifier, record.verifier);
+        assert_eq!(decoded.bits, record.bits);
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_legacy_and_ambiguous_records() -> Result<()> {
+        let file = temporary_inode()?;
+        assert_eq!(Record::read(&file).err(), Some(Status(17)));
+        let mut legacy = Vec::from(88u64.to_be_bytes());
+        legacy.extend_from_slice(&EXCLUSIVE_ATTRS.to_be_bytes());
+        fs::fsetxattr(&file, VERIFIER, &legacy, fs::XattrFlags::CREATE)?;
+        let record = Record::read(&file)?;
+        assert_eq!(
+            (record.verifier, record.bits),
+            (88u64.to_be_bytes(), EXCLUSIVE_ATTRS)
+        );
+        fs::fsetxattr(&file, record.name(), &[], fs::XattrFlags::CREATE)?;
+        assert_eq!(Record::read(&file).err(), Some(Status(5)));
+        fs::fremovexattr(&file, VERIFIER)?;
+        let other = Record { bits: 0, ..record };
+        fs::fsetxattr(&file, other.name(), &[], fs::XattrFlags::CREATE)?;
+        assert_eq!(Record::read(&file).err(), Some(Status(5)));
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_corrupt_records_fail_closed() -> Result<()> {
+        let file = temporary_inode()?;
+        for suffix in [
+            ".v1.00",
+            ".v2.0000000000000001.00000000000000000000000000000000",
+            ".v1.+000000000000001.00000000000000000000000000000000",
+            ".v1.0000000000000001.00000000000000000000000000000001",
+        ] {
+            let name = format!("{VERIFIER}{suffix}");
+            fs::fsetxattr(&file, &name, &[], fs::XattrFlags::CREATE)?;
+            assert_eq!(Record::read(&file).err(), Some(Status(5)));
+            fs::fremovexattr(&file, &name)?;
+        }
+        fs::fsetxattr(&file, VERIFIER, &[0; 23], fs::XattrFlags::CREATE)?;
+        assert_eq!(Record::read(&file).err(), Some(Status(5)));
+        Ok(())
+    }
 
     #[test]
     fn exclusive_mask_accepts_zero_extension_only() -> Result<()> {

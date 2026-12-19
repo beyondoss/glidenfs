@@ -1,5 +1,52 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Exclusive retries after permission changes
+
+Server `89cb5f9606b60fbe99e10df8bc838fa35e39db317661ba226a381ff0c83d4c05`,
+release CLI `1f879c91085ad91bf0f2337621fddf9d188512a5a19765832510ef0e4702e303`,
+debug CLI `ec2ca64182fd478940199d69d23ce13a2a388bfd5557d996fbd0836c2f373904`,
+test executable `d8e2268b585c994889cd6ab19b4d1a8cabdbf41d15c091a1984ea68bf9139820`.
+`mise run check` passed 146 server tests, 89 verifier tests and a
+doctest with 28 opt-in tests omitted. The five `live_ext4_` tests passed
+separately using the [paired setup](README.md#run-locally).
+
+The previous server returned ACCESS on a changed verifier
+(`cb4a8c938ae9376b`) and a matching verifier (`0fb7c7bc559a8e32`)
+when mode 0200 permitted the requested write. The final
+[two-client test](protocol.md#permission-changes-during-exclusive-creation)
+rejected the previous server at 0000 (`d7142d42b6bb47bc`). It also
+rejected two deliberate regressions. Widening 0200 to 0600 failed
+the second client's GETATTR (`e276beb87476b5ed`). Dropping the
+saved mode bit failed the successful retry's attrset check
+(`444b8a6ac100f693`).
+
+The pinned pynfs decoder rechecked both clients on each server
+(`71a5565db4dda3ed`, `93a88b4335c6650a`, paired ext4 `ac67582c41720773`).
+Both peers replayed the original success across chmod, rejected
+changed verifiers with EXIST at both modes, and wrote and read back
+4096 bytes. Linux granted two fresh matching OPENs under owner
+override where GlideNFS returned ACCESS. Each guest supplied nine
+independent stat observations. Host runs inspected the candidate's
+inodes directly. These tests use one effective identity. They leave
+[legacy and filesystem constraints](../ARCHITECTURE.md#exclusive-creation)
+open.
+
+RPC, 87 wire pairs with 20 replays, isolation and both mount policies
+passed (`e0bcce29ae14829e`). Linux reference findings for RENAME,
+modes, exclusive creation, ownership and READDIR remain. The release
+verifier resolved `suite route` for all 266 registered IDs.
+The release CLI rechecked 150 distinct upstream results per server.
+Each passed 145 across extended (`pynfs.zyEQMhue`), tree
+(`pynfs.zjUu3LYs`), special (`pynfs.bN4gOq1k`), XDR
+(`pynfs.fhzIMMMv`) and errors (`pynfs.eSVB4wuz`). Both failed
+COMP3, RNM8 and RNM9 (`pynfs.obADsKKl`) and RNM1b and RNM1c
+(`pynfs.K4dtKql0`). The remaining 116 include 18 minor-version-2
+cases. See [profile commands and limitations](suite.md).
+
+Private archive `target/perm-199e1ba730c90cf71fd56ef12a79e3ba94adfbff.tar.gz`,
+SHA-256 `b942cf5ed7a74c5e05673ab4546f33da43dba73e15327f554bab050f2cd60b1e`.
+It includes the decoder, negative control diffs, routes and captures.
+
 ## Exclusive creation and attribute reporting
 
 Server `16707b296057d48f3eb2ceeb35185b9d1502e421a5e996ed602557f549068659`,

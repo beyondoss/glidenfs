@@ -66,6 +66,9 @@ after CLOSE. [Exclusive creation](protocol.md#exclusive-creation) checks
 the applied attributes against file metadata after creation, retry and
 write. The guest emits `OBSERVED EXCLUSIVE` lines from stat. Inspect
 the Linux reference failures for unknown attributes and initial size.
+For [permission changes](protocol.md#permission-changes-during-exclusive-creation),
+compare the creator in `conformance.wire` with the second client's
+chmod, metadata and ACCESS results in `guard-observer.wire`.
 For 32 rapid same-size overwrites the
 verifier checks bytes, distinct GETATTR change values and a matching
 READDIR value without requesting filehandles.
