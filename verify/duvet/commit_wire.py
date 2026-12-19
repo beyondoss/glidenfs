@@ -358,8 +358,12 @@ def check_access(directory, reader, writer, candidate):
     return flags, outcomes
 
 
-def write_attrs(pair, sid, seq, candidate, file):
+def write_attrs(pair, sid, seq, candidate, file, *, single_slot=False):
     args, res = checked(pair, [53, 22, 9, 10], sid, seq, candidate, [])
+    if single_slot:
+        call, grant = args[0].opsequence, res[0].opsequence.sr_resok4
+        require(not call.sa_cachethis and call.sa_highest_slotid == grant.sr_highest_slotid
+                == grant.sr_target_highest_slotid == 0, "snapshot slot or cachethis")
     attrs = res[2].opgetattr.resok4.obj_attributes
     # change, size, fileid, maxfilesize, mode and time_modify.
     mask = [24 | (1 << 20) | (1 << 27), 2 | (1 << 21)]

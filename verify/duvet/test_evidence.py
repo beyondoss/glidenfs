@@ -290,6 +290,20 @@ class Evidence(unittest.TestCase):
                 ev.range_summary(self.root, self.run, {"range_trial": name})
             for peer in ("linux", "candidate"):
                 trials[peer + "-InteriorCommit"] = {"offset": 524325, "count": 4096}
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
+            old["controls"].extend(["first prefix byte", "last prefix byte", "corrupt suffix", "prefix guard",
+                                    "unchanged time_modify", "prefix fileid", "snapshot slot or cachethis",
+                                    "recovered fileid", "recovered time_modify"])
+            old["positive_controls"].extend(["old suffix", "mixed suffix", "new suffix"])
+            for peer in ("linux", "candidate"):
+                trials[peer + "-PrefixCommit"] = {"offset": 0, "count": 4133, "inode": "14", "time_modify": {
+                    "fileid": "14", "before": [10, 1], "after": [10, 2], "recovered": [10, 2]}}
+            for peer in ("linux", "candidate"):
+                row = trials[peer + "-PrefixCommit"]
+                for mutation in ({"count": 0}, {"offset": 1}, {"time_modify": {}}, {"inode": "15"}):
+                    with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                        ev.range_summary(self.root, self.run, {"range_trial": name})
             for peer in ("linux", "candidate"):
                 row = trials[peer + "-BlockedCommit"]
                 with patch.dict(row, {"delays": 1}, clear=True):

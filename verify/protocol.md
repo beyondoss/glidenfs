@@ -9,17 +9,13 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [rechecked worklist](results.md#commit-worklist-at-c4a650b)
-leaves the bounded prefix at byte 1123785 without a recovery observation.
-Add a failing paired storage case for COMMIT (0, 4133) and GETFH across
-two 4096-byte UNSTABLE writes. Require a nonzero first byte and the exact
-committed prefix. Permit either old or new bytes outside the prefix.
-Capture time_modify before and after WRITE, before COMMIT. Require a
-change and compare the latter value with the recovered ext4 timestamp.
-Avoid SETATTR because it independently syncs. Check the control file,
-tail, size and sync trace on both peers. Keep the other eight trials.
-Narrow the clean-file wording to the decoded windows and include the
-single-buffer FILE_SYNC4 guidance in the generated client row.
+**Resume here.** Recheck the new ten-trial recording against the
+[previous eight trials](results.md#commit-worklist-at-c4a650b). Require
+both peers to recover the bounded prefix and the changed modification
+time. Review the independent decoder and its controls. Then address
+byte 1123785 for count zero inside existing dirty data through EOF.
+The extension case starts 37 bytes beyond the original EOF. Test the
+last required byte and allow additional dirty bytes to persist.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
@@ -28,7 +24,7 @@ review decisions before it can establish closure.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[eight storage cuts](linux/persistent.md#commit-range-recovery).
+[ten storage cuts](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.

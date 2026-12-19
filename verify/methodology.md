@@ -213,7 +213,7 @@ Those require separate observations.
 
 ### COMMIT during a sync
 
-Use the [eight storage trials](linux/persistent.md#commit-range-recovery).
+Use the [ten storage trials](linux/persistent.md#commit-range-recovery).
 For the whole-file pair, hold only the disposable storage VM after
 UNSTABLE WRITE. Keep the NFS VM running.
 

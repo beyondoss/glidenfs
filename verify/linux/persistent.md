@@ -510,7 +510,7 @@ or hyphen. The storage guest needs writable `/dev/shm` and the NFS guest
 needs the ext4 sync trace events. With the recorded MinIO build, build
 the conditional DELETE adapter as above and export its absolute path in
 `MINIO_TEST_ADAPTER`. Preserve the original paths of the trial and the
-eight `target/persistent.*` trees referenced by its manifests.
+ten `target/persistent.*` trees referenced by its manifests.
 
 Storage preparation has a 180-second deadline including MinIO, the
 adapter controls, the cache VM boot, image transfer, comparison and drain.
@@ -534,7 +534,7 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_range.py "$dir" "$trial" 
 
 For an isolated run with built executables, use
 `GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" range-commit`.
-Each peer runs four cases on fresh volumes. For the first three write exactly 4096 bytes
+Each peer runs five cases on fresh volumes. For the first three write exactly 4096 bytes
 at 1048613 to a 1 MiB zero file. Require UNSTABLE4. In the first two cases issue COMMIT
 at that offset with count 4096 or zero, followed by GETFH in the same
 compound. Check the verifier and handle before requesting storage VM
@@ -562,6 +562,15 @@ the same verifier. COMMIT starts at 524325 for 4096 bytes, covering
 in the same compound. Request the storage cut immediately after checking
 the reply.
 
+In the fifth case overwrite the first two 4096-byte blocks of the
+1 MiB file. Fill them with A and B respectively and place the big-endian
+nonce in bytes 1 through 8 of each. Require UNSTABLE4 and the same
+verifier for both writes. Read attributes before the first WRITE and
+after the second. Require the same file ID and size and a changed
+`time_modify`. Avoid SETATTR because it can sync independently. Send
+COMMIT(0, 4133) followed by GETFH in one compound and request the cut
+after validating the reply.
+
 The [independent reader](../duvet/commit_range.py) starts from the
 trial nonce and original request bytes. It checks the returned verifier,
 file identity, completed ext4 sync on that inode, guest and storage logs,
@@ -569,6 +578,18 @@ and the recovered filesystem with read-only debugfs. Require the expected
 ownership and modes and an unchanged control file. The first three files
 must have 1,052,709 bytes including a 37-byte zero gap. Both nonzero-offset
 extension ranges end at EOF.
+
+For the prefix require exactly the written values in bytes 0 through
+4132. Allow either the original or the written value independently in
+bytes 4133 through 8191. Require zeros in the remaining tail. The
+[independent timestamp check](../duvet/ext4_time.py) runs read-only
+`/usr/sbin/debugfs -R "stat /d000/data"` on the hashed `replay.img`.
+Check the inode against the file ID and decode the raw ext4 seconds,
+epoch and nanoseconds. Require an exact match with the post-WRITE
+timestamp. The standalone Rust run checks the wire snapshots only
+for this timestamp comparison. This observation describes the recovered
+image after journal replay. Writes can reach storage between the reply
+and the storage VM stopping.
 
 For the interior range require every byte in the interval and the original
 zeros everywhere the clients never wrote. Outside the interval, each dirty

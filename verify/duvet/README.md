@@ -103,11 +103,14 @@ The [three-start recovery test](../restart.md#three-instance-recording)
 needs an ext4 checkout target even when the build runs on tmpfs. Each
 audit rechecks its exchanges and backing observations.
 
-For the [eight storage-VM cuts](../linux/persistent.md#commit-range-recovery),
+For the [ten storage-VM cuts](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before
 recording. Without this option the worklist explicitly reports unrecorded
 range recovery. The [reader](commit_range.py) reopens the trial's private
-images and captures on each audit. Retain the original paths. Changing
+images and captures on each audit. The prefix pair needs
+`/usr/sbin/debugfs` to compare the captured modification times with the
+recovered inodes. Controls change the file ID and timestamp, drop required
+bytes and exercise permitted suffix values. Retain the original paths. Changing
 or losing these artifacts invalidates the attachment.
 
 Check for `## Exact build evidence` in `target/duvet/worklist.md` and

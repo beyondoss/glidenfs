@@ -7,13 +7,13 @@ const LOW: u32 = (1 << 3) | (1 << 4) | (1 << 20) | (1 << 27);
 const HIGH: u32 = (1 << 1) | (1 << 21);
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct Snapshot {
+pub(in crate::wire) struct Snapshot {
     change: u64,
-    len: u64,
-    ino: u64,
+    pub(in crate::wire) len: u64,
+    pub(in crate::wire) ino: u64,
     max: u64,
     mode: u32,
-    mtime: (i64, u32),
+    pub(in crate::wire) mtime: (i64, u32),
 }
 
 impl Snapshot {
@@ -101,7 +101,7 @@ impl Trace<'_> {
         )
     }
 
-    pub(super) fn size_attrs(&mut self, fh: &[u8]) -> Result<Snapshot> {
+    pub(in crate::wire) fn size_attrs(&mut self, fh: &[u8]) -> Result<Snapshot> {
         let mut req = self.sequence("GETATTR file size", 4, false)?;
         req.args.putfh(fh)?;
         req.args.words(&[9, 2, LOW, HIGH, 10]);

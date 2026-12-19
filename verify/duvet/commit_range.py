@@ -3,18 +3,22 @@ from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import checked, open_file, pairs, require, stateid, words
+from commit_wire import open_file, pairs, require, sequenced, stateid, words, write_attrs
+from ext4_time import recovered_mtime
 
 SIZE, BLOCK = 1 << 20, 4096
 OFFSET = SIZE + 37
 MIDDLE = SIZE // 2
 START = MIDDLE + 37
 ITEM = b"x" * 31
-CUTS = {"RangeCommit": BLOCK, "EofCommit": 0, "BlockedCommit": 0, "InteriorCommit": BLOCK}
+CUTS = {"RangeCommit": (OFFSET, BLOCK), "EofCommit": (OFFSET, 0), "BlockedCommit": (0, 0),
+        "InteriorCommit": (START, BLOCK), "PrefixCommit": (0, BLOCK + 37)}
+OVERWRITES = {"InteriorCommit": MIDDLE, "PrefixCommit": 0}
 PEERS = ("linux", "candidate")
 
 
@@ -23,10 +27,35 @@ def digest(path):
         return file_digest(f, "sha256").hexdigest()
 
 
-def wire(stream, candidate, nonce, count, original=None, interior=False):
-    held = original is not None
-    writes = [(MIDDLE, b"A"), (MIDDLE + BLOCK, b"B")] if interior else [(OFFSET, b"Z")]
-    require(len(stream) >= 9 if held else len(stream) == 7 + len(writes), "RPC roster")
+def modifications(before, after):
+    def fields(raw):
+        # write_attrs already checked the bitmaps and the 48-byte XDR body.
+        _, size, inode, maximum, mode, seconds, nanos = struct.unpack(">QQQQIqI", raw)
+        require(maximum >= size == SIZE and mode == 0o644 and inode != 0, "prefix attributes")
+        require(nanos < 10**9, "prefix nanoseconds")
+        return str(inode), [seconds, nanos]
+
+    inode, old = fields(before)
+    current, new = fields(after)
+    require(current == inode, "prefix fileid")
+    require(new != old, "unchanged time_modify")
+    return {"fileid": inode, "before": old, "after": new}
+
+
+def verify_mtime(times, inode, recovered):
+    require(times["fileid"] == inode, "recovered fileid")
+    require(list(recovered) == times["after"], "recovered time_modify")
+
+
+def wire(stream, candidate, nonce, cut, original=None):
+    start, count = CUTS[cut]
+    held = cut == "BlockedCommit"
+    prefix = cut == "PrefixCommit"
+    shift = 1 if prefix else 0
+    base = OVERWRITES.get(cut)
+    writes = [(OFFSET, b"Z")] if base is None else [(base, b"A"), (base + BLOCK, b"B")]
+    require((original is not None) == held, "retry request")
+    require(len(stream) >= 9 if held else len(stream) == 7 + len(writes) + 2 * shift, "RPC roster")
     if held:
         require(original == words(0) + stream[-1][0][4:]
                 and all(call[4:] == original[4:] for call, _ in stream[7:-1]), "retry identity")
@@ -35,39 +64,48 @@ def wire(stream, candidate, nonce, count, original=None, interior=False):
                     "SEQUENCE DELAY")
     sid, handle, state = open_file(stream, candidate, nonce)
     flags = []
-    payload, verifier = b"", None
-    for sequence, (offset, fill) in enumerate(writes, 5):
-        args, res = checked(stream[sequence + 1], [53, 22, 38], sid, sequence, candidate, flags)
+    payload, verifier, times = b"", None, None
+    if prefix:
+        before = write_attrs(stream[6], sid, 5, candidate, handle, single_slot=True)
+    for sequence, (offset, fill) in enumerate(writes, 5 + shift):
+        args, res = sequenced(stream[sequence + 1], [22, 38], sid, sequence, candidate, flags)
         write, done = args[2].opwrite, res[2].opwrite.resok4
+        block = fill * shift + nonce.to_bytes(8, "big") + fill * (BLOCK - 8 - shift)
         require(args[1].opputfh.object == handle and write.offset == offset
                 and stateid(write.stateid) == state
                 and write.stable == done.committed == 0 and done.count == BLOCK
-                and write.data == nonce.to_bytes(8, "big") + fill * (BLOCK - 8), "UNSTABLE WRITE")
+                and write.data == block, "UNSTABLE WRITE")
         require(verifier is None or done.writeverf == verifier, "WRITE verifier")
         verifier = done.writeverf
         payload += write.data
-    args, res = checked(stream[-1], [53, 22, 5, 10], sid, 5 + len(writes), candidate, flags)
-    seq = res[0].opsequence.sr_resok4
-    require(args[0].opsequence.sa_highest_slotid == seq.sr_highest_slotid
-            == seq.sr_target_highest_slotid == 0, "COMMIT slot limits")
+    if prefix:
+        after = write_attrs(stream[9], sid, 8, candidate, handle, single_slot=True)
+        times = modifications(before, after)
+    args, res = sequenced(stream[-1], [22, 5, 10], sid, 5 + len(writes) + 2 * shift, candidate, flags)
     commit = args[2].opcommit
-    start = START if interior else 0 if held else OFFSET
     require(args[1].opputfh.object == handle and (commit.offset, commit.count) == (start, count),
             "COMMIT range")
     require(res[2].opcommit.resok4.writeverf == verifier, "COMMIT verifier")
     require(res[3].opgetfh.resok4.object == handle, "COMMIT GETFH")
-    return payload, verifier.hex(), flags[0]
+    return payload, verifier.hex(), flags[0], times
 
 
-def recovered(entries, data, item, payload, interior=False):
-    length = SIZE if interior else OFFSET + BLOCK
-    if interior:
-        require(len(data) == SIZE and len(payload) == 2 * BLOCK, "interior lengths")
-        require(data[START:START + BLOCK] == payload[37:37 + BLOCK], "committed slice")
-        require(not any(data[:MIDDLE]) and not any(data[MIDDLE + 2 * BLOCK:]), "clean guard")
-        # RFC 8881 §18.32.3 allows persistence of any subset of other
-        # UNSTABLE bytes. A value from neither image is a storage discrepancy.
-        actual = data[MIDDLE:MIDDLE + 2 * BLOCK]
+def committed(cut, payload):
+    start, count = CUTS[cut]
+    delta = start - OVERWRITES[cut]
+    return payload[delta:delta + count]
+
+
+def recovered(entries, data, item, payload, cut="RangeCommit"):
+    base = OVERWRITES.get(cut)
+    length = SIZE if base is not None else OFFSET + BLOCK
+    if base is not None:
+        start, count = CUTS[cut]
+        require(len(data) == SIZE and len(payload) == 2 * BLOCK, "overwrite lengths")
+        require(data[start:start + count] == committed(cut, payload), "committed slice")
+        require(not any(data[:base]) and not any(data[base + 2 * BLOCK:]), "clean guard")
+        # RFC 8881 §18.32.3 permits persistence of a subset of other UNSTABLE bytes.
+        actual = data[base:base + 2 * BLOCK]
         require(all(got in (0, sent) for got, sent in zip(actual, payload, strict=True)),
                 "unexpected side bytes")
     else:
@@ -82,7 +120,7 @@ def recovered(entries, data, item, payload, interior=False):
     return rows[4], {"mode": mode, "uid": int(uid), "gid": int(gid), "size": int(size)}
 
 
-def disk(store, payload, interior):
+def disk(store, payload, cut):
     hashes = {name: digest(store / name)
               for name in ("replay/read.img", "replay.img", "entries", "data", "item")}
     require((store / "hashes").read_text().splitlines() ==
@@ -99,7 +137,7 @@ def disk(store, payload, interior):
 
     inode, attributes = recovered(extract("entries", "ls -p /d000").decode(),
                                   extract("data", "cat /d000/data"),
-                                  extract("item", "cat /d000/item"), payload, interior)
+                                  extract("item", "cat /d000/item"), payload, cut)
     return inode, attributes, hashes
 
 
@@ -144,8 +182,7 @@ def blocked_timing(line, rpc_count):
 
 def trial(directory, candidate, nonce, cut, server, glide):
     held = cut == "BlockedCommit"
-    count = CUTS[cut]
-    interior = cut == "InteriorCommit"
+    start, count = CUTS[cut]
     extra = ("ports", "original.rpc")
     require(all((directory / name).exists() == held for name in extra), "reconnect artifacts")
     ports = reconnect((directory / "ports").read_text()) if held else []
@@ -158,12 +195,16 @@ def trial(directory, candidate, nonce, cut, server, glide):
     require(store.parent == directory.parents[2] and re.fullmatch(r"persistent\.\w{8}", store.name),
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload, verifier, flags = wire(stream, candidate, nonce, count, original, interior)
+    payload, verifier, flags, times = wire(stream, candidate, nonce, cut, original)
     timing = blocked_timing(log[3], len(stream)) if held else {}
-    inode, attributes, hashes = disk(store, payload, interior)
+    inode, attributes, hashes = disk(store, payload, cut)
+    if times:
+        stamp = recovered_mtime(store / "replay.img", inode)
+        verify_mtime(times, inode, stamp)
+        timing["time_modify"] = {**times, "recovered": list(stamp)}
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
-    expected = (f"committed={sha256(payload[37:37 + BLOCK]).hexdigest()}" if interior
+    expected = (f"committed={sha256(committed(cut, payload)).hexdigest()}" if cut in OVERWRITES
                 else f"expected={hashes['data']}")
     recovery = log[4:] if held else log[3:]
     require(log[1] == seed and delay and recovery == [
@@ -184,7 +225,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
             == ([server] if candidate else []), "guest server")
     sync_trace(trace, candidate, inode, held)
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
-    return {"owner": nonce, "offset": START if interior else 0 if held else OFFSET, "count": count, "writeverf": verifier, "flags": flags,
+    return {"owner": nonce, "offset": start, "count": count, "writeverf": verifier, "flags": flags,
             "validated_to_cut_request_ns": int(delay[1]), **timing, "store": store.name, "disk": hashes,
             "inode": inode, "data_attributes": attributes, "delays": len(stream) - 8 if held else 0, "ports": ports,
             "captures": {name: digest(directory / name) for name in files}}
@@ -202,14 +243,14 @@ def reject(reason, function, *args):
 def held_controls(directory, nonce, inode):
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     original = (directory / "original.rpc").read_bytes()
-    yield reject("RPC roster", wire, stream[:7] + stream[-1:], True, nonce, 0, original)
-    yield reject("retry identity", wire, stream, True, nonce, 0, original[:-1])
+    yield reject("RPC roster", wire, stream[:7] + stream[-1:], True, nonce, "BlockedCommit", original)
+    yield reject("retry identity", wire, stream, True, nonce, "BlockedCommit", original[:-1])
     call, reply = stream[7]
     changed = stream.copy()
     changed[7] = (call, call[:4] + words(1, 0, 0, 0, 0, 10063, 0, 1, 53, 10063))
-    yield reject("SEQUENCE DELAY", wire, changed, True, nonce, 0, original)
+    yield reject("SEQUENCE DELAY", wire, changed, True, nonce, "BlockedCommit", original)
     changed[7] = (call[:-8] + words(1, 10), reply)
-    yield reject("retry identity", wire, changed, True, nonce, 0, original)
+    yield reject("retry identity", wire, changed, True, nonce, "BlockedCommit", original)
     yield reject("TCP ports", reconnect, "3210 3210\n")
     line = (directory / "manifest").read_text().splitlines()[3]
     yield reject("post-resume timing", blocked_timing, "", len(stream))
@@ -226,9 +267,9 @@ def held_controls(directory, nonce, inode):
 def controls(directory, nonce, store):
     # Mutations stay in memory. A rejection at an unrelated check is a failure.
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload = wire(stream, True, nonce, BLOCK)[0]
+    payload = wire(stream, True, nonce, "RangeCommit")[0]
 
-    yield reject("RPC roster", wire, stream + [stream[-1]], True, nonce, BLOCK)
+    yield reject("RPC roster", wire, stream + [stream[-1]], True, nonce, "RangeCommit")
     for reason, pair, side, byte in (
             ("SEQUENCE identity", 7, 0, 84), ("UNSTABLE WRITE", 6, 1, 103),
             ("COMMIT range", 7, 0, -5), ("COMMIT verifier", 7, 1, 96),
@@ -239,7 +280,7 @@ def controls(directory, nonce, store):
         record[side] = bytes(broken)
         changed = stream.copy()
         changed[pair] = tuple(record)
-        yield reject(reason, wire, changed, True, nonce, BLOCK)
+        yield reject(reason, wire, changed, True, nonce, "RangeCommit")
     entries = (store / "entries").read_text()
     data = (store / "data").read_bytes()
     broken = bytearray(data)
@@ -252,7 +293,7 @@ def controls(directory, nonce, store):
 
 def interior_controls(directory, nonce, store, rejected):
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload = wire(stream, True, nonce, BLOCK, interior=True)[0]
+    payload = wire(stream, True, nonce, "InteriorCommit")[0]
     entries = (store / "entries").read_text()
     # Construct the three permitted images independently of the observed
     # one. The old-side case must pass even on a whole-file-sync server.
@@ -264,15 +305,58 @@ def interior_controls(directory, nonce, store, rejected):
     mixed[524288:532480:2] = payload[::2]
     accepted = []
     for label, image in (("old sides", old), ("new sides", new), ("mixed sides", mixed)):
-        recovered(entries, image, ITEM, payload, True)
+        recovered(entries, image, ITEM, payload, "InteriorCommit")
         accepted.append(label)
     for label, offset in (("first committed byte", 524325), ("last committed byte", 528420),
                           ("clean guard", 524287)):
         broken = new.copy()
         broken[offset] = 0 if offset != 524287 else 1
         reject("clean guard" if offset == 524287 else "committed slice",
-               recovered, entries, broken, ITEM, payload, True)
+               recovered, entries, broken, ITEM, payload, "InteriorCommit")
         rejected.append(label)
+    return accepted
+
+
+def prefix_controls(directory, nonce, store, rejected):
+    stream = list(pairs((directory / "rpc.wire").read_bytes()))
+    payload, _, _, times = wire(stream, True, nonce, "PrefixCommit")
+    entries = (store / "entries").read_text()
+    old = bytearray(SIZE)
+    old[:4133] = payload[:4133]
+    mixed = old.copy()
+    mixed[4133:8192:2] = payload[4133::2]
+    full = bytearray(SIZE)
+    full[:8192] = payload
+    accepted = []
+    for label, image in (("old suffix", old), ("mixed suffix", mixed), ("new suffix", full)):
+        recovered(entries, image, ITEM, payload, "PrefixCommit")
+        accepted.append(label)
+    for label, index, reason in (
+            ("first prefix byte", 0, "committed slice"),
+            ("last prefix byte", 4132, "committed slice"),
+            ("corrupt suffix", 4133, "unexpected side bytes"),
+            ("prefix guard", 8192, "clean guard")):
+        bad = full.copy()
+        bad[index] = 0 if index < 4133 else 255
+        reject(reason, recovered, entries, bad, ITEM, payload, "PrefixCommit")
+        rejected.append(label)
+
+    # Replace only the timestamp in the second GETATTR, leaving all
+    # other fields and RPC identity intact. Both use the same fixed bitmap.
+    request, reply = stream[9]
+    require(reply[148:160] == struct.pack(">qI", *times["after"]), "GETATTR mutation offset")
+    frozen = reply[:148] + struct.pack(">qI", *times["before"]) + reply[160:]
+    bad = stream.copy()
+    bad[9] = request, frozen
+    rejected.append(reject("unchanged time_modify", wire, bad, True, nonce, "PrefixCommit"))
+    # fileid precedes maxfilesize, mode and the final nfstime4 field.
+    require(int.from_bytes(reply[128:136], "big") == int(times["fileid"]), "fileid mutation offset")
+    bad[9] = request, reply[:128] + struct.pack(">Q", int(times["fileid"]) + 1) + reply[136:]
+    rejected.append(reject("prefix fileid", wire, bad, True, nonce, "PrefixCommit"))
+    bad[9] = request[:112] + words(1) + request[116:], reply
+    rejected.append(reject("snapshot slot or cachethis", wire, bad, True, nonce, "PrefixCommit"))
+    rejected.append(reject("recovered fileid", verify_mtime, times, "0", times["after"]))
+    rejected.append(reject("recovered time_modify", verify_mtime, times, times["fileid"], times["before"]))
     return accepted
 
 
@@ -307,6 +391,9 @@ def check(build, root):
     case = results["candidate-InteriorCommit"]
     accepted = interior_controls(root / "candidate-InteriorCommit", case["owner"],
                                  root.parents[1] / case["store"], rejected)
+    case = results["candidate-PrefixCommit"]
+    accepted.extend(prefix_controls(root / "candidate-PrefixCommit", case["owner"],
+                                    root.parents[1] / case["store"], rejected))
     return {"controls": rejected, "positive_controls": accepted, "build": files,
             "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 

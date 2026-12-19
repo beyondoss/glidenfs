@@ -94,6 +94,7 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         | Cut::EofCommit
         | Cut::BlockedCommit
         | Cut::InteriorCommit
+        | Cut::PrefixCommit
         | Cut::AfterLoad
         | Cut::GroupCommit
         | Cut::FirstCommit => {
@@ -107,28 +108,48 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-const INTERIOR: std::ops::Range<usize> = 524_325..528_421;
+struct PartialCommit {
+    dirty: std::ops::Range<usize>,
+    committed: std::ops::Range<usize>,
+}
+
+fn partial_commit(cut: Cut) -> Option<PartialCommit> {
+    match cut {
+        Cut::InteriorCommit => Some(PartialCommit {
+            dirty: 524_288..532_480,
+            committed: 524_325..528_421,
+        }),
+        Cut::PrefixCommit => Some(PartialCommit {
+            dirty: 0..8192,
+            committed: 0..4133,
+        }),
+        _ => None,
+    }
+}
 
 // The two WRITEs overwrite a zero seed. Outside the requested interval,
 // any subset of the written bytes may have reached stable storage.
-fn interior_data_matches(written: &[u8], recovered: &[u8]) -> bool {
-    written.len() == 1 << 20
-        && recovered.len() == written.len()
-        && written
-            .iter()
-            .zip(recovered)
-            .enumerate()
-            .all(|(pos, (&new, &actual))| {
-                if !(524_288..532_480).contains(&pos) {
-                    actual == 0
-                } else {
-                    actual == new || (actual == 0 && !INTERIOR.contains(&pos))
-                }
-            })
+impl PartialCommit {
+    fn matches(&self, written: &[u8], recovered: &[u8]) -> bool {
+        written.len() == 1 << 20
+            && recovered.len() == written.len()
+            && written
+                .iter()
+                .zip(recovered)
+                .enumerate()
+                .all(|(pos, (&new, &actual))| {
+                    if !self.dirty.contains(&pos) {
+                        actual == 0
+                    } else {
+                        actual == new || (actual == 0 && !self.committed.contains(&pos))
+                    }
+                })
+    }
 }
 
 #[test]
 fn recovered_interior_commit_requires_only_the_requested_bytes() -> Result<()> {
+    let interior = partial_commit(Cut::InteriorCommit).ok_or("missing interior cut")?;
     let mut written = vec![0; 1 << 20];
     written
         .get_mut(524_288..528_384)
@@ -138,34 +159,63 @@ fn recovered_interior_commit_requires_only_the_requested_bytes() -> Result<()> {
         .get_mut(528_384..532_480)
         .ok_or("second WRITE")?
         .fill(0x42);
-    assert!(interior_data_matches(&written, &written));
+    assert!(interior.matches(&written, &written));
 
     // A range-only flush and a mixture of old and new bytes outside it are legal.
     let mut actual = written.clone();
     actual.get_mut(524_288..524_325).ok_or("prefix")?.fill(0);
     actual.get_mut(528_421..532_480).ok_or("suffix")?.fill(0);
-    assert!(interior_data_matches(&written, &actual));
+    assert!(interior.matches(&written, &actual));
     *actual.get_mut(524_324).ok_or("prefix end")? = 0x41;
     *actual.get_mut(528_421).ok_or("suffix start")? = 0x42;
-    assert!(interior_data_matches(&written, &actual));
+    assert!(interior.matches(&written, &actual));
 
     for pos in [524_325, 528_383, 528_384, 528_420] {
         let mut missing = actual.clone();
         *missing.get_mut(pos).ok_or("committed byte")? = 0;
-        assert!(
-            !interior_data_matches(&written, &missing),
-            "lost byte {pos}"
-        );
+        assert!(!interior.matches(&written, &missing), "lost byte {pos}");
     }
     for pos in [0, 524_287, 524_324, 528_421, 532_480, 1_048_575] {
         let mut corrupt = actual.clone();
         *corrupt.get_mut(pos).ok_or("outside byte")? = 0xff;
-        assert!(!interior_data_matches(&written, &corrupt), "bad byte {pos}");
+        assert!(!interior.matches(&written, &corrupt), "bad byte {pos}");
     }
     actual.push(0);
-    assert!(!interior_data_matches(&written, &actual));
+    assert!(!interior.matches(&written, &actual));
     actual.truncate((1 << 20) - 1);
-    assert!(!interior_data_matches(&written, &actual));
+    assert!(!interior.matches(&written, &actual));
+    Ok(())
+}
+
+#[test]
+fn recovered_prefix_commit_requires_the_first_4133_bytes() -> Result<()> {
+    let prefix = partial_commit(Cut::PrefixCommit).ok_or("missing prefix cut")?;
+    let mut written = vec![0; 1 << 20];
+    written.get_mut(..4096).ok_or("first WRITE")?.fill(0x41);
+    written
+        .get_mut(4096..8192)
+        .ok_or("second WRITE")?
+        .fill(0x42);
+    assert_eq!(prefix.committed, 0..4133);
+    assert!(prefix.matches(&written, &written));
+
+    let mut actual = written.clone();
+    actual.get_mut(4133..8192).ok_or("suffix")?.fill(0);
+    assert!(prefix.matches(&written, &actual));
+    *actual.get_mut(4133).ok_or("first outside byte")? = 0x42;
+    assert!(prefix.matches(&written, &actual));
+    for pos in [0, 4095, 4096, 4132] {
+        let mut missing = actual.clone();
+        *missing.get_mut(pos).ok_or("committed byte")? = 0;
+        assert!(!prefix.matches(&written, &missing), "lost byte {pos}");
+    }
+    for pos in [4133, 8191, 8192, 1_048_575] {
+        let mut corrupt = actual.clone();
+        *corrupt.get_mut(pos).ok_or("outside byte")? = 0xff;
+        assert!(!prefix.matches(&written, &corrupt), "bad byte {pos}");
+    }
+    actual.truncate((1 << 20) - 1);
+    assert!(!prefix.matches(&written, &actual));
     Ok(())
 }
 
@@ -189,19 +239,24 @@ fn observe_disk(store: &Path, model: &Path, cut: Cut, log: &mut File) -> Result<
             name
         };
         let actual = store.join(name);
-        if cut == Cut::InteriorCommit && name == "data" {
+        if name == "data"
+            && let Some(partial) = partial_commit(cut)
+        {
             let written = fs::read(expected)?;
             let committed = model.join("committed");
-            File::create_new(&committed)?
-                .write_all(written.get(INTERIOR).ok_or("missing COMMIT range")?)?;
+            File::create_new(&committed)?.write_all(
+                written
+                    .get(partial.committed.clone())
+                    .ok_or("missing COMMIT range")?,
+            )?;
             writeln!(
                 log,
                 "data committed={} actual={}",
                 digest(&committed)?,
                 digest(&actual)?
             )?;
-            if !interior_data_matches(&written, &fs::read(actual)?) {
-                return Err("invalid recovered interior COMMIT data".into());
+            if !partial.matches(&written, &fs::read(actual)?) {
+                return Err(format!("invalid recovered {cut:?} data").into());
             }
             continue;
         }
@@ -235,6 +290,8 @@ fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
     }
     check_entries(seed, Cut::InteriorCommit, &mut std::io::sink())?;
     assert!(check_entries(&extended, Cut::InteriorCommit, &mut std::io::sink()).is_err());
+    check_entries(seed, Cut::PrefixCommit, &mut std::io::sink())?;
+    assert!(check_entries(&extended, Cut::PrefixCommit, &mut std::io::sink()).is_err());
     assert!(check_entries(&extended, Cut::Commit, &mut std::io::sink()).is_err());
     let shared = format!("{seed}/16/040755/1000/1000/shared//\n");
     for (cut, mode) in [(Cut::Fifo, "010666"), (Cut::Socket, "140666")] {
@@ -406,7 +463,7 @@ fn trial(
     let mut writers = Vec::new();
     let mut trigger = None;
     let mut failures = Vec::new();
-    let range = cut.extension() || cut == Cut::InteriorCommit;
+    let range = cut.extension() || partial_commit(cut).is_some();
     let mut range_capture = Vec::new();
     let (data, details) = if let Some(pair) = &mut clients {
         mounted::through_rename(pair, &mut log)?;
@@ -693,6 +750,7 @@ pub(crate) fn recovery(
                         Cut::EofCommit,
                         Cut::BlockedCommit,
                         Cut::InteriorCommit,
+                        Cut::PrefixCommit,
                     ][..],
                 )
             }

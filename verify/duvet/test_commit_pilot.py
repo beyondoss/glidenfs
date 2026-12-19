@@ -80,8 +80,21 @@ class Pilot(unittest.TestCase):
         trials = {peer + "-" + cut: dict(offset=start, count=n, data_attributes=dict(
             mode="100644", uid=1000, gid=1000, size=1048576 if cut == "InteriorCommit" else 1052709))
             for peer in ("linux", "candidate") for cut, (start, n) in cases.items()}
+        with self.assertRaisesRegex(ValueError, "recovery roster"):
+            pilot.recovery_observations(trials)
+        for peer in ("linux", "candidate"):
+            trials[peer + "-PrefixCommit"] = dict(offset=0, count=4133, inode="14",
+                data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
+                time_modify=dict(fileid="14", before=[1, 1], after=[1, 2], recovered=[1, 2]))
         facts = pilot.recovery_observations(trials)
-        self.assertIn("metadata", facts)
+        self.assertIn("4133", facts["start"])
+        self.assertIn("time_modify", facts["metadata"])
+        for peer in ("linux", "candidate"):
+            stamp = trials[peer + "-PrefixCommit"]["time_modify"]
+            for key, value in [("fileid", "15"), ("before", [1, 2]), ("recovered", [1, 1]),
+                               ("before", [1, 10**9]), ("after", [True, 2])]:
+                with patch.dict(stamp, {key: value}), self.assertRaisesRegex(ValueError, "time_modify"):
+                    pilot.recovery_observations(trials)
         self.assertNotIn("clean", facts)
         for trial in trials.values():
             for key in trial["data_attributes"].copy():

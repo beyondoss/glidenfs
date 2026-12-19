@@ -10,6 +10,7 @@ pub(crate) enum Cut {
     EofCommit,
     BlockedCommit,
     InteriorCommit,
+    PrefixCommit,
     Create,
     Fifo,
     Socket,
@@ -140,6 +141,13 @@ impl Trace<'_> {
     }
 }
 
+fn prefix_block(byte: u8, nonce: u64) -> [u8; BLOCK] {
+    let mut payload = [byte; BLOCK];
+    // A zero high byte of the nonce must not hide loss of byte zero.
+    payload[1..9].copy_from_slice(&nonce.to_be_bytes());
+    payload
+}
+
 pub(crate) fn acknowledge(
     stream: &mut TcpStream,
     capture: &mut impl Write,
@@ -188,6 +196,32 @@ pub(crate) fn acknowledge(
         res.end()?;
     } else {
         let file = trace.open(&dir, client, &owner, "data", false, None)?;
+        if cut == Cut::PrefixCommit {
+            // Observe WRITE's time_modify without an independent SETATTR barrier.
+            let before = trace.size_attrs(&file.handle)?;
+            for (offset, byte) in [(0, 0x41), (BLOCK, 0x42)] {
+                let payload = prefix_block(byte, nonce);
+                ensure(
+                    trace.write_payload(&file, offset, 1, &payload)? == 0,
+                    "prefix cut requires two UNSTABLE4 replies",
+                )?;
+                trace.update(offset, &payload)?;
+            }
+            let after = trace.size_attrs(&file.handle)?;
+            ensure(
+                before.ino == after.ino
+                    && before.len == after.len
+                    && after.len == u64::from(size(FILE)?),
+                "prefix WRITE changed fileid or size",
+            )?;
+            ensure(
+                before.mtime != after.mtime,
+                "prefix WRITE did not change time_modify",
+            )?;
+            let verifier = trace.verifier.ok_or("missing WRITE verifier")?;
+            trace.commit_range(&file.handle, 0, size(BLOCK + 37)?, verifier)?;
+            return Ok(trace.report);
+        }
         if cut == Cut::InteriorCommit {
             // Cross the WRITE boundary with uncommitted bytes on both sides.
             let start = FILE / 2;
@@ -354,6 +388,18 @@ pub(crate) fn group_commit(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn prefix_nonce_preserves_nonzero_endpoints() {
+        for byte in [0x41, 0x42] {
+            let payload = prefix_block(byte, 0x0001_0203_0405_0607);
+            assert_eq!(payload.first(), Some(&byte));
+            assert_eq!(payload.get(1..9), Some([0, 1, 2, 3, 4, 5, 6, 7].as_slice()));
+            assert_eq!(payload.get(36), Some(&byte));
+            assert_eq!(payload.last(), Some(&byte));
+        }
+    }
+
     #[test]
     fn retry_must_finish_before_deadline() {
         for (elapsed, accepted) in [

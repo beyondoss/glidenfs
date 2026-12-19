@@ -673,12 +673,18 @@ def range_summary(root, run, data):
     value = recheck(root, run, "range", trial)
     trials = value["trials"]
     peers = ("linux", "candidate")
-    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit")
+    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit")
     require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
-            and len(value["controls"]) == 22
-            and {"post-resume timing", "post-resume polls", "post-resume delays", "post-resume deadline"}
-            <= set(value["controls"])
-            and value.get("positive_controls") == ["old sides", "new sides", "mixed sides"]
+            and len(value["controls"]) == 31
+            and {"post-resume timing", "post-resume polls", "post-resume delays", "post-resume deadline",
+                 "first prefix byte", "last prefix byte", "corrupt suffix", "prefix guard",
+                 "unchanged time_modify", "prefix fileid", "snapshot slot or cachethis", "recovered fileid",
+                 "recovered time_modify"} <= set(value["controls"])
+            and value.get("positive_controls") == ["old sides", "new sides", "mixed sides",
+                                                   "old suffix", "mixed suffix", "new suffix"]
+            and all(trials[f"{peer}-PrefixCommit"]["offset"] == 0 and
+                    trials[f"{peer}-PrefixCommit"]["count"] == 4133 and
+                    commit_pilot.prefix_timestamp(trials[f"{peer}-PrefixCommit"]) for peer in peers)
             and all(trials[f"{peer}-InteriorCommit"]["offset"] == 524325 and
                     trials[f"{peer}-InteriorCommit"]["count"] == 4096 for peer in peers)
             and all(timely_retry(trials[f"{peer}-BlockedCommit"]) for peer in peers),
@@ -690,6 +696,7 @@ def range_summary(root, run, data):
             "SEQUENCE during a whole-file sync. The client validated each success less than "
             "three seconds after observing storage resume. Both peers recovered after the cut. "
             "Both recovered the 4096-byte interior range spanning two writes. "
+            "Both recovered the 4133-byte prefix and its changed modification time. "
             "The cache disks survived."), trials
 
 

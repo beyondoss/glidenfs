@@ -18,7 +18,7 @@ SERVER = {
     "unstable": ((1123474,), "Cover outstanding writes returned as UNSTABLE4 on the current file",
                  "Check the selected inode with two dirty files and distinct clients."),
     "start": ((1123785,), "Start at byte zero when offset is zero",
-              "Recover a bounded prefix with dirty data outside it."),
+              "Check a shorter prefix with concurrent writes to the same file."),
     "range": ((1123785, 1125539, 1125762, 1126457), "Flush the requested nonzero extent",
               "Vary the alignment and the relation of the range to EOF."),
     "eof": ((1123785, 1125762), "Count zero covers offset through EOF",
@@ -36,7 +36,7 @@ SERVER = {
     "dirty": ((1124853,), "Synchronize modified data before success",
               "Bound the interval from reply to cut and cover other loss points."),
     "metadata": ((1124853, 1125762, 1126457), "Synchronize associated metadata before success",
-                 "Check changed metadata, timestamps and link counts at recovery."),
+                 "Check link count and other metadata changes at recovery."),
     "clean": ((1124853, 1125762), "Succeed when nothing is dirty and no error occurred",
               "Observe a completed background sync before COMMIT independently."),
     "delayed": ((1124853,), "Report an unexpected delayed writeback error",
@@ -48,7 +48,7 @@ CLIENT = {
     1125539: "Choose a range for buffer reclamation. The client controls eviction.",
     1126457: "Choose when to flush on reuse or close. The server cannot release client buffers.",
     1127384: "Retain buffers until COMMIT succeeds with the expected verifier or WRITE returns DATA_SYNC4 or FILE_SYNC4.",
-    1127898: "Resend all uncommitted buffers on WRITE or COMMIT mismatch. Use FILE_SYNC4 after repeated mismatches.",
+    1127898: "Resend all uncommitted buffers on WRITE or COMMIT mismatch. Use FILE_SYNC4 for a single buffer or repeated mismatches.",
     1128863: "Apply retention and resend to both buffer and page caches. These reside in the client.",
 }
 
@@ -152,7 +152,7 @@ def wire_observations(report):
         "stop": "No trailing GETFH result on handle, type and access failures.",
         "continuous": "WRITE verifier matched on the same file, another file and retries.",
         "handle": "GETFH matched for four successful handle pairs per pass. The other two returned ISDIR.",
-        "clean": "Both peers returned success on item with no captured WRITE to it.",
+        "clean": "Both peers succeeded on item. The decoded COMMIT windows contain no WRITE to it.",
     }
     require(report["first"] == {f"{profile}/{peer}": 10071
                                 for profile in ("conformance", "live_ext4_operations-capture")
@@ -167,26 +167,41 @@ def wire_observations(report):
     return facts
 
 
+def prefix_timestamp(trial):
+    record = trial.get("time_modify", {})
+    values = [record.get(key) for key in ("before", "after", "recovered")]
+    return (record.get("fileid") == trial.get("inode") and bool(trial.get("inode"))
+            and all(isinstance(t, list) and len(t) == 2 and all(type(n) is int for n in t)
+                    and 0 <= t[1] < 10**9 for t in values)
+            and values[0] != values[1] == values[2])
+
+
 def recovery_observations(trials):
     if trials is None:
         return {}
     cuts = {"InteriorCommit": (524325, 4096), "RangeCommit": (1048613, 4096),
-            "EofCommit": (1048613, 0), "BlockedCommit": (0, 0)}
+            "EofCommit": (1048613, 0), "BlockedCommit": (0, 0), "PrefixCommit": (0, 4133)}
+    require(set(trials) == {peer + "-" + cut for peer in ("linux", "candidate") for cut in cuts},
+            "incomplete COMMIT recovery roster")
     for cut, bounds in cuts.items():
         for peer in ("candidate", "linux"):
             trial = trials[f"{peer}-{cut}"]
             require((trial["offset"], trial["count"]) == bounds and trial["data_attributes"] == {
                 "mode": "100644", "uid": 1000, "gid": 1000,
-                "size": 1048576 if cut == "InteriorCommit" else 1052709,
+                "size": 1048576 if cut in ("InteriorCommit", "PrefixCommit") else 1052709,
             }, "missing recovered COMMIT attributes or wrong range")
+            if cut == "PrefixCommit":
+                require(prefix_timestamp(trial), "incomplete COMMIT time_modify evidence")
     return {
+        "start": "Both peers recovered 4133 bytes starting at zero across the WRITE boundary.",
         "unstable": "Both peers recovered a slice across two UNSTABLE writes by one writer.",
         "range": "Both recovered 4096 bytes at offset 524325 and a separate extending write.",
         "eof": "Both recovered a 4096-byte extension starting at 1048613 with count zero.",
         "whole": "Both recovered the extension after a blocked whole-file sync and reconnect retry.",
         "dirty": "File bytes checked after journal replay. Cache disk and MinIO survived.",
         "metadata": "Mode 100644, UID/GID 1000/1000. Size grew to 1052709 in three cuts per peer "
-                    "and stayed 1048576 for the interior cut.",
+                    "and stayed 1048576 for both overwrites. In the prefix cut each recovered inode "
+                    "matched the changed time_modify down to nanoseconds.",
     }
 
 
