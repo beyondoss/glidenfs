@@ -9,14 +9,12 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Record and independently review the twelve storage
-trials after the [incomplete profile](results.md#incomplete-commit-profile-at-360c71c).
-Check both timestamped ranges, including count zero inside existing
-dirty data, and the named tests and proofs for selection, errors and
-replay. Verify that omissions remove observations. Next compare the
-caller’s actual witness selection and export fence with the assumptions
-of the two COMMIT contracts. The worklist must keep any unproved caller
-precondition open.
+**Resume here.** The [twelve recorded trials](results.md#commit-prefix-and-suffix-at-430c93f)
+cover both timestamped ranges. Next prove how the caller selects the
+COMMIT target, check the exact detach counter in the model, and test an
+admitted COMMIT when another inode fails before completion. Attach the
+mounted client observations only where they show application behavior.
+They cannot establish the RPC order or kernel resend policy.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)

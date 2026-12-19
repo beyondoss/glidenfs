@@ -6,6 +6,70 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT prefix and suffix at 430c93f
+
+**All twelve storage trials passed. Pilot open.** Reproduce with the
+[build profile](duvet/README.md#recording-a-build) and [storage enabled](linux/persistent.md#commit-range-recovery).
+Private recording `evidence-mt66qgi1`, storage trial `ba7da61498076f59`,
+used Linux 6.12.74+deb13+1-amd64 and the [recorded GlideFS setup](#commit-storage-cuts).
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `7c308ffb73065f66e856f7759754c0ca41d5c8a235946ffd218647b279983a06` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `eedc898e1d569d18759206d6b952a79ee9d8967f46b855acd5b16748ccb77c1f` |
+| Fixture harness | `663e94eac07434a6f3bd062812823f4873d264881e1ea0e884ff2a5654441e54` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Private results.json | `1f627e71b9eee928fed843dbcf6758bf2c5315470b70b82bfb55b735958db250` |
+
+The [lock race](notify.md) observed client overlap of 100.627 µs on Linux
+and 30.870 µs on GlideNFS. The [previous run](#incomplete-commit-profile-at-360c71c)
+remains inconclusive. Both blocked COMMIT retries passed. From storage
+resumption to validation took 20.946 ms on Linux and 21.151 ms on GlideNFS.
+
+The new trials each used two UNSTABLE4 writes, then COMMIT and GETFH.
+An independent review of the four raw RPC streams confirmed the session,
+handle, stateid, write contents, verifier continuity and requested ranges.
+The decoder checked all 4133 required bytes of the prefix and all 8155
+bytes from 1040421 through the last byte of the original file. Each
+recovered data inode matched the changed post-WRITE `time_modify` exactly.
+
+| Case | Server | Before WRITE (s) | After WRITE and on disk (s) | Validation to cut request (ns) |
+| --- | --- | ---: | ---: | ---: |
+| Prefix | Linux | 1797722896.884000000 | 1797722897.628000000 | 3617 |
+| Prefix | GlideNFS | 1797722942.904000000 | 1797722943.240000000 | 4168 |
+| Suffix | Linux | 1797722960.844000000 | 1797722961.684000000 | 9879 |
+| Suffix | GlideNFS | 1797722976.972000000 | 1797722977.276000000 | 5040 |
+
+A second review decoded the RPCs and read the four replay images with
+`debugfs`, checking the raw inode timestamps, control file and untouched
+regions. All 8192 written bytes survived each time, including the bytes
+outside the requested range. These observations cannot distinguish a
+whole-file flush from a narrower flush followed by background writeback.
+
+The delay ends at the controller request. It excludes the time to stop
+the VM. The cache disk and MinIO survived. The checks reject 37 altered
+inputs and accept nine permitted outcomes outside the requested ranges.
+They cannot establish persistence at the instant of the reply.
+
+**Reference failure.** In the delayed guest ext4 writeback trial Linux
+returned the original verifier on four new COMMITs and their retries
+despite observed writeback loss. Even with the file still open the client
+received no signal to resend. This conflicts with the verifier change
+required by [§18.3.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.3).
+GlideNFS returned IO and kept a neighboring export working. The failed
+export refused a subsequent stable WRITE. Recovery and verifier rotation
+upon return to service remain unobserved. The failure stays in the results.
+
+The profile recorded 286 passes, 21 ignored and one failure. Verus
+verified 28 functions. Both peers passed the 114 selected upstream cases.
+The mounted clients passed the application checks on both cache profiles.
+Their calls do not establish which COMMIT requests the kernel sent.
+The audit reproduced the ranges, individual tests and contracts. It
+rejected missing proofs, stale source, altered results, omitted exchanges
+and a different executable. Removing the optional profile withdrew all
+range observations. Strict mode exited 1 with 1201 unpaired rows.
+
 ## Incomplete COMMIT profile at 360c71c
 
 **No recovery verdict.** The [build profile](duvet/README.md#recording-a-build)
