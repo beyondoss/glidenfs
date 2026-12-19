@@ -331,6 +331,29 @@ independently. Check that a failed comparison stops before GETFH.
 
 ### Mode updates on pinned inodes
 
+The [mode checks](../crates/verify/src/wire/conformance/special/modes.rs)
+create a sticky directory (01700) and a file (01640) using CREATE and
+OPEN. Change only the sticky bit on the file and vary write permission
+on the directory. Check applied bitmaps, stable fileids, changing metadata,
+GETATTR, READDIR, VERIFY, NVERIFY and the host candidate's backing inodes.
+The owner must see ACCESS denied for removal at 01500 and 0500, including
+on replay, and succeed at 01700. All requests use the same owner. This
+leaves sticky directory enforcement between different owners open.
+The [parser](../crates/glidenfs/src/volume/namespace.rs) preserves sticky
+and filters both set-ID bits. Its unit test covers every combination of
+the twelve defined bits. The wire checks do not qualify set-ID semantics.
+
+[RFC 8881 §6.2.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-6.2.4)
+requires INVAL for undefined bits. Test bits 12 and 31 separately on
+CREATE, OPEN, SETATTR, VERIFY and NVERIFY. Match the defined bits for
+comparisons and request a different mode for SETATTR. Require compound
+termination, an empty SETATTR result bitmap, replay of failed mutations
+and unchanged names and directory metadata. The pinned Linux reference
+instead creates both objects and updates the directory using the low
+bits. It returns NOT_SAME for VERIFY and OK for NVERIFY. Record a
+reference failure and check the resulting modes before cleanup. GlideNFS
+must still reject every request.
+
 The [SETATTR check](../crates/verify/src/wire/conformance/special.rs)
 creates a FIFO, renames it and reuses the old name for a Unix socket.
 For each handle, require mode 0600 → 0000 → 0640, a changed

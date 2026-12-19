@@ -2,6 +2,8 @@
 use super::*;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
+mod modes;
+
 const MODE: u128 = 1 << 33;
 const FIELDS: u32 = (1 << 1) | (1 << 3) | (1 << 20); // type, change, fileid
 
@@ -16,6 +18,10 @@ struct Metadata {
 impl Metadata {
     fn read(res: &mut Xdr<'_>) -> Result<Self> {
         res.op(9)?;
+        Self::attrs(res)
+    }
+
+    fn attrs(res: &mut Xdr<'_>) -> Result<Self> {
         ensure(
             optional::bitmap(res)? == MODE | u128::from(FIELDS),
             "wrong GETATTR mask",
@@ -32,13 +38,21 @@ impl Metadata {
     }
 
     fn check(&self, kind: u32, mode: u32, backing: Option<&Path>, name: &str) -> Result<()> {
-        ensure(self.kind == kind && self.mode == mode, "wrong type or mode")?;
+        ensure(self.kind == kind, "wrong type")?;
+        if self.mode != mode {
+            return Err(format!(
+                "{name} mode expected {mode:o}, got {:o}",
+                self.mode
+            ));
+        }
         if let Some(root) = backing {
             let file = root
                 .join(name)
                 .symlink_metadata()
                 .map_err(|e| e.to_string())?;
             let want = match kind {
+                1 => 0o100000,
+                2 => 0o040000,
                 6 => 0o140000,
                 7 => 0o010000,
                 _ => return Err("unexpected special type".into()),
@@ -60,16 +74,16 @@ impl Trace<'_> {
         backing: Option<&Path>,
         log: &mut impl Write,
     ) -> Result<()> {
-        let (pipe, created) = self.make_special(dir, "pipe", 7)?;
+        let (pipe, created) = self.make_special(dir, "pipe", 7, 0o600)?;
         created.check(7, 0o600, backing, "pipe")?;
         let rename = self.rename_request(dir, "pipe", "moved")?;
         let reply = self.rpc(rename)?;
         self.rename_result(&reply, None)?;
-        let (socket, original) = self.make_special(dir, "pipe", 6)?;
+        let (socket, original) = self.make_special(dir, "pipe", 6, 0o600)?;
         self.entry(dir, "moved", Some(&pipe))?;
         self.entry(dir, "pipe", Some(&socket))?;
         for (fh, name, kind) in [(&pipe, "moved", 7), (&socket, "pipe", 6)] {
-            let mut prior = self.special_metadata(fh, None)?;
+            let mut prior = self.mode_metadata(fh, None)?;
             prior.check(kind, 0o600, backing, name)?;
             if kind == 7 {
                 ensure(prior.id == created.id, "renamed FIFO changed identity")?;
@@ -77,7 +91,7 @@ impl Trace<'_> {
                 ensure(prior == original, "chmod affected replacement")?;
             }
             for mode in [0, 0o640] {
-                let updated = self.special_metadata(fh, Some(mode))?;
+                let updated = self.mode_metadata(fh, Some(mode))?;
                 updated.check(kind, mode, backing, name)?;
                 ensure(updated.id == prior.id, "changed fileid")?;
                 ensure(
@@ -85,7 +99,7 @@ impl Trace<'_> {
                     "unchanged change after chmod",
                 )?;
                 ensure(
-                    updated == self.special_metadata(fh, None)?,
+                    updated == self.mode_metadata(fh, None)?,
                     "SETATTR readback mismatch",
                 )?;
                 prior = updated;
@@ -98,7 +112,7 @@ impl Trace<'_> {
                 10083,
             )?;
             ensure(
-                prior == self.special_metadata(fh, None)?,
+                prior == self.mode_metadata(fh, None)?,
                 "failed SETATTR changed metadata",
             )?;
             prior.check(kind, 0o640, backing, name)?;
@@ -113,13 +127,30 @@ impl Trace<'_> {
         self.remove(dir, "moved")
     }
 
-    fn make_special(&mut self, dir: &[u8], name: &str, kind: u32) -> Result<(Vec<u8>, Metadata)> {
-        let mut req = self.sequence("CREATE special file", 5, true)?;
+    fn create_mode_request(
+        &mut self,
+        dir: &[u8],
+        name: &str,
+        kind: u32,
+        mode: u32,
+    ) -> Result<Request> {
+        let mut req = self.sequence("CREATE with mode", 5, true)?;
         req.replay = true;
         req.args.putfh(dir)?;
         req.args.words(&[6, kind]);
         req.args.opaque(name.as_bytes())?;
-        req.args.words(&[2, 0, 2, 4, 0o600, 9, 2, FIELDS, 2, 10]);
+        req.args.words(&[2, 0, 2, 4, mode, 9, 2, FIELDS, 2, 10]);
+        Ok(req)
+    }
+
+    fn make_special(
+        &mut self,
+        dir: &[u8],
+        name: &str,
+        kind: u32,
+        mode: u32,
+    ) -> Result<(Vec<u8>, Metadata)> {
+        let req = self.create_mode_request(dir, name, kind, mode)?;
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
         res.op(22)?;
@@ -130,12 +161,12 @@ impl Trace<'_> {
         Ok((self.handle(res, None)?, attrs))
     }
 
-    fn special_metadata(&mut self, fh: &[u8], mode: Option<u32>) -> Result<Metadata> {
+    fn mode_request(&mut self, fh: &[u8], mode: Option<u32>) -> Result<Request> {
         let mut req = self.sequence(
             if mode.is_some() {
-                "SETATTR special mode"
+                "SETATTR mode"
             } else {
-                "GETATTR special"
+                "GETATTR mode"
             },
             if mode.is_some() { 5 } else { 4 },
             true,
@@ -146,6 +177,11 @@ impl Trace<'_> {
             req.args.words(&[34, 0, 0, 0, 0, 2, 0, 2, 4, mode]);
         }
         req.args.words(&[9, 2, FIELDS, 2, 10]);
+        Ok(req)
+    }
+
+    fn mode_metadata(&mut self, fh: &[u8], mode: Option<u32>) -> Result<Metadata> {
+        let req = self.mode_request(fh, mode)?;
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
         res.op(22)?;

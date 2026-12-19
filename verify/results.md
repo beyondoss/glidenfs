@@ -1,5 +1,42 @@
 # GlideNFS local results · 2026-12-19 UTC
 
+## Sticky modes and undefined bits
+
+Server `1cf9c3b957207d0cf64d78ace80acd3ef641b171366fea5af49805149b285e08`,
+release CLI `89952d00675843e404e8037822483d86a9756e1694e20783da94cb1efbe1019f`,
+debug CLI `d270ecd0635d32c96f95b14df5bcbc698801f6d305963d9ff44c3b71a9619ddc`,
+test binary `10e142446432cc1ee7de459e14344d46b491021e15b3d2ddf7ad6d50f06fe336`.
+`mise run check` passed 138 server tests, 89 verifier tests and one
+doctest. It skipped 27 opt-in tests. The four live ext4 tests passed
+separately using the [paired setup](README.md#run-locally) and the
+`live_ext4_` filter with `--ignored --nocapture --test-threads=1`.
+
+The [mode checks](protocol.md#mode-updates-on-pinned-inodes) caught the
+previous release returning 0700 after accepting 01700 (`7d392bece9ed4bb9`).
+Allowing bit 12 in the predicate parser produced NOT_SAME instead of
+INVAL (`fec93842542c0050`). Allowing it in the mutation parser produced
+CREATE success (`b9144a39f41ec4bb`). Each negative control failed at
+the expected assertion.
+
+The release CLI (`482ca582d00d0c16`), live ext4 pair (`aa781ff4b2874ba3`)
+and `mise run verify` (`f00c25f4371ce7ef`) all passed on GlideNFS.
+The pinned pynfs decoder independently checked all six captures.
+READDIR returned the expected seven modes. REMOVE failed with ACCESS
+at 01500 and 0500 and succeeded at 01700, including retries.
+Linux accepted undefined bits 12 and 31 in all five operations where
+GlideNFS returned INVAL. Keep this reference failure alongside the
+RENAME, link-count and READDIR size failures. One owner was tested.
+RPC, 87 wire pairs including 20 replay checks, isolation and both
+Linux mount policies (`edc072a2145c595c`) passed.
+
+The release CLI rechecked 150 paired upstream results. Both servers
+passed 145 across extended (`pynfs.dukd9vnT`), tree (`pynfs.FuOmdR0I`),
+special (`pynfs.QZJy3pmy`), XDR (`pynfs.r3H88VKd`) and errors
+(`pynfs.QUh0Z4OD`). Both failed COMP3, RNM8 and RNM9
+(`pynfs.q2B6tUIV`) and RNM1b and RNM1c (`pynfs.yogo2ZJ9`).
+Private archive `target/mode-4749618a789c30c738b06be22b6476004f8483a8.tar.gz`,
+SHA-256 `4770490ea4134dad2eac81059b17d18fd604b904041ec20e34e66455852021b8`.
+
 ## Device metadata and cross-directory moves
 
 Server `851daea048ebbc196a3f6bf653f2570bac75cb93d6e350cc0568081812621781`,

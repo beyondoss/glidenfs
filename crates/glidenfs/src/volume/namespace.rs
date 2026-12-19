@@ -73,8 +73,8 @@ impl Attributes {
                     if mode & !0o7777 != 0 {
                         return Err(INVAL);
                     }
-                    // The fixture never grants set-ID privileges.
-                    result.mode = Some(mode & 0o777);
+                    // Preserve sticky and rwx, but never grant set-ID privileges.
+                    result.mode = Some(mode & 0o1777);
                 }
                 36 | 37 => {
                     if a.opaque(255)? != b"1000" {
@@ -409,9 +409,17 @@ mod tests {
     }
 
     #[test]
-    fn reject_undefined_mode_bits() {
-        let mut args = Output::default();
-        args.words(&[2, 0, 2, 4, 0o10000]);
-        assert!(matches!(Attributes::parse(&mut Input(&args.0)), Err(INVAL)));
+    fn mode_preserves_sticky_filters_set_id_and_rejects_undefined_bits() {
+        let parse = |mode| {
+            let mut args = Output::default();
+            args.words(&[2, 0, 2, 4, mode]);
+            Attributes::parse(&mut Input(&args.0)).map(|attrs| attrs.mode)
+        };
+        for mode in 0..=0o7777 {
+            assert_eq!(parse(mode), Ok(Some(mode & !0o6000)));
+        }
+        for bit in 12..32 {
+            assert_eq!(parse(0o1700 | (1 << bit)), Err(INVAL));
+        }
     }
 }

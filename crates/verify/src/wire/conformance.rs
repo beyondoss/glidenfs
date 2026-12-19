@@ -129,6 +129,7 @@ impl Trace<'_> {
         self.access_rights(&dir, &item, client, log)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
         self.special_modes(peer, &dir, backing, log)?;
+        let modes = self.sticky_modes(peer, &dir, client, &owner, backing, log)?;
         self.declines(peer, &dir, &item, client, log)?;
         // RFC 8881 §§18.15 and 18.31. A successful comparison must preserve
         // current FH. On failure the final GETFH must be absent.
@@ -143,22 +144,7 @@ impl Trace<'_> {
         ] {
             for (op, status) in [(37, verify), (17, nverify)] {
                 let label = format!("op {op} {name}");
-                let mut req = self.sequence(&label, 4, true)?;
-                req.args.putfh(&item)?;
-                req.args.words(&[op]);
-                req.args.words(attrs);
-                req.args.words(&[10]);
-                let reply = self.exchange(&mut req, false)?;
-                let mut res =
-                    Xdr(self.response(&reply, &req, status, if status == 0 { 4 } else { 3 })?);
-                res.op(22)?;
-                res.expect("opcode", op)?;
-                res.expect("operation status", status)?;
-                if status == 0 {
-                    self.handle(res, Some(&item))?;
-                } else {
-                    res.end()?;
-                }
+                self.predicate(&label, &item, op, attrs, status)?;
                 writeln!(log, "{label} status={status}").map_err(|e| e.to_string())?;
             }
         }
@@ -185,11 +171,37 @@ impl Trace<'_> {
         writeln!(log, "OPEN upgrade, OPEN_DOWNGRADE, TEST_STATEID and CLOSE")
             .map_err(|e| e.to_string())?;
         self.lost_rename(&dir, &item, rename::Tail::Plain, log)?;
-        let issues = [conflicts.as_deref(), finding]
+        let issues = [conflicts.as_deref(), finding, modes]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
         Ok((!issues.is_empty()).then(|| issues.join(". ")))
+    }
+
+    fn predicate(
+        &mut self,
+        label: &str,
+        fh: &[u8],
+        op: u32,
+        attrs: &[u32],
+        status: u32,
+    ) -> Result<()> {
+        let mut req = self.sequence(label, 4, true)?;
+        req.args.putfh(fh)?;
+        req.args.words(&[op]);
+        req.args.words(attrs);
+        req.args.words(&[10]);
+        let reply = self.exchange(&mut req, false)?;
+        let mut res = Xdr(self.response(&reply, &req, status, if status == 0 { 4 } else { 3 })?);
+        res.op(22)?;
+        res.expect("opcode", op)?;
+        res.expect("operation status", status)?;
+        if status == 0 {
+            self.handle(res, Some(fh))?;
+        } else {
+            res.end()?;
+        }
+        Ok(())
     }
 
     // RFC 8881 §18.1.3. Both fixtures map the caller to the owner.

@@ -18,7 +18,7 @@ mise run verify:control
 CANDIDATE=target/release/glidenfs mise run verify
 ```
 
-The first task calibrates the tests without any server under development. The second requires a candidate and runs a private copy through each stage, stopping at the first unexpected failure. Both require the pinned pynfs sources. A missing input, incomplete run, timeout or failed Linux control cannot yield a candidate match. Read the individual verdicts even after a successful exit. The [Linux change collision](protocol.md#hard-links-and-file-identity) and [replacement errors](protocol.md#renaming-directories) produce REFERENCE FAILURE verdicts and allow the candidate checks to continue. They earn no agreement credit.
+The first task calibrates the tests without any server under development. The second requires a candidate and runs a private copy through each stage, stopping at the first unexpected failure. Both require the pinned pynfs sources. A missing input, incomplete run, timeout or failed Linux control cannot yield a candidate match. Read the individual verdicts even after a successful exit. The [Linux change collision](protocol.md#hard-links-and-file-identity), [replacement errors](protocol.md#renaming-directories) and [undefined mode bits](protocol.md#mode-updates-on-pinned-inodes) produce REFERENCE FAILURE verdicts and allow the candidate checks to continue. They earn no agreement credit.
 
 The [special-file checks](protocol.md#mode-updates-on-pinned-inodes)
 can flush the filesystem containing `target/verification`. Use disposable

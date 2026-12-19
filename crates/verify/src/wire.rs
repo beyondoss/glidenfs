@@ -751,27 +751,43 @@ impl<'a> Trace<'a> {
         create: bool,
         prior: Option<&[u8]>,
     ) -> Result<Open> {
-        let label = if create {
+        let req = self.open_request(dir, client, owner, name, create.then_some(0o600))?;
+        let reply = self.rpc(req)?;
+        self.open_result(&reply, create, prior)
+    }
+
+    fn open_request(
+        &mut self,
+        dir: &[u8],
+        client: u64,
+        owner: &str,
+        name: &str,
+        mode: Option<u32>,
+    ) -> Result<Request> {
+        let label = if mode.is_some() {
             "OPEN create GETFH"
         } else {
             "OPEN data GETFH"
         };
         let mut req = self.sequence(label, 4, true)?;
-        req.replay = create;
+        req.replay = mode.is_some();
         req.args.putfh(dir)?;
         req.args.words(&[18, 0, 3, 0]);
         req.args.quad(client);
         req.args.opaque(owner.as_bytes())?;
-        if create {
-            req.args.words(&[1, 0, 2, 0, 2, 4, 0o600]);
+        if let Some(mode) = mode {
+            req.args.words(&[1, 0, 2, 0, 2, 4, mode]);
         } else {
             req.args.words(&[0]);
         }
         req.args.words(&[0]);
         req.args.opaque(name.as_bytes())?;
         req.args.words(&[10]);
-        let reply = self.rpc(req)?;
-        let mut res = Xdr(&reply);
+        Ok(req)
+    }
+
+    fn open_result(&mut self, reply: &[u8], create: bool, prior: Option<&[u8]>) -> Result<Open> {
+        let mut res = Xdr(reply);
         res.op(22)?;
         res.op(18)?;
         let state: Id = res.fixed()?;
