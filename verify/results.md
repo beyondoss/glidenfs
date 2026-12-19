@@ -2,6 +2,32 @@
 
 ## Two-client exclusive OPEN schedules
 
+### Rerun with the merged replay kernel
+
+On top of `63c5cff`, the workspace's former `--all-features` command
+activated the [replay negative control](replay.md#negative-control).
+Nine server tests failed. The normal check now explicitly selects
+the server and verifier Kerberos features. It passed 147 server
+tests, the replay model, 90 verifier tests and one doctest. All six
+paired ext4 tests passed separately. Verus was not rerun here.
+
+Tree before documentation `0b9da39f74e45891b323d2f038e1c3a202a66bc1`,
+server `bff6cfbbcdd4e53bcfcaa95ac4c645743f4263a1379c4b7e7bca836dd28f6f20`,
+test executable `ed3ba527a7463f73816c39daccaf09a8bb3b39863bee616a5218d89988c8a7a0`.
+Run `8c4346a504345786` repeated all 60 schedules on each server.
+Independent pynfs decoding confirmed the same results as below.
+
+For a separate negative run, build with a private target directory and
+`cargo build --locked --release --workspace --exclude glidenfs-verify --features glidenfs/krb5i,glidenfs-kernels/mut_replay_executes_twice`.
+Point `live_ext4_orders` at that directory's release server.
+Run `e4e23d77abb22922` failed at creator RPC 7 on schedule 0.
+The replay duplicated the original request except for the XID.
+The OPEN stateid sequence advanced from 1 to 2 and the directory
+change information differed. Local capture archive SHA-256
+`e6e0cb9d2a4ddc98922b518a5cf26b450d3b47c55a035d059bab430911ec3b12`.
+
+### Initial run and permission fault
+
 [Reproduce](README.md#run-locally) with `live_ext4_orders`.
 Code tree before documentation `721e9ccb40d1be825c2ad56d04d2e30e70d18c9f`,
 server `89cb5f9606b60fbe99e10df8bc838fa35e39db317661ba226a381ff0c83d4c05`,

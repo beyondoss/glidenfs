@@ -21,7 +21,7 @@ See the [writer crash results](verify/results.md#sqlite-writer-crash).
 
 ## Development
 
-Use Rust 1.92.0 with Clippy and rustfmt. The all-feature check also needs
+Use Rust 1.92.0 with Clippy and rustfmt. The local check also needs
 MIT Kerberos development headers, pkg-config and libclang. The default
 `cargo build --locked` has no Kerberos dependency. From this directory, run
 
@@ -30,6 +30,10 @@ mise run check
 ```
 
 Mise runs the Cargo commands in [mise.toml](mise.toml) directly. Rustup reads the toolchain pin from `rust-toolchain.toml`. The workspace has its own lockfile and builds independently with `cargo build --locked`.
+
+The check enables Kerberos on the server and verifier. Avoid
+`--all-features` for workspace builds because it activates a
+[deliberate replay fault](verify/replay.md#negative-control).
 
 The task checks formatting, runs Clippy across all targets, tests documentation examples alongside the test suite, generates API documentation and builds in release mode. Warnings fail the check. Release builds keep integer overflow checks enabled.
 
