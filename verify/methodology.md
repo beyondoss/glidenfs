@@ -100,14 +100,15 @@ storage question separate from handle preservation.
 
 Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for interacting
 session grants, READ padding and following operations. Each draw exercises
-both cache modes, the largest fitting READ and the next XDR word. Run a
-larger sample with
+both cache modes, the largest fitting padded READ size and the next XDR
+word. Run a larger sample with
 
 ```sh
 HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i --test properties commit::reply_budget -- --exact --test-threads=1
 ```
 
-Use the granted limits. Count 24 bytes for the RPC reply, 12 for COMPOUND,
+Require `1 passed` in the summary. Use the granted limits. Count 24
+bytes for the RPC reply, 12 for COMPOUND,
 44 for SEQUENCE, 8 for PUTFH, 16 for the READ header and 16 for a successful
 COMMIT. Reserve 0, 8 or 12 bytes for no following operation, a GETFH error
 or a SETATTR error with its empty bitmap. Compare the full READ bytes and
@@ -128,10 +129,11 @@ whether a rejected COMMIT issued a sync.
 Pair that property with the [writeback test](../crates/glidenfs/src/volume/writeback/tests.rs).
 For each of the two errors and all three suffixes, start with a pending
 UNSTABLE write. Leave one word too little for success and require the
-same pending writeback generation, an empty payload and the expected
+pending witness with unchanged batch counter, an empty payload and the expected
 error. Supply the exact space and require the verifier and no pending
-write. This calls the production operation directly. It observes the
-pending descriptor state without counting filesystem calls.
+write. The direct test passes only the following opcode to the production
+operation. Hegel sends the full compound. The unit test cannot establish
+descriptor identity or count filesystem calls.
 
 ### COMMIT batch histories
 

@@ -9,15 +9,15 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Run a fresh complete profile with
-[the eight cuts](linux/persistent.md#commit-range-recovery) and the
-[reply limit property](methodology.md#commit-reply-limits). Keep the
-[earlier failures](results.md#commit-storage-at-7b7fec7) visible. The
-[deadline controls](results.md#commit-retry-deadline-controls-after-48b52e6)
-now record when a retry failed and collect a final trace snapshot.
-An intact entry without an exit identifies a still-pending sync at the
-snapshot. A later exit alone cannot establish slot publication time.
-Keep the failure if timing is ambiguous. Never combine runs.
+**Resume here.** The [complete storage profile at bbc3e02](results.md#commit-range-recovery-and-reply-limits-at-bbc3e02)
+passed all eight cuts. Require independent decoding of the granted
+operation count in the saved-handle matrix. Keep the earlier retry
+timeout open. Retain the [deadline controls](results.md#commit-retry-deadline-controls-at-b5ec4ba).
+Then check delayed writeback using the same build for every observation.
+Verify both the original block and the rejected WRITE at offset 4096.
+Require a separate export in the same server to complete WRITE, COMMIT
+and READ while the failed export stays fenced. A second client reading
+the original export cannot establish isolation. Never combine runs.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the

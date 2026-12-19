@@ -6,7 +6,50 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
-## COMMIT reply preflight after b72302a
+## COMMIT range recovery and reply limits at bbc3e02
+
+**Profile collected. Pilot open.** Use the [build profile](duvet/README.md#recording-a-build)
+with [eight storage trials](linux/persistent.md#commit-range-recovery).
+Recording `evidence-glqjlkiv` contains trial `b477665f8a332b62`.
+The following digests identify that private run.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `75178730d2b269c3f3f13d21656992cee0bd372c650d5ac51603c7824c83ed85` |
+| Server | `3e912bb4a1f94b0eb24f0d024265ca98a347ade3aaad1507d842c7a3730f5468` |
+| Verifier | `d0cfce6f634bdf80a73c13d4921a463938b457b06b6bc13ec67b7443352c1d49` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Private results.json | `c2daeff6fe422fd2df1de23ffba78eb9a4b824061814a76f4257261a3b7dced5` |
+
+The test roster finished with 282 passes and 23 ignored. This includes
+20 Hegel passes at the default budget and one ignored cross-user retry
+property. Both reply limit tests passed. Verus verified 28 functions.
+Linux and GlideNFS each passed the selected 114 of 266 upstream cases.
+The independent readers reproduced the wire, restart and range reports.
+Controls rejected missing proofs, non-passing COMMIT results, missing
+captures, a different binary and a changed callback flag even after
+updating both summary and file digests.
+
+Both peers recovered all four cases with their cache disks retained.
+For the paused whole-file sync, Linux returned seven post-resume DELAYs
+and validated in 80.72 ms. GlideNFS returned 137 and validated in
+1,511.39 ms. Each trace had one matching entry and successful exit.
+The timing includes polling. These single observations cannot support
+a performance comparison or explain the [prior failure](#commit-storage-at-7b7fec7).
+
+A separate readback of the release and ext4 operation captures found
+16 granted operations for all eight sessions. The writer needed eight,
+the observer four. This revision's independent decoder accepted an
+undersized grant. The Rust writer checked its own grant. The provisional
+reader rejected all eight undersized grants and accepted the exact
+minimums. This extra check was outside the recorded profile.
+
+The [callback flag difference](protocol.md#callback-flags-on-commit-retries),
+delayed writeback observations and end-to-end review remain open.
+The strict source check still reports 1,201 unpaired rows, 57 unmatched
+keywords and five repeated spans.
+
+## COMMIT reply preflight at bbc3e02
 
 Run the [writeback check](methodology.md#commit-reply-limits) directly.
 
@@ -14,13 +57,14 @@ Run the [writeback check](methodology.md#commit-reply-limits) directly.
 cargo test --locked -p glidenfs --features krb5i --lib volume::writeback::tests::short_commit_reply_keeps_the_pending_witness -- --exact
 ```
 
-All six short and exact-fit pairs passed. Removing only the initial
+Require `1 passed` in the test summary. An empty filter match can exit
+successfully. All six short and exact-fit pairs passed. Removing only the initial
 `budget.check(x, 8)` from `Files::commit` in a disposable copy left
 the target empty where the test required `Waiting(0)`. Checking the
 final encoded reply alone can miss this regression. The COMMIT evidence
 gate requires both this test and the Hegel property.
 
-## Saved filehandles after abe29ce
+## Saved filehandles at b72302a
 
 The [twelve cases](methodology.md#commit-with-a-saved-filehandle)
 ran through the paired live ext4 operations test (`f27f7af779c47747`)
@@ -36,7 +80,7 @@ pair 58 reading candidate file timestamps with OS error 11, before the
 new cases. Keep it incomplete. A successful rerun does not explain it.
 Use the complete build profile for evidence.
 
-## Hegel reply limits after b5ec4ba
+## Hegel reply limits at abe29ce
 
 The [focused property](methodology.md#commit-reply-limits) passed a
 2,000-case run. The debug log recorded 2,000 COMMIT errors for each
@@ -51,7 +95,7 @@ no READ padding and a SETATTR suffix. Restore the production function
 before collecting evidence. The attachment test separately rejected
 missing, ignored, timed-out and failed results for the named property.
 
-## COMMIT retry deadline controls after 48b52e6
+## COMMIT retry deadline controls at b5ec4ba
 
 The old verifier accepted a reply validated exactly at three seconds.
 The new clock test rejects that result and anything later. Both evidence
