@@ -485,7 +485,9 @@ impl Files<'_> {
         if file.kind == fs::FileType::Directory {
             return Err(Status(21));
         }
-        if file.kind != fs::FileType::RegularFile {
+        // linkat through the pinned descriptor follows a symlink, so a link to
+        // the symlink itself cannot be made without CAP_DAC_READ_SEARCH.
+        if file.kind == fs::FileType::Symlink {
             return Err(NOTSUPP);
         }
         let _guard = lock(&dir.namespace)?;

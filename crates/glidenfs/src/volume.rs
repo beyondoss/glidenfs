@@ -1607,4 +1607,30 @@ mod tests {
         }
         Ok(())
     }
+
+    // RFC 8881 §18.9: only a directory cannot be the source of a LINK.
+    #[test]
+    fn link_of_a_fifo_makes_a_second_name_for_the_same_object() -> Result<()> {
+        let e = Escape::new()?;
+        fs::mknodat(
+            fs::CWD,
+            e.export.join("p"),
+            fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )?;
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        let fifo = volume.open_child(&volume.root, b"p")?;
+        ops.set(Handle::Real(fifo.clone()));
+        op(&mut ops, 32, &[])?;
+        ops.set(Handle::Real(volume.root.clone()));
+        op(&mut ops, 11, &name(b"p2")?)?;
+        let (a, b) = (
+            std::fs::metadata(e.export.join("p"))?,
+            std::fs::metadata(e.export.join("p2"))?,
+        );
+        assert_eq!((a.ino(), a.nlink()), (b.ino(), 2));
+        Ok(())
+    }
 }
