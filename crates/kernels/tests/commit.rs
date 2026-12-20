@@ -119,6 +119,16 @@ fn rpc_fragment_length_counts_only_contents() {
 }
 
 #[test]
+fn session_flags_never_grant_persistence_or_rdma() {
+    use glidenfs_kernels::session_replay::grant_flags;
+
+    // RFC 8881 §18.36.1. PERSIST=1, CONN_BACK_CHAN=2, CONN_RDMA=4.
+    for (offer, expected) in (0..8).zip([0, 0, 2, 2, 0, 0, 2, 2]) {
+        assert_eq!(grant_flags(offer), expected);
+    }
+}
+
+#[test]
 fn slot_keeps_request_and_only_the_requested_reply() {
     use glidenfs_kernels::session_replay::record_reply;
     for (cache, count, tail) in [

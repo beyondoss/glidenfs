@@ -17,20 +17,22 @@ class PilotCounts(unittest.TestCase):
         empty = pilot.render({})
         self.assertNotIn("Evidence unavailable", empty)
         self.assertIn("Server behaviors observed · 0/39 · 39 unobserved", empty)
-        self.assertIn("Error conditions with evidence · 0/19 · 19 unobserved", empty)
+        self.assertIn("GlideNFS · 0/19 · 0 seen only at other operations · 19 unobserved", empty)
 
     def test_counts_rows_once_and_keeps_client_and_context_separate(self):
         facts = {"success": "[one](a) [two](b)", "handle": "GETFH",
                  "loss": "Stable WRITE refused", 10078: "No persistent session",
-                 5: "IO on both attempts", 10065: "Rejected at SEQUENCE", "direct_errors": {5},
+                 5: "IO on both attempts", 10065: "Rejected at SEQUENCE",
+                 "placements": {"candidate": {5: "COMMIT", 10065: "SEQUENCE"}, "linux": {}},
                  "neighbor": "healthy", "pnfs": "No layout", "mounted": "fsync",
                  "resend": "Resent", "range": " ", 13: None}
         text = pilot.render(facts)
         self.assertIn("Server behaviors observed · 2/39 · 37 unobserved", text)
-        self.assertIn("Error conditions with evidence · 2/19 · 17 unobserved", text)
-        self.assertIn("Direct COMMIT errors · 1/19 · 1 condition observed only before COMMIT", text)
-        with patch.dict(facts, direct_errors={5, 13, 10065, 10078}):
-            self.assertIn("Direct COMMIT errors · 2/19", pilot.render(facts))
+        self.assertIn("GlideNFS · 1/19 · 1 seen only at other operations · 17 unobserved", text)
+        self.assertIn("Linux · 0/19 · 0 seen only at other operations · 19 unobserved", text)
+        for code in (13, 10078):
+            with patch.dict(facts["placements"]["candidate"], {code: "COMMIT"}), self.assertRaises(ValueError):
+                pilot.render(facts)
         self.assertIn("7 client dispositions", text)
         self.assertIn("Stable WRITE refused", text)
         self.assertIn("No persistent session", text)
@@ -54,8 +56,8 @@ class PilotCounts(unittest.TestCase):
         with patch.dict(pilot.SERVER, {"args": pilot.SERVER["args"]}, clear=True), \
                 patch.dict(pilot.ERRORS, {("NFS4ERR_IO", 5): ("IO", "retry")}, clear=True), \
                 patch.dict(pilot.CLIENT, {1124102: "Compare verifiers"}, clear=True):
-            text = pilot.render({"args": "decoded", 5: "IO"})
+            text = pilot.render({"args": "decoded", 5: "IO", "placements": {"candidate": {5: "COMMIT"}, "linux": {}}})
         self.assertIn("Server behaviors observed · 1/1 · 0 unobserved", text)
-        self.assertIn("Error conditions with evidence · 1/1 · 0 unobserved", text)
+        self.assertIn("GlideNFS · 1/1 · 0 seen only at other operations · 0 unobserved", text)
         self.assertIn("COMMIT pilot · open", text)
         self.assertNotIn("%", text)

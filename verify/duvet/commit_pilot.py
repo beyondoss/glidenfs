@@ -3,6 +3,7 @@ from collections import Counter
 import re
 
 from commit_wire import require
+import commit_errors
 
 
 # Several paragraphs restate the same behavior. Keep every offset. A
@@ -105,6 +106,7 @@ CLIENT = {
 # general rule and its restatement in each channel field definition.
 RELATED = {
     26898: ("1.7", 27330),
+    57805: ("2.4", 57950),
     134656: ("2.10.6.1.2", 134754),
     134756: ("2.10.6.1.2", 134884),
     135621: ("2.10.6.1.3", 135722),
@@ -119,6 +121,9 @@ RELATED = {
     149196: ("2.10.6.4", 149377),
     149379: ("2.10.6.4", 149534),
     149538: ("2.10.6.4", 149778),
+    153455: ("2.10.6.5", 153823),
+    153861: ("2.10.6.5", 153989),
+    942817: ("15.1.11.5", 943043),
     1080503: ("16.2.3", 1080658),
     1080660: ("16.2.3", 1080819),
     1082079: ("16.2.3", 1082244),
@@ -127,6 +132,7 @@ RELATED = {
     1268772: ("18.32.3", 1269001),
     1270984: ("18.32.3", 1271126),
     1271128: ("18.32.3", 1271326),
+    1330013: ("18.36.3", 1330174),
     1332961: ("18.36.3", 1333173),
     1333403: ("18.36.3", 1333580),
     1333677: ("18.36.3", 1333885),
@@ -134,12 +140,16 @@ RELATED = {
     1334446: ("18.36.3", 1334606),
     1335400: ("18.36.3", 1335663),
     1335957: ("18.36.3", 1336150),
+    1431700: ("18.46.4", 1432070),
+    1432538: ("18.46.4", 1432829),
 }
 
 
 COMPOUND = (1080503, 1080660, 1082079)
 CURRENT_STATEID = 1086830
 LOSS_PROSE = 1268772
+PERSIST_PROSE = (57805, 942817, 1431700, 1432538)
+PERSIST_SOURCES = (*PERSIST_PROSE, 153455, 153861, 1330013)
 CHANNEL_PROSE = (135621, 148048, 148720, 1332961, 1333403, 1334208, 1335400)
 
 
@@ -147,9 +157,9 @@ def check_related(locate, extracted):
     # 1334446 starts an extraction containing a later MUST. Its size
     # definition is prose. The level belongs to the extraction only.
     levels = dict.fromkeys((134656, 134756, 135724, 149196, 149379, 149538,
-                            1270984, 1271128, 1334446, 1335957), "MUST")
-    levels.update(dict.fromkeys((*COMPOUND, CURRENT_STATEID, LOSS_PROSE, *CHANNEL_PROSE), "AUTO"))
-    levels.update({148144: "MAY", 148621: "SHOULD", 148815: "MAY", 149044: "MAY"})
+                            1270984, 1271128, 1334446, 1335957, 153455, 1330013), "MUST")
+    levels.update(dict.fromkeys((*COMPOUND, CURRENT_STATEID, LOSS_PROSE, *CHANNEL_PROSE, *PERSIST_PROSE), "AUTO"))
+    levels.update({153861: "MAY", 148144: "MAY", 148621: "SHOULD", 148815: "MAY", 149044: "MAY"})
     require({start: extracted[start] for start in RELATED if start in extracted} == levels
             and all(locate("rfc8881.txt", start, end) == "section-" + section
                     for start, (section, end) in RELATED.items()), "changed related COMMIT sources")
@@ -163,6 +173,7 @@ def check_sources(offsets):
                 1126457: 6, 1127384: 1, 1127898: 1, 1128863: 1}
     actual = Counter(offset for sources, _, _ in SERVER.values() for offset in sources)
     actual.update(CLIENT.keys())
+    actual.update(PERSIST_SOURCES)
     related = dict.fromkeys(RELATED, 1)
     related[1268772] = related[1270984] = 2
     require(sorted(offsets) == sorted(expected) and actual == (expected | related), "changed COMMIT dispositions")
@@ -271,7 +282,6 @@ def wire_observations(report):
         left, right = seen["candidate"][code], seen["linux"][code]
         if left or right:
             facts[code] = f"Same-connection pairs · GlideNFS {left}, Linux {right}."
-    facts[10078] = "No persistent session requested or granted. DEADSESSION is outside these sessions."
     facts["pnfs"] = "GlideNFS advertised USE_NON_PNFS and Linux USE_PNFS_MDS. No layout used."
     return facts
 
@@ -555,20 +565,16 @@ def observations(data, trials):
                         "Neither returned GETFH. Both accepted the next sequence.")
     for key, text in stale_observations(data["stale"]["trials"]).items():
         facts[key] = link("stale.json", text)
-    direct = {code for _, code in ERRORS if code in facts and code != 10078}
     limits = data["limits"]["trials"]
     for key, text in request_observations(limits).items():
         facts[key] = (facts.get(key, "") + " " + link("limits.json", text)).strip()
-    # The decoder checked the actual terminal opcode and status on each peer.
-    for peer in limits.values():
-        for kind in ("operations", "request"):
-            if peer[kind]["terminal"] == 5:
-                direct.add(peer[kind]["status"])
-    facts["direct_errors"] = direct
+    facts["placements"] = commit_errors.placements(data)
+    if 70 not in facts:
+        facts[70] = facts["saved_lifetime"]
     return facts
 
 
-def render(facts=None, *, verified=None):
+def render(facts=None, *, verified=None, persistence=None):
     attached = facts is not None
     facts = facts or {}
     # A refused WRITE cannot show verifier rotation. The sessions lacked
@@ -589,20 +595,23 @@ def render(facts=None, *, verified=None):
     def source(offset):
         return f"§{RELATED[offset][0]} · {offset}" if offset in RELATED else str(offset)
 
+    placement = facts.get("placements", {"candidate": {}, "linux": {}})
+    codes = {code for _, code in ERRORS}
+    require(placement.keys() == {"candidate", "linux"} and
+            all(rows.keys() <= codes & witnessed and all(op in commit_errors.OPS.values() for op in rows.values())
+                for rows in placement.values()), "unobserved COMMIT error placement")
     lines = ["### COMMIT pilot · open", ""]
     if attached:
         behaviors = len(witnessed & SERVER.keys())
-        conditions = {code for _, code in ERRORS if code in witnessed}
-        errors = len(conditions)
-        direct = len(conditions.intersection(facts.get("direct_errors", set())))
-        earlier = errors - direct
         lines += [
             f"- Server behaviors observed · {behaviors}/{len(SERVER)} · {len(SERVER) - behaviors} unobserved",
             f"- Server behaviors verified · {len(verified)}/{len(SERVER)} · {len(SERVER) - len(verified)} open",
-            f"- Error conditions with evidence · {errors}/{len(ERRORS)} · {len(ERRORS) - errors} unobserved",
-            f"- Direct COMMIT errors · {direct}/{len(ERRORS)} · {earlier} "
-            f"condition{'s' if earlier != 1 else ''} observed only before COMMIT",
         ]
+        for peer, label in (("candidate", "GlideNFS"), ("linux", "Linux")):
+            rows = placement[peer]
+            direct = sum(op == "COMMIT" for op in rows.values())
+            lines.append(f"- Direct COMMIT errors · {label} · {direct}/{len(ERRORS)} · "
+                         f"{len(rows)-direct} seen only at other operations · {len(ERRORS)-len(rows)} unobserved")
     else:
         lines.append(f"- Evidence unavailable · inventory only · {len(SERVER)} server behaviors, "
                      f"{len(ERRORS)} error conditions")
@@ -643,10 +652,26 @@ def render(facts=None, *, verified=None):
               "The condition count includes request limits enforced at SEQUENCE. An earlier failure at "
               "SEQUENCE or PUTFH does not count as a COMMIT result. Same-connection pair counts "
               "exclude reconnect and storage trials.", "",
-              "| Status | Code | Condition | Rechecked observation | Remaining check |",
-              "| --- | --- | --- | --- | --- |"]
+              "Each peer column shows COMMIT when directly observed and otherwise the operation "
+              "where the error was seen. A dash means no wire observation. Counts are distinct statuses.", "",
+              "| Status | Code | GlideNFS | Linux | Condition | Rechecked observation | Disposition or remaining check |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
     for (name, code), (condition, remaining) in sorted(ERRORS.items()):
-        lines.append(f"| {name} | {code} | {condition} | {observed(code)} | {remaining} |")
+        candidate, linux = (placement[k].get(code, "—") for k in ("candidate", "linux"))
+        observation = observed(code)
+        if code == 10078 and persistence:
+            require(attached and candidate == linux == "—", "contradictory persistence evidence")
+            observation = "No dead persistent session in the checked profiles."
+            remaining = persistence
+        lines.append(f"| {name} | {code} | {candidate} | {linux} | {condition} | {observation} | {remaining} |")
+    lines += ["", "#### Persistent sessions and DEADSESSION", "",
+              f"- {source(1330013)} · A server without a persistent reply cache must leave PERSIST clear.",
+              f"- {source(57805)}, {source(942817)}, {source(1431700)} · A dead persistent session "
+              "can replay cached results. It cannot perform new operations after restart.",
+              f"- {source(153455)}, {source(153861)} · New requests fail at SEQUENCE if only the "
+              "slot table and session ID survive. Reanimation needs additional persistent state.",
+              f"- {source(1432538)} · COMMIT itself can return DEADSESSION when replay reaches "
+              "a previously unexecuted COMMIT in a partially executed compound on such a session."]
     if "reopen" in facts:
         lines += ["", "**Local storage errors · excluded from wire counts** · " + facts["reopen"]]
     lines += ["", "**File layouts (§§12.5.7 and 13.7)** · " + observed("pnfs") +

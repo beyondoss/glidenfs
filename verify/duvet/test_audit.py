@@ -24,12 +24,17 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1186)
+        self.assertEqual(audit.report(self.run_dir), 1189)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Check applicability"), 1186)
-        self.assertEqual(report.count("Check behavioral evidence"), 35)
+        self.assertEqual(report.count("Check applicability"), 1189)
+        self.assertEqual(report.count("Check behavioral evidence"), 36)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
+        grant, = (s for s in linked if s.startswith("rfc8881.txt\t1330013\tMUST\t"))
+        self.assertIn("CITATION crates/glidenfs/src/session.rs:", grant)
+        self.assertIn("TEST crates/glidenfs/src/session/lifecycle.rs:", grant)
+        for start in (57805, 942817, 1431700, 1432538):
+            self.assertIn(f"Byte {start} · Check applicability, missing implementation and test. AUTO", report)
         for start in (1080503, 1080660, 1082079):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
             self.assertIn("CITATION crates/glidenfs/src/nfs.rs:", row)
@@ -141,6 +146,18 @@ class Traceability(unittest.TestCase):
         inverse.text = inverse.text.replace("COMMIT,", "")
         with self.assertRaisesRegex(ValueError, "COMMIT error tables"):
             audit.commit_errors(xml, (self.run_dir / "rfc5662.txt").read_text())
+
+    def test_persistent_flag_and_grant_field(self):
+        path = self.run_dir / "rfc5662.txt"
+        original = path.read_text()
+        self.change("rfc5662.txt", "CREATE_SESSION4_FLAG_PERSIST              = 0x00000001;",
+                    "CREATE_SESSION4_FLAG_PERSIST              = 0x00000002;")
+        with self.assertRaisesRegex(ValueError, "CREATE_SESSION flags"):
+            audit.check_operations(self.run_dir)
+        path.write_text(original)
+        self.change("rfc5662.txt", "csr_flags;", "other_flags;")
+        with self.assertRaisesRegex(ValueError, "CREATE_SESSION4resok"):
+            audit.check_operations(self.run_dir)
 
     def test_commit_verifier_type(self):
         self.change("rfc5662.txt", "struct COMMIT4resok {\n   ///         verifier4",

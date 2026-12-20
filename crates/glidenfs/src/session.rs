@@ -311,7 +311,11 @@ impl Registry {
             id,
             fore,
             back,
-            flags: flags & 2,
+            //= rfc8881.txt#section-18.36.3
+            //# If the server does not or cannot
+            //# provide a persistent reply cache, the server MUST NOT set
+            //# CREATE_SESSION4_FLAG_PERSIST in the field csr_flags.
+            flags: replay::grant_flags(flags),
         })
     }
 }

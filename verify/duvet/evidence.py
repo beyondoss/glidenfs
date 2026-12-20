@@ -44,6 +44,13 @@ DRAIN = "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_p
 ADMITTED = "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode"
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
+GRANT_PROOF = "session_replay::grant_flags"
+GRANT_TESTS = (
+    "glidenfs session::lifecycle::create_session_declines_persistence_even_when_requested",
+    "glidenfs-kernels::commit session_flags_never_grant_persistence_or_rdma",
+)
+GRANT_CONTROLS = tuple(f"{side} {field}" for side in ("writer", "observer")
+                       for field in ("session request", "session grant", "server role"))
 EPOCH_PROOFS = ("commit::next_epoch", "commit::encode_epoch", "commit::epoch_encoding_is_injective")
 EPOCH_TESTS = (
     "glidenfs volume::epoch::tests::successive_reservations_survive_interrupted_staging",
@@ -171,7 +178,7 @@ METADATA_TESTS = (
     "glidenfs-verify::bin/glidenfs-verify wire::recovery::tests::linked_commit_rejects_wrong_snapshot_fields",
     "glidenfs-verify::bin/glidenfs-verify fixture::recovery::recovered_directory_must_match_the_acknowledged_operation",
 )
-REQUIRED_TESTS = {*DIRTY_TESTS, *METADATA_TESTS, *EPOCH_TESTS, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
+REQUIRED_TESTS = {*GRANT_TESTS, *DIRTY_TESTS, *METADATA_TESTS, *EPOCH_TESTS, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
                   *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, *INSTANCE_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -266,6 +273,7 @@ def proofs(raw):
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
     required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF, COMPOUND_PROOF, FRAGMENT_PROOF))
+    required.add(GRANT_PROOF)
     required.update(EPOCH_PROOFS)
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
@@ -748,7 +756,7 @@ def commit_links(report, data, files):
     # Source pairs are not verdicts. Only range_decisions attaches storage evidence.
     offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
                       *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES, *EPOCH_SOURCES,
-                      1123092, 1123244, 1123314, 1124770, 1124853, 1270984])
+                      1123092, 1123244, 1123314, 1124770, 1124853, 1270984, 1330013])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
@@ -770,7 +778,7 @@ def commit_links(report, data, files):
         "COMMIT LOOKUP compound", "COMMIT LOOKUP operation", "COMMIT LOOKUP roster",
         "single COMMIT status", "first COMMIT roster", "first COMMIT arguments", "first COMMIT status",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
-        "writer operation grant", "observer operation grant",
+        "writer operation grant", "observer operation grant", *GRANT_CONTROLS,
         "current CLOSE stateid", "COMMIT CREATE backing", "COMMIT CREATE observer",
         "COMMIT CREATE tail", "COMMIT CREATE XID", "COMMIT CREATE status",
         "saved pair", "saved range", "saved verifier", "current GETFH",
@@ -1253,7 +1261,9 @@ def mount_observation(directory, files, kernel):
 def commit_pair(report, data, offset):
     """Check the exact pair after audit has validated the full quotation and range."""
     links = (report.parent / "links.tsv").read_text().splitlines()
-    if offset in EPOCH_SOURCES:
+    if offset == 1330013:
+        level, source, test = "MUST", "glidenfs/src/session", None
+    elif offset in EPOCH_SOURCES:
         level, source, test = "AUTO", "glidenfs/src/volume/epoch", None
     elif offset in RANGE_SOURCES:
         level, source, test = "AUTO", "glidenfs/src/volume/writeback", "recovery"
@@ -1272,6 +1282,8 @@ def commit_pair(report, data, offset):
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
     expected = [source] if test is None else [f"verify/src/wire/{test}"]
+    if offset == 1330013:
+        expected = ["glidenfs/src/session/lifecycle"]
     if offset == 1124853:
         expected = ["glidenfs/src/volume/writeback/tests"]
     if offset == 1125762:
@@ -1279,6 +1291,27 @@ def commit_pair(report, data, offset):
     paths = ", ".join(rf"TEST crates/{path}\.rs:[1-9]\d*" for path in expected)
     return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
         rf"{level}\tCITATION crates/{source}\.rs:[1-9]\d*, {paths}", rows[0]) is not None)
+
+
+def persistence_decision(report, run, data, passed):
+    """Scope the DEADSESSION exclusion to the sessions decoded again by build_summary."""
+    expected = {
+        f"{suite}/{peer}": {side: dict(requested=0, granted=0, role=role) for side in ("writer", "observer")}
+        for suite in ("conformance", "live_ext4_operations-capture")
+        for peer, role in (("candidate", 0x10000), ("linux", 0x20000))
+    }
+    wire = data["commit"]
+    require(commit_pair(report, data, 1330013)
+            and all(passed.get(name) == "PASS" for name in GRANT_TESTS)
+            and data["tests"].get(LIVE + "operations") == "PASS"
+            and GRANT_PROOF in data["verus"]["functions"]
+            and set(GRANT_CONTROLS) <= set(wire["controls"])
+            and json.dumps(wire.get("negotiation"), sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "incomplete COMMIT persistence evidence")
+    return (f"Inapplicable for the eight [observed sessions]({run}/commit.json). "
+            "Neither peer granted persistence. GlideNFS declines it even when requested "
+            f"([caller tests]({run}/tests.xml), [grant proof]({run}/proof.json)). "
+            "Other profiles remain open.")
 
 
 def restart_decisions(report, run, data, passed, reclaim):
@@ -1624,6 +1657,11 @@ def commit_decisions(run, functions, passed):
              "Given a patched result header, payload boundary and zero-based index below u32::MAX, "
              "the proof covers payload cleanup, continuation and the error status and count. "
              "The dispatcher loop, header patching and replay paths are tested separately.")
+    decision("Session persistence · §18.36.3 · 1330013", "session_replay", "session",
+             (GRANT_PROOF,), GRANT_TESTS,
+             "For every offer the grant retains only the requested backchannel bit. "
+             "The caller checks valid and invalid offers. Parsing, encoding and the peer's "
+             "policy require separate observations. Persistent replay remains untested.")
     decision("RPC fragment lengths · §18.36.3 · 1332961", "session_replay", "rpc",
              (FRAGMENT_PROOF,), FRAGMENT_TESTS,
              "The proof covers prefix preservation and length after reserving one fragment. "
@@ -1706,7 +1744,8 @@ def build_summary(root, out, report):
     verified.update(compound_decisions(report, run, data, passed))
     verified.update(slot_decisions(report, run, data, passed))
     verified.update(reply_decisions(report, run, data, passed))
-    pilot = commit_pilot.render(observations, verified=verified)
+    persistence = persistence_decision(report, run, data, passed)
+    pilot = commit_pilot.render(observations, verified=verified, persistence=persistence)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}

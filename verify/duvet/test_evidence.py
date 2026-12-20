@@ -190,7 +190,7 @@ class Evidence(unittest.TestCase):
         offsets = (135621, 135724, 148048, 148144, 148720, 148815, 149196, 149379, 149538,
                    1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1123474, 1123785, 1124102, 1124770,
                    1124853, 1125539, 1125762, 1126457,
-                   1268772, 1270984, 1332961, 1333403, 1334208, 1335400, 1335957)
+                   1268772, 1270984, 1330013, 1332961, 1333403, 1334208, 1335400, 1335957)
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
             f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in offsets))
@@ -258,7 +258,7 @@ class Evidence(unittest.TestCase):
             ev.commit_links(report, data, files)
         result["controls"] += ["saved pair", "saved range", "saved verifier", "current GETFH",
                                "saved GETFH", "restored GETFH", "saved directory"]
-        result["controls"] += ["writer operation grant", "observer operation grant",
+        result["controls"] += ["writer operation grant", "observer operation grant", *ev.GRANT_CONTROLS,
                                "observer scope", "observer major", "observer minor", "observer sequence",
                                "COMMIT LOOKUP compound", "COMMIT LOOKUP operation", "COMMIT LOOKUP roster",
                                "single COMMIT status", "first COMMIT roster", "first COMMIT arguments", "first COMMIT status"]
@@ -266,7 +266,7 @@ class Evidence(unittest.TestCase):
             ev.commit_links(report, data, files)
         for name in result["levels"]:
             result["checks"][name] = [1] * 68
-        for name in ("writer operation grant", "observer operation grant", "observer scope",
+        for name in ("writer operation grant", "observer operation grant", *ev.GRANT_CONTROLS, "observer scope",
                      "observer major", "observer minor", "observer sequence"):
             without = [item for item in result["controls"] if item != name]
             with self.assertRaisesRegex(ValueError, "missing COMMIT control"):

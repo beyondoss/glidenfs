@@ -6,6 +6,32 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT errors by peer and session grants
+
+**Focused checks only.** Source SHA-256
+`15052b2663e0c54c1f394a61ec544530220a291e351840b6d54679fc37b06bec`. Run
+`python3 -B -m unittest discover -s verify/duvet` and
+`cargo test --locked -p glidenfs-kernels --test commit -p glidenfs --lib --features glidenfs/krb5i`.
+All 202 Python checks, 181 active server tests and nine kernel tests
+passed. Five server tests were ignored. Formatting and Clippy passed.
+Verus verified 46 functions. Allowing PERSIST through the mask in a
+disposable copy failed verification. Removing the grant proof from the
+report failed evidence validation.
+
+Replaying the 0fee22f COMMIT captures from `evidence-2273bnv5` with
+the new reader reproduced all previous fields plus the eight session
+negotiations and six controls. No writer or observer in the two paired
+profiles requested or received PERSIST. The Rust caller separately
+requested it. Of 19 statuses, GlideNFS returned 11 at COMMIT and Linux
+returned 10. IO occurred only on GlideNFS. Both returned two other
+statuses at SEQUENCE and STALE at fresh PUTFH. These counts describe
+the replayed profiles. Neither the replay nor a disposition for the
+eight sessions establishes a new combined verdict.
+
+Four recovered prose passages and the §18.36.3 grant pair brought
+the inventory to 1,225 rows with 36 exact pairs. Removing only these
+additions reproduced both previous inventory and link digests.
+
 ## Linked extension and held sync
 
 **Focused checks only.** Use the [storage setup](linux/persistent.md#commit-range-recovery)

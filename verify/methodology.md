@@ -797,7 +797,10 @@ same paragraph, and keep the offsets of every paragraph that restates a
 rule. Record the client decision separately when a paragraph mixes roles.
 Use the independent reader to identify the operation that actually
 failed. For instance, a DELAY at SEQUENCE during a stalled whole-file
-sync supplies no observation of DELAY at COMMIT.
+sync supplies no observation of DELAY at COMMIT. Keep the two servers
+separate. The [error inventory](duvet/commit_errors.py) reads each peer’s
+decoded results after capture validation. Count distinct COMMIT statuses
+per peer. Exclude errors from RPC, local tests and other operations.
 
 Count same-connection pairs only after matching the original and retry
 results in each profile. Report first-position COMMIT separately because
@@ -811,6 +814,30 @@ from the captured GETFH replies. Iterate on failing cases, replay saved
 captures when a reader changes and run the affected tests after each fix.
 Use a fresh combined run for acceptance. Track missing proofs and
 unresolved differences separately from source links.
+
+### Dead sessions
+
+A dead persistent session can replay cached results. A new request
+fails at SEQUENCE when only the session ID and slot table survive.
+A partially executed compound can reach an unexecuted COMMIT after
+restart and fail there instead (§§2.4, 2.10.6.5, 15.1.11.5 and 18.46.4).
+
+Check the CREATE_SESSION structures and flags against both RFC XDR
+sources. For the writer and observer in each conformance and ext4
+operations capture, match the SEQUENCE session ID to the unique grant.
+Trace the grant through its request to EXCHANGE_ID by client ID and
+sequence. Check both requested and granted flags. Keep the server role
+separate from persistence. Changing the flags or role in either stream
+must fail the reader.
+
+The [production grant](../crates/kernels/src/session_replay.rs) retains
+only a requested backchannel. Verus proves the mask for every input.
+The [caller test](../crates/glidenfs/src/session/lifecycle.rs) requests
+persistence alone and with other flags, then tries an invalid flag.
+A build needs both named tests, the proof, the §18.36.3 source pair
+and all eight decoded grants to exclude DEADSESSION for these sessions.
+Keep persistent replay in other profiles open. Reproduce with the
+[recording procedure](duvet/README.md#recording-a-build).
 
 ### Error conversion and overlapping writes
 

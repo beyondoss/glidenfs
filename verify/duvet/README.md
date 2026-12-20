@@ -55,16 +55,18 @@ audit also saves the full run described below.
 ### COMMIT worklist
 
 The [pilot table](commit_pilot.py) groups the 14 source blocks by
-behavior. The 29 related passages cover stable storage, COMPOUND,
-stateids, verifiers, channel limits and slot state. The audit checks
+behavior. The 36 related passages cover stable storage, COMPOUND,
+stateids, verifiers, channel limits, slot state and persistent sessions. The audit checks
 their corrected sections, the §18.3 offsets, the number of
 dispositions at each one, and the names and codes of all 19 errors
 against the RFC tables and XDR. Read each remaining check alongside
 the observation. A linked outcome applies only to the case it names.
-The summary counts server behaviors with observations and distinguishes
-conditions seen at earlier operations from status codes returned directly
-at COMMIT. A refusal to write cannot establish a verifier change. A session
-without persistence does not exercise DEADSESSION replay. Client duties
+The summary counts server behaviors with observations. Each peer has
+its own column for all 19 errors. Count each status once per peer at
+COMMIT if seen there. Otherwise show the operation that returned it
+or a dash for no observation. A refused WRITE leaves a verifier change
+unobserved. An [inapplicable persistent-session error](../methodology.md#dead-sessions)
+still has no direct observation. Client duties
 have their own rows. They do not create server citations. With no current
 build attached, the worklist shows only the inventory. These counts
 measure the observations available for the named build. They cannot

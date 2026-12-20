@@ -32,6 +32,22 @@ pub fn reserve_fragment(record: &mut Vec<u8>, marker: u32, limit: usize) -> (fit
     true
 }
 
+/// RFC 8881 §18.36.3. After validation and transport policy, grant
+/// only the requested backchannel. The reply cache is volatile and
+/// this transport does not support an RDMA transition.
+#[inline]
+pub fn grant_flags(offered: u32) -> (granted: u32)
+    ensures
+        granted == (offered & 2u32),
+        (granted & 1u32) == 0,
+        (granted & 4u32) == 0,
+{
+    let flags = offered & 2;
+    assert((flags & 1u32) == 0 && (flags & 4u32) == 0) by (bit_vector)
+        requires flags == (offered & 2u32);
+    flags
+}
+
 /// Enforce negotiated request limits before consulting a slot (§§2.10.6.4, 18.36.3).
 /// The caller supplies the unframed RPC length and the identity suffix length.
 /// Check operation count first if both limits are exceeded.

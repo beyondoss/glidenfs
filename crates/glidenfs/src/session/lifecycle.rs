@@ -180,6 +180,43 @@ fn create_on(
 }
 
 #[test]
+fn create_session_declines_persistence_even_when_requested() -> Result<()> {
+    let s = Sessions::new()?;
+    let volume = Volume::new(std::path::Path::new("."))?;
+    let (client, ..) = exchange(&s, 1, 0)?;
+    let offer = |seq, flags| -> Result<u32> {
+        let mut arg = Output::default();
+        arg.quad(client.0);
+        arg.words(&[seq, flags]);
+        for _ in 0..2 {
+            arg.words(&[0, 8192, 8192, 8192, 16, 1, 0]);
+        }
+        arg.words(&[123, 1, 0]);
+        let mut reply = Output::default();
+        s.create(
+            &mut Input(&arg.0),
+            &mut reply,
+            &volume,
+            Budget::UNLIMITED,
+            &mut Bindings::default(),
+        )?;
+        let mut result = Input(&reply.0);
+        result.take(16)?;
+        assert_eq!(result.word()?, seq);
+        result.word()
+    };
+    //= rfc8881.txt#section-18.36.3
+    //= type=test
+    //# If the server does not or cannot
+    //# provide a persistent reply cache, the server MUST NOT set
+    //# CREATE_SESSION4_FLAG_PERSIST in the field csr_flags.
+    assert_eq!(offer(1, 1)?, 0);
+    assert_eq!(offer(2, 7)?, 2);
+    assert_eq!(offer(3, 8), Err(INVAL));
+    Ok(())
+}
+
+#[test]
 fn undersized_callback_offer_is_replayed_until_the_next_create_sequence() -> Result<()> {
     let s = Sessions::new()?;
     let volume = Volume::new(std::path::Path::new("."))?;

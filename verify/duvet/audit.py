@@ -31,8 +31,8 @@ ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "68baebe81986534d0d017388e3a80dbb5715e7bfaaf92b84b5f0cd49b72b542f"
-LINKS = "3b149bb76e04eadc349b7ef3c7221028311589a40e7acfdb5f6e49b356372ba0"
+INVENTORY = "ace6c0ac5d59966b426f604a89014338993028c190a17c470a241ac92d39ca70"
+LINKS = "bd94efaccf156719c2c1142c047b7b7d5cf8d1dac066daff6aced70032ae873f"
 
 
 def require(condition, reason):
@@ -101,7 +101,7 @@ def prepare(run, refresh, offline=False):
         # Use reviewed byte intervals in the errata-corrected text.
         corrected = text.encode()
         for start in (*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID,
-                      commit_pilot.LOSS_PROSE, *commit_pilot.CHANNEL_PROSE):
+                      commit_pilot.LOSS_PROSE, *commit_pilot.CHANNEL_PROSE, *commit_pilot.PERSIST_PROSE):
             section, end = commit_pilot.RELATED[start]
             quote = corrected[start:end].decode()
             print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'
@@ -129,8 +129,14 @@ def check_xdr(xml, xdr):
         return right[0]
 
     for name in ("COMMIT4args", "COMMIT4resok", "COMMIT4res",
+                 "CREATE_SESSION4args", "CREATE_SESSION4resok", "CREATE_SESSION4res",
                  "stable_how4", "WRITE4args", "WRITE4resok", "WRITE4res"):
         declaration(name)
+    flags = {"PERSIST": 1, "CONN_BACK_CHAN": 2, "CONN_RDMA": 4}
+    for source in (raw, published):
+        fields = re.findall(r"const CREATE_SESSION4_FLAG_(\w+)\s*=\s*(0x[0-9a-fA-F]+);", source)
+        require(len(fields) == len(flags) and {k: int(v, 16) for k, v in fields} == flags,
+                "unexpected CREATE_SESSION flags")
     numbers = {}
     for prefix in ("nfs_", "nfs_cb_"):
         for suffix in ("opnum4", "argop4", "resop4"):

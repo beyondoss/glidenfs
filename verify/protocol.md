@@ -5,11 +5,17 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#linked-extension-and-held-sync) has 1,221 extracted
-rows, 1,186 without both links and 35 with both links. These
+The [COMMIT audit](results.md#commit-errors-by-peer-and-session-grants) has 1,225 extracted
+rows, 1,189 without both links and 36 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
+**Resume here.** Preserve the 0fee22f storage results before switching
+builds. Repeat the [combined recording](duvet/README.md#recording-a-build)
+with range cuts enabled. Check the two error columns, all eight session
+grants and the [DEADSESSION disposition](methodology.md#dead-sessions)
+on offline readback. Keep other profiles open.
+
+The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
 verified 26 of 39 behaviors, including clean COMMIT and an empty flush
 after observed loss. The [f87e37b recording](results.md#incomplete-commit-recording-at-f87e37b)
 stopped at Linux SelectedCommit. Both peers passed a separate rerun.
@@ -955,7 +961,7 @@ The following cases remain open or depend on negotiated features.
 
 | Other permitted error | Failing operation and remaining check |
 | --- | --- |
-| DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
+| DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). Check the [actual grants and caller proof](methodology.md#dead-sessions) for each build. |
 | REQ_TOO_BIG (10065) | GlideNFS checks the full RPC size before the slot changes. SEQUENCE rejection preserves both the sequence ID and the cached reply. See the [crossing-operation SHOULD](methodology.md#commit-input-boundaries). A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
 | STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. After last-link REMOVE, both servers accepted COMMIT on the restored handle. Only a fresh PUTFH returned STALE. Direct COMMIT status remains open. |

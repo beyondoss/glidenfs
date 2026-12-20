@@ -73,7 +73,11 @@ class Pilot(unittest.TestCase):
             "2.10.6.1.3": [135621, 135724],
             "2.10.6.4": [147679, 148048, 148144, 148621, 148720, 148815, 149044,
                          149196, 149379, 149538],
-            "18.36.3": [1332961, 1333403, 1333677, 1334208, 1334446, 1335400, 1335957],
+            "2.4": [57805],
+            "2.10.6.5": [153455, 153861],
+            "15.1.11.5": [942817],
+            "18.46.4": [1431700, 1432538],
+            "18.36.3": [1330013, 1332961, 1333403, 1333677, 1334208, 1334446, 1335400, 1335957],
         }.items():
             sections.update(dict.fromkeys(starts, section))
         self.assertEqual(pilot.SERVER["request_over"][0], (148048, 1333403))
@@ -87,10 +91,11 @@ class Pilot(unittest.TestCase):
             return "section-" + sections[start]
 
         extracted = dict.fromkeys([134656, 134756, 135724, 149196, 149379, 149538,
-                                   1270984, 1271128, 1334446, 1335957], "MUST")
-        extracted.update(dict.fromkeys([148144, 148815, 149044], "MAY"))
+                                   1270984, 1271128, 1334446, 1335957, 153455, 1330013], "MUST")
+        extracted.update(dict.fromkeys([148144, 148815, 149044, 153861], "MAY"))
         extracted.update(dict.fromkeys([135621, 1080503, 1080660, 1082079, 1086830, 1268772,
-                                        148048, 148720, 1332961, 1333403, 1334208, 1335400], "AUTO"))
+                                        148048, 148720, 1332961, 1333403, 1334208, 1335400,
+                                        57805, 942817, 1431700, 1432538], "AUTO"))
         extracted[148621] = "SHOULD"
         pilot.check_related(locate, extracted)
         for offset in extracted:
@@ -165,8 +170,8 @@ class Pilot(unittest.TestCase):
         text = pilot.render({"reopen": ev.reopen_observation("run", {ev.REOPEN: "PASS"})})
         self.assertIn("run/tests.xml", text)
         self.assertIn("ESTALE → STALE", text)
-        self.assertIn("Error conditions with evidence · 0/19", text)
-        self.assertIn("Direct COMMIT errors · 0/19", text)
+        self.assertIn("Direct COMMIT errors · Linux · 0/19", text)
+        self.assertIn("Direct COMMIT errors · GlideNFS · 0/19", text)
 
     def test_argument_decision_requires_matching_sources_cases_and_proof(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,7 +283,7 @@ class Pilot(unittest.TestCase):
                         decide()
 
     def test_commit_decisions_need_named_results(self):
-        functions = [*ev.EPOCH_PROOFS, "session_replay::reserve_fragment", "reply::finish_operation", "commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
+        functions = [ev.GRANT_PROOF, *ev.EPOCH_PROOFS, "session_replay::reserve_fragment", "reply::finish_operation", "commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "record_reply", "finished", "executes_once", "wraps", "first_use")]
@@ -291,7 +296,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
                  "glidenfs volume::writeback::tests::commit_keeps_disjoint_extensions_pending_across_an_older_flush",
-                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, *ev.METADATA_TESTS, *ev.EPOCH_TESTS, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.ISOLATION,
+                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, *ev.METADATA_TESTS, *ev.EPOCH_TESTS, *ev.GRANT_TESTS, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.ISOLATION,
                  ev.REVOKED, ev.REPLAY,
                  "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write",
                  "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
