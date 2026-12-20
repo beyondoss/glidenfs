@@ -11,39 +11,77 @@ use std::{
 const FILE: &str = ".glidenfs-epoch";
 const TEMP: &str = ".glidenfs-epoch.tmp";
 const NEW: &[u8; 8] = b"GNFSNEW1";
-const VERSION: &[u8; 8] = b"GNFSEP01";
-const WIDTH: usize = 16 + blake3::OUT_LEN;
+const PREVIOUS: &[u8; 8] = b"GNFSEP01";
+const VERSION: &[u8; 8] = b"GNFSEP02";
+const WIDTH: usize = 24 + blake3::OUT_LEN;
+const OLD_WIDTH: usize = 16 + blake3::OUT_LEN;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid write verifier epoch")
 }
 
-fn previous(bytes: &[u8], binding: &[u8; 32]) -> io::Result<u64> {
-    if bytes == NEW {
-        return Ok(0);
-    }
-    let (body, tag) = bytes.split_last_chunk::<32>().ok_or_else(invalid)?;
-    if bytes.len() != WIDTH || blake3::keyed_hash(binding, body) != *tag {
-        return Err(invalid());
-    }
-    let value = body.strip_prefix(VERSION).ok_or_else(invalid)?;
-    let epoch = u64::from_be_bytes(value.try_into().map_err(|_| invalid())?);
-    if epoch == 0 {
-        return Err(invalid());
-    }
-    Ok(epoch)
+/// The client snapshot is older than the one an earlier instance loaded, or
+/// newer than this instance's counter: part of the volume was restored.
+/// The record is authentic, so this is operator action, not damage.
+#[derive(Debug)]
+pub(super) struct Rollback {
+    pub(super) stamp: u64,
+    pub(super) floor: u64,
+    pub(super) epoch: u64,
 }
 
-fn record(epoch: u64, binding: &[u8; 32]) -> Vec<u8> {
+impl std::fmt::Display for Rollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "client snapshot from epoch {} is outside [{}, {}]: the volume was partially restored",
+            self.stamp, self.floor, self.epoch
+        )
+    }
+}
+
+impl std::error::Error for Rollback {}
+
+/// The counter and the oldest snapshot stamp this instance may load.
+/// A new marker or a `GNFSEP01` record has no floor yet.
+fn previous(bytes: &[u8], binding: &[u8; 32]) -> io::Result<(u64, u64)> {
+    if bytes == NEW {
+        return Ok((0, 0));
+    }
+    let (body, tag) = bytes.split_last_chunk::<32>().ok_or_else(invalid)?;
+    if blake3::keyed_hash(binding, body) != *tag {
+        return Err(invalid());
+    }
+    let (value, floor) = match (body.strip_prefix(VERSION), body.strip_prefix(PREVIOUS)) {
+        (Some(value), _) if bytes.len() == WIDTH => {
+            let (epoch, floor) = value.split_first_chunk::<8>().ok_or_else(invalid)?;
+            (
+                *epoch,
+                u64::from_be_bytes(floor.try_into().map_err(|_| invalid())?),
+            )
+        }
+        (_, Some(value)) if bytes.len() == OLD_WIDTH => {
+            (value.try_into().map_err(|_| invalid())?, 0)
+        }
+        _ => return Err(invalid()),
+    };
+    let epoch = u64::from_be_bytes(value);
+    if epoch == 0 || floor >= epoch {
+        return Err(invalid());
+    }
+    Ok((epoch, floor))
+}
+
+fn record(epoch: u64, floor: u64, binding: &[u8; 32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(WIDTH);
     bytes.extend_from_slice(VERSION);
     bytes.extend_from_slice(&epoch.to_be_bytes());
+    bytes.extend_from_slice(&floor.to_be_bytes());
     bytes.extend_from_slice(blake3::keyed_hash(binding, &bytes).as_bytes());
     bytes
 }
 
-pub(super) fn reserve(root: &Path, key: &[u8; 32], handle: &[u8]) -> io::Result<[u8; 8]> {
-    let dir = Directory::open(root)?;
+fn read(dir: &Directory, key: &[u8; 32], handle: &[u8]) -> io::Result<(u64, u64, blake3::Hash)> {
     let file = dir
         .existing(FILE, OFlags::RDONLY | OFlags::NONBLOCK)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing write verifier epoch"))?;
@@ -54,7 +92,47 @@ pub(super) fn reserve(root: &Path, key: &[u8; 32], handle: &[u8]) -> io::Result<
         .update(b"glidenfs/write-epoch/v1")
         .update(handle)
         .finalize();
-    let last = previous(&bytes, binding.as_bytes())?;
+    let (epoch, floor) = previous(&bytes, binding.as_bytes())?;
+    Ok((epoch, floor, binding))
+}
+
+/// Check the loaded client snapshot against the counter and raise the
+/// floor to its stamp. Returns this instance's epoch, the stamp for every
+/// later snapshot. A snapshot older than the one the previous instance
+/// loaded, or not older than this instance, is a partial restore.
+/// Restoring the whole directory (snapshot, counter and key together) is
+/// invisible here: that needs a counter held outside the volume.
+pub(super) fn bind(
+    root: &Path,
+    key: &[u8; 32],
+    handle: &[u8],
+    stamp: Option<u64>,
+) -> io::Result<u64> {
+    let dir = Directory::open(root)?;
+    let (epoch, floor, binding) = read(&dir, key, handle)?;
+    // A missing snapshot authorizes no reclaim: the safe direction.
+    let Some(stamp) = stamp else {
+        return Ok(epoch);
+    };
+    if stamp < floor || stamp >= epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            Rollback {
+                stamp,
+                floor,
+                epoch,
+            },
+        ));
+    }
+    if stamp > floor {
+        dir.replace(FILE, TEMP, &record(epoch, stamp, binding.as_bytes()))?;
+    }
+    Ok(epoch)
+}
+
+pub(super) fn reserve(root: &Path, key: &[u8; 32], handle: &[u8]) -> io::Result<[u8; 8]> {
+    let dir = Directory::open(root)?;
+    let (last, floor, binding) = read(&dir, key, handle)?;
     //= rfc8881.txt#section-18.3.3
     //# The server returns a write verifier upon successful completion of the
     //# COMMIT.  The write verifier is used by the client to determine if the
@@ -76,7 +154,7 @@ pub(super) fn reserve(root: &Path, key: &[u8; 32], handle: &[u8]) -> io::Result<
     //# without changing the value of writeverf and that it will not commit
     //# the data and metadata at a level less than that requested by the
     //# client.
-    dir.replace(FILE, TEMP, &record(next, binding.as_bytes()))?;
+    dir.replace(FILE, TEMP, &record(next, floor, binding.as_bytes()))?;
     let mut mask = [0; 8];
     blake3::Hasher::new_keyed(key)
         .update(b"glidenfs/write-mask/v1")
@@ -187,14 +265,114 @@ mod tests {
                 .update(b"glidenfs/write-epoch/v1")
                 .update(ROOT)
                 .finalize();
-            fs::write(&file, record(0, binding.as_bytes()))?;
+            fs::write(&file, record(0, 0, binding.as_bytes()))?;
             assert!(attempt().is_err());
-            fs::write(&file, record(u64::MAX - 1, binding.as_bytes()))?;
+            fs::write(&file, record(u64::MAX - 1, 0, binding.as_bytes()))?;
             attempt()?;
             assert!(attempt().is_err());
-            assert_eq!(fs::read(&file)?, record(u64::MAX, binding.as_bytes()));
+            assert_eq!(fs::read(&file)?, record(u64::MAX, 0, binding.as_bytes()));
             Ok(())
         })
+    }
+
+    fn rolled_back(result: io::Result<u64>) -> Option<(u64, u64, u64)> {
+        let error = result.err()?;
+        let r = error.get_ref()?.downcast_ref::<Rollback>()?;
+        Some((r.stamp, r.floor, r.epoch))
+    }
+
+    // Restoring one file of the volume against the other is refused with
+    // a typed error. The floor is the stamp the previous instance loaded.
+    #[test]
+    fn a_snapshot_older_than_the_counters_floor_is_refused() -> io::Result<()> {
+        fixture(|dir| {
+            create(&dir.join(FILE), NEW)?;
+            // Boot 1 (epoch 1): no snapshot yet.
+            reserve(dir, &KEY, ROOT)?;
+            assert_eq!(bind(dir, &KEY, ROOT, None)?, 1);
+            // Boot 2 (epoch 2): the snapshot written in boot 1 is stamp 1.
+            reserve(dir, &KEY, ROOT)?;
+            assert_eq!(bind(dir, &KEY, ROOT, Some(1))?, 2);
+            // Boot 3 loads a snapshot rewritten in boot 2 (stamp 2).
+            reserve(dir, &KEY, ROOT)?;
+            assert_eq!(bind(dir, &KEY, ROOT, Some(2))?, 3);
+            // Boot 4: an operator restored the stamp-1 snapshot with the
+            // newer counter. Floor is 2.
+            reserve(dir, &KEY, ROOT)?;
+            let before = fs::read(dir.join(FILE))?;
+            assert_eq!(rolled_back(bind(dir, &KEY, ROOT, Some(1))), Some((1, 2, 4)));
+            assert_eq!(fs::read(dir.join(FILE))?, before);
+            // A legacy snapshot (stamp 0) is older still.
+            assert_eq!(rolled_back(bind(dir, &KEY, ROOT, Some(0))), Some((0, 2, 4)));
+            // A snapshot from this or a later epoch means the counter was
+            // restored instead.
+            assert_eq!(rolled_back(bind(dir, &KEY, ROOT, Some(4))), Some((4, 2, 4)));
+            assert_eq!(rolled_back(bind(dir, &KEY, ROOT, Some(9))), Some((9, 2, 4)));
+            // The current one, and a missing snapshot, load.
+            assert_eq!(bind(dir, &KEY, ROOT, Some(2))?, 4);
+            assert_eq!(bind(dir, &KEY, ROOT, None)?, 4);
+            assert_eq!(bind(dir, &KEY, ROOT, Some(3))?, 4);
+            // The floor moved to 3 and a reservation keeps it.
+            assert_eq!(rolled_back(bind(dir, &KEY, ROOT, Some(2))), Some((2, 3, 4)));
+            reserve(dir, &KEY, ROOT)?;
+            assert_eq!(rolled_back(bind(dir, &KEY, ROOT, Some(2))), Some((2, 3, 5)));
+            Ok(())
+        })
+    }
+
+    // B-8: an older valid snapshot file restored next to a newer counter
+    // does not load. Each boot is reserve, load, bind, then stores.
+    #[test]
+    fn a_restored_older_snapshot_file_is_refused_at_startup() -> io::Result<()> {
+        use super::super::snapshot::{Kind, Records, Snapshot};
+        fixture(|dir| {
+            create(&dir.join(FILE), NEW)?;
+            let boot = || -> io::Result<(Snapshot, Records)> {
+                reserve(dir, &KEY, ROOT)?;
+                let (mut snapshot, records) = Snapshot::load(dir, &KEY)?;
+                let epoch = bind(dir, &KEY, ROOT, snapshot.loaded())?;
+                snapshot.stamp_with(epoch);
+                Ok((snapshot, records))
+            };
+            let a = Records::from([([1; 32], Kind::Eligible)]);
+            let b = Records::from([([1; 32], Kind::Eligible), ([2; 32], Kind::Participant)]);
+            let (snapshot, _) = boot()?;
+            snapshot.store(&a)?;
+            let first = fs::read(dir.join(".glidenfs-clients"))?;
+            let (snapshot, records) = boot()?;
+            assert_eq!(records, a);
+            snapshot.store(&b)?;
+            let (_, records) = boot()?;
+            assert_eq!(records, b);
+            // The operator restores the first snapshot, nothing else.
+            let path = dir.join(".glidenfs-clients");
+            fs::write(&path, first)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let error = boot().err().ok_or_else(invalid)?;
+            let rollback = error.get_ref().and_then(|e| e.downcast_ref::<Rollback>());
+            assert!(rollback.is_some_and(|r| (r.stamp, r.floor) == (1, 2)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn epoch_records_without_a_floor_load_with_floor_zero() -> io::Result<()> {
+        fixture(|dir| {
+            let binding = blake3::Hasher::new_keyed(&KEY)
+                .update(b"glidenfs/write-epoch/v1")
+                .update(ROOT)
+                .finalize();
+            let mut old = [PREVIOUS.as_slice(), &7_u64.to_be_bytes()].concat();
+            old.extend_from_slice(blake3::keyed_hash(binding.as_bytes(), &old).as_bytes());
+            fs::write(dir.join(FILE), &old)?;
+            create_private(dir)?;
+            assert_eq!(bind(dir, &KEY, ROOT, Some(0))?, 7);
+            Ok(())
+        })
+    }
+
+    fn create_private(dir: &Path) -> io::Result<()> {
+        fs::set_permissions(dir.join(FILE), fs::Permissions::from_mode(0o600))
     }
 
     #[test]

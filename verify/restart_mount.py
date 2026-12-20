@@ -113,9 +113,9 @@ def recover(a, b, observe, inode, start, preserve_marker=False):
 
 def eligible(snapshot):
     data = snapshot.read_bytes()
-    require(len(data) == 40 + 2 * 33 and data.startswith(b"GNFSCL02"),
+    require(len(data) == 48 + 2 * 33 and data.startswith(b"GNFSCL03"),
             "expected two recovery records")
-    records = data[8:-32]
+    records = data[8:-40]
     first, second = records[:33], records[33:]
     require(first[:24] < second[:24] and first[32] == second[32] == 1,
             "expected distinct eligible client owners")

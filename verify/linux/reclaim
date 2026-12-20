@@ -20,8 +20,8 @@ file=/export/v000/d000/data
 
 reclaim_epoch() {
     test -f "$epoch" && test ! -L "$epoch" || exit 1
-    test "$(stat -c '%a:%u:%h:%s' "$epoch")" = 600:1000:1:48
-    test "$(head -c 8 "$epoch")" = GNFSEP01
+    test "$(stat -c '%a:%u:%h:%s' "$epoch")" = 600:1000:1:56
+    test "$(head -c 8 "$epoch")" = GNFSEP02
     counter=$(od -An -tx1 -j 8 -N 8 "$epoch" | tr -d ' ')
     echo "RECLAIM_EPOCH $boot $counter"
 }
@@ -30,8 +30,8 @@ reclaim_state() {
     # Hash only durable state. SQLite's shared memory is a transient index.
     if [ -x /bin/glidenfs ]; then
         test "$(stat -c '%a:%u:%h:%s' "$key")" = 600:1000:1:32
-        test "$(stat -c '%a:%u:%h:%s' "$records")" = 600:1000:1:73
-        test "$(head -c 8 "$records")" = GNFSCL02
+        test "$(stat -c '%a:%u:%h:%s' "$records")" = 600:1000:1:81
+        test "$(head -c 8 "$records")" = GNFSCL03
         test "$(od -An -tu1 -j 40 -N 1 "$records" | tr -d ' ')" = 1
         reclaim_epoch
         sha256sum "$key" "$records" "$epoch" >/run/digests

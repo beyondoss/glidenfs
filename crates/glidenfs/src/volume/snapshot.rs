@@ -11,17 +11,23 @@ use std::{
 const FILE: &str = ".glidenfs-clients";
 const TEMP: &str = ".glidenfs-clients.tmp";
 const LEGACY: &[u8; 8] = b"GNFSCL01";
-const VERSION: &[u8; 8] = b"GNFSCL02";
+const PREVIOUS: &[u8; 8] = b"GNFSCL02";
+const VERSION: &[u8; 8] = b"GNFSCL03";
 const WIDTH: usize = 33;
 pub(super) const LIMIT: usize = 1024;
-const MAX_BYTES: usize = VERSION.len() + LIMIT * WIDTH + blake3::OUT_LEN;
+const MAX_BYTES: usize = VERSION.len() + LIMIT * WIDTH + 8 + blake3::OUT_LEN;
 pub(super) type Records = BTreeMap<[u8; 32], Kind>;
 
 pub(super) use glidenfs_kernels::grace::Kind;
 
+/// `loaded` is the epoch of the instance that wrote the snapshot read at
+/// startup. `epoch::bind` refuses one older than the floor the previous
+/// instance recorded, so a partially restored volume is detected.
 pub(super) struct Snapshot {
     dir: Directory,
     key: [u8; 32],
+    loaded: Option<u64>,
+    epoch: u64,
 }
 
 fn invalid() -> io::Error {
@@ -40,15 +46,32 @@ fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
 }
 
 impl Snapshot {
+    /// The epoch stamp of the snapshot read at startup: 0 for a legacy file,
+    /// None when there is no file.
+    pub(super) fn loaded(&self) -> Option<u64> {
+        self.loaded
+    }
+
+    /// Stamp later stores with this instance's epoch.
+    pub(super) fn stamp_with(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
+
     pub(super) fn load(root: &Path, key: &[u8; 32]) -> io::Result<(Self, Records)> {
         let dir = Directory::open(root)?;
-        let snapshot = Self { dir, key: *key };
+        let mut snapshot = Self {
+            dir,
+            key: *key,
+            loaded: None,
+            epoch: 0,
+        };
         let Some(file) = snapshot
             .dir
             .existing(FILE, OFlags::RDONLY | OFlags::NONBLOCK)?
         else {
             return Ok((snapshot, Records::new()));
         };
+        snapshot.loaded = Some(0);
         let mut bytes = Vec::new();
         file.take(u64::try_from(MAX_BYTES + 1).map_err(io::Error::other)?)
             .read_to_end(&mut bytes)?;
@@ -57,6 +80,10 @@ impl Snapshot {
             return Err(invalid());
         }
         let (payload, width) = if let Some(bytes) = body.strip_prefix(VERSION) {
+            let (payload, stamp) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
+            snapshot.loaded = Some(u64::from_be_bytes(*stamp));
+            (payload, WIDTH)
+        } else if let Some(bytes) = body.strip_prefix(PREVIOUS) {
             (bytes, WIDTH)
         } else {
             (body.strip_prefix(LEGACY).ok_or_else(invalid)?, 32)
@@ -85,12 +112,14 @@ impl Snapshot {
             return Err(invalid());
         }
         validate(records.keys().map(<[u8; 32]>::as_slice))?;
-        let mut bytes = Vec::with_capacity(VERSION.len() + records.len() * WIDTH + blake3::OUT_LEN);
+        let mut bytes =
+            Vec::with_capacity(VERSION.len() + records.len() * WIDTH + 8 + blake3::OUT_LEN);
         bytes.extend_from_slice(VERSION);
         for (record, kind) in records {
             bytes.extend_from_slice(record);
             bytes.push(*kind as u8);
         }
+        bytes.extend_from_slice(&self.epoch.to_be_bytes());
         bytes.extend_from_slice(blake3::keyed_hash(&self.key, &bytes).as_bytes());
 
         self.dir.replace(FILE, TEMP, &bytes)
@@ -141,7 +170,17 @@ mod tests {
             restarted.store(&records)?;
             assert_eq!(
                 fs::read(path)?,
-                tagged([b"GNFSCL02".as_slice(), &[1; 32], &[1], &[2; 32], &[1]].concat())
+                tagged(
+                    [
+                        b"GNFSCL03".as_slice(),
+                        &[1; 32],
+                        &[1],
+                        &[2; 32],
+                        &[1],
+                        &[0; 8]
+                    ]
+                    .concat()
+                )
             );
             Ok(())
         })
@@ -155,7 +194,17 @@ mod tests {
             let path = root.join(FILE);
             assert_eq!(
                 fs::read(&path)?,
-                tagged([b"GNFSCL02".as_slice(), &[1; 32], &[1], &[2; 32], &[0]].concat())
+                tagged(
+                    [
+                        b"GNFSCL03".as_slice(),
+                        &[1; 32],
+                        &[1],
+                        &[2; 32],
+                        &[0],
+                        &[0; 8]
+                    ]
+                    .concat()
+                )
             );
             let old = fs::metadata(&path)?;
             assert_eq!(old.mode() & 0o7777, 0o600);
@@ -223,12 +272,12 @@ mod tests {
                 [LEGACY.as_slice(), &[1; 32], &[1; 32]].concat(),
                 [LEGACY.as_slice(), &[1; 32], &other].concat(),
                 [LEGACY.as_slice(), &[2; 32], &[1; 32]].concat(),
-                [VERSION.as_slice(), &[1]].concat(),
-                [VERSION.as_slice(), &[1; 32]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[2]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[0], &[1; 32], &[1]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[1], &other, &[0]].concat(),
-                [VERSION.as_slice(), &[2; 32], &[0], &[1; 32], &[1]].concat(),
+                [VERSION.as_slice(), &[1], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[2], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[0], &[1; 32], &[1], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[1; 32], &[1], &other, &[0], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[2; 32], &[0], &[1; 32], &[1], &[0; 8]].concat(),
                 LEGACY
                     .iter()
                     .copied()
@@ -238,6 +287,7 @@ mod tests {
                     .iter()
                     .copied()
                     .chain(oversized.into_iter().flat_map(|r| r.into_iter().chain([1])))
+                    .chain([0; 8])
                     .collect(),
             ] {
                 fs::write(root.join(FILE), tagged(body))?;

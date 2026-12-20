@@ -55,6 +55,17 @@ impl Grace {
         })
     }
 
+    /// Check the loaded snapshot against the epoch counter and stamp later
+    /// snapshots with this instance's epoch. A failure stops startup.
+    pub(super) fn bind(
+        &mut self,
+        bind: impl FnOnce(Option<u64>) -> io::Result<u64>,
+    ) -> io::Result<()> {
+        let epoch = bind(self.snapshot.loaded())?;
+        self.snapshot.stamp_with(epoch);
+        Ok(())
+    }
+
     fn record(&self, owner: &[u8], verifier: u64) -> Record {
         let mut record = *blake3::Hasher::new_keyed(&self.key)
             .update(b"glidenfs/client/v1")

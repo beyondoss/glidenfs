@@ -235,10 +235,10 @@ impl Volume {
         } else {
             binding.update(b"trusted fixture");
         }
-        self.grace = Some(grace::Grace::load(
-            path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-            binding.finalize().into(),
-        )?);
+        let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut grace = grace::Grace::load(root, binding.finalize().into())?;
+        grace.bind(|stamp| epoch::bind(root, &index.key, &index.root, stamp))?;
+        self.grace = Some(grace);
         Ok(owner)
     }
 }

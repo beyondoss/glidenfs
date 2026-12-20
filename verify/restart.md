@@ -375,20 +375,37 @@ once for a known legacy export. No guarantee covers earlier random draws.
 Never recreate an absent record on an initialized export. Treat lost
 state as loss of the identity. Never alternate server generations.
 
-The server replaces the initial marker with `GNFSEP01`, an eight-byte
-big-endian counter starting at one and a 32-byte keyed BLAKE3 tag bound
+The server replaces the initial marker with `GNFSEP02`, an eight-byte
+big-endian counter starting at one, an eight-byte snapshot floor (below)
+and a 32-byte keyed BLAKE3 tag bound
 to the export key and root handle. Only the committed name is authoritative.
 Keep it together with the key and client snapshot, including across VM
 replacement. A stale `.glidenfs-epoch.tmp` is never used to recover a
 counter. A missing or invalid committed record, overflow or failure to
-persist a reservation stops startup. The record cannot detect restoration
-of an older valid copy or a fresh marker by the trusted launcher.
+persist a reservation stops startup. `GNFSEP01` records load with
+floor zero. The record cannot detect restoration of an older valid copy
+or a fresh marker by the trusted launcher.
+
+**Snapshot rollback.** Each client snapshot carries the epoch of the
+instance that wrote it. At startup the server requires that stamp to be
+at least the floor (the stamp the previous instance loaded) and below
+this instance's counter, then raises the floor. Restoring only the
+snapshot, or only the counter, is refused at startup with a typed
+rollback error naming the stamp, floor and epoch. A missing snapshot
+authorizes no reclaim and still starts. This binds the two files to each
+other, no more: restoring the whole volume directory (key, counter and
+snapshot together) is indistinguishable from the earlier state. Detecting
+that needs a monotonic counter outside the volume held by the launcher.
+Rolling back an entire volume directory is an operator action out of the
+server's reach.
 
 The server manages
 `.glidenfs-clients` and its staging file next to the export. Keep the
 entire directory together. A missing snapshot authorizes no reclaims.
 An invalid snapshot prevents startup. The server reads `GNFSCL01`
-records as eligible and writes `GNFSCL02` on the next update. Each
+records as eligible and writes `GNFSCL03` on the next update (`GNFSCL02`
+loads with stamp zero). The record body is followed by the eight-byte
+epoch stamp and the tag. Each
 32-byte owner and verifier record now carries one additional byte
 indicating participation (0) or reclaim eligibility (1). Older builds
 cannot load the new format. Never reuse a key for a clone,

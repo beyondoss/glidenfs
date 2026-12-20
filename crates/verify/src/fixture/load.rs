@@ -171,11 +171,11 @@ pub(super) fn run(dir: &Path, binary: &Path, workload: Workload) -> Result<()> {
     }
     for (i, (root, image)) in roots.iter().zip(images).enumerate() {
         if recovery {
-            // Every client completed DESTROY_CLIENTID. An empty V2
-            // snapshot consists only of the header and the 32-byte tag.
+            // Every client completed DESTROY_CLIENTID. An empty V3
+            // snapshot is the header, an 8-byte epoch stamp and the 32-byte tag.
             let snapshot = fs::read(root.join(".glidenfs-clients"))?;
-            if snapshot.len() != 40
-                || !snapshot.starts_with(b"GNFSCL02")
+            if snapshot.len() != 48
+                || !snapshot.starts_with(b"GNFSCL03")
                 || root.join(".glidenfs-clients.tmp").try_exists()?
             {
                 return Err(

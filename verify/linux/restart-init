@@ -52,16 +52,17 @@ snapshot() {
     test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:1000:1:32"
     size=$(stat -c %s "$records")
     case "$(head -c 8 "$records")" in
-        GNFSCL01) width=32 ;;
-        GNFSCL02) width=33 ;;
+        GNFSCL01) width=32 head=40 ;;
+        GNFSCL02) width=33 head=40 ;;
+        GNFSCL03) width=33 head=48 ;;
         *) exit 1 ;;
     esac
-    test "$size" -ge "$((40+width))"
-    test "$size" -le "$((40+1024*width))"
-    test "$(((size-40)%width))" -eq 0
+    test "$size" -ge "$((head+width))"
+    test "$size" -le "$((head+1024*width))"
+    test "$(((size-head)%width))" -eq 0
     if [ -n "${KRB5_KTNAME:-}" ]; then
         # Two eligible client owners, checked independently of the server.
-        test "$width:$size" = 33:106
+        test "$width:$size" = "33:$((head+66))"
         for offset in 40 73; do
             test "$(od -An -tu1 -j "$offset" -N 1 "$records" | tr -d ' ')" = 1
         done

@@ -381,7 +381,7 @@ def verify(base, command, identity_only, previous=None):
         observer.complete()
         if previous:
             updated = snapshot.read_bytes()
-            require(updated.startswith(b"GNFSCL02") and len(updated) == 106,
+            require(updated.startswith(b"GNFSCL03") and len(updated) == 114,
                     "upgrade did not publish two client records")
             records = [updated[8:41], updated[41:74]]
             require(legacy[8:40] + b"\x01" in records and sorted(r[-1] for r in records) == [0, 1],

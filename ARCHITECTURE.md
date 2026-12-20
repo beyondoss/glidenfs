@@ -432,6 +432,19 @@ eight bytes without touching the counter file. This requires the
 [provisioning and fencing contract](verify/restart.md#server-contract).
 Ephemeral exports still draw a random verifier.
 
+The epoch record also keeps a snapshot floor. Each client snapshot is
+stamped with the epoch that wrote it, and startup refuses a snapshot older
+than the floor or not older than the counter with a typed rollback error,
+so restoring only one of the two files is detected. Restoring the whole
+volume directory is not detectable by the server and needs a counter held
+outside the volume (operator action).
+
+**Storage contract.** A FILE_SYNC4 or DATA_SYNC4 reply, and COMMIT, rely on
+`fsync` and the mount's flush meaning what they say. The server refuses
+tmpfs, ramfs and `nobarrier` mounts, but a block device that acknowledges
+FLUSH without persisting is not detectable from the server. The operator
+guarantees that the device honors FLUSH and FUA.
+
 At recovery startup, walk the tree under exclusive control. Retain all
 parent IDs and byte names per object. The ordinary fixture learns names
 on demand with a per-boot key. Both modes update the catalog on LINK,
