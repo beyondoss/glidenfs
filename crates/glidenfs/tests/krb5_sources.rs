@@ -11,30 +11,47 @@ mod support;
 use glidenfs_kernels::admission::{CONNECTIONS_PER_SOURCE, ESTABLISHED_PER_PRINCIPAL};
 use std::{
     io::{Error, Result, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, TcpStream},
     sync::atomic::Ordering,
     time::Duration,
 };
 use support::{
-    BOTH, STOP, Signed, connect_from, eventually, free_port, serial, start_granting, words,
+    BOTH, STOP, Reply, Signed, connect_from, eventually, free_port, record, send, serial, start,
+    start_granting, words,
 };
-use support::start;
+
+/// One more connection of the same mount, as Linux `nconnect` opens it: a
+/// new TCP connection that signs its first call under the first
+/// connection's context (contexts belong to the export, not to a socket).
+fn nconnect(first: &mut Signed, port: u16, seq: u32) -> Result<TcpStream> {
+    let mut stream = connect_from(port, Ipv4Addr::LOCALHOST, None)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    send(
+        &mut stream,
+        &Signed::null_call(&mut first.ctx, &first.handle, seq)?,
+    )?;
+    Reply(&record(&mut stream)?).accepted(seq)?;
+    Ok(stream)
+}
 
 /// T2.4 (M4): 32 authenticated connections from one address are served; the
-/// 33rd gets no reply; closing one frees its place (liveness).
+/// 33rd gets no reply; closing one frees its place (liveness). They share
+/// one context, as an `nconnect` mount does: one principal holds at most
+/// [`ESTABLISHED_PER_PRINCIPAL`] contexts, so 32 connections must not need 32.
 #[test]
 fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
     let _turn = serial();
     let port = free_port()?;
     let server = start("krb5-sources", &[port])?;
+    let mut first = eventually(port, Duration::from_secs(10))?;
     let mut held = Vec::new();
-    for _ in 0..CONNECTIONS_PER_SOURCE {
-        held.push(eventually(port, Duration::from_secs(10))?);
+    for seq in 3..(3 + u32::try_from(CONNECTIONS_PER_SOURCE - 1).map_err(Error::other)?) {
+        held.push(nconnect(&mut first, port, seq)?);
     }
-    let refused = Signed::connect(port);
+    let refused = nconnect(&mut first, port, 100);
     let released = held.pop();
     drop(released);
-    let again = eventually(port, Duration::from_secs(10));
+    let again = nconnect(&mut first, port, 101);
 
     STOP.store(true, Ordering::Release);
     let ended = server
