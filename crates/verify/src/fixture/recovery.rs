@@ -33,6 +33,10 @@ fn sync_step(
         Ok(())
     };
     match step {
+        wire::SyncStep::Linked => {
+            // Exclude any LINK sync before the extension.
+            guest.observe("OBSERVED LINKED")?;
+        }
         wire::SyncStep::Polled(stats) => *timing = Some(stats),
         wire::SyncStep::Hold => {
             instruct(storage, b"hold\n")?;
@@ -43,7 +47,10 @@ fn sync_step(
             snapshot()?;
         }
         wire::SyncStep::Reconnected(old, new) => {
-            writeln!(File::create_new(dir.join("ports"))?, "{old} {new}")?;
+            writeln!(
+                File::create_new(dir.join("ports"))?,
+                "{old} {new} held_peek=would_block"
+            )?;
         }
         wire::SyncStep::Delayed => {
             snapshot()?;
@@ -61,6 +68,7 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         "1048576"
     };
     let mut names = Vec::new();
+    let (mut data, mut alias) = (None, None);
     for line in entries.lines().filter(|s| !s.is_empty()) {
         let fields: Vec<_> = line.split('/').collect();
         match fields.as_slice() {
@@ -72,7 +80,14 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
             ["", _, "140666", "1000", "1000", "special", "0", ""] if cut == Cut::Socket => {
                 names.push("special")
             }
-            ["", _, "100644", "1000", "1000", "data", size, ""] if *size == data_size => {
+            ["", id, "100644", "1000", "1000", "alias", size, ""]
+                if cut == Cut::LinkedCommit && *size == data_size =>
+            {
+                alias = Some(*id);
+                names.push("alias")
+            }
+            ["", id, "100644", "1000", "1000", "data", size, ""] if *size == data_size => {
+                data = Some(*id);
                 names.push("data")
             }
             ["", _, "100644", "1000", "1000", "item", "31", ""] => names.push("item"),
@@ -83,6 +98,16 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
     }
     names.sort_unstable();
     let expected = match cut {
+        Cut::LinkedCommit => {
+            if data != alias
+                || data
+                    .and_then(|id| id.parse::<std::num::NonZeroU64>().ok())
+                    .is_none()
+            {
+                return Err("recovered LINK identity mismatch".into());
+            }
+            vec!["alias", "data", "item"]
+        }
         Cut::AfterMount => vec!["data", "item", "shared"],
         Cut::Remove => vec!["data"],
         Cut::Rename => vec!["data", "moved"],
@@ -397,6 +422,14 @@ fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
             assert!(check_entries(&wrong, cut, &mut std::io::sink()).is_err());
         }
     }
+    let linked = format!("{extended}/15/100644/1000/1000/alias/1052709/\n");
+    check_entries(&linked, Cut::LinkedCommit, &mut std::io::sink())?;
+    for wrong in [
+        &extended,
+        &linked.replace("/15/100644/1000/1000/alias", "/16/100644/1000/1000/alias"),
+    ] {
+        assert!(check_entries(wrong, Cut::LinkedCommit, &mut std::io::sink()).is_err());
+    }
     check_entries(seed, Cut::InteriorCommit, &mut std::io::sink())?;
     assert!(check_entries(&extended, Cut::InteriorCommit, &mut std::io::sink()).is_err());
     check_entries(seed, Cut::PrefixCommit, &mut std::io::sink())?;
@@ -536,6 +569,26 @@ fn save_writers(dir: &Path, writers: &[Vec<u8>]) -> Result<()> {
     Ok(())
 }
 
+// The final bytes in each complete observer stream are the COMMIT
+// compound reply. Timestamp the capture before parsing that reply.
+#[derive(Default)]
+struct TimedCapture {
+    bytes: Vec<u8>,
+    last: Option<Instant>,
+}
+
+impl Write for TimedCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        self.last = Some(Instant::now());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn trial(
     dir: &Path,
     bin: Option<&Path>,
@@ -589,7 +642,7 @@ fn trial(
     let mut trigger = None;
     let mut failures = Vec::new();
     let range = range_cut(cut);
-    let mut range_capture = Vec::new();
+    let mut range_capture = TimedCapture::default();
     let (data, details) = if let Some(pair) = &mut clients {
         mounted::through_rename(pair, &mut log)?;
         check_live(pair, &mut guest)?;
@@ -683,7 +736,7 @@ fn trial(
         };
         // Send the cut request before touching the host filesystem.
         let acknowledged = std::time::Instant::now();
-        let save_wire = || File::create_new(dir.join("rpc.wire"))?.write_all(&range_capture);
+        let save_wire = || File::create_new(dir.join("rpc.wire"))?.write_all(&range_capture.bytes);
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
@@ -692,13 +745,16 @@ fn trial(
                 let started = Instant::now();
                 let trace = snapshot_sync(&mut guest, Duration::from_secs(2));
                 if let Some(stats) = timing {
+                    let snapshot_ns = started.elapsed().as_nanos();
+                    let cache = instruct(&mut storage, b"diagnose\n").and_then(|()| {
+                        storage.wait_with_timeout("DIAGNOSED", 0, Duration::from_secs(2))
+                    });
                     let _ = writeln!(
                         log,
-                        "retry_failed polls={} delays={} elapsed_ns={} snapshot_ns={} trace={trace:?} error={error}",
+                        "retry_failed polls={} delays={} elapsed_ns={} snapshot_ns={snapshot_ns} trace={trace:?} cache={cache:?} error={error}",
                         stats.polls,
                         stats.delays,
-                        stats.elapsed.as_nanos(),
-                        started.elapsed().as_nanos()
+                        stats.elapsed.as_nanos()
                     );
                 } else {
                     let _ = writeln!(
@@ -714,9 +770,24 @@ fn trial(
         };
         let command = instruct(&mut storage, b"crash\n");
         let elapsed = acknowledged.elapsed();
+        // DEAD follows wait(2) and verification of the exit status. Include
+        // controller polling latency in the upper bound. Save the capture
+        // even if the command or wait failed.
+        let death = command.and_then(|()| storage.wait_for("DEAD", 0));
+        let observed = Instant::now();
         save_wire()?;
-        command?;
-        writeln!(log, "validated_to_cut_request_ns={}", elapsed.as_nanos())?;
+        death?;
+        let captured = range_capture.last.ok_or("no COMMIT reply captured")?;
+        writeln!(
+            log,
+            "captured_to_validated_ns={} validated_to_cut_request_ns={} captured_to_death_observed_ns={}",
+            acknowledged
+                .checked_duration_since(captured)
+                .ok_or("late reply capture")?
+                .as_nanos(),
+            elapsed.as_nanos(),
+            observed.duration_since(captured).as_nanos(),
+        )?;
         if cut == Cut::BlockedCommit {
             let stats = timing.ok_or("missing COMMIT retry timing")?;
             writeln!(
@@ -741,7 +812,9 @@ fn trial(
     } else if cut == Cut::FirstCommit && trigger.is_none() {
         return Err("missing first COMMIT cut".into());
     }
-    storage.wait_for("DEAD", 0)?;
+    if !range {
+        storage.wait_for("DEAD", 0)?;
+    }
     if range
         && !fs::read_to_string(&storage.log)?
             .lines()
@@ -880,7 +953,10 @@ pub(crate) fn recovery(
             Some("special") => ("nfs", &[Cut::Fifo, Cut::Socket][..]),
             Some("after-mount") => ("nfs", &[Cut::AfterMount][..]),
             Some("after-load") => ("nfs", &[Cut::AfterLoad][..]),
-            Some(profile @ ("range-commit" | "shared-commit" | "selected-commit")) => {
+            Some(
+                profile @ ("range-commit" | "shared-commit" | "selected-commit" | "blocked-commit"
+                | "linked-commit"),
+            ) => {
                 for name in ["GLIDENFS_STORAGE_VM", "GLIDENFS_TRACE_COMMIT"] {
                     if std::env::var(name).as_deref() != Ok("1") {
                         return Err(format!("{profile} requires {name}=1").into());
@@ -888,6 +964,8 @@ pub(crate) fn recovery(
                 }
                 let cuts = match profile {
                     "shared-commit" => &[Cut::SharedCommit][..],
+                    "blocked-commit" => &[Cut::BlockedCommit][..],
+                    "linked-commit" => &[Cut::LinkedCommit][..],
                     "selected-commit" => &[Cut::SelectedCommit][..],
                     _ => &[
                         Cut::RangeCommit,
@@ -898,6 +976,7 @@ pub(crate) fn recovery(
                         Cut::SuffixCommit,
                         Cut::SharedCommit,
                         Cut::SelectedCommit,
+                        Cut::LinkedCommit,
                     ][..],
                 };
                 ("nfs", cuts)

@@ -510,7 +510,7 @@ or hyphen. The storage guest needs writable `/dev/shm` and the NFS guest
 needs the ext4 sync trace events. With the recorded MinIO build, build
 the conditional DELETE adapter as above and export its absolute path in
 `MINIO_TEST_ADAPTER`. Preserve the original paths of the trial and the
-sixteen `target/persistent.*` trees referenced by its manifests.
+eighteen `target/persistent.*` trees referenced by its manifests.
 
 Storage preparation has a 180-second deadline including MinIO, the
 adapter controls, the cache VM boot, image transfer, comparison and drain.
@@ -534,13 +534,19 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_range.py "$dir" "$trial" 
 
 For an isolated run with built executables, use
 `GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" range-commit`.
-Each peer runs eight cases on fresh volumes. For the first three write exactly 4096 bytes
+Each peer runs nine cases on fresh volumes. For the first three write exactly 4096 bytes
 at 1048613 to a 1 MiB zero file. Require UNSTABLE4. In the first two cases issue COMMIT
 at that offset with count 4096 or zero, followed by GETFH in the same
 compound. Check the verifier and handle before requesting storage VM
 death, keeping the connection and server live. No CLOSE, replay or
 client-side drain precedes these two cuts. The manifest interval measures
-the time from validation to sending the command. VM exit occurs later.
+three intervals on the controller's monotonic clock. Record the time
+from the final reply capture to validation, from validation through the
+cut command and from capture through observation of DEAD. The last
+includes polling latency. It bounds the interval from recording the
+reply in client memory to storage process death. These measurements
+cannot establish the exact time persistence occurred or when the server
+sent its reply.
 
 The [third case](../methodology.md#commit-during-a-sync) uses a whole-file
 COMMIT with GETFH. The cache VM pauses until the retry sees DELAY.
@@ -550,7 +556,8 @@ let the guest wrapper terminate a paused QEMU even on controller loss.
 After observing RESUMED, validate a successful retry in under three
 seconds before requesting the storage cut. The manifest records
 `post_resume_polls`, `post_resume_delays` and `resumed_to_validated_ns`.
-On failure inspect `retry_failed`, `rpc.wire` and the final `EXT4_SYNC`
+Run just this pair with `blocked-commit`. Check `held_peek=would_block`
+in `ports` and the two distinct client ports. On failure inspect `retry_failed`, `rpc.wire` and the final `EXT4_SYNC`
 in `vm/stderr` when available. An incomplete sync may yield OBSERVED
 INVALID. Keep the trial failed even if the sync eventually finishes.
 
@@ -560,7 +567,11 @@ Compare completed writes, requests in flight and flush counts to check
 whether the guest saw device progress between snapshots. The counters
 include unrelated traffic on that device. Only the per-inode trace
 identifies the tested sync. Diagnostics never extend the retry window
-or substitute for a successful exit and a validated reply.
+or substitute for a successful exit and a validated reply. Compare
+`CACHE_IO` in storage stdout and `first/serial.log` before the hold
+and on a retry timeout. These are the cache VM's vda counters. The NFS
+VM's counters describe a different device. A missing timeout sample
+leaves the cause open.
 
 In the fourth case keep the 1 MiB length and overwrite two adjacent
 4096-byte blocks starting at 524288. Each WRITE carries the trial nonce
@@ -624,6 +635,14 @@ with neither dropped nor overwritten events. Require the entire new
 block, unchanged zero tail and exact updated mtime. For `item`, accept
 any combination of the original x and written Y bytes at the original
 length. See [the selection check](../methodology.md#one-selected-file-with-two-dirty-files).
+
+The ninth case uses `linked-commit`. Create `alias` as a second name
+for `data`, check both paths in the guest and save the pre-WRITE
+trace under `BEFORE_WRITE`. Start a fresh trace. Extend `data` with
+a 4096-byte UNSTABLE4 write at 1048613. Read its attributes, COMMIT
+that exact range followed by GETFH and request the storage cut. Require
+the same bytes and gap as in the first case. Compare both recovered
+names with the [metadata snapshots](../methodology.md#metadata-across-link-and-an-extending-write).
 
 The [independent reader](../duvet/commit_range.py) starts from the
 trial nonce and original request bytes. It checks the returned verifier,

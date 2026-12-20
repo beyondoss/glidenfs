@@ -142,7 +142,12 @@ impl Trace<'_> {
         res.end()
     }
 
-    fn link_item(&mut self, dir: &[u8], item: &[u8], status: u32) -> Result<()> {
+    pub(in crate::wire) fn link_item(
+        &mut self,
+        dir: &[u8],
+        item: &[u8],
+        status: u32,
+    ) -> Result<()> {
         let mut req = self.sequence("LINK and both handles", 8, true)?;
         req.args.putfh(item)?;
         req.args.words(&[32]);
@@ -197,6 +202,12 @@ pub(super) fn stamp(x: &mut Xdr<'_>) -> Result<Stamp> {
     let nanos = x.word()?;
     ensure(nanos < 1_000_000_000, "invalid nfstime4")?;
     Ok((seconds, nanos))
+}
+
+impl Xdr<'_> {
+    pub(in crate::wire) fn metadata_and_modify(&mut self) -> Result<(Stamp, Stamp)> {
+        Ok((stamp(self)?, stamp(self)?))
+    }
 }
 
 fn capacity(x: &mut Xdr<'_>) -> Result<()> {
@@ -277,8 +288,7 @@ impl Object {
         let allocated = x.quad()?;
         let accessed = stamp(&mut x)?;
         ensure(stamp(&mut x)? > (0, 0), "invalid time delta")?;
-        let metadata = stamp(&mut x)?;
-        let modified = stamp(&mut x)?;
+        let (metadata, modified) = x.metadata_and_modify()?;
         ensure(x.quad()? == ino, "non-mountpoint mounted_on_fileid")?;
         let exclusive = optional::bitmap(&mut x)?;
         let required = 1 << 4 | 1 << 33 | 1 << 36 | 1 << 37;

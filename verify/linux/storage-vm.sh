@@ -174,6 +174,15 @@ check_link() {
     ss -H -ntp "src 127.0.0.1 sport = :$nbd_port" | grep -q "pid=$vm,"
     grep -Eq "^PPid:[[:space:]]+$guest_pid$" "/proc/$vm/status"
 }
+cache_counters() {
+    local line
+    echo counters >&"$input"
+    IFS= read -r -t 2 -u "$output" line
+    line=${line%$'\r'}
+    [[ $line == 'CACHE_IO uptime='*' dev=vda stat='* ]]
+    echo "$line" >>"$phase/serial.log"
+    echo "$line"
+}
 hold_storage() {
     check_link
     owned_cache_vm

@@ -10,7 +10,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from commit_wire import (decode, open_file, pairs, require, sequenced, server_id, stateid,
                          words, write_attrs)
-from ext4_time import recovered_mtime
+from ext4_time import recovered_linked, recovered_mtime
+import commit_linked
 
 SIZE, BLOCK = 1 << 20, 4096
 OFFSET = SIZE + 37
@@ -20,7 +21,8 @@ TAIL = SIZE - 2 * BLOCK
 ITEM = b"x" * 31
 CUTS = {"RangeCommit": (OFFSET, BLOCK), "EofCommit": (OFFSET, 0), "BlockedCommit": (0, 0),
         "InteriorCommit": (START, BLOCK), "PrefixCommit": (0, BLOCK + 37),
-        "SuffixCommit": (TAIL + 37, 0), "SharedCommit": (0, 0), "SelectedCommit": (0, 0)}
+        "SuffixCommit": (TAIL + 37, 0), "SharedCommit": (0, 0), "SelectedCommit": (0, 0),
+        "LinkedCommit": (OFFSET, BLOCK)}
 WRITERS = tuple(f"writer-{i}.wire" for i in range(16))
 WRITER_ROSTER = {"SharedCommit": WRITERS, "SelectedCommit": WRITERS[:2]}
 OVERWRITES = {"InteriorCommit": MIDDLE, "PrefixCommit": 0, "SuffixCommit": TAIL}
@@ -55,6 +57,9 @@ def verify_mtime(times, inode, recovered):
 
 def wire(stream, candidate, nonce, cut, original=None):
     start, count = CUTS[cut]
+    if cut == "LinkedCommit":
+        require(original is None, "retry request")
+        return commit_linked.wire(stream, candidate, nonce)
     held = cut == "BlockedCommit"
     shift = int(cut in EDGES)
     base = OVERWRITES.get(cut)
@@ -181,9 +186,10 @@ def recovered(entries, data, item, payload, cut="RangeCommit"):
         require(len(item) == 31 and all(byte in b"xY" for byte in item), "recovered item")
     else:
         require(item == ITEM, "recovered item")
+    alias = rf"/\4/100644/1000/1000/alias/{length}/\n" if cut == "LinkedCommit" else ""
     rows = re.fullmatch(
         rf"/(\d+)/040700/1000/1000/\.//\n/(\d+)/040700/1000/1000/\.\.//\n"
-        rf"/([1-9]\d*)/100644/1000/1000/item/31/\n/([1-9]\d*)/100644/1000/1000/data/{length}/\n+",
+        rf"/([1-9]\d*)/100644/1000/1000/item/31/\n/([1-9]\d*)/100644/1000/1000/data/{length}/\n{alias}\n*",
         entries)
     require(rows and len(set(rows.groups())) == 4, "recovered metadata")
     _, _, mode, uid, gid, _, size, _ = entries.splitlines()[3].split("/")
@@ -213,7 +219,7 @@ def disk(store, payload, cut):
 
 
 def reconnect(ports):
-    match = re.fullmatch(r"([1-9]\d{0,4}) ([1-9]\d{0,4})\n", ports)
+    match = re.fullmatch(r"([1-9]\d{0,4}) ([1-9]\d{0,4}) held_peek=would_block\n", ports)
     require(match and match[1] != match[2] and max(map(int, match.groups())) <= 65535, "TCP ports")
     return list(map(int, match.groups()))
 
@@ -300,6 +306,15 @@ def journal_recovery(store):
     return {name: sha256(raw).hexdigest() for name, raw in logs.items()}
 
 
+def cut_timing(line):
+    fields = ("captured_to_validated_ns", "validated_to_cut_request_ns", "captured_to_death_observed_ns")
+    match = re.fullmatch(" ".join(key + r"=([1-9][0-9]*)" for key in fields), line)
+    require(match, "cut timing")
+    validation, command, observed = map(int, match.groups())
+    require(validation + command < observed, "cut timing")
+    return dict(zip(fields, (validation, command, observed), strict=True))
+
+
 def trial(directory, candidate, nonce, cut, server, glide):
     held = cut == "BlockedCommit"
     start, count = CUTS[cut]
@@ -316,6 +331,8 @@ def trial(directory, candidate, nonce, cut, server, glide):
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     details = blocked_timing(log[3], len(stream)) if held else {}
+    if held:
+        details["held_peek"] = "would_block"
     writers = WRITER_ROSTER.get(cut, ())
     require({path.name for path in directory.glob("*.wire")} == {"rpc.wire", *writers}, "capture roster")
     if writers:
@@ -328,18 +345,24 @@ def trial(directory, candidate, nonce, cut, server, glide):
     if cut == "SelectedCommit":
         details["item_inode"] = item_inode
     if times:
-        stamp = recovered_mtime(store / "replay.img", inode)
+        if cut == "LinkedCommit":
+            stamp, ctime = recovered_linked(store / "replay.img", inode)
+            require(times["ctime"] == list(ctime), "recovered time_metadata")
+            times["recovered_ctime"] = list(ctime)
+        else:
+            stamp = recovered_mtime(store / "replay.img", inode)
         verify_mtime(times, inode, stamp)
         details["time_modify"] = {**times, "recovered": list(stamp)}
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
-    delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
+    details.update(cut_timing(log[2]))
     expected = (f"committed={sha256(committed(cut, payload)).hexdigest()}" if cut in OVERWRITES
                 else f"expected={hashes['data']}")
     item = (f"seed={sha256(ITEM).hexdigest()}" if cut == "SelectedCommit"
             else f"expected={hashes['item']}")
     recovery = log[4:] if held else log[3:]
-    require(log[1] == seed and delay and recovery == [
-        'expected=["data", "item"] actual=["data", "item"]',
+    names = '["alias", "data", "item"]' if cut == "LinkedCommit" else '["data", "item"]'
+    require(log[1] == seed and recovery == [
+        f"expected={names} actual={names}",
         f"data {expected} actual={hashes['data']}",
         f"item {item} actual={hashes['item']}"],
         "trial manifest")
@@ -351,14 +374,22 @@ def trial(directory, candidate, nonce, cut, server, glide):
         hashes.update(journal_recovery(store))
         details["journal_interrupted"] = True
     expected = ["READY", seed] + ["OBSERVED HELD"] * (2 if held else 0) + ["OBSERVED SYNC"]
+    if cut == "LinkedCommit":
+        expected.insert(2, "OBSERVED LINKED")
     require((directory / "vm/stdout").read_text().splitlines() == expected, "guest observations")
     trace = (directory / "vm/stderr").read_text()
     require(re.findall(r"^([a-f0-9]{64})  .*/root/bin/glidenfs$", trace, re.M)
             == ([server] if candidate else []), "guest server")
-    sync_trace(trace, candidate, inode, held, details.get("item_inode"))
+    if cut == "LinkedCommit":
+        require(len(re.findall(r"^BEFORE_WRITE # entries-in-buffer/entries-written:", trace, re.M)) == 1,
+                "missing pre-WRITE trace")
+        trace = "\n".join(line for line in trace.splitlines() if not line.startswith("BEFORE_WRITE "))
+        sync_trace(trace, candidate, inode, held, item_inode)
+    else:
+        sync_trace(trace, candidate, inode, held, details.get("item_inode"))
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + writers + (extra if held else ())
     return {"owner": nonce, "offset": start, "count": count, "writeverf": verifier, "flags": flags,
-            "validated_to_cut_request_ns": int(delay[1]), **details, "store": store.name, "disk": hashes,
+            **details, "store": store.name, "disk": hashes,
             "inode": inode, "data_attributes": attributes, "delays": len(stream) - 8 if held else 0, "ports": ports,
             "captures": {name: digest(directory / name) for name in files}}
 
@@ -383,7 +414,8 @@ def held_controls(directory, nonce, inode):
     yield reject("SEQUENCE DELAY", wire, changed, True, nonce, "BlockedCommit", original)
     changed[7] = (call[:-8] + words(1, 10), reply)
     yield reject("retry identity", wire, changed, True, nonce, "BlockedCommit", original)
-    yield reject("TCP ports", reconnect, "3210 3210\n")
+    yield reject("TCP ports", reconnect, "3210 3210 held_peek=would_block\n")
+    yield reject("TCP ports", reconnect, (directory / "ports").read_text().replace("would_block", "reply"))
     line = (directory / "manifest").read_text().splitlines()[3]
     yield reject("post-resume timing", blocked_timing, "", len(stream))
     for reason, key, value in (("polls", "post_resume_polls", len(stream)),
@@ -647,6 +679,15 @@ def check(build, root):
     selected = results["candidate-SelectedCommit"]
     accepted.extend(selected_controls(root / "candidate-SelectedCommit", selected,
                                       root.parents[1] / selected["store"], rejected))
+    linked = results["candidate-LinkedCommit"]
+    stream = list(pairs((root / "candidate-LinkedCommit/rpc.wire").read_bytes()))
+    rejected.extend(commit_linked.controls(stream, True, linked["owner"]))
+    store = root.parents[1] / linked["store"]
+    entries = (store / "entries").read_text()
+    changed = entries.replace(f"/{linked['inode']}/100644/1000/1000/alias/", "/0/100644/1000/1000/alias/")
+    payload = commit_linked.wire(stream, True, linked["owner"])[0]
+    rejected.append(reject("recovered metadata", recovered, changed, (store / "data").read_bytes(),
+                           ITEM, payload, "LinkedCommit"))
     return {"controls": rejected, "positive_controls": accepted, "build": files,
             "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 

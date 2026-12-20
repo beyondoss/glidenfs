@@ -49,10 +49,19 @@ start=$(wc -l <first/glide.log)
 echo ARMED
 read -rt 60 command || exit 1
 if [[ $command == hold && $storage_vm == 1 ]]; then
+    cache_counters
     hold_storage
     read -rt 8 command && [[ $command == resume ]] || exit 1
     resume_storage
     read -rt 30 command || exit 1
+    # Only a failed trial requests a second snapshot. Never insert a
+    # serial round trip between a successful COMMIT and the cut.
+    if [[ $command == diagnose ]]; then
+        cache_counters
+        echo DIAGNOSED
+        read -rt 5 command || exit 1
+        exit 1
+    fi
 fi
 [[ $command == crash ]] || exit 1
 if [[ $storage_vm == 1 ]]; then

@@ -7,6 +7,7 @@ pub(crate) enum Cut {
     FileSync,
     Commit,
     RangeCommit,
+    LinkedCommit,
     EofCommit,
     BlockedCommit,
     InteriorCommit,
@@ -37,12 +38,13 @@ impl Cut {
     pub(crate) fn extension(self) -> bool {
         matches!(
             self,
-            Self::RangeCommit | Self::EofCommit | Self::BlockedCommit
+            Self::RangeCommit | Self::LinkedCommit | Self::EofCommit | Self::BlockedCommit
         )
     }
 }
 
 pub(crate) enum SyncStep<'a> {
+    Linked,
     Hold,
     Sent(&'a [u8]),
     Reconnected(u16, u16),
@@ -86,7 +88,90 @@ impl RetryStats {
     }
 }
 
+// change, size, fileid, mode, numlinks, time_metadata, time_modify.
+const LINK_ATTRS: [u32; 2] = [0x10_0018, 0x30_000a];
+
+#[derive(Clone, Copy)]
+struct LinkedFile {
+    change: u64,
+    ino: u64,
+    ctime: (i64, u32),
+    mtime: (i64, u32),
+}
+
+impl LinkedFile {
+    fn read(reply: &[u8], len: usize, links: u32) -> Result<Self> {
+        let mut res = Xdr(reply);
+        res.op(22)?;
+        res.op(9)?;
+        res.expect("linked bitmap length", 2)?;
+        for word in LINK_ATTRS {
+            res.expect("linked bitmap", word)?;
+        }
+        let mut attrs = Xdr(res.opaque(56)?);
+        res.end()?;
+        let change = attrs.quad()?;
+        ensure(attrs.quad()? == u64::from(size(len)?), "linked size")?;
+        let ino = attrs.quad()?;
+        ensure(ino != 0, "zero linked fileid")?;
+        attrs.expect("linked mode", 0o644)?;
+        attrs.expect("linked numlinks", links)?;
+        let (ctime, mtime) = attrs.metadata_and_modify()?;
+        attrs.end()?;
+        Ok(Self {
+            change,
+            ino,
+            ctime,
+            mtime,
+        })
+    }
+
+    fn check_link(self, linked: Self) -> Result<()> {
+        ensure(
+            self.ino == linked.ino && self.change != linked.change && self.mtime == linked.mtime,
+            "LINK changed identity or time_modify, or reused change",
+        )
+    }
+
+    fn check_write(self, linked: Self, written: Self) -> Result<()> {
+        // The two operations may share a time_metadata tick. Require an
+        // observable change over the trial and a distinct WRITE change.
+        ensure(
+            linked.ino == written.ino
+                && linked.change != written.change
+                && self.change != written.change
+                && self.ctime != written.ctime
+                && linked.mtime != written.mtime,
+            "linked WRITE changed identity or lacked a metadata transition",
+        )
+    }
+}
+
+// Sample the original connection while the guest has observed the
+// sync entry and the storage VM is paused. This checks only bytes
+// available to the client at that instant.
+fn require_pending(stream: &TcpStream) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    stream.set_nonblocking(true)?;
+    let result = stream.peek(&mut [0]);
+    stream.set_nonblocking(false)?;
+    match result {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e),
+        Ok(0) => Err(Error::other("EOF while COMMIT sync held")),
+        Ok(_) => Err(Error::other("reply queued while COMMIT sync held")),
+    }
+}
+
 impl Trace<'_> {
+    fn linked_attrs(&mut self, handle: &[u8], len: usize, links: u32) -> Result<LinkedFile> {
+        let mut req = self.sequence("GETATTR linked data", 3, false)?;
+        req.args.putfh(handle)?;
+        req.args.words(&[9, 2]);
+        req.args.words(&LINK_ATTRS);
+        LinkedFile::read(&self.rpc(req)?, len, links)
+    }
+
     fn blocked_commit(
         &mut self,
         handle: &[u8],
@@ -105,6 +190,7 @@ impl Trace<'_> {
         step(SyncStep::Hold)?;
         transport::send_call(stream, &req.args.0)?;
         step(SyncStep::Sent(&req.args.0))?;
+        require_pending(stream).map_err(io)?;
         stream.shutdown(Shutdown::Both).map_err(io)?;
         let timeout = RETRY_WINDOW;
         **stream = TcpStream::connect_timeout(&addr, timeout).map_err(io)?;
@@ -164,7 +250,7 @@ pub(crate) fn acknowledge(
     capture: &mut impl Write,
     nonce: u64,
     cut: Cut,
-    step: impl FnMut(SyncStep<'_>) -> Result<()>,
+    mut step: impl FnMut(SyncStep<'_>) -> Result<()>,
 ) -> Result<Report> {
     ensure(
         !matches!(
@@ -283,6 +369,17 @@ pub(crate) fn acknowledge(
             return Ok(trace.report);
         }
         if cut.extension() {
+            let snapshots = if cut == Cut::LinkedCommit {
+                let before = trace.linked_attrs(&file.handle, FILE, 1)?;
+                trace.link_item(&dir, &file.handle, 0)?;
+                let linked = trace.linked_attrs(&file.handle, FILE, 2)?;
+                before.check_link(linked)?;
+                // Keep LINK's own persistence work outside the COMMIT trace.
+                step(SyncStep::Linked)?;
+                Some((before, linked))
+            } else {
+                None
+            };
             // A gap and an unaligned extension exercise size as well as data.
             let start = FILE + 37;
             let mut payload = [0x5a; BLOCK];
@@ -293,7 +390,11 @@ pub(crate) fn acknowledge(
             )?;
             trace.report.data.resize(start, 0);
             trace.report.data.extend_from_slice(&payload);
-            let count = if cut == Cut::RangeCommit {
+            if let Some((before, linked)) = snapshots {
+                let written = trace.linked_attrs(&file.handle, start + BLOCK, 2)?;
+                before.check_write(linked, written)?;
+            }
+            let count = if matches!(cut, Cut::RangeCommit | Cut::LinkedCommit) {
                 size(BLOCK)?
             } else {
                 0
@@ -338,7 +439,7 @@ pub(crate) fn acknowledge(
 // through the cut, so no writer needs a CLOSE or an implicit disconnect.
 pub(crate) fn observer_commit(
     streams: &mut [TcpStream],
-    capture: &mut Vec<u8>,
+    capture: &mut impl Write,
     writers: &mut [Vec<u8>],
     nonce: u64,
     cut: Cut,
@@ -537,6 +638,106 @@ pub(crate) fn group_commit(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn held_stream_rejects_a_queued_reply_and_eof() -> std::io::Result<()> {
+        use std::net::{Ipv4Addr, Shutdown, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        let (mut server, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        assert!(require_pending(&stream).is_ok());
+        // Wait for each condition with a blocking peek before probing it.
+        server.write_all(b"x")?;
+        assert_eq!(stream.peek(&mut [0])?, 1);
+        assert!(require_pending(&stream).is_err());
+        let mut reader = &stream;
+        let mut byte = [0];
+        reader.read_exact(&mut byte)?;
+        assert_eq!(byte, *b"x");
+        server.shutdown(Shutdown::Write)?;
+        assert_eq!(stream.peek(&mut [0])?, 0);
+        assert!(require_pending(&stream).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn linked_commit_requires_metadata_transitions() -> Result<()> {
+        assert!(Cut::LinkedCommit.extension());
+        let seed = LinkedFile {
+            change: 1,
+            ino: 14,
+            ctime: (21, 2),
+            mtime: (20, 1),
+        };
+        // LINK and WRITE can share a clock tick. Change must distinguish them.
+        let linked = LinkedFile {
+            change: 2,
+            ctime: (22, 1),
+            ..seed
+        };
+        let written = LinkedFile {
+            change: 3,
+            mtime: (22, 1),
+            ..linked
+        };
+        seed.check_link(linked)?;
+        seed.check_write(linked, written)?;
+        assert!(seed.check_link(seed).is_err());
+        assert!(seed.check_link(written).is_err());
+        for wrong in [
+            LinkedFile { ino: 15, ..written },
+            LinkedFile {
+                change: seed.change,
+                ..written
+            },
+            LinkedFile {
+                change: linked.change,
+                ..written
+            },
+            LinkedFile {
+                ctime: seed.ctime,
+                ..written
+            },
+            LinkedFile {
+                mtime: linked.mtime,
+                ..written
+            },
+        ] {
+            assert!(seed.check_write(linked, wrong).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_commit_rejects_wrong_snapshot_fields() -> Result<()> {
+        let mut reply = Call::default();
+        reply.words(&[22, 0, 9, 0, 2, 0x10_0018, 0x30_000a, 56]);
+        reply.quad(2);
+        reply.quad(1 << 20);
+        reply.quad(14);
+        reply.words(&[0o644, 2, 0, 22, 1, 0, 20, 1]);
+        LinkedFile::read(&reply.0, FILE, 2)?;
+        assert!(LinkedFile::read(&reply.0, FILE, 1).is_err());
+        assert!(LinkedFile::read(&reply.0, FILE + 1, 2).is_err());
+        for (offset, bad) in [
+            (20, 0),
+            (56, 0o600),
+            (72, 1_000_000_000),
+            (84, 1_000_000_000),
+        ] {
+            let mut changed = reply.0.clone();
+            changed
+                .get_mut(offset..offset + 4)
+                .ok_or("field")?
+                .copy_from_slice(&u32::to_be_bytes(bad));
+            assert!(LinkedFile::read(&changed, FILE, 2).is_err());
+        }
+        reply.words(&[0]);
+        assert!(LinkedFile::read(&reply.0, FILE, 2).is_err());
+        Ok(())
+    }
 
     #[test]
     fn prefix_nonce_preserves_nonzero_endpoints() {

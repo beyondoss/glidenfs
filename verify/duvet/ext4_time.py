@@ -1,11 +1,27 @@
-"""Read the prefix trial's data mtime from the already hashed replay image."""
+"""Read inode times from the already hashed ext4 replay image."""
 from pathlib import Path
 import re
 import subprocess
 
 
 def recovered_mtime(image: Path, inode: str) -> tuple[int, int]:
-    stat = subprocess.run(["/usr/sbin/debugfs", "-R", "stat /d000/data", image],
+    mtime, = _stat_times(image, inode, "data", 1048576, 1, ("mtime",))
+    return mtime
+
+
+def recovered_linked(image: Path, inode: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Require both names to resolve to the extended file, including its raw inode times."""
+    def read(name):
+        return _stat_times(image, inode, name, 1052709, 2, ("mtime", "ctime"))
+
+    stamps = read("data")
+    if read("alias") != stamps:
+        raise ValueError("recovered link timestamps disagree")
+    return stamps
+
+
+def _stat_times(image, inode, name, size, links, timestamps):
+    stat = subprocess.run(["/usr/sbin/debugfs", "-R", f"stat /d000/{name}", image],
                           check=True, capture_output=True, text=True, env={"LC_ALL": "C", "TZ": "UTC"})
     # debugfs can report errors on stderr even when its exit status is zero.
     if not re.fullmatch(r"debugfs [0-9.]+ \([^()\n]+\)\n", stat.stderr):
@@ -20,16 +36,20 @@ def recovered_mtime(image: Path, inode: str) -> tuple[int, int]:
     header = field("Inode:", r"([1-9][0-9]*) +Type: +regular +Mode: +0644 +Flags: 0x[0-9a-f]+")
     if header[1] != inode:
         raise ValueError("wrong recovered inode")
-    field("User:", r"1000 +Group: +1000 +Project: +0 +Size: +1048576")
-    field("Links:", r"1 +Blockcount: +[0-9]+")
-    # i_mtime_extra ends 12 bytes past the original 128-byte inode.
+    field("User:", rf"1000 +Group: +1000 +Project: +0 +Size: +{size}")
+    field("Links:", rf"{links} +Blockcount: +[0-9]+")
+    # The extra ctime and mtime fields end 8 and 12 bytes past the original inode.
     if int(field("Size of extra inode fields:", r"[0-9]+")[0]) < 12:
         raise ValueError("missing extended mtime")
-    raw = field("mtime:", r"0x([0-9a-f]{8}):([0-9a-f]{8}) -- [A-Za-z ]+[0-9 ]+ [0-9:]{8} [0-9]{4}")
-    # ext4_decode_extra_time adds the epoch to signed 32-bit i_mtime.
-    seconds = int.from_bytes(bytes.fromhex(raw[1]), "big", signed=True)
-    extra = int(raw[2], 16)
-    nanoseconds = extra >> 2
-    if nanoseconds >= 1_000_000_000:
-        raise ValueError("invalid recovered mtime nanoseconds")
-    return seconds + ((extra & 3) << 32), nanoseconds
+
+    def timestamp(label):
+        raw = field(label + ":", r"0x([0-9a-f]{8}):([0-9a-f]{8}) -- [A-Za-z ]+[0-9 ]+ [0-9:]{8} [0-9]{4}")
+        # ext4_decode_extra_time adds the epoch to signed 32-bit seconds.
+        seconds = int.from_bytes(bytes.fromhex(raw[1]), "big", signed=True)
+        extra = int(raw[2], 16)
+        nanoseconds = extra >> 2
+        if nanoseconds >= 1_000_000_000:
+            raise ValueError(f"invalid recovered {label} nanoseconds")
+        return seconds + ((extra & 3) << 32), nanoseconds
+
+    return tuple(timestamp(label) for label in timestamps)

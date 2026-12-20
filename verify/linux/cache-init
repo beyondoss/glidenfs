@@ -152,6 +152,12 @@ echo READY
 while read -r command; do
     healthy
     case "$command" in
+        counters)
+            # Sample the virtual cache disk without accessing /cache.
+            read -r uptime _ </proc/uptime
+            read -r counters </sys/class/block/vda/stat
+            echo "CACHE_IO uptime=$uptime dev=vda stat=$counters"
+            ;;
         drain)
             offset=$(wc -l </tmp/glide.log)
             kill -USR1 "$daemon"

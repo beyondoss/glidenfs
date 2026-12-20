@@ -160,7 +160,18 @@ COMPOUND_TESTS = (
     REOPEN,
     TAGGED_SEQUENCE,
 )
-REQUIRED_TESTS = {*EPOCH_TESTS, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
+DIRTY_TESTS = (
+    "glidenfs-verify::bin/glidenfs-verify wire::recovery::tests::held_stream_rejects_a_queued_reply_and_eof",
+    "glidenfs nfs::tests::pending_commit_rejects_duplicate_and_next_serial_until_completion",
+    ADMITTED, BARRIER,
+)
+METADATA_TESTS = (
+    "glidenfs volume::writeback::tests::metadata_change_prevents_sharing_an_older_sync",
+    "glidenfs-verify::bin/glidenfs-verify wire::recovery::tests::linked_commit_requires_metadata_transitions",
+    "glidenfs-verify::bin/glidenfs-verify wire::recovery::tests::linked_commit_rejects_wrong_snapshot_fields",
+    "glidenfs-verify::bin/glidenfs-verify fixture::recovery::recovered_directory_must_match_the_acknowledged_operation",
+)
+REQUIRED_TESTS = {*DIRTY_TESTS, *METADATA_TESTS, *EPOCH_TESTS, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
                   *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, *INSTANCE_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -1147,7 +1158,7 @@ def timely_retry(row):
 RANGE_CONTROLS = [
     "RPC roster", "SEQUENCE identity", "UNSTABLE WRITE", "COMMIT range", "COMMIT verifier",
     "COMMIT GETFH", "recovered data", "recovered item", "recovered metadata", "RPC roster",
-    "retry identity", "SEQUENCE DELAY", "retry identity", "TCP ports", "post-resume timing",
+    "retry identity", "SEQUENCE DELAY", "retry identity", "TCP ports", "TCP ports", "post-resume timing",
     "post-resume polls", "post-resume delays", "post-resume deadline", "held sync snapshots",
     "first committed byte", "last committed byte", "clean guard",
     "first prefix byte", "last prefix byte", "corrupt suffix", "prefix guard", "unchanged time_modify",
@@ -1163,6 +1174,7 @@ RANGE_CONTROLS = [
     "selected item WRITE", "selected UNSTABLE WRITE", "selected WRITE verifier", "selected COMMIT target",
     "selected recovered data", "selected data guard", "selected corrupt item", "selected short item",
     "selected item inode", "selected sync target", "selected extra sync",
+    "LINK name", "linked numlinks", "linked size", "linked change", "recovered metadata",
 ]
 
 
@@ -1184,9 +1196,11 @@ def range_summary(root, run, data):
     trials = value["trials"]
     peers = ("linux", "candidate")
     cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit", "SuffixCommit",
-            *commit_pilot.WRITER_COUNTS)
+            *commit_pilot.WRITER_COUNTS, "LinkedCommit")
     writers = ((trials[f"{peer}-{cut}"], cut) for cut in commit_pilot.WRITER_COUNTS for peer in peers)
     require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
+            and commit_pilot.measured_cuts(trials)
+            and all(commit_pilot.linked_metadata(trials[f"{peer}-LinkedCommit"]) for peer in peers)
             and value["controls"] == RANGE_CONTROLS
             and value.get("positive_controls") == ["old sides", "new sides", "mixed sides",
                                                    "old suffix", "mixed suffix", "new suffix",
@@ -1211,6 +1225,8 @@ def range_summary(root, run, data):
             "including each changed modification time. Both peers also recovered 16 writers' "
             "blocks, the zero-filled gaps and the changed modification time after an observer's COMMIT. "
             "With two files dirty, both peers synced only the selected file and recovered its changed bytes and time. "
+            "Both peers recovered the extended inode under both names with a link count of two "
+            "and exact post-WRITE modification and metadata change timestamps. "
             "Both prefix trials lost the cache VM again between journal recovery and GlideFS "
             "startup. The cache disks survived."), trials
 
@@ -1311,10 +1327,10 @@ def range_decisions(report, run, data, passed, trials):
     if "range_trial" not in data and trials is None:
         return {}
     require(data.get("range_trial") and trials
-            and all(commit_pair(report, data, n) for n in RANGE_SOURCES)
-            and {ARGUMENT_PROOF, "commit::observe", "commit::select"} <= set(data["verus"]["functions"])
+            and all(commit_pair(report, data, n) for n in (*RANGE_SOURCES, 1124853))
+            and {ARGUMENT_PROOF, SUCCESS_PROOF, "commit::storage_error", "commit::observe", "commit::select"} <= set(data["verus"]["functions"])
             and all(passed.get(case) == "PASS" for case in
-                    (ARGUMENT_TEST, SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, WRAP, DRAIN, DISJOINT)),
+                    (ARGUMENT_TEST, SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, WRAP, DRAIN, DISJOINT, *METADATA_TESTS, *DIRTY_TESTS)),
             "incomplete COMMIT range evidence")
     recovered = commit_pilot.recovery_observations(trials)
     refs = (f" [Verus]({run}/proof.json) covers parsing and selection for supplied snapshots. "
@@ -1323,6 +1339,12 @@ def range_decisions(report, run, data, passed, trials):
     decisions = {key: recovered[key] + refs for key in ("start", "range", "eof", "whole")}
     decisions["unstable"] = (recovered["unstable"] + refs +
                              " The caller test exercises both file choices. The proof assumes the selected inode.")
+    decisions["dirty"] = (recovered["dirty"] + refs +
+        " Clock intervals start in the client. The sync trace, held request and storage cut sample "
+        "ordering and persistence. Verus does not model the physical device.")
+    decisions["metadata"] = (recovered["metadata"] + refs +
+        " The trace isolates the WRITE and COMMIT after LINK. LINK may have persisted its own effects. "
+        "The proof assumes accurate generation samples and successful syncs that honor the storage contract.")
     return decisions
 
 
@@ -1574,7 +1596,7 @@ def commit_decisions(run, functions, passed):
              "and persistent state after directory sync. It excludes rollback and ephemeral mode.")
     decision("Outstanding writes and clean sync · §§18.3.3–4 · 1123474, 1124853",
              "commit", "volume/writeback", ("commit::observe", "commit::select"),
-             (SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, WRAP, DRAIN, DISJOINT),
+             (SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, WRAP, DRAIN, DISJOINT, *METADATA_TESTS),
              "Target classification, selection and detach counter wrap are proved for supplied inputs. "
              "Stateright checks "
              "174 histories on one inode. Caller tests cover two dirty files with either witness faulted, "

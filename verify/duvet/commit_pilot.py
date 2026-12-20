@@ -312,19 +312,44 @@ def writer_captures(trial, cut):
             and len({captures[k] for k in wires}) == len(expected))
 
 
+def linked_metadata(row):
+    if not (recovered_range(row, (1048613, 4096), 1052709) and overwrite_timestamp(row)):
+        return False
+    record = row["time_modify"]
+    links = record.get("links")
+    times = [record.get(key) for key in ("ctime", "recovered_ctime")]
+    return (links == [1, 2, 2] and all(type(n) is int for n in links)
+            and all(isinstance(t, list) and len(t) == 2 and all(type(n) is int for n in t)
+                    and 0 <= t[1] < 10**9 for t in times) and times[0] == times[1])
+
+
+def measured_cuts(trials):
+    for row in trials.values():
+        check, send, end = (row.get(k) for k in (
+            "captured_to_validated_ns", "validated_to_cut_request_ns", "captured_to_death_observed_ns"))
+        if not (all(type(n) is int and n > 0 for n in (check, send, end)) and check + send < end):
+            return False
+    return all(trials[peer + "-BlockedCommit"].get("held_peek") == "would_block"
+               for peer in ("linux", "candidate"))
+
+
 def recovery_observations(trials):
     if trials is None:
         return {}
     cuts = {"InteriorCommit": (524325, 4096), "RangeCommit": (1048613, 4096),
-            "EofCommit": (1048613, 0), "BlockedCommit": (0, 0),
+            "LinkedCommit": (1048613, 4096), "EofCommit": (1048613, 0), "BlockedCommit": (0, 0),
             "PrefixCommit": (0, 4133), "SuffixCommit": (1040421, 0), **dict.fromkeys(WRITER_COUNTS, (0, 0))}
     require(set(trials) == {peer + "-" + cut for peer in ("linux", "candidate") for cut in cuts},
             "incomplete COMMIT recovery roster")
+    require(measured_cuts(trials), "incomplete COMMIT cut timing or pending reply")
+    latest = max(row["captured_to_death_observed_ns"] for row in trials.values())
     for cut, bounds in cuts.items():
         for peer in ("candidate", "linux"):
             trial = trials[f"{peer}-{cut}"]
-            size = 1052709 if cut in ("RangeCommit", "EofCommit", "BlockedCommit") else 1048576
+            size = 1052709 if cut in ("RangeCommit", "EofCommit", "BlockedCommit", "LinkedCommit") else 1048576
             require(recovered_range(trial, bounds, size), "missing recovered COMMIT attributes or wrong range")
+            if cut == "LinkedCommit":
+                require(linked_metadata(trial), "incomplete COMMIT link and time_modify evidence")
             if cut in WRITER_COUNTS:
                 require(writer_captures(trial, cut), "incomplete COMMIT writer captures")
             if cut in ("PrefixCommit", "SuffixCommit", *WRITER_COUNTS):
@@ -344,10 +369,13 @@ def recovery_observations(trials):
                "the last 8155 bytes of an existing file starting at 1040421.",
         "whole": "Both recovered the extension after a blocked whole-file sync and reconnect retry. "
                  "Both also recovered all 16 writers' blocks and the gaps after an observer's whole-file COMMIT.",
-        "dirty": "File bytes checked after journal replay. Cache disk and MinIO survived.",
-        "metadata": "Mode 100644, UID/GID 1000/1000. Size grew to 1052709 in three cuts per peer "
+        "dirty": "Both peers had no queued reply at the held sync sample. The retry returned DELAY. "
+                 f"After successful COMMIT replies, storage VM death was observed within {latest} ns "
+                 "of the final client capture across these trials. Recovered bytes matched. Cache disk and MinIO survived.",
+        "metadata": "Mode 100644, UID/GID 1000/1000. Size grew to 1052709 in four cuts per peer "
                     "and stayed 1048576 for five cuts. For prefix, suffix, shared and selected writes each recovered "
-                    "inode matched the changed time_modify down to nanoseconds.",
+                    "inode matched the changed time_modify down to nanoseconds. "
+                    "Both names of the extended file retained the same inode, two links, time_modify and time_metadata.",
     }
 
 

@@ -291,7 +291,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
                  "glidenfs volume::writeback::tests::commit_keeps_disjoint_extensions_pending_across_an_older_flush",
-                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, *ev.EPOCH_TESTS, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.ISOLATION,
+                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, *ev.METADATA_TESTS, *ev.EPOCH_TESTS, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.ISOLATION,
                  ev.REVOKED, ev.REPLAY,
                  "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write",
                  "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
@@ -422,6 +422,22 @@ class Pilot(unittest.TestCase):
             captures["rpc.wire"] = f"{base + 2:064x}"
             trials[peer + "-SelectedCommit"] = dict(trials[peer + "-SharedCommit"],
                 writers=2, item_inode="13", captures=captures)
+        for peer in ("linux", "candidate"):
+            with self.assertRaisesRegex(ValueError, "recovery roster"):
+                pilot.recovery_observations(trials)
+            trials[peer + "-LinkedCommit"] = dict(offset=1048613, count=4096, inode="14",
+                data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1052709),
+                time_modify=dict(fileid="14", before=[3, 1], after=[3, 2], recovered=[3, 2],
+                                 links=[1, 2, 2], ctime=[3, 3], recovered_ctime=[3, 3]))
+        for trial in trials.values():
+            trial.update(captured_to_validated_ns=1234, validated_to_cut_request_ns=100, captured_to_death_observed_ns=98765)
+        for peer in ("linux", "candidate"):
+            trials[peer + "-BlockedCommit"]["held_peek"] = "would_block"
+            blocked = trials[peer + "-BlockedCommit"]
+            for bad in (dict(held_peek="reply"), dict(captured_to_validated_ns=True),
+                        dict(validated_to_cut_request_ns=0), dict(captured_to_death_observed_ns=1334)):
+                with patch.dict(blocked, bad), self.assertRaisesRegex(ValueError, "cut timing"):
+                    pilot.recovery_observations(trials)
         for peer in ("linux", "candidate"):
             selected = trials[peer + "-SelectedCommit"]
             for mutation in ({"item_inode": "14"}, {"item_inode": None}, {"item_inode": "013"},

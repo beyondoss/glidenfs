@@ -369,6 +369,17 @@ while read -r command; do
                     print "OBSERVED BUDGET", ends
                 }
             ' /tracing/per_cpu/cpu*/stats /tracing/trace || echo "OBSERVED INVALID"
+    elif [ "$command" = observe ] && [ -f /trace-commit ] && [ -f alias ]; then
+        # LINK may sync the inode independently. Save that history before
+        # tracing the extending WRITE through COMMIT in isolation.
+        [ "$(stat -c %i:%h data)" = "$inode:2" ] &&
+            [ "$(stat -c %i:%h alias)" = "$inode:2" ] &&
+            grep -qx 1 /tracing/tracing_on || { echo "OBSERVED INVALID"; continue; }
+        echo 0 >/tracing/tracing_on
+        awk '{print "BEFORE_WRITE", $0}' /tracing/trace >&2
+        : >/tracing/trace
+        echo 1 >/tracing/tracing_on
+        echo "OBSERVED LINKED"
     elif [ "$command" = trace-held ] && [ -f /trace-commit ]; then
         # Wait for trace data without opening /tracing/trace while the
         # first entry is arriving. Never touch the held volume here.

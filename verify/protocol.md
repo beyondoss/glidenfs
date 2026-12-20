@@ -5,7 +5,7 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#persistent-write-verifier-epochs) has 1,221 extracted
+The [COMMIT audit](results.md#linked-extension-and-held-sync) has 1,221 extracted
 rows, 1,186 without both links and 35 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
@@ -17,11 +17,13 @@ The [54181aa recording](results.md#incomplete-commit-recording-at-54181aa)
 passed both selected-file cases but the GlideNFS blocked sync was
 still in progress at the three-second retry deadline. The final NFS
 guest trace showed one sync entry and no exit. Preserve the timeout.
-Check storage guest device counters around the hold and on failure.
-Measure the interval from the final reply through confirmed storage
-exit and check metadata after a hard link and extension. Repeat all
-storage trials and reclaim together, then reproduce the worklist offline.
-Keep in-place loss and ephemeral verifier reuse open.
+The [focused linked extension and held sync](results.md#linked-extension-and-held-sync)
+passed on both peers. Record all eighteen storage trials and reclaim
+together. Reopen the artifacts offline and check the original worklist
+against the new one. If the deadline recurs, compare the cache guest's
+`CACHE_IO` samples with the NFS guest's `COMMIT_IO` and sync events.
+The old trace cannot identify a cause. Keep in-place loss and ephemeral
+verifier reuse open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
@@ -53,7 +55,7 @@ resolved.
 
 [COMMIT](#commit-obligations) has eleven paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[sixteen storage trials](linux/persistent.md#commit-range-recovery).
+[eighteen storage trials](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.

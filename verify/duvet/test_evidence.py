@@ -464,7 +464,7 @@ class Evidence(unittest.TestCase):
             old["controls"] = [
                 "RPC roster", "SEQUENCE identity", "UNSTABLE WRITE", "COMMIT range", "COMMIT verifier",
                 "COMMIT GETFH", "recovered data", "recovered item", "recovered metadata", "RPC roster",
-                "retry identity", "SEQUENCE DELAY", "retry identity", "TCP ports", "post-resume timing",
+                "retry identity", "SEQUENCE DELAY", "retry identity", "TCP ports", "TCP ports", "post-resume timing",
                 "post-resume polls", "post-resume delays", "post-resume deadline", "held sync snapshots",
                 "first committed byte", "last committed byte", "clean guard"]
             old["positive_controls"] = ["old sides", "new sides", "mixed sides"]
@@ -523,6 +523,18 @@ class Evidence(unittest.TestCase):
                 captures["rpc.wire"] = f"{base + 2:064x}"
                 trials[peer + "-SelectedCommit"] = dict(trials[peer + "-SharedCommit"],
                     writers=2, item_inode="13", captures=captures)
+            old["controls"].extend(["LINK name", "linked numlinks", "linked size", "linked change", "recovered metadata"])
+            for peer in ("linux", "candidate"):
+                with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                    ev.range_summary(self.root, self.run, {"range_trial": name})
+                trials[peer + "-LinkedCommit"] = dict(offset=1048613, count=4096, inode="14",
+                    data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1052709),
+                    time_modify=dict(fileid="14", before=[3, 1], after=[3, 2], recovered=[3, 2],
+                                     links=[1, 2, 2], ctime=[3, 3], recovered_ctime=[3, 3]))
+            for trial in trials.values():
+                trial.update(captured_to_validated_ns=1234, validated_to_cut_request_ns=100, captured_to_death_observed_ns=98765)
+            for peer in ("linux", "candidate"):
+                trials[peer + "-BlockedCommit"]["held_peek"] = "would_block"
             for peer in ("linux", "candidate"):
                 selected = trials[peer + "-SelectedCommit"]
                 for mutation in ({"item_inode": "14"}, {"item_inode": None}, {"item_inode": "013"},
@@ -536,7 +548,7 @@ class Evidence(unittest.TestCase):
                     with patch.dict(shared, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                         ev.range_summary(self.root, self.run, {"range_trial": name})
             for name_key, row in trials.items():
-                if not name_key.endswith(("PrefixCommit", "SuffixCommit", "SharedCommit", "SelectedCommit")):
+                if not name_key.endswith(("PrefixCommit", "SuffixCommit", "SharedCommit", "SelectedCommit", "LinkedCommit")):
                     continue
                 for mutation in ({"count": 8155}, {"offset": 1}, {"time_modify": {}}, {"inode": "15"}):
                     with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):

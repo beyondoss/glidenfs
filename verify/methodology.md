@@ -677,7 +677,7 @@ use one observer instead. Each of sixteen independent clients writes
 a distinct stripe on the same file and receives a full UNSTABLE4 reply.
 Keep every connection open. Only the observer sends COMMIT(0, 0) and GETFH.
 
-Require all sixteen trials, [decoded again](duvet/commit_range.py)
+Require all eighteen trials, [decoded again](duvet/commit_range.py)
 on each audit, plus the named caller tests, [batch histories](#commit-batch-histories)
 and Verus contracts for argument consumption, observation and selection.
 This pair contributes to the whole-file and outstanding WRITE rules. The writer loop establishes
@@ -711,15 +711,36 @@ selects each file in turn and checks failures on each descriptor.
 Stateright explores histories on one inode. File selection, OS sync
 and recovery each require separate observations.
 
+### Metadata across LINK and an extending WRITE
+
+Take three GETATTR snapshots on the open file, before LINK, after LINK
+and after the UNSTABLE4 extension. Require the same file ID, distinct
+change values and link counts 1, 2, 2. Check the directory and file
+handles around LINK. LINK may have persisted its own effects. Preserve
+its trace separately before starting the WRITE. Check a single successful
+full sync on the data inode during the WRITE and COMMIT window.
+
+The [wire reader](duvet/commit_linked.py) supplies the final size and
+timestamps. After the cut, use the [recovered image](duvet/ext4_time.py)
+to check both names independently. Require the exact inode, two links,
+mode, owner, group, size, ctime and mtime including nanoseconds. Reject
+two distinct inodes even if their bytes match. The LINK and WRITE may
+share a ctime tick. A separate [caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
+and Stateright histories exercise a LINK during an older sync. The
+Verus contracts for observation and selection assume accurate generation
+samples. A changed generation prevents sharing an older in-flight flush.
+
 ### COMMIT during a sync
 
-Use the [sixteen storage trials](linux/persistent.md#commit-range-recovery).
+Use the [eighteen storage trials](linux/persistent.md#commit-range-recovery).
 For the blocked whole-file pair, hold only the disposable storage VM after
 UNSTABLE WRITE. Keep the NFS VM running.
 
 1. Send a cacheable SEQUENCE, PUTFH, COMMIT(0, 0), GETFH. Save the
    original call without consuming a reply. Require a trace of one
-   data-inode sync entry with no exit before closing the connection.
+   data-inode sync entry with no exit. A nonblocking peek must return
+   WouldBlock before disconnect. Reject queued bytes and EOF. This is
+   one client-side sample while the storage VM is stopped.
 2. Reconnect from a distinct local port. Preserve all bytes except XID.
    Require DELAY as the only result, at SEQUENCE. Another snapshot must
    still show the same task, timestamp, device and inode with no exit.

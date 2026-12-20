@@ -6,6 +6,44 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Linked extension and held sync
+
+**Focused checks only.** Use the [storage setup](linux/persistent.md#commit-range-recovery)
+with the 54181aa release server and GlideFS below. Build the verifier
+with `RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs-verify --features krb5i`.
+Use the `linked-commit` and `blocked-commit` profiles. The verifier
+source digest was `8cd93ea2673e26ab5d857fc11a9075fef747c0271b8e32d7cddf5235612686c2`.
+The debug verifier SHA-256 was
+`f7c91bc835f2d49bf3fcacbf20ad583a7ddbe093a2334c64df265cfdef9b48bb`.
+
+The original guest notification timed out on both peers in trial
+`e9ce19295c9f7108` before the extension. The driver now uses the
+existing observation channel. In `201beb9714bdccb3` both peers showed
+link counts 1, 2, 2. Each recovered image contained the 4096-byte
+extension, the preceding zero gap and two names for inode 14 with
+the exact post-WRITE size, mode, owner, group, mtime and ctime.
+Each trace recorded one full sync on that inode after LINK. Independent
+readback agreed twice and rejected five changed inputs per peer.
+
+In `9fd24c18af7c20c9` the original connection had no queued response
+at the held sync sample. Each reconnect got SEQUENCE DELAY. Both
+clients validated success within the unchanged three-second window.
+Both recovered the extension. Repeated readings agreed. The candidate
+reader rejected eleven changed inputs. This run does not explain or
+replace the [earlier timeout](#incomplete-commit-recording-at-54181aa).
+
+| Case and peer | Resume to validated reply (ms) | Capture through observed storage exit (ms) |
+| --- | ---: | ---: |
+| Linked Linux | N/A | 175.809 |
+| Linked GlideNFS | N/A | 150.775 |
+| Blocked Linux | 21.049 | 150.727 |
+| Blocked GlideNFS | 10.758 | 175.925 |
+
+Exit observations include controller polling. These intervals measure
+the test procedure. Local checks passed with 103 verifier tests (32
+ignored), 191 Python tests, formatting, Clippy and the offline audit.
+The combined build still needs all eighteen cuts and reclaim.
+
 ## Incomplete COMMIT recording at 54181aa
 
 Run `evidence-cxocqmo_`, trial `6f3077c584b1e9a5`, passed 15 of 16
