@@ -449,7 +449,7 @@ impl Files<'_> {
             Some(n) => n.change()?,
             None => 0,
         };
-        if matches!(cookie, 1 | 2) || (cookie == 0 && verifier != 0) {
+        if matches!(cookie, 1 | 2) {
             return Err(BAD_COOKIE);
         }
         // A stale verifier is not fatal when this cookie is the one this
@@ -844,8 +844,13 @@ fn readdir_distinguishes_stale_verifiers_and_invalid_cookies() -> Result<()> {
                 Budget::UNLIMITED,
             )
         };
+        // RFC 8881 §18.23.3: cookieverf "should be" 0 when cookie is 0, and
+        // BAD_COOKIE is for an invalid cookie; cookie 0 is always valid, so a
+        // nonzero verifier with it starts a fresh listing and is not an error.
         list(0, 0)?;
-        assert_eq!(list(0, 1), Err(BAD_COOKIE));
+        for verifier in [1, current, current.wrapping_add(1), u64::MAX] {
+            list(0, verifier)?;
+        }
         for bad in [1, 2, u64::MAX] {
             assert_eq!(list(bad, current), Err(BAD_COOKIE));
         }
