@@ -22,7 +22,9 @@ use glidenfs_kernels::{
     principal::{self as binding, Exchange, Held},
     session_replay::{self as replay, Phase, Verdict},
 };
-pub(crate) use lease::{LEASE_SECONDS, Pin};
+#[cfg(feature = "fixture")]
+pub use lease::set_fixture_lease_seconds;
+pub(crate) use lease::{LEASE_SECONDS, Pin, lease};
 pub(crate) use space::Partition;
 use std::time::Instant;
 use std::{
@@ -258,7 +260,7 @@ impl Registry {
         // An in-flight call keeps the lease alive. Otherwise an expired
         // lease never protects state (§18.35.4 case 3), even before the
         // periodic scan has removed it.
-        let lease = std::time::Duration::from_secs(LEASE_SECONDS.into());
+        let lease = lease::lease();
         if !c.pinned() && *lock(&c.last_renewal)? + lease <= Instant::now() {
             return Ok(false);
         }

@@ -17,6 +17,9 @@ mod server;
 mod status;
 mod xdr;
 pub use server::{serve, serve_until};
+/// Shorten the lease in this process. Fixture builds only.
+#[cfg(feature = "fixture")]
+pub use session::set_fixture_lease_seconds;
 
 mod nfs;
 mod pool;

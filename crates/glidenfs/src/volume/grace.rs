@@ -127,8 +127,6 @@ impl Grace {
     }
 }
 
-const LEASE: Duration = Duration::from_secs(crate::session::LEASE_SECONDS as u64);
-
 // Keep the recovery decision serialized through publication. Failed
 // operations drop this guard without recording any recovery progress.
 pub(super) enum Grant<'a> {
@@ -168,7 +166,7 @@ impl Book {
     fn progress(&mut self, initial: Instant, now: Instant) {
         // Keep one second available after a successful reclaim, never
         // beyond two leases from startup even under continuous traffic.
-        let next = (now + Duration::from_secs(1)).min(initial + LEASE);
+        let next = (now + Duration::from_secs(1)).min(initial + crate::session::lease());
         if next > self.extension.unwrap_or(initial) {
             self.extension = Some(next);
         }
@@ -185,7 +183,9 @@ impl Volume {
 
     pub(crate) fn start_grace(&self) {
         if let Some(grace) = &self.grace {
-            grace.deadline.get_or_init(|| Instant::now() + LEASE);
+            grace
+                .deadline
+                .get_or_init(|| Instant::now() + crate::session::lease());
         }
     }
 
@@ -600,13 +600,18 @@ mod tests {
             book.progress(end, now);
             assert_eq!(book.extension, Some(end + 3 * delta));
             drop(book);
-            while now < end + LEASE - delta {
+            while now < end + crate::session::lease() - delta {
                 now += delta;
                 let mut book = grace.enter(|| now)?;
                 assert_eq!(book.pending.len(), 1);
                 book.progress(end, now);
             }
-            assert!(grace.enter(|| end + LEASE)?.pending.is_empty());
+            assert!(
+                grace
+                    .enter(|| end + crate::session::lease())?
+                    .pending
+                    .is_empty()
+            );
             assert!(Snapshot::load(path, &KEY)?.1.is_empty());
             v.ordinary_io()
         })

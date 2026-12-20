@@ -5,7 +5,30 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub(crate) const LEASE_SECONDS: u32 = 90;
-const PERIOD: Duration = Duration::from_secs(LEASE_SECONDS as u64);
+
+/// A test's lease in seconds, 0 for the real one. Only the `fixture` feature
+/// can set it, so a release build always leases for [`LEASE_SECONDS`].
+#[cfg(feature = "fixture")]
+static FIXTURE_LEASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Shorten the lease of every export in this process, so a wire test can
+/// outlive one in seconds. Zero restores [`LEASE_SECONDS`]. Fixture builds only.
+#[cfg(feature = "fixture")]
+pub fn set_fixture_lease_seconds(seconds: u32) {
+    FIXTURE_LEASE.store(seconds, std::sync::atomic::Ordering::Release);
+}
+
+/// The lease in force (RFC 8881 §8.3).
+pub(crate) fn lease() -> Duration {
+    #[cfg(feature = "fixture")]
+    {
+        let short = FIXTURE_LEASE.load(std::sync::atomic::Ordering::Acquire);
+        if short != 0 {
+            return Duration::from_secs(u64::from(short));
+        }
+    }
+    Duration::from_secs(u64::from(LEASE_SECONDS))
+}
 
 // The registry owns exactly one reference. Only admission, under the
 // registry mutex, can create another. Pins outlive session destruction.
@@ -47,7 +70,7 @@ impl Client {
 
 impl Registry {
     pub(super) fn deadline(&mut self, now: Instant) {
-        let due = now + PERIOD;
+        let due = now + lease();
         self.next_expiry = Some(self.next_expiry.map_or(due, |next| next.min(due)));
     }
 
@@ -72,7 +95,7 @@ impl Registry {
             // A final pin writes its renewal *before* releasing its reference.
             // Never sample last_renewal before checking for in-flight calls.
             let active = c.pinned();
-            let due = *lock(&c.last_renewal)? + PERIOD;
+            let due = *lock(&c.last_renewal)? + lease();
             if due <= now {
                 if active {
                     self.overdue.push(id);

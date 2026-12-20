@@ -380,7 +380,7 @@ impl Conn {
         Self::open_at(server()?.port)
     }
 
-    /// A connection to the loopback listener on `port`.
+    /// A connection to the listener on `port`: a fixture server of its own.
     pub(crate) fn open_at(port: u16) -> Res<Self> {
         let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
         let ok = stream
@@ -541,6 +541,56 @@ const LIMITS: ReplyLimits = ReplyLimits {
     cached: 2128,
 };
 
+/// CREATE_SESSION for `clientid`, answering EXCHANGE_ID's `first` sequence id
+/// (RFC 8881 §18.36).
+pub(crate) fn create_session_op(clientid: u64, first: u32, slots: u32, limits: ReplyLimits) -> Enc {
+    let mut ops = Enc::default();
+    ops.word(nfs::CREATE_SESSION).quad(clientid).words(&[
+        first,
+        0,
+        0,
+        1 << 20,
+        limits.response,
+        limits.cached,
+        16,
+        slots,
+        0,
+        0,
+        4096,
+        4096,
+        0,
+        2,
+        1,
+        0,
+        0,
+        1,
+        0,
+    ]);
+    ops
+}
+
+/// Where and how a client joins a server. The default is the shared server,
+/// a fresh identity, RECLAIM_COMPLETE and a private directory; a fixture
+/// server (`wirefx`) overrides the port and the export root, repeats an
+/// identity across a restart and defers RECLAIM_COMPLETE.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Boot {
+    /// The listener, when it is not the shared server.
+    pub(crate) at: Option<(u16, PathBuf)>,
+    /// The EXCHANGE_ID verifier; a different one is a new incarnation.
+    pub(crate) verifier: Option<u64>,
+    /// Leave RECLAIM_COMPLETE and the private directory to the test, as a
+    /// client does in a grace period (RFC 8881 §8.4.2.1).
+    pub(crate) reclaiming: bool,
+    /// The private directory's name, when it is not unique to the client.
+    pub(crate) dir_name: Option<String>,
+    /// A client that is dropped says nothing to the server and leaves its
+    /// directory, as one does when the server restarts or it crashes: no
+    /// CLOSE, DESTROY_SESSION or DESTROY_CLIENTID (RFC 8881 §8.4.2.1, a
+    /// client that destroys its client ID owes no reclaim).
+    pub(crate) abandon: bool,
+}
+
 /// One client with one session of `slots` slots and a private directory.
 pub(crate) struct Client {
     pub(crate) conns: Vec<Conn>,
@@ -554,6 +604,7 @@ pub(crate) struct Client {
     /// The verifier sent in this client's EXCHANGE_ID.
     pub(crate) exchange_verifier: u64,
     name: String,
+    abandon: bool,
     opens: Vec<(Vec<u8>, [u8; 12])>,
     /// The listener this client talks to and the export root behind it.
     port: u16,
@@ -568,38 +619,53 @@ impl Client {
     pub(crate) fn with_limits(slots: u32, limits: ReplyLimits) -> Res<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let owner = format!("props-{}-{n}", std::process::id());
-        Self::start(slots, owner.as_bytes(), n, limits)
+        Self::start(slots, owner.as_bytes(), n, limits, &Boot::default())
+    }
+
+    /// A client of `owner` that joins as `boot` says.
+    #[allow(
+        dead_code,
+        reason = "used by the wirefx test binary, which shares this file"
+    )]
+    pub(crate) fn join(slots: u32, owner: &[u8], boot: &Boot) -> Res<Self> {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::start(slots, owner, n, LIMITS, boot)
     }
 
     /// A client whose `co_ownerid` is exactly `owner` (RFC 8881 §18.35).
     pub(crate) fn with_owner(slots: u32, owner: &[u8]) -> Res<Self> {
-        Self::start(slots, owner, NEXT.fetch_add(1, Ordering::Relaxed), LIMITS)
-    }
-
-    fn start(slots: u32, owner: &[u8], n: u64, limits: ReplyLimits) -> Res<Self> {
-        server_alive()?;
-        Self::start_on(server()?.port, properties_root(), slots, owner, n, limits)
+        Self::start(
+            slots,
+            owner,
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            LIMITS,
+            &Boot::default(),
+        )
     }
 
     /// A client of the export served on `port`, whose root is `root`.
     pub(crate) fn on(port: u16, root: PathBuf, slots: u32, owner: &[u8]) -> Res<Self> {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self::start_on(port, root, slots, owner, n, LIMITS)
+        let boot = Boot {
+            at: Some((port, root)),
+            ..Boot::default()
+        };
+        Self::join(slots, owner, &boot)
     }
 
-    fn start_on(
-        port: u16,
-        root: PathBuf,
-        slots: u32,
-        owner: &[u8],
-        n: u64,
-        limits: ReplyLimits,
-    ) -> Res<Self> {
+    fn start(slots: u32, owner: &[u8], n: u64, limits: ReplyLimits, boot: &Boot) -> Res<Self> {
+        let (port, root) = match &boot.at {
+            Some((port, root)) => (*port, root.clone()),
+            None => {
+                server_alive()?;
+                (server()?.port, properties_root())
+            }
+        };
         let mut conn = Conn::open_at(port)?;
+        let verifier = boot.verifier.unwrap_or(n);
 
         let mut ops = Enc::default();
         ops.word(nfs::EXCHANGE_ID)
-            .quad(n)
+            .quad(verifier)
             .opaque(owner)
             .words(&[0, 0, 0]);
         let reply = conn.compound(&ops, 1)?;
@@ -608,28 +674,7 @@ impl Client {
         let clientid = d.quad()?;
         let first = d.word()?;
 
-        let mut ops = Enc::default();
-        ops.word(nfs::CREATE_SESSION).quad(clientid).words(&[
-            first,
-            0,
-            0,
-            1 << 20,
-            limits.response,
-            limits.cached,
-            16,
-            slots,
-            0,
-            0,
-            4096,
-            4096,
-            0,
-            2,
-            1,
-            0,
-            0,
-            1,
-            0,
-        ]);
+        let ops = create_session_op(clientid, first, slots, limits);
         let reply = conn.compound(&ops, 1)?;
         let mut d = Dec(&reply.results);
         d.ok(nfs::CREATE_SESSION)?;
@@ -648,7 +693,7 @@ impl Client {
         d.word()?;
         let granted = d.word()?;
 
-        let name = format!("c{n}");
+        let name = boot.dir_name.clone().unwrap_or_else(|| format!("c{n}"));
         let mut client = Self {
             conns: vec![conn],
             clientid,
@@ -656,12 +701,16 @@ impl Client {
             limits: granted_limits,
             seq: vec![0; usize::try_from(granted).map_err(|e| e.to_string())?],
             dir: Vec::new(),
-            exchange_verifier: n,
+            exchange_verifier: verifier,
+            abandon: boot.abandon,
             name,
             opens: Vec::new(),
             port,
             root,
         };
+        if boot.reclaiming {
+            return Ok(client);
+        }
         let mut ops = Enc::default();
         ops.words(&[nfs::RECLAIM_COMPLETE, 0]);
         let done = client.run(&ops, 1)?;
@@ -845,6 +894,9 @@ impl Drop for Client {
     // Best effort: a failing property may leave state the server refuses to
     // drop. The server is shared, so close what we can.
     fn drop(&mut self) {
+        if self.abandon {
+            return;
+        }
         for (fh, other) in std::mem::take(&mut self.opens) {
             let mut ops = Enc::default();
             ops.word(nfs::PUTFH).opaque(&fh);

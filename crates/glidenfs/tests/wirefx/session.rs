@@ -1,0 +1,141 @@
+//! Restart and lease expiry as a client sees them: SS-03, SS-10, LK-51.
+use crate::{
+    ops::{self, Out, granted, lock_new, open_fh},
+    rfc,
+    server::{SHORT_LEASE, Server, Turn},
+    stay_alive,
+    wire::{Conn, Dec, Enc, How, ReplyLimits, Res, create_session_op, fail, nfs},
+};
+use std::time::{Duration, Instant};
+
+const WRITE_LT: u32 = 2;
+const LIMITS: ReplyLimits = ReplyLimits {
+    response: 1 << 20,
+    cached: 2128,
+};
+
+/// The status of one operation sent alone, without a session.
+fn bare(conn: &mut Conn, ops: &Enc) -> Res<u32> {
+    let reply = conn.compound(ops, 1)?;
+    let mut d = Dec(&reply.results);
+    let code = d.word()?;
+    let status = d.word()?;
+    if status != reply.status {
+        return fail(format!(
+            "operation {code} said {status}, COMPOUND {}",
+            reply.status
+        ));
+    }
+    Ok(status)
+}
+
+fn create_session(conn: &mut Conn, clientid: u64) -> Res<u32> {
+    bare(conn, &create_session_op(clientid, 1, 2, LIMITS))
+}
+
+fn destroy_clientid(conn: &mut Conn, clientid: u64) -> Res<u32> {
+    let mut ops = Enc::default();
+    ops.word(nfs::DESTROY_CLIENT).quad(clientid);
+    bare(conn, &ops)
+}
+
+// RFC 8881 §15.1.13.5: NFS4ERR_STALE_CLIENTID is "A client ID not recognized
+// by the server" and "when there is a server restart, it is first manifested
+// through an error on the associated session, and the staleness of the client
+// ID is detected when trying to associate a client ID with a new session."
+// §8.4.2 (1) and (3): SEQUENCE on the old session gets NFS4ERR_BADSESSION;
+// CREATE_SESSION and DESTROY_CLIENTID, which take a client ID, get
+// NFS4ERR_STALE_CLIENTID. Liveness: the same owner can start over.
+#[test]
+fn ss_03_after_a_restart_the_old_session_is_badsession_and_the_old_client_id_is_stale() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let server = Server::single("wirefx-ss03", false)?;
+    let mut old = server.client(0, b"ss03")?;
+    let clientid = old.clientid;
+    let server = server.restart()?;
+    old.conns[0] = Conn::open_at(server.port(0)?)?;
+    let next = old.seq[0] + 1;
+    let sequence = old
+        .call(0, (next, 0, 0, false), &Enc::default(), 0)?
+        .sequence;
+    assert_eq!(sequence, rfc::BADSESSION, "SEQUENCE on the old session");
+    let conn = &mut old.conns[0];
+    assert_eq!(create_session(conn, clientid)?, rfc::STALE_CLIENTID);
+    assert_eq!(destroy_clientid(conn, clientid)?, rfc::STALE_CLIENTID);
+    // The owner is not locked out: it establishes a new client ID.
+    server.client(0, b"ss03")?;
+    Ok(())
+}
+
+// RFC 8881 §8.4.3: when the lease has expired the server "may choose to
+// invalidate the session and the associated client ID. In this case, once the
+// client can communicate with the server, it will receive an NFS4ERR_BADSESSION
+// error. Upon attempting to create a new session, it would get an
+// NFS4ERR_STALE_CLIENTID." The other choice the RFC allows is to keep both, so
+// BADSESSION must be followed by STALE_CLIENTID and a kept session must be
+// fully usable; nothing in between is allowed.
+#[test]
+fn ss_10_an_invalidated_session_is_followed_by_a_stale_client_id() -> Res<()> {
+    let _turn = Turn::short_lease();
+    let server = Server::single("wirefx-ss10", false)?;
+    let mut idle = server.client(0, b"ss10")?;
+    let clientid = idle.clientid;
+    std::thread::sleep(2 * SHORT_LEASE);
+    let next = idle.seq[0] + 1;
+    let reply = idle.call(0, (next, 0, 0, false), &Enc::default(), 0)?;
+    match reply.sequence {
+        rfc::BADSESSION => {
+            let conn = &mut idle.conns[0];
+            assert_eq!(create_session(conn, clientid)?, rfc::STALE_CLIENTID);
+            assert_eq!(destroy_clientid(conn, clientid)?, rfc::STALE_CLIENTID);
+        }
+        nfs::OK => {
+            // Kept: the session answers a second call in sequence.
+            idle.run(&Enc::default(), 0)?;
+        }
+        other => return fail(format!("SEQUENCE after expiry answered {other}")),
+    }
+    Ok(())
+}
+
+// RFC 8881 §8.3: the lease lets the server "remove stale locking-related
+// objects that are held by a client that has crashed or is otherwise
+// unreachable, once the relevant lease expires. This in turn allows other
+// clients to obtain conflicting locks without being delayed indefinitely".
+// So a conflicting LOCK is refused (§18.10.3, NFS4ERR_DENIED) while the
+// holder's lease runs, and once it has run out, with the holder silent and the
+// other client renewing, the same LOCK is OK.
+#[test]
+fn lk_51_a_conflicting_lock_is_granted_once_the_holders_lease_has_run_out() -> Res<()> {
+    let _turn = Turn::short_lease();
+    let server = Server::single("wirefx-lk51", false)?;
+    let mut holder = server.client(0, b"lk51-holder")?;
+    let mut other = server.client(0, b"lk51-other")?;
+    let file = holder.open(3, 0, b"o", How::Create(b"f"))?;
+    granted(lock_new(
+        &mut holder,
+        &file.fh,
+        file.id,
+        (WRITE_LT, 0, 10),
+        b"a",
+    ))?;
+    let theirs = open_fh(&mut other, &file.fh, b"w")?;
+    let want = (WRITE_LT, 5, 2);
+    let early = lock_new(&mut other, &file.fh, theirs, want, b"b")?;
+    assert!(
+        matches!(early, Out::Denied { .. }),
+        "before expiry: {early:?}"
+    );
+    // The holder falls silent; the other client keeps its own lease.
+    stay_alive(&mut other, 2 * SHORT_LEASE)?;
+    let end = Instant::now() + 3 * SHORT_LEASE;
+    loop {
+        match lock_new(&mut other, &file.fh, theirs, want, b"b")? {
+            Out::Granted(_) => return Ok(()),
+            Out::Status(ops::DELAY) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            late => return fail(format!("after the holder's lease ran out: {late:?}")),
+        }
+    }
+}
