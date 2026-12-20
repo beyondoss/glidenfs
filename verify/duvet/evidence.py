@@ -54,6 +54,9 @@ WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success 
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
 TAG_REFERENCE = "Linux nfsd tagged SEQUENCE comparison"
 BOUNDARY_CONTROLS = {
+    "uncached": ["roster", "cachethis", "range", "original status", "error payload",
+                 "trailing GETFH", "retry identity", "retry status", "next sequence",
+                 "ports", "manifest", "backing"],
     "tags": ["grant", "tag", "echo", "status", "replayed read", "missing status",
              "prior serial", "correction", "control serial", "direct serial", "direct replay",
              "replay session", "readback", "cleanup", "manifest", "backing"],
@@ -825,6 +828,13 @@ def boundary_checks(profile, run, data, decoded):
                     and all(r["result"] == "BADXDR" or
                             (peer == "linux" and r["bytes"] % 4 and r["result"] == "GARBAGE_ARGS")
                             for r in rows[:-1]), "incomplete args evidence")
+    elif profile == "uncached":
+        for peer, trial in decoded["trials"].items():
+            ports = trial["ports"]
+            require(len(ports) == 2 and all(type(p) is int and 1 <= p <= 65535 for p in ports)
+                    and ports[0] != ports[1] and trial["original"] == 10020 and trial["next"] == 6
+                    and (trial["retry"] == 10068 or (peer == "linux" and trial["retry"] == 10020)),
+                    "incomplete uncached COMMIT evidence")
     elif profile == "limits":
         for peer, trial in decoded["trials"].items():
             for kind, grant, excess, error in (("operations", "ops", 1, 10070), ("request", "request", 4, 10065)):
@@ -996,7 +1006,8 @@ def range_summary(root, run, data):
             "Both recovered the 4096-byte interior range spanning two writes. "
             "Both recovered the 4133-byte prefix and 8155-byte suffix in separate trials, "
             "including each changed modification time. "
-            "The cache disks survived."), trials
+            "Both prefix trials lost the cache VM again between journal recovery and GlideFS "
+            "startup. The cache disks survived."), trials
 
 
 def summary(root, out, report) -> tuple[bool, str]:
@@ -1091,7 +1102,7 @@ def build_summary(root, out, report):
             and proofs((directory / "proof.json").read_text()) == data["verus"],
             "missing reports or changed proof summary")
     restart_summary(root, directory, data)
-    for profile in ("args", "limits"):
+    for profile in ("args", "limits", "uncached"):
         boundary_result(profile, root, directory, data)
     tags = boundary_result("tags", root, directory, data)
     budget = budget_summary(root, directory, data)

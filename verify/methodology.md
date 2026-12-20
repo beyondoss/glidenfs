@@ -414,6 +414,32 @@ Use threaded tests for blocking, independent storage faults for delayed
 errors and recovered images for persistence. The model does not prove
 all interleavings or the underlying storage contract.
 
+### Uncached COMMIT after reconnect
+
+Use the [paired Linux setup](duvet/README.md#recording-a-build).
+
+```sh
+cargo build --locked -p glidenfs --features krb5i --release
+CANDIDATE="$(realpath "${CARGO_TARGET_DIR:-target}/release/glidenfs")" cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_uncached -- --exact --ignored --nocapture --test-threads=1
+```
+
+[Send](../crates/verify/src/wire/commit_uncached.rs) SEQUENCE at serial 5 with
+cachethis false, then COMMIT(37, 601) and GETFH. No current handle is set in
+this compound. Capture the first reply with TCP peek, leave it unconsumed
+and disconnect. Resend the original body with a fresh XID on a new
+connection to the same server. Only then interpret the original reply.
+
+The [independent reader](duvet/commit_uncached.py) requires NOFILEHANDLE
+on the original COMMIT. On retry check SEQUENCE success, the entire
+second result and absence of GETFH. [§2.10.6.1.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.3)
+permits caching and certain alternative errors even with cachethis false.
+GlideNFS's [uncached branch](../crates/glidenfs/src/nfs.rs) emits
+RETRY_UNCACHED_REP at operation two. The comparison also recognizes a
+repeat NOFILEHANDLE from Linux. That status alone cannot establish
+caching. Require CLOSE at serial 6 and unchanged backing data. The ports
+are fixture observations. The capture records RPCs and cannot independently
+establish TCP delivery, disconnect timing or absence of internal re-execution.
+
 ### COMMIT after disconnect
 
 Use the [recording profile](duvet/README.md#recording-a-build) on both

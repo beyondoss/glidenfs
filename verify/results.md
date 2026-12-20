@@ -6,6 +6,19 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Uncached COMMIT after reconnect
+
+**Focused comparison passed.** Repeat the
+[paired case](methodology.md#uncached-commit-after-reconnect).
+Trial `ea5fcc7a57cccb50` used the [40f8d3d release server and kernel](#commit-recording-at-40f8d3d).
+Both original calls returned NOFILEHANDLE. Both retries returned
+RETRY_UNCACHED_REP at COMMIT, with no trailing GETFH. Both accepted
+CLOSE at serial 6. The independent reader checked eleven RPCs per peer
+and rejected all twelve altered inputs. The harness and report SHA-256
+values were `75a3a720461908777e82b5f194d150c6d51e3b65cf2e74ab42f89561c593e520`
+and `0141a7eef4f8b9e2f52f943c0f78ffe70941af0c7197d69006fe3cb37075501e`.
+This is separate from the ten direct statuses in the earlier build.
+
 ## Second interruption during cache recovery
 
 **Storage profile failed, 11 of 12 trials passed.** Repeat the isolated

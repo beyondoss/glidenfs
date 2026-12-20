@@ -210,7 +210,7 @@ ERRORS = {
         "Explain early rejection against the crossing-operation SHOULD in §2.10.6.4."),
     ("NFS4ERR_RETRY_UNCACHED_REP", 10068): (
         "On an uncached retry, operation two fails. This is COMMIT only if it immediately follows SEQUENCE.",
-        "Clear cachethis, disconnect before reading NOFILEHANDLE and retry. Allow a cached original reply."),
+        "Exercise slot reuse and another transport loss after the uncached retry."),
     ("NFS4ERR_SERVERFAULT", 10006): (
         "Before fencing, COMMIT maps unrecognized storage statuses other than PERM to SERVERFAULT.",
         "Inject an unmapped status at reopen and check a fresh COMMIT after clearing the fault."),
@@ -454,6 +454,11 @@ def observations(data, trials):
         facts[key] = (facts.get(key, "") + " " + link("budget.json", text)).strip()
     for code in (10066, 10067):
         facts[code] = link("budget.json", budget_error(data["budget"]["trials"], code))
+    linux_retry = data["uncached"]["trials"]["linux"]["retry"]
+    result = "RETRY_UNCACHED_REP" if linux_retry == 10068 else "NOFILEHANDLE"
+    facts[10068] = link("uncached.json", "Both original COMMITs returned NOFILEHANDLE. "
+                        f"After reconnect GlideNFS returned RETRY_UNCACHED_REP and Linux returned {result}. "
+                        "Neither returned GETFH. Both accepted the next sequence.")
     direct = {code for _, code in ERRORS if code in facts and code != 10078}
     limits = data["limits"]["trials"]
     for key, text in request_observations(limits).items():

@@ -107,7 +107,7 @@ class Evidence(unittest.TestCase):
                     ev.budget_summary(self.root, self.run, data)
 
     def test_input_boundaries_require_matching_trials_and_controls(self):
-        for profile in ("args", "limits"):
+        for profile in ("args", "limits", "uncached"):
             name = "live_ext4_commit_" + profile
             key = ev.LIVE + "commit_" + profile
             test = key.split()[1]
@@ -124,6 +124,10 @@ class Evidence(unittest.TestCase):
                 rows = [dict(bytes=n, seq=n+5, result="OK" if n == 12 else "BADXDR") for n in range(13)]
                 invalid = [(rows[0], dict(result="OK")), (rows[11], dict(result="GARBAGE_ARGS")),
                            (rows[12], dict(result="BADXDR")), (rows[1], dict(bytes=2))]
+            elif profile == "uncached":
+                rows = dict(ports=[40000, 40001], original=10020, retry=10068, next=6)
+                invalid = [(rows, dict(ports=[40000, 40000])), (rows, dict(original=10068)),
+                           (rows, dict(retry=10020)), (rows, dict(next=5))]
             else:
                 rows = dict(grant=dict(request=8192, ops=16),
                             operations=dict(seq=6, value=17, status=10070, terminal=53,

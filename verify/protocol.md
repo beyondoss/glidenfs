@@ -18,8 +18,9 @@ show that Linux rejects the correction even without an intervening replay.
 Retain the failed Linux result. The [empty COMMIT](results.md#empty-commit-before-retransmission)
 now checks the pre-resend READ after simulated loss. Both peers recovered the prefix after a
 [second interruption](results.md#second-interruption-during-cache-recovery).
-Keep the separate blocked-sync timeout open. Next, cover an uncached retry
-at COMMIT itself and run the combined profile with unchanged deadlines.
+Keep the separate blocked-sync timeout open. The [uncached retry](results.md#uncached-commit-after-reconnect)
+now reaches COMMIT itself. Next, run the combined profile with unchanged
+deadlines and investigate the unfinished sync before closing recovery.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each
@@ -925,7 +926,7 @@ The following cases remain open or depend on negotiated features.
 
 | Other permitted error | Failing operation and remaining check |
 | --- | --- |
-| RETRY_UNCACHED_REP (10068) | Send SEQUENCE (cachethis false), COMMIT. Disconnect before reading NOFILEHANDLE and retry. If uncached, check operation two (COMMIT here, PUTFH in the usual case). Servers may cache anyway (§2.10.6.1.3). |
+| RETRY_UNCACHED_REP (10068) | [Focused reconnect case](results.md#uncached-commit-after-reconnect) reached COMMIT after a successful SEQUENCE on both peers. Excluded from the older combined count. Check reuse after a second disconnect. |
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks the full RPC size before the slot changes. SEQUENCE rejection preserves both the sequence ID and the cached reply. See the [crossing-operation SHOULD](methodology.md#commit-input-boundaries). A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |

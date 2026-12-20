@@ -98,6 +98,11 @@ The tag reader rechecks 16 controls and records the Linux comparison
 separately. A successful fixture exit alone cannot clear a failed
 Linux result. Read `tags.json` and the reference discrepancies together.
 
+The [uncached reconnect case](../methodology.md#uncached-commit-after-reconnect)
+records eleven exchanges per peer in `uncached.json`. Twelve controls
+check the request, original and retry errors, reconnect, slot advancement,
+and backing data. Require the second result at COMMIT itself.
+
 The [mounted reader](mounted.py) compares all 15 controller steps with
 the ordered results from each Linux guest on both servers under both
 cache profiles. It checks probe and kernel identities, mount options and

@@ -253,6 +253,21 @@ fn live_ext4_commit_tags() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_commit_uncached() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
+        wire::commit_uncached::check(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            log,
+            || link(server).map_err(|e| e.to_string()),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_commit_budget() -> Result<()> {
     with_pair(|base, name, exe, peer, nonce, hash| {
         let dir = base.join(name);
