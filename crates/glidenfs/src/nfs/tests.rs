@@ -566,7 +566,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     assert_eq!(input.word()?, 53);
     let mut seq = Sequence::read(&mut input)?;
     // The later retries come from the test principal, the caller of record.
-    seq.caller = session::Caller::new(Some(Arc::new(session::test_principal())), None);
+    seq.caller = session::Caller::new(Some(std::sync::Arc::new(session::test_principal())), None);
     let session = f.export.sessions.find(seq.id)?;
     // Pause the actual slot reservation before executing its suffix.
     let mut out = Output(vec![0; 48]);
