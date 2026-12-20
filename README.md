@@ -29,7 +29,19 @@ MIT Kerberos development headers, pkg-config and libclang. The default
 mise run check
 ```
 
-Mise runs the Cargo commands in [mise.toml](mise.toml) directly. Rustup reads the toolchain pin from `rust-toolchain.toml`. The workspace has its own lockfile and builds independently with `cargo build --locked`.
+Rustup reads the pin in `rust-toolchain.toml`. To reuse Rust compilations
+across worktrees, install [Mr Boxington](https://mr-boxington.jdx.dev/setup)
+and run `mbx setup` once. Mise picks up its Cargo shim. Use
+`mise exec -- cargo build --locked` or an activated Mise shell.
+Without the shim the same commands use ordinary Cargo.
+
+In a fresh worktree `target` links to an mbx-managed directory. The
+compiler cache is shared. Final binaries stay separate for each checkout.
+Explicit `CARGO_TARGET_DIR` values take precedence. An existing
+`target/duvet` directory disables automatic adoption so private results
+stay in place. Use a checkout with a real `target` directory for retained
+evidence. A managed link leads to disposable cache storage. The build
+recorder disables mbx and uses fresh Cargo targets.
 
 The check enables Kerberos on the server and verifier. Avoid
 `--all-features` for workspace builds because it activates a

@@ -321,7 +321,8 @@ def collect(root, out, run, src, data):
     for key in ("CARGO_HOME", "CARGO_NET_OFFLINE", "CARGO_BUILD_JOBS", "RUSTUP_HOME"):
         if key in os.environ:
             env[key] = os.environ[key]
-    env.update(RUSTUP_TOOLCHAIN="1.92.0", CARGO_TARGET_DIR=str(src / "target"),
+    # A recording must compile in the fresh scratch tree even with the mbx shim on PATH.
+    env.update(MBX_DISABLE="1", RUSTUP_TOOLCHAIN="1.92.0", CARGO_TARGET_DIR=str(src / "target"),
                CARGO_TERM_COLOR="never", RUSTFLAGS="-Dwarnings", RUSTDOCFLAGS="-Dwarnings",
                PYTHONNOUSERSITE="1")
     # Let the pinned registry step compile its modules before the captured trials.

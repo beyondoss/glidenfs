@@ -1,6 +1,12 @@
 [tools]
 rust = { version = "1.92.0", components = "rustfmt,clippy" }
 
+[env]
+# Use the optional Cargo shim installed by mbx setup, including on older Mise.
+_.path = ["{{ get_env(name='XDG_DATA_HOME', default=env.HOME ~ '/.local/share') }}/mbx/bin"]
+# Never let automatic adoption put an existing evidence store under cache GC.
+MBX_TARGET_VIEWS = "{% set d = config_root ~ '/target/duvet' %}{% if d is dir %}0{% else %}{{ get_env(name='MBX_TARGET_VIEWS', default='1') }}{% endif %}"
+
 [tasks.check]
 description = "Check formatting, lints, tests, docs and the release build"
 run = """
@@ -41,13 +47,13 @@ cargo test --locked -p glidenfs --test properties
 description = "Calibrate the verifier with Linux nfsd only"
 run = '''
 set -eu
-cargo build --locked --target-dir target -p glidenfs-verify
-v=target/debug/glidenfs-verify
+cargo build --locked -p glidenfs-verify
+v="${CARGO_TARGET_DIR:-target}/debug/glidenfs-verify"
 "$v" suite replay
 "$v" conformance
 "$v" control
 "$v" mounted
-PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --extended "${PYNFS:-target/pynfs-src}"
+PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --verifier "$v" --extended "${PYNFS:-target/pynfs-src}"
 echo 'CONTROL ONLY. No candidate tested.'
 '''
 
@@ -57,8 +63,9 @@ run = '''
 set -eu
 : "${CANDIDATE:?Set CANDIDATE to a trusted fixture executable. For Linux only use verify:control.}"
 test -f "$CANDIDATE" && test -x "$CANDIDATE" || exit 2
-cargo build --locked --target-dir target -p glidenfs-verify
-v=target/debug/glidenfs-verify
+cargo build --locked -p glidenfs-verify
+v="${CARGO_TARGET_DIR:-target}/debug/glidenfs-verify"
+mkdir -p target
 snapshot=$(mktemp -d "$PWD/target/candidate.XXXXXXXX")
 trap 'rm -f "$snapshot/server" && rmdir "$snapshot"' EXIT
 install -m 500 -- "$CANDIDATE" "$snapshot/server"
@@ -70,7 +77,7 @@ echo "$sum"
 "$v" check "$snapshot/server"
 "$v" isolate "$snapshot/server"
 "$v" mounted "$snapshot/server"
-PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --extended "${PYNFS:-target/pynfs-src}" "$snapshot/server"
+PATH="$PWD/target/pynfs-env/bin:$PATH" bash verify/pynfs.sh --verifier "$v" --extended "${PYNFS:-target/pynfs-src}" "$snapshot/server"
 echo "$sum" | sha256sum -c -
 echo 'PASS for the tested NFSv4.1 profiles only. See individual results for differences.'
 '''

@@ -12,8 +12,8 @@ if [[ ${1:-} == --verifier ]]; then
     [[ -f $verify && -x $verify ]] || { echo "Expected a verifier executable" >&2; exit 2; }
     shift 2
 else
-    verify=$root/target/debug/glidenfs-verify
-    (cd "$root" && cargo build --locked -p glidenfs-verify --target-dir "$root/target")
+    verify=$(cd "$root" && cargo build --locked -p glidenfs-verify >&2 &&
+        realpath -e "${CARGO_TARGET_DIR:-target}/debug/glidenfs-verify")
 fi
 hash=$(sha256sum < "$verify")
 echo "pynfs verifier ${hash%% *}"
@@ -180,6 +180,7 @@ else
     cases=$("$verify" suite "$selection" "${case_arg[@]}")
     read -r -a tests <<<"$cases"
 fi
+mkdir -p "$root/target"
 run=$(mktemp -d "$root/target/pynfs.XXXXXXXX")
 echo "Private run directory $run"
 cd "$run"
