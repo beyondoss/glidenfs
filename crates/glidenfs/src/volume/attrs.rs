@@ -34,7 +34,9 @@ pub(super) struct Checkpoint {
     change: u64,
     cookie: u64,
     position: u64,
+    // The first omitted name, and the last returned one (entry cookie - 1).
     next: Box<[u8]>,
+    last: Box<[u8]>,
 }
 
 impl Checkpoint {
@@ -49,40 +51,69 @@ impl Checkpoint {
     }
 }
 
+// RFC 8881 §18.23.3 "SHOULD NOT" invalidate a cookie when the directory is
+// modified. A continuation whose verifier is stale is still exact when it is
+// the cookie this server last issued: that cookie ends at `last`, so
+// re-finding `last` in the current listing and renumbering after it returns
+// every entry that follows it once. A vanished `last` is NFS4ERR_NOT_SAME.
+pub(super) fn rebase(saved: &Option<Box<Checkpoint>>, cookie: u64) -> Option<&[u8]> {
+    saved
+        .as_deref()
+        .filter(|point| point.cookie == cookie)
+        .map(|point| point.last.as_ref())
+}
+
 fn enumerate(
     parent: &Node,
     saved: &mut Option<Box<Checkpoint>>,
     change: u64,
-    cookie: u64,
+    mut cookie: u64,
+    anchor: Option<&[u8]>,
     mut visit: impl FnMut(u64, &[u8]) -> Result<bool>,
 ) -> Result<bool> {
-    let (entries, pending, mut ordinal, mut position) = if let Some(point) = saved.take()
+    let resumed;
+    let (entries, pending, mut ordinal, mut position, mut prev) = if let Some(point) = saved.take()
         && point.change == change
         && point.cookie == cookie
         && let Some((dir, next)) = point.resume(parent)
     {
-        (dir, Some(Ok(next)), cookie, point.position)
+        resumed = true;
+        (dir, Some(Ok(next)), cookie, point.position, point.last.to_vec())
     } else {
-        (fs::Dir::new(parent.directory()?)?, None, 2, 0)
+        resumed = false;
+        (fs::Dir::new(parent.directory()?)?, None, 2, 0, Vec::new())
     };
+    // Anchored: skip every entry up to and including the last returned name.
+    let mut found = resumed || anchor.is_none();
     for entry in pending.into_iter().chain(entries) {
         let entry = entry?;
         let name = entry.file_name().to_bytes();
         if !matches!(name, b"." | b"..") {
-            if ordinal >= cookie && !visit(ordinal + 1, name)? {
+            let at_anchor = !found && anchor == Some(name);
+            if at_anchor {
+                found = true;
+                cookie = ordinal + 1;
+            }
+            if found && !at_anchor && ordinal >= cookie && !visit(ordinal + 1, name)? {
                 if position > 0 {
                     *saved = Some(Box::new(Checkpoint {
                         change,
                         cookie: ordinal,
                         position,
                         next: name.into(),
+                        last: prev.into(),
                     }));
                 }
                 return Ok(false);
             }
             ordinal += 1;
+            prev.clear();
+            prev.extend_from_slice(name);
         }
         position = u64::try_from(entry.offset()).unwrap_or_default();
+    }
+    if !found {
+        return Err(Status(10027));
     }
     if cookie > ordinal {
         return Err(Status(10003));
@@ -352,9 +383,19 @@ impl Files<'_> {
         if matches!(cookie, 1 | 2) || (cookie == 0 && verifier != 0) {
             return Err(Status(10003));
         }
-        if cookie != 0 && verifier != change {
-            return Err(Status(10027));
-        }
+        // A stale verifier is not fatal when this cookie is the one this
+        // server last issued for the directory (see `rebase`).
+        let anchor = if cookie != 0 && verifier != change {
+            Some(
+                guard
+                    .as_deref()
+                    .and_then(|saved| rebase(saved, cookie))
+                    .ok_or(Status(10027))?
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
         out.quad(change);
         let mut used = 0;
         let mut visit = |index, name: &[u8]| -> Result<bool> {
@@ -400,7 +441,7 @@ impl Files<'_> {
             Ok(true)
         };
         let eof = match (dir, guard.as_deref_mut()) {
-            (Some(parent), Some(saved)) => enumerate(parent, saved, change, cookie, visit)?,
+            (Some(parent), Some(saved)) => enumerate(parent, saved, change, cookie, anchor.as_deref(), visit)?,
             (None, None) if cookie == 0 => visit(3, b"v000")?,
             (None, None) if cookie == 3 => true,
             _ => return Err(Status(10003)),
@@ -778,7 +819,7 @@ fn readdir_checks_the_name_at_a_saved_offset_before_using_it() -> Result<()> {
         let mut point = None;
         let change = root.change()?;
         let mut names = Vec::new();
-        assert!(enumerate(root, &mut point, change, 0, |cookie, name| {
+        assert!(enumerate(root, &mut point, change, 0, None, |cookie, name| {
             names.push((cookie, name.to_vec()));
             Ok(true)
         })?);
@@ -793,6 +834,7 @@ fn readdir_checks_the_name_at_a_saved_offset_before_using_it() -> Result<()> {
                 cookie: *cookie,
                 position,
                 next: second.clone().into(),
+                last: Box::default(),
             }));
             let mut actual = Vec::new();
             assert!(enumerate(
@@ -800,6 +842,7 @@ fn readdir_checks_the_name_at_a_saved_offset_before_using_it() -> Result<()> {
                 &mut point,
                 change,
                 *cookie,
+                None,
                 |cookie, name| {
                     actual.push((cookie, name.to_vec()));
                     Ok(true)

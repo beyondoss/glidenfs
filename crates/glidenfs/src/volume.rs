@@ -1513,4 +1513,79 @@ mod tests {
         assert!(out.windows(raw.len()).any(|w| w == raw));
         Ok(())
     }
+
+    type Page = (u64, Vec<(u64, Vec<u8>)>, bool);
+    // One READDIR page: (verifier, [(cookie, name)], eof).
+    fn page(ops: &mut Files<'_>, cookie: u64, verifier: u64) -> Result<Page> {
+        let mut args = Output::default();
+        args.quad(cookie);
+        args.quad(verifier);
+        args.words(&[4096, 160]);
+        attrs::bitmap(&mut args, 0)?;
+        let out = op(ops, 26, &args.0)?;
+        let mut x = Input(&out);
+        let verifier = x.quad()?;
+        let mut entries = Vec::new();
+        while x.word()? == 1 {
+            let cookie = x.quad()?;
+            let name = x.opaque(255)?.to_vec();
+            x.take(8)?; // empty attribute bitmap and value
+            entries.push((cookie, name));
+        }
+        Ok((verifier, entries, x.word()? == 1))
+    }
+
+    // RFC 8881 §18.23.3: the cookie SHOULD NOT change when the directory is
+    // modified. Continuing with the last issued cookie after an unrelated
+    // mutation (here: removing an entry already returned) must return every
+    // remaining entry exactly once, not NFS4ERR_NOT_SAME.
+    #[test]
+    fn readdir_continuation_survives_an_unrelated_mutation() -> Result<()> {
+        let e = Escape::new()?;
+        let names: Vec<Vec<u8>> = (0..40).map(|i| format!("entry-{i:03}").into_bytes()).collect();
+        for n in &names {
+            std::fs::write(e.export.join(std::str::from_utf8(n).map_err(|_| BAD_XDR)?), b"")?;
+        }
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Real(volume.root.clone()));
+        let (mut cookie, mut verifier) = (0, 0);
+        let mut seen = Vec::new();
+        for pages in 0.. {
+            assert!(pages < 100, "listing does not terminate");
+            ops.set(Handle::Real(volume.root.clone()));
+            let (next, entries, eof) = page(&mut ops, cookie, verifier)?;
+            verifier = next;
+            seen.extend(entries.iter().map(|(_, n)| n.clone()));
+            if eof {
+                break;
+            }
+            cookie = entries.last().ok_or(BAD_XDR)?.0;
+            // Unrelated to the continuation: an entry the client already holds.
+            let first = &entries.first().ok_or(BAD_XDR)?.1;
+            op(&mut ops, 28, &name(first)?)?;
+        }
+        seen.sort();
+        assert_eq!(seen, names);
+        Ok(())
+    }
+
+    #[test]
+    fn readdir_continuation_after_its_anchor_vanishes_is_not_same() -> Result<()> {
+        let e = Escape::new()?;
+        for i in 0..40 {
+            std::fs::write(e.export.join(format!("entry-{i:03}")), b"")?;
+        }
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Real(volume.root.clone()));
+        let (verifier, entries, eof) = page(&mut ops, 0, 0)?;
+        assert!(!eof);
+        let (cookie, last) = entries.last().ok_or(BAD_XDR)?.clone();
+        op(&mut ops, 28, &name(&last)?)?;
+        assert_eq!(page(&mut ops, cookie, verifier).err(), Some(Status(10027)));
+        // A cookie the server never issued stays NOT_SAME once the verifier is stale.
+        assert_eq!(page(&mut ops, cookie + 1, verifier).err(), Some(Status(10027)));
+        Ok(())
+    }
 }
