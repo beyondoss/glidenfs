@@ -9,16 +9,15 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [26f4791 recording](results.md#commit-storage-and-compound-results-at-26f4791)
-passed all twelve cuts and received an independent pass for CURRENT_FH
-only. Changes to verifier identity, Mr Boxington and
-[reply sizing](methodology.md#commit-reply-limits) require a fresh
-[recording](duvet/README.md#recording-a-build) with storage enabled and
-a new review. Next, run `GLIDENFS_RANGE_CUTS=1 mise run verify:evidence`
-with the documented fixture tools. Recheck the new `budget.json` against
-the [focused comparison](results.md#paired-commit-reply-limits) and
-independently review where each compound stopped. Keep the same-socket
-replay results separate from reconnect and session loss.
+**Resume here.** The [c997555 recording](results.md#commit-recording-at-c997555)
+reproduced the storage and reply-size comparisons. The independent
+review of the 12 stopping-point differences is specific to that build.
+CURRENT_FH still needs a fresh review. Next, compare all 12 partial
+lengths of COMMIT4args, then an exact argument before GETFH. Exercise
+the negotiated request size and operation count limits. Check both the
+previous cached reply and the corrected sequence after a SEQUENCE error.
+Keep RPC rejection separate from BADXDR and SEQUENCE errors separate
+from COMMIT results. Bind the paired results to the fresh build.
 Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.

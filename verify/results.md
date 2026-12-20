@@ -6,6 +6,35 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT recording at c997555
+
+**Collected, pilot open.** Reproduce with the [recording instructions](duvet/README.md#recording-a-build)
+and `GLIDENFS_RANGE_CUTS=1`. Private run `evidence-3f1aeqbz` used
+Linux 6.12.74+deb13+1-amd64 and these identities.
+
+| Input or result | SHA-256 |
+| --- | --- |
+| Source | `c666b78d37ed5c8cd407db57ca34a5d57d30126410e05755b201a5ef51e71efa` |
+| Release server | `30f937783ee24e17ac877db0945925c302cc7b2748ed23957fe4fa5e5ca4d995` |
+| Release verifier | `a1ecb5d977bb6dafc54852560a03f1c8394a1625798a886a9cafd2946b9e65d2` |
+| Results | `8e3a3d373fa195b3c91ae1a2ddbbca53c58188d8fba03f7ab411ac505475fb53` |
+
+The worklist attached 292 passes, 21 ignored and one failure. Verus
+verified 32 functions. Stateright checked 174 terminal batch histories.
+Both peers passed all six [storage cuts](linux/persistent.md#commit-range-recovery)
+each. Both Linux client cache policies completed all 15 mounted steps.
+The delayed writeback failure persisted. Linux returned success with
+the original verifier after observed loss.
+
+An independent review of the [reply comparison](#paired-commit-reply-limits)
+confirmed 119 RPC pairs per peer. All 24 final statuses agreed. The same
+12 stopping points differed. The raw trace accounted for 29 Linux and
+37 GlideNFS syncs, including the warmup and 24 controls per server.
+None of the 18 duplicates per peer added a sync. A repeated error with
+unchanged data alone cannot distinguish replay from recomputation.
+This review does not cover CURRENT_FH. The earlier decision for
+26f4791 cannot transfer to this build.
+
 ## Paired COMMIT reply limits
 
 **Focused comparison, pilot open.** Reproduce with the [paired case](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries).
