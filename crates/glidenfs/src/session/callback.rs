@@ -128,7 +128,7 @@ impl Offer {
                     // and RFC 2203 §5.3.1 spends 16 on version, procedure,
                     // sequence and service plus 4 on the handle length. A
                     // longer handle could never name a context in a call.
-                    let from_server = x.opaque(MAX_HANDLE).map_err(|_| INVAL)?.into();
+                    let from_server = x.opaque(MAX_HANDLE)?.into();
                     // The back handle is sent in a credential: same limit,
                     // held lower here to leave room.
                     let from_client = x.opaque(256).map_err(|_| INVAL)?.into();
@@ -551,9 +551,9 @@ mod handle_tests {
         let fits = offer_with(MAX_HANDLE)?;
         assert!(Offer::read(&mut Input(&fits.0)).is_ok());
         let too_long = offer_with(MAX_HANDLE + 1)?;
-        assert!(matches!(Offer::read(&mut Input(&too_long.0)), Err(INVAL)));
+        assert!(matches!(Offer::read(&mut Input(&too_long.0)), Err(BAD_XDR)));
         let huge = offer_with(1 << 20)?;
-        assert!(matches!(Offer::read(&mut Input(&huge.0)), Err(INVAL)));
+        assert!(matches!(Offer::read(&mut Input(&huge.0)), Err(BAD_XDR)));
         Ok(())
     }
 }
