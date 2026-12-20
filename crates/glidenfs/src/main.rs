@@ -4,8 +4,7 @@ use std::{io::Write, process::ExitCode};
 fn main() -> ExitCode {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // RLIMIT_FSIZE must fail the write with EFBIG, not kill every export.
-    let ignored = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGXFSZ, ignored) {
+    if let Err(e) = glidenfs::ignore_file_size_signal() {
         let _ = writeln!(std::io::stderr(), "register signal: {e}");
         return ExitCode::FAILURE;
     }

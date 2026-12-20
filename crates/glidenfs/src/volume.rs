@@ -32,6 +32,8 @@ mod epoch;
 mod grace;
 mod snapshot;
 use creation::Creation;
+#[cfg(test)]
+mod gaps;
 mod locks;
 mod namespace;
 mod recovery;
@@ -735,8 +737,13 @@ impl Files<'_> {
             if !matches!(create, Creation::Existing) {
                 return Err(INVAL);
             }
-            if x.word()? != 0 {
-                return Err(Status(10034));
+            // open_delegation_type4 is an XDR enum (RFC 4506 4.3): NONE, READ,
+            // WRITE, NONE_EXT. No delegation is ever granted, so claiming one
+            // is a reclaim that could not have existed (RFC 8881 15.1.9.4).
+            match x.word()? {
+                0 => {}
+                1..=3 => return Err(Status(10034)),
+                _ => return Err(BAD_XDR),
             }
         }
         let parent = self.node()?;
@@ -813,7 +820,9 @@ impl Files<'_> {
                 deny: other.deny,
             };
             if !shares.add(held, same) {
-                return Err(Status(10015));
+                // A reclaim that collides with another reclaimed share is
+                // RECLAIM_CONFLICT (RFC 8881 15.1.9.5), as for LOCK.
+                return Err(Status(if claim == 1 { 10035 } else { 10015 }));
             }
             if other.access == access {
                 requested_fd = Some(&other.fd);
@@ -997,7 +1006,13 @@ impl Files<'_> {
         out.words(&[0, 0]);
         let start = out.0.len();
         out.0.resize(start + count, 0);
-        let n = fd.read_at(out.0.get_mut(start..).ok_or(BAD_XDR)?, offset)?;
+        // An offset above i64::MAX is past any file: pread would reject it
+        // as negative. RFC 8881 18.22.3 answers OK, no data, eof TRUE.
+        let n = if i64::try_from(offset).is_ok() {
+            fd.read_at(out.0.get_mut(start..).ok_or(BAD_XDR)?, offset)?
+        } else {
+            0
+        };
         out.0.resize(start + n.next_multiple_of(4), 0);
         let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
         out.patch(pos, u32::from(eof))?;

@@ -927,4 +927,6 @@ mod tests {
 }
 
 #[cfg(test)]
+mod gaps;
+#[cfg(test)]
 mod lifecycle;

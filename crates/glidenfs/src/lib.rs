@@ -21,3 +21,10 @@ mod nfs;
 mod session;
 
 mod volume;
+
+/// Make a write that crosses RLIMIT_FSIZE fail with EFBIG. The default
+/// action for SIGXFSZ would end the process and with it every export.
+pub fn ignore_file_size_signal() -> std::io::Result<()> {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGXFSZ, flag).map(drop)
+}

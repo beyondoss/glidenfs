@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{fs, path::PathBuf};
 
+mod gaps;
+
 impl Budget {
     pub(crate) fn for_test(room: usize, following: u32, overflow: u32) -> Self {
         Self::new(room, following, overflow)
@@ -915,7 +917,10 @@ fn binding_preserves_the_direction_of_each_association() -> Result<()> {
     let mut link = Bindings::default();
     // RFC 8881 §15.1.1.1: a value outside channel_dir_from_client4 is BADXDR.
     for dir in [0, 4, 5, 6, 8, u32::MAX] {
-        assert_eq!(status(&f, &mut link, &standalone(41, &id, &[dir, 0]))?, 10036);
+        assert_eq!(
+            status(&f, &mut link, &standalone(41, &id, &[dir, 0]))?,
+            10036
+        );
     }
     assert_eq!(status(&f, &mut link, &standalone(44, &id, &[]))?, 10055);
     for dir in [1, 3, 1] {
@@ -1213,7 +1218,10 @@ fn bind_grants_the_requested_channel_and_stays_off_rdma() -> Result<()> {
         assert_eq!((x.word()?, x.word()?, x.word()?), (1, 41, 0));
         assert_eq!(x.fixed::<16>()?, id);
         let granted = x.word()?;
-        assert!(allowed.contains(&granted), "asked {asked}, granted {granted}");
+        assert!(
+            allowed.contains(&granted),
+            "asked {asked}, granted {granted}"
+        );
         assert_eq!(x.word()?, 0);
     }
     Ok(())
