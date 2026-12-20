@@ -23,10 +23,10 @@ decodes 64 consecutive attachments. Default (ephemeral) mode draws 64 random
 bits per instance, so uniqueness there is probabilistic (n^2/2^65), not
 proved. Do not close the row for ephemeral exports. Recommendation to the
 lead: close it for recovery mode and record ephemeral mode as the stated
-limit. The recorder needs a `verified["unique"]` decision in
-[evidence.py](duvet/evidence.py) naming `later_instance_has_a_new_verifier`
-and the new test (both are now in `EPOCH_PROOFS` and `EPOCH_TESTS`) plus
-the three-start restart.json decode.
+limit. **Decided (lead, accepted):** close it. `unique_decision` in
+[evidence.py](duvet/evidence.py) requires `later_instance_has_a_new_verifier`
+and the caller test on the same build plus three distinct starts in
+restart.json, and the worklist row prints the stated limit.
 
 *Loss without restart (1124102, 1268772).* Option (b). The only
 events that can lose uncommitted data without a restart are a failed
@@ -50,8 +50,10 @@ need an in-place recovery path the export does not have. Keep that absence
 separate. Regression `fenced_export_returns_no_verifier_from_any_write_or_commit`
 (three stability levels, dirty and clean inode, COMMIT) passes on current code
 and goes red if any such path appends the verifier. The row stays open
-until the lead accepts the reading; the recording evidence is the existing
-IO-after-loss trials.
+open only until the recorder runs. **Decided (lead, accepted):** fail-closed
+(b). `loss_decision` requires the fenced-export regression and the recorded
+writeback-failure trial (GlideNFS IO on four fresh calls, same server digest)
+on one build.
 
 *Delayed error (1124853).* Linux nfsd FAILED in the other-descriptor trial
 because a second descriptor consumed the one-shot writeback error, then COMMIT
@@ -60,17 +62,19 @@ returned success with the original verifier after the data was lost. §18.3.3
 uncommitted data") and §18.32.3 ("will not destroy any data without changing
 the value of writeverf") make that a Linux deviation: the RFC decides, not
 the reference. Classify it "reference deviates; RFC decides". GlideNFS's
-check is unchanged (IO on every call). Tooling gap: evidence.py has no
-resolved-deviation state. [`writeback_checks`](duvet/evidence.py) accepts
+check is unchanged (IO on every call). **Decided (lead):** evidence.py now has
+the resolved state (below). [`writeback_checks`](duvet/evidence.py) accepts
 a Linux `FAILED` only with four `SameVerifier` outcomes, but
 [`WRITEBACK_FAILURE`](duvet/evidence.py) is rendered under "Reference
 discrepancies" as an open FAILED, and
 [`commit_pilot.observations`](duvet/commit_pilot.py) writes `FAILED` into the
-delayed row. It needs (1) a `deviations` table keyed by test name with the
+delayed row. It needed (1) a `deviations` table keyed by test name with the
 RFC byte and section, checked against the recorded outcome, (2) the pilot
 row to render "Reference deviates; RFC decides" only when that entry
 matches exactly, and (3) the recorder exit to treat a matched deviation as
-not-partial. Not changed here, so the gate is not weakened.
+not-partial. Implemented as `commit_pilot.DEVIATIONS` and
+`resolved_deviation`, with controls in `test_deviation.py`; it never turns a
+GlideNFS failure into a pass.
 
 *Cascading failures (26898).* One cut covers one loss point. Recording spec:
 for each acknowledged-operation cut in `FileSync`, `Commit`, `RangeCommit`,
@@ -84,9 +88,7 @@ recover once uninterrupted and require the existing checks (superblock, e2fsck
 persistent GlideFS path with the dedicated cache disk and pre-drained and
 default profiles, one volume per schedule, GlideNFS and Linux. Hardware
 failures outside the medium are covered by the cache-disk write loss trial.
-Missing today: the recorder does not execute the plan (the planner is test
-only), the kill-during-replay hooks in the storage fixture, and the
-epoch-staging kill (needs a fault point between temp write and rename).
+Hooks now exist (below). Still missing: the AWS runner executing the plan.
 
 **Resume here.** The [773abf7 recording](results.md#partial-commit-recording-at-773abf7)
 verified 32 of 39 server behaviors and reproduced an identical worklist
@@ -815,6 +817,49 @@ changes. The test checks which batch was used. The disk cuts check
 the recovered bytes with the GlideFS cache disk retained.
 
 ### COMMIT obligations
+
+**Lead decisions, lane `commit-close-2`.**
+
+1. *Unique verifier, accepted.* Recovery mode is proved without bound
+   (`later_instance_has_a_new_verifier`, epoch counter reserved once per
+   attachment, durable before the first request). Random mode draws 64 bits,
+   so the row closes with the stated limit: collision probability about
+   n^2/2^65 over n instances, the same approach as a boot-time verifier. We
+   accept it because RFC 8881 §18.32.3 asks for uniqueness between instances
+   and no finite-state server without a persistent counter can prove it.
+   Evidence decision: `verified["unique"]` needs the lemma and
+   `every_attachment_reserves_a_distinct_decodable_verifier` on one build and
+   prints the limit.
+2. *Loss without restart, accepted as fail-closed.* After a failed barrier or
+   a consumed writeback error the export returns IO to every later WRITE and
+   COMMIT, so no COMMIT succeeds with the old verifier and the client learns
+   of the loss. RFC 8881 §18.3.3 requires the verifier to vary at an event
+   that may lose data so the client can detect the loss; the old value is
+   never confirmed again, which gives the client the same information. The
+   absence of an in-place recovery path stays a separate item. Evidence
+   decision: `verified["loss"]` needs `fenced_export_returns_no_verifier_from_any_write_or_commit`
+   and the recorded candidate writeback trial on one build.
+3. *Reference deviation, resolved state.* Linux returned the original verifier
+   after the other descriptor consumed the error. The row reads "Reference
+   deviates; RFC decides" only when (a) the GlideNFS trial passes with IO on
+   all four calls, (b) the Linux capture and its four `SameVerifier` outcomes
+   are in the same run, and (c) the table cites §18.3.3 and §18.32.3. Any
+   missing condition leaves the open FAILED text. We accept this because the
+   RFC, not the reference, defines conformance, and the controls keep a
+   GlideNFS failure open.
+4. *Cascading power loss, hooks.* [`fault.rs`](../crates/glidenfs/src/volume/durable/fault.rs)
+   has two points, `attach` (the backing store replays its log) and
+   `epoch-staged` (between staging and publishing the next epoch).
+   They compile to an empty function without the `fixture` cargo feature.
+   With it, `GLIDENFS_FAULT=<point>=kill|stall:<ready-file>|error` selects the
+   action. Runner spec per schedule in `cascades(cuts, 2)`: start the server
+   with `fixture` and the stage's plan; for `DaemonReplay` kill the
+   GlideFS daemon while the server stalls at `attach` (wait for the ready
+   file); for `EpochReservation` use `epoch-staged=stall`, wait for the ready
+   file and SIGKILL the server; for `JournalReplay` kill the guest while it
+   mounts. Restart without the plan after the last kill, recover once, and run
+   the existing checks. Unit tests: `a_kill_between_staging_and_publication_never_repeats_a_verifier`
+   and the plan parser test.
 
 [§18.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3)
 yielded no native keyword rows. Duvet now tracks all 14 source blocks.

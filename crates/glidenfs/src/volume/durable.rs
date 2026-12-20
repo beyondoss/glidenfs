@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+pub(super) mod fault;
+
 pub(super) struct Directory(File);
 
 fn private(file: &File) -> io::Result<()> {
@@ -27,6 +29,8 @@ fn private(file: &File) -> io::Result<()> {
 
 impl Directory {
     pub(super) fn open(root: &Path) -> io::Result<Self> {
+        // Test seam: a power loss while the backing store replays its log.
+        fault::hit(fault::Point::Attach)?;
         let dir = File::from(fs::openat2(
             fs::CWD,
             root,
@@ -54,6 +58,14 @@ impl Directory {
     }
 
     pub(super) fn replace(&self, name: &str, temp: &str, bytes: &[u8]) -> io::Result<()> {
+        self.stage(name, temp, bytes)?;
+        fault::staged(temp)?;
+        self.publish(name, temp)
+    }
+
+    /// Write and sync the new contents under `temp`. Nothing is visible
+    /// under `name` until [`Self::publish`].
+    pub(super) fn stage(&self, name: &str, temp: &str, bytes: &[u8]) -> io::Result<()> {
         self.existing(name, OFlags::PATH)?;
         if self.existing(temp, OFlags::PATH)?.is_some() {
             // A previous process stopped before publishing the new file.
@@ -70,7 +82,11 @@ impl Directory {
         fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         private(&file)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        file.sync_all()
+    }
+
+    /// Atomically replace `name` with the staged `temp`, then sync the directory.
+    pub(super) fn publish(&self, name: &str, temp: &str) -> io::Result<()> {
         fs::renameat(&self.0, temp, &self.0, name)?;
         self.0.sync_all()
     }

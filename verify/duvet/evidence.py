@@ -74,6 +74,14 @@ OVERLAP = "live_overlapping_writeback"
 CACHE_WRITEBACK = "live_cache_writeback"
 FENCE_MODEL = "glidenfs volume::writeback::tests::stateright::delayed_sync_failure_fences_overlapping_writes_and_commits"
 WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
+UNIQUE_LEMMA = "commit::later_instance_has_a_new_verifier"
+UNIQUE_TEST = "glidenfs volume::epoch::tests::every_attachment_reserves_a_distinct_decodable_verifier"
+FENCED_TEST = "glidenfs volume::writeback::tests::fenced_export_returns_no_verifier_from_any_write_or_commit"
+UNIQUE_LIMIT = ("Ephemeral exports draw 64 random bits per attachment. Collision probability is "
+                "about n^2/2^65 over n attachments, the stated limit, as with a boot-time verifier.")
+WRITEBACK_RESOLVED = ("FAILED · Four COMMITs and their retries returned success with the original "
+                      "verifier after observed writeback loss in both CLOSE variants. "
+                      + commit_pilot.DEVIATION + " (RFC 8881 §18.3.3, §18.32.3).")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
                      "verifier after observed writeback loss in both CLOSE variants.")
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
@@ -461,6 +469,12 @@ def writeback_checks(run, data, decoded):
     require(len(paths) == 2, "reused writeback directory")
 
 
+def writeback_reference(decoded, name):
+    """The open FAILED line, or the resolved line when the RFC decides against the reference."""
+    resolved = name == WRITEBACK["linux"] and commit_pilot.resolved_deviation(decoded)
+    return [WRITEBACK_RESOLVED if resolved else WRITEBACK_FAILURE]
+
+
 def active_cases(live):
     require(live == {LIVE + name for name in LIVE_CASES}, "unexpected live test roster")
     return sorted(live - {TAG_CASE})
@@ -670,7 +684,7 @@ def collect(root, out, run, src, data):
         verdict = decoded["verdicts"][peer]
         tests[WRITEBACK_SUITE + " fixture::writeback::" + name] = verdict
         if verdict == "FAILED":
-            references[name] = [WRITEBACK_FAILURE]
+            references[name] = writeback_reference(decoded, name)
     # Recovery needs the checkout's ext4 target, even with a tmpfs build.
     execute("restart.log", sys.executable, "-B", src / "verify/restart.py", server,
             "--unstable", "--record-unstable", run, cwd=root)
@@ -1108,7 +1122,7 @@ def writeback_summary(root, run, data):
         verdict = result["verdicts"][peer]
         require(name in files and name + ".stderr" in files
                 and tests[WRITEBACK_SUITE + " fixture::writeback::" + name] == verdict
-                and data["references"].get(name, []) == ([WRITEBACK_FAILURE] if verdict == "FAILED" else []),
+                and data["references"].get(name, []) == (writeback_reference(result, name) if verdict == "FAILED" else []),
                 "changed writeback verdict")
     return (f"[Delayed writeback]({run.name}/writeback.json) · GlideNFS PASS, "
             f"Linux **{result['verdicts']['linux']}**. Four guests, file held open and closed, "
@@ -1449,6 +1463,41 @@ def restart_decisions(report, run, data, passed, reclaim):
             f"[Caller and model tests]({run}/tests.xml) cover interruption and exhaustion. "
             "Requires exclusive ownership and no rollback after sync. Ephemeral mode, migration "
             "and losses without restart remain separate."}
+
+
+def unique_decision(report, run, data, passed):
+    """Uniqueness across instances: proved for recovery mode, stated limit for ephemeral mode."""
+    verifiers = data["restart"].get("verifiers", [])
+    require(1270984 in data["commit_offsets"]
+            and UNIQUE_LEMMA in data["verus"]["functions"]
+            and passed.get(UNIQUE_TEST) == "PASS"
+            and len(verifiers) >= 3 and len(set(verifiers)) == len(verifiers),
+            "incomplete COMMIT verifier uniqueness evidence")
+    return (f"[Verus]({run}/proof.json) proves `later_instance_has_a_new_verifier` with no bound for "
+            f"recovery exports, which reserve one epoch per attachment. [Caller test]({run}/tests.xml) "
+            f"decodes 64 consecutive attachments and [three starts]({run}/restart.json) differ. "
+            + UNIQUE_LIMIT)
+
+
+def loss_decision(report, run, data, passed):
+    """Loss without restart is fail-closed: the export returns IO, never a verifier that hides it."""
+    result = data.get("writeback", {})
+    candidate = [o for close in ("false", "true")
+                 for o in result.get("trials", {}).get("candidate-close-" + close, {}).get("outcomes", [])]
+    require(all(n in data["commit_offsets"] for n in EPOCH_SOURCES)
+            and passed.get(FENCED_TEST) == "PASS"
+            and data["tests"].get(WRITEBACK_SUITE + " fixture::writeback::" + WRITEBACK["candidate"]) == "PASS"
+            and result.get("verdicts", {}).get("candidate") == "PASS" and candidate == ["Error(5)"] * 4
+            and {"fenced WRITE", "COMMIT status"} <= set(result.get("controls", []))
+            and result.get("server") == data["files"].get("server"),
+            "incomplete COMMIT loss evidence")
+    return (f"After any event that may lose uncommitted data without a restart the export is fenced and "
+            f"returns IO to every later WRITE and COMMIT, so no COMMIT succeeds with the old verifier and "
+            f"the client keeps its buffers. [Regression]({run}/tests.xml) covers three stability levels and "
+            f"[the writeback trial]({run}/writeback.json) recorded IO on four fresh calls on this build. "
+            "RFC 8881 §18.3.3 asks for a verifier change so the client detects loss. Refusing every "
+            "verifier-bearing reply meets that purpose because the old value is never confirmed again. "
+            "A changed value after in-place recovery is a separate, absent path.")
 
 
 def empty_decisions(report, run, data, passed, reclaim):
@@ -1886,6 +1935,8 @@ def build_summary(root, out, report):
     verified.update(compound_decisions(report, run, data, passed))
     verified.update(slot_decisions(report, run, data, passed))
     verified.update(reply_decisions(report, run, data, passed))
+    verified["unique"] = unique_decision(report, run, data, passed)
+    verified["loss"] = loss_decision(report, run, data, passed)
     persistence = persistence_decision(report, run, data, passed)
     pilot = commit_pilot.render(observations, verified=verified, persistence=persistence)
     files, tests, proof = data["files"], data["tests"], data["verus"]

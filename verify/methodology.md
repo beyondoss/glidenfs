@@ -1058,3 +1058,19 @@ owner identity and checks stateids, competing opens, release and retry.
 It cannot establish that every concurrent execution supplies all entries.
 Delegation preferences, downgrade, replay, expiry and recovery need
 separate evidence.
+
+## Resolved reference deviations
+
+A reference peer's behavior never decides a row. When the reference violates
+the RFC, `commit_pilot.DEVIATIONS` can resolve it as "Reference deviates; RFC
+decides" only if the GlideNFS observation passes on this build, the reference
+observation is recorded in the same run, and the entry cites the violated
+sections. Each condition has a control in `verify/duvet/test_deviation.py`; a
+GlideNFS failure is never resolved. Fail-closed loss and random-verifier
+uniqueness are likewise closed only with their stated reading and limit in the
+row.
+
+## Fault hooks
+
+Cascading power-loss recordings arm the `fixture` seams in
+`crates/glidenfs/src/volume/durable/fault.rs`. Default builds compile them out.

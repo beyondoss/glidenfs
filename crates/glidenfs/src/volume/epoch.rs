@@ -9,7 +9,7 @@ use std::{
 };
 
 const FILE: &str = ".glidenfs-epoch";
-const TEMP: &str = ".glidenfs-epoch.tmp";
+pub(super) const TEMP: &str = ".glidenfs-epoch.tmp";
 const NEW: &[u8; 8] = b"GNFSNEW1";
 const PREVIOUS: &[u8; 8] = b"GNFSEP01";
 const VERSION: &[u8; 8] = b"GNFSEP02";
@@ -424,6 +424,62 @@ mod tests {
                 fs::remove_file(path)?;
             }
             assert_eq!(fs::read(other)?, NEW);
+            Ok(())
+        })
+    }
+
+    // A power loss between staging and publication (a recorded cascade
+    // point). The child dies at the seam; the published epoch is unchanged,
+    // a later instance still gets a verifier no earlier one had.
+    #[cfg(feature = "fixture")]
+    const DIR: &str = "GLIDENFS_FAULT_DIR";
+
+    #[cfg(feature = "fixture")]
+    fn child(dir: &Path, plan: &str) -> io::Result<std::process::Child> {
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "volume::epoch::tests::staging_child", "--nocapture", "--test-threads=1"])
+            .env(DIR, dir)
+            .env("GLIDENFS_FAULT", plan)
+            .spawn()
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn staging_child() -> io::Result<()> {
+        let Some(dir) = std::env::var_os(DIR) else {
+            return Ok(());
+        };
+        reserve(Path::new(&dir), &KEY, ROOT)?;
+        Err(io::Error::other("the fault did not fire"))
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn a_kill_between_staging_and_publication_never_repeats_a_verifier() -> io::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        fixture(|dir| {
+            create(&dir.join(FILE), NEW)?;
+            let first = reserve(dir, &KEY, ROOT)?;
+            let before = fs::read(dir.join(FILE))?;
+            let status = child(dir, "epoch-staged=kill")?.wait()?;
+            assert_eq!(status.signal(), Some(9));
+            // Staged, not published.
+            assert_eq!(fs::read(dir.join(FILE))?, before);
+            assert_ne!(fs::read(dir.join(TEMP))?, before);
+            // A second cut while stalled at the same point.
+            let ready = dir.join("ready");
+            let mut stalled = child(dir, &format!("epoch-staged=stall:{}", ready.display()))?;
+            while !ready.exists() {
+                assert!(stalled.try_wait()?.is_none(), "child ended before the seam");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            stalled.kill()?;
+            assert_eq!(stalled.wait()?.signal(), Some(9));
+            assert_eq!(fs::read(dir.join(FILE))?, before);
+            // Recovery: the next instance publishes, and differs from every earlier one.
+            let next = reserve(dir, &KEY, ROOT)?;
+            assert_ne!(next, first);
+            assert_ne!(fs::read(dir.join(FILE))?, before);
             Ok(())
         })
     }

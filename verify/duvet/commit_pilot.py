@@ -505,6 +505,34 @@ def stale_observations(trials):
     return facts
 
 
+# A reference deviation is resolved only against the RFC text it violates.
+# Each entry names the sections and the exact outcomes the reference showed.
+DEVIATIONS = {
+    "linux_delayed_writeback": {"sections": ("18.3.3", "18.32.3"), "observed": ["SameVerifier"] * 4},
+}
+DEVIATION = "Reference deviates; RFC decides"
+
+
+def resolved_deviation(result, name="linux_delayed_writeback", table=None):
+    """Text for a resolved reference deviation, or None while it stays open.
+
+    All three must hold on the recorded run: the GlideNFS observation passes
+    (IO on every fresh call), the Linux observation is recorded in the same
+    run with the table's outcomes, and the table cites both RFC sections.
+    A GlideNFS failure is never resolved by this path."""
+    entry = (DEVIATIONS if table is None else table).get(name)
+    if not entry or result["verdicts"].get("candidate") != "PASS" or result["verdicts"].get("linux") != "FAILED":
+        return None
+    trials = result["trials"]
+    candidate = [o for close in ("false", "true") for o in trials.get("candidate-close-" + close, {}).get("outcomes", [])]
+    linux = [o for close in ("false", "true") for o in trials.get("linux-close-" + close, {}).get("outcomes", [])]
+    recorded = any(key.startswith("linux_delayed_writeback-capture/") for key in result.get("captures", {}))
+    if (candidate != ["Error(5)"] * 4 or not recorded or linux != entry["observed"]
+            or tuple(entry.get("sections", ())) != ("18.3.3", "18.32.3")):
+        return None
+    return f"{DEVIATION} · RFC 8881 §18.3.3 and §18.32.3 require a changed verifier or an error."
+
+
 def observations(data, trials):
     """Called only after re-reading the profile, proofs, tests and captures."""
     run = data["run"]
@@ -534,6 +562,9 @@ def observations(data, trials):
     linux = result["verdicts"]["linux"]
     ref = ("FAILED · Linux returned success with the original verifier after observed loss."
            if linux == "FAILED" else "Linux returned IO or a changed verifier.")
+    resolved = resolved_deviation(result)
+    if resolved:
+        ref = ("Linux returned success with the original verifier after observed loss. " + resolved)
     facts[5] = facts["delayed"] = link("writeback.json",
         "GlideNFS returned IO on four fresh calls and their retries. " + ref)
     facts["loss"] = link("writeback.json", "GlideNFS refused the subsequent stable WRITE. " + ref)
@@ -583,9 +614,9 @@ def observations(data, trials):
 def render(facts=None, *, verified=None, persistence=None):
     attached = facts is not None
     facts = facts or {}
-    # A refused WRITE cannot show verifier rotation. The sessions lacked
+    # Loss without restart is fail-closed (the refusal is the observation). The sessions lacked
     # persistence, so the DEADSESSION replay condition was never exercised.
-    context = {"loss", 10078}
+    context = {10078}
     present = {key for key, value in facts.items() if isinstance(value, str) and value.strip()}
     witnessed = present - context
     verified = verified or {}

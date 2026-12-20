@@ -58,10 +58,10 @@ class Pilot(unittest.TestCase):
         for key in ("restart", "loss"):
             self.assertEqual(pilot.SERVER[key][0], (1124102, 1268772))
         text = pilot.render({"restart": "Simulated rollback", "loss": "Stable WRITE refused"})
-        self.assertIn("Server behaviors observed · 1/39", text)
+        self.assertIn("Server behaviors observed · 2/39", text)
         rows = [line for line in text.splitlines() if "§18.32.3 · 1268772" in line]
         self.assertEqual(len(rows), 2)
-        self.assertTrue(any("Open · no observation. Stable WRITE refused" in row for row in rows))
+        self.assertTrue(any("Stable WRITE refused" in row and "Open · no observation" not in row for row in rows))
 
     def test_related_sources_require_their_own_sections_and_extractions(self):
         sections = {26898: "1.7", 1080503: "16.2.3", 1080660: "16.2.3", 1082079: "16.2.3",
@@ -304,6 +304,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
                  "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
                  "glidenfs nfs::tests::cached_commit_survives_export_fence_but_fresh_commit_reports_io",
+                 ev.FENCED_TEST,
                  ev.ARGUMENT_TEST, *ev.INPUT_TESTS, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
                  "glidenfs session::tests::check_slot_phase_matches_kernel",
                  "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error"]
