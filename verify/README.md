@@ -80,9 +80,10 @@ The [conditional update cases](protocol.md#conditional-updates-within-a-compound
 record the original calls in `conformance.wire` and the second client's
 intervening updates in `guard-observer.wire`. The same captures contain
 [COMMIT](protocol.md#commit-obligations) across two sessions, including
-ranges followed by GETFH and cached retries. The last writer call puts
-COMMIT first without SEQUENCE, followed by GETFH. Require exactly one
-result, OP_NOT_IN_SESSION at COMMIT. The call has no slot to replay.
+ranges followed by GETFH and cached retries. The last two writer calls put
+COMMIT first without SEQUENCE, alone and then followed by GETFH.
+Each must return exactly one result, OP_NOT_IN_SESSION at COMMIT.
+Neither call has a slot to replay.
 The earlier range fixture needs an
 UNSTABLE4 response. Stronger stability is legal and leaves that path untested.
 Inspect the Linux

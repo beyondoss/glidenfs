@@ -216,6 +216,7 @@ impl Trace<'_> {
         self.file_changes(&dir, &file)?;
         self.close(&file, false)?;
         self.commit_current_stateid(&dir, client, &file.handle)?;
+        self.commit_before_lookup(&file.handle)?;
         writeln!(
             log,
             "32 rapid overwrites, contents and GETATTR/READDIR change matched"

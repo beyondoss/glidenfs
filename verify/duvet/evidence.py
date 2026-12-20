@@ -522,12 +522,25 @@ def collect(root, out, run, src, data):
     require(data["source"] == source_id(src) == source_id(root), "changed verification source")
 
 
-def upstream_verifier(run, files):
+def upstream_verifier(run, files, *, replay=None):
     raw = (run / "upstream.log").read_bytes()
     hashes = re.findall(rb"^pynfs verifier (.*)$", raw, re.M)
     require(sha256(raw).hexdigest() == files.get("upstream.log")
             and digest(run / "verifier") == files.get("verifier")
             and hashes == [files["verifier"].encode()], "wrong pynfs verifier")
+    if replay is None:
+        return
+    peers = ("linux", "second")
+    required = {"server", "roster", "second/fixture.sha256"}
+    required.update(f"{peer}/{name}" for peer in peers for name in ("argv", "status", "pynfs.log"))
+    require(required <= files.keys(), "missing pynfs attachment")
+    require((run / "second/fixture.sha256").read_text().strip() == files["server"],
+            "wrong pynfs server")
+    roster = (run / "roster").read_text().split()
+    for peer in peers:
+        argv = (run / peer / "argv").read_text()
+        require(argv.partition("--showomit ")[2].split() == roster, f"wrong {peer} pynfs roster")
+    require(outcomes(run, roster) == replay["upstream"], "changed pynfs outcomes")
 
 
 def paired_offsets(report):
@@ -597,7 +610,8 @@ def commit_links(report, data, files):
         require(files.get(key) and files[key] == result["bindings"].get(key), "wrong COMMIT binding")
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
-        "first COMMIT roster", "first COMMIT arguments", "first COMMIT status",
+        "COMMIT LOOKUP compound", "COMMIT LOOKUP operation", "COMMIT LOOKUP roster",
+        "single COMMIT status", "first COMMIT roster", "first COMMIT arguments", "first COMMIT status",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
         "writer operation grant", "observer operation grant",
         "current CLOSE stateid", "COMMIT CREATE backing", "COMMIT CREATE observer",
@@ -922,7 +936,7 @@ def build_summary(root, out, report):
     if data["state"] != "collected":
         return False, f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
     directory = out / run
-    upstream_verifier(directory, data["files"])
+    upstream_verifier(directory, data["files"], replay=data)
     passed = recheck_tests(directory, data)
     require(REQUIRED_TESTS <= passed.keys(), "missing named JUnit result")
     require({"proof.json", "commit.json", "restart.json"} <= data["files"].keys()
@@ -969,7 +983,8 @@ def build_summary(root, out, report):
         pilot, "", commit_decisions(run, proof["functions"], passed),
         "#### Evidence and limitations", "", ranges, "", writeback, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
-        "two clients per peer. 38 mutations and 34 pair omissions rejected.", "",
+        f"two clients per peer. {len(data['commit']['controls']) - 1} individual controls, "
+        "34 pair omissions and four duplicate GETFH controls rejected.", "",
         "Six ordered pairs of distinct handles exercised COMMIT before and after RESTOREFH. "
         "Directory targets returned ISDIR at COMMIT. File successes returned the WRITE "
         "verifier and the expected GETFH values. These replies cannot identify the inode synced.", "",

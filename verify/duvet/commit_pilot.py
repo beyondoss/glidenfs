@@ -14,11 +14,11 @@ SERVER = {
     "error": ((1123314, 1126457), "Return status alone on error",
               "Check each reachable error arm against the tables below."),
     "continue": ((1080503,), "Execute the next operation after a successful COMMIT",
-                 "Check a following operation with an independently observable effect."),
+                 "Review dispatch and the CLOSE retirement and RENAME observations."),
     "stop": ((1080660,), "Stop the compound at a failed COMMIT",
              "Compare a different trailing mutation and independently review the observed order."),
     "status": ((1082079,), "Return the last executed operation's status for a nonempty result array",
-               "Check COMMIT failure and a later failure after COMMIT success."),
+               "Review header status and count across completion, reply limits and slot failure."),
     "stateid": ((1086830,), "Leave the current stateid unchanged across COMMIT",
                 "Check current and saved stateids across RESTOREFH and review the dispatch path."),
     "storage": ((26898,), "Recover committed data after cascading power losses, OS failures "
@@ -139,7 +139,7 @@ ERRORS = {
         "Follow successful SECINFO with COMMIT and GETFH. Require the error at COMMIT and no GETFH result."),
     ("NFS4ERR_OP_NOT_IN_SESSION", 10071): (
         "COMMIT is first in the COMPOUND without SEQUENCE.",
-        "Check the same precedence for a single-operation COMPOUND."),
+        "Review dispatch precedence before filehandle checks for both request lengths."),
     ("NFS4ERR_REP_TOO_BIG", 10066): (
         "The reply exceeds the response limit. SEQUENCE or a later operation such as COMMIT may fail.",
         "Exceed the limit at COMMIT by one XDR word and trace whether the rejected call issued a sync."),
@@ -184,18 +184,19 @@ def wire_observations(report):
         "args": "Both peers consumed offset and count before GETFH, including (37, 601).",
         "success": f"{ok[0]} GlideNFS and {ok[1]} Linux success pairs decoded with an eight-byte verifier.",
         "error": "No error payload on the decoded COMMIT failures.",
-        "continue": "GETFH succeeded after COMMIT, including after a restored filehandle.",
         "stop": "No trailing GETFH result on handle, type and access failures.",
-        "status": "Compound status matched the terminal operation on the decoded COMMIT requests.",
         "continuous": "WRITE verifier matched on the same file, another file and retries.",
         "handle": "Both peers in both profiles matched 21 GETFH originals and 21 duplicates each, "
                   "including eight successes with saved handles. Four also checked the saved value after restore.",
         "clean": "Both peers succeeded on item. The decoded COMMIT windows contain no WRITE to it.",
     }
-    require(report["first"] == {f"{profile}/{peer}": 10071
+    require(report["first"] == {f"{profile}/{peer}": [10071, 10071]
                                 for profile in ("conformance", "live_ext4_operations-capture")
                                 for peer in ("linux", "candidate")}, "missing first COMMIT results")
-    facts[10071] = "Both peers rejected first-position COMMIT before GETFH in both profiles."
+    require(report["later"] == dict.fromkeys(report["first"], [20, 20]), "missing COMMIT LOOKUP results")
+    facts["status"] = ("Compound status matched COMMIT failures and, after successful COMMIT and GETFH, "
+                       "LOOKUP returned NOTDIR as the last result on both attempts.")
+    facts[10071] = "Both peers rejected COMMIT alone and before GETFH without SEQUENCE in both profiles."
     for _, code in ERRORS:
         left, right = seen["candidate"][code], seen["linux"][code]
         if left or right:
@@ -258,6 +259,8 @@ def observations(data, trials):
     # commit_links validates both paired profiles, including both peers.
     states = data["commit"]["stateids"]
     forms = ", ".join(sorted({r["close"] for r in states.values()}))
+    facts["continue"] = link("commit.json", "GETFH succeeded after COMMIT. In a separate compound CLOSE "
+                              "succeeded after COMMIT and TEST_STATEID confirmed the grant was retired.")
     facts["stateid"] = link("commit.json", "Both peers closed the OPEN with the current stateid after "
                              f"GETFH and COMMIT. CLOSE results were {forms}. TEST_STATEID confirmed retirement.")
     facts["stop"] = link("commit.json", "Both peers stopped at directory COMMIT with ISDIR. An independent "

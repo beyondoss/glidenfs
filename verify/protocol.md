@@ -9,7 +9,7 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Repeat the [focused compound checks](results.md#focused-commit-compound-observations)
+**Resume here.** Repeat the [focused compound checks](results.md#commit-before-a-failing-lookup-and-without-sequence)
 in a [full recording](duvet/README.md#recording-a-build) with storage enabled.
 The [previous recording](results.md#commit-storage-timeouts-at-b9bd561)
 passed the two Linux resends but lost two Linux storage comparisons.
@@ -907,10 +907,10 @@ leaves COMMIT unexecuted.
 | BADXDR (10036) | COMMIT ends after 0, 4 or 8 argument bytes. Both peers return the operation error. A pre-parser may reject the RPC (§15.1.1.1). |
 | ACCESS (13) | [COMMIT after PUTFH](#commit-permissions) on clean and previously written files. Check reconnect across revocation and distinct principals. |
 | IO (5) | [Delayed writeback](results.md#commit-delayed-writeback-at-706fc8b) returned IO on GlideNFS through retries and a fresh call. A second export in the same server completed WRITE, COMMIT and READ. Linux returned success with the original verifier after loss. |
-| OP_NOT_IN_SESSION (10071) | The [last writer call](../crates/verify/src/wire/conformance/commit.rs) starts with COMMIT (37, 601) before GETFH. Require this error before any handle check (§18.46.3). |
+| OP_NOT_IN_SESSION (10071) | The [last two writer calls](../crates/verify/src/wire/conformance/commit.rs) start with COMMIT (37, 601), alone and then before GETFH. Require this error before any handle check (§18.46.3). |
 
 The [wire decoder](duvet/commit_wire.py) checks the first six results and
-the first-position COMMIT. The [writeback reader](duvet/commit_writeback.py)
+both first-position COMMITs. The [writeback reader](duvet/commit_writeback.py)
 checks the delayed IO case.
 The following cases remain open or depend on negotiated features.
 

@@ -132,8 +132,8 @@ class Pilot(unittest.TestCase):
             pilot.counts(access, True, False)
 
 
-    def test_four_first_position_replies(self):
-        report = {"statuses": {}, "first": {}}
+    def test_four_compound_profiles(self):
+        report = {"statuses": {}, "first": {}, "later": {}}
         for peer, denied in (("linux", 2), ("candidate", 7)):
             report["statuses"]["live_ext4_commit_access-capture/" + peer] = (
                 [13, 13] * denied + [0, 0] * (12 - denied))
@@ -141,12 +141,17 @@ class Pilot(unittest.TestCase):
                 key = f"{profile}/{peer}"
                 report["statuses"][key] = (
                     [0] * 42 + [21] * 12 + [10020] * 2 + [10029] * 2 + [10036] * 6 + [10083] * 4)
-                report["first"][key] = 10071
+                report["first"][key] = [10071, 10071]
+                report["later"][key] = [20, 20]
         report["checks"] = dict.fromkeys(report["statuses"])
         self.assertIn(10071, pilot.wire_observations(report))
         for key in report["first"]:
-            with patch.dict(report["first"], {key: 10020}), self.assertRaisesRegex(ValueError, "first COMMIT"):
-                pilot.wire_observations(report)
+            for wrong in (10071, [10071], [10020, 10071], [10071, 10020]):
+                with patch.dict(report["first"], {key: wrong}), self.assertRaisesRegex(ValueError, "first COMMIT"):
+                    pilot.wire_observations(report)
+            for wrong in ([20], [20, 0], [21, 20]):
+                with patch.dict(report["later"], {key: wrong}), self.assertRaisesRegex(ValueError, "COMMIT LOOKUP"):
+                    pilot.wire_observations(report)
 
     def test_range_attributes_are_per_cut(self):
         self.assertEqual(pilot.recovery_observations(None), {})

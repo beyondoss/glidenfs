@@ -642,6 +642,25 @@ def current_stateid(stream, sid, client, handles, previous, verifier, candidate)
     return {"close": "invalid" if closed == invalid else "incremented", "retired": retired}
 
 
+def later_failure(stream, sid, file, verifier, candidate):
+    # The preceding OPEN and TEST_STATEID are validated by current_stateid.
+    i = current_position(stream) + 2
+    tail = words(5, 0, 37, 601, 10, 15, 5) + b"child" + bytes(3) + words(10)
+    require([j for j, (q, _) in enumerate(stream) if q[76:84] == words(6, 53)
+             and q.endswith(tail)] == [i, i+1], "COMMIT LOOKUP roster")
+    seq = decode(stream[i-1])[0][0].opsequence.sa_sequenceid + 1
+    results = []
+    for j in (i, i+1):
+        args, res = sequenced(stream[j], [22, 5, 10, 15, 10], sid, seq, candidate, [],
+                              status=20, retry=stream[i] if j != i else None)
+        require(args[1].opputfh.object == res[3].opgetfh.resok4.object == file
+                and (args[2].opcommit.offset, args[2].opcommit.count) == (37, 601)
+                and res[2].opcommit.resok4.writeverf == verifier
+                and args[4].oplookup.objname == b"child", "COMMIT LOOKUP prefix")
+        results.append(res[-1].oplookup.status)
+    return results
+
+
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
@@ -749,9 +768,10 @@ def check(streams, candidate):
             commit(b"", (0, 0), 21)
             saved_commits(call, file, item, directory, verifier, names, witnesses)
             stateids = current_stateid(stream, sid, client, handles, state, verifier, candidate)
+            later = later_failure(stream, sid, file, verifier, candidate)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
-    return flags, levels, outcomes, witnesses, stateids
+    return flags, levels, outcomes, witnesses, stateids, later
 
 
 def duplicate_control(streams, candidate):
@@ -791,12 +811,19 @@ def controls(streams):
         ("current GETFH", 32, 132), ("saved GETFH", 32, -((len(saved) + 3) & ~3)),
         ("restored GETFH", 44, 140), ("saved directory", 52, None),
         ("current CLOSE stateid", current_position(writer) - start, None),
+        ("COMMIT LOOKUP compound", current_position(writer) + 2 - start, None),
+        ("COMMIT LOOKUP operation", current_position(writer) + 3 - start, None),
+        ("COMMIT LOOKUP roster", current_position(writer) + 3 - start, None),
     ]:
         bad = writer.copy()
         pos = start + index
         request, reply = bad[pos]
-        if reason == "COMMIT roster":
+        if reason in ("COMMIT roster", "COMMIT LOOKUP roster"):
             del bad[pos]
+        elif reason == "COMMIT LOOKUP compound":
+            bad[pos] = request, reply[:24] + words(0) + reply[28:]
+        elif reason == "COMMIT LOOKUP operation":
+            bad[pos] = request, reply[:-4] + words(21)
         elif reason == "current CLOSE stateid":
             # A successful explicit CLOSE would say nothing about the current stateid.
             explicit = decode((request, reply))[1].resarray[2].opopen.resok4.stateid
@@ -828,7 +855,8 @@ def controls(streams):
         try:
             check([bad, observer], True)
         except ValueError as error:
-            expected = {"boundary": "range or status", "saved directory": "operation results",
+            expected = {"COMMIT LOOKUP compound": "operation results", "COMMIT LOOKUP operation": "terminal status",
+                        "boundary": "range or status", "saved directory": "operation results",
                         "invalid WRITE status": "operation results"}.get(reason, reason)
             require(str(error) == expected, f"unexpected control failure for {reason}")
             yield reason
@@ -1032,33 +1060,42 @@ def reconnect_controls(stream, manifest):
 def first_commit(stream):
     # This call is deliberately outside a slot. Do not count it as a
     # SEQUENCE failure or pair it with an unrelated session retry.
-    require(len(stream) >= 2 and [i for i, (q, _) in enumerate(stream) if q[80:84] == words(5)]
-            == [len(stream) - 1], "first COMMIT roster")
-    previous, result = decode(stream[-2])
-    request, reply = stream[-1]
-    require([arg.argop for arg in previous] == [53, 22, 32, 29] and result.status == 0
-            and int.from_bytes(request[:4], "big") == int.from_bytes(stream[-2][0][:4], "big") + 1
-            and request[32:60] == words(0, 5) + b"bench\0\0\0" + words(1000, 1000, 0),
-            "first COMMIT transport")
-    args, result = decode((request, reply))
-    require([arg.argop for arg in args] == [5, 10] and args[0].opcommit.offset == 37
-            and args[0].opcommit.count == 601, "first COMMIT arguments")
-    require([op.resop for op in result.resarray] == [5]
-            and result.status == result.resarray[0].opcommit.status == 10071,
-            "first COMMIT status")
-    return result.status
+    require(len(stream) >= 3 and [i for i, (q, _) in enumerate(stream) if q[80:84] == words(5)]
+            == [len(stream) - 2, len(stream) - 1], "first COMMIT roster")
+    previous, result = decode(stream[-3])
+    require([arg.argop for arg in previous] == [53, 22, 32, 29] and result.status == 0,
+            "first COMMIT predecessor")
+    xid = int.from_bytes(stream[-3][0][:4], "big")
+    statuses = []
+    for (request, reply), ops in zip(stream[-2:], ([5], [5, 10]), strict=True):
+        xid += 1
+        require(int.from_bytes(request[:4], "big") == xid
+                and request[32:60] == words(0, 5) + b"bench\0\0\0" + words(1000, 1000, 0),
+                "first COMMIT transport")
+        args, result = decode((request, reply))
+        require([arg.argop for arg in args] == ops and args[0].opcommit.offset == 37
+                and args[0].opcommit.count == 601, "first COMMIT arguments")
+        require([op.resop for op in result.resarray] == [5]
+                and result.status == result.resarray[0].opcommit.status == 10071,
+                "first COMMIT status")
+        statuses.append(result.status)
+    return statuses
 
 
 def first_controls(stream):
     request, reply = stream[-1]
+    single, one = stream[-2]
+    wrong = words(10020, 0, 1, 5, 10020)
     for reason, bad in (
             ("first COMMIT roster", stream[:-1]),
             ("first COMMIT arguments", stream[:-1] + [(request[:-8] + words(0, 10), reply)]),
-            ("first COMMIT status", stream[:-1] + [(request, reply[:24] + words(10020, 0, 1, 5, 10020))])):
+            ("first COMMIT status", stream[:-1] + [(request, reply[:24] + wrong)]),
+            ("single COMMIT status", stream[:-2] + [(single, one[:24] + wrong), stream[-1]])):
         try:
             first_commit(bad)
         except ValueError as error:
-            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+            expected = "first COMMIT status" if reason == "single COMMIT status" else reason
+            require(str(error) == expected, f"unexpected failure for {reason}: {error}")
             yield reason
         else:
             raise ValueError(f"accepted mutation: {reason}")
@@ -1069,7 +1106,7 @@ def main(run):
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
     captures, checks, levels, reconnects, statuses, first, handles = {}, {}, {}, {}, {}, {}, {}
-    stateids, stopped = {}, {}
+    stateids, stopped, later = {}, {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -1079,7 +1116,8 @@ def main(run):
                 raw = (run / path).read_bytes()
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
-            flags, stability, outcomes, observations, stateids[directory] = check(streams, peer == "candidate")
+            flags, stability, outcomes, observations, stateids[directory], later[directory] = check(
+                streams, peer == "candidate")
             checks[directory], levels[directory], statuses[directory] = flags, stability, outcomes
             observations["duplicate_rejected"] = duplicate_control(streams, peer == "candidate")
             handles[directory] = observations
@@ -1115,7 +1153,7 @@ def main(run):
                       "bindings": generated, "captures": captures,
                       "checks": checks, "statuses": statuses, "controls": rejected, "levels": levels,
                       "reconnect": reconnects, "first": first, "handles": handles,
-                      "stateids": stateids, "stopped": stopped}, sort_keys=True))
+                      "stateids": stateids, "stopped": stopped, "later": later}, sort_keys=True))
 
 
 if __name__ == "__main__":

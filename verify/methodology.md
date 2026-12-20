@@ -112,6 +112,20 @@ storage question separate from handle preservation.
 
 ### COMMIT within a compound
 
+To separate COMMIT status from compound status, use the handle of a
+regular file. Send COMMIT (37, 601), GETFH, LOOKUP of `child`, then
+GETFH. Expect the first GETFH to return the original handle. LOOKUP
+must fail with NOTDIR ([§18.13.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.13.4)).
+Require five results including SEQUENCE and PUTFH. The compound must
+report NOTDIR and omit the last GETFH. Repeat with the same slot and
+sequence and a fresh XID. The independent reader changes the compound
+status alone, changes the final operation status alone and removes the
+duplicate. All three changes must fail readback.
+
+Separately send COMMIT without SEQUENCE, alone and then before GETFH.
+Each must return OP_NOT_IN_SESSION. Substitute NOFILEHANDLE in both
+status fields for each request independently to check precedence.
+
 A client can use the current stateid after OPEN
 ([§16.2.3.1.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3.1.2)).
 To test preservation, first close the original data OPEN. Use a fresh

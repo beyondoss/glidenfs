@@ -374,21 +374,54 @@ impl Trace<'_> {
         self.test_ids(&opened.state, &[10025; 4])
     }
 
+    // RFC 8881 §§16.2.3 and 18.13.4. LOOKUP on the regular file must
+    // fail after a successful COMMIT and determine the compound status.
+    pub(super) fn commit_before_lookup(&mut self, data: &[u8]) -> Result<()> {
+        let mut req = self.sequence("COMMIT then LOOKUP on regular file", 6, true)?;
+        req.args.putfh(data)?;
+        req.args.words(&[5, 0, 37, 601, 10, 15]);
+        req.args.opaque(b"child")?;
+        req.args.words(&[10]);
+
+        let reply = self.exchange(&mut req, false)?;
+        let body = self.response(&reply, &req, 20, 5)?;
+        let mut res = Xdr(body);
+        res.op(22)?;
+        res.op(5)?;
+        ensure(
+            Some(res.quad()?) == self.verifier,
+            "COMMIT verifier changed",
+        )?;
+        res.op(10)?;
+        ensure(res.opaque(128)? == data, "COMMIT changed current handle")?;
+        res.expect("LOOKUP", 15)?;
+        res.expect("LOOKUP on regular file", 20)?;
+        res.end()?;
+        let retry = self.exchange(&mut req, true)?;
+        ensure(
+            self.response(&retry, &req, 20, 5)? == body,
+            "COMMIT and LOOKUP results changed on retry",
+        )
+    }
+
     // RFC 8881 §18.46.3. A first-position COMMIT must fail before
     // checking the missing filehandle, even on a session's connection.
     pub(super) fn sessionless_commit(&mut self, log: &mut impl Write) -> Result<()> {
-        let mut req = Request::new("COMMIT without SEQUENCE", 2)?;
-        req.args.words(&[5]);
-        req.args.quad(37);
-        req.args.words(&[601, 10]);
-        let reply = self.exchange(&mut req, false)?;
-        let mut res = Xdr(self.response(&reply, &req, 10071, 1)?);
-        res.expect("COMMIT", 5)?;
-        res.expect("OP_NOT_IN_SESSION", 10071)?;
-        res.end()?;
+        for count in [1, 2] {
+            let mut req = Request::new("COMMIT without SEQUENCE", count)?;
+            req.args.words(&[5, 0, 37, 601]);
+            if count == 2 {
+                req.args.words(&[10]);
+            }
+            let reply = self.exchange(&mut req, false)?;
+            let mut res = Xdr(self.response(&reply, &req, 10071, 1)?);
+            res.expect("COMMIT", 5)?;
+            res.expect("OP_NOT_IN_SESSION", 10071)?;
+            res.end()?;
+        }
         writeln!(
             log,
-            "COMMIT first returned OP_NOT_IN_SESSION (10071), no GETFH"
+            "COMMIT alone and before GETFH returned OP_NOT_IN_SESSION (10071)"
         )
         .map_err(|e| e.to_string())
     }

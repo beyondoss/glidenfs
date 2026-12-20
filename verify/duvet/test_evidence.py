@@ -148,7 +148,8 @@ class Evidence(unittest.TestCase):
         result["controls"] += ["saved pair", "saved range", "saved verifier", "current GETFH",
                                "saved GETFH", "restored GETFH", "saved directory"]
         result["controls"] += ["writer operation grant", "observer operation grant",
-                               "first COMMIT roster", "first COMMIT arguments", "first COMMIT status"]
+                               "COMMIT LOOKUP compound", "COMMIT LOOKUP operation", "COMMIT LOOKUP roster",
+                               "single COMMIT status", "first COMMIT roster", "first COMMIT arguments", "first COMMIT status"]
         with self.assertRaisesRegex(ValueError, "COMMIT observations"):
             ev.commit_links(report, data, files)
         for name in result["levels"]:

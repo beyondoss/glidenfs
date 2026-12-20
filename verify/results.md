@@ -6,6 +6,33 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT before a failing LOOKUP and without SEQUENCE
+
+The [paired and mixed commands](#focused-commit-compound-observations)
+below used the same b9bd561 server. The previous four streams failed
+both new roster checks. Fresh runs `d3e3ed659e37b665` (paired ext4)
+and `38f026f22cbe58a1` (mixed) passed on both servers. An independent
+reader checked the 16 exchanges using the retained XDR bindings.
+
+* The original and duplicate returned five results. COMMIT (37, 601)
+  succeeded with the previous WRITE verifier. GETFH returned the data
+  handle. LOOKUP and the compound reported NOTDIR. No second GETFH
+  result appeared.
+* COMMIT without SEQUENCE, alone and before GETFH, returned one
+  OP_NOT_IN_SESSION error and no payload in each case.
+
+The [reader controls](methodology.md#commit-within-a-compound) rejected
+the missing duplicate and incorrect statuses. The runs retained Linux
+RENAME, undefined mode and EXCLUSIVE4_1 differences. These diagnostics
+leave storage and build-specific review open.
+
+SHA-256 digests of the test harness and verifier respectively
+
+```text
+a2b0a1efe87fe37ad577dfe909ecff1f48643f826d01beb95c044b82284324d1
+101e286de68a1d7c2c6c42e3f88b6aeba660aaa4764b13175d56530e44643d64
+```
+
 ## Focused COMMIT compound observations
 
 Two independent reviewers decoded the [new cases](methodology.md#commit-within-a-compound)
