@@ -729,19 +729,19 @@ mod tests {
             files.set(Handle::Real(node));
             let open = open(&mut files, b"a")?;
             let cases = [
-                (Handle::Pseudo, Status(21)),
-                (Handle::Real(volume.root.clone()), Status(21)),
+                (Handle::Pseudo, 21),
+                (Handle::Real(volume.root.clone()), 21),
                 (
                     Handle::Real(volume.open_child(&volume.root, b"dir")?),
-                    Status(21),
+                    21,
                 ),
                 (
                     Handle::Real(volume.open_child(&volume.root, b"link")?),
-                    Status(10029),
+                    10029,
                 ),
                 (
                     Handle::Real(volume.open_child(&volume.root, b"fifo")?),
-                    WRONG_TYPE,
+                    WRONG_TYPE.0,
                 ),
             ];
             for (handle, expected) in cases {
@@ -751,7 +751,7 @@ mod tests {
                     (13, lockt_args(2, 0, 1)?),
                     (14, locku_args(2, open, 0, 1)),
                 ] {
-                    assert_eq!(run(&mut files, op, &args).0, Err(expected), "op {op}");
+                    assert_eq!(run(&mut files, op, &args).0, Err(Status(expected)), "op {op}");
                 }
             }
             Ok(())
