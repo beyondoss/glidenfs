@@ -215,7 +215,8 @@ struct Server {
 fn properties_root() -> PathBuf {
     // One root per process: nextest runs each test in its own process, and a
     // shared path let one process delete the export another was serving.
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("glidenfs-properties-{}", std::process::id()))
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("glidenfs-properties-{}", std::process::id()))
 }
 
 fn start() -> Res<Server> {

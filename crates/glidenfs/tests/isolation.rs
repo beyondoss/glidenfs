@@ -24,7 +24,8 @@ fn free_port() -> std::io::Result<u16> {
 }
 
 fn root(name: &str) -> std::io::Result<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    let root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000"))?;
     Ok(root)
