@@ -634,6 +634,348 @@ mod tests {
     }
 
     #[test]
+    fn close_failure_preserves_opens_and_locks() -> Result<()> {
+        // RFC 8881 18.2.4: CLOSE either releases all state or returns an error.
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let id = open(&mut files, b"owner")?;
+            let state = acquire(&mut files, id, 2, 0, 3)?;
+            remove_item(volume)?;
+            let failure = std::panic::catch_unwind(|| {
+                let _guard = volume.handles.lock();
+                std::panic::resume_unwind(Box::new(()));
+            });
+            assert!(failure.is_err());
+            let mut args = Output::default();
+            args.word(0);
+            id.encode(&mut args);
+            for _ in 0..2 {
+                assert!(files
+                    .close(
+                        &mut Input(&args.0),
+                        &mut Output::default(),
+                        Budget::UNLIMITED
+                    )
+                    .is_err());
+                assert!(lock(&volume.opens)?.contains_key(&id.other));
+                assert_eq!(files.lock_open(state)?, id.other);
+            }
+            Ok(())
+        })
+    }
+
+    // Encode the argument bytes of an op that takes a stateid first.
+    fn with_stateid(id: StateId, rest: impl FnOnce(&mut Output)) -> Output {
+        let mut args = Output::default();
+        id.encode(&mut args);
+        rest(&mut args);
+        args
+    }
+
+    fn free(files: &mut Files<'_>, id: StateId) -> Result<Output> {
+        let args = with_stateid(id, |_| {});
+        let mut out = Output::default();
+        files.operation(45, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+        Ok(out)
+    }
+
+    fn release(files: &mut Files<'_>, state: StateId, lo: u64, len: u64) -> Result<StateId> {
+        let mut args = Output::default();
+        args.words(&[2, 0]);
+        state.encode(&mut args);
+        args.quad(lo);
+        args.quad(len);
+        let mut out = Output::default();
+        files.locks(14, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+        StateId::decode(&mut Input(&out.0))
+    }
+
+    fn test_ids(files: &Files<'_>, ids: &[StateId]) -> Result<Vec<u32>> {
+        let mut args = Output::default();
+        args.word(u32::try_from(ids.len()).map_err(|_| BAD_STATE)?);
+        for id in ids {
+            id.encode(&mut args);
+        }
+        let mut out = Output::default();
+        files.test_stateids(&mut Input(&args.0), &mut out)?;
+        let mut x = Input(&out.0);
+        let count = x.word()?;
+        (0..count).map(|_| x.word()).collect()
+    }
+
+    fn special(seq: u32, byte: u8) -> StateId {
+        StateId {
+            seq,
+            other: Other([byte; 12]),
+        }
+    }
+
+    // RFC 8881 8.2.3 and 15.2: the pseudo-root holds no open, so a stateid
+    // there matches no entry for the current filehandle (BAD_STATEID). ROFS
+    // and ISDIR are not in the CLOSE or OPEN_DOWNGRADE error lists.
+    #[test]
+    fn close_and_downgrade_on_the_pseudo_root_are_bad_stateid() -> Result<()> {
+        fixture(|volume, _| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Pseudo);
+            let id = special(1, 7);
+            let close = with_stateid(id, |a| a.word(0));
+            // OPEN_DOWNGRADE4args: stateid, seqid, share_access, share_deny.
+            let mut downgrade = Output::default();
+            id.encode(&mut downgrade);
+            downgrade.words(&[0, 1, 0]);
+            for (op, args) in [(4, close), (21, downgrade)] {
+                let r = files.operation(
+                    op,
+                    &mut Input(&args.0),
+                    &mut Output::default(),
+                    Budget::UNLIMITED,
+                );
+                assert_eq!(r, Err(BAD_STATE), "op {op}");
+            }
+            Ok(())
+        })
+    }
+
+    // RFC 8881 18.16.3: CLAIM_DELEGATE_CUR and CLAIM_DELEG_CUR_FH are valid
+    // during and after the grace period, so RECLAIM_COMPLETE state never
+    // turns them into NFS4ERR_GRACE. No delegation is ever granted, so the
+    // delegation stateid they present designates nothing: BAD_STATEID, which
+    // is in the OPEN error list (NFS4ERR_NOTSUPP is not).
+    #[test]
+    fn delegation_current_claims_are_never_grace() -> Result<()> {
+        fixture(|volume, node| {
+            for complete in [false, true] {
+                for claim in [2_u32, 5] {
+                    let mut files = volume.compound(ClientId(1));
+                    files.set(Handle::Real(node.clone()));
+                    let mut args = Output::default();
+                    args.words(&[0, 3, 0]);
+                    args.quad(0);
+                    args.opaque(b"owner")?;
+                    args.words(&[0, claim]);
+                    special(1, 9).encode(&mut args);
+                    if claim == 2 {
+                        args.opaque(b"item")?;
+                    }
+                    let r = files.open(
+                        &mut Input(&args.0),
+                        &mut Output::default(),
+                        complete,
+                        Budget::UNLIMITED,
+                    );
+                    assert_eq!(r, Err(BAD_STATE), "claim {claim} complete {complete}");
+                }
+            }
+            assert!(!volume.has_state(ClientId(1))?);
+            Ok(())
+        })
+    }
+
+    // RFC 8881 18.38.3: an open stateid is state "of any kind": LOCKS_HELD,
+    // and "will not be freed": the open and its seqid are untouched.
+    #[test]
+    fn free_stateid_of_an_open_is_locks_held_and_changes_nothing() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let id = open(&mut files, b"owner")?;
+            assert_eq!(free(&mut files, id).err(), Some(Status(10037)));
+            assert_eq!(test_ids(&files, &[id])?, [0]);
+            let mut close = Output::default();
+            close.word(0);
+            id.encode(&mut close);
+            files.close(&mut Input(&close.0), &mut Output::default(), Budget::UNLIMITED)
+        })
+    }
+
+    #[test]
+    fn free_stateid_with_held_ranges_is_locks_held_then_succeeds_after_locku() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let id = open(&mut files, b"owner")?;
+            let state = acquire(&mut files, id, 2, 0, 3)?;
+            // ST-F04 and ST-F07: refused, still valid, same seqid.
+            assert_eq!(free(&mut files, state).err(), Some(Status(10037)));
+            assert_eq!(files.lock_open(state)?, id.other);
+            // ST-F14: LOCKU leaves the stateid valid, and FREE_STATEID takes it.
+            let unlocked = release(&mut files, state, 0, 3)?;
+            assert_eq!(files.lock_open(unlocked)?, id.other);
+            // ST-F02: success has no body.
+            assert!(free(&mut files, unlocked)?.0.is_empty());
+            // ST-F10: any later use is BAD_STATEID.
+            assert_eq!(files.lock_open(unlocked), Err(BAD_STATE));
+            assert_eq!(free(&mut files, unlocked).err(), Some(BAD_STATE));
+            assert_eq!(test_ids(&files, &[unlocked])?, [10025]);
+            assert_eq!(release(&mut files, unlocked, 0, 3), Err(BAD_STATE));
+            Ok(())
+        })
+    }
+
+    // RFC 8881 8.2.3: stateids that designate nothing are BAD_STATEID.
+    #[test]
+    fn free_stateid_rejects_special_and_unknown_stateids() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            for id in [
+                special(0, 0),
+                special(0, 0xff),
+                special(u32::MAX, 0xff),
+                special(1, 0), // current stateid, none yet
+                StateId {
+                    seq: 0,
+                    other: Other([0; 12]),
+                },
+                special(0, 5),
+                StateId {
+                    seq: u32::MAX,
+                    other: Other([0; 12]),
+                },
+            ] {
+                assert_eq!(free(&mut files, id).err(), Some(BAD_STATE), "{id:?}");
+            }
+            Ok(())
+        })
+    }
+
+    // RFC 8881 8.2.4 validation: other client or wrong seqid.
+    #[test]
+    fn free_stateid_validates_client_and_seqid() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let id = open(&mut files, b"owner")?;
+            acquire(&mut files, id, 2, 10, 3)?;
+            let state = acquire(&mut files, id, 2, 20, 3)?;
+            assert!(state.seq >= 2);
+            let first = release(&mut files, state, 10, 3)?;
+            let second = release(&mut files, first, 20, 3)?;
+            let mut other = volume.compound(ClientId(2));
+            assert_eq!(free(&mut other, second).err(), Some(BAD_STATE));
+            assert_eq!(test_ids(&other, &[second])?, [10025]);
+            assert_eq!(free(&mut files, second.next()).err(), Some(BAD_STATE));
+            assert_eq!(free(&mut files, state).err(), Some(Status(10024)));
+            // Seqid zero means "current" and is accepted.
+            let zero = StateId { seq: 0, ..second };
+            assert!(free(&mut files, zero).is_ok());
+            Ok(())
+        })
+    }
+
+    // RFC 8881 18.38 needs no filehandle, and its error list has no
+    // NOFILEHANDLE; short arguments are BADXDR.
+    #[test]
+    fn free_stateid_needs_no_filehandle_and_checks_its_arguments() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let id = open(&mut files, b"owner")?;
+            let state = acquire(&mut files, id, 2, 0, 3)?;
+            let state = release(&mut files, state, 0, 3)?;
+            let mut bare = volume.compound(ClientId(1));
+            assert!(!bare.has_handle());
+            let mut out = Output::default();
+            let full = with_stateid(state, |_| {});
+            let short = full.0.get(..8).ok_or(BAD_STATE)?;
+            assert_eq!(
+                bare.operation(45, &mut Input(short), &mut out, Budget::UNLIMITED),
+                Err(Status(10036))
+            );
+            assert_eq!(files.lock_open(state)?, id.other);
+            assert!(free(&mut bare, state)?.0.is_empty());
+            Ok(())
+        })
+    }
+
+    // RFC 8881 8.2.3 and 16.2.3.1.2 (refutes audit bug B1): the (1, 0)
+    // special stateid designates the current stateid in every operation that
+    // takes a stateid, and "uses a stateid but returns none" leaves the
+    // current stateid unchanged. FREE_STATEID takes a stateid, so it frees
+    // the current one; with none established it is BAD_STATEID.
+    #[test]
+    fn free_stateid_current_stateid_follows_the_rfc() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node.clone()));
+            assert_eq!(free(&mut files, special(1, 0)).err(), Some(BAD_STATE));
+            let id = open(&mut files, b"owner")?;
+            files.state = Some(id);
+            assert_eq!(free(&mut files, special(1, 0)).err(), Some(Status(10037)));
+            let state = acquire(&mut files, id, 2, 0, 3)?;
+            assert_eq!(free(&mut files, special(1, 0)).err(), Some(Status(10037)));
+            let state = release(&mut files, state, 0, 3)?;
+            assert_eq!(files.state, Some(state));
+            assert!(free(&mut files, special(1, 0)).is_ok());
+            assert_eq!(files.state, Some(state));
+            assert_eq!(files.lock_open(state), Err(BAD_STATE));
+            // A new filehandle clears it.
+            files.set(Handle::Real(node));
+            assert_eq!(free(&mut files, special(1, 0)).err(), Some(BAD_STATE));
+            Ok(())
+        })
+    }
+
+    // RFC 8881 18.48: one status per stateid in order, open and lock
+    // stateids alike, specials always BAD_STATEID, no error for non-OK codes.
+    #[test]
+    fn test_stateid_reports_each_stateid_in_order() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let id = open(&mut files, b"owner")?;
+            let state = acquire(&mut files, id, 2, 0, 3)?;
+            assert_eq!(test_ids(&files, &[])?, Vec::<u32>::new());
+            let bad = StateId {
+                seq: 1,
+                other: Other([3; 12]),
+            };
+            let ids = [
+                id,
+                special(0, 0),
+                state,
+                special(0, 0xff),
+                special(1, 0),
+                StateId {
+                    seq: u32::MAX,
+                    other: Other([0; 12]),
+                },
+                bad,
+                StateId { seq: 0, ..state },
+                state.next(),
+            ];
+            assert_eq!(
+                test_ids(&files, &ids)?,
+                [0, 10025, 0, 10025, 10025, 10025, 10025, 0, 10025]
+            );
+            let state = acquire(&mut files, id, 2, 10, 3)?;
+            assert_eq!(
+                test_ids(&files, &[StateId { seq: 1, ..state }, state])?,
+                [10024, 0]
+            );
+            let other = volume.compound(ClientId(2));
+            assert_eq!(test_ids(&other, &[id, state])?, [10025, 10025]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_stateid_checks_its_count() -> Result<()> {
+        fixture(|volume, _| {
+            let files = volume.compound(ClientId(1));
+            for count in [u32::MAX, 1, 4] {
+                let mut args = Output::default();
+                args.word(count);
+                let r = files.test_stateids(&mut Input(&args.0), &mut Output::default());
+                assert_eq!(r, Err(Status(10036)), "count {count}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn final_client_release_retires_unlinked_handle_even_with_stale_claim() -> Result<()> {
         fixture(|volume, node| {
             let mut files = volume.compound(ClientId(1));
