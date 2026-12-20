@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::{ACCESS, BAD_STATE, DELAY, FBIG, IO, ISDIR, LOCKED};
+use crate::status::{ACCESS, BAD_STATE, DELAY, FBIG, IO, ISDIR, LOCKED, SYMLINK};
 
 fn fixture(test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>) -> Result<()> {
     let root =
@@ -1174,6 +1174,110 @@ fn write_above_the_advertised_maximum_is_a_short_write() -> Result<()> {
         }
         commit(volume, node)?;
         assert_eq!(std::fs::read(path)?, vec![7u8; 65_536]);
+        Ok(())
+    })
+}
+
+// W-23. RFC 8881 18.32.1 defines stable_how4 as UNSTABLE4 (0), DATA_SYNC4 (1)
+// or FILE_SYNC4 (2). 15.1.1.1: a value outside an XDR enum is NFS4ERR_BADXDR,
+// and the write must not take effect.
+#[test]
+fn write_with_an_undefined_stable_how_is_badxdr_and_changes_nothing() -> Result<()> {
+    fixture(|volume, node, path| {
+        let mut files = volume.compound(ClientId(1));
+        files.set(Handle::Real(node.clone()));
+        for stable in [3, 4, 0x8000_0000, u32::MAX] {
+            let args = write_args(0, stable, b"zzz")?;
+            assert_eq!(io_status(&mut files, 38, &args), Err(BAD_XDR), "{stable}");
+        }
+        assert_eq!(std::fs::read(path)?, b"original");
+        Ok(())
+    })
+}
+
+// W-25. RFC 8881 18.32.3: "On success, the current filehandle retains its
+// value." A following GETFH and the compound's node must still be the file.
+#[test]
+fn a_successful_write_leaves_the_current_filehandle_unchanged() -> Result<()> {
+    fixture(|volume, node, _| {
+        for (stable, data) in [(0, &b"u"[..]), (1, b"d"), (2, b"f"), (2, b"")] {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node.clone()));
+            io_status(&mut files, 38, &write_args(0, stable, data)?)?;
+            assert!(Arc::ptr_eq(&files.node()?, node), "stable {stable}");
+            let mut expected = Output::default();
+            expected.opaque(&node.id)?;
+            assert_eq!(io_status(&mut files, 10, &Output::default())?, expected.0);
+        }
+        Ok(())
+    })
+}
+
+const STATEID_MISMATCH: u32 = BAD_STATE.0;
+
+fn open_grant(files: &mut Files<'_>, node: &Node) -> Result<StateId> {
+    let mut put = Output::default();
+    put.opaque(&node.id)?;
+    io_status(files, 22, &put)?;
+    let mut args = Output::default();
+    args.words(&[0, 3, 0, 0, 0]);
+    args.opaque(&node.id)?;
+    args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
+    let mut out = Output::default();
+    files.reclaimed()?;
+    files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+    StateId::decode(&mut Input(&out.0))
+}
+
+// W-16 and R-06. RFC 8881 18.22.3 and 18.32.4: a current filehandle that is
+// not an ordinary file gets NFS4ERR_ISDIR for NF4DIR and NFS4ERR_SYMLINK for a
+// symbolic link. With the anonymous stateid that is the only answer. The RFC
+// does not order the type error against stateid validation (8.2.4: a stateid
+// belongs to one file), so a valid open stateid of another file may instead
+// get BAD_STATEID; it never gets data or success, and nothing is written.
+#[test]
+fn read_and_write_on_a_directory_or_symlink_name_the_type_whatever_the_stateid() -> Result<()> {
+    fixture(|volume, node, path| {
+        std::fs::create_dir(path.with_file_name("dir"))?;
+        std::os::unix::fs::symlink("file", path.with_file_name("link"))?;
+        let mut files = volume.compound(ClientId(1));
+        let grant = open_grant(&mut files, node)?;
+        for (name, expected) in [(&b"dir"[..], ISDIR.0), (b"link", SYMLINK.0)] {
+            let object = volume.open_child(&volume.root, name)?;
+            for state in [None, Some(grant)] {
+                files.set(Handle::Real(object.clone()));
+                let id = |extra: &[u32]| {
+                    let mut arg = Output::default();
+                    match state {
+                        Some(grant) => grant.encode(&mut arg),
+                        None => arg.words(&[0; 4]),
+                    }
+                    arg.words(extra);
+                    arg
+                };
+                let allowed: &[u32] = if state.is_some() {
+                    &[expected, STATEID_MISMATCH]
+                } else {
+                    &[expected]
+                };
+                let read = id(&[0, 0, 4096]);
+                assert!(
+                    allowed.contains(&io_status(&mut files, 25, &read).unwrap_err().0),
+                    "{name:?} granted {}",
+                    state.is_some()
+                );
+                for stable in 0..3 {
+                    let mut write = id(&[0, 0, stable]);
+                    write.opaque(b"data")?;
+                    assert!(
+                        allowed.contains(&io_status(&mut files, 38, &write).unwrap_err().0),
+                        "{name:?} granted {}",
+                        state.is_some()
+                    );
+                }
+            }
+        }
+        assert_eq!(std::fs::read(path)?, b"original");
         Ok(())
     })
 }
