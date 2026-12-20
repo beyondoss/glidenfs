@@ -524,7 +524,18 @@ fn other_owner(owner: &[u8], flip: usize) -> Vec<u8> {
     other
 }
 
+/// Every case of this property names owners drawn from the whole domain, and
+/// the limit-case test names `[0; OWNER_LIMIT]`, which the generator can draw
+/// too. The server is shared and an owner is one client (RFC 8881 §18.35.4
+/// case 5: the same owner with a new verifier replaces the first client when
+/// the second confirms), so two cases holding one owner at once make each
+/// other fail. One case at a time holds an owner.
+static OWNERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn owner_round_trip(owner: &[u8], flip: usize) -> Res<()> {
+    let _alone = OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut c = Client::with_owner(1, owner)?;
     let mut ops = Enc::default();
     ops.word(nfs::EXCHANGE_ID)
@@ -605,4 +616,19 @@ fn names_round_trip_through_open_lookup_and_readdir(tc: TestCase) {
         }
         Ok(())
     });
+}
+
+/// Two cases that hold one owner at the same time must not fail each other:
+/// the shared server has one client per owner.
+#[test]
+fn concurrent_cases_with_one_owner_do_not_collide() {
+    let case = || {
+        std::thread::spawn(|| {
+            for _ in 0..25 {
+                check(|| owner_round_trip(&[0; OWNER_LIMIT], OWNER_LIMIT));
+            }
+        })
+    };
+    let (a, b) = (case(), case());
+    assert!(a.join().is_ok() && b.join().is_ok());
 }
