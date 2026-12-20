@@ -102,9 +102,7 @@ impl Pool {
         if !budget::acquire(*n, self.floor, self.ceiling, *shared) {
             return None;
         }
-        if *n >= self.floor {
-            *shared = shared.checked_sub(1)?;
-        }
+        *shared = budget::shared_after_acquire(*n, self.floor, *shared);
         *n += 1;
         Some(Permit {
             pool: Arc::clone(self),
@@ -145,11 +143,8 @@ impl Drop for Permit {
         };
         let Counts { held, shared } = &mut *counts;
         if let Some(n) = held.get_mut(self.export) {
+            *shared = budget::shared_after_release(*n, self.pool.floor, *shared);
             *n -= 1;
-            // A unit above the floor goes back to the shared remainder.
-            if *n >= self.pool.floor {
-                *shared += 1;
-            }
         }
     }
 }

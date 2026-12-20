@@ -44,6 +44,16 @@ SEQUENCE and DESTROY_* are not yet bound to the creating principal: a session
 id is still a bearer secret there (strict binding waits for the Linux
 credential check, decision D2).
 
+The composition of the admission, principal and budget kernels is model-checked
+by [`crates/kernels/tests/isolation_model.rs`](crates/kernels/tests/isolation_model.rs)
+(Stateright; 2 exports, 2 granted principals each, an adversary connecting as
+anyone to anything, lease expiry, revocation and a shared pool; 102,973 states,
+exhaustive). It calls the production kernels and restates none of them. Its
+mutants (`mut_principal_ignored`, `mut_replace_live`, `mut_admit_any_name`,
+`mut_budget_ignores_floor`, `mut_budget_leaks_shared`) each go red. Not covered:
+BIND_CONN_TO_SESSION, SEQUENCE and DESTROY_SESSION by a principal other than the
+owner (decision D2).
+
 An export holds at most 1024 unconfirmed client records (RFC 8881 18.35.4:
 they have no state and SHOULD be dropped when not confirmed within a lease). A
 full table drops the oldest record of the principal holding the most
@@ -71,7 +81,8 @@ refused, never queued, beyond either. Connections (512, ceiling 256, floor at
 least 2), writeback witness permits (1024, ceiling 128) and lock-owner records
 (16,384, ceiling 4096; a refused LOCK answers DELAY) all use it. A server whose
 floors do not fit a pool refuses to start. Lock ranges are bounded per export
-only.
+only. The pool's bookkeeping is the kernel's too
+(`budget::shared_after_acquire` and `shared_after_release`, Verus).
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical
 paths. It cannot detect all bind mounts, preexisting hard links or other

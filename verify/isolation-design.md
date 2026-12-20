@@ -218,6 +218,8 @@ Pure kernels, no I/O, called by production and by the model (the repo rule
    When the uid-mapping lane lands, add the third parameter to kernel 1
    (`authorize`) instead of a new kernel; the shape is reserved here.
 
+**Status (isolation-3): built** as `crates/kernels/tests/isolation_model.rs`: 102,973 states, exhaustive, five mutants red; BIND, SEQUENCE and DESTROY_SESSION by a foreign principal are outside it (D2 waits on a Linux recording).
+
 **Stateright model** (extends the existing session models; runs the three
 kernels): 2 exports, 2 principals each (one foreign), actions: connect,
 EXCHANGE_ID, CREATE_SESSION, BIND, DESTROY_SESSION, DESTROY_CLIENTID,

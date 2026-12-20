@@ -36,6 +36,27 @@ pub fn acquire(used: usize, floor: usize, ceiling: usize, shared: usize) -> (gra
     used < ceiling && (used < floor || shared > 0)
 }
 
+/// The shared remainder after a tenant using `used` was granted one more:
+/// a unit above the floor comes out of it, a unit below the floor does not
+/// (the floor was reserved when the pool started).
+pub fn shared_after_acquire(used: usize, floor: usize, shared: usize) -> (s: usize)
+    requires used < floor || shared > 0,
+    ensures s == if used >= floor { (shared - 1) as usize } else { shared },
+{
+    if used >= floor { shared - 1 } else { shared }
+}
+
+/// The shared remainder after a tenant using `used` released one: the unit
+/// returns to it exactly when it was above the floor.
+pub fn shared_after_release(used: usize, floor: usize, shared: usize) -> (s: usize)
+    requires 1 <= used, shared < usize::MAX,
+    ensures s == if used > floor { (shared + 1) as usize } else { shared },
+{
+    #[cfg(feature = "mut_budget_leaks_shared")]
+    return shared;
+    if used > floor { shared + 1 } else { shared }
+}
+
 /// (b) Whether `tenants` floors fit in `total`. A pool that does not fit
 /// refuses to start rather than starve a tenant later.
 pub fn floors_fit(tenants: usize, floor: usize, total: usize) -> (fits: bool)
