@@ -423,6 +423,12 @@ mod tests {
         std::fs::create_dir(&path)?;
         let run = || -> Result<()> {
             std::fs::write(path.join("item"), b"")?;
+            std::fs::create_dir(path.join("dir"))?;
+            std::os::unix::fs::symlink("item", path.join("link"))?;
+            let made = std::process::Command::new("mkfifo")
+                .arg(path.join("fifo"))
+                .status()?;
+            assert!(made.success());
             let volume = Volume::new(&path)?;
             let node = volume.open_child(&volume.root, b"item")?;
             test(&volume, node)
@@ -674,5 +680,262 @@ mod tests {
                 }
             }
         }
+    }
+
+    const BAD_XDR_STATUS: Status = Status(10036);
+
+    fn lock_args(kind: u32, reclaim: bool, open: StateId, lo: u64, len: u64) -> Result<Output> {
+        let mut args = Output::default();
+        args.words(&[kind, u32::from(reclaim)]);
+        args.quad(lo);
+        args.quad(len);
+        args.words(&[1, 0]);
+        open.encode(&mut args);
+        args.word(0);
+        args.quad(0);
+        args.opaque(b"shared")?;
+        Ok(args)
+    }
+
+    fn lockt_args(kind: u32, lo: u64, len: u64) -> Result<Output> {
+        let mut args = Output::default();
+        args.word(kind);
+        args.quad(lo);
+        args.quad(len);
+        args.quad(0);
+        args.opaque(b"shared")?;
+        Ok(args)
+    }
+
+    fn locku_args(kind: u32, state: StateId, lo: u64, len: u64) -> Output {
+        let mut args = Output::default();
+        args.words(&[kind, 0]);
+        state.encode(&mut args);
+        args.quad(lo);
+        args.quad(len);
+        args
+    }
+
+    fn run(files: &mut Files<'_>, op: u32, args: &Output) -> (Result<()>, Vec<u8>) {
+        let mut out = Output::default();
+        let status = files.locks(op, &mut Input(&args.0), &mut out, Budget::UNLIMITED);
+        (status, out.0)
+    }
+
+    #[test]
+    fn non_regular_files_get_the_type_error_of_rfc_8881_18_10_3() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let open = open(&mut files, b"a")?;
+            let cases = [
+                (Handle::Pseudo, Status(21)),
+                (Handle::Real(volume.root.clone()), Status(21)),
+                (
+                    Handle::Real(volume.open_child(&volume.root, b"dir")?),
+                    Status(21),
+                ),
+                (
+                    Handle::Real(volume.open_child(&volume.root, b"link")?),
+                    Status(10029),
+                ),
+                (
+                    Handle::Real(volume.open_child(&volume.root, b"fifo")?),
+                    WRONG_TYPE,
+                ),
+            ];
+            for (handle, expected) in cases {
+                files.set(handle);
+                for (op, args) in [
+                    (12, lock_args(2, false, open, 0, 1)?),
+                    (13, lockt_args(2, 0, 1)?),
+                    (14, locku_args(2, open, 0, 1)),
+                ] {
+                    assert_eq!(run(&mut files, op, &args).0, Err(expected), "op {op}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_out_of_range_locktype_is_an_xdr_error() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let open = open(&mut files, b"a")?;
+            for kind in [0, 5, u32::MAX] {
+                for (op, args) in [
+                    (12, lock_args(kind, false, open, 0, 1)?),
+                    (13, lockt_args(kind, 0, 1)?),
+                    (14, locku_args(kind, open, 0, 1)),
+                ] {
+                    assert_eq!(
+                        run(&mut files, op, &args).0,
+                        Err(BAD_XDR_STATUS),
+                        "op {op} kind {kind}"
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn denial(out: &[u8]) -> Result<(u64, u64)> {
+        let mut x = Input(out);
+        Ok((x.quad()?, x.quad()?))
+    }
+
+    #[test]
+    fn a_finite_lock_ending_below_the_maximum_is_never_reported_as_eof() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node.clone()));
+            let mut other = volume.compound(ClientId(2));
+            other.set(Handle::Real(node));
+            let open = open(&mut files, b"a")?;
+            // Two writes merge into the inclusive range [0, 2^64-2].
+            let first = acquire(&mut files, open, 2, 0, 10)?;
+            assert_eq!(
+                acquire(&mut files, open, 2, 10, u64::MAX - 10)?,
+                first.next()
+            );
+            assert_eq!(
+                lock(&volume.locks)?.first().map(|o| o.held.clone()),
+                Some(vec![Region {
+                    lo: 0,
+                    hi: u64::MAX - 1,
+                    write: true
+                }])
+            );
+            // Length 2^64-1 means "to end of file" on the wire (§18.10.3),
+            // so a finite conflict must be narrowed to a range that still
+            // conflicts with the request (§18.11.4 allows any such range).
+            let (status, out) = run(&mut other, 13, &lockt_args(1, 0, 1)?);
+            assert_eq!(status, Err(Status(10010)));
+            let (offset, length) = denial(&out)?;
+            assert_ne!(length, u64::MAX);
+            assert_eq!(offset, 0);
+            let (status, out) = run(&mut other, 13, &lockt_args(1, u64::MAX - 1, 1)?);
+            assert_eq!(status, Err(Status(10010)));
+            assert_eq!(denial(&out)?, (u64::MAX - 1, 1));
+            // Byte 2^64-1 itself is free.
+            run(&mut other, 13, &lockt_args(2, u64::MAX, u64::MAX)?).0?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn open_does_not_advertise_a_callback_it_never_sends() -> Result<()> {
+        fixture(|volume, node| {
+            let mut files = volume.compound(ClientId(1));
+            files.set(Handle::Real(node));
+            let mut args = Output::default();
+            args.words(&[0, 3, 0]);
+            args.quad(0);
+            args.opaque(b"a")?;
+            args.words(&[0, 4]);
+            let mut out = Output::default();
+            files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+            let mut x = Input(&out.0);
+            StateId::decode(&mut x)?;
+            x.word()?;
+            x.quad()?;
+            x.quad()?;
+            let flags = x.word()?;
+            assert_eq!(flags & 0x20, 0, "OPEN4_RESULT_MAY_NOTIFY_LOCK");
+            assert_eq!(flags & 0x4, 0x4, "OPEN4_RESULT_LOCKTYPE_POSIX");
+            Ok(())
+        })
+    }
+
+    const FIRST: ClientId = ClientId(1);
+    const SECOND: ClientId = ClientId(2);
+
+    fn recovering(path: &Path) -> Result<Volume> {
+        let mut volume = Volume::new(&path.join("v000"))?;
+        volume.test_grace(path)?;
+        Ok(volume)
+    }
+
+    // Both clients were eligible when the previous server stopped.
+    fn restart(test: impl FnOnce(&Volume, Arc<Node>) -> Result<()>) -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "glidenfs-lock-grace-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        std::fs::create_dir(&path)?;
+        std::fs::create_dir(path.join("v000"))?;
+        std::fs::write(path.join("v000/item"), b"")?;
+        let run = || -> Result<()> {
+            {
+                let before = recovering(&path)?;
+                for (client, owner) in [(FIRST, &b"first"[..]), (SECOND, &b"second"[..])] {
+                    before.confirm(client, owner, 1, None)?;
+                    before.complete(client, || Ok(()))?;
+                    grace::Grant::install(before.grant(client, false)?, || Ok(()))?;
+                }
+            }
+            let after = recovering(&path)?;
+            after.confirm(FIRST, b"first", 1, None)?;
+            after.confirm(SECOND, b"second", 1, None)?;
+            let node = after.open_child(&after.root, b"item")?;
+            test(&after, node)
+        };
+        let result = run();
+        std::fs::remove_dir_all(path)?;
+        result
+    }
+
+    fn reclaim_open(files: &mut Files<'_>, owner: &[u8]) -> Result<StateId> {
+        let mut args = Output::default();
+        args.words(&[0, 3, 0]);
+        args.quad(0);
+        args.opaque(owner)?;
+        args.words(&[0, 1, 0]); // OPEN4_NOCREATE, CLAIM_PREVIOUS, no delegation
+        let mut out = Output::default();
+        files.open(&mut Input(&args.0), &mut out, false, Budget::UNLIMITED)?;
+        StateId::decode(&mut Input(&out.0))
+    }
+
+    #[test]
+    fn lockt_waits_for_the_grace_period_like_lock() -> Result<()> {
+        restart(|volume, node| {
+            let mut stranger = volume.compound(ClientId(3));
+            stranger.set(Handle::Real(node.clone()));
+            // A reclaim is still pending: the table may be missing locks.
+            assert_eq!(
+                run(&mut stranger, 13, &lockt_args(2, 0, 1)?).0,
+                Err(Status(10013))
+            );
+            for client in [FIRST, SECOND] {
+                volume.complete(client, || Ok(()))?;
+            }
+            run(&mut stranger, 13, &lockt_args(2, 0, 1)?).0?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_reclaim_that_conflicts_with_a_reclaimed_lock_is_reclaim_conflict() -> Result<()> {
+        restart(|volume, node| {
+            let mut first = volume.compound(FIRST);
+            first.set(Handle::Real(node.clone()));
+            let mut second = volume.compound(SECOND);
+            second.set(Handle::Real(node));
+            let a = reclaim_open(&mut first, b"first")?;
+            let b = reclaim_open(&mut second, b"second")?;
+            run(&mut first, 12, &lock_args(2, true, a, 0, 10)?).0?;
+            let (status, _) = run(&mut second, 12, &lock_args(1, true, b, 5, 1)?);
+            assert_eq!(status, Err(Status(10035)));
+            // Outside grace the same conflict is an ordinary denial.
+            for client in [FIRST, SECOND] {
+                volume.complete(client, || Ok(()))?;
+            }
+            let (status, out) = run(&mut second, 12, &lock_args(1, false, b, 5, 1)?);
+            assert_eq!(status, Err(Status(10010)));
+            assert_eq!(denial(&out)?, (0, 10));
+            Ok(())
+        })
     }
 }
