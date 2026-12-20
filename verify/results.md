@@ -6,6 +6,50 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at 72b6c4b
+
+**30 of 39 server behaviors verified, 38 observed.** The new
+[two-client trials](#concurrent-writeback-on-two-clients) brought the
+number of distinct errors seen at COMMIT to 11 of 19 on each peer.
+Each also returned two errors at SEQUENCE and STALE at PUTFH.
+Five errors were unobserved on each peer. The seven client dispositions
+remain separate.
+
+On `72b6c4b` follow the [recording procedure](duvet/README.md#recording-a-build)
+with `GLIDENFS_RANGE_CUTS=1`. Run `evidence-6t0nh7ow` on Linux
+`6.12.74+deb13+1-amd64` used storage trial `87da9618384109d1`.
+The recorder saved a partial result and exited nonzero.
+`python3 -B verify/duvet/audit.py --offline` reproduced the same
+worklist byte for byte. Raw artifacts stay private.
+
+All 18 storage trials passed. Both peers lost 4096 uncommitted bytes
+on the separate reboot trials, changed their verifiers before resend
+and recovered the replacement bytes. Both real Linux client resend
+cases passed. Each server passed 114 selected upstream cases out of
+266 available. Verus verified 46 functions with zero errors.
+
+Named results include 334 passes, 21 ignored cases, two blocked entries
+for the paused tagged SEQUENCE comparison and one failure. Linux returned
+success with the original verifier after a separate descriptor observed
+the loss first. With the sync pending during the second WRITE, both
+peers returned IO at COMMIT. Linux changed its verifier on fresh calls.
+GlideNFS kept returning IO. The latter does not demonstrate an in-place
+verifier change. The eight writeback trials used guest ext4.
+
+Private-copy checks rejected all 13 truncated overlap artifacts and
+ten missing or non-passing outcomes across the live case and Stateright
+model. The [prior controls](#partial-commit-recording-at-d71f8ed)
+also passed, including omissions of 47 callers, six profiles, 32 source
+pairs, 18 storage trials and 40 writer or observer captures.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `bcd13ebdb2949f334b1db96c8dc02196441596cf260e2576ceca6a6f4c78cbdb` |
+| Server | `d79dcfdfcf65803514343f79ab6a022891b49c44570d3ca40690da7d66d290af` |
+| Verifier | `10e69d19947fc42c32fc63fa680a7e40d6a3e733496f2f9353cb9e14a31c5bc6` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `d45f720c401ea1364dec7f82f5e1202e9982f77f9fcb4e8836bb9cf3294d6bf4` |
+
 ## Concurrent writeback on two clients
 
 **Focused results.** Use the [delayed writeback commands](linux/README.md#delayed-writeback)

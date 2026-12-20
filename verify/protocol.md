@@ -9,7 +9,7 @@ The [COMMIT audit](results.md#commit-errors-by-peer-and-session-grants) has 1,22
 rows, 1,189 without both links and 36 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [d71f8ed recording](results.md#partial-commit-recording-at-d71f8ed)
+**Resume here.** The [72b6c4b recording](results.md#partial-commit-recording-at-72b6c4b)
 verified 30 of 39 server behaviors. All 18 storage trials and both
 reclaim trials passed. Offline readback reproduced the same worklist.
 The [error columns and session grants](methodology.md#dead-sessions)
@@ -18,9 +18,10 @@ are now separate for each peer.
 The [two-client writeback trial](results.md#concurrent-writeback-on-two-clients)
 observed IO during a pending sync on both servers. Linux still returned
 success with the original verifier when the independent descriptor
-encountered the error first. Repeat the combined run with both timings,
-then check failures reaching the backing GlideFS path. Keep the Linux
-difference and in-place verifier change open. The nine remaining server behaviors cover cascading failure, verifier
+encountered the error first. Check early request rejection and reply
+accounting together, then test failures reaching the backing GlideFS path.
+Keep the Linux difference and in-place verifier change open.
+The nine remaining server behaviors cover cascading failure, verifier
 uniqueness, loss without restart, delayed errors, request error placement,
 both slot preservation rules, reply size accounting and the SEQUENCE
 size exception.
@@ -947,7 +948,7 @@ leaves COMMIT unexecuted.
 | WRONG_TYPE (10083) | COMMIT after GETATTR confirms a FIFO or socket. More specific type errors take precedence. |
 | BADXDR (10036) | COMMIT ends after 0, 4 or 8 argument bytes. Both peers return the operation error. A pre-parser may reject the RPC (§15.1.1.1). |
 | ACCESS (13) | [COMMIT after PUTFH](#commit-permissions) on clean and previously written files. Check reconnect across revocation and distinct principals. |
-| IO (5) | [Delayed writeback](results.md#commit-delayed-writeback-at-706fc8b) returned IO on GlideNFS through retries and a fresh call. A second export in the same server completed WRITE, COMMIT and READ. Linux returned success with the original verifier after loss. |
+| IO (5) | [Delayed writeback](results.md#commit-delayed-writeback-at-706fc8b) returned IO on GlideNFS through retries and a fresh call. A second export in the same server completed WRITE, COMMIT and READ. Linux returned success with the original verifier after loss when another descriptor saw the error first. [During a pending sync](results.md#partial-commit-recording-at-72b6c4b), both peers returned IO. Linux changed its verifier on fresh COMMITs. |
 | OP_NOT_IN_SESSION (10071) | The [last two writer calls](../crates/verify/src/wire/conformance/commit.rs) start with COMMIT (37, 601), alone and then before GETFH. Require this error before any handle check (§18.46.3). |
 | REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. A SEQUENCE error reporting REP_TOO_BIG may itself exceed the grant. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Check the [sync trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) on rejection. |
 | REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). The [guest trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) includes equal grants. §2.10.6.4 gives no explicit tie precedence. Reconnect remains open. |
