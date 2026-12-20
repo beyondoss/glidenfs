@@ -13,11 +13,10 @@ are source rows. Several can describe one rule, and one can describe many.
 attached both input profiles, the admission proof and all twelve storage
 cuts. The [TCP tag comparison](results.md#tagged-commit-over-tcp)
 covers the oversized SEQUENCE error after the dispatcher test. Its
-Linux discrepancy stays failed. Next, isolate the corrected serial in
-another fresh session without any intervening replay. Keep the first
-error, cached reply and corrected serial as separate observations.
-Check an immediately preceding successful request at the same grant.
-Do not infer a COMMIT result from RPC or SEQUENCE rejection.
+[fresh-session controls](results.md#commit-serial-after-a-size-error)
+show that Linux rejects the correction even without an intervening replay.
+Retain the failed Linux result. Next, verify and surface the empty COMMIT
+after simulated loss before any resend. Keep real storage loss separate.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each

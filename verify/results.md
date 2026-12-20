@@ -6,6 +6,26 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT serial after a size error
+
+**Linux comparison failed.** In the [four fresh sessions](methodology.md#tagged-commit-over-tcp)
+both peers accepted serial 2 in the control. GlideNFS accepted serial 2
+in all three other cases. Linux returned SEQ_FALSE_RETRY at serial 2
+after the exact-fit SEQUENCE error, whether or not we replayed serial 1.
+Only serial 3 succeeded in both trials. The intervening replay is
+therefore unnecessary to reproduce the difference. The Linux overflow
+reply was incomplete again. No correction was attempted on that slot.
+Keep the [RFC findings](#tagged-commit-over-tcp) open.
+
+Private run `99fc34fe37aa9a65` used the same release server and kernel
+as [40f8d3d](#commit-recording-at-40f8d3d). The independent reader
+checked 41 exchanges per peer, including backing file hashes, and
+rejected all 16 altered inputs. The evidence checker retained separate
+fixture and reference outcomes. Harness and decoded report SHA-256
+were `9093033b68c62fbff2ecb4f27cec4f2f5be5cd350ac005cf8587eb3b72888c43`
+and `55ef8adabd6124c89c14e49e9f952dd69b17fa09a2eb1e964038ce7c839734df`.
+This focused run does not replace a combined recording.
+
 ## Tagged COMMIT over TCP
 
 **Focused comparison. Linux failed. Pilot open.** Repeat the

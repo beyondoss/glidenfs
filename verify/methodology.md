@@ -244,15 +244,24 @@ Correct the request on serial 6 and verify COMMIT's verifier. Check the
 first 64 bytes over NFS and the entire 1 MiB backing file independently.
 The second 32 bytes detect execution of the tagged request's WRITE.
 
-Linux can reject these tags at RPC. On Linux only, use two additional
-128-byte sessions with the original OPEN. Verify a cached PUTROOTFH
-before each probe. The error for an 84-byte tag would fit exactly. An
-85-byte tag would need another XDR word. A SEQUENCE failure must preserve
-the serial and prior reply (§2.10.6.1.2). For a complete reply, replay
-serial 1 and attempt COMMIT at serial 2. If Linux returns SEQ_FALSE_RETRY,
-check serial 3 separately. Retire the session after an incomplete result.
-This is a comparison at different negotiated sizes. GlideNFS requires at
-least 256 response bytes.
+Linux can reject these tags at RPC. Keep the OPEN and create four new
+one-slot sessions on each peer. Linux grants 128 bytes and GlideNFS
+requires at least 256. Prime and replay a cached PUTROOTFH at serial 1
+in every session. A SEQUENCE error must preserve both the serial and
+the prior reply (§2.10.6.1.2). Check the first successful COMMIT serial
+and verifier in each case.
+
+| Trial | Before COMMIT at serial 2 |
+| --- | --- |
+| Control | No further calls |
+| Direct | Tagged request whose SEQUENCE error fits exactly (84 or 212 bytes of tag) |
+| Replay | Same tagged request, then replay serial 1 |
+| Overflow | Add a byte to the tag (one XDR word), then replay serial 1 if the reply is complete |
+
+If Linux returns SEQ_FALSE_RETRY, retain the failure and check the
+same COMMIT with serial 3 separately. Retire the session after an
+incomplete result. The comparison isolates replay within each peer.
+The small grants differ across peers.
 
 The [reader](duvet/commit_tags.py) checks the grants and request bytes
 and distinguishes RPC rejection, complete errors and the observed

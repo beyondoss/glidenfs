@@ -77,6 +77,8 @@ def check(stream, candidate, nonce, log):
         if result == "INCOMPLETE":
             errors.append("Linux incomplete SEQUENCE result")
             replay = "NONE"
+        elif prior is None:
+            replay = "DIRECT"
         else:
             retry = take()
             require(retry[0][4:] == prior[0][4:], "tags prior call")
@@ -84,7 +86,7 @@ def check(stream, candidate, nonce, log):
                 errors.append(f"Linux SEQ_MISORDERED on prior replay after tag {n}")
                 replay = "SEQ_MISORDERED"
             else:
-                checked(retry, [53, 24] if limit == 128 else [53, 22, 25, 38],
+                checked(retry, [53, 24] if limit != 512 else [53, 22, 25, 38],
                         session, serial-1, candidate, [], retry=prior)
                 replay = "OK"
         manifest.append(f"TAG result={result} grant={limit} len={n} bytes={len(pair[1])} "
@@ -106,23 +108,31 @@ def check(stream, candidate, nonce, log):
     for extra in (False, True):
         probe(sid, 6, 512, extra, prior)
     commit(take(), sid, 6)
-    if not candidate:
-        for offset in (1, 2):
-            session = grant(take(), offset, 128)
-            root = take()
-            sequenced(root, [24], session, 1, False, [])
-            sequenced(take(), [24], session, 1, False, [], retry=root)
-            if probe(session, 2, 128, offset == 2, root) != "INCOMPLETE":
-                corrected = take()
-                if corrected[1][4:] == words(1, 0, 0, 0, 0, 10076, 0, 1, 53, 10076):
-                    errors.append("Linux SEQ_FALSE_RETRY on corrected serial 2")
-                    following = take()
-                    require(corrected[0][4:100] == following[0][4:100]
-                            and corrected[0][100:] == words(2) + following[0][104:], "tags serial")
-                    commit(following, session, 3)
-                else:
-                    commit(corrected, session, 2)
-            destroy(44, session)
+    serials = {}
+    limit = 256 if candidate else 128
+    for offset, mode in enumerate(("control", "direct", "replay", "overflow"), 1):
+        session = grant(take(), offset, limit)
+        root = take()
+        sequenced(root, [24], session, 1, candidate, [])
+        sequenced(take(), [24], session, 1, candidate, [], retry=root)
+        if mode != "control":
+            previous = None if mode == "direct" else root
+            if probe(session, 2, limit, mode == "overflow", previous) == "INCOMPLETE":
+                serials[mode] = None
+                destroy(44, session)
+                continue
+        corrected = take()
+        serial = 2
+        if not candidate and mode != "control" and corrected[1][4:] == words(1, 0, 0, 0, 0, 10076, 0, 1, 53, 10076):
+            errors.append(f"Linux SEQ_FALSE_RETRY on corrected serial 2 ({mode.title()})")
+            following = take()
+            require(corrected[0][4:100] == following[0][4:100]
+                    and corrected[0][100:] == words(2) + following[0][104:], "tags serial")
+            corrected = following
+            serial = 3
+        commit(corrected, session, serial)
+        serials[mode] = serial
+        destroy(44, session)
     args, res = sequenced(take(), [22, 25], sid, 7, candidate, [])
     r, done = args[2].opread, res[2].opread.resok4
     image = (b"P"*32).ljust(1 << 20, bytes(1))
@@ -135,7 +145,7 @@ def check(stream, candidate, nonce, log):
     destroy(44, sid)
     destroy(57, create.csa_clientid.to_bytes(8, "big"))
     require(pos == len(stream) and manifest == log[1:-1], "tags manifest")
-    return dict(rows=rows, errors=errors, verdict="FAILED" if errors else "PASS"), image
+    return dict(rows=rows, serials=serials, errors=errors, verdict="FAILED" if errors else "PASS"), image
 
 
 def controls(stream, nonce, log, stdout):
@@ -146,7 +156,9 @@ def controls(stream, nonce, log, stdout):
             ("echo", 8, "tags response"), ("status", 8, "tags response"),
             ("replayed read", 9, "different retry"), ("missing status", 10, "tags response"),
             ("prior serial", 11, "tags prior call"), ("correction", 12, "SEQUENCE identity"),
-            ("readback", 13, "tags readback"), ("cleanup", 16, "tags roster"),
+            ("control serial", 16, "SEQUENCE identity"), ("direct serial", 22, "SEQUENCE identity"),
+            ("direct replay", 22, "operation results"), ("replay session", 27, "tags request"),
+            ("readback", len(stream)-3, "tags readback"), ("cleanup", len(stream), "tags roster"),
             ("manifest", 0, "tags manifest"), ("backing", 0, "limits backing data")):
         bad, lines = stream.copy(), log.copy()
         if xid:
@@ -163,8 +175,13 @@ def controls(stream, nonce, log, stdout):
                 r = r[:104] + b"P"*32 + r[136:]
             elif name == "missing status":
                 r = r[:-4]
-            elif name in ("prior serial", "correction"):
+            elif name in ("prior serial", "correction", "control serial", "direct serial"):
                 q = q[:100] + words(42) + q[104:]
+            elif name == "direct replay":
+                root, reply = bad[19]
+                q, r = q[:4] + root[4:], r[:4] + reply[4:]
+            elif name == "replay session":
+                q = q[:296] + bad[20][0][296:312] + q[312:]
             elif name == "readback":
                 r = r[:-1] + b"X"
             if name == "cleanup":

@@ -26,12 +26,16 @@ class Tagged(unittest.TestCase):
             tagged((call, short[:-1]), *args, False)
 
     def test_reference_failure_survives_a_successful_fixture(self):
-        candidate = dict(verdict="PASS", errors=[], rows=[
+        serials = dict(control=2, direct=2, replay=2, overflow=2)
+        candidate = dict(verdict="PASS", errors=[], serials=serials, rows=[
             dict(tag=n, grant=512, result="REP_TOO_BIG", size=size, replay="OK")
-            for n, size in ((468, 512), (469, 516))])
-        linux = dict(verdict="FAILED", errors=["Linux incomplete SEQUENCE result"], rows=[
+            for n, size in ((468, 512), (469, 516))
+        ] + [dict(tag=n, grant=256, result="REP_TOO_BIG", size=size, replay=prior)
+             for n, size, prior in ((212, 256, "DIRECT"), (212, 256, "OK"), (213, 260, "OK"))])
+        linux = dict(serials=dict(serials, overflow=None), verdict="FAILED", errors=["Linux incomplete SEQUENCE result"], rows=[
             dict(tag=n, grant=512, result="GARBAGE_ARGS", size=24, replay="OK") for n in (468, 469)
-        ] + [dict(tag=84, grant=128, result="REP_TOO_BIG", size=128, replay="OK"),
+        ] + [dict(tag=84, grant=128, result="REP_TOO_BIG", size=128, replay="DIRECT"),
+             dict(tag=84, grant=128, result="REP_TOO_BIG", size=128, replay="OK"),
              dict(tag=85, grant=128, result="INCOMPLETE", size=128, replay="NONE")])
         trials = dict(candidate=candidate, linux=linux)
         messages = ["REFERENCE FAILURE: Linux incomplete SEQUENCE result"]
@@ -43,3 +47,11 @@ class Tagged(unittest.TestCase):
             ev.tag_verdict(trials, [])
         with patch.dict(candidate["rows"][1], size=512), self.assertRaisesRegex(ValueError, "tags"):
             ev.tag_verdict(trials, messages)
+        for peer in (linux, candidate):
+            for key in serials:
+                with patch.dict(peer["serials"], {key: 3}), self.assertRaisesRegex(ValueError, "tags"):
+                    ev.tag_verdict(trials, messages)
+            with patch.dict(peer["rows"][2], replay="OK"), self.assertRaisesRegex(ValueError, "tags"):
+                ev.tag_verdict(trials, messages)
+            with patch.dict(peer, rows=peer["rows"][:2] + peer["rows"][3:]), self.assertRaisesRegex(ValueError, "tags"):
+                ev.tag_verdict(trials, messages)

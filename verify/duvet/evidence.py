@@ -55,7 +55,8 @@ ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_i
 TAG_REFERENCE = "Linux nfsd tagged SEQUENCE comparison"
 BOUNDARY_CONTROLS = {
     "tags": ["grant", "tag", "echo", "status", "replayed read", "missing status",
-             "prior serial", "correction", "readback", "cleanup", "manifest", "backing"],
+             "prior serial", "correction", "control serial", "direct serial", "direct replay",
+             "replay session", "readback", "cleanup", "manifest", "backing"],
     "args": ["roster", "prefix", "length", "cachethis", "terminal", "payload", "candidate RPC",
              "aligned RPC", "RPC duplicate", "range", "GETFH", "verifier", "manifest", "backing"],
     "limits": ["grant", "operation count", "operations error", "saved slot", "exact operation verifier",
@@ -751,18 +752,34 @@ def tag_verdict(trials, messages):
     candidate = trials["candidate"]
     expected = [dict(tag=n, grant=512, result="REP_TOO_BIG", size=size, replay="OK")
                 for n, size in ((468, 512), (469, 516))]
-    require(candidate == dict(rows=expected, errors=[], verdict="PASS"), "tags candidate replies")
+    expected.extend(dict(tag=n, grant=256, result="REP_TOO_BIG", size=size, replay=prior)
+                    for n, size, prior in ((212, 256, "DIRECT"), (212, 256, "OK"), (213, 260, "OK")))
+    serials = dict(control=2, direct=2, replay=2, overflow=2)
+    require(candidate == dict(rows=expected, serials=serials, errors=[], verdict="PASS"), "tags candidate replies")
     linux = trials["linux"]
     rows = linux["rows"]
-    require([(r["tag"], r["grant"]) for r in rows] == [(468, 512), (469, 512), (84, 128), (85, 128)]
-            and all(r["result"] in ("REP_TOO_BIG", "GARBAGE_ARGS") for r in rows[:2])
-            and rows[2]["result"] == "REP_TOO_BIG"
-            and rows[3]["result"] in ("REP_TOO_BIG", "INCOMPLETE"), "tags Linux roster")
-    failed = bool(linux["errors"])
-    require(messages == ["REFERENCE FAILURE: " + error for error in linux["errors"]]
-            and linux["verdict"] == ("FAILED" if failed else "PASS")
-            and (failed or all(r["result"] != "INCOMPLETE" and r["replay"] == "OK" for r in rows)),
-            "tags Linux outcome")
+    require([(r["tag"], r["grant"]) for r in rows] == [(468, 512), (469, 512), (84, 128), (84, 128), (85, 128)]
+            and all(r["result"] in ("REP_TOO_BIG", "GARBAGE_ARGS") and r["replay"] == "OK" for r in rows[:2])
+            and rows[2]["result"] == rows[3]["result"] == "REP_TOO_BIG"
+            and rows[2]["replay"] == "DIRECT" and rows[4]["result"] in ("REP_TOO_BIG", "INCOMPLETE"),
+            "tags Linux roster")
+    errors = []
+    for mode, row in zip(("direct", "replay", "overflow"), rows[2:], strict=True):
+        if row["result"] == "INCOMPLETE":
+            require(row["replay"] == "NONE", "tags incomplete reply")
+            errors.append("Linux incomplete SEQUENCE result")
+            serials[mode] = None
+            continue
+        if mode != "direct":
+            require(row["replay"] in ("OK", "SEQ_MISORDERED"), "tags Linux replay")
+            if row["replay"] == "SEQ_MISORDERED":
+                errors.append(f"Linux SEQ_MISORDERED on prior replay after tag {row['tag']}")
+        if linux["serials"].get(mode) == 3:
+            errors.append(f"Linux SEQ_FALSE_RETRY on corrected serial 2 ({mode.title()})")
+            serials[mode] = 3
+    require(linux["serials"] == serials and errors == linux["errors"]
+            and messages == ["REFERENCE FAILURE: " + error for error in errors]
+            and linux["verdict"] == ("FAILED" if errors else "PASS"), "tags Linux outcome")
     return linux["verdict"]
 
 
@@ -1087,10 +1104,13 @@ def build_summary(root, out, report):
     observations["sequence_exception"] = tagged_sequence_observation(run, passed)
     linux = tags["trials"]["linux"]
     outcomes = ", ".join(f"{r['tag']} bytes {r['result']}" for r in linux["rows"])
+    serials = ", ".join(f"{mode} {linux['serials'][mode] or 'incomplete'}"
+                        for mode in ("control", "direct", "replay", "overflow"))
     for key in ("slot_id", "slot_cache", "sequence_exception"):
         observations[key] += (f" [TCP tags]({run}/tags.json) · GlideNFS returned 512 and 516 bytes, "
-                              "replayed the original READ and accepted serial 6. "
-                              f"Linux {linux['verdict']} ({outcomes}).")
+                              "replayed the original READ and accepted serial 6. In four new sessions "
+                              "GlideNFS accepted serial 2. "
+                              f"Linux {linux['verdict']} ({outcomes}). Linux COMMIT serials ({serials}).")
     observations["handle_pairs"] = handle_witnesses(data["commit"]["handles"])
     pilot = commit_pilot.render(observations)
     files, tests, proof = data["files"], data["tests"], data["verus"]

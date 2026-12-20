@@ -67,31 +67,36 @@ pub(crate) fn check(
     t.update(0, &[b'P'; 32])?;
 
     for extra in [false, true] {
-        boundary(&mut t, &file, &mut prior, suffix, peer, log, extra)?;
+        boundary(&mut t, &file, Some((&mut prior, suffix)), peer, log, extra)?;
     }
     t.commit(&file)?;
     // Linux can reject a long tag in the RPC layer, before SEQUENCE.
     // A smaller grant puts the same boundary inside a short tag.
-    if peer == Peer::Linux {
-        for extra in [false, true] {
-            let original = (t.session, t.limits, t.sequence);
-            let next = first.wrapping_add(1 + u32::from(extra));
-            let reply = t.rpc(Trace::session_request_with_response(
-                client, next, 128, 1, 128,
-            )?)?;
-            (t.session, t.limits) = t.decode_session_grant(&reply, next)?;
-            ensure(
-                t.session != original.0
-                    && t.limits.response == 128
-                    && t.limits.cached == 128
-                    && t.limits.slots == 1,
-                "short tag grant",
-            )?;
-            t.sequence = 0;
-            short_session(&mut t, &file, log, extra)?;
-            t.destroy_session(t.session)?;
-            (t.session, t.limits, t.sequence) = original;
-        }
+    let limit = if peer == Peer::Linux { 128 } else { 256 };
+    let trials = [
+        Trial::Control,
+        Trial::Direct,
+        Trial::Replay,
+        Trial::Overflow,
+    ];
+    for (offset, trial) in (1_u32..).zip(trials) {
+        let original = (t.session, t.limits, t.sequence);
+        let next = first.wrapping_add(offset);
+        let reply = t.rpc(Trace::session_request_with_response(
+            client, next, limit, 1, limit,
+        )?)?;
+        (t.session, t.limits) = t.decode_session_grant(&reply, next)?;
+        ensure(
+            t.session != original.0
+                && t.limits.response == limit
+                && t.limits.cached == limit
+                && t.limits.slots == 1,
+            "short tag grant",
+        )?;
+        t.sequence = 0;
+        short_session(&mut t, &file, peer, log, trial)?;
+        t.destroy_session(t.session)?;
+        (t.session, t.limits, t.sequence) = original;
     }
     t.read(&file, 0, 64, None)?;
     t.close(&file, false)?;
@@ -99,9 +104,22 @@ pub(crate) fn check(
     Ok(t.report.data)
 }
 
-// Each Linux-only trial has an independent slot. A discrepancy in the
-// first trial must not determine the starting serial of the next.
-fn short_session(t: &mut Trace<'_>, file: &Open, log: &mut impl Write, extra: bool) -> Result<()> {
+// Each trial begins on a new slot with the same cached reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trial {
+    Control,
+    Direct,
+    Replay,
+    Overflow,
+}
+
+fn short_session(
+    t: &mut Trace<'_>,
+    file: &Open,
+    peer: Peer,
+    log: &mut impl Write,
+    trial: Trial,
+) -> Result<()> {
     let mut root = t.sequence("prime short tag slot", 2, true)?;
     root.args.words(&[24]);
     let initial = t.exchange(&mut root, false)?;
@@ -114,7 +132,11 @@ fn short_session(t: &mut Trace<'_>, file: &Open, log: &mut impl Write, extra: bo
         t.envelope(&root_retry, &root)? == root_result,
         "prior replay before tag",
     )?;
-    if !boundary(t, file, &mut root, root_result, Peer::Linux, log, extra)? {
+    if trial == Trial::Control {
+        return t.commit(file);
+    }
+    let prior = (trial != Trial::Direct).then_some((&mut root, root_result));
+    if !boundary(t, file, prior, peer, log, trial == Trial::Overflow)? {
         // Incomplete reference result. Do not use that slot again.
         return Ok(());
     }
@@ -124,8 +146,8 @@ fn short_session(t: &mut Trace<'_>, file: &Open, log: &mut impl Write, extra: bo
     let reply = t.exchange(&mut corrected, false)?;
     let mut false_retry = Call::default();
     false_retry.words(&[1, 0, 0, 0, 0, 10076, 0, 1, 53, 10076]);
-    if reply == false_retry.0 {
-        eprintln!("REFERENCE FAILURE: Linux SEQ_FALSE_RETRY on corrected serial 2");
+    if peer == Peer::Linux && reply == false_retry.0 {
+        eprintln!("REFERENCE FAILURE: Linux SEQ_FALSE_RETRY on corrected serial 2 ({trial:?})");
         t.commit(file)?;
     } else {
         let mut res = Xdr(t.envelope(&reply, &corrected)?);
@@ -140,8 +162,7 @@ fn short_session(t: &mut Trace<'_>, file: &Open, log: &mut impl Write, extra: bo
 fn boundary(
     t: &mut Trace<'_>,
     file: &Open,
-    prior: &mut Request,
-    suffix: &[u8],
+    prior: Option<(&mut Request, &[u8])>,
     peer: Peer,
     log: &mut impl Write,
     extra: bool,
@@ -191,15 +212,19 @@ fn boundary(
         )?;
         "GARBAGE_ARGS"
     };
-    let retry = t.exchange(prior, true)?;
-    let mut misordered = Call::default();
-    misordered.words(&[1, 0, 0, 0, 0, 10063, 0, 1, 53, 10063]);
-    let replay = if peer == Peer::Linux && t.limits.response == 128 && retry == misordered.0 {
-        eprintln!("REFERENCE FAILURE: Linux SEQ_MISORDERED on prior replay after tag {len}");
-        "SEQ_MISORDERED"
+    let replay = if let Some((prior, suffix)) = prior {
+        let retry = t.exchange(prior, true)?;
+        let mut misordered = Call::default();
+        misordered.words(&[1, 0, 0, 0, 0, 10063, 0, 1, 53, 10063]);
+        if peer == Peer::Linux && t.limits.response == 128 && retry == misordered.0 {
+            eprintln!("REFERENCE FAILURE: Linux SEQ_MISORDERED on prior replay after tag {len}");
+            "SEQ_MISORDERED"
+        } else {
+            ensure(t.envelope(&retry, prior)? == suffix, "changed cached reply")?;
+            "OK"
+        }
     } else {
-        ensure(t.envelope(&retry, prior)? == suffix, "changed cached READ")?;
-        "OK"
+        "DIRECT"
     };
     writeln!(
         log,

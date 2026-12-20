@@ -87,7 +87,7 @@ It separates cached successes from cached later errors. The
 [oversized SEQUENCE error](../methodology.md#a-sequence-error-larger-than-the-grant)
 requires a named passing dispatcher test and the
 [paired TCP captures](../methodology.md#tagged-commit-over-tcp).
-The tag reader rechecks 12 controls and records the Linux comparison
+The tag reader rechecks 16 controls and records the Linux comparison
 separately. A successful fixture exit alone cannot clear a failed
 Linux result. Read `tags.json` and the reference discrepancies together.
 
