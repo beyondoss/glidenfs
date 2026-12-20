@@ -1,6 +1,12 @@
 //! Independent dispatcher tests for the gap rows of `verify/audit/io-recovery.md`.
 //! Every expectation is derived from the RFC 8881 text cited at the test,
 //! never from what the code returns. Tables are enumerated, not sampled.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    clippy::type_complexity,
+    reason = "test tables on small known sizes"
+)]
 use super::*;
 use std::process::Command;
 
