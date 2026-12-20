@@ -184,12 +184,12 @@ fn drive<R: Read>(
         }
         out.0.clear();
         out.words(&[0, xid, 1]);
+        bindings.principal.clone_from(&link.principal);
         //= rfc8881.txt#section-18.36.3
         //# This size represents the XDR encoded size of the
         //# request, including the RPC headers (including security flavor
         //# credentials and verifiers) but excludes any RPC transport
         //# framing headers.
-        bindings.principal.clone_from(&link.principal);
         let mut call = crate::nfs::Call::unauthenticated(request.len(), bindings);
         call.source = link.source;
         #[cfg(feature = "krb5i")]

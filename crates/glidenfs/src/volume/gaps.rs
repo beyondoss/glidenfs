@@ -458,10 +458,13 @@ fn a_stateid_of_another_file_is_bad_stateid() -> Result<()> {
 // fails FBIG (Table 12), and the process survives SIGXFSZ. Without the
 // handler the kernel ends the process; the second child proves the test
 // would catch a missing handler. The work runs in children because the
-// limit is process-wide.
+// limit is process-wide. A child's output goes to pipes: inherited, it could
+// be a file past the limit (cargo test > log), where the harness's own
+// print would fail with EFBIG and end the child for a reason unrelated to
+// the write under test.
 const CHILD: &str = "GLIDENFS_FSIZE_CHILD";
 
-fn child(mode: &str) -> Result<std::process::ExitStatus> {
+fn child(mode: &str) -> Result<std::process::Output> {
     Ok(Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -470,19 +473,26 @@ fn child(mode: &str) -> Result<std::process::ExitStatus> {
             "--test-threads=1",
         ])
         .env(CHILD, mode)
-        .status()?)
+        .output()?)
 }
 
 #[test]
 fn rlimit_fsize_fails_the_write_and_keeps_the_process() -> Result<()> {
-    assert!(child("handled")?.success());
+    let out = child("handled")?;
+    assert!(
+        out.status.success(),
+        "{:?}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 
 #[test]
 fn without_the_handler_rlimit_fsize_ends_the_process() -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    assert_eq!(child("unhandled")?.signal(), Some(25));
+    assert_eq!(child("unhandled")?.status.signal(), Some(25));
     Ok(())
 }
 
