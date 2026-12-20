@@ -284,7 +284,11 @@ def observations(data, trials):
         "The other export committed and read back 4096 bytes.")
     facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
     for code in (10066, 10067):
-        facts[code] = link("tests.xml", "commit::reply_budget passed in loopback. No storage trace.")
+        rows = [r for r in data["budget"]["trials"]["candidate"] if r["status"] == code and r["op"] == 5]
+        require(rows and all(r["sync"] == [0, 0 if r["cache"] else None, 1] for r in rows),
+                "missing rejected COMMIT sync observations")
+        facts[code] = link("budget.json", f"{len(rows)} GlideNFS rejections at COMMIT. "
+                           "No observed sync on rejection or cached retry. Each fresh control synced once.")
     return facts
 
 

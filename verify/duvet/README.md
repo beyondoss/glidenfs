@@ -67,6 +67,10 @@ space. It requires
 each named proof and its corresponding passing test cases on the same
 build. Read the stated limits before using a result. In particular, the
 test for pending writes under a short reply budget bypasses the session.
+The [paired guest test](../methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries)
+checks negotiated limits, replay and actual sync events. Read `budget.json`
+alongside the worklist for observed Linux differences. Each audit must
+reproduce that report from both peers, including all 14 negative controls.
 
 The [mounted reader](mounted.py) compares all 15 controller steps with
 the ordered results from each Linux guest on both servers under both
@@ -202,7 +206,7 @@ standalone script builds a debug verifier by default.
 | Hegel | The evidence profile runs the properties binary one test process at a time. It records the generated engine lock and shared library. Both [overlapping writes](../methodology.md#overlapping-write-visibility) and [reply limits](../methodology.md#commit-reply-limits) must pass for the COMMIT attachment. Ignored properties remain visible. |
 | Stateright | The [replay model](../replay.md), two-restart recovery and [COMMIT batch model](../methodology.md#commit-batch-histories) check bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
-| Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
+| Nine paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
 | [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 34 calls and 34 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. COMMIT alone and before GETFH without SEQUENCE check OP_NOT_IN_SESSION on each peer and profile. Re-decode on each audit. Require 52 individual controls, 34 pair omissions and the duplicate GETFH control on each profile and peer to fail for the expected reason. |
 | [Reconnect](../methodology.md#commit-after-disconnect) | Check one separate COMMIT and its subsequent RENAME marker per peer in each profile, with independent observation before the retry. Only the driver sees the original send and socket close. |
 | [WRITE stability](../protocol.md#write-inputs-to-commit) | Regenerate Table 20 and check nine possible pairs. Decode empty and one-byte writes for all three levels in both paired profiles. |

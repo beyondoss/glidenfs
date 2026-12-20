@@ -25,6 +25,17 @@ pub(super) fn launch_as(
     let instance = dir.join(name);
     fs::create_dir(&instance)?;
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    let cmd = guest_command(addr, bin, glide, socket, auth)?;
+    println!("Starting {name}");
+    Service::start(&instance, cmd, addr, "READY")
+}
+fn guest_command(
+    addr: SocketAddr,
+    bin: Option<&Path>,
+    glide: Option<&Path>,
+    socket: Option<&Path>,
+    auth: wire::Auth,
+) -> Result<Command> {
     let mut cmd = Command::new("bash");
     cmd.arg(workspace().join("verify/linux.sh").canonicalize()?)
         .arg(addr.port().to_string())
@@ -40,8 +51,7 @@ pub(super) fn launch_as(
     } else if let Some(socket) = socket {
         cmd.arg("").arg(socket);
     }
-    println!("Starting {name}");
-    Service::start(&instance, cmd, addr, "READY")
+    Ok(cmd)
 }
 pub(super) fn link(s: &Service) -> Result<TcpStream> {
     connect(&s.addr)
@@ -195,6 +205,44 @@ fn with_pair(
     }
     assert_eq!(digest(&bin)?, hash);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_commit_budget() -> Result<()> {
+    with_pair(|base, name, exe, peer, nonce, hash| {
+        let dir = base.join(name);
+        fs::create_dir(&dir)?;
+        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let mut cmd = guest_command(addr, exe, None, None, wire::Auth::Sys)?;
+        cmd.env("GLIDENFS_TRACE_BUDGET", "1")
+            .env("GLIDENFS_BUDGET_TRIAL", nonce.to_string());
+        let mut server = Service::start(&dir, cmd, addr, "READY")?;
+        let mut log = File::create_new(dir.join("manifest"))?;
+        writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
+        wire::commit_budget::check(
+            (link(&server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &mut log,
+            |label| budget_syncs(&mut server).map_err(|e| format!("{name} {label}: {e}")),
+        )?;
+        server.observe("OBSERVED BUDGET END")
+    })
+}
+
+#[cfg(test)]
+fn budget_syncs(server: &mut Service) -> Result<u64> {
+    const PREFIX: &str = "OBSERVED BUDGET ";
+    let offset = fs::metadata(&server.log)?.len();
+    server.signal("-USR2")?;
+    let record = server.wait_line(PREFIX, offset, Duration::from_secs(8), |line| {
+        line.starts_with(PREFIX)
+    })?;
+    Ok(record
+        .strip_prefix(PREFIX)
+        .ok_or("missing sync count")?
+        .parse()?)
 }
 
 #[test]

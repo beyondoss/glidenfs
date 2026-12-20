@@ -14,10 +14,11 @@ passed all twelve cuts and received an independent pass for CURRENT_FH
 only. Changes to verifier identity, Mr Boxington and
 [reply sizing](methodology.md#commit-reply-limits) require a fresh
 [recording](duvet/README.md#recording-a-build) with storage enabled and
-a new review. Next, compare both reply limits against Linux, including
-overlapping grants, COMMIT last, GETFH and SETATTR. Record the rejected
-operation, physical sync count and cached retry separately. Investigate
-differences before deciding what each comparison establishes.
+a new review. Next, run `GLIDENFS_RANGE_CUTS=1 mise run verify:evidence`
+with the documented fixture tools. Recheck the new `budget.json` against
+the [focused comparison](results.md#paired-commit-reply-limits) and
+independently review where each compound stopped. Keep the same-socket
+replay results separate from reconnect and session loss.
 Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.
@@ -922,8 +923,8 @@ The following cases remain open or depend on negotiated features.
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks request size at SEQUENCE. Verify the slot stays unchanged. A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
-| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Verify the storage effect separately. |
-| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). Verify no sync independently. |
+| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Check the [sync trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) on rejection. |
+| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). The [guest trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) includes equal grants. Reconnect remains open. |
 | STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. Test known removal after a handle was set, recording whether COMMIT sees it. |
 | FHEXPIRED (10014) | With FH4_VOLATILE_ANY, check expiry for a surviving object after restart (§4.2.3). Distinguish rejection at PUTFH from expiry at COMMIT. |
 | MOVED (10019) | Conditional on a filesystem absent or inaccessible at this address. If COMMIT returns MOVED, check required fs_locations support (§11.3). |

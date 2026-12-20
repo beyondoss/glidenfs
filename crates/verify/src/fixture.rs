@@ -108,6 +108,16 @@ impl Service {
         self.wait_with_timeout(expected, offset, Duration::from_secs(40))
     }
     fn wait_with_timeout(&mut self, expected: &str, offset: u64, timeout: Duration) -> Result<()> {
+        self.wait_line(expected, offset, timeout, |line| line == expected)
+            .map(drop)
+    }
+    fn wait_line(
+        &mut self,
+        expected: &str,
+        offset: u64,
+        timeout: Duration,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<String> {
         use std::io::{Seek, SeekFrom};
         let start = Instant::now();
         let mut output = File::open(&self.log)?;
@@ -122,8 +132,8 @@ impl Service {
                 .read_to_string(&mut text)?;
             for line in text.split_inclusive('\n').filter(|s| s.ends_with('\n')) {
                 let line = line.trim_end();
-                if line == expected {
-                    return Ok(());
+                if matches(line) {
+                    return Ok(line.to_owned());
                 }
                 if line.starts_with("MOUNT FAIL") {
                     return Err(line.into());

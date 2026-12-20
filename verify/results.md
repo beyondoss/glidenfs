@@ -6,6 +6,41 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Paired COMMIT reply limits
+
+**Focused comparison, pilot open.** Reproduce with the [paired case](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries).
+An initial 256-byte Linux session failed during setup with 10067.
+Increasing both grants to 512 preserved equality and admitted the OPEN.
+On Linux 6.12.74+deb13+1-amd64, trial `07f4c5160b53622a` found 14
+differences. Hegel shrank the status mismatch to COMMIT last with equal
+256-byte grants and no READ padding. GlideNFS returned 10066. Linux
+and the explicit cached-overflow requirement support 10067.
+
+After correcting that choice, trial `84a167b02e934679` used release server
+`30f937783ee24e17ac877db0945925c302cc7b2748ed23957fe4fa5e5ca4d995`.
+Both peers granted the requested sizes. There were 119 exchanges per peer.
+The independent reader rejected all 14 controls, including the old status.
+The expanded Hegel property passed with a 2,000-case budget.
+Verus rejected a private copy with the old strict inequality restored
+and verified all 32 functions in the clean implementation.
+
+| Observed ext4 syncs | Linux | GlideNFS |
+|---|---|---|
+| Warmup | 1 | 1 |
+| 24 probes | 4 | 12 |
+| 18 cached duplicates | 0 | 0 |
+| 24 fresh controls | 24 | 24 |
+
+The two status-only differences disappeared. On rows 0, 6, 12 and 18,
+Linux stopped at READ and GlideNFS at COMMIT. Neither synced. On rows
+3, 5, 9, 11, 15, 17, 21 and 23, Linux stopped at COMMIT. GlideNFS had
+space for the verifier and the next error, synced, then failed at GETFH
+or SETATTR. Section 2.10.6.4 allows earlier rejection. COMMIT preserves
+the current handle, so the guidance about filehandle-changing operations
+does not require the following GETFH to succeed. These execution differences
+remain visible. All 182 file observations matched. No claim about persistence
+or reconnect follows from this run.
+
 ## COMMIT reply admission
 
 **Focused checks only.** The new

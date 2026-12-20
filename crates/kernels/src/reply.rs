@@ -3,15 +3,22 @@ use vstd::prelude::*;
 
 verus! {
 
-/// A cached reply must satisfy both negotiated limits.
+/// Bound and overflow status. The cached-overflow MUST applies even
+/// when the negotiated limits coincide (RFC 8881 §2.10.6.4).
 #[inline]
-pub fn limit(response: u32, cached: u32, cache_requested: bool) -> (bound: u32)
+pub fn limit(response: u32, cached: u32, cache_requested: bool) -> (result: (u32, u32))
     ensures
-        bound <= response,
-        cache_requested ==> bound <= cached,
-        bound == response || (cache_requested && bound == cached),
+        result.0 <= response,
+        cache_requested ==> result.0 <= cached,
+        result.0 == response || (cache_requested && result.0 == cached),
+        cache_requested && result.0 == cached ==> result.1 == 10067,
+        !cache_requested || result.0 != cached ==> result.1 == 10066,
 {
-    if cache_requested && cached < response { cached } else { response }
+    if cache_requested && cached <= response {
+        (cached, 10067)
+    } else {
+        (response, 10066)
+    }
 }
 
 /// Bytes for opcode and status, plus SETATTR's empty attrsset bitmap.

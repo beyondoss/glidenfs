@@ -214,8 +214,8 @@ fn reply_budget(tc: TestCase) {
             .open(c.host_dir().join("budget"))
             .map_err(|e| e.to_string())?;
         let ReplyLimits { response, cached } = c.limits;
-        if cached < 256 || response < cached + 24 || !cached.is_multiple_of(4) {
-            return fail("need distinct reply limits and an exact cache fit");
+        if cached < 256 || response < cached || !cached.is_multiple_of(4) {
+            return fail("need ordered reply limits and an exact cache fit");
         }
         for (cache, limit, error) in [
             (true, cached, nfs::REP_TOO_BIG_TO_CACHE),

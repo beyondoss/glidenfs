@@ -67,6 +67,39 @@ class Evidence(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(**change)
 
+    def test_reply_budget_needs_both_traces_and_exact_harness(self):
+        name = "live_ext4_commit_budget"
+        key = ev.LIVE + "commit_budget"
+        test = key.split()[1]
+        (self.run / (name + ".stderr")).write_text("Private artifacts: /tmp/run/target/verification/0123456789abcdef\n")
+        (self.run / name).write_text(f"test {test} ... ok\n")
+        argv = ["/tmp/run/target/debug/deps/probe", test, *ev.WRITEBACK_ARGS]
+        step = dict(log=name, argv=argv, exit=0)
+        cases = {key: "PASS"}
+        peers = ("linux", "candidate")
+        captures = {f"{name}-capture/{peer}/{f}": "hash" for peer in peers
+                    for f in ("client.wire", "manifest", "stdout", "stderr")}
+        rows = [dict(row=i, sync=[0, 0, 1]) for i in range(24)]
+        result = dict(server=ev.digest(self.run / "server"), kernel="image", captures=captures,
+                      controls=["grant", "SEQUENCE", "READ", "range", "data", "outcome", "replay",
+                                "verifier", "sync row-0-after", "sync row-0-replay", "sync row-1-after",
+                                "manifest", "equal outcome", "backing data"],
+                      differences={peer: [] for peer in peers}, trials={peer: rows for peer in peers})
+        data = dict(linux=dict(image="image"), tests=cases, commands=[step], budget=result,
+                    harnesses={ev.WRITEBACK_SUITE: "probe"}, files={**captures, name: "hash",
+                    name + ".stderr": "hash", "budget.json": "hash"})
+        with patch.object(ev, "recheck", return_value=result):
+            self.assertIn("budget.json", ev.budget_summary(self.root, self.run, data))
+            for mapping, change in (
+                (cases, {key: "IGNORED"}), (step, dict(exit=1)), (step, dict(argv=["other", *argv[1:]])),
+                (result, dict(server="other")), (result, dict(kernel="other")),
+                (result, dict(controls=result["controls"][:-1])), (result, dict(captures={})),
+                (result["trials"], dict(linux=rows[:-1])), (result["differences"], dict(candidate=["diff"])),
+                (data["files"], {next(iter(captures)): "other"}), (data, dict(budget={})),
+            ):
+                with patch.dict(mapping, change), self.assertRaisesRegex(ValueError, "budget"):
+                    ev.budget_summary(self.root, self.run, data)
+
     def test_share_proof_boundary(self):
         offsets = [461890, 461986, 462152, 462248]
         links = self.run / "links.tsv"

@@ -7,6 +7,8 @@ pub(crate) mod writeback;
 pub(crate) mod backchannel;
 #[cfg(test)]
 pub(crate) mod capacity;
+#[cfg(test)]
+pub(crate) mod commit_budget;
 mod conformance;
 #[cfg(test)]
 pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
@@ -508,7 +510,10 @@ impl<'a> Trace<'a> {
         let req = Self::session_request(client, first, offer, 1)?;
         let reply = self.rpc(req)?;
         (self.session, self.limits) = self.session_grant(&reply, first, offer)?;
+        self.reclaim_dir()
+    }
 
+    fn reclaim_dir(&mut self) -> Result<Vec<u8>> {
         let mut req = self.sequence("RECLAIM_COMPLETE", 2, true)?;
         req.args.words(&[58, 0]);
         let reply = self.rpc(req)?;
@@ -583,16 +588,40 @@ impl<'a> Trace<'a> {
     }
 
     fn session_request(client: u64, first: u32, offer: u32, slots: u32) -> Result<Request> {
+        Self::session_request_with_response(client, first, offer, slots, 1048576)
+    }
+
+    fn session_request_with_response(
+        client: u64,
+        first: u32,
+        offer: u32,
+        slots: u32,
+        response: u32,
+    ) -> Result<Request> {
         let mut req = Request::new("CREATE_SESSION", 1)?;
         req.args.words(&[43]);
         req.args.quad(client);
         req.args.words(&[
-            first, 0, 0, 1048576, 1048576, offer, 16, slots, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
+            first, 0, 0, 1048576, response, offer, 16, slots, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
         ]);
         Ok(req)
     }
 
     fn session_grant(&mut self, reply: &[u8], first: u32, offer: u32) -> Result<(Id, Limits)> {
+        let (id, fore) = self.decode_session_grant(reply, first)?;
+        ensure(
+            fore.request >= 8192
+                && fore.response >= 66000
+                && fore.cached >= offer.min(512)
+                && fore.cached <= offer
+                && fore.ops >= 4
+                && fore.slots >= 1,
+            "insufficient forechannel limits",
+        )?;
+        Ok((id, fore))
+    }
+
+    fn decode_session_grant(&mut self, reply: &[u8], first: u32) -> Result<(Id, Limits)> {
         let mut res = Xdr(reply);
         res.op(43)?;
         let session = res.fixed()?;
@@ -625,15 +654,6 @@ impl<'a> Trace<'a> {
             }
             self.observe(&format!("{key}.rdma_ird"), format_args!("{rdma:?}"));
             if key == "fore" {
-                ensure(
-                    request >= 8192
-                        && response >= 66000
-                        && cached >= offer.min(512)
-                        && cached <= offer
-                        && ops >= 4
-                        && slots >= 1,
-                    "insufficient forechannel limits",
-                )?;
                 fore = Some(Limits {
                     request,
                     response,

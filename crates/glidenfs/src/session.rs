@@ -724,12 +724,9 @@ impl Session {
             window.target,
             self.callback.status(),
         ]);
-        let bound = glidenfs_kernels::reply::limit(self.fore.response, self.fore.cached, seq.cache);
-        let too_big = if bound < self.fore.response {
-            Status(10067)
-        } else {
-            Status(10066)
-        };
+        let (bound, overflow) =
+            glidenfs_kernels::reply::limit(self.fore.response, self.fore.cached, seq.cache);
+        let too_big = Status(overflow);
         let limit = bound as usize;
         // The integrity checksum follows the body. Reserve it before
         // executing anything, including when replaying on a new context.

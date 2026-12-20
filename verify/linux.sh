@@ -11,6 +11,13 @@ fault=${GLIDENFS_FAULT:-0}
 restart=${GLIDENFS_RESTART:-0}
 crash=${GLIDENFS_CRASH_VM:-0}
 storage_cut=${GLIDENFS_CRASH_STORAGE:-0}
+budget=${GLIDENFS_TRACE_BUDGET:-0}
+if [[ $budget != 0 && ( $budget != 1 || $# -gt 2 || $fault != 0 || $restart != 0 ||
+    -n ${SUITE_DIR:-} || ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_MOVES:-0} != 0 ||
+    ${GLIDENFS_TRACE_COMMIT:-0} != 0 || ! ${GLIDENFS_BUDGET_TRIAL:-} =~ ^[0-9]+$ ) ]]; then
+    echo 'COMMIT budget tracing requires a dedicated raw ext4 guest and decimal GLIDENFS_BUDGET_TRIAL.' >&2
+    exit 2
+fi
 if [[ $restart != 0 && ( $restart != 1 || $# -lt 3 || -z $2 || ( $# == 3 && -z $3 ) ||
     $fault != 0 || -n ${SUITE_DIR:-} || ${GLIDENFS_SQLITE:-0} != 0 ) ]]; then
     echo 'Restart requires a disposable candidate guest with GlideFS backing.' >&2
@@ -59,6 +66,10 @@ install -m755 "$(dirname "$0")/linux/init" "$root/init"
 if [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
     [[ $# == 4 && $restart == 0 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
     install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-commit"
+elif [[ $budget == 1 ]]; then
+    install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-budget"
+    echo "$GLIDENFS_BUDGET_TRIAL" >"$root/budget-trial"
+    sha256sum "$root/trace-budget" >&2
 fi
 if [[ $restart == 1 ]]; then
     install -m755 "$(dirname "$0")/linux/restart-init" "$root/restart-init"
@@ -200,6 +211,9 @@ elif [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then
 elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
     trap 'echo trace-held >&"$input"' URG
     trap 'echo trace-commit >&"$input"' USR2
+elif [[ $budget == 1 ]]; then
+    trap 'echo trace-budget-final >&"$input"' USR1
+    trap 'echo trace-budget >&"$input"' USR2
 elif [[ -x $root/bin/strace ]]; then
     trap 'echo trace-moves >&"$input"' USR2
 elif [[ ${SUITE_TREE:-0} == 6 && -n ${SUITE_DIR:-} ]]; then

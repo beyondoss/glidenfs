@@ -191,7 +191,10 @@ the next size error only when another operation follows. In a disposable
 copy change SETATTR's return value from 12 to 8 while keeping the
 postcondition. Require verification to fail on that postcondition.
 The proof assumes correct inputs from the session and dispatcher. It
-leaves error precedence open when both limits are exceeded.
+checks the chosen error policy. RFC 8881 §§2.10.6.4 and 18.36.3
+describe both limits without an explicit tie breaker. For a requested
+cached reply that would cross both, use REP_TOO_BIG_TO_CACHE because
+the cache rule explicitly requires it. Check Linux independently.
 
 Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for interacting
 session grants, READ padding and following operations. Each draw exercises
@@ -208,7 +211,8 @@ bytes for the RPC reply, 12 for COMPOUND,
 COMMIT. Reserve 0, 8 or 12 bytes for no following operation, a GETFH error
 or a SETATTR error with its empty bitmap. Compare the full READ bytes and
 the remaining results. On overflow check the precise operation and final
-status. Cache overflow must still fit the full response limit.
+status. Exercise both distinct limits and cases where one extra word
+would exceed both grants.
 
 Change byte zero in the fixture before replay. Repeating READ would now
 return different bytes. Require the original cached reply apart from XID.
@@ -229,6 +233,39 @@ error. Supply the exact space and require the verifier and no pending
 write. The direct test passes only the following opcode to the production
 operation. Hegel sends the full compound. The unit test cannot establish
 descriptor identity or count filesystem calls.
+
+#### Linux and GlideNFS at the same reply boundaries
+
+Run the [paired case](../crates/verify/src/wire/commit_budget.rs) with the
+[local guest prerequisites](duvet/README.md#recording-a-build). For a
+focused diagnostic with a trusted release server use
+
+```sh
+cargo build --locked -p glidenfs --features krb5i --release
+CANDIDATE="$(realpath "${CARGO_TARGET_DIR:-target}/release/glidenfs")" cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_budget -- --exact --ignored --nocapture --test-threads=1
+```
+
+The full recorder also runs the [independent decoder](duvet/commit_budget.py)
+over the captures with the recorded pynfs bindings. Request cache and
+response limits of 512/4096, 512/512 and 512/515 bytes. Use the grants.
+Test both cache modes on the first session and cached replies on the
+other two. Cross three suffixes with the largest fitting READ and one
+more XDR word. Record the operation that actually failed. An earlier
+error can change whether COMMIT executes. RFC 8881 §2.10.6.4 permits
+early rejection. Keep all differences visible.
+
+Each guest seeds a 1 MiB file and traces ext4 sync entry and exit for
+its device and inode. Require one successful warmup sync. Before each
+probe replace the first page with a distinct pattern using UNSTABLE4.
+Read the entire file in the guest and sample cumulative sync counts
+before and after the probe, after each cached duplicate on the same
+connection and after a fresh successful COMMIT. Check all 91 snapshots,
+including the zero tail. A failed COMMIT has no sync. A success followed
+by an error has one. Each cached replay adds zero and each fresh control
+adds one. Reconcile the final raw events with the guest process, inode,
+success, order and cumulative times. The guest observations can detect a
+truncation still visible at the checkpoint. They cannot establish crash
+durability, transient state or replay after reconnect.
 
 ### COMMIT batch histories
 

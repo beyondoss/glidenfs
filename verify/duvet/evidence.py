@@ -50,7 +50,7 @@ WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
                      "verifier after observed writeback loss in both CLOSE variants.")
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
-LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
+LIVE_CASES = {"commit_access", "commit_budget", "device_moves", "directory_changes", "directory_moves",
               "operations", "orders", "owners", "shares"}
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "needs_identity", "next", "decide", "started", "replayable", "finished",
@@ -469,6 +469,9 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
+    data["budget"] = json.loads(execute("budget.json", "python3", "-I", "-B",
+                                        "verify/duvet/commit_budget.py", run, data["linux"]["image"]))
+    budget_checks(run, data, data["budget"])
     for name in WRITEBACK.values():
         key = WRITEBACK_SUITE + " fixture::writeback::" + name
         tests[key] = "INCOMPLETE"
@@ -728,11 +731,59 @@ def recheck(root, run, name, *args):
     reader = root / f"verify/duvet/commit_{name}.py"
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
+    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json", "budget": "budget.json",
                     "writeback": "writeback.json", "resend": "resend.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
             f"changed {name} evidence or decoder failed")
     return json.loads(check.stdout)
+
+
+def budget_checks(run, data, decoded):
+    name = "live_ext4_commit_budget"
+    key = LIVE + "commit_budget"
+    test = key.split()[1]
+    harness = data["harnesses"][WRITEBACK_SUITE]
+    paths = (run / (name + ".stderr")).read_text().splitlines()
+    require(len(paths) == 1 and re.fullmatch(r"Private artifacts: /.+/target/verification/[0-9a-f]{16}",
+                                             paths[0]), "budget artifact directory")
+    binary = Path(paths[0].removeprefix("Private artifacts: ")).parents[1] / "debug/deps" / harness
+    steps = [step for step in data["commands"] if step["log"] == name]
+    require(steps == [dict(log=name, argv=[str(binary), test, *WRITEBACK_ARGS], exit=0)]
+            and data["tests"].get(key) == "PASS"
+            and f"test {test} ... ok" in (run / name).read_text().splitlines(),
+            "budget test missing or changed")
+    controls = ["grant", "SEQUENCE", "READ", "range", "data", "outcome", "replay", "verifier",
+                "sync row-0-after", "sync row-0-replay", "sync row-1-after", "manifest",
+                "equal outcome", "backing data"]
+    peers = {"linux", "candidate"}
+    captures = {f"{name}-capture/{peer}/{file}" for peer in peers
+                for file in ("client.wire", "manifest", "stdout", "stderr")}
+    require(decoded["kernel"] == data["linux"]["image"] and decoded["server"] == digest(run / "server")
+            and decoded["controls"] == controls and decoded["captures"].keys() == captures
+            and decoded["differences"].keys() == peers and not decoded["differences"]["candidate"]
+            and decoded["trials"].keys() == peers and all(
+                [r["row"] for r in rows] == list(range(24)) for rows in decoded["trials"].values()),
+            "incomplete budget evidence")
+
+
+def budget_summary(root, run, data):
+    decoded = recheck(root, run, "budget", data["linux"]["image"])
+    budget_checks(run, data, decoded)
+    files = data["files"]
+    require(decoded == data["budget"] and
+            {"budget.json", "live_ext4_commit_budget", "live_ext4_commit_budget.stderr"} <= files.keys()
+            and all(files.get(k) == v for k, v in decoded["captures"].items()), "budget record changed")
+    lines = [f"[Paired reply boundaries]({run.name}/budget.json) · 24 cases per server. "
+             "Each snapshot checks the backing file. ext4 sync events show calls, not crash durability.",
+             "", "| Peer | Probe syncs | Cached retries | Retry syncs | Control syncs |",
+             "|---|---|---|---|---|"]
+    for peer, rows in sorted(decoded["trials"].items()):
+        probes, replays, controls = zip(*(row["sync"] for row in rows), strict=True)
+        retries = [r for r in replays if r is not None]
+        lines.append(f"| {peer} | {sum(probes)} | {len(retries)} | {sum(retries)} | {sum(controls)} |")
+    lines.extend(["", "Linux differences from the GlideNFS reply policy", ""])
+    lines.extend(f"- {diff}" for diff in decoded["differences"]["linux"] or ["None observed"])
+    return "\n".join(lines)
 
 
 def writeback_summary(root, run, data):
@@ -927,8 +978,8 @@ def commit_decisions(run, functions, passed):
              BUDGET_PROOFS, BUDGET_TESTS,
              "For supplied inputs the proof covers the effective [channel limit]"
              "(../../crates/glidenfs/src/session.rs), the next size error and exact fit "
-             "without overflow. The writeback test checks pending state directly. "
-             "Parsing, remaining room, error precedence, actual sync and slot completion "
+             "without overflow. The cached error wins ties. The writeback test checks pending state directly. "
+             "Parsing, remaining room, actual sync and slot completion "
              "need separate evidence.")
     return "\n".join(lines)
 
@@ -950,6 +1001,7 @@ def build_summary(root, out, report):
             and proofs((directory / "proof.json").read_text()) == data["verus"],
             "missing reports or changed proof summary")
     restart_summary(root, directory, data)
+    budget = budget_summary(root, directory, data)
     writeback = writeback_summary(root, directory, data)
     ranges, trials = range_summary(root, directory, data)
     require(commit_links(report, data, data["files"]) == data["commit_offsets"]
@@ -1001,7 +1053,8 @@ def build_summary(root, out, report):
         "The wire evidence cannot count storage syncs.", "",
         *[f"- {name} · SEQUENCE flags on reconnect {flag}"
           for name, flag in sorted(data["commit"]["reconnect"].items())], "",
-        "COMMIT reply sizes · both tests passed. "
+        budget, "",
+        "COMMIT reply sizes · the loopback and writeback checks passed. "
         "The loopback property checks the success and error arms at the negotiated "
         "limits and tests replay after changing the READ data. The writeback test requires "
         "a pending witness after rejection and none after exact fit. Neither counts sync calls.", "",
