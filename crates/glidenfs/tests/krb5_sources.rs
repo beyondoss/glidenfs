@@ -51,7 +51,16 @@ fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
     let refused = nconnect(&mut first, port, 100);
     let released = held.pop();
     drop(released);
-    let again = nconnect(&mut first, port, 101);
+    // Closing frees the place when the server's accept loop observes the close,
+    // not at the instant of `drop`: liveness, so poll (fresh sequence per try).
+    let mut again = nconnect(&mut first, port, 101);
+    for seq in 102..202 {
+        if again.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        again = nconnect(&mut first, port, seq);
+    }
 
     STOP.store(true, Ordering::Release);
     let ended = server
