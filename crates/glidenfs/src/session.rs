@@ -1152,3 +1152,5 @@ mod tests {
 mod gaps;
 #[cfg(test)]
 mod lifecycle;
+#[cfg(test)]
+mod slot_rows;

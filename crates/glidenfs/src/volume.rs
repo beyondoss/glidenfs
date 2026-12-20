@@ -32,6 +32,8 @@ mod cache;
 mod creation;
 mod data;
 mod durable;
+#[cfg(test)]
+mod ext4;
 mod epoch;
 mod grace;
 mod snapshot;
@@ -46,6 +48,10 @@ mod namespace;
 mod namespace_gaps;
 #[cfg(test)]
 mod namespace_rows;
+#[cfg(test)]
+mod persistent_rows;
+#[cfg(test)]
+mod permission_rows;
 mod open;
 mod recovery;
 mod state;
@@ -56,6 +62,8 @@ mod state_independent;
 #[cfg(test)]
 mod stateid_matrix;
 mod storage;
+#[cfg(test)]
+mod unprivileged;
 #[cfg(test)]
 mod tests;
 mod writeback;

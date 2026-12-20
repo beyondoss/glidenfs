@@ -1,0 +1,150 @@
+//! Fixture: a loop-mounted ext4 file system for the tests of persistent
+//! (recovery) mode. That mode refuses tmpfs and anything but ext4 (RFC 8881
+//! §18.32.4 stable storage; `storage::require_durable`), and the sandbox's
+//! `/tmp` is tmpfs, so a test makes its own: a sparse image, `mkfs.ext4`,
+//! `mount -o loop`.
+//!
+//! Mounting needs root. The fixture runs `mount` directly as root and through
+//! `sudo -n` otherwise. When it cannot mount it fails the test with the
+//! command's own output; it never skips, because a skipped persistent-mode
+//! test would read as a passing one.
+//!
+//! To run these tests, use a machine where the user may `sudo -n mount`, such
+//! as an E2B sandbox: `gnfs-e2b.sh --worktree . -- cargo test -p glidenfs
+//! --lib -- persistent`. Nothing here is compiled into a build without
+//! `cfg(test)`.
+use super::*;
+use std::{os::unix::fs::OpenOptionsExt, path::PathBuf, process::Command};
+
+/// Size of the sparse image. ext4 needs about 1 MiB of metadata at this size,
+/// leaving room for every test tree.
+const IMAGE_BYTES: u64 = 64 << 20;
+/// A recovery export keeps its identity key in the export's parent directory,
+/// as 32 bytes, mode 0600 (`recovery::read_key`).
+const KEY_FILE: &str = ".glidenfs-key";
+/// The write-verifier epoch file of a new export (`epoch::NEW`).
+const EPOCH_FILE: &str = ".glidenfs-epoch";
+const EPOCH_NEW: &[u8; 8] = b"GNFSNEW1";
+
+pub(super) struct Ext4 {
+    /// Holds the image and the mount point; removed on drop.
+    dir: PathBuf,
+    mount: PathBuf,
+}
+
+/// Run `program args`, as root through `sudo -n` when this process is not
+/// root. A failure carries the command and its output.
+fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
+    let root = rustix::process::geteuid().is_root();
+    let mut command = if root {
+        Command::new(program)
+    } else {
+        let mut sudo = Command::new("sudo");
+        sudo.args(["-n", program]);
+        sudo
+    };
+    let out = command.args(args).output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{program} {args:?} failed ({}): {}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )))
+}
+
+impl Ext4 {
+    /// A fresh ext4 mount holding `export/`, the key and the epoch file.
+    pub(super) fn new() -> io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "glidenfs-ext4-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
+        let mount = dir.join("mount");
+        std::fs::create_dir_all(&mount)?;
+        let this = Self { dir, mount };
+        this.format_and_mount()
+            .map_err(|e| io::Error::other(format!("persistent-mode fixture: {e}")))?;
+        Ok(this)
+    }
+
+    fn format_and_mount(&self) -> io::Result<()> {
+        let image = self.dir.join("image");
+        std::fs::File::create(&image)?.set_len(IMAGE_BYTES)?;
+        privileged(
+            "mkfs.ext4",
+            &["-q".as_ref(), "-F".as_ref(), image.as_os_str()],
+        )?;
+        privileged(
+            "mount",
+            &[
+                "-o".as_ref(),
+                "loop".as_ref(),
+                image.as_os_str(),
+                self.mount.as_os_str(),
+            ],
+        )?;
+        let owner = format!(
+            "{}:{}",
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw()
+        );
+        privileged("chown", &[owner.as_ref(), self.mount.as_os_str()])?;
+        std::fs::create_dir(self.export())?;
+        let key: [u8; 32] = random()?;
+        for (name, contents) in [(KEY_FILE, &key[..]), (EPOCH_FILE, &EPOCH_NEW[..])] {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.mount.join(name))?;
+            io::Write::write_all(&mut file, contents)?;
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// The export directory; its parent holds the key and the epoch file.
+    pub(super) fn export(&self) -> PathBuf {
+        self.mount.join("export")
+    }
+
+    /// One attachment of the export in persistent mode. Drop the volume and
+    /// call again to restart the server on the same storage.
+    pub(super) fn attach(&self) -> io::Result<Volume> {
+        Volume::build(&self.export(), 1, true)
+    }
+}
+
+impl Drop for Ext4 {
+    fn drop(&mut self) {
+        // Detach the mount before deleting the image under it. A failure leaves
+        // a stale mount in a temp dir, so say so rather than hide it.
+        if let Err(e) = privileged("umount", &[self.mount.as_os_str()]) {
+            eprintln!("persistent-mode fixture: {e}");
+            return;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            eprintln!("persistent-mode fixture: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fixture really is ext4 on a durable device and recovery accepts it.
+    #[test]
+    fn the_fixture_is_an_ext4_export_in_persistent_mode() -> io::Result<()> {
+        const EXT4_MAGIC: u64 = 0xef53;
+        let ext4 = Ext4::new()?;
+        let stat = rustix::fs::statfs(ext4.export())?;
+        assert_eq!(stat.f_type.cast_unsigned(), EXT4_MAGIC);
+        let volume = ext4.attach()?;
+        assert!(volume.recovery.is_some());
+        Ok(())
+    }
+}

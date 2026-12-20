@@ -1592,7 +1592,7 @@ fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
 // ---- Independent RFC 8881 tests for the remaining sessions gap rows ----
 // Expectations come from the RFC text quoted per test, not from the code.
 
-fn open_export() -> Result<crate::server::Export> {
+pub(super) fn open_export() -> Result<crate::server::Export> {
     Ok(crate::server::Export {
         sessions: Sessions::new()?,
         volume: Volume::new(std::path::Path::new("."))?,
@@ -1762,24 +1762,24 @@ fn a_session_is_bound_to_the_one_client_that_created_it() -> Result<()> {
     Ok(())
 }
 
-struct Seq {
-    id: SessionId,
-    serial: u32,
-    slot: u32,
-    highest: u32,
-    cache: bool,
+pub(super) struct Seq {
+    pub(super) id: SessionId,
+    pub(super) serial: u32,
+    pub(super) slot: u32,
+    pub(super) highest: u32,
+    pub(super) cache: bool,
 }
 
-struct Answer {
-    status: u32,
-    count: u32,
+pub(super) struct Answer {
+    pub(super) status: u32,
+    pub(super) count: u32,
     // sr_sequenceid, sr_slotid, sr_highest_slotid, sr_target_highest_slotid, flags.
-    sequence: Option<[u32; 5]>,
+    pub(super) sequence: Option<[u32; 5]>,
     raw: Vec<u8>,
 }
 
 // COMPOUND with SEQUENCE first, then `count` more operations given as XDR words.
-fn run(
+pub(super) fn run(
     export: &crate::server::Export,
     seq: &Seq,
     count: u32,
@@ -1816,7 +1816,7 @@ fn run(
     })
 }
 
-fn create_slots(export: &crate::server::Export, slots: u32) -> Result<(ClientId, SessionId)> {
+pub(super) fn create_slots(export: &crate::server::Export, slots: u32) -> Result<(ClientId, SessionId)> {
     let (client, ..) = exchange(&export.sessions, 1, 0)?;
     let mut arg = Output::default();
     arg.quad(client.0);

@@ -13,13 +13,13 @@ use crate::status::{
 };
 use std::process::Command;
 
-const ANONYMOUS: [u8; 16] = [0; 16];
+pub(super) const ANONYMOUS: [u8; 16] = [0; 16];
 const BYPASS: [u8; 16] = [0xff; 16];
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const BOTH: u32 = 3;
 
-fn export(
+pub(super) fn export(
     content: &[u8],
     test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>,
 ) -> Result<()> {
@@ -64,7 +64,7 @@ fn read(
     Ok((eof == 1, data))
 }
 
-fn write_op(
+pub(super) fn write_op(
     files: &mut Files<'_>,
     id: [u8; 16],
     offset: u64,
