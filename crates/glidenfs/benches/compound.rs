@@ -109,7 +109,11 @@ fn open_session(stream: &mut TcpStream, owner: &[u8]) -> Result<([u8; 16], (u32,
     let mut args = words(&[0, 1]);
     args.extend(opaque(owner)?);
     args.extend(words(&[0, 0, 0]));
-    round_trip(stream, &compound(1, &op(EXCHANGE_ID, &[], &[&args]), 1)?, &mut reply)?;
+    round_trip(
+        stream,
+        &compound(1, &op(EXCHANGE_ID, &[], &[&args]), 1)?,
+        &mut reply,
+    )?;
     expect_ok(&reply, "EXCHANGE_ID")?;
     // After the 7 header words: tag, count, op, status; then clientid, sequenceid.
     let (client, sequence_id) = ((word(&reply, 11)?, word(&reply, 12)?), word(&reply, 13)?);
@@ -118,10 +122,18 @@ fn open_session(stream: &mut TcpStream, owner: &[u8]) -> Result<([u8; 16], (u32,
         args.extend(words(&[0, CHANNEL_BYTES, CHANNEL_BYTES, 0, 16, 1, 0]));
     }
     args.extend(words(&[0, 1, 0]));
-    round_trip(stream, &compound(2, &op(CREATE_SESSION, &[], &[&args]), 1)?, &mut reply)?;
+    round_trip(
+        stream,
+        &compound(2, &op(CREATE_SESSION, &[], &[&args]), 1)?,
+        &mut reply,
+    )?;
     expect_ok(&reply, "CREATE_SESSION")?;
     let mut session = [0; 16];
-    session.copy_from_slice(reply.get(44..60).ok_or_else(|| Error::other("short session"))?);
+    session.copy_from_slice(
+        reply
+            .get(44..60)
+            .ok_or_else(|| Error::other("short session"))?,
+    );
     let mut ops = sequence(&session, 1);
     ops.extend(op(RECLAIM_COMPLETE, &[0], &[]));
     round_trip(stream, &compound(3, &ops, 2)?, &mut reply)?;
@@ -174,7 +186,11 @@ fn run(stream: &mut TcpStream) -> Result<()> {
         let open = op(
             OPEN,
             &[0, 3, 0, client.0, client.1],
-            &[&opaque(b"owner")?, &words(&[1, 0, 0, 0, 0]), &opaque(b"bench")?],
+            &[
+                &opaque(b"owner")?,
+                &words(&[1, 0, 0, 0, 0]),
+                &opaque(b"bench")?,
+            ],
         );
         let root = op(PUTROOTFH, &[], &[]);
         let body = match label {
@@ -216,11 +232,14 @@ fn run(stream: &mut TcpStream) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
-        .join("bench-compound");
+    let root =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join("bench-compound");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000"))?;
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
     let args: Vec<OsString> = ["--attested", "127.0.0.1", &port.to_string()]
         .iter()
         .map(OsString::from)
