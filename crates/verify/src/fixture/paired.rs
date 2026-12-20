@@ -209,6 +209,35 @@ fn with_pair(
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_commit_args() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
+        wire::commit_args::check(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            log,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_commit_limits() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
+        let data = wire::commit_limits::check(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            log,
+        )?;
+        fs::write(dir.join("model/v000/d000/data"), data)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_commit_budget() -> Result<()> {
     with_pair(|base, name, exe, peer, nonce, hash| {
         let dir = base.join(name);

@@ -12,12 +12,12 @@ are source rows. Several can describe one rule, and one can describe many.
 **Resume here.** The [c997555 recording](results.md#commit-recording-at-c997555)
 reproduced the storage and reply-size comparisons. The independent
 review of the 12 stopping-point differences is specific to that build.
-CURRENT_FH still needs a fresh review. Next, compare all 12 partial
-lengths of COMMIT4args, then an exact argument before GETFH. Exercise
-the negotiated request size and operation count limits. Check both the
-previous cached reply and the corrected sequence after a SEQUENCE error.
-Keep RPC rejection separate from BADXDR and SEQUENCE errors separate
-from COMMIT results. Bind the paired results to the fresh build.
+CURRENT_FH still needs a fresh independent review. The
+[input boundaries](results.md#commit-input-boundaries) passed in focused
+runs. Next, record the new source with all twelve storage cuts and check
+that `args.json`, `limits.json` and the request admission proof are
+attached to that build. Keep RPC rejection separate from BADXDR and
+SEQUENCE errors separate from COMMIT results.
 Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.

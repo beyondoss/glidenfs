@@ -10,6 +10,26 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Enforce negotiated request limits before consulting a slot (§§2.10.6.4, 18.36.3).
+/// The caller supplies the unframed RPC length and the identity suffix length.
+/// Check operation count first if both limits are exceeded.
+#[inline]
+pub fn admit_request(ops: u32, bytes: usize, identity: usize, max_ops: u32, max_bytes: u32)
+    -> (result: Result<(), u32>)
+    ensures
+        result == Ok(()) <==> ops <= max_ops && bytes <= max_bytes && identity <= bytes,
+        result == Err(10070u32) <==> ops > max_ops,
+        result == Err(10065u32) <==> ops <= max_ops && (bytes > max_bytes || identity > bytes),
+{
+    if ops > max_ops {
+        Err(10070)
+    } else if bytes > max_bytes as usize || identity > bytes {
+        Err(10065)
+    } else {
+        Ok(())
+    }
+}
+
 /// What one slot has recorded. The sequence ID is the last one accepted.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Phase {

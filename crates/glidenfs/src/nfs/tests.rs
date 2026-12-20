@@ -471,3 +471,20 @@ fn binding_preserves_the_direction_of_each_association() -> Result<()> {
     assert_eq!(status(&f, &mut link, &standalone(44, &id, &[]))?, 0);
     Ok(())
 }
+
+#[test]
+fn request_limits_are_inclusive_before_slot_selection() {
+    use glidenfs_kernels::session_replay::admit_request;
+    for (ops, bytes) in [(0, 0), (4, 8192), (16, 69632), (u32::MAX, u32::MAX)] {
+        let len = bytes as usize;
+        assert_eq!(admit_request(ops, len, len, ops, bytes), Ok(()));
+        if let Some(over) = len.checked_add(1) {
+            assert_eq!(admit_request(ops, over, 0, ops, bytes), Err(10065));
+            assert_eq!(admit_request(ops, len, over, ops, bytes), Err(10065));
+        }
+        if let Some(extra) = ops.checked_add(1) {
+            assert_eq!(admit_request(extra, len, len, ops, bytes), Err(10070));
+            assert_eq!(admit_request(extra, usize::MAX, 0, ops, bytes), Err(10070));
+        }
+    }
+}

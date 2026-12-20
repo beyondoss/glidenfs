@@ -50,8 +50,22 @@ WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
                      "verifier after observed writeback loss in both CLOSE variants.")
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
-LIVE_CASES = {"commit_access", "commit_budget", "device_moves", "directory_changes", "directory_moves",
-              "operations", "orders", "owners", "shares"}
+BOUNDARY_CONTROLS = {
+    "args": ["roster", "prefix", "length", "cachethis", "terminal", "payload", "candidate RPC",
+             "aligned RPC", "RPC duplicate", "range", "GETFH", "verifier", "manifest", "backing"],
+    "limits": ["grant", "operation count", "operations error", "saved slot", "exact operation verifier",
+               "size error", "request length", "corrected sequence", "readback", "backing data", "manifest"],
+    "budget": ["grant", "SEQUENCE", "READ", "range", "data", "outcome", "replay", "verifier",
+               "sync row-0-after", "sync row-0-replay", "sync row-1-after", "manifest",
+               "equal outcome", "backing data"],
+}
+LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
+              "operations", "orders", "owners", "shares"} | {"commit_" + k for k in BOUNDARY_CONTROLS}
+INPUT_TESTS = (
+    "glidenfs nfs::tests::request_limits_are_inclusive_before_slot_selection",
+    "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush",
+)
+INPUT_PROOF = "session_replay::admit_request"
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "needs_identity", "next", "decide", "started", "replayable", "finished",
     "executes_once", "wraps", "first_use"))
@@ -62,7 +76,7 @@ REPLAY_CASES = (
     "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error",
 )
 REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
-                  SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS}
+                  SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS, *INPUT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -154,6 +168,7 @@ def proofs(raw):
     required = {"commit::observe", "commit::select", "commit::storage_error",
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
+    required.add(INPUT_PROOF)
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -469,9 +484,10 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
-    data["budget"] = json.loads(execute("budget.json", "python3", "-I", "-B",
-                                        "verify/duvet/commit_budget.py", run, data["linux"]["image"]))
-    budget_checks(run, data, data["budget"])
+    for profile in BOUNDARY_CONTROLS:
+        data[profile] = json.loads(execute(f"{profile}.json", "python3", "-I", "-B",
+                                           f"verify/duvet/commit_{profile}.py", run, data["linux"]["image"]))
+        boundary_checks(profile, run, data, data[profile])
     for name in WRITEBACK.values():
         key = WRITEBACK_SUITE + " fixture::writeback::" + name
         tests[key] = "INCOMPLETE"
@@ -731,48 +747,67 @@ def recheck(root, run, name, *args):
     reader = root / f"verify/duvet/commit_{name}.py"
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json", "budget": "budget.json",
+    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
+                    **{k: f"{k}.json" for k in BOUNDARY_CONTROLS},
                     "writeback": "writeback.json", "resend": "resend.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
             f"changed {name} evidence or decoder failed")
     return json.loads(check.stdout)
 
 
-def budget_checks(run, data, decoded):
-    name = "live_ext4_commit_budget"
-    key = LIVE + "commit_budget"
+def boundary_checks(profile, run, data, decoded):
+    name = f"live_ext4_commit_{profile}"
+    key = LIVE + "commit_" + profile
     test = key.split()[1]
     harness = data["harnesses"][WRITEBACK_SUITE]
     paths = (run / (name + ".stderr")).read_text().splitlines()
     require(len(paths) == 1 and re.fullmatch(r"Private artifacts: /.+/target/verification/[0-9a-f]{16}",
-                                             paths[0]), "budget artifact directory")
+                                             paths[0]), f"{profile} artifact directory")
     binary = Path(paths[0].removeprefix("Private artifacts: ")).parents[1] / "debug/deps" / harness
     steps = [step for step in data["commands"] if step["log"] == name]
     require(steps == [dict(log=name, argv=[str(binary), test, *WRITEBACK_ARGS], exit=0)]
             and data["tests"].get(key) == "PASS"
             and f"test {test} ... ok" in (run / name).read_text().splitlines(),
-            "budget test missing or changed")
-    controls = ["grant", "SEQUENCE", "READ", "range", "data", "outcome", "replay", "verifier",
-                "sync row-0-after", "sync row-0-replay", "sync row-1-after", "manifest",
-                "equal outcome", "backing data"]
+            f"{profile} test missing or changed")
     peers = {"linux", "candidate"}
     captures = {f"{name}-capture/{peer}/{file}" for peer in peers
                 for file in ("client.wire", "manifest", "stdout", "stderr")}
     require(decoded["kernel"] == data["linux"]["image"] and decoded["server"] == digest(run / "server")
-            and decoded["controls"] == controls and decoded["captures"].keys() == captures
-            and decoded["differences"].keys() == peers and not decoded["differences"]["candidate"]
-            and decoded["trials"].keys() == peers and all(
-                [r["row"] for r in rows] == list(range(24)) for rows in decoded["trials"].values()),
-            "incomplete budget evidence")
+            and decoded["controls"] == BOUNDARY_CONTROLS[profile] and decoded["captures"].keys() == captures
+            and decoded["trials"].keys() == peers, f"incomplete {profile} evidence")
+    if profile == "budget":
+        require(decoded["differences"].keys() == peers and not decoded["differences"]["candidate"]
+                and all([r["row"] for r in rows] == list(range(24)) for rows in decoded["trials"].values()),
+                "incomplete budget evidence")
+    elif profile == "args":
+        for peer, rows in decoded["trials"].items():
+            require([r["bytes"] for r in rows] == list(range(13)) and rows[-1]["result"] == "OK"
+                    and all(r["result"] == "BADXDR" or
+                            (peer == "linux" and r["bytes"] % 4 and r["result"] == "GARBAGE_ARGS")
+                            for r in rows[:-1]), "incomplete args evidence")
+    else:
+        for peer, trial in decoded["trials"].items():
+            for kind, grant, excess, error in (("operations", "ops", 1, 10070), ("request", "request", 4, 10065)):
+                row = trial[kind]
+                early = row["terminal"] == 53
+                require(row["status"] == error and row["value"] == trial["grant"][grant] + excess
+                        and (peer == "linux" or early) and early == (row["completed"] == 1)
+                        and row["replayed"] == row["seq"] - int(early)
+                        and row["corrected"] == row["replayed"] + 1, "incomplete limits evidence")
+
+
+def boundary_result(profile, root, run, data):
+    decoded = recheck(root, run, profile, data["linux"]["image"])
+    boundary_checks(profile, run, data, decoded)
+    files = data["files"]
+    name = f"live_ext4_commit_{profile}"
+    require(decoded == data[profile] and {f"{profile}.json", name, name + ".stderr"} <= files.keys()
+            and all(files.get(k) == v for k, v in decoded["captures"].items()), f"{profile} record changed")
+    return decoded
 
 
 def budget_summary(root, run, data):
-    decoded = recheck(root, run, "budget", data["linux"]["image"])
-    budget_checks(run, data, decoded)
-    files = data["files"]
-    require(decoded == data["budget"] and
-            {"budget.json", "live_ext4_commit_budget", "live_ext4_commit_budget.stderr"} <= files.keys()
-            and all(files.get(k) == v for k, v in decoded["captures"].items()), "budget record changed")
+    decoded = boundary_result("budget", root, run, data)
     lines = [f"[Paired reply boundaries]({run.name}/budget.json) · 24 cases per server. "
              "Each snapshot checks the backing file. ext4 sync events show calls, not crash durability.",
              "", "| Peer | Probe syncs | Cached retries | Retry syncs | Control syncs |",
@@ -968,6 +1003,12 @@ def commit_decisions(run, functions, passed):
              "or substitute file descriptors. Another inode fails after admission and before completion. "
              "OS error conversion, fence races and delayed device "
              "errors need separate evidence.")
+    decision("COMMIT argument and request boundaries · §§2.10.6.4, 18.3.1 and 18.36.3",
+             "session_replay", "session", (INPUT_PROOF,), INPUT_TESTS,
+             "The proof covers the supplied lengths and operation count, including exact fits. "
+             "It assumes the RPC length and grants are correct. A separate "
+             "[caller test](../../crates/glidenfs/src/volume/writeback/tests.rs) checks that every "
+             "short COMMIT argument leaves the output and pending write unchanged.")
     decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
              REPLAY_PROOFS, (*REPLAY_CASES, BUDGET_TESTS[0]),
              "The proof covers slot decisions for supplied identity and cache inputs. Stateright "
@@ -1001,6 +1042,8 @@ def build_summary(root, out, report):
             and proofs((directory / "proof.json").read_text()) == data["verus"],
             "missing reports or changed proof summary")
     restart_summary(root, directory, data)
+    for profile in ("args", "limits"):
+        boundary_result(profile, root, directory, data)
     budget = budget_summary(root, directory, data)
     writeback = writeback_summary(root, directory, data)
     ranges, trials = range_summary(root, directory, data)

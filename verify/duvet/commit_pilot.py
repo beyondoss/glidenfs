@@ -8,9 +8,9 @@ from commit_wire import require
 # client duty in a mixed paragraph cannot become an implementation link.
 SERVER = {
     "args": ((1123092,), "Consume offset4 and count4 on the current file",
-             "Check every partial field and distinguish failure at RPC decode."),
+             "Review byte consumption and the pending write across partial and complete inputs."),
     "success": ((1123244, 1123314, 1124102, 1126457), "Return exactly one verifier on success",
-                "Exercise the response boundaries with the paired client."),
+                "Review the fixed verifier width and dispatch path against exact fits and following errors."),
     "error": ((1123314, 1126457), "Return status alone on error",
               "Check each reachable error arm against the tables below."),
     "continue": ((1080503,), "Execute the next operation after a successful COMMIT",
@@ -115,7 +115,7 @@ ERRORS = {
         "Reconnect across revocation and compare cached and fresh calls under distinct principals."),
     ("NFS4ERR_BADXDR", 10036): (
         "COMMIT cannot decode a truncated offset or count. An RPC pre-parser may reject it earlier.",
-        "Truncate inside each field and distinguish RPC rejection from a COMMIT error with an empty arm."),
+        "Review the error arm, the RPC boundary and slot behavior for each partial length."),
     ("NFS4ERR_DEADSESSION", 10078): (
         "Only a dead persistent session can fail at COMMIT as the first unprocessed operation on replay.",
         "Restart after persisting the prefix. Check COMMIT on replay and SEQUENCE on a new call."),
@@ -142,13 +142,13 @@ ERRORS = {
         "Review dispatch precedence before filehandle checks for both request lengths."),
     ("NFS4ERR_REP_TOO_BIG", 10066): (
         "The reply exceeds the response limit. SEQUENCE or a later operation such as COMMIT may fail.",
-        "Exceed the limit at COMMIT by one XDR word and trace whether the rejected call issued a sync."),
+        "Review early rejection and the sync trace separately from later GETFH or SETATTR failures."),
     ("NFS4ERR_REP_TOO_BIG_TO_CACHE", 10067): (
         "With cachethis true, COMMIT exceeds the cache limit while the full response limit permits success.",
         "Trace syncs on rejection and verify replay of the successful prefix and COMMIT error after reconnect."),
     ("NFS4ERR_REQ_TOO_BIG", 10065): (
         "GlideNFS rejects an oversized COMPOUND at SEQUENCE before COMMIT.",
-        "Cross the request limit and check the slot stays unchanged at SEQUENCE or advances on later rejection."),
+        "Review the reason for early rejection against the crossing-operation SHOULD in §2.10.6.4."),
     ("NFS4ERR_RETRY_UNCACHED_REP", 10068): (
         "On an uncached retry, operation two fails. This is COMMIT only if it immediately follows SEQUENCE.",
         "Clear cachethis, disconnect before reading NOFILEHANDLE and retry. Allow a cached original reply."),
@@ -163,7 +163,7 @@ ERRORS = {
         "Restore a saved symlink handle before COMMIT and check SYMLINK takes precedence over WRONG_TYPE."),
     ("NFS4ERR_TOO_MANY_OPS", 10070): (
         "GlideNFS rejects a COMPOUND above the negotiated operation count at SEQUENCE before COMMIT.",
-        "Include COMMIT at the maximum and one operation above it. Check slot reuse after rejection."),
+        "Review precedence when the request exceeds both input limits and replay after reconnect."),
     ("NFS4ERR_WRONG_TYPE", 10083): (
         "COMMIT targets a nonregular object such as a FIFO or socket with no more specific type error.",
         "Restore a FIFO or socket handle and require COMMIT to fail without executing a trailing GETFH."),
@@ -283,6 +283,22 @@ def observations(data, trials):
         "Same PID, two devices. Separate logical server identities and distinct WRITE verifiers. "
         "The other export committed and read back 4096 bytes.")
     facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
+    partial = data["args"]["trials"]
+    facts["args"] += " " + link("args.json", "All 12 partial lengths and the exact GETFH boundary, twice.")
+    rpc = [str(r["bytes"]) for r in partial["linux"] if r["result"] == "GARBAGE_ARGS"]
+    facts[10036] += " " + link("args.json",
+        "GlideNFS returned BADXDR at COMMIT for 0–11 bytes. " +
+        ("Linux rejected argument lengths " + ", ".join(rpc) + " at RPC and returned BADXDR for the rest."
+         if rpc else "Linux matched at every length."))
+    for kind, code in (("operations", 10070), ("request", 10065)):
+        observations = []
+        for peer, label in (("candidate", "GlideNFS"), ("linux", "Linux")):
+            trial = data["limits"]["trials"][peer]
+            row = trial[kind]
+            stop = {53: "SEQUENCE", 22: "PUTFH", 10: "GETFH", 38: "WRITE", 5: "COMMIT"}[row["terminal"]]
+            observations.append(f"{label} rejected {row['value']} at {stop}, replayed sequence "
+                                f"{row['replayed']} and accepted {row['corrected']} at the limit.")
+        facts[code] = link("limits.json", " ".join(observations))
     for code in (10066, 10067):
         rows = [r for r in data["budget"]["trials"]["candidate"] if r["status"] == code and r["op"] == 5]
         require(rows and all(r["sync"] == [0, 0 if r["cache"] else None, 1] for r in rows),

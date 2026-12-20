@@ -541,3 +541,38 @@ fn clean_commit_checks_the_sync_result() -> Result<()> {
 }
 
 mod stateright;
+
+#[test]
+fn commit_consumes_exactly_twelve_bytes_before_flush() -> Result<()> {
+    fixture(|volume, node, _| {
+        assert_eq!(write(volume, node, 0, b"pending")?, 0);
+        let before = node.commit_target()?;
+        assert!(matches!(before, Target::Waiting(_)));
+        let mut files = volume.compound(ClientId(2));
+        files.set(Handle::Real(node.clone()));
+        let mut args = Output::default();
+        args.quad(0x0102_0304_0506_0708);
+        args.word(0x090a_0b0c);
+        let mut reply = Output::default();
+        reply.word(53);
+        let prefix = reply.0.clone();
+        for len in 0..12 {
+            let partial = args.0.get(..len).ok_or(BAD_XDR)?;
+            let mut input = Input(partial);
+            assert_eq!(
+                files.operation(5, &mut input, &mut reply, Budget::UNLIMITED),
+                Err(BAD_XDR)
+            );
+            assert_eq!(input.0, partial);
+            assert_eq!(reply.0, prefix);
+            assert_eq!(node.commit_target()?, before);
+        }
+        args.word(10);
+        let mut input = Input(&args.0);
+        files.operation(5, &mut input, &mut reply, Budget::for_test(16, 1, 10066))?;
+        assert_eq!(input.0, 10_u32.to_be_bytes());
+        assert_eq!(reply.0, [prefix.as_slice(), &volume.verifier].concat());
+        assert_eq!(node.commit_target()?, Target::Empty);
+        Ok(())
+    })
+}

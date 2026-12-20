@@ -700,12 +700,8 @@ impl Session {
         if seq.slot > seq.highest {
             return Err(Status(10077));
         }
-        if count > self.fore.ops {
-            return Err(Status(10070));
-        }
-        if len > self.fore.request as usize || request.len() > len {
-            return Err(Status(10065));
-        }
+        replay::admit_request(count, len, request.len(), self.fore.ops, self.fore.request)
+            .map_err(Status)?;
         let slot = self.slots.get(seq.slot as usize).ok_or(Status(10053))?;
         let mut state = lock(slot)?;
         let decision = state.decide(seq.serial, request)?;

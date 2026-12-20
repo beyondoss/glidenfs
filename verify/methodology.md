@@ -181,6 +181,32 @@ that reuse inode numbers. Check both streams' latest RPC XIDs against the
 driver log. The driver establishes the order across connections. These
 observations cannot exclude a transient change reversed between checks.
 
+### COMMIT input boundaries
+
+Use the [build recorder](duvet/README.md#recording-a-build). The
+[argument reader](duvet/commit_args.py) checks every original byte
+before completing a private copy of the arguments for the pynfs decoder.
+Keep RPC rejection distinct from an NFS result. Check each duplicate,
+then a complete COMMIT (37, 601) followed by GETFH. The
+[caller test](../crates/glidenfs/src/volume/writeback/tests.rs) separately
+checks that an incomplete argument leaves a pending write intact.
+
+The [limit reader](duvet/commit_limits.py) checks the grants returned
+by CREATE_SESSION. Count SEQUENCE, include the RPC envelope and exclude
+the TCP record marker. Change only one limit at a time. Check the
+previous cached reply and reuse the sequence number after rejection
+at SEQUENCE. If a peer rejects later, require the error reply on replay
+and use the next sequence number. Check the final file independently
+for bytes left by a WRITE before a later error.
+
+RFC 8881 §2.10.6.4 allows rejection at SEQUENCE and recommends reporting
+the crossing operation for an oversized request. GlideNFS rejects at
+SEQUENCE because the record length is already known. This avoids a
+partial WRITE and preserves the slot. The [admission proof](../crates/kernels/src/session_replay.rs)
+checks the supplied values, including the operation-count-first policy
+when both limits are exceeded. These paired calls do not exercise
+simultaneous excess, reconnect or storage durability.
+
 ### COMMIT reply limits
 
 Prove the [production sizing functions](../crates/kernels/src/reply.rs)

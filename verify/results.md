@@ -6,6 +6,28 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT input boundaries
+
+**Focused checks, pilot open.** The [paired inputs](methodology.md#commit-input-boundaries)
+ran against Linux 6.12.74+deb13+1-amd64 and GlideNFS release
+`93168d0ddeff8362e38d7ec2846c45fbdf2058d4f84a60f05c82a7a1e4275b41`.
+Both peers returned BADXDR at COMMIT for each incomplete length and
+accepted the complete range followed by GETFH. Trial `04dd272b7fc9e733`
+recorded 35 exchanges per peer. The reader rejected all 14 controls.
+
+In trial `e08a36302422a300` both peers granted 16 operations and 8192
+request bytes. Both accepted each exact limit. Both rejected 17 operations
+and 8196 bytes at SEQUENCE. In each case the previous cached reply was
+still available and the corrected request succeeded with the same sequence
+number. The reader checked 19 exchanges per peer and rejected all 11
+controls. No later rejection was observed. These two statuses are
+SEQUENCE observations only.
+
+Verus verified 33 functions including request admission. The two new
+caller tests and the 109 Python tests passed. These focused results
+cannot be attached to the earlier full recording. A fresh combined
+run and independent review remain outstanding.
+
 ## COMMIT recording at c997555
 
 **Collected, pilot open.** Reproduce with the [recording instructions](duvet/README.md#recording-a-build)

@@ -8,7 +8,11 @@ pub(crate) mod backchannel;
 #[cfg(test)]
 pub(crate) mod capacity;
 #[cfg(test)]
+pub(crate) mod commit_args;
+#[cfg(test)]
 pub(crate) mod commit_budget;
+#[cfg(test)]
+pub(crate) mod commit_limits;
 mod conformance;
 #[cfg(test)]
 pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
@@ -391,8 +395,11 @@ impl<'a> Trace<'a> {
                 "SEQUENCE flags beyond callback unavailability",
             )?;
             let len = size(reply_len)?;
+            // REQ_TOO_BIG can follow a successful SEQUENCE (§2.10.6.4).
+            // Only an explicitly expected rejection permits an oversized call.
+            let rejected = cfg!(test) && status == 10065;
             ensure(
-                size(request_len)? <= self.limits.request
+                (size(request_len)? <= self.limits.request || rejected)
                     && len <= self.limits.response
                     && (!cached || len <= self.limits.cached),
                 "negotiated channel size exceeded",
@@ -598,11 +605,22 @@ impl<'a> Trace<'a> {
         slots: u32,
         response: u32,
     ) -> Result<Request> {
+        Self::session_request_with_sizes(client, first, offer, slots, 1048576, response)
+    }
+
+    fn session_request_with_sizes(
+        client: u64,
+        first: u32,
+        offer: u32,
+        slots: u32,
+        request: u32,
+        response: u32,
+    ) -> Result<Request> {
         let mut req = Request::new("CREATE_SESSION", 1)?;
         req.args.words(&[43]);
         req.args.quad(client);
         req.args.words(&[
-            first, 0, 0, 1048576, response, offer, 16, slots, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
+            first, 0, 0, request, response, offer, 16, slots, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
         ]);
         Ok(req)
     }

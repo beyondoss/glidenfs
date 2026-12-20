@@ -100,6 +100,48 @@ class Evidence(unittest.TestCase):
                 with patch.dict(mapping, change), self.assertRaisesRegex(ValueError, "budget"):
                     ev.budget_summary(self.root, self.run, data)
 
+    def test_input_boundaries_require_matching_trials_and_controls(self):
+        for profile in ("args", "limits"):
+            name = "live_ext4_commit_" + profile
+            key = ev.LIVE + "commit_" + profile
+            test = key.split()[1]
+            (self.run / (name + ".stderr")).write_text(
+                "Private artifacts: /tmp/run/target/verification/0123456789abcdef\n")
+            (self.run / name).write_text(f"test {test} ... ok\n")
+            argv = ["/tmp/run/target/debug/deps/probe", test, *ev.WRITEBACK_ARGS]
+            step = dict(log=name, argv=argv, exit=0)
+            peers = ("linux", "candidate")
+            captures = {f"{name}-capture/{peer}/{f}": "hash" for peer in peers
+                        for f in ("client.wire", "manifest", "stdout", "stderr")}
+            if profile == "args":
+                rows = [dict(bytes=n, seq=n+5, result="OK" if n == 12 else "BADXDR") for n in range(13)]
+                invalid = [(rows[0], dict(result="OK")), (rows[11], dict(result="GARBAGE_ARGS")),
+                           (rows[12], dict(result="BADXDR")), (rows[1], dict(bytes=2))]
+            else:
+                rows = dict(grant=dict(request=8192, ops=16),
+                            operations=dict(seq=6, value=17, status=10070, terminal=53,
+                                            completed=1, replayed=5, corrected=6),
+                            request=dict(seq=7, value=8196, status=10065, terminal=53,
+                                         completed=1, replayed=6, corrected=7))
+                invalid = [(rows["operations"], dict(corrected=7)), (rows["operations"], dict(value=16)),
+                           (rows["request"], dict(replayed=7)), (rows["request"], dict(terminal=5))]
+            result = dict(server=ev.digest(self.run / "server"), kernel="image", captures=captures,
+                          controls=ev.BOUNDARY_CONTROLS[profile], trials=dict.fromkeys(peers, rows))
+            data = dict(linux=dict(image="image"), tests={key: "PASS"}, commands=[step],
+                        harnesses={ev.WRITEBACK_SUITE: "probe"}, files={**captures, name: "hash",
+                        name + ".stderr": "hash", profile + ".json": "hash"})
+            data[profile] = result
+            with patch.object(ev, "recheck", return_value=result):
+                ev.boundary_result(profile, self.root, self.run, data)
+                for mapping, change in [
+                    *invalid, (step, dict(exit=1)), (result, dict(kernel="other")),
+                    (result, dict(server="other")), (result, dict(controls=result["controls"][:-1])),
+                    (result, dict(trials={"candidate": rows})), (data["tests"], {key: "IGNORED"}),
+                    (data["files"], {next(iter(captures)): "other"}), (data, {profile: {}}),
+                ]:
+                    with patch.dict(mapping, change), self.assertRaisesRegex(ValueError, profile):
+                        ev.boundary_result(profile, self.root, self.run, data)
+
     def test_share_proof_boundary(self):
         offsets = [461890, 461986, 462152, 462248]
         links = self.run / "links.tsv"
