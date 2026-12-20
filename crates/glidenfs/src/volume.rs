@@ -467,7 +467,8 @@ impl Volume {
             return Err(STALE);
         };
         let root = root.strip_suffix(b"/").unwrap_or(root);
-        if here.len() > root.len() && here.starts_with(root) && here[root.len()] == b'/' {
+        if here.len() > root.len() && here.starts_with(root) && here.get(root.len()) == Some(&b'/')
+        {
             Ok(())
         } else {
             Err(STALE)
@@ -1460,13 +1461,18 @@ mod tests {
                 per.push(t.elapsed().as_nanos() / 20_000);
             }
             per.sort_unstable();
-            Ok((per[15], per[28]))
+            Ok((
+                per.get(15).copied().unwrap_or(0),
+                per.get(28).copied().unwrap_or(0),
+            ))
         };
         let before = time(&|| volume.pinned(&node.id).map(|_| ()))?;
         let after = time(&|| volume.lookup(&node.id).map(|_| ()))?;
         let parent = volume.lookup(&node.id)?;
         let lookup = time(&|| Volume::child_descriptor(&parent, b".").map(|_| ()))?;
-        println!("PUTFH ns/op (p50,p95) before={before:?} after={after:?}; reference openat2 {lookup:?}");
+        println!(
+            "PUTFH ns/op (p50,p95) before={before:?} after={after:?}; reference openat2 {lookup:?}"
+        );
         Ok(())
     }
 
