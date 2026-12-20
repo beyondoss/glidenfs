@@ -63,9 +63,10 @@ invalid implementation IDs and empty SSV algorithm lists or window.
 
 ## Missing positive evidence
 
-The current server still returns NOTSUPP for structurally valid protected
-offers on the integrity-only export. This is an open protocol failure.
-A separate fixture needs an isolated RPCSEC_GSS principal,
+The server accepts a structurally valid SP4_MACH_CRED offer on the
+integrity-only export, notes the principal and enforces the operations of
+RFC 8881 18.35.3 it can (`tests/krb5_state_protection.rs`, over a real
+Kerberos session). SP4_SSV still returns NOTSUPP. For SSV a separate fixture needs an isolated RPCSEC_GSS principal,
 integrity or privacy, and independent RPC evidence of the credential and
 service. Verify the selected algorithms, operation bitmaps, window and
 handles, then confirm the client with the same machine credential on its

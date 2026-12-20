@@ -263,6 +263,16 @@ Closing the stream drops all its associations. A client may reconnect
 during the lease. Implicit association is a protocol feature under
 SP4_NONE and supplies no proof of client identity.
 
+SP4_MACH_CRED (RFC 8881 18.35.3) is accepted on an export that authenticates
+with RPCSEC_GSS integrity. EXCHANGE_ID notes the principal (the machine
+credential; the server speaks one GSS mechanism) and the reply's
+`spo_must_enforce` is the requested operations among EXCHANGE_ID,
+CREATE_SESSION, DELEGPURGE, DESTROY_SESSION, BIND_CONN_TO_SESSION and
+DESTROY_CLIENTID (`principal::machine_enforced`); `spo_must_allow` is empty.
+Of those, BIND_CONN_TO_SESSION (BADSESSION) and DESTROY_SESSION (WRONG_CRED)
+refuse another principal where enforced (`principal::machine_permits`). The
+others are principal-bound for every client. SP4_SSV is not supported.
+
 CREATE_SESSION reserves [replay space](crates/glidenfs/src/session/space.rs)
 for the maximum request, cached response and mutex-protected state of every
 granted slot. One process has 512 MiB. A server reserves equal export shares

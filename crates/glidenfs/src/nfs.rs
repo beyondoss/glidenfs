@@ -3,9 +3,11 @@
 mod budget;
 mod decode;
 mod op;
-use crate::status::{NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT, WRONGSEC};
+use crate::status::{
+    BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT, WRONGSEC,
+};
 use crate::{
-    session::{Action, Bindings, MAX_OPS, Sequence, Session},
+    session::{self, Action, Bindings, MAX_OPS, Sequence, Session},
     volume::Files,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
@@ -192,6 +194,16 @@ fn first(
     match op {
         Op::BindConn { id, direction } => {
             let session = sessions.find(*id)?;
+            // RFC 8881 §18.35.3: a connection of another principal does not
+            // bind where BIND_CONN_TO_SESSION is enforced. The session is
+            // reported as unknown, so it is not told apart from one that is.
+            if !sessions.machine_permits(
+                session.client,
+                session::BIND_CONN_TO_SESSION,
+                call.bindings.principal.as_deref(),
+            )? {
+                return Err(BAD_SESSION);
+            }
             let granted = call.bindings.bind(&session, *direction)?;
             out.0.extend_from_slice(id);
             out.words(&[granted, 0]);

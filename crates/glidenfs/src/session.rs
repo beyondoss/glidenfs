@@ -79,8 +79,14 @@ pub(crate) fn test_principal() -> Principal {
 }
 
 struct Client {
-    /// Who established this record (RFC 8881 §18.35.4 item 3).
+    /// Who established this record (RFC 8881 §18.35.4 item 3). Under
+    /// SP4_MACH_CRED this principal and the one GSS mechanism the server
+    /// speaks are the machine credential (§18.35.3).
     principal: Principal,
+    /// `Some(operations)` when the client chose SP4_MACH_CRED: the
+    /// `spo_must_enforce` the server returned, as a bitmap of operation
+    /// numbers. `None` is SP4_NONE.
+    machine: Option<u64>,
     last_renewal: Arc<Mutex<Instant>>,
     owner: Vec<u8>,
     verifier: u64,
@@ -329,6 +335,7 @@ impl Registry {
             id,
             Client {
                 principal: who.clone(),
+                machine: None,
                 last_renewal: Arc::new(Mutex::new(now)),
                 owner: owner.to_vec(),
                 verifier,
@@ -429,12 +436,19 @@ impl Registry {
         })
     }
 }
+/// The bytes SP4_MACH_CRED adds to an EXCHANGE_ID result over SP4_NONE:
+/// spa_how's successor words, a two-word spo_must_enforce and an empty
+/// spo_must_allow (RFC 8881 §18.35.2).
+const MACHINE_RESULT: usize = 4 * (1 + 2 + 1);
 // RFC 8881 §18.35. Decode the complete union before deciding whether the
 // offer is usable. Counted lists borrow the RPC record and allocate nothing.
 #[derive(Clone, Copy)]
 enum StateProtection {
     None,
-    Machine,
+    /// `must_enforce`, as a bitmap of operation numbers below 64.
+    Machine {
+        must_enforce: u64,
+    },
     Ssv {
         hashes: u32,
         ciphers: u32,
@@ -449,13 +463,21 @@ impl StateProtection {
             mode @ (1 | 2) => mode,
             _ => return Err(BAD_XDR),
         };
-        for _ in 0..2 {
-            // spo_must_enforce and spo_must_allow are unbounded bitmap4s.
+        let mut must_enforce = 0;
+        for list in 0..2 {
+            // spo_must_enforce and spo_must_allow are unbounded bitmap4s. An
+            // operation at or above 64 is none this server enforces.
             let words = usize::try_from(x.word()?).map_err(|_| BAD_XDR)?;
-            x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
+            let bitmap = x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
+            if list == 0 {
+                let mut words = Input(bitmap);
+                for n in 0..bitmap.len().min(8) / 4 {
+                    must_enforce |= u64::from(words.word()?) << (32 * n);
+                }
+            }
         }
         if how == 1 {
-            return Ok(Self::Machine);
+            return Ok(Self::Machine { must_enforce });
         }
         let mut algorithms = || -> Result<u32> {
             let count = x.word()?;
@@ -482,10 +504,43 @@ impl StateProtection {
             | Self::Ssv { ciphers: 0, .. }
             | Self::Ssv { window: 0, .. } => Err(INVAL),
             _ if !integrity => Err(INVAL),
-            // Authenticated state protection still needs negotiation and
-            // enforcement. Do not silently downgrade a protected offer.
-            Self::Machine | Self::Ssv { .. } => Err(NOTSUPP),
+            // RFC 8881 §18.35.3: the machine credential is the principal and
+            // mechanism of this EXCHANGE_ID, which the export's RPCSEC_GSS
+            // integrity service has authenticated.
+            Self::Machine { .. } => Ok(()),
+            // SSV needs the SET_SSV mechanism. Do not silently downgrade it.
+            Self::Ssv { .. } => Err(NOTSUPP),
         }
+    }
+
+    /// The `spo_must_enforce` this server returns, when the offer is
+    /// SP4_MACH_CRED (§18.35.3).
+    fn machine(&self) -> Option<u64> {
+        match self {
+            Self::Machine { must_enforce } => {
+                Some(glidenfs_kernels::principal::machine_enforced(*must_enforce))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// NFS operation numbers of the session operations the machine credential
+/// protects (RFC 8881 §18.37, §18.34).
+const DESTROY_SESSION: u32 = 44;
+pub(crate) const BIND_CONN_TO_SESSION: u32 = 41;
+
+impl Registry {
+    /// The kernel decision `glidenfs_kernels::principal::machine_permits`
+    /// for the record of `client`; an unknown caller is never the machine.
+    fn machine_permits(&self, client: ClientId, op: u32, who: Option<&Principal>) -> bool {
+        let Some(record) = self.clients.get(&client) else {
+            return true;
+        };
+        record.machine.is_none_or(|enforced| {
+            let same = who.is_some_and(|who| same_principal(&record.principal, who));
+            glidenfs_kernels::principal::machine_permits(enforced, op, same)
+        })
     }
 }
 
@@ -553,19 +608,45 @@ impl Sessions {
         if flags & !(UPDATE | 0x0007_0103) != 0 || !args.valid_impl {
             return Err(INVAL);
         }
+        let machine = args.protection.machine();
         args.protection.validate(self.protected())?;
-        // clientid, sequence, flags, SP4_NONE, owner, scope, no impl ID.
-        budget.check(8 + 12 + 8 + 2 * (4 + self.owner.len().next_multiple_of(4)) + 4)?;
+        // clientid, sequence, flags, the state protection (SP4_NONE, or
+        // SP4_MACH_CRED with two bitmaps of at most two words), owner, scope,
+        // no impl ID.
+        budget.check(
+            8 + 12
+                + if machine.is_some() { MACHINE_RESULT } else { 0 }
+                + 8
+                + 2 * (4 + self.owner.len().next_multiple_of(4))
+                + 4,
+        )?;
         let mut table = lock(&self.table)?;
         let id = table.exchange(args.owner, args.verifier, flags & UPDATE != 0, who, volume)?;
-        let client = table.clients.get(&id).ok_or(STALE_CLIENT)?;
+        let client = table.clients.get_mut(&id).ok_or(STALE_CLIENT)?;
+        // An update or a retry answers the confirmed record, which keeps the
+        // protection its first EXCHANGE_ID chose; only a new record takes this one.
+        if !client.confirmed {
+            client.machine = machine;
+        }
         let flags = if client.confirmed {
             CONFIRMED | NON_PNFS
         } else {
             NON_PNFS
         };
         out.quad(id.0);
-        out.words(&[client.serial.wrapping_add(1), flags, 0]);
+        out.words(&[client.serial.wrapping_add(1), flags]);
+        match client.machine {
+            None => out.word(0),
+            Some(enforce) => {
+                // SP4_MACH_CRED, spo_must_enforce, and an empty spo_must_allow:
+                // no operation is allowed with the machine credential beyond
+                // the ones its owner may already do (§18.35.3 "MAY be different").
+                // Both halves fit: the mask is split at 32 bits.
+                let low = u32::try_from(enforce & 0xffff_ffff).unwrap_or_default();
+                let high = u32::try_from(enforce >> 32).unwrap_or_default();
+                out.words(&[1, 2, low, high, 0]);
+            }
+        }
         out.quad(0);
         out.opaque(&self.owner)?;
         out.opaque(&self.owner)?;
@@ -664,6 +745,16 @@ impl Sessions {
         session.back.encode(out);
         Ok(())
     }
+    /// Whether `who` may send operation `op` for `client` under the state
+    /// protection its EXCHANGE_ID chose (RFC 8881 §18.35.3).
+    pub(crate) fn machine_permits(
+        &self,
+        client: ClientId,
+        op: u32,
+        who: Option<&Principal>,
+    ) -> Result<bool> {
+        Ok(lock(&self.table)?.machine_permits(client, op, who))
+    }
     pub(crate) fn find(&self, id: SessionId) -> Result<Arc<Session>> {
         lock(&self.table)?
             .sessions
@@ -682,6 +773,15 @@ impl Sessions {
         budget.check(0)?;
         let mut table = lock(&self.table)?;
         let target = table.sessions.get(&id).ok_or(BAD_SESSION)?;
+        // RFC 8881 §18.37.3: under SP4_MACH_CRED, "the RPCSEC_GSS principal
+        // that created the session MUST be the one that destroys the session".
+        if !table.machine_permits(
+            target.client,
+            DESTROY_SESSION,
+            bindings.principal.as_deref(),
+        ) {
+            return Err(WRONG_CRED);
+        }
         let same = current.is_some_and(|s| std::ptr::eq(s, target.as_ref()));
         if same && !last {
             return Err(NOT_ONLY_OP);

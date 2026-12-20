@@ -129,9 +129,17 @@ pub struct Signed {
     pub handle: Vec<u8>,
 }
 
+/// RFC 8881 section 16.2: procedure 1 of program 100003 version 4.
+pub const COMPOUND: u32 = 1;
+
 pub fn call_header(xid: u32, cred: &[u8]) -> Result<Vec<u8>> {
+    procedure_header(xid, 0, cred)
+}
+
+/// The call header of procedure `procedure`, up to and including the credential.
+pub fn procedure_header(xid: u32, procedure: u32, cred: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    words(&mut out, &[xid, 0, 2, 100_003, 4, 0, GSS]);
+    words(&mut out, &[xid, 0, 2, 100_003, 4, procedure, GSS]);
     opaque(&mut out, cred)?;
     Ok(out)
 }
@@ -200,6 +208,52 @@ impl Signed {
         let tag = ctx.get_mic(&body).map_err(Error::other)?;
         opaque(&mut call, &tag)?;
         Ok(call)
+    }
+
+    /// A COMPOUND of the single operation `op` with the argument words `args`,
+    /// under integrity (RFC 2203 section 5.3.3.4.2), as call `seq`. Returns the
+    /// operation's status and the words of its result after the status.
+    pub fn compound_one(&mut self, seq: u32, op: u32, args: &[u32]) -> Result<(u32, Vec<u32>)> {
+        let mut cred = Vec::new();
+        words(&mut cred, &[1, DATA, seq, INTEGRITY]);
+        opaque(&mut cred, &self.handle)?;
+        let mut call = procedure_header(seq, COMPOUND, &cred)?;
+        let mic = self.ctx.get_mic(&call).map_err(Error::other)?;
+        words(&mut call, &[GSS]);
+        opaque(&mut call, &mic)?;
+        // databody_integ: the sequence number, then COMPOUND4args with an
+        // empty tag, minor version 1 and one operation.
+        let mut body = Vec::new();
+        words(&mut body, &[seq, 0, 1, 1, op]);
+        words(&mut body, args);
+        opaque(&mut call, &body)?;
+        let tag = self.ctx.get_mic(&body).map_err(Error::other)?;
+        opaque(&mut call, &tag)?;
+        send(&mut self.stream, &call)?;
+        let bytes = record(&mut self.stream)?;
+        let mut reply = Reply(&bytes);
+        reply.accepted(seq)?;
+        let mut data = Reply(reply.opaque()?);
+        // seq_num, COMPOUND4res: status, empty tag, one result: op, status.
+        let head = [
+            data.word()?,
+            data.word()?,
+            data.word()?,
+            data.word()?,
+            data.word()?,
+        ];
+        let [_, _, 0, 1, answered] = head else {
+            return Err(Error::other(format!("unexpected reply {head:?}")));
+        };
+        if answered != op {
+            return Err(Error::other(format!("answered {answered} for {op}")));
+        }
+        let status = data.word()?;
+        let mut rest = Vec::new();
+        while let Ok(word) = data.word() {
+            rest.push(word);
+        }
+        Ok((status, rest))
     }
 
     /// Send a signed NULL without waiting for its reply (pipelining).

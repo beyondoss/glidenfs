@@ -101,3 +101,42 @@ mod pending {
         }
     }
 }
+
+/// RFC 8881 18.35.3: the result `spo_must_enforce` "MUST include the
+/// operations the client requested from that set" { EXCHANGE_ID,
+/// CREATE_SESSION, DELEGPURGE, DESTROY_SESSION, BIND_CONN_TO_SESSION,
+/// DESTROY_CLIENTID }. `mut_machine_enforces_nothing` must turn this red.
+#[test]
+fn every_requested_machine_operation_is_enforced() {
+    use glidenfs_kernels::principal::{MACHINE_OPS, machine_enforced};
+    let bit = |op: u32| 1u64 << op;
+    let set = [7, 41, 42, 43, 44, 57];
+    for op in set {
+        assert_eq!(machine_enforced(bit(op)), bit(op), "op {op}");
+    }
+    // OPEN (18) and READ (25) are outside the set: not promised.
+    assert_eq!(machine_enforced(bit(18) | bit(25) | bit(44)), bit(44));
+    assert_eq!(machine_enforced(u64::MAX), MACHINE_OPS);
+    assert_eq!(machine_enforced(0), 0);
+}
+
+/// RFC 8881 18.35.3 and 2.10.8.3: an enforced operation is sent with the
+/// machine credential. `mut_machine_permits_all` and
+/// `mut_machine_credential_refused` must turn this red.
+#[test]
+fn an_enforced_operation_needs_the_machine_credential() {
+    use glidenfs_kernels::principal::machine_permits;
+    let enforced = (1u64 << 44) | (1u64 << 41);
+    for (op, same, want) in [
+        (44, true, true),
+        (44, false, false),
+        (41, false, false),
+        (41, true, true),
+        (43, false, true), // not enforced by this client
+        (18, false, true), // OPEN is not in the enforced set
+        (100, false, true),
+    ] {
+        assert_eq!(machine_permits(enforced, op, same), want, "op {op} {same}");
+    }
+    assert!(machine_permits(0, 44, false), "SP4_NONE enforces nothing");
+}

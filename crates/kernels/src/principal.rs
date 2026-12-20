@@ -125,6 +125,60 @@ pub fn destroy_client(same_principal: bool) -> (proceed: bool)
     same_principal
 }
 
+/// The operations RFC 8881 18.35.3 names for SP4_MACH_CRED and SP4_SSV, as a
+/// bitmap of operation numbers (bit `n` is operation `n`): DELEGPURGE 7,
+/// BIND_CONN_TO_SESSION 41, EXCHANGE_ID 42, CREATE_SESSION 43,
+/// DESTROY_SESSION 44 and DESTROY_CLIENTID 57.
+pub const MACHINE_OPS: u64 = (1u64 << 7) | (1u64 << 41) | (1u64 << 42) | (1u64 << 43)
+    | (1u64 << 44) | (1u64 << 57);
+
+/// The `spo_must_enforce` of an SP4_MACH_CRED reply for a request of
+/// `requested`. RFC 8881 18.35.3: "If the client requests one or more
+/// operations in the set { EXCHANGE_ID, CREATE_SESSION, DELEGPURGE,
+/// DESTROY_SESSION, BIND_CONN_TO_SESSION, DESTROY_CLIENTID }, then the result
+/// spo_must_enforce MUST include the operations the client requested from that
+/// set." The result "MAY be different" otherwise, and this one enforces
+/// nothing outside the set: an operation that needs a filehandle is subject to
+/// the export's own access policy.
+pub fn machine_enforced(requested: u64) -> (enforced: u64)
+    ensures
+        // Every requested operation of the set is enforced (the MUST).
+        (requested & MACHINE_OPS) & !enforced == 0,
+        // Nothing else is promised.
+        enforced & !MACHINE_OPS == 0,
+        enforced & !requested == 0,
+{
+    #[cfg(feature = "mut_machine_enforces_nothing")]
+    return 0;
+    let enforced = requested & MACHINE_OPS;
+    proof {
+        assert((requested & MACHINE_OPS) & !enforced == 0) by (bit_vector)
+            requires enforced == requested & MACHINE_OPS;
+        assert(enforced & !MACHINE_OPS == 0) by (bit_vector)
+            requires enforced == requested & MACHINE_OPS;
+        assert(enforced & !requested == 0) by (bit_vector)
+            requires enforced == requested & MACHINE_OPS;
+    }
+    enforced
+}
+
+/// Whether the caller may send operation `op` to a client record that
+/// enforces `enforced`. RFC 8881 18.35.3: the operations of `spo_must_enforce`
+/// are sent with the machine credential, the principal noted at EXCHANGE_ID;
+/// every other operation is unaffected by it.
+pub fn machine_permits(enforced: u64, op: u32, same_principal: bool) -> (permitted: bool)
+    ensures
+        permitted == (same_principal || op >= 64 || (enforced >> (op as u64)) & 1 == 0),
+        // The machine credential is never locked out of its own operations.
+        same_principal ==> permitted,
+{
+    #[cfg(feature = "mut_machine_permits_all")]
+    return true;
+    #[cfg(feature = "mut_machine_credential_refused")]
+    return !(op < 64 && (enforced >> (op as u64)) & 1 == 1);
+    same_principal || op >= 64 || (enforced >> (op as u64)) & 1 == 0
+}
+
 /// Most unconfirmed records one export holds. They carry no state and
 /// RFC 8881 18.35.4 lets a server drop one not confirmed within a lease, so a
 /// full table drops one instead of refusing every later owner.

@@ -35,6 +35,10 @@ mut_preauth_source_unbounded = []
 mut_establish_unbounded = []
 # Negative controls: another principal reuses a record; a live record is replaced.
 mut_principal_ignored = []
+# Negative controls: SP4_MACH_CRED enforces nothing; a foreign principal passes an enforced operation; the machine credential is refused its own.
+mut_machine_enforces_nothing = []
+mut_machine_permits_all = []
+mut_machine_credential_refused = []
 # Negative control: a tenant below its floor is refused when nothing is shared.
 mut_budget_ignores_floor = []
 # Negative control: a released unit above the floor never returns to the shared remainder.
