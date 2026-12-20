@@ -6,6 +6,9 @@
 //! principal that established it. Comparing them is [`crate::admission::same_principal`].
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
+// Verus proves every index below is in bounds (loop invariants), and its
+// slice specs name `len()`, not `is_empty()`.
+#![allow(clippy::indexing_slicing, clippy::len_zero)]
 use vstd::prelude::*;
 
 verus! {
@@ -120,6 +123,49 @@ pub fn destroy_client(same_principal: bool) -> (proceed: bool)
     #[cfg(feature = "mut_principal_ignored")]
     return true;
     same_principal
+}
+
+/// Most unconfirmed records one export holds. They carry no state and
+/// RFC 8881 18.35.4 lets a server drop one not confirmed within a lease, so a
+/// full table drops one instead of refusing every later owner.
+pub const PENDING_TOTAL: usize = 1024;
+
+/// Whose unconfirmed record goes to make room for one more. `counts[i]` is
+/// how many unconfirmed records principal `i` holds and `total` is their sum.
+/// A table with room drops nothing. A full table drops one record of the
+/// principal holding the most, so a flood by one principal sheds its own
+/// records first and never a record of a principal that holds fewer.
+pub fn pending_victim(counts: &[usize], total: usize) -> (victim: Option<usize>)
+    ensures
+        total < PENDING_TOTAL ==> victim is None,
+        // Liveness: a full table always names someone to shed.
+        (total >= PENDING_TOTAL && counts.len() > 0) ==> victim is Some,
+        // The principal named holds at least as many as every other.
+        victim is Some ==> (victim->Some_0 < counts.len() && forall|i: int|
+            0 <= i < counts.len() ==> #[trigger] counts@[i] <= counts@[victim->Some_0 as int]),
+{
+    if total < PENDING_TOTAL || counts.len() == 0 {
+        return None;
+    }
+    let mut best = 0;
+    let mut i = 1;
+    while i < counts.len()
+        invariant
+            1 <= i <= counts.len(),
+            best < i,
+            forall|j: int| 0 <= j < i ==> #[trigger] counts@[j] <= counts@[best as int],
+        decreases counts.len() - i,
+    {
+        #[cfg(feature = "mut_pending_smallest")]
+        let better = counts[i] < counts[best];
+        #[cfg(not(feature = "mut_pending_smallest"))]
+        let better = counts[i] > counts[best];
+        if better {
+            best = i;
+        }
+        i += 1;
+    }
+    Some(best)
 }
 
 } // verus!

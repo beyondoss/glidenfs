@@ -35,6 +35,8 @@ mut_principal_ignored = []
 # Negative control: a tenant below its floor is refused when nothing is shared.
 mut_budget_ignores_floor = []
 mut_replace_live = []
+# Negative control: a full table sheds the principal holding the fewest records, so a flood evicts others.
+mut_pending_smallest = []
 
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"

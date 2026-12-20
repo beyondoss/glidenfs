@@ -226,4 +226,3 @@ pub fn eventually(port: u16, deadline: Duration) -> Result<Signed> {
         }
     }
 }
-

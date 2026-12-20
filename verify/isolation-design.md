@@ -176,7 +176,7 @@ a counter and an NFS4ERR_RESOURCE/DELAY (state ops) or an accept-time close
 | Connections / threads | 1 reserved, 256 cap, first-come | floor `max(2, 512/exports)` (fore + back channel + one spare), cap 256; per-source-address cap (default 8) enforced before spawn |
 | Unauthenticated connections | none; 180 s idle | separate small pool per export (default 16) and a pre-auth deadline of 5 s to the first valid RPC, then the normal idle timeout; an admitted connection that fails admission closes |
 | GSS contexts | 64 shared by negotiating and active | negotiating contexts capped separately (16 per export, 4 per source address); established contexts never evicted by INIT |
-| Client records | 1024, unconfirmed counts | cap unconfirmed at 128 per principal; confirmed per principal; an unconfirmed record from principal P never blocks P', and the oldest unconfirmed of P is evicted first (S-8) |
+| Client records | 1024, unconfirmed counts | isolation-3: a full table (1024 unconfirmed) sheds the oldest record of the principal holding the most (`principal::pending_victim`); no separate per-principal cap, since the largest holder always pays first (S-8) |
 | Sessions, slots, replay bytes | partitioned 64 MiB, grant = reservation | keep; add per-principal session cap (default 64) |
 | Opens, lock owners/ranges | per export only | add a process budget partitioned like replay: floor = process/exports, per-export ceiling stays 4096/65,536 |
 | Writeback permits | 128 per export, 1024 global first-come | floor `1024/exports`, ceiling 128 (a permit above the floor is revocable at next release, never mid-write) |

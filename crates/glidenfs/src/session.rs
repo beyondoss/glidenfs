@@ -3,6 +3,7 @@ mod callback;
 #[cfg(test)]
 mod exchange_cost;
 mod lease;
+mod pending;
 #[cfg(test)]
 mod principals;
 mod space;
@@ -65,7 +66,6 @@ fn poisoned<G>(e: &std::sync::PoisonError<G>) {
 /// replayable without a cached reply (RFC 8881 §2.10.6.1.1), so any count other
 /// than 1 leaves the slot unreplayable, which `replay::aborted` names.
 const ABORTED_OPS: u32 = 2;
-const PENDING_CLIENTS: usize = 1024;
 const UPDATE: u32 = 0x4000_0000;
 const CONFIRMED: u32 = 0x8000_0000;
 const CB_PATH_DOWN: u32 = 1;
@@ -319,21 +319,8 @@ impl Registry {
         }
         if let Some(old) = pending {
             self.clients.remove(&old);
-        } else if self.clients.values().filter(|c| !c.confirmed).count() >= PENDING_CLIENTS {
-            // RFC 8881 §18.35.4: an unconfirmed record SHOULD be removed
-            // within a lease. Bound the table by the oldest, never by
-            // refusing every later owner. Confirmed records are not counted;
-            // their number is bounded by session space.
-            let mut oldest = None;
-            for (&id, c) in self.clients.iter().filter(|(_, c)| !c.confirmed) {
-                let at = *lock(&c.last_renewal)?;
-                if oldest.is_none_or(|(_, first)| at < first) {
-                    oldest = Some((id, at));
-                }
-            }
-            if let Some((id, _)) = oldest {
-                self.clients.remove(&id);
-            }
+        } else {
+            self.make_room()?;
         }
         let now = Instant::now();
         self.deadline(now);

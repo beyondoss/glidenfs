@@ -73,3 +73,34 @@ fn only_the_establishing_principal_destroys_a_client_id() {
     assert!(destroy_client(true));
     assert!(!destroy_client(false));
 }
+
+mod pending {
+    use glidenfs_kernels::principal::{PENDING_TOTAL, pending_victim};
+
+    /// A table with room drops nothing; a full one names the largest holder
+    /// (the first of equals). `mut_pending_smallest` turns this red.
+    #[test]
+    fn a_full_table_sheds_the_largest_holder_and_only_then() {
+        assert_eq!(pending_victim(&[3, 1000, 21], PENDING_TOTAL - 1), None);
+        assert_eq!(pending_victim(&[3, 1000, 21], PENDING_TOTAL), Some(1));
+        assert_eq!(pending_victim(&[1, 1023], PENDING_TOTAL), Some(1));
+        assert_eq!(pending_victim(&[500, 500, 24], PENDING_TOTAL), Some(0));
+        // One flooder alone sheds itself.
+        assert_eq!(pending_victim(&[PENDING_TOTAL], PENDING_TOTAL), Some(0));
+        // Nobody holds anything: nothing to name.
+        assert_eq!(pending_victim(&[], PENDING_TOTAL), None);
+    }
+
+    /// Whoever floods, a principal holding fewer is never named while a
+    /// larger holder exists.
+    #[test]
+    fn a_smaller_holder_is_never_shed_for_a_larger_one() {
+        for flood in [600_usize, 900, 1023] {
+            let counts = [1, flood, PENDING_TOTAL - 1 - flood + 1];
+            let total: usize = counts.iter().sum();
+            if let Some(v) = pending_victim(&counts, total.max(PENDING_TOTAL)) {
+                assert_eq!(counts.get(v).copied(), counts.iter().copied().max());
+            }
+        }
+    }
+}

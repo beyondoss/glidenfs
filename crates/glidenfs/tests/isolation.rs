@@ -120,7 +120,10 @@ fn compound_one(
     words.extend([0, 1, 1, op]);
     words.extend(args);
     let mut call = Vec::new();
-    call.extend((0x8000_0000 | u32::try_from(words.len() * 4).map_err(std::io::Error::other)?).to_be_bytes());
+    call.extend(
+        (0x8000_0000 | u32::try_from(words.len() * 4).map_err(std::io::Error::other)?)
+            .to_be_bytes(),
+    );
     call.extend(words.iter().flat_map(|w| w.to_be_bytes()));
     stream.write_all(&call)?;
     let mut mark = [0; 4];
@@ -129,7 +132,7 @@ fn compound_one(
     stream.read_exact(&mut body)?;
     let got: Vec<u32> = body
         .chunks_exact(4)
-        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        .filter_map(|c| c.try_into().ok().map(u32::from_be_bytes))
         .collect();
     // xid, REPLY, MSG_ACCEPTED, verifier (flavor, length), SUCCESS, then
     // COMPOUND4res: status, empty tag, one result: op, status, body.
@@ -145,18 +148,26 @@ fn compound_one(
 
 /// EXCHANGE_ID (op 42) for `owner`: the client id and sequence id it returns.
 fn exchange_id(stream: &mut TcpStream, xid: u32, owner: &[u8]) -> std::io::Result<(u64, u32)> {
-    let mut args = vec![0, 1, u32::try_from(owner.len()).map_err(std::io::Error::other)?];
-    args.extend(owner.chunks(4).map(|c| {
-        let mut word = [0; 4];
-        word[..c.len()].copy_from_slice(c);
-        u32::from_be_bytes(word)
-    }));
+    let mut args = vec![
+        0,
+        1,
+        u32::try_from(owner.len()).map_err(std::io::Error::other)?,
+    ];
+    let mut padded = owner.to_vec();
+    padded.resize(owner.len().next_multiple_of(4), 0);
+    args.extend(
+        padded
+            .chunks_exact(4)
+            .filter_map(|c| c.try_into().ok().map(u32::from_be_bytes)),
+    );
     // No flags, SP4_NONE, no implementation id.
     args.extend([0, 0, 0]);
     let (status, rest) = compound_one(stream, xid, 42, &args)?;
     match (status, rest.as_slice()) {
         (0, [hi, lo, sequence, ..]) => Ok(((u64::from(*hi) << 32) | u64::from(*lo), *sequence)),
-        _ => Err(std::io::Error::other(format!("EXCHANGE_ID status {status}"))),
+        _ => Err(std::io::Error::other(format!(
+            "EXCHANGE_ID status {status}"
+        ))),
     }
 }
 
@@ -167,7 +178,11 @@ fn create_session(
     client: u64,
     sequence: u32,
 ) -> std::io::Result<u32> {
-    let mut args = vec![(client >> 32) as u32, client as u32, sequence, 0];
+    let mut args = Vec::new();
+    for half in client.to_be_bytes().chunks_exact(4) {
+        args.extend(half.try_into().ok().map(u32::from_be_bytes));
+    }
+    args.extend([sequence, 0]);
     for _ in 0..2 {
         args.extend([0, 8192, 8192, 1024, 2, 4, 0]);
     }

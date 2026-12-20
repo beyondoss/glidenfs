@@ -44,6 +44,12 @@ SEQUENCE and DESTROY_* are not yet bound to the creating principal: a session
 id is still a bearer secret there (strict binding waits for the Linux
 credential check, decision D2).
 
+An export holds at most 1024 unconfirmed client records (RFC 8881 18.35.4:
+they have no state and SHOULD be dropped when not confirmed within a lease). A
+full table drops the oldest record of the principal holding the most
+(`principal::pending_victim`, Verus), so one principal's EXCHANGE_ID flood
+sheds its own records and never evicts another principal's.
+
 Before a peer is authenticated it can hold only bounded resources. A
 `--krb5i` connection with no authenticated RPC yet takes a slot from a pool of
 16 per listener, separate from the 256-connection ceiling, and has 5 seconds in
