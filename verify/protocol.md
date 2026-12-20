@@ -11,10 +11,11 @@ are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
 verified 26 of 39 behaviors, including clean COMMIT and an empty flush
-after observed loss. Repeat the [combined profile](duvet/README.md#recording-a-build)
-for the [two-file check](results.md#two-dirty-files-and-one-commit).
-Require both new trials and unchanged offline readback before counting
-the selected-file rule.
+after observed loss. The [f87e37b recording](results.md#incomplete-commit-recording-at-f87e37b)
+stopped at Linux SelectedCommit. Both peers passed a separate rerun.
+Capture the direction of RPC failures and a sync trace before teardown.
+Preserve both the eight-second socket timeout and the separate three-second
+retry deadline. Repeat all sixteen storage trials together.
 
 Next address verifier reuse across starts. The [volume constructor](../crates/glidenfs/src/volume.rs)
 draws eight random bytes on each attachment. This permits repeats. Test

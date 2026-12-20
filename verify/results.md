@@ -6,6 +6,34 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT recording at f87e37b
+
+Run `evidence-7xs7xi5z`, storage trial `6dec12cdf55c381e`, stopped
+before reclaim. Fifteen of sixteen storage trials passed. Linux
+SelectedCommit returned EAGAIN. The observer capture contains eight
+complete exchanges and the call for XID 9, SEQUENCE, PUTFH, COMMIT(0, 0)
+and GETFH, without a reply. Both writer captures contain seven complete
+exchanges. The driver saves the call before sending and sets eight-second
+socket read and write timeouts. The capture cannot distinguish a send
+failure from an incomplete reply. No validated storage cut followed.
+The cause remains unresolved. Offline readback reproduced the incomplete
+worklist.
+
+With the same two executables and unchanged timeouts, the
+[focused rerun](linux/persistent.md#commit-range-recovery) passed on
+both peers in trial `9a9cb92b0cda77b9`. Independent readback rejected
+16 changed inputs and accepted three allowed outcomes for the other
+file. Neither this rerun nor the 15 previous passes can supply a
+combined verdict. Use the [full recording](duvet/README.md#recording-a-build)
+at `f87e37b` with `GLIDENFS_RANGE_CUTS=1` to repeat the check.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `ad03521f0861236a433785c6f1f47ecdf4aec0cae54d3a02f7a723f6fc80b05d` |
+| Server | `7afda66bf0e843e50de1171b36ff244407dc4a6e49a92b663454df058d0da2ef` |
+| Verifier | `e87bbfd9865158cddf29f130f54e2cdf1e81a825066106c2466ea0421fa83682` |
+| Results | `0746fd07588ed95e856b7874d605bc51021fe4b928b51495560164a7ecb07688` |
+
 ## Two dirty files and one COMMIT
 
 **Focused checks only.** Run the [selected-commit case](linux/persistent.md#commit-range-recovery)
