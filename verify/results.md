@@ -6,6 +6,31 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Request and stateid controls
+
+The new COMMIT decisions cover the current stateid and four aspects of
+[request admission](methodology.md#commit-input-boundaries). Duvet gained
+four previously unkeyed sentences and six pairs, including two existing
+extractions. Removing only these additions reproduced the previous
+inventory and link fingerprints. There are 1,216 rows, 17 paired and
+1,199 unpaired. The recommendation to report the crossing operation
+remains open. The tested server checks both grant limits before WRITE.
+
+Standalone Verus verified 14 session replay functions. Counting the
+four-byte marker as content broke the fragment postconditions. Seven
+kernel tests, 170 server library tests, 98 verifier tests and 144
+Python checks passed. Five library tests and 32 verifier tests were
+ignored in these focused runs. Formatting and workspace Clippy passed.
+The [disjoint extension case](methodology.md#commit-batch-histories)
+tested visible data and batch selection during one interleaving.
+
+On private copies of the four 631eb69 writer streams, change the final
+verifier byte in each of 32 new WRITEs after reconnect and the subsequent
+COMMIT, one result at a time. The earlier independent decoder accepted
+all 132 changes. The updated decoder rejected all 132. The original
+reports match apart from two added controls for fresh WRITE and COMMIT.
+This checks the decoder only. It gives the changed build no live verdict.
+
 ## Partial COMMIT recording at 631eb69
 
 **7 of 39 verified, 38 observed.** The second offline audit regenerated

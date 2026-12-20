@@ -31,8 +31,8 @@ ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "b79c23e592c3fac972a380ba097d80ec6cbc4fea7bbf552f4a7b0d6b7f19493b"
-LINKS = "db307a7172c8f344511a291187ead58f0d23e2e83df294c9bcbd6e82375c5fa3"
+INVENTORY = "fb34ab172e7d8943479b45dc877003540cd62f6e7e6168130085aa47633c119a"
+LINKS = "310cae290f30876980edffbbf02f7c580fcdf3ea98b75a674a2c06ca2b6b8852"
 
 
 def require(condition, reason):
@@ -97,10 +97,10 @@ def prepare(run, refresh, offline=False):
             require(body.count(quote) == 1, f"missing or ambiguous supplement {start}")
             print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'
                   f'level = "{level}"\nquote = {json.dumps(quote)}', file=out)
-        # The three unkeyed COMPOUND rules begin or end mid-line.
+        # These unkeyed sentences begin or end mid-line.
         # Use reviewed byte intervals in the errata-corrected text.
         corrected = text.encode()
-        for start in commit_pilot.COMPOUND:
+        for start in (*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *commit_pilot.REQUEST_PROSE):
             section, end = commit_pilot.RELATED[start]
             quote = corrected[start:end].decode()
             print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'

@@ -5,16 +5,21 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#compound-dispatch-controls) has 1,212 extracted
-rows, 1,201 without both links and eleven with both links. These
+The [COMMIT audit](results.md#request-and-stateid-controls) has 1,216 extracted
+rows, 1,199 without both links and 17 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [631eb69 partial recording](results.md#partial-commit-recording-at-631eb69)
-verified seven of 39 behaviors. Next check current and saved stateids,
-RPC record length and negotiated request limits. Check fresh WRITE and
-COMMIT verifiers after reconnect independently of the cached result.
-Keep the failed Linux writeback comparison, blocked reference comparison
-and earlier blocked-sync timeout open.
+**Resume here.** The [631eb69 recording](results.md#partial-commit-recording-at-631eb69)
+verified seven of 39 on that build. Record the [remaining profile](duvet/README.md#recording-a-build)
+again with twelve persistent trials and repeat offline readback. Check
+five new decisions for current stateid, request size, size excess,
+operation count and rejection placement. Check that missing proofs,
+caller results, live profiles or source pairs prevent verification.
+Keep the crossing-operation recommendation, Linux writeback failure,
+blocked reference comparison and earlier blocked-sync timeout open.
+Then use the [reconnect checks](methodology.md#commit-verifier-scope)
+to assess verifier continuity within one logical server instance.
+Treat uniqueness across restarts as a separate obligation.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

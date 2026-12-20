@@ -82,8 +82,13 @@ the Rust type system and caller and wire tests. The
 [COMPOUND decisions](../methodology.md#commit-completion-inside-compound)
 also require the three §16.2.3 pairs, exact error body, stop, continuation
 and status checks. The three generic sentences have only been tested
-here for COMMIT. An incomplete
-record cannot verify a row. Other behaviors stay open until their own
+here for COMMIT. The current stateid decision requires retirement
+on both peers in both profiles and the special CLOSE argument.
+The [request decisions](../methodology.md#commit-input-boundaries)
+require five source pairs, the fragment and admission proofs, exact
+caller tests and the paired limit capture. Verify size, excess, operation
+count and placement separately from the recommendation to report the
+crossing operation. An incomplete record cannot verify a row. Other behaviors stay open until their own
 decision checks exist and pass. Linux discrepancies remain visible.
 
 The decisions section lists the individual Verus contracts and caller

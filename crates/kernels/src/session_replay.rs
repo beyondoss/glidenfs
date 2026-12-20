@@ -1,14 +1,36 @@
-//! Replay decisions for one sequence slot (RFC 8881 §2.10.6.1, §2.10.6.2).
+//! RPC fragment length, request admission and replay for one sequence slot.
 //!
 //! The caller holds the slot's lock from `decide` through the commit of the
-//! new phase. The kernel sees the slot's recorded sequence ID and whether a
-//! full reply is cached. It never sees request bytes: the caller compares
-//! them and passes the result, but only when `needs_identity` says it matters.
+//! new phase (§§2.10.6.1–2.10.6.2). The replay decision uses the recorded
+//! sequence ID and whether a full reply is cached. The caller compares
+//! request bytes only when `needs_identity` says they matter.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 use vstd::prelude::*;
 
 verus! {
+
+/// RFC 5531 §11 and RFC 8881 §18.36.3. Reserve exactly the low 31 bits
+/// of this record marker. The transport marker itself consumes no grant.
+#[inline]
+pub fn reserve_fragment(record: &mut Vec<u8>, marker: u32, limit: usize) -> (fits: bool)
+    ensures
+        fits <==> old(record)@.len() + (marker as int % 0x8000_0000) <= limit,
+        !fits ==> final(record)@ == old(record)@,
+        fits ==> final(record)@.len() == old(record)@.len() + (marker as int % 0x8000_0000),
+        fits ==> final(record)@[..old(record)@.len()] == old(record)@,
+{
+    let start = record.len();
+    let bytes = marker & 0x7fff_ffff;
+    assert(bytes == marker % 0x8000_0000u32) by (bit_vector)
+        requires bytes == marker & 0x7fff_ffffu32;
+    let n = bytes as usize;
+    if start > limit || n > limit - start {
+        return false;
+    }
+    record.resize(start + n, 0);
+    true
+}
 
 /// Enforce negotiated request limits before consulting a slot (§§2.10.6.4, 18.36.3).
 /// The caller supplies the unframed RPC length and the identity suffix length.
@@ -22,8 +44,16 @@ pub fn admit_request(ops: u32, bytes: usize, identity: usize, max_ops: u32, max_
         result == Err(10065u32) <==> ops <= max_ops && (bytes > max_bytes || identity > bytes),
 {
     if ops > max_ops {
+        //= rfc8881.txt#section-18.36.3
+        //# After the session
+        //# is created, if a requester sends a COMPOUND or CB_COMPOUND with
+        //# more operations than ca_maxoperations, the replier MUST return
+        //# NFS4ERR_TOO_MANY_OPS.
         Err(10070)
     } else if bytes > max_bytes as usize || identity > bytes {
+        //= rfc8881.txt#section-2.10.6.4
+        //# If a request exceeds ca_maxrequestsize, the reply will have the
+        //# status NFS4ERR_REQ_TOO_BIG.
         Err(10065)
     } else {
         Ok(())

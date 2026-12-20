@@ -91,7 +91,12 @@ impl Fixture {
             Budget::UNLIMITED,
             &mut Bindings::default(),
         )?;
-        let session = Input(&reply.0).fixed()?;
+        let mut grant = Input(&reply.0);
+        let session = grant.fixed()?;
+        grant.take(12)?; // sequence, flags and forechannel header padding
+        assert_eq!(grant.word()?, 8192); // ca_maxrequestsize
+        grant.take(8)?; // response and cache limits
+        assert_eq!(grant.word()?, 16); // ca_maxoperations
         sessions.find(session)?.reclaim(false)?;
         Ok(session)
     }
@@ -714,6 +719,114 @@ fn binding_preserves_the_direction_of_each_association() -> Result<()> {
         }
     }
     assert_eq!(status(&f, &mut link, &standalone(44, &id, &[]))?, 0);
+    Ok(())
+}
+
+#[test]
+fn exact_request_grant_excludes_every_rpc_fragment_marker() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+
+    const LAST: u32 = 1 << 31;
+    const GRANT: usize = 8192;
+    // AUTH_SYS stamp, counted machine name, uid, gid and empty group list.
+    // The second name needs three padding bytes. Both verifiers are AUTH_NONE.
+    for (machine, credential, header) in [
+        (b"node".as_slice(), 24, 64),
+        (b"benchmark".as_slice(), 32, 72),
+    ] {
+        // Ten extra PUTROOTFH operations exceed ca_maxoperations.
+        // Test both limits together, with operation count taking priority.
+        for (split, total, extra, status) in [
+            (false, GRANT, 0, 0),
+            (true, GRANT, 0, 0),
+            (false, GRANT + 4, 0, 10065),
+            (true, GRANT + 4, 0, 10065),
+            (true, GRANT, 10, 10070),
+            (true, GRANT + 4, 10, 10070),
+        ] {
+            // Independent first calls keep both framing choices on the execute path.
+            let f = Fixture::new()?;
+            let path = f.root.join("file");
+            fs::write(&path, [])?;
+            let mut rpc = Output::default();
+            rpc.words(&[7, 0, 2, 100003, 4, 1, 1, credential, 0]);
+            rpc.opaque(machine)?;
+            rpc.words(&[1000, 1000, 0, 0, 0]);
+            assert_eq!(rpc.0.len(), header);
+
+            // COMPOUND 12, SEQUENCE 36, PUTROOTFH 4, two LOOKUPs 24,
+            // WRITE 36 plus data, COMMIT 16 and READ 32.
+            let mut body = f.request(256, 4 + extra)?;
+            body.word(15);
+            body.opaque(b"file")?;
+            body.words(&[38, 0, 0, 0, 0, 0, 0, 0]);
+            let end = total - extra as usize * 4;
+            let length = end - header - (12 + 36 + 4 + 24 + 36 + 16 + 32);
+            let data: Vec<_> = (0..=255u8).cycle().take(length).collect();
+            body.opaque(&data)?;
+            body.words(&[5, 0, 0, 0, 25, 0, 0, 0, 0]);
+            body.quad(u64::try_from(length - 32).map_err(|_| BAD_XDR)?);
+            body.word(32);
+            for _ in 0..extra {
+                body.word(24);
+            }
+            rpc.0.extend_from_slice(&body.0);
+            assert_eq!(rpc.0.len(), total);
+
+            // Split inside XID, credential, verifier, WRITE data, COMMIT and READ.
+            let cuts = [3, 41, header - 3, 4097, end - 39, end - 6];
+            let mut wire = Output::default();
+            let mut start = 0;
+            for &end in if split { cuts.as_slice() } else { &[] } {
+                wire.word(u32::try_from(end - start).map_err(|_| BAD_XDR)?);
+                wire.0
+                    .extend_from_slice(rpc.0.get(start..end).ok_or(BAD_XDR)?);
+                start = end;
+            }
+            wire.word(LAST | u32::try_from(total - start).map_err(|_| BAD_XDR)?);
+            wire.0.extend_from_slice(rpc.0.get(start..).ok_or(BAD_XDR)?);
+
+            // A finite reader reaches EOF when the server asks for the next RPC.
+            let mut reply = Vec::new();
+            let result = crate::rpc::connection(
+                wire.0.as_slice(),
+                &mut reply,
+                &f.export,
+                &AtomicBool::new(false),
+            );
+            assert_eq!(
+                result.err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::UnexpectedEof)
+            );
+            let mut x = Input(&reply);
+            if status != 0 {
+                for word in [LAST | 44, 7, 1, 0, 0, 0, 0, status, 0, 1, 53, status] {
+                    assert_eq!(x.word()?, word);
+                }
+                x.end()?;
+                assert!(fs::read(path)?.is_empty());
+                continue;
+            }
+            for word in [LAST | 192, 7, 1, 0, 0, 0, 0, 0, 0, 7, 53, 0] {
+                assert_eq!(x.word()?, word);
+            }
+            assert_eq!(x.take(16)?, body.0.get(16..32).ok_or(BAD_XDR)?);
+            assert_eq!(x.word()?, 1);
+            x.take(16)?; // slot, highest, target and callback flags
+            for word in [24, 0, 15, 0, 15, 0, 38, 0] {
+                assert_eq!(x.word()?, word);
+            }
+            assert_eq!(x.word()? as usize, length);
+            assert_eq!(x.word()?, 0); // UNSTABLE
+            let verifier = x.fixed::<8>()?;
+            assert_eq!((x.word()?, x.word()?), (5, 0));
+            assert_eq!(x.fixed::<8>()?, verifier);
+            assert_eq!((x.word()?, x.word()?, x.boolean()?), (25, 0, true));
+            assert_eq!(x.opaque(32)?, data.get(length - 32..).ok_or(BAD_XDR)?);
+            x.end()?;
+            assert_eq!(fs::read(path)?, data);
+        }
+    }
     Ok(())
 }
 

@@ -1072,6 +1072,38 @@ def reconnect(stream, manifest, candidate):
     require(args[1].opputfh.object == file and stateid(read.stateid) == state
             and read.offset == 0 and read.count == 4096 and res[2].opread.resok4.data == w.data,
             "reconnect readback")
+
+    # file_changes on the replacement connection. The cached reply alone
+    # cannot establish what a fresh WRITE or COMMIT would return.
+    verifier = done.writeverf
+    pos = retry + 6
+    current = current_position(stream)
+    # current_stateid separately ties this later COMMIT to valid_writes.
+    require(decode(stream[current])[1].resarray[4].opcommit.resok4.writeverf == verifier,
+            "reconnect original verifier")
+
+    def fresh(op):
+        nonlocal pos
+        require(pos < current, "reconnect overwrite roster")
+        args, res = checked(stream[pos], [53, 22, op], sid, seq + pos - retry, candidate, [])
+        require(args[1].opputfh.object == (directory if op == 26 else file), "reconnect target")
+        pos += 1
+        return args[2], res[2]
+
+    fresh(9)  # initial change
+    for value in (*range(1, 32), 0):
+        arg, result = fresh(38)
+        write, written = arg.opwrite, result.opwrite.resok4
+        require(stateid(write.stateid) == state and write.offset == write.stable == 0
+                and write.data == bytes([value]) * 4096 and written.count == 4096
+                and written.committed in (0, 1, 2), "reconnect fresh WRITE")
+        require(written.writeverf == verifier, "reconnect fresh WRITE verifier")
+        for op in (25, 9, 26):  # READ, GETATTR, READDIR
+            fresh(op)
+    arg, result = fresh(5)
+    require(arg.opcommit.offset == arg.opcommit.count == 0, "reconnect fresh COMMIT")
+    require(result.opcommit.resok4.writeverf == verifier, "reconnect fresh COMMIT verifier")
+    require(pos + 1 == current, "reconnect CLOSE position")
     return flags[0]
 
 
@@ -1081,7 +1113,8 @@ def reconnect_controls(stream, manifest):
               and q.endswith(words(5) + b"moved\0\0\0") and r[24:28] == words(0)]
     first = retry - manifest.split("COMMIT reconnect ports ")[1].split("RENAME reconnected")[0].count("DELAY")
     for reason in ("reconnect log", "reconnect transport", "reconnect retry roster",
-                   "reconnect verifier", "reconnect entry", "reconnect revision"):
+                   "reconnect verifier", "reconnect entry", "reconnect revision",
+                   "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier"):
         log, bad = manifest, stream.copy()
         if reason == "reconnect log":
             log =  manifest.replace("RENAME disconnected after witness without reading", "")
@@ -1091,7 +1124,9 @@ def reconnect_controls(stream, manifest):
             del bad[retry]
         else:
             index, offset = {"reconnect verifier": (retry, 96), "reconnect entry": (first-4, -1),
-                             "reconnect revision": (retry+3, -1)}[reason]
+                             "reconnect revision": (retry+3, -1),
+                             "reconnect fresh WRITE verifier": (retry+7, -1),
+                             "reconnect fresh COMMIT verifier": (current_position(stream)-2, -1)}[reason]
             req, res = bad[index]
             changed = bytearray(res)
             changed[offset] ^= 1

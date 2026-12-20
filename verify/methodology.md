@@ -114,7 +114,10 @@ The [Rust caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
 uses two distinct open files. Leave a pending write on the saved file,
 then COMMIT the current file both with and without pending writes.
 Compare node identity, GETFH and current stateid before and after each
-COMMIT. After RESTOREFH require the saved file and its own stateid.
+COMMIT. CLOSE with the special current stateid must retire only the
+current grant. Check both grants with TEST_STATEID. After RESTOREFH
+require the saved file and its own stateid. Read its bytes, COMMIT,
+CLOSE with the special current stateid and check retirement again.
 Only the selected file may lose its pending witness. The test also
 requires Files::commit to accept a shared reference. In the current
 representation, safe Rust prevents this method from replacing the
@@ -176,6 +179,15 @@ minor ID during that run. Compare the writer’s WRITE verifier on
 `data` with both clients’ COMMIT results, including the observer’s
 COMMIT on `item`. Change each identity field and the observer’s
 EXCHANGE_ID sequence independently. Each change must fail readback.
+
+On the replacement connection, distinguish the cached COMMIT from fresh
+requests. The [decoder](duvet/commit_wire.py) checks 32 successive WRITEs
+and the following whole-file COMMIT. Match the target, order, stateid,
+offset, data, count and returned stability for each WRITE. Require the
+verifier from before the disconnect throughout and compare the later
+COMMIT before CLOSE. Change the last byte of the first fresh WRITE
+verifier and separately the fresh COMMIT verifier. Require each control
+to fail at its own comparison. These observations sample one lifetime.
 
 Use the scope and major ID to identify a logical server across restarts.
 [§2.10.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.4)
@@ -274,6 +286,21 @@ Keep RPC rejection distinct from an NFS result. Check each duplicate,
 then a complete COMMIT (37, 601) followed by GETFH. The
 [caller test](../crates/glidenfs/src/volume/writeback/tests.rs) separately
 checks that an incomplete argument leaves a pending write intact.
+
+The [RPC reader](../crates/glidenfs/src/rpc.rs) calls
+[reserve_fragment](../crates/kernels/src/session_replay.rs) once per
+[record fragment](https://www.rfc-editor.org/rfc/rfc5531.html#section-11).
+Verus checks the prefix, the new length and rejection without a change
+using the low 31 bits of the marker. This relies on the vector contract.
+Read completion, the fragment limit and dispatch are outside that proof.
+
+Run `cargo test --locked -p glidenfs --lib exact_request_grant_excludes_every_rpc_fragment_marker`.
+The twelve cases combine two AUTH_SYS header lengths (64 and 72 bytes)
+with one or seven fragments. An 8192-byte request must execute WRITE,
+COMMIT and READ. Compare the verifier, trailing bytes and backing file.
+At 8196 bytes or 17 operations require a single SEQUENCE error and an
+empty backing file. Test both excesses together. This exercises the
+production reader with in-memory streams. It uses AUTH_NONE verifiers.
 
 The [limit reader](duvet/commit_limits.py) checks the grants returned
 by CREATE_SESSION. Count SEQUENCE, include the RPC envelope and exclude
@@ -424,6 +451,14 @@ operate at two points in the [caller](../crates/glidenfs/src/volume/writeback.rs
    checks, choose the batch. Verus proves when to reuse a completed sync,
    when to sync directly and when to take the retained file descriptor
    and advance the counter modulo 2⁶⁴.
+
+The [disjoint extension test](../crates/glidenfs/src/volume/writeback/tests.rs)
+observes an active flush and then writes at offsets 0, 4097 and 8193.
+Finish the older flush and its follower. The new writes must remain
+pending. From another client, try (0, 0), (0, 3), (4097, 0) and
+(4097, 4099) on fresh fixtures. Each must detach one more batch, clear
+pending state and preserve the exact bytes, holes and length. This checks
+a specific schedule and visible data. Recovery needs separate crash cuts.
 
 The caller must observe the correct generation, count only detached
 batches and serialize each completion

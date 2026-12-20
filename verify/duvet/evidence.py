@@ -39,6 +39,7 @@ WRITE_TESTS = (
 )
 SNAPSHOT = "glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation"
 WRAP = "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap"
+DISJOINT = "glidenfs volume::writeback::tests::commit_keeps_disjoint_extensions_pending_across_an_older_flush"
 DRAIN = "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain"
 ADMITTED = "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode"
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
@@ -97,6 +98,18 @@ INPUT_TESTS = (
     ARGUMENT_TEST,
 )
 INPUT_PROOF = "session_replay::admit_request"
+FRAGMENT_PROOF = "session_replay::reserve_fragment"
+FRAGMENT_TESTS = (
+    "glidenfs-kernels::commit rpc_fragment_length_counts_only_contents",
+    "glidenfs nfs::tests::exact_request_grant_excludes_every_rpc_fragment_marker",
+)
+REQUEST_SOURCES = {
+    148048: ("AUTO", "kernels/src/session_replay"),
+    148144: ("MAY", "glidenfs/src/nfs"),
+    1332961: ("AUTO", "glidenfs/src/rpc"),
+    1333403: ("AUTO", "glidenfs/src/session"),
+    1335957: ("MUST", "kernels/src/session_replay"),
+}
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "needs_identity", "next", "decide", "started", "replayable", "finished",
     "executes_once", "wraps", "first_use"))
@@ -117,8 +130,8 @@ COMPOUND_TESTS = (
     TAGGED_SEQUENCE,
 )
 REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
-                  SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
-                  *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, HANDLE_TEST, *COMPOUND_TESTS}
+                  SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
+                  *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -210,7 +223,7 @@ def proofs(raw):
     required = {"commit::observe", "commit::select", "commit::storage_error",
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
-    required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF, COMPOUND_PROOF))
+    required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF, COMPOUND_PROOF, FRAGMENT_PROOF))
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -679,7 +692,8 @@ def handle_witnesses(roster):
 def commit_links(report, data, files):
     # Wire observations only. The paragraph about verifier turnover and
     # the entire storage contract require independent evidence.
-    offsets = [*commit_pilot.COMPOUND, 1123092, 1123244, 1123314, 1124770]
+    offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
+                      1123092, 1123244, 1123314, 1124770])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
@@ -709,6 +723,7 @@ def commit_links(report, data, files):
         "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
         "reconnect log", "reconnect transport", "reconnect retry roster",
         "reconnect verifier", "reconnect entry", "reconnect revision",
+        "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier",
         "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}
     for profile in ("conformance", "live_ext4_operations-capture", "live_ext4_commit_access-capture"):
@@ -1104,12 +1119,42 @@ def mount_observation(directory, files, kernel):
 def commit_pair(report, data, offset):
     """Check the exact pair after audit has validated the full quotation and range."""
     links = (report.parent / "links.tsv").read_text().splitlines()
-    source = "nfs" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback"
+    if offset in REQUEST_SOURCES:
+        level, source = REQUEST_SOURCES[offset]
+        test = "commit_limits"
+    else:
+        level, test = "AUTO", "conformance/commit"
+        module = "nfs" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback"
+        source = f"glidenfs/src/{module}"
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
     return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
-        rf"AUTO\tCITATION crates/glidenfs/src/{source}\.rs:[1-9]\d*, "
-        r"TEST crates/verify/src/wire/conformance/commit\.rs:[1-9]\d*", rows[0]) is not None)
+        rf"{level}\tCITATION crates/{source}\.rs:[1-9]\d*, "
+        rf"TEST crates/verify/src/wire/{test}\.rs:[1-9]\d*", rows[0]) is not None)
+
+
+def admission_decisions(report, run, data, passed):
+    """After boundary_result checks the request grant, both peers, slot and corrected request."""
+    require(all(commit_pair(report, data, n) for n in REQUEST_SOURCES)
+            and {INPUT_PROOF, FRAGMENT_PROOF} <= set(data["verus"]["functions"])
+            and all(passed.get(case) == "PASS" for case in (INPUT_TESTS[0], *FRAGMENT_TESTS))
+            and data["tests"].get(LIVE + "commit_limits") == "PASS"
+            and data["limits"]["trials"]["candidate"].get("prefix_write") is False,
+            "incomplete COMMIT request evidence")
+    refs = (f" [Verus]({run}/proof.json) · [caller]({run}/tests.xml) · [wire]({run}/limits.json)")
+    return {
+        "request_size": "The [record reader](../../crates/glidenfs/src/rpc.rs) counts the full RPC "
+                        "without markers. Local AUTH_SYS coverage uses two header widths and one or "
+                        "seven fragments. The paired capture is unframed." + refs,
+        "request_over": "Within the operation limit, exceeding the request grant returns REQ_TOO_BIG. "
+                        "Both limits exceeded together select TOO_MANY_OPS in this implementation." + refs,
+        "operations": "The [admission decision](../../crates/kernels/src/session_replay.rs) rejects "
+                      "operation counts above the grant, including simultaneous size overflow. "
+                      "Only forechannel COMPOUND is covered." + refs,
+        "request_place": "[Session admission](../../crates/glidenfs/src/session.rs) rejects before "
+                         "slot selection. No prefix WRITE, previous reply retained and corrected serial accepted. "
+                         "The SHOULD on the crossing operation remains separate." + refs,
+    }
 
 
 def compound_decisions(report, run, data, passed):
@@ -1151,6 +1196,24 @@ def success_decision(report, run, data, passed):
             f"[Caller tests]({run}/tests.xml) check the volume verifier and exact fit. "
             f"[Wire]({run}/commit.json) and [reply limits]({run}/budget.json) check the result arm "
             "and following operations. Verifier lifetime and storage remain separate.")
+
+
+def stateid_decision(report, run, data, passed):
+    """The re-decoded CLOSE uses the special current stateid, never an explicit OPEN ID."""
+    commit = data["commit"]
+    states = commit["stateids"]
+    profiles = {f"{profile}/{peer}" for profile in ("conformance", "live_ext4_operations-capture")
+                for peer in ("candidate", "linux")}
+    require(commit_pair(report, data, commit_pilot.CURRENT_STATEID)
+            and passed.get(HANDLE_TEST) == "PASS" and data["tests"].get(LIVE + "operations") == "PASS"
+            and "current CLOSE stateid" in commit["controls"] and states.keys() == profiles
+            and all(r == {"close": "invalid", "retired": [10025] * 4} for r in states.values()),
+            "incomplete COMMIT current stateid evidence")
+    return (f"[Caller]({run}/tests.xml) checks both stateids across "
+            "[the shared borrow](../../crates/glidenfs/src/volume/writeback.rs). "
+            "Closing the active grant leaves the saved grant usable after RESTOREFH. "
+            f"[Wire]({run}/commit.json) checks CLOSE with the special current stateid and "
+            "TEST_STATEID retirement on both peers. Limited to COMMIT.")
 
 
 def handle_decision(report, run, data, passed):
@@ -1212,10 +1275,11 @@ def commit_decisions(run, functions, passed):
 
     decision("Outstanding writes and clean sync · §§18.3.3–4 · 1123474, 1124853",
              "commit", "volume/writeback", ("commit::observe", "commit::select"),
-             (SNAPSHOT, SELECTION, BATCHES, CLEAN_SYNC, WRAP, DRAIN),
+             (SNAPSHOT, SELECTION, BATCHES, CLEAN_SYNC, WRAP, DRAIN, DISJOINT),
              "Target classification, selection and detach counter wrap are proved for supplied inputs. "
              "Stateright checks "
-             "174 histories on one inode. Stable drains and a seeded wrap are separate tests. "
+             "174 histories on one inode. Separate tests cover a stable drain, counter wrap and "
+             "disjoint extensions while an older flush is outstanding. "
              "Sampling, generation reuse, scheduling and durability remain open.")
     decision("Delayed errors · §18.3.4 · 1124853", "commit", "volume/writeback",
              ("commit::storage_error",), (ERROR_SET, BARRIER, REVOKED, ISOLATION, ADMITTED, *STORAGE_TESTS),
@@ -1238,6 +1302,10 @@ def commit_decisions(run, functions, passed):
              "Given a patched result header, payload boundary and zero-based index below u32::MAX, "
              "the proof covers payload cleanup, continuation and the error status and count. "
              "The dispatcher loop, header patching and replay paths are tested separately.")
+    decision("RPC fragment lengths · §18.36.3 · 1332961", "session_replay", "rpc",
+             (FRAGMENT_PROOF,), FRAGMENT_TESTS,
+             "The proof covers prefix preservation and length after reserving one fragment. "
+             "Reading the bytes, assembling all fragments and passing the length are tested in Rust.")
     decision("Request boundaries · §§2.10.6.4 and 18.36.3",
              "session_replay", "session", (INPUT_PROOF,), (INPUT_TESTS[0],),
              "The proof covers the supplied lengths and operation count, including exact fits. "
@@ -1294,7 +1362,9 @@ def build_summary(root, out, report):
         observations[key] += " Paired TCP tag comparison blocked."
     verified = {"args": argument_decision(report, run, data, passed),
                 "success": success_decision(report, run, data, passed),
-                "handle": handle_decision(report, run, data, passed)}
+                "handle": handle_decision(report, run, data, passed),
+                "stateid": stateid_decision(report, run, data, passed)}
+    verified.update(admission_decisions(report, run, data, passed))
     verified.update(compound_decisions(report, run, data, passed))
     pilot = commit_pilot.render(observations, verified=verified)
     files, tests, proof = data["files"], data["tests"], data["verus"]

@@ -114,8 +114,18 @@ impl Case {
             Self::Prime => (3, 0),
             Self::Operations(over) => (
                 t.limits.ops + u32::from(over),
+                //= rfc8881.txt#section-18.36.3
+                //= type=test
+                //# After the session
+                //# is created, if a requester sends a COMPOUND or CB_COMPOUND with
+                //# more operations than ca_maxoperations, the replier MUST return
+                //# NFS4ERR_TOO_MANY_OPS.
                 if over { TOO_MANY_OPS } else { 0 },
             ),
+            //= rfc8881.txt#section-2.10.6.4
+            //= type=test
+            //# If a request exceeds ca_maxrequestsize, the reply will have the
+            //# status NFS4ERR_REQ_TOO_BIG.
             Self::Bytes(over) => (4, if over { REQ_TOO_BIG } else { 0 }),
         };
         let mut req = t.sequence("COMMIT input limit", ops, true)?;
@@ -147,6 +157,12 @@ impl Case {
         if !matches!(self, Self::Prime) {
             req.args.words(&[5, 0, 0, 0]);
         }
+        //= rfc8881.txt#section-18.36.3
+        //= type=test
+        //# This size represents the XDR encoded size of the
+        //# request, including the RPC headers (including security flavor
+        //# credentials and verifiers) but excludes any RPC transport
+        //# framing headers.
         let bytes = size(req.args.0.len())?;
         ensure(
             match self {
@@ -163,6 +179,16 @@ impl Case {
             (1..=ops).contains(&count) && (status != 0 || count == ops),
             "wrong COMMIT input result count",
         )?;
+        //= rfc8881.txt#section-2.10.6.4
+        //= type=test
+        //# A replier MAY return NFS4ERR_REQ_TOO_BIG
+        //# as the status for the first operation (SEQUENCE or CB_SEQUENCE) in
+        //# the request (which means that no operations in the request executed
+        //# and that the state of the slot in the reply cache is unchanged), or
+        //# it MAY opt to return it on a subsequent operation in the same
+        //# COMPOUND or CB_COMPOUND request (which means that at least one
+        //# operation did execute and that the state of the slot in the reply
+        //# cache does change).
         let first = if count == 1 {
             req.cached = None; // No SEQUENCE success fields or slot advance.
             t.sequence -= 1;
@@ -182,6 +208,12 @@ impl Case {
             };
             if pos == count && status != 0 {
                 res.expect("rejected operation", op)?;
+                //= rfc8881.txt#section-18.36.3
+                //= type=test
+                //# If a requester sends a
+                //# request that exceeds ca_maxrequestsize, the error
+                //# NFS4ERR_REQ_TOO_BIG will be returned per the description in
+                //# Section 2.10.6.4.
                 res.expect("input limit error", status)?;
                 break;
             }

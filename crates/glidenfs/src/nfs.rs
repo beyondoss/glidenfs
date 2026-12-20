@@ -103,6 +103,15 @@ fn first(
             x.end()?;
         }
         let (session, mut pin) = sessions.admit(seq.id, &export.volume)?;
+        //= rfc8881.txt#section-2.10.6.4
+        //# A replier MAY return NFS4ERR_REQ_TOO_BIG
+        //# as the status for the first operation (SEQUENCE or CB_SEQUENCE) in
+        //# the request (which means that no operations in the request executed
+        //# and that the state of the slot in the reply cache is unchanged), or
+        //# it MAY opt to return it on a subsequent operation in the same
+        //# COMPOUND or CB_COMPOUND request (which means that at least one
+        //# operation did execute and that the state of the slot in the reply
+        //# cache does change).
         let action = session.begin(&seq, identity, count, call.len, call.trailer, out)?;
         // SP4_NONE allows implicit association, including a retransmission.
         call.bindings.attach(&session);

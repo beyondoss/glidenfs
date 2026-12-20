@@ -700,6 +700,11 @@ impl Session {
         if seq.slot > seq.highest {
             return Err(Status(10077));
         }
+        //= rfc8881.txt#section-18.36.3
+        //# If a requester sends a
+        //# request that exceeds ca_maxrequestsize, the error
+        //# NFS4ERR_REQ_TOO_BIG will be returned per the description in
+        //# Section 2.10.6.4.
         replay::admit_request(count, len, request.len(), self.fore.ops, self.fore.request)
             .map_err(Status)?;
         let slot = self.slots.get(seq.slot as usize).ok_or(Status(10053))?;

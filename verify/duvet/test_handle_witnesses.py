@@ -75,3 +75,40 @@ class HandleWitnesses(unittest.TestCase):
                 links.write_text(bad)
                 with self.assertRaises(ValueError):
                     decide()
+
+    def test_stateid_verdict_needs_both_profiles_retirement_and_the_current_argument(self):
+        states = {k: {"close": "invalid", "retired": [10025] * 4} for k in witnesses()}
+        live = evidence.LIVE + "operations"
+        passed = {evidence.HANDLE_TEST: "PASS"}
+        data = dict(commit_offsets=[1086830], tests={live: "PASS"},
+                    commit=dict(stateids=states, controls=["current CLOSE stateid"]))
+        with TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            links = report.parent / "links.tsv"
+            pair = ("rfc8881.txt\t1086830\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:18, "
+                    "TEST crates/verify/src/wire/conformance/commit.rs:2\n")
+            links.write_text(pair)
+
+            def decide():
+                return evidence.stateid_decision(report, "run", data, passed)
+
+            verdict = decide()
+            self.assertIn("run/tests.xml", verdict)
+            self.assertIn("run/commit.json", verdict)
+            for name, row in states.items():
+                with patch.dict(states), self.assertRaises(ValueError):
+                    del states[name]
+                    decide()
+                for change in (dict(retired=[0, 10025, 10025, 10025]), dict(close="other")):
+                    with patch.dict(row, change), self.assertRaises(ValueError):
+                        decide()
+            with patch.dict(data["commit"], controls=[]), self.assertRaises(ValueError):
+                decide()
+            for roster, key in ((passed, evidence.HANDLE_TEST), (data["tests"], live)):
+                for status in (None, "IGNORED", "FAILED", "TIMEOUT", "BLOCKED"):
+                    with patch.dict(roster, {key: status}), self.assertRaises(ValueError):
+                        decide()
+            for bad in ("", pair + pair, pair.replace("1086830", "1124770")):
+                links.write_text(bad)
+                with self.assertRaises(ValueError):
+                    decide()

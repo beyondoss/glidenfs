@@ -89,7 +89,7 @@ class Pilot(unittest.TestCase):
         extracted = dict.fromkeys([134656, 134756, 135724, 149196, 149379, 149538,
                                    1270984, 1271128, 1334446, 1335957], "MUST")
         extracted.update(dict.fromkeys([148144, 148815, 149044], "MAY"))
-        extracted.update(dict.fromkeys([1080503, 1080660, 1082079], "AUTO"))
+        extracted.update(dict.fromkeys([1080503, 1080660, 1082079, 1086830, 148048, 1332961, 1333403], "AUTO"))
         extracted[148621] = "SHOULD"
         pilot.check_related(locate, extracted)
         for offset in extracted:
@@ -277,15 +277,16 @@ class Pilot(unittest.TestCase):
                         decide()
 
     def test_commit_decisions_need_named_results(self):
-        functions = ["reply::finish_operation", "commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
+        functions = ["session_replay::reserve_fragment", "reply::finish_operation", "commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "finished", "executes_once", "wraps", "first_use")]
-        cases = [*ev.COMPOUND_TESTS, "glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
+        cases = [*ev.FRAGMENT_TESTS, *ev.COMPOUND_TESTS, "glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
                  "glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation",
                  "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
+                 "glidenfs volume::writeback::tests::commit_keeps_disjoint_extensions_pending_across_an_older_flush",
                  ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
                  ev.REVOKED, ev.REPLAY,
                  "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write",

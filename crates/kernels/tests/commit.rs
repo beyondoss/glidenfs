@@ -100,3 +100,20 @@ fn result_cleanup_preserves_setattr_and_denied_lock_payloads() {
         assert_eq!(out, b"headerbody");
     }
 }
+
+#[test]
+fn rpc_fragment_length_counts_only_contents() {
+    use glidenfs_kernels::session_replay::reserve_fragment;
+    for last in [0, 1 << 31] {
+        for bytes in [0_u32, 1, 3, 4, 8192] {
+            let mut record = vec![7; 12];
+            let before = record.clone();
+            let total = record.len() + bytes as usize;
+            assert!(!reserve_fragment(&mut record, last | bytes, total - 1));
+            assert_eq!(record, before);
+            assert!(reserve_fragment(&mut record, last | bytes, total));
+            assert_eq!(record.len(), total);
+            assert!(record.starts_with(&before));
+        }
+    }
+}

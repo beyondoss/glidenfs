@@ -354,6 +354,10 @@ impl Trace<'_> {
         req.args.words(&[0, 0]); // NOCREATE, CLAIM_NULL
         req.args.opaque(b"data")?;
         req.args.words(&[10, 5, 0, 0, 0]);
+        //= rfc8881.txt#section-16.2.3.1.2
+        //= type=test
+        //# The current stateid may only be changed by an
+        //# operation that modifies the current filehandle or returns a stateid.
         req.args.words(&[4, 0, 1, 0, 0, 0]);
 
         let reply = self.rpc(req)?;

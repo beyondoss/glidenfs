@@ -187,9 +187,11 @@ class Evidence(unittest.TestCase):
             ev.share_links(report, data)
 
     def test_commit_requires_both_profiles_and_builds(self):
+        offsets = (148048, 148144, 1080503, 1080660, 1082079, 1086830, 1123092,
+                   1123244, 1123314, 1124770, 1332961, 1333403, 1335957)
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
-            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1080503, 1080660, 1082079, 1123092, 1123244, 1123314, 1124770)))
+            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in offsets))
         data = {"profiles": {"conformance": "passed"}, "tests": {ev.LIVE + "operations": "PASS"}}
         budget = "glidenfs::properties commit::reply_budget"
         pending = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
@@ -220,7 +222,8 @@ class Evidence(unittest.TestCase):
         result["controls"] += ["type", "short COMMIT", "boundary", "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs"]
         result["controls"] += ["WRITE stability", "empty WRITE metadata", "single-byte WRITE data"]
         result["controls"] += ["reconnect log", "reconnect transport", "reconnect retry roster",
-                               "reconnect verifier", "reconnect entry", "reconnect revision"]
+                               "reconnect verifier", "reconnect entry", "reconnect revision",
+                               "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier"]
         result["reconnect"] = dict.fromkeys(result["checks"], 1)
         result["controls"] += ["current CLOSE stateid", "COMMIT CREATE backing", "COMMIT CREATE observer",
                                "COMMIT CREATE tail", "COMMIT CREATE XID", "COMMIT CREATE status"]
@@ -277,7 +280,7 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "COMMIT handle witnesses"):
             ev.commit_links(report, data, files)
         result["handles"] = witnesses()
-        self.assertEqual(ev.commit_links(report, data, files), [1080503, 1080660, 1082079, 1123092, 1123244, 1123314, 1124770])
+        self.assertEqual(ev.commit_links(report, data, files), list(offsets))
         for kind, changes in (("stateids", [dict(close="unknown"), dict(retired=[0] * 4)]),
                               ("stopped", [dict(parent=18), dict(child=19), dict(after=5),
                                            dict(before=[]), dict(backing="missing")])):

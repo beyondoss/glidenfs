@@ -17,12 +17,10 @@ fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
         let mark = u32::from_be_bytes(header);
-        let n = usize::try_from(mark & !LAST).map_err(|_| invalid())?;
         let start = buf.len();
-        if n > MAX_RECORD - start {
+        if !glidenfs_kernels::session_replay::reserve_fragment(buf, mark, MAX_RECORD) {
             return Err(invalid());
         }
-        buf.resize(start + n, 0);
         input.read_exact(buf.get_mut(start..).ok_or_else(invalid)?)?;
         if mark & LAST != 0 {
             return Ok(());
@@ -121,6 +119,11 @@ fn drive<R: Read>(
         }
         out.0.clear();
         out.words(&[0, xid, 1]);
+        //= rfc8881.txt#section-18.36.3
+        //# This size represents the XDR encoded size of the
+        //# request, including the RPC headers (including security flavor
+        //# credentials and verifiers) but excludes any RPC transport
+        //# framing headers.
         let mut call = crate::nfs::Call::new(request.len(), bindings);
         #[cfg(feature = "krb5i")]
         if let Some(acceptor) = &sessions.sessions.integrity {

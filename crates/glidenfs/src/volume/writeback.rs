@@ -242,6 +242,9 @@ impl Volume {
 }
 
 impl Files<'_> {
+    //= rfc8881.txt#section-16.2.3.1.2
+    //# The current stateid may only be changed by an
+    //# operation that modifies the current filehandle or returns a stateid.
     pub(super) fn commit(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         //= rfc8881.txt#section-18.3.1
         //# struct COMMIT4args {

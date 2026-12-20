@@ -17,10 +17,21 @@ fn fixture(test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>) -> Resul
 }
 
 fn write(volume: &Volume, node: &Arc<Node>, stable: u32, data: &[u8]) -> Result<u32> {
+    write_at(volume, node, 0, stable, data)
+}
+
+fn write_at(
+    volume: &Volume,
+    node: &Arc<Node>,
+    offset: u64,
+    stable: u32,
+    data: &[u8],
+) -> Result<u32> {
     let mut files = volume.compound(ClientId(1));
     files.set(Handle::Real(node.clone()));
     let mut arg = Output::default();
-    arg.words(&[0; 6]);
+    arg.words(&[0; 4]);
+    arg.quad(offset);
     arg.word(stable);
     arg.opaque(data)?;
     let mut out = Output::default();
@@ -76,6 +87,17 @@ fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
         Ok(())
     }
 
+    fn close_current(files: &mut Files<'_>) -> Result<()> {
+        // CLOSE sequence zero followed by the special current stateid.
+        let mut args = Output::default();
+        args.words(&[0, 1, 0, 0, 0]);
+        let mut closed = Output::default();
+        closed.words(&[u32::MAX, 0, 0, 0]);
+        assert_eq!(call(files, 4, &args.0)?, closed.0);
+        assert_eq!(files.state, None);
+        Ok(())
+    }
+
     // COMMIT can flush the inode without mutable access to the compound's handles.
     type SharedCommit<'v> = fn(&Files<'v>, &mut Input<'_>, &mut Output, Budget) -> Result<()>;
     let _: SharedCommit<'_> = Files::commit;
@@ -94,6 +116,19 @@ fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
             assert!(call(&mut files, 32, &[])?.is_empty()); // SAVEFH
             let second = select_open(&mut files, current)?;
             assert_ne!(first, second);
+            // TEST_STATEID checks both original OPEN grants independently of
+            // the compound's current and saved stateid registers.
+            let grants = |files: &mut Files<'_>, saved_status, current_status| -> Result<()> {
+                let mut ids = Output::default();
+                ids.word(2);
+                first.encode(&mut ids);
+                second.encode(&mut ids);
+                let mut expected = Output::default();
+                expected.words(&[2, saved_status, current_status]);
+                assert_eq!(call(files, 55, &ids.0)?, expected.0);
+                Ok(())
+            };
+            grants(&mut files, 0, 0)?;
             check(&mut files, current, second)?;
             assert_eq!(!lock(&current.pending)?.is_empty(), dirty);
             assert_eq!(call(&mut files, 5, &[0; 12])?, volume.verifier);
@@ -101,11 +136,23 @@ fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
             assert!(lock(&current.pending)?.is_empty());
             assert!(!lock(&saved.pending)?.is_empty());
 
+            close_current(&mut files)?;
+            grants(&mut files, 0, BAD_STATE.0)?;
             assert!(call(&mut files, 31, &[])?.is_empty()); // RESTOREFH
             check(&mut files, &saved, first)?;
+            let mut read = Output::default();
+            first.encode(&mut read);
+            read.words(&[0, 0, 5]);
+            let mut data = Output::default();
+            data.word(1); // EOF
+            data.opaque(b"saved")?;
+            assert_eq!(call(&mut files, 25, &read.0)?, data.0);
+            assert!(!lock(&saved.pending)?.is_empty());
             assert_eq!(call(&mut files, 5, &[0; 12])?, volume.verifier);
             check(&mut files, &saved, first)?;
             assert!(lock(&saved.pending)?.is_empty());
+            close_current(&mut files)?;
+            grants(&mut files, BAD_STATE.0, BAD_STATE.0)?;
             Ok(())
         })?;
     }
@@ -485,6 +532,50 @@ fn next_unstable_write_keeps_its_own_witness_during_commit() -> Result<()> {
         assert_eq!(std::fs::read(path)?, b"nextdata");
         Ok(())
     })
+}
+
+#[test]
+fn commit_keeps_disjoint_extensions_pending_across_an_older_flush() -> Result<()> {
+    for (offset, count) in [(0, 0), (0, 3), (4097, 0), (4097, 4099)] {
+        fixture(|volume, node, path| {
+            let export = &volume.writeback;
+            assert_eq!(write(volume, node, 0, b"old data")?, 0);
+            let leader = node.begin_commit(export, node.commit_target()?)?;
+            assert!(node.pending.try_lock().is_ok());
+            let follower = node.commit_target()?;
+            assert_eq!(follower, Target::InFlight);
+
+            // The first batch has detached. A follower that observed it before
+            // the file grew must leave the later UNSTABLE writes pending.
+            assert_eq!(write(volume, node, 0, b"new")?, 0);
+            assert_eq!(write_at(volume, node, 4097, 0, b"middle")?, 0);
+            assert_eq!(write_at(volume, node, 8193, 0, b"tail")?, 0);
+            assert_eq!(node.commit_target()?, Target::Waiting(1));
+            node.finish_commit(export, leader)?;
+            node.flush_commit(export, follower)?;
+            assert_eq!(node.commit_target()?, Target::Waiting(1));
+
+            // GlideNFS uses one whole-file sync even for a smaller range.
+            let mut files = volume.compound(ClientId(2));
+            files.set(Handle::Real(node.clone()));
+            let mut args = Output::default();
+            args.quad(offset);
+            args.word(count);
+            let mut out = Output::default();
+            files.operation(5, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+            assert_eq!(out.0, volume.verifier);
+            assert_eq!(node.commit_target()?, Target::Empty);
+            assert_eq!(lock(&node.pending)?.taken, 2);
+            let mut expected = b"new data".to_vec();
+            expected.resize(4097, 0);
+            expected.extend_from_slice(b"middle");
+            expected.resize(8193, 0);
+            expected.extend_from_slice(b"tail");
+            assert_eq!(std::fs::read(path)?, expected);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
