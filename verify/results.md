@@ -6,6 +6,51 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT recording at c5fa7ff
+
+**Pilot open.** The [combined profile](#commit-recording-at-5a299eb)
+on Linux 6.12.74+deb13+1-amd64 produced private run `evidence-42qr3yig`,
+storage trial `b5308fcf37d252a4`. Reuse the setup and recording
+commands there with revision `c5fa7ff`.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `acb34b24cd3b5587f7915028134c8f8f7b84262c375bf556f8ca8487af867ed2` |
+| Server | `8e5d55755c7282d3ae90a3f5386ed35ffd07bcaaa314892a055d9a87e43daba8` |
+| Verifier | `31293189f8dbef8bd1252be723c72a6aaf4cfe51b0ab759fb1683d1cf3616c36` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `1e59e336ab8728574a5c1fcea668630a4743f27262c274ea8f89d8de820fcced` |
+
+The second offline audit reproduced the worklist byte for byte.
+The first build-specific verdict covers [argument framing](methodology.md#commit-input-boundaries).
+Of 39 behaviors, 38 have observations and one has a verified verdict.
+Eleven of 19 errors reached COMMIT directly. Two more stopped at SEQUENCE.
+
+Recheck the original before each control. On private copies, changing one
+source byte or supplying the 5a299eb server failed `evidence.current`.
+Removing the named `commit::after_args` proof from the report failed
+`proofs`. Marking the caller skipped in tests.xml failed `recheck_tests`.
+Deleting args.json and separately truncating the candidate client.wire
+by one byte each failed `recheck` for args. No original was changed.
+
+The recorder counted 305 passes, 21 ignored and two failed comparisons.
+Verus verified 34 functions with zero errors. Stateright passed replay,
+two restarts and 174 terminal COMMIT histories. Both servers passed
+114 of 266 upstream cases selected for this run and both mounted client
+profiles. Both Linux client recovery scenarios restored both blocks.
+The [tagged SEQUENCE](#commit-serial-after-a-size-error) and
+[delayed writeback](#returning-to-service-after-ext4-writeback-loss)
+Linux failures reproduced. GlideNFS accepted corrected serial 2 and
+returned IO after writeback loss.
+
+All twelve persistent trials passed including both second interruptions.
+Both blocked trials had one outstanding guest block I/O at each of the
+two held snapshots and zero at the final sync snapshot. Both completed
+on the third poll after two DELAY replies. Resume to validation took
+20.924 ms for GlideNFS and 21.138 ms for Linux, under the unchanged
+three-second limit. These counters describe the entire guest disk.
+The earlier timeout remains unexplained.
+
 ## COMMIT argument proof control
 
 Verus verified 34 functions with zero errors, including the production

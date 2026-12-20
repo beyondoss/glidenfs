@@ -9,17 +9,13 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Run the [combined profile](duvet/README.md#recording-a-build)
-with all storage trials and re-read the worklist. Check the new
-[argument decision](methodology.md#commit-input-boundaries) against
-the server and verifier digests. Require failure on a missing named
-proof, skipped caller, broken capture or mismatched build. The
-[5a299eb recording](results.md#commit-recording-at-5a299eb)
-attached all twelve storage trials, including a second interruption on
-both prefix trials. The worklist shows observations for 38 of 39 server
-behaviors and 13 of 19 error conditions. Eleven statuses occurred at
-COMMIT. Two occurred only at SEQUENCE. Keep both Linux comparison
-failures and the earlier blocked-sync timeout open.
+**Resume here.** The [c5fa7ff recording](results.md#commit-recording-at-c5fa7ff)
+verified argument framing and rejected six evidence controls. Next,
+check the success payload and current filehandle in one build. Require
+the exact verifier bytes and prefix, the same current and saved handles
+through dispatch, and fresh paired decodes. Check lease renewal on the
+tagged SEQUENCE error, corrected request and retries. Keep both Linux
+comparison failures and the earlier blocked-sync timeout open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
@@ -33,9 +29,8 @@ the only production attachment path. The restart trial cannot establish
 an in-place verifier change. Next, check for losses that never publish a
 fence, especially during concurrent WRITE and COMMIT. Treat the absence
 of an in-place recovery path separately from the obligation to detect
-loss. For the blocked-sync timeout, compare the new guest `COMMIT_IO` markers
-at held and final snapshots against per-inode sync events. Preserve the
-original three-second deadline.
+loss. If the blocked-sync timeout recurs, compare guest `COMMIT_IO`
+markers against per-inode sync events. Preserve the three-second deadline.
 The [saved-handle trial](results.md#saved-handle-after-last-link-removal)
 reached STALE only at a fresh PUTFH. Keep STALE at COMMIT open.
 
