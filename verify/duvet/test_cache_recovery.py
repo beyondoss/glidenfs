@@ -1,12 +1,14 @@
 """Storage evidence must distinguish the expected prior IO error from other failures."""
 from pathlib import Path
 import tempfile
+from hashlib import sha256
 import unittest
 from unittest.mock import patch
 
 import cache_recovery
 import commit_cache_writeback
 import evidence
+from reclaim_disk import ITEM, SIZE
 
 
 class Recovery(unittest.TestCase):
@@ -76,3 +78,67 @@ class Recovery(unittest.TestCase):
                 with patch("evidence.recheck", return_value=dict(server=server, glidefs=glide)), \
                         self.assertRaisesRegex(ValueError, "build"):
                     evidence.cache_summary(root, root, data, "b")
+
+
+class Capture(unittest.TestCase):
+    """Bad or absent capture files fail with a named check, never a crash."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.build, self.dir, self.target = root / "build", root / "dir", root / "target"
+        for path in (self.build, self.dir, self.target):
+            path.mkdir()
+        (self.build / "server").write_bytes(b"server")
+        self.store = self.target / "persistent.abcd1234"
+        (self.store / "first").mkdir(parents=True)
+        observed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
+        rows = []
+        for peer in ("candidate", "linux"):
+            rows += [f"store={self.store} owner=1", observed, "offset=0 start=0", "outcomes=[]",
+                     "recovered=true changed_bytes=0 retained=false", f"{peer} Ok(())"]
+        header = f"candidate={sha256(b'server').hexdigest()} storage={'0' * 64}"
+        self.manifest = self.dir / "manifest"
+        self.manifest.write_text("\n".join([header, *rows]) + "\n")
+        (self.dir / "candidate/vm").mkdir(parents=True)
+
+    def run_check(self):
+        return commit_cache_writeback.check(self.build, self.dir, self.target, "k")
+
+    def test_missing_manifest_and_server(self):
+        self.manifest.unlink()
+        with self.assertRaisesRegex(ValueError, "^cache evidence missing: manifest$"):
+            self.run_check()
+        self.manifest.write_text("x\n")
+        (self.build / "server").unlink()
+        with self.assertRaisesRegex(ValueError, "^cache evidence missing: server$"):
+            self.run_check()
+
+    def test_missing_and_truncated_wire(self):
+        with self.assertRaisesRegex(ValueError, "^cache evidence missing: candidate/client.wire$"):
+            self.run_check()
+        wire = self.dir / "candidate/client.wire"
+        for raw in (b"\0\0", b"\0\0\0\x10abc"):
+            wire.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaisesRegex(
+                    ValueError, "^cache capture truncated: candidate/client.wire$"):
+                self.run_check()
+
+    def test_missing_guest_and_nbd_files(self):
+        (self.dir / "candidate/client.wire").write_bytes(b"")
+        vm, store = self.dir / "candidate/vm", self.store / "first"
+        stages = [(vm / "stdout", "candidate/vm/stdout"), (vm / "stderr", "candidate/vm/stderr"),
+                  (store / "serial.log", "first/serial.log"), (store / "glide.log", "first/glide.log"),
+                  (self.dir / "candidate/nbd.before-cut", "candidate/nbd.before-cut")]
+        patches = (patch("commit_cache_writeback.wire", return_value=dict(outcomes=[], writeverf="")),
+                   patch("commit_cache_writeback.controls", return_value=[]),
+                   patch("commit_cache_writeback.cache_nfs.check", return_value=dict(offset=0)),
+                   patch("commit_cache_writeback.cache_guest.check"))
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        for path, name in stages:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"^cache evidence missing: {name}$"):
+                self.run_check()
+            path.write_text("")

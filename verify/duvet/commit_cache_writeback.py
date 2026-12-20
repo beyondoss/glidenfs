@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -70,15 +71,36 @@ def phases(output, store, glide, image):
         line)] == markers and not set(lines[:start]).intersection(markers), "cache storage phases")
 
 
+def load(path, name=None):
+    """Read an evidence file; a missing one is a named failure, not FileNotFoundError."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise ValueError(f"cache evidence missing: {name or path.name}") from None
+
+
+def frames(raw, name):
+    """The RPC call and reply pairs of a capture; a cut-off frame is a named failure."""
+    try:
+        return list(pairs(raw))
+    except struct.error:
+        pass
+    except ValueError as exc:
+        if str(exc) != "invalid frame length":
+            raise
+    raise ValueError(f"cache capture truncated: {name}")
+
+
 def check(build, directory, target, kernel):
     sys.path.insert(0, str(build))
-    server = sha256((build / "server").read_bytes()).hexdigest()
-    lines = (directory / "manifest").read_text().splitlines()
+    server = sha256(load(build / "server", "server")).hexdigest()
+    manifest = load(directory / "manifest", "manifest")
+    lines = manifest.decode().splitlines()
     header = re.fullmatch(rf"candidate={server} storage=([0-9a-f]{{64}})", lines[0])
     require(len(lines) == 13 and header, "cache build")
     glide = header[1]
     trials = {}
-    captures = {"manifest": sha256((directory / "manifest").read_bytes()).hexdigest()}
+    captures = {"manifest": sha256(manifest).hexdigest()}
     for index, peer in enumerate(("candidate", "linux")):
         row = lines[1+6*index:7+6*index]
         origin = re.fullmatch(r"store=(.+) owner=(\d+)", row[0])
@@ -91,28 +113,28 @@ def check(build, directory, target, kernel):
                 and re.fullmatch(r"persistent\.\w{8}", store.name), "cache store")
         base = directory / peer
         candidate = peer == "candidate"
-        raw = (base / "client.wire").read_bytes()
-        stream = list(pairs(raw))
+        stream = frames(load(base / "client.wire", f"{peer}/client.wire"), f"{peer}/client.wire")
         rpc = wire(stream, candidate, nonce)
         rpc["controls"] = list(controls(stream, candidate, nonce, rpc["writeverf"]))
         require(row[3] == "outcomes=[" + ", ".join(rpc["outcomes"]) + "]", "cache RPC manifest")
-        guest = cache_nfs.check((base / "vm/stdout").read_text(), (base / "vm/stderr").read_text(),
+        guest = cache_nfs.check(load(base / "vm/stdout", f"{peer}/vm/stdout").decode(),
+                                load(base / "vm/stderr", f"{peer}/vm/stderr").decode(),
                                 kernel, server if candidate else None)
         offset = guest["offset"]
         require(int(extent[1]) == offset, "cache extent mismatch")
-        cache = cache_guest.check((store / "first/serial.log").read_text(),
-                                  (store / "first/glide.log").read_text(), offset)
-        trace = (base / "nbd.before-cut").read_bytes()
-        require((base / "vm/nbd.trace").read_bytes().startswith(trace), "cache NBD prefix")
+        cache = cache_guest.check(load(store / "first/serial.log", "first/serial.log").decode(),
+                                  load(store / "first/glide.log", "first/glide.log").decode(), offset)
+        trace = load(base / "nbd.before-cut", f"{peer}/nbd.before-cut")
+        require(load(base / "vm/nbd.trace", f"{peer}/vm/nbd.trace").startswith(trace), "cache NBD prefix")
         nbd = nbd_fault.check(trace.decode("ascii"), offset, int(extent[2]), exact=True, linux=not candidate)
         require(nbd["seed_requests"] > 0, "cache seed missing")
         disk = cache_recovery.disk(store, guest["inode"], guest["item_inode"])
-        phases((base / "stdout").read_text(), store, glide, disk["hashes"]["replay/read.img"])
+        phases(load(base / "stdout", f"{peer}/stdout").decode(), store, glide, disk["hashes"]["replay/read.img"])
         for root, names in ((base, ("client.wire", "stdout", "vm/stdout", "vm/stderr", "nbd.before-cut",
                                     "vm/nbd.trace")),
                             (store, ("first/glide.log", "first/serial.log", "journal.log", "fsck.log"))):
             for name in names:
-                captures[f"{peer}/{name}"] = sha256((root / name).read_bytes()).hexdigest()
+                captures[f"{peer}/{name}"] = sha256(load(root / name, f"{peer}/{name}")).hexdigest()
         trials[peer] = dict(owner=nonce, store=store.name, rpc=rpc,
                             guest=guest, cache=cache, nbd=nbd, disk=disk)
     a, b = trials.values()
