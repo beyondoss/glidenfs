@@ -15,6 +15,7 @@ mod independent_b;
 mod principals;
 mod remainder;
 mod session_rows;
+mod storage;
 
 impl Budget {
     pub(crate) fn for_test(room: usize, following: u32, overflow: u32) -> Self {

@@ -401,7 +401,7 @@ impl Files<'_> {
         };
         // Leave unknown children unpinned until their entry fits.
         let entry = durable::fault::hit(durable::fault::Point::ReaddirEntry)
-            .map_err(Status::from)
+            .map_err(|e| Volume::not_across_mounts(Status::from(e)))
             .and_then(|()| Volume::child_descriptor(dir, name))
             .and_then(|file| {
                 let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
@@ -411,6 +411,9 @@ impl Files<'_> {
             Ok((file, snapshot)) => Ok(self
                 .encode_metadata(snapshot, false, None, attrs, out)?
                 .map(|range| (file, range))),
+            // The entry was removed after the directory was listed: it is
+            // no longer in the directory, so the caller leaves it out.
+            Err(NOENT) => Err(NOENT),
             // RFC 8881 §18.23.3: a per-entry failure is reported in
             // rdattr_error when the client asked for it; otherwise the
             // whole READDIR fails.
@@ -491,7 +494,16 @@ impl Files<'_> {
             out.word(1);
             out.quad(index);
             out.opaque(name)?;
-            let issue = self.entry_attrs(dir, name, attrs, out)?;
+            let issue = match self.entry_attrs(dir, name, attrs, out) {
+                Ok(issue) => issue,
+                // RFC 8881 §18.23.3: the reply lists the directory's entries;
+                // one removed since the listing is not an entry of it.
+                Err(NOENT) => {
+                    out.0.truncate(offset);
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            };
             let size = out.0.len() + 8 - start;
             if size > max || size > channel {
                 out.0.truncate(offset);

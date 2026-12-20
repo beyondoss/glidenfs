@@ -469,10 +469,13 @@ impl Files<'_> {
                 };
                 fs::unlinkat(&dir.file, name, flags)
             })?;
-            durable::fault::hit(durable::fault::Point::Unlinked)?;
-            lock(&self.volume.handles)?
-                .catalog
-                .unlink(&child, &dir, name)
+            after_effect("REMOVE", || {
+                durable::fault::hit(durable::fault::Point::Unlinked)?;
+                lock(&self.volume.handles)?
+                    .catalog
+                    .unlink(&child, &dir, name)
+            });
+            Ok(())
         })?;
         drop(barrier);
         self.volume.retire(&child)?;
@@ -542,15 +545,20 @@ impl Files<'_> {
                     Some(victim) => victim.remove_link(|_| rename())?,
                     None => rename()?,
                 }
-                durable::fault::hit(durable::fault::Point::Renamed)?;
-                let mut handles = lock(&self.volume.handles)?;
-                if let Some(victim) = &replaced {
-                    handles.catalog.unlink(victim, &dest, new)?;
-                }
-                handles.catalog.unlink(&moved, &source, old)?;
-                handles
-                    .catalog
-                    .remember(&moved.id, moved.key.1, cache::Route::new(&dest.id, new))
+                after_effect("RENAME", || {
+                    durable::fault::hit(durable::fault::Point::Renamed)?;
+                    let mut handles = lock(&self.volume.handles)?;
+                    if let Some(victim) = &replaced {
+                        handles.catalog.unlink(victim, &dest, new)?;
+                    }
+                    handles.catalog.unlink(&moved, &source, old)?;
+                    handles.catalog.remember(
+                        &moved.id,
+                        moved.key.1,
+                        cache::Route::new(&dest.id, new),
+                    )
+                });
+                Ok(())
             })?;
             drop(barrier);
             if let Some(node) = replaced {
@@ -595,8 +603,11 @@ impl Files<'_> {
                         }
                     },
                 )?;
-                durable::fault::hit(durable::fault::Point::Linked)?;
-                self.volume.remember(&file, &dir, name)
+                after_effect("LINK", || {
+                    durable::fault::hit(durable::fault::Point::Linked)?;
+                    self.volume.remember(&file, &dir, name)
+                });
+                Ok(())
             })
         })?;
         self.volume.writeback.sync(&parent)?;

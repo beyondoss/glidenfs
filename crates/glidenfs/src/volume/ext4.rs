@@ -26,15 +26,22 @@ const KEY_FILE: &str = ".glidenfs-key";
 const EPOCH_FILE: &str = ".glidenfs-epoch";
 const EPOCH_NEW: &[u8; 8] = b"GNFSNEW1";
 
-pub(super) struct Ext4 {
+/// Size of the tmpfs that holds the image of [`Ext4::on_small_backing`]: room
+/// for mkfs (its journal and tables) and a few MiB of data, and no more.
+const BACKING_BYTES: u64 = 24 << 20;
+
+pub(crate) struct Ext4 {
     /// Holds the image and the mount point; removed on drop.
     dir: PathBuf,
     mount: PathBuf,
+    /// A tmpfs of [`BACKING_BYTES`] holding the image, for a fixture whose
+    /// backing store can run out of space.
+    backing: Option<PathBuf>,
 }
 
 /// Run `program args`, as root through `sudo -n` when this process is not
 /// root. A failure carries the command and its output.
-fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
+pub(super) fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
     let root = rustix::process::geteuid().is_root();
     let mut command = if root {
         Command::new(program)
@@ -57,19 +64,77 @@ fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
 
 impl Ext4 {
     /// A fresh ext4 mount holding `export/`, the key and the epoch file.
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
+        Self::build(false)
+    }
+
+    /// As [`Self::new`], with the image on a tmpfs of [`BACKING_BYTES`]. Once
+    /// [`Self::exhaust_backing`] has filled that tmpfs, the kernel cannot
+    /// write a page of the image, so writeback of the ext4 on it fails with a
+    /// real EIO (the loop device reports the failed write; ext4 aborts its
+    /// journal). No device-mapper or fault injection is needed.
+    pub(crate) fn on_small_backing() -> io::Result<Self> {
+        Self::build(true)
+    }
+
+    fn build(small_backing: bool) -> io::Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("glidenfs-ext4-{:x}", u64::from_be_bytes(random()?)));
         let mount = dir.join("mount");
         std::fs::create_dir_all(&mount)?;
-        let this = Self { dir, mount };
+        let backing = small_backing.then(|| dir.join("backing"));
+        let this = Self {
+            dir,
+            mount,
+            backing,
+        };
         this.format_and_mount()
             .map_err(|e| io::Error::other(format!("persistent-mode fixture: {e}")))?;
         Ok(this)
     }
 
+    /// Write into the backing tmpfs until it is full (ENOSPC), so no page of
+    /// the image can be allocated afterwards.
+    pub(crate) fn exhaust_backing(&self) -> io::Result<()> {
+        let backing = self.backing.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut filler = std::fs::File::create(backing.join("filler"))?;
+        let block = [0xa5u8; 1 << 16];
+        loop {
+            match io::Write::write_all(&mut filler, &block) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NOSPC.raw_os_error()) => {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn format_and_mount(&self) -> io::Result<()> {
-        let image = self.dir.join("image");
+        let image = match &self.backing {
+            Some(backing) => {
+                std::fs::create_dir(backing)?;
+                privileged(
+                    "mount",
+                    &[
+                        "-t".as_ref(),
+                        "tmpfs".as_ref(),
+                        "-o".as_ref(),
+                        format!("size={BACKING_BYTES}").as_ref(),
+                        "tmpfs".as_ref(),
+                        backing.as_os_str(),
+                    ],
+                )?;
+                let owner = format!(
+                    "{}:{}",
+                    rustix::process::geteuid().as_raw(),
+                    rustix::process::getegid().as_raw()
+                );
+                privileged("chown", &[owner.as_ref(), backing.as_os_str()])?;
+                backing.join("image")
+            }
+            None => self.dir.join("image"),
+        };
         std::fs::File::create(&image)?.set_len(IMAGE_BYTES)?;
         privileged(
             "mkfs.ext4",
@@ -105,13 +170,13 @@ impl Ext4 {
     }
 
     /// The export directory; its parent holds the key and the epoch file.
-    pub(super) fn export(&self) -> PathBuf {
+    pub(crate) fn export(&self) -> PathBuf {
         self.mount.join("export")
     }
 
     /// One attachment of the export in persistent mode. Drop the volume and
     /// call again to restart the server on the same storage.
-    pub(super) fn attach(&self) -> io::Result<Volume> {
+    pub(crate) fn attach(&self) -> io::Result<Volume> {
         Volume::build(&self.export(), 1, true)
     }
 }
@@ -120,9 +185,13 @@ impl Drop for Ext4 {
     fn drop(&mut self) {
         // Detach the mount before deleting the image under it. A failure leaves
         // a stale mount in a temp dir, so say so rather than hide it.
-        if let Err(e) = privileged("umount", &[self.mount.as_os_str()]) {
-            eprintln!("persistent-mode fixture: {e}");
-            return;
+        let mut mounts = vec![self.mount.as_os_str()];
+        mounts.extend(self.backing.iter().map(|b| b.as_os_str()));
+        for mount in mounts {
+            if let Err(e) = privileged("umount", &[mount]) {
+                eprintln!("persistent-mode fixture: {e}");
+                return;
+            }
         }
         if let Err(e) = std::fs::remove_dir_all(&self.dir) {
             eprintln!("persistent-mode fixture: {e}");

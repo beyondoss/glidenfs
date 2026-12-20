@@ -2,7 +2,7 @@
 //! paths, process working-directory changes or path concatenation during lookup.
 use crate::status::{
     ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, ISDIR, NAMETOOLONG, NO_FH, NOENT, NOTDIR,
-    NOTSUPP, ROFS, STALE, SYMLINK, WRONG_TYPE,
+    NOTSUPP, ROFS, STALE, SYMLINK, WRONG_TYPE, XDEV,
 };
 use crate::{
     nfs::{Budget, Op},
@@ -37,7 +37,7 @@ mod data;
 mod durable;
 mod epoch;
 #[cfg(test)]
-mod ext4;
+pub(crate) mod ext4;
 mod grace;
 mod snapshot;
 use creation::Creation;
@@ -203,6 +203,21 @@ fn mutate_namespace<const N: usize>(
         *guard = guard.wrapping_add(1);
     }
     Ok(())
+}
+
+// The steps after a namespace change took effect: fault seam and catalog
+// updates. The change is on the file system and cannot be taken back, so an
+// error reply would tell the client it did not happen, and a retry would act
+// on a changed namespace (fail loud: it happened exactly once, or it failed
+// and was cleaned up). The catalog is a cache of routes for cold handles; a
+// route it failed to record only makes that handle STALE. The failure is
+// reported, never returned.
+fn after_effect(op: &str, steps: impl FnOnce() -> Result<()>) {
+    if let Err(status) = steps() {
+        crate::server::report(format_args!(
+            "{op} took effect; the handle catalog was not updated: {status:?}"
+        ));
+    }
 }
 
 // Unpinned READDIR entries and newly pinned handles start with the same
@@ -528,6 +543,12 @@ impl Volume {
             cache::Source::Child(parent, name),
         )
     }
+    // The export never crosses a mount point (RESOLVE_NO_XDEV). XDEV is not in
+    // the LOOKUP, REMOVE or READDIR error lists (RFC 8881 §15.2), so the
+    // refusal is reported as ACCESS, a listed status for all three.
+    fn not_across_mounts(status: Status) -> Status {
+        if status == XDEV { ACCESS } else { status }
+    }
     fn child_descriptor(parent: &Node, name: &[u8]) -> Result<File> {
         let fd = fs::openat2(
             &parent.file,
@@ -536,16 +557,7 @@ impl Volume {
             Mode::empty(),
             RESOLVE,
         )
-        // The export never crosses a mount point (RESOLVE_NO_XDEV). XDEV is
-        // not in the LOOKUP, REMOVE or READDIR error lists (RFC 8881 §15.2), so
-        // the refusal is reported as ACCESS, a listed status for all three.
-        .map_err(|e| {
-            if e == rustix::io::Errno::XDEV {
-                ACCESS
-            } else {
-                Status::from(e)
-            }
-        })?;
+        .map_err(|e| Self::not_across_mounts(Status::from(e)))?;
         Ok(fd.into())
     }
     fn retire(&self, node: &Arc<Node>) -> Result<()> {
