@@ -83,18 +83,30 @@ impl Fixture {
         arg.opaque(&random::<8>()?)?;
         arg.words(&[0, 0, 0]);
         let mut reply = Output::default();
-        let sessions = &self.export.sessions;
-        sessions.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-        let client = Input(&reply.0).quad()?;
-        arg.0.clear();
-        arg.quad(client);
-        arg.words(&[1, 0]);
+        self.export
+            .sessions
+            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+        let client = crate::session::ClientId(Input(&reply.0).quad()?);
+        Ok((self.create_session(client, 1, cached)?, client))
+    }
+
+    // CREATE_SESSION for `client` with CREATE_SESSION sequence `sequence`:
+    // 1 confirms a fresh client, 2 adds a second session to it.
+    fn create_session(
+        &self,
+        client: crate::session::ClientId,
+        sequence: u32,
+        cached: u32,
+    ) -> Result<[u8; 16]> {
+        let mut arg = Output::default();
+        arg.quad(client.0);
+        arg.words(&[sequence, 0]);
         for _ in 0..2 {
             arg.words(&[0, 8192, 256, cached, 16, 1, 0]);
         }
         arg.words(&[0, 0]);
-        reply.0.clear();
-        sessions.create(
+        let mut reply = Output::default();
+        self.export.sessions.create(
             &mut Input(&arg.0),
             &mut reply,
             &self.export.volume,
@@ -108,7 +120,7 @@ impl Fixture {
         assert_eq!(grant.word()?, 256); // ca_maxresponsesize
         assert_eq!(grant.word()?, cached); // ca_maxresponsesize_cached
         assert_eq!(grant.word()?, 16); // ca_maxoperations
-        Ok((session, crate::session::ClientId(client)))
+        Ok(session)
     }
 
     // Empty tag, SEQUENCE, PUTROOTFH and LOOKUP v000 consume exactly
@@ -1348,5 +1360,57 @@ fn a_reclaim_after_reclaim_complete_is_no_grace() -> Result<()> {
     f.run(&done, 0, 2)?;
     let after = open_in(&f, session, 3, PREVIOUS, b"")?;
     assert_eq!(f.run(&after, 10033, 4)?, be(&[24, 0, 15, 0, 18, 10033]));
+    Ok(())
+}
+
+const LOOKUP_ITEM: &[u32] = &[15, 4, 0x6974_656d];
+const LOOKUP_V000: &[u32] = &[15, 4, 0x7630_3030];
+const BAD_STATEID: u32 = 10025;
+
+// CLOSE of `stateid` (seqid word ignored, 18.2.3) on /v000/item.
+fn close_item(f: &Fixture, session: [u8; 16], serial: u32, stateid: &[u32; 4]) -> Result<Output> {
+    let mut close = vec![4, 0];
+    close.extend_from_slice(stateid);
+    f.steps(
+        session,
+        serial,
+        &[PUTROOTFH, LOOKUP_V000, LOOKUP_ITEM, &close],
+    )
+}
+
+// RFC 8881 2.10.2.2 ("successive operations from one state owner MAY go over
+// different sessions") and 18.46.4 ("the server MUST maintain a mapping of
+// session ID to client ID to validate stateid-taking operations"): a stateid
+// belongs to the client of the session it arrived on, not to the session.
+#[test]
+fn a_stateid_belongs_to_the_client_of_the_session_it_arrives_on() -> Result<()> {
+    let f = Fixture::new()?;
+    let (opener, client) = f.fresh_session(256)?;
+    let sibling = f.create_session(client, 2, 256)?;
+    let (stranger, other) = f.fresh_session(256)?;
+    f.export.volume.complete(client)?;
+    f.export.volume.complete(other)?;
+    let open = open_in(&f, opener, 1, CREATE_NULL, b"item")?;
+    let reply = f.run(&open, 0, 4)?;
+    // PUTROOTFH, LOOKUP, then OPEN: status, then the stateid (seqid, other).
+    let mut x = Input(&reply);
+    x.take(24)?;
+    let stateid = [x.word()?, x.word()?, x.word()?, x.word()?];
+    // Another client's session cannot close it, and the open survives.
+    let stolen = close_item(&f, stranger, 1, &stateid)?;
+    assert_eq!(
+        f.run(&stolen, BAD_STATEID, 5)?,
+        be(&[24, 0, 15, 0, 15, 0, 4, BAD_STATEID])
+    );
+    // A second session of the same client can.
+    let closed = close_item(&f, sibling, 1, &stateid)?;
+    let reply = f.run(&closed, 0, 5)?;
+    assert!(reply.starts_with(&be(&[24, 0, 15, 0, 15, 0, 4, 0])));
+    // The stateid is gone for every session of the client afterwards.
+    let again = close_item(&f, opener, 2, &stateid)?;
+    assert_eq!(
+        f.run(&again, BAD_STATEID, 5)?,
+        be(&[24, 0, 15, 0, 15, 0, 4, BAD_STATEID])
+    );
     Ok(())
 }

@@ -226,11 +226,12 @@ fn undersized_callback_offer_is_replayed_until_the_next_create_sequence() -> Res
     let volume = Volume::new(std::path::Path::new("."))?;
     let (client, ..) = exchange(&s, 1, 0)?;
     let original = create(&s, &volume, client, 1, 1)?;
-    let offer = |seq, request, response, ops| -> Result<SessionId> {
+    // Channel offers are (max request, max response, max operations).
+    let offer_both = |seq, fore: [u32; 3], back: [u32; 3]| -> Result<SessionId> {
         let mut arg = Output::default();
         arg.quad(client.0);
-        arg.words(&[seq, 0, 0, 8192, 8192, 8192, 128, 8, 0]);
-        arg.words(&[0, request, response, 0, ops, 1, 0, 123, 0]);
+        arg.words(&[seq, 0, 0, fore[0], fore[1], fore[1], fore[2], 8, 0]);
+        arg.words(&[0, back[0], back[1], 0, back[2], 1, 0, 123, 0]);
         let mut reply = Output::default();
         s.create(
             &mut Input(&arg.0),
@@ -241,17 +242,28 @@ fn undersized_callback_offer_is_replayed_until_the_next_create_sequence() -> Res
         )?;
         Input(&reply.0).fixed()
     };
+    let offer =
+        |seq, request, response, ops| offer_both(seq, [8192, 8192, 128], [request, response, ops]);
+    let fore_offer =
+        |seq, request, response, ops| offer_both(seq, [request, response, ops], [96, 76, 1]);
     let too_small = Err(TOOSMALL);
     assert_eq!(offer(2, 10, 8192, 128), too_small);
     assert_eq!(offer(2, 8192, 8192, 128), too_small);
     assert_eq!(offer(3, 95, 76, 1), too_small);
     assert_eq!(offer(4, 96, 75, 1), too_small);
     assert_eq!(offer(5, 96, 76, 0), too_small);
+    // §18.36.3 on the fore channel: a SEQUENCE-only reply is 24 (RPC) + 12
+    // (COMPOUND) + 44 (SEQUENCE) = 80 bytes and its call is at least 88, so
+    // smaller limits can never carry a request or response; 0 operations
+    // cannot carry the SEQUENCE itself.
+    assert_eq!(fore_offer(6, 10, 8192, 128), too_small);
+    assert_eq!(fore_offer(7, 8192, 79, 128), too_small);
+    assert_eq!(fore_offer(8, 8192, 8192, 0), too_small);
     assert_eq!(lock(&s.table)?.sessions.len(), 1);
     assert!(lock(&s.table)?.sessions.contains_key(&original));
-    let second = offer(6, 96, 76, 1)?;
+    let second = offer(9, 96, 76, 1)?;
     assert_ne!(second, original);
-    assert_eq!(offer(6, 10, 8192, 128)?, second);
+    assert_eq!(offer(9, 10, 8192, 128)?, second);
     assert_eq!(lock(&s.table)?.sessions.len(), 2);
     Ok(())
 }
