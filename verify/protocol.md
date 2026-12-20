@@ -9,13 +9,13 @@ The [COMMIT audit](results.md#commit-channel-boundaries) has 1,227 extracted
 rows, 1,187 without both links and 40 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Repeat the combined recording with the
-[corrected resend reader](results.md#incomplete-commit-recording-at-1a6db70).
-The [72b6c4b recording](results.md#partial-commit-recording-at-72b6c4b)
-verified 30 of 39 server behaviors. All 18 storage trials and both
-reclaim trials passed. Offline readback reproduced the same worklist.
-The [error columns and session grants](methodology.md#dead-sessions)
-are now separate for each peer.
+**Resume here.** The [773abf7 recording](results.md#partial-commit-recording-at-773abf7)
+verified 32 of 39 server behaviors and reproduced an identical worklist
+offline. Next, finish the cache writeback trial
+from branch `handoff/commit-cache-writeback`, then close the seven open
+behaviors listed there. Three are SEQUENCE slot rules shared with the
+sessions audit. The [error columns and session grants](methodology.md#dead-sessions)
+are separate for each peer.
 
 The [two-client writeback trial](results.md#concurrent-writeback-on-two-clients)
 observed IO during a pending sync on both servers. Linux still returned

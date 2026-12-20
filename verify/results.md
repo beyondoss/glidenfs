@@ -6,6 +6,56 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at 773abf7
+
+Run `evidence-fogzvcgs` repeated the combined profile with the
+[corrected resend reader](#incomplete-commit-recording-at-1a6db70).
+It ended as expected with "partial recording saved": the paired tagged
+SEQUENCE comparison stays paused after the
+[reference guest fault](#partial-recording-at-983dfe1). Offline readback
+reproduced an identical worklist. Of 361 selected tests, 337 passed, 21
+were ignored, 2 were blocked by the paused comparison and 1 failed. The
+failure is the known Linux discrepancy: `linux_delayed_writeback`
+returned success with the original verifier on four COMMITs and their
+retries after observed writeback loss, in both CLOSE variants. GlideNFS
+returned IO on the same calls. Verus verified 47 functions with zero errors.
+
+Both real Linux client resend cases passed the reader that rejected the
+earlier run. Both peers withheld the original calls. Each boot had one
+extra bind, and the replacement returned BADSESSION.
+
+| Count | Result |
+| --- | --- |
+| Server behaviors observed | 38/39 |
+| Server behaviors verified | 32/39 (30 at 72b6c4b) |
+| Direct COMMIT errors, each peer | 11/19; 3 seen only at other operations; 5 unobserved |
+| Duvet rows | 1,227; 40 exact link pairs; 1,187 unpaired |
+
+Seven behaviors remain open: recovery after cascading power, OS and
+hardware failures; a unique verifier for each server instance; a verifier
+change on every non-restart event that may lose uncommitted data; reporting
+an unexpected delayed writeback error (Linux FAILED, GlideNFS passed);
+preserving the slot sequence ID on a SEQUENCE error; preserving the previous
+reply cache entry on a SEQUENCE error; and the SEQUENCE REP_TOO_BIG reply
+that may itself exceed the grant.
+
+The evidence controls rejected a different build, every missing kernel
+function proof, a skipped caller, a missing report, a short capture, a
+stale source, 50 missing callers, 36 missing source pairs, 6 missing
+profiles, 18 missing trials, 40 missing writer and observer captures and
+12 truncated reclaim files. Intact controls could not close loss. Both
+reclaim peers lost the pending 4096 bytes; Linux returned to service and
+GlideNFS did not. The private inspection script asserted a stale count of
+1,189 unpaired rows. The recording's own report has 1,187, and every check
+after that assertion passed when rerun with the count printed.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `1247abd6b157fd52b7d73d8b33edb4e2a4adac4a1798059d5daf715bc3d6719c` |
+| Server | `9ac0b938a36773d612899cb5f03dc82d08ee3419b7f8bda0f14510e4f05e99d6` |
+| Verifier | `10e69d19947fc42c32fc63fa680a7e40d6a3e733496f2f9353cb9e14a31c5bc6` |
+| Linux image | `7cea037020729ded30667b7002bdadd24ced6e4f93456f62ad2a3922d56b7cc3` (6.12.74+deb13+1-amd64) |
+
 ## Incomplete COMMIT recording at 1a6db70
 
 Run `evidence-6jgoidd5` used the [recording procedure](duvet/README.md#recording-a-build)
