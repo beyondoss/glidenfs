@@ -55,8 +55,8 @@ audit also saves the full run described below.
 ### COMMIT worklist
 
 The [pilot table](commit_pilot.py) groups the 14 source blocks by
-behavior. Seven related passages cover the stable storage definition,
-COMPOUND behavior, stateid handling and verifier rules. The audit checks
+behavior. The 28 related passages cover stable storage, COMPOUND,
+stateids, verifiers, channel limits and slot state. The audit checks
 their corrected sections, the §18.3 offsets, the number of
 dispositions at each one, and the names and codes of all 19 errors
 against the RFC tables and XDR. Read each remaining check alongside
@@ -78,7 +78,13 @@ The [input boundary cases](../methodology.md#commit-input-boundaries)
 produce `args.json` and `limits.json`. The worklist requires both peers,
 the exact test executable and invocation, 14 argument controls, 11
 request-limit controls and the named admission proof. Check the
-terminal operation before assigning an error to COMMIT.
+terminal operation before assigning an error to COMMIT. Separate the
+status, the stopping point, the slot sequence ID and its cached reply.
+The paired request exceeds the grant within the final COMMIT. Section
+2.10.6.4 permits an earlier stop and recommends the crossing operation.
+The worklist preserves both statements and the observed choice.
+It separates cached successes from cached later errors and leaves the
+exception for an oversized SEQUENCE error open.
 
 The [mounted reader](mounted.py) compares all 15 controller steps with
 the ordered results from each Linux guest on both servers under both

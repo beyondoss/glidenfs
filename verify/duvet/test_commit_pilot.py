@@ -42,18 +42,77 @@ class Pilot(unittest.TestCase):
         sections = {26898: "1.7", 1080503: "16.2.3", 1080660: "16.2.3", 1082079: "16.2.3",
                     1086830: "16.2.3.1.2", 1270984: "18.32.3", 1271128: "18.32.3"}
 
+        for section, starts in {
+            "2.10.6.1.2": [134656, 134756],
+            "2.10.6.1.3": [135621, 135724],
+            "2.10.6.4": [147679, 148048, 148144, 148621, 148720, 148815, 149044,
+                         149196, 149379, 149538],
+            "18.36.3": [1332961, 1333403, 1333677, 1334208, 1334446, 1335400, 1335957],
+        }.items():
+            sections.update(dict.fromkeys(starts, section))
+        self.assertEqual(pilot.SERVER["request_over"][0], (148048, 1333403))
+        self.assertEqual(pilot.SERVER["response_over"][0], (148720, 1334208))
+        self.assertEqual(pilot.SERVER["cache_over"][0], (149379, 1335400))
+        self.assertEqual(set(sections), pilot.RELATED.keys())
+
         def locate(name, start, end):
             self.assertEqual(name, "rfc8881.txt")
             self.assertGreater(end, start)
             return "section-" + sections[start]
 
-        extracted = {1270984, 1271128}
+        extracted = dict.fromkeys([134656, 134756, 135724, 149196, 149379, 149538,
+                                   1270984, 1271128, 1334446, 1335957], "MUST")
+        extracted.update(dict.fromkeys([148144, 148815, 149044], "MAY"))
+        extracted[148621] = "SHOULD"
         pilot.check_related(locate, extracted)
         for offset in extracted:
-            with self.assertRaisesRegex(ValueError, "COMMIT sources"):
-                pilot.check_related(locate, extracted - {offset})
+            with patch.dict(extracted), self.assertRaisesRegex(ValueError, "COMMIT sources"):
+                del extracted[offset]
+                pilot.check_related(locate, extracted)
+        with patch.dict(extracted, {148621: "MUST"}), self.assertRaisesRegex(ValueError, "COMMIT sources"):
+            pilot.check_related(locate, extracted)
         with patch.dict(sections, {1086830: "16.2.3"}), self.assertRaisesRegex(ValueError, "COMMIT sources"):
             pilot.check_related(locate, extracted)
+
+    def test_early_and_late_request_errors_have_different_slot_observations(self):
+        ops = dict(seq=6, value=17, terminal=53, replayed=5, corrected=6)
+        request = dict(seq=7, value=8196, terminal=53, replayed=6, corrected=7)
+        row = dict(grant=dict(ops=16, request=8192), operations=ops, request=request)
+        late = dict(request, terminal=5, replayed=7, corrected=8)
+        trials = dict(candidate=row, linux=dict(row, request=late))
+        facts = pilot.request_observations(trials)
+        self.assertIn("GlideNFS", facts["slot_id"])
+        self.assertIn("Linux", facts["slot_id"])  # operation count only
+        self.assertIn("GlideNFS", facts["slot_cache"])
+        self.assertNotIn("Linux request", facts["slot_cache"])
+        self.assertIn("Linux request", facts["advance"])
+        self.assertIn("COMMIT", facts["request_place"])
+        self.assertIn("8192", facts["request_size"])
+        self.assertIn("same sequence 7", facts["slot_id"])
+        self.assertIn("previous reply 6", facts["slot_cache"])
+        self.assertNotIn("GlideNFS request", facts["advance"])
+        early = pilot.request_observations(dict(candidate=row, linux=row))
+        self.assertNotIn("advance", early)
+        self.assertIn("SEQUENCE", early["crossing"])
+        self.assertIn("COMMIT", early["crossing"])
+        with patch.dict(late, corrected=7), self.assertRaisesRegex(ValueError, "slot"):
+            pilot.request_observations(trials)
+
+    def test_reply_cache_observations_separate_success_and_later_error(self):
+        rows = [dict(cache=True, status=0, op=5, sync=[1, 0, 1], bytes=512, cached=512, response=4096),
+                dict(cache=True, status=10067, op=10, sync=[1, 0, 1], bytes=512, cached=512, response=4096),
+                dict(cache=False, status=10066, op=10, sync=[1, None, 1], bytes=512, cached=512, response=512)]
+        facts = pilot.reply_observations(rows)
+        self.assertIn("1 successful", facts["cache_success"])
+        self.assertIn("1 later error", facts["cache_error"])
+        self.assertIn("1 at GETFH", facts["response_place"])
+        self.assertNotIn("sequence_exception", facts)
+        with patch.dict(rows[1], sync=[1, 1, 1]), self.assertRaisesRegex(ValueError, "retry"):
+            pilot.reply_observations(rows)
+        with patch.dict(rows[1], op=53), self.assertRaisesRegex(ValueError, "stopping point"):
+            pilot.reply_observations(rows)
+        with patch.dict(rows[0], bytes=516), self.assertRaisesRegex(ValueError, "size"):
+            pilot.reply_observations(rows)
 
     def test_commit_decisions_need_named_results(self):
         functions = ["commit::observe", "commit::select", "commit::storage_error",

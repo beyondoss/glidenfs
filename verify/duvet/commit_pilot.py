@@ -54,6 +54,39 @@ SERVER = {
                    "Check the empty flush and changed verifier after loss, before any retransmitted WRITE."),
     "delayed": ((1124853,), "Report an unexpected delayed writeback error",
                 "Exercise GlideFS device failure separately from guest ext4 failure."),
+    "request_size": ((1332961,), "Count XDR bytes including RPC headers, credentials and verifiers, excluding transport framing",
+                     "Vary RPC header lengths and fragment boundaries."),
+    "request_over": ((148048, 1333403), "Return REQ_TOO_BIG above the granted request size",
+                     "Exercise simultaneous operation count and size overflow."),
+    "operations": ((1335957,), "Return TOO_MANY_OPS above the granted operation count",
+                   "Repeat after reconnect. This paragraph does not choose a stopping point."),
+    "request_place": ((148144,), "REQ_TOO_BIG may stop at SEQUENCE or later",
+                      "Check prefix effects separately. A SEQUENCE rejection executes no operations."),
+    "crossing": ((148621,), "REQ_TOO_BIG SHOULD identify the operation crossing the limit",
+                 "[Session::begin](../../crates/glidenfs/src/session.rs) sees the full length before slot admission. "
+                 "Rejecting there avoids executing WRITE. Check effects under other prefix operations."),
+    "slot_id": ((134656,), "Preserve the slot sequence ID on a SEQUENCE error",
+                "Check pending requests and wraparound in addition to admission errors."),
+    "slot_cache": ((134756,), "Preserve the previous reply cache entry on a SEQUENCE error",
+                   "Retry across a transport change and distinguish a stored reply from re-execution."),
+    "advance": ((135724,), "Advance the slot ID once for each new successful SEQUENCE",
+                "Exercise a later failure with an observable prefix effect."),
+    "cache_independent": ((135621,), "Process the slot regardless of cachethis",
+                          "Cross both cache modes with retries and wraparound."),
+    "response_size": ((147679, 1333677, 1334446), "Use the negotiated fore-channel reply and cache sizes including RPC headers",
+                      "Exercise variable reply verifier sizes. The fixture uses TCP and AUTH_SYS."),
+    "response_over": ((148720, 1334208), "Return REP_TOO_BIG for reply overflow without caching",
+                      "Treat simultaneous cached and full reply overflow separately."),
+    "response_place": ((148815,), "REP_TOO_BIG may stop at SEQUENCE or later",
+                       "Check each stopping point against its visible prefix and sync count."),
+    "sequence_exception": ((149044,), "A SEQUENCE REP_TOO_BIG reply may itself exceed the grant",
+                           "Determine whether a negotiated session can reach this case."),
+    "cache_success": ((149196,), "Cache successful replies when cachethis is true",
+                      "Repeat after reconnect with changed READ data to distinguish recomputation."),
+    "cache_over": ((149379, 1335400), "Return REP_TOO_BIG_TO_CACHE for cached overflow with cachethis true",
+                   "Check additional grants. The text gives no explicit tie precedence."),
+    "cache_error": ((149538,), "Cache the prefix and a later error when cachethis is true",
+                    "Retry after reconnect and compare the prefix and error result."),
 }
 
 CLIENT = {
@@ -67,21 +100,47 @@ CLIENT = {
 }
 
 
-# Corrected byte ranges [start, end) outside §18.3. Only the two WRITE
-# requirements are Duvet extractions. The other entries are prose.
+# Corrected byte ranges [start, end) outside §18.3. Retain both the
+# general rule and its restatement in each channel field definition.
 RELATED = {
     26898: ("1.7", 27330),
+    134656: ("2.10.6.1.2", 134754),
+    134756: ("2.10.6.1.2", 134884),
+    135621: ("2.10.6.1.3", 135722),
+    135724: ("2.10.6.1.3", 135838),
+    147679: ("2.10.6.4", 148043),
+    148048: ("2.10.6.4", 148142),
+    148144: ("2.10.6.4", 148619),
+    148621: ("2.10.6.4", 148715),
+    148720: ("2.10.6.4", 148813),
+    148815: ("2.10.6.4", 149042),
+    149044: ("2.10.6.4", 149191),
+    149196: ("2.10.6.4", 149377),
+    149379: ("2.10.6.4", 149534),
+    149538: ("2.10.6.4", 149778),
     1080503: ("16.2.3", 1080658),
     1080660: ("16.2.3", 1080819),
     1082079: ("16.2.3", 1082244),
     1086830: ("16.2.3.1.2", 1086947),
     1270984: ("18.32.3", 1271126),
     1271128: ("18.32.3", 1271326),
+    1332961: ("18.36.3", 1333173),
+    1333403: ("18.36.3", 1333580),
+    1333677: ("18.36.3", 1333885),
+    1334208: ("18.36.3", 1334438),
+    1334446: ("18.36.3", 1334606),
+    1335400: ("18.36.3", 1335663),
+    1335957: ("18.36.3", 1336150),
 }
 
 
 def check_related(locate, extracted):
-    require({1270984, 1271128} <= extracted
+    # 1334446 starts an extraction containing a later MUST. Its size
+    # definition is prose. The level belongs to the extraction only.
+    levels = dict.fromkeys((134656, 134756, 135724, 149196, 149379, 149538,
+                            1270984, 1271128, 1334446, 1335957), "MUST")
+    levels.update({148144: "MAY", 148621: "SHOULD", 148815: "MAY", 149044: "MAY"})
+    require({start: extracted[start] for start in RELATED if start in extracted} == levels
             and all(locate("rfc8881.txt", start, end) == "section-" + section
                     for start, (section, end) in RELATED.items()), "changed related COMMIT sources")
 
@@ -247,6 +306,80 @@ def recovery_observations(trials):
     }
 
 
+def request_observations(trials):
+    """Only called with decoded, checked exact fits, excesses and retries."""
+    names = {53: "SEQUENCE", 22: "PUTFH", 10: "GETFH", 38: "WRITE", 5: "COMMIT"}
+    ids, saved, advanced = [], [], []
+    facts = {}
+    for kind, grant, code in (("operations", "ops", 10070), ("request", "request", 10065)):
+        results = []
+        for peer, label in (("candidate", "GlideNFS"), ("linux", "Linux")):
+            trial = trials[peer]
+            row = trial[kind]
+            limit = trial["grant"][grant]
+            stop = names[row["terminal"]]
+            stored, corrected = row["replayed"], row["corrected"]
+            early = stop == "SEQUENCE"
+            require(stored == row["seq"] - int(early) and corrected == stored + 1, "request slot")
+            case = f"{label} {kind}"
+            results.append(f"{label} accepted {limit} and rejected {row['value']} at {stop}.")
+            if early:
+                ids.append(f"{case} accepted the correction at the same sequence {corrected}.")
+                saved.append(f"{case} replayed the previous reply {stored}.")
+            else:
+                advanced.append(f"{case} replayed error {stored} and accepted sequence {corrected}.")
+        facts[code] = " ".join(results)
+    facts["operations"] = facts[10070]
+    facts["request_size"] = facts["request_over"] = facts["request_place"] = facts[10065]
+    # The reader checks that a 16-byte COMMIT ends this RPC four bytes
+    # beyond the negotiated maximum. No other operation crosses it.
+    facts["crossing"] = "The final COMMIT crossed the grant by four bytes. " + facts[10065]
+    if ids:
+        facts["slot_id"] = " ".join(ids)
+        facts["slot_cache"] = " ".join(saved)
+    if advanced:
+        facts["advance"] = " ".join(advanced)
+    return facts
+
+
+def reply_observations(rows):
+    """Count GlideNFS successes and later failures separately on replay."""
+    outcomes = Counter()
+    stops = Counter()
+    for row in rows:
+        cache, status = row["cache"], row["status"]
+        size = row["bytes"]
+        require(row["op"] in (5, 10, 34), "unexpected candidate stopping point")
+        require(size <= row["response"] and (not cache or size <= row["cached"]), "reply size")
+        require(row["sync"][1] == (0 if cache else None), "reply retry")
+        if cache:
+            outcomes["error" if status else "success"] += 1
+            if status == 10067:
+                outcomes["equal" if row["cached"] == row["response"] else "distinct"] += 1
+        else:
+            outcomes["uncached"] += 1
+            if status == 10066:
+                stops[{5: "COMMIT", 10: "GETFH", 34: "SETATTR"}[row["op"]]] += 1
+    cached = outcomes["success"] + outcomes["error"]
+    facts = {"response_size": f"All {len(rows)} GlideNFS replies fit the applicable grants."}
+    if stops:
+        facts["response_over"] = f"{sum(stops.values())} GlideNFS REP_TOO_BIG results with cachethis false."
+        facts["response_place"] = ", ".join(f"{n} at {op}" for op, n in sorted(stops.items())) + " on GlideNFS."
+    if outcomes["success"]:
+        facts["cache_success"] = f"{outcomes['success']} successful GlideNFS replies repeated without another sync."
+    if outcomes["error"]:
+        facts["cache_error"] = f"{outcomes['error']} later error replies matched the prefix and error with no retry sync."
+    if outcomes["equal"] or outcomes["distinct"]:
+        facts["cache_over"] = (f"GlideNFS returned REP_TOO_BIG_TO_CACHE with equal grants in "
+                               f"{outcomes['equal']} cases and distinct grants in {outcomes['distinct']}.")
+    if cached and outcomes["uncached"]:
+        facts["cache_independent"] = (f"GlideNFS accepted the next sequence after {cached} cached and "
+                                      f"{outcomes['uncached']} cachethis-false probes.")
+        if outcomes["error"]:
+            facts["advance"] = f"GlideNFS accepted the next sequence after {len(rows)} probes including later errors."
+    return facts
+
+
 def observations(data, trials):
     """Called only after re-reading the profile, proofs, tests and captures."""
     run = data["run"]
@@ -290,15 +423,10 @@ def observations(data, trials):
         "GlideNFS returned BADXDR at COMMIT for 0–11 bytes. " +
         ("Linux rejected argument lengths " + ", ".join(rpc) + " at RPC and returned BADXDR for the rest."
          if rpc else "Linux matched at every length."))
-    for kind, code in (("operations", 10070), ("request", 10065)):
-        observations = []
-        for peer, label in (("candidate", "GlideNFS"), ("linux", "Linux")):
-            trial = data["limits"]["trials"][peer]
-            row = trial[kind]
-            stop = {53: "SEQUENCE", 22: "PUTFH", 10: "GETFH", 38: "WRITE", 5: "COMMIT"}[row["terminal"]]
-            observations.append(f"{label} rejected {row['value']} at {stop}, replayed sequence "
-                                f"{row['replayed']} and accepted {row['corrected']} at the limit.")
-        facts[code] = link("limits.json", " ".join(observations))
+    for key, text in request_observations(data["limits"]["trials"]).items():
+        facts[key] = link("limits.json", text)
+    for key, text in reply_observations(data["budget"]["trials"]["candidate"]).items():
+        facts[key] = (facts.get(key, "") + " " + link("budget.json", text)).strip()
     for code in (10066, 10067):
         rows = [r for r in data["budget"]["trials"]["candidate"] if r["status"] == code and r["op"] == 5]
         require(rows and all(r["sync"] == [0, 0 if r["cache"] else None, 1] for r in rows),
@@ -321,10 +449,13 @@ def render(facts=None):
         "### COMMIT pilot · open", "",
         "Corrected RFC 8881 byte offsets refer to §18.3 unless another section is named. "
         "Each observation covers the stated case only. "
-        "Open rows need the listed evidence. A wire pass covers the stated cases only. "
+        "Open rows need the listed evidence. "
         "The [server path](../../crates/glidenfs/src/volume/writeback.rs) delegates batch selection "
         "and storage status mapping to [the kernel functions](../../crates/kernels/src/commit.rs). "
-        "The [compound encoder](../../crates/glidenfs/src/nfs.rs) handles operation errors.", "",
+        "The [compound encoder](../../crates/glidenfs/src/nfs.rs) handles operation errors. "
+        "See [session admission](../../crates/glidenfs/src/session.rs), "
+        "[reply space](../../crates/glidenfs/src/nfs/budget.rs) and "
+        "[reply tests](../../verify/methodology.md#commit-reply-limits) for the channel rules.", "",
         "| RFC byte | Server behavior | Rechecked observation | Decision or remaining check |",
         "| --- | --- | --- | --- |",
     ]

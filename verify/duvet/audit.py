@@ -309,8 +309,8 @@ def worklist(run, sections, texts, rows, missing):
     commit_pilot.check_sources([offset for (name, section), items in by_section.items()
                                 if name == "rfc8881.txt" and section.startswith("section-18.3.")
                                 for offset, _, _ in items])
-    commit_pilot.check_related(locate, {bounds[0][0] for name, bounds, level, *_ in rows
-                                        if name == "rfc8881.txt" and level == "MUST"})
+    commit_pilot.check_related(locate, {bounds[0][0]: level for name, bounds, level, *_ in rows
+                                        if name == "rfc8881.txt"})
     unmatched = (run / "unmatched.tsv").read_text().splitlines()
     for row in unmatched:
         name, line, pos, word = row.split("\t")
