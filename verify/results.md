@@ -6,6 +6,58 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at d71f8ed
+
+**30 of 39 server behaviors verified, 38 observed.** The four additional
+verdicts since [b03e7bc](#partial-commit-recording-at-b03e7bc) cover
+outstanding writes on the selected file, synchronizing dirty data,
+synchronizing associated metadata and changing the verifier on restart
+with possible loss. They apply to the cases and assumptions in the
+worklist. The 19 error conditions and seven client dispositions are
+tracked separately.
+
+Run `evidence-nu19jcy4` used Linux `6.12.74+deb13+1-amd64` and storage
+trial `3ba757168fafbaa2`. Follow the [build recording procedure](duvet/README.md#recording-a-build)
+on `d71f8ed` with `GLIDENFS_RANGE_CUTS=1`. The recorder exited nonzero
+with a partial result. Running `python3 -B verify/duvet/audit.py --offline`
+again reproduced the worklist byte for byte. Raw artifacts stay private.
+
+All 18 storage trials passed, including the earlier timeout cases.
+After the held sync resumed, GlideNFS validated poll two in 10.409 ms
+and Linux poll three in 20.789 ms. In separate reclaim trials each peer
+lost all 4096 uncommitted bytes. Each returned a different verifier
+before resend and recovered the replacement bytes after FILE_SYNC4.
+The [earlier timeouts](#incomplete-commit-recording-at-0fee22f) remain
+unexplained.
+
+GlideNFS returned 11 distinct errors at COMMIT and Linux returned 10.
+Both returned two other errors at SEQUENCE and STALE at PUTFH.
+The eight checked writer and observer sessions lacked persistence.
+The [DEADSESSION decision](methodology.md#dead-sessions) excludes only
+those sessions and gives no credit for exercising persistent replay.
+
+The named results include 332 passes, 21 ignored and two blocked entries
+for the paused tagged SEQUENCE comparison. Linux delayed writeback
+failed again. Linux returned success with the old verifier after observed
+loss. GlideNFS returned IO. Each peer passed 114 selected upstream tests.
+Verus verified 46 functions with zero errors.
+
+The storage reader ran 76 rejection controls and 12 positive controls.
+On private copies, the evidence checks rejected a different server,
+stale source, missing proofs, a skipped caller, a missing report and a
+short capture. Removing each of 47 named caller results, six profiles,
+32 source pairs, 18 storage trials and 40 writer or observer captures
+prevented acceptance. Twelve truncated reclaim artifacts failed readback.
+Marking either write intact withheld the loss verdict.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `9b41e09a904595f83acb7c04361e64f985909e808a4f934f896c9b26a4993e68` |
+| Server | `bb10435eeff98498948e070855457cd56f9f9f6115ef3204e3857fb041058cbd` |
+| Verifier | `10e69d19947fc42c32fc63fa680a7e40d6a3e733496f2f9353cb9e14a31c5bc6` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `bfdf6062d17131123910ca0a9e5d9d27ca1c039c2457b84ee6c818e9afe51606` |
+
 ## Focused suffix recovery
 
 Run `501c3daea9648705` used the [0fee22f server and GlideFS](#incomplete-commit-recording-at-0fee22f)

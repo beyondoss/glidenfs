@@ -9,23 +9,27 @@ The [COMMIT audit](results.md#commit-errors-by-peer-and-session-grants) has 1,22
 rows, 1,189 without both links and 36 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Run all eighteen storage trials and reclaim together
-using the [combined recording](duvet/README.md#recording-a-build)
-with range cuts enabled. Compare the worklist to an offline readback.
-Check both error columns, the eight grants and the
-[DEADSESSION disposition](methodology.md#dead-sessions).
-Keep in-place loss and ephemeral verifier reuse open.
+**Resume here.** The [d71f8ed recording](results.md#partial-commit-recording-at-d71f8ed)
+verified 30 of 39 server behaviors. All 18 storage trials and both
+reclaim trials passed. Offline readback reproduced the same worklist.
+The [error columns and session grants](methodology.md#dead-sessions)
+are now separate for each peer.
 
-The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
-verified 26 of 39 behaviors. Subsequent combined runs stopped at
-[Linux SelectedCommit](results.md#incomplete-commit-recording-at-f87e37b),
-[GlideNFS BlockedCommit](results.md#incomplete-commit-recording-at-54181aa)
-and [GlideNFS SuffixCommit](results.md#incomplete-commit-recording-at-0fee22f).
-All three passed separate reruns, most recently the
-[focused suffix pair](results.md#focused-suffix-recovery).
-Keep the original failures. If a timeout recurs, compare the cache
-guest's `CACHE_IO` samples with the NFS guest's `COMMIT_IO` and sync
-events. The previous traces cannot identify a cause.
+Next, check whether concurrent WRITE and COMMIT can lose bytes without
+publishing a writeback failure. Exercise the same inode and a second
+inode with a delayed device error. Check the fresh COMMIT, exact retry,
+verifier and recovered bytes together. Keep the Linux discrepancy open.
+The nine remaining server behaviors cover cascading failure, verifier
+uniqueness, loss without restart, delayed errors, request error placement,
+both slot preservation rules, reply size accounting and the SEQUENCE
+size exception.
+
+Keep the [SelectedCommit](results.md#incomplete-commit-recording-at-f87e37b),
+[BlockedCommit](results.md#incomplete-commit-recording-at-54181aa) and
+[SuffixCommit](results.md#incomplete-commit-recording-at-0fee22f)
+timeouts. On recurrence compare the cache guest's `CACHE_IO` samples
+with the NFS guest's `COMMIT_IO` and sync events. The previous traces
+cannot identify a cause.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
@@ -36,8 +40,7 @@ successful COMMIT and GETFH. The next serial stops at COMMIT with IO.
 [Writeback](../crates/glidenfs/src/volume/writeback.rs) sets the failed
 flag permanently. [Server startup](../crates/glidenfs/src/server.rs) is
 the only production attachment path. The restart trial cannot establish
-an in-place verifier change. Next, check for losses that never publish a
-fence, especially during concurrent WRITE and COMMIT. Treat the absence
+an in-place verifier change. Treat the absence
 of an in-place recovery path separately from the obligation to detect
 loss. If the blocked-sync timeout recurs, compare guest `COMMIT_IO`
 markers against per-inode sync events. Preserve the three-second deadline.
