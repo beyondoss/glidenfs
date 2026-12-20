@@ -259,6 +259,18 @@ releases the slot mutex during execution, then records the result before
 writing the reply. A COMPOUND stops at the first error. Earlier effects can
 remain visible. State and replies are in memory only.
 
+A request is decoded in full before any operation runs (RFC 8881 §16.2.3, the
+second pass). After the header, `nfs/decode.rs` walks every operation's
+arguments on a copy of the cursor, borrowing the request and allocating
+nothing, then requires the input to be exhausted. A COMPOUND that does not
+decode has no effect, does not touch the slot, and answers NFS4ERR_BADXDR
+with no results. An operation refused whatever its arguments (unknown opcode,
+SEQUENCE or a session operation out of place) ends the walk. COMPOUNDs longer
+than `MAX_OPS` skip it, since SEQUENCE refuses them with TOO_MANY_OPS first.
+Execution then reads the same arguments again, so each operation's reader
+and its entry in the walk must agree; the tests in `nfs/tests/decode.rs` cut
+every operation at every byte to hold them together.
+
 The [replay kernel](crates/kernels/src/session_replay.rs) holds that decision as a
 pure function of the slot's phase, the request's sequence ID and whether the
 request equals the recorded one. Verus proves it follows RFC 8881 §2.10.6.1:

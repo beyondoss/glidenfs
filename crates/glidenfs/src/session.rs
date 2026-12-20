@@ -185,6 +185,10 @@ pub(crate) struct Session {
     // Field order keeps the charge live until the buffers are gone.
     charge: space::Charge,
 }
+/// The most operations one COMPOUND may carry on any session (the grant is
+/// capped here at CREATE_SESSION, RFC 8881 §18.36.3).
+pub(crate) const MAX_OPS: u32 = 16;
+
 #[derive(Default, Clone, Copy)]
 struct Channel {
     request: u32,
@@ -391,7 +395,7 @@ impl Registry {
         }
         // §18.36.3–4. Only the forechannel grant is adjustable. A failed
         // grant leaves the previous confirmed incarnation and cache intact.
-        fore.ops = fore.ops.min(16);
+        fore.ops = fore.ops.min(MAX_OPS);
         let bytes = self.space.plan(&mut fore, refund, live).inspect_err(|_| {
             // Preserve this CREATE_SESSION result for replay. A later
             // create can spend space actually returned by another session.
@@ -757,6 +761,40 @@ impl Sessions {
         t.clients.remove(&id).ok_or(STALE_CLIENT)?;
         Ok(())
     }
+}
+
+/// Consume the arguments of EXCHANGE_ID (RFC 8881 §18.35.1) without acting on
+/// them. Only BADXDR means the arguments are malformed; any other error is a
+/// refusal the operation itself reports.
+pub(crate) fn skip_exchange_id(x: &mut Input<'_>) -> Result<()> {
+    x.quad()?;
+    x.opaque(1024)?;
+    x.word()?;
+    StateProtection::read(x)?;
+    if x.boolean()? {
+        x.opaque(usize::MAX)?;
+        x.opaque(usize::MAX)?;
+        x.quad()?;
+        x.word()?;
+    }
+    Ok(())
+}
+
+/// Consume the arguments of CREATE_SESSION (RFC 8881 §18.36.1); see
+/// [`skip_exchange_id`].
+pub(crate) fn skip_create_session(x: &mut Input<'_>) -> Result<()> {
+    x.quad()?;
+    x.word()?;
+    x.word()?;
+    Channel::read(x)?;
+    Channel::read(x)?;
+    Offer::read(x).map(drop)
+}
+
+/// Consume the arguments of BACKCHANNEL_CTL (RFC 8881 §18.33.1); see
+/// [`skip_exchange_id`].
+pub(crate) fn skip_backchannel_ctl(x: &mut Input<'_>) -> Result<()> {
+    Offer::read(x).map(drop)
 }
 
 pub(crate) struct Sequence {

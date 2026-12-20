@@ -81,7 +81,7 @@ fn secinfo_no_name_with_an_undefined_style_is_badxdr() -> Result<()> {
     for style in [2, 3, 4, 0x8000_0000, u32::MAX] {
         let mut req = f.request(256, 1)?;
         req.words(&[52, style]);
-        f.run(&req, 10036, 4)?;
+        f.assert_undecodable(&req)?;
     }
     let mut req = f.request(256, 1)?;
     req.words(&[52, 0]);
@@ -101,7 +101,7 @@ fn open_with_an_undefined_claim_type_is_badxdr() -> Result<()> {
         req.words(&[18, 0, 1, 0, 0, 0]);
         req.opaque(b"o")?;
         req.words(&[0, claim]);
-        f.run(&req, 10036, 4)?;
+        f.assert_undecodable(&req)?;
     }
     Ok(())
 }
@@ -227,10 +227,9 @@ fn previous_delegation_claims_are_refused_as_no_grace() -> Result<()> {
         req.words(&[18, 0, 1, 0, 0, 0]);
         req.opaque(b"o")?;
         req.words(&[0, claim]);
+        // CLAIM_DELEG_PREV_FH carries no arguments (§18.16.1).
         if claim == 3 {
             req.opaque(b"name")?;
-        } else {
-            req.word(1);
         }
         f.run(&req, 10033, 4)?;
     }

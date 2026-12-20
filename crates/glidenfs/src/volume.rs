@@ -596,6 +596,24 @@ impl Files<'_> {
     }
 }
 
+/// Consume CREATE's createattrs (RFC 8881 §18.4.1) without acting on them.
+/// Only BADXDR means the attributes are malformed; any other error is a
+/// refusal the operation itself reports.
+pub(crate) fn skip_create_attributes(x: &mut Input<'_>) -> Result<()> {
+    namespace::Attributes::for_create(x).map(drop)
+}
+
+/// Consume SETATTR's obj_attributes (RFC 8881 §18.30.1); see
+/// [`skip_create_attributes`].
+pub(crate) fn skip_setattr_attributes(x: &mut Input<'_>) -> Result<()> {
+    namespace::Attributes::for_setattr(x).map(drop)
+}
+
+/// Consume OPEN's openhow (RFC 8881 §18.16.1); see [`skip_create_attributes`].
+pub(crate) fn skip_open_how(x: &mut Input<'_>) -> Result<()> {
+    Creation::decode(x).map(drop)
+}
+
 fn component<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
     // component4 has no XDR bound. Check maxname only after decoding.
     let name = x.opaque(usize::MAX)?;

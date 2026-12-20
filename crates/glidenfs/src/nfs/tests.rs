@@ -8,6 +8,7 @@ use crate::{
 };
 use std::{fs, path::PathBuf};
 
+mod decode;
 mod gaps;
 mod remainder;
 
@@ -78,6 +79,16 @@ impl Fixture {
     }
 
     fn fresh_session(&self, cached: u32) -> Result<([u8; 16], crate::session::ClientId)> {
+        self.sized_session(cached, 8192, 256)
+    }
+
+    // A session whose channels carry at most `request` and `response` bytes.
+    fn sized_session(
+        &self,
+        cached: u32,
+        request: u32,
+        response: u32,
+    ) -> Result<([u8; 16], crate::session::ClientId)> {
         let mut arg = Output::default();
         arg.quad(1);
         arg.opaque(&random::<8>()?)?;
@@ -87,7 +98,10 @@ impl Fixture {
             .sessions
             .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
         let client = crate::session::ClientId(Input(&reply.0).quad()?);
-        Ok((self.create_session(client, 1, cached)?, client))
+        Ok((
+            self.create_session_sized(client, 1, cached, (request, response))?,
+            client,
+        ))
     }
 
     // CREATE_SESSION for `client` with CREATE_SESSION sequence `sequence`:
@@ -98,11 +112,22 @@ impl Fixture {
         sequence: u32,
         cached: u32,
     ) -> Result<[u8; 16]> {
+        self.create_session_sized(client, sequence, cached, (8192, 256))
+    }
+
+    // As `create_session`, with the channels' (request, response) byte limits.
+    fn create_session_sized(
+        &self,
+        client: crate::session::ClientId,
+        sequence: u32,
+        cached: u32,
+        (request, response): (u32, u32),
+    ) -> Result<[u8; 16]> {
         let mut arg = Output::default();
         arg.quad(client.0);
         arg.words(&[sequence, 0]);
         for _ in 0..2 {
-            arg.words(&[0, 8192, 256, cached, 16, 1, 0]);
+            arg.words(&[0, request, response, cached, 16, 1, 0]);
         }
         arg.words(&[0, 0]);
         let mut reply = Output::default();
@@ -116,8 +141,8 @@ impl Fixture {
         let mut grant = Input(&reply.0);
         let session = grant.fixed()?;
         grant.take(12)?; // sequence, flags and forechannel header padding
-        assert_eq!(grant.word()?, 8192); // ca_maxrequestsize
-        assert_eq!(grant.word()?, 256); // ca_maxresponsesize
+        assert_eq!(grant.word()?, request); // ca_maxrequestsize
+        assert_eq!(grant.word()?, response); // ca_maxresponsesize
         assert_eq!(grant.word()?, cached); // ca_maxresponsesize_cached
         assert_eq!(grant.word()?, 16); // ca_maxoperations
         Ok(session)
@@ -145,6 +170,22 @@ impl Fixture {
             &mut Call::new(request.0.len() + 64, &mut Bindings::default()),
         )?;
         Ok(out)
+    }
+
+    /// (status, result count) of the COMPOUND reply.
+    fn outcome(&self, request: &Output) -> Result<(u32, u32)> {
+        let out = self.dispatch(request)?;
+        let mut x = Input(&out.0);
+        x.take(28)?;
+        let status = x.word()?;
+        x.opaque(usize::MAX)?;
+        Ok((status, x.word()?))
+    }
+
+    /// The COMPOUND does not decode (RFC 8881 §16.2.3): BADXDR, no results.
+    fn assert_undecodable(&self, request: &Output) -> Result<()> {
+        assert_eq!(self.outcome(request)?, (10036, 0));
+        Ok(())
     }
 
     fn run(&self, request: &Output, status: u32, count: u32) -> Result<Vec<u8>> {

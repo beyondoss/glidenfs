@@ -679,6 +679,11 @@ fn control(
     result.take(28)?;
     assert_eq!(result.word()?, status);
     result.opaque(0)?;
+    // A request that does not decode runs nothing (RFC 8881 §16.2.3).
+    if status == 10036 {
+        assert_eq!(result.word()?, 0);
+        return result.end();
+    }
     assert_eq!(result.word()?, if status == 0 { 3 } else { 2 });
     assert_eq!(result.word()?, 53);
     assert_eq!(result.word()?, 0);
