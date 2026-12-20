@@ -222,7 +222,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | CS16 | §18.36.4 phase 2: sequence not equal and more than one greater: SEQ_MISORDERED, slot unchanged | MUST | server | applicable | session.rs:491-493 | LC:314 asserts MISORDERED for the skipped id | y | client_kernel | covered |
 | CS17 | §18.36.4 phase 2 vs failure: slot "is set to csa_sequenceid" before later phases, so a failed CREATE_SESSION still consumes the id and the failure is the cached result | unkeyed | server | applicable; matches the RFC text (Linux may differ) | session.rs:484-490 | LC:220-252 asserts replays of cached TOOSMALL; results.md "CSESS29" discrepancy noted in protocol.md:566 | y | client_kernel | covered (documented) |
 | CS18 | §18.36.4 retry rules: retry with same csa_sequence; may arrive in a compound with another or no SEQUENCE | MUST | both | applicable | session.rs:451-513 (no SEQUENCE dependency) | LC:324-366 (no SEQUENCE); NT:none for retry inside a compound with a different SEQUENCE | n | - | gap |
-| CS19 | §18.36.4 phase 3: confirmation atomic with session creation; "if session not created, no changes to client records" | MUST | server | applicable: `volume.confirm` and old-client release run before the final `charge`/insert; failures between them leave volume book ahead of registry (S-10) | session.rs:298-315 | LC:306-322, 367-386 (DELAY and INCUMBENT preserved); no fault-injected confirm failure | n | client_kernel | narrowed (S-10): the only fallible step after `confirm` is a poisoned mutex, which stops the server; see S-10 disposition |
+| CS19 | §18.36.4 phase 3: confirmation atomic with session creation; "if session not created, no changes to client records" | MUST | server | applicable: `volume.confirm` and old-client release run before the final `charge`/insert; failures between them leave volume book ahead of registry (S-10) | session.rs:298-315 | LC:306-322, 367-386 (DELAY and INCUMBENT preserved); no fault-injected confirm failure | n | client_kernel | fixed (S-10): `Grace::confirm` restores its memory image when publication fails; test `volume::grace::tests::failed_confirmation_leaves_the_previous_incarnation_enrolled` (red before) |
 | CS20 | §18.36.4 phase 3 unsuccessful confirmation: record under another principal: CLID_INUSE | MUST | server | applicable in principle; no principal | missing | pynfs CSESS9/10 named | y | - | gap (S-6) |
 | CS21 | §18.36.4 phase 4: "if not enough space, NFS4ERR_NOSPC" | MUST | server | applicable | session.rs:291-297, space.rs:104-117 | LC:978-1018, 1055-1098, 1143-1171 | n | resource_ledger | covered |
 | CS22 | §18.36.4 phase 4: each slot starts with sequence 0 and a contrived SEQ_MISORDERED reply; "first SEQUENCE ... MUST have sequence ID equal to 1" | MUST | server | applicable | session.rs:312 `Slot::New` | session.rs:870 | n | session_replay | covered |
@@ -476,6 +476,15 @@ the only concurrent change is a refund, and runs after the old sessions are
 dropped so their refund is in the free count. No injectable failure exists;
 the one real non-atomic step is `Grace::confirm` removing a record before
 `persist` (volume/grace.rs), which belongs to the restart/reclaim lane.
+
+*Update (fix lane `sessions-2`): fixed.* `Grace::confirm` now restores the
+removed record and its pending mark when `persist` fails, so a failed
+confirmation leaves the previous incarnation enrolled (§18.36.4 "no changes
+are made to any client records"). Test
+`failed_confirmation_leaves_the_previous_incarnation_enrolled` injects the
+persist failure with a directory on the staging name; it was red (records
+empty) before the change. A failed publication still stops further grants
+(`failed`), as before.
 
 **S-11 (flags gap, shared with courtesy/reclaim lanes).** The SEQUENCE flag word
 never carries EXPIRED_*, ADMIN_STATE_REVOKED, RECALLABLE_STATE_REVOKED or

@@ -205,9 +205,19 @@ impl Volume {
             .find(|r| r.first_chunk::<24>() == record.first_chunk::<24>() && **r != record)
             .copied()
         {
-            book.records.remove(&previous);
-            book.pending.remove(&previous);
-            grace.persist(&book)?;
+            // §18.36.4: a confirmation that fails changes no client record.
+            // Publish the replacement, and restore the memory image if that fails.
+            let kind = book.records.remove(&previous);
+            let pending = book.pending.remove(&previous);
+            if let Err(e) = grace.persist(&book) {
+                if let Some(kind) = kind {
+                    book.records.insert(previous, kind);
+                }
+                if pending {
+                    book.pending.insert(previous);
+                }
+                return Err(e);
+            }
             grace.finish_if_empty(&book);
         }
         if let Some(id) = old {
@@ -563,6 +573,28 @@ mod tests {
             assert!(grace.enter(|| end)?.pending.is_empty());
             assert!(Snapshot::load(path, &KEY)?.1.is_empty());
             v.ordinary_io()
+        })
+    }
+
+    // RFC 8881 §18.36.4: a confirmation that fails changes no client record.
+    #[test]
+    fn failed_confirmation_leaves_the_previous_incarnation_enrolled() -> Result<()> {
+        fixture(|path| {
+            eligible(path)?;
+            let v = server(path)?;
+            let before = Snapshot::load(path, &KEY)?.1;
+            assert_eq!(before.len(), 1);
+            // A non-file blocks replacement of the staging name.
+            let staging = path.join(".glidenfs-clients.tmp");
+            std::fs::create_dir(&staging)?;
+            // Same owner, new verifier: confirming replaces the old record.
+            assert_eq!(v.confirm(B, b"first", 2, None), Err(IO));
+            let grace = v.grace.as_ref().ok_or(IO)?;
+            let book = lock(&grace.book)?;
+            assert_eq!(book.records, before);
+            assert_eq!(book.pending.len(), 1);
+            assert!(book.clients.is_empty());
+            Ok(())
         })
     }
 
