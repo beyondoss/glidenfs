@@ -186,6 +186,9 @@ pub fn decide(slot: Phase, serial: u32, same: bool) -> (verdict: Verdict)
             Verdict::RetryUncached
         },
         Phase::New if serial == 1 => Verdict::Run,
+        //= rfc8881.txt#section-2.10.6.1.3
+        //# If the result of SEQUENCE or CB_SEQUENCE is NFS4_OK, then the slot's
+        //# sequence ID MUST be incremented by one.
         Phase::Done { serial: n, .. } if next(n) == serial => Verdict::Run,
         _ => Verdict::Misordered,
     }
@@ -206,6 +209,30 @@ pub fn replayable(cache: bool, ops: u32) -> (result: bool)
         result == (cache || ops == 1),
 {
     cache || ops == 1
+}
+
+/// Replace the old slot contents. Keep the request even for an uncached
+/// reply. A solo SEQUENCE is replayable without storing a result suffix.
+#[inline]
+pub fn record_reply(bytes: &mut Vec<u8>, request: &[u8], tail: &[u8], cache: bool, count: u32)
+    -> (stored: bool)
+    ensures
+        stored == (cache || count == 1),
+        cache ==> final(bytes)@ == request@ + tail@,
+        !cache ==> final(bytes)@ == request@,
+{
+    bytes.clear();
+    bytes.extend_from_slice(request);
+    assert(bytes@ =~= request@);
+    if cache {
+        //= rfc8881.txt#section-2.10.6.4
+        //# If sa_cachethis or csa_cachethis is TRUE, then the replier MUST cache a
+        //# reply except if an error is returned by the SEQUENCE or CB_SEQUENCE
+        //# operation (see Section 2.10.6.1.2).
+        bytes.extend_from_slice(tail);
+        assert(bytes@ =~= request@ + tail@);
+    }
+    replayable(cache, count)
 }
 
 /// The slot after the request finished. Whether the requester asked for

@@ -180,6 +180,22 @@ minor ID during that run. Compare the writer’s WRITE verifier on
 COMMIT on `item`. Change each identity field and the observer’s
 EXCHANGE_ID sequence independently. Each change must fail readback.
 
+Check each successful WRITE and COMMIT in both complete reply streams
+using pynfs. Count successes even in compounds that fail later. Each
+writer has 54 WRITEs and 35 COMMITs, each observer has 12 COMMITs.
+Require one distinct verifier within each pair. Include the six FILE_SYNC
+writes outside the main window and their duplicates. Independently bind
+them to OPEN, filehandle, stateid, session, count and stability.
+
+[Volume](../crates/glidenfs/src/volume.rs) stores one array of eight
+bytes on construction. Both operations borrow that volume and call
+[append_verifier](../crates/kernels/src/commit.rs). Its proof covers
+copying the supplied bytes. The field has no interior mutability.
+Exercise two clients, two files, three requested stability levels and
+both dirty and clean COMMITs. In a separate test, compare nine fresh
+volume constructions over one unchanged directory. Repeated draws
+can falsify uniqueness. Distinct draws cannot establish it for all time.
+
 On the replacement connection, distinguish the cached COMMIT from fresh
 requests. The [decoder](duvet/commit_wire.py) checks 32 successive WRITEs
 and the following whole-file COMMIT. Match the target, order, stateid,
@@ -521,6 +537,26 @@ Record the failing operation even if COMMIT never ran. On success, compare
 the verifier and handle with the baseline. Present the handle again in a
 new RPC, then separately check the name is gone. The saved reference can
 remain usable after the last name disappears.
+
+### Slot progress across COMMIT retries
+
+Run `cargo test --locked -p glidenfs --lib commit_slot_retries_across_wrap`
+and `cargo test --locked -p glidenfs --lib pending_commit_rejects_duplicate`.
+Start one slot at 0xfffffffe. Alternate the cache flag across the next
+two serials in both orders. A second session changes the data between
+dispatches. Check the READ result, the later LOOKUP error and the new
+pending write after retry. A fresh COMMIT on serial 1 must flush that
+write. Separately hold a running reservation and check the duplicate
+and the next serial before and after completing it.
+
+The [slot proof and model](replay.md) cover decisions and the stored
+request and reply bytes. The dispatcher uses fresh bindings in memory.
+For transport evidence combine the [uncached reconnect](#uncached-commit-after-reconnect),
+[successful replay](#commit-after-disconnect) and [sync counts](#linux-and-glidenfs-at-the-same-reply-boundaries).
+At each negotiated reply limit, match the earlier prefix and status
+and verify that the next control COMMIT syncs once. The paired cached
+error duplicates use one connection. The separate reference comparison
+remains blocked and cannot establish slot preservation on a SEQUENCE error.
 
 ### Uncached COMMIT after reconnect
 

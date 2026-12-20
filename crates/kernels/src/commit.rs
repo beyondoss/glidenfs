@@ -19,7 +19,7 @@ pub fn after_args(input: &[u8]) -> (tail: Option<&[u8]>)
     }
 }
 
-/// COMMIT4resok contains exactly one fixed-width opaque verifier4.
+/// COMMIT4resok and WRITE4resok end in one fixed-width opaque verifier4.
 #[inline]
 pub fn append_verifier(out: &mut Vec<u8>, verifier: &[u8; 8])
     ensures

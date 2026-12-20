@@ -208,9 +208,24 @@ impl Probe {
         res.end()?;
         let bytes = reply.len() + 4;
         if peer == Peer::GlideNfs {
+            //= rfc8881.txt#section-18.36.3
+            //= type=test
+            //# After the session is created, if a requester sends a request for which
+            //# the size of the reply would exceed ca_maxresponsesize_cached, the
+            //# replier will return NFS4ERR_REP_TOO_BIG_TO_CACHE, per the description in
+            //# Section 2.10.6.4.
             let expected = if self.cache && t.limits.cached <= t.limits.response {
+                //= rfc8881.txt#section-2.10.6.4
+                //= type=test
+                //# If the reply exceeds ca_maxresponsesize_cached (and sa_cachethis or
+                //# csa_cachethis is TRUE), then the server MUST return
+                //# NFS4ERR_REP_TOO_BIG_TO_CACHE.
                 TOO_BIG_TO_CACHE
             } else {
+                //= rfc8881.txt#section-2.10.6.4
+                //= type=test
+                //# If a reply exceeds ca_maxresponsesize, the reply will have the
+                //# status NFS4ERR_REP_TOO_BIG.
                 TOO_BIG
             };
             let target = if self.overflow || self.tail == 0 {
@@ -220,16 +235,39 @@ impl Probe {
             };
             ensure(
                 read == self.count
+                    //= rfc8881.txt#section-2.10.6.4
+                    //= type=test
+                    //# A replier MAY return NFS4ERR_REP_TOO_BIG as the status for the
+                    //# first operation (SEQUENCE or CB_SEQUENCE) in the request, or it
+                    //# MAY opt to return it on a subsequent operation (in the same
+                    //# COMPOUND or CB_COMPOUND reply).
                     && op == target
                     && committed != self.overflow
+                    //= rfc8881.txt#section-18.36.3
+                    //= type=test
+                    //# After the session is created, if a requester sends a request for
+                    //# which the size of the reply would exceed this value, the replier
+                    //# will return NFS4ERR_REP_TOO_BIG, per the description in Section
+                    //# 2.10.6.4.
                     && (status == 0 || status == expected),
                 "GlideNFS COMMIT budget boundary",
             )?;
         }
         mark("after", t.pair, u64::from(committed))?;
         if self.cache {
+            //= rfc8881.txt#section-2.10.6.4
+            //= type=test
+            //# If sa_cachethis or csa_cachethis is TRUE, then the replier MUST cache a
+            //# reply except if an error is returned by the SEQUENCE or CB_SEQUENCE
+            //# operation (see Section 2.10.6.1.2).
             let replay = t.exchange(&mut req, true)?;
             ensure(
+                //= rfc8881.txt#section-2.10.6.4
+                //= type=test
+                //# Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that
+                //# matter) is returned on an operation other than the first operation
+                //# (SEQUENCE or CB_SEQUENCE), then the reply MUST be cached if
+                //# sa_cachethis or csa_cachethis is TRUE.
                 t.response(&replay, &req, status, completed)? == body,
                 "budget replay changed result",
             )?;
@@ -238,6 +276,10 @@ impl Probe {
         if op == 53 {
             t.sequence -= 1;
         }
+        //= rfc8881.txt#section-2.10.6.1.3
+        //= type=test
+        //# If the result of SEQUENCE or CB_SEQUENCE is NFS4_OK, then the slot's
+        //# sequence ID MUST be incremented by one.
         t.commit(file)?;
         mark("control", t.pair, 1)?;
         Ok(Outcome {

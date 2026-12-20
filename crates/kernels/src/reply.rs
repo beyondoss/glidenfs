@@ -15,8 +15,15 @@ pub fn limit(response: u32, cached: u32, cache_requested: bool) -> (result: (u32
         !cache_requested || result.0 != cached ==> result.1 == 10066,
 {
     if cache_requested && cached <= response {
+        //= rfc8881.txt#section-2.10.6.4
+        //# If the reply exceeds ca_maxresponsesize_cached (and sa_cachethis or
+        //# csa_cachethis is TRUE), then the server MUST return
+        //# NFS4ERR_REP_TOO_BIG_TO_CACHE.
         (cached, 10067)
     } else {
+        //= rfc8881.txt#section-2.10.6.4
+        //# If a reply exceeds ca_maxresponsesize, the reply will have the status
+        //# NFS4ERR_REP_TOO_BIG.
         (response, 10066)
     }
 }

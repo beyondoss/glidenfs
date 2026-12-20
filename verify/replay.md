@@ -2,8 +2,7 @@
 
 The [kernel](../crates/kernels/src/session_replay.rs) decides whether a
 request on a slot runs, replays or is refused (RFC 8881 §2.10.6.1,
-§2.10.6.1.3.1, §2.10.6.2). Verus proves each verdict is exactly the RFC
-rule. The [Stateright model](../crates/kernels/tests/session_replay_model.rs)
+§2.10.6.1.3.1, §2.10.6.2). Verus checks the specified slot transitions. The [Stateright model](../crates/kernels/tests/session_replay_model.rs)
 calls the same functions and checks the protocol around them.
 
 ```sh
@@ -15,13 +14,17 @@ cargo test --locked -p glidenfs-kernels --test session_replay_model -- --nocaptu
 ## What each check covers
 
 Verus covers every slot phase, every 32-bit sequence ID including wrap, and
-both values of the request-equality input. It proves: a request runs exactly
-when its ID is one more than the slot's and nothing else is executing on the
-slot; a started or finished slot is no longer "new" for that ID (one execution
-per ID); a retry of a finished request replays or reports uncached; a changed
-request is a false retry; a retry of a running request is delayed; every
-other ID is misordered. It does not cover the request-byte comparison, reply
-bytes, locking, or that the caller commits the phase it was told to.
+both values of the request-equality input. A new request requires the
+next serial and an idle slot. Retries of a finished request replay or
+report uncached. A changed retry is refused and a running duplicate is
+delayed. A retired slot stays retired. The remaining IDs are misordered.
+
+The production `record_reply` helper clears the reusable buffer and
+stores the entire request, followed by the exact suffix only when
+requested. Verus checks both the resulting bytes and replayability.
+A lone SEQUENCE remains replayable without a suffix. The proof assumes
+the supplied request, suffix and count. Caller locking, request equality
+and encoding the reply are outside it.
 
 Stateright covers one slot and one client with three operations in order,
 starting at New or at 0xFFFFFFFE so the IDs wrap (0xFFFFFFFF, 0, 1). The
@@ -30,7 +33,10 @@ changed request on the ID the server has accepted, whether it is still
 executing or finished. It checks at most one execution per ID,
 that replies carry the original result, and that the client completes. Completion means a result for a request that
 asked for caching (or a lone SEQUENCE), and a result or NFS4ERR_RETRY_UNCACHED_REP
-for one that did not (§2.10.6.1.3). Executions are recorded when the server
+for one that did not (§2.10.6.1.3). Finish calls the production helper on a nonempty buffer. A single
+byte identifies the request and the execution number represents its
+result. The model checks the retained bytes independently and compares
+the resulting phase to `finished`. Executions are recorded when the server
 acts on a `Run` verdict, as production does; the properties check that log
 against the client's own requests and replies, and the negative control shows
 a double run is caught. It

@@ -25,12 +25,12 @@ BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_repor
 BUDGET_PROOFS = ("reply::limit", "reply::error_size", "reply::fits")
 TAGGED_SEQUENCE = "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"
 SHORT_REPLY = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
-BUDGET_TESTS = (
+REPLY_TESTS = (
     "glidenfs::properties commit::reply_budget",
     SHORT_REPLY,
     "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow",
-    TAGGED_SEQUENCE,
 )
+BUDGET_TESTS = (*REPLY_TESTS, TAGGED_SEQUENCE)
 WRITE_TESTS = (
     "glidenfs::properties commit::overlapping_writes_preserve_bytes",
     "glidenfs-verify::bin/glidenfs-verify wire::tests::write_reply_matches_rfc_table_20",
@@ -85,6 +85,12 @@ STORAGE_TESTS = (
     "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
 )
 HANDLE_TEST = "glidenfs volume::writeback::tests::successful_commit_preserves_current_and_saved_handles"
+INSTANCE_TESTS = (
+    "glidenfs volume::writeback::tests::one_write_verifier_across_clients_files_and_stability_levels",
+    "glidenfs volume::writeback::tests::fresh_volume_draws_a_new_write_verifier_without_data_loss",
+)
+INSTANCE_CONTROLS = ("stable WRITE verifier", "stable WRITE result", "single instance verifier",
+                     "verifier result counts")
 ARGUMENT_PROOF = "commit::after_args"
 ARGUMENT_TEST = "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush"
 SUCCESS_PROOF = "commit::append_verifier"
@@ -110,11 +116,27 @@ REQUEST_SOURCES = {
     1333403: ("AUTO", "glidenfs/src/session"),
     1335957: ("MUST", "kernels/src/session_replay"),
 }
+REPLY_SOURCES = {
+    148720: ("AUTO", "kernels/src/reply"),
+    148815: ("MAY", "glidenfs/src/nfs/budget"),
+    149379: ("MUST", "kernels/src/reply"),
+    1334208: ("AUTO", "glidenfs/src/session"),
+    1335400: ("AUTO", "glidenfs/src/session"),
+}
+SLOT_SOURCES = {
+    135621: ("AUTO", "glidenfs/src/session", "commit_uncached"),
+    135724: ("MUST", "kernels/src/session_replay", "commit_budget"),
+    149196: ("MUST", "kernels/src/session_replay", "commit_budget"),
+    149538: ("MUST", "glidenfs/src/session", "commit_budget"),
+}
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
-    "needs_identity", "next", "decide", "started", "replayable", "finished",
+    "needs_identity", "next", "decide", "started", "replayable", "record_reply", "finished",
     "executes_once", "wraps", "first_use"))
 REPLAY_CASES = (
     REPLAY,
+    "glidenfs-kernels::commit slot_keeps_request_and_only_the_requested_reply",
+    "glidenfs nfs::tests::commit_slot_retries_across_wrap_preserve_read_and_later_error",
+    "glidenfs nfs::tests::pending_commit_rejects_duplicate_and_next_serial_until_completion",
     "glidenfs nfs::tests::cached_commit_survives_export_fence_but_fresh_commit_reports_io",
     "glidenfs session::tests::check_sequence_transitions",
     "glidenfs session::tests::check_slot_phase_matches_kernel",
@@ -131,7 +153,7 @@ COMPOUND_TESTS = (
 )
 REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
-                  *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
+                  *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, *INSTANCE_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -693,7 +715,8 @@ def commit_links(report, data, files):
     # Wire observations only. The paragraph about verifier turnover and
     # the entire storage contract require independent evidence.
     offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
-                      1123092, 1123244, 1123314, 1124770])
+                      *SLOT_SOURCES, *REPLY_SOURCES,
+                      1123092, 1123244, 1123314, 1124770, 1270984])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
@@ -723,7 +746,7 @@ def commit_links(report, data, files):
         "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
         "reconnect log", "reconnect transport", "reconnect retry roster",
         "reconnect verifier", "reconnect entry", "reconnect revision",
-        "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier",
+        *INSTANCE_CONTROLS, "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier",
         "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}
     for profile in ("conformance", "live_ext4_operations-capture", "live_ext4_commit_access-capture"):
@@ -1119,7 +1142,12 @@ def mount_observation(directory, files, kernel):
 def commit_pair(report, data, offset):
     """Check the exact pair after audit has validated the full quotation and range."""
     links = (report.parent / "links.tsv").read_text().splitlines()
-    if offset in REQUEST_SOURCES:
+    if offset in SLOT_SOURCES:
+        level, source, test = SLOT_SOURCES[offset]
+    elif offset in REPLY_SOURCES:
+        level, source = REPLY_SOURCES[offset]
+        test = "commit_budget"
+    elif offset in REQUEST_SOURCES:
         level, source = REQUEST_SOURCES[offset]
         test = "commit_limits"
     else:
@@ -1196,6 +1224,107 @@ def success_decision(report, run, data, passed):
             f"[Caller tests]({run}/tests.xml) check the volume verifier and exact fit. "
             f"[Wire]({run}/commit.json) and [reply limits]({run}/budget.json) check the result arm "
             "and following operations. Verifier lifetime and storage remain separate.")
+
+
+def reply_decisions(report, run, data, passed):
+    """The independent reader has checked actual length, content and each sync snapshot."""
+    trials = data["budget"]["trials"]
+    require(all(commit_pair(report, data, n) for n in REPLY_SOURCES)
+            and set(BUDGET_PROOFS) <= set(data["verus"]["functions"])
+            and all(passed.get(case) == "PASS" for case in REPLY_TESTS)
+            and data["tests"].get(LIVE + "commit_budget") == "PASS"
+            and trials.keys() == {"linux", "candidate"} and all(len(rows) == 24 for rows in trials.values()),
+            "incomplete COMMIT reply prerequisites")
+    # Linux may stop before COMMIT. Its different stopping points stay visible.
+    outcomes = Counter()
+    for r in trials["candidate"]:
+        cache, status, op = r["cache"], r["status"], r["op"]
+        require(type(cache) is bool and op in (5, 10, 34)
+                and (status == (10067 if cache else 10066) or (op == 5 and status == 0))
+                and r["sync"] == [int(op != 5 or status == 0), 0 if cache else None, 1],
+                "incomplete COMMIT reply effects")
+        outcomes[cache, r["cached"] == r["response"], status == 0, op] += 1
+    expected = {(cache, equal, success, op): grants * count
+                for cache, equal, grants in ((False, False, 1), (True, False, 2), (True, True, 1))
+                for success, op, count in ((True, 5, 1), (False, 5, 3), (False, 10, 1), (False, 34, 1))}
+    require(outcomes == expected, "incomplete COMMIT reply coverage")
+    refs = (f" [Verus]({run}/proof.json) · [Hegel and callers]({run}/tests.xml) · "
+            f"[replies and syncs]({run}/budget.json)")
+    return {
+        "response_over": "Five uncached GlideNFS overflows returned REP_TOO_BIG within the grant. "
+                         "Cached requests with equal limits are checked separately." + refs,
+        "response_place": "Three uncached rejections at COMMIT issued no sync. GETFH and SETATTR each "
+                          "failed once after a successful sync. This covers later placement." + refs,
+        "cache_over": "Fifteen cached overflows returned REP_TOO_BIG_TO_CACHE, including five with "
+                      "equal grants. The cached limit wins ties here. Retries issued no further sync." + refs,
+    }
+
+
+def slot_decisions(report, run, data, passed):
+    """Require the paired traces and the slot decisions used by this dispatcher."""
+    require(all(commit_pair(report, data, n) for n in SLOT_SOURCES)
+            and set(REPLAY_PROOFS) <= set(data["verus"]["functions"])
+            and all(passed.get(case) == "PASS" for case in REPLAY_CASES)
+            and all(data["tests"].get(LIVE + name) == "PASS"
+                    for name in ("operations", "commit_budget", "commit_uncached")),
+            "incomplete COMMIT slot prerequisites")
+    peers = {"linux", "candidate"}
+    profiles = {f"{suite}/{peer}" for suite in ("conformance", "live_ext4_operations-capture") for peer in peers}
+    budget, uncached = data["budget"]["trials"], data["uncached"]["trials"]
+    require(data["commit"]["reconnect"].keys() == profiles and budget.keys() == uncached.keys() == peers,
+            "incomplete COMMIT slot profiles")
+    for peer, rows in budget.items():
+        retry = uncached[peer]
+        require(retry["original"] == 10020 and retry["next"] == 6
+                and (retry["retry"] == 10068 or peer == "linux" and retry["retry"] == 10020),
+                "incomplete COMMIT uncached replay")
+        # The independent reader already compared the entire replay suffix
+        # and checked the next control serial and the per-inode sync trace.
+        require(len(rows) == 24
+                and all(type(r["cache"]) is bool and r["op"] != 53 and
+                        r["sync"][1:] == [0 if r["cache"] else None, 1] for r in rows)
+                and Counter((r["cache"], r["status"] == 0) for r in rows)
+                == {(True, True): 3, (True, False): 15, (False, True): 1, (False, False): 5},
+                "incomplete COMMIT slot outcomes")
+    refs = (f" [Verus]({run}/proof.json) · [Stateright and callers]({run}/tests.xml) · "
+            f"[paired limits]({run}/budget.json) · [uncached]({run}/uncached.json) · [reconnect]({run}/commit.json)")
+    return {
+        "advance": "Each new successful SEQUENCE consumed one serial, including later operation errors. "
+                   "The dispatcher exercised MAX → 0 → 1 and an outstanding reservation." + refs,
+        "cache_independent": "Both peers accepted the next serial after 18 cached and six uncached cases. "
+                             "The uncached COMMIT retry on a new transport did not consume a new serial." + refs,
+        "cache_success": "Three successful cached replies per peer matched without another sync. A separate "
+                         "COMMIT and RENAME survived reconnect. Local retries kept the earlier READ data." + refs,
+        "cache_error": "Fifteen cached later failures per peer repeated the prefix and error with no retry "
+                       "sync. The local dispatcher preserved a prior READ despite changed bytes and a pending "
+                       "WRITE. Paired error duplicates used the original connection." + refs,
+    }
+
+
+def continuity_decision(report, run, data, passed):
+    """After recheck(wire), cover only continuity in the shared §18.32.3 sentence."""
+    links = (report.parent / "links.tsv").read_text().splitlines()
+    rows = [line for line in links if line.startswith("rfc8881.txt\t1270984\t")]
+    locations = (r"rfc8881.txt\t1270984\tMUST\tCITATION crates/glidenfs/src/volume\.rs:[1-9]\d*, "
+                 r"TEST crates/glidenfs/src/volume/writeback/tests\.rs:[1-9]\d*, "
+                 r"TEST crates/verify/src/wire\.rs:[1-9]\d*")
+    totals = data["commit"].get("verifier_totals", {})
+    profiles = {f"{profile}/{peer}" for profile in ("conformance", "live_ext4_operations-capture")
+                for peer in ("candidate", "linux")}
+    require(1270984 in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(locations, rows[0])
+            and SUCCESS_PROOF in data["verus"]["functions"]
+            and all(passed.get(case) == "PASS" for case in INSTANCE_TESTS)
+            and data["tests"].get(LIVE + "operations") == "PASS"
+            and {*INSTANCE_CONTROLS, "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier"}
+            <= set(data["commit"]["controls"]) and totals.keys() == profiles
+            and all(streams == {"writer": {"WRITE": 54, "COMMIT": 35}, "observer": {"WRITE": 0, "COMMIT": 12}}
+                    and all(type(n) is int for counts in streams.values() for n in counts.values())
+                    for streams in totals.values()), "incomplete COMMIT verifier continuity evidence")
+    return ("[One immutable value](../../crates/glidenfs/src/volume.rs) per attached export. "
+            f"Both operations use [the proved encoder]({run}/proof.json). "
+            f"[Caller tests]({run}/tests.xml) cover two files, two clients and all requested stability modes. "
+            f"[Each stream pair]({run}/commit.json) matched 54 WRITE and 47 COMMIT results, including "
+            "fresh calls after reconnect. This covers continuity only. Random draws may repeat across starts.")
 
 
 def stateid_decision(report, run, data, passed):
@@ -1312,7 +1441,8 @@ def commit_decisions(run, functions, passed):
              "It assumes the RPC length and grants are correct.")
     decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
              REPLAY_PROOFS, (*REPLAY_CASES, BUDGET_TESTS[0]),
-             "The proof covers slot decisions for supplied identity and cache inputs. Stateright "
+             "The proof covers slot decisions and replacement of the request and optional response suffix. "
+             "It assumes the supplied identity, cache flag and operation count. Stateright "
              "checks one slot and three operations. The dispatcher test replays a pre-fence COMMIT success "
              "and requires IO on the next serial. Concurrent slots use synthetic replies. "
              "COMMIT reply limits are exercised separately. Caller locking, request identity, "
@@ -1363,9 +1493,12 @@ def build_summary(root, out, report):
     verified = {"args": argument_decision(report, run, data, passed),
                 "success": success_decision(report, run, data, passed),
                 "handle": handle_decision(report, run, data, passed),
-                "stateid": stateid_decision(report, run, data, passed)}
+                "stateid": stateid_decision(report, run, data, passed),
+                "continuous": continuity_decision(report, run, data, passed)}
     verified.update(admission_decisions(report, run, data, passed))
     verified.update(compound_decisions(report, run, data, passed))
+    verified.update(slot_decisions(report, run, data, passed))
+    verified.update(reply_decisions(report, run, data, passed))
     pilot = commit_pilot.render(observations, verified=verified)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()

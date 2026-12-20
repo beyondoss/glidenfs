@@ -6,6 +6,33 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Verifier and slot controls
+
+**Focused checks only.** Duvet added four previously unkeyed channel
+sentences. Ten new pairs brought the total to 27 of 1,220. Removing
+the new locations reproduced each preceding inventory and link digest.
+The [continuity decision](methodology.md#commit-verifier-scope) leaves
+the second obligation in the same sentence open.
+
+In disposable copies, changing the WRITE verifier alone failed the
+two-file test. Reusing a constant across volume constructions failed
+the repeated-draw test. On 631eb69 captures, the previous reader missed
+48 changed verifier values and 48 changed stability levels outside the
+central windows. The new reader rejected each change. Changing one
+verifier byte at a time in 216 successful WRITE and 188 successful
+COMMIT results produced 404 rejections. The three-start decoder also
+rejected nine consistently substituted lock grants. The original
+ce5718e captures matched after excluding the four new controls and
+the new reply counts. The restart report matched byte for byte.
+
+Standalone Verus verified 15 session replay functions. Removing the
+buffer clear or dropping the suffix separately failed verification.
+The [Stateright replay model](replay.md) passed using the production
+storage helper. Eight kernel tests, 174 library tests, 98 verifier tests
+and 149 Python checks passed. Five library tests and 32 verifier tests
+were ignored. Formatting and workspace Clippy passed. This source
+requires a new recording before any live verdict can attach.
+
 ## Partial COMMIT recording at ce5718e
 
 **12 of 39 verified, 38 observed.** The [request and stateid checks](#request-and-stateid-controls)

@@ -941,10 +941,13 @@ impl<'a> Trace<'a> {
         check_stability(stability, committed)?;
         self.observe("write.committed", committed);
         let verifier = res.quad()?;
-        ensure(
-            *self.verifier.get_or_insert(verifier) == verifier,
-            "WRITE verifier changed",
-        )?;
+        //= rfc8881.txt#section-18.32.3
+        //= type=test
+        //# This cookie MUST be unchanged during a single
+        //# instance of the NFSv4.1 server and MUST be unique between instances
+        //# of the NFSv4.1 server.
+        let matches = *self.verifier.get_or_insert(verifier) == verifier;
+        ensure(matches, "WRITE verifier changed")?;
         res.end()?;
         Ok(committed)
     }

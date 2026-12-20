@@ -27,7 +27,20 @@ fn write_at(
     stable: u32,
     data: &[u8],
 ) -> Result<u32> {
-    let mut files = volume.compound(ClientId(1));
+    let (committed, verifier) = write_reply(volume, ClientId(1), node, offset, stable, data)?;
+    assert_eq!(verifier, volume.verifier);
+    Ok(committed)
+}
+
+fn write_reply(
+    volume: &Volume,
+    client: ClientId,
+    node: &Arc<Node>,
+    offset: u64,
+    stable: u32,
+    data: &[u8],
+) -> Result<(u32, [u8; 8])> {
+    let mut files = volume.compound(client);
     files.set(Handle::Real(node.clone()));
     let mut arg = Output::default();
     arg.words(&[0; 4]);
@@ -41,18 +54,85 @@ fn write_at(
     let committed = x.word()?;
     const ALLOWED: [(u32, u32); 6] = include!("../../../../../verify/fixtures/write-stability.in");
     assert!(ALLOWED.contains(&(stable, committed)));
-    assert_eq!(x.fixed::<8>()?, volume.verifier);
+    let verifier = x.fixed()?;
     x.end()?;
-    Ok(committed)
+    Ok((committed, verifier))
 }
 
 fn commit(volume: &Volume, node: &Arc<Node>) -> Result<()> {
-    let mut files = volume.compound(ClientId(2));
+    assert_eq!(commit_reply(volume, ClientId(2), node)?, volume.verifier);
+    Ok(())
+}
+
+fn commit_reply(volume: &Volume, client: ClientId, node: &Arc<Node>) -> Result<[u8; 8]> {
+    let mut files = volume.compound(client);
     files.set(Handle::Real(node.clone()));
     let mut out = Output::default();
     files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED)?;
-    assert_eq!(out.0, volume.verifier);
-    Ok(())
+    out.0.try_into().map_err(|_| BAD_XDR)
+}
+
+#[test]
+fn one_write_verifier_across_clients_files_and_stability_levels() -> Result<()> {
+    fixture(|volume, first, path| {
+        let other = path.with_file_name("other");
+        std::fs::write(&other, b"original")?;
+        let second = volume.open_child(&volume.root, b"other")?;
+        assert_ne!(first.id, second.id);
+        let (a, b) = (ClientId(1), ClientId(2));
+
+        // Pin the first clean COMMIT reply before either client writes.
+        let expected = commit_reply(volume, a, first)?;
+        assert_eq!(expected, volume.verifier);
+        for (client, node) in [(a, first), (b, &second)] {
+            let reply = write_reply(volume, client, node, 0, 0, b"unstable")?;
+            assert_eq!(reply, (0, expected));
+        }
+        // The other client flushes only the first file. A stable WRITE
+        // drains the second file and leaves a clean COMMIT for its writer.
+        assert_eq!(commit_reply(volume, b, first)?, expected);
+        assert_eq!(first.commit_target()?, Target::Empty);
+        assert!(!lock(&second.pending)?.is_empty());
+        let (level, verifier) = write_reply(volume, a, &second, 0, 1, b"datasync")?;
+        assert!(matches!(level, 1 | 2));
+        assert_eq!(verifier, expected);
+        assert_eq!(second.commit_target()?, Target::Empty);
+        assert_eq!(commit_reply(volume, b, &second)?, expected);
+
+        let reply = write_reply(volume, b, first, 0, 2, b"filesync")?;
+        assert_eq!(reply, (2, expected));
+        assert_eq!(first.commit_target()?, Target::Empty);
+        assert_eq!(commit_reply(volume, a, first)?, expected);
+        assert_eq!(std::fs::read(path)?, b"filesync");
+        assert_eq!(std::fs::read(other)?, b"datasync");
+        Ok(())
+    })
+}
+
+#[test]
+fn fresh_volume_draws_a_new_write_verifier_without_data_loss() -> Result<()> {
+    fixture(|initial, first, path| {
+        let root = path.parent().ok_or(BAD_XDR)?;
+        let client = ClientId(1);
+        let mut seen = std::collections::HashSet::from([commit_reply(initial, client, first)?]);
+        // Fresh test volumes over the same directory. Compare with every
+        // previous draw. This samples the generator without simulating loss.
+        for _ in 0..8 {
+            let volume = Volume::new(root)?;
+            let node = volume.open_child(&volume.root, b"file")?;
+            let before = commit_reply(&volume, client, &node)?;
+            //= rfc8881.txt#section-18.32.3
+            //= type=test
+            //# This cookie MUST be unchanged during a single
+            //# instance of the NFSv4.1 server and MUST be unique between instances
+            //# of the NFSv4.1 server.
+            assert!(seen.insert(before));
+            let reply = write_reply(&volume, client, &node, 0, 2, b"original")?;
+            assert_eq!(reply, (2, before));
+            assert_eq!(commit_reply(&volume, client, &node)?, before);
+        }
+        Ok(())
+    })
 }
 
 #[test]

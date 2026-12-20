@@ -187,8 +187,9 @@ class Evidence(unittest.TestCase):
             ev.share_links(report, data)
 
     def test_commit_requires_both_profiles_and_builds(self):
-        offsets = (148048, 148144, 1080503, 1080660, 1082079, 1086830, 1123092,
-                   1123244, 1123314, 1124770, 1332961, 1333403, 1335957)
+        offsets = (135621, 135724, 148048, 148144, 148720, 148815, 149196, 149379, 149538,
+                   1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1124770,
+                   1270984, 1332961, 1333403, 1334208, 1335400, 1335957)
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
             f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in offsets))
@@ -224,6 +225,8 @@ class Evidence(unittest.TestCase):
         result["controls"] += ["reconnect log", "reconnect transport", "reconnect retry roster",
                                "reconnect verifier", "reconnect entry", "reconnect revision",
                                "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier"]
+        result["controls"] += ["stable WRITE verifier", "stable WRITE result", "single instance verifier",
+                               "verifier result counts"]
         result["reconnect"] = dict.fromkeys(result["checks"], 1)
         result["controls"] += ["current CLOSE stateid", "COMMIT CREATE backing", "COMMIT CREATE observer",
                                "COMMIT CREATE tail", "COMMIT CREATE XID", "COMMIT CREATE status"]

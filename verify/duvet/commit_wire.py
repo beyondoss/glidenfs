@@ -423,6 +423,93 @@ def valid_writes(probes, sid, seq, candidate, file, state):
     return verifier, levels
 
 
+def verifier_totals(streams):
+    # Decode every reply, including prefixes of failed compounds, without
+    # selecting on the shape or decodability of the original requests.
+    from xdrdef.nfs4_pack import NFS4Unpacker
+
+    values, totals = set(), {}
+    for role, stream in zip(("writer", "observer"), streams, strict=True):
+        counts = {"WRITE": 0, "COMMIT": 0}
+        for _, reply in stream:
+            require(reply[4:24] == words(1, 0, 0, 0, 0), "verifier RPC envelope")
+            x = NFS4Unpacker(reply[24:])
+            result = x.unpack_COMPOUND4res()
+            x.done()
+            for op in result.resarray:
+                if op.resop in (38, 5) and op.switch.status == 0:
+                    values.add(op.switch.resok4.writeverf)
+                    counts["WRITE" if op.resop == 38 else "COMMIT"] += 1
+        totals[role] = counts
+    require(len(values) == 1, "single instance verifier")
+    require(totals == {"writer": {"WRITE": 54, "COMMIT": 35},
+                       "observer": {"WRITE": 0, "COMMIT": 12}}, "verifier result counts")
+    return totals
+
+
+def continuity_controls(streams):
+    writer, observer = streams
+    i = next(i for i, (q, r) in enumerate(writer)
+             if q[-4104:-4096] == words(2, 4096) and r[80:96] == words(22, 0, 38, 0))
+    q, r = writer[i]
+    for reason in ("stable WRITE result", "stable WRITE verifier",
+                   "single instance verifier", "verifier result counts"):
+        altered = writer.copy()
+        if reason == "verifier result counts":
+            del altered[i]
+        elif reason == "stable WRITE result":
+            altered[i] = q, r[:-12] + words(1) + r[-8:]
+        else:
+            altered[i] = q, r[:-1] + bytes([r[-1] ^ 1])
+        try:
+            if reason.startswith("stable"):
+                check([altered, observer], True)
+            else:
+                verifier_totals([altered, observer])
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected verifier failure for {reason}: {error}")
+            yield reason
+        else:
+            raise ValueError(f"accepted mutation: {reason}")
+
+
+def stable_file_writes(stream, sid, client, directory, verifier, candidate):
+    # Exclusive creation and resize issue six full FILE_SYNC writes on
+    # other files in the writer session, two before COMMIT and four after.
+    names = (b"exclusive-write", b"resize", b"exclusive2", b"exclusive3",
+             b"exclusive-all", b"exclusive-sized")
+    latest_open = None
+    writes = []
+    for i, (q, r) in enumerate(stream):
+        if q[84:100] != sid:
+            continue
+        # After SEQUENCE, retain the most recent successful PUTFH and OPEN.
+        if q[76:84] == words(4, 53) and r[80:96] == words(22, 0, 18, 0):
+            latest_open = i
+        # FILE_SYNC4 and opaque length precede the terminal 4096-byte payload.
+        if q[76:84] == words(3, 53) and q[-4104:-4096] == words(2, 4096):
+            writes.append((i, latest_open))
+    require(len(writes) == 2 * len(names), "stable WRITE roster")
+    for name, (i, previous), (j, _) in zip(names, writes[::2], writes[1::2], strict=True):
+        require(j == i+1 and previous is not None, "stable WRITE pair")
+        opened = decode(stream[previous])[0][0].opsequence.sa_sequenceid
+        args, res = sequenced(stream[previous], [22, 18, 10], sid, opened, candidate, [])
+        op = args[2].opopen
+        handle = res[3].opgetfh.resok4.object
+        state = stateid(res[2].opopen.resok4.stateid)
+        require(args[1].opputfh.object == directory and op.owner.clientid == client
+                and op.claim.claim == 0 and op.claim.file == name and op.share_access & 2,
+                "stable WRITE OPEN")
+        seq = decode(stream[i])[0][0].opsequence.sa_sequenceid
+        args, res = sequenced(stream[i], [22, 38], sid, seq, candidate, [])
+        w, done = args[2].opwrite, res[2].opwrite.resok4
+        require(seq > opened and handle and args[1].opputfh.object == handle and stateid(w.stateid) == state
+                and w.offset == 0 and len(w.data) == done.count == 4096, "stable WRITE target")
+        require(w.stable == done.committed == 2, "stable WRITE result")
+        require(done.writeverf == verifier, "stable WRITE verifier")
+        sequenced(stream[j], [22, 38], sid, seq, candidate, [], retry=stream[i])
+
+
 def invalid_writes(probes, sid, seq, candidate, file, state):
     # READ and GETATTR before the probes and after each duplicate pair.
     # Each duplicate is a robustness check, not a simulated lost reply.
@@ -703,6 +790,7 @@ def check(streams, candidate):
             names = {handle: name.decode() for name, handle in handles.items()}
             invalid_writes(stream[start-10:start], sid, seq, candidate, file, state)
             verifier, levels = valid_writes(stream[setup_end:start-10], sid, seq-21, candidate, file, state)
+            stable_file_writes(stream, sid, client, directory, verifier, candidate)
 
         def call(ops, status=0, retry=None, short=None):
             nonlocal seq
@@ -1189,7 +1277,7 @@ def main(run):
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
     captures, checks, levels, reconnects, statuses, first, handles = {}, {}, {}, {}, {}, {}, {}
-    stateids, stopped, later = {}, {}, {}
+    stateids, stopped, later, totals = {}, {}, {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -1199,6 +1287,7 @@ def main(run):
                 raw = (run / path).read_bytes()
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
+            totals[directory] = verifier_totals(streams)
             flags, stability, outcomes, observations, stateids[directory], later[directory] = check(
                 streams, peer == "candidate")
             checks[directory], levels[directory], statuses[directory] = flags, stability, outcomes
@@ -1218,6 +1307,7 @@ def main(run):
             reconnects[directory] = reconnect(streams[0], raw.decode(), peer == "candidate")
             if directory == "conformance/candidate":
                 rejected = list(controls(streams))
+                rejected.extend(continuity_controls(streams))
                 rejected.extend(first_controls(streams[0]))
                 rejected.extend(termination_controls(streams, raw.decode()))
                 rejected.extend(reconnect_controls(streams[0], raw.decode()))
@@ -1235,6 +1325,7 @@ def main(run):
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
                       "checks": checks, "statuses": statuses, "controls": rejected, "levels": levels,
+                      "verifier_totals": totals,
                       "reconnect": reconnects, "first": first, "handles": handles,
                       "stateids": stateids, "stopped": stopped, "later": later}, sort_keys=True))
 

@@ -5,17 +5,24 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#request-and-stateid-controls) has 1,216 extracted
-rows, 1,199 without both links and 17 with both links. These
+The [COMMIT audit](results.md#verifier-and-slot-controls) has 1,220 extracted
+rows, 1,193 without both links and 27 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [ce5718e recording](results.md#partial-commit-recording-at-ce5718e)
-verified twelve of 39 behaviors. Next check verifier continuity for
-one logical server across all successful WRITE and COMMIT replies.
-Separate that verdict from uniqueness across starts. Check slot progress,
-reply caching and size limits with both cache modes and wraparound.
-Keep the crossing recommendation, failed writeback comparison, paused
-reference case and earlier timeout open.
+verified twelve of 39 behaviors. Run the [combined profile](duvet/README.md#recording-a-build)
+including all twelve storage cuts. Check continuity, slot advancement,
+both cache modes, cached successes and later errors, both overflow
+statuses and placement. Repeat offline readback and remove each new
+prerequisite from private copies. Keep the failed writeback comparison,
+paused reference case, earlier timeout and crossing recommendation open.
+
+Next check [persistent recovery](linux/persistent.md#commit-range-recovery)
+after a first whole-file COMMIT with disjoint writers and after a reboot
+with outstanding UNSTABLE data. The latter needs a comparison of the
+pre-cut WRITE verifier to the first post-reclaim COMMIT before resend,
+along with recovered bytes and metadata. The current twelve trials cut
+after COMMIT. They cannot establish turnover after possible loss.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

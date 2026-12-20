@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from commit_resend import grants
 from commit_wire import checked, decode, pairs, require, stateid, words
 
 
@@ -39,6 +40,14 @@ def grant(stream, start):
     identity = (offer.eia_clientowner.co_verifier, client.eir_server_owner.so_major_id,
                 client.eir_server_scope)
     return identity, client.eir_clientid, session.csr_sessionid
+
+
+def writer_lock(client, opened, owner, locked):
+    require(owner.lock_owner.clientid == client and owner.lock_owner.owner == b"writer-lock"
+            and stateid(owner.open_stateid) == stateid(opened), "LOCK state")
+    # §8.2.2–3. Validate the grants themselves before comparing their later uses.
+    grants(opened, locked)
+    return stateid(locked)
 
 
 def check(stream, backing):
@@ -82,10 +91,8 @@ def check(stream, backing):
         lock = args[2].oplock
         require((lock.locktype, lock.offset, lock.length) == (2, 3, 11)
                 and lock.reclaim == bool(boot) and lock.locker.new_lock_owner, "LOCK reclaim")
-        owner = lock.locker.open_owner
-        require(owner.lock_owner.clientid == client and owner.lock_owner.owner == b"writer-lock"
-                and stateid(owner.open_stateid) == stateid(opened.stateid), "LOCK state")
-        lock_id = stateid(res[2].oplock.resok4.lock_stateid)
+        lock_id = writer_lock(client, opened.stateid, lock.locker.open_owner,
+                              res[2].oplock.resok4.lock_stateid)
 
         def write(sequence, level):
             args, res = call(sequence, 22, 38)

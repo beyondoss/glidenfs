@@ -309,6 +309,125 @@ fn dirty_file(f: &Fixture) -> Result<CommitRequests> {
     })
 }
 
+fn sequence_error(f: &Fixture, request: &Output, status: u32) -> Result<()> {
+    let mut expected = Output::default();
+    expected.words(&[status, 0, 1, 53, status]);
+    assert_eq!(
+        f.dispatch(request)?.0.get(28..),
+        Some(expected.0.as_slice())
+    );
+    Ok(())
+}
+
+#[test]
+fn commit_slot_retries_across_wrap_preserve_read_and_later_error() -> Result<()> {
+    for cached in [false, true] {
+        let f = Fixture::new()?;
+        let file = dirty_file(&f)?;
+        let volume = &f.export.volume;
+        let mut header = Input(&file.first.0);
+        header.take(16)?;
+        let id = header.fixed::<16>()?;
+        f.export.sessions.find(id)?.seed_before_wrap_for_test()?;
+
+        // Use the opposite cache mode after wrap. Each dispatch starts
+        // with new transport bindings. The slot belongs to the session.
+        for (serial, cache, before, after) in [
+            (u32::MAX, cached, b"written!", b"changed!"),
+            (0, !cached, b"changed!", b"changed?"),
+        ] {
+            let mut request = Output(file.first.0.clone());
+            let (status, count) = if serial == 0 { (20, 6) } else { (0, 5) };
+            request.patch(8, count)?;
+            request.patch(32, serial)?;
+            request.patch(44, u32::from(cache))?;
+            // PUTFH, COMMIT, GETFH, READ, then optionally LOOKUP on a file.
+            request.words(&[25, 0, 0, 0, 0, 0, 0, 8]);
+            let mut expected = Output(file.success.clone());
+            expected.words(&[25, 0, 1]);
+            expected.opaque(before)?;
+            if status != 0 {
+                request.word(15);
+                request.opaque(b"child")?;
+                expected.words(&[15, 20]);
+            }
+            assert!(volume.pending_for_test(b"file")?);
+            assert_eq!(f.run(&request, status, count)?, expected.0);
+            assert!(!volume.pending_for_test(b"file")?);
+
+            // A new UNSTABLE WRITE changes the bytes READ would return
+            // and leaves a pending witness a repeated COMMIT would drain.
+            let mut write = f.request(256, 2)?;
+            write.word(15);
+            write.opaque(b"file")?;
+            write.words(&[38, 0, 0, 0, 0, 0, 0, 0]);
+            write.opaque(after)?;
+            f.run(&write, 0, 5)?;
+            assert_eq!(fs::read(f.root.join("file"))?, after);
+            assert!(volume.pending_for_test(b"file")?);
+
+            let mut skipped = Output(request.0.clone());
+            skipped.patch(32, serial.wrapping_add(2))?;
+            sequence_error(&f, &skipped, 10063)?;
+            if cache {
+                assert_eq!(f.run(&request, status, count)?, expected.0);
+            } else {
+                let mut retry = Output::default();
+                retry.words(&[22, 10068]);
+                assert_eq!(f.run(&request, 10068, 2)?, retry.0);
+            }
+            assert!(volume.pending_for_test(b"file")?);
+        }
+        // A fresh serial after the failed LOOKUP can flush the last write.
+        assert_eq!(f.run(&file.first, 0, 4)?, file.success);
+        assert!(!volume.pending_for_test(b"file")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result<()> {
+    let f = Fixture::new()?;
+    let file = dirty_file(&f)?;
+    let mut input = Input(&file.first.0);
+    input.take(8)?;
+    let identity = input.0;
+    let count = input.word()?;
+    assert_eq!(input.word()?, 53);
+    let seq = Sequence::read(&mut input)?;
+    let session = f.export.sessions.find(seq.id)?;
+    // Pause the actual slot reservation before executing its suffix.
+    let mut out = Output(vec![0; 48]);
+    let Action::Execute(active) =
+        session.begin(&seq, identity, count, file.first.0.len() + 64, 0, &mut out)?
+    else {
+        return Err(BAD_XDR);
+    };
+    sequence_error(&f, &file.first, 10008)?;
+    sequence_error(&f, &file.next, 10063)?;
+    sequence_error(&f, &file.first, 10008)?;
+    assert!(f.export.volume.pending_for_test(b"file")?);
+
+    let start = out.0.len();
+    let result = execute(
+        &mut input,
+        &mut out,
+        &session,
+        count,
+        &active,
+        &f.export,
+        &mut Bindings::default(),
+    )?;
+    assert_eq!(result, (0, 4));
+    let tail = out.0.get(start..).ok_or(BAD_XDR)?;
+    assert_eq!(tail, file.success);
+    active.finish(result.0, result.1, tail)?;
+    assert!(!f.export.volume.pending_for_test(b"file")?);
+    assert_eq!(f.run(&file.first, 0, 4)?, file.success);
+    assert_eq!(f.run(&file.next, 0, 4)?, file.success);
+    Ok(())
+}
+
 #[test]
 fn commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write() -> Result<()> {
     use rustix::io::Errno;

@@ -314,6 +314,10 @@ impl Volume {
             handles: Mutex::new(handles),
             opens: Mutex::default(),
             locks: Mutex::default(),
+            //= rfc8881.txt#section-18.32.3
+            //# This cookie MUST be unchanged during a single
+            //# instance of the NFSv4.1 server and MUST be unique between instances
+            //# of the NFSv4.1 server.
             verifier: random()?,
             writeback: writeback::Writeback::default(),
         })

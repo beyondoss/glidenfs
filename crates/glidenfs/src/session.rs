@@ -605,7 +605,6 @@ impl Slot {
                 .try_reserve_exact(required - bytes.len())
                 .map_err(|_| DELAY)?;
         }
-        bytes.clear();
         Ok(std::mem::take(bytes))
     }
 
@@ -656,18 +655,20 @@ pub(crate) struct Reservation<'a> {
 impl Reservation<'_> {
     pub fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
         let request_len = self.request.len();
-        self.buffer.extend_from_slice(self.request);
-        // A solo SEQUENCE is always replayable and has no suffix.
-        if self.seq.cache {
-            debug_assert!(tail.len() <= self.buffer.capacity() - request_len);
-            self.buffer.extend_from_slice(tail);
-        }
+        debug_assert!(!self.seq.cache || tail.len() <= self.buffer.capacity() - request_len);
+        let replayable =
+            replay::record_reply(&mut self.buffer, self.request, tail, self.seq.cache, count);
         *lock(self.slot)? = Slot::Done {
             serial: self.seq.serial,
             bytes: self.buffer,
             request_len,
             granted: self.granted,
-            reply: replay::replayable(self.seq.cache, count).then_some(Reply { status, count }),
+            //= rfc8881.txt#section-2.10.6.4
+            //# Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that
+            //# matter) is returned on an operation other than the first operation
+            //# (SEQUENCE or CB_SEQUENCE), then the reply MUST be cached if sa_cachethis
+            //# or csa_cachethis is TRUE.
+            reply: replayable.then_some(Reply { status, count }),
         };
         Ok(())
     }
@@ -709,6 +710,9 @@ impl Session {
             .map_err(Status)?;
         let slot = self.slots.get(seq.slot as usize).ok_or(Status(10053))?;
         let mut state = lock(slot)?;
+        //= rfc8881.txt#section-2.10.6.1.3
+        //# Whether or not the requester requests the reply to be cached has no effect
+        //# on the slot processing.
         let decision = state.decide(seq.serial, request)?;
         let mut window = self.callback.window();
         if seq.slot > window.highest && decision == Decision::Run {
@@ -726,7 +730,16 @@ impl Session {
             self.callback.status(),
         ]);
         let (bound, overflow) =
+            //= rfc8881.txt#section-18.36.3
+            //# After the session is created, if a requester sends a request for which
+            //# the size of the reply would exceed ca_maxresponsesize_cached, the
+            //# replier will return NFS4ERR_REP_TOO_BIG_TO_CACHE, per the description in
+            //# Section 2.10.6.4.
             glidenfs_kernels::reply::limit(self.fore.response, self.fore.cached, seq.cache);
+        //= rfc8881.txt#section-18.36.3
+        //# After the session is created, if a requester sends a request for which the
+        //# size of the reply would exceed this value, the replier will return
+        //# NFS4ERR_REP_TOO_BIG, per the description in Section 2.10.6.4.
         let too_big = Status(overflow);
         let limit = bound as usize;
         // The integrity checksum follows the body. Reserve it before
@@ -795,6 +808,23 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Session {
+        // Skip the first 2^32 - 2 requests. The test starts with a fresh
+        // serial and never attempts to replay the synthetic predecessor.
+        pub(crate) fn seed_before_wrap_for_test(&self) -> Result<()> {
+            let mut slot = lock(self.slots.first().ok_or(BAD_SESSION)?)?;
+            assert!(matches!(*slot, Slot::New));
+            *slot = Slot::Done {
+                serial: u32::MAX - 1,
+                bytes: Vec::new(),
+                request_len: 0,
+                granted: 0,
+                reply: None,
+            };
+            Ok(())
+        }
+    }
+
     #[test]
     fn check_sequence_transitions() {
         for serial in [1, 2, 42, u32::MAX] {

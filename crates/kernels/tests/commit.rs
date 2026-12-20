@@ -117,3 +117,22 @@ fn rpc_fragment_length_counts_only_contents() {
         }
     }
 }
+
+#[test]
+fn slot_keeps_request_and_only_the_requested_reply() {
+    use glidenfs_kernels::session_replay::record_reply;
+    for (cache, count, tail) in [
+        (false, 1, b"".as_slice()),
+        (false, 2, b"error"),
+        (true, 2, b"error"),
+        (true, 4, b"success"),
+        (true, 5, b"success then error"),
+    ] {
+        let mut buffer = Vec::with_capacity(50);
+        buffer.extend_from_slice(b"old request and reply");
+        let replay = record_reply(&mut buffer, b"request", tail, cache, count);
+        assert_eq!(replay, cache || count == 1);
+        let expected = if cache { tail } else { b"" };
+        assert_eq!(buffer, [b"request".as_slice(), expected].concat());
+    }
+}

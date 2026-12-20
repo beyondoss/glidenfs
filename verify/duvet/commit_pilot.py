@@ -138,7 +138,7 @@ RELATED = {
 
 COMPOUND = (1080503, 1080660, 1082079)
 CURRENT_STATEID = 1086830
-REQUEST_PROSE = (148048, 1332961, 1333403)
+CHANNEL_PROSE = (135621, 148048, 148720, 1332961, 1333403, 1334208, 1335400)
 
 
 def check_related(locate, extracted):
@@ -146,7 +146,7 @@ def check_related(locate, extracted):
     # definition is prose. The level belongs to the extraction only.
     levels = dict.fromkeys((134656, 134756, 135724, 149196, 149379, 149538,
                             1270984, 1271128, 1334446, 1335957), "MUST")
-    levels.update(dict.fromkeys((*COMPOUND, CURRENT_STATEID, *REQUEST_PROSE), "AUTO"))
+    levels.update(dict.fromkeys((*COMPOUND, CURRENT_STATEID, *CHANNEL_PROSE), "AUTO"))
     levels.update({148144: "MAY", 148621: "SHOULD", 148815: "MAY", 149044: "MAY"})
     require({start: extracted[start] for start in RELATED if start in extracted} == levels
             and all(locate("rfc8881.txt", start, end) == "section-" + section

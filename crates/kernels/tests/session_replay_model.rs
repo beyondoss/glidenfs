@@ -1,7 +1,7 @@
 //! Stateright drives `session_replay` against one slot and one client.
 //!
 //! Every server step calls the production kernel: `decide`, `needs_identity`,
-//! `started`, `finished`. As in production, the server performs the mutation
+//! `started`, `record_reply`, `finished`. The server performs the mutation
 //! exactly when the kernel returns `Run` (`Action::Execute`), so an
 //! `Execution` is recorded on that verdict and the model cannot see a double
 //! run the kernel does not order. What is independent of the kernel is the
@@ -16,9 +16,11 @@
 //! ever sent, and one changed request on the sequence ID the server has accepted
 //! (executing or finished).
 //! Not covered: more than one slot, retirement, other sessions, request
-//! bytes (the model supplies `same` from content equality), and a delayed
+//! encoding (one identity byte and a synthetic result here), and a delayed
 //! duplicate that outlives 2^32 operations on the slot.
-use glidenfs_kernels::session_replay::{Phase, Verdict, decide, finished, needs_identity, started};
+use glidenfs_kernels::session_replay::{
+    Phase, Verdict, decide, finished, needs_identity, record_reply, started,
+};
 use stateright::{Checker, Model, Property};
 
 const OPS: usize = 3;
@@ -303,7 +305,31 @@ impl Model for Replay {
                     .iter()
                     .rev()
                     .find(|r| r.serial == execution.serial && r.content == execution.content)?;
-                n.slot = finished(request.serial, request.cache, request.ops);
+                // Exercise the production reuse of a nonempty buffer. The
+                // model uses a one-byte request and an execution number for
+                // the suffix. A lone SEQUENCE has no suffix.
+                let mut bytes = vec![0xff; 5];
+                let result = execution.result.to_be_bytes();
+                let tail = if request.ops == 1 {
+                    &[][..]
+                } else {
+                    &result[..]
+                };
+                let replayable = record_reply(
+                    &mut bytes,
+                    &[request.content],
+                    tail,
+                    request.cache,
+                    request.ops,
+                );
+                n.slot = Phase::Done {
+                    serial: request.serial,
+                    replayable,
+                };
+                let expected = if request.cache { tail } else { &[][..] };
+                n.wrong_reply |= n.slot != finished(request.serial, request.cache, request.ops)
+                    || bytes.first() != Some(&request.content)
+                    || bytes.get(1..) != Some(expected);
                 n.held = Some(Held {
                     content: held.content,
                     result: execution.result,

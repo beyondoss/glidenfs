@@ -56,6 +56,11 @@ impl Budget {
         if reply::fits(self.room, bytes, self.following, next_opcode(next)) {
             Ok(())
         } else {
+            //= rfc8881.txt#section-2.10.6.4
+            //# A replier MAY return NFS4ERR_REP_TOO_BIG as the status for the first
+            //# operation (SEQUENCE or CB_SEQUENCE) in the request, or it MAY opt to
+            //# return it on a subsequent operation (in the same COMPOUND or CB_COMPOUND
+            //# reply).
             Err(Status(self.overflow))
         }
     }

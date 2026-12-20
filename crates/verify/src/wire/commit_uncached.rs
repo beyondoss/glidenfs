@@ -90,6 +90,10 @@ pub(crate) fn check(
         result.expect("COMMIT status", code)?;
         result.end()?;
     }
+    //= rfc8881.txt#section-2.10.6.1.3
+    //= type=test
+    //# Whether or not the requester requests the reply to be cached has no effect on
+    //# the slot processing.
     t.close(&file, false)?;
     writeln!(
         log,
