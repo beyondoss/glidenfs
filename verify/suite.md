@@ -263,8 +263,8 @@ policy](protocol.md#utf-8-tags-and-component-names) for the distinct verdicts.
 Run `bash verify/pynfs.sh --xdr "$src" "$CANDIDATE_BIN"` for COMP5,
 CSESS19 and EID3. The upstream tests permit RPC GARBAGE_ARGS. This
 comparison requires the same NFS-level errors observed with Linux.
-A different permitted outcome still fails the comparison and needs
-separate review under [RFC 8881 §16.2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3).
+A different permitted outcome still fails the comparison. Determine
+its protocol status under [RFC 8881 §16.2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3).
 
 The verifier checks all five illegal-opcode requests in order and
 requires OP_ILLEGAL and NFS4ERR_OP_ILLEGAL in the results. The other

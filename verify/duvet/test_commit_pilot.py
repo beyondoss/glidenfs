@@ -114,6 +114,20 @@ class Pilot(unittest.TestCase):
         with patch.dict(rows[0], bytes=516), self.assertRaisesRegex(ValueError, "size"):
             pilot.reply_observations(rows)
 
+    def test_tagged_sequence_exception_requires_the_production_test(self):
+        name = "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"
+        self.assertIn(name, ev.BUDGET_TESTS)
+        self.assertIn(name, ev.REQUIRED_TESTS)
+        self.assertNotIn("260-byte", pilot.render())
+        for status in ("IGNORED", "TIMEOUT", "FAILED", None):
+            with self.assertRaisesRegex(ValueError, "tagged SEQUENCE"):
+                ev.tagged_sequence_observation("run", {name: status})
+        observation = ev.tagged_sequence_observation("run", {name: "PASS"})
+        line, = [line for line in pilot.render({"sequence_exception": observation}).splitlines()
+                 if "260-byte" in line]
+        self.assertIn("149044", line)
+        self.assertIn("run/tests.xml", line)
+
     def test_commit_decisions_need_named_results(self):
         functions = ["commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [

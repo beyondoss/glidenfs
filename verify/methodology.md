@@ -207,6 +207,25 @@ checks the supplied values, including the operation-count-first policy
 when both limits are exceeded. These paired calls do not exercise
 simultaneous excess, reconnect or storage durability.
 
+### A SEQUENCE error larger than the grant
+
+Run the [dispatcher test](../crates/glidenfs/src/nfs/tests.rs) with
+
+```sh
+cargo test --locked -p glidenfs --lib nfs::tests::tagged_sequence_error_preserves_reply_and_slot -- --exact
+```
+
+Require one passing test. With cachethis false, offer a 256-byte reply
+limit. For SEQUENCE followed by COMMIT the error envelope is 44 bytes
+including RPC. A 212-byte tag fills the grant. A 213-byte tag pads to
+216 bytes and the error occupies 260. [§2.10.6.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.4)
+permits REP_TOO_BIG at SEQUENCE even in the latter case. Check the echoed
+tag, result count, opcode, both statuses and end of reply. Replay the
+previous REMOVE and verify its replacement file survived. Retry the
+rejected serial with an empty tag and expect NOFILEHANDLE at COMMIT.
+This drives the Rust dispatcher with a simulated RPC envelope. The Linux
+comparison and network framing need separate evidence.
+
 ### COMMIT reply limits
 
 Prove the [production sizing functions](../crates/kernels/src/reply.rs)

@@ -80,7 +80,7 @@ SERVER = {
     "response_place": ((148815,), "REP_TOO_BIG may stop at SEQUENCE or later",
                        "Check each stopping point against its visible prefix and sync count."),
     "sequence_exception": ((149044,), "A SEQUENCE REP_TOO_BIG reply may itself exceed the grant",
-                           "Determine whether a negotiated session can reach this case."),
+                           "Compare the [dispatcher test](../../crates/glidenfs/src/nfs/tests.rs) with Linux over TCP."),
     "cache_success": ((149196,), "Cache successful replies when cachethis is true",
                       "Repeat after reconnect with changed READ data to distinguish recomputation."),
     "cache_over": ((149379, 1335400), "Return REP_TOO_BIG_TO_CACHE for cached overflow with cachethis true",

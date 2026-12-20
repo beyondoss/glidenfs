@@ -183,7 +183,8 @@ class Evidence(unittest.TestCase):
         budget = "glidenfs::properties commit::reply_budget"
         pending = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
         space = "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow"
-        required = [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget, pending, space]
+        required = [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget, pending, space,
+                    "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"]
         data["tests"].update(dict.fromkeys(required, "PASS"))
         files = {"server": "s", "verifier": "v"}
         with self.assertRaisesRegex(ValueError, "COMMIT"):

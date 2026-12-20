@@ -23,10 +23,12 @@ SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
 BUDGET_PROOFS = ("reply::limit", "reply::error_size", "reply::fits")
+TAGGED_SEQUENCE = "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"
 BUDGET_TESTS = (
     "glidenfs::properties commit::reply_budget",
     "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness",
     "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow",
+    TAGGED_SEQUENCE,
 )
 WRITE_TESTS = (
     "glidenfs::properties commit::overlapping_writes_preserve_bytes",
@@ -965,6 +967,13 @@ def mount_observation(directory, files, kernel):
             "policies. COMMIT on the wire remains unverified by this observation.")
 
 
+def tagged_sequence_observation(run, passed):
+    require(passed.get(TAGGED_SEQUENCE) == "PASS", "missing tagged SEQUENCE test")
+    return (f"[GlideNFS dispatcher]({run}/tests.xml) returned 256-byte and 260-byte REP_TOO_BIG "
+            "replies at SEQUENCE with a 256-byte grant. The previous REMOVE replay left the replacement "
+            "file intact. Retrying the same sequence with an empty tag reached COMMIT.")
+
+
 def commit_decisions(run, functions, passed):
     """Show the verified decisions separately from observations of server behavior."""
     lines = ["#### COMMIT decisions and proof limits", "",
@@ -1042,6 +1051,7 @@ def build_summary(root, out, report):
     observations = commit_pilot.observations(data, trials)
     observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
     observations["resend"] = resend_summary(root, directory, data)
+    observations["sequence_exception"] = tagged_sequence_observation(run, passed)
     observations["handle_pairs"] = handle_witnesses(data["commit"]["handles"])
     pilot = commit_pilot.render(observations)
     files, tests, proof = data["files"], data["tests"], data["verus"]

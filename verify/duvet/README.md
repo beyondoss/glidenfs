@@ -83,8 +83,9 @@ status, the stopping point, the slot sequence ID and its cached reply.
 The paired request exceeds the grant within the final COMMIT. Section
 2.10.6.4 permits an earlier stop and recommends the crossing operation.
 The worklist preserves both statements and the observed choice.
-It separates cached successes from cached later errors and leaves the
-exception for an oversized SEQUENCE error open.
+It separates cached successes from cached later errors. The
+[oversized SEQUENCE error](../methodology.md#a-sequence-error-larger-than-the-grant)
+requires a named passing dispatcher test on the recorded build.
 
 The [mounted reader](mounted.py) compares all 15 controller steps with
 the ordered results from each Linux guest on both servers under both

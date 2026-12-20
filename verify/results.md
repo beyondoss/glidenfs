@@ -6,6 +6,24 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT reply exception and worklist checks
+
+The [tagged SEQUENCE check](methodology.md#a-sequence-error-larger-than-the-grant)
+was absent from the earlier JUnit selection. The focused suite passed
+17 dispatcher tests and 112 verifier tests. Both tagged requests returned
+10066 at SEQUENCE. An isolated change to return 10067 failed the expected
+status assertion. The first switch back to clean source reused that
+modified executable in a shared diagnostic target. Forcing a rebuild
+from the clean checkout restored 10066 and passed the test. Use separate
+build outputs for deliberate changes. The full evidence recorder already
+builds in a fresh target.
+
+Re-decoding the three boundary captures from `evidence-o6nyimkk`
+checked 39 controls and all 24 capture hashes. The new worklist separates
+the 18 cached GlideNFS duplicates into three successes and 15 later
+errors. All 84 original and 84 duplicate GETFH observations matched.
+This diagnostic readback cannot close any rule on a changed build.
+
 ## Incomplete COMMIT recording at aaecdcd
 
 Private run `evidence-o6nyimkk` stopped at the argument evidence check

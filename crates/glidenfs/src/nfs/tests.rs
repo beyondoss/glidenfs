@@ -267,6 +267,67 @@ fn reserve_setattr_error_bitmap_before_earlier_removal() -> Result<()> {
 }
 
 #[test]
+fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
+    let f = Fixture::new()?;
+    let session = f.session(256)?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+
+    // Cache an effect whose repetition the backing file would expose.
+    let mut remove = Output::default();
+    remove.words(&[0, 1, 4, 53]);
+    remove.0.extend_from_slice(&session);
+    remove.words(&[1, 0, 0, 1, 24, 15]);
+    remove.opaque(b"v000")?;
+    remove.word(28);
+    remove.opaque(b"file")?;
+    let original = f.run(&remove, 0, 4)?;
+    assert!(!path.try_exists()?);
+    fs::write(&path, b"replacement")?;
+
+    let commit = |tag: &[u8]| -> Result<Output> {
+        let mut call = Output::default();
+        call.opaque(tag)?;
+        call.words(&[1, 2, 53]);
+        call.0.extend_from_slice(&session);
+        call.words(&[2, 0, 0, 0, 5, 0, 0, 0]);
+        Ok(call)
+    };
+    // RFC 8881 §2.10.6.4 permits REP_TOO_BIG at SEQUENCE even if the
+    // echoed tag makes that error itself exceed ca_maxresponsesize.
+    for (length, bytes) in [(212, 256), (213, 260)] {
+        let tag = vec![b't'; length];
+        let request = commit(&tag)?;
+        let mut out = Output::default();
+        out.words(&[0, 1, 1, 0, 0, 0, 0]);
+        compound(
+            &mut Input(&request.0),
+            &mut out,
+            &f.export,
+            &mut Call::new(request.0.len() + 64, &mut Bindings::default()),
+        )?;
+        assert_eq!(out.0.len() - 4, bytes);
+        let mut reply = Input(&out.0);
+        reply.take(28)?;
+        assert_eq!(reply.word()?, 10066);
+        assert_eq!(reply.opaque(1024)?, tag);
+        assert_eq!(reply.word()?, 1);
+        assert_eq!(reply.word()?, 53);
+        assert_eq!(reply.word()?, 10066);
+        reply.end()?;
+        assert_eq!(f.run(&remove, 0, 4)?, original);
+        assert_eq!(fs::read(&path)?, b"replacement");
+    }
+
+    // An empty tag on the same sequence reaches COMMIT without a handle.
+    let result = f.run(&commit(b"")?, 10020, 2)?;
+    let mut reply = Input(&result);
+    assert_eq!(reply.word()?, 5);
+    assert_eq!(reply.word()?, 10020);
+    reply.end()
+}
+
+#[test]
 fn uncached_tagged_write_obeys_full_reply_limit() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.root.join("file");
