@@ -37,7 +37,12 @@ pub(super) fn name(n: &[u8]) -> Result<Vec<u8>> {
     Ok(w.0)
 }
 // CREATE4args: type, name, createattrs (bitmap4 + attrlist4).
-pub(super) fn create_dir(ops: &mut Files<'_>, n: &[u8], bitmap: &[u32], attrs: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn create_dir(
+    ops: &mut Files<'_>,
+    n: &[u8],
+    bitmap: &[u32],
+    attrs: &[u8],
+) -> Result<Vec<u8>> {
     let mut a = Output::default();
     a.word(2);
     a.opaque(n)?;
