@@ -36,9 +36,13 @@ impl Trace<'_> {
     fn delayed_commit(&mut self, handle: &[u8]) -> Result<Commit> {
         let mut req = self.commit_request(handle, 0, 0)?;
         let reply = self.exchange(&mut req, false)?;
+        self.finish_delayed(handle, req, &reply)
+    }
+
+    fn finish_delayed(&mut self, handle: &[u8], mut req: Request, reply: &[u8]) -> Result<Commit> {
         let status = Xdr(reply.get(20..).ok_or("missing status")?).word()?;
         let completed = if status == 0 { 4 } else { 3 };
-        let body = self.response(&reply, &req, status, completed)?;
+        let body = self.response(reply, &req, status, completed)?;
         let mut res = Xdr(body);
         res.op(22)?;
         res.expect("COMMIT", 5)?;
@@ -80,15 +84,16 @@ impl Trace<'_> {
     }
 }
 
-fn open_data<'a>(
+fn open_named<'a>(
     stream: &'a mut TcpStream,
     capture: &'a mut dyn Write,
     nonce: u64,
+    name: &str,
 ) -> Result<(Trace<'a>, Open)> {
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "writeback".into());
     trace.check_replays = false;
     let (client, owner, dir) = trace.setup()?;
-    let file = trace.open(&dir, client, &owner, "data", false, None)?;
+    let file = trace.open(&dir, client, &owner, name, false, None)?;
     Ok((trace, file))
 }
 
@@ -101,7 +106,7 @@ pub(crate) struct Original {
 
 impl Original {
     pub(crate) fn reattached(self, stream: &mut TcpStream, capture: &mut impl Write) -> Result<()> {
-        let (mut trace, file) = open_data(stream, capture, self.nonce)?;
+        let (mut trace, file) = open_named(stream, capture, self.nonce, "data")?;
         ensure(trace.session != self.session, "reattachment reused session")?;
         ensure(
             file.handle == self.handle,
@@ -129,10 +134,10 @@ pub(crate) fn exercise(
 ) -> Result<([Commit; 2], Original)> {
     // Append both streams to one file in issue order.
     let (mut primary, mut other) = (capture, capture);
-    let (mut trace, file) = open_data(stream, &mut primary, nonce)?;
+    let (mut trace, file) = open_named(stream, &mut primary, nonce, "data")?;
     // Keep the second session and open alive across the writeback failure.
     let neighbor = healthy
-        .map(|socket| open_data(socket, &mut other, !nonce))
+        .map(|socket| open_named(socket, &mut other, !nonce, "data"))
         .transpose()?;
     let payload = [0x4d; BLOCK];
     ensure(
@@ -178,4 +183,74 @@ pub(crate) fn exercise(
         verifier: trace.verifier.ok_or("missing primary WRITE verifier")?,
     };
     Ok((outcomes, original))
+}
+
+pub(crate) enum Overlap {
+    Hold,
+    Entered,
+    Written,
+    Released,
+    Inspect,
+}
+
+/// Capture the second WRITE in issue order between the COMMIT call and reply.
+pub(crate) fn overlap(
+    first: &mut TcpStream,
+    second: &mut TcpStream,
+    capture: &std::fs::File,
+    nonce: u64,
+    same: bool,
+    mut step: impl FnMut(Overlap) -> Result<()>,
+) -> Result<[Commit; 3]> {
+    let (mut a, mut b) = (capture, capture);
+    let (mut primary, file) = open_named(first, &mut a, nonce, "data")?;
+    let (name, offset, length) = if same {
+        ("data", BLOCK, BLOCK)
+    } else {
+        ("item", 0, 31)
+    };
+    let (mut writer, other) = open_named(second, &mut b, !nonce, name)?;
+    ensure(
+        primary.session != writer.session && (file.handle == other.handle) == same,
+        "overlap identities",
+    )?;
+    let bytes = [b'M'; BLOCK];
+    ensure(
+        primary.write_payload(&file, 0, 1, &bytes)? == 0,
+        "first WRITE must be unstable",
+    )?;
+    primary.update(0, &bytes)?;
+    primary.read(&file, 0, BLOCK, None)?;
+    let mut req = primary.commit_request(&file.handle, 0, 0)?;
+    let xid = primary.number(&mut req, false)?;
+    let Channel::Live { stream, capture } = &mut primary.channel else {
+        return Err("overlap requires live connections".into());
+    };
+    step(Overlap::Hold)?;
+    transport::write_frame(*capture, &req.args.0, 0)?;
+    transport::send_call(stream, &req.args.0)?;
+    step(Overlap::Entered)?;
+    recovery::require_pending(stream).map_err(|e| e.to_string())?;
+    ensure(
+        writer.write_payload(&other, offset, 1, &vec![b'B'; length])? == 0,
+        "concurrent WRITE must be unstable",
+    )?;
+    ensure(
+        writer.verifier == primary.verifier,
+        "inconsistent WRITE verifiers",
+    )?;
+    step(Overlap::Written)?;
+    recovery::require_pending(stream).map_err(|e| e.to_string())?;
+    step(Overlap::Released)?;
+    let reply = transport::record(*stream)?;
+    transport::write_frame(*capture, &reply, 0)?;
+    let mut xdr = Xdr(&reply);
+    xdr.expect("overlap XID", xid)?;
+    let held = primary.finish_delayed(&file.handle, req, xdr.0)?;
+    step(Overlap::Inspect)?;
+    Ok([
+        held,
+        primary.delayed_commit(&file.handle)?,
+        writer.delayed_commit(&other.handle)?,
+    ])
 }

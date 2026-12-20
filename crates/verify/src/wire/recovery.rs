@@ -150,7 +150,7 @@ impl LinkedFile {
 // Sample the original connection while the guest has observed the
 // sync entry and the storage VM is paused. This checks only bytes
 // available to the client at that instant.
-fn require_pending(stream: &TcpStream) -> std::io::Result<()> {
+pub(super) fn require_pending(stream: &TcpStream) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     stream.set_nonblocking(true)?;
     let result = stream.peek(&mut [0]);

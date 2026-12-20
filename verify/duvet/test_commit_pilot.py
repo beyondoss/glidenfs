@@ -297,7 +297,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
                  "glidenfs volume::writeback::tests::commit_keeps_disjoint_extensions_pending_across_an_older_flush",
                  ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, *ev.METADATA_TESTS, *ev.EPOCH_TESTS, *ev.GRANT_TESTS, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.ISOLATION,
-                 ev.REVOKED, ev.REPLAY,
+                 ev.REVOKED, ev.REPLAY, ev.FENCE_MODEL,
                  "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write",
                  "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
                  "glidenfs volume::writeback::tests::unrelated_linux_errno_cannot_become_stale_by_number",

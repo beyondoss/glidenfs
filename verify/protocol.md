@@ -15,11 +15,12 @@ reclaim trials passed. Offline readback reproduced the same worklist.
 The [error columns and session grants](methodology.md#dead-sessions)
 are now separate for each peer.
 
-Next, check whether concurrent WRITE and COMMIT can lose bytes without
-publishing a writeback failure. Exercise the same inode and a second
-inode with a delayed device error. Check the fresh COMMIT, exact retry,
-verifier and recovered bytes together. Keep the Linux discrepancy open.
-The nine remaining server behaviors cover cascading failure, verifier
+The [two-client writeback trial](results.md#concurrent-writeback-on-two-clients)
+observed IO during a pending sync on both servers. Linux still returned
+success with the original verifier when the independent descriptor
+encountered the error first. Repeat the combined run with both timings,
+then check failures reaching the backing GlideFS path. Keep the Linux
+difference and in-place verifier change open. The nine remaining server behaviors cover cascading failure, verifier
 uniqueness, loss without restart, delayed errors, request error placement,
 both slot preservation rules, reply size accounting and the SEQUENCE
 size exception.

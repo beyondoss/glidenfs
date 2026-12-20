@@ -79,16 +79,20 @@ $next $((sectors - next)) linear /dev/vdb $next"
     mapper table fault
 }
 
+fault_restore() {
+    test -n "$witness"
+    echo sync >/run/writeback
+    wait "$witness"
+    witness=
+    mapper load fault --table "$linear"
+    mapper resume --noflush --nolockfs fault
+    mapper table fault
+}
+
 fault_command() {
     case "$1" in
         writeback)
-            test -n "$witness"
-            echo sync >/run/writeback
-            wait "$witness"
-            witness=
-            mapper load fault --table "$linear"
-            mapper resume --noflush --nolockfs fault
-            mapper table fault
+            fault_restore
             fault_read
             cmp /run/actual /run/zero
             echo 'FAULT EIO'

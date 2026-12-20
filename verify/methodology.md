@@ -904,6 +904,42 @@ loss. Reject a mixed result for review. Never count a failed test as a
 pass. A successful guest test covers these ext4 cases only. It leaves
 GlideFS writeback failures and whole-host loss open.
 
+### Writeback during COMMIT
+
+Keep two timings separate. Above, a different file description has
+already observed the error before NFS COMMIT. Here the error reaches
+a pending COMMIT. Use the [paired guest test](linux/README.md#delayed-writeback)
+and [independent decoder](duvet/commit_overlap.py).
+
+1. Open two clients on the same export. The first makes and reads back
+   an unstable 4096-byte overwrite. Suspend the guest device mapping.
+   Issue whole-file COMMIT followed by GETFH. Observe one ext4 sync
+   entry for that inode and no exit. Check that no reply is queued.
+2. The second client overwrites the adjacent block or a second inode.
+   Require UNSTABLE4 with the same verifier. Check the same pending
+   sync and empty reply queue again. Only then release the mapping.
+   The single capture places both frames of the second WRITE inside
+   the first COMMIT exchange. The guest trace independently supplies
+   the pending sync and the eventual EIO. The controller coordinates
+   the two observations. They have no common clock.
+3. Require IO at COMMIT with no GETFH, then the exact retry result.
+   Check the independent descriptor's EIO and restore the mapping.
+   Read the failed block and its neighbor through both the file and
+   the device using direct I/O. Read the second file directly as well.
+   Verify both payloads again after each client's fresh COMMIT and retry.
+4. Compare actual verifier bytes across successful replies. The Linux
+   profile requires the same new verifier on both clients. The GlideNFS
+   profile requires IO on both. Those are observed choices. Section
+   18.3.2 permits no verifier in an error reply. A server that refuses
+   further writes has yet to demonstrate the verifier change required
+   by §18.3.3 when service continues after possible loss.
+
+Direct reads and the witness can force writeback. They establish the
+observed contents after the error, without proving the second write
+was durable at acknowledgment. The [60 schedules](#two-inodes-and-a-delayed-sync-error)
+check publication of a failure at production lock boundaries. Neither
+test covers a failure invisible to all of the server's descriptors.
+
 ## Worked example — OPEN share reservations
 
 [§9.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.7) compares

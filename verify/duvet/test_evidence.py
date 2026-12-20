@@ -73,6 +73,51 @@ class Evidence(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(**change)
 
+    def test_overlap_requires_four_unique_guests_and_exact_harness(self):
+        name = ev.OVERLAP
+        test = "fixture::writeback::" + name
+        base = self.run / (name + "-capture")
+        base.mkdir()
+        rows = {f"{peer}-{case}": dict(guest=dict(boot=peer + case), controls=ev.OVERLAP_CONTROLS,
+                                       outcomes=["Error(5)"] * 3, writeverf="old", post_writeverf=None)
+                for peer in ("candidate", "linux") for case in ("same", "different")}
+        for case in ("same", "different"):
+            rows["linux-" + case].update(outcomes=["Error(5)", "NewVerifier", "NewVerifier"], post_writeverf="new")
+        output = "".join(f"{key} Ok([{', '.join(row['outcomes'])}])\n" for key, row in rows.items())
+        (self.run / name).write_text(boundary_output(test))
+        (self.run / (name + ".stderr")).write_text(
+            "Private artifacts: /tmp/run/target/verification/0123456789abcdef\n" + output)
+        (base / "manifest").write_text(output)
+        argv = ["/tmp/run/target/debug/deps/probe", test, *ev.WRITEBACK_ARGS]
+        step = dict(log=name, argv=argv, exit=0)
+        data = dict(harnesses={ev.WRITEBACK_SUITE: "probe"}, commands=[step], linux=dict(image="kernel"),
+                    writeback=dict(trials={k: dict(guest=dict(boot=k)) for k in range(4)}))
+        paths = {f"{base.name}/{key}/{part}" for key in rows for part in ("client.wire", "stdout", "stderr")}
+        captures = dict.fromkeys(paths | {base.name + "/manifest"}, "hash")
+        result = dict(trials=rows, captures=captures, server=ev.digest(self.run / "server"), kernel="kernel")
+
+        def check():
+            ev.overlap_checks(self.run, data, result)
+
+        check()
+        for key in list(captures):
+            with patch.dict(captures), self.assertRaises(ValueError):
+                del captures[key]
+                check()
+        for key, row in rows.items():
+            for change in (dict(guest=dict(boot=1)), dict(outcomes=["Error(5)"]),
+                           dict(controls=[]) if key.startswith("candidate") else dict(post_writeverf="old")):
+                with patch.dict(row, change), self.assertRaises(ValueError):
+                    check()
+        for target, change in ((result, dict(kernel="wrong")), (result, dict(server="wrong")),
+                               (step, dict(exit=1)), (step, dict(argv=["other", *argv[1:]])),
+                               (data, dict(commands=[step, step]))):
+            with patch.dict(target, change), self.assertRaises(ValueError):
+                check()
+        (base / "manifest").write_text(output.split("\n", 1)[1])
+        with self.assertRaisesRegex(ValueError, "diagnostics"):
+            check()
+
     def test_reply_budget_needs_both_traces_and_exact_harness(self):
         name = "live_ext4_commit_budget"
         key = ev.LIVE + "commit_budget"

@@ -32,6 +32,7 @@
         next
     }
     if (!ends++) print
+    if ($5 == "ext4_sync_file_exit:" && $0 ~ / ret -5$/) io_error = 1
     if ($5 != "ext4_sync_file_exit:" || $0 !~ / ret 0$/) failed++
     if (!(pid in begin) || us < begin[pid]) {
         bad = 1
@@ -55,6 +56,10 @@ END {
         exit 0
     }
     print "EXT4_SYNC", key, "enter", starts+0, "exit", ends+0, "failed", failed+0, "intact", intact+0
+    if (expect_eio) {
+        if (!intact || starts != 1 || ends != 1 || failed != 1 || !io_error) exit 1
+        exit 0
+    }
     if (!intact || !starts || starts != ends || failed) exit 1
     printf "EXT4_TIME total_us %.0f max_us %d p50_us %d p95_us %d p99_us %d\n", \
         total, duration[ends], quantile(50), quantile(95), quantile(99)

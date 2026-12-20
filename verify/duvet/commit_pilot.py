@@ -207,7 +207,7 @@ ERRORS = {
         "With FH4_VOLATILE_ANY, restart and identify the failing operation. Reacquire the surviving file."),
     ("NFS4ERR_IO", 5): (
         "COMMIT encounters a writeback error or a failed export barrier.",
-        "Race a second COMMIT with a failing sync and check that the export stays fenced after recovery of the device."),
+        "Check the same outcomes under a delayed GlideFS device error. Mounted ext4 and a mapper error cover a different failure path."),
     ("NFS4ERR_ISDIR", 21): (
         "COMMIT targets a directory, including the pseudo-root.",
         "Select a directory by LOOKUP, then require COMMIT to fail before a trailing GETFH."),
@@ -537,6 +537,12 @@ def observations(data, trials):
     facts[5] = facts["delayed"] = link("writeback.json",
         "GlideNFS returned IO on four fresh calls and their retries. " + ref)
     facts["loss"] = link("writeback.json", "GlideNFS refused the subsequent stable WRITE. " + ref)
+    if "overlap" in data:
+        detail = link("overlap.json", "With sync held across another client's WRITE on the same or a "
+                      "second inode, both peers returned IO on the first COMMIT and retry. GlideNFS "
+                      "kept returning IO. Linux returned a changed verifier to both clients.")
+        for key in (5, "delayed", "loss"):
+            facts[key] += " " + detail
     facts["neighbor"] = link("writeback.json",
         "Same PID, two devices. Separate logical server identities and distinct WRITE verifiers. "
         "The other export committed and read back 4096 bytes.")

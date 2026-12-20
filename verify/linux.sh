@@ -29,7 +29,11 @@ if [[ $fault != 0 && ( $fault != 1 || $# -gt 2 || -n ${SUITE_DIR:-} ) ]]; then
     exit 2
 fi
 neighbor=${GLIDENFS_FAULT_NEIGHBOR_PORT:-}
-if [[ $fault == 1 && -n ${2:-} ]]; then
+overlap=0
+if [[ $fault == 1 && ${GLIDENFS_FAULT_TRIAL:-} =~ ^[0-9]+-(same|different)$ ]]; then
+    [[ ! -v GLIDENFS_FAULT_NEIGHBOR_PORT ]] || exit 2
+    overlap=1
+elif [[ $fault == 1 && -n ${2:-} ]]; then
     if [[ ! $neighbor =~ ^[1-9][0-9]{3,4}$ ]] || ((neighbor < 1024 || neighbor > 65535 || neighbor == port)); then
         echo 'Candidate writeback faults require a distinct GLIDENFS_FAULT_NEIGHBOR_PORT.' >&2
         exit 2
@@ -145,7 +149,13 @@ if [[ $fault == 1 ]]; then
     done
     install -m644 "$(dirname "$0")/linux/fault" "$root/fault"
     sha256sum "$root/fault" >&2
-    [[ ${GLIDENFS_FAULT_TRIAL:-} =~ ^[0-9]+-(true|false)$ ]] || exit 2
+    if [[ $overlap == 1 ]]; then
+        install -m644 "$(dirname "$0")/linux/fault-overlap" "$root/fault-overlap"
+        install -m644 "$(dirname "$0")/linux/sync.awk" "$root/overlap-sync"
+        sha256sum "$root/fault-overlap" "$root/overlap-sync" >&2
+    else
+        [[ ${GLIDENFS_FAULT_TRIAL:-} =~ ^[0-9]+-(true|false)$ ]] || exit 2
+    fi
     echo "$GLIDENFS_FAULT_TRIAL" >"$root/fault-trial"
 fi
 build_image "${modules[@]}"
@@ -216,7 +226,11 @@ elif [[ $restart == 1 ]]; then
     trap 'echo restart >&"$input"' USR2
 elif [[ $fault == 1 ]]; then
     trap 'echo writeback >&"$input"' USR2
-    trap 'echo reattach >&"$input"' URG
+    if [[ $overlap == 1 ]]; then
+        trap 'echo release >&"$input"' URG
+    else
+        trap 'echo reattach >&"$input"' URG
+    fi
 elif [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then
     trap 'echo sqlite-raw >&"$input"' USR2
 elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
@@ -291,6 +305,9 @@ while :; do
                 trap 'echo finish >&"$input"' USR2
                 echo "$line" ;;
             READY|OBSERVED\ *) echo "$line" ;;
+            'FAULT HELD'|'FAULT ENTERED'|'FAULT WRITTEN'|'FAULT RELEASED'|'FAULT CHECKED')
+                [[ $overlap == 1 ]] || exit 1
+                echo "$line" ;;
             'FAULT EIO'|'FAULT OLD'|'FAULT UPDATED'|'FAULT REATTACHED') [[ $fault == 1 ]] || exit 1; echo "$line" ;;
             *) echo "$line" >&2 ;;
         esac

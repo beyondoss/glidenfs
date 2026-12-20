@@ -43,9 +43,15 @@ this mode.
 export CANDIDATE=$PWD/target/release/glidenfs
 cargo test --locked --release -p glidenfs-verify live_delayed_writeback -- --ignored --nocapture
 cargo test --locked --release -p glidenfs-verify linux_delayed_writeback -- --ignored --nocapture
+cargo test --locked --release -p glidenfs-verify live_overlapping_writeback -- --ignored --nocapture
 ```
 
-The second command checks the independent Linux nfsd control. Run it
+The third test runs [four concurrent cases](../methodology.md#writeback-during-commit).
+Each new guest holds a single ext4 sync while another NFS client
+writes on the same export. The profile pins the observed Linux and
+GlideNFS outcomes separately. Recheck any change against the standard.
+
+The second test checks the independent Linux nfsd control. Run it
 even if the candidate fails. A false success fails that server's own
 test, including when Linux is the server. See [the measured result](../results.md).
 

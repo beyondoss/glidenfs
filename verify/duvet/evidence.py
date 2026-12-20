@@ -66,6 +66,8 @@ RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
 WRITEBACK_SUITE = LIVE.split()[0]
 WRITEBACK = {"linux": "linux_delayed_writeback", "candidate": "live_delayed_writeback"}
+OVERLAP = "live_overlapping_writeback"
+FENCE_MODEL = "glidenfs volume::writeback::tests::stateright::delayed_sync_failure_fences_overlapping_writes_and_commits"
 WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
                      "verifier after observed writeback loss in both CLOSE variants.")
@@ -94,7 +96,7 @@ LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_m
               "operations", "orders", "owners", "shares"} | {"commit_" + k for k in BOUNDARY_CONTROLS}
 REOPEN = "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write"
 STORAGE_TESTS = (
-    REOPEN,
+    REOPEN, FENCE_MODEL,
     "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
     "glidenfs volume::writeback::tests::unrelated_linux_errno_cannot_become_stale_by_number",
     "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
@@ -394,9 +396,10 @@ def writeback_log(run, name, code, verdict):
     log = (run / (name + ".stderr")).read_text()
     location, _, body = log.partition("\n")
     match = re.fullmatch(r"Private artifacts: (/.+/target/verification/[0-9a-f]{16})", location)
-    rows = (run / (name + "-capture") / "manifest").read_text().splitlines()[-2:]
+    count = 4 if name == OVERLAP else 2
+    rows = (run / (name + "-capture") / "manifest").read_text().splitlines()[-count:]
     suffix = 'Error: "delayed writeback proof failed, see manifest"\n' if failed else ""
-    require(match and len(rows) == 2 and body == "\n".join(rows) + "\n" + suffix,
+    require(match and len(rows) == count and body == "\n".join(rows) + "\n" + suffix,
             "writeback test diagnostics")
     return Path(match[1])
 
@@ -539,7 +542,7 @@ def collect(root, out, run, src, data):
     live = {key for key in tests if key.startswith(LIVE)}
     require(REQUIRED_TESTS <= expected and RECOVERY in tests
             and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
-                    for name in WRITEBACK.values())
+                    for name in (*WRITEBACK.values(), OVERLAP))
             and tests.get(TAG_CASE) == "IGNORED"
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -632,7 +635,7 @@ def collect(root, out, run, src, data):
         data[profile] = json.loads(execute(f"{profile}.json", "python3", "-I", "-B",
                                            f"verify/duvet/commit_{profile}.py", run, data["linux"]["image"]))
         boundary_checks(profile, run, data, data[profile])
-    for name in WRITEBACK.values():
+    for name in (*WRITEBACK.values(), OVERLAP):
         key = WRITEBACK_SUITE + " fixture::writeback::" + name
         tests[key] = "INCOMPLETE"
         execute(name, binaries[WRITEBACK_SUITE], "fixture::writeback::" + name,
@@ -647,6 +650,11 @@ def collect(root, out, run, src, data):
                                  "verify/duvet/commit_writeback.py", run, data["linux"]["image"]))
     writeback_checks(run, data, decoded)
     data["writeback"] = decoded
+    overlap = json.loads(execute("overlap.json", "python3", "-I", "-B",
+                                 "verify/duvet/commit_overlap.py", run, data["linux"]["image"]))
+    overlap_checks(run, data, overlap)
+    data["overlap"] = overlap
+    tests[WRITEBACK_SUITE + " fixture::writeback::" + OVERLAP] = "PASS"
     for peer, name in WRITEBACK.items():
         verdict = decoded["verdicts"][peer]
         tests[WRITEBACK_SUITE + " fixture::writeback::" + name] = verdict
@@ -891,7 +899,7 @@ def recheck(root, run, name, *args):
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     record = run / {"reclaim": "reclaim.json", "range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
                     **{k: f"{k}.json" for k in BOUNDARY_CONTROLS},
-                    "writeback": "writeback.json", "resend": "resend.json"}[name]
+                    "overlap": "overlap.json", "writeback": "writeback.json", "resend": "resend.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
             f"changed {name} evidence or decoder failed")
     return json.loads(check.stdout)
@@ -1021,11 +1029,53 @@ def budget_summary(root, run, data):
     return "\n".join(lines)
 
 
+OVERLAP_CONTROLS = [
+    "missing B retry", "B before A", "B after A", "A replied first", "shared OPEN stateid", "wrong B handle",
+    "A first COMMIT success", "A fresh COMMIT success", "B COMMIT success", "different live server",
+    "A READ data", "B WRITE stateid", "B WRITE offset", "B WRITE payload", "B WRITE stability",
+    "B WRITE verifier", "A first retry", "A fresh sequence", "A fresh retry", "B COMMIT handle",
+    "B COMMIT range", "B retry", "B retry result", "guest nonce", "guest image", "fault extent",
+    "second sync", "missing sample", "trace loss", "device error", "failed export", "successful sync",
+    "witness success", "changed data", "changed item",
+]
+
+
+def overlap_checks(run, data, result):
+    labels = {f"{peer}-{case}" for peer in WRITEBACK for case in ("same", "different")}
+    base = OVERLAP + "-capture"
+    paths = {f"{base}/{label}/{file}" for label in labels for file in ("client.wire", "stdout", "stderr")}
+    rows = result["trials"]
+    boots = [r["guest"]["boot"] for trials in (rows, data["writeback"]["trials"]) for r in trials.values()]
+    require(len(set(boots)) == len(boots) == 8 and rows.keys() == labels
+            and result["captures"].keys() == paths | {base + "/manifest"}
+            and result["server"] == digest(run / "server") and result["kernel"] == data["linux"]["image"],
+            "incomplete overlap evidence")
+    for label, row in rows.items():
+        if label.startswith("candidate-"):
+            require(row["outcomes"] == ["Error(5)"] * 3 and row["post_writeverf"] is None
+                    and row["controls"] == OVERLAP_CONTROLS, "overlap candidate evidence")
+        else:
+            require(row["outcomes"] == ["Error(5)", "NewVerifier", "NewVerifier"]
+                    and row["post_writeverf"] and row["post_writeverf"] != row["writeverf"],
+                    "overlap Linux evidence")
+    trial = writeback_log(run, OVERLAP, 0, "PASS")
+    binary = trial.parents[1] / "debug/deps" / data["harnesses"][WRITEBACK_SUITE]
+    steps = [step for step in data["commands"] if step["log"] == OVERLAP]
+    require(steps == [dict(log=OVERLAP, exit=0, argv=[str(binary), "fixture::writeback::" + OVERLAP,
+                                                     *WRITEBACK_ARGS])], "wrong overlap harness")
+
+
 def writeback_summary(root, run, data):
     result = recheck(root, run, "writeback", data["linux"]["image"])
     files = data["files"]
     writeback_checks(run, data, result)
+    overlap = recheck(root, run, "overlap", data["linux"]["image"])
+    overlap_checks(run, data, overlap)
     tests = data["tests"]
+    require(overlap == data["overlap"] and {OVERLAP, OVERLAP + ".stderr", "overlap.json"} <= files.keys()
+            and all(files.get(name) == h for name, h in overlap["captures"].items())
+            and tests.get(WRITEBACK_SUITE + " fixture::writeback::" + OVERLAP) == "PASS"
+            and tests.get(FENCE_MODEL) == "PASS", "changed overlap verdict")
     require(result == data["writeback"] and files["server"] == result["server"]
             and data["harnesses"][WRITEBACK_SUITE] in files and "writeback.json" in files
             and all(files[name] == value for name, value in result["captures"].items())
@@ -1039,7 +1089,10 @@ def writeback_summary(root, run, data):
     return (f"[Delayed writeback]({run.name}/writeback.json) · GlideNFS PASS, "
             f"Linux **{result['verdicts']['linux']}**. Four guests, file held open and closed, "
             f"{len(WRITEBACK_CONTROLS)} controls. GlideNFS returned IO on COMMIT and retry while a second export on "
-            "the same GlideNFS process completed WRITE, COMMIT and READ.")
+            "the same GlideNFS process completed WRITE, COMMIT and READ. "
+            f"[Four concurrent writeback trials]({run.name}/overlap.json) passed. "
+            "Two sync snapshots bracketed each second WRITE. Direct reads confirmed loss of the "
+            "first block and retention of the concurrent bytes. These trials use guest ext4.")
 
 
 RESEND_CONTROLS = [
@@ -1642,8 +1695,8 @@ def commit_decisions(run, functions, passed):
              "or substitute file descriptors. Another inode fails after admission and before completion. "
              "The Linux conversion tests distinguish ESTALE from ECOMM. A new stable WRITE "
              "must report an older pending failure. Concurrent batches keep distinct file descriptions. "
-             "The proof starts after OS error conversion. Fence races and delayed device errors "
-             "need separate evidence.")
+             "Stateright checked 60 orders across two inodes. The proof starts after OS error "
+             "conversion. The model checks publication and live bytes. Device loss needs separate evidence.")
     decision("COMMIT arguments · §18.3.1 · 1123092", "commit", "volume/writeback",
              (ARGUMENT_PROOF,), (ARGUMENT_TEST,),
              "The proof assumes the standard slice split contract. Whole-file sync does not need "

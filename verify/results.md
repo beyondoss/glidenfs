@@ -6,6 +6,38 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Concurrent writeback on two clients
+
+**Focused results.** Use the [delayed writeback commands](linux/README.md#delayed-writeback)
+with the [d71f8ed release server](#partial-commit-recording-at-d71f8ed)
+and Linux kernel. The focused harness used the debug test profile with
+`RUSTFLAGS=-Dwarnings` and `--features krb5i`. Its executable SHA-256
+was `2f56fb19d3f118ec858a9d7be2e3419f8d6cf910eb4f40609860887d6b340a62`.
+
+In trial `49880bc5ad1b688f` a guest release marker split the GlideNFS
+error message on the serial console. The controller timed out and the
+reader rejected the incomplete exchange. The guest now writes the
+server error to a separate file and emits it after both replies.
+The release deadline remains five seconds.
+
+Trial `131c52c596c08bc5` completed both [overlap cases](methodology.md#writeback-during-commit)
+on each peer. The guest traced one ext4 sync spanning the other
+client's WRITE in each case. The sync returned EIO. Direct reads found
+the original zeros on the failed block and the second client's bytes
+on the adjacent block or separate file. Every duplicate agreed.
+
+| Error reaches | GlideNFS | Linux nfsd |
+| --- | --- | --- |
+| Pending COMMIT | IO, then IO on both clients | IO, then success with one changed verifier across both clients |
+| Separate descriptor before COMMIT | IO on every COMMIT | Success with the old verifier despite confirmed loss |
+
+The second row includes both open and closed cases in trials
+`f33a31763af43a8f` and `57bf26afe63fe381`. The Linux test failed as
+before. Independent reads checked all 28 artifacts, 55 existing controls
+and 70 new controls. Stateright completed all 60 two-inode histories.
+A control hiding the queued COMMIT error failed. This profile leaves
+the delayed GlideFS error path and in-place verifier rotation open.
+
 ## Partial COMMIT recording at d71f8ed
 
 **30 of 39 server behaviors verified, 38 observed.** The four additional

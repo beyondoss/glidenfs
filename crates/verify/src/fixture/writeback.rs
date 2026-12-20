@@ -2,10 +2,7 @@
 use super::*;
 use wire::writeback::Commit;
 
-fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Commit; 2]> {
-    fs::create_dir(dir)?;
-    let primary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let addr = primary.local_addr()?;
+fn guest_command(addr: SocketAddr, trial: String) -> Result<Command> {
     let mut cmd = Command::new("bash");
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../verify/linux.sh")
@@ -15,7 +12,15 @@ fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Com
         .env_remove("SUITE_DIR")
         .env_remove("GLIDENFS_FAULT_NEIGHBOR_PORT")
         .env("GLIDENFS_FAULT", "1")
-        .env("GLIDENFS_FAULT_TRIAL", format!("{nonce}-{close}"));
+        .env("GLIDENFS_FAULT_TRIAL", trial);
+    Ok(cmd)
+}
+
+fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Commit; 2]> {
+    fs::create_dir(dir)?;
+    let primary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = primary.local_addr()?;
+    let mut cmd = guest_command(addr, format!("{nonce}-{close}"))?;
     let healthy = if let Some(bin) = bin {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let other = listener.local_addr()?;
@@ -110,6 +115,82 @@ fn check(server: Option<&Path>) -> Result<()> {
     assert_eq!(server.map(digest).transpose()?, hash);
     if failed {
         return Err("delayed writeback proof failed, see manifest".into());
+    }
+    Ok(())
+}
+
+fn overlap_trial(dir: &Path, bin: Option<&Path>, same: bool, nonce: u64) -> Result<[Commit; 3]> {
+    use wire::writeback::Overlap;
+    fs::create_dir(dir)?;
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = socket.local_addr()?;
+    let case = if same { "same" } else { "different" };
+    let mut cmd = guest_command(addr, format!("{nonce}-{case}"))?;
+    if let Some(path) = bin {
+        cmd.arg(path);
+    }
+    drop(socket);
+    let mut server = Service::start(dir, cmd, addr, "READY")?;
+    let mut first = paired::link(&server)?;
+    let mut second = paired::link(&server)?;
+    let capture = File::create_new(dir.join("client.wire"))?;
+    let mut advance = |step| -> Result<()> {
+        let (signal, expected) = match step {
+            Overlap::Hold => ("-USR2", "FAULT HELD"),
+            Overlap::Entered => ("-USR1", "FAULT ENTERED"),
+            Overlap::Written => ("-USR1", "FAULT WRITTEN"),
+            Overlap::Released => ("-URG", "FAULT RELEASED"),
+            Overlap::Inspect => ("-USR2", "FAULT EIO"),
+        };
+        let offset = fs::metadata(&server.log)?.len();
+        server.signal(signal)?;
+        server.wait_with_timeout(expected, offset, Duration::from_secs(5))
+    };
+    let outcomes =
+        wire::writeback::overlap(&mut first, &mut second, &capture, nonce, same, |step| {
+            advance(step).map_err(|e| e.to_string())
+        })?;
+    server.observe("FAULT CHECKED")?;
+    Ok(outcomes)
+}
+
+#[test]
+#[ignore = "requires paired disposable KVM guests and CANDIDATE"]
+fn live_overlapping_writeback() -> Result<()> {
+    let bin = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/verification");
+    fs::create_dir_all(&base)?;
+    let dir = base.canonicalize()?.join(format!("{:016x}", random()?));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    eprintln!("Private artifacts: {}", dir.display());
+    let mut log = File::create_new(dir.join("manifest"))?;
+    let hash = digest(&bin)?;
+    let nonce = random()?;
+    writeln!(log, "candidate_sha256={hash}")?;
+    writeln!(log, "nonce={nonce}")?;
+    let mut failed = false;
+    for same in [true, false] {
+        let case = if same { "same" } else { "different" };
+        for (peer, executable) in [("linux", None), ("candidate", Some(bin.as_path()))] {
+            let label = format!("{peer}-{case}");
+            let result =
+                overlap_trial(&dir.join(&label), executable, same, nonce ^ u64::from(same));
+            writeln!(log, "{label} {result:?}")?;
+            eprintln!("{label} {result:?}");
+            failed |= match result {
+                Ok(outcomes) if executable.is_some() => {
+                    outcomes.iter().any(|o| *o != Commit::Error(5))
+                }
+                Ok(outcomes) => {
+                    outcomes != [Commit::Error(5), Commit::NewVerifier, Commit::NewVerifier]
+                }
+                Err(_) => true,
+            };
+        }
+    }
+    assert_eq!(digest(&bin)?, hash);
+    if failed {
+        return Err("overlapping writeback failed, see manifest".into());
     }
     Ok(())
 }

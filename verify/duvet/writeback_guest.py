@@ -17,25 +17,25 @@ def guest(directory: Path, server: str | None, kernel: str, healthy: bytes | Non
                         server, kernel, healthy, trial)
 
 
-def observations(stdout, trace, server, kernel, healthy, trial):
-    returning = server is not None and trial.endswith("-true")
-    markers = "READY\nFAULT EIO\nFAULT OLD\nFAULT OLD\n"
-    if returning:
-        markers += "FAULT REATTACHED\nFAULT OLD\n"
-    require(stdout == markers, "guest markers")
+def direct(rows, expected=ZERO):
+    for name in ("actual", "file-bytes"):
+        require(next(rows, None) == f"{expected}  /run/{name}", "direct reads")
+
+
+def mapping(trace, server, kernel, trial, scripts, extra=""):
     image, _, body = trace.partition("Filesystem type is: ef53\n")
     boots = re.findall(r"^FAULT TRIAL (\S+) boot=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", image, re.M)
     require(len(boots) == 1 and boots[0][0] == trial and trace.count("FAULT TRIAL") == 1, "guest trial")
     require(re.findall(r"^(\w+)  /boot/vmlinuz-\S+$", image, re.M) == [kernel], "guest image")
     require(re.findall(r"^(\w+)  .*/root/bin/glidenfs$", image, re.M)
             == ([] if server is None else [server]), "guest server")
-    scripts = (["fault-neighbor"] if server else []) + ["fault", "init"]
-    require(re.findall(r"^(\w+)  .*/root/(fault-neighbor|fault|init)$", image, re.M)
-            == [(sha256((SCRIPTS / name).read_bytes()).hexdigest(), name) for name in scripts],
-            "guest scripts")
+    sources = {"overlap-sync": "sync.awk"}
+    expected = [(sha256((SCRIPTS / sources.get(name, name)).read_bytes()).hexdigest(), name) for name in scripts]
+    require(re.findall(r"^(\w+)  .*/root/(fault-neighbor|fault|fault-overlap|overlap-sync|init)$", image, re.M)
+            == expected, "guest scripts")
     # The guest serial log also contains unrelated nfsd startup messages.
     rows = (line.rstrip() for line in body.splitlines() if re.search(
-        r"^ *0: |^\d+ \d+ |/run/(actual|file-bytes)|Buffer I/O error|^fault-dd:|^FAULT |^export writeback", line))
+        r"^ *0: |^\d+ \d+ |/run/(actual|file-bytes)|Buffer I/O error|^fault-dd:|^FAULT |^export writeback" + extra, line))
     extent = re.fullmatch(r" *0: +0\.\. *(\d+): +(\d+)\.\. *(\d+): +(\d+): *(?:last,eof)?",
                           next(rows, ""))
     require(extent and body.startswith("File size of data is 1048576 (256 blocks of 4096 bytes)\n"),
@@ -44,35 +44,42 @@ def observations(stdout, trace, server, kernel, healthy, trial):
     require(2 <= length == end + 1 <= 256 and block > 0 and block + length == last + 1 <= 16384,
             "fault extent")
 
-    def direct():
-        for name in ("actual", "file-bytes"):
-            require(next(rows, None) == f"{ZERO}  /run/{name}", "direct reads")
-
-    direct()
+    direct(rows)
     start = block * 8
     stop = start + 8
     first = re.fullmatch(rf"0 {start} linear (\d+:\d+) 0", next(rows, ""))
     require(first and next(rows, None) == f"{start} 8 error"
             and next(rows, None) == f"{stop} {131072-stop} linear {first[1]} {stop}", "fault mapping")
+    return rows, boots[0][1], block, first[1]
+
+
+def observations(stdout, trace, server, kernel, healthy, trial):
+    returning = server is not None and trial.endswith("-true")
+    markers = "READY\nFAULT EIO\nFAULT OLD\nFAULT OLD\n"
+    if returning:
+        markers += "FAULT REATTACHED\nFAULT OLD\n"
+    require(stdout == markers, "guest markers")
+    scripts = (["fault-neighbor"] if server else []) + ["fault", "init"]
+    rows, boot, block, device = mapping(trace, server, kernel, trial, scripts)
     require(re.fullmatch(rf"(?:\[ *\d+\.\d+\] )?Buffer I/O error on device dm-0, logical block {block}",
                          next(rows, "")) and next(rows, None) == EIO, "fault EIO")
-    require(next(rows, None) == f"0 131072 linear {first[1]} 0", "fault mapping")
-    direct()
-    result = {"boot": boots[0][1], "block": block, "device": first[1], "direct_sha256": ZERO, "observations": 4}
+    require(next(rows, None) == f"0 131072 linear {device} 0", "fault mapping")
+    direct(rows)
+    result = {"boot": boot, "block": block, "device": device, "direct_sha256": ZERO, "observations": 4}
     if server is None:
         require(healthy is None, "neighbor data")
-        direct()
+        direct(rows)
     else:
         require(healthy is not None and len(healthy) == 4096, "neighbor data")
         before = re.fullmatch(r"FAULT NEIGHBOR phase=before boot=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) "
                               r"pid=(\d+) start=(\d+) sockets=(\d+):(\d+) fault=(\d+:\d+) healthy=(\d+:\d+) "
                               r"sha256=([0-9a-f]{64})", next(rows, ""))
-        require(before and before[1] == boots[0][1] and int(before[2]) > 1 and int(before[3]) > 0, "neighbor identity")
+        require(before and before[1] == boot and int(before[2]) > 1 and int(before[3]) > 0, "neighbor identity")
         sockets = list(map(int, before.group(4, 5)))
         require(min(sockets) > 0 and sockets[0] != sockets[1], "neighbor listeners")
         fault, good = (tuple(map(int, value.split(":"))) for value in before.group(6, 7))
         require(min(*fault, *good) > 0 and fault[0] != good[0], "neighbor devices")
-        direct()
+        direct(rows)
         require(next(rows, None) == FENCE, "fault EIO")
         identity, _, digest = next(rows, "").partition(" sha256=")
         require(identity == before[0].split(" sha256=")[0].replace("phase=before", "phase=after"),
@@ -81,7 +88,7 @@ def observations(stdout, trace, server, kernel, healthy, trial):
                 "neighbor data")
         result.update(pid=int(before[2]), start=int(before[3]), sockets=sockets,
                       fault=before[6], healthy=before[7], healthy_sha256=[before[8], digest])
-    direct()
+    direct(rows)
     if returning:
         # The same guest remounts the same file and starts a new server.
         target = f"fault={result['fault']} block={block}"
@@ -90,7 +97,7 @@ def observations(stdout, trace, server, kernel, healthy, trial):
                            next(rows, ""))
         require(old, "return identity")
         require(next(rows, None) == "FAULT UNMOUNTED", "return unmount")
-        direct()
+        direct(rows)
         new = re.fullmatch(rf"FAULT RETURN phase=after boot={result['boot']} pid=([0-9]+) start=([0-9]+) "
                            rf"{target} clients=([0-9a-f]{{64}})", next(rows, ""))
         require(new, "return identity")
@@ -98,7 +105,7 @@ def observations(stdout, trace, server, kernel, healthy, trial):
         require(pid > 1 and pid != result["pid"], "return pid")
         require(started > result["start"], "return start")
         require(new[3] == old[1], "return clients")
-        direct()
+        direct(rows)
         result.update(observations=6, return_pid=pid, return_start=started, clients=old[1])
     require(next(rows, None) is None, "direct reads")
     return result

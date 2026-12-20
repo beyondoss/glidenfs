@@ -17,52 +17,77 @@ def logical_server(stream):
     return [scope.hex(), major.hex()]
 
 
-def wire(stream, candidate, nonce, close):
-    require(len(stream) == 12 + int(close) + int(candidate), "RPC roster")
-    sid, handle, state = open_file(stream, candidate, nonce)
-    flags = []
+class Writer:
+    """One open file and its RPC history in a delayed-writeback trial."""
 
-    def call(index, seq, ops, status=0, retry=None):
-        args, res = sequenced(stream[index], [22, *ops], sid, seq, candidate, flags, status, retry)
-        require(args[1].opputfh.object == handle, "filehandle")
+    def __init__(self, stream, candidate, nonce, name=b"data"):
+        self.stream = stream
+        self.candidate = candidate
+        self.sid, self.handle, self.state = open_file(stream, candidate, nonce, name=name)
+        self.flags = []
+
+    def call(self, index, seq, ops, status=0, retry=None):
+        args, res = sequenced(self.stream[index], [22, *ops], self.sid, seq, self.candidate,
+                              self.flags, status, retry)
+        require(args[1].opputfh.object == self.handle, "filehandle")
         return args[2].switch, res[2:]
 
-    write, res = call(6, 5, [38])
-    done = res[0].opwrite.resok4
-    require(stateid(write.stateid) == state and write.offset == write.stable == done.committed == 0
-            and write.data == b"M" * 4096 and done.count == 4096, "UNSTABLE WRITE")
-    read, res = call(7, 6, [25])
-    data = res[0].opread.resok4
-    require(stateid(read.stateid) == state and read.offset == 0 and read.count == 4096
-            and not data.eof and data.data == write.data, "READ payload")
+    def write(self, offset, payload):
+        write, res = self.call(6, 5, [38])
+        done = res[0].opwrite.resok4
+        require(stateid(write.stateid) == self.state and write.offset == offset
+                and write.stable == done.committed == 0
+                and write.data == payload and done.count == len(payload), "UNSTABLE WRITE")
+        return done.writeverf
+
+    def write_and_read(self):
+        payload = b"M" * 4096
+        verifier = self.write(0, payload)
+        read, res = self.call(7, 6, [25])
+        data = res[0].opread.resok4
+        require(stateid(read.stateid) == self.state and read.offset == 0 and read.count == 4096
+                and not data.eof and data.data == payload, "READ payload")
+        return verifier
+
+    def commit(self, index, seq):
+        # For the reference, classify only IO or a complete successful COMMIT and GETFH.
+        original = self.stream[index]
+        status = int.from_bytes(original[1][24:28], "big")
+        require(status == 5 or (not self.candidate and status == 0), "COMMIT status")
+        for i in range(2):
+            commit, res = self.call(index+i, seq, [5, 10], status, original if i else None)
+            require(commit.offset == commit.count == 0, "COMMIT range")
+            if not status:
+                require(res[1].opgetfh.resok4.object == self.handle, "COMMIT GETFH")
+        return None if status else res[0].opcommit.resok4.writeverf
+
+
+def outcome(commitverf, writeverf):
+    if commitverf is None:
+        return "Error(5)"
+    return "SameVerifier" if commitverf == writeverf else "NewVerifier"
+
+
+def wire(stream, candidate, nonce, close):
+    require(len(stream) == 12 + int(close) + int(candidate), "RPC roster")
+    writer = Writer(stream, candidate, nonce)
+    verifier = writer.write_and_read()
     if close:
-        op, res = call(8, 7, [4])
+        op, res = writer.call(8, 7, [4])
+        state = writer.state
         closed = stateid(res[0].opclose.open_stateid)
         require(op.seqid == 0 and stateid(op.open_stateid) == state
                 and closed in ((0xffffffff, bytes(12)), (state[0] % 0xffffffff + 1, state[1])), "CLOSE")
 
-    outcomes = []
-    for n in range(2):
-        index = 8 + int(close) + 2*n
-        # For the reference, classify only IO or a complete successful COMMIT and GETFH.
-        status = int.from_bytes(stream[index][1][24:28], "big")
-        require(status == 5 or (not candidate and status == 0), "COMMIT status")
-        for i in range(2):
-            commit, res = call(index+i, 7+int(close)+n, [5, 10], status, stream[index] if i else None)
-            require(commit.offset == commit.count == 0, "COMMIT range")
-            if not status:
-                require(res[1].opgetfh.resok4.object == handle, "COMMIT GETFH")
-        if status:
-            outcomes.append("Error(5)")
-        else:
-            verifier = res[0].opcommit.resok4.writeverf
-            outcomes.append("SameVerifier" if verifier == done.writeverf else "NewVerifier")
+    outcomes = [outcome(writer.commit(8 + int(close) + 2*n, 7 + int(close) + n), verifier)
+                for n in range(2)]
     if candidate:
-        fenced, _ = call(-1, 9 + int(close), [38, 10], 5)
+        fenced, _ = writer.call(-1, 9 + int(close), [38, 10], 5)
         require(stateid(fenced.stateid) == (0, bytes(12)) and fenced.offset == 4096
                 and fenced.stable == 2 and fenced.data == b"next", "fenced WRITE")
-    return {"identity": logical_server(stream), "session": sid.hex(), "fh": handle.hex(), "writeverf": done.writeverf.hex(),
-            "flags": flags, "outcomes": outcomes, "verdict": "FAIL" if "SameVerifier" in outcomes else "PASS"}
+    return {"identity": logical_server(stream), "session": writer.sid.hex(), "fh": writer.handle.hex(),
+            "writeverf": verifier.hex(), "flags": writer.flags, "outcomes": outcomes,
+            "verdict": "FAIL" if "SameVerifier" in outcomes else "PASS"}
 
 
 def wire_controls(stream, nonce):

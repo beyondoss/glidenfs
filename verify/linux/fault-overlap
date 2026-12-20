@@ -1,0 +1,71 @@
+# Only sourced in the disposable writeback guest, after creating its private mapping.
+[ "$$" -eq 1 ] && [ -f /fault ] && [ -f /overlap-sync ] || exit 2
+phase=ready
+
+overlap_read() {
+    test "$(stat -c %i data)" = "$inode"
+    test "$(stat -c %s data)" = 1048576
+    test "$(stat -c %i item)" = "$item_inode"
+    test "$(stat -c %s item)" = 31
+    fault_read
+    fault-dd if=item iflag=direct bs=4096 count=1 of=/run/item-bytes status=none
+    test "$(stat -c %s /run/item-bytes)" = 31
+    sha256sum /run/item-bytes
+    cmp /run/actual /run/expected
+    cmp /run/item-bytes /run/expected-item
+}
+
+overlap_command() {
+    case "$phase:$1" in
+        ready:writeback)
+            # Hold all I/O in the guest mapping. Only the first data block
+            # maps to EIO when the two writers have reached the barrier.
+            item_inode=$(stat -c %i item)
+            test "$inode" != "$item_inode"
+            mapper suspend --nolockfs --noflush fault
+            : >/tracing/trace
+            echo "OVERLAP dev=$device data=$inode item=$item_inode"
+            phase=held
+            echo 'FAULT HELD'
+            ;;
+        held:observe|entered:observe)
+            for _ in $(seq 1 150); do
+                if grep -q '^entries:[[:space:]]*[1-9]' /tracing/per_cpu/cpu*/stats; then break; fi
+                usleep 10000
+            done
+            awk -v key="$sync_key" -v held=1 -f /overlap-sync /tracing/per_cpu/cpu*/stats /tracing/trace
+            if [ "$phase" = held ]; then phase=entered; echo 'FAULT ENTERED'
+            else phase=written; echo 'FAULT WRITTEN'; fi
+            ;;
+        written:release)
+            mapper resume --nolockfs --noflush fault
+            phase=released
+            echo 'FAULT RELEASED'
+            ;;
+        released:writeback)
+            # Both the original and duplicate replies have now arrived.
+            if [ -x /bin/glidenfs ]; then cat /run/overlap-stderr >&2; fi
+            echo 0 >/tracing/tracing_on
+            # Snapshot before the independent witness sync can add an event.
+            awk -v key="$sync_key" -v expect_eio=1 -f /overlap-sync /tracing/per_cpu/cpu*/stats /tracing/trace
+            fault_restore
+            cp /run/zero /run/expected
+            printf '%031d' 0 | tr 0 x >/run/expected-item
+            if grep -q -- '-same$' /fault-trial; then
+                dd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\000' B |
+                    fault-dd of=/run/expected bs=4096 seek=1 conv=notrunc status=none
+            else
+                printf '%031d' 0 | tr 0 B >/run/expected-item
+            fi
+            overlap_read
+            phase=inspect
+            echo 'FAULT EIO'
+            ;;
+        inspect:observe)
+            overlap_read
+            phase=done
+            echo 'FAULT CHECKED'
+            ;;
+        *) exit 2 ;;
+    esac
+}

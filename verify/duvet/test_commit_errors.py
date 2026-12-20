@@ -91,3 +91,19 @@ class Placements(unittest.TestCase):
         for bad in ({"commit_status": 0}, {"commit_status": 70.0}, {"stale_at": "GETFH"}):
             with patch.dict(stale, bad), self.assertRaisesRegex(ValueError, "stale"):
                 placements(data)
+
+    def test_linux_io_only_during_overlap_requires_both_complete_pairs(self):
+        original = reports()
+        self.assertNotIn(5, placements(original)["linux"])
+        trials = {f"{peer}-{case}": {"outcomes": ["Error(5)"] + [tail, tail]}
+                  for peer, tail in (("linux", "NewVerifier"), ("candidate", "Error(5)"))
+                  for case in ("same", "different")}
+        original["overlap"] = dict(trials=trials)
+        self.assertEqual(placements(original)["linux"][5], "COMMIT")
+        for name in trials.copy():
+            with patch.dict(trials), self.assertRaises(ValueError):
+                del trials[name]
+                placements(original)
+            for wrong in ([], ["SameVerifier"] * 3, ["Error(5)"] * 2):
+                with patch.dict(trials[name], outcomes=wrong), self.assertRaises(ValueError):
+                    placements(original)

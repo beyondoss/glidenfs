@@ -20,6 +20,9 @@ def placements(data):
     writeback = data["writeback"]["trials"]
     require(writeback.keys() == {f"{p}-close-{s}" for p in PEERS for s in ("true", "false")},
             "COMMIT error writeback roster")
+    if "overlap" in data:
+        require(data["overlap"]["trials"].keys() ==
+                {f"{p}-{case}" for p in PEERS for case in ("same", "different")}, "overlap roster")
     return {peer: _peer(data, peer, suites) for peer in PEERS}
 
 
@@ -59,6 +62,13 @@ def _peer(data, peer, suites):
         require(type(outcomes) is list and len(outcomes) == 2 and all(
             o in ("Error(5)", "SameVerifier", "NewVerifier") for o in outcomes), "COMMIT writeback outcomes")
         if "Error(5)" in outcomes:
+            record(5)
+
+    if "overlap" in data:
+        for case in ("same", "different"):
+            outcomes = data["overlap"]["trials"][f"{peer}-{case}"]["outcomes"]
+            require(outcomes == (["Error(5)"] * 3 if peer == "candidate" else
+                                 ["Error(5)", "NewVerifier", "NewVerifier"]), "overlap outcomes")
             record(5)
 
     stale = data["stale"]["trials"][peer]

@@ -210,6 +210,10 @@ all four original COMMITs, their retries and the two Linux guest logs.
 The candidate CLOSE trial also requires the first COMMIT after remount,
 its replay and recovered data. Check all 15 files and 55 named controls. Any
 incomplete run, unexpected failure or failing candidate blocks attachment.
+The separate [concurrent cases](../methodology.md#writeback-during-commit)
+require four additional boots, 13 files, 35 rejection controls per
+candidate case and the Stateright result for 60 schedules. A direct
+IO at COMMIT in one timing leaves the other timing's outcome intact.
 To repeat just the [independent readback](../methodology.md#delayed-writeback-evidence)
 without starting guests, use the recorded kernel digest.
 
@@ -217,6 +221,7 @@ without starting guests, use the recorded kernel digest.
 dir=target/duvet/$(cut -d' ' -f1 target/duvet/evidence.current)
 kernel=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["linux"]["image"])' "$dir/results.json")
 target/pynfs-env/bin/python3 -I -B verify/duvet/commit_writeback.py "$dir" "$kernel" | cmp - "$dir/writeback.json"
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_overlap.py "$dir" "$kernel" | cmp - "$dir/overlap.json"
 ```
 
 The [three-start recovery test](../restart.md#three-instance-recording)
