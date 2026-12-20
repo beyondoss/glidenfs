@@ -229,25 +229,18 @@ impl Volume {
         Ok(volume)
     }
 
+    /// `scope` names the listener's grant. A changed grant starts a new
+    /// recovery epoch, so reclaims never cross grants.
     pub(crate) fn configure_recovery(
         &mut self,
         path: &Path,
-        service: Option<&str>,
-        peer: &str,
+        scope: &[u8],
     ) -> io::Result<[u8; 18]> {
         let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");
         let mut binding = blake3::Hasher::new_keyed(&index.key);
         binding.update(b"glidenfs/reclaims/v1").update(&index.root);
-        if let Some(name) = service {
-            binding
-                .update(b"krb5i\0")
-                .update(name.as_bytes())
-                .update(b"\0")
-                .update(peer.as_bytes());
-        } else {
-            binding.update(b"trusted fixture");
-        }
+        binding.update(scope);
         let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let mut grace = grace::Grace::load(root, binding.finalize().into())?;
         grace.bind(|stamp| epoch::bind(root, &index.key, &index.root, stamp))?;

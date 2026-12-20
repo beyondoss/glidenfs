@@ -1,10 +1,12 @@
-//! RFC 2203 v1. A listener has exactly one permitted Kerberos identity.
-//! Contexts belong to that export, independently of TCP connections.
+//! RFC 2203 v1. A listener permits a set of 1 to 64 machine principals;
+//! [`admission::admit`] decides when a context completes. Contexts belong to
+//! that export, independently of TCP connections.
 use crate::{
     nfs::Call,
     server::Export,
     xdr::{Input, Output, Status},
 };
+use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant};
 use libgssapi::{
     context::{CtxFlags, SecurityContext, ServerCtx},
     credential::{Cred, CredUsage},
@@ -145,7 +147,7 @@ pub(crate) struct Acceptor {
     pub(crate) grant: crate::server::control::Grant,
     service: Cred,
     target: Vec<u8>,
-    principal: Vec<u8>,
+    admission: Grant,
     contexts: Mutex<HashMap<Handle, Arc<Mutex<Context>>>>,
 }
 
@@ -187,7 +189,20 @@ impl Acceptor {
         let peer = Peer(self.lookup(handle).ok()?);
         peer.is_live().then_some(peer)
     }
-    pub(crate) fn new(service: &str, grant: &str) -> io::Result<Self> {
+    /// `principals` is a comma-separated list of 1 to 64 explicit names.
+    pub(crate) fn new(service: &str, principals: &str) -> io::Result<Self> {
+        let principals = principals
+            .split(',')
+            .map(|p| {
+                principal(p)?
+                    .export()
+                    .map(|n| n.to_vec())
+                    .map_err(io::Error::other)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if !(1..=64).contains(&principals.len()) {
+            return Err(io::Error::other("expected 1 to 64 principals"));
+        }
         let target = principal(service)?;
         let mechs = OidSet::singleton(GSS_MECH_KRB5).map_err(io::Error::other)?;
         let service = Cred::acquire(Some(&target), None, CredUsage::Accept, Some(&mechs))
@@ -196,10 +211,7 @@ impl Acceptor {
             grant: crate::server::control::Grant::default(),
             service,
             target: target.export().map_err(io::Error::other)?.to_vec(),
-            principal: principal(grant)?
-                .export()
-                .map_err(io::Error::other)?
-                .to_vec(),
+            admission: Grant::Krb5i { principals },
             contexts: Mutex::default(),
         })
     }
@@ -280,10 +292,16 @@ impl Acceptor {
                     .flags
                     .intersects(CtxFlags::GSS_C_ANON_FLAG | CtxFlags::GSS_C_DELEG_FLAG)
                 || info.lifetime.is_zero()
-                || *info.source_name.export().map_err(|_| Failure::BadCred)? != self.principal
                 || *info.target_name.export().map_err(|_| Failure::BadCred)? != self.target
             {
                 return Err(Failure::BadCred);
+            }
+            // A principal outside the grant is rejected exactly as an unknown
+            // context is (RFC 2203 section 5.2.3.1): no oracle for the set.
+            let source = info.source_name.export().map_err(|_| Failure::BadCred)?;
+            let who = admission::admit(&self.admission, Evidence::Name(&source), Flavor::Gss);
+            if !matches!(who, Decision::Admit(_)) {
+                return Err(Failure::Rejected);
             }
             ctx.verifier(WINDOW, out)?;
             ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));

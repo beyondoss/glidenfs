@@ -7,7 +7,27 @@ the `fixture` cargo feature. A release build has neither: it refuses a
 listener without a grant and refuses storage without recovery mode. Tests, the
 verify scripts and the fixture launchers build with `--features fixture`.
 
-A single process accepts repeated groups of `127.0.0.1 PORT ROOT 127.0.0.1`.
+A single process accepts `[--recovery] (--krb5i SERVICE | --attested)` and
+repeated groups of `ADDRESS PORT ROOT GRANT`. Each listener has exactly one
+grant, and only [`admission`](crates/kernels/src/admission.rs) (Verus, no
+bound) turns evidence into a principal. Default deny.
+
+* `--krb5i`: GRANT is 1 to 64 comma-separated machine principals. A context
+  completes only for one of them. A foreign principal is rejected exactly as
+  an unknown context handle is. AUTH_SYS on this listener is never accepted.
+* `--attested` (sandbox guests, which cannot hold Kerberos keys): GRANT is 1
+  to 64 comma-separated peer IPv4 addresses. The server receives the address
+  the connection arrived on and the transport peer address. The host
+  guarantees that ADDRESS is a per-tenant address reachable only from that
+  tenant's network path, and that source addresses on that path cannot be
+  spoofed (reverse-path filtering on the tap or bridge). The grant is exactly
+  as strong as that guarantee. A peer not in the set, or a connection on any
+  other path, is closed before a byte is read. Loopback is refused outside
+  fixture builds. AUTH_SYS bodies are client-asserted, parsed and ignored:
+  every caller of a grant maps to one OS identity. A vsock CID is the other
+  planned evidence (not built).
+
+The old fixed-peer form is the fixture build's trusted loopback fixture.
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical
 paths. It cannot detect all bind mounts, preexisting hard links or other

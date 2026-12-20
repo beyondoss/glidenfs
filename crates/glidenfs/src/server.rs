@@ -4,10 +4,11 @@ mod admission;
 pub(crate) mod control;
 mod revocation;
 use crate::{rpc, session::Sessions};
+use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, admit};
 use std::{
     ffi::OsString,
     io::{self, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
         Arc, Weak,
@@ -30,28 +31,21 @@ pub(crate) fn report(message: std::fmt::Arguments<'_>) {
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected groups of 127.0.0.1 PORT VOLUME_ROOT 127.0.0.1",
+        "expected [--recovery] (--krb5i SERVICE | --attested) groups of ADDRESS PORT VOLUME_ROOT GRANT",
     )
 }
 
+/// The trusted loopback fixture: one fixed address, or the two guests of the
+/// disposable restart test. Test builds only.
+#[cfg(feature = "fixture")]
 #[derive(Clone, Copy)]
 enum Peers {
     Single(Ipv4Addr),
     RestartGuests,
 }
 
+#[cfg(feature = "fixture")]
 impl Peers {
-    // The principal is checked separately on each signed RPC. The
-    // disposable restart guest has only the two fixed client addresses.
-    fn signed(guest: bool, recovery: bool) -> io::Result<Self> {
-        match (guest, recovery) {
-            (false, _) => Ok(Self::Single(Ipv4Addr::LOCALHOST)),
-            (true, true) => Ok(Self::RestartGuests),
-            (true, false) => Err(invalid()),
-        }
-    }
-
-    #[cfg(feature = "fixture")]
     fn fixture(guest: bool, recovery: bool, peer: &str) -> io::Result<Self> {
         match (guest, recovery, peer) {
             (true, true, "10.0.2.2,10.0.2.3") => Ok(Self::RestartGuests),
@@ -67,6 +61,79 @@ impl Peers {
             Self::RestartGuests => matches!(addr.octets(), [10, 0, 2, 2 | 3]),
         }
     }
+}
+
+/// Who may use one listener (verify/isolation-design.md section 3.1). Only
+/// [`glidenfs_kernels::admission`] turns evidence into a principal.
+enum Access {
+    /// RPCSEC_GSS. Each context completes under a principal in the grant
+    /// ([`rpc::krb5i`]); a connection alone proves nothing.
+    Principals,
+    /// AUTH_SYS from peers the host attests on this listener's own path.
+    /// The server receives the address the connection arrived on and the
+    /// transport peer address. The host guarantees that the listener
+    /// address is reachable only from one tenant's network path and that
+    /// source addresses on that path cannot be spoofed (reverse-path
+    /// filtering on the tap or bridge). The grant is exactly as strong as
+    /// that guarantee.
+    Attested(Grant),
+    #[cfg(feature = "fixture")]
+    Fixture(Peers),
+}
+
+impl Access {
+    /// Admission before any byte is read. A refused peer gets no reply.
+    fn admits(&self, stream: &TcpStream, peer: SocketAddr) -> bool {
+        match self {
+            Self::Principals => true,
+            Self::Attested(grant) => {
+                let (Ok(local), IpAddr::V4(peer)) = (stream.local_addr(), peer.ip()) else {
+                    return false;
+                };
+                let IpAddr::V4(local) = local.ip() else {
+                    return false;
+                };
+                let evidence = Evidence::Path {
+                    local: local.into(),
+                    peer: peer.into(),
+                };
+                matches!(admit(grant, evidence, Flavor::Sys), Decision::Admit(_))
+            }
+            #[cfg(feature = "fixture")]
+            Self::Fixture(peers) => matches!(peer.ip(), IpAddr::V4(a) if peers.contains(a)),
+        }
+    }
+}
+
+/// A listener address is one tenant's own path: never a wildcard or
+/// broadcast, and, outside the fixture, never loopback (every local
+/// process reaches loopback).
+fn tenant_path(addr: &str) -> io::Result<Ipv4Addr> {
+    let addr: Ipv4Addr = addr.parse().map_err(|_| invalid())?;
+    if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
+        return Err(invalid());
+    }
+    Ok(addr)
+}
+
+/// The peers the host attests on `path`, 1 to 64 addresses.
+fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
+    #[cfg(not(feature = "fixture"))]
+    if path.is_loopback() {
+        return Err(invalid());
+    }
+    let peers = peers
+        .split(',')
+        .map(|p| p.parse::<Ipv4Addr>().map(u32::from))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    if !(1..=64).contains(&peers.len()) {
+        return Err(invalid());
+    }
+    Ok(Grant::Attested {
+        path: path.into(),
+        peers,
+    })
 }
 
 /// Run one or more local fixture listeners. Only for trusted test environments.
@@ -91,6 +158,10 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     };
     #[cfg(not(feature = "krb5i"))]
     let service: Option<&str> = None;
+    let (attestation, args) = match args {
+        [flag, rest @ ..] if service.is_none() && flag == "--attested" => (true, rest),
+        _ => (false, args),
+    };
     #[cfg(feature = "krb5i")]
     let (controlled, args) = match args {
         [control, rest @ ..] if service.is_some() && control == "--control-stdin" => (true, rest),
@@ -104,16 +175,6 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let mut listeners = Vec::new();
     #[cfg(feature = "krb5i")]
     let mut grants = Vec::new();
-    // Only the disposable, restricted QEMU fixture binds the guest interface.
-    #[cfg(feature = "fixture")]
-    let guest = args.len() == 4 && Path::new("/run/glidenfs-fixture").is_file();
-    #[cfg(not(feature = "fixture"))]
-    let guest = false;
-    let local = if guest {
-        Ipv4Addr::new(10, 0, 2, 15)
-    } else {
-        Ipv4Addr::LOCALHOST
-    };
     let mut roots = Vec::new();
     let mut retired = Vec::new();
     let mut identities = std::collections::HashSet::new();
@@ -121,16 +182,38 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         let [addr, port, root, peer] = group else {
             return Err(invalid());
         };
-        let allowed = match service {
+        let address = addr.to_str().ok_or_else(invalid)?;
+        let grant = peer.to_str().ok_or_else(invalid)?;
+        let (bind, access, scope) = match service {
+            Some(name) => (
+                tenant_path(address)?,
+                Access::Principals,
+                [b"krb5i\0", name.as_bytes(), b"\0", grant.as_bytes()].concat(),
+            ),
+            None if attestation => {
+                let bind = tenant_path(address)?;
+                let access = Access::Attested(attested(bind, grant)?);
+                (bind, access, [b"attested\0", grant.as_bytes()].concat())
+            }
             #[cfg(feature = "fixture")]
-            None => Peers::fixture(guest, recovery, peer.to_str().ok_or_else(invalid)?)?,
+            None => {
+                // Only the disposable, restricted QEMU fixture binds the guest interface.
+                let guest = args.len() == 4 && Path::new("/run/glidenfs-fixture").is_file();
+                let local = if guest {
+                    Ipv4Addr::new(10, 0, 2, 15)
+                } else {
+                    Ipv4Addr::LOCALHOST
+                };
+                if tenant_path(address)? != local {
+                    return Err(invalid());
+                }
+                let peers = Peers::fixture(guest, recovery, grant)?;
+                (local, Access::Fixture(peers), b"trusted fixture".to_vec())
+            }
             #[cfg(not(feature = "fixture"))]
             None => return Err(invalid()),
-            Some(_) => Peers::signed(guest, recovery)?,
         };
-        if addr.to_str().and_then(|s| s.parse().ok()) != Some(local)
-            || !Path::new(root).join("v000").is_dir()
-        {
+        if !Path::new(root).join("v000").is_dir() {
             return Err(invalid());
         }
         let port: u16 = port
@@ -159,11 +242,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             let mut volume =
                 crate::volume::Volume::attach(locked, &path, args.len() / 4, recovery)?;
             if recovery {
-                let owner = volume.configure_recovery(
-                    &path,
-                    service,
-                    peer.to_str().ok_or_else(invalid)?,
-                )?;
+                let owner = volume.configure_recovery(&path, &scope)?;
                 if !identities.insert(owner) {
                     return Err(io::Error::other("duplicate export identity"));
                 }
@@ -174,10 +253,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
                 None => sessions,
                 Some(name) => {
                     let mut sessions = sessions;
-                    sessions.integrity = Some(rpc::krb5i::Acceptor::new(
-                        name,
-                        peer.to_str().ok_or_else(invalid)?,
-                    )?);
+                    sessions.integrity = Some(rpc::krb5i::Acceptor::new(name, grant)?);
                     sessions
                 }
             };
@@ -194,20 +270,20 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
                 directory: state,
             });
         }
-        listeners.push((TcpListener::bind((local, port))?, export, allowed));
+        listeners.push((TcpListener::bind((bind, port))?, export, access));
     }
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
         let _stop = StopOnExit(stop);
         let mut workers = Vec::new();
         let pool = &pool;
-        for (index, (listener, export, allowed)) in listeners.into_iter().enumerate() {
+        for (index, (listener, export, access)) in listeners.into_iter().enumerate() {
             if let Some(export) = &export {
                 export.volume.start_grace();
             }
             workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let _stop = StopOnExit(stop);
-                let result = accept(listener, export.as_deref(), allowed, stop, pool, index);
+                let result = accept(listener, export.as_deref(), &access, stop, pool, index);
                 stop.store(true, Ordering::Release);
                 let drained = export.map_or(Ok(()), |export| export.volume.drain());
                 result.and(drained)
@@ -266,7 +342,7 @@ const RETRY: Duration = Duration::from_millis(100);
 fn accept(
     listener: TcpListener,
     export: Option<&Export>,
-    allowed: Peers,
+    access: &Access,
     stop: &AtomicBool,
     pool: &admission::Pool,
     index: usize,
@@ -327,7 +403,7 @@ fn accept(
             let Some(export) = export else {
                 continue;
             };
-            if !matches!(peer.ip(), std::net::IpAddr::V4(addr) if allowed.contains(addr)) {
+            if !access.admits(&stream, peer) {
                 continue;
             }
             if readers.sockets.len() == admission::PER_EXPORT {
@@ -391,15 +467,6 @@ fn paired_peers_are_explicit_and_recovery_guest_only() {
     let a = Ipv4Addr::new(10, 0, 2, 2);
     let b = Ipv4Addr::new(10, 0, 2, 3);
     let other = Ipv4Addr::new(10, 0, 2, 4);
-    for recovery in [false, true] {
-        assert!(Peers::signed(false, recovery).is_ok_and(|p| {
-            p.contains(Ipv4Addr::LOCALHOST) && !p.contains(a) && !p.contains(b)
-        }));
-    }
-    assert!(Peers::signed(true, false).is_err());
-    assert!(Peers::signed(true, true).is_ok_and(|p| {
-        p.contains(a) && p.contains(b) && !p.contains(other) && !p.contains(Ipv4Addr::LOCALHOST)
-    }));
     assert!(
         Peers::fixture(true, true, pair)
             .is_ok_and(|p| p.contains(a) && p.contains(b) && !p.contains(other))
@@ -443,6 +510,40 @@ mod production {
             dir.as_os_str(),
             loopback,
         ])
+    }
+
+    /// Every local process reaches loopback, so it is no tenant's own path.
+    #[test]
+    fn an_attested_listener_on_loopback_is_refused() -> io::Result<()> {
+        let dir = root("prod-attested")?;
+        let loopback = std::ffi::OsStr::new("127.0.0.1");
+        refused(&[
+            "--recovery".as_ref(),
+            "--attested".as_ref(),
+            loopback,
+            "20491".as_ref(),
+            dir.as_os_str(),
+            loopback,
+        ])
+    }
+
+    #[test]
+    fn attested_grants_are_one_to_sixty_four_peers_on_a_path() {
+        let path = Ipv4Addr::new(10, 1, 0, 1);
+        assert!(attested(path, "10.1.0.2").is_ok());
+        assert!(attested(path, "").is_err());
+        assert!(attested(path, "10.1.0.2,nope").is_err());
+        let list = |n: u32| {
+            (0..n)
+                .map(|i| format!("10.1.1.{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert!(attested(path, &list(64)).is_ok());
+        assert!(attested(path, &list(65)).is_err());
+        assert!(tenant_path("0.0.0.0").is_err());
+        assert!(tenant_path("255.255.255.255").is_err());
+        assert!(tenant_path("::1").is_err());
     }
 
     #[test]

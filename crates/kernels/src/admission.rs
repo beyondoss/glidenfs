@@ -1,0 +1,287 @@
+//! Who may use a listener (verify/isolation-design.md section 3.1). One
+//! decision, one place: nothing else produces a [`Principal`].
+//!
+//! A listener holds one [`Grant`]. `Krb5i` names the machine principals
+//! allowed to complete an RPCSEC_GSS context. `Attested` names the peer
+//! addresses the host guarantees on one host-owned per-tenant path (the
+//! address the connection arrived on). Evidence of the other kind, or an
+//! RPC credential flavor the grant does not use, is denied. AUTH_SYS
+//! bodies are client-asserted, so they never select a principal.
+// Verus generates undocumented accessors for variants that carry fields.
+#![allow(missing_docs)]
+// Verus proves every index below is in bounds (loop invariants).
+#![allow(clippy::indexing_slicing)]
+use vstd::prelude::*;
+
+verus! {
+
+/// The RPC credential flavor an RPC carried. The AUTH_SYS body never matters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Flavor {
+    /// AUTH_SYS (flavor 1).
+    Sys,
+    /// RPCSEC_GSS (flavor 6).
+    Gss,
+}
+
+/// What the server observed about the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Evidence<'a> {
+    /// Nothing authenticated.
+    Nothing,
+    /// The exported source name of a completed GSS context.
+    Name(&'a [u8]),
+    /// The local address the connection arrived on (the listener's path) and
+    /// the transport peer address, both IPv4 as big-endian integers.
+    Path {
+        /// The address the connection arrived on.
+        local: u32,
+        /// The transport peer address.
+        peer: u32,
+    },
+}
+
+/// One listener's grant. Never empty in production: an empty set denies all.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Grant {
+    /// Exported GSS names of the machine principals.
+    Krb5i {
+        /// Permitted machine principals.
+        principals: Vec<Vec<u8>>,
+    },
+    /// The one host-owned path and the peers the host attests on it.
+    Attested {
+        /// The listener address the host assigned to this tenant alone.
+        path: u32,
+        /// The peers the host guarantees on that path.
+        peers: Vec<u32>,
+    },
+}
+
+/// The authenticated caller, byte-comparable and never parsed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Principal {
+    /// Exported GSS source name.
+    Gss(Vec<u8>),
+    /// Attested transport peer.
+    Peer(u32),
+}
+
+/// The admission verdict.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// Proceed as this principal.
+    Admit(Principal),
+    /// No reply bytes for the transport, a uniform reject for GSS.
+    Deny,
+}
+
+/// Whether `name` is one of `names`.
+pub open spec fn has_name(names: Seq<Vec<u8>>, name: Seq<u8>) -> bool {
+    exists|i: int| 0 <= i < names.len() && (#[trigger] names[i])@ == name
+}
+
+/// Whether the grant admits this evidence under this flavor.
+pub open spec fn admits(grant: Grant, evidence: Evidence, flavor: Flavor) -> bool {
+    match grant {
+        Grant::Krb5i { principals } => match (evidence, flavor) {
+            (Evidence::Name(name), Flavor::Gss) => has_name(principals@, name@),
+            _ => false,
+        },
+        Grant::Attested { path, peers } => match (evidence, flavor) {
+            (Evidence::Path { local, peer }, Flavor::Sys) => local == path && peers@.contains(peer),
+            _ => false,
+        },
+    }
+}
+
+/// An admitted principal is the evidence's own name or peer, nothing else.
+pub open spec fn is_caller(decision: Decision, evidence: Evidence) -> bool {
+    match (decision, evidence) {
+        (Decision::Admit(Principal::Gss(who)), Evidence::Name(name)) => who@ == name@,
+        (Decision::Admit(Principal::Peer(who)), Evidence::Path { local, peer }) => who == peer,
+        (Decision::Deny, _) => true,
+        _ => false,
+    }
+}
+
+/// The grant lists nobody.
+pub open spec fn empty(grant: Grant) -> bool {
+    match grant {
+        Grant::Krb5i { principals } => principals@.len() == 0,
+        Grant::Attested { peers, .. } => peers@.len() == 0,
+    }
+}
+
+/// Evidence of the kind this grant uses, for an RPC of the flavor it uses.
+pub open spec fn right_kind(grant: Grant, evidence: Evidence, flavor: Flavor) -> bool {
+    match grant {
+        Grant::Krb5i { .. } => evidence is Name && flavor is Gss,
+        Grant::Attested { .. } => evidence is Path && flavor is Sys,
+    }
+}
+
+/// The evidence arrived on this grant's path.
+pub open spec fn on_path(grant: Grant, evidence: Evidence) -> bool {
+    match (grant, evidence) {
+        (Grant::Attested { path, .. }, Evidence::Path { local, .. }) => local == path,
+        _ => false,
+    }
+}
+
+/// Byte-for-byte equality.
+fn same(a: &[u8], b: &[u8]) -> (r: bool)
+    ensures r == (a@ == b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len()
+        invariant
+            i <= a.len(),
+            a.len() == b.len(),
+            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    assert(a@ =~= b@);
+    true
+}
+
+/// An owned copy of `a`.
+fn copy(a: &[u8]) -> (v: Vec<u8>)
+    ensures v@ == a@,
+{
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < a.len()
+        invariant
+            i <= a.len(),
+            v@ == a@.take(i as int),
+        decreases a.len() - i,
+    {
+        v.push(a[i]);
+        assert(a@.take((i + 1) as int) =~= a@.take(i as int).push(a@[i as int]));
+        i += 1;
+    }
+    assert(a@.take(a.len() as int) =~= a@);
+    v
+}
+
+/// Whether `name` is one of `names`.
+fn member(names: &[Vec<u8>], name: &[u8]) -> (r: bool)
+    ensures r == has_name(names@, name@),
+{
+    let mut i = 0;
+    while i < names.len()
+        invariant
+            i <= names.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] names@[j])@ != name@,
+        decreases names.len() - i,
+    {
+        if same(names[i].as_slice(), name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `peer` is one of `peers`.
+fn has_peer(peers: &[u32], peer: u32) -> (r: bool)
+    ensures r == peers@.contains(peer),
+{
+    let mut i = 0;
+    while i < peers.len()
+        invariant
+            i <= peers.len(),
+            forall|j: int| 0 <= j < i ==> peers@[j] != peer,
+        decreases peers.len() - i,
+    {
+        if peers[i] == peer {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Admit a caller or deny it. Default deny: only the one evidence kind that
+/// matches the grant and flavor, and a member of the grant, is admitted.
+pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision: Decision)
+    ensures
+        // (c) Frame: the verdict is this function of this one grant. No
+        // other listener's grant, and no state, is an input.
+        (decision is Admit) == admits(*grant, evidence, flavor),
+        // (a) The admitted principal is the caller, and it is a member.
+        is_caller(decision, evidence),
+        // (b) Default deny: an AUTH_SYS RPC on a Kerberos grant, a GSS RPC
+        // on an attested one, evidence of the wrong kind, another path and
+        // an empty set all deny.
+        (!right_kind(*grant, evidence, flavor)) ==> decision is Deny,
+        (grant is Attested && evidence is Path && !on_path(*grant, evidence)) ==> decision is Deny,
+        empty(*grant) ==> decision is Deny,
+        // (d) Liveness: every member with valid evidence is admitted.
+        (right_kind(*grant, evidence, flavor) && admits(*grant, evidence, flavor))
+            ==> decision is Admit,
+{
+    match grant {
+        Grant::Krb5i { principals } => match (evidence, flavor) {
+            (Evidence::Name(name), Flavor::Gss) => {
+                #[cfg(feature = "mut_admit_any_name")]
+                return Decision::Admit(Principal::Gss(copy(name)));
+                if member(principals.as_slice(), name) {
+                    Decision::Admit(Principal::Gss(copy(name)))
+                } else {
+                    Decision::Deny
+                }
+            },
+            _ => Decision::Deny,
+        },
+        Grant::Attested { path, peers } => match (evidence, flavor) {
+            (Evidence::Path { local, peer }, Flavor::Sys) => {
+                #[cfg(feature = "mut_admit_any_path")]
+                let here = true;
+                #[cfg(not(feature = "mut_admit_any_path"))]
+                let here = local == *path;
+                if here && has_peer(peers.as_slice(), peer) {
+                    Decision::Admit(Principal::Peer(peer))
+                } else {
+                    Decision::Deny
+                }
+            },
+            _ => Decision::Deny,
+        },
+    }
+}
+
+/// The frame: members other than the caller never change the verdict.
+/// Adding a name that is not the caller's to a Kerberos grant, or an address
+/// that is not the caller's to an attested one, leaves the decision alone.
+pub proof fn other_members_are_irrelevant(
+    principals: Seq<Vec<u8>>, extra: Vec<u8>, name: Seq<u8>,
+)
+    requires extra@ != name,
+    ensures has_name(principals.push(extra), name) == has_name(principals, name),
+{
+    let longer = principals.push(extra);
+    if has_name(longer, name) {
+        let i = choose|i: int| 0 <= i < longer.len() && (#[trigger] longer[i])@ == name;
+        if i == principals.len() as int {
+            assert(longer[i] == extra);
+        }
+        assert(i < principals.len() as int);
+        assert(principals[i]@ == name);
+    }
+    if has_name(principals, name) {
+        let i = choose|i: int| 0 <= i < principals.len() && (#[trigger] principals[i])@ == name;
+        assert(longer[i] == principals[i]);
+    }
+}
+
+} // verus!
