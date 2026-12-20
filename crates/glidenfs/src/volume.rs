@@ -861,7 +861,9 @@ impl Files<'_> {
         self.state = Some(state);
         state.encode(out);
         change_info(out, before, after);
-        out.word(0x24);
+        // LOCKTYPE_POSIX only: nothing sends CB_NOTIFY_LOCK, so MAY_NOTIFY_LOCK
+        // (0x20) would promise a callback that never comes (§18.16.3).
+        out.word(0x04);
         attrs::bitmap(out, attrs.bits)?;
         match want {
             0 if requested & 0x30000 == 0 => out.word(0),

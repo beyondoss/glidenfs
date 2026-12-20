@@ -55,7 +55,7 @@ TEST_STATEID), `volume/locks.rs:196` (FREE_STATEID, in the lock op arm),
 Negotiated capabilities used by dispositions (all cited from code):
 minor version 1 only (`nfs.rs:54`); SP4_NONE only (`nfs.rs:235`);
 no delegation or layout ever granted (OPEN returns NONE or NONE_EXT,
-`volume.rs:866-871`); rflags always 0x24 = LOCKTYPE_POSIX|MAY_NOTIFY_LOCK
+`volume.rs:866-871`); rflags always 0x04 = LOCKTYPE_POSIX (MAY_NOTIFY_LOCK is not set: no CB_NOTIFY_LOCK sender)
 (`volume.rs:864`); CLAIM_NULL, CLAIM_FH and CLAIM_PREVIOUS only
 (`volume.rs:714,728`); lease_time 90 s (`session/lease.rs:5`); one OS
 identity per export, RPC credentials do not select an OS user

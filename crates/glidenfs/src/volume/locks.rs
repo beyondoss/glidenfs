@@ -16,9 +16,6 @@ struct Region {
 }
 impl Region {
     fn parse(x: &mut Input<'_>, kind: u32) -> Result<Self> {
-        if !(1..=4).contains(&kind) {
-            return Err(INVAL);
-        }
         let lo = x.quad()?;
         let hi = match x.quad()? {
             0 => return Err(INVAL),
@@ -32,6 +29,24 @@ impl Region {
             hi,
             write: kind & 1 == 0,
         })
+    }
+    /// The (offset, length) of this conflict on the wire. A length of
+    /// 2^64-1 means "to end of file", so a finite range `[0, 2^64-2]` cannot
+    /// be named. Report the part of it that still conflicts with `request`:
+    /// §18.11.4 lets the server return any range it cannot name exactly.
+    fn denied(self, request: Self) -> (u64, u64) {
+        if self.hi == u64::MAX {
+            return (self.lo, u64::MAX);
+        }
+        let length = self.hi - self.lo + 1;
+        if length != u64::MAX {
+            return (self.lo, length);
+        }
+        if request.lo < self.hi {
+            (self.lo, length - 1)
+        } else {
+            (self.hi, 1)
+        }
     }
     fn overlaps(self, b: Self) -> bool {
         self.lo <= b.hi && b.lo <= self.hi
@@ -173,6 +188,20 @@ impl Volume {
     }
 }
 impl Files<'_> {
+    /// §18.10.3, §18.11.3, §18.12.3: only an ordinary file takes byte-range
+    /// locks. The pseudo root is a directory.
+    fn lockable(&self) -> Result<Arc<Node>> {
+        match self.handle()? {
+            Handle::Pseudo => Err(Status(21)),
+            Handle::Real(node) => match node.kind {
+                fs::FileType::RegularFile => Ok(node.clone()),
+                fs::FileType::Directory => Err(Status(21)),
+                fs::FileType::Symlink => Err(Status(10029)),
+                _ => Err(WRONG_TYPE),
+            },
+        }
+    }
+
     pub(super) fn lock_open(&self, id: StateId) -> Result<Other> {
         let owners = lock(&self.volume.locks)?;
         let owner = owners
@@ -214,10 +243,17 @@ impl Files<'_> {
             owners.swap_remove(p);
             return Ok(());
         }
-        let node = self.node()?;
+        let target = self.lockable();
         let kind = x.word()?;
-        if node.kind != fs::FileType::RegularFile {
-            return Err(WRONG_TYPE);
+        // nfs_lock_type4 is an XDR enum: a value outside 1..=4 does not decode.
+        if !(1..=4).contains(&kind) {
+            return Err(BAD_XDR);
+        }
+        let node = target?;
+        if op == 13 {
+            // A LOCKT answered before reclaims finish can hide unreclaimed
+            // locks (§8.4.2.1). The RFC lists NFS4ERR_GRACE for LOCKT.
+            self.volume.ordinary_io()?;
         }
         if op == 14 {
             x.word()?;
@@ -299,12 +335,13 @@ impl Files<'_> {
                 .iter()
                 .find(|r| r.overlaps(region) && (r.write || region.write))
             {
-                out.quad(conflict.lo);
-                out.quad(if conflict.hi == u64::MAX {
-                    u64::MAX
-                } else {
-                    conflict.hi - conflict.lo + 1
-                });
+                if matches!(grant, Some(grace::Grant::Reclaim(..))) {
+                    // §15.1.9.5: the reclaim, not an ordinary request, lost.
+                    return Err(Status(10035));
+                }
+                let (offset, length) = conflict.denied(region);
+                out.quad(offset);
+                out.quad(length);
                 out.word(if conflict.write { 2 } else { 1 });
                 out.quad(other.client.0);
                 out.opaque(&other.name)?;

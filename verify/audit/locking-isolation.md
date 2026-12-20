@@ -77,10 +77,10 @@ Stateright model should own. Status: covered, gap, suspected-bug (SB).
 | LK-10 | §18.10.3 "lock_seqid ... MAY be any value and MUST be ignored" (existing-owner) and `open_seqid`, `lock_seqid` in `open_to_lock_owner4` "MUST be ignored" | MUST | server | A | locks.rs:253-259 reads and discards | none: P1 always sends 0 (properties/locks.rs:150-157) | n | - | gap |
 | LK-11 | §18.10.3 "clientid field of the lock_owner ... MUST be ignored ... derive the client ID from the session ID" (LOCK) | MUST | server | A | locks.rs:259 `x.quad()?` discarded; client taken from `self.client` | none: P1 and `Rig::lock_owner` send the real clientid (properties/locks.rs:141) | n | - | gap |
 | LK-12 | §18.11.3 same ignore rule for `LOCKT.owner.clientid` | MUST | server | A | locks.rs:253 discarded | none: P1 sends real clientid | n | - | gap |
-| LK-13 | §18.10.3 non-ordinary file: NF4DIR gives ISDIR | MUST | server | A | locks.rs:216-221 returns WRONG_TYPE for every non-regular kind; pseudo root returns ROFS (`vol.rs:491` `Status(30)`) | none | y | file-type to errno map shared by LOCK/LOCKT/LOCKU/READ... | suspected-bug (SB-A1) |
-| LK-14 | §18.10.3 symlink gives NFS4ERR_SYMLINK | MUST | server | A | locks.rs:219-220 (WRONG_TYPE) | none | y | same map | suspected-bug (SB-A1) |
+| LK-13 | §18.10.3 non-ordinary file: NF4DIR gives ISDIR | MUST | server | A | locks.rs:216-221 returns WRONG_TYPE for every non-regular kind; pseudo root returns ROFS (`vol.rs:491` `Status(30)`) | none | y | file-type to errno map shared by LOCK/LOCKT/LOCKU/READ... | fixed (fixed: `volume/locks.rs::lockable`, test `non_regular_files_get_the_type_error_of_rfc_8881_18_10_3`) |
+| LK-14 | §18.10.3 symlink gives NFS4ERR_SYMLINK | MUST | server | A | locks.rs:219-220 (WRONG_TYPE) | none | y | same map | fixed (fixed: `volume/locks.rs::lockable`, test `non_regular_files_get_the_type_error_of_rfc_8881_18_10_3`) |
 | LK-15 | §18.10.3 "In all other cases, NFS4ERR_WRONG_TYPE" (fifo, socket) | MUST | server | A | locks.rs:219-220 | none | y | same map | gap |
-| LK-16 | §18.11.3 / §18.12.3 same ISDIR/SYMLINK/WRONG_TYPE rule for LOCKT and LOCKU | MUST | server | A | locks.rs:216-221 shared | none | y | same map | suspected-bug (SB-A1) |
+| LK-16 | §18.11.3 / §18.12.3 same ISDIR/SYMLINK/WRONG_TYPE rule for LOCKT and LOCKU | MUST | server | A | locks.rs:216-221 shared | none | y | same map | fixed (fixed: `volume/locks.rs::lockable`, test `non_regular_files_get_the_type_error_of_rfc_8881_18_10_3`) |
 | LK-17 | §18.10.3 "On success, the current filehandle retains its value" (LOCK/LOCKT/LOCKU) | MUST | server | A | locks.rs never touches `self.current`; sets `self.state` only | none: P1 re-sends PUTFH each time | n | - | gap |
 | LK-18 | §9.1.2 / §18.10.4 conflict: lock of another lock-owner overlaps and one side is WRITE -> DENIED; READ/READ compatible | MUST | server | A | locks.rs:286-312 | P1 (`model.conflict`), U1 `last_change_wins...` | n | lock-table kernel `(owners,req)->Grant or Denied` (see 4) | covered |
 | LK-19 | §18.11.4 "LOCKT ... SHOULD exclude locks for the current lock-owner" | SHOULD | server | A | locks.rs:289-294 `other.name==name && other.client==self.client` | P1 `test_all` (model excludes the same owner) | n | same kernel | covered |
@@ -92,7 +92,7 @@ Stateright model should own. Status: covered, gap, suspected-bug (SB).
 | LK-25 | §9.2 / §18.10.4 sub-range, overlap or multi-lock relock by same owner: MAY return LOCK_RANGE if no POSIX semantics | MAY | server | A | split/merge at locks.rs:73-91; POSIX flag `vol.rs:864` | P1 (split by LOCKU middle, join adjacent), U1 `all_small_ranges` | n | interval-set kernel (split/merge/dedup) | covered |
 | LK-26 | §18.12.4 LOCKU of unlocked/sub/overlapping area: MAY return LOCK_RANGE | MAY | server | A | LOCKU always succeeds when stateid valid (locks.rs:222-247) | P1 (`Step::Unlock` over arbitrary spans) | n | - | covered |
 | LK-27 | §18.12.3 "server MUST accept any legal value for locktype ... no effect" (LOCKU) | MUST | server | A | locks.rs:225 `Region::parse(x, kind)` rejects kind outside 1..=4 with INVAL; kinds 1-4 all accepted, kind only sets `write`, which `subtract` ignores | P1 uses kind 2 only (`LOCKU, 2`) | n | - | gap (types 1,3,4 untested) |
-| LK-28 | XDR `nfs_lock_type4` has values 1-4; other value is an XDR error | MUST | server | A | locks.rs:20-22 returns INVAL (22) | none | y | - | suspected-bug (SB-A6, low: BADXDR 10036 expected) |
+| LK-28 | XDR `nfs_lock_type4` has values 1-4; other value is an XDR error | MUST | server | A | locks.rs:20-22 returns INVAL (22) | none | y | - | fixed (fixed: test `an_out_of_range_locktype_is_an_xdr_error`) |
 | LK-29 | §18.12.3 "seqid parameter MAY be any value and the server MUST ignore it" | MUST | server | A | locks.rs:223 `x.word()?` discarded | none (P1 sends 0) | n | - | gap |
 | LK-30 | §9.4 / §8.2.2 first lock stateid seqid is 1; every LOCK/LOCKU that changes locking status increments it by one, `other` unchanged | MUST | server | A | locks.rs:329-334, 125-126 (`next()`) | P1 `advance` (None needs seq 1, then old.seq+1, same `other`) | n | stateid-seqid kernel (shared with state lane) | covered |
 | LK-31 | §9.4 "When there is no such change ... the server MAY increment" | MAY | server | A | always increments (`modify`) | P1 requires +1 always (stricter than MUST) | n | - | covered |
@@ -118,10 +118,10 @@ Stateright model should own. Status: covered, gap, suspected-bug (SB).
 | LK-51 | §8.3 / §8.4 lease expiry releases the client's locks; conflicting LOCK after expiry succeeds | MUST | server | A | session lease `expire` then `release_clients` (locks.rs:154-181); `expire` called before ops 12, 13, 18 (nfs.rs:178-185) | LR (replacement CREATE_SESSION race, notify.md), U1 `retirement_failure...` | y | lease/retire kernel (session lane) | covered |
 | LK-52 | §8.3 LOCKU after expiry: the stateid is revoked/expired: EXPIRED or BAD_STATEID/BADSESSION | MUST | server | A | LOCKU skips `expire` (nfs.rs:178) but SEQUENCE admission handles it | pynfs COUR1 recorded: GlideNFS returns BADSESSION after 180 s (verify/courtesy.md:54); Linux differs | y | - | gap (open comparison, courtesy lane) |
 | LK-53 | §9.11 / §8.4.2.1 LOCK with reclaim=TRUE outside grace -> NO_GRACE; non-reclaim LOCK during grace -> GRACE | MUST | server | A | locks.rs:233-238 `volume.grant`; grace.rs:294-315 | grace/tests/stateright.rs (admission model) | y | `grace::admit` (exists) | covered (grace lane owns detail) |
-| LK-54 | §8.4.2.1 LOCKT during grace: RFC error table lists NFS4ERR_GRACE for LOCKT; a LOCKT answer before reclaims finish can hide unreclaimed locks | unkeyed | server | A | locks.rs:233-247: `grant` only evaluated when `op == 12`; LOCKT never returns GRACE | none | y (Linux nfsd returns GRACE for LOCKT in grace; verify) | `grace::admit` extension | suspected-bug (SB-A3) |
-| LK-55 | §15.1.9.5 RECLAIM_CONFLICT: a reclaim LOCK that conflicts with another client's reclaimed lock | unkeyed | server | A | locks.rs:296-311 returns DENIED for reclaim too; `grep 10035` empty | none | y | - | suspected-bug (SB-A4, low) |
+| LK-54 | §8.4.2.1 LOCKT during grace: RFC error table lists NFS4ERR_GRACE for LOCKT; a LOCKT answer before reclaims finish can hide unreclaimed locks | unkeyed | server | A | locks.rs:233-247: `grant` only evaluated when `op == 12`; LOCKT never returns GRACE | none | y (Linux nfsd returns GRACE for LOCKT in grace; verify) | `grace::admit` extension | fixed (fixed: LOCKT calls `ordinary_io`, test `lockt_waits_for_the_grace_period_like_lock`) |
+| LK-55 | §15.1.9.5 RECLAIM_CONFLICT: a reclaim LOCK that conflicts with another client's reclaimed lock | unkeyed | server | A | locks.rs:296-311 returns DENIED for reclaim too; `grep 10035` empty | none | y | - | fixed (fixed: test `a_reclaim_that_conflicts_with_a_reclaimed_lock_is_reclaim_conflict`) |
 | LK-56 | §15.1.9.4 server "is not obliged" to reject a reclaim of a lock that never existed (RECLAIM_BAD) | MAY | server | A | grace.rs:2 "reclaim, not every byte range": any reclaim LOCK during grace is granted if the client has a pending record | none | n | - | gap (documented limitation; security: client can claim any range, see TI-26) |
-| LK-57 | §18.16.3 `OPEN4_RESULT_MAY_NOTIFY_LOCK` "indicates that the server may attempt CB_NOTIFY_LOCK"; §20.11.3 server that supports the callback MUST set it | MUST (if CB sent) | server | A | `vol.rs:864` returns 0x24 = LOCKTYPE_POSIX 0x4 + MAY_NOTIFY_LOCK 0x20; no CB_NOTIFY_LOCK sender exists (callback code has only CB_SEQUENCE/CB_RECALL_SLOT) | verify/notify.md: CALLBACK1 fails waiting for CB_NOTIFY_LOCK | y | - | suspected-bug (SB-A2, low: hint only) |
+| LK-57 | §18.16.3 `OPEN4_RESULT_MAY_NOTIFY_LOCK` "indicates that the server may attempt CB_NOTIFY_LOCK"; §20.11.3 server that supports the callback MUST set it | MUST (if CB sent) | server | A | `vol.rs:864` returns 0x24 = LOCKTYPE_POSIX 0x4 + MAY_NOTIFY_LOCK 0x20; no CB_NOTIFY_LOCK sender exists (callback code has only CB_SEQUENCE/CB_RECALL_SLOT) | verify/notify.md: CALLBACK1 fails waiting for CB_NOTIFY_LOCK | y | - | fixed (fixed by not advertising: rflags 0x04, test `open_does_not_advertise_a_callback_it_never_sends`) |
 | LK-58 | §20.11 CB_NOTIFY_LOCK itself | MAY | server | I | not implemented | n/a | n | - | covered (inapplicable if LK-57 flag is cleared) |
 | LK-59 | §9.1.2 mandatory vs advisory: READ/WRITE with a conflicting mandatory byte-range lock "rejected with NFS4ERR_LOCKED"; advisory locks "have no effect on READs or WRITEs" | MAY | server | I | advisory: no READ/WRITE path reads `volume.locks` except to resolve a lock stateid to its open (`vol.rs:896-901`); LOCKED (10012) is only used for share denies (`vol.rs:889`) | none asserts advisory behaviour | y | - | gap (state the choice; add one test: client A WRITE_LT, client B WRITE via anonymous stateid succeeds) |
 | LK-60 | §9.1.2 READ/WRITE with a lock stateid: access mode is that of the associated open | MUST | server | A | vol.rs:896-912 `lock_open` | none | n | - | gap |
@@ -129,7 +129,7 @@ Stateright model should own. Status: covered, gap, suspected-bug (SB).
 | LK-62 | §18.10.3 lock stateid `other` unique within the client; never reused for another purpose (§8.2.4) | MUST | server | A | locks.rs:322-327 random `other`, collision against opens and locks returns DELAY | none | n | - | gap (collision path untestable without RNG seam; note only) |
 | LK-63 | §9.11 / §18.10: LOCK on a retired (unlinked, last link gone) file | unkeyed | server | A | locks.rs unit `unlink_racing_last_close...` covers retire; LOCK on STALE handle returns STALE at PUTFH | U1 `final_client_release...` | n | - | covered |
 | LK-64 | §18.10 resource exhaustion: no silent partial state | MUST (fail loud) | server | A | `MAX_OWNERS` 4096, `MAX_RANGES_PER_STATE` 4096, `MAX_RANGES` 65,536 return DELAY (LOCK) or LOCK_RANGE (LOCKU) without change (locks.rs:96-134, 321) | U1 `rejected_transfer_preserves_all_ranges_and_owner_slots` | n | - | covered |
-| LK-65 | §18.10.3 EOF-length reporting in DENIED when a merged range ends at 2^64-2 | unkeyed | server | A | locks.rs:303-307: `hi - lo + 1` for hi = MAX-1, lo = 0 equals MAX = EOF sentinel (wrong end byte) | none | y | range kernel | suspected-bug (SB-A5, low) |
+| LK-65 | §18.10.3 EOF-length reporting in DENIED when a merged range ends at 2^64-2 | unkeyed | server | A | locks.rs:303-307: `hi - lo + 1` for hi = MAX-1, lo = 0 equals MAX = EOF sentinel (wrong end byte) | none | y | range kernel | fixed (fixed: `Region::denied`, test `a_finite_lock_ending_below_the_maximum_is_never_reported_as_eof`) |
 
 ### Part B: tenant isolation and security (rows by invariant)
 
@@ -273,6 +273,9 @@ assert the status for a valid stateid obtained on a regular file and replayed
 on the directory FH: expected BAD_STATEID or ISDIR, both acceptable; assert
 LOCK and LOCKT strictly).
 
+Resolution: pseudo root is a directory, so ISDIR (not ROFS). A bad locktype is
+checked before the file type, since it fails XDR decoding first (SB-A6).
+
 ### SB-T7 (protocol, low-medium) FHEXPIRED never returned though FH4_VOLATILE_ANY is advertised
 
 Evidence: `attrs.rs:261` fh_expire_type = 2 (VOLATILE_ANY); `cache.rs:242`
@@ -319,6 +322,12 @@ Test sketch: OPEN, LOCK WRITE_LT by A, READW_LT by B (DENIED), A LOCKU; expect
 either rflags without 0x20, or a CB_NOTIFY_LOCK within a bounded time. Cleanest
 fix: clear 0x20 until the callback exists.
 
+Resolution: clear the flag rather than build the callback. §18.16.3 calls the
+flag "a hint only", and §20.11 makes CB_NOTIFY_LOCK optional; a sender needs a
+per-range wait queue, a back-channel send at every LOCKU/CLOSE/expiry, and
+retry/expiry handling, all to save clients a poll they must already do (§9.6).
+Not setting 0x20 is always correct; add it back with the sender.
+
 ### SB-A5 (protocol, low) Merged lock ending at 2^64-2 is reported as EOF
 
 Evidence: `locks.rs:303-307`. A merged range `[0, 2^64-2]` has length
@@ -327,6 +336,10 @@ Test sketch: A LOCK [0,10) then LOCK offset 10 length 2^64-11 (end exclusive
 2^64-1, allowed by §18.10.3); B LOCK [2^64-1, 1) must be granted. Then B LOCKT
 over [0,1) and read the denied length: expected 2^64-2 (finite), actual 2^64-1.
 Also compare Linux EOF reporting (notify.md: Linux reports 2^63).
+
+Resolution: the wire cannot name a finite lock `[0, 2^64-2]` (length 2^64-1 is
+EOF). The denial reports the part of it that still conflicts with the request;
+§18.11.4 lets the server return another range when it cannot name the exact one.
 
 ### SB-A6 (protocol, low) Out-of-range `locktype` returns INVAL instead of BADXDR
 
