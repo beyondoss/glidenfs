@@ -65,6 +65,10 @@ pub(super) struct Callback {
     pub(super) security: Security,
 }
 
+/// The longest GSS context handle that fits an RFC 5531 §8.2 credential body
+/// (400 bytes) beside the four RFC 2203 §5.3.1 header words and its length.
+const MAX_HANDLE: usize = 400 - 16 - 4;
+
 enum Alt {
     None,
     Sys {
@@ -120,9 +124,13 @@ impl Offer {
                     if !matches!(service, 1..=3) {
                         return Err(BAD_XDR);
                     }
-                    let from_server = x.opaque(usize::MAX)?.into();
-                    // RFC 5531 §8.2: a credential body is at most 400 bytes.
-                    // A longer back handle could never be sent.
+                    // RFC 5531 §8.2: a credential body is at most 400 bytes,
+                    // and RFC 2203 §5.3.1 spends 16 on version, procedure,
+                    // sequence and service plus 4 on the handle length. A
+                    // longer handle could never name a context in a call.
+                    let from_server = x.opaque(MAX_HANDLE).map_err(|_| INVAL)?.into();
+                    // The back handle is sent in a credential: same limit,
+                    // held lower here to leave room.
                     let from_client = x.opaque(256).map_err(|_| INVAL)?.into();
                     Alt::Gss {
                         service,
@@ -141,18 +149,20 @@ impl Offer {
     // a mixed offer. Delay the semantic check until CREATE_SESSION can
     // record its per-client replay result.
     pub(super) fn resolve(self, sessions: &Sessions) -> Result<Callback> {
-        let peers: Vec<Option<Peer>> = self
+        // Pair each alternative with the live context its handle names.
+        let alts: Vec<(Alt, Option<Peer>)> = self
             .alts
-            .iter()
-            .map(|alt| match alt {
-                Alt::Gss { from_server, .. } => sessions.peer(from_server),
-                _ => None,
+            .into_iter()
+            .map(|alt| {
+                let peer = match &alt {
+                    Alt::Gss { from_server, .. } => sessions.peer(from_server),
+                    _ => None,
+                };
+                (alt, peer)
             })
             .collect();
-        let offered: Vec<Offered> = self
-            .alts
+        let offered: Vec<Offered> = alts
             .iter()
-            .zip(&peers)
             .map(|(alt, peer)| match alt {
                 Alt::None => Offered::AuthNone,
                 Alt::Sys { .. } => Offered::AuthSys,
@@ -165,31 +175,31 @@ impl Offer {
         let security = match choose(sessions.protected(), &offered) {
             Choice::UnknownHandle => return Err(Status(2)),
             Choice::NoUsable => Security::Unavailable,
-            Choice::Pick(i) => match (self.alts.into_iter().nth(i), peers.into_iter().nth(i)) {
-                (Some(Alt::None), _) => Security::AuthNone,
-                (
-                    Some(Alt::Sys {
+            Choice::Pick(i) => match alts.into_iter().nth(i) {
+                Some((Alt::None, _)) => Security::AuthNone,
+                Some((
+                    Alt::Sys {
                         stamp,
                         machine,
                         uid,
                         gid,
                         groups,
-                    }),
+                    },
                     _,
-                ) => Security::AuthSys {
+                )) => Security::AuthSys {
                     stamp,
                     machine,
                     uid,
                     gid,
                     groups,
                 },
-                (
-                    Some(Alt::Gss {
+                Some((
+                    Alt::Gss {
                         from_client: handle,
                         ..
-                    }),
-                    Some(Some(peer)),
-                ) => Security::Gss(Gss { handle, peer }),
+                    },
+                    Some(peer),
+                )) => Security::Gss(Gss { handle, peer }),
                 _ => return Err(INVAL),
             },
         };
@@ -521,5 +531,29 @@ impl Callback {
         let tag = peer.mic(&data).ok_or(INVAL)?;
         out.opaque(&data)?;
         out.opaque(&tag)
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    fn offer_with(from_server: usize) -> Result<Output> {
+        let mut out = Output::default();
+        out.words(&[0x4000_0000, 1, 6, 1]);
+        out.opaque(&vec![7; from_server])?;
+        out.opaque(b"back")?;
+        Ok(out)
+    }
+
+    #[test]
+    fn an_oversized_gss_handle_is_rejected_at_the_credential_limit() -> Result<()> {
+        let fits = offer_with(MAX_HANDLE)?;
+        assert!(Offer::read(&mut Input(&fits.0)).is_ok());
+        let too_long = offer_with(MAX_HANDLE + 1)?;
+        assert!(matches!(Offer::read(&mut Input(&too_long.0)), Err(INVAL)));
+        let huge = offer_with(1 << 20)?;
+        assert!(matches!(Offer::read(&mut Input(&huge.0)), Err(INVAL)));
+        Ok(())
     }
 }
