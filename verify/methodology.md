@@ -183,6 +183,16 @@ observations cannot exclude a transient change reversed between checks.
 
 ### COMMIT reply limits
 
+Prove the [production sizing functions](../crates/kernels/src/reply.rs)
+with Verus. For all grants, the bound is the response limit or, when
+caching, the smaller limit. Compare admission against mathematical
+addition for every machine-sized payload and remaining capacity. Charge
+the next size error only when another operation follows. In a disposable
+copy change SETATTR's return value from 12 to 8 while keeping the
+postcondition. Require verification to fail on that postcondition.
+The proof assumes correct inputs from the session and dispatcher. It
+leaves error precedence open when both limits are exceeded.
+
 Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for interacting
 session grants, READ padding and following operations. Each draw exercises
 both cache modes, the largest fitting padded READ size and the next XDR
@@ -213,7 +223,7 @@ whether a rejected COMMIT issued a sync.
 
 Pair that property with the [writeback test](../crates/glidenfs/src/volume/writeback/tests.rs).
 For each of the two errors and all three suffixes, start with a pending
-UNSTABLE write. Leave one word too little for success and require the
+UNSTABLE write. Try both one word and one byte short. Require the
 pending witness with unchanged batch counter, an empty payload and the expected
 error. Supply the exact space and require the verifier and no pending
 write. The direct test passes only the following opcode to the production

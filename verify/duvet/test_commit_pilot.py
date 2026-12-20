@@ -56,7 +56,8 @@ class Pilot(unittest.TestCase):
             pilot.check_related(locate, extracted)
 
     def test_commit_decisions_need_named_results(self):
-        functions = ["commit::observe", "commit::select", "commit::storage_error"] + [
+        functions = ["commit::observe", "commit::select", "commit::storage_error",
+                     "reply::limit", "reply::error_size", "reply::fits"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "finished", "executes_once", "wraps", "first_use")]
         cases = ["glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation",

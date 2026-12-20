@@ -14,6 +14,35 @@ impl Budget {
     }
 }
 
+#[test]
+fn reply_space_includes_the_next_error_without_overflow() {
+    let setattr = 34_u32.to_be_bytes();
+    let getfh = 10_u32.to_be_bytes();
+    for (following, input, reserve) in [
+        (0, setattr.as_slice(), 0_usize),
+        (1, getfh.as_slice(), 8),
+        (2, setattr.as_slice(), 12),
+        (u32::MAX, &[0, 0, 0], 8),
+        (1, &[], 8),
+    ] {
+        for overflow in [10066, 10067] {
+            for bytes in [0, 8, usize::MAX - reserve, usize::MAX] {
+                let fit = bytes.checked_add(reserve);
+                let limit = fit.unwrap_or(usize::MAX);
+                for room in [0, limit.saturating_sub(1), limit, usize::MAX] {
+                    let budget = Budget::new(room, following, overflow);
+                    let expected = if fit.is_some_and(|need| need <= room) {
+                        Ok(())
+                    } else {
+                        Err(Status(overflow))
+                    };
+                    assert_eq!(budget.check(&Input(input), bytes), expected);
+                }
+            }
+        }
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     export: Export,

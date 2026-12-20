@@ -62,7 +62,8 @@ the observation. A linked outcome applies only to the case it names.
 Client duties have their own rows. They do not create server citations.
 
 The decisions section lists the individual Verus contracts and caller
-tests for batch selection, delayed errors and session replay. It requires
+tests for batch selection, delayed errors, session replay and reply
+space. It requires
 each named proof and its corresponding passing test cases on the same
 build. Read the stated limits before using a result. In particular, the
 test for pending writes under a short reply budget bypasses the session.

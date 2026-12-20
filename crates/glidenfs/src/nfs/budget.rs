@@ -1,10 +1,16 @@
 //! RFC 8881 §2.10.6.4. Before committing any change, fit its success
 //! result and at least the next operation's failure into the same reply.
 use crate::xdr::{Input, Result, Status};
+use glidenfs_kernels::reply;
+
+fn next_opcode(x: &Input<'_>) -> u32 {
+    // A truncated opcode takes the status-only error path.
+    Input(x.0).word().unwrap_or(0)
+}
 
 pub(crate) fn error_size(x: &Input<'_>) -> usize {
     // SETATTR always returns an attrsset bitmap, even when nothing was set.
-    if Input(x.0).word() == Ok(34) { 12 } else { 8 }
+    reply::error_size(next_opcode(x))
 }
 
 #[derive(Clone, Copy)]
@@ -46,19 +52,12 @@ impl Budget {
         Ok(())
     }
 
-    fn require(self, bytes: usize) -> Result<()> {
-        if bytes > self.room {
-            Err(Status(self.overflow))
-        } else {
-            Ok(())
-        }
-    }
-
     pub(crate) fn check(self, next: &Input<'_>, bytes: usize) -> Result<()> {
-        if self.following == 0 || self.room >= bytes + 12 {
-            return self.require(bytes);
+        if reply::fits(self.room, bytes, self.following, next_opcode(next)) {
+            Ok(())
+        } else {
+            Err(Status(self.overflow))
         }
-        self.require(bytes + error_size(next))
     }
 
     fn with_handle(self, next: &Input<'_>, bytes: usize) -> Result<()> {

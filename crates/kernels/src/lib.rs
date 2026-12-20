@@ -4,5 +4,6 @@
 
 pub mod commit;
 pub mod grace;
+pub mod reply;
 pub mod session_replay;
 pub mod shares;

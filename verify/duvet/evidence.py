@@ -22,9 +22,11 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
+BUDGET_PROOFS = ("reply::limit", "reply::error_size", "reply::fits")
 BUDGET_TESTS = (
     "glidenfs::properties commit::reply_budget",
     "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness",
+    "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow",
 )
 WRITE_TESTS = (
     "glidenfs::properties commit::overlapping_writes_preserve_bytes",
@@ -153,6 +155,7 @@ def proofs(raw):
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
     required.update(REPLAY_PROOFS)
+    required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
             "missing kernel function proofs")
     return {"tool": doc["verus"], "summary": doc["verification-results"],
@@ -920,12 +923,13 @@ def commit_decisions(run, functions, passed):
              "checks one slot and three operations. Concurrent slots use synthetic replies. "
              "COMMIT reply limits are exercised separately. Caller locking, request identity, "
              "physical sync counts and persistence remain open.")
-    witness = BUDGET_TESTS[1]
-    require(passed.get(witness) == "PASS", "missing or failed COMMIT test")
-    lines += ["**Reply space and the pending write · 1123244**", "",
-              "This caller test bypasses session handling. A short reply budget leaves the "
-              "pending write intact. No Verus proof covers the budget calculation.", "",
-              f"- PASS `{witness}`", ""]
+    decision("Reply space and the pending write · §2.10.6.4 · 1123244", "reply", "nfs/budget",
+             BUDGET_PROOFS, BUDGET_TESTS,
+             "For supplied inputs the proof covers the effective [channel limit]"
+             "(../../crates/glidenfs/src/session.rs), the next size error and exact fit "
+             "without overflow. The writeback test checks pending state directly. "
+             "Parsing, remaining room, error precedence, actual sync and slot completion "
+             "need separate evidence.")
     return "\n".join(lines)
 
 

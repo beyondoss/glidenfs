@@ -11,13 +11,13 @@ are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [26f4791 recording](results.md#commit-storage-and-compound-results-at-26f4791)
 passed all twelve cuts and received an independent pass for CURRENT_FH
-only. The [identity checks](methodology.md#commit-verifier-scope) and
-Mr Boxington integration changed the verification source. Require a new
+only. Changes to verifier identity, Mr Boxington and
+[reply sizing](methodology.md#commit-reply-limits) require a fresh
 [recording](duvet/README.md#recording-a-build) with storage enabled and
-a new review. Next, prove the production reply space decision before
-COMMIT flushes. Cover both reply limits, the final operation, a following
-SETATTR and other following operations. Keep dispatch, slot completion
-and the evidence of actual sync separate from the arithmetic proof.
+a new review. Next, compare both reply limits against Linux, including
+overlapping grants, COMMIT last, GETFH and SETATTR. Record the rejected
+operation, physical sync count and cached retry separately. Investigate
+differences before deciding what each comparison establishes.
 Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.

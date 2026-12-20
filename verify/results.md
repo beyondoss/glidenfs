@@ -6,6 +6,20 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT reply admission
+
+**Focused checks only.** The new
+[boundary test](../crates/glidenfs/src/nfs/tests.rs) first failed on
+addition overflow with a near-maximum synthetic payload. COMMIT itself
+uses an eight-byte verifier. Subtracting only after the payload fits
+passed that test and the [pending write check](methodology.md#commit-reply-limits).
+Verus verified 32 functions, including `reply::limit`, `reply::error_size`
+and `reply::fits`. Changing SETATTR's error size to eight in a private
+copy failed its postcondition. Removing each name individually from
+the Verus output failed the proof reader. The Hegel property passed with
+a 2,000-case budget. These diagnostics do not establish the negotiated
+reply, the sync count, or the correct status when both limits are exceeded.
+
 ## COMMIT storage and compound results at 26f4791
 
 **Collected, pilot open.** Repeat the [build recording](duvet/README.md#recording-a-build)
