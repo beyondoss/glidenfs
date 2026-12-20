@@ -225,7 +225,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | id | RFC § and quote | keyword | party | disposition | production path | existing independent check | cmp | proof | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | OA01 | §18.17.3 server without named attributes: "NFS4ERR_NOTSUPP" (§15.2 lists it for OPENATTR) | u | S | A: no named attributes | volume.rs:666 default arm; attrs.rs:265 reports named_attr (7) = false | OPS (optional.rs:83, op 19, Linux also NOTSUPP) | n | - | covered |
-| OA02 | §5.8.1.8 named_attr REQUIRED attribute must be FALSE when OPENATTR is NOTSUPP | u | S | A | attrs.rs:265 `7/11 => out.word(0)` | namespace NA rows (canonical for attribute values); no OPENATTR-coupled check | n | - | gap |
+| OA02 | §5.8.1.8 named_attr REQUIRED attribute must be FALSE when OPENATTR is NOTSUPP | u | S | A | attrs.rs:265 `7/11 => out.word(0)` | namespace NA rows (canonical for attribute values); no OPENATTR-coupled check | n | - | covered: `volume/namespace_rows.rs::named_attr_is_false_while_openattr_is_not_supported` (named_attr is attribute 7; the row's id 11 is rdattr_error) |
 | OA03 | §18.17.3 "named attributes or a named attribute directory MUST NOT have their own named attributes" | MUST | S | N: no named attributes exist | - | - | n | - | covered (inapplicable) |
 | OA04 | §18.16.3 OPEN with createattrs on a named-attribute directory | u | S | pointer: canonical state ST-O04 | volume.rs:670-730 | see ST-O04 | n | - | covered (canonical) |
 
@@ -324,7 +324,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 
 | id | RFC § and quote | keyword | party | disposition | production path | existing independent check | cmp | proof | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MS01 | §11.2, §11.16-11.18 fs_locations (24), fs_locations_info, fs_status (61) and change_policy (60) are not advertised, and NFS4ERR_MOVED is never returned | u | S | A: single server, one namespace; no MOVED in crates/glidenfs/src | volume/attrs.rs:149-155 | `check_attributes` (optional.rs:18) only checks consistency; nothing asserts that the attributes are absent or that MOVED never appears | n | - | gap |
+| MS01 | §11.2, §11.16-11.18 fs_locations (24), fs_locations_info, fs_status (61) and change_policy (60) are not advertised, and NFS4ERR_MOVED is never returned | u | S | A: single server, one namespace; no MOVED in crates/glidenfs/src | volume/attrs.rs:149-155 | `check_attributes` (optional.rs:18) only checks consistency; nothing asserts that the attributes are absent or that MOVED never appears | n | - | covered: `volume/namespace_rows.rs::migration_attributes_are_absent_and_moved_is_never_returned` |
 | MS02 | §11.4 and §2.10.13 SEQ4_STATUS_LEASE_MOVED and RESTART_RECLAIM_NEEDED flags are never set | u | S | A | session.rs:746-757 (flag word carries callback health only) | pointer: canonical sessions SQ19, CL6; io-recovery SS-* | n | flags_kernel | covered (canonical) |
 | MS03 | §18.35.3 EXCHGID4_FLAG_SUPP_MOVED_REFER (0x1) and SUPP_MOVED_MIGR (0x2) are not set by the server | u | S | A | session.rs:439-441 | pointer: canonical sessions CL6 | n | - | covered (canonical) |
 | MS04 | §18.51 RECLAIM_COMPLETE with one_fs TRUE on a migrating filesystem | u | S | pointer: canonical state ST-K03, ST-K09 | nfs.rs:222-232 | see ST-K03 | n | - | covered (canonical) |

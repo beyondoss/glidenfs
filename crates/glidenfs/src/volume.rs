@@ -42,6 +42,8 @@ mod locks;
 mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
+#[cfg(test)]
+mod namespace_rows;
 mod open;
 mod recovery;
 mod state;

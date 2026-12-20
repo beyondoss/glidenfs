@@ -9,7 +9,7 @@
 use super::*;
 use crate::status::{ACCESS, ATTRNOTSUPP, INVAL, NOTSUPP, SAME};
 
-struct Tree(std::path::PathBuf);
+pub(super) struct Tree(pub(super) std::path::PathBuf);
 impl Tree {
     fn new() -> Result<Self> {
         let p = std::env::temp_dir().join(format!(
@@ -26,18 +26,18 @@ impl Drop for Tree {
     }
 }
 
-fn op(ops: &mut Files<'_>, code: u32, args: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn op(ops: &mut Files<'_>, code: u32, args: &[u8]) -> Result<Vec<u8>> {
     let mut out = Output::default();
     ops.operation(code, &mut Input(args), &mut out, Budget::UNLIMITED)?;
     Ok(out.0)
 }
-fn name(n: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn name(n: &[u8]) -> Result<Vec<u8>> {
     let mut w = Output::default();
     w.opaque(n)?;
     Ok(w.0)
 }
 // CREATE4args: type, name, createattrs (bitmap4 + attrlist4).
-fn create_dir(ops: &mut Files<'_>, n: &[u8], bitmap: &[u32], attrs: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn create_dir(ops: &mut Files<'_>, n: &[u8], bitmap: &[u32], attrs: &[u8]) -> Result<Vec<u8>> {
     let mut a = Output::default();
     a.word(2);
     a.opaque(n)?;
@@ -132,7 +132,7 @@ fn a_mount_point_in_the_export_is_refused_with_a_listed_status() -> Result<()> {
     Ok(())
 }
 
-fn readdir(ops: &mut Files<'_>, words: &[u32]) -> Result<Vec<u8>> {
+pub(super) fn readdir(ops: &mut Files<'_>, words: &[u32]) -> Result<Vec<u8>> {
     let mut a = Output::default();
     a.quad(0);
     a.quad(0);
@@ -264,15 +264,16 @@ fn component_name_validity_table_holds_for_every_name_operation() -> Result<()> 
 // set, GETATTR may not retrieve); RW is read/write; everything else is R.
 const WRITE_ONLY: [u32; 6] = [48, 54, 63, 70, 72, 74];
 const READ_WRITE: [u32; 14] = [4, 12, 14, 25, 32, 33, 36, 37, 46, 49, 50, 58, 59, 73];
-// REQUIRED attributes (§5.6): every server MUST support them.
-const REQUIRED: [u32; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19];
+// REQUIRED attributes (§5.6 Table 4, including suppattr_exclcreat 75): every
+// server MUST support them.
+const REQUIRED: [u32; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 75];
 
-fn bitmap_of(n: u32) -> Vec<u32> {
+pub(super) fn bitmap_of(n: u32) -> Vec<u32> {
     let mut words = vec![0; (n / 32 + 1) as usize];
     words[(n / 32) as usize] = 1 << (n % 32);
     words
 }
-fn mask_args(n: u32, value: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn mask_args(n: u32, value: &[u8]) -> Result<Vec<u8>> {
     let words = bitmap_of(n);
     let mut a = Output::default();
     a.word(words.len() as u32);
@@ -281,7 +282,7 @@ fn mask_args(n: u32, value: &[u8]) -> Result<Vec<u8>> {
     Ok(a.0)
 }
 // GETATTR of one attribute: (bits in the reply bitmap, attribute data).
-fn getattr_one(ops: &mut Files<'_>, n: u32) -> Result<(Vec<u32>, Vec<u8>)> {
+pub(super) fn getattr_one(ops: &mut Files<'_>, n: u32) -> Result<(Vec<u32>, Vec<u8>)> {
     let words = bitmap_of(n);
     let mut a = Output::default();
     a.word(words.len() as u32);
@@ -443,7 +444,7 @@ fn link_of_a_symlink_is_not_supported_and_makes_no_name() -> Result<()> {
     Ok(())
 }
 
-fn fixture() -> Result<(Tree, Volume)> {
+pub(super) fn fixture() -> Result<(Tree, Volume)> {
     let tree = Tree::new()?;
     std::fs::write(tree.0.join("f"), b"x")?;
     std::fs::create_dir(tree.0.join("d"))?;
@@ -459,10 +460,10 @@ fn fixture() -> Result<(Tree, Volume)> {
     let volume = Volume::new(&tree.0)?;
     Ok((tree, volume))
 }
-fn handle(volume: &Volume, n: &[u8]) -> Result<Handle> {
+pub(super) fn handle(volume: &Volume, n: &[u8]) -> Result<Handle> {
     Ok(Handle::Real(volume.open_child(&volume.root, n)?))
 }
-fn status_of(r: Result<Vec<u8>>) -> Option<u32> {
+pub(super) fn status_of(r: Result<Vec<u8>>) -> Option<u32> {
     r.err().map(|s| s.0)
 }
 
@@ -736,7 +737,7 @@ fn namespace_errors_and_retained_filehandles() -> Result<()> {
     Ok(())
 }
 
-fn getfh(ops: &mut Files<'_>) -> Result<Vec<u8>> {
+pub(super) fn getfh(ops: &mut Files<'_>) -> Result<Vec<u8>> {
     let reply = op(ops, 10, &[])?;
     Ok(Input(&reply).opaque(usize::MAX)?.to_vec())
 }

@@ -306,7 +306,7 @@ revoked state exists.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | ST-X01 | OPEN_CONFIRM, RENEW, SETCLIENTID(_CONFIRM), RELEASE_LOCKOWNER, OPEN_CONFIRM are MUST NOT in 4.1 (§17); error NFS4ERR_NOTSUPP | MUST NOT | S | A | `nfs.rs:30-33` returns NOTSUPP (10004) for ops 20, 30, 35, 36, 39 | `mandatory_errors_survive_an_uncached_retry` (`nfs/tests.rs:815`) | n | - | covered |
 | ST-X02 | §18.17 OPENATTR optional: NOTSUPP | MAY | S | N | `volume.rs:666` | `optional.rs` conformance | y | - | covered |
-| ST-X03 | DELEGRETURN, DELEGPURGE, WANT_DELEGATION, GET_DIR_DELEGATION, LAYOUT*: required operations, behavior with no delegation or layout (BAD_STATEID/NOTSUPP) | MUST | S | A | `volume.rs:666` NOTSUPP for the whole group | `declines.rs`, `optional.rs`, `layouts.rs` | y | - | other lane; listed so none is lost |
+| ST-X03 | DELEGRETURN, DELEGPURGE, WANT_DELEGATION, GET_DIR_DELEGATION, LAYOUT*: required operations, behavior with no delegation or layout (BAD_STATEID/NOTSUPP) | MUST | S | A | `volume.rs:666` NOTSUPP for the whole group | `declines.rs`, `optional.rs`, `layouts.rs` | y | - | covered in process: `volume/namespace_rows.rs::delegation_and_layout_operations_without_state_refuse_with_listed_statuses`; wire recordings in verify/src/wire/conformance remain |
 
 Counts. 171 rows. Disposition: applicable 142 (3 of them mixed
 applicable/inapplicable), client-only 7, inapplicable 22. Status: covered 51
