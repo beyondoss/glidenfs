@@ -259,7 +259,7 @@ visibility and sync ordering. [SQLite warns about network filesystems](https://s
 and is outside this test.
 
 ```sh
-cargo build --locked --release -p glidenfs
+cargo build --locked --release -p glidenfs --features fixture
 export CANDIDATE=$PWD/target/release/glidenfs TMPDIR=/dev/shm
 cargo test --locked --release -p glidenfs-verify live_sqlite_writers -- --ignored --nocapture
 # First configure GLIDEFS, MINIO and the matching fixture options described below.

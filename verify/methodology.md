@@ -69,7 +69,7 @@ offsets, lengths, stability levels and ranges. Run the property alone with
 a larger budget using
 
 ```sh
-HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i --test properties commit::overlapping_writes_preserve_bytes -- --exact
+HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i,fixture --test properties commit::overlapping_writes_preserve_bytes -- --exact
 ```
 
 The [generator](../crates/glidenfs/tests/properties/generators.rs) starts
@@ -435,7 +435,7 @@ both cache modes, the largest fitting padded READ size and the next XDR
 word. Run a larger sample with
 
 ```sh
-HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i --test properties commit::reply_budget -- --exact --test-threads=1
+HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i,fixture --test properties commit::reply_budget -- --exact --test-threads=1
 ```
 
 Require `1 passed` in the summary. Use the granted limits. Count 24
@@ -474,7 +474,7 @@ Run the [paired case](../crates/verify/src/wire/commit_budget.rs) with the
 focused diagnostic with a trusted release server use
 
 ```sh
-cargo build --locked -p glidenfs --features krb5i --release
+cargo build --locked -p glidenfs --features krb5i,fixture --release
 CANDIDATE="$(realpath "${CARGO_TARGET_DIR:-target}/release/glidenfs")" cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_budget -- --exact --ignored --nocapture --test-threads=1
 ```
 
@@ -626,7 +626,7 @@ remains blocked and cannot establish slot preservation on a SEQUENCE error.
 Use the [paired Linux setup](duvet/README.md#recording-a-build).
 
 ```sh
-cargo build --locked -p glidenfs --features krb5i --release
+cargo build --locked -p glidenfs --features krb5i,fixture --release
 CANDIDATE="$(realpath "${CARGO_TARGET_DIR:-target}/release/glidenfs")" cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_uncached -- --exact --ignored --nocapture --test-threads=1
 ```
 

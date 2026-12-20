@@ -12,6 +12,9 @@ workspace = true
 
 [features]
 krb5i = ["dep:libgssapi"]
+# The trusted loopback fixture and ephemeral storage. Never in a release build:
+# every test, verify script and fixture launcher builds with it.
+fixture = []
 
 [dependencies]
 glidenfs-kernels = { path = "../kernels" }

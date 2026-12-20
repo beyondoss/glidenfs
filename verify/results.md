@@ -428,7 +428,7 @@ These totals do not establish a COMMIT verdict.
 
 **Focused checks only.** Trial `epint.Bnj6X56J` used Linux
 `6.12.74+deb13+1-amd64` and the debug server built with
-`RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs --features krb5i`.
+`RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs --features krb5i,fixture`.
 
 | Identity | SHA-256 |
 | --- | --- |
@@ -930,7 +930,7 @@ this host) produced IO, while ECOMM (70) produced STALE. Named errno
 conversion corrected both. The [writeback suite](methodology.md#error-conversion-and-overlapping-writes)
 also checked the retained file description during a second UNSTABLE
 write and failure of a stable WRITE on an older pending sync error.
-Reproduce with `cargo test --locked -p glidenfs --features krb5i --lib volume::writeback::tests -- --test-threads=1`.
+Reproduce with `cargo test --locked -p glidenfs --features krb5i,fixture --lib volume::writeback::tests -- --test-threads=1`.
 These local results do not establish a direct STALE response over NFS.
 
 ## Returning to service after ext4 writeback loss
@@ -1825,7 +1825,7 @@ keywords and five repeated spans.
 Run the [writeback check](methodology.md#commit-reply-limits) directly.
 
 ```sh
-cargo test --locked -p glidenfs --features krb5i --lib volume::writeback::tests::short_commit_reply_keeps_the_pending_witness -- --exact
+cargo test --locked -p glidenfs --features krb5i,fixture --lib volume::writeback::tests::short_commit_reply_keeps_the_pending_witness -- --exact
 ```
 
 Require `1 passed` in the test summary. An empty filter match can exit

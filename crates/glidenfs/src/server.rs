@@ -51,6 +51,7 @@ impl Peers {
         }
     }
 
+    #[cfg(feature = "fixture")]
     fn fixture(guest: bool, recovery: bool, peer: &str) -> io::Result<Self> {
         match (guest, recovery, peer) {
             (true, true, "10.0.2.2,10.0.2.3") => Ok(Self::RestartGuests),
@@ -104,7 +105,10 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     #[cfg(feature = "krb5i")]
     let mut grants = Vec::new();
     // Only the disposable, restricted QEMU fixture binds the guest interface.
+    #[cfg(feature = "fixture")]
     let guest = args.len() == 4 && Path::new("/run/glidenfs-fixture").is_file();
+    #[cfg(not(feature = "fixture"))]
+    let guest = false;
     let local = if guest {
         Ipv4Addr::new(10, 0, 2, 15)
     } else {
@@ -118,7 +122,10 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             return Err(invalid());
         };
         let allowed = match service {
+            #[cfg(feature = "fixture")]
             None => Peers::fixture(guest, recovery, peer.to_str().ok_or_else(invalid)?)?,
+            #[cfg(not(feature = "fixture"))]
+            None => return Err(invalid()),
             Some(_) => Peers::signed(guest, recovery)?,
         };
         if addr.to_str().and_then(|s| s.parse().ok()) != Some(local)
@@ -373,6 +380,7 @@ fn handle(stream: &TcpStream, export: &Export, stop: &AtomicBool) -> io::Result<
     rpc::tcp_connection(stream, export, stop)
 }
 
+#[cfg(feature = "fixture")]
 #[test]
 fn paired_peers_are_explicit_and_recovery_guest_only() {
     let pair = "10.0.2.2,10.0.2.3";
@@ -397,4 +405,52 @@ fn paired_peers_are_explicit_and_recovery_guest_only() {
             .is_ok_and(|p| p.contains(a) && p.contains(b) && !p.contains(other))
     );
     assert!(Peers::fixture(true, true, "10.0.2.2").is_ok_and(|p| p.contains(a) && !p.contains(b)));
+}
+
+/// A production build (no `fixture` feature) cannot construct the trusted
+/// loopback fixture or ephemeral storage (D6).
+#[cfg(all(test, not(feature = "fixture")))]
+mod production {
+    use super::*;
+
+    fn root(name: &str) -> io::Result<std::path::PathBuf> {
+        let root = std::env::temp_dir().join(format!("glidenfs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("v000"))?;
+        Ok(root)
+    }
+
+    fn refused(args: &[&std::ffi::OsStr]) -> io::Result<()> {
+        // A preset stop flag ends any listener that did start, so a build
+        // that wrongly accepts the arguments returns Ok instead of hanging.
+        let args: Vec<OsString> = args.iter().map(|a| (*a).to_owned()).collect();
+        match serve_until(&args, &AtomicBool::new(true)) {
+            Ok(()) => Err(io::Error::other("the production build served a fixture")),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    #[test]
+    fn trusted_loopback_fixture_is_not_constructible() -> io::Result<()> {
+        let dir = root("prod-fixture")?;
+        let loopback = std::ffi::OsStr::new("127.0.0.1");
+        refused(&[loopback, "20490".as_ref(), dir.as_os_str(), loopback])?;
+        refused(&[
+            "--recovery".as_ref(),
+            loopback,
+            "20490".as_ref(),
+            dir.as_os_str(),
+            loopback,
+        ])
+    }
+
+    #[test]
+    fn ephemeral_storage_is_not_constructible() -> io::Result<()> {
+        let dir = root("prod-ephemeral")?;
+        let locked = crate::volume::LockedRoot::open(&dir.join("v000"))?;
+        let attached = crate::volume::Volume::attach(locked, &dir.join("v000"), 1, false);
+        assert!(attached.is_err());
+        Ok(())
+    }
 }

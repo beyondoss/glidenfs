@@ -2,6 +2,11 @@
 
 ## Who can access a volume?
 
+The trusted loopback fixture and ephemeral storage exist only in builds with
+the `fixture` cargo feature. A release build has neither: it refuses a
+listener without a grant and refuses storage without recovery mode. Tests, the
+verify scripts and the fixture launchers build with `--features fixture`.
+
 A single process accepts repeated groups of `127.0.0.1 PORT ROOT 127.0.0.1`.
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical

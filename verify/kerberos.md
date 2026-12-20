@@ -37,7 +37,7 @@ dependencies are `libkrb5-dev`, `libclang-dev`, `pkg-config` and
 `python3-gssapi`. With the tools above installed, run from the repository root
 
 ```sh
-cargo build --locked --release -p glidenfs --features krb5i
+cargo build --locked --release -p glidenfs --features krb5i,fixture
 bash verify/kerberos.sh /usr/bin/python3 verify/krb5i.py "$PWD/target/release/glidenfs"
 ```
 
@@ -197,9 +197,9 @@ startup on IO failure. It then starts the unprivileged server normally
 and attaches the guest tracer after READY to isolate revocation syncs.
 
 ```sh
-cargo build --locked --release -p glidenfs --features krb5i
+cargo build --locked --release -p glidenfs --features krb5i,fixture
 server="$PWD/target/release/glidenfs"
-cargo build --locked --release -p glidenfs --no-default-features --target-dir target/unsigned
+cargo build --locked --release -p glidenfs --features fixture --target-dir target/unsigned
 bash verify/kerberos.sh /usr/bin/python3 -B verify/revocation.py "$server" "$PWD/target/unsigned/release/glidenfs"
 bash verify/kerberos.sh bash verify/linux/revocation.sh "$server"
 ```

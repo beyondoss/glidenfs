@@ -187,7 +187,7 @@ fn scan(
 impl Volume {
     #[cfg(test)]
     pub(crate) fn ephemeral(path: &Path, exports: usize) -> io::Result<Self> {
-        Self::attach(LockedRoot::open(path)?, path, exports, false)
+        Self::scan_ephemeral(LockedRoot::open(path)?, path, exports)
     }
 
     pub(crate) fn attach(
@@ -196,10 +196,23 @@ impl Volume {
         exports: usize,
         recovery: bool,
     ) -> io::Result<Self> {
-        let mut volume = Self::from_root(locked.0, path, exports, recovery)?;
         if recovery {
-            return Ok(volume);
+            return Self::from_root(locked.0, path, exports, true);
         }
+        // Ephemeral storage (random identity, nothing persisted) is a test
+        // fixture. A production build has no way to construct it.
+        #[cfg(not(feature = "fixture"))]
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ephemeral storage needs a fixture build; use recovery mode",
+        ));
+        #[cfg(feature = "fixture")]
+        Self::scan_ephemeral(locked, path, exports)
+    }
+
+    #[cfg(any(test, feature = "fixture"))]
+    fn scan_ephemeral(locked: LockedRoot, path: &Path, exports: usize) -> io::Result<Self> {
+        let mut volume = Self::from_root(locked.0, path, exports, false)?;
         let root = &volume.root;
         let catalog = scan(
             &volume.identity_key,

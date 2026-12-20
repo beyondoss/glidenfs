@@ -6,7 +6,7 @@ The local test needs ext4 under `target/` with creation times and native
 file handles available. The mounted tests also need the [KVM fixture](linux/README.md).
 
 ```sh
-cargo build --locked --release -p glidenfs --features krb5i
+cargo build --locked --release -p glidenfs --features krb5i,fixture
 cargo build --locked -p glidenfs-verify --bin mount-probe
 server=$PWD/target/release/glidenfs
 python3 -B verify/restart.py "$server"
