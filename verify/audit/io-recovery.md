@@ -399,3 +399,9 @@ Machine-counted from the tables above (102 rows).
   cross-reference or partial 3 (R-02 and RV-04 point to other lanes, D-05 is
   partial). Gap rows that carry a suspected bug: G-14 (B-2), D-02 and D-07
   (B-4), W-21 (B-5), W-24 (B-6), G-12 (B-9), W-08 and D-06 (B-7), G-07 (B-8).
+
+## Lead decisions (2026-12-20)
+
+- **B-1** (no principal check at EXCHANGE_ID; reclaim record keyed on owner and verifier) belongs to the isolation lane: [verify/isolation-design.md](../isolation-design.md) §3.2 and D1-D2. The reclaim record gains the principal there.
+- **B-2** (reclaim eligibility per client, not per state): keep client granularity. RFC 8881 §8.4.2.1 lets a server without per-state records rely on the grace period, and Linux nfsd uses the same granularity. What must hold is that a reclaim never grants state that conflicts with another client's reclaimed state; that is RECLAIM_CONFLICT, tested in the locking lane. Reopen if per-state reclaim records become cheap after the isolation work.
+- **B-4** (FILE_SYNC/DATA_SYNC acknowledged without checking that storage is durable): fix. A production export refuses to start on a backing filesystem that cannot persist (tmpfs, ramfs, or a mount whose flush is a no-op), with a typed startup error. Ephemeral storage is fixture-only, behind the same cargo feature as the loopback fixture (isolation D6). No stability level is ever claimed beyond what the store provides.
