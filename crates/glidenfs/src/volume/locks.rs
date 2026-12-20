@@ -225,79 +225,68 @@ impl Files<'_> {
         id.check(state)?;
         Ok(open)
     }
-    pub(super) fn locks(
+    // FREE_STATEID of a lock stateid that holds no locks (RFC 8881 18.38).
+    fn free_lock_stateid(&mut self, x: &mut Input<'_>, budget: Budget) -> Result<()> {
+        let id = self.stateid(x, false)?;
+        let opens = lock(&self.volume.opens)?;
+        if let Some(open) = opens.get(&id.other).filter(|o| o.client == self.client) {
+            id.check(open.id)?;
+            return Err(Status(10037));
+        }
+        let mut owners = lock(&self.volume.locks)?;
+        let p = owners
+            .iter()
+            .position(|l| l.has_key(id.other) && l.client == self.client)
+            .ok_or(BAD_STATE)?;
+        let owner = owners.get(p).ok_or(BAD_STATE)?;
+        id.check(owner.state)?;
+        if !owner.held.is_empty() {
+            return Err(Status(10037));
+        }
+        budget.check(x, 0)?;
+        owners.swap_remove(p);
+        Ok(())
+    }
+
+    fn unlock(
         &mut self,
-        op: u32,
         x: &mut Input<'_>,
         out: &mut Output,
         budget: Budget,
+        kind: u32,
+        node: &Arc<Node>,
     ) -> Result<()> {
-        if op == 45 {
-            let id = self.stateid(x, false)?;
-            let opens = lock(&self.volume.opens)?;
-            if let Some(open) = opens.get(&id.other).filter(|o| o.client == self.client) {
-                id.check(open.id)?;
-                return Err(Status(10037));
-            }
-            let mut owners = lock(&self.volume.locks)?;
-            let p = owners
-                .iter()
-                .position(|l| l.has_key(id.other) && l.client == self.client)
-                .ok_or(BAD_STATE)?;
-            let owner = owners.get(p).ok_or(BAD_STATE)?;
-            id.check(owner.state)?;
-            if !owner.held.is_empty() {
-                return Err(Status(10037));
-            }
-            budget.check(x, 0)?;
-            owners.swap_remove(p);
-            return Ok(());
-        }
-        let target = self.lockable();
-        let kind = x.word()?;
-        // nfs_lock_type4 is an XDR enum: a value outside 1..=4 does not decode.
-        if !(1..=4).contains(&kind) {
-            return Err(BAD_XDR);
-        }
-        let node = target?;
-        if op == 13 {
-            // A LOCKT answered before reclaims finish can hide unreclaimed
-            // locks (§8.4.2.1). The RFC lists NFS4ERR_GRACE for LOCKT.
-            self.volume.ordinary_io()?;
-        }
-        if op == 14 {
-            x.word()?;
-            let state = self.stateid(x, false)?;
-            let region = Region::parse(x, kind)?;
-            let mut owners = lock(&self.volume.locks)?;
-            let index = owners
-                .iter()
-                .position(|l| {
-                    l.has_key(state.other) && l.client == self.client && Arc::ptr_eq(&l.node, &node)
-                })
-                .ok_or(BAD_STATE)?;
-            state.check(owners.get(index).ok_or(BAD_STATE)?.state)?;
-            budget.check(x, 16)?;
-            let updated = Owner::modify(&mut owners, index, region, false)?;
-            updated.encode(out);
-            self.state = Some(updated);
-            return Ok(());
-        }
-        let grant = if op == 12 {
-            match self.volume.grant(self.client, x.boolean()?)? {
-                // A LOCK needs an OPEN. Its first grant can only be OPEN.
-                Some(grace::Grant::First(..)) => return Err(BAD_STATE),
-                grant => grant,
-            }
-        } else {
-            None
-        };
+        x.word()?;
+        let state = self.stateid(x, false)?;
         let region = Region::parse(x, kind)?;
-        let opens = lock(&self.volume.opens)?;
         let mut owners = lock(&self.volume.locks)?;
-        let (key, name) = if op == 13 {
+        let index = owners
+            .iter()
+            .position(|l| {
+                l.has_key(state.other) && l.client == self.client && Arc::ptr_eq(&l.node, node)
+            })
+            .ok_or(BAD_STATE)?;
+        state.check(owners.get(index).ok_or(BAD_STATE)?.state)?;
+        budget.check(x, 16)?;
+        let updated = Owner::modify(&mut owners, index, region, false)?;
+        updated.encode(out);
+        self.state = Some(updated);
+        Ok(())
+    }
+
+    // The (open, lock-owner name) a LOCK or LOCKT names: a new lock owner
+    // through its open stateid, or an existing one through its lock stateid.
+    fn lock_owner(
+        &self,
+        op: u32,
+        x: &mut Input<'_>,
+        node: &Arc<Node>,
+        opens: &HashMap<Other, Open>,
+        owners: &[Owner],
+    ) -> Result<(Other, Vec<u8>)> {
+        if op == 13 {
             x.quad()?;
-            (Other([0; 12]), x.opaque(1024)?.to_vec())
+            Ok((Other([0; 12]), x.opaque(1024)?.to_vec()))
         } else if x.boolean()? {
             x.word()?;
             let id = self.stateid(x, false)?;
@@ -305,10 +294,10 @@ impl Files<'_> {
             x.quad()?;
             let open = opens
                 .get(&id.other)
-                .filter(|o| o.client == self.client && Arc::ptr_eq(&o.node, &node))
+                .filter(|o| o.client == self.client && Arc::ptr_eq(&o.node, node))
                 .ok_or(BAD_STATE)?;
             id.check(open.id)?;
-            (id.other, x.opaque(1024)?.to_vec())
+            Ok((id.other, x.opaque(1024)?.to_vec()))
         } else {
             let id = self.stateid(x, false)?;
             x.word()?;
@@ -317,21 +306,24 @@ impl Files<'_> {
                 .find(|l| l.has_key(id.other) && l.client == self.client)
                 .ok_or(BAD_STATE)?;
             id.check(owner.state)?;
-            (owner.open, owner.name.clone())
-        };
-        if op == 12 {
-            let open = opens.get(&key).ok_or(BAD_STATE)?;
-            if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
-                return Err(BAD_STATE);
-            }
-            let need = if region.write { 2 } else { 1 };
-            if open.access & need == 0 {
-                return Err(Status(10038));
-            }
+            Ok((owner.open, owner.name.clone()))
         }
+    }
+
+    // The owner's existing entry for this open, or the first conflicting
+    // holder's range reported through `out` (RFC 8881 18.10.4).
+    fn scan_conflicts(
+        &self,
+        owners: &[Owner],
+        node: &Arc<Node>,
+        region: Region,
+        (key, name): (Other, &[u8]),
+        grant: &Option<grace::Grant<'_>>,
+        out: &mut Output,
+    ) -> Result<Option<usize>> {
         let mut prior = None;
         for (i, other) in owners.iter().enumerate() {
-            if !Arc::ptr_eq(&other.node, &node) {
+            if !Arc::ptr_eq(&other.node, node) {
                 continue;
             }
             if other.name == name && other.client == self.client {
@@ -358,6 +350,58 @@ impl Files<'_> {
                 return Err(Status(10010));
             }
         }
+        Ok(prior)
+    }
+
+    pub(super) fn locks(
+        &mut self,
+        op: u32,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        if op == 45 {
+            return self.free_lock_stateid(x, budget);
+        }
+        let target = self.lockable();
+        let kind = x.word()?;
+        // nfs_lock_type4 is an XDR enum: a value outside 1..=4 does not decode.
+        if !(1..=4).contains(&kind) {
+            return Err(BAD_XDR);
+        }
+        let node = target?;
+        if op == 13 {
+            // A LOCKT answered before reclaims finish can hide unreclaimed
+            // locks (§8.4.2.1). The RFC lists NFS4ERR_GRACE for LOCKT.
+            self.volume.ordinary_io()?;
+        }
+        if op == 14 {
+            return self.unlock(x, out, budget, kind, &node);
+        }
+        let grant = if op == 12 {
+            match self.volume.grant(self.client, x.boolean()?)? {
+                // A LOCK needs an OPEN. Its first grant can only be OPEN.
+                Some(grace::Grant::First(..)) => return Err(BAD_STATE),
+                grant => grant,
+            }
+        } else {
+            None
+        };
+        let region = Region::parse(x, kind)?;
+        let opens = lock(&self.volume.opens)?;
+        let mut owners = lock(&self.volume.locks)?;
+        let (key, name) = self.lock_owner(op, x, &node, &opens, &owners)?;
+        if op == 12 {
+            let open = opens.get(&key).ok_or(BAD_STATE)?;
+            if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
+                return Err(BAD_STATE);
+            }
+            let need = if region.write { 2 } else { 1 };
+            if open.access & need == 0 {
+                return Err(Status(10038));
+            }
+        }
+        let prior = self.scan_conflicts(&owners, &node, region, (key, &name), &grant, out)?;
         if op == 13 {
             return Ok(());
         }
