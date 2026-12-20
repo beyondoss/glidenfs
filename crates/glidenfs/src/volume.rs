@@ -435,9 +435,43 @@ impl Volume {
             return Err(Status(10001));
         }
         if let Some(node) = self.pinned(id)? {
+            self.contained(&node)?;
             return Ok(node);
         }
         self.resolve(id)
+    }
+    // A pinned descriptor is a capability that outlives the host moving its
+    // object out of the export. Re-prove containment where a wire handle is
+    // resolved: the object's current path (the kernel's live view of the
+    // dentry chain, so a rename anywhere above it shows) must lie under the
+    // export root's current path. A moved-out object is STALE (RFC 8881 4.2.2,
+    // 15.1.6.2). Objects found by `resolve` descend from the root and need no
+    // check. An unlinked-but-open object keeps its last path.
+    fn contained(&self, node: &Node) -> Result<()> {
+        use std::{ffi::CStr, io::Write, mem::MaybeUninit};
+        if std::ptr::eq(node, &*self.root) {
+            return Ok(());
+        }
+        // Stack buffers: no allocation on the PUTFH path. A path that fills
+        // the buffer is treated as not contained (fail closed).
+        fn live<'b>(n: &Node, buf: &'b mut [MaybeUninit<u8>; 4096]) -> Option<&'b [u8]> {
+            let mut path = [0u8; 40];
+            let mut w = &mut path[..39];
+            write!(w, "/proc/self/fd/{}", n.file.as_raw_fd()).ok()?;
+            let path = CStr::from_bytes_until_nul(&path).ok()?;
+            let (got, _) = fs::readlinkat_raw(fs::CWD, path, buf).ok()?;
+            (got.len() < 4096).then_some(&*got)
+        }
+        let (mut a, mut b) = ([MaybeUninit::uninit(); 4096], [MaybeUninit::uninit(); 4096]);
+        let (Some(here), Some(root)) = (live(node, &mut a), live(&self.root, &mut b)) else {
+            return Err(STALE);
+        };
+        let root = root.strip_suffix(b"/").unwrap_or(root);
+        if here.len() > root.len() && here.starts_with(root) && here[root.len()] == b'/' {
+            Ok(())
+        } else {
+            Err(STALE)
+        }
     }
     fn pinned(&self, id: &[u8]) -> Result<Option<Arc<Node>>> {
         Ok(lock(&self.handles)?.by_id.get(id).cloned())
@@ -1366,6 +1400,73 @@ mod tests {
         ops.set(Handle::Real(kid.clone()));
         op(&mut ops, 16, &[])?;
         assert!(matches!(&ops.current, Some(Handle::Real(n)) if Arc::ptr_eq(n, &volume.root)));
+        Ok(())
+    }
+
+    // Invariant: no filehandle reaches an object outside its export (RFC 8881
+    // 4.2.2: an object no longer in the export is NFS4ERR_STALE).
+    #[test]
+    fn a_held_handle_whose_directory_left_the_export_is_stale() -> Result<()> {
+        let e = Escape::new()?;
+        std::fs::create_dir_all(e.export.join("a/kid"))?;
+        std::fs::write(e.export.join("a/kid/child"), b"in")?;
+        std::fs::write(e.export.join("a/file"), b"in")?;
+        let volume = Volume::new(&e.export)?;
+        let a = volume.open_child(&volume.root, b"a")?;
+        let kid = volume.open_child(&a, b"kid")?;
+        let file = volume.open_child(&a, b"file")?;
+        let mut ops = volume.compound(ClientId(1));
+        let putfh = |ops: &mut Files<'_>, id: &[u8]| op(ops, 22, &name(id)?);
+        // Both handles resolve while inside the export.
+        putfh(&mut ops, &kid.id)?;
+        op(&mut ops, 15, &name(b"child")?)?;
+        putfh(&mut ops, &file.id)?;
+        // Host side: the directory and the file leave the export.
+        std::fs::rename(e.export.join("a/kid"), e.outside.join("kid"))?;
+        std::fs::rename(e.export.join("a/file"), e.outside.join("file"))?;
+        for h in [&kid, &file] {
+            assert_eq!(putfh(&mut ops, &h.id).err(), Some(STALE));
+        }
+        // A directory moved within the export keeps working.
+        std::fs::rename(e.outside.join("kid"), e.export.join("kid"))?;
+        putfh(&mut ops, &kid.id)?;
+        op(&mut ops, 15, &name(b"child")?)?;
+        std::fs::create_dir(e.export.join("d1"))?;
+        let d = volume.open_child(&volume.root, b"d1")?;
+        std::fs::rename(e.export.join("d1"), e.export.join("a/d2"))?;
+        putfh(&mut ops, &d.id)?;
+        Ok(())
+    }
+
+    // Cost of the containment check on the PUTFH path. Run with
+    // `cargo test --release -- --ignored --nocapture containment_cost`.
+    #[test]
+    #[ignore]
+    fn containment_cost() -> Result<()> {
+        let e = Escape::new()?;
+        std::fs::create_dir_all(e.export.join("a/b/c/d"))?;
+        let volume = Volume::new(&e.export)?;
+        let mut node = volume.root.clone();
+        for n in [&b"a"[..], b"b", b"c", b"d"] {
+            node = volume.open_child(&node, n)?;
+        }
+        let time = |f: &dyn Fn() -> Result<()>| -> Result<(u128, u128)> {
+            let mut per = Vec::new();
+            for _ in 0..30 {
+                let t = std::time::Instant::now();
+                for _ in 0..20_000 {
+                    f()?;
+                }
+                per.push(t.elapsed().as_nanos() / 20_000);
+            }
+            per.sort_unstable();
+            Ok((per[15], per[28]))
+        };
+        let before = time(&|| volume.pinned(&node.id).map(|_| ()))?;
+        let after = time(&|| volume.lookup(&node.id).map(|_| ()))?;
+        let parent = volume.lookup(&node.id)?;
+        let lookup = time(&|| Volume::child_descriptor(&parent, b".").map(|_| ()))?;
+        println!("PUTFH ns/op (p50,p95) before={before:?} after={after:?}; reference openat2 {lookup:?}");
         Ok(())
     }
 
