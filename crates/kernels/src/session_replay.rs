@@ -162,20 +162,34 @@ pub fn next(serial: u32) -> (result: u32)
     if serial == u32::MAX { 0 } else { serial + 1 }
 }
 
+/// Who and what made the original request, compared with the retry's. Both
+/// matter only when `needs_identity` is true.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Retry {
+    /// The retry's operations and arguments equal the original's.
+    pub request: bool,
+    /// The retry's caller (RPC principal, and the AUTH_SYS user where that is
+    /// the flavor) is the original's.
+    pub caller: bool,
+}
+
 /// Decide what a request with sequence ID `serial` does to this slot.
-/// `same` says whether the request equals the one that recorded the ID. It
+/// `same` says whether the retry matches the request that recorded the ID. It
 /// matters only when `needs_identity` is true.
-pub fn decide(slot: Phase, serial: u32, same: bool) -> (verdict: Verdict)
+pub fn decide(slot: Phase, serial: u32, same: Retry) -> (verdict: Verdict)
     ensures
         // §2.10.6.1: a new request has the next ID; the replier executes it.
         verdict is Run <==> is_new(slot, serial),
         // A retry whose original finished returns its cached reply (§2.10.6.1),
         // or NFS4ERR_RETRY_UNCACHED_REP when only SEQUENCE's result was kept
         // (§2.10.6.1.3).
-        verdict is Replay <==> (is_retry(slot, serial) && same && slot->Done_replayable),
-        verdict is RetryUncached <==> (is_retry(slot, serial) && same && !slot->Done_replayable),
-        // §2.10.6.1.3.1: the ID is in the cache but the request differs.
-        verdict is FalseRetry <==> (is_retry(slot, serial) && !same),
+        verdict is Replay <==> (is_retry(slot, serial) && same.request && same.caller
+            && slot->Done_replayable),
+        verdict is RetryUncached <==> (is_retry(slot, serial) && same.request && same.caller
+            && !slot->Done_replayable),
+        // §2.10.6.1.3.1: the ID is in the cache but the request differs, or
+        // the retry's principal translates to a different user.
+        verdict is FalseRetry <==> (is_retry(slot, serial) && !(same.request && same.caller)),
         // §2.10.6.2: a retry while the original executes gets NFS4ERR_DELAY.
         verdict is Delay <==> (slot is Running && serial == last(slot)),
         verdict is Retired <==> slot is Retired,
@@ -193,8 +207,18 @@ pub fn decide(slot: Phase, serial: u32, same: bool) -> (verdict: Verdict)
             Verdict::Misordered
         },
         #[cfg(feature = "mut_replay_executes_twice")]
-        Phase::Done { serial: n, .. } if n == serial && same => Verdict::Run,
-        Phase::Done { serial: n, replayable } if n == serial => if !same {
+        Phase::Done { serial: n, .. } if n == serial && same.request && same.caller => Verdict::Run,
+        #[cfg(feature = "mut_replay_ignores_principal")]
+        Phase::Done { serial: n, replayable } if n == serial && same.request => if replayable {
+            Verdict::Replay
+        } else {
+            Verdict::RetryUncached
+        },
+        Phase::Done { serial: n, replayable } if n == serial => if !same.request || !same.caller {
+            //= rfc8881.txt#section-2.10.6.1.3.1
+            //# If the replier determines the users are
+            //# different between the original request and a retry, then the replier
+            //# MUST return NFS4ERR_SEQ_FALSE_RETRY.
             Verdict::FalseRetry
         } else if replayable {
             Verdict::Replay

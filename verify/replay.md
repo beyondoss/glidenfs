@@ -14,7 +14,7 @@ cargo test --locked -p glidenfs-kernels --test session_replay_model -- --nocaptu
 ## What each check covers
 
 Verus covers every slot phase, every 32-bit sequence ID including wrap, and
-both values of the request-equality input. A new request requires the
+both values of the request-equality and caller-equality inputs: a retry by another caller is a false retry whatever the cached reply or request bytes. A new request requires the
 next serial and an idle slot. Retries of a finished request replay or
 report uncached. A changed retry is refused and a running duplicate is
 delayed. A retired slot stays retired. The remaining IDs are misordered.
@@ -43,7 +43,7 @@ a double run is caught. It
 does not cover more than one slot or session, retirement, or a delayed
 duplicate that survives 2^32 operations on one slot.
 
-## Negative control
+## Negative controls
 
 `mut_replay_executes_twice` makes a finished request's retry run again.
 
@@ -54,6 +54,13 @@ cargo test --locked -p glidenfs-kernels --features mut_replay_executes_twice \
     --test session_replay_model -- --nocapture
 ```
 
-Verus reports the `Run` and `Replay` postconditions failing. The model's
+`mut_replay_ignores_principal` makes a retry by another caller get the
+cached reply. Verus reports the `Replay` and `RetryUncached` postconditions
+failing, `a_retry_by_another_caller_is_a_false_retry` fails in the kernel
+test, and the wire tests `a_retry_by_another_user_is_a_false_retry`
+(`tests/properties/sessions.rs`) and `a_retry_by_another_principal_is_a_false_retry`
+(`tests/krb5_state_protection.rs`, under `verify/kerberos.sh`) fail.
+
+For `mut_replay_executes_twice`, Verus reports the `Run` and `Replay` postconditions failing. The model's
 `replay_holds` fails and `control_counterexample` prints a trace that
 executes one ID twice.

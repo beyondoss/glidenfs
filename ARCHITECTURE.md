@@ -314,13 +314,21 @@ operation at every byte to hold that.
 
 The [replay kernel](crates/kernels/src/session_replay.rs) holds that decision as a
 pure function of the slot's phase, the request's sequence ID and whether the
-request equals the recorded one. Verus proves it follows RFC 8881 §2.10.6.1:
+retry equals the recorded request and came from the recorded caller. Verus proves it follows RFC 8881 §2.10.6.1:
 a request runs exactly when its ID is one more than the slot's (wrapping at
 2^32), and a retry replays, is refused as uncached, delayed, false or
 misordered. A [Stateright model](crates/kernels/tests/session_replay_model.rs)
 drives the same functions. See [the proof notes](verify/replay.md). `Slot::decide`
 and `Reservation::finish` in `session.rs` call the kernel and keep only the
-request-byte comparison and the wire error mapping.
+request-byte and caller comparison and the wire error mapping.
+
+A slot's reply entry records its caller (`session::Caller`): the admitted
+principal (GSS name or attested peer) and, for an AUTH_SYS call, the uid, gid
+and group list the credential named (never the stamp or machine name). A retry
+from another caller is NFS4ERR_SEQ_FALSE_RETRY, never the cached reply (RFC
+8881 §2.10.6.1.3.1). The AUTH_SYS body is client-asserted, so it still never
+selects a principal; it only distinguishes retries. The original caller's own
+retry still replays.
 
 Each client has one [90-second lease](crates/glidenfs/src/session/lease.rs)
 across all its sessions. SEQUENCE admission pins it through reply transmission.

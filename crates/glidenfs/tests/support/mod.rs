@@ -256,6 +256,37 @@ impl Signed {
         Ok((status, rest))
     }
 
+    /// A COMPOUND of the operations `ops` (their words, `count` of them) under
+    /// integrity, as call `seq`. Returns the COMPOUND status and the words of
+    /// the result array: its length, then each result's opcode and status.
+    pub fn compound_ops(&mut self, seq: u32, count: u32, ops: &[u32]) -> Result<(u32, Vec<u32>)> {
+        let mut cred = Vec::new();
+        words(&mut cred, &[1, DATA, seq, INTEGRITY]);
+        opaque(&mut cred, &self.handle)?;
+        let mut call = procedure_header(seq, COMPOUND, &cred)?;
+        let mic = self.ctx.get_mic(&call).map_err(Error::other)?;
+        words(&mut call, &[GSS]);
+        opaque(&mut call, &mic)?;
+        let mut body = Vec::new();
+        words(&mut body, &[seq, 0, 1, count]);
+        words(&mut body, ops);
+        opaque(&mut call, &body)?;
+        let tag = self.ctx.get_mic(&body).map_err(Error::other)?;
+        opaque(&mut call, &tag)?;
+        send(&mut self.stream, &call)?;
+        let bytes = record(&mut self.stream)?;
+        let mut reply = Reply(&bytes);
+        reply.accepted(seq)?;
+        let mut data = Reply(reply.opaque()?);
+        // seq_num, then COMPOUND4res: status, empty tag.
+        let (_, status, _) = (data.word()?, data.word()?, data.word()?);
+        let mut rest = Vec::new();
+        while let Ok(word) = data.word() {
+            rest.push(word);
+        }
+        Ok((status, rest))
+    }
+
     /// Send a signed NULL without waiting for its reply (pipelining).
     pub fn send_null(&mut self, seq: u32) -> Result<()> {
         let call = Self::null_call(&mut self.ctx, &self.handle, seq)?;

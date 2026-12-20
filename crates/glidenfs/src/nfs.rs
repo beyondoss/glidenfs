@@ -9,7 +9,7 @@ use crate::status::{
     BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT, WRONGSEC,
 };
 use crate::{
-    session::{self, Action, Bindings, MAX_OPS, Sequence, Session},
+    session::{self, Action, Bindings, Caller, MAX_OPS, Sequence, Session},
     volume::Files,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
@@ -35,6 +35,8 @@ pub(crate) struct Call<'a> {
     /// (RFC 8881 §2.6.3.1): operations that set the current filehandle
     /// answer NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows.
     pub(crate) wrongsec: bool,
+    /// The AUTH_SYS user of this RPC, when that is its flavor.
+    pub(crate) sys: Option<crate::session::SysCred>,
     pin: Option<crate::session::Pin>,
 }
 impl<'a> Call<'a> {
@@ -55,6 +57,7 @@ impl<'a> Call<'a> {
             source: None,
             authenticated: false,
             wrongsec: false,
+            sys: None,
             bindings,
             pin: None,
         }
@@ -251,7 +254,8 @@ fn sequenced(
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<(u32, u32)> {
-    let mut seq = *seq;
+    let mut seq = seq.clone();
+    seq.caller = Caller::new(call.bindings.principal.clone(), call.sys);
     let (session, mut pin) = export.sessions.admit(seq.id, &export.volume)?;
     seq.reclaim_needed = export.volume.reclaim_needed(session.client)?;
     seq.revoked = export.volume.some_state_revoked(session.client)?;

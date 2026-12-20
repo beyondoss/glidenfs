@@ -314,16 +314,27 @@ fn dispatch(
             let mut auth = Input(cred);
             auth.word()?;
             auth.opaque(255)?;
-            auth.take(8)?;
+            let (uid, gid) = (auth.word()?, auth.word()?);
             let count = auth.word()?;
-            if count > 16 {
-                return Err(BAD_XDR);
-            }
             let Ok(words) = usize::try_from(count) else {
                 return Err(BAD_XDR);
             };
-            auth.take(words * 4)?;
+            if words > crate::session::AUTH_SYS_MAX_GIDS {
+                return Err(BAD_XDR);
+            }
+            let mut gids = [0; crate::session::AUTH_SYS_MAX_GIDS];
+            for gid in gids.iter_mut().take(words) {
+                *gid = auth.word()?;
+            }
             auth.end()?;
+            // Only the replay check reads it (RFC 8881 §2.10.6.1.3.1); the
+            // body never selects a principal (verify/isolation-design.md §3.1).
+            call.sys = Some(crate::session::SysCred {
+                uid,
+                gid,
+                gids,
+                count: words,
+            });
         }
         _ => {
             out.words(&[1, 1, 1]);

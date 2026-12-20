@@ -315,13 +315,14 @@ fn slot_table_replays_and_rejects_as_the_rfc_requires(tc: TestCase) {
     });
 }
 
-/// RFC 8881 §2.10.6.1.3.1 (a MUST): a retry of a request in the reply cache
-/// by a different user is NFS4ERR_SEQ_FALSE_RETRY, whatever the request says
+/// RFC 8881 §2.10.6.1.3.1 (a MUST, row SL22): "If the replier determines the
+/// users are different between the original request and a retry, then the
+/// replier MUST return NFS4ERR_SEQ_FALSE_RETRY." A retry of a request in the
+/// reply cache by a different AUTH_SYS user is that error, whatever the request says
 /// and whether or not the reply was cached. It runs nothing and leaves the
 /// cached reply for the original user, whose own retry still returns the
 /// original reply.
 #[hegel::test(settings())]
-#[ignore = "not a bug while every AUTH_SYS user is one local identity (RFC 8881 2.10.6.1.3.1), reopen with distinct identities: verify/audit/sessions.md S-1, row SL22"]
 fn a_retry_by_another_user_is_a_false_retry(tc: TestCase) {
     let (op, cache) = (tc.draw(g::mutation()), tc.draw(gs::booleans()));
     let other = tc.draw(gs::integers::<u32>().min_value(1001).max_value(70000));

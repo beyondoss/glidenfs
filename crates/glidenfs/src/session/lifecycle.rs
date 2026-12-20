@@ -111,6 +111,7 @@ fn solo_sequence_exceeding_cache_does_not_advance_slot() -> Result<()> {
         charge: space::Space::new(8192).charge(8192)?,
     };
     let mut seq = Sequence {
+        caller: Caller::default(),
         id: [1; 16],
         serial: 1,
         slot: 0,
@@ -448,6 +449,7 @@ fn solo_session() -> Result<Session> {
 
 fn serial(serial: u32, cache: bool) -> Sequence {
     Sequence {
+        caller: Caller::default(),
         id: [1; 16],
         serial,
         slot: 0,
@@ -512,6 +514,7 @@ fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Re
     let session = export.sessions.find(id)?;
     let requests: Vec<_> = (0..8)
         .map(|slot| Sequence {
+            caller: Caller::default(),
             id,
             serial: 1,
             slot,
@@ -1137,6 +1140,7 @@ fn replay_slot_request_cost() -> Result<()> {
     let (export, id) = callback_fixture()?;
     let session = export.sessions.find(id)?;
     let mut seq = Sequence {
+        caller: Caller::default(),
         id,
         serial: 0,
         slot: 0,
@@ -1221,6 +1225,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
     let (export, id) = callback_fixture()?;
     let session = export.sessions.find(id)?;
     let mut seq = Sequence {
+        caller: Caller::default(),
         id,
         serial: 1,
         slot: 0,

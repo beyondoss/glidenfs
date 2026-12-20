@@ -618,6 +618,7 @@ mod tests {
 
     fn seq(slot: u32, serial: u32) -> Sequence {
         Sequence {
+            caller: Caller::default(),
             id: [8; 16],
             slot,
             serial,

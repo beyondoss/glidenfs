@@ -19,7 +19,7 @@
 //! encoding (one identity byte and a synthetic result here), and a delayed
 //! duplicate that outlives 2^32 operations on the slot.
 use glidenfs_kernels::session_replay::{
-    Phase, Verdict, decide, finished, needs_identity, record_reply, started,
+    Phase, Retry, Verdict, decide, finished, needs_identity, record_reply, started,
 };
 use stateright::{Checker, Model, Property};
 
@@ -249,7 +249,15 @@ impl Model for Replay {
                 } else {
                     false
                 };
-                let verdict = decide(w.slot, m.serial, same);
+                // One caller: the model varies requests, the test below varies callers.
+                let verdict = decide(
+                    w.slot,
+                    m.serial,
+                    Retry {
+                        request: same,
+                        caller: true,
+                    },
+                );
                 if !n.seen.contains(&verdict) {
                     n.seen.push(verdict);
                     n.seen.sort_by_key(|v| format!("{v:?}"));
@@ -498,5 +506,31 @@ fn control_counterexample() {
     assert!(path.is_some(), "the control must be caught");
     for step in path.into_iter().flat_map(|p| p.into_actions()) {
         println!("{step:?}");
+    }
+}
+
+/// RFC 8881 §2.10.6.1.3.1: "If the replier determines the users are different
+/// between the original request and a retry, then the replier MUST return
+/// NFS4ERR_SEQ_FALSE_RETRY." Whatever the slot cached, and whether or not the
+/// retry's request bytes match, a retry by a different caller is a false
+/// retry; the same caller keeps the replay verdicts. Calls the real kernel.
+#[test]
+fn a_retry_by_another_caller_is_a_false_retry() {
+    for replayable in [true, false] {
+        let slot = Phase::Done {
+            serial: 7,
+            replayable,
+        };
+        for request in [true, false] {
+            let other = decide(slot, 7, Retry { request, caller: false });
+            assert_eq!(other, Verdict::FalseRetry, "{slot:?} request {request}");
+            let same = decide(slot, 7, Retry { request, caller: true });
+            let want = match (request, replayable) {
+                (false, _) => Verdict::FalseRetry,
+                (true, true) => Verdict::Replay,
+                (true, false) => Verdict::RetryUncached,
+            };
+            assert_eq!(same, want, "{slot:?} request {request}");
+        }
     }
 }

@@ -19,6 +19,9 @@ const CREATE_SESSION: u32 = 43;
 const DESTROY_SESSION: u32 = 44;
 const BIND_CONN_TO_SESSION: u32 = 41;
 const OPEN: u32 = 18;
+const PUTROOTFH: u32 = 24;
+const SEQUENCE: u32 = 53;
+const SEQ_FALSE_RETRY: u32 = 10076;
 const SP4_NONE: u32 = 0;
 const SP4_MACH_CRED: u32 = 1;
 const BAD_SESSION: u32 = 10052;
@@ -211,6 +214,86 @@ fn a_machine_credential_offer_is_accepted_noted_and_enforced() -> Result<()> {
                 );
             }
         }
+        Ok(())
+    };
+    let result = work();
+    STOP.store(true, Ordering::Release);
+    server
+        .join()
+        .map_err(|_| Error::other("server thread panicked"))??;
+    result
+}
+
+/// SEQUENCE (slot 0, ID 1, caching) then PUTROOTFH on `session`: the request
+/// both principals send in the next test, word for word.
+fn slot_request(session: &[u32]) -> Vec<u32> {
+    let mut ops = vec![SEQUENCE];
+    ops.extend(session);
+    ops.extend([1, 0, 0, 1, PUTROOTFH]);
+    ops
+}
+
+/// The child half of the next test: as the principal in its credential cache,
+/// retry the request alice's session cached, and print the status.
+#[test]
+fn child_retries_another_principals_request() -> Result<()> {
+    let (Ok(port), Ok(session)) = (
+        std::env::var("GLIDENFS_CHILD_PORT"),
+        std::env::var("GLIDENFS_CHILD_SESSION"),
+    ) else {
+        return Ok(()); // run alone, nothing to do: the parent test starts this one
+    };
+    let id: Vec<u32> = session
+        .split(',')
+        .map(|w| w.parse().map_err(Error::other))
+        .collect::<Result<_>>()?;
+    let mut bob = Signed::connect(port.parse().map_err(Error::other)?)?;
+    let (status, results) = bob.compound_ops(3, 2, &slot_request(&id))?;
+    println!("RESULT status={status} results={results:?}");
+    Ok(())
+}
+
+/// RFC 8881 2.10.6.1.3.1 (row SL22, SL23): "If the replier determines the
+/// users are different between the original request and a retry, then the
+/// replier MUST return NFS4ERR_SEQ_FALSE_RETRY." Alice runs slot 0, ID 1 on
+/// a session that chose SP4_NONE, so bob may use it (18.34.3: "any principal
+/// ... MAY be used"). Bob, a child process with his own credential cache,
+/// sends the identical request. He gets the error from SEQUENCE, not a word of
+/// alice's cached reply, and alice's own retry still returns it.
+#[test]
+fn a_retry_by_another_principal_is_a_false_retry() -> Result<()> {
+    let _turn = serial();
+    let port = free_port()?;
+    let server = start_granting("krb5-false-retry", &[port], BOTH)?;
+    let work = || -> Result<()> {
+        let mut alice = eventually(port, Duration::from_secs(10))?;
+        let (_, session) = establish(&mut alice, 3, b"false-retry", SP4_NONE, &[])?;
+        let ops = slot_request(&session);
+        let (status, original) = alice.compound_ops(5, 2, &ops)?;
+        assert_eq!(status, 0, "alice's request");
+        let ccache = std::env::var("GLIDENFS_BOB_CCACHE")
+            .map_err(|e| Error::other(format!("bob: {e}")))?;
+        let ids: Vec<String> = session.iter().map(u32::to_string).collect();
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "child_retries_another_principals_request",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("KRB5CCNAME", ccache)
+            .env("GLIDENFS_CHILD_PORT", port.to_string())
+            .env("GLIDENFS_CHILD_SESSION", ids.join(","))
+            .output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text
+            .lines()
+            .find_map(|l| l.split_once("RESULT ").map(|(_, r)| r))
+            .ok_or_else(|| Error::other(format!("no result from bob: {text}")))?;
+        let want = format!("status={SEQ_FALSE_RETRY} results=[1, {SEQUENCE}, {SEQ_FALSE_RETRY}]");
+        assert_eq!(line, want, "bob's retry of alice's request");
+        let (status, again) = alice.compound_ops(6, 2, &ops)?;
+        assert_eq!((status, again), (0, original), "alice's own retry");
         Ok(())
     };
     let result = work();

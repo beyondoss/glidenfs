@@ -20,7 +20,7 @@ use callback::{Backchannel, Callback};
 use glidenfs_kernels::{
     admission::{Principal, same_principal},
     principal::{self as binding, Exchange, Held},
-    session_replay::{self as replay, Phase, Verdict},
+    session_replay::{self as replay, Phase, Retry, Verdict},
 };
 #[cfg(feature = "fixture")]
 pub use lease::set_fixture_lease_seconds;
@@ -911,8 +911,46 @@ impl CreateSessionArgs {
     }
 }
 
-#[derive(Clone, Copy)]
+/// The most supplementary groups an AUTH_SYS credential carries (RFC 5531 §8.2).
+pub(crate) const AUTH_SYS_MAX_GIDS: usize = 16;
+
+/// The user an AUTH_SYS RPC names: client-asserted, so it never selects a
+/// principal, but a retry under another one is a false retry (RFC 8881
+/// §2.10.6.1.3.1). The stamp and machine name are not the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SysCred {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) gids: [u32; AUTH_SYS_MAX_GIDS],
+    pub(crate) count: usize,
+}
+
+/// Who sent a request: the admitted principal (GSS name or attested peer) and,
+/// under AUTH_SYS, the user it named.
+#[derive(Clone, Default)]
+pub(crate) struct Caller {
+    principal: Option<Arc<Principal>>,
+    sys: Option<SysCred>,
+}
+impl Caller {
+    pub(crate) fn new(principal: Option<Arc<Principal>>, sys: Option<SysCred>) -> Self {
+        Self { principal, sys }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.sys == other.sys
+            && match (&self.principal, &other.principal) {
+                (Some(a), Some(b)) => same_principal(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Sequence {
+    /// Who sent this request. Set by the dispatcher, never decoded.
+    pub(crate) caller: Caller,
     pub id: SessionId,
     serial: u32,
     slot: u32,
@@ -928,6 +966,7 @@ pub(crate) struct Sequence {
 impl Sequence {
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
         Ok(Self {
+            caller: Caller::default(),
             id: x.fixed()?,
             serial: x.word()?,
             slot: x.word()?,
@@ -953,6 +992,8 @@ enum Slot {
         // Exact request identity followed by the cached response suffix.
         bytes: Vec<u8>,
         request_len: usize,
+        /// Who sent the request that recorded it (§2.10.6.1.3.1).
+        caller: Caller,
         granted: u32,
         reply: Option<Reply>,
     },
@@ -996,15 +1037,22 @@ impl Slot {
 
     // RFC 8881 §2.10.6.1. The kernel decides; this compares the request bytes
     // only when it matters and maps its verdict to the wire error.
-    fn decide(&self, serial: u32, request: &[u8]) -> Result<Decision> {
+    fn decide(&self, serial: u32, request: &[u8], caller: &Caller) -> Result<Decision> {
         let phase = self.phase();
         let same = match self {
             Self::Done {
-                bytes, request_len, ..
-            } if replay::needs_identity(phase, serial) => {
-                bytes.get(..*request_len) == Some(request)
-            }
-            _ => false,
+                bytes,
+                request_len,
+                caller: original,
+                ..
+            } if replay::needs_identity(phase, serial) => Retry {
+                request: bytes.get(..*request_len) == Some(request),
+                caller: original.same(caller),
+            },
+            _ => Retry {
+                request: false,
+                caller: false,
+            },
         };
         match replay::decide(phase, serial, same) {
             Verdict::Run => Ok(Decision::Run),
@@ -1038,6 +1086,7 @@ impl Reservation<'_> {
             serial: self.seq.serial,
             bytes,
             request_len,
+            caller: self.seq.caller.clone(),
             granted: self.granted,
             //= rfc8881.txt#section-2.10.6.4
             //# Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that
@@ -1069,6 +1118,7 @@ impl Drop for Reservation<'_> {
             serial: self.seq.serial,
             bytes,
             request_len: self.request.len(),
+            caller: self.seq.caller.clone(),
             granted: self.granted,
             reply: None,
         };
@@ -1114,7 +1164,7 @@ impl Session {
         //= rfc8881.txt#section-2.10.6.1.3
         //# Whether or not the requester requests the reply to be cached has no effect
         //# on the slot processing.
-        let decision = state.decide(seq.serial, request)?;
+        let decision = state.decide(seq.serial, request, &seq.caller)?;
         let mut window = self.callback.window();
         if seq.slot > window.highest && decision == Decision::Run {
             // A new serial proves receipt of the old reply (§2.10.6.1).
@@ -1233,6 +1283,7 @@ mod tests {
                 serial: u32::MAX - 1,
                 bytes: Vec::new(),
                 request_len: 0,
+                caller: Caller::default(),
                 granted: 0,
                 reply: None,
             };
@@ -1248,16 +1299,17 @@ mod tests {
                 serial,
                 bytes: vec![4],
                 request_len: 1,
+                caller: Caller::default(),
                 granted: 0,
                 reply: None,
             };
-            assert_eq!(running.decide(serial, &[4]), Err(DELAY));
-            assert_eq!(done.decide(serial, &[4]), Ok(Decision::Uncached));
-            assert_eq!(done.decide(serial, &[5]), Err(FALSE_RETRY));
-            assert_eq!(done.decide(serial.wrapping_add(1), &[4]), Ok(Decision::Run));
-            assert_eq!(done.decide(serial.wrapping_add(2), &[4]), Err(MISORDERED));
+            assert_eq!(running.decide(serial, &[4], &Caller::default()), Err(DELAY));
+            assert_eq!(done.decide(serial, &[4], &Caller::default()), Ok(Decision::Uncached));
+            assert_eq!(done.decide(serial, &[5], &Caller::default()), Err(FALSE_RETRY));
+            assert_eq!(done.decide(serial.wrapping_add(1), &[4], &Caller::default()), Ok(Decision::Run));
+            assert_eq!(done.decide(serial.wrapping_add(2), &[4], &Caller::default()), Err(MISORDERED));
         }
-        assert_eq!(Slot::New.decide(0, &[]), Err(MISORDERED));
+        assert_eq!(Slot::New.decide(0, &[], &Caller::default()), Err(MISORDERED));
     }
     #[test]
     fn check_slot_phase_matches_kernel() {
@@ -1267,6 +1319,7 @@ mod tests {
                 serial: 7,
                 bytes: Vec::new(),
                 request_len: 0,
+                caller: Caller::default(),
                 granted: 0,
                 reply: replay::replayable(cache, count).then_some(Reply { status: 0, count }),
             };

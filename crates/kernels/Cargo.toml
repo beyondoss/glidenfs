@@ -13,6 +13,8 @@ workspace = true
 [features]
 # Negative control: a cached retry executes again. Verus and the replay model must both go red.
 mut_replay_executes_twice = []
+# Negative control: a retry by a different principal gets the cached reply. Verus and the kernel test must go red.
+mut_replay_ignores_principal = []
 # Negative control: a protected export accepts an AUTH_SYS callback. Verus and the kernel test must go red.
 mut_callback_downgrade = []
 # Negative controls: a second RECLAIM_COMPLETE succeeds; a reclaim is accepted after the client completed.
