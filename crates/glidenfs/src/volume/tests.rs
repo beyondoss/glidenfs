@@ -1,3 +1,5 @@
+mod independent;
+mod independent_red;
 use super::*;
 use crate::status::{
     ACCESS, BADHANDLE, BADNAME, EXIST, INVAL, NAMETOOLONG, NO_FH, NOENT, NOT_SAME, NOTDIR, STALE,
@@ -284,13 +286,13 @@ fn unlinked_handle_expires_after_last_link() -> std::result::Result<(), String> 
 
 // Adversarial confinement tests (namespace lane). The export is a
 // subdirectory of a scratch tree; "outside" is a sibling the host owns.
-struct Escape {
-    base: std::path::PathBuf,
-    export: std::path::PathBuf,
-    outside: std::path::PathBuf,
+pub(super) struct Escape {
+    pub(super) base: std::path::PathBuf,
+    pub(super) export: std::path::PathBuf,
+    pub(super) outside: std::path::PathBuf,
 }
 impl Escape {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let base = std::env::temp_dir().join(format!(
             "glidenfs-escape-{:x}",
             u64::from_be_bytes(random()?)
@@ -312,12 +314,12 @@ impl Drop for Escape {
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
-fn op(ops: &mut Files<'_>, code: u32, args: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn op(ops: &mut Files<'_>, code: u32, args: &[u8]) -> Result<Vec<u8>> {
     let mut out = Output::default();
     ops.operation(code, &mut Input(args), &mut out, Budget::UNLIMITED)?;
     Ok(out.0)
 }
-fn name(n: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn name(n: &[u8]) -> Result<Vec<u8>> {
     let mut w = Output::default();
     w.opaque(n)?;
     Ok(w.0)
