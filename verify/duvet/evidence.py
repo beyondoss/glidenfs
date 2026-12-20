@@ -580,7 +580,8 @@ def collect(root, out, run, src, data):
     data["tests"] = tests
     data["harnesses"] = {suite: path.name for suite, path in binaries.items()}
     try:
-        execute("rust.log", "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
+        # The glidenfs/krb5i tests acquire real GSS contexts: run them in the private realm.
+        execute("rust.log", "bash", "verify/kerberos.sh", "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
                 "--config-file", "verify/duvet/nextest.toml", "-P", "evidence", "-j", "4")
     finally:
         xml = target / "nextest/evidence/results.xml"
