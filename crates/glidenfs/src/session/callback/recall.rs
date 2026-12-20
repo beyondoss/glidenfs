@@ -226,7 +226,9 @@ impl Callback {
             Security::Unavailable => return false,
             Security::AuthNone => 0,
             // Credential and verifier, and the MIC and lengths around the body.
-            Security::Gss(g) if g.peer.is_live() => 44 + g.handle.len().next_multiple_of(4) + 2 * GSS_MIC,
+            Security::Gss(g) if g.peer.is_live() => {
+                44 + g.handle.len().next_multiple_of(4) + 2 * GSS_MIC
+            }
             Security::Gss(_) => return false,
             Security::AuthSys {
                 machine, groups, ..

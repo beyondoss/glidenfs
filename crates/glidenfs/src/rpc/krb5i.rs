@@ -1,12 +1,16 @@
 //! RFC 2203 v1. A listener permits a set of 1 to 64 machine principals;
 //! [`admission::admit`] decides when a context completes. Contexts belong to
 //! that export, independently of TCP connections.
+//! All three Kerberos services are implemented: krb5 (authentication, RFC
+//! 2203 §5.3.2.1), krb5i (integrity, §5.3.2.2) and krb5p (privacy, §5.3.2.3).
+//! Which of them an export accepts is `Services` (glidenfs_kernels::service).
 use crate::{
     nfs::Call,
     server::Export,
     xdr::{Input, Output, Status},
 };
 use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant};
+use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY, Services};
 use libgssapi::{
     context::{CtxFlags, SecurityContext, ServerCtx},
     credential::{Cred, CredUsage},
@@ -21,7 +25,6 @@ use std::{
     time::{Duration, Instant},
 };
 const GSS: u32 = 6;
-const INTEGRITY: u32 = 2;
 const DATA: u32 = 0;
 const INIT: u32 = 1;
 const CONTINUE: u32 = 2;
@@ -90,6 +93,8 @@ struct Context {
     // numbers. One counter serves every back handle, so each handle's
     // numbers only increase.
     back_seq: u32,
+    // GSS_C_CONF_FLAG was established: privacy is possible.
+    conf: bool,
 }
 
 /// The established context behind a callback. RFC 8881 §2.10.8.2: the
@@ -151,6 +156,7 @@ pub(crate) struct Acceptor {
     service: Cred,
     target: Vec<u8>,
     admission: Grant,
+    services: Services,
     contexts: Mutex<HashMap<Handle, Arc<Mutex<Context>>>>,
 }
 
@@ -224,6 +230,20 @@ impl Acceptor {
         let peer = Peer(self.lookup(handle).ok()?);
         peer.is_live().then_some(peer)
     }
+    /// The services this export accepts.
+    pub(crate) fn services(&self) -> Services {
+        self.services
+    }
+
+    /// Replace the default (integrity and privacy). At least one service.
+    pub(crate) fn accept(mut self, services: Services) -> io::Result<Self> {
+        if !(services.none || services.integrity || services.privacy) {
+            return Err(io::Error::other("no RPCSEC_GSS service accepted"));
+        }
+        self.services = services;
+        Ok(self)
+    }
+
     /// `principals` is a comma-separated list of 1 to 64 explicit names.
     pub(crate) fn new(service: &str, principals: &str) -> io::Result<Self> {
         let principals = principals
@@ -247,6 +267,7 @@ impl Acceptor {
             service,
             target: target.export().map_err(io::Error::other)?.to_vec(),
             admission: Grant::Krb5i { principals },
+            services: Services::standard(),
             contexts: Mutex::default(),
         })
     }
@@ -281,6 +302,7 @@ impl Acceptor {
             until: now + Duration::from_secs(30),
             last_use: now,
             back_seq: 0,
+            conf: false,
         }));
         table.insert(id, Arc::clone(&ctx));
         Ok((id, ctx))
@@ -346,6 +368,7 @@ impl Acceptor {
             if !matches!(who, Decision::Admit(_)) {
                 return Err(Failure::Rejected);
             }
+            ctx.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
             ctx.verifier(WINDOW, out)?;
             ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
             ctx.phase = Phase::Active(Window::default());
@@ -457,11 +480,8 @@ impl Acceptor {
         if !matches!(control, DATA | DESTROY) || (control == DESTROY && procedure != 0) {
             return Err(Failure::BadCred);
         }
-        if !matches!(service, 1..=3) {
+        if !matches!(service, NONE | INTEGRITY | PRIVACY) {
             return Err(Failure::BadCred);
-        }
-        if service != INTEGRITY {
-            return Err(Failure::Weak);
         }
         if verifier != GSS {
             return Err(Failure::BadVerifier);
@@ -487,9 +507,21 @@ impl Acceptor {
             return Err(Failure::Credential);
         };
         window.record(seq)?;
+        // Privacy needs a context that was established with confidentiality.
+        if service == PRIVACY && !ctx.conf {
+            return Err(Failure::Weak);
+        }
         ctx.last_use = now;
         call.authenticated = true;
-        call.trailer = ctx.verifier(seq, out)?;
+        // RFC 8881 §2.6.3.1: a refused service is not an RPC error. The call
+        // runs and each put-filehandle operation answers WRONGSEC.
+        call.wrongsec = !self.services.accepts(service);
+        let verifier_size = ctx.verifier(seq, out)?;
+        call.trailer = if service == INTEGRITY {
+            verifier_size
+        } else {
+            0
+        };
         let status = out.0.len() - 4;
         if program != 100003 || version != 4 {
             out.0.truncate(status);
@@ -505,14 +537,36 @@ impl Acceptor {
             ctx.phase = Phase::Closed;
             return Ok(());
         }
-        let Ok(mut args) = ctx.arguments(x, seq) else {
-            out.patch(status, 4)?;
-            return Ok(());
+        let plain: Vec<u8>;
+        let mut args = match service {
+            // RFC 2203 §5.3.2.1: the arguments and results are not protected.
+            NONE => x,
+            INTEGRITY => match ctx.arguments(x, seq) {
+                Ok(args) => args,
+                Err(_) => {
+                    out.patch(status, 4)?;
+                    return Ok(());
+                }
+            },
+            _ => match ctx.private_arguments(x, seq) {
+                Ok((bytes, overhead)) => {
+                    // The reply token has the request token's overhead.
+                    call.trailer = overhead;
+                    plain = bytes;
+                    Input(&plain)
+                }
+                Err(_) => {
+                    out.patch(status, 4)?;
+                    return Ok(());
+                }
+            },
         };
         // Avoid holding either GSS mutex during filesystem work.
         drop(ctx);
-        out.words(&[0, seq]);
-        let body = status + 8;
+        if service != NONE {
+            out.words(&[0, seq]);
+        }
+        let body = status + if service == NONE { 4 } else { 8 };
         let result = match procedure {
             0 => args.end(),
             1 => crate::nfs::compound(&mut args, out, export, call),
@@ -527,8 +581,23 @@ impl Acceptor {
             out.word(4);
             return Ok(());
         }
+        if service == NONE {
+            return Ok(());
+        }
         let bytes = out.0.get(body..).ok_or(Failure::Silent)?;
         let mut ctx = entry.lock().map_err(|_| Failure::Silent)?;
+        if service == PRIVACY {
+            // RFC 2203 §5.3.3.4.3: databody_priv is the wrapped seq_num and
+            // results. Only a sealed token is privacy.
+            let wrapped = ctx.gss.wrap(true, bytes).map_err(|_| Failure::Silent)?;
+            if !sealed(&wrapped) || wrapped.len().next_multiple_of(4) - bytes.len() != call.trailer
+            {
+                return Err(Failure::Silent);
+            }
+            out.0.truncate(body - 4);
+            out.opaque(&wrapped)?;
+            return Ok(());
+        }
         let tag = ctx.gss.get_mic(bytes).map_err(|_| Failure::Silent)?;
         // MIT Kerberos uses a fixed MIC size for a given context.
         if tag.len().next_multiple_of(4) + 4 != call.trailer {
@@ -539,6 +608,12 @@ impl Acceptor {
         out.opaque(&tag)?;
         Ok(())
     }
+}
+
+/// RFC 4121 §4.2.2: byte 2 of a wrap token carries the Sealed flag. A token
+/// in any other format cannot be shown to be encrypted, so privacy refuses it.
+fn sealed(token: &[u8]) -> bool {
+    matches!(token, [5, 4, flags, ..] if flags & 2 != 0)
 }
 
 impl Context {
@@ -569,6 +644,26 @@ impl Context {
         }
         Ok(args)
     }
+
+    /// RFC 2203 §5.3.2.3. Returns the arguments and the bytes the reply token
+    /// adds to the plain results, rounded to the XDR unit.
+    fn private_arguments(&mut self, mut x: Input<'_>, seq: u32) -> Result<(Vec<u8>, usize)> {
+        let wrapped = x.opaque(super::MAX_RECORD)?;
+        x.end()?;
+        if !sealed(wrapped) {
+            return Err(Failure::Credential);
+        }
+        let plain = self.gss.unwrap(wrapped).map_err(|_| Failure::Credential)?;
+        let overhead = wrapped
+            .len()
+            .checked_sub(plain.len())
+            .ok_or(Failure::Credential)?;
+        let (head, args) = plain.split_at_checked(4).ok_or(Failure::Credential)?;
+        if head != seq.to_be_bytes() {
+            return Err(Failure::Credential);
+        }
+        Ok((args.to_vec(), overhead.next_multiple_of(4)))
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +691,10 @@ impl Acceptor {
             .lock()
             .map_err(|_| io::Error::other("context unavailable"))?;
         ctx.gss = server;
+        ctx.conf = ctx
+            .gss
+            .info()
+            .is_ok_and(|info| info.flags.contains(CtxFlags::GSS_C_CONF_FLAG));
         ctx.until = Instant::now() + Duration::from_secs(3600);
         ctx.phase = Phase::Active(Window::default());
         Ok(id)
@@ -603,6 +702,7 @@ impl Acceptor {
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -667,6 +767,270 @@ mod tests {
         assert!(principal(r"alice\@REALM").is_err());
         assert!(principal("alice@ONE@TWO").is_err());
         assert!(principal("alice@GLIDENFS.TEST").is_ok());
+    }
+
+    // The client half is written from RFC 2203 §5.3 against libgssapi. It
+    // shares no encoder with the server.
+    use crate::session::Bindings;
+    use libgssapi::{
+        context::{ClientCtx, SecurityContext},
+        name::Name,
+        oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
+    };
+
+    const SERVICE_NAME: &str = "nfs/localhost@GLIDENFS.TEST";
+
+    struct Peer2 {
+        acceptor: Acceptor,
+        client: ClientCtx,
+        handle: Handle,
+        export: Export,
+    }
+
+    fn peer() -> io::Result<Peer2> {
+        let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
+        let target = Name::new(SERVICE_NAME.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL))
+            .map_err(io::Error::other)?;
+        let mut client = ClientCtx::new(
+            None,
+            target,
+            CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_CONF_FLAG,
+            Some(GSS_MECH_KRB5),
+        );
+        let handle = acceptor.adopt_for_test(&mut client)?;
+        let export = Export {
+            sessions: crate::session::Sessions::new()?,
+            volume: crate::volume::Volume::new(std::path::Path::new("."))?,
+        };
+        Ok(Peer2 {
+            acceptor,
+            client,
+            handle,
+            export,
+        })
+    }
+
+    fn put(out: &mut Vec<u8>, words: &[u32]) {
+        for w in words {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+    }
+    fn put_opaque(out: &mut Vec<u8>, bytes: &[u8]) {
+        put(out, &[bytes.len() as u32]);
+        out.extend_from_slice(bytes);
+        out.extend(std::iter::repeat_n(0, bytes.len().wrapping_neg() & 3));
+    }
+
+    /// One RPCSEC_GSS DATA call. Returns the decoded results (after the
+    /// service's own protection is removed and checked) or the raw reply.
+    fn call(p: &mut Peer2, seq: u32, service: u32, proc: u32, args: &[u8]) -> io::Result<Vec<u8>> {
+        let mut request = Vec::new();
+        put(&mut request, &[7, 0, 2, 100003, 4, proc, GSS]);
+        let mut cred = Vec::new();
+        put(&mut cred, &[1, DATA, seq, service]);
+        put_opaque(&mut cred, &p.handle);
+        put_opaque(&mut request, &cred);
+        let mic = p.client.get_mic(&request).map_err(io::Error::other)?;
+        put(&mut request, &[GSS]);
+        put_opaque(&mut request, &mic);
+        let mut body = seq.to_be_bytes().to_vec();
+        body.extend_from_slice(args);
+        match service {
+            1 => request.extend_from_slice(args),
+            2 => {
+                put_opaque(&mut request, &body);
+                let tag = p.client.get_mic(&body).map_err(io::Error::other)?;
+                put_opaque(&mut request, &tag);
+            }
+            _ => {
+                let wrapped = p.client.wrap(true, &body).map_err(io::Error::other)?;
+                put_opaque(&mut request, &wrapped);
+            }
+        }
+        let mut out = Output::default();
+        out.words(&[0, 7, 1]);
+        let mut bindings = Bindings::default();
+        let mut call = Call::new(request.len(), &mut bindings);
+        assert!(
+            p.acceptor
+                .dispatch(&request, &mut out, &p.export, &mut call)
+        );
+        let mut x = Input(&out.0);
+        x.take(12).map_err(|_| io::Error::other("short"))?;
+        let bad = |_| io::Error::other("decode");
+        if x.word().map_err(bad)? != 0 {
+            return Err(io::Error::other(format!(
+                "not accepted: {:?}",
+                &out.0[12..]
+            )));
+        }
+        assert_eq!(x.word().map_err(bad)?, GSS);
+        let verifier = x.opaque(400).map_err(bad)?;
+        p.client
+            .verify_mic(&seq.to_be_bytes(), verifier)
+            .map_err(io::Error::other)?;
+        let stat = x.word().map_err(bad)?;
+        if stat != 0 {
+            return Err(io::Error::other(format!("accept_stat {stat}")));
+        }
+        Ok(match service {
+            1 => x.0.to_vec(),
+            2 => {
+                let data = x.opaque(1 << 20).map_err(bad)?;
+                let tag = x.opaque(400).map_err(bad)?;
+                x.end().map_err(bad)?;
+                p.client.verify_mic(data, tag).map_err(io::Error::other)?;
+                assert_eq!(data.get(..4), Some(&seq.to_be_bytes()[..]));
+                data[4..].to_vec()
+            }
+            _ => {
+                let wrapped = x.opaque(1 << 20).map_err(bad)?;
+                x.end().map_err(bad)?;
+                let plain = p.client.unwrap(wrapped).map_err(io::Error::other)?;
+                assert_eq!(plain.get(..4), Some(&seq.to_be_bytes()[..]));
+                // RFC 4121 §4.2.2: the Sealed flag shows the data was encrypted.
+                assert_eq!(wrapped.get(..2), Some(&[5, 4][..]));
+                assert_ne!(wrapped.get(2).map(|f| f & 2), Some(0));
+                plain[4..].to_vec()
+            }
+        })
+    }
+
+    // RFC 2203 §5.3.2: the three services. NULL and an empty COMPOUND (tag,
+    // minorversion 1, no operations) under each, with replies protected as the
+    // call's service says (§5.3.3.4).
+    #[test]
+    fn krb5_krb5i_and_krb5p_calls_are_answered_under_their_own_service() -> io::Result<()> {
+        let mut p = peer()?;
+        let mut empty = Vec::new();
+        put(&mut empty, &[0, 1, 0]);
+        let mut expected = Vec::new();
+        put(&mut expected, &[0, 0, 0]);
+        for (i, service) in [1, 2, 3, 3, 2, 1].into_iter().enumerate() {
+            let seq = 2 * i as u32;
+            assert_eq!(
+                call(&mut p, seq, service, 0, &[])?,
+                b"",
+                "NULL, service {service}"
+            );
+            let seq = seq + 1;
+            assert_eq!(
+                call(&mut p, seq, service, 1, &empty)?,
+                expected,
+                "COMPOUND, service {service}"
+            );
+        }
+        Ok(())
+    }
+
+    // Result bodies of every padded size round-trip under privacy, so the
+    // reply token's overhead is exactly what the size accounting reserved.
+    #[test]
+    fn reply_sizes_match_the_reserved_trailer_for_every_tag_length() -> io::Result<()> {
+        let mut p = peer()?;
+        for (i, len) in (0..=41_usize).enumerate() {
+            let tag = vec![b't'; len];
+            let mut args = Vec::new();
+            put_opaque(&mut args, &tag);
+            put(&mut args, &[1, 0]);
+            let mut expected = Vec::new();
+            put(&mut expected, &[0]);
+            put_opaque(&mut expected, &tag);
+            put(&mut expected, &[0]);
+            for (k, service) in [1, 2, 3].into_iter().enumerate() {
+                let seq = (3 * i + k) as u32;
+                assert_eq!(call(&mut p, seq, service, 1, &args)?, expected, "tag {len}");
+            }
+        }
+        Ok(())
+    }
+
+    // RFC 2203 §5.3.2.3 and RFC 4121 §4.2.2: privacy data must be encrypted.
+    // A wrap token that only signs, and a token that is not a wrap token, are
+    // not privacy and are refused with GARBAGE_ARGS (§5.3.3.4.3).
+    #[test]
+    fn privacy_arguments_that_are_not_encrypted_are_refused() -> io::Result<()> {
+        let mut p = peer()?;
+        let mut args = Vec::new();
+        put(&mut args, &[0, 1, 0]);
+        for (seq, confidential) in [(1_u32, false), (2, true)] {
+            let mut request = Vec::new();
+            put(&mut request, &[7, 0, 2, 100003, 4, 1, GSS]);
+            let mut cred = Vec::new();
+            put(&mut cred, &[1, DATA, seq, PRIVACY]);
+            put_opaque(&mut cred, &p.handle);
+            put_opaque(&mut request, &cred);
+            let mic = p.client.get_mic(&request).map_err(io::Error::other)?;
+            put(&mut request, &[GSS]);
+            put_opaque(&mut request, &mic);
+            let mut body = seq.to_be_bytes().to_vec();
+            body.extend_from_slice(&args);
+            let wrapped = p
+                .client
+                .wrap(confidential, &body)
+                .map_err(io::Error::other)?;
+            put_opaque(&mut request, &wrapped);
+            let mut out = Output::default();
+            out.words(&[0, 7, 1]);
+            let mut bindings = Bindings::default();
+            let mut call = Call::new(request.len(), &mut bindings);
+            assert!(
+                p.acceptor
+                    .dispatch(&request, &mut out, &p.export, &mut call)
+            );
+            // GARBAGE_ARGS ends the reply; a protected result does not.
+            let garbage = out.0.last_chunk::<4>().map(|w| u32::from_be_bytes(*w)) == Some(4);
+            assert_eq!(garbage, !confidential, "sealed {confidential}");
+        }
+        Ok(())
+    }
+
+    // A context that was not established with confidentiality cannot carry
+    // privacy: AUTH_TOOWEAK (RFC 2203 §5.3.3.3), while integrity still works.
+    #[test]
+    fn privacy_needs_a_confidential_context() -> io::Result<()> {
+        let mut p = peer()?;
+        {
+            let table = p
+                .acceptor
+                .contexts
+                .lock()
+                .map_err(|_| io::Error::other("lock"))?;
+            let entry = table
+                .get(&p.handle)
+                .ok_or_else(|| io::Error::other("handle"))?;
+            entry.lock().map_err(|_| io::Error::other("lock"))?.conf = false;
+        }
+        assert_eq!(call(&mut p, 1, 2, 0, &[])?, b"");
+        let error = call(&mut p, 2, 3, 0, &[]).err().map(|e| e.to_string());
+        assert!(error.is_some_and(|e| e.ends_with("0, 0, 0, 5]")));
+        Ok(())
+    }
+
+    #[test]
+    fn service_names_parse_and_the_default_excludes_authentication_only() {
+        let default = Services::standard();
+        assert!(!default.accepts(NONE) && default.accepts(INTEGRITY) && default.accepts(PRIVACY));
+        let all = Services {
+            none: true,
+            integrity: true,
+            privacy: true,
+        };
+        assert!(
+            Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")
+                .and_then(|a| a.accept(all))
+                .is_ok_and(|a| a.services().accepts(NONE))
+        );
+        let none = Services {
+            none: false,
+            integrity: false,
+            privacy: false,
+        };
+        assert!(
+            Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")
+                .and_then(|a| a.accept(none))
+                .is_err()
+        );
     }
 
     #[test]

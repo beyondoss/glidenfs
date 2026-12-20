@@ -18,6 +18,10 @@ pub(crate) struct Call<'a> {
     /// Set when this RPC passed integrity verification as a granted principal.
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) authenticated: bool,
+    /// The RPC security service of this call is one the export refuses
+    /// (RFC 8881 §2.6.3.1): operations that set the current filehandle
+    /// answer NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows.
+    pub(crate) wrongsec: bool,
     pin: Option<crate::session::Pin>,
 }
 impl<'a> Call<'a> {
@@ -27,6 +31,7 @@ impl<'a> Call<'a> {
             trailer: 0,
             source: None,
             authenticated: false,
+            wrongsec: false,
             bindings,
             pin: None,
         }
@@ -145,8 +150,7 @@ fn first(
             }
             Action::Execute(reservation) => {
                 let start = out.0.len();
-                let (status, done) =
-                    execute(x, out, &session, count, &reservation, export, call.bindings)?;
+                let (status, done) = execute(x, out, &session, count, &reservation, export, call)?;
                 reservation.finish(status, done, out.0.get(start..).ok_or(BAD_XDR)?)?;
                 Ok((status, done))
             }
@@ -187,11 +191,12 @@ fn execute(
     count: u32,
     reservation: &crate::session::Reservation<'_>,
     export: &crate::server::Export,
-    bindings: &mut Bindings,
+    call: &mut Call<'_>,
 ) -> Result<(u32, u32)> {
+    let (wrongsec, bindings) = (call.wrongsec, &mut *call.bindings);
     let limit = reservation.limit;
     let mut files = export.volume.compound(session.client);
-    files.integrity = export.sessions.protected();
+    files.services = export.sessions.services();
     //= rfc8881.txt#section-16.2.3
     //# If an operation is executed by the server
     //# and the status of that operation is NFS4_OK, then the next operation
@@ -254,6 +259,18 @@ fn execute(
             }
             _ => files.operation(op, x, out, budget),
         });
+        // RFC 8881 §2.6.3.1.1.5: a put-filehandle operation made under a
+        // service the export refuses fails WRONGSEC, except when SECINFO or
+        // SECINFO_NO_NAME follows so the client can learn the accepted ones.
+        let result = if wrongsec
+            && matches!(op, 22 | 23 | 24 | 31)
+            && result.is_ok()
+            && !matches!(Input(x.0).word(), Ok(33 | 52))
+        {
+            Err(Status(10016))
+        } else {
+            result
+        };
         // Read-only responses can be sized after encoding. A failure may
         // itself carry data (LOCK_DENIED or a partially applied SETATTR).
         let result = match result {

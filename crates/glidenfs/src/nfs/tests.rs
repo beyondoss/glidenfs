@@ -520,7 +520,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
         count,
         &active,
         &f.export,
-        &mut Bindings::default(),
+        &mut Call::new(0, &mut Bindings::default()),
     )?;
     assert_eq!(result, (0, 4));
     let tail = out.0.get(start..).ok_or(BAD_XDR)?;

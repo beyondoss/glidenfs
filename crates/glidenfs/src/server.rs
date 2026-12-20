@@ -163,6 +163,15 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         [flag, rest @ ..] if service.is_none() && flag == "--attested" => (true, rest),
         _ => (false, args),
     };
+    // Optional: which Kerberos services every export accepts. Default
+    // krb5i and krb5p (RFC 2203 §5; krb5 answers WRONGSEC).
+    #[cfg(feature = "krb5i")]
+    let (services, args) = match args {
+        [flag, list, rest @ ..] if service.is_some() && flag == "--krb5-services" => {
+            (parse_services(list.to_str().ok_or_else(invalid)?)?, rest)
+        }
+        _ => (glidenfs_kernels::service::Services::standard(), args),
+    };
     #[cfg(feature = "krb5i")]
     let (controlled, args) = match args {
         [control, rest @ ..] if service.is_some() && control == "--control-stdin" => (true, rest),
@@ -254,7 +263,8 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
                 None => sessions,
                 Some(name) => {
                     let mut sessions = sessions;
-                    sessions.integrity = Some(rpc::krb5i::Acceptor::new(name, grant)?);
+                    sessions.integrity = Some(rpc::krb5i::Acceptor::new(name, grant)?
+                        .accept(services)?);
                     sessions
                 }
             };
@@ -306,6 +316,28 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         }
         Ok(())
     })
+}
+
+/// `krb5`, `krb5i` and `krb5p`, comma separated, each at most once.
+#[cfg(feature = "krb5i")]
+fn parse_services(list: &str) -> io::Result<glidenfs_kernels::service::Services> {
+    let mut services = glidenfs_kernels::service::Services {
+        none: false,
+        integrity: false,
+        privacy: false,
+    };
+    for name in list.split(',') {
+        let slot = match name {
+            "krb5" => &mut services.none,
+            "krb5i" => &mut services.integrity,
+            "krb5p" => &mut services.privacy,
+            _ => return Err(invalid()),
+        };
+        if std::mem::replace(slot, true) {
+            return Err(invalid());
+        }
+    }
+    Ok(services)
 }
 
 struct StopOnExit<'a>(&'a AtomicBool);

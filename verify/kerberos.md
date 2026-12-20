@@ -62,9 +62,10 @@ The host checks both types and modes independently with `lstat`.
 The local launcher syntax is
 
 ```text
-glidenfs [--recovery] --krb5i SERVICE [--control-stdin] 127.0.0.1 PORT ROOT PRINCIPAL ...
+glidenfs [--recovery] --krb5i SERVICE [--krb5-services LIST] [--control-stdin] 127.0.0.1 PORT ROOT PRINCIPAL ...
 ```
 
+`LIST` names the accepted services among `krb5`, `krb5i` and `krb5p`, comma separated; the default is `krb5i,krb5p`. A call under a refused service runs, but every put-filehandle operation answers NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows, which lists the accepted services. The in-process tests of all three services run with `bash verify/kerberos.sh cargo test -p glidenfs --features krb5i`.
 Repeat the four arguments beginning with the address for each export.
 Use literal principal names with explicit realms. Configure the service
 keytab through the trusted launcher. Without the feature or with invalid

@@ -130,6 +130,19 @@ fresh protection. Session admission reserves space for the trailing
 integrity checksum before executing any mutations. This relies on the
 fixed MIC length of the tested MIT Kerberos mechanism.
 
+All three Kerberos services are implemented (RFC 2203 §5.3.2): krb5 passes
+arguments and results unprotected under a signed header, krb5i signs them
+and krb5p wraps them with confidentiality (the reply token must carry the
+Sealed flag, RFC 4121 §4.2.2, and adds the request token's overhead, which
+is reserved like the MIC). Each export accepts a set of services
+(`glidenfs_kernels::service::Services`, launcher flag
+`--krb5-services krb5,krb5i,krb5p`, default `krb5i,krb5p`). A call under a
+refused service is not an RPC error: SEQUENCE and session operations run,
+and a put-filehandle operation answers NFS4ERR_WRONGSEC unless SECINFO or
+SECINFO_NO_NAME follows (RFC 8881 §2.6.3.1.1.5). SECINFO lists exactly the
+accepted services. The admission kernel of the isolation design should take
+`Services::accepts` as one of its inputs.
+
 The [trusted controller](crates/glidenfs/src/server/control.rs) can revoke
 an export. A completed RPC record must acquire a permit before admission.
 The grant's revoked bit and permit count share one atomic word. A revoke

@@ -364,7 +364,7 @@ impl Volume {
     pub fn compound(&self, client: ClientId) -> Files<'_> {
         Files {
             volume: self,
-            integrity: false,
+            services: None,
             client,
             current: None,
             state: None,
@@ -507,7 +507,8 @@ enum Handle {
     Real(Arc<Node>),
 }
 pub(crate) struct Files<'a> {
-    pub(crate) integrity: bool,
+    /// The RPCSEC_GSS services an export accepts; `None` for AUTH_SYS.
+    pub(crate) services: Option<glidenfs_kernels::service::Services>,
     volume: &'a Volume,
     client: ClientId,
     current: Option<Handle>,
@@ -704,12 +705,21 @@ impl Files<'_> {
                         _ => return Err(BAD_XDR),
                     }
                 }
-                if self.integrity {
-                    // RFC 8881 §18.29, Kerberos V5, default QOP, integrity.
-                    budget.check(x, 32)?;
-                    out.words(&[1, 6]);
-                    out.opaque(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2])?;
-                    out.words(&[0, 2]);
+                if let Some(services) = self.services {
+                    // RFC 8881 §18.29, Kerberos V5, default QOP: one entry
+                    // for each service the export accepts (§2.6.3.1.1.5).
+                    use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY};
+                    let accepted: Vec<u32> = [NONE, INTEGRITY, PRIVACY]
+                        .into_iter()
+                        .filter(|service| services.accepts(*service))
+                        .collect();
+                    budget.check(x, 4 + 28 * accepted.len())?;
+                    out.word(u32::try_from(accepted.len()).map_err(|_| BAD_XDR)?);
+                    for service in accepted {
+                        out.word(6);
+                        out.opaque(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2])?;
+                        out.words(&[0, service]);
+                    }
                 } else {
                     out.words(&[1, 1]);
                 }

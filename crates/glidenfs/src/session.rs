@@ -416,6 +416,14 @@ impl Sessions {
     fn peer(&self, _: &[u8]) -> Option<callback::Peer> {
         None
     }
+    /// The RPCSEC_GSS services this export accepts, or `None` when it is not
+    /// a Kerberos export.
+    pub(crate) fn services(&self) -> Option<glidenfs_kernels::service::Services> {
+        #[cfg(feature = "krb5i")]
+        return self.integrity.as_ref().map(|a| a.services());
+        #[cfg(not(feature = "krb5i"))]
+        None
+    }
     pub(crate) fn protected(&self) -> bool {
         #[cfg(feature = "krb5i")]
         return self.integrity.is_some();

@@ -24,8 +24,7 @@ struct Fixture {
 
 fn fixture() -> Result<Fixture> {
     let acceptor = Acceptor::new(SERVICE, "alice@GLIDENFS.TEST")?;
-    let target =
-        Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
+    let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
     let mut client = ClientCtx::new(
         None,
         target,
@@ -142,7 +141,10 @@ struct Call<'a> {
 fn record(bytes: &[u8]) -> Result<&[u8]> {
     let mut x = Input(bytes);
     let mark = x.word()?;
-    assert_eq!(mark & 0x7fff_ffff, u32::try_from(bytes.len() - 4).unwrap_or(0));
+    assert_eq!(
+        mark & 0x7fff_ffff,
+        u32::try_from(bytes.len() - 4).unwrap_or(0)
+    );
     assert_ne!(mark & 0x8000_0000, 0);
     bytes.get(4..).ok_or(BAD_XDR)
 }
@@ -213,11 +215,7 @@ fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
 fn an_integrity_offer_is_chosen_over_unprotected_ones() -> Result<()> {
     let f = fixture()?;
     let mut bindings = Bindings::default();
-    let (id, flags) = create(
-        &f,
-        &mut bindings,
-        &[sys()?, none(), gss(2, &f.handle)?],
-    )?;
+    let (id, flags) = create(&f, &mut bindings, &[sys()?, none(), gss(2, &f.handle)?])?;
     // RFC 8881 §2.10.8.2: the server may use any offered flavor. The
     // protected export uses only the RPCSEC_GSS one.
     assert_eq!(flags & 2, 2);
@@ -292,7 +290,14 @@ fn a_probe_reply_the_client_did_not_sign_for_this_call_leaves_the_path_down() ->
         let probe = receive(&mut f, &wire, 0)?;
         let mut reply = match variant {
             // The verifier signs a different sequence number (§5.3.3.2).
-            0 => answer(&mut f, &Call { seq: probe.seq + 1, ..probe }, b"")?,
+            0 => answer(
+                &mut f,
+                &Call {
+                    seq: probe.seq + 1,
+                    ..probe
+                },
+                b"",
+            )?,
             _ => answer(&mut f, &probe, b"")?,
         };
         match variant {
@@ -320,7 +325,11 @@ fn probe_and_slot_recall_use_rpcsec_gss_integrity_and_a_forward_sequence() -> Re
     let probe = receive(&mut f, &wire, 0)?;
     let reply = answer(&mut f, &probe, b"")?;
     bindings.back.reply(probe.xid, &reply, &f.export)?;
-    assert_eq!(session.callback.status(), 0, "a verified reply confirms the path");
+    assert_eq!(
+        session.callback.status(),
+        0,
+        "a verified reply confirms the path"
+    );
 
     {
         let mut routes = lock(&session.callback.routes)?;
@@ -333,7 +342,11 @@ fn probe_and_slot_recall_use_rpcsec_gss_integrity_and_a_forward_sequence() -> Re
     assert_eq!(call.seq, probe.seq + 1);
     let mut head = Output::default();
     head.words(&[0, 1, 0, 2, 11]);
-    assert_eq!(call.args.get(..20), Some(head.0.as_slice()), "CB_COMPOUND, CB_SEQUENCE first");
+    assert_eq!(
+        call.args.get(..20),
+        Some(head.0.as_slice()),
+        "CB_COMPOUND, CB_SEQUENCE first"
+    );
     let mut results = Output::default();
     results.words(&[0, 0, 2, 11, 0]);
     results.0.extend_from_slice(&id);
@@ -350,12 +363,7 @@ fn revoking_the_export_ends_its_callbacks() -> Result<()> {
     let probe = receive(&mut f, &wire, 0)?;
     let reply = answer(&mut f, &probe, b"")?;
     bindings.back.reply(probe.xid, &reply, &f.export)?;
-    f.export
-        .sessions
-        .integrity
-        .as_ref()
-        .ok_or(INVAL)?
-        .clear()?;
+    f.export.sessions.integrity.as_ref().ok_or(INVAL)?.clear()?;
     {
         let mut routes = lock(&session.callback.routes)?;
         routes.recall.stage = recall::Stage::Ready;

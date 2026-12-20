@@ -2,6 +2,30 @@
 //! expectation is derived from the RFC text cited on the test.
 use super::*;
 
+impl Fixture {
+    /// COMPOUND of SEQUENCE then the given raw operation words.
+    fn session_request(&self, ops: &[u32]) -> Result<Output> {
+        // Count the operations: PUTROOTFH(24), LOOKUP(15), GETFH(10),
+        // SECINFO_NO_NAME(52) and SEQUENCE.
+        let mut n = 1;
+        let mut i = 0;
+        while let Some(op) = ops.get(i) {
+            n += 1;
+            i += match op {
+                15 => 3,
+                52 => 2,
+                _ => 1,
+            };
+        }
+        let mut x = Output::default();
+        x.words(&[0, 1, n, 53]);
+        x.0.extend_from_slice(&self.session(256)?);
+        x.words(&[1, 0, 0, 1]);
+        x.words(ops);
+        Ok(x)
+    }
+}
+
 fn header(out: &Output) -> Result<(u32, Vec<u8>, u32)> {
     let mut x = Input(&out.0);
     x.take(28)?;
@@ -209,6 +233,104 @@ fn previous_delegation_claims_are_refused_as_no_grace() -> Result<()> {
             req.word(1);
         }
         f.run(&req, 10033, 4)?;
+    }
+    Ok(())
+}
+
+fn with_wrongsec(f: &Fixture, request: &Output) -> Result<Output> {
+    let mut out = Output::default();
+    out.words(&[0, 1, 1, 0, 0, 0, 0]);
+    let mut bindings = Bindings::default();
+    let mut call = Call::new(request.0.len() + 64, &mut bindings);
+    call.wrongsec = true;
+    compound(&mut Input(&request.0), &mut out, &f.export, &mut call)?;
+    Ok(out)
+}
+
+// RFC 8881 §2.6.3.1.1.5: under a service the export refuses, a put-filehandle
+// operation answers NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows
+// it; SEQUENCE and the operations that take no filehandle still run, and SECINFO
+// itself never returns WRONGSEC (R-1).
+#[test]
+fn a_refused_service_gets_wrongsec_from_put_operations_only() -> Result<()> {
+    let f = Fixture::new()?;
+    let ops =
+        |req: &Output| -> Result<(u32, Vec<(u32, u32)>)> { result_ops(&with_wrongsec(&f, req)?) };
+    // SEQUENCE, PUTROOTFH, GETFH: PUTROOTFH is the failing operation.
+    let mut req = f.session_request(&[24, 10])?;
+    let (status, ops_) = ops(&req)?;
+    assert_eq!((status, ops_.last().copied()), (10016, Some((24, 10016))));
+    // PUTROOTFH followed by SECINFO_NO_NAME: allowed, and SECINFO_NO_NAME runs.
+    req = f.session_request(&[24, 52, 0])?;
+    let (status, ops_) = ops(&req)?;
+    assert_eq!((status, ops_.last().copied()), (0, Some((52, 0))));
+    // PUTROOTFH, LOOKUP v000, GETFH: still WRONGSEC at the put.
+    req = f.session_request(&[24, 15, 4, 0x7630_3030, 10])?;
+    let (status, ops_) = ops(&req)?;
+    assert_eq!((status, ops_.last().copied()), (10016, Some((24, 10016))));
+    // The same requests without a refused service never see WRONGSEC.
+    let (status, _) = result_ops(&f.dispatch(&f.session_request(&[24, 10])?)?)?;
+    assert_ne!(status, 10016);
+    Ok(())
+}
+
+// RFC 8881 §18.45.3 and §2.6.3.1.1.5: SECINFO_NO_NAME lists exactly the
+// services the export accepts, as RPCSEC_GSS entries (flavor 6) with the
+// Kerberos V5 OID, default QOP and the rpc_gss_svc_* value. Run under
+// `bash verify/kerberos.sh` with `--features krb5i`.
+#[cfg(feature = "krb5i")]
+#[test]
+fn secinfo_no_name_lists_exactly_the_accepted_services() -> Result<()> {
+    use glidenfs_kernels::service::Services;
+    let mut f = Fixture::new()?;
+    let acceptor =
+        crate::rpc::krb5i::Acceptor::new("nfs/localhost@GLIDENFS.TEST", "alice@GLIDENFS.TEST")?;
+    f.export.sessions.integrity = Some(acceptor);
+    for (services, listed) in [
+        (Services::standard(), vec![2_u32, 3]),
+        (
+            Services {
+                none: true,
+                integrity: true,
+                privacy: true,
+            },
+            vec![1, 2, 3],
+        ),
+        (
+            Services {
+                none: false,
+                integrity: true,
+                privacy: false,
+            },
+            vec![2],
+        ),
+        (
+            Services {
+                none: true,
+                integrity: false,
+                privacy: false,
+            },
+            vec![1],
+        ),
+    ] {
+        let acceptor = f.export.sessions.integrity.take().ok_or(BAD_XDR)?;
+        f.export.sessions.integrity = Some(acceptor.accept(services).map_err(|_| BAD_XDR)?);
+        let mut req = f.request(256, 1)?;
+        req.words(&[52, 0]);
+        let tail = f.run(&req, 0, 4)?;
+        let mut x = Input(&tail);
+        x.take(16)?; // PUTROOTFH, LOOKUP results
+        assert_eq!((x.word()?, x.word()?), (52, 0));
+        let count = x.word()?;
+        let mut got = Vec::new();
+        for _ in 0..count {
+            assert_eq!(x.word()?, 6);
+            assert_eq!(x.opaque(64)?, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2]);
+            assert_eq!(x.word()?, 0); // default QOP
+            got.push(x.word()?);
+        }
+        x.end()?;
+        assert_eq!(got, listed);
     }
     Ok(())
 }
