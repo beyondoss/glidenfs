@@ -98,7 +98,8 @@ fn open(files: &mut Files<'_>, owner: &[u8], access: u32, deny: u32) -> Result<S
     args.opaque(owner)?;
     args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
     let mut out = Output::default();
-    files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+    files.reclaimed()?;
+    files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     StateId::decode(&mut Input(&out.0))
 }
 
@@ -536,7 +537,7 @@ fn restart(test: impl FnOnce(&Volume, Arc<Node>) -> Result<()>) -> Result<()> {
             let before = recovering(&path)?;
             for (client, owner) in [(FIRST, &b"first"[..]), (SECOND, &b"second"[..])] {
                 before.confirm(client, owner, 1, None)?;
-                before.complete(client, || Ok(()))?;
+                before.complete(client)?;
                 grace::Grant::install(before.grant(client, false)?, || Ok(()))?;
             }
         }
@@ -564,7 +565,7 @@ fn reclaim_open(
     args.opaque(owner)?;
     args.words(&[0, 1, delegation]); // OPEN4_NOCREATE, CLAIM_PREVIOUS, delegate_type
     let mut out = Output::default();
-    files.open(&mut Input(&args.0), &mut out, false, Budget::UNLIMITED)?;
+    files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     StateId::decode(&mut Input(&out.0))
 }
 
@@ -593,7 +594,7 @@ fn read_write_and_size_setattr_wait_for_the_grace_period() -> Result<()> {
             );
         }
         for client in [FIRST, SECOND] {
-            volume.complete(client, || Ok(()))?;
+            volume.complete(client)?;
         }
         read(&mut stranger, ANONYMOUS, 0, 4, Budget::UNLIMITED)?;
         write_op(&mut stranger, ANONYMOUS, 0, 2, b"x")?;
@@ -617,7 +618,7 @@ fn an_open_reclaim_that_conflicts_with_a_reclaimed_open_is_reclaim_conflict() ->
         assert_eq!(denied.err(), Some(Status(10035)));
         // Outside grace the same overlap is an ordinary share denial (18.16.4).
         for client in [FIRST, SECOND] {
-            volume.complete(client, || Ok(()))?;
+            volume.complete(client)?;
         }
         assert_eq!(
             open(&mut second, b"second", READ, 0).err(),

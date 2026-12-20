@@ -37,6 +37,8 @@ fn lab(test: impl FnOnce(&Volume) -> Result<()>) -> Result<()> {
 fn on<'a>(volume: &'a Volume, client: u64, name: &[u8]) -> Result<Files<'a>> {
     let mut files = volume.compound(ClientId(client));
     files.set(Handle::Real(volume.open_child(&volume.root, name)?));
+    // RFC 8881 18.51.3: locking before RECLAIM_COMPLETE is GRACE.
+    files.reclaimed()?;
     Ok(files)
 }
 
@@ -47,7 +49,7 @@ fn open_as(files: &mut Files<'_>, owner: &[u8], access: u32) -> Result<StateId> 
     args.opaque(owner)?;
     args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
     let mut out = Output::default();
-    files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+    files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     StateId::decode(&mut Input(&out.0))
 }
 
