@@ -191,9 +191,12 @@ fn secinfo_no_name_filehandle_rules() -> Result<()> {
 
 // RFC 8881 §18.5.3: a server without DELEGPURGE must not support
 // CLAIM_DELEGATE_PREV (3) or CLAIM_DELEG_PREV_FH (6). After RECLAIM_COMPLETE
-// both are refused as unsupported, not as a state or decode error (DG03).
+// both are refused (DG03). NOTSUPP is not in the OPEN error list (§15.2), so
+// the refusal is NO_GRACE: the client "has no current role in reclaiming"
+// (§15.1.9.3). Lead decision, state audit "Lead decisions" 3; needs a Linux
+// comparison.
 #[test]
-fn previous_delegation_claims_are_refused_as_notsupp() -> Result<()> {
+fn previous_delegation_claims_are_refused_as_no_grace() -> Result<()> {
     let f = Fixture::new()?;
     for claim in [3, 6] {
         let mut req = f.request(256, 1)?;
@@ -205,7 +208,7 @@ fn previous_delegation_claims_are_refused_as_notsupp() -> Result<()> {
         } else {
             req.word(1);
         }
-        f.run(&req, 10004, 4)?;
+        f.run(&req, 10033, 4)?;
     }
     Ok(())
 }
