@@ -562,6 +562,9 @@ impl Sessions {
         let owner = x.opaque(1024)?;
         let flags = x.word()?;
         let protection = StateProtection::read(x)?;
+        // nii_date is an nfstime4, whose nseconds must stay below 10^9
+        // (RFC 8881 §3.3.1), and nii_domain and nii_name are utf8str_cis, so
+        // INVAL for non-UTF-8 outside filenames is allowed by §14.4.
         let valid_impl = if x.boolean()? {
             let domain = x.opaque(usize::MAX)?;
             let name = x.opaque(usize::MAX)?;

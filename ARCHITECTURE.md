@@ -407,6 +407,10 @@ the server does not hold. A wire filehandle is re-proved to lie under the
 export root each time PUTFH resolves it from the cache (two procfs readlinks,
 about 2 µs); an object the host has moved out of the export is STALE.
 
+VERIFY followed by SETATTR is two operations with no lock between them. RFC
+8881 §18.30.4 only advises that a server avoid delays between the two, so the
+server makes no isolation claim: a concurrent change can land between them.
+
 READDIR returns ordinal cookies. One optional checkpoint per pinned directory
 records the change value, cookie, local directory offset and first omitted
 name. A continuation first checks the cookie verifier, then checks the

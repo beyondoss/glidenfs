@@ -161,10 +161,10 @@ has commit, grace, reply, session_replay, shares only).
 | NA-26 | §3.2 fattr4 `attrlist4` is values in increasing bit order, XDR aligned, length-prefixed | unkeyed | S | A | `at.rs:241-317` (`out.patch(size)`) | LK/ATTR decode independently | n | - | covered |
 | NA-27 | pseudo-root attributes (size, times, owner, mode 0555, fileid 1) are fabricated from the export root | unkeyed | S | A | `at.rs:233-239`, `at.rs:271` | NS asserts fsid and maxname only | n | - | gap |
 | NA-28 | §18.30.3 SETATTR "stateid ... MAY be zero when size is not set"; GlideNFS ignores any 16 bytes when size is unset | MAY | S | A | `ns.rs:213` | none (state lane: ST rows) | n | - | covered (`volume/namespace_gaps.rs`) |
-| NA-29 | §18.30.4 VERIFY immediately followed by SETATTR: server "SHOULD take care to avoid such delays" | SHOULD | S | A | no lock spans VERIFY and SETATTR (`ns.rs:229` takes only the SETATTR namespace lock) | SPC compounds (sequential ordering only, protocol.md says no isolation claim) | n | - | gap |
+| NA-29 | §18.30.4 VERIFY immediately followed by SETATTR: server "SHOULD take care to avoid such delays" | SHOULD | S | A | no lock spans VERIFY and SETATTR (`ns.rs:229` takes only the SETATTR namespace lock) | SPC compounds (sequential ordering only, protocol.md says no isolation claim) | n | - | closed (decision): no isolation claim between VERIFY and SETATTR (§18.30.4 is advisory); stated in ARCHITECTURE.md |
 | NA-30 | §18.30.3 SETATTR of mode and times on all object types; size on a non-regular gives WRONG_TYPE with an empty attrset | MUST | S | A | `ns.rs:226-262` | `at.rs:474-534`; SPC (FIFO, socket, symlink, directory); TIME (five types) | y | - | covered |
 | NA-31 | §18.30.3 SETATTR on a directory with a delegation held elsewhere | MUST | S | I | no directory or file delegation is granted (`delegation.md`) | - | n | - | covered (I) |
-| NA-32 | §18.30.3 SETATTR mode on a directory that lacks owner r-x is refused with ACCESS by server policy | unkeyed | S | A | `ns.rs:12-17`, `ns.rs:236-240`, `ns.rs:347` | none | y | - | suspected-bug NB-10 |
+| NA-32 | §18.30.3 SETATTR mode on a directory that lacks owner r-x is refused with ACCESS by server policy | unkeyed | S | A | `ns.rs:12-17`, `ns.rs:236-240`, `ns.rs:347` | none | y | - | closed (decision): documented policy, the server needs owner r-x to operate on a directory (ARCHITECTURE.md); pinned by `volume/namespace_gaps.rs::a_directory_mode_without_owner_read_and_search_is_refused_with_access` |
 
 ### 2.4 CREATE, LINK, REMOVE, RENAME (NC)
 
@@ -187,7 +187,7 @@ has commit, grace, reply, session_replay, shares only).
 | NC-21 | §18.9.3 existing newname gives EXIST | MUST | S | A | `linkat` EEXIST | LK:72 (`link_item(..., 17)`) | n | - | covered |
 | NC-22 | §18.9.3 cinfo for the target directory | unkeyed | S | A | `ns.rs:503` | LK | n | K8 | covered |
 | NC-23 | §15.2 LINK of a directory gives ISDIR | MUST | S | A | `ns.rs:485-487` | LK:17 | n | - | covered |
-| NC-24 | §18.9.4 LINK of a symlink, FIFO or socket: no rule forbids it; `link_support` is TRUE | MUST | S | A | `ns.rs:488-490` returns NOTSUPP (10004) for every non-regular type (symlink would be followed by `SYMLINK_FOLLOW` on the `/proc/self/fd` path, FIFO and socket would not) | none | y | K5 | suspected-bug NB-3 |
+| NC-24 | §18.9.4 LINK of a symlink, FIFO or socket: no rule forbids it; `link_support` is TRUE | MUST | S | A | `ns.rs:488-490` returns NOTSUPP (10004) for every non-regular type (symlink would be followed by `SYMLINK_FOLLOW` on the `/proc/self/fd` path, FIFO and socket would not) | none | y | K5 | closed (decision): documented limit, LINK of a symlink is NOTSUPP (ARCHITECTURE.md, "Files and locks") |
 | NC-25 | §18.9.4 / §18.26.4 LINK or RENAME across the pseudo-root boundary: XDEV | MUST | S | A | `ns.rs:394-401` | LK:25-27 (GlideNFS XDEV, Linux ROFS recorded) | n | - | covered |
 | NC-26 | §18.9.4 LINK of a file that was just unlinked (nlink 0, still held by an open or saved handle) | MUST | S | A | `linkat` through `/proc/self/fd` of an unlinked inode gives NOENT | none | y | K5 | covered: crates/glidenfs/src/volume/namespace_gaps.rs::link_of_an_unlinked_object_is_stale and a_removed_object_is_stale_for_a_fresh_and_a_saved_filehandle |
 | NC-27 | §18.9.4 FILE_OPEN restriction on LINK | MAY | S | I | server never restricts | - | n | - | covered (I) |

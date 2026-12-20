@@ -205,7 +205,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | RC19 | RFC 5531 §9: RPC version != 2 -> RPC_MISMATCH (2,2); unknown program -> PROG_UNAVAIL; wrong version -> PROG_MISMATCH (4,4); unknown procedure -> PROC_UNAVAIL | u | S | A | rpc.rs:151-206 | COD `call_header_gets_the_rfc_5531_answer` (codec.rs:185) | n | - | covered |
 | RC20 | RFC 5531 §9: bad verifier -> AUTH_ERROR BADVERF; unsupported flavor -> BADCRED | u | S | A: AUTH_SYS only, plus krb5i behind the `krb5i` feature | rpc.rs:155-190 | COD `call_header_gets_the_rfc_5531_answer` (flavor arm); verify/kerberos.md for krb5i | n | - | covered |
 | RC21 | RFC 5531 §11 record marking: oversized records close the connection; fragments equal whole records | u | S | A | rpc.rs record reader | COD `oversized_records_close_the_connection` (codec.rs:254), `fragmented_record_equals_whole_record` (codec.rs:131) | n | - | covered |
-| RC22 | §2.2.1.1.1.1 "NFSv4.1 servers MUST support RPCSEC_GSS integrity, authentication and privacy" and §2.2.1.1.1.2.1 "the server MUST support krb5, krb5i and krb5p" | MUST | S | A: krb5i only, behind cargo feature `krb5i` (Cargo.toml:13-14); service krb5 and krb5p are AUTH_TOOWEAK | rpc/krb5i.rs:329-331 | none (verify/kerberos.md exercises krb5i only; protocol.md:1054 lists krb5 and krb5p as open) | y | - | suspected-bug R-1 |
+| RC22 | §2.2.1.1.1.1 "NFSv4.1 servers MUST support RPCSEC_GSS integrity, authentication and privacy" and §2.2.1.1.1.2.1 "the server MUST support krb5, krb5i and krb5p" | MUST | S | A: krb5i only, behind cargo feature `krb5i` (Cargo.toml:13-14); service krb5 and krb5p are AUTH_TOOWEAK | rpc/krb5i.rs:329-331 | none (verify/kerberos.md exercises krb5i only; protocol.md:1054 lists krb5 and krb5p as open) | y | - | closed (decision): krb5 (authentication only) is refused by default on purpose; a per-export `--krb5-services` list can enable it (R-1) |
 
 ### SN: SECINFO_NO_NAME (§18.45, op 52)
 
@@ -335,7 +335,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | KW01 | RFC 2119 keyword definitions: 5662 L83-84, 8434 L305-307, 8881 L443-444 (31 occurrences) | MUST/SHOULD/MAY (definitions) | - | not an obligation | - | - | n | - | covered (non-normative) |
 | KW02 | Headings containing keywords: 8178 L1165 and L1224; 8881 L1781 (§2.9.1), L4996 (§5.1), L5007 (§5.2), L5153 (§5.6), L5209 (§5.7), L5412 (§5.8.1), L5516 (§5.8.2), L20961 (§17) (13 occurrences) | REQUIRED/OPTIONAL (titles) | - | not an obligation; the rules sit in the sections beneath, audited by the owning lanes | - | - | n | - | covered (non-normative) |
-| KW03 | RFC 8178 L199, L220, L231, L236, L1152: terminology on "REQUIRED"/"OPTIONAL" feature status in the version-management discussion (7 occurrences) | MUST/SHOULD (descriptive) | S | A: minor version 1 only; XDR of existing operations unchanged | nfs.rs:54 | none | n | - | gap |
+| KW03 | RFC 8178 L199, L220, L231, L236, L1152: terminology on "REQUIRED"/"OPTIONAL" feature status in the version-management discussion (7 occurrences) | MUST/SHOULD (descriptive) | S | A: minor version 1 only; XDR of existing operations unchanged | nfs.rs:54 | none | n | - | closed (decision): informational, RFC 8178 terminology only |
 | KW04 | RFC 8434 L605-606, L625, L631: layout validation discussion (4 occurrences) | MAY/SHOULD (descriptive) | C/S | N: no layouts | - | - | n | - | covered (inapplicable) |
 | KW05 | RFC 8881 L7110 (§6.3.2 commentary): "the methods have behaviors specified with SHOULD ... intentional" (1 occurrence) | SHOULD (commentary) | - | not an obligation; ACL attributes are unsupported (attrs.rs:149-155) | - | - | n | - | covered (non-normative) |
 | KW06 | RFC 8881 L31482 (appendix on EXCHANGE_ID slot sequence): historical quotation of "MUST NOT" (1 occurrence) | MUST NOT (quoted) | - | not an obligation; the current rule is §18.35.3, sessions canonical | - | - | n | - | covered (non-normative) |
@@ -354,12 +354,12 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 
 | id | RFC § and quote | keyword | party | disposition | production path | existing independent check | cmp | proof | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| INV01 | §18.52 ILLEGAL (op 10044) has no row in operations.tsv | u | S | A | nfs.rs:34 | IL rows | n | - | gap |
+| INV01 | §18.52 ILLEGAL (op 10044) has no row in operations.tsv | u | S | A | nfs.rs:34 | IL rows | n | - | closed (decision): `operations.tsv` mirrors RFC 8881 tables 16 and 17 and `duvet/audit.py` pins it equal to them, so procedures are not added; ILLEGAL is covered by IL03 (`nfs/tests/remainder.rs::undefined_and_illegal_opcodes_answer_op_illegal`) |
 | INV02 | §20.13 CB_ILLEGAL (op 10044 on the callback side) has no row | u | S | N: never sent | - | - | n | - | gap |
-| INV03 | §16.1 NULL (procedure 0) has no row | u | S | A | rpc.rs:193-196 | RC01, RC02 | n | - | gap |
-| INV04 | §16.2 COMPOUND (procedure 1) has no row | u | S | A | rpc.rs:197-200 | RC rows | n | - | gap |
-| INV05 | §19.1 CB_NULL (callback procedure 0) has no row | u | S | A | callback.rs:231 | CB01 | n | - | gap |
-| INV06 | §19.2 CB_COMPOUND (callback procedure 1) has no row | u | S | A | recall.rs:259 | CB03..CB17 | n | - | gap |
+| INV03 | §16.1 NULL (procedure 0) has no row | u | S | A | rpc.rs:193-196 | RC01, RC02 | n | - | closed (decision): `operations.tsv` mirrors RFC 8881 tables 16 and 17 and `duvet/audit.py` pins it equal to them, so procedures are not added; NULL is covered by RC01, RC02 |
+| INV04 | §16.2 COMPOUND (procedure 1) has no row | u | S | A | rpc.rs:197-200 | RC rows | n | - | closed (decision): `operations.tsv` mirrors RFC 8881 tables 16 and 17 and `duvet/audit.py` pins it equal to them, so procedures are not added; COMPOUND is covered by the RC rows |
+| INV05 | §19.1 CB_NULL (callback procedure 0) has no row | u | S | A | callback.rs:231 | CB01 | n | - | closed (decision): `operations.tsv` mirrors RFC 8881 tables 16 and 17 and `duvet/audit.py` pins it equal to them, so procedures are not added; CB_NULL is covered by CB01 |
+| INV06 | §19.2 CB_COMPOUND (callback procedure 1) has no row | u | S | A | recall.rs:259 | CB03..CB17 | n | - | closed (decision): `operations.tsv` mirrors RFC 8881 tables 16 and 17 and `duvet/audit.py` pins it equal to them, so procedures are not added; CB_COMPOUND is covered by CB03 to CB17 |
 
 ### DA: delegation, client-side caching (§10) -- one row per keyworded subsection
 
