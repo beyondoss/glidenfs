@@ -249,7 +249,7 @@ impl Files<'_> {
         //#     offset4 offset;
         //#     count4 count;
         //# };
-        x.take(12)?; // A whole-file flush covers every requested byte range.
+        x.0 = glidenfs_kernels::commit::after_args(x.0).ok_or(BAD_XDR)?;
         budget.check(x, 8)?;
         // The pseudo-root is a directory. COMMIT has no ROFS error arm.
         //= rfc8881.txt#section-18.3.3

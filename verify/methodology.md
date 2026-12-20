@@ -193,6 +193,23 @@ observations cannot exclude a transient change reversed between checks.
 
 ### COMMIT input boundaries
 
+[Files::commit](../crates/glidenfs/src/volume/writeback.rs) takes the
+suffix returned by [after_args](../crates/kernels/src/commit.rs).
+Verus checks for all byte slices that a suffix exists exactly when
+eight offset bytes and four count bytes are present, and equals the
+input starting at byte 12. The proof relies on the standard slice
+contract. Whole-file flushes ignore the field values. Target selection,
+disk effects and the timing of replies require separate evidence.
+
+To check the proof and caller together, in a disposable source copy
+change only `split_at_checked(12)` in `after_args` to
+`split_at_checked(11)`. Use a separate empty Cargo target directory
+for each checkout, including the unmodified control. Run the pinned
+Verus command for glidenfs-kernels and
+`cargo test --locked -p glidenfs --lib commit_consumes_exactly_twelve_bytes_before_flush`.
+Require postcondition failure and a successful 11-byte call where the
+test expected BADXDR. A compiler failure does not count.
+
 Use the [build recorder](duvet/README.md#recording-a-build). The
 [argument reader](duvet/commit_args.py) checks every original byte
 before completing a private copy of the arguments for the pynfs decoder.

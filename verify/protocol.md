@@ -9,7 +9,12 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [5a299eb recording](results.md#commit-recording-at-5a299eb)
+**Resume here.** Run the [combined profile](duvet/README.md#recording-a-build)
+with all storage trials and re-read the worklist. Check the new
+[argument decision](methodology.md#commit-input-boundaries) against
+the server and verifier digests. Require failure on a missing named
+proof, skipped caller, broken capture or mismatched build. The
+[5a299eb recording](results.md#commit-recording-at-5a299eb)
 attached all twelve storage trials, including a second interruption on
 both prefix trials. The worklist shows observations for 38 of 39 server
 behaviors and 13 of 19 error conditions. Eleven statuses occurred at

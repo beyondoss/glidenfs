@@ -5,6 +5,20 @@ use vstd::prelude::*;
 
 verus! {
 
+/// RFC 8881 §18.3.1. A whole-file flush needs only the suffix after
+/// offset4 (eight bytes) and count4 (four bytes). Never consume a prefix.
+#[inline]
+pub fn after_args(input: &[u8]) -> (tail: Option<&[u8]>)
+    ensures
+        tail is Some <==> input.len() >= 8 + 4,
+        tail matches Some(rest) ==> rest@ == input@[12..],
+{
+    match input.split_at_checked(12) {
+        Some((_, rest)) => Some(rest),
+        None => None,
+    }
+}
+
 /// What the caller saw before waiting for the serial sync lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {

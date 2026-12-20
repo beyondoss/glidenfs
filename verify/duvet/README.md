@@ -55,7 +55,7 @@ audit also saves the full run described below.
 ### COMMIT worklist
 
 The [pilot table](commit_pilot.py) groups the 14 source blocks by
-behavior. The 28 related passages cover stable storage, COMPOUND,
+behavior. The 29 related passages cover stable storage, COMPOUND,
 stateids, verifiers, channel limits and slot state. The audit checks
 their corrected sections, the §18.3 offsets, the number of
 dispositions at each one, and the names and codes of all 19 errors
@@ -69,6 +69,14 @@ have their own rows. They do not create server citations. With no current
 build attached, the worklist shows only the inventory. These counts
 measure the observations available for the named build. They cannot
 estimate effort or certify closure.
+
+The separate verified count requires a decision for each behavior.
+The first decision covers COMMIT argument framing at byte 1123092.
+It requires the audited Duvet locations, named production proof,
+passing caller test, paired live test and fresh independent reads of
+the argument and conformance captures on one build. An incomplete
+record cannot verify a row. Other behaviors stay open until their own
+decision checks exist and pass. Linux discrepancies remain visible.
 
 The decisions section lists the individual Verus contracts and caller
 tests for batch selection, delayed errors, session replay and reply

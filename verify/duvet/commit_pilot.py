@@ -501,7 +501,7 @@ def observations(data, trials):
     return facts
 
 
-def render(facts=None):
+def render(facts=None, *, verified=None):
     attached = facts is not None
     facts = facts or {}
     # A refused WRITE cannot show verifier rotation. The sessions lacked
@@ -509,6 +509,9 @@ def render(facts=None):
     context = {"loss", 10078}
     present = {key for key, value in facts.items() if isinstance(value, str) and value.strip()}
     witnessed = present - context
+    verified = verified or {}
+    require(verified.keys() <= witnessed & SERVER.keys() and all(verified.values()),
+            "unobserved COMMIT behavior cannot be verified")
 
     def observed(key):
         if key in witnessed:
@@ -528,6 +531,7 @@ def render(facts=None):
         earlier = errors - direct
         lines += [
             f"- Server behaviors observed · {behaviors}/{len(SERVER)} · {len(SERVER) - behaviors} unobserved",
+            f"- Server behaviors verified · {len(verified)}/{len(SERVER)} · {len(SERVER) - len(verified)} open",
             f"- Error conditions with evidence · {errors}/{len(ERRORS)} · {len(ERRORS) - errors} unobserved",
             f"- Direct COMMIT errors · {direct}/{len(ERRORS)} · {earlier} "
             f"condition{'s' if earlier != 1 else ''} observed only before COMMIT",
@@ -551,7 +555,9 @@ def render(facts=None):
     ]
     for key, (sources, behavior, remaining) in SERVER.items():
         offsets = ", ".join(map(source, sources))
-        if key == "handle" and key in witnessed and facts.get("handle_pairs") == 84:
+        if key in verified:
+            remaining = "**Verified for this build** · " + verified[key]
+        elif key == "handle" and key in witnessed and facts.get("handle_pairs") == 84:
             remaining = "Wire checks passed · 84 originals and 84 duplicates across both peers and profiles."
         lines.append(f"| {offsets} | {behavior} | {observed(key)} | {remaining} |")
     if "saved_lifetime" in facts:

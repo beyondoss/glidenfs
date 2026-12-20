@@ -81,9 +81,11 @@ STORAGE_TESTS = (
     "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
     "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
 )
+ARGUMENT_PROOF = "commit::after_args"
+ARGUMENT_TEST = "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush"
 INPUT_TESTS = (
     "glidenfs nfs::tests::request_limits_are_inclusive_before_slot_selection",
-    "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush",
+    ARGUMENT_TEST,
 )
 INPUT_PROOF = "session_replay::admit_request"
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
@@ -190,7 +192,7 @@ def proofs(raw):
     required = {"commit::observe", "commit::select", "commit::storage_error",
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
-    required.add(INPUT_PROOF)
+    required.update((ARGUMENT_PROOF, INPUT_PROOF))
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -1058,6 +1060,24 @@ def mount_observation(directory, files, kernel):
             "policies. COMMIT on the wire remains unverified by this observation.")
 
 
+def argument_decision(report, run, data, passed):
+    """After commit_links, proof recheck and fresh decodes of args.json and commit.json."""
+    links = (report.parent / "links.tsv").read_text().splitlines()
+    row = [line for line in links if line.startswith("rfc8881.txt\t1123092\t")]
+    require(len(row) == 1 and re.fullmatch(
+                r"rfc8881\.txt\t1123092\tAUTO\tCITATION crates/glidenfs/src/volume/writeback\.rs:[1-9]\d*, "
+                r"TEST crates/verify/src/wire/conformance/commit\.rs:[1-9]\d*", row[0])
+            and 1123092 in data["commit_offsets"]
+            and ARGUMENT_PROOF in data["verus"]["functions"]
+            and passed.get(ARGUMENT_TEST) == "PASS"
+            and data["tests"].get(LIVE + "commit_args") == "PASS", "incomplete COMMIT arguments evidence")
+    return (f"[Verus]({run}/proof.json) proves [after_args](../../crates/kernels/src/commit.rs) "
+            "returns the exact suffix after 12 bytes or rejects a shorter input. "
+            f"[Caller test]({run}/tests.xml) checks [Files::commit](../../crates/glidenfs/src/volume/writeback.rs) "
+            f"leaves short input, output and pending work unchanged. [Paired decode]({run}/args.json) "
+            "covers all short lengths and the following GETFH. This verifies framing only.")
+
+
 def reopen_observation(run, passed):
     require(passed.get(REOPEN) == "PASS", "missing COMMIT reopen test")
     return (f"[Dispatcher test]({run}/tests.xml) · One-shot reopen errors after an UNSTABLE WRITE. "
@@ -1102,12 +1122,14 @@ def commit_decisions(run, functions, passed):
              "must report an older pending failure. Concurrent batches keep distinct file descriptions. "
              "The proof starts after OS error conversion. Fence races and delayed device errors "
              "need separate evidence.")
-    decision("COMMIT argument and request boundaries · §§2.10.6.4, 18.3.1 and 18.36.3",
-             "session_replay", "session", (INPUT_PROOF,), INPUT_TESTS,
+    decision("COMMIT arguments · §18.3.1 · 1123092", "commit", "volume/writeback",
+             (ARGUMENT_PROOF,), (ARGUMENT_TEST,),
+             "The proof assumes the standard slice split contract. Whole-file sync does not need "
+             "the numeric values. Range coverage and durability remain separate.")
+    decision("Request boundaries · §§2.10.6.4 and 18.36.3",
+             "session_replay", "session", (INPUT_PROOF,), (INPUT_TESTS[0],),
              "The proof covers the supplied lengths and operation count, including exact fits. "
-             "It assumes the RPC length and grants are correct. A separate "
-             "[caller test](../../crates/glidenfs/src/volume/writeback/tests.rs) checks that every "
-             "short COMMIT argument leaves the output and pending write unchanged.")
+             "It assumes the RPC length and grants are correct.")
     decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
              REPLAY_PROOFS, (*REPLAY_CASES, BUDGET_TESTS[0]),
              "The proof covers slot decisions for supplied identity and cache inputs. Stateright "
@@ -1166,7 +1188,8 @@ def build_summary(root, out, report):
                               "GlideNFS accepted serial 2. "
                               f"Linux {linux['verdict']} ({outcomes}). Linux COMMIT serials ({serials}).")
     observations["handle_pairs"] = handle_witnesses(data["commit"]["handles"])
-    pilot = commit_pilot.render(observations)
+    verified = {"args": argument_decision(report, run, data, passed)}
+    pilot = commit_pilot.render(observations, verified=verified)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}

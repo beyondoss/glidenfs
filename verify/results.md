@@ -6,6 +6,20 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT argument proof control
+
+Verus verified 34 functions with zero errors, including the production
+[argument decoder](methodology.md#commit-input-boundaries).
+Changing the split to 11 bytes in a private copy failed both
+postconditions and let the 11-byte caller case return success instead
+of BADXDR. Reusing that temporary Cargo target across checkouts then
+ran the old binary even with correct source. Four tests failed. After
+removing the two affected packages from that private build cache,
+Cargo rebuilt both. All 165 executed library tests passed, five were
+ignored and Clippy passed. The combined recorder builds each source
+copy in a fresh directory. These local controls alone do not attach
+a verdict to the worklist.
+
 ## Linux error conversion and overlapping writes
 
 On `91040af` both new Linux conversion tests failed. ESTALE (116 on

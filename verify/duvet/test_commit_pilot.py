@@ -166,8 +166,45 @@ class Pilot(unittest.TestCase):
         self.assertIn("Error conditions with evidence · 0/19", text)
         self.assertIn("Direct COMMIT errors · 0/19", text)
 
+    def test_argument_decision_requires_matching_sources_cases_and_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.json"
+            links = root / "links.tsv"
+            pair = ("rfc8881.txt\t1123092\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:18, "
+                    "TEST crates/verify/src/wire/conformance/commit.rs:2\n")
+            links.write_text(pair)
+            caller = "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush"
+            live = ev.LIVE + "commit_args"
+            passed = {caller: "PASS"}
+            proofs = ["commit::after_args"]
+            data = dict(verus=dict(functions=proofs), tests={live: "PASS"}, commit_offsets=[1123092])
+            def decision():
+                return ev.argument_decision(report, "run", data, passed)
+            result = decision()
+            for path in ("proof.json", "args.json", "tests.xml", "volume/writeback.rs", "kernels/src/commit.rs"):
+                self.assertIn(path, result)
+            self.assertIn("Server behaviors verified · 0/39", pilot.render({"args": "wire only"}))
+            text = pilot.render({"args": "wire"}, verified={"args": result})
+            self.assertIn("Server behaviors verified · 1/39", text)
+            self.assertIn("COMMIT pilot · open", text)
+            with self.assertRaisesRegex(ValueError, "unobserved"):
+                pilot.render({}, verified={"args": result})
+            for mapping, field in ((passed, caller), (data["tests"], live)):
+                for value in ("FAILED", "IGNORED", "TIMEOUT", None):
+                    with patch.dict(mapping, {field: value}), self.assertRaisesRegex(ValueError, "COMMIT arguments"):
+                        decision()
+            for change in (dict(commit_offsets=[]), dict(verus=dict(functions=["commit::select"]))):
+                with patch.dict(data, change), self.assertRaisesRegex(ValueError, "COMMIT arguments"):
+                    decision()
+            for bad in ("", pair + pair, pair.replace("writeback", "other"), pair.replace("TEST ", ""),
+                        pair.replace("1123092", "1123093")):
+                links.write_text(bad)
+                with self.assertRaisesRegex(ValueError, "COMMIT arguments"):
+                    decision()
+
     def test_commit_decisions_need_named_results(self):
-        functions = ["commit::observe", "commit::select", "commit::storage_error",
+        functions = ["commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "finished", "executes_once", "wraps", "first_use")]
