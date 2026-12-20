@@ -6,6 +6,39 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at ff78125
+
+**24 of 39 verified, 38 observed.** All fourteen storage trials passed.
+Four new verdicts cover the requested extent, start at zero, count zero
+through EOF and whole file. The [single observer](#single-observer-after-sixteen-writers)
+recovered the sixteen blocks and gaps on both peers. After storage
+resumed, Linux validated the blocked request in 0.276 ms on the first
+poll and GlideNFS in 20.739 ms on the third. Eleven of 19 errors reached
+COMMIT. Two more stopped earlier.
+
+Use the [same commands](#partial-commit-recording-at-631eb69) on
+`ff78125`. The roster counted 318 passes and 21 ignored. Linux failed
+the delayed writeback comparison. Both entries for the paused reference
+comparison stayed blocked. The recorder returned nonzero with
+`partial recording saved`. Verus verified 39 functions with zero errors.
+
+Offline readback regenerated the identical worklist. Controls rejected
+a different server, a changed source byte, a skipped caller, a missing
+report, a short capture and 20 individual proof omissions. Removing
+each of 31 caller results, six live results, 27 pairs, 14 trials or
+34 shared captures also prevented the corresponding verdicts.
+
+Run `evidence-6o8x_8wn` used Linux `6.12.74+deb13+1-amd64` and storage
+trial `33f08334159f133a`.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `af6e07428924e018b12dbd538087673ed200362ee489d34802abc084315c339c` |
+| Server | `bff7f2599075da1c9fcf28a1294f7559e56e6410d9f6798a9a537245b0c48b21` |
+| Verifier | `deb4b76adb030a315f4618f84fb91fcbcee934234bac608376924bac182902ba` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `c98ca7261fac335991b9e495a92a1d75e9da3380bf475c39b8a1a8ad459089bb` |
+
 ## Single observer after sixteen writers
 
 **Focused check only.** Run the [shared case](linux/persistent.md#commit-range-recovery)

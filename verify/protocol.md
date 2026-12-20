@@ -9,13 +9,8 @@ The [COMMIT audit](results.md#single-observer-after-sixteen-writers) has 1,220 e
 rows, 1,189 without both links and 31 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Run the [combined profile](duvet/README.md#recording-a-build)
-with all fourteen storage trials. Check the four range verdicts and
-the [single observer](methodology.md#one-commit-after-sixteen-writers)
-against both peers. Repeat offline readback, then remove individual
-proofs, captures and source pairs in private copies. The previous
-[aaa117d recording](results.md#partial-commit-recording-at-aaa117d)
-predates the shared case.
+**Resume here.** The [ff78125 recording](results.md#partial-commit-recording-at-ff78125)
+verified 24 of 39 behaviors. Both peers passed all fourteen storage trials.
 
 Next check [persistent recovery](linux/persistent.md#commit-range-recovery)
 after a reboot with outstanding UNSTABLE data. Compare the pre-cut
