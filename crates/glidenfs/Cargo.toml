@@ -26,5 +26,8 @@ signal-hook = { version = "0.4.4", default-features = false }
 rustix = { version = "1.1.6", features = ["fs", "event", "process"] }
 
 [dev-dependencies]
+# The integration targets drive the trusted loopback fixture (D6), so tests
+# build the library with `fixture`. Dev-dependencies never reach a release build.
+glidenfs = { path = ".", features = ["fixture"] }
 stateright = "=0.31.0"
 hegeltest = "0.50.4"
