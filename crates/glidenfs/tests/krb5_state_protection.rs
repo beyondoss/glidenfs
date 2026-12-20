@@ -271,8 +271,8 @@ fn a_retry_by_another_principal_is_a_false_retry() -> Result<()> {
         let ops = slot_request(&session);
         let (status, original) = alice.compound_ops(5, 2, &ops)?;
         assert_eq!(status, 0, "alice's request");
-        let ccache = std::env::var("GLIDENFS_BOB_CCACHE")
-            .map_err(|e| Error::other(format!("bob: {e}")))?;
+        let ccache =
+            std::env::var("GLIDENFS_BOB_CCACHE").map_err(|e| Error::other(format!("bob: {e}")))?;
         let ids: Vec<String> = session.iter().map(u32::to_string).collect();
         let out = std::process::Command::new(std::env::current_exe()?)
             .args([

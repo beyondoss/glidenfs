@@ -522,9 +522,23 @@ fn a_retry_by_another_caller_is_a_false_retry() {
             replayable,
         };
         for request in [true, false] {
-            let other = decide(slot, 7, Retry { request, caller: false });
+            let other = decide(
+                slot,
+                7,
+                Retry {
+                    request,
+                    caller: false,
+                },
+            );
             assert_eq!(other, Verdict::FalseRetry, "{slot:?} request {request}");
-            let same = decide(slot, 7, Retry { request, caller: true });
+            let same = decide(
+                slot,
+                7,
+                Retry {
+                    request,
+                    caller: true,
+                },
+            );
             let want = match (request, replayable) {
                 (false, _) => Verdict::FalseRetry,
                 (true, true) => Verdict::Replay,

@@ -1304,12 +1304,27 @@ mod tests {
                 reply: None,
             };
             assert_eq!(running.decide(serial, &[4], &Caller::default()), Err(DELAY));
-            assert_eq!(done.decide(serial, &[4], &Caller::default()), Ok(Decision::Uncached));
-            assert_eq!(done.decide(serial, &[5], &Caller::default()), Err(FALSE_RETRY));
-            assert_eq!(done.decide(serial.wrapping_add(1), &[4], &Caller::default()), Ok(Decision::Run));
-            assert_eq!(done.decide(serial.wrapping_add(2), &[4], &Caller::default()), Err(MISORDERED));
+            assert_eq!(
+                done.decide(serial, &[4], &Caller::default()),
+                Ok(Decision::Uncached)
+            );
+            assert_eq!(
+                done.decide(serial, &[5], &Caller::default()),
+                Err(FALSE_RETRY)
+            );
+            assert_eq!(
+                done.decide(serial.wrapping_add(1), &[4], &Caller::default()),
+                Ok(Decision::Run)
+            );
+            assert_eq!(
+                done.decide(serial.wrapping_add(2), &[4], &Caller::default()),
+                Err(MISORDERED)
+            );
         }
-        assert_eq!(Slot::New.decide(0, &[], &Caller::default()), Err(MISORDERED));
+        assert_eq!(
+            Slot::New.decide(0, &[], &Caller::default()),
+            Err(MISORDERED)
+        );
     }
     #[test]
     fn check_slot_phase_matches_kernel() {
