@@ -62,6 +62,53 @@ pub(crate) fn read(path: &Path, iterations: u32) -> Result<Evidence, String> {
     })
 }
 
+/// OPEN4_RESULT_MAY_NOTIFY_LOCK (RFC 8881 §18.16.3), a hint to the client.
+const MAY_NOTIFY_LOCK: u32 = 0x20;
+
+/// GlideNFS has no CB_NOTIFY_LOCK sender (RFC 8881 §20.11 makes the callback
+/// optional), so no OPEN it answers may promise one. Flip this only with a sender.
+const CB_NOTIFY_LOCK_SENDER: bool = false;
+
+/// How one `pair.N.open.flags=` observation compares with the reference.
+#[derive(Debug, PartialEq)]
+enum OpenFlags {
+    /// Equal, or not an OPEN flags line: the ordinary comparison decides.
+    Ordinary,
+    /// Only difference: the reference sets MAY_NOTIFY_LOCK and the candidate
+    /// leaves it clear. §18.16.3 calls the flag a hint and §20.11 makes
+    /// CB_NOTIFY_LOCK optional, so the absent feature is correct, not a deviation.
+    OptionalFeatureAbsent,
+    /// The candidate sets MAY_NOTIFY_LOCK with no sender behind it.
+    PromisesWithoutSender,
+}
+
+fn open_flags_line(line: Option<&String>) -> Option<(&str, u32)> {
+    let (key, value) = line?.split_once('=')?;
+    key.ends_with(".open.flags").then_some(())?;
+    let hex = value.strip_prefix("0x")?;
+    Some((key, u32::from_str_radix(hex, 16).ok()?))
+}
+
+fn open_flags(left: Option<&String>, right: Option<&String>) -> OpenFlags {
+    let flags = open_flags_line;
+    let Some((candidate_key, candidate)) = flags(right) else {
+        return OpenFlags::Ordinary;
+    };
+    if candidate & MAY_NOTIFY_LOCK != 0 && !CB_NOTIFY_LOCK_SENDER {
+        return OpenFlags::PromisesWithoutSender;
+    }
+    match flags(left) {
+        Some((key, reference))
+            if key == candidate_key
+                && reference & MAY_NOTIFY_LOCK != 0
+                && reference & !MAY_NOTIFY_LOCK == candidate =>
+        {
+            OpenFlags::OptionalFeatureAbsent
+        }
+        _ => OpenFlags::Ordinary,
+    }
+}
+
 fn compare_lines(
     what: &str,
     a: &[String],
@@ -112,6 +159,24 @@ fn compare_lines(
                 let _ = writeln!(out, "{key} lost CB_PATH_DOWN on replay");
                 continue;
             }
+        }
+        match open_flags(left, right) {
+            OpenFlags::OptionalFeatureAbsent => {
+                let _ = writeln!(
+                    out,
+                    "OPEN MAY_NOTIFY_LOCK absent: Linux sets it, candidate has no CB_NOTIFY_LOCK sender (RFC 8881 §18.16.3 hint, §20.11 optional callback)"
+                );
+                continue;
+            }
+            OpenFlags::PromisesWithoutSender => {
+                diff += 1;
+                let _ = writeln!(
+                    out,
+                    "{what}[{i}] candidate sets MAY_NOTIFY_LOCK with no CB_NOTIFY_LOCK sender (RFC 8881 §18.16.3)"
+                );
+                continue;
+            }
+            OpenFlags::Ordinary => {}
         }
         if left != right {
             diff += 1;
@@ -317,6 +382,44 @@ mod tests {
             );
         }
         assert_eq!(compare_lines("field", &linux, &linux, &mut log, &events), 0);
+    }
+
+    #[test]
+    fn open_may_notify_lock_is_an_optional_feature_the_candidate_lacks() {
+        let mut log = String::new();
+        let one = |flags: &str| [format!("pair.4.open.flags={flags}")];
+        // Linux 0x24 against GlideNFS 0x4: only the optional hint differs.
+        assert_eq!(
+            compare_lines("field", &one("0x24"), &one("0x4"), &mut log, &[]),
+            0
+        );
+        assert!(log.contains("§20.11"));
+        // Any other difference still fails.
+        for (linux, candidate) in [
+            ("0x24", "0x0"),
+            ("0x24", "0x14"),
+            ("0x4", "0x24"),
+            ("0x4", "0x0"),
+            ("0x24", "0x6"),
+        ] {
+            assert_eq!(
+                compare_lines("field", &one(linux), &one(candidate), &mut log, &[]),
+                1,
+                "{linux} vs {candidate}"
+            );
+        }
+        // Control: the candidate setting 0x20 with no sender is red even when it equals Linux.
+        assert_eq!(
+            compare_lines("field", &one("0x24"), &one("0x24"), &mut log, &[]),
+            1
+        );
+        assert!(log.contains("no CB_NOTIFY_LOCK sender"));
+        // The exemption is for the OPEN flags line only.
+        let other = |v: &str| [format!("pair.4.open.attrset={v}")];
+        assert_eq!(
+            compare_lines("field", &other("0x24"), &other("0x4"), &mut log, &[]),
+            1
+        );
     }
 
     #[test]
