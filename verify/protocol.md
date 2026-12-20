@@ -13,14 +13,15 @@ are source rows. Several can describe one rule, and one can describe many.
 verified 26 of 39 behaviors, including clean COMMIT and an empty flush
 after observed loss. The [f87e37b recording](results.md#incomplete-commit-recording-at-f87e37b)
 stopped at Linux SelectedCommit. Both peers passed a separate rerun.
-The [persistent verifier checks](results.md#persistent-write-verifier-epochs)
-passed in isolation. Record all sixteen storage trials and reclaim on
-one build, then reproduce the worklist offline. On RPC failure, preserve
-the send or receive error and sync trace before teardown. Keep the
-eight-second socket timeout and separate three-second retry deadline.
-
-Next check associated metadata across link count changes and the dirty
-data sync boundary. Keep in-place loss and ephemeral verifier reuse open.
+The [54181aa recording](results.md#incomplete-commit-recording-at-54181aa)
+passed both selected-file cases but the GlideNFS blocked sync was
+still in progress at the three-second retry deadline. The final NFS
+guest trace showed one sync entry and no exit. Preserve the timeout.
+Check storage guest device counters around the hold and on failure.
+Measure the interval from the final reply through confirmed storage
+exit and check metadata after a hard link and extension. Repeat all
+storage trials and reclaim together, then reproduce the worklist offline.
+Keep in-place loss and ephemeral verifier reuse open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

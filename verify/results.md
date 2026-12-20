@@ -6,6 +6,43 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT recording at 54181aa
+
+Run `evidence-cxocqmo_`, trial `6f3077c584b1e9a5`, passed 15 of 16
+storage cases. The candidate's blocked whole-file COMMIT missed the
+three-second deadline. No validated storage cut followed for this case.
+The controller completed the other trials, including both selected-file
+cases, then stopped before reclaim. The [offline audit](duvet/README.md#recording-a-build)
+reproduced the incomplete worklist byte for byte. Repeat at this revision
+with `GLIDENFS_RANGE_CUTS=1`.
+
+The candidate capture has 300 exchanges. The 4096-byte UNSTABLE4
+write succeeded. After reconnect all 293 calls matched the original
+except for XID. Each reply stopped at SEQUENCE with DELAY. One preceded
+resume. The remaining 292 polls took 3,000,064,872 ns. Both held
+snapshots and the final trace identify one ext4 sync entry for inode
+14, with no exit or lost trace entries. Between the second held
+snapshot and the final observation, completed device writes increased
+from 14 to 16. Flush completions stayed at three and one request was
+outstanding at both observations. The storage VM reported RESUMED.
+This locates the unfinished sync. It does not establish a cause for
+the delay. On Linux the sync took 86,846 μs and the retry succeeded
+after two polls in 10,498,669 ns.
+
+The mounted two-client checks, 114 upstream cases per peer, simulated
+restart and both Linux client resends passed. The delayed-writeback
+difference persisted. The recorded test roster had 326 passes, 21 ignored,
+two blocked entries and one Linux failure. Verus verified 44 functions.
+These totals do not establish a COMMIT verdict.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `dec1aa430d72a626538cc0e4b00a900e205d7154f34293ff583dfbcb49bd08ca` |
+| Server | `27ecd8006135c72255cfcc9c1a1275d4bb79c55683d2fe6e83d8d679b5f03ebf` |
+| Verifier | `f6b044e82ea42eb859537b041142d9b0413ef40658f8959ef82bb36244605c2d` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `445b89da0c2e2ee91b6c849ccc36355d9f9a6545c2c0ee8d83d33e7df7fc18d0` |
+
 ## Persistent write verifier epochs
 
 **Focused checks only.** Trial `epint.Bnj6X56J` used Linux
