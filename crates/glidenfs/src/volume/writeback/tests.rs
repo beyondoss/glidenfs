@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::{ACCESS, BAD_STATE, DELAY, FBIG, IO, ISDIR, LOCKED};
+use crate::status::{ACCESS, BAD_STATE, DELAY, IO, ISDIR, LOCKED};
 
 fn fixture(test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>) -> Result<()> {
     let root =
@@ -1109,58 +1109,6 @@ fn write_args(offset: u64, stable: u32, data: &[u8]) -> Result<Output> {
     Ok(arg)
 }
 
-fn read_args(offset: u64, count: u32) -> Output {
-    let mut arg = Output::default();
-    arg.words(&[0; 4]);
-    arg.quad(offset);
-    arg.word(count);
-    arg
-}
-
-// RFC 8881 section 18.22.3 (READ): a directory current filehandle gets
-// NFS4ERR_ISDIR.  The sentence carries no requirement keyword, so it is
-// not a Duvet annotation.
-#[test]
-fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
-    fixture(|volume, _, _| {
-        let mut files = volume.compound(ClientId(1));
-        let mut out = Output::default();
-        files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
-        assert_eq!(io_status(&mut files, 25, &read_args(0, 4096)), Err(ISDIR));
-        for stable in 0..3 {
-            let args = write_args(0, stable, b"data")?;
-            assert_eq!(io_status(&mut files, 38, &args), Err(ISDIR));
-        }
-        Ok(())
-    })
-}
-
-// RFC 8881 section 15.1.4.4: NFS4ERR_FBIG when a write would grow the file
-// beyond the server's limit.  Not a requirement sentence, so not a Duvet
-// annotation.
-#[test]
-fn write_beyond_the_maximum_file_size_is_fbig() -> Result<()> {
-    fixture(|volume, node, path| {
-        let max = volume.max_file_size;
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
-        for (offset, data) in [
-            (max, &b"x"[..]),
-            (max - 1, b"xy"),
-            (1 << 63, b"x"),
-            (u64::MAX, b"x"),
-            (u64::MAX, b""),
-        ] {
-            for stable in [0, 2] {
-                let args = write_args(offset, stable, data)?;
-                assert_eq!(io_status(&mut files, 38, &args), Err(FBIG), "{offset}");
-            }
-        }
-        assert_eq!(std::fs::read(path)?, b"original");
-        Ok(())
-    })
-}
-
 // W-23. RFC 8881 18.32.1 defines stable_how4 as UNSTABLE4 (0), DATA_SYNC4 (1)
 // or FILE_SYNC4 (2). 15.1.1.1: a value outside an XDR enum is NFS4ERR_BADXDR,
 // and the write must not take effect.
@@ -1174,24 +1122,6 @@ fn write_with_an_undefined_stable_how_is_badxdr_and_changes_nothing() -> Result<
             assert_eq!(io_status(&mut files, 38, &args), Err(BAD_XDR), "{stable}");
         }
         assert_eq!(std::fs::read(path)?, b"original");
-        Ok(())
-    })
-}
-
-// W-25. RFC 8881 18.32.3: "On success, the current filehandle retains its
-// value." A following GETFH and the compound's node must still be the file.
-#[test]
-fn a_successful_write_leaves_the_current_filehandle_unchanged() -> Result<()> {
-    fixture(|volume, node, _| {
-        for (stable, data) in [(0, &b"u"[..]), (1, b"d"), (2, b"f"), (2, b"")] {
-            let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node.clone()));
-            io_status(&mut files, 38, &write_args(0, stable, data)?)?;
-            assert!(Arc::ptr_eq(&files.node()?, node), "stable {stable}");
-            let mut expected = Output::default();
-            expected.opaque(&node.id)?;
-            assert_eq!(io_status(&mut files, 10, &Output::default())?, expected.0);
-        }
         Ok(())
     })
 }

@@ -1,6 +1,6 @@
 //! READ and WRITE through COMPOUND (RFC 8881 §18.22, §18.32).
 use super::*;
-use crate::status::{ISDIR, SYMLINK, WRONG_TYPE};
+use crate::status::{FBIG, ISDIR, SYMLINK, WRONG_TYPE};
 
 // RFC 8881 18.22.3: "The server may choose to return fewer bytes than
 // specified" and (18.22.4) a short read leaves eof FALSE so the client reads
@@ -128,6 +128,262 @@ fn w_24_a_write_above_the_advertised_maximum_is_a_short_write() -> Result<()> {
         assert_eq!(
             fs::read(f.root.join("file"))?.as_slice(),
             data.get(..WIRE_MAX).ok_or(BAD_XDR)?
+        );
+    }
+    Ok(())
+}
+
+/// (eof, data) of a READ reply.
+fn read_reply(reply: &Reply) -> Result<(bool, Vec<u8>)> {
+    let mut x = Input(&reply.body);
+    let eof = x.boolean()?;
+    Ok((eof, x.opaque(usize::MAX >> 1)?.to_vec()))
+}
+
+// RFC 8881 18.22.3: "If offset is greater than or equal to the size of the
+// file, the status NFS4_OK is returned with a data length set to zero and eof
+// is set to TRUE." Count zero succeeds with zero bytes. eof is TRUE when
+// offset + count reaches the size, otherwise FALSE; an empty file is always
+// TRUE. The expected tuple is (data length, eof), derived from those words;
+// the server reads at most 65,536 bytes at a time.
+#[test]
+fn read_offset_count_and_eof_table() -> Result<()> {
+    const SIZES: [usize; 4] = [0, 1, 8, 4096];
+    const WIRE_MAX: u64 = 65_536;
+    for size in SIZES {
+        let f = Fixture::new()?;
+        let content: Vec<u8> = (0..size)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        fs::write(f.root.join("file"), &content)?;
+        let mut p = f.caller_sized(true, 8192, 69_632)?;
+        let size = size as u64;
+        let offsets = [
+            0,
+            1,
+            size.saturating_sub(1),
+            size,
+            size + 1,
+            1 << 40,
+            1 << 63,
+            u64::MAX,
+        ];
+        let counts = [0u64, 1, 2, size.saturating_sub(1), size, size + 1, WIRE_MAX];
+        for id in [ANONYMOUS, BYPASS] {
+            for offset in offsets {
+                for count in counts {
+                    let label = format!("size {size} offset {offset} count {count} {id:?}");
+                    let count32 = u32::try_from(count).map_err(|_| BAD_XDR)?;
+                    let reply = f.expect(&mut p, b"file", &read(id, offset, count32), 0, &label)?;
+                    let (eof, data) = read_reply(&reply)?;
+                    let expected = count.min(size.saturating_sub(offset)).min(WIRE_MAX);
+                    assert_eq!(data.len() as u64, expected, "{label}");
+                    assert_eq!(eof, offset.saturating_add(expected) >= size, "{label}");
+                    let start = usize::try_from(offset.min(size)).map_err(|_| BAD_XDR)?;
+                    assert_eq!(data, content[start..start + data.len()], "{label}: bytes");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// RFC 8881 18.22.3 (READ): "The server MAY return fewer bytes than
+// requested" is the only licence to shorten a read; and "If the READ
+// operation extends beyond the size of the file ... eof is returned as TRUE;
+// otherwise, it is FALSE." So a read of more than the server's limit returns
+// a prefix of the file, never more than asked for, and eof is FALSE while
+// bytes remain beyond what was returned.
+#[test]
+fn r_04_a_large_read_returns_a_prefix_and_eof_only_when_nothing_remains() -> Result<()> {
+    let f = Fixture::new()?;
+    let data: Vec<u8> = (0..300_000_u32)
+        .map(|i| u8::try_from(i % 249).unwrap_or(0))
+        .collect();
+    fs::write(f.root.join("file"), &data)?;
+    let mut p = f.caller_sized(true, 8192, 69_632)?;
+    for count in [70_000_u32, 300_000, 1_000_000] {
+        let reply = f.expect(&mut p, b"file", &read(ANONYMOUS, 0, count), 0, "READ")?;
+        let (eof, got) = read_reply(&reply)?;
+        assert!(got.len() <= count as usize);
+        assert_eq!(Some(got.as_slice()), data.get(..got.len()), "count {count}");
+        assert_eq!(
+            eof,
+            got.len() >= data.len(),
+            "count {count}: eof {eof}, got {}",
+            got.len()
+        );
+    }
+    Ok(())
+}
+
+// RFC 8881 18.32.3: WRITE beyond EOF extends the file, the gap reads as
+// zeros (POSIX hole, 5.8.2.17 size), and the change attribute (5.8.1.4)
+// differs after any modifying WRITE. UNSTABLE data is visible to READ.
+#[test]
+fn write_past_eof_extends_zero_fills_and_bumps_change() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    let mut p = f.caller_sized(true, 8192, 69_632)?;
+    for stable in 0..3_u32 {
+        let before = change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
+        let offset = 20 + 100 * u64::from(stable);
+        let wrote = f.expect(
+            &mut p,
+            b"file",
+            &write(ANONYMOUS, offset, stable, b"xy")?,
+            0,
+            "WRITE",
+        )?;
+        assert_eq!(
+            wrote.words().first(),
+            Some(&2),
+            "stable {stable}: bytes written"
+        );
+        let after = change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
+        assert_ne!(before, after, "stable {stable}: change unchanged");
+        let reply = f.expect(&mut p, b"file", &read(ANONYMOUS, 8, 100_000), 0, "READ")?;
+        let (eof, data) = read_reply(&reply)?;
+        assert!(eof);
+        let gap = usize::try_from(offset - 8).map_err(|_| BAD_XDR)?;
+        assert_eq!(data.len(), gap + 2, "stable {stable}");
+        // The first 12 bytes past the old end are a hole in every round; later
+        // rounds also see the earlier "xy" further on.
+        assert!(
+            data.get(..12).is_some_and(|g| g.iter().all(|b| *b == 0)),
+            "the hole reads as zeros"
+        );
+        assert!(data.ends_with(b"xy"));
+    }
+    f.expect(&mut p, b"file", &commit(), 0, "COMMIT")?;
+    assert_eq!(
+        fs::read(f.root.join("file"))?.get(..8),
+        Some(&b"original"[..])
+    );
+    Ok(())
+}
+
+// RFC 8881 18.30.3 and 18.32.3: data written UNSTABLE before a size change
+// is not lost by the change; truncating drains the pending data first so the
+// bytes below the new size survive and the verifier does not change.
+#[test]
+fn truncate_after_unstable_write_keeps_the_prefix_and_the_verifier() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    let mut p = f.caller_sized(true, 8192, 8192)?;
+    let wrote = f.expect(
+        &mut p,
+        b"file",
+        &write(ANONYMOUS, 0, 0, b"abcdefghij")?,
+        0,
+        "WRITE",
+    )?;
+    let words = wrote.words();
+    assert_eq!(words.first(), Some(&10));
+    let verifier = words.get(2..4).map(<[u32]>::to_vec);
+    f.expect(&mut p, b"file", &truncate(ANONYMOUS, 4)?, 0, "SETATTR size")?;
+    assert_eq!(fs::read(f.root.join("file"))?, b"abcd");
+    let committed = f.expect(&mut p, b"file", &commit(), 0, "COMMIT")?;
+    assert_eq!(committed.words().get(..2).map(<[u32]>::to_vec), verifier);
+    Ok(())
+}
+
+// RFC 8881 2.4 of nothing but 8.1.5 and 9.1.8: a regular file reached through
+// a stateid of a different file is BAD_STATEID, never a read of the other file.
+#[test]
+fn a_stateid_of_another_file_is_bad_stateid() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    fs::write(f.root.join("second"), b"second")?;
+    let mut p = f.caller(true)?;
+    let id = f
+        .expect(&mut p, b"second", &open_fh(3, 0, b"owner")?, 0, "OPEN")?
+        .stateid()?;
+    f.expect(&mut p, b"file", &read(id, 0, 4), BAD_STATEID, "READ")?;
+    f.expect(
+        &mut p,
+        b"file",
+        &write(id, 0, 2, b"x")?,
+        BAD_STATEID,
+        "WRITE",
+    )?;
+    Ok(())
+}
+
+// RFC 8881 section 18.22.3 (READ): a directory current filehandle gets
+// NFS4ERR_ISDIR, and so does WRITE (18.32.4), for the pseudo-root too. The
+// sentence carries no requirement keyword, so it is not a Duvet annotation.
+#[test]
+fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    let got = f
+        .at(&mut p, Place::Pseudo, &read(ANONYMOUS, 0, 4096))?
+        .status;
+    assert_eq!(got, ISDIR.0, "READ");
+    for stable in 0..3 {
+        let got = f
+            .at(
+                &mut p,
+                Place::Pseudo,
+                &write(ANONYMOUS, 0, stable, b"data")?,
+            )?
+            .status;
+        assert_eq!(got, ISDIR.0, "WRITE stable {stable}");
+    }
+    Ok(())
+}
+
+// RFC 8881 section 15.1.4.4: NFS4ERR_FBIG when a write would grow the file
+// beyond the server's limit. Not a requirement sentence, so not a Duvet
+// annotation.
+#[test]
+fn write_beyond_the_maximum_file_size_is_fbig() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    let mut p = f.caller(true)?;
+    // The limit the server advertises: the maxfilesize attribute (27).
+    let mut limit = Output::default();
+    limit.words(&[OP_GETATTR, 1, 1 << 27]);
+    let max = change_of(&f.expect(&mut p, b"file", &limit, 0, "GETATTR maxfilesize")?)?;
+    for (offset, data) in [
+        (max, &b"x"[..]),
+        (max - 1, b"xy"),
+        (1 << 63, b"x"),
+        (u64::MAX, b"x"),
+        (u64::MAX, b""),
+    ] {
+        for stable in [0, 2] {
+            let got = f
+                .on(&mut p, b"file", &write(ANONYMOUS, offset, stable, data)?)?
+                .status;
+            assert_eq!(got, FBIG.0, "{offset}");
+        }
+    }
+    assert_eq!(fs::read(f.root.join("file"))?, b"original");
+    Ok(())
+}
+
+// W-25. RFC 8881 18.32.3: "On success, the current filehandle retains its
+// value." A following GETFH must still name the file.
+#[test]
+fn w_25_a_successful_write_leaves_the_current_filehandle_unchanged() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    let mut p = f.caller(true)?;
+    let handle = f.handle_of(&mut p, b"file")?;
+    let mut getfh = Output::default();
+    getfh.word(10);
+    let mut named = Output::default();
+    named.words(&[10, 0]);
+    named.opaque(&handle)?;
+    for (stable, data) in [(0, &b"u"[..]), (1, b"d"), (2, b"f"), (2, b"")] {
+        let write = write(ANONYMOUS, 0, stable, data)?;
+        let reply = f.at_all(&mut p, Place::Child(b"file"), &[&write, &getfh])?;
+        assert_eq!(reply.status, 0, "stable {stable}");
+        assert!(
+            reply.results.ends_with(&named.0),
+            "stable {stable}: GETFH names the file"
         );
     }
     Ok(())

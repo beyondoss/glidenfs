@@ -8,9 +8,7 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
-use crate::status::{
-    BAD_STATE, FBIG, GRACE, ISDIR, NO_FH, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED,
-};
+use crate::status::{FBIG, GRACE, ISDIR, NO_FH, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED};
 use std::process::Command;
 
 pub(super) const ANONYMOUS: [u8; 16] = [0; 16];
@@ -118,96 +116,6 @@ fn close(files: &mut Files<'_>, id: StateId) -> Result<()> {
     )
 }
 
-// RFC 8881 18.22.3: "If offset is greater than or equal to the size of the
-// file, the status NFS4_OK is returned with a data length set to zero and eof
-// is set to TRUE." Count zero succeeds with zero bytes. eof is TRUE when
-// offset + count reaches the size, otherwise FALSE; an empty file is always
-// TRUE. The expected tuple is (data length, eof), derived from those words.
-#[test]
-fn read_offset_count_and_eof_table() -> Result<()> {
-    const SIZES: [usize; 4] = [0, 1, 8, 4096];
-    for size in SIZES {
-        let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-        export(&content, |volume, node, _| {
-            let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node.clone()));
-            let size = size as u64;
-            let offsets = [
-                0,
-                1,
-                size.saturating_sub(1),
-                size,
-                size + 1,
-                1 << 40,
-                1 << 63,
-                u64::MAX,
-            ];
-            let counts = [0u64, 1, 2, size.saturating_sub(1), size, size + 1, 65_536];
-            for id in [ANONYMOUS, BYPASS] {
-                for offset in offsets {
-                    for count in counts {
-                        let (eof, data) =
-                            read(&mut files, id, offset, count as u32, Budget::UNLIMITED)
-                                .inspect_err(|&e| {
-                                    eprintln!("size {size} offset {offset} count {count}: {e:?}");
-                                })?;
-                        let available = size.saturating_sub(offset);
-                        let expected = count.min(available).min(65_536);
-                        let reaches = offset.saturating_add(expected) >= size;
-                        assert_eq!(
-                            data.len() as u64,
-                            expected,
-                            "size {size} offset {offset} count {count}"
-                        );
-                        assert_eq!(eof, reaches, "size {size} offset {offset} count {count}");
-                        let start = offset.min(size) as usize;
-                        assert_eq!(data, content[start..start + data.len()], "bytes");
-                    }
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-// RFC 8881 18.32.3: WRITE beyond EOF extends the file, the gap reads as
-// zeros (POSIX hole, 5.8.2.17 size), and the change attribute (5.8.1.4)
-// differs after any modifying WRITE. UNSTABLE data is visible to READ.
-#[test]
-fn write_past_eof_extends_zero_fills_and_bumps_change() -> Result<()> {
-    export(b"original", |volume, node, path| {
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
-        for stable in 0..3 {
-            let (_, before) = node.snapshot()?;
-            let offset = 20 + 100 * u64::from(stable);
-            assert_eq!(write_op(&mut files, ANONYMOUS, offset, stable, b"xy")?, 2);
-            let (meta, after) = node.snapshot()?;
-            assert_ne!(before, after, "stable {stable}: change unchanged");
-            assert_eq!(meta.len(), offset + 2);
-            let (eof, data) = read(&mut files, ANONYMOUS, 8, 100_000, Budget::UNLIMITED)?;
-            assert!(eof);
-            let mut expected = vec![0u8; (offset - 8) as usize];
-            expected.extend_from_slice(b"xy");
-            assert!(data.starts_with(&expected[..12]) && data.ends_with(b"xy"));
-            assert!(data.iter().take(12).all(|b| *b == 0));
-        }
-        commit_all(&mut files)?;
-        assert_eq!(&std::fs::read(path)?[..8], b"original");
-        Ok(())
-    })
-}
-
-fn commit_all(files: &mut Files<'_>) -> Result<()> {
-    files.operation(
-        5,
-        &mut Input(&[0; 12]),
-        &mut Output::default(),
-        Budget::UNLIMITED,
-    )
-}
-
 // RFC 8881 Table 12 and 15.1: WRITE may fail with NOSPC, DQUOT, FBIG, ROFS or
 // IO. The kernel reports the same conditions as ENOSPC 28, EDQUOT 122, EFBIG
 // 27, EROFS 30, EIO 5. NFS status values are fixed by RFC 8881 section 15.1.
@@ -308,49 +216,6 @@ fn stateid_kind_by_access_mode_matrix() -> Result<()> {
                 BAD
             );
         }
-        Ok(())
-    })
-}
-
-// RFC 8881 18.30.3 and 18.32.3: data written UNSTABLE before a size change
-// is not lost by the change; truncating drains the pending data first so the
-// bytes below the new size survive and the verifier does not change.
-#[test]
-fn truncate_after_unstable_write_keeps_the_prefix_and_the_verifier() -> Result<()> {
-    export(b"original", |volume, node, path| {
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
-        assert_eq!(write_op(&mut files, ANONYMOUS, 0, 0, b"abcdefghij")?, 10);
-        truncate(&mut files, ANONYMOUS, 4)?;
-        assert!(lock(&node.pending)?.is_empty());
-        assert_eq!(std::fs::read(path)?, b"abcd");
-        let mut out = Output::default();
-        files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED)?;
-        assert_eq!(out.0, volume.verifier);
-        Ok(())
-    })
-}
-
-// RFC 8881 2.4 of nothing but 8.1.5 and 9.1.8: a regular file reached through
-// a stateid of a different file is BAD_STATEID, never a read of the other file.
-#[test]
-fn a_stateid_of_another_file_is_bad_stateid() -> Result<()> {
-    export(b"original", |volume, node, path| {
-        std::fs::write(path.with_file_name("second"), b"second")?;
-        let second = volume.open_child(&volume.root, b"second")?;
-        let mut on_second = volume.compound(ClientId(1));
-        on_second.set(Handle::Real(second));
-        let id = open(&mut on_second, b"owner", BOTH, 0)?;
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
-        assert_eq!(
-            read(&mut files, id_bytes(id), 0, 4, Budget::UNLIMITED).err(),
-            Some(BAD_STATE)
-        );
-        assert_eq!(
-            write_op(&mut files, id_bytes(id), 0, 2, b"x").err(),
-            Some(BAD_STATE)
-        );
         Ok(())
     })
 }

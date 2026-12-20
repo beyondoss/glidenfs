@@ -46,34 +46,3 @@ fn w_04_w_05_w_19_committed_level_follows_table_20_and_stable_data_survives_the_
         Ok(())
     })
 }
-
-// RFC 8881 §18.22.3 (READ): "The server MAY return fewer bytes than
-// requested" is the only licence to shorten a read; and "If the READ
-// operation extends beyond the size of the file ... eof is returned as TRUE;
-// otherwise, it is FALSE." So a read of more than the server's limit returns
-// a prefix of the file, never more than asked for, and eof is FALSE while
-// bytes remain beyond what was returned.
-#[test]
-fn r_04_a_large_read_returns_a_prefix_and_eof_only_when_nothing_remains() -> Result<()> {
-    fixture(|volume, node, path| {
-        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 249) as u8).collect();
-        std::fs::write(path, &data)?;
-        let mut files = volume.compound(ClientId(1));
-        for count in [70_000u32, 300_000, 1_000_000] {
-            files.set(Handle::Real(node.clone()));
-            let reply = io_status(&mut files, 25, &read_args(0, count))?;
-            let mut x = Input(&reply);
-            let eof = x.word()? != 0;
-            let got = x.opaque(usize::MAX >> 1)?;
-            assert!(got.len() <= count as usize);
-            assert_eq!(Some(got), data.get(..got.len()), "count {count}");
-            assert_eq!(
-                eof,
-                got.len() >= data.len(),
-                "count {count}: eof {eof}, got {}",
-                got.len()
-            );
-        }
-        Ok(())
-    })
-}

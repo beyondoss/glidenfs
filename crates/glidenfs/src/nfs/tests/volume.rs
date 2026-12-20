@@ -29,6 +29,7 @@ pub(super) type Stateid = [u32; 4];
 
 pub(super) const ANONYMOUS: Stateid = [0; 4];
 pub(super) const BYPASS: Stateid = [u32::MAX; 4];
+pub(super) const OP_GETATTR: u32 = 9;
 pub(super) const OP_CLOSE: u32 = 4;
 pub(super) const OP_COMMIT: u32 = 5;
 pub(super) const OP_LOCK: u32 = 12;
@@ -62,6 +63,9 @@ pub(super) struct Reply {
     pub(super) body: Vec<u8>,
     /// The whole reply record, without the record marker.
     pub(super) bytes: usize,
+    /// Every result after the setup operations, each with its opcode and
+    /// status: the reply of a COMPOUND of several operations under test.
+    pub(super) results: Vec<u8>,
 }
 
 impl Reply {
@@ -172,6 +176,7 @@ impl Fixture {
                 status,
                 body: Vec::new(),
                 bytes: out.0.len() - 4,
+                results: Vec::new(),
             });
         }
         r.word()?; // SEQUENCE
@@ -184,10 +189,12 @@ impl Fixture {
         } else {
             Vec::new()
         };
+        let results = r.0.get(8 * setup..).unwrap_or_default().to_vec();
         Ok(Reply {
             status,
             body,
             bytes: out.0.len() - 4,
+            results,
         })
     }
 
@@ -396,4 +403,21 @@ pub(super) fn commit() -> Output {
     let mut a = Output::default();
     a.words(&[OP_COMMIT, 0, 0, 0]); // offset, count
     a
+}
+
+/// GETATTR of the change attribute alone (attribute 3).
+pub(super) fn getattr_change() -> Output {
+    let mut a = Output::default();
+    a.words(&[OP_GETATTR, 1, 1 << 3]);
+    a
+}
+
+/// The change attribute a GETATTR reply carries.
+pub(super) fn change_of(reply: &Reply) -> Result<u64> {
+    let mut x = Input(&reply.body);
+    let words = x.word()?;
+    for _ in 0..words {
+        x.word()?;
+    }
+    Input(x.opaque(8)?).quad()
 }

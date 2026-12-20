@@ -102,7 +102,6 @@ fn special(seq: u32, byte: u8) -> StateId {
     }
 }
 
-
 // 18.16.1: open_owner4 is clientid plus opaque<NFS4_OPAQUE_LIMIT> (1024); a
 // longer owner or a short argument does not decode.
 #[test]
