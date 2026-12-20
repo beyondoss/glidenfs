@@ -5,24 +5,22 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#verifier-and-slot-controls) has 1,220 extracted
+The [COMMIT audit](results.md#partial-commit-recording-at-aaa117d) has 1,220 extracted
 rows, 1,193 without both links and 27 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [ce5718e recording](results.md#partial-commit-recording-at-ce5718e)
-verified twelve of 39 behaviors. Run the [combined profile](duvet/README.md#recording-a-build)
-including all twelve storage cuts. Check continuity, slot advancement,
-both cache modes, cached successes and later errors, both overflow
-statuses and placement. Repeat offline readback and remove each new
-prerequisite from private copies. Keep the failed writeback comparison,
-paused reference case, earlier timeout and crossing recommendation open.
+**Resume here.** The [aaa117d recording](results.md#partial-commit-recording-at-aaa117d)
+verified twenty of 39 behaviors. Next isolate one whole-file COMMIT
+from a separate observer after sixteen clients finish disjoint writes.
+Keep their connections open and compare the recovered bytes and mtime
+on both peers. Check the four extent rules against caller and proof
+results, independent traces and GlideFS recovery from the same build.
 
-Next check [persistent recovery](linux/persistent.md#commit-range-recovery)
-after a first whole-file COMMIT with disjoint writers and after a reboot
-with outstanding UNSTABLE data. The latter needs a comparison of the
-pre-cut WRITE verifier to the first post-reclaim COMMIT before resend,
-along with recovered bytes and metadata. The current twelve trials cut
-after COMMIT. They cannot establish turnover after possible loss.
+Then check [persistent recovery](linux/persistent.md#commit-range-recovery)
+after a reboot with outstanding UNSTABLE data. Compare the pre-cut
+WRITE verifier to the first post-reclaim COMMIT before resend, along
+with recovered bytes and metadata. The current twelve trials cut after
+COMMIT. They cannot establish turnover after possible loss.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

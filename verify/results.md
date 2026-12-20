@@ -6,6 +6,40 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at aaa117d
+
+**20 of 39 verified, 38 observed.** The [verifier and slot checks](#verifier-and-slot-controls)
+added eight decisions covering continuity, slot progress, both cache modes,
+cached success and error, and reply limits. Eleven of 19 errors
+reached COMMIT. Two more stopped earlier. Use the [same commands](#partial-commit-recording-at-631eb69)
+on revision `aaa117d`. Recording exited nonzero with `partial recording saved`.
+Offline readback regenerated the same worklist byte for byte.
+
+The roster counted 318 passes and 21 ignored. GlideNFS passed the delayed
+writeback comparison. Linux failed it again. Both entries for the paused reference comparison
+remain blocked. Verus verified 39 functions with zero errors. Stateright
+passed replay, two restarts and 174 batch histories. Each peer passed 114
+of 266 upstream cases selected for this run and both mounted profiles.
+Both Linux resend scenarios restored both blocks during fsync.
+
+Run `evidence-po95gy77` used Linux `6.12.74+deb13+1-amd64`.
+All twelve persistent trials passed in `d42274d37b3c6f9f`.
+After resume the held syncs validated in 21.172 ms on the third poll for
+Linux and 10.455 ms on the second for GlideNFS. The three-second deadline is unchanged.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `96e09894ee7912d1f4297e1c55de6a9ed0449fdfd4ae25158b40198854d3953b` |
+| Server | `3f5dcbb9ad9a541fc3a973264e9e29d2a07583c3dfd2db03aacb26e0429c8689` |
+| Verifier | `5e9752006299105dc7f357855d752b3423f483c3395e796f9aa7f2781971077f` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `762f03d4ccb2e06b35d19787b0197d4747bf2d148d42ba98714c074c7edfa05d` |
+
+The controls rejected a different server, a one-byte source edit,
+a skipped caller, a missing decoder report, a truncated capture and
+18 individual missing function proofs. The twenty decisions rejected
+individual omissions across 25 callers, six live results and 23 source pairs.
+
 ## Verifier and slot controls
 
 **Focused checks only.** Duvet added four previously unkeyed channel
