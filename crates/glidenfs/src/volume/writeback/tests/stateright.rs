@@ -154,7 +154,7 @@ fn replay(volume: &Volume, node: &Arc<Node>, path: &Path, steps: &[Step]) -> Res
                 require(lock(&node.pending)?.taken == detaches)?;
                 require(lock(&node.pending)?.witness.is_some() == (last_write > start))?;
                 require(volume.drain().is_err())?;
-                return require(export.available.load(Ordering::Relaxed) == PER_EXPORT);
+                return require(export.available() == PER_EXPORT);
             }
             Allow | Deny => break,
         }
@@ -185,7 +185,7 @@ fn replay(volume: &Volume, node: &Arc<Node>, path: &Path, steps: &[Step]) -> Res
     require(lock(&node.pending)?.taken == detaches)?;
     commit(volume, node)?;
     require(lock(&node.pending)?.taken == detaches + u64::from(last_write > synced))?;
-    require(export.available.load(Ordering::Relaxed) == PER_EXPORT)?;
+    require(export.available() == PER_EXPORT)?;
     let expected = if steps.contains(&Overtake) {
         b"lastdata"
     } else {
@@ -219,7 +219,7 @@ fn queued_commit_rechecks_pending_after_stable_drain() -> Result<()> {
             node.finish_commit(export, batch)?;
             assert_eq!(lock(&node.pending)?.taken, u64::from(fresh_write));
             assert_eq!(node.commit_target()?, Target::Empty);
-            assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+            assert_eq!(export.available(), PER_EXPORT);
             Ok(())
         })?;
     }
@@ -245,7 +245,7 @@ fn queued_commit_preserves_new_witness_across_counter_wrap() -> Result<()> {
         commit(volume, node)?;
         assert_eq!(lock(&node.pending)?.taken, 1);
         assert_eq!(node.commit_target()?, Target::Empty);
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+        assert_eq!(export.available(), PER_EXPORT);
         Ok(())
     })
 }
@@ -383,7 +383,7 @@ fn race(volume: &Volume, first: &Arc<Node>, path: &Path, history: &[Race]) -> Re
         require(std::fs::read(file)? == if written { b"prevnext" } else { b"previous" })?;
     }
     require(volume.drain().is_err())?;
-    require(export.available.load(Ordering::Relaxed) == PER_EXPORT)
+    require(export.available() == PER_EXPORT)
 }
 
 #[test]

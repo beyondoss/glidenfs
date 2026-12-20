@@ -58,6 +58,14 @@ up to 16 per mount, legal), counted from accept; a 33rd is closed unanswered
 and a closed connection frees its place. Attested peers are admitted at accept
 and take no pre-authentication slot and no per-source cap: the grant's peer
 set already bounds the sources.
+Process-wide pools share one rule, `glidenfs_kernels::budget` (Verus), applied
+by `pool::Pool` and nothing else: each export has a floor no neighbour can take
+(`total / exports`, at most the ceiling), never exceeds its ceiling, and is
+refused, never queued, beyond either. Connections (512, ceiling 256, floor at
+least 2), writeback witness permits (1024, ceiling 128) and lock-owner records
+(16,384, ceiling 4096; a refused LOCK answers DELAY) all use it. A server whose
+floors do not fit a pool refuses to start. Lock ranges are bounded per export
+only.
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical
 paths. It cannot detect all bind mounts, preexisting hard links or other

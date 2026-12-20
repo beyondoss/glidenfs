@@ -163,8 +163,8 @@ and ARCHITECTURE.md), not RFC keywords. Severity order: cross-tenant reach first
 | TI-23 | INV resource: connections. One reserved slot per export, max 256 per export, 512 per process | INV | server | A | `admission.rs:5-60` | ADM `full_pool_preserves_each_exports_first_slot` | n | admission kernel (counts) | covered for the reserve; fairness beyond 1 is first-come (SB-T4) |
 | TI-24 | INV resource: replay memory partitioned equally per export (cap 64 MiB, 512 MiB per process) | INV | server | A | `space.rs:11-45` `Partition` | SPACE | n | - | covered |
 | TI-25 | INV resource: open descriptors / handle cache and catalog partitioned per export | INV | server | A | `cache.rs:42-46, 208` (`limit = nofile/4/exports`, catalog `free`), `data.rs:8-10` `state_limit(exports)` | `data.rs` and `cache/tests.rs` unit tests (limits with `exports=256`) | n | - | covered |
-| TI-26 | INV resource: writeback witness descriptors: 128 per export, 1024 per process, first-come | INV | server | A | `writeback.rs:9-11, 94-99` `Permit::acquire` | tests in `writeback/tests.rs` (budgets); no cross-export fairness test | n | permit kernel | suspected-bug (SB-T3) |
-| TI-27 | INV resource: byte-range lock table is bounded per export (4096 owners, 65,536 ranges) but not per process | INV | server | A | `locks.rs:5-9`, per-`Volume` `locks` Vec | U1 limit tests (per export) | n | - | suspected-bug (SB-T3b) |
+| TI-26 | INV resource: writeback witness descriptors: 128 per export, 1024 per process, first-come | INV | server | A | `writeback.rs:9-11, 94-99` `Permit::acquire` | tests in `writeback/tests.rs` (budgets); `a_hammering_export_cannot_starve_another_of_its_floor` | n | `budget` kernel | covered (isolation-3): floor per export, 128 ceiling |
+| TI-27 | INV resource: byte-range lock table is bounded per export (4096 owners, 65,536 ranges) but not per process | INV | server | A | `locks.rs:5-9`, per-`Volume` `locks` Vec | U1 limit tests (per export); `lk_57_exports_that_fill_the_lock_pool_leave_another_its_floor` | n | `budget` kernel | covered (isolation-3): 16,384 owner records per process, floor per export; ranges stay per export (65,536) |
 | TI-28 | INV resource: client records (1024 per export), session objects (<=2048 per export), GSS contexts (64 per export, unauthenticated INIT counts) | INV | server | A | `session.rs:210`, `space.rs:84`, `krb5i.rs:154-166` | `lifecycle.rs:1143-1213` (client/sessions limits); none for GSS INIT flood | n | - | gap (GSS INIT flood is intra-tenant; add test) |
 | TI-29 | INV resource: threads. One OS thread per admitted connection, read timeout 180 s | INV | server | A | `server.rs:300-318`, `rpc.rs:34` | none | n | - | gap (slow-loris on connection slots, SB-T4) |
 | TI-30 | INV: a writeback or filesystem failure in one export must not fail another | INV | server | A | `writeback.rs:14, 56-62` `failed` flag per `Writeback` (per volume); `syncfs` on a shared filesystem still stalls neighbours (ARCHITECTURE "can stall unrelated work on the same filesystem") | `writeback/tests/stateright.rs` per export | n | - | gap (cross-export failure injection; launcher must give each export its own filesystem) |
@@ -266,6 +266,16 @@ one source address at 32 connections (`admission::may_connect`, Verus, mutant
 `mut_connect_unbounded`; real-TCP test `a_kerberos_listener_caps_one_source_address`
 in `crates/glidenfs/tests/krb5_sources.rs`, lead decision: 32 keeps nconnect
 legal; attested listeners get no cap, the peer set bounds them).
+
+Status (isolation-3): (a) and (b) are covered. Writeback permits (1024 per
+process, 128 per export) and lock-owner records (16,384 per process, 4096 per
+export) draw on `pool::Pool`, the one place `budget::acquire` is called, with a
+floor per export (`total / exports`, at most the ceiling), so a hammering
+neighbour cannot take it. Startup refuses floors that do not fit
+(`budget::floors_fit`). Tests: `a_hammering_export_leaves_the_other_its_floor`
+(`crates/glidenfs/src/pool.rs`), `a_hammering_export_cannot_starve_another_of_its_floor`
+(`volume/writeback/tests.rs`), `lk_57_exports_that_fill_the_lock_pool_leave_another_its_floor`
+(`volume/locks/rfc_gaps.rs`). Lock ranges are still bounded per export only.
 
 ### SB-A1 (protocol violation, medium) LOCK, LOCKT, LOCKU on non-regular files return the wrong error
 

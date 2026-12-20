@@ -6,7 +6,17 @@ use crate::status::{
     SYMLINK, WRONG_TYPE,
 };
 
+/// Most lock-owner records one export holds.
 const MAX_OWNERS: usize = 4096;
+/// Lock-owner records in the process. Each keeps a client-chosen name of up
+/// to 1024 bytes and its ranges, so this bounds the process's lock memory.
+const PROCESS_OWNERS: usize = 16_384;
+/// How the process pool is divided (floor per export, `MAX_OWNERS` ceiling).
+pub(super) const SHAPE: crate::pool::Shape = crate::pool::Shape {
+    total: PROCESS_OWNERS,
+    ceiling: MAX_OWNERS,
+    min_floor: 1,
+};
 const MAX_RANGES_PER_STATE: usize = 4096;
 // Bound the committed interval data to ~1.5 MiB on 64-bit targets. A
 // transition can temporarily stage a second copy while checking this limit.
@@ -81,6 +91,8 @@ pub(super) struct Owner {
     client: ClientId,
     name: Vec<u8>,
     held: Vec<Region>,
+    /// This record's unit of the process lock-memory pool, returned on drop.
+    _charge: crate::pool::Permit,
 }
 impl Owner {
     // Drop every lock owner under one open. Infallible: callers hold the guard.
@@ -416,6 +428,9 @@ impl Files<'_> {
             if owners.len() >= MAX_OWNERS {
                 return Err(DELAY);
             }
+            // Refuse, never queue, once the process pool leaves this export
+            // only its floor: another export's records are never evicted.
+            let charge = self.volume.lock_share.acquire().ok_or(DELAY)?;
             let mut state = self.volume.fresh_stateid()?;
             state.seq = 0;
             let index = owners.len();
@@ -426,6 +441,7 @@ impl Files<'_> {
                 client: self.client,
                 name,
                 held: Vec::new(),
+                _charge: charge,
             });
             index
         };

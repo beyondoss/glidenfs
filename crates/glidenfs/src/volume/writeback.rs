@@ -2,9 +2,10 @@
 //! of failure. Keep an independent one from before the first UNSTABLE
 //! write until a whole-file sync. A duplicate FD shares the error cursor.
 use super::*;
+use crate::pool::{self, Shape, Share};
 use crate::status::{FBIG, IO, ISDIR};
 use glidenfs_kernels::commit::{Batch, Target, observe, select};
-use std::sync::{MutexGuard, atomic::AtomicUsize};
+use std::sync::MutexGuard;
 
 const MAX_WRITE: usize = 65536;
 
@@ -12,21 +13,41 @@ const MAX_WRITE: usize = 65536;
 fn extent_fits(offset: u64, len: usize, max: u64) -> bool {
     offset.checked_add(len as u64).is_some_and(|end| end <= max)
 }
+/// Most writeback permits one export may hold.
 const PER_EXPORT: usize = 128;
+/// Writeback permits in the process: each holds a file descriptor.
 const PROCESS: usize = 1024;
-static AVAILABLE: AtomicUsize = AtomicUsize::new(PROCESS);
+/// How the process pool is divided (floor per export, `PER_EXPORT` ceiling).
+pub(super) const SHAPE: Shape = Shape {
+    total: PROCESS,
+    ceiling: PER_EXPORT,
+    min_floor: 1,
+};
 
 pub(super) struct Writeback {
-    available: Arc<AtomicUsize>,
+    share: Share,
     failed: AtomicBool,
     #[cfg(test)]
     reopen_error: Mutex<Option<rustix::io::Errno>>,
 }
 
+#[cfg(test)]
 impl Default for Writeback {
     fn default() -> Self {
+        Self::new(Share::solo(SHAPE))
+    }
+}
+
+impl Writeback {
+    /// Permits this export may still take, below its ceiling.
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        PER_EXPORT - self.share.held()
+    }
+
+    pub(super) fn new(share: Share) -> Self {
         Self {
-            available: Arc::new(AtomicUsize::new(PER_EXPORT)),
+            share,
             failed: AtomicBool::new(false),
             #[cfg(test)]
             reopen_error: Mutex::new(None),
@@ -85,28 +106,13 @@ impl Writeback {
     }
 }
 
-struct Permit(Arc<AtomicUsize>);
-impl Permit {
-    fn reserve(left: &AtomicUsize) -> bool {
-        left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-    }
-
-    fn acquire(export: &Writeback) -> Option<Self> {
-        if !Self::reserve(&export.available) {
-            return None;
-        }
-        if !Self::reserve(&AVAILABLE) {
-            export.available.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        Some(Self(Arc::clone(&export.available)))
-    }
+/// One writeback permit, one retained descriptor.
+struct Permit {
+    _held: pool::Permit,
 }
-impl Drop for Permit {
-    fn drop(&mut self) {
-        AVAILABLE.fetch_add(1, Ordering::Relaxed);
-        self.0.fetch_add(1, Ordering::Relaxed);
+impl Permit {
+    fn acquire(export: &Writeback) -> Option<Self> {
+        export.share.acquire().map(|_held| Self { _held })
     }
 }
 

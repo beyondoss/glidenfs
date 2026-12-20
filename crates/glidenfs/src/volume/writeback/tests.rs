@@ -457,12 +457,29 @@ fn budget_exhaustion_requires_stable_writes_until_permits_return() -> Result<()>
         assert_eq!(descriptors(path)?, 2);
         assert_eq!(write(volume, node, 1, b"stronger")?, 2);
         assert_eq!(descriptors(path)?, 1);
-        assert_eq!(
-            volume.writeback.available.load(Ordering::Relaxed),
-            PER_EXPORT
-        );
+        assert_eq!(volume.writeback.available(), PER_EXPORT);
         Ok(())
     })
+}
+
+/// T4.1 (M4): exports that hammer the pool cannot take a neighbour's floor.
+/// Nine exports share 1024 permits; the first eight take everything they can
+/// and the ninth still gets the floor the kernel reserved for it.
+#[test]
+fn a_hammering_export_cannot_starve_another_of_its_floor() -> io::Result<()> {
+    let pool = crate::pool::Pool::new(SHAPE, 9)?;
+    let exports = (0..9)
+        .map(|i| pool.share(i).map(Writeback::new))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let (last, hammerers) = exports.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut held = Vec::new();
+    for export in hammerers {
+        held.extend(std::iter::from_fn(|| Permit::acquire(export)));
+    }
+    let own: Vec<_> = std::iter::from_fn(|| Permit::acquire(last)).collect();
+    assert_eq!(own.len(), 1024 / 9);
+    Ok(())
 }
 
 #[test]
@@ -495,10 +512,7 @@ fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
             reopen(node, 2)?.sync_all()?;
             assert_eq!(commit(volume, node), Err(IO));
             assert!(lock(&node.pending)?.is_empty());
-            assert_eq!(
-                volume.writeback.available.load(Ordering::Relaxed),
-                PER_EXPORT
-            );
+            assert_eq!(volume.writeback.available(), PER_EXPORT);
             Ok(())
         })?;
     }
@@ -640,10 +654,7 @@ fn one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest() -> R
         assert_eq!(descriptors(&other)?, 2);
         assert!(volume.drain().is_err());
         assert_eq!(descriptors(&other)?, 1);
-        assert_eq!(
-            volume.writeback.available.load(Ordering::Relaxed),
-            PER_EXPORT
-        );
+        assert_eq!(volume.writeback.available(), PER_EXPORT);
         fixture(|neighbor, healthy, _| {
             assert_ne!(neighbor.verifier, volume.verifier);
             assert_eq!(write(neighbor, healthy, 0, b"healthy")?, 0);
@@ -670,10 +681,7 @@ fn last_unlink_drains_before_retiring_and_detached_writes_are_stable() -> Result
         assert!(node.detached());
         assert!(lock(&node.pending)?.witness.is_none());
         assert_eq!(write(volume, node, 0, b"b")?, 2);
-        assert_eq!(
-            volume.writeback.available.load(Ordering::Relaxed),
-            PER_EXPORT
-        );
+        assert_eq!(volume.writeback.available(), PER_EXPORT);
         Ok(())
     })
 }
@@ -791,12 +799,12 @@ fn revoked_commit_keeps_the_writeback_error_for_an_authorized_flush() -> Result<
         assert_eq!(node.flush_commit(export, queued), Err(ACCESS));
         assert_eq!(node.commit_target()?, target);
         assert_eq!(lock(&node.pending)?.flushing, None);
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 1);
+        assert_eq!(export.available(), PER_EXPORT - 1);
         export.ready()?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         assert_eq!(commit(volume, node), Err(IO));
         assert_eq!(export.ready(), Err(IO));
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+        assert_eq!(export.available(), PER_EXPORT);
         Ok(())
     })
 }
@@ -877,7 +885,7 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
         let during = node.commit_target()?;
         assert_eq!(during, Target::InFlight);
         assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 2);
+        assert_eq!(export.available(), PER_EXPORT - 2);
         // A dup shares both the file position and the writeback error cursor.
         // Mark the second description so we can also detect a later reopen.
         {
@@ -892,7 +900,7 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
             Err(IO)
         );
         assert_eq!(export.ready(), Err(IO));
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 1);
+        assert_eq!(export.available(), PER_EXPORT - 1);
         assert_eq!(node.flush_commit(export, queued), Err(IO));
         assert_eq!(node.flush_commit(export, during), Err(IO));
         assert_eq!(commit(volume, node), Err(IO));
@@ -910,7 +918,7 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
         assert!(volume.drain().is_err());
         assert!(lock(&node.pending)?.is_empty());
         assert_eq!(export.ready(), Err(IO));
-        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
+        assert_eq!(export.available(), PER_EXPORT);
         assert_eq!(descriptors(path)?, 1);
         Ok(())
     })
@@ -940,10 +948,7 @@ fn concurrent_writers_and_committers_share_one_inode_barrier() -> Result<()> {
         })?;
         volume.drain()?;
         assert_eq!(descriptors(path)?, 1);
-        assert_eq!(
-            volume.writeback.available.load(Ordering::Relaxed),
-            PER_EXPORT
-        );
+        assert_eq!(volume.writeback.available(), PER_EXPORT);
         let data = std::fs::read(path)?;
         assert_eq!(data.len(), 8);
         assert!(data.iter().all(|v| Some(v) == data.first()));

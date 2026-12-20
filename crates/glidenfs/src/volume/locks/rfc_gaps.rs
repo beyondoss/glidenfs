@@ -815,6 +815,63 @@ fn lk_50_the_lock_owner_table_is_bounded_visibly_and_recovers_after_free_stateid
     })
 }
 
+/// Lock-owner records `volume` grants to one client, one per owner name,
+/// until LOCK is refused with DELAY.
+fn fill_owners(volume: &Volume, client: u64) -> Result<usize> {
+    let mut f = on(volume, client, b"item")?;
+    let open = open_as(&mut f, b"o", 3)?;
+    let mut granted_owners = 0_usize;
+    loop {
+        let name = u32::try_from(granted_owners)
+            .map_err(|_| BAD_STATE)?
+            .to_be_bytes();
+        match status(
+            &mut f,
+            12,
+            &new_owner((1, 0, 1), open, (0, 0, client), &name)?,
+        ) {
+            Ok(()) => granted_owners += 1,
+            Err(DELAY) => return Ok(granted_owners),
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+#[test]
+fn lk_57_exports_that_fill_the_lock_pool_leave_another_its_floor() -> Result<()> {
+    // verify/isolation-design.md T4.2 (M4): lock memory is process-wide, so one
+    // export's lock owners may not take what another export is guaranteed. Five
+    // exports share the pool; four take everything they can, and the fifth
+    // still gets the floor the budget kernel reserved for it.
+    let path = std::env::temp_dir().join(format!(
+        "glidenfs-lock-pool-{:x}",
+        u64::from_be_bytes(random()?)
+    ));
+    std::fs::create_dir(&path)?;
+    std::fs::write(path.join("item"), b"")?;
+    let work = || -> Result<()> {
+        let pools = Pools::new(5)?;
+        let volumes = (0..5)
+            .map(|i| Volume::with_shares(&path, pools.share(i)?))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut held = 0;
+        let (last, hammerers) = volumes.split_last().ok_or(BAD_STATE)?;
+        for (client, volume) in (1_u64..).zip(hammerers) {
+            held += fill_owners(volume, client)?;
+        }
+        assert!(
+            held <= PROCESS_OWNERS,
+            "the process pool bounds lock memory"
+        );
+        let floor = PROCESS_OWNERS / 5;
+        assert_eq!(fill_owners(last, 5)?, floor);
+        Ok(())
+    };
+    let result = work();
+    std::fs::remove_dir_all(path)?;
+    result
+}
+
 #[test]
 fn lk_56_a_reclaim_of_a_lock_the_server_never_granted_is_accepted() -> Result<()> {
     // §15.1.9.4: a server "is not obliged" to reject a reclaim of a lock it

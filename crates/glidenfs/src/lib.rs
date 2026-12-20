@@ -19,6 +19,7 @@ mod xdr;
 pub use server::{serve, serve_until};
 
 mod nfs;
+mod pool;
 mod session;
 
 mod volume;

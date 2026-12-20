@@ -252,6 +252,7 @@ impl std::ops::Deref for IoFile<'_> {
 /// | 5 | `handles` | then `reclaimed` |
 /// | 6 | `reclaimed` | a leaf: nothing is taken under it |
 /// | 7 | `writeback.sync`, then `pending`, then the node's `generation` | after `opens` (volume/writeback.rs) |
+/// | 8 | a pool's counts (pool.rs): `writeback` permits, `lock_share` units | a leaf, taken last under any lock above, never held across a call |
 ///
 /// A new lock goes into this table, at the rank its acquisitions force.
 pub(crate) struct Volume {
@@ -274,7 +275,50 @@ pub(crate) struct Volume {
     boot: [u8; 4],
     stateids: std::sync::atomic::AtomicU64,
     writeback: writeback::Writeback,
+    /// This export's share of the process lock-owner pool (rank 4, with `locks`).
+    lock_share: crate::pool::Share,
 }
+/// The process-wide pools every export's volume draws on
+/// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
+/// export's writeback permits or lock memory can be taken by a neighbour.
+pub(crate) struct Pools {
+    writeback: Arc<crate::pool::Pool>,
+    locks: Arc<crate::pool::Pool>,
+}
+
+/// One export's handles on [`Pools`].
+pub(crate) struct Shares {
+    writeback: crate::pool::Share,
+    locks: crate::pool::Share,
+}
+
+impl Pools {
+    pub(crate) fn new(exports: usize) -> io::Result<Self> {
+        Ok(Self {
+            writeback: crate::pool::Pool::new(writeback::SHAPE, exports)?,
+            locks: crate::pool::Pool::new(locks::SHAPE, exports)?,
+        })
+    }
+    pub(crate) fn share(&self, export: usize) -> io::Result<Shares> {
+        let unknown = || io::Error::from(io::ErrorKind::InvalidInput);
+        Ok(Shares {
+            writeback: self.writeback.share(export).ok_or_else(unknown)?,
+            locks: self.locks.share(export).ok_or_else(unknown)?,
+        })
+    }
+}
+
+impl Shares {
+    /// Pools for one export that serves nothing else, as fixtures need.
+    #[cfg(test)]
+    pub(crate) fn solo() -> Self {
+        Self {
+            writeback: crate::pool::Share::solo(writeback::SHAPE),
+            locks: crate::pool::Share::solo(locks::SHAPE),
+        }
+    }
+}
+
 pub(crate) struct LockedRoot(File);
 
 impl LockedRoot {
@@ -300,12 +344,23 @@ impl Volume {
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         Self::build(path, 1, false)
     }
+    /// A fixture export drawing on `shares` of pools its neighbours also use.
+    #[cfg(test)]
+    pub(crate) fn with_shares(path: &Path, shares: Shares) -> io::Result<Self> {
+        Self::from_root(File::open(path)?, path, 1, false, shares)
+    }
     #[cfg(test)]
     fn build(path: &Path, exports: usize, persistent: bool) -> io::Result<Self> {
         // Unit fixtures share a directory without serving it.
-        Self::from_root(File::open(path)?, path, exports, persistent)
+        Self::from_root(File::open(path)?, path, exports, persistent, Shares::solo())
     }
-    fn from_root(file: File, path: &Path, exports: usize, persistent: bool) -> io::Result<Self> {
+    fn from_root(
+        file: File,
+        path: &Path,
+        exports: usize,
+        persistent: bool,
+        shares: Shares,
+    ) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let max_file_size = attrs::max_file_size(&file)?;
         let key = Key::from(&metadata);
@@ -368,7 +423,8 @@ impl Volume {
                 None => random()?,
             },
             recovery,
-            writeback: writeback::Writeback::default(),
+            writeback: writeback::Writeback::new(shares.writeback),
+            lock_share: shares.locks,
         })
     }
     pub(crate) fn compound(&self, client: ClientId) -> Files<'_> {

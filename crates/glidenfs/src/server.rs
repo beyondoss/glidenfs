@@ -215,7 +215,9 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     if !args.len().is_multiple_of(4) {
         return Err(invalid());
     }
-    let pool = admission::Pool::new(args.len() / 4)?;
+    let exports = args.len() / 4;
+    let pool = crate::pool::Pool::new(admission::CONNECTIONS, exports)?;
+    let pools = crate::volume::Pools::new(exports)?;
     let mut replay = crate::session::Partition::new(args.len() / 4)?;
     let mut listeners = Vec::new();
     #[cfg(feature = "krb5i")]
@@ -284,8 +286,9 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             None
         } else {
             let mut sessions = replay.sessions()?;
+            let shares = pools.share(listeners.len())?;
             let mut volume =
-                crate::volume::Volume::attach(locked, &path, args.len() / 4, recovery)?;
+                crate::volume::Volume::attach(locked, &path, exports, recovery, shares)?;
             if recovery {
                 let owner = volume.configure_recovery(&path, &scope)?;
                 if !identities.insert(owner) {
@@ -412,7 +415,7 @@ fn accept(
     export: Option<&Export>,
     access: &Access,
     stop: &AtomicBool,
-    pool: &admission::Pool,
+    pool: &Arc<crate::pool::Pool>,
     index: usize,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -651,7 +654,13 @@ mod production {
     fn ephemeral_storage_is_not_constructible() -> io::Result<()> {
         let dir = root("prod-ephemeral")?;
         let locked = crate::volume::LockedRoot::open(&dir.join("v000"))?;
-        let attached = crate::volume::Volume::attach(locked, &dir.join("v000"), 1, false);
+        let attached = crate::volume::Volume::attach(
+            locked,
+            &dir.join("v000"),
+            1,
+            false,
+            crate::volume::Shares::solo(),
+        );
         assert!(attached.is_err());
         Ok(())
     }
