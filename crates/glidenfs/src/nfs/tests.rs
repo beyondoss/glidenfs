@@ -363,6 +363,8 @@ fn reserve_setattr_error_bitmap_before_earlier_removal() -> Result<()> {
 
 #[test]
 fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
+    use std::time::{Duration, Instant};
+
     let f = Fixture::new()?;
     let session = f.session(256)?;
     let path = f.root.join("file");
@@ -388,6 +390,12 @@ fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
         call.words(&[2, 0, 0, 0, 5, 0, 0, 0]);
         Ok(call)
     };
+    // RFC 8881 §18.46.3. Seed an unexpired lease in the past so each
+    // call can be checked independently without waiting for a clock tick.
+    let baseline = Instant::now() - Duration::from_secs(1);
+    let reset = || f.export.sessions.swap_renewal_for_test(session, baseline);
+    let _ = reset()?;
+
     // RFC 8881 §2.10.6.4 permits REP_TOO_BIG at SEQUENCE even if the
     // echoed tag makes that error itself exceed ca_maxresponsesize.
     for (length, bytes) in [(212, 256), (213, 260)] {
@@ -410,16 +418,24 @@ fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
         assert_eq!(reply.word()?, 53);
         assert_eq!(reply.word()?, 10066);
         reply.end()?;
+        assert_eq!(reset()?, baseline);
         assert_eq!(f.run(&remove, 0, 4)?, original);
+        assert!(reset()? > baseline);
         assert_eq!(fs::read(&path)?, b"replacement");
     }
 
-    // An empty tag on the same sequence reaches COMMIT without a handle.
-    let result = f.run(&commit(b"")?, 10020, 2)?;
-    let mut reply = Input(&result);
-    assert_eq!(reply.word()?, 5);
-    assert_eq!(reply.word()?, 10020);
-    reply.end()
+    // SEQUENCE succeeds on both the corrected request and its uncached
+    // retry. NOFILEHANDLE and RETRY_UNCACHED_REP occur at COMMIT.
+    let corrected = commit(b"")?;
+    for status in [10020, 10068] {
+        let result = f.run(&corrected, status, 2)?;
+        let mut reply = Input(&result);
+        assert_eq!(reply.word()?, 5);
+        assert_eq!(reply.word()?, status);
+        reply.end()?;
+        assert!(reset()? > baseline);
+    }
+    Ok(())
 }
 
 #[test]

@@ -9,13 +9,15 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [c5fa7ff recording](results.md#commit-recording-at-c5fa7ff)
-verified argument framing and rejected six evidence controls. Next,
-check the success payload and current filehandle in one build. Require
-the exact verifier bytes and prefix, the same current and saved handles
-through dispatch, and fresh paired decodes. Check lease renewal on the
-tagged SEQUENCE error, corrected request and retries. Keep both Linux
-comparison failures and the earlier blocked-sync timeout open.
+**Resume here.** Run the [combined profile](duvet/README.md#recording-a-build)
+including the twelve storage trials. The [c5fa7ff recording](results.md#commit-recording-at-c5fa7ff)
+verified argument framing and rejected six evidence controls. On the
+new source require three separate verdicts for arguments, the success
+payload and current filehandle. Repeat the offline audit and remove
+each new prerequisite in a private copy. Require the corresponding
+verdict to disappear. Then check the error arm and COMPOUND termination
+together. Keep both Linux comparison failures and the earlier
+blocked-sync timeout open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

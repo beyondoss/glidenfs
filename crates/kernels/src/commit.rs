@@ -19,6 +19,16 @@ pub fn after_args(input: &[u8]) -> (tail: Option<&[u8]>)
     }
 }
 
+/// COMMIT4resok contains exactly one fixed-width opaque verifier4.
+#[inline]
+pub fn append_verifier(out: &mut Vec<u8>, verifier: &[u8; 8])
+    ensures
+        final(out)@ == old(out)@ + verifier@,
+{
+    out.extend_from_slice(verifier);
+    assert(out@ =~= old(out)@ + verifier@);
+}
+
 /// What the caller saw before waiting for the serial sync lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {

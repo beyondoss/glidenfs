@@ -735,6 +735,16 @@ fn creation_caches_missing_callback_context_error() -> Result<()> {
     Ok(())
 }
 
+impl Sessions {
+    pub(crate) fn swap_renewal_for_test(&self, id: SessionId, at: Instant) -> Result<Instant> {
+        let table = lock(&self.table)?;
+        let session = table.sessions.get(&id).ok_or(BAD_SESSION)?;
+        let client = table.clients.get(&session.client).ok_or(STALE_CLIENT)?;
+        let mut last = lock(&client.last_renewal)?;
+        Ok(std::mem::replace(&mut *last, at))
+    }
+}
+
 #[test]
 fn expiry_retires_the_whole_client_only_after_the_last_reply() -> Result<()> {
     use std::time::{Duration, Instant};

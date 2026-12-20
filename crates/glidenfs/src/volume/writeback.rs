@@ -265,7 +265,7 @@ impl Files<'_> {
         //# struct COMMIT4resok {
         //#     verifier4 writeverf;
         //# };
-        out.0.extend_from_slice(&self.volume.verifier);
+        glidenfs_kernels::commit::append_verifier(&mut out.0, &self.volume.verifier);
         Ok(())
     }
 

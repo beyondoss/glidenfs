@@ -20,7 +20,7 @@ class PilotCounts(unittest.TestCase):
         self.assertIn("Error conditions with evidence · 0/19 · 19 unobserved", empty)
 
     def test_counts_rows_once_and_keeps_client_and_context_separate(self):
-        facts = {"success": "[one](a) [two](b)", "handle": "GETFH", "handle_pairs": 84,
+        facts = {"success": "[one](a) [two](b)", "handle": "GETFH",
                  "loss": "Stable WRITE refused", 10078: "No persistent session",
                  5: "IO on both attempts", 10065: "Rejected at SEQUENCE", "direct_errors": {5},
                  "neighbor": "healthy", "pnfs": "No layout", "mounted": "fsync",

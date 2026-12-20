@@ -24,9 +24,10 @@ ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
 BUDGET_PROOFS = ("reply::limit", "reply::error_size", "reply::fits")
 TAGGED_SEQUENCE = "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"
+SHORT_REPLY = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
 BUDGET_TESTS = (
     "glidenfs::properties commit::reply_budget",
-    "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness",
+    SHORT_REPLY,
     "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow",
     TAGGED_SEQUENCE,
 )
@@ -81,8 +82,15 @@ STORAGE_TESTS = (
     "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
     "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
 )
+HANDLE_TEST = "glidenfs volume::writeback::tests::successful_commit_preserves_current_and_saved_handles"
 ARGUMENT_PROOF = "commit::after_args"
 ARGUMENT_TEST = "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush"
+SUCCESS_PROOF = "commit::append_verifier"
+SUCCESS_TESTS = (
+    "glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
+    ARGUMENT_TEST,
+    SHORT_REPLY,
+)
 INPUT_TESTS = (
     "glidenfs nfs::tests::request_limits_are_inclusive_before_slot_selection",
     ARGUMENT_TEST,
@@ -192,7 +200,7 @@ def proofs(raw):
     required = {"commit::observe", "commit::select", "commit::storage_error",
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
-    required.update((ARGUMENT_PROOF, INPUT_PROOF))
+    required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF))
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -1060,14 +1068,49 @@ def mount_observation(directory, files, kernel):
             "policies. COMMIT on the wire remains unverified by this observation.")
 
 
+def commit_pair(report, data, offset):
+    """Check the exact pair after audit has validated the full quotation and range."""
+    links = (report.parent / "links.tsv").read_text().splitlines()
+    source = "nfs" if offset == 1123314 else "volume/writeback"
+    prefix = f"rfc8881.txt\t{offset}\t"
+    rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
+    return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
+        rf"AUTO\tCITATION crates/glidenfs/src/{source}\.rs:[1-9]\d*, "
+        r"TEST crates/verify/src/wire/conformance/commit\.rs:[1-9]\d*", rows[0]) is not None)
+
+
+def success_decision(report, run, data, passed):
+    """Check only the success payload after wire_observations and budget_summary."""
+    require(all(commit_pair(report, data, offset) for offset in (1123244, 1123314))
+            and SUCCESS_PROOF in data["verus"]["functions"]
+            and all(passed.get(case) == "PASS" for case in SUCCESS_TESTS)
+            and all(data["tests"].get(LIVE + name) == "PASS"
+                    for name in ("operations", "commit_access", "commit_budget")),
+            "incomplete COMMIT success evidence")
+    return (f"[Verus]({run}/proof.json) proves [append_verifier](../../crates/kernels/src/commit.rs) "
+            "preserves the prefix and appends exactly the eight supplied bytes in order. "
+            f"[Caller tests]({run}/tests.xml) check the volume verifier and exact fit. "
+            f"[Wire]({run}/commit.json) and [reply limits]({run}/budget.json) check the result arm "
+            "and following operations. Verifier lifetime and storage remain separate.")
+
+
+def handle_decision(report, run, data, passed):
+    """The complete conformance and live profiles were freshly decoded by recheck(wire)."""
+    require(commit_pair(report, data, 1124770) and passed.get(HANDLE_TEST) == "PASS"
+            and data["tests"].get(LIVE + "operations") == "PASS"
+            and handle_witnesses(data["commit"]["handles"]) == 84,
+            "incomplete COMMIT handle evidence")
+    return (f"[Rust test]({run}/tests.xml) requires a shared receiver for "
+            "[Files::commit](../../crates/glidenfs/src/volume/writeback.rs). "
+            "Rust prevents replacing the current or saved handle through that borrow. "
+            "The mutable dispatcher test checks both node identities and GETFH with and without pending writes. "
+            f"[Wire]({run}/commit.json) checked 84 originals and 84 duplicates on both peers combined. "
+            "This covers handle preservation, independent of durability.")
+
+
 def argument_decision(report, run, data, passed):
     """After commit_links, proof recheck and fresh decodes of args.json and commit.json."""
-    links = (report.parent / "links.tsv").read_text().splitlines()
-    row = [line for line in links if line.startswith("rfc8881.txt\t1123092\t")]
-    require(len(row) == 1 and re.fullmatch(
-                r"rfc8881\.txt\t1123092\tAUTO\tCITATION crates/glidenfs/src/volume/writeback\.rs:[1-9]\d*, "
-                r"TEST crates/verify/src/wire/conformance/commit\.rs:[1-9]\d*", row[0])
-            and 1123092 in data["commit_offsets"]
+    require(commit_pair(report, data, 1123092)
             and ARGUMENT_PROOF in data["verus"]["functions"]
             and passed.get(ARGUMENT_TEST) == "PASS"
             and data["tests"].get(LIVE + "commit_args") == "PASS", "incomplete COMMIT arguments evidence")
@@ -1090,7 +1133,8 @@ def tagged_sequence_observation(run, passed):
     require(passed.get(TAGGED_SEQUENCE) == "PASS", "missing tagged SEQUENCE test")
     return (f"[GlideNFS dispatcher]({run}/tests.xml) returned 256-byte and 260-byte REP_TOO_BIG "
             "replies at SEQUENCE with a 256-byte grant. The previous REMOVE replay left the replacement "
-            "file intact. Retrying the same sequence with an empty tag reached COMMIT.")
+            "file intact. Both rejections preserved the lease timestamp. Cached replay, corrected "
+            "COMMIT with NOFILEHANDLE and the uncached retry renewed the lease.")
 
 
 def commit_decisions(run, functions, passed):
@@ -1126,6 +1170,10 @@ def commit_decisions(run, functions, passed):
              (ARGUMENT_PROOF,), (ARGUMENT_TEST,),
              "The proof assumes the standard slice split contract. Whole-file sync does not need "
              "the numeric values. Range coverage and durability remain separate.")
+    decision("COMMIT success payload · §18.3.2 · 1123244, 1123314", "commit", "volume/writeback",
+             (SUCCESS_PROOF,), SUCCESS_TESTS,
+             "The contract starts with the supplied verifier and covers only the success payload. "
+             "It relies on the standard vector extension contract.")
     decision("Request boundaries · §§2.10.6.4 and 18.36.3",
              "session_replay", "session", (INPUT_PROOF,), (INPUT_TESTS[0],),
              "The proof covers the supplied lengths and operation count, including exact fits. "
@@ -1187,8 +1235,9 @@ def build_summary(root, out, report):
                               "replayed the original READ and accepted serial 6. In four new sessions "
                               "GlideNFS accepted serial 2. "
                               f"Linux {linux['verdict']} ({outcomes}). Linux COMMIT serials ({serials}).")
-    observations["handle_pairs"] = handle_witnesses(data["commit"]["handles"])
-    verified = {"args": argument_decision(report, run, data, passed)}
+    verified = {"args": argument_decision(report, run, data, passed),
+                "success": success_decision(report, run, data, passed),
+                "handle": handle_decision(report, run, data, passed)}
     pilot = commit_pilot.render(observations, verified=verified)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()

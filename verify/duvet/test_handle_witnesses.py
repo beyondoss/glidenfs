@@ -1,5 +1,8 @@
 """CURRENT_FH evidence for both peers, including controls and duplicates."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import evidence
 from commit_pilot import render
@@ -34,15 +37,41 @@ class HandleWitnesses(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         evidence.handle_witnesses({**roster, folder: {**pairs, case: bad}})
 
-    def test_only_checked_witnesses_report_a_wire_pass(self):
-        self.assertNotIn("Wire checks passed", render())
-        facts = {"handle": "observed GETFH"}
-        self.assertNotIn("Wire checks passed", render(facts))
-        facts["handle_pairs"] = evidence.handle_witnesses(witnesses())
-        text = render(facts)
-        self.assertEqual(text.count("Wire checks passed"), 1)
-        line, = [line for line in text.splitlines() if "Wire checks passed" in line]
-        self.assertIn("1124770", line)
-        self.assertIn("84 originals and 84 duplicates", line)
-        self.assertIn("COMMIT pilot · open", text)
-        self.assertNotIn("independent review", text)
+    def test_handle_verdict_requires_caller_profiles_and_source(self):
+        caller = "glidenfs volume::writeback::tests::successful_commit_preserves_current_and_saved_handles"
+        live = evidence.LIVE + "operations"
+        passed = {caller: "PASS"}
+        data = dict(commit_offsets=[1124770], tests={live: "PASS"}, commit={"handles": witnesses()})
+        with TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            links = report.parent / "links.tsv"
+            pair = ("rfc8881.txt\t1124770\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:18, "
+                    "TEST crates/verify/src/wire/conformance/commit.rs:2\n")
+            links.write_text(pair)
+
+            def decide():
+                return evidence.handle_decision(report, "run", data, passed)
+
+            self.assertEqual(evidence.handle_witnesses(witnesses()), 84)
+            facts = {"handle": "observed GETFH"}
+            self.assertNotIn("Verified for this build", render(facts))
+            verdict = decide()
+            text = render(facts, verified={"handle": verdict})
+            line, = [line for line in text.splitlines() if "Verified for this build" in line]
+            self.assertIn("1124770", line)
+            self.assertIn("84 originals and 84 duplicates", line)
+            self.assertIn("COMMIT pilot · open", text)
+            for path in ("run/tests.xml", "run/commit.json", "volume/writeback.rs", "84 originals"):
+                self.assertIn(path, verdict)
+            for results, name in ((passed, caller), (data["tests"], live)):
+                for status in ("FAILED", "IGNORED", "TIMEOUT", None):
+                    with patch.dict(results, {name: status}), self.assertRaises(ValueError):
+                        decide()
+            with patch.dict(data, commit_offsets=[]), self.assertRaises(ValueError):
+                decide()
+            with patch.dict(data["commit"], handles={}), self.assertRaises(ValueError):
+                decide()
+            for bad in ("", pair + pair, pair.replace("writeback", "wrong"), pair.replace("1124770", "1123092")):
+                links.write_text(bad)
+                with self.assertRaises(ValueError):
+                    decide()

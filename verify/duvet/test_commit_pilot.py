@@ -203,12 +203,46 @@ class Pilot(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "COMMIT arguments"):
                     decision()
 
+    def test_success_requires_payload_and_union_links_and_exact_proof(self):
+        pairs = ("rfc8881.txt\t1123244\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:264, "
+                 "TEST crates/verify/src/wire/conformance/commit.rs:25\n"
+                 "rfc8881.txt\t1123314\tAUTO\tCITATION crates/glidenfs/src/nfs.rs:234, "
+                 "TEST crates/verify/src/wire/conformance/commit.rs:121\n")
+        cases = ("glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
+                 ev.ARGUMENT_TEST, ev.SHORT_REPLY)
+        passed = dict.fromkeys(cases, "PASS")
+        data = dict(commit_offsets=[1123244, 1123314], verus={"functions": ["commit::append_verifier"]},
+                    tests={ev.LIVE + key: "PASS" for key in ("operations", "commit_access", "commit_budget")})
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            links = report.parent / "links.tsv"
+            links.write_text(pairs)
+
+            def decide():
+                return ev.success_decision(report, "run", data, passed)
+
+            verdict = decide()
+            for path in ("proof.json", "tests.xml", "budget.json", "commit.json", "commit.rs"):
+                self.assertIn(path, verdict)
+            for roster in (passed, data["tests"]):
+                for key in roster:
+                    for state in ("FAILED", "TIMEOUT", "IGNORED", None):
+                        with patch.dict(roster, {key: state}), self.assertRaises(ValueError):
+                            decide()
+            with patch.dict(data, verus={"functions": ["commit::after_args"]}), self.assertRaises(ValueError):
+                decide()
+            for bad in (*pairs.splitlines(), pairs.replace("nfs.rs", "volume/writeback.rs"), pairs + pairs):
+                links.write_text(bad)
+                with self.assertRaises(ValueError):
+                    decide()
+
     def test_commit_decisions_need_named_results(self):
-        functions = ["commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
+        functions = ["commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "finished", "executes_once", "wraps", "first_use")]
-        cases = ["glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation",
+        cases = ["glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
+                 "glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation",
                  "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",

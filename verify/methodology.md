@@ -110,6 +110,32 @@ cases distinguish the two targets by status. Two regular files could
 both return success even if the wrong inode was synced. Keep that
 storage question separate from handle preservation.
 
+The [Rust caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
+uses two distinct open files. Leave a pending write on the saved file,
+then COMMIT the current file both with and without pending writes.
+Compare node identity, GETFH and current stateid before and after each
+COMMIT. After RESTOREFH require the saved file and its own stateid.
+Only the selected file may lose its pending witness. The test also
+requires Files::commit to accept a shared reference. In the current
+representation, safe Rust prevents this method from replacing the
+handle fields or modifying the opaque ID bytes. This depends on those
+fields remaining free of interior mutability. The outer dispatcher
+has mutable access and is covered by tests, including the wire checks.
+
+### COMMIT success payload
+
+[append_verifier](../crates/kernels/src/commit.rs) receives a fixed
+eight-byte array. Verus requires the final vector to equal the old
+prefix concatenated with that array. Replace the append argument in
+a disposable copy with `&[0; 8]`. Require the equality check to fail.
+The [Rust test](../crates/kernels/tests/commit.rs) also checks distinct
+prefixes and byte patterns. The caller must supply the volume verifier
+and reserve room for the next operation. Recheck the result union,
+the following GETFH or error, and [exact fits](#commit-reply-limits)
+on the wire. This decision covers successful encoding only.
+The requirements on verifier lifetime at 1124102 and flushing at
+1126457 remain separate even though both repeat the success rule.
+
 ### COMMIT verifier scope
 
 Bind each COMMIT session to its CREATE_SESSION grant, then match the
@@ -250,6 +276,12 @@ permits REP_TOO_BIG at SEQUENCE even in the latter case. Check the echoed
 tag, result count, opcode, both statuses and end of reply. Replay the
 previous REMOVE and verify its replacement file survived. Retry the
 rejected serial with an empty tag and expect NOFILEHANDLE at COMMIT.
+Repeat that uncached request and expect RETRY_UNCACHED_REP.
+Under [§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3)
+check the actual lease timestamp after each call. Seed it one second in
+the past before each comparison. Neither SEQUENCE rejection may renew
+it. The cached replay, corrected request and uncached retry must each
+renew it, including when COMMIT returns an error.
 This drives the Rust dispatcher with a simulated RPC envelope. The TCP
 comparison below checks transport behavior separately.
 

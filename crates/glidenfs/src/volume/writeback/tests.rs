@@ -45,6 +45,74 @@ fn commit(volume: &Volume, node: &Arc<Node>) -> Result<()> {
 }
 
 #[test]
+fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
+    fn call(files: &mut Files<'_>, op: u32, args: &[u8]) -> Result<Vec<u8>> {
+        let mut input = Input(args);
+        let mut out = Output::default();
+        files.operation(op, &mut input, &mut out, Budget::UNLIMITED)?;
+        input.end()?;
+        Ok(out.0)
+    }
+
+    fn select_open(files: &mut Files<'_>, node: &Node) -> Result<StateId> {
+        let mut put = Output::default();
+        put.opaque(&node.id)?;
+        assert!(call(files, 22, &put.0)?.is_empty());
+        let mut args = Output::default();
+        args.words(&[0, 3, 0, 0, 0]);
+        args.opaque(&node.id)?;
+        args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
+        let mut out = Output::default();
+        files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+        StateId::decode(&mut Input(&out.0))
+    }
+
+    fn check(files: &mut Files<'_>, node: &Arc<Node>, state: StateId) -> Result<()> {
+        assert!(Arc::ptr_eq(&files.node()?, node));
+        assert_eq!(files.state, Some(state));
+        let mut expected = Output::default();
+        expected.opaque(&node.id)?;
+        assert_eq!(call(files, 10, &[])?, expected.0);
+        Ok(())
+    }
+
+    // COMMIT can flush the inode without mutable access to the compound's handles.
+    type SharedCommit<'v> = fn(&Files<'v>, &mut Input<'_>, &mut Output, Budget) -> Result<()>;
+    let _: SharedCommit<'_> = Files::commit;
+
+    for dirty in [false, true] {
+        fixture(|volume, current, path| {
+            std::fs::write(path.with_file_name("other"), b"other")?;
+            let saved = volume.open_child(&volume.root, b"other")?;
+            assert_ne!(current.id, saved.id);
+            assert_eq!(write(volume, &saved, 0, b"saved")?, 0);
+            if dirty {
+                assert_eq!(write(volume, current, 0, b"current")?, 0);
+            }
+            let mut files = volume.compound(ClientId(2));
+            let first = select_open(&mut files, &saved)?;
+            assert!(call(&mut files, 32, &[])?.is_empty()); // SAVEFH
+            let second = select_open(&mut files, current)?;
+            assert_ne!(first, second);
+            check(&mut files, current, second)?;
+            assert_eq!(!lock(&current.pending)?.is_empty(), dirty);
+            assert_eq!(call(&mut files, 5, &[0; 12])?, volume.verifier);
+            check(&mut files, current, second)?;
+            assert!(lock(&current.pending)?.is_empty());
+            assert!(!lock(&saved.pending)?.is_empty());
+
+            assert!(call(&mut files, 31, &[])?.is_empty()); // RESTOREFH
+            check(&mut files, &saved, first)?;
+            assert_eq!(call(&mut files, 5, &[0; 12])?, volume.verifier);
+            check(&mut files, &saved, first)?;
+            assert!(lock(&saved.pending)?.is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn short_commit_reply_keeps_the_pending_witness() -> Result<()> {
     fixture(|volume, node, _| {
         let mut files = volume.compound(ClientId(2));

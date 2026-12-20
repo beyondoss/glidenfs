@@ -557,8 +557,6 @@ def render(facts=None, *, verified=None):
         offsets = ", ".join(map(source, sources))
         if key in verified:
             remaining = "**Verified for this build** · " + verified[key]
-        elif key == "handle" and key in witnessed and facts.get("handle_pairs") == 84:
-            remaining = "Wire checks passed · 84 originals and 84 duplicates across both peers and profiles."
         lines.append(f"| {offsets} | {behavior} | {observed(key)} | {remaining} |")
     if "saved_lifetime" in facts:
         lines += ["", "**Saved handle after last-link removal** · " + facts["saved_lifetime"]]

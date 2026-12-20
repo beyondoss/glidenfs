@@ -74,7 +74,11 @@ The separate verified count requires a decision for each behavior.
 The first decision covers COMMIT argument framing at byte 1123092.
 It requires the audited Duvet locations, named production proof,
 passing caller test, paired live test and fresh independent reads of
-the argument and conformance captures on one build. An incomplete
+the argument and conformance captures on one build. The success
+payload requires both §18.3.2 locations, the production append proof,
+prefix and reply budget tests, and the operations, access and budget
+profiles. The [handle check](#current-filehandle-preservation) uses
+the Rust type system and caller and wire tests. An incomplete
 record cannot verify a row. Other behaviors stay open until their own
 decision checks exist and pass. Linux discrepancies remain visible.
 
@@ -143,12 +147,12 @@ after COMMIT (37, 601) and requires rejection. Directory errors supply
 no success observations. The separate access matrix does not contribute
 to these counts.
 
-The worklist reports a wire pass after checking the recorded build,
-decoding all four captures again, and matching 84 originals and 84
-duplicates with their controls. Missing or changed witnesses prevent
-attachment. The result covers the observed current and saved handles.
-It does not establish durability, sync target selection, or a theorem
-about every dispatch path.
+The worklist requires both the [dispatch test](../../crates/glidenfs/src/volume/writeback/tests.rs)
+and the 84 original and 84 duplicate GETFH observations after a fresh
+decode. Missing or changed witnesses prevent attachment. The test
+also requires a shared receiver for the production method. See the
+[proof boundary](../methodology.md#commit-with-a-saved-filehandle).
+Filehandle preservation cannot establish durability.
 
 ## Recording a build
 

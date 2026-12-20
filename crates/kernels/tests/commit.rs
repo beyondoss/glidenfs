@@ -54,3 +54,14 @@ fn only_an_observed_flush_may_cover_an_outstanding_commit() {
         }
     }
 }
+
+#[test]
+fn success_preserves_the_prefix_and_appends_one_opaque_verifier() {
+    for verifier in [[0; 8], [0xff; 8], [0x80, 1, 0, 2, 0xfe, 3, 4, 5]] {
+        for prefix in [b"".as_slice(), b"previous result", &[0; 128]] {
+            let mut out = prefix.to_vec();
+            glidenfs_kernels::commit::append_verifier(&mut out, &verifier);
+            assert_eq!(out, [prefix, &verifier].concat());
+        }
+    }
+}

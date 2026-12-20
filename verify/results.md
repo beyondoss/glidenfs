@@ -6,6 +6,19 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT success payload and filehandle controls
+
+The [success payload](methodology.md#commit-success-payload) module
+passed standalone Verus with seven verified and zero errors. Substituting
+eight zeros failed its equality assertion. Restoring the previous append
+line alone restored the previous Duvet link fingerprint. No RFC locations
+changed. A clean Cargo target passed four kernel tests and 166 library
+tests, including [handle preservation](methodology.md#commit-with-a-saved-filehandle)
+and [lease renewal](methodology.md#a-sequence-error-larger-than-the-grant).
+Five library tests were ignored. Formatting, Clippy and 139 Python tests
+passed. The offline audit correctly detached the previous recording
+when the source changed. These focused checks supply no new live verdict.
+
 ## COMMIT recording at c5fa7ff
 
 **Pilot open.** The [combined profile](#commit-recording-at-5a299eb)
