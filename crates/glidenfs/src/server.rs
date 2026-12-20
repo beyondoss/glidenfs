@@ -183,85 +183,143 @@ pub fn serve(args: &[OsString]) -> io::Result<()> {
 /// Run local listeners until cancellation. Each admitted RPC gets a reply
 /// attempt. A slow write or filesystem call can delay termination.
 pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
-    let (recovery, args) = match args {
-        [flag, rest @ ..] if flag == "--recovery" => (true, rest),
-        _ => (false, args),
-    };
-    #[cfg(feature = "krb5i")]
-    let (service, args) = match args {
-        [flag, service, rest @ ..] if flag == "--krb5i" => {
-            (Some(service.to_str().ok_or_else(invalid)?), rest)
-        }
-        _ => (None, args),
-    };
-    #[cfg(not(feature = "krb5i"))]
-    let service: Option<&str> = None;
-    let (attestation, args) = match args {
-        [flag, rest @ ..] if service.is_none() && flag == "--attested" => (true, rest),
-        _ => (false, args),
-    };
-    // Optional: which Kerberos services every export accepts. Default
-    // krb5i and krb5p (RFC 2203 §5; krb5 answers WRONGSEC).
-    #[cfg(feature = "krb5i")]
-    let (services, args) = match args {
-        [flag, list, rest @ ..] if service.is_some() && flag == "--krb5-services" => {
-            (parse_services(list.to_str().ok_or_else(invalid)?)?, rest)
-        }
-        _ => (glidenfs_kernels::admission::Services::standard(), args),
-    };
-    #[cfg(feature = "krb5i")]
-    let (controlled, args) = match args {
-        [control, rest @ ..] if service.is_some() && control == "--control-stdin" => (true, rest),
-        _ => (false, args),
-    };
+    let (flags, args) = Flags::parse(args)?;
     if !args.len().is_multiple_of(4) {
         return Err(invalid());
     }
     let exports = args.len() / 4;
     let pool = crate::pool::Pool::new(admission::CONNECTIONS, exports)?;
-    let pools = crate::volume::Pools::new(exports)?;
-    let mut replay = crate::session::Partition::new(args.len() / 4)?;
-    let mut listeners = Vec::new();
-    #[cfg(feature = "krb5i")]
-    let mut grants = Vec::new();
-    let mut roots = Vec::new();
-    let mut retired = Vec::new();
-    let mut identities = std::collections::HashSet::new();
+    let mut setup = Setup {
+        flags: &flags,
+        exports,
+        #[cfg(feature = "fixture")]
+        single: args.len() == 4,
+        pools: crate::volume::Pools::new(exports)?,
+        replay: crate::session::Partition::new(exports)?,
+        listeners: Vec::new(),
+        #[cfg(feature = "krb5i")]
+        grants: Vec::new(),
+        roots: Vec::new(),
+        retired: Vec::new(),
+        identities: std::collections::HashSet::new(),
+    };
     for group in args.chunks(4) {
         let [addr, port, root, peer] = group else {
             return Err(invalid());
         };
+        setup.add(addr, port, root, peer)?;
+    }
+    // Retired volumes keep their export lock until every listener has ended.
+    let Setup {
+        listeners,
+        #[cfg(feature = "krb5i")]
+        grants,
+        retired,
+        ..
+    } = setup;
+    let result = run_listeners(
+        listeners,
+        #[cfg(feature = "krb5i")]
+        &grants,
+        #[cfg(feature = "krb5i")]
+        flags.controlled,
+        stop,
+        &pool,
+    );
+    drop(retired);
+    result
+}
+
+/// The leading flags of the command line, in their fixed order.
+struct Flags<'a> {
+    recovery: bool,
+    service: Option<&'a str>,
+    attestation: bool,
+    #[cfg(feature = "krb5i")]
+    services: glidenfs_kernels::admission::Services,
+    #[cfg(feature = "krb5i")]
+    controlled: bool,
+}
+
+impl<'a> Flags<'a> {
+    /// The flags and the remaining `ADDRESS PORT VOLUME_ROOT GRANT` groups.
+    fn parse(args: &'a [OsString]) -> io::Result<(Self, &'a [OsString])> {
+        let (recovery, args) = match args {
+            [flag, rest @ ..] if flag == "--recovery" => (true, rest),
+            _ => (false, args),
+        };
+        #[cfg(feature = "krb5i")]
+        let (service, args) = match args {
+            [flag, service, rest @ ..] if flag == "--krb5i" => {
+                (Some(service.to_str().ok_or_else(invalid)?), rest)
+            }
+            _ => (None, args),
+        };
+        #[cfg(not(feature = "krb5i"))]
+        let service: Option<&str> = None;
+        let (attestation, args) = match args {
+            [flag, rest @ ..] if service.is_none() && flag == "--attested" => (true, rest),
+            _ => (false, args),
+        };
+        // Optional: which Kerberos services every export accepts. Default
+        // krb5i and krb5p (RFC 2203 §5; krb5 answers WRONGSEC).
+        #[cfg(feature = "krb5i")]
+        let (services, args) = match args {
+            [flag, list, rest @ ..] if service.is_some() && flag == "--krb5-services" => {
+                (parse_services(list.to_str().ok_or_else(invalid)?)?, rest)
+            }
+            _ => (glidenfs_kernels::admission::Services::standard(), args),
+        };
+        #[cfg(feature = "krb5i")]
+        let (controlled, args) = match args {
+            [control, rest @ ..] if service.is_some() && control == "--control-stdin" => {
+                (true, rest)
+            }
+            _ => (false, args),
+        };
+        let flags = Self {
+            recovery,
+            service,
+            attestation,
+            #[cfg(feature = "krb5i")]
+            services,
+            #[cfg(feature = "krb5i")]
+            controlled,
+        };
+        Ok((flags, args))
+    }
+}
+
+/// The listeners built so far, and the cross-export state each new group is
+/// checked against.
+struct Setup<'a> {
+    flags: &'a Flags<'a>,
+    exports: usize,
+    /// The command line names exactly one export.
+    #[cfg(feature = "fixture")]
+    single: bool,
+    pools: crate::volume::Pools,
+    replay: crate::session::Partition,
+    listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
+    #[cfg(feature = "krb5i")]
+    grants: Vec<control::Target>,
+    roots: Vec<std::path::PathBuf>,
+    retired: Vec<crate::volume::LockedRoot>,
+    identities: std::collections::HashSet<[u8; 18]>,
+}
+
+impl Setup<'_> {
+    /// Validate one group and bind its listener.
+    fn add(
+        &mut self,
+        addr: &OsString,
+        port: &OsString,
+        root: &OsString,
+        peer: &OsString,
+    ) -> io::Result<()> {
         let address = addr.to_str().ok_or_else(invalid)?;
         let grant = peer.to_str().ok_or_else(invalid)?;
-        let (bind, access, scope) = match service {
-            Some(name) => (
-                tenant_path(address)?,
-                Access::Principals,
-                [b"krb5i\0", name.as_bytes(), b"\0", grant.as_bytes()].concat(),
-            ),
-            None if attestation => {
-                let bind = tenant_path(address)?;
-                let access = Access::Attested(attested(bind, grant)?);
-                (bind, access, [b"attested\0", grant.as_bytes()].concat())
-            }
-            #[cfg(feature = "fixture")]
-            None => {
-                // Only the disposable, restricted QEMU fixture binds the guest interface.
-                let guest = args.len() == 4 && Path::new("/run/glidenfs-fixture").is_file();
-                let local = if guest {
-                    Ipv4Addr::new(10, 0, 2, 15)
-                } else {
-                    Ipv4Addr::LOCALHOST
-                };
-                if tenant_path(address)? != local {
-                    return Err(invalid());
-                }
-                let peers = Peers::fixture(guest, recovery, grant)?;
-                (local, Access::Fixture(peers), b"trusted fixture".to_vec())
-            }
-            #[cfg(not(feature = "fixture"))]
-            None => return Err(invalid()),
-        };
+        let (bind, access, scope) = self.access(address, grant)?;
         if !Path::new(root).join("v000").is_dir() {
             return Err(invalid());
         }
@@ -270,64 +328,123 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             .and_then(|p| p.parse().ok())
             .filter(|&p| p >= 1024)
             .ok_or_else(invalid)?;
-        let path = Path::new(root).join("v000").canonicalize()?;
-        if roots
-            .iter()
-            .any(|other: &std::path::PathBuf| path.starts_with(other) || other.starts_with(&path))
-        {
-            return Err(invalid());
-        }
-        roots.push(path);
+        self.claim_root(root)?;
         let path = Path::new(root).join("v000");
         let locked = crate::volume::LockedRoot::open(&path)?;
         let state = revocation::Directory::open(Path::new(root))?;
         // Check under the export lock, including unsigned restarts. Retired
         // volumes never consume catalog space, keys, GSS contexts or sessions.
         let export = if state.revoked()? {
-            retired.push(locked);
+            self.retired.push(locked);
             None
         } else {
-            let mut sessions = replay.sessions()?;
-            let shares = pools.share(listeners.len())?;
-            let mut volume =
-                crate::volume::Volume::attach(locked, &path, exports, recovery, shares)?;
-            if recovery {
-                let owner = volume.configure_recovery(&path, &scope)?;
-                if !identities.insert(owner) {
-                    return Err(io::Error::other("duplicate export identity"));
-                }
-                sessions.set_owner(owner);
-            }
-            #[cfg(feature = "krb5i")]
-            let sessions = match service {
-                None => sessions,
-                Some(name) => {
-                    let mut sessions = sessions;
-                    sessions.integrity =
-                        Some(rpc::krb5i::Acceptor::new(name, grant)?.accept(services)?);
-                    sessions
-                }
-            };
-            Some(Arc::new(Export { sessions, volume }))
+            Some(self.attach(locked, &path, &scope, grant)?)
         };
         #[cfg(feature = "krb5i")]
-        if controlled {
+        if self.flags.controlled {
             // A controller gets the same durable cutoff regardless of
             // whether the server also supports reclaiming open files.
             state.require_local_volume()?;
-            grants.push(control::Target {
+            self.grants.push(control::Target {
                 port,
                 export: export.clone(),
                 directory: state,
             });
         }
-        listeners.push((TcpListener::bind((bind, port))?, export, access));
+        self.listeners
+            .push((TcpListener::bind((bind, port))?, export, access));
+        Ok(())
     }
+
+    /// The bind address, admission mode and recovery scope of one group.
+    fn access(&self, address: &str, grant: &str) -> io::Result<(Ipv4Addr, Access, Vec<u8>)> {
+        Ok(match self.flags.service {
+            Some(name) => (
+                tenant_path(address)?,
+                Access::Principals,
+                [b"krb5i\0", name.as_bytes(), b"\0", grant.as_bytes()].concat(),
+            ),
+            None if self.flags.attestation => {
+                let bind = tenant_path(address)?;
+                let access = Access::Attested(attested(bind, grant)?);
+                (bind, access, [b"attested\0", grant.as_bytes()].concat())
+            }
+            #[cfg(feature = "fixture")]
+            None => {
+                // Only the disposable, restricted QEMU fixture binds the guest interface.
+                let guest = self.single && Path::new("/run/glidenfs-fixture").is_file();
+                let local = if guest {
+                    Ipv4Addr::new(10, 0, 2, 15)
+                } else {
+                    Ipv4Addr::LOCALHOST
+                };
+                if tenant_path(address)? != local {
+                    return Err(invalid());
+                }
+                let peers = Peers::fixture(guest, self.flags.recovery, grant)?;
+                (local, Access::Fixture(peers), b"trusted fixture".to_vec())
+            }
+            #[cfg(not(feature = "fixture"))]
+            None => return Err(invalid()),
+        })
+    }
+
+    /// Refuse a root that nests with, or equals, one already served.
+    fn claim_root(&mut self, root: &OsString) -> io::Result<()> {
+        let path = Path::new(root).join("v000").canonicalize()?;
+        if self
+            .roots
+            .iter()
+            .any(|other| path.starts_with(other) || other.starts_with(&path))
+        {
+            return Err(invalid());
+        }
+        self.roots.push(path);
+        Ok(())
+    }
+
+    /// Attach the volume and its sessions for the next listener.
+    fn attach(
+        &mut self,
+        locked: crate::volume::LockedRoot,
+        path: &Path,
+        scope: &[u8],
+        grant: &str,
+    ) -> io::Result<Arc<Export>> {
+        let mut sessions = self.replay.sessions()?;
+        let shares = self.pools.share(self.listeners.len())?;
+        let mut volume =
+            crate::volume::Volume::attach(locked, path, self.exports, self.flags.recovery, shares)?;
+        if self.flags.recovery {
+            let owner = volume.configure_recovery(path, scope)?;
+            if !self.identities.insert(owner) {
+                return Err(io::Error::other("duplicate export identity"));
+            }
+            sessions.set_owner(owner);
+        }
+        #[cfg(feature = "krb5i")]
+        if let Some(name) = self.flags.service {
+            sessions.integrity =
+                Some(rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)?);
+        }
+        #[cfg(not(feature = "krb5i"))]
+        let _ = grant;
+        Ok(Arc::new(Export { sessions, volume }))
+    }
+}
+
+/// Run every listener on its own thread until `stop`, then drain each export.
+fn run_listeners(
+    listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
+    #[cfg(feature = "krb5i")] grants: &[control::Target],
+    #[cfg(feature = "krb5i")] controlled: bool,
+    stop: &AtomicBool,
+    pool: &Arc<crate::pool::Pool>,
+) -> io::Result<()> {
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
         let _stop = StopOnExit(stop);
         let mut workers = Vec::new();
-        let pool = &pool;
         for (index, (listener, export, access)) in listeners.into_iter().enumerate() {
             if let Some(export) = &export {
                 export.volume.start_grace();
@@ -347,14 +464,25 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         }
         #[cfg(feature = "krb5i")]
         if controlled {
-            control::run(&grants, stop)?;
+            control::run(grants, stop)?;
         }
         for worker in workers {
-            worker
-                .join()
-                .map_err(|_| io::Error::other("listener stopped"))??;
+            joined("listener", worker.join())??;
         }
         Ok(())
+    })
+}
+
+/// A worker thread's result, or its panic reported and mapped to an error.
+pub(crate) fn joined<T>(what: &str, result: thread::Result<T>) -> io::Result<T> {
+    result.map_err(|panic| {
+        let detail = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic");
+        report(format_args!("{what} thread panicked: {detail}"));
+        io::Error::other(format!("{what} stopped"))
     })
 }
 
@@ -412,6 +540,118 @@ fn resource_pressure(error: &io::Error) -> bool {
 
 const RETRY: Duration = Duration::from_millis(100);
 
+/// The admission state of one listener. The checks run in a fixed order;
+/// each refusal closes the connection without a reply.
+struct Gate<'a> {
+    access: &'a Access,
+    unauthenticated: &'a admission::PreAuth,
+    sources: &'a admission::Sources,
+    pool: &'a Arc<crate::pool::Pool>,
+    index: usize,
+}
+
+/// What an admitted connection holds until its handler ends.
+struct Admission {
+    principal: Option<Arc<Principal>>,
+    preauth: Option<PreAuthSlot>,
+    source: admission::Slot<IpAddr>,
+    permit: crate::pool::Permit,
+}
+
+impl Gate<'_> {
+    fn admit(
+        &self,
+        stream: &TcpStream,
+        peer: SocketAddr,
+        readers: &mut Readers<'_>,
+    ) -> Option<Admission> {
+        let principal = match self.access.admit(stream, peer) {
+            Admitted::Refused => return None,
+            Admitted::Pending => None,
+            Admitted::As(who) => Some(who),
+        };
+        if readers.sockets.len() == admission::PER_EXPORT {
+            readers.sockets.retain(|s| s.strong_count() != 0);
+            if readers.sockets.len() == admission::PER_EXPORT {
+                return None;
+            }
+        }
+        // A Kerberos listener cannot know a peer before its first signed
+        // RPC. Such connections draw on a small pool of their own, and
+        // one address holds only a part of it, taken first.
+        let preauth = if matches!(self.access, Access::Principals) {
+            Some(self.unauthenticated.acquire(peer.ip())?)
+        } else {
+            None
+        };
+        // One address cannot take the whole listener (Linux nconnect
+        // stays legal), whether it is a Kerberos client or an attested
+        // peer: a grant names up to 64 of them.
+        let source = self.sources.acquire(&peer.ip())?;
+        let permit = self.pool.acquire(self.index)?;
+        Some(Admission {
+            principal,
+            preauth,
+            source,
+            permit,
+        })
+    }
+}
+
+/// Once a second, drop expired leases.
+fn expire_leases(export: Option<&Export>, last: &mut std::time::Instant) {
+    if last.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    *last = std::time::Instant::now();
+    if let Some(export) = export
+        && let Err(e) = export.sessions.expire(&export.volume, *last)
+    {
+        report(format_args!("lease cleanup failed with status {}", e.0));
+    }
+}
+
+/// Wait up to a second for one connection. `None` means nothing to serve yet:
+/// a timeout, a signal, a transient error or resource pressure (retried
+/// after [`RETRY`]).
+fn next_connection(
+    listener: &TcpListener,
+    fds: &mut [rustix::event::PollFd<'_>],
+) -> io::Result<Option<(TcpStream, SocketAddr)>> {
+    use rustix::event::{Timespec, poll};
+    let timeout = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    match poll(fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(None),
+        Err(e) if resource_pressure(&e.into()) => {
+            thread::sleep(RETRY);
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    match listener.accept() {
+        Ok(pair) => Ok(Some(pair)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) if resource_pressure(&e) => {
+            thread::sleep(RETRY);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn accept(
     listener: TcpListener,
     export: Option<&Export>,
@@ -420,59 +660,28 @@ fn accept(
     pool: &Arc<crate::pool::Pool>,
     index: usize,
 ) -> io::Result<()> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use std::time::Instant;
+    use rustix::event::{PollFd, PollFlags};
     listener.set_nonblocking(true)?;
     let unauthenticated = admission::PreAuth::default();
-    let unauthenticated = &unauthenticated;
     let sources = admission::Sources::new(glidenfs_kernels::admission::may_connect);
-    let sources = &sources;
+    let gate = Gate {
+        access,
+        unauthenticated: &unauthenticated,
+        sources: &sources,
+        pool,
+        index,
+    };
     thread::scope(|scope| {
         let mut readers = Readers {
             sockets: Vec::new(),
             stop,
         };
         let mut fds = [PollFd::new(&listener, PollFlags::IN)];
-        let timeout = Timespec {
-            tv_sec: 1,
-            tv_nsec: 0,
-        };
-        let mut last = Instant::now();
+        let mut last = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
-            if last.elapsed() >= Duration::from_secs(1) {
-                last = Instant::now();
-                if let Some(export) = export
-                    && let Err(e) = export.sessions.expire(&export.volume, last)
-                {
-                    report(format_args!("lease cleanup failed with status {}", e.0));
-                }
-            }
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-                Err(e) if resource_pressure(&e.into()) => {
-                    thread::sleep(RETRY);
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-                Ok(_) => {}
-            }
-            let (stream, peer) = match listener.accept() {
-                Ok(pair) => pair,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) if resource_pressure(&e) => {
-                    thread::sleep(RETRY);
-                    continue;
-                }
-                Err(e) => return Err(e),
+            expire_leases(export, &mut last);
+            let Some((stream, peer)) = next_connection(&listener, &mut fds)? else {
+                continue;
             };
             if stop.load(Ordering::Acquire) {
                 break;
@@ -480,42 +689,18 @@ fn accept(
             let Some(export) = export else {
                 continue;
             };
-            let principal = match access.admit(&stream, peer) {
-                Admitted::Refused => continue,
-                Admitted::Pending => None,
-                Admitted::As(who) => Some(who),
-            };
-            if readers.sockets.len() == admission::PER_EXPORT {
-                readers.sockets.retain(|s| s.strong_count() != 0);
-                if readers.sockets.len() == admission::PER_EXPORT {
-                    continue;
-                }
-            }
-            // A Kerberos listener cannot know a peer before its first signed
-            // RPC. Such connections draw on a small pool of their own, and
-            // one address holds only a part of it, taken first.
-            let preauth = if matches!(access, Access::Principals) {
-                let Some(slot) = unauthenticated.acquire(peer.ip()) else {
-                    continue;
-                };
-                Some(slot)
-            } else {
-                None
-            };
-            // One address cannot take the whole listener (Linux nconnect
-            // stays legal), whether it is a Kerberos client or an attested
-            // peer: a grant names up to 64 of them.
-            let Some(source) = sources.acquire(&peer.ip()) else {
-                continue;
-            };
-            let Some(permit) = pool.acquire(index) else {
+            let Some(admitted) = gate.admit(&stream, peer, &mut readers) else {
                 continue;
             };
             let stream = Arc::new(stream);
             readers.sockets.push(Arc::downgrade(&stream));
             let result = thread::Builder::new().spawn_scoped(scope, move || {
-                let _permit = permit;
-                let _source = source;
+                let Admission {
+                    principal,
+                    preauth,
+                    permit: _permit,
+                    source: _source,
+                } = admitted;
                 let _panic = StopOnPanic(stop);
                 if let Err(e) = handle(&stream, export, stop, preauth, principal)
                     && e.kind() != io::ErrorKind::UnexpectedEof

@@ -53,9 +53,7 @@ impl Persistence<'_> {
     fn finish(self) -> io::Result<()> {
         match self {
             Self::Failed(error) => Err(error),
-            Self::Writing(worker) => worker
-                .join()
-                .map_err(|_| io::Error::other("revocation worker stopped"))?,
+            Self::Writing(worker) => joined("revocation worker", worker.join())?,
         }
     }
 }
@@ -75,6 +73,76 @@ pub(super) fn run(exports: &[Target], stop: &AtomicBool) -> io::Result<()> {
     })
 }
 
+/// The longest `REVOKE <port>` line: seven bytes of verb, five of port.
+const COMMAND_MAX: usize = 12;
+
+/// Revocations in flight and finished, for one controller.
+struct Revocations<'scope, 'env> {
+    scope: &'scope thread::Scope<'scope, 'env>,
+    exports: &'scope [Target],
+    pending: Vec<(
+        u16,
+        Option<&'scope rpc::krb5i::Acceptor>,
+        Persistence<'scope>,
+    )>,
+    completed: std::collections::HashMap<u16, bool>,
+}
+
+impl<'scope> Revocations<'scope, '_> {
+    /// Acknowledge every revocation whose cutoff and write have finished.
+    fn settle(&mut self) -> io::Result<()> {
+        for (port, acceptor, job) in self.pending.extract_if(.., |(_, a, job)| {
+            a.is_none_or(|a| a.grant.drained()) && job.ready()
+        }) {
+            let result = job.finish().and(acceptor.map_or(Ok(()), |a| a.clear()));
+            if let Err(error) = &result {
+                report(format_args!("revoking port {port}: {error}"));
+            }
+            self.completed.insert(port, result.is_ok());
+            reply(port, result.is_ok())?;
+        }
+        Ok(())
+    }
+
+    /// One `REVOKE <port>` line: cut admission off at once, persist in the
+    /// background. A repeated line re-acknowledges or is ignored.
+    fn command(&mut self, line: &[u8]) -> io::Result<()> {
+        let port = line
+            .strip_prefix(b"REVOKE ")
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(invalid)?;
+        if let Some(&success) = self.completed.get(&port) {
+            return reply(port, success);
+        }
+        if self.pending.iter().any(|(p, _, _)| *p == port) {
+            return Ok(());
+        }
+        let exports = self.exports;
+        let target = exports
+            .iter()
+            .find(|target| target.port == port)
+            .ok_or_else(invalid)?;
+        let acceptor = target
+            .export
+            .as_ref()
+            .map(|export| export.sessions.integrity.as_ref().ok_or_else(invalid))
+            .transpose()?;
+        if let Some(a) = acceptor {
+            a.grant.revoke();
+        }
+        // One write per export at most. A slow sync must not hold up
+        // admission cutoff or acknowledgement on another volume.
+        let job =
+            match thread::Builder::new().spawn_scoped(self.scope, || target.directory.persist()) {
+                Ok(worker) => Persistence::Writing(worker),
+                Err(error) => Persistence::Failed(error),
+            };
+        self.pending.push((port, acceptor, job));
+        Ok(())
+    }
+}
+
 fn pump<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     exports: &'scope [Target],
@@ -83,23 +151,18 @@ fn pump<'scope>(
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let stdin = io::stdin();
     let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-    let mut pending: Vec<(u16, Option<&rpc::krb5i::Acceptor>, Persistence<'_>)> = Vec::new();
-    let mut completed = std::collections::HashMap::new();
-    let mut line = Vec::with_capacity(12);
+    let mut revocations = Revocations {
+        scope,
+        exports,
+        pending: Vec::new(),
+        completed: std::collections::HashMap::new(),
+    };
+    let mut line = Vec::with_capacity(COMMAND_MAX);
     while !stop.load(Ordering::Acquire) {
-        for (port, acceptor, job) in pending.extract_if(.., |(_, a, job)| {
-            a.is_none_or(|a| a.grant.drained()) && job.ready()
-        }) {
-            let result = job.finish().and(acceptor.map_or(Ok(()), |a| a.clear()));
-            if let Err(error) = &result {
-                report(format_args!("revoking port {port}: {error}"));
-            }
-            completed.insert(port, result.is_ok());
-            reply(port, result.is_ok())?;
-        }
+        revocations.settle()?;
         let timeout = Timespec {
             tv_sec: 0,
-            tv_nsec: if pending.is_empty() {
+            tv_nsec: if revocations.pending.is_empty() {
                 100_000_000
             } else {
                 1_000_000
@@ -118,45 +181,14 @@ fn pump<'scope>(
         }
         for &byte in buf.get(..count).ok_or_else(invalid)? {
             if byte != b'\n' {
-                if line.len() >= 12 {
+                if line.len() >= COMMAND_MAX {
                     return Err(invalid());
                 }
                 line.push(byte);
                 continue;
             }
-            let port = line
-                .strip_prefix(b"REVOKE ")
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .and_then(|s| s.parse::<u16>().ok())
-                .ok_or_else(invalid)?;
+            revocations.command(&line)?;
             line.clear();
-            if let Some(&success) = completed.get(&port) {
-                reply(port, success)?;
-                continue;
-            }
-            if pending.iter().any(|(p, _, _)| *p == port) {
-                continue;
-            }
-            let target = exports
-                .iter()
-                .find(|target| target.port == port)
-                .ok_or_else(invalid)?;
-            let acceptor = target
-                .export
-                .as_ref()
-                .map(|export| export.sessions.integrity.as_ref().ok_or_else(invalid))
-                .transpose()?;
-            if let Some(a) = acceptor {
-                a.grant.revoke();
-            }
-            // One write per export at most. A slow sync must not hold up
-            // admission cutoff or acknowledgement on another volume.
-            let job =
-                match thread::Builder::new().spawn_scoped(scope, || target.directory.persist()) {
-                    Ok(worker) => Persistence::Writing(worker),
-                    Err(error) => Persistence::Failed(error),
-                };
-            pending.push((port, acceptor, job));
         }
     }
     Ok(())
