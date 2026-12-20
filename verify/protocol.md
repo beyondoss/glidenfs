@@ -15,8 +15,10 @@ cuts. The [TCP tag comparison](results.md#tagged-commit-over-tcp)
 covers the oversized SEQUENCE error after the dispatcher test. Its
 [fresh-session controls](results.md#commit-serial-after-a-size-error)
 show that Linux rejects the correction even without an intervening replay.
-Retain the failed Linux result. Next, verify and surface the empty COMMIT
-after simulated loss before any resend. Keep real storage loss separate.
+Retain the failed Linux result. The [empty COMMIT](results.md#empty-commit-before-retransmission)
+now checks the pre-resend READ after simulated loss. Next, interrupt
+recovery of a committed range a second time with the original cache
+intact. Verify the recovered bytes and metadata on both peers.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each

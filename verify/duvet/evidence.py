@@ -927,8 +927,10 @@ def restart_summary(root, run, data):
     files = data["files"]
     require(result == data.get("restart") and result["server"] == files["server"]
             and result["bindings"] == data["commit"]["bindings"]
-            and result["exchanges"] == 22 and len(set(result["verifiers"])) == 3
-            and len(result["controls"]) == 12 and "verifier reuse" in result["controls"]
+            and result["exchanges"] == 23 and len(set(result["verifiers"])) == 3
+            and len(result["controls"]) == 18
+            and {"verifier reuse", "lost WRITE verifier", "empty COMMIT verifier", "pre-resend READ",
+                 "operation results"} <= set(result["controls"])
             and result["captures"] == {name: files[name] for name in
                                        ("restart.wire", "restart-observations.json", "restart.log")},
             "incomplete restart evidence")
@@ -1186,7 +1188,7 @@ def build_summary(root, out, report):
         "assumes the caller supplies the correct fence state.", "",
         "The wire observations do not establish persistence, cross-stream ordering, "
         "loss handling, proof coverage or complete error behavior.", "",
-        f"[Simulated loss]({run}/restart.json) · 22 AUTH_SYS exchanges with GlideNFS on "
+        f"[Simulated loss]({run}/restart.json) · 23 AUTH_SYS exchanges with GlideNFS on "
         "three starts. The verifiers were distinct and a FILE_SYNC resend survived restart. "
         "The driver reports process death and rollback of the same inode. "
         "This does not prove lifetime uniqueness or power-loss recovery.", "",

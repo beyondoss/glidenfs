@@ -51,7 +51,7 @@ SERVER = {
     "clean": ((1124853, 1125762), "Succeed when nothing is dirty and no error occurred",
               "Observe a completed background sync before COMMIT independently."),
     "clean_loss": ((1125762,), "Do not treat an empty flush after server failure as an error",
-                   "Check the empty flush and changed verifier after loss, before any retransmitted WRITE."),
+                   "Repeat after real storage loss and compare the reference at the same recovery point."),
     "delayed": ((1124853,), "Report an unexpected delayed writeback error",
                 "Exercise GlideFS device failure separately from guest ext4 failure."),
     "request_size": ((1332961,), "Count XDR bytes including RPC headers, credentials and verifiers, excluding transport framing",
@@ -380,6 +380,16 @@ def reply_observations(rows):
     return facts
 
 
+def clean_loss_observation(result):
+    verifiers = result.get("verifiers", [])
+    require(result.get("exchanges") == 23 and len(verifiers) == len(set(verifiers)) == 3
+            and result.get("clean_loss") == dict(commit_xid=14, read_commit_xid=15,
+                                                resend_xid=16, verifier=verifiers[1]),
+            "missing empty COMMIT after loss")
+    return ("GlideNFS after simulated rollback, before resend. Whole-file COMMIT succeeded with a "
+            "new verifier. READ returned the baseline and a second COMMIT repeated the verifier.")
+
+
 def observations(data, trials):
     """Called only after re-reading the profile, proofs, tests and captures."""
     run = data["run"]
@@ -416,6 +426,7 @@ def observations(data, trials):
         "Same PID, two devices. Separate logical server identities and distinct WRITE verifiers. "
         "The other export committed and read back 4096 bytes.")
     facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
+    facts["clean_loss"] = link("restart.json", clean_loss_observation(data["restart"]))
     partial = data["args"]["trials"]
     facts["args"] += " " + link("args.json", "All 12 partial lengths and the exact GETFH boundary, twice.")
     rpc = [str(r["bytes"]) for r in partial["linux"] if r["result"] == "GARBAGE_ARGS"]

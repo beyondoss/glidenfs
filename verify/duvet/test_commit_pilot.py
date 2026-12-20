@@ -23,6 +23,21 @@ class Pilot(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "COMMIT dispositions"):
                 pilot.check_sources(offsets)
 
+    def test_empty_flush_requires_the_pre_resend_observations(self):
+        three = ["01"*8, "02"*8, "03"*8]
+        witness = dict(commit_xid=14, read_commit_xid=15, resend_xid=16, verifier=three[1])
+        result = dict(exchanges=23, verifiers=three, clean_loss=witness)
+        self.assertIn("before resend", pilot.clean_loss_observation(result))
+        for key in witness:
+            with patch.dict(witness), self.assertRaisesRegex(ValueError, "empty COMMIT"):
+                del witness[key]
+                pilot.clean_loss_observation(result)
+        for change in (dict(verifier=three[0]), dict(read_commit_xid=16), dict(resend_xid=15)):
+            with patch.dict(witness, change), self.assertRaisesRegex(ValueError, "empty COMMIT"):
+                pilot.clean_loss_observation(result)
+        with patch.dict(result, verifiers=[three[1], three[1], three[2]]), self.assertRaisesRegex(ValueError, "empty COMMIT"):
+            pilot.clean_loss_observation(result)
+
     def test_related_dispositions(self):
         self.assertIn(1123314, pilot.SERVER["success"][0])
         self.assertIn(1123314, pilot.SERVER["error"][0])

@@ -42,13 +42,13 @@ def grant(stream, start):
 
 
 def check(stream, backing):
-    require(len(stream) == 22, "RPC roster")
+    require(len(stream) == 23, "RPC roster")
     for xid, (call, _) in enumerate(stream, 1):
         require(call[:4] == words(xid) and call[32:60] == words(0, 7) + b"restart\0"
                 + words(1000, 1000, 0), "AUTH_SYS")
 
     identities, sessions, verifiers = set(), set(), []
-    for boot, start in enumerate((0, 8, 15)):
+    for boot, start in enumerate((0, 8, 16)):
         identity, client, sid = grant(stream, start)
         identities.add(identity)
         sessions.add(sid)
@@ -95,27 +95,37 @@ def check(stream, backing):
             require(req.stable == done.committed == level, "WRITE stability")
             return req.data, done.writeverf
 
+        def commit(sequence, expected=None):
+            args, res = (call(sequence, 22, 5) if expected is None
+                         else call(sequence, 22, 25, 5))
+            require(args[-1].opcommit.offset == args[-1].opcommit.count == 0, "COMMIT range")
+            if expected is not None:
+                read, done = args[2].opread, res[2].opread.resok4
+                require(stateid(read.stateid) == (0, bytes(12)) and read.offset == 0
+                        and read.count == 4096 and done.eof and done.data == expected,
+                        "pre-resend READ" if boot == 1 else "READ payload")
+            return res[-1].opcommit.resok4.writeverf
+
         if boot == 0:
             baseline, first = write(5, 2)
             pending, verifier = write(6, 0)
             require(baseline != pending, "distinct overwrite")
             require(first == verifier, "WRITE verifier")
+        elif boot == 1:
+            verifier = commit(4)
+            require(verifier != first, "lost WRITE verifier")
+            require(commit(5, baseline) == verifier, "empty COMMIT verifier")
+            resent, stable = write(6, 2)
+            require(resent == pending, "resend payload")
+            require(stable == verifier, "resend verifier")
+            clean_loss = dict(commit_xid=start+6, read_commit_xid=start+7,
+                              resend_xid=start+8, verifier=verifier.hex())
         else:
-            args, res = call(4, 22, 5) if boot == 1 else call(4, 22, 25, 5)
-            require(args[-1].opcommit.offset == args[-1].opcommit.count == 0, "COMMIT range")
-            verifier = res[-1].opcommit.resok4.writeverf
-            if boot == 1:
-                resent, stable = write(5, 2)
-                require(resent == pending, "resend payload")
-                require(stable == verifier, "resend verifier")
-            else:
-                read, done = args[2].opread, res[2].opread.resok4
-                require(stateid(read.stateid) == (0, bytes(12)) and read.offset == 0
-                        and read.count == 4096 and done.eof and done.data == pending, "READ payload")
-                args, _ = call(5, 22, 14)
-                unlock = args[2].oplocku
-                require(stateid(unlock.lock_stateid) == lock_id
-                        and (unlock.locktype, unlock.offset, unlock.length) == (2, 3, 11), "LOCKU")
+            verifier = commit(4, pending)
+            args, _ = call(5, 22, 14)
+            unlock = args[2].oplocku
+            require(stateid(unlock.lock_stateid) == lock_id
+                    and (unlock.locktype, unlock.offset, unlock.length) == (2, 3, 11), "LOCKU")
         verifiers.append(verifier.hex())
 
     require(len(identities) == 1 and len(sessions) == 3, "restart identities")
@@ -125,9 +135,9 @@ def check(stream, backing):
     updated = [inode, sha256(pending).hexdigest()]
     require(type(inode) is int and inode > 0 and backing == {
         "baseline": initial, "pending": updated, "rollback": initial,
-        "before_resend": initial, "resent": updated, "recovered": updated,
+        "before_commit": initial, "before_resend": initial, "resent": updated, "recovered": updated,
     }, "backing observations")
-    return verifiers
+    return verifiers, clean_loss
 
 
 def controls(stream, backing):
@@ -141,11 +151,12 @@ def controls(stream, backing):
 
     yield reject("RPC roster", stream[:-1])
     for reason, index, side, offset in (
-        ("SEQUENCE identity", 13, 1, 44), ("filehandle", 14, 0, 124),
-        ("LOCK reclaim", 11, 0, 151), ("WRITE state", 14, 0, -61),
+        ("SEQUENCE identity", 13, 1, 44), ("filehandle", 15, 0, 124),
+        ("LOCK reclaim", 11, 0, 151), ("WRITE state", 15, 0, -61),
         ("WRITE stability", 7, 1, -9), ("WRITE verifier", 7, 1, -1),
-        ("resend payload", 14, 0, -1), ("COMMIT range", 13, 0, -1),
-        ("READ payload", 20, 1, -17),
+        ("resend payload", 15, 0, -1), ("COMMIT range", 13, 0, -1),
+        ("pre-resend READ", 14, 1, -17), ("empty COMMIT verifier", 14, 1, -1),
+        ("READ payload", 21, 1, -17),
     ):
         bad = list(stream)
         pair = list(bad[index])
@@ -154,12 +165,20 @@ def controls(stream, backing):
         pair[side] = bytes(frame)
         bad[index] = tuple(pair)
         yield reject(reason, bad)
+    bad = list(stream)
+    request, response = bad[13]
+    bad[13] = request, response[:-8] + stream[7][1][-8:]
+    yield reject("lost WRITE verifier", bad)
+    # An empty flush returning IO has no verifier payload.
+    bad[13] = request, response[:24] + words(5) + response[28:-12] + words(5)
+    yield reject("operation results", bad)
     # A -> B -> A would pass a check of adjacent verifier pairs.
     bad = list(stream)
-    request, response = bad[20]
-    bad[20] = request, response[:-8] + stream[7][1][-8:]
+    request, response = bad[21]
+    bad[21] = request, response[:-8] + stream[7][1][-8:]
     yield reject("verifier reuse", bad)
-    yield reject("backing observations", stream, {**backing, "rollback": backing["pending"]})
+    for stage in ("rollback", "before_commit", "before_resend"):
+        yield reject("backing observations", stream, {**backing, stage: backing["pending"]})
 
 
 def main(run):
@@ -177,10 +196,10 @@ def main(run):
     record = json.loads(files["restart-observations.json"])
     require(record["server"] == server and record["wire"] == captures["restart.wire"], "restart build")
     stream = list(pairs(files["restart.wire"]))
-    verifiers = check(stream, record["backing"])
+    verifiers, clean_loss = check(stream, record["backing"])
     rejected = list(controls(stream, record["backing"]))
     print(json.dumps({"server": server, "bindings": bindings, "captures": captures,
-                      "verifiers": verifiers, "controls": rejected, "exchanges": len(stream)},
+                      "verifiers": verifiers, "clean_loss": clean_loss, "controls": rejected, "exchanges": len(stream)},
                      sort_keys=True))
 
 

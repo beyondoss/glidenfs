@@ -129,8 +129,17 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_resend.py "$dir" "$releas
 
 The [build profile](duvet/README.md#recording-a-build) runs the AUTH_SYS
 case against its retained server on ext4. The [reader](duvet/commit_restart.py)
-rechecks 22 RPC exchanges, including the two reclaims, the resend and
-the final READ. Require three distinct write verifiers across the three
+rechecks 23 RPC exchanges. On the second instance, reclaim the OPEN
+and lock, then finish reclaim. Before any retransmission, require the
+same inode and baseline bytes. XID 14 sends whole-file COMMIT with no
+new WRITE. XID 15 reads the baseline through EOF and issues another
+COMMIT. Require both verifiers to match each other and differ from
+the lost WRITE's verifier. Check the backing file again before XID 16
+resends the overwrite with FILE_SYNC. On the third instance, READ must
+return the resent bytes through EOF. The reader also rejects 18 changed
+inputs including an IO reply, stale verifiers and wrong pre-resend bytes.
+
+Require three distinct write verifiers across the three
 starts, including the first and last. Compare the driver’s observations
 of the inode and byte hashes with the WRITE payloads. The driver alone
 observes process death and performs the rollback. This cannot establish

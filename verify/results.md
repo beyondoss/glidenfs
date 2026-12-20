@@ -6,6 +6,24 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Empty COMMIT before retransmission
+
+**Two focused runs passed under simulated loss.** Follow the
+[three-instance recording](restart.md#three-instance-recording).
+Both used the [40f8d3d server](#commit-recording-at-40f8d3d) and its
+pinned bindings. After rollback and reclaim, whole-file COMMIT succeeded
+with a different verifier. Before resend, READ returned the last synced
+bytes through EOF. The following COMMIT and FILE_SYNC resend both
+returned the new verifier. The third instance read the resent bytes.
+
+Both reports covered 23 exchanges and rejected 18 changed inputs.
+The old 22-exchange capture failed the roster check. The verifier's
+115 Python tests passed. The report SHA-256 values were
+`b1e35a25b52e2f5145c4326d69ec27f438163e178b79f4021192b784c8296a0d`
+and `17aba937bf7767107f25e6cc8207ed1359444cdbccf72b803e11deb9c51da660`.
+These are local GlideNFS observations. Linux comparison, physical
+storage loss and the combined recording remain open.
+
 ## COMMIT serial after a size error
 
 **Linux comparison failed.** In the [four fresh sessions](methodology.md#tagged-commit-over-tcp)
