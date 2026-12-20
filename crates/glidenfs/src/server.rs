@@ -263,8 +263,8 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
                 None => sessions,
                 Some(name) => {
                     let mut sessions = sessions;
-                    sessions.integrity = Some(rpc::krb5i::Acceptor::new(name, grant)?
-                        .accept(services)?);
+                    sessions.integrity =
+                        Some(rpc::krb5i::Acceptor::new(name, grant)?.accept(services)?);
                     sessions
                 }
             };

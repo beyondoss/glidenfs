@@ -1595,7 +1595,10 @@ fn every_incarnation_of_an_owner_gets_a_different_client_id() -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for verifier in 1..=300 {
         let (first, ..) = exchange(&s, verifier, 0)?;
-        assert!(seen.insert(first.0), "client ID reused at verifier {verifier}");
+        assert!(
+            seen.insert(first.0),
+            "client ID reused at verifier {verifier}"
+        );
         if verifier % 3 == 0 {
             // Retry before confirmation: case 4, a new ID, the old record gone.
             let (retry, ..) = exchange(&s, verifier, 0)?;
@@ -1851,11 +1854,11 @@ fn the_sequence_result_is_replayed_even_when_the_rest_was_not_cached() -> Result
     let first = run(&export, &only, 0, &[], &mut bindings)?;
     let retry = run(&export, &only, 0, &[], &mut bindings)?;
     assert_eq!((first.status, retry.status), (0, 0));
-    assert_eq!(first.sequence.map(|s| (s[0], s[1])), retry.sequence.map(|s| (s[0], s[1])));
-    let longer = Seq {
-        slot: 1,
-        ..only
-    };
+    assert_eq!(
+        first.sequence.map(|s| (s[0], s[1])),
+        retry.sequence.map(|s| (s[0], s[1]))
+    );
+    let longer = Seq { slot: 1, ..only };
     let first = run(&export, &longer, 1, &24u32.to_be_bytes(), &mut bindings)?;
     assert_eq!(first.status, 0);
     let retry = run(&export, &longer, 1, &24u32.to_be_bytes(), &mut bindings)?;
@@ -1892,7 +1895,10 @@ fn sequence_not_first_fails_with_a_session_error_and_leaves_the_slot_unused() ->
         highest: 0,
         cache: false,
     };
-    assert_eq!(run(&export, &seq, 0, &[], &mut Bindings::default())?.status, 0);
+    assert_eq!(
+        run(&export, &seq, 0, &[], &mut Bindings::default())?.status,
+        0
+    );
     Ok(())
 }
 
@@ -1918,8 +1924,14 @@ fn only_a_successful_sequence_renews_the_lease() -> Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(5));
     let before = renewed()?;
     // MISORDERED, BADSLOT.
-    assert_eq!(run(&export, &seq(9, 0), 0, &[], &mut bindings)?.status, 10063);
-    assert_eq!(run(&export, &seq(1, 5), 0, &[], &mut bindings)?.status, 10053);
+    assert_eq!(
+        run(&export, &seq(9, 0), 0, &[], &mut bindings)?.status,
+        10063
+    );
+    assert_eq!(
+        run(&export, &seq(1, 5), 0, &[], &mut bindings)?.status,
+        10053
+    );
     assert_eq!(renewed()?, before, "failed SEQUENCE renewed the lease");
     assert_eq!(run(&export, &seq(1, 0), 0, &[], &mut bindings)?.status, 0);
     let after = renewed()?;

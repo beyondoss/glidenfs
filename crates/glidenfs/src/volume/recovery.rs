@@ -231,11 +231,7 @@ impl Volume {
 
     /// `scope` names the listener's grant. A changed grant starts a new
     /// recovery epoch, so reclaims never cross grants.
-    pub(crate) fn configure_recovery(
-        &mut self,
-        path: &Path,
-        scope: &[u8],
-    ) -> io::Result<[u8; 18]> {
+    pub(crate) fn configure_recovery(&mut self, path: &Path, scope: &[u8]) -> io::Result<[u8; 18]> {
         let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");
         let mut binding = blake3::Hasher::new_keyed(&index.key);

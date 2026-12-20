@@ -715,6 +715,7 @@ mod tests {
             until: now + Duration::from_secs(30),
             last_use: now,
             back_seq: 0,
+            conf: false,
         }))
     }
 
