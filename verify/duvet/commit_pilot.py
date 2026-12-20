@@ -1,5 +1,6 @@
 """COMMIT worklist. Only the evidence readers can supply observations."""
 from collections import Counter
+import re
 
 from commit_wire import require
 
@@ -283,22 +284,41 @@ def overwrite_timestamp(trial):
             and values[0] != values[1] == values[2])
 
 
+def recovered_range(trial, bounds, size):
+    observed = (trial.get("offset"), trial.get("count"))
+    attrs = trial.get("data_attributes")
+    return (all(type(n) is int for n in observed) and observed == bounds
+            and attrs == {"mode": "100644", "uid": 1000, "gid": 1000, "size": size}
+            and type(attrs["size"]) is int)
+
+
+def shared_writers(trial):
+    captures = trial.get("captures")
+    if type(trial.get("writers")) is not int or trial["writers"] != 16 or not isinstance(captures, dict):
+        return False
+    expected = {"rpc.wire"} | {f"writer-{i}.wire" for i in range(16)}
+    wires = {name for name in captures if name.endswith(".wire")}
+    return (wires == expected
+            and all(isinstance(captures[k], str) and re.fullmatch(r"[a-f0-9]{64}", captures[k]) for k in wires)
+            and len({captures[k] for k in wires}) == len(expected))
+
+
 def recovery_observations(trials):
     if trials is None:
         return {}
     cuts = {"InteriorCommit": (524325, 4096), "RangeCommit": (1048613, 4096),
             "EofCommit": (1048613, 0), "BlockedCommit": (0, 0),
-            "PrefixCommit": (0, 4133), "SuffixCommit": (1040421, 0)}
+            "PrefixCommit": (0, 4133), "SuffixCommit": (1040421, 0), "SharedCommit": (0, 0)}
     require(set(trials) == {peer + "-" + cut for peer in ("linux", "candidate") for cut in cuts},
             "incomplete COMMIT recovery roster")
     for cut, bounds in cuts.items():
         for peer in ("candidate", "linux"):
             trial = trials[f"{peer}-{cut}"]
-            require((trial["offset"], trial["count"]) == bounds and trial["data_attributes"] == {
-                "mode": "100644", "uid": 1000, "gid": 1000,
-                "size": 1048576 if cut in ("InteriorCommit", "PrefixCommit", "SuffixCommit") else 1052709,
-            }, "missing recovered COMMIT attributes or wrong range")
-            if cut in ("PrefixCommit", "SuffixCommit"):
+            size = 1052709 if cut in ("RangeCommit", "EofCommit", "BlockedCommit") else 1048576
+            require(recovered_range(trial, bounds, size), "missing recovered COMMIT attributes or wrong range")
+            if cut == "SharedCommit":
+                require(shared_writers(trial), "incomplete COMMIT writer captures")
+            if cut in ("PrefixCommit", "SuffixCommit", "SharedCommit"):
                 require(overwrite_timestamp(trial), "incomplete COMMIT time_modify evidence")
             if cut == "PrefixCommit":
                 require(trial.get("journal_interrupted") is True, "missing cache journal interruption")
@@ -310,11 +330,12 @@ def recovery_observations(trials):
         "range": "Both recovered 4096 bytes at offset 524325 and a separate extending write.",
         "eof": "With count zero both recovered the 4096-byte extension at 1048613 and, separately, "
                "the last 8155 bytes of an existing file starting at 1040421.",
-        "whole": "Both recovered the extension after a blocked whole-file sync and reconnect retry.",
+        "whole": "Both recovered the extension after a blocked whole-file sync and reconnect retry. "
+                 "Both also recovered all 16 writers' blocks and the gaps after an observer's whole-file COMMIT.",
         "dirty": "File bytes checked after journal replay. Cache disk and MinIO survived.",
         "metadata": "Mode 100644, UID/GID 1000/1000. Size grew to 1052709 in three cuts per peer "
-                    "and stayed 1048576 for three overwrites. For prefix and suffix each recovered inode "
-                    "matched the changed time_modify down to nanoseconds.",
+                    "and stayed 1048576 for four cuts. For prefix, suffix and shared writes each recovered "
+                    "inode matched the changed time_modify down to nanoseconds.",
     }
 
 

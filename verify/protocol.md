@@ -5,22 +5,31 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#partial-commit-recording-at-aaa117d) has 1,220 extracted
-rows, 1,193 without both links and 27 with both links. These
+The [COMMIT audit](results.md#single-observer-after-sixteen-writers) has 1,220 extracted
+rows, 1,189 without both links and 31 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [aaa117d recording](results.md#partial-commit-recording-at-aaa117d)
-verified twenty of 39 behaviors. Next isolate one whole-file COMMIT
-from a separate observer after sixteen clients finish disjoint writes.
-Keep their connections open and compare the recovered bytes and mtime
-on both peers. Check the four extent rules against caller and proof
-results, independent traces and GlideFS recovery from the same build.
+**Resume here.** Run the [combined profile](duvet/README.md#recording-a-build)
+with all fourteen storage trials. Check the four range verdicts and
+the [single observer](methodology.md#one-commit-after-sixteen-writers)
+against both peers. Repeat offline readback, then remove individual
+proofs, captures and source pairs in private copies. The previous
+[aaa117d recording](results.md#partial-commit-recording-at-aaa117d)
+predates the shared case.
 
-Then check [persistent recovery](linux/persistent.md#commit-range-recovery)
+Next check [persistent recovery](linux/persistent.md#commit-range-recovery)
 after a reboot with outstanding UNSTABLE data. Compare the pre-cut
 WRITE verifier to the first post-reclaim COMMIT before resend, along
-with recovered bytes and metadata. The current twelve trials cut after
-COMMIT. They cannot establish turnover after possible loss.
+with recovered bytes and metadata. All fourteen trials cut after COMMIT.
+They cannot establish turnover after possible loss.
+
+Keep an independent image before resend. The [ordinary replay](linux/replay.sh)
+mounts a copy offline. For live reclaim reuse the original cache disk and
+[remount handoff](linux/persistent-remount.sh). Skip the fresh guest's
+directory creation and zero-file initialization. Preserve server recovery
+state, reconnect [during grace](linux/suite-reboot) and reclaim the saved
+OPEN with [CLAIM_PREVIOUS](restart.py) before RECLAIM_COMPLETE. Distinguish
+recovery of the original bytes from repair by a client retry.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
@@ -50,9 +59,9 @@ and open comparisons. Keep the pilot open until each applicable behavior
 has passing evidence, all required proofs pass and every discrepancy is
 resolved.
 
-[COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
+[COMMIT](#commit-obligations) has eight paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[twelve storage trials](linux/persistent.md#commit-range-recovery).
+[fourteen storage trials](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
@@ -735,7 +744,7 @@ whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wi
 and [wire observations](results.md#commit-wire-profile-at-f61f130) with the separate
 [storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
 
-Of the ten unpaired blocks here, seven describe at least one server
+Of the six unpaired blocks here, three describe at least one server
 behavior. The last three apply to client memory management and recovery.
 For example, one recovered interior range can supply the byte observations
 for 1123785, 1125539, 1125762 and 1126457. It leaves the zero-count case,
@@ -747,13 +756,13 @@ metadata checks and client decisions separate.
 | 1123244 | 21525–27 | Server, paired. Check exactly one verifier4 on success. |
 | 1123314 | 21529–34 | Server, paired. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
 | 1123474 | 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
-| 1123785 | 21544–48 | Server. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
+| 1123785 | 21544–48 | Server, paired for range behavior. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
 | 1124102 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
 | 1124770 | 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |
 | 1124853 | 21565–74 | Server. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Observe [delayed storage errors](methodology.md#delayed-writeback-evidence) separately from successful flushes. |
-| 1125539 | 21576–79 | Server. Support range flush as above. Client buffer reclamation explains its use. |
-| 1125762 | 21581–90 | Server. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
-| 1126457 | 21592–21605 | Mixed. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |
+| 1125539 | 21576–79 | Server, paired for range behavior. Support range flush as above. Client buffer reclamation explains its use. |
+| 1125762 | 21581–90 | Server, paired for range behavior. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
+| 1126457 | 21592–21605 | Mixed, paired for the server's range behavior. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |
 | 1127384 | 21607–14 | Client. Retain dirty buffers after an UNSTABLE4 result until a successful COMMIT with the expected verifier or a rewrite returning DATA_SYNC4 or FILE_SYNC4. |
 | 1127898 | 21616–29 | Client. A verifier change on WRITE or COMMIT calls for resending all uncommitted buffers. Use FILE_SYNC4 for a single buffer or repeated mismatches. Multiple buffers can use UNSTABLE4 followed by COMMIT. |
 | 1128863 | 21631–33 | Client. The same guidance applies to page and buffer caches. Neither is controlled by this server. |

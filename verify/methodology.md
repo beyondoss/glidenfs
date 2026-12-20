@@ -630,10 +630,30 @@ under §2.10.6.1.3.1 requires an existing cached tuple. Neither loss case
 creates one. These observations leave argument changes on cached retries
 an independent question.
 
+### One COMMIT after sixteen writers
+
+Racing sixteen COMMIT calls lets several syncs finish before the storage
+cut. For the [whole-file case](linux/persistent.md#commit-range-recovery),
+use one observer instead. Each of sixteen independent clients writes
+a distinct stripe on the same file and receives a full UNSTABLE4 reply.
+Keep every connection open. Only the observer sends COMMIT(0, 0) and GETFH.
+
+Require all fourteen trials, [decoded again](duvet/commit_range.py)
+on each audit, plus the named caller tests, [batch histories](#commit-batch-histories)
+and Verus contracts for argument consumption, observation and selection.
+For §18.3.3–4 attach only the four extent rules. The writer loop establishes
+the order between streams. The separate captures establish the order
+within each stream. The sync trace and recovered image cannot say when
+each byte first became durable. Concurrent extensions are exercised by
+the local disjoint-write test and bounded histories. The crash trial
+covers writes acknowledged before COMMIT. Other metadata changes,
+two dirty inodes, empty flushes after loss and general storage failure
+remain separate obligations.
+
 ### COMMIT during a sync
 
-Use the [twelve storage trials](linux/persistent.md#commit-range-recovery).
-For the whole-file pair, hold only the disposable storage VM after
+Use the [fourteen storage trials](linux/persistent.md#commit-range-recovery).
+For the blocked whole-file pair, hold only the disposable storage VM after
 UNSTABLE WRITE. Keep the NFS VM running.
 
 1. Send a cacheable SEQUENCE, PUTFH, COMMIT(0, 0), GETFH. Save the

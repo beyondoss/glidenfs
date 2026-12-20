@@ -711,11 +711,13 @@ def handle_witnesses(roster):
                for key in ("writer", "observer", "current", "restored"))
 
 
+RANGE_SOURCES = (1123785, 1125539, 1125762, 1126457)
+
+
 def commit_links(report, data, files):
-    # Wire observations only. The paragraph about verifier turnover and
-    # the entire storage contract require independent evidence.
+    # Source pairs are not verdicts. Only range_decisions attaches storage evidence.
     offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
-                      *SLOT_SOURCES, *REPLY_SOURCES,
+                      *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES,
                       1123092, 1123244, 1123314, 1124770, 1270984])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
@@ -1075,6 +1077,11 @@ RANGE_CONTROLS = [
     "prefix fileid", "snapshot slot or cachethis", "recovered fileid", "recovered time_modify",
     "first suffix byte", "last suffix byte", "corrupt prefix", "suffix guard",
     "nonzero suffix count", "unchanged suffix time_modify",
+    "shared roster", "EXCHANGE_ID", "shared target", "shared stripe", "shared stripe",
+    "shared UNSTABLE WRITE", "shared UNSTABLE WRITE", "shared WRITE verifier",
+    "COMMIT range", "COMMIT range", "COMMIT verifier", "COMMIT GETFH",
+    "shared recovered data", "shared recovered data", "shared recovered data",
+    "shared recovered data", "recovered time_modify",
 ]
 
 
@@ -1095,7 +1102,9 @@ def range_summary(root, run, data):
     value = recheck(root, run, "range", trial)
     trials = value["trials"]
     peers = ("linux", "candidate")
-    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit", "SuffixCommit")
+    cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit", "SuffixCommit",
+            "SharedCommit")
+    shared = (trials[f"{peer}-SharedCommit"] for peer in peers)
     require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
             and value["controls"] == RANGE_CONTROLS
             and value.get("positive_controls") == ["old sides", "new sides", "mixed sides",
@@ -1103,6 +1112,8 @@ def range_summary(root, run, data):
                                                    "old prefix", "mixed prefix", "new prefix"]
             and all(timestamped_range(trials[f"{peer}-PrefixCommit"], 0, 4133) and
                     timestamped_range(trials[f"{peer}-SuffixCommit"], 1040421, 0) for peer in peers)
+            and all(commit_pilot.recovered_range(row, (0, 0), 1048576) and commit_pilot.overwrite_timestamp(row)
+                    and commit_pilot.shared_writers(row) for row in shared)
             and all(trials[f"{peer}-InteriorCommit"]["offset"] == 524325 and
                     trials[f"{peer}-InteriorCommit"]["count"] == 4096 for peer in peers)
             and all(timely_retry(trials[f"{peer}-BlockedCommit"]) for peer in peers),
@@ -1115,7 +1126,8 @@ def range_summary(root, run, data):
             "three seconds after observing storage resume. Both peers recovered after the cut. "
             "Both recovered the 4096-byte interior range spanning two writes. "
             "Both recovered the 4133-byte prefix and 8155-byte suffix in separate trials, "
-            "including each changed modification time. "
+            "including each changed modification time. Both peers also recovered 16 writers' "
+            "blocks, the zero-filled gaps and the changed modification time after an observer's COMMIT. "
             "Both prefix trials lost the cache VM again between journal recovery and GlideFS "
             "startup. The cache disks survived."), trials
 
@@ -1142,7 +1154,9 @@ def mount_observation(directory, files, kernel):
 def commit_pair(report, data, offset):
     """Check the exact pair after audit has validated the full quotation and range."""
     links = (report.parent / "links.tsv").read_text().splitlines()
-    if offset in SLOT_SOURCES:
+    if offset in RANGE_SOURCES:
+        level, source, test = "AUTO", "glidenfs/src/volume/writeback", "recovery"
+    elif offset in SLOT_SOURCES:
         level, source, test = SLOT_SOURCES[offset]
     elif offset in REPLY_SOURCES:
         level, source = REPLY_SOURCES[offset]
@@ -1159,6 +1173,23 @@ def commit_pair(report, data, offset):
     return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
         rf"{level}\tCITATION crates/{source}\.rs:[1-9]\d*, "
         rf"TEST crates/verify/src/wire/{test}\.rs:[1-9]\d*", rows[0]) is not None)
+
+
+def range_decisions(report, run, data, passed, trials):
+    """Only after range_summary re-decodes every stream, trace and recovered image."""
+    if "range_trial" not in data and trials is None:
+        return {}
+    require(data.get("range_trial") and trials
+            and all(commit_pair(report, data, n) for n in RANGE_SOURCES)
+            and {ARGUMENT_PROOF, "commit::observe", "commit::select"} <= set(data["verus"]["functions"])
+            and all(passed.get(case) == "PASS" for case in
+                    (ARGUMENT_TEST, SNAPSHOT, SELECTION, BATCHES, WRAP, DRAIN, DISJOINT)),
+            "incomplete COMMIT range evidence")
+    recovered = commit_pilot.recovery_observations(trials)
+    refs = (f" [Verus]({run}/proof.json) covers parsing and selection for supplied snapshots. "
+            f"[Caller and Stateright tests]({run}/tests.xml) exercise overlapping generations. "
+            f"[Recovered extents]({run}/ranges.json) cover writes acknowledged before COMMIT.")
+    return {key: recovered[key] + refs for key in ("start", "range", "eof", "whole")}
 
 
 def admission_decisions(report, run, data, passed):
@@ -1495,6 +1526,7 @@ def build_summary(root, out, report):
                 "handle": handle_decision(report, run, data, passed),
                 "stateid": stateid_decision(report, run, data, passed),
                 "continuous": continuity_decision(report, run, data, passed)}
+    verified.update(range_decisions(report, run, data, passed, trials))
     verified.update(admission_decisions(report, run, data, passed))
     verified.update(compound_decisions(report, run, data, passed))
     verified.update(slot_decisions(report, run, data, passed))

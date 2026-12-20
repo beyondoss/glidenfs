@@ -47,6 +47,18 @@ impl Writeback {
     // fsync can consume an error just once. Never return a new success
     // under this export's write verifier after a failed durability barrier.
     pub(super) fn sync(&self, file: &File) -> Result<()> {
+        // Use the same data and metadata barrier for whole-file and range requests.
+        //= rfc8881.txt#section-18.3.4
+        //# The server implementation of COMMIT is reasonably simple.  If the
+        //# server receives a full file COMMIT request, that is, starting at
+        //# offset zero and count zero, it should do the equivalent of applying
+        //# fsync() to the entire file.  Otherwise, it should arrange to have the
+        //# modified data in the range specified by offset and count to be
+        //# flushed to stable storage.  In both cases, any metadata associated
+        //# with the file must be flushed to stable storage before returning.  It
+        //# is not an error for there to be nothing to flush on the server.  This
+        //# means that the data and metadata that needed to be flushed have
+        //# already been flushed or lost during the last server failure.
         self.finish_sync(file.sync_all())
     }
 
@@ -187,6 +199,13 @@ impl Node {
         Ok(())
     }
 
+    // Every offset and count takes the same whole-inode path, including to EOF.
+    //= rfc8881.txt#section-18.3.3
+    //# The offset specifies the position within the file where the flush is
+    //# to begin.  An offset value of zero means to flush data starting at
+    //# the beginning of the file.  The count specifies the number of bytes
+    //# of data to flush.  If the count is zero, a flush from the offset to
+    //# the end of the file is done.
     fn flush_commit(&self, export: &Writeback, target: Target) -> Result<()> {
         self.finish_commit(export, self.begin_commit(export, target)?)
     }
@@ -199,6 +218,12 @@ impl Node {
         match batch {
             Commit::Covered => export.ready(),
             Commit::Empty(file) => export.sync(&file),
+            // A whole-file flush covers the requested range. Eviction is up to the client.
+            //= rfc8881.txt#section-18.3.4
+            //# COMMIT differs from fsync() in that it is possible for the client to
+            //# flush a range of the file (most likely triggered by a buffer-
+            //# reclamation scheme on the client before the file has been completely
+            //# written).
             Commit::Flush(witness) => self.sync_batch(export, witness),
         }
     }
@@ -261,6 +286,22 @@ impl Files<'_> {
             return Err(Status(21));
         };
         let export = &self.volume.writeback;
+        // Server side only. Finish the flush before appending the verifier.
+        //= rfc8881.txt#section-18.3.4
+        //# The client implementation of COMMIT is a little more complex.  There
+        //# are two reasons for wanting to commit a client buffer to stable
+        //# storage.  The first is that the client wants to reuse a buffer.  In
+        //# this case, the offset and count of the buffer are sent to the server
+        //# in the COMMIT request.  The server then flushes any modified data
+        //# based on the offset and count, and flushes any modified metadata
+        //# associated with the file.  It then returns the status of the flush
+        //# and the write verifier.  The second reason for the client to generate
+        //# a COMMIT is for a full file flush, such as may be done at close.  In
+        //# this case, the client would gather all of the buffers for this file
+        //# that contain uncommitted data, do the COMMIT operation with an offset
+        //# of zero and count of zero, and then free all of those buffers.  Any
+        //# other dirty buffers would be sent to the server in the normal
+        //# fashion.
         node.commit_target()
             .and_then(|target| node.flush_commit(export, target))
             .map_err(|error| export.commit_error(error))?;

@@ -12,6 +12,7 @@ pub(crate) enum Cut {
     InteriorCommit,
     PrefixCommit,
     SuffixCommit,
+    SharedCommit,
     Create,
     Fifo,
     Socket,
@@ -159,7 +160,11 @@ pub(crate) fn acknowledge(
     ensure(
         !matches!(
             cut,
-            Cut::AfterLoad | Cut::AfterMount | Cut::GroupCommit | Cut::FirstCommit
+            Cut::AfterLoad
+                | Cut::AfterMount
+                | Cut::GroupCommit
+                | Cut::FirstCommit
+                | Cut::SharedCommit
         ),
         "expected a single-session cut",
     )?;
@@ -197,6 +202,14 @@ pub(crate) fn acknowledge(
         res.end()?;
     } else {
         let file = trace.open(&dir, client, &owner, "data", false, None)?;
+        // Compare a prefix at zero with an unaligned suffix through EOF.
+        //= rfc8881.txt#section-18.3.3
+        //= type=test
+        //# The offset specifies the position within the file where the flush is
+        //# to begin.  An offset value of zero means to flush data starting at
+        //# the beginning of the file.  The count specifies the number of bytes
+        //# of data to flush.  If the count is zero, a flush from the offset to
+        //# the end of the file is done.
         let overwrite = match cut {
             Cut::PrefixCommit => Some((0, 0, BLOCK + 37)),
             Cut::SuffixCommit => {
@@ -236,6 +249,13 @@ pub(crate) fn acknowledge(
             )?;
             return Ok(trace.report);
         }
+        // Check the requested interval independently of client eviction.
+        //= rfc8881.txt#section-18.3.4
+        //= type=test
+        //# COMMIT differs from fsync() in that it is possible for the client to
+        //# flush a range of the file (most likely triggered by a buffer-
+        //# reclamation scheme on the client before the file has been completely
+        //# written).
         if cut == Cut::InteriorCommit {
             // Cross the WRITE boundary with uncommitted bytes on both sides.
             let start = FILE / 2;
@@ -277,6 +297,23 @@ pub(crate) fn acknowledge(
             if cut == Cut::BlockedCommit {
                 trace.blocked_commit(&file.handle, verifier, step)?;
             } else {
+                // Check the server response for the extension. Buffer reuse is client policy.
+                //= rfc8881.txt#section-18.3.4
+                //= type=test
+                //# The client implementation of COMMIT is a little more complex.  There
+                //# are two reasons for wanting to commit a client buffer to stable
+                //# storage.  The first is that the client wants to reuse a buffer.  In
+                //# this case, the offset and count of the buffer are sent to the server
+                //# in the COMMIT request.  The server then flushes any modified data
+                //# based on the offset and count, and flushes any modified metadata
+                //# associated with the file.  It then returns the status of the flush
+                //# and the write verifier.  The second reason for the client to generate
+                //# a COMMIT is for a full file flush, such as may be done at close.  In
+                //# this case, the client would gather all of the buffers for this file
+                //# that contain uncommitted data, do the COMMIT operation with an offset
+                //# of zero and count of zero, and then free all of those buffers.  Any
+                //# other dirty buffers would be sent to the server in the normal
+                //# fashion.
                 trace.commit_range(&file.handle, u64::from(size(start)?), count, verifier)?;
             }
             return Ok(trace.report);
@@ -290,6 +327,83 @@ pub(crate) fn acknowledge(
         }
     }
     Ok(trace.report)
+}
+
+// Only the observer issues COMMIT. The caller owns all TCP connections
+// through the cut, so no writer needs a CLOSE or an implicit disconnect.
+pub(crate) fn shared_commit(
+    streams: &mut [TcpStream],
+    capture: &mut Vec<u8>,
+    writers: &mut [Vec<u8>],
+    nonce: u64,
+) -> Result<Report> {
+    const WRITERS: usize = 16;
+    let (stream, streams) = streams.split_first_mut().ok_or("missing observer")?;
+    ensure(
+        streams.len() == WRITERS && writers.len() == WRITERS,
+        "expected sixteen writers",
+    )?;
+    let mut observer = Trace::new(Channel::Live { stream, capture }, nonce, "case".into());
+    observer.check_replays = false;
+    let (client, owner, dir) = observer.setup()?;
+    let target = observer.open(&dir, client, &owner, "data", false, None)?;
+    let before = observer.size_attrs(&target.handle)?;
+    let mut clients = HashSet::from([client]);
+    let mut sessions = HashSet::from([observer.session]);
+    let mut common = None;
+    for (i, (stream, capture)) in streams.iter_mut().zip(writers).enumerate() {
+        let id = nonce.wrapping_add(i as u64 + 1);
+        ensure(id != 0, "writer payload would match the zero seed")?;
+        let mut writer = Trace::new(Channel::Live { stream, capture }, id, "case".into());
+        writer.check_replays = false;
+        let (client, owner, dir) = writer.setup()?;
+        ensure(
+            clients.insert(client) && sessions.insert(writer.session),
+            "shared COMMIT reused a client or session",
+        )?;
+        let file = writer.open(&dir, client, &owner, "data", false, Some(&target.handle))?;
+        let offset = i * (FILE / WRITERS);
+        let payload = id.to_be_bytes().repeat(BLOCK / 8);
+        ensure(
+            writer.write_payload(&file, offset, 1, &payload)? == 0,
+            "shared COMMIT requires UNSTABLE4",
+        )?;
+        let verifier = writer.verifier.ok_or("missing WRITE verifier")?;
+        ensure(
+            *common.get_or_insert(verifier) == verifier,
+            "writers disagree on WRITE verifier",
+        )?;
+        observer.update(offset, &payload)?;
+    }
+    let after = observer.size_attrs(&target.handle)?;
+    ensure(
+        before.ino == after.ino && before.len == after.len && after.len == u64::from(size(FILE)?),
+        "shared writes changed fileid or size",
+    )?;
+    ensure(
+        before.mtime != after.mtime,
+        "shared writes did not change time_modify",
+    )?;
+    // Only this observer requests a flush covering all sixteen writers.
+    //= rfc8881.txt#section-18.3.4
+    //= type=test
+    //# The server implementation of COMMIT is reasonably simple.  If the
+    //# server receives a full file COMMIT request, that is, starting at
+    //# offset zero and count zero, it should do the equivalent of applying
+    //# fsync() to the entire file.  Otherwise, it should arrange to have the
+    //# modified data in the range specified by offset and count to be
+    //# flushed to stable storage.  In both cases, any metadata associated
+    //# with the file must be flushed to stable storage before returning.  It
+    //# is not an error for there to be nothing to flush on the server.  This
+    //# means that the data and metadata that needed to be flushed have
+    //# already been flushed or lost during the last server failure.
+    observer.commit_range(
+        &target.handle,
+        0,
+        0,
+        common.ok_or("missing WRITE verifier")?,
+    )?;
+    Ok(observer.report)
 }
 
 pub(crate) struct Group {

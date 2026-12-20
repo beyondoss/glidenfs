@@ -188,7 +188,8 @@ class Evidence(unittest.TestCase):
 
     def test_commit_requires_both_profiles_and_builds(self):
         offsets = (135621, 135724, 148048, 148144, 148720, 148815, 149196, 149379, 149538,
-                   1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1124770,
+                   1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1123785, 1124770,
+                   1125539, 1125762, 1126457,
                    1270984, 1332961, 1333403, 1334208, 1335400, 1335957)
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
@@ -470,8 +471,29 @@ class Evidence(unittest.TestCase):
             for peer in ("linux", "candidate"):
                 trials[peer + "-SuffixCommit"] = {"offset": 1040421, "count": 0, "inode": "14", "time_modify": {
                     "fileid": "14", "before": [10, 1], "after": [10, 2], "recovered": [10, 2]}}
+            old["controls"].extend([
+                "shared roster", "EXCHANGE_ID", "shared target", "shared stripe", "shared stripe",
+                "shared UNSTABLE WRITE", "shared UNSTABLE WRITE", "shared WRITE verifier",
+                "COMMIT range", "COMMIT range", "COMMIT verifier", "COMMIT GETFH",
+                "shared recovered data", "shared recovered data", "shared recovered data",
+                "shared recovered data", "recovered time_modify"])
+            for peer, base in (("linux", 100), ("candidate", 200)):
+                with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                    ev.range_summary(self.root, self.run, {"range_trial": name})
+                captures = {f"writer-{i}.wire": f"{base + i:064x}" for i in range(16)}
+                captures["rpc.wire"] = f"{base + 16:064x}"
+                trials[peer + "-SharedCommit"] = {
+                    "offset": 0, "count": 0, "inode": "14", "writers": 16, "captures": captures,
+                    "data_attributes": {"mode": "100644", "uid": 1000, "gid": 1000, "size": 1048576},
+                    "time_modify": {"fileid": "14", "before": [10, 1], "after": [10, 2], "recovered": [10, 2]}}
+            for peer in ("linux", "candidate"):
+                shared = trials[peer + "-SharedCommit"]
+                for mutation in ({"writers": 15}, {"captures": {}},
+                                 {"data_attributes": dict(shared["data_attributes"], size=1052709)}):
+                    with patch.dict(shared, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                        ev.range_summary(self.root, self.run, {"range_trial": name})
             for name_key, row in trials.items():
-                if not name_key.endswith(("PrefixCommit", "SuffixCommit")):
+                if not name_key.endswith(("PrefixCommit", "SuffixCommit", "SharedCommit")):
                     continue
                 for mutation in ({"count": 8155}, {"offset": 1}, {"time_modify": {}}, {"inode": "15"}):
                     with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):
@@ -487,7 +509,9 @@ class Evidence(unittest.TestCase):
                     with self.subTest(peer=peer, key=key, value=value), patch.dict(row, {key: value}):
                         with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                             ev.range_summary(self.root, self.run, {"range_trial": name})
-            self.assertIn("whole-file", ev.range_summary(self.root, self.run, {"range_trial": name})[0])
+            summary, _ = ev.range_summary(self.root, self.run, {"range_trial": name})
+            self.assertIn("whole-file", summary)
+            self.assertIn("16 writers", summary)
             with patch.dict(old, controls=old["controls"][:-1] + ["unrelated"]):
                 with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                     ev.range_summary(self.root, self.run, {"range_trial": name})

@@ -1,0 +1,48 @@
+"""Storage verdicts depend on this build's paired cuts and production decisions."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import evidence as ev
+
+
+class RangeDecisions(unittest.TestCase):
+    def test_storage_prerequisites(self):
+        offsets = (1123785, 1125539, 1125762, 1126457)
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "report.json"
+            links = report.with_name("links.tsv")
+            rows = [f"rfc8881.txt\t{n}\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:1, "
+                    "TEST crates/verify/src/wire/recovery.rs:2\n" for n in offsets]
+            links.write_text("".join(rows))
+            functions = ["commit::after_args", "commit::observe", "commit::select"]
+            tests = (ev.ARGUMENT_TEST, ev.SNAPSHOT, ev.SELECTION, ev.BATCHES, ev.WRAP, ev.DRAIN, ev.DISJOINT)
+            passed = dict.fromkeys(tests, "PASS")
+            data = dict(verus=dict(functions=functions), commit_offsets=offsets, range_trial="0" * 16)
+            def decide(trials):
+                return ev.range_decisions(report, "run", data, passed, trials)
+            with self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
+                decide(None)
+            with self.assertRaisesRegex(ValueError, "recovery roster"):
+                decide({"linux-RangeCommit": {}})
+            with patch.dict(data):
+                data.pop("range_trial")
+                self.assertEqual(decide(None), {})
+                with self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
+                    decide({"linux-RangeCommit": {}})
+
+            keys = {"start", "range", "eof", "whole"}
+            with patch.object(ev.commit_pilot, "recovery_observations", return_value=dict.fromkeys(keys, "ok")):
+                self.assertEqual(set(decide({"decoded": True})), keys)
+                for name in tests:
+                    with patch.dict(passed, {name: "IGNORED"}), self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
+                        decide({"decoded": True})
+                for name in functions:
+                    with patch.dict(data["verus"], functions=list(set(functions) - {name})), \
+                            self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
+                        decide({"decoded": True})
+                for row in rows:
+                    links.write_text("".join(rows).replace(row, row.replace("recovery", "other")))
+                    with self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
+                        decide({"decoded": True})

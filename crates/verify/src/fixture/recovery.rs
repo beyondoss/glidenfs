@@ -96,6 +96,7 @@ fn check_entries(entries: &str, cut: Cut, log: &mut impl Write) -> Result<()> {
         | Cut::InteriorCommit
         | Cut::PrefixCommit
         | Cut::SuffixCommit
+        | Cut::SharedCommit
         | Cut::AfterLoad
         | Cut::GroupCommit
         | Cut::FirstCommit => {
@@ -337,6 +338,8 @@ fn recovered_directory_must_match_the_acknowledged_operation() -> Result<()> {
     assert!(check_entries(&extended, Cut::PrefixCommit, &mut std::io::sink()).is_err());
     check_entries(seed, Cut::SuffixCommit, &mut std::io::sink())?;
     assert!(check_entries(&extended, Cut::SuffixCommit, &mut std::io::sink()).is_err());
+    check_entries(seed, Cut::SharedCommit, &mut std::io::sink())?;
+    assert!(check_entries(&extended, Cut::SharedCommit, &mut std::io::sink()).is_err());
     assert!(check_entries(&extended, Cut::Commit, &mut std::io::sink()).is_err());
     let shared = format!("{seed}/16/040755/1000/1000/shared//\n");
     for (cut, mode) in [(Cut::Fifo, "010666"), (Cut::Socket, "140666")] {
@@ -457,6 +460,13 @@ fn server_vm(guest: &Service) -> Result<PathBuf> {
     Ok(vm)
 }
 
+fn save_writers(dir: &Path, writers: &[Vec<u8>]) -> Result<()> {
+    for (i, capture) in writers.iter().enumerate() {
+        File::create_new(dir.join(format!("writer-{i}.wire")))?.write_all(capture)?;
+    }
+    Ok(())
+}
+
 fn trial(
     dir: &Path,
     bin: Option<&Path>,
@@ -489,6 +499,7 @@ fn trial(
     let count = match cut {
         Cut::AfterLoad => signed.map_or(16, |(sessions, _)| sessions),
         Cut::GroupCommit | Cut::FirstCommit => 16,
+        Cut::SharedCommit => 17,
         Cut::AfterMount => 0,
         _ => 1,
     };
@@ -508,7 +519,7 @@ fn trial(
     let mut writers = Vec::new();
     let mut trigger = None;
     let mut failures = Vec::new();
-    let range = cut.extension() || partial_commit(cut).is_some();
+    let range = cut.extension() || partial_commit(cut).is_some() || cut == Cut::SharedCommit;
     let mut range_capture = Vec::new();
     let (data, details) = if let Some(pair) = &mut clients {
         mounted::through_rename(pair, &mut log)?;
@@ -590,11 +601,17 @@ fn trial(
         }
         (image, None)
     } else if range {
-        let stream = streams.first_mut().ok_or("missing RPC stream")?;
         let mut timing = None;
-        let reply = wire::acknowledge(stream, &mut range_capture, nonce, cut, |step| {
-            sync_step(step, &mut timing, &mut storage, &mut guest, dir).map_err(|e| e.to_string())
-        });
+        let reply = if cut == Cut::SharedCommit {
+            writers.resize_with(16, Vec::new);
+            wire::shared_commit(&mut streams, &mut range_capture, &mut writers, nonce)
+        } else {
+            let stream = streams.first_mut().ok_or("missing RPC stream")?;
+            wire::acknowledge(stream, &mut range_capture, nonce, cut, |step| {
+                sync_step(step, &mut timing, &mut storage, &mut guest, dir)
+                    .map_err(|e| e.to_string())
+            })
+        };
         // Send the cut request before touching the host filesystem.
         let acknowledged = std::time::Instant::now();
         let save_wire = || File::create_new(dir.join("rpc.wire"))?.write_all(&range_capture);
@@ -615,6 +632,7 @@ fn trial(
                     );
                 }
                 let _ = save_wire();
+                let _ = save_writers(dir, &writers);
                 return Err(error.into());
             }
         };
@@ -686,9 +704,7 @@ fn trial(
     for failure in &failures {
         writeln!(log, "FAIL {failure}")?;
     }
-    for (i, capture) in writers.into_iter().enumerate() {
-        File::create_new(dir.join(format!("writer-{i}.wire")))?.write_all(&capture)?;
-    }
+    save_writers(dir, &writers)?;
     if let Some((events, fields)) = details {
         fs::write(dir.join("events"), events.join("\n"))?;
         fs::write(dir.join("fields"), fields.join("\n"))?;
@@ -788,14 +804,15 @@ pub(crate) fn recovery(
             Some("special") => ("nfs", &[Cut::Fifo, Cut::Socket][..]),
             Some("after-mount") => ("nfs", &[Cut::AfterMount][..]),
             Some("after-load") => ("nfs", &[Cut::AfterLoad][..]),
-            Some("range-commit") => {
+            Some(profile @ ("range-commit" | "shared-commit")) => {
                 for name in ["GLIDENFS_STORAGE_VM", "GLIDENFS_TRACE_COMMIT"] {
                     if std::env::var(name).as_deref() != Ok("1") {
-                        return Err(format!("range-commit requires {name}=1").into());
+                        return Err(format!("{profile} requires {name}=1").into());
                     }
                 }
-                (
-                    "nfs",
+                let cuts = if profile == "shared-commit" {
+                    &[Cut::SharedCommit][..]
+                } else {
                     &[
                         Cut::RangeCommit,
                         Cut::EofCommit,
@@ -803,8 +820,10 @@ pub(crate) fn recovery(
                         Cut::InteriorCommit,
                         Cut::PrefixCommit,
                         Cut::SuffixCommit,
-                    ][..],
-                )
+                        Cut::SharedCommit,
+                    ][..]
+                };
+                ("nfs", cuts)
             }
             Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),
             Some("first-commit") => ("nfs", &[Cut::FirstCommit][..]),
@@ -818,7 +837,7 @@ pub(crate) fn recovery(
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         println!("Private artifacts: {}", dir.display());
         let mut verdict = File::create_new(dir.join("verdict"))?;
-        let bin = if mode == Some("range-commit") {
+        let bin = if matches!(mode, Some("range-commit" | "shared-commit")) {
             let snapshot = dir.join("glidenfs");
             fs::copy(&bin, &snapshot)?;
             writeln!(verdict, "verifier={}", digest(Path::new("/proc/self/exe"))?)?;

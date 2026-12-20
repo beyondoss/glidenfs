@@ -24,16 +24,20 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1193)
+        self.assertEqual(audit.report(self.run_dir), 1189)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Check applicability"), 1193)
-        self.assertEqual(report.count("Check behavioral evidence"), 27)
+        self.assertEqual(report.count("Check applicability"), 1189)
+        self.assertEqual(report.count("Check behavioral evidence"), 31)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
         for start in (1080503, 1080660, 1082079):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
             self.assertIn("CITATION crates/glidenfs/src/nfs.rs:", row)
             self.assertIn("TEST crates/verify/src/wire/conformance/commit.rs:", row)
+        for start in (1123785, 1125539, 1125762, 1126457):
+            row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
+            self.assertIn("CITATION crates/glidenfs/src/volume/writeback.rs:", row)
+            self.assertIn("TEST crates/verify/src/wire/recovery.rs:", row)
         self.assertEqual(report.count("Check unmatched"), 57)
         self.assertEqual(report.count("Repeated source span"), 11)
         self.assertIn("| ACCESS | REQ | 18.1 | 13 |", report)
@@ -103,6 +107,13 @@ class Traceability(unittest.TestCase):
         # The sentence appears verbatim in both operation descriptions.
         self.change("crates/verify/src/wire/conformance/commit.rs",
                     "#section-18.3.3", "#section-18.2.3")
+        with self.assertRaisesRegex(ValueError, "changed links"):
+            audit.report(self.run_dir)
+
+    def test_whole_file_link_requires_observer(self):
+        # A writer's COMMIT would not isolate the single observer response.
+        self.change("crates/verify/src/wire/recovery.rs",
+                    "observer.commit_range(", "writer.commit_range(")
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 

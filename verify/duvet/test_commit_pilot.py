@@ -407,6 +407,31 @@ class Pilot(unittest.TestCase):
             trials[peer + "-SuffixCommit"] = dict(offset=1040421, count=0, inode="14",
                 data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
                 time_modify=dict(fileid="14", before=[2, 1], after=[2, 2], recovered=[2, 2]))
+        with self.assertRaisesRegex(ValueError, "recovery roster"):
+            pilot.recovery_observations(trials)
+        for peer, base in (("linux", 100), ("candidate", 200)):
+            captures = {f"writer-{i}.wire": f"{base + i:064x}" for i in range(16)}
+            captures.update({"rpc.wire": f"{base + 16:064x}", "manifest": f"{base + 17:064x}"})
+            trials[peer + "-SharedCommit"] = dict(offset=0, count=0, inode="14", writers=16,
+                captures=captures, data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
+                time_modify=dict(fileid="14", before=[3, 1], after=[3, 2], recovered=[3, 2]))
+        for peer in ("linux", "candidate"):
+            row = trials[peer + "-SharedCommit"]
+            for mutation in ({"offset": 1}, {"count": 4096}):
+                with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "wrong range"):
+                    pilot.recovery_observations(trials)
+            captures = row["captures"]
+            for mutation in ({"writers": 15}, {"writers": 16.0}, {"captures": {}},
+                             {"captures": captures | {"writer-16.wire": "f" * 64}},
+                             {"captures": captures | {"rpc.wire": captures["writer-0.wire"]}},
+                             {"captures": captures | {"writer-15.wire": captures["writer-0.wire"]}},
+                             {"captures": captures | {"writer-0.wire": "z" * 64}}):
+                with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "writer"):
+                    pilot.recovery_observations(trials)
+            for name in ("rpc.wire", "writer-0.wire", "writer-15.wire"):
+                with patch.dict(captures), self.assertRaisesRegex(ValueError, "writer"):
+                    del captures[name]
+                    pilot.recovery_observations(trials)
         for peer in ("linux", "candidate"):
             row = trials[peer + "-SuffixCommit"]
             with patch.dict(row, count=8155), self.assertRaisesRegex(ValueError, "wrong range"):
@@ -422,6 +447,7 @@ class Pilot(unittest.TestCase):
         self.assertIn("4133", facts["storage"])
         self.assertIn("4133", facts["start"])
         self.assertIn("8155", facts["eof"])
+        self.assertIn("16 writers", facts["whole"])
         self.assertIn("time_modify", facts["metadata"])
         for trial in trials.values():
             if "time_modify" not in trial:

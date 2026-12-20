@@ -510,7 +510,7 @@ or hyphen. The storage guest needs writable `/dev/shm` and the NFS guest
 needs the ext4 sync trace events. With the recorded MinIO build, build
 the conditional DELETE adapter as above and export its absolute path in
 `MINIO_TEST_ADAPTER`. Preserve the original paths of the trial and the
-twelve `target/persistent.*` trees referenced by its manifests.
+fourteen `target/persistent.*` trees referenced by its manifests.
 
 Storage preparation has a 180-second deadline including MinIO, the
 adapter controls, the cache VM boot, image transfer, comparison and drain.
@@ -534,7 +534,7 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_range.py "$dir" "$trial" 
 
 For an isolated run with built executables, use
 `GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" range-commit`.
-Each peer runs six cases on fresh volumes. For the first three write exactly 4096 bytes
+Each peer runs seven cases on fresh volumes. For the first three write exactly 4096 bytes
 at 1048613 to a 1 MiB zero file. Require UNSTABLE4. In the first two cases issue COMMIT
 at that offset with count 4096 or zero, followed by GETFH in the same
 compound. Check the verifier and handle before requesting storage VM
@@ -599,6 +599,19 @@ Permit the old or written value independently for the first 37 dirty bytes
 and require zeros before the writes. A bounded count of 8155 would cover
 the same bytes. The wire control rejects that substitution.
 
+The seventh case uses sixteen writers and a separate observer on one
+file. For a focused run substitute `shared-commit` for `range-commit`.
+Open all seventeen connections and snapshot size, file ID and mtime.
+Writer i sends 4096 bytes at i × 65536. Each block repeats the nonzero
+big-endian writer ID. Wait for each full UNSTABLE4 reply before starting
+the next writer. The observer reads attributes again and sends the
+only COMMIT(0, 0) followed by GETFH. Check the common WRITE verifier
+against COMMIT and keep all connections open through storage death.
+Recover every block, the zero gaps, the unchanged control file and the
+exact post-write timestamp. Preserve `rpc.wire` and `writer-0.wire`
+through `writer-15.wire` for both peers. A focused run cannot attach
+a verdict to the worklist.
+
 The [independent reader](../duvet/commit_range.py) starts from the
 trial nonce and original request bytes. It checks the returned verifier,
 file identity, completed ext4 sync on that inode, guest and storage logs,
@@ -609,7 +622,7 @@ extension ranges end at EOF.
 
 For the prefix require exactly the written values in bytes 0 through
 4132. Allow either the original or the written value independently in
-bytes 4133 through 8191. Require zeros in the remaining tail. For the prefix and suffix the
+bytes 4133 through 8191. Require zeros in the remaining tail. For the prefix, suffix and shared file the
 [independent timestamp check](../duvet/ext4_time.py) runs read-only
 `/usr/sbin/debugfs -R "stat /d000/data"` on the hashed `replay.img`.
 Check the inode against the file ID and decode the raw ext4 seconds,

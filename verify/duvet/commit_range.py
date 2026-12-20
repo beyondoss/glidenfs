@@ -8,7 +8,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import open_file, pairs, require, sequenced, stateid, words, write_attrs
+from commit_wire import (decode, open_file, pairs, require, sequenced, server_id, stateid,
+                         words, write_attrs)
 from ext4_time import recovered_mtime
 
 SIZE, BLOCK = 1 << 20, 4096
@@ -19,7 +20,8 @@ TAIL = SIZE - 2 * BLOCK
 ITEM = b"x" * 31
 CUTS = {"RangeCommit": (OFFSET, BLOCK), "EofCommit": (OFFSET, 0), "BlockedCommit": (0, 0),
         "InteriorCommit": (START, BLOCK), "PrefixCommit": (0, BLOCK + 37),
-        "SuffixCommit": (TAIL + 37, 0)}
+        "SuffixCommit": (TAIL + 37, 0), "SharedCommit": (0, 0)}
+WRITERS = tuple(f"writer-{i}.wire" for i in range(16))
 OVERWRITES = {"InteriorCommit": MIDDLE, "PrefixCommit": 0, "SuffixCommit": TAIL}
 EDGES = ("PrefixCommit", "SuffixCommit")
 PEERS = ("linux", "candidate")
@@ -83,13 +85,57 @@ def wire(stream, candidate, nonce, cut, original=None):
     if shift:
         after = write_attrs(stream[9], sid, 8, candidate, handle, single_slot=True)
         times = modifications(before, after)
-    args, res = sequenced(stream[-1], [22, 5, 10], sid, 5 + len(writes) + 2 * shift, candidate, flags)
+    return finish(stream[-1], sid, 5 + len(writes) + 2 * shift, candidate, handle,
+                  (start, count), payload, verifier, times)
+
+
+def finish(pair, sid, seq, candidate, handle, extent, payload, verifier, times):
+    flags = []
+    args, res = sequenced(pair, [22, 5, 10], sid, seq, candidate, flags)
     commit = args[2].opcommit
-    require(args[1].opputfh.object == handle and (commit.offset, commit.count) == (start, count),
+    require(args[1].opputfh.object == handle and (commit.offset, commit.count) == extent,
             "COMMIT range")
     require(res[2].opcommit.resok4.writeverf == verifier, "COMMIT verifier")
     require(res[3].opgetfh.resok4.object == handle, "COMMIT GETFH")
     return payload, verifier.hex(), flags[0], times
+
+
+def shared_wire(observer, writers, candidate, nonce):
+    """Reconstruct every stripe independently of the Rust image and manifest."""
+    require(len(observer) == 9 and len(writers) == 16 and all(len(w) == 7 for w in writers),
+            "shared roster")
+    sessions, clients, servers = set(), set(), set()
+
+    def opened(stream, owner):
+        sid, handle, state = open_file(stream, candidate, owner)
+        exchange = decode(stream[0])[1].resarray[0].opexchange_id.eir_resok4
+        servers.add(server_id(exchange))
+        require(len(servers) == 1, "shared server")
+        require(sid not in sessions and exchange.eir_clientid not in clients, "shared identities")
+        sessions.add(sid)
+        clients.add(exchange.eir_clientid)
+        return sid, handle, state
+
+    sid, handle, _ = opened(observer, nonce)
+    before = write_attrs(observer[6], sid, 5, candidate, handle, single_slot=True)
+    image, verifier = bytearray(SIZE), None
+    for i, stream in enumerate(writers):
+        owner = (nonce + i + 1) % 2**64
+        writer, target, state = opened(stream, owner)
+        args, res = sequenced(stream[6], [22, 38], writer, 5, candidate, [])
+        write, done = args[2].opwrite, res[2].opwrite.resok4
+        require(args[1].opputfh.object == target == handle and stateid(write.stateid) == state,
+                "shared target")
+        base = i * 65536
+        require(owner and write.offset == base and write.data == owner.to_bytes(8, "big") * 512,
+                "shared stripe")
+        require(write.stable == done.committed == 0 and done.count == BLOCK, "shared UNSTABLE WRITE")
+        require(verifier is None or done.writeverf == verifier, "shared WRITE verifier")
+        verifier = done.writeverf
+        image[base:base + BLOCK] = write.data
+    after = write_attrs(observer[7], sid, 6, candidate, handle, single_slot=True)
+    return finish(observer[8], sid, 7, candidate, handle, (0, 0), bytes(image), verifier,
+                  modifications(before, after))
 
 
 def committed(cut, payload):
@@ -103,8 +149,10 @@ def committed(cut, payload):
 
 def recovered(entries, data, item, payload, cut="RangeCommit"):
     base = OVERWRITES.get(cut)
-    length = SIZE if base is not None else OFFSET + BLOCK
-    if base is not None:
+    length = SIZE
+    if cut == "SharedCommit":
+        require(len(data) == SIZE and data == payload, "shared recovered data")
+    elif base is not None:
         start, _ = CUTS[cut]
         require(len(data) == SIZE and len(payload) == 2 * BLOCK, "overwrite lengths")
         expected = committed(cut, payload)
@@ -115,6 +163,7 @@ def recovered(entries, data, item, payload, cut="RangeCommit"):
         require(all(got in (0, sent) for got, sent in zip(actual, payload, strict=True)),
                 "unexpected side bytes")
     else:
+        length = OFFSET + BLOCK
         require(data == bytes(OFFSET) + payload, "recovered data")
     require(item == ITEM, "recovered item")
     rows = re.fullmatch(
@@ -241,8 +290,15 @@ def trial(directory, candidate, nonce, cut, server, glide):
     require(store.parent == directory.parents[2] and re.fullmatch(r"persistent\.\w{8}", store.name),
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
-    payload, verifier, flags, times = wire(stream, candidate, nonce, cut, original)
     details = blocked_timing(log[3], len(stream)) if held else {}
+    writers = WRITERS if cut == "SharedCommit" else ()
+    require({path.name for path in directory.glob("*.wire")} == {"rpc.wire", *writers}, "capture roster")
+    if writers:
+        captures = [list(pairs((directory / name).read_bytes())) for name in writers]
+        payload, verifier, flags, times = shared_wire(stream, captures, candidate, nonce)
+        details["writers"] = len(captures)
+    else:
+        payload, verifier, flags, times = wire(stream, candidate, nonce, cut, original)
     inode, attributes, hashes = disk(store, payload, cut)
     if times:
         stamp = recovered_mtime(store / "replay.img", inode)
@@ -271,7 +327,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     require(re.findall(r"^([a-f0-9]{64})  .*/root/bin/glidenfs$", trace, re.M)
             == ([server] if candidate else []), "guest server")
     sync_trace(trace, candidate, inode, held)
-    files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
+    files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + writers + (extra if held else ())
     return {"owner": nonce, "offset": start, "count": count, "writeverf": verifier, "flags": flags,
             "validated_to_cut_request_ns": int(delay[1]), **details, "store": store.name, "disk": hashes,
             "inode": inode, "data_attributes": attributes, "delays": len(stream) - 8 if held else 0, "ports": ports,
@@ -428,6 +484,38 @@ def edge_controls(directory, nonce, store, rejected, cut):
     return accepted
 
 
+def shared_controls(directory, nonce, store):
+    observer = list(pairs((directory / "rpc.wire").read_bytes()))
+    writers = [list(pairs((directory / name).read_bytes())) for name in WRITERS]
+    image, _, _, times = shared_wire(observer, writers, True, nonce)
+    yield reject("shared roster", shared_wire, observer, writers[:-1], True, nonce)
+    yield reject("EXCHANGE_ID", shared_wire, observer, writers[:1] * 2 + writers[2:], True, nonce)
+
+    def changed(stream, side, index):
+        record = list(stream[-1])
+        raw = bytearray(record[side])
+        raw[index] ^= 1
+        record[side] = bytes(raw)
+        return stream[:-1] + [tuple(record)]
+
+    # WRITE ends in offset, stable, count, payload. The reply ends in
+    # count, committed, writeverf. Alter only one field per replay.
+    for reason, side, byte in (("shared target", 0, -4113), ("shared stripe", 0, -4105),
+                               ("shared stripe", 0, -1), ("shared UNSTABLE WRITE", 1, -13),
+                               ("shared UNSTABLE WRITE", 1, -9), ("shared WRITE verifier", 1, -1)):
+        bad = writers[:-1] + [changed(writers[-1], side, byte)]
+        yield reject(reason, shared_wire, observer, bad, True, nonce)
+    for reason, side, byte in (("COMMIT range", 0, -9), ("COMMIT range", 0, -5),
+                               ("COMMIT verifier", 1, 96), ("COMMIT GETFH", 1, 116)):
+        yield reject(reason, shared_wire, changed(observer, side, byte), writers, True, nonce)
+    entries = (store / "entries").read_text()
+    for offset in (0, 4096, 15 * 65536 + 4095, SIZE - 1):
+        bad = bytearray(image)
+        bad[offset] ^= 1
+        yield reject("shared recovered data", recovered, entries, bad, ITEM, image, "SharedCommit")
+    yield reject("recovered time_modify", verify_mtime, times, times["fileid"], times["before"])
+
+
 def check(build, root):
     files = {n: digest(build / n) for n in ("server", "verifier", "xdrdef/__init__.py",
              "xdrdef/nfs4_pack.py", "xdrdef/nfs4_type.py", "xdrdef/nfs4_const.py")}
@@ -463,6 +551,9 @@ def check(build, root):
         case = results[f"candidate-{cut}"]
         accepted.extend(edge_controls(root / f"candidate-{cut}", case["owner"],
                                       root.parents[1] / case["store"], rejected, cut))
+    shared = results["candidate-SharedCommit"]
+    rejected.extend(shared_controls(root / "candidate-SharedCommit", shared["owner"],
+                                    root.parents[1] / shared["store"]))
     return {"controls": rejected, "positive_controls": accepted, "build": files,
             "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 

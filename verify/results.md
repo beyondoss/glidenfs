@@ -6,6 +6,30 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Single observer after sixteen writers
+
+**Focused check only.** Run the [shared case](linux/persistent.md#commit-range-recovery)
+with the aaa117d release server and the debug verifier built with
+`cargo build --locked -p glidenfs-verify --features krb5i`.
+Trial `5961b44334aa09bc` used the same GlideFS executable as aaa117d.
+The verifier SHA-256 was
+`25a399c04b50308a7aa1834a0afd4fddf375c0a0b544521ef9779a88d09ac298`.
+
+Each peer returned 16 full UNSTABLE4 writes on separate sessions.
+Only the observer issued COMMIT. Linux and GlideNFS recovered all
+16 blocks, the zero-filled gaps and the exact modification time after
+storage VM loss. The [reader](duvet/commit_range.py) checked 17 captures
+per peer and rejected all 17 changes to the candidate case. It also
+reproduced all twelve individual ce5718e trials and rejected their
+combined roster because it lacked the shared pair.
+
+155 Python checks, 174 library tests and 98 verifier tests passed.
+Five library and 32 verifier tests were ignored. Formatting and workspace
+Clippy passed. Duvet paired four additional source blocks for 31 of 1,220.
+A new combined recording is required before assigning the four extent
+verdicts. The [method](methodology.md#one-commit-after-sixteen-writers)
+explains the scope of the storage and concurrency checks.
+
 ## Partial COMMIT recording at aaa117d
 
 **20 of 39 verified, 38 observed.** The [verifier and slot checks](#verifier-and-slot-controls)
