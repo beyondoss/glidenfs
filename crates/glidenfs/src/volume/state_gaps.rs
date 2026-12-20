@@ -4,11 +4,11 @@
 use super::*;
 use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE, LOCKED, NO_FH, NO_GRACE, ROFS, SERVERFAULT};
 
-fn code<T>(r: Result<T>) -> u32 {
+pub(super) fn code<T>(r: Result<T>) -> u32 {
     r.err().map_or(0, |e| e.0)
 }
 
-fn fixture<T>(test: impl FnOnce(&Volume, &Path) -> Result<T>) -> Result<T> {
+pub(super) fn fixture<T>(test: impl FnOnce(&Volume, &Path) -> Result<T>) -> Result<T> {
     let path =
         std::env::temp_dir().join(format!("glidenfs-gaps-{:x}", u64::from_be_bytes(random()?)));
     std::fs::create_dir(&path)?;
@@ -29,7 +29,7 @@ fn fixture<T>(test: impl FnOnce(&Volume, &Path) -> Result<T>) -> Result<T> {
     result
 }
 
-fn at<'a>(volume: &'a Volume, client: u64, name: &[u8]) -> Result<Files<'a>> {
+pub(super) fn at<'a>(volume: &'a Volume, client: u64, name: &[u8]) -> Result<Files<'a>> {
     let mut files = volume.compound(ClientId(client));
     let node = if name.is_empty() {
         volume.root.clone()
@@ -42,7 +42,7 @@ fn at<'a>(volume: &'a Volume, client: u64, name: &[u8]) -> Result<Files<'a>> {
 
 // OPEN4args up to the claim: seqid, access, deny, clientid, owner, then `tail`
 // (open-how and claim words) and the name where the claim has one.
-fn open_args(
+pub(super) fn open_args(
     seqid: u32,
     access: u32,
     deny: u32,
@@ -62,28 +62,33 @@ fn open_args(
     Ok(a)
 }
 
-const FH: &[u32] = &[0, 4]; // OPEN4_NOCREATE, CLAIM_FH
+pub(super) const FH: &[u32] = &[0, 4]; // OPEN4_NOCREATE, CLAIM_FH
 const NULL: &[u32] = &[0, 0]; // OPEN4_NOCREATE, CLAIM_NULL (name follows)
 const CREATE: &[u32] = &[1, 1, 0, 0, 0]; // GUARDED, no attrs, CLAIM_NULL
 
-fn open(files: &mut Files<'_>, args: &Output) -> Result<Vec<u8>> {
+pub(super) fn open(files: &mut Files<'_>, args: &Output) -> Result<Vec<u8>> {
     let mut out = Output::default();
     files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     Ok(out.0)
 }
 
-fn plain(files: &mut Files<'_>, owner: &[u8], access: u32, deny: u32) -> Result<StateId> {
+pub(super) fn plain(
+    files: &mut Files<'_>,
+    owner: &[u8],
+    access: u32,
+    deny: u32,
+) -> Result<StateId> {
     let out = open(files, &open_args(0, access, deny, 0, owner, FH, b"")?)?;
     StateId::decode(&mut Input(&out))
 }
 
-fn op(files: &mut Files<'_>, number: u32, args: &Output) -> Result<Vec<u8>> {
+pub(super) fn op(files: &mut Files<'_>, number: u32, args: &Output) -> Result<Vec<u8>> {
     let mut out = Output::default();
     files.operation(number, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     Ok(out.0)
 }
 
-fn stateid_then(id: StateId, rest: &[u32]) -> Output {
+pub(super) fn stateid_then(id: StateId, rest: &[u32]) -> Output {
     let mut a = Output::default();
     id.encode(&mut a);
     a.words(rest);
