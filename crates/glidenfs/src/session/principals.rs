@@ -4,7 +4,7 @@
 //! behavior before binding and turns these red.
 use super::*;
 use crate::status::{
-    BAD_SESSION, CLID_INUSE, CLIENTID_BUSY, NOT_SAME, PERM, STALE_CLIENT, WRONG_CRED,
+    BAD_SESSION, CLID_INUSE, CLIENTID_BUSY, IO, NOT_SAME, PERM, STALE_CLIENT, WRONG_CRED,
 };
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ fn bob() -> Principal {
 struct World {
     s: Sessions,
     volume: Volume,
+    root: std::path::PathBuf,
 }
 
 impl World {
@@ -32,7 +33,15 @@ impl World {
         Ok(Self {
             s: Sessions::new()?,
             volume: Volume::new(&root)?,
+            root,
         })
+    }
+
+    /// The same, with a recovery book persisted under the export root.
+    fn recovering() -> Result<Self> {
+        let mut w = Self::new()?;
+        w.volume.test_grace(&w.root)?;
+        Ok(w)
     }
 
     fn exchange(
@@ -236,5 +245,30 @@ fn another_principal_cannot_destroy_a_client_id() -> Result<()> {
     assert_eq!(w.exchange(&alice(), b"owner", 1, 0)?, client);
     assert_eq!(w.destroy_client(&alice(), client), Ok(()));
     assert_eq!(w.destroy_client(&bob(), client), Err(STALE_CLIENT));
+    Ok(())
+}
+
+/// CL35. RFC 8881 18.50.3 and the operations rules: a DESTROY_CLIENTID whose
+/// recovery-book withdrawal cannot be persisted fails visibly (IO), destroys
+/// nothing, and a retry never reports success for an unpersisted destroy.
+#[test]
+fn a_failed_withdrawal_fails_loudly_and_leaves_the_client() -> Result<()> {
+    let w = World::recovering()?;
+    let (client, session, links) = w.confirmed(&alice(), b"owner")?;
+    w.volume.complete(client)?;
+    w.destroy(session, &links)?;
+    // The snapshot is written through this name; a directory there fails the write.
+    let obstacle = w.root.join(".glidenfs-clients.tmp");
+    std::fs::create_dir(&obstacle)?;
+    assert_eq!(w.destroy_client(&alice(), client), Err(IO));
+    assert!(lock(&w.s.table)?.clients.contains_key(&client), "kept");
+    // An uncertain snapshot stops recovery changes until restart: the retry
+    // fails the same way and never reports a destroy that was not persisted.
+    std::fs::remove_dir(&obstacle)?;
+    assert_eq!(w.destroy_client(&alice(), client), Err(IO));
+    assert!(
+        lock(&w.s.table)?.clients.contains_key(&client),
+        "still kept"
+    );
     Ok(())
 }

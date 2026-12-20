@@ -214,7 +214,11 @@ impl Offer {
 impl Sessions {
     // Callback reception cannot pin leases. Recheck expiration and
     // incarnation under the registry lock after releasing the routes lock.
-    fn renew_callback(&self, channel: &Arc<Backchannel>, volume: &Volume) -> Result<()> {
+    pub(in crate::session) fn renew_callback(
+        &self,
+        channel: &Arc<Backchannel>,
+        volume: &Volume,
+    ) -> Result<()> {
         let mut table = lock(&self.table)?;
         let now = Instant::now();
         table.expire(volume, now)?;

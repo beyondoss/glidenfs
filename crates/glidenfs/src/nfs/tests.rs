@@ -955,6 +955,40 @@ fn destruction_requires_association_with_the_target_session() -> Result<()> {
     Ok(())
 }
 
+// DSESS9006. RFC 8881 18.37.3: DESTROY_SESSION discards the reply cache but
+// "locks, delegations, layouts, wants, and the lease, which are all tied to
+// the client ID, are not affected". A request still running on the session
+// (the LOCK of the pynfs race) is never torn down underneath: the destroy is
+// DELAY until the request has finished, and the state its OPEN created is
+// still the client's afterwards, so DESTROY_CLIENTID is CLIENTID_BUSY.
+#[test]
+fn destroying_a_session_waits_for_a_running_request_and_keeps_the_clients_state() -> Result<()> {
+    let f = Fixture::new()?;
+    let id = f.session(256)?;
+    let open = open_in(&f, id, 1, CREATE_NULL, b"item")?;
+    f.run(&open, 0, 4)?;
+    let client = f.export.sessions.find(id)?.client;
+    assert!(f.export.volume.has_state(client)?);
+    let mut link = Bindings::default();
+    let sequence = standalone(53, &id, &[2, 0, 0, 1]);
+    assert_eq!(status(&f, &mut link, &sequence)?, 0);
+    let destroy = standalone(44, &id, &[]);
+    let running = f.export.sessions.admit(id, &f.export.volume)?;
+    assert_eq!(status(&f, &mut link, &destroy)?, 10008, "request in flight");
+    drop(running);
+    assert_eq!(status(&f, &mut link, &destroy)?, 0);
+    assert_eq!(status(&f, &mut link, &destroy)?, 10052);
+    assert!(
+        f.export.volume.has_state(client)?,
+        "the client's state stays"
+    );
+    let mut destroy_client = Output::default();
+    destroy_client.words(&[0, 1, 1, 57]);
+    destroy_client.quad(client.0);
+    assert_eq!(status(&f, &mut link, &destroy_client)?, 10074);
+    Ok(())
+}
+
 #[test]
 fn destruction_from_a_sibling_forechannel_accepts_a_back_bound_target() -> Result<()> {
     let f = Fixture::new()?;

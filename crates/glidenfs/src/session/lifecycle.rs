@@ -2234,3 +2234,87 @@ fn reclaim_complete_needs_a_session_of_a_confirmed_client() -> Result<()> {
     );
     Ok(())
 }
+
+fn flags_at(export: &crate::server::Export, id: SessionId, serial: u32) -> Result<u32> {
+    let seq = Seq {
+        id,
+        serial,
+        slot: 0,
+        highest: 0,
+        cache: false,
+    };
+    let answer = run(export, &seq, 0, &[], &mut Bindings::default())?;
+    assert_eq!(answer.status, 0);
+    Ok(answer.sequence.ok_or(BAD_XDR)?[4])
+}
+
+// SQ16, SL26, CB27. RFC 8881 2.10.6.2: with no connection bound to the
+// session's backchannel "the server MUST indicate that the session has no
+// backchannel by setting the SEQ4_STATUS_CB_PATH_DOWN_SESSION flag bit in the
+// response to the next SEQUENCE" (18.46.3: it "remains set on all SEQUENCE
+// responses of the session until a connection is associated with the
+// session's a backchannel"). The client-wide CB_PATH_DOWN (0x1) is set too,
+// since the client then has no operational path at all.
+#[test]
+fn losing_the_only_back_connection_sets_cb_path_down_session_until_one_is_bound() -> Result<()> {
+    const CB_PATH_DOWN_SESSION: u32 = 0x200;
+    let (export, id) = callback_fixture()?;
+    let session = export.sessions.find(id)?;
+    assert_eq!(
+        flags_at(&export, id, 1)? & CB_PATH_DOWN_SESSION,
+        0,
+        "never bound"
+    );
+    let mut first = Bindings::default();
+    first.bind(&session, 2)?;
+    first
+        .back
+        .flush(&mut Output::default(), &mut io::sink())
+        .map_err(|_| BAD_XDR)?;
+    drop(first);
+    for serial in 2..5 {
+        let flags = flags_at(&export, id, serial)?;
+        assert_eq!(
+            flags & CB_PATH_DOWN_SESSION,
+            CB_PATH_DOWN_SESSION,
+            "SEQUENCE {serial}"
+        );
+        assert_eq!(
+            flags & CB_PATH_DOWN,
+            CB_PATH_DOWN,
+            "client-wide, SEQUENCE {serial}"
+        );
+    }
+    let mut second = Bindings::default();
+    second.bind(&session, 2)?;
+    assert_eq!(
+        flags_at(&export, id, 5)? & CB_PATH_DOWN_SESSION,
+        0,
+        "rebound"
+    );
+    Ok(())
+}
+
+// CB16. RFC 8881 20.9.3: "when the server receives the CB_SEQUENCE reply,
+// renew the lease of state related to the client ID."
+#[test]
+fn a_callback_reply_renews_the_clients_lease() -> Result<()> {
+    let (export, id) = callback_fixture()?;
+    let session = export.sessions.find(id)?;
+    let last = |client| -> Result<Instant> {
+        let table = lock(&export.sessions.table)?;
+        let record = table.clients.get(&client).ok_or(STALE_CLIENT)?;
+        Ok(*lock(&record.last_renewal)?)
+    };
+    let aged = Instant::now() - std::time::Duration::from_secs(30);
+    {
+        let table = lock(&export.sessions.table)?;
+        let record = table.clients.get(&session.client).ok_or(STALE_CLIENT)?;
+        *lock(&record.last_renewal)? = aged;
+    }
+    export
+        .sessions
+        .renew_callback(&session.callback, &export.volume)?;
+    assert!(last(session.client)? > aged);
+    Ok(())
+}

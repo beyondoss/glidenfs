@@ -411,6 +411,95 @@ mod tests {
         out.0
     }
 
+    // SQ17. RFC 8881 18.46.3: BACKCHANNEL_FAULT, "the server has lost track
+    // of the sequence ID for a slot in the backchannel", is reported on the
+    // session's SEQUENCE replies and, as the client "MUST" then destroy the
+    // session, never clears by itself: not by a disconnect, a rebinding or a
+    // later callback reply.
+    #[test]
+    fn a_backchannel_fault_persists_in_every_sequence_status() -> Result<()> {
+        const BACKCHANNEL_FAULT: u32 = 0x400;
+        let c = channel();
+        let mut routes = lock(&c.routes)?;
+        routes.recall.stage = Stage::Ready;
+        let call = send(&mut routes, &c)?;
+        assert_eq!(c.status() & BACKCHANNEL_FAULT, 0);
+        let mut out = Output::default();
+        out.words(&[0, 0, 0, 0, 10063, 0, 1, 11, 10063]);
+        routes.receive_recall(&c, &call, &out.0)?;
+        for _ in 0..3 {
+            assert_eq!(c.status() & BACKCHANNEL_FAULT, BACKCHANNEL_FAULT);
+        }
+        routes.disconnected();
+        routes.confirmed = 1;
+        c.paths.store(1, Ordering::Release);
+        c.update_loss(&routes);
+        assert_eq!(c.status() & BACKCHANNEL_FAULT, BACKCHANNEL_FAULT);
+        Ok(())
+    }
+
+    // CB16, the half in this module. A CB_SEQUENCE reply that executed
+    // (status 0) is the one that renews the client's lease; a failed
+    // CB_SEQUENCE does not.
+    #[test]
+    fn only_an_executed_callback_reply_asks_for_a_lease_renewal() -> Result<()> {
+        let c = channel();
+        let mut routes = lock(&c.routes)?;
+        routes.recall.stage = Stage::Ready;
+        let call = send(&mut routes, &c)?;
+        let mut failed = Output::default();
+        failed.words(&[0, 0, 0, 0, 10068, 0, 1, 11, 10068]);
+        assert_eq!(
+            routes.receive_recall(&c, &call, &failed.0)?,
+            Outcome::SequenceFailed
+        );
+        routes.recall.stage = Stage::Ready;
+        let call = send(&mut routes, &c)?;
+        assert_eq!(
+            routes.receive_recall(&c, &call, &reply(1, 0))?,
+            Outcome::Renew
+        );
+        Ok(())
+    }
+
+    // SS3. RFC 8881 2.10.3: a session has separate fore and back channel slot
+    // tables. Fore SEQUENCE IDs and the CB_SEQUENCE serial advance independently.
+    #[test]
+    fn fore_and_back_slot_tables_advance_independently() -> Result<()> {
+        let channel = Arc::new(channel());
+        let space = space::Space::new(8192);
+        let session = Session {
+            client: ClientId(1),
+            callback: Arc::clone(&channel),
+            fore: Channel {
+                request: 7168,
+                response: 8192,
+                cached: 1024,
+                ops: 4,
+                slots: 1,
+            },
+            slots: vec![Mutex::new(Slot::New)].into_boxed_slice(),
+            charge: space.charge(8192)?,
+        };
+        lock(&channel.routes)?.confirmed = 1;
+        channel.paths.store(1, Ordering::Release);
+        channel.request();
+        for serial in 1..=3 {
+            accept(&session, &seq(0, serial), 1)?;
+        }
+        assert_eq!(lock(&channel.routes)?.recall.serial, 1, "fore traffic");
+        let call = send(&mut *lock(&channel.routes)?, &channel)?;
+        lock(&channel.routes)?.receive_recall(&channel, &call, &reply(1, 0))?;
+        assert_eq!(lock(&channel.routes)?.recall.serial, 2, "one callback");
+        accept(&session, &seq(0, 4), 1)?;
+        let mut out = Output::default();
+        assert!(matches!(
+            session.begin(&seq(0, 2), b"low", 1, 128, 0, &mut out),
+            Err(MISORDERED)
+        ));
+        Ok(())
+    }
+
     #[test]
     fn retry_while_the_original_is_running_is_not_a_fatal_fault() -> Result<()> {
         let c = channel();
