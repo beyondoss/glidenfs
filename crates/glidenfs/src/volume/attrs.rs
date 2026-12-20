@@ -190,6 +190,9 @@ pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
 // restart (§4.2.2). A default export draws a fresh identity key per boot, and
 // its cache may evict a handle, so a handle can stop resolving at any time.
 const RDATTR_ERROR: u128 = 1 << 11;
+
+// RFC 8881 §5.8.2.7: the fileid of the pseudo-fs root directory.
+const PSEUDO_FILEID: u64 = 1;
 pub(super) const fn fh_expire_type(recovery: bool) -> u32 {
     if recovery {
         0 // FH4_PERSISTENT
@@ -326,7 +329,15 @@ impl Files<'_> {
                         deferred = Some(out.0.len() - CHILD_ID_BYTES..out.0.len());
                     }
                 },
-                20 | 55 => out.quad(if pseudo { 1 } else { m.ino() }),
+                20 => out.quad(if pseudo { PSEUDO_FILEID } else { m.ino() }),
+                // RFC 8881 §5.8.2.23: the root of a file system reports the
+                // fileid of the directory it is mounted on, which for the
+                // export root is the pseudo-fs directory that names it.
+                55 => out.quad(if pseudo || id == Some(&self.volume.root.id[..]) {
+                    PSEUDO_FILEID
+                } else {
+                    m.ino()
+                }),
                 21..=23 | 42..=44 => {
                     if stats.is_none() {
                         stats = Some(fs::fstatvfs(&self.volume.root.file)?)

@@ -793,6 +793,30 @@ fn link_of_an_unlinked_object_is_stale() -> Result<()> {
     Ok(())
 }
 
+// §5.8.2.23: mounted_on_fileid of a file system root is the fileid of the
+// directory it is mounted on, and the export root is mounted on the
+// pseudo-fs; the reply of the pseudo-fs directory's own fileid (§5.8.2.7)
+// is the expected value. Everywhere else it equals fileid.
+#[test]
+fn mounted_on_fileid_of_the_export_root_is_the_pseudo_fs_directory_fileid() -> Result<()> {
+    let (_t, volume) = fixture()?;
+    let mut ops = volume.compound(ClientId(1));
+    ops.set(Handle::Pseudo);
+    let (_, pseudo_fileid) = getattr_one(&mut ops, 20)?;
+    ops.set(Handle::Real(volume.root.clone()));
+    let (_, mounted_on) = getattr_one(&mut ops, 55)?;
+    assert_eq!(mounted_on, pseudo_fileid, "export root");
+    for object in [&b"f"[..], b"d", b"l", b"p"] {
+        ops.set(handle(&volume, object)?);
+        assert_eq!(
+            getattr_one(&mut ops, 55)?.1,
+            getattr_one(&mut ops, 20)?.1,
+            "{object:?}"
+        );
+    }
+    Ok(())
+}
+
 // §5.8.1.13: the filehandle attribute equals GETFH for the same object.
 #[test]
 fn the_filehandle_attribute_equals_getfh_for_every_object_type() -> Result<()> {
