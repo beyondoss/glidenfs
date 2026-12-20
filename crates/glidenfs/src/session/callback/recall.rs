@@ -307,6 +307,20 @@ impl Routes {
         let status = x.word()?;
         x.opaque(0)?;
         let count = x.word()?;
+        if count == 0 {
+            // RFC 8881 §19.2.5: these statuses come back with a zero-length
+            // result array. The call failed but the path is fine and no
+            // serial is consumed: wait for renewed demand.
+            if !matches!(
+                status,
+                22 | 10006 | 10008 | 10021 | 10036 | 10040 | 10065..=10067 | 10070
+            ) {
+                return Err(BAD_XDR);
+            }
+            x.end()?;
+            self.recall.stage = Stage::Retry;
+            return Ok(Outcome::SequenceFailed);
+        }
         if x.word()? != 11 {
             return Err(BAD_XDR);
         }
@@ -407,6 +421,40 @@ mod tests {
         assert!(routes.recall.stage == Stage::Retry);
         assert_eq!(routes.recall.serial, 1);
         assert_eq!(c.status(), CB_PATH_DOWN);
+        Ok(())
+    }
+
+    // RFC 8881 §19.2.5: a client may answer a CB_COMPOUND with one of these
+    // statuses and a zero-length result array. The callback failed; the
+    // connection stays open and the serial is unchanged (R-2, CB08).
+    #[test]
+    fn zero_result_error_reply_fails_the_call_but_keeps_the_connection() -> Result<()> {
+        let c = channel();
+        for status in [
+            22, 10006, 10008, 10021, 10036, 10040, 10065, 10066, 10067, 10070,
+        ] {
+            let mut routes = lock(&c.routes)?;
+            routes.recall.stage = Stage::Ready;
+            let call = send(&mut routes, &c)?;
+            let mut out = Output::default();
+            out.words(&[0, 0, 0, 0, status, 0, 0]);
+            assert_eq!(
+                routes.receive_recall(&c, &call, &out.0)?,
+                Outcome::SequenceFailed,
+                "status {status}"
+            );
+            assert_eq!(routes.recall.serial, 1);
+            assert!(routes.recall.stage == Stage::Retry);
+        }
+        // OK with no results, or any other status, is malformed.
+        for status in [0, 10004, 10063] {
+            let mut routes = lock(&c.routes)?;
+            routes.recall.stage = Stage::Ready;
+            let call = send(&mut routes, &c)?;
+            let mut out = Output::default();
+            out.words(&[0, 0, 0, 0, status, 0, 0]);
+            assert_eq!(routes.receive_recall(&c, &call, &out.0), Err(BAD_XDR));
+        }
         Ok(())
     }
 

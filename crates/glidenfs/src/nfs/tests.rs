@@ -9,6 +9,7 @@ use crate::{
 use std::{fs, path::PathBuf};
 
 mod gaps;
+mod remainder;
 
 impl Budget {
     pub(crate) fn for_test(room: usize, following: u32, overflow: u32) -> Self {

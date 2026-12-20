@@ -42,10 +42,12 @@ pub(crate) fn compound(
     export: &crate::server::Export,
     call: &mut Call<'_>,
 ) -> Result<()> {
-    let tag = x.opaque(1024)?;
+    // RFC 8881 §16.2.3: MINOR_VERS_MISMATCH takes precedence over all other
+    // errors. Without a supported minor version the rest of the request has
+    // no known encoding, so the 1024-byte tag limit (an implementation
+    // choice) and the count word are only decode rules for minor version 1.
+    let tag = x.opaque(usize::MAX)?;
     let minor = x.word()?;
-    let identity = x.0;
-    let count = x.word()?;
     let status_pos = out.0.len();
     out.word(0);
     out.opaque(tag)?;
@@ -54,6 +56,11 @@ pub(crate) fn compound(
     if minor != 1 {
         return out.patch(status_pos, 10021);
     }
+    if tag.len() > 1024 {
+        return Err(BAD_XDR);
+    }
+    let identity = x.0;
+    let count = x.word()?;
     // RFC 8881 §§16.2.3–4. Reject the tag before SEQUENCE admission.
     if std::str::from_utf8(tag).is_err() {
         return out.patch(status_pos, 22);

@@ -654,7 +654,8 @@ impl Files<'_> {
                             }
                             self.parent()?;
                         }
-                        _ => return Err(INVAL),
+                        // secinfo_style4 is an XDR enum (RFC 8881 §18.45.1).
+                        _ => return Err(BAD_XDR),
                     }
                 }
                 if self.integrity {
@@ -753,6 +754,11 @@ impl Files<'_> {
         let owner = x.opaque(1024)?;
         let (create, mut attrs) = Creation::decode(x)?;
         let claim = x.word()?;
+        // open_claim_type4 is an XDR enum 0..=6 (RFC 8881 §18.16.1); a
+        // discriminant outside it is a decode error, before any state gate.
+        if claim > 6 {
+            return Err(BAD_XDR);
+        }
         // RFC 8881 18.16.3: CLAIM_DELEGATE_CUR and CLAIM_DELEG_CUR_FH are
         // valid during and after grace, so RECLAIM_COMPLETE state never
         // gates them. No delegation is ever granted, so the stateid they

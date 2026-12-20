@@ -248,3 +248,49 @@ mod tests {
 
 #[cfg(test)]
 mod timing;
+
+#[cfg(test)]
+mod null_procedure {
+    use super::*;
+
+    fn call(records: &[u32]) -> io::Result<Vec<u8>> {
+        let export = crate::server::Export {
+            sessions: crate::session::Sessions::new()?,
+            volume: crate::volume::Volume::new(std::path::Path::new("."))?,
+        };
+        let mut input = Output::default();
+        input.words(records);
+        let mut sent = Vec::new();
+        // The input ends after the last record: the only legal failure.
+        let end = connection(
+            input.0.as_slice(),
+            &mut sent,
+            &export,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(end.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
+        Ok(sent)
+    }
+
+    // RFC 8881 §16.1: NULL has a void argument and a void result, and the
+    // server should do no unnecessary work: the reply is the bare accepted
+    // header (RC01, RC02). Trailing argument bytes are not void.
+    #[test]
+    fn null_takes_and_returns_nothing() -> io::Result<()> {
+        let mut expected = Output::default();
+        expected.words(&[LAST | 24, 2, 1, 0, 0, 0, 0]);
+        // AUTH_NONE, then AUTH_SYS with a minimal credential.
+        assert_eq!(
+            call(&[LAST | 40, 2, 0, 2, 100003, 4, 0, 0, 0, 0, 0])?,
+            expected.0
+        );
+        let sys = [LAST | 60, 2, 0, 2, 100003, 4, 0, 1, 20, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(call(&sys)?, expected.0);
+        // One word of arguments: GARBAGE_ARGS (RPC accept_stat 4).
+        let reply = call(&[LAST | 44, 2, 0, 2, 100003, 4, 0, 0, 0, 0, 0, 7])?;
+        let mut garbage = Output::default();
+        garbage.words(&[LAST | 24, 2, 1, 0, 0, 0, 4]);
+        assert_eq!(reply, garbage.0);
+        Ok(())
+    }
+}
