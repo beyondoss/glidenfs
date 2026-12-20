@@ -70,7 +70,14 @@ impl Fixture {
         };
         Ok(Self { root, export })
     }
+    // A confirmed client whose RECLAIM_COMPLETE has been sent.
     fn session(&self, cached: u32) -> Result<[u8; 16]> {
+        let (session, client) = self.fresh_session(cached)?;
+        self.export.volume.complete(client)?;
+        Ok(session)
+    }
+
+    fn fresh_session(&self, cached: u32) -> Result<([u8; 16], crate::session::ClientId)> {
         let mut arg = Output::default();
         arg.quad(1);
         arg.opaque(&random::<8>()?)?;
@@ -101,8 +108,7 @@ impl Fixture {
         assert_eq!(grant.word()?, 256); // ca_maxresponsesize
         assert_eq!(grant.word()?, cached); // ca_maxresponsesize_cached
         assert_eq!(grant.word()?, 16); // ca_maxoperations
-        sessions.find(session)?.reclaim(false)?;
-        Ok(session)
+        Ok((session, crate::session::ClientId(client)))
     }
 
     // Empty tag, SEQUENCE, PUTROOTFH and LOOKUP v000 consume exactly
@@ -1250,5 +1256,97 @@ fn destroy_clientid_is_busy_while_the_client_has_a_session() -> Result<()> {
     unknown.words(&[0, 1, 1, 57]);
     unknown.quad(client.0 ^ 1);
     assert_eq!(status(&f, &mut link, &unknown)?, 10022);
+    Ok(())
+}
+
+// RFC 8881 18.51 and 18.16.3 through the COMPOUND dispatcher. A client that
+// has not sent its global RECLAIM_COMPLETE is not "complete" (Fixture::session
+// sends it, `fresh_session` does not).
+impl Fixture {
+    // SEQUENCE (slot 0, `serial`) followed by the given operations.
+    fn steps(&self, session: [u8; 16], serial: u32, ops: &[&[u32]]) -> Result<Output> {
+        let mut x = Output::default();
+        x.words(&[0, 1, 1 + u32::try_from(ops.len()).map_err(|_| BAD_XDR)?, 53]);
+        x.0.extend_from_slice(&session);
+        x.words(&[serial, 0, 0, 0]);
+        for op in ops {
+            x.words(op);
+        }
+        Ok(x)
+    }
+}
+
+fn be(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+const PUTROOTFH: &[u32] = &[24];
+const RECLAIM_COMPLETE: &[u32] = &[58, 0];
+
+// PUTROOTFH, LOOKUP v000, then OPEN of "item" with the given tail after the
+// owner: the open-how and claim words, then the name for CLAIM_NULL.
+fn open_in(
+    f: &Fixture,
+    session: [u8; 16],
+    serial: u32,
+    tail: &[u32],
+    name: &[u8],
+) -> Result<Output> {
+    let mut x = f.steps(session, serial, &[PUTROOTFH, &[15, 4, 0x7630_3030]])?;
+    x.patch(8, 4)?; // SEQUENCE, PUTROOTFH, LOOKUP and the OPEN below
+    x.words(&[18, 0, 3, 0, 0, 0]);
+    x.opaque(b"owner")?;
+    x.words(tail);
+    if !name.is_empty() {
+        x.opaque(name)?;
+    }
+    Ok(x)
+}
+
+const CREATE_NULL: &[u32] = &[1, 1, 0, 0, 0]; // OPEN4_CREATE, GUARDED, no attrs, CLAIM_NULL
+const PREVIOUS: &[u32] = &[0, 1, 0]; // NOCREATE, CLAIM_PREVIOUS, no delegation
+
+#[test]
+fn reclaim_complete_for_one_fs_needs_a_filehandle_and_completes_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    let (session, _) = f.fresh_session(256)?;
+    // 18.51.3: rca_one_fs TRUE requires a current filehandle.
+    let bare = f.steps(session, 1, &[&[58, 1]])?;
+    assert_eq!(f.run(&bare, 10020, 2)?, be(&[58, 10020]));
+    // With one, a filesystem that is not migrating makes it a no-op: OK.
+    let with = f.steps(session, 2, &[PUTROOTFH, &[58, 1]])?;
+    assert_eq!(f.run(&with, 0, 3)?, be(&[24, 0, 58, 0]));
+    // It did not complete the global recovery: a non-reclaim OPEN is GRACE.
+    let open = open_in(&f, session, 3, CREATE_NULL, b"item")?;
+    assert_eq!(f.run(&open, 10013, 4)?, be(&[24, 0, 15, 0, 18, 10013]));
+    Ok(())
+}
+
+#[test]
+fn a_non_reclaim_open_waits_for_the_global_reclaim_complete() -> Result<()> {
+    let f = Fixture::new()?;
+    let (session, _) = f.fresh_session(256)?;
+    let open = open_in(&f, session, 1, CREATE_NULL, b"item")?;
+    assert_eq!(f.run(&open, 10013, 4)?, be(&[24, 0, 15, 0, 18, 10013]));
+    assert!(!f.root.join("item").try_exists()?);
+    let done = f.steps(session, 2, &[RECLAIM_COMPLETE])?;
+    assert_eq!(f.run(&done, 0, 2)?, be(&[58, 0]));
+    let open = open_in(&f, session, 3, CREATE_NULL, b"item")?;
+    f.run(&open, 0, 4)?;
+    assert!(f.root.join("item").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn a_reclaim_after_reclaim_complete_is_no_grace() -> Result<()> {
+    let f = Fixture::new()?;
+    let (session, _) = f.fresh_session(256)?;
+    // This server has no recovery in progress, so a reclaim never has a role.
+    let before = open_in(&f, session, 1, PREVIOUS, b"")?;
+    assert_eq!(f.run(&before, 10033, 4)?, be(&[24, 0, 15, 0, 18, 10033]));
+    let done = f.steps(session, 2, &[RECLAIM_COMPLETE])?;
+    f.run(&done, 0, 2)?;
+    let after = open_in(&f, session, 3, PREVIOUS, b"")?;
+    assert_eq!(f.run(&after, 10033, 4)?, be(&[24, 0, 15, 0, 18, 10033]));
     Ok(())
 }

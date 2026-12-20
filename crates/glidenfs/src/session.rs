@@ -54,7 +54,6 @@ struct Client {
     serial: u32,
     last: Result<Created>,
     paths: Arc<std::sync::atomic::AtomicUsize>,
-    complete: Arc<AtomicBool>,
 }
 // RFC 8881 §18.36.4. A one-slot reply cache per client survives the
 // destruction of the very session it created. Never retain the session here.
@@ -129,7 +128,6 @@ impl Bindings {
 
 pub(crate) struct Session {
     pub client: ClientId,
-    reclaim: Arc<AtomicBool>,
     callback: Arc<Backchannel>,
     fore: Channel,
     slots: Box<[Mutex<Slot>]>,
@@ -242,7 +240,6 @@ impl Registry {
                 serial: 0,
                 last: Err(MISORDERED),
                 paths: Arc::default(),
-                complete: Arc::default(),
             },
         );
         Ok(id)
@@ -279,7 +276,6 @@ impl Registry {
         if self.sessions.contains_key(&id) {
             return Err(DELAY);
         }
-        let reclaim = Arc::clone(&c.complete);
         let paths = Arc::clone(&c.paths);
         let mut refund = 0;
         let mut live = self.sessions.len();
@@ -319,7 +315,6 @@ impl Registry {
         let charge = self.space.charge(bytes)?;
         let session = Arc::new(Session {
             client,
-            reclaim,
             callback: Arc::new(Backchannel::new(callback, paths, id, back, fore.slots - 1)),
             fore,
             slots: (0..fore.slots).map(|_| Mutex::new(Slot::New)).collect(),
@@ -752,16 +747,6 @@ pub(crate) enum Action<'a> {
     Uncached,
 }
 impl Session {
-    pub fn reclaim_complete(&self) -> bool {
-        self.reclaim.load(Ordering::Acquire)
-    }
-    pub fn reclaim(&self, one: bool) -> Result<()> {
-        // No migrating filesystems here. Only a global completion changes state.
-        if !one && self.reclaim.swap(true, Ordering::AcqRel) {
-            return Err(Status(10054));
-        }
-        Ok(())
-    }
     pub fn begin<'a>(
         &'a self,
         seq: &'a Sequence,

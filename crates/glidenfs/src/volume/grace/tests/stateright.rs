@@ -116,7 +116,7 @@ fn replay(path: &Path, h: &History) -> Result<()> {
     for ((id, name), prior) in CLIENTS.into_iter().zip(&h.prior) {
         v.confirm(id, name, 1, None)?;
         if *prior != Prior::Absent {
-            v.complete(id, || Ok(()))?;
+            v.complete(id)?;
             enrolled.insert(id);
         }
         match prior {
@@ -153,9 +153,9 @@ fn replay(path: &Path, h: &History) -> Result<()> {
             match event {
                 Event::Silent => continue,
                 Event::Finish => {
-                    v.complete(id, || Ok(()))?;
+                    v.complete(id)?;
                     enrolled.insert(id);
-                    require(v.complete(id, || Ok(())) == Err(Status(10054)))?;
+                    require(v.complete(id) == Err(Status(10054)))?;
                 }
                 Event::Retire | Event::Replace => {
                     if event == Event::Retire {
@@ -181,7 +181,7 @@ fn replay(path: &Path, h: &History) -> Result<()> {
         v.confirm(id, name, 1, None)?;
         check_client(&v, id, &enrolled, &holders)?;
         require(matches!(v.grant(id, false), Err(GRACE)))?;
-        v.complete(id, || Ok(()))?;
+        v.complete(id)?;
         enrolled.remove(&id);
         check_client(&v, id, &enrolled, &holders)?;
         if !enrolled.is_empty() {

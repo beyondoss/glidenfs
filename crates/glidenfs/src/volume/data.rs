@@ -91,7 +91,8 @@ mod tests {
         args.opaque(&[owner])?;
         args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
         let mut out = Output::default();
-        files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+        files.reclaimed()?;
+        files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 
@@ -256,7 +257,8 @@ mod tests {
                 args.words(&[1, 1, 2, 0, 2, 4, 0, 0]); // GUARDED, mode 000, CLAIM_NULL
                 args.opaque(name)?;
                 let mut out = Output::default();
-                files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+                files.reclaimed()?;
+                files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
                 let id = StateId::decode(&mut Input(&out.0))?;
                 let fd = io(&files, id, access)?;
                 assert_eq!(fs::fcntl_getfl(&*fd)? & OFlags::RWMODE, flags);

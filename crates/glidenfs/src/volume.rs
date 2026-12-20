@@ -8,7 +8,7 @@ use crate::{
 use glidenfs_kernels::shares::{Modes, Scan};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, Metadata, OpenOptions},
     io,
     os::{
@@ -38,12 +38,17 @@ mod locks;
 mod namespace;
 mod recovery;
 mod state;
+#[cfg(test)]
+mod state_gaps;
+#[cfg(test)]
+mod stateid_matrix;
 mod storage;
 mod writeback;
 use state::{Grants, Other, StateId};
 const BAD_STATE: Status = Status(10025);
 const NO_FH: Status = Status(10020);
 const NOTSUPP: Status = Status(10004);
+const NO_GRACE: Status = Status(10033);
 const INVAL: Status = Status(22);
 const DELAY: Status = Status(10008);
 const NOENT: Status = Status(2);
@@ -243,6 +248,9 @@ pub(crate) struct Volume {
     open_limit: usize,
     data_slots: data::Slots,
     grace: Option<grace::Grace>,
+    // Clients that sent a global RECLAIM_COMPLETE. The only copy of that
+    // fact: `grace::Volume::complete` writes it, `grant` reads it.
+    reclaimed: Mutex<HashSet<ClientId>>,
     pseudo: Vec<u8>,
     handles: Mutex<Handles>,
     locks: Mutex<Vec<locks::Owner>>,
@@ -326,6 +334,7 @@ impl Volume {
             open_limit: data::state_limit(exports),
             data_slots: data::Slots::new(handles.limit),
             grace: None,
+            reclaimed: Mutex::default(),
             pseudo,
             handles: Mutex::new(handles),
             opens: Mutex::default(),
@@ -492,6 +501,17 @@ pub(crate) struct Files<'a> {
     saved: Option<(Handle, Option<StateId>)>,
 }
 const MAX_NAME: u32 = 255;
+
+#[cfg(test)]
+impl Files<'_> {
+    // The client has sent its RECLAIM_COMPLETE; a repeat is not a failure here.
+    fn reclaimed(&self) -> Result<()> {
+        match self.volume.complete(self.client) {
+            Err(Status(10054)) => Ok(()),
+            result => result,
+        }
+    }
+}
 
 fn component<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
     // component4 has no XDR bound. Check maxname only after decoding.
@@ -737,7 +757,6 @@ impl Files<'_> {
         &mut self,
         x: &mut Input<'_>,
         out: &mut Output,
-        complete: bool,
         budget: Budget,
     ) -> Result<()> {
         self.volume.writeback.ready()?;
@@ -770,14 +789,29 @@ impl Files<'_> {
             }
             return Err(BAD_STATE);
         }
-        if claim != 1 && !complete {
-            return Err(Status(10013));
+        if claim > 6 {
+            // open_claim_type4 is an XDR enum.
+            return Err(BAD_XDR);
         }
         let grant = self.volume.grant(self.client, claim == 1)?;
-        if claim == 1 {
-            if !matches!(create, Creation::Existing) {
-                return Err(INVAL);
+        // RFC 8881 18.16.3 lets a server decline CLAIM_DELEGATE_PREV and
+        // CLAIM_DELEG_PREV_FH, and 15.2 omits NOTSUPP from OPEN. This server
+        // never grants a delegation and CREATE_SESSION purges the previous
+        // incarnation's state, so the client "has no current role in
+        // reclaiming" one (15.1.9.3): NO_GRACE, after the GRACE gate above.
+        if matches!(claim, 3 | 6) {
+            if claim == 3 {
+                component(x)?;
             }
+            return Err(NO_GRACE);
+        }
+        // 18.16.3: OPEN4_CREATE names the file, so the claim must carry a
+        // name: CLAIM_NULL (or a delegation claim). CLAIM_PREVIOUS and
+        // CLAIM_FH carry none, so a create with them is INVAL.
+        if matches!(claim, 1 | 4) && !matches!(create, Creation::Existing) {
+            return Err(INVAL);
+        }
+        if claim == 1 {
             // open_delegation_type4 is an XDR enum (RFC 4506 4.3): NONE, READ,
             // WRITE, NONE_EXT. No delegation is ever granted, so claiming one
             // is a reclaim that could not have existed (RFC 8881 15.1.9.4).
@@ -811,8 +845,9 @@ impl Files<'_> {
                     Err(e) => return Err(e),
                 }
             }
-            1 | 4 if matches!(create, Creation::Existing) => Some(parent.clone()),
-            _ => return Err(NOTSUPP),
+            1 | 4 => Some(parent.clone()),
+            // Delegation claims and out-of-range values returned above.
+            _ => return Err(BAD_XDR),
         };
         // Preflight the reply before staging or changing a file.
         budget.open(x, attrs.bits, requested)?;
@@ -982,19 +1017,17 @@ impl Files<'_> {
             });
         }
         let opens = lock(&self.volume.opens)?;
-        let (open, direct) = match opens.get(&id.other) {
-            Some(o) => (o, true),
+        let (open, current) = match opens.get(&id.other) {
+            Some(o) => (o, o.id),
             None => {
-                let key = self.lock_open(id)?;
-                (opens.get(&key).ok_or(BAD_STATE)?, false)
+                let (key, state) = self.lock_entry(id)?;
+                (opens.get(&key).ok_or(BAD_STATE)?, state)
             }
         };
         if open.client != self.client || !Arc::ptr_eq(node, &open.node) {
             return Err(BAD_STATE);
         }
-        if direct {
-            id.check(open.id)?;
-        }
+        id.check(current)?;
         if open.access & access == 0 {
             return Err(Status(10038));
         }
@@ -1101,10 +1134,10 @@ mod tests {
         }
         args.word(0);
         args.opaque(b"item")?;
+        files.reclaimed()?;
         files.open(
             &mut Input(&args.0),
             &mut Output::default(),
-            true,
             Budget::UNLIMITED,
         )
     }

@@ -209,7 +209,7 @@ fn execute(
             valid
         };
         let result = result.and_then(|()| match op {
-            18 => files.open(x, out, session.reclaim_complete(), budget),
+            18 => files.open(x, out, budget),
             40 => session.backchannel_ctl(x, budget, &export.sessions),
             41 => Err(Status(10081)),
             42 => export.sessions.exchange(x, out, budget),
@@ -228,12 +228,12 @@ fn execute(
                     Err(Status(10020))
                 } else {
                     budget.check(x, 0)?;
+                    // No migrating filesystems: a per-filesystem completion
+                    // changes nothing (§18.51.3).
                     if one {
-                        session.reclaim(true)
+                        Ok(())
                     } else {
-                        export
-                            .volume
-                            .complete(session.client, || session.reclaim(false))
+                        export.volume.complete(session.client)
                     }
                 }
             }),

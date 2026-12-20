@@ -97,7 +97,6 @@ fn solo_sequence_exceeding_cache_does_not_advance_slot() -> Result<()> {
     };
     let s = Session {
         client: ClientId(1),
-        reclaim: Arc::default(),
         callback: Arc::default(),
         fore: chan,
         slots: vec![Mutex::new(Slot::New)].into(),
@@ -355,12 +354,12 @@ fn creation_replay_is_separate_from_session_slots_and_lifetime() -> Result<()> {
     let second = create(&s, &vol, id, 2, 123)?;
     assert_ne!(first, second);
     let next = s.find(second)?;
-    active.reclaim(true)?;
-    assert!(!next.reclaim_complete());
-    next.reclaim(false)?;
-    assert!(active.reclaim_complete());
-    assert_eq!(active.reclaim(false), Err(Status(10054)));
-    active.reclaim(true)
+    // The completion belongs to the client, not to a session: it holds across
+    // both sessions, and a second one is COMPLETE_ALREADY.
+    assert_eq!(next.client, active.client);
+    vol.complete(id)?;
+    assert_eq!(vol.complete(id), Err(Status(10054)));
+    Ok(())
 }
 
 #[test]
@@ -463,7 +462,6 @@ fn solo_session() -> Result<Session> {
     };
     Ok(Session {
         client: ClientId(1),
-        reclaim: Arc::default(),
         callback: Arc::default(),
         fore: chan,
         slots: vec![Mutex::new(Slot::New)].into(),
@@ -528,7 +526,6 @@ fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Res
     };
     let s = Session {
         client: ClientId(1),
-        reclaim: Arc::default(),
         callback: Arc::new(Backchannel::new(
             Callback::default(),
             Arc::default(),
@@ -1400,7 +1397,7 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
         volume.test_grace(&path)?;
         let (client, ..) = exchange(&s, 1, 0)?;
         let id = create(&s, &volume, client, 1, 123)?;
-        volume.complete(client, || s.find(id)?.reclaim(false))?;
+        volume.complete(client)?;
         std::fs::create_dir(path.join(".glidenfs-clients.tmp"))?;
         let now = Instant::now();
         {
@@ -1525,5 +1522,41 @@ fn create_session_grants_never_exceed_the_offer_or_use_rdma() -> Result<()> {
             assert!(got <= asked, "{granted:?} exceeds {offer:?}");
         }
     }
+    Ok(())
+}
+
+// RFC 8881 8.3: the lease_time attribute (§5.8.1.11) is the period the server
+// enforces. A client renewed one second inside it is live; one second beyond it
+// is expired.
+#[test]
+fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
+    let s = Sessions::new()?;
+    let vol = crate::volume::Volume::new(std::path::Path::new("."))?;
+    let (client, ..) = exchange(&s, 1, 0)?;
+    create(&s, &vol, client, 1, 123)?;
+    let mut files = vol.compound(client);
+    let mut out = Output::default();
+    files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
+    let mut args = Output::default();
+    args.words(&[1, 1 << 10]); // GETATTR lease_time (attribute 10)
+    let mut out = Output::default();
+    files.operation(9, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+    let mut x = Input(&out.0);
+    assert_eq!((x.word()?, x.word()?), (1, 1 << 10));
+    let lease = Input(x.opaque(4)?).word()?;
+    let period = std::time::Duration::from_secs(u64::from(lease));
+    let now = Instant::now();
+    let renew = |age: std::time::Duration| -> Result<()> {
+        let mut table = lock(&s.table)?;
+        *lock(&table.clients.get(&client).ok_or(STALE_CLIENT)?.last_renewal)? = now - age;
+        table.next_expiry = Some(now);
+        Ok(())
+    };
+    renew(period - std::time::Duration::from_secs(1))?;
+    s.expire(&vol, now)?;
+    assert_eq!(lock(&s.table)?.sessions.len(), 1);
+    renew(period + std::time::Duration::from_secs(1))?;
+    s.expire(&vol, now)?;
+    assert!(lock(&s.table)?.sessions.is_empty());
     Ok(())
 }

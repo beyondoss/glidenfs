@@ -166,6 +166,8 @@ impl Volume {
         let mut locks = lock(&self.locks)?;
         // Acquire all fallible guards before changing any client state.
         let mut handles = lock(&self.handles)?;
+        let mut reclaimed = lock(&self.reclaimed)?;
+        reclaimed.retain(|c| !retired_client(*c));
         locks.retain(|l| !retired_client(l.client));
         let retired: Vec<_> = opens
             .extract_if(|_, o| retired_client(o.client))
@@ -185,6 +187,7 @@ impl Volume {
             }
         }
         drop(handles);
+        drop(reclaimed);
         drop(locks);
         drop(opens);
         drop(retired);
@@ -206,14 +209,21 @@ impl Files<'_> {
         }
     }
 
-    pub(super) fn lock_open(&self, id: StateId) -> Result<Other> {
+    // The open a lock stateid belongs to and the lock state's current id.
+    // The caller checks the seqid after the filehandle (RFC 8881 8.2.4).
+    pub(super) fn lock_entry(&self, id: StateId) -> Result<(Other, StateId)> {
         let owners = lock(&self.volume.locks)?;
         let owner = owners
             .iter()
             .find(|l| l.client == self.client && l.has_key(id.other))
             .ok_or(BAD_STATE)?;
-        id.check(owner.state)?;
-        Ok(owner.open)
+        Ok((owner.open, owner.state))
+    }
+    #[cfg(test)]
+    pub(super) fn lock_open(&self, id: StateId) -> Result<Other> {
+        let (open, state) = self.lock_entry(id)?;
+        id.check(state)?;
+        Ok(open)
     }
     pub(super) fn locks(
         &mut self,
@@ -411,7 +421,8 @@ mod tests {
         args.opaque(owner)?;
         args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
         let mut out = Output::default();
-        files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+        files.reclaimed()?;
+        files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 
@@ -748,6 +759,9 @@ mod tests {
     fn delegation_current_claims_are_never_grace() -> Result<()> {
         fixture(|volume, node| {
             for complete in [false, true] {
+                if complete {
+                    volume.complete(ClientId(1))?;
+                }
                 for claim in [2_u32, 5] {
                     let mut files = volume.compound(ClientId(1));
                     files.set(Handle::Real(node.clone()));
@@ -763,7 +777,6 @@ mod tests {
                     let r = files.open(
                         &mut Input(&args.0),
                         &mut Output::default(),
-                        complete,
                         Budget::UNLIMITED,
                     );
                     assert_eq!(r, Err(BAD_STATE), "claim {claim} complete {complete}");
@@ -1227,7 +1240,8 @@ mod tests {
             args.opaque(b"a")?;
             args.words(&[0, 4]);
             let mut out = Output::default();
-            files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+            files.reclaimed()?;
+            files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
             let mut x = Input(&out.0);
             StateId::decode(&mut x)?;
             x.word()?;
@@ -1263,7 +1277,7 @@ mod tests {
                 let before = recovering(&path)?;
                 for (client, owner) in [(FIRST, &b"first"[..]), (SECOND, &b"second"[..])] {
                     before.confirm(client, owner, 1, None)?;
-                    before.complete(client, || Ok(()))?;
+                    before.complete(client)?;
                     grace::Grant::install(before.grant(client, false)?, || Ok(()))?;
                 }
             }
@@ -1285,7 +1299,7 @@ mod tests {
         args.opaque(owner)?;
         args.words(&[0, 1, 0]); // OPEN4_NOCREATE, CLAIM_PREVIOUS, no delegation
         let mut out = Output::default();
-        files.open(&mut Input(&args.0), &mut out, false, Budget::UNLIMITED)?;
+        files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 
@@ -1300,7 +1314,7 @@ mod tests {
                 Err(Status(10013))
             );
             for client in [FIRST, SECOND] {
-                volume.complete(client, || Ok(()))?;
+                volume.complete(client)?;
             }
             run(&mut stranger, 13, &lockt_args(2, 0, 1)?).0?;
             Ok(())
@@ -1321,7 +1335,7 @@ mod tests {
             assert_eq!(status, Err(Status(10035)));
             // Outside grace the same conflict is an ordinary denial.
             for client in [FIRST, SECOND] {
-                volume.complete(client, || Ok(()))?;
+                volume.complete(client)?;
             }
             let (status, out) = run(&mut second, 12, &lock_args(1, false, b, 5, 1)?);
             assert_eq!(status, Err(Status(10010)));

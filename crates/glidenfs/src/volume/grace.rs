@@ -3,7 +3,7 @@
 //! No new conflicting state until every eligible client has finished or
 //! remaining eligibility has been durably withdrawn at the deadline.
 use super::*;
-use glidenfs_kernels::grace::{Admission, admit, completion};
+use glidenfs_kernels::grace::{Admission, Completion, admit, complete, completion};
 use snapshot::{Kind, Records, Snapshot};
 use std::{
     collections::BTreeSet,
@@ -12,13 +12,11 @@ use std::{
 };
 
 const GRACE: Status = Status(10013);
-const NO_GRACE: Status = Status(10033);
 const IO: Status = Status(5);
 type Record = [u8; 32];
 
 struct Client {
     record: Record,
-    complete: bool,
 }
 
 pub(super) struct Book {
@@ -215,13 +213,7 @@ impl Volume {
         if let Some(id) = old {
             book.clients.remove(&id);
         }
-        book.clients.insert(
-            client,
-            Client {
-                record,
-                complete: false,
-            },
-        );
+        book.clients.insert(client, Client { record });
         Ok(())
     }
 
@@ -248,18 +240,26 @@ impl Volume {
         Ok(())
     }
 
-    pub(crate) fn complete(
-        &self,
-        client: ClientId,
-        finish: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    // The one place a client's RECLAIM_COMPLETE is decided and recorded.
+    // `reclaimed` holds the clients that completed; the grace book is
+    // locked first whenever both are held.
+    pub(crate) fn complete(&self, client: ClientId) -> Result<()> {
         let Some(grace) = &self.grace else {
-            return finish();
+            let mut done = lock(&self.reclaimed)?;
+            return match complete(done.contains(&client)) {
+                Completion::Already => Err(Status(10054)),
+                Completion::Done => {
+                    done.insert(client);
+                    Ok(())
+                }
+            };
         };
         let fault = |_| Status(10006);
         let mut book = grace.enter(Instant::now).map_err(fault)?;
         let active = book.clients.get(&client).ok_or(Status(10006))?;
-        if active.complete {
+        // Other holders of `reclaimed` never wait on the book, and the book
+        // lock held here serialises completions, so this check stays true.
+        if complete(lock(&self.reclaimed)?.contains(&client)) == Completion::Already {
             return Err(Status(10054));
         }
         let record = active.record;
@@ -272,8 +272,7 @@ impl Volume {
         grace
             .enroll(&mut book, record, kind)
             .map_err(|e| if e == DELAY { e } else { fault(e) })?;
-        finish()?;
-        book.clients.get_mut(&client).ok_or(NO_GRACE)?.complete = true;
+        lock(&self.reclaimed)?.insert(client);
         book.pending.remove(&record);
         grace.finish_if_empty(&book);
         Ok(())
@@ -304,14 +303,21 @@ impl Volume {
     // RECLAIM_COMPLETE or timeout could let an ordinary request run first.
     pub(super) fn grant(&self, client: ClientId, reclaim: bool) -> Result<Option<Grant<'_>>> {
         let Some(grace) = &self.grace else {
-            return if reclaim { Err(NO_GRACE) } else { Ok(None) };
+            // Without recovery every client is an ordinary eligible one.
+            let complete = lock(&self.reclaimed)?.contains(&client);
+            return match admit(Some(Kind::Eligible), complete, false, false, reclaim) {
+                Admission::NoGrace => Err(NO_GRACE),
+                Admission::Wait => Err(GRACE),
+                _ => Ok(None),
+            };
         };
         let book = grace.enter(Instant::now)?;
         let active = book.clients.get(&client).ok_or(NO_GRACE)?;
         let record = active.record;
+        let complete = lock(&self.reclaimed)?.contains(&client);
         match admit(
             book.records.get(&record).copied(),
-            active.complete,
+            complete,
             reclaim && book.pending.contains(&record),
             !book.pending.is_empty(),
             reclaim,
@@ -355,7 +361,7 @@ mod tests {
     fn eligible(path: &Path) -> Result<()> {
         let v = server(path)?;
         v.confirm(A, b"first", 1, None)?;
-        v.complete(A, || Ok(()))?;
+        v.complete(A)?;
         Grant::install(v.grant(A, false)?, || Ok(()))?;
         Ok(())
     }
@@ -366,7 +372,7 @@ mod tests {
             eligible(path)?;
             let v = server(path)?;
             v.confirm(B, b"next", 2, None)?;
-            v.complete(B, || Ok(()))?;
+            v.complete(B)?;
             assert!(matches!(v.grant(B, false), Err(GRACE)));
             assert!(matches!(v.grant(B, true), Err(NO_GRACE)));
             drop(v);
@@ -377,7 +383,7 @@ mod tests {
             assert!(matches!(v.grant(B, true), Err(NO_GRACE)));
             v.withdraw(|id| id == A)?;
             assert_eq!(v.ordinary_io(), Err(GRACE));
-            v.complete(B, || Ok(()))?;
+            v.complete(B)?;
             v.ordinary_io()?;
             drop(v);
             let v = server(path)?;
@@ -394,19 +400,19 @@ mod tests {
         fixture(|path| {
             let v = server(path)?;
             v.confirm(A, b"first", 1, None)?;
-            v.complete(A, || Ok(()))?;
+            v.complete(A)?;
             v.confirm(B, b"next", 2, None)?;
-            v.complete(B, || Ok(()))?;
+            v.complete(B)?;
             Grant::install(v.grant(A, false)?, || Ok(()))?;
             drop(v);
             let v = server(path)?;
             v.confirm(A, b"first", 1, None)?;
             assert!(v.grant(A, true)?.is_some());
-            v.complete(A, || Ok(()))?;
+            v.complete(A)?;
             assert!(matches!(v.grant(A, false), Err(GRACE)));
             v.confirm(B, b"next", 2, None)?;
             assert!(matches!(v.grant(B, true), Err(NO_GRACE)));
-            v.complete(B, || Ok(()))?;
+            v.complete(B)?;
             assert!(v.grant(A, false)?.is_none());
             Ok(())
         })
@@ -422,7 +428,7 @@ mod tests {
                 }
                 let v = server(path)?;
                 v.confirm(A, b"first", 1, None)?;
-                v.complete(A, || Ok(()))?;
+                v.complete(A)?;
                 std::fs::create_dir(path.join(".glidenfs-clients.tmp"))?;
                 let mut files = v.compound(A);
                 files.set(Handle::Real(v.root.clone()));
@@ -439,7 +445,6 @@ mod tests {
                     files.open(
                         &mut Input(&args.0),
                         &mut Output::default(),
-                        true,
                         Budget::UNLIMITED
                     ),
                     Err(IO)
@@ -461,7 +466,7 @@ mod tests {
         fixture(|path| {
             let v = server(path)?;
             v.confirm(A, b"first", 1, None)?;
-            v.complete(A, || Ok(()))?;
+            v.complete(A)?;
             let grant = v.grant(A, false)?.ok_or(IO)?;
             assert_eq!(
                 Grant::install(Some(grant), || Err::<(), _>(DELAY)),
@@ -472,7 +477,7 @@ mod tests {
             v.confirm(A, b"first", 1, None)?;
             assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
             assert_eq!(v.ordinary_io(), Err(GRACE));
-            v.complete(A, || Ok(()))?;
+            v.complete(A)?;
             v.ordinary_io()
         })
     }
@@ -515,12 +520,12 @@ mod tests {
             grace.snapshot.store(&records)?;
             let v = server(path)?;
             v.confirm(B, b"next", 2, None)?;
-            assert_eq!(v.complete(B, || Err(INVAL)), Err(DELAY));
+            assert_eq!(v.complete(B), Err(DELAY));
             assert_eq!(Snapshot::load(path, &KEY)?.1, records);
             v.confirm(A, &0_usize.to_be_bytes(), 1, None)?;
             assert!(v.grant(A, true)?.is_some());
             v.withdraw(|id| id == A)?;
-            v.complete(B, || Ok(()))?;
+            v.complete(B)?;
             assert_eq!(Snapshot::load(path, &KEY)?.1.len(), snapshot::LIMIT);
             assert_eq!(v.ordinary_io(), Err(GRACE));
             Ok(())
@@ -534,13 +539,9 @@ mod tests {
             v.confirm(A, b"first", 1, None)?;
             let staging = path.join(".glidenfs-clients.tmp");
             std::fs::create_dir(&staging)?;
-            let mut finished = false;
-            let result = v.complete(A, || {
-                finished = true;
-                Ok(())
-            });
-            assert_eq!(result, Err(Status(10006)));
-            assert!(!finished);
+            assert_eq!(v.complete(A), Err(Status(10006)));
+            // The failed completion recorded nothing: a retry is not COMPLETE_ALREADY.
+            assert!(!lock(&v.reclaimed)?.contains(&A));
             assert_eq!(v.ordinary_io(), Err(IO));
             std::fs::remove_dir(&staging)?;
             assert!(Snapshot::load(path, &KEY)?.1.is_empty());
@@ -572,7 +573,7 @@ mod tests {
             let v = server(path)?;
             v.confirm(A, b"first", 1, None)?;
             v.confirm(B, b"next", 2, None)?;
-            v.complete(B, || Ok(()))?;
+            v.complete(B)?;
             // A non-file blocks replacement of the staging name.
             let staging = path.join(".glidenfs-clients.tmp");
             std::fs::create_dir(&staging)?;

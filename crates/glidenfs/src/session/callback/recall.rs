@@ -528,7 +528,6 @@ mod tests {
         let space = space::Space::new(16 * 8192);
         let session = Session {
             client: ClientId(1),
-            reclaim: Arc::default(),
             callback: Arc::clone(&channel),
             fore: Channel {
                 request: 7168,

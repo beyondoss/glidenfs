@@ -218,7 +218,8 @@ fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
         args.opaque(&node.id)?;
         args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
         let mut out = Output::default();
-        files.open(&mut Input(&args.0), &mut out, true, Budget::UNLIMITED)?;
+        files.reclaimed()?;
+        files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 
@@ -368,10 +369,10 @@ fn deny_write(volume: &Volume, path: Option<&Arc<Node>>, deny: u32) -> Result<()
     if path.is_none() {
         args.opaque(b"alias")?;
     }
+    files.reclaimed()?;
     files.open(
         &mut Input(&args.0),
         &mut Output::default(),
-        true,
         Budget::UNLIMITED,
     )
 }
