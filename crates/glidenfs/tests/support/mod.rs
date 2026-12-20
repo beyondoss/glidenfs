@@ -304,7 +304,7 @@ pub fn start_granting(
 
 /// An empty export root with its `v000` directory.
 pub fn fresh_root(name: &str) -> Result<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000"))?;
     Ok(root)

@@ -20,7 +20,7 @@ fn exports() -> Res<&'static [(u16, PathBuf); 2]> {
     EXPORTS
         .get_or_init(|| {
             let one = |name: &str| -> Res<(u16, PathBuf)> {
-                let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+                let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&root);
                 std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
                 let port = std::net::TcpListener::bind(("127.0.0.1", 0))
