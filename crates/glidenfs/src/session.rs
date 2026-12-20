@@ -1153,4 +1153,6 @@ mod gaps;
 #[cfg(test)]
 mod lifecycle;
 #[cfg(test)]
+mod mach_cred_red;
+#[cfg(test)]
 mod slot_rows;
