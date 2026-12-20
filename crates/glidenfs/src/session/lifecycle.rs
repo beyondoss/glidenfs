@@ -1,5 +1,10 @@
 //! RFC 8881 §§18.35–37. Use the actual operation XDR and state tables.
 use super::*;
+use crate::status::{
+    BAD_SESSION, BADSLOT, CLIENTID_BUSY, COMPLETE_ALREADY, DELAY, FALSE_RETRY, INVAL, IO,
+    MISORDERED, NO_SPACE, NOENT, NOT_ONLY_OP, NOT_SAME, NOTSUPP, REP_TOO_BIG_TO_CACHE,
+    STALE_CLIENT, TOOSMALL,
+};
 
 fn exchange(s: &Sessions, verifier: u64, flags: u32) -> Result<(ClientId, u32, u32)> {
     let mut arg = Output::default();
@@ -31,7 +36,7 @@ fn ssv_requires_both_algorithm_lists_and_a_window_even_with_integrity() -> Resul
             assert_eq!(offer.validate(true), Err(INVAL));
         } else {
             // Structural validation succeeded. Negotiation remains unsupported.
-            assert_eq!(offer.validate(true), Err(Status(10004)));
+            assert_eq!(offer.validate(true), Err(NOTSUPP));
         }
     }
     Ok(())
@@ -75,10 +80,10 @@ fn exchange_rejects_invalid_offers_before_replacing_the_pending_client() -> Resu
 #[test]
 fn update_requires_confirmation_and_retry_supersedes_pending_id() -> Result<()> {
     let s = Sessions::new()?;
-    assert_eq!(exchange(&s, 1, 0x4000_0000), Err(Status(2)));
+    assert_eq!(exchange(&s, 1, 0x4000_0000), Err(NOENT));
     let (pending, n, flags) = exchange(&s, 1, 0)?;
     assert_eq!((n, flags), (1, 0x1_0000));
-    assert_eq!(exchange(&s, 1, 0x4000_0000), Err(Status(2)));
+    assert_eq!(exchange(&s, 1, 0x4000_0000), Err(NOENT));
     assert!(lock(&s.table)?.clients.contains_key(&pending));
     let (new, ..) = exchange(&s, 1, 0)?;
     assert_ne!(new, pending);
@@ -112,7 +117,7 @@ fn solo_sequence_exceeding_cache_does_not_advance_slot() -> Result<()> {
     };
     assert_eq!(
         s.begin(&seq, b"x", 1, 80, 0, &mut Output::default()).err(),
-        Some(Status(10067))
+        Some(REP_TOO_BIG_TO_CACHE)
     );
     seq.cache = false;
     assert!(matches!(
@@ -236,7 +241,7 @@ fn undersized_callback_offer_is_replayed_until_the_next_create_sequence() -> Res
         )?;
         Input(&reply.0).fixed()
     };
-    let too_small = Err(Status(10005));
+    let too_small = Err(TOOSMALL);
     assert_eq!(offer(2, 10, 8192, 128), too_small);
     assert_eq!(offer(2, 8192, 8192, 128), too_small);
     assert_eq!(offer(3, 95, 76, 1), too_small);
@@ -308,7 +313,7 @@ fn replacement_commits_only_on_confirmation() -> Result<()> {
     let (old, ..) = exchange(&s, 1, 0)?;
     let first = create(&s, &vol, old, 1, 123)?;
     assert_eq!(exchange(&s, 1, 0x4000_0000)?, (old, 2, 0x8001_0000));
-    assert_eq!(exchange(&s, 2, 0x4000_0000), Err(Status(10027)));
+    assert_eq!(exchange(&s, 2, 0x4000_0000), Err(NOT_SAME));
     let (new, ..) = exchange(&s, 2, 0)?;
     assert_eq!(create(&s, &vol, new, 2, 123), Err(MISORDERED));
     assert_eq!(s.find(first)?.client, old);
@@ -336,7 +341,7 @@ fn creation_replay_is_separate_from_session_slots_and_lifetime() -> Result<()> {
             Budget::UNLIMITED,
             &bindings
         ),
-        Err(Status(10081))
+        Err(NOT_ONLY_OP)
     );
     assert_eq!(
         s.destroy_session(&mut Input(&first), None, true, Budget::UNLIMITED, &bindings),
@@ -358,7 +363,7 @@ fn creation_replay_is_separate_from_session_slots_and_lifetime() -> Result<()> {
     // both sessions, and a second one is COMPLETE_ALREADY.
     assert_eq!(next.client, active.client);
     vol.complete(id)?;
-    assert_eq!(vol.complete(id), Err(Status(10054)));
+    assert_eq!(vol.complete(id), Err(COMPLETE_ALREADY));
     Ok(())
 }
 
@@ -545,7 +550,7 @@ fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Res
     let out = || Output::default();
     assert_eq!(
         s.begin(&at(9, 0), b"r", 1, 80, 0, &mut out()).err(),
-        Some(Status(10053))
+        Some(BADSLOT)
     );
     assert!(matches!(
         s.begin(&at(1, 0), b"r", 1, 80, 0, &mut out())?,
@@ -937,9 +942,9 @@ fn creation_caches_missing_callback_context_error() -> Result<()> {
             Budget::UNLIMITED,
             &mut Bindings::default()
         ),
-        Err(Status(2))
+        Err(NOENT)
     );
-    assert_eq!(create(&sessions, &vol, client, 1, 123), Err(Status(2)));
+    assert_eq!(create(&sessions, &vol, client, 1, 123), Err(NOENT));
     assert!(lock(&sessions.table)?.sessions.is_empty());
     create(&sessions, &vol, client, 2, 123)?;
     Ok(())
@@ -1171,13 +1176,13 @@ fn replay_space_is_reserved_only_once_and_cached_failure_survives_reuse() -> Res
     }
     assert_eq!(
         offered_session(&s, &volume, client, seq, &mut link),
-        Err(Status(28))
+        Err(NO_SPACE)
     );
     let id = ids.first().ok_or(BAD_SESSION)?;
     s.destroy_session(&mut Input(id), None, true, Budget::UNLIMITED, &link)?;
     assert_eq!(
         offered_session(&s, &volume, client, seq, &mut link),
-        Err(Status(28))
+        Err(NO_SPACE)
     );
     assert_eq!(
         offered_session(&s, &volume, client, seq + 1, &mut link)?.1,
@@ -1407,7 +1412,7 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
                 now - std::time::Duration::from_secs(91);
             table.next_expiry = Some(now);
         }
-        assert_eq!(s.expire(&volume, now), Err(Status(5)));
+        assert_eq!(s.expire(&volume, now), Err(IO));
         assert!(s.admit(id, &volume).is_err());
         assert!(s.expire(&volume, Instant::now()).is_err());
         Ok(())
@@ -1691,14 +1696,14 @@ fn destroy_clientid_removes_once_and_is_stale_after() -> Result<()> {
             .sessions
             .destroy_client(&mut Input(&arg.0), &export.volume, Budget::UNLIMITED)
     };
-    assert_eq!(destroy(id), Err(Status(10074)), "sessions exist");
+    assert_eq!(destroy(id), Err(CLIENTID_BUSY), "sessions exist");
     let mut link = Bindings::default();
     link.attach(&export.sessions.find(session)?);
     export
         .sessions
         .destroy_session(&mut Input(&session), None, true, Budget::UNLIMITED, &link)?;
     destroy(id)?;
-    assert_eq!(destroy(id), Err(Status(10022)));
+    assert_eq!(destroy(id), Err(STALE_CLIENT));
     // Only the named client was touched.
     assert!(lock(&export.sessions.table)?.clients.contains_key(&other));
     Ok(())

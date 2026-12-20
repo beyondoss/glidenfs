@@ -1,6 +1,10 @@
 //! COMPOUND stops at the first failed operation. An accepted slot is completed
 //! before writing the reply, even if the peer has already disconnected.
 mod budget;
+use crate::status::{
+    INVAL, NO_FH, NOT_ONLY_OP, NOTSUPP, OP_ILLEGAL, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT,
+    WRONGSEC,
+};
 use crate::{
     session::{Action, Bindings, Sequence, Session},
     xdr::{BAD_XDR, Input, Output, Result, Status},
@@ -53,9 +57,9 @@ impl<'a> Call<'a> {
 // including as the second operation of an uncached retry (§2.10.6.1.3).
 fn opcode(x: &mut Input<'_>) -> (u32, Result<()>) {
     match x.word() {
-        Ok(op @ (20 | 30 | 35 | 36 | 39)) => (op, Err(Status(10004))),
+        Ok(op @ (20 | 30 | 35 | 36 | 39)) => (op, Err(NOTSUPP)),
         Ok(op @ 3..=58) => (op, Ok(())),
-        Ok(_) => (10044, Err(Status(10044))),
+        Ok(_) => (10044, Err(OP_ILLEGAL)),
         Err(e) => (10044, Err(e)),
     }
 }
@@ -169,7 +173,7 @@ fn first(
     }
     sessions.expire(&export.volume, std::time::Instant::now())?;
     if count != 1 && matches!(op, 41..=44 | 57) {
-        return Err(Status(10081));
+        return Err(NOT_ONLY_OP);
     }
     match op {
         41 => {
@@ -190,11 +194,11 @@ fn first(
             x,
             out,
             Budget::UNLIMITED,
-            call.bindings.principal.as_deref().ok_or(Status(10006))?,
+            call.bindings.principal.as_deref().ok_or(SERVERFAULT)?,
             Some(&export.volume),
         )?,
         43 => {
-            let who = call.bindings.principal.clone().ok_or(Status(10006))?;
+            let who = call.bindings.principal.clone().ok_or(SERVERFAULT)?;
             sessions.create_for(
                 x,
                 out,
@@ -206,7 +210,7 @@ fn first(
         }
         44 => sessions.destroy_session(x, None, true, Budget::UNLIMITED, call.bindings)?,
         57 => sessions.destroy_client(x, &export.volume, Budget::UNLIMITED)?,
-        _ => return Err(Status(10071)),
+        _ => return Err(OP_NOT_IN_SESSION),
     }
     x.end()?;
     Ok((0, 1))
@@ -251,11 +255,11 @@ fn execute(
         let result = result.and_then(|()| match op {
             18 => files.open(x, out, budget),
             40 => session.backchannel_ctl(x, budget, &export.sessions),
-            41 => Err(Status(10081)),
+            41 => Err(NOT_ONLY_OP),
             42 => bindings
                 .principal
                 .clone()
-                .ok_or(Status(10006))
+                .ok_or(SERVERFAULT)
                 .and_then(|who| {
                     export
                         .sessions
@@ -264,7 +268,7 @@ fn execute(
             43 => bindings
                 .principal
                 .clone()
-                .ok_or(Status(10006))
+                .ok_or(SERVERFAULT)
                 .and_then(|who| {
                     export
                         .sessions
@@ -276,10 +280,10 @@ fn execute(
                     .destroy_session(x, Some(session), following == 0, budget, bindings)
             }
             57 => export.sessions.destroy_client(x, &export.volume, budget),
-            53 => Err(Status(10064)),
+            53 => Err(SEQUENCE_POS),
             58 => x.boolean().and_then(|one| {
                 if one && !files.has_handle() {
-                    Err(Status(10020))
+                    Err(NO_FH)
                 } else {
                     budget.check(x, 0)?;
                     // No migrating filesystems: a per-filesystem completion
@@ -296,7 +300,7 @@ fn execute(
             54 => {
                 x.opaque(usize::MAX)?;
                 x.opaque(usize::MAX)?;
-                Err(Status(22))
+                Err(INVAL)
             }
             _ => files.operation(op, x, out, budget),
         });
@@ -308,7 +312,7 @@ fn execute(
             && result.is_ok()
             && !matches!(Input(x.0).word(), Ok(33 | 52))
         {
-            Err(Status(10016))
+            Err(WRONGSEC)
         } else {
             result
         };

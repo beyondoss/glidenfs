@@ -1,4 +1,5 @@
 use super::*;
+use crate::status::{ACCESS, DELAY, EXIST, NO_SPACE, STALE};
 
 fn fixture(limit: usize, test: impl FnOnce(&Volume, &Path) -> Result<()>) -> Result<()> {
     let root = std::env::temp_dir().join(format!(
@@ -113,7 +114,7 @@ fn rejected_replacements_preserve_handles_across_eviction() -> Result<()> {
             let mut args = Output::default();
             args.opaque(old.as_bytes())?;
             args.opaque(new.as_bytes())?;
-            assert_eq!(call(&mut files, 29, &args.0), Err(Status(17)));
+            assert_eq!(call(&mut files, 29, &args.0), Err(EXIST));
             assert_eq!(volume.root.change()?, before);
             for (name, id, change) in &handles {
                 let node = volume.lookup(id)?;
@@ -193,10 +194,10 @@ fn create_reserves_before_publication_and_refunds_failed_syscalls() -> Result<()
         drop(held);
 
         lock(&volume.handles)?.catalog.free = 0;
-        assert_eq!(call(&mut files, 6, &create), Err(Status(28)));
+        assert_eq!(call(&mut files, 6, &create), Err(NO_SPACE));
         assert!(!root.join("dir").try_exists()?);
         lock(&volume.handles)?.catalog.free = 1;
-        assert_eq!(call(&mut files, 6, &mkdir(b"second")?), Err(Status(17)));
+        assert_eq!(call(&mut files, 6, &mkdir(b"second")?), Err(EXIST));
         assert_eq!(volume.root.change()?, before);
         {
             let handles = lock(&volume.handles)?;
@@ -238,14 +239,14 @@ fn directory_changes_keep_export_scannable() -> Result<()> {
         args.words(&[2, 0, 2, 4, 0o600]);
         let create = call(&mut files, 6, &args.0);
         assert!(!root.join("new").try_exists()?);
-        assert_eq!(create, Err(Status(13)));
+        assert_eq!(create, Err(ACCESS));
 
         let node = volume.open_child(&volume.root, b"existing")?;
         let before = node.change()?;
         files.set(Handle::Real(node.clone()));
         let mut args = Output::default();
         args.words(&[0, 0, 0, 0, 2, 0, 2, 4, 0o300]);
-        assert_eq!(call(&mut files, 34, &args.0), Err(Status(13)));
+        assert_eq!(call(&mut files, 34, &args.0), Err(ACCESS));
         assert_eq!(node.change()?, before);
         drop(files);
         drop(node);

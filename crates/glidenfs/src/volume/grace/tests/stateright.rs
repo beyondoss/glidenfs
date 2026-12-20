@@ -2,6 +2,7 @@
 //! Replay against private on-disk snapshots. Never derive the oracle from
 //! the server's book, snapshot encoding or decision kernel.
 use super::*;
+use crate::status::{ACCESS, COMPLETE_ALREADY, GRACE, IO, NO_GRACE};
 use ::stateright::{Checker, Model, Property, StateRecorder};
 use std::collections::HashSet;
 
@@ -125,8 +126,8 @@ fn replay(path: &Path, h: &History) -> Result<()> {
                 holders.insert(id);
             }
             Prior::FailedInstall => {
-                let failed: Result<()> = Grant::install(v.grant(id, false)?, || Err(Status(13)));
-                require(failed == Err(Status(13)))?;
+                let failed: Result<()> = Grant::install(v.grant(id, false)?, || Err(ACCESS));
+                require(failed == Err(ACCESS))?;
             }
             _ => {}
         }
@@ -155,7 +156,7 @@ fn replay(path: &Path, h: &History) -> Result<()> {
                 Event::Finish => {
                     v.complete(id)?;
                     enrolled.insert(id);
-                    require(v.complete(id) == Err(Status(10054)))?;
+                    require(v.complete(id) == Err(COMPLETE_ALREADY))?;
                 }
                 Event::Retire | Event::Replace => {
                     if event == Event::Retire {

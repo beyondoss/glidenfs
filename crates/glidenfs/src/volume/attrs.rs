@@ -1,5 +1,8 @@
 //! NFS attribute bitmaps, fattr4 and directory enumeration.
 use super::*;
+use crate::status::{
+    ATTRNOTSUPP, BAD_COOKIE, INVAL, NOT_SAME, NOTSUPP, SAME, STALE, TOOSMALL, WRONG_TYPE,
+};
 
 // Linux ext4_max_size on the extent + huge_file format used by the
 // export images. One logical block number is reserved. Cache per mount.
@@ -119,10 +122,10 @@ fn enumerate(
         position = u64::try_from(entry.offset()).unwrap_or_default();
     }
     if !found {
-        return Err(Status(10027));
+        return Err(NOT_SAME);
     }
     if cookie > ordinal {
-        return Err(Status(10003));
+        return Err(BAD_COOKIE);
     }
     Ok(true)
 }
@@ -163,7 +166,7 @@ impl<'a> Bitmap<'a> {
 }
 
 pub(super) fn mask(x: &mut Input<'_>) -> Result<u128> {
-    Bitmap::read(x)?.exact().ok_or(Status(10032))
+    Bitmap::read(x)?.exact().ok_or(ATTRNOTSUPP)
 }
 
 // RFC 8881 §18.16.3. Any bit outside suppattr_exclcreat is INVAL,
@@ -239,7 +242,7 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
                 }
                 (a.quad()?, a.word()?) == (seconds, nanos)
             }
-            _ => return Err(Status(10032)),
+            _ => return Err(ATTRNOTSUPP),
         };
     }
     a.end()?;
@@ -256,7 +259,7 @@ impl Files<'_> {
             return Err(INVAL);
         }
         if bits & !supported() != 0 {
-            return Err(Status(10032));
+            return Err(ATTRNOTSUPP);
         }
         // Reuse GETATTR's snapshot and the connection buffer. No attribute
         // bytes are part of either operation's result.
@@ -269,8 +272,8 @@ impl Files<'_> {
         })();
         out.0.truncate(start);
         match (op, result?) {
-            (17, true) => Err(Status(10009)),
-            (37, false) => Err(Status(10027)),
+            (17, true) => Err(SAME),
+            (37, false) => Err(NOT_SAME),
             _ => Ok(()),
         }
     }
@@ -435,7 +438,7 @@ impl Files<'_> {
         let channel = budget.available(x);
         // READDIR4resok always includes a cookie verifier, terminator and EOF.
         if max < 16 {
-            return Err(Status(10005));
+            return Err(TOOSMALL);
         }
         let dir = match self.handle()? {
             Handle::Pseudo => None,
@@ -447,7 +450,7 @@ impl Files<'_> {
             None => 0,
         };
         if matches!(cookie, 1 | 2) || (cookie == 0 && verifier != 0) {
-            return Err(Status(10003));
+            return Err(BAD_COOKIE);
         }
         // A stale verifier is not fatal when this cookie is the one this
         // server last issued for the directory (see `rebase`).
@@ -456,7 +459,7 @@ impl Files<'_> {
                 guard
                     .as_deref()
                     .and_then(|saved| rebase(saved, cookie))
-                    .ok_or(Status(10027))?
+                    .ok_or(NOT_SAME)?
                     .to_vec(),
             )
         } else {
@@ -475,7 +478,7 @@ impl Files<'_> {
                 out.0.truncate(offset);
                 if used == 0 {
                     if size > max {
-                        return Err(Status(10005));
+                        return Err(TOOSMALL);
                     }
                     budget.check(x, size)?;
                 }
@@ -493,7 +496,7 @@ impl Files<'_> {
             }
             (None, None) if cookie == 0 => visit(3, b"v000")?,
             (None, None) if cookie == 3 => true,
-            _ => return Err(Status(10003)),
+            _ => return Err(BAD_COOKIE),
         };
         out.words(&[0, u32::from(eof)]);
         Ok(())
@@ -503,6 +506,7 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{ATTRNOTSUPP, BADTYPE, EXIST, INVAL, WRONG_TYPE};
 
     fn check(bits: u128, left: &[u32], right: &[u32]) -> Result<bool> {
         let mut a = Output::default();
@@ -555,7 +559,7 @@ mod tests {
             reply.end()
         };
         for kind in [1, 3, 4, 8, 9] {
-            assert_eq!(create(&mut ops, kind, b"other"), Err(Status(10007)));
+            assert_eq!(create(&mut ops, kind, b"other"), Err(BADTYPE));
         }
         assert_eq!(std::fs::read_dir(&root)?.count(), 0);
         for (name, kind) in [(b"pipe", 7), (b"sock", 6)] {
@@ -566,7 +570,7 @@ mod tests {
             assert_eq!(node.file.metadata()?.mode() & 0o7777, 0o666);
             assert_eq!(reopen(&node, 1).err(), Some(WRONG_TYPE));
             assert_eq!(reopen(&node, 2).err(), Some(WRONG_TYPE));
-            assert_eq!(create(&mut ops, kind, name), Err(Status(17)));
+            assert_eq!(create(&mut ops, kind, name), Err(EXIST));
         }
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -662,7 +666,7 @@ mod tests {
         arg.words(&[5, 0, 2, 0, 0, 1, 4, 0o700]);
         assert_eq!(
             namespace::Attributes::for_setattr(&mut Input(&arg.0)).err(),
-            Some(Status(10032))
+            Some(ATTRNOTSUPP)
         );
     }
 
@@ -841,11 +845,11 @@ fn readdir_distinguishes_stale_verifiers_and_invalid_cookies() -> Result<()> {
             )
         };
         list(0, 0)?;
-        assert_eq!(list(0, 1), Err(Status(10003)));
+        assert_eq!(list(0, 1), Err(BAD_COOKIE));
         for bad in [1, 2, u64::MAX] {
-            assert_eq!(list(bad, current), Err(Status(10003)));
+            assert_eq!(list(bad, current), Err(BAD_COOKIE));
         }
-        assert_eq!(list(3, current.wrapping_add(1)), Err(Status(10027)));
+        assert_eq!(list(3, current.wrapping_add(1)), Err(NOT_SAME));
         Ok(())
     };
     let result = run();
@@ -936,7 +940,7 @@ fn readdir_only_pins_returned_handles() -> Result<()> {
             Ok::<_, Status>(out.0)
         };
         // 16 bytes of framing plus 52 bytes per entry.
-        assert_eq!(list(67), Err(Status(10005)));
+        assert_eq!(list(67), Err(TOOSMALL));
         assert_eq!(lock(&volume.handles)?.by_id.len(), 1);
         let page = list(68)?;
         assert_eq!(lock(&volume.handles)?.by_id.len(), 2);

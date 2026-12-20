@@ -4,6 +4,11 @@ mod lease;
 #[cfg(test)]
 mod principals;
 mod space;
+use crate::status::{
+    BAD_SESSION, BADSLOT, CLID_INUSE, CLIENTID_BUSY, CONN_NOT_BOUND_TO_SESSION, DELAY, FALSE_RETRY,
+    INVAL, MISORDERED, NOENT, NOT_ONLY_OP, NOT_SAME, NOTSUPP, PERM, SERVERFAULT, STALE_CLIENT,
+    TOOSMALL,
+};
 use crate::{
     nfs::{Budget, error_size},
     volume::Volume,
@@ -32,17 +37,29 @@ pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     getrandom::fill(&mut id).map_err(|_| io::Error::other("no system entropy"))?;
     Ok(id)
 }
+/// Lock policy, one for the whole crate: a poisoned mutex means a holder
+/// panicked with its invariants half-updated, so nothing may continue on that
+/// state. Report it on stderr and fail the request with SERVERFAULT (RFC 8881
+/// §15.1.1.4). Never recover with `into_inner`. Code that cannot return a
+/// status (a `Drop`) calls this and returns, leaving the poisoned state alone:
+/// every later `lock` of it fails the same way.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    m.lock().map_err(|_| Status(10006))
+    m.lock().map_err(|e| {
+        poisoned(&e);
+        SERVERFAULT
+    })
 }
-const NO_SPACE: Status = Status(28);
+/// `lock` for code that answers with an `io::Error`, not a status.
+pub(crate) fn lock_io<T>(m: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
+    m.lock().map_err(|e| {
+        poisoned(&e);
+        io::Error::other("a lock holder panicked")
+    })
+}
+fn poisoned<G>(e: &std::sync::PoisonError<G>) {
+    crate::server::report(format_args!("poisoned lock, failing closed: {e}"));
+}
 const PENDING_CLIENTS: usize = 1024;
-const DELAY: Status = Status(10008);
-const STALE_CLIENT: Status = Status(10022);
-const BAD_SESSION: Status = Status(10052);
-const MISORDERED: Status = Status(10063);
-const FALSE_RETRY: Status = Status(10076);
-const INVAL: Status = Status(22);
 const UPDATE: u32 = 0x4000_0000;
 const CONFIRMED: u32 = 0x8000_0000;
 const CB_PATH_DOWN: u32 = 1;
@@ -273,10 +290,10 @@ impl Registry {
             }
         };
         match (binding::exchange(held, update), confirmed) {
-            (Exchange::NoEnt, _) => return Err(Status(2)),
-            (Exchange::NotSame, _) => return Err(Status(10027)),
-            (Exchange::Perm, _) => return Err(Status(1)),
-            (Exchange::InUse, _) => return Err(Status(10017)),
+            (Exchange::NoEnt, _) => return Err(NOENT),
+            (Exchange::NotSame, _) => return Err(NOT_SAME),
+            (Exchange::Perm, _) => return Err(PERM),
+            (Exchange::InUse, _) => return Err(CLID_INUSE),
             (Exchange::Update, Some(id)) => return Ok(id),
             (Exchange::Reuse, Some(id)) => {
                 if let Some(old) = self.by_owner(owner, false) {
@@ -285,7 +302,7 @@ impl Registry {
                 return Ok(id);
             }
             (Exchange::Replace, Some(id)) => {
-                self.retire(volume.ok_or(Status(10006))?, id)?;
+                self.retire(volume.ok_or(SERVERFAULT)?, id)?;
             }
             _ => {}
         }
@@ -353,7 +370,7 @@ impl Registry {
             || back.response < 76
             || back.ops == 0
         {
-            return Err(Status(10005));
+            return Err(TOOSMALL);
         }
         let c = self.clients.get(&client).ok_or(STALE_CLIENT)?;
         let old = self.by_owner(&c.owner, true).filter(|id| *id != client);
@@ -472,7 +489,7 @@ impl StateProtection {
             _ if !integrity => Err(INVAL),
             // Authenticated state protection still needs negotiation and
             // enforcement. Do not silently downgrade a protected offer.
-            Self::Machine | Self::Ssv { .. } => Err(Status(10004)),
+            Self::Machine | Self::Ssv { .. } => Err(NOTSUPP),
         }
     }
 }
@@ -621,7 +638,7 @@ impl Sessions {
         // sequence slot, so a foreign principal can neither confirm the
         // record nor read a cached reply that names a session.
         if !binding::create_session(same_principal(&record.principal, who)) {
-            return Err(Status(10017));
+            return Err(CLID_INUSE);
         }
         let prev = record.serial;
         if seq == prev.wrapping_add(1) {
@@ -691,11 +708,11 @@ impl Sessions {
         let target = table.sessions.get(&id).ok_or(BAD_SESSION)?;
         let same = current.is_some_and(|s| std::ptr::eq(s, target.as_ref()));
         if same && !last {
-            return Err(Status(10081));
+            return Err(NOT_ONLY_OP);
         }
         // RFC 8881 §18.37.3. The target can differ from SEQUENCE's session.
         if !bindings.contains(target) && !bindings.back.contains(target) {
-            return Err(Status(10055));
+            return Err(CONN_NOT_BOUND_TO_SESSION);
         }
         if Arc::strong_count(target) > 1 + usize::from(same) {
             return Err(DELAY);
@@ -716,7 +733,7 @@ impl Sessions {
             || t.sessions.values().any(|s| s.client == id)
             || volume.has_state(id)?
         {
-            return Err(Status(10074));
+            return Err(CLIENTID_BUSY);
         }
         if t.clients.get(&id).is_some_and(|c| c.confirmed) {
             volume.withdraw(|candidate| candidate == id)?;
@@ -777,7 +794,7 @@ impl Slot {
         let mut fresh = Vec::new();
         let bytes = match self {
             Self::New => &mut fresh,
-            Self::Retired => return Err(Status(10053)),
+            Self::Retired => return Err(BADSLOT),
             Self::Done { bytes, .. } => bytes,
             Self::Running(_) => return Err(MISORDERED),
         };
@@ -820,7 +837,7 @@ impl Slot {
             Verdict::Delay => Err(DELAY),
             Verdict::Misordered => Err(MISORDERED),
             Verdict::FalseRetry => Err(FALSE_RETRY),
-            Verdict::Retired => Err(Status(10053)),
+            Verdict::Retired => Err(BADSLOT),
         }
     }
 }
@@ -868,7 +885,9 @@ impl Drop for Reservation<'_> {
         }
         let mut bytes = std::mem::take(&mut self.buffer);
         replay::record_reply(&mut bytes, self.request, &[], false, 2);
-        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut slot) = lock(self.slot) else {
+            return;
+        };
         *slot = Slot::Done {
             serial: self.seq.serial,
             bytes,
@@ -907,7 +926,7 @@ impl Session {
         //# The replier SHOULD set NFS4ERR_REQ_TOO_BIG on
         //# the operation that exceeds ca_maxrequestsize.
         admission.map_err(Status)?;
-        let slot = self.slots.get(seq.slot as usize).ok_or(Status(10053))?;
+        let slot = self.slots.get(seq.slot as usize).ok_or(BADSLOT)?;
         let mut state = lock(slot)?;
         //= rfc8881.txt#section-2.10.6.1.3
         //# Whether or not the requester requests the reply to be cached has no effect
@@ -917,7 +936,7 @@ impl Session {
         if seq.slot > window.highest && decision == Decision::Run {
             // A new serial proves receipt of the old reply (§2.10.6.1).
             *state = Slot::Retired;
-            return Err(Status(10053));
+            return Err(BADSLOT);
         }
         out.0.extend_from_slice(&seq.id);
         // Recompute callback health even on a replay (§2.10.6.1.1).
@@ -1010,6 +1029,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{BAD_SESSION, DELAY, FALSE_RETRY, MISORDERED};
     impl Session {
         // Skip the first 2^32 - 2 requests. The test starts with a fresh
         // serial and never attempts to replay the synthetic predecessor.

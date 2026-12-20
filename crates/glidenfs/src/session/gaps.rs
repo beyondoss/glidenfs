@@ -2,6 +2,7 @@
 //! (SS-02, SS-03, SS-04, SS-09). A new `Sessions` is the registry of a
 //! restarted server: it holds nothing from before.
 use super::*;
+use crate::status::{BAD_SESSION, STALE_CLIENT};
 
 fn volume() -> Result<(Volume, std::path::PathBuf)> {
     let dir = std::env::temp_dir().join(format!("glidenfs-ss-{:x}", u64::from_be_bytes(random()?)));
@@ -48,9 +49,9 @@ fn identifiers_of_a_previous_instance_are_stale() -> Result<()> {
     let client = exchange(&before, b"owner")?;
     let session = create(&before, &v, client)?;
     let after = Sessions::new()?;
-    assert_eq!(create(&after, &v, client).err(), Some(Status(10022)));
+    assert_eq!(create(&after, &v, client).err(), Some(STALE_CLIENT));
     for unknown in [ClientId(0), ClientId(u64::MAX)] {
-        assert_eq!(create(&after, &v, unknown).err(), Some(Status(10022)));
+        assert_eq!(create(&after, &v, unknown).err(), Some(STALE_CLIENT));
     }
     let mut arg = Output::default();
     arg.quad(client.0);
@@ -58,9 +59,9 @@ fn identifiers_of_a_previous_instance_are_stale() -> Result<()> {
         after
             .destroy_client(&mut Input(&arg.0), &v, Budget::UNLIMITED)
             .err(),
-        Some(Status(10022))
+        Some(STALE_CLIENT)
     );
-    assert_eq!(after.find(session).err(), Some(Status(10052)));
+    assert_eq!(after.find(session).err(), Some(BAD_SESSION));
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

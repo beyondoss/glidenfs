@@ -1,5 +1,6 @@
 //! RFC 8881 §§8.3, 8.4.3. One renewable lease across all a client's sessions.
 use super::*;
+use crate::status::BAD_SESSION;
 use std::time::{Duration, Instant};
 
 pub(crate) const LEASE_SECONDS: u32 = 90;
@@ -18,7 +19,9 @@ impl Pin {
     }
     fn renew(&mut self, now: Instant) {
         if self.accepted {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut last) = super::lock(&self.last) else {
+                return;
+            };
             *last = now.max(*last);
             self.accepted = false;
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::status::{ACCESS, BAD_STATE, DELAY, FBIG, IO, ISDIR, LOCKED};
 
 fn fixture(test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>) -> Result<()> {
     let root =
@@ -345,7 +346,7 @@ fn commit_on_pseudo_root_is_a_directory_error() -> Result<()> {
         let mut out = Output::default();
         files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
         let result = files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED);
-        assert_eq!(result, Err(Status(21)));
+        assert_eq!(result, Err(ISDIR));
         assert!(out.0.is_empty());
         Ok(())
     })
@@ -388,12 +389,12 @@ fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
         assert!(volume.opens.try_lock().is_ok());
         deny_write(volume, Some(node), 0)?;
         for via in [None, Some(node)] {
-            assert_eq!(deny_write(volume, via, 2), Err(Status(10008)));
+            assert_eq!(deny_write(volume, via, 2), Err(DELAY));
         }
         drop(held);
         deny_write(volume, None, 2)?;
         for id in [[0; 16], [0xff; 16]] {
-            assert!(matches!(files.fd(&mut Input(&id), 2), Err(Status(10012))));
+            assert!(matches!(files.fd(&mut Input(&id), 2), Err(LOCKED)));
             files.fd(&mut Input(&id), 1)?;
         }
         volume.release_clients(|client| client == ClientId(2))?;
@@ -785,9 +786,9 @@ fn revoked_commit_keeps_the_writeback_error_for_an_authorized_flush() -> Result<
         lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
         // External chmod skips the NFS SETATTR drain barrier.
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
-        assert_eq!(commit(volume, node), Err(Status(13)));
+        assert_eq!(commit(volume, node), Err(ACCESS));
         // The older batch cannot confer access to an overtaken request.
-        assert_eq!(node.flush_commit(export, queued), Err(Status(13)));
+        assert_eq!(node.flush_commit(export, queued), Err(ACCESS));
         assert_eq!(node.commit_target()?, target);
         assert_eq!(lock(&node.pending)?.flushing, None);
         assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 1);
@@ -1119,13 +1120,10 @@ fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
         let mut files = volume.compound(ClientId(1));
         let mut out = Output::default();
         files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
-        assert_eq!(
-            io_status(&mut files, 25, &read_args(0, 4096)),
-            Err(Status(21))
-        );
+        assert_eq!(io_status(&mut files, 25, &read_args(0, 4096)), Err(ISDIR));
         for stable in 0..3 {
             let args = write_args(0, stable, b"data")?;
-            assert_eq!(io_status(&mut files, 38, &args), Err(Status(21)));
+            assert_eq!(io_status(&mut files, 38, &args), Err(ISDIR));
         }
         Ok(())
     })
@@ -1149,11 +1147,7 @@ fn write_beyond_the_maximum_file_size_is_fbig() -> Result<()> {
         ] {
             for stable in [0, 2] {
                 let args = write_args(offset, stable, data)?;
-                assert_eq!(
-                    io_status(&mut files, 38, &args),
-                    Err(Status(27)),
-                    "{offset}"
-                );
+                assert_eq!(io_status(&mut files, 38, &args), Err(FBIG), "{offset}");
             }
         }
         assert_eq!(std::fs::read(path)?, b"original");

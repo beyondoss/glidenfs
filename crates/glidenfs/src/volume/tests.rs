@@ -1,4 +1,8 @@
 use super::*;
+use crate::status::{
+    ACCESS, BADHANDLE, BADNAME, EXIST, INVAL, NAMETOOLONG, NO_FH, NOENT, NOT_SAME, NOTDIR, STALE,
+    SYMLINK, WRONG_TYPE,
+};
 
 #[test]
 fn component_limits_apply_after_xdr_decoding() -> Result<()> {
@@ -7,7 +11,7 @@ fn component_limits_apply_after_xdr_decoding() -> Result<()> {
     assert_eq!(component(&mut Input(&args.0))?, &[b'a'; 255]);
     args.0.clear();
     args.opaque(&[b'a'; 256])?;
-    assert_eq!(component(&mut Input(&args.0)), Err(Status(63)));
+    assert_eq!(component(&mut Input(&args.0)), Err(NAMETOOLONG));
     args.0.pop();
     assert_eq!(component(&mut Input(&args.0)), Err(crate::xdr::BAD_XDR));
     Ok(())
@@ -59,10 +63,10 @@ fn exclusive_retry_after_revoking_read_and_reopening_volume() -> Result<()> {
             let file = File::open(&path)?;
             fs::fchmod(&file, Mode::WUSR)?;
             trial_access(&root, how, 88, 0, 2)?;
-            assert_eq!(trial_access(&root, how, 89, 0, 2), Err(Status(17)));
+            assert_eq!(trial_access(&root, how, 89, 0, 2), Err(EXIST));
             assert_eq!(std::fs::metadata(&path)?.mode() & 0o777, 0o200);
             if !rustix::process::geteuid().is_root() {
-                assert_eq!(trial_access(&root, how, 88, 0, 1), Err(Status(13)));
+                assert_eq!(trial_access(&root, how, 88, 0, 1), Err(ACCESS));
             }
             fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
             assert_eq!(std::fs::read(&path)?, b"do not truncate");
@@ -85,8 +89,8 @@ fn exclusive_retry_after_reopening_volume() -> Result<()> {
             trial_open(&path, how, 88, 0)?;
             std::fs::write(path.join("item"), b"original bytes")?;
             trial_open(&path, how, 88, 0)?;
-            assert_eq!(trial_open(&path, how, 89, 0), Err(Status(17)));
-            assert_eq!(trial_open(&path, 1, 0, 0), Err(Status(17)));
+            assert_eq!(trial_open(&path, how, 89, 0), Err(EXIST));
+            assert_eq!(trial_open(&path, 1, 0, 0), Err(EXIST));
             trial_open(&path, 0, 0, 7)?;
             assert_eq!(std::fs::read(path.join("item"))?, b"original bytes");
             trial_open(&path, 0, 0, 0)?;
@@ -115,7 +119,7 @@ fn putfh_rejects_impossible_handle_lengths() -> Result<()> {
         )
     };
     for len in [0, 3, 7, 9, 15, 17, 128] {
-        assert_eq!(put(&vec![0; len]), Err(Status(10001)));
+        assert_eq!(put(&vec![0; len]), Err(BADHANDLE));
     }
     put(&volume.pseudo)?;
     put(&volume.root.id)?;
@@ -128,7 +132,7 @@ fn name_is_one_component() {
     for name in [b"..".as_slice(), b".", b"/", b"other/path", b"x\0y"] {
         let mut wire = Output::default();
         assert!(wire.opaque(name).is_ok());
-        assert_eq!(component(&mut Input(&wire.0)), Err(Status(10041)));
+        assert_eq!(component(&mut Input(&wire.0)), Err(BADNAME));
     }
 }
 
@@ -185,7 +189,7 @@ fn parent_follows_rename_and_stops_at_export_root() -> Result<()> {
         let kid = volume.open_child(&a, b"kid")?;
         std::os::unix::fs::symlink("a/kid", root.join("link"))?;
         ops.set(Handle::Real(volume.open_child(&volume.root, b"link")?));
-        assert_eq!(ops.parent().err(), Some(Status(10029)));
+        assert_eq!(ops.parent().err(), Some(SYMLINK));
         assert_eq!(
             ops.operation(
                 52,
@@ -193,7 +197,7 @@ fn parent_follows_rename_and_stops_at_export_root() -> Result<()> {
                 &mut Output::default(),
                 Budget::UNLIMITED,
             ),
-            Err(Status(20))
+            Err(NOTDIR)
         );
         ops.set(Handle::Real(kid.clone()));
         let mut invoke = |code, args: &[u8]| -> Result<Vec<u8>> {
@@ -461,10 +465,7 @@ fn symlink_handles_never_traverse_or_mutate_their_target() -> Result<()> {
     assert_eq!(std::fs::read_dir(&e.outside)?.count(), 1);
     // LOOKUP of the name "secret" through a path-shaped name is not a component.
     ops.set(Handle::Real(volume.root.clone()));
-    assert_eq!(
-        op(&mut ops, 15, &name(b"out/secret")?).err(),
-        Some(Status(10041))
-    );
+    assert_eq!(op(&mut ops, 15, &name(b"out/secret")?).err(), Some(BADNAME));
     Ok(())
 }
 
@@ -506,7 +507,7 @@ fn open_through_a_planted_symlink_is_refused() -> Result<()> {
     std::os::unix::fs::symlink(e.outside.join("secret"), e.export.join("s"))?;
     let volume = Volume::new(&e.export)?;
     let node = volume.open_child(&volume.root, b"s")?;
-    assert_eq!(reopen(&node, 1).err(), Some(Status(10029)));
+    assert_eq!(reopen(&node, 1).err(), Some(SYMLINK));
     Ok(())
 }
 
@@ -525,7 +526,7 @@ fn lookup_and_link_on_a_non_directory_current_handle() -> Result<()> {
     ops.set(Handle::Real(volume.open_child(&volume.root, b"f")?));
     op(&mut ops, 32, &[])?;
     ops.set(Handle::Real(volume.open_child(&volume.root, b"l")?));
-    assert_eq!(op(&mut ops, 11, &name(b"x")?).err(), Some(Status(10029)));
+    assert_eq!(op(&mut ops, 11, &name(b"x")?).err(), Some(SYMLINK));
     assert!(!e.outside.join("x").exists());
     Ok(())
 }
@@ -654,12 +655,9 @@ fn readdir_continuation_after_its_anchor_vanishes_is_not_same() -> Result<()> {
     assert!(!eof);
     let (cookie, last) = entries.last().ok_or(BAD_XDR)?.clone();
     op(&mut ops, 28, &name(&last)?)?;
-    assert_eq!(page(&mut ops, cookie, verifier).err(), Some(Status(10027)));
+    assert_eq!(page(&mut ops, cookie, verifier).err(), Some(NOT_SAME));
     // A cookie the server never issued stays NOT_SAME once the verifier is stale.
-    assert_eq!(
-        page(&mut ops, cookie + 1, verifier).err(),
-        Some(Status(10027))
-    );
+    assert_eq!(page(&mut ops, cookie + 1, verifier).err(), Some(NOT_SAME));
     Ok(())
 }
 

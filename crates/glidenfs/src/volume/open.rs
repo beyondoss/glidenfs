@@ -1,5 +1,9 @@
 //! OPEN, CLOSE and the stateid-resolved read path of the current handle.
 use super::{namespace::Attributes, *};
+use crate::status::{
+    BAD_STATE, DELAY, INVAL, ISDIR, LOCKED, NO_GRACE, NOENT, OPENMODE, RECLAIM_BAD, SERVERFAULT,
+    STALE,
+};
 
 /// OPEN4args past its claim gates (RFC 8881 18.16.1).
 struct OpenArgs<'x> {
@@ -84,7 +88,7 @@ impl Files<'_> {
             // is a reclaim that could not have existed (RFC 8881 15.1.9.4).
             match x.word()? {
                 0 => {}
-                1..=3 => return Err(Status(10034)),
+                1..=3 => return Err(RECLAIM_BAD),
                 _ => return Err(BAD_XDR),
             }
         }
@@ -148,8 +152,8 @@ impl Files<'_> {
         match current {
             Some(node) if args.deny != 0 || args.attrs.size.is_some() => {
                 Ok(Some(node.anonymous.try_write().map_err(|e| match e {
-                    TryLockError::WouldBlock => Status(10008), // DELAY
-                    TryLockError::Poisoned(_) => Status(10006),
+                    TryLockError::WouldBlock => DELAY, // DELAY
+                    TryLockError::Poisoned(_) => SERVERFAULT,
                 })?))
             }
             _ => Ok(None),
@@ -336,7 +340,7 @@ impl Files<'_> {
         // The pseudo-root is a directory: READ, WRITE and size SETATTR have no
         // ROFS arm for it (RFC 8881 §§18.22.3, 18.32.4, 18.30.4).
         let Handle::Real(node) = self.handle()? else {
-            return Err(Status(21));
+            return Err(ISDIR);
         };
         let id = self.stateid(x, false)?;
         if (id.seq == 0 && id.other.0 == [0; 12])
@@ -344,12 +348,12 @@ impl Files<'_> {
         {
             // No bypass for all-ones READ. Keep the share check valid until
             // this anonymous operation finishes, including size SETATTR.
-            let shares = node.anonymous.read().map_err(|_| Status(10006))?;
+            let shares = node.anonymous.read().map_err(|_| SERVERFAULT)?;
             if lock(&self.volume.opens)?
                 .values()
                 .any(|o| Arc::ptr_eq(&o.node, node) && o.deny & access != 0)
             {
-                return Err(Status(10012));
+                return Err(LOCKED);
             }
             return Ok(IoFile::Anonymous {
                 file: reopen(node, access)?,
@@ -369,7 +373,7 @@ impl Files<'_> {
         }
         id.check(current)?;
         if open.access & access == 0 {
-            return Err(Status(10038));
+            return Err(OPENMODE);
         }
         Ok(IoFile::Open(open.fd.clone()))
     }

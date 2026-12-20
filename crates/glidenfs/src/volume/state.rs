@@ -1,6 +1,7 @@
 //! The opaque identity survives upgrades. Its serial describes one version
 //! of the open or lock state (RFC 8881 §§8.2.2–3).
 use super::*;
+use crate::status::{BAD_STATE, DELAY, INVAL, OLD_STATEID};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Other(pub(super) [u8; 12]);
@@ -51,7 +52,7 @@ impl StateId {
         match self.seq {
             0 => Ok(()),
             n if n == current.seq => Ok(()),
-            n if current.seq.wrapping_sub(n) < 1 << 31 => Err(Status(10024)),
+            n if current.seq.wrapping_sub(n) < 1 << 31 => Err(OLD_STATEID),
             _ => Err(BAD_STATE),
         }
     }
@@ -188,6 +189,7 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{BAD_STATE, DELAY, OLD_STATEID};
     #[test]
     fn serial_wrap_skips_zero() {
         let last = StateId {
@@ -196,7 +198,7 @@ mod tests {
         };
         let next = last.next();
         assert_eq!(next.seq, 1);
-        assert_eq!(last.check(next), Err(Status(10024)));
+        assert_eq!(last.check(next), Err(OLD_STATEID));
         assert_eq!(next.check(last), Err(BAD_STATE));
         assert_eq!(StateId { seq: 0, ..last }.check(last), Ok(()));
     }

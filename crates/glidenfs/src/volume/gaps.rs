@@ -8,6 +8,7 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
+use crate::status::{BAD_STATE, FBIG, GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED};
 use std::process::Command;
 
 const ANONYMOUS: [u8; 16] = [0; 16];
@@ -442,11 +443,11 @@ fn a_stateid_of_another_file_is_bad_stateid() -> Result<()> {
         files.set(Handle::Real(node.clone()));
         assert_eq!(
             read(&mut files, id_bytes(id), 0, 4, Budget::UNLIMITED).err(),
-            Some(Status(10025))
+            Some(BAD_STATE)
         );
         assert_eq!(
             write_op(&mut files, id_bytes(id), 0, 2, b"x").err(),
-            Some(Status(10025))
+            Some(BAD_STATE)
         );
         Ok(())
     })
@@ -507,7 +508,7 @@ fn rlimit_child() -> Result<()> {
             assert_eq!(n, 4096, "stable {stable}");
             // At the limit nothing can be written: an error, not a count.
             let at = write_op(&mut files, ANONYMOUS, 4096, stable, b"x");
-            assert_eq!(at, Err(Status(27)), "stable {stable}");
+            assert_eq!(at, Err(FBIG), "stable {stable}");
         }
         Ok(())
     })
@@ -582,16 +583,13 @@ fn read_write_and_size_setattr_wait_for_the_grace_period() -> Result<()> {
         for _ in 0..2 {
             assert_eq!(
                 status(read(&mut stranger, ANONYMOUS, 0, 4, Budget::UNLIMITED).map(drop)),
-                Some(Status(10013))
+                Some(GRACE)
             );
             assert_eq!(
                 status(write_op(&mut stranger, ANONYMOUS, 0, 0, b"x").map(drop)),
-                Some(Status(10013))
+                Some(GRACE)
             );
-            assert_eq!(
-                status(truncate(&mut stranger, ANONYMOUS, 1)),
-                Some(Status(10013))
-            );
+            assert_eq!(status(truncate(&mut stranger, ANONYMOUS, 1)), Some(GRACE));
         }
         for client in [FIRST, SECOND] {
             volume.complete(client)?;
@@ -615,14 +613,14 @@ fn an_open_reclaim_that_conflicts_with_a_reclaimed_open_is_reclaim_conflict() ->
         second.set(Handle::Real(node));
         reclaim_open(&mut first, b"first", BOTH, 3, 0)?;
         let denied = reclaim_open(&mut second, b"second", READ, 0, 0);
-        assert_eq!(denied.err(), Some(Status(10035)));
+        assert_eq!(denied.err(), Some(RECLAIM_CONFLICT));
         // Outside grace the same overlap is an ordinary share denial (18.16.4).
         for client in [FIRST, SECOND] {
             volume.complete(client)?;
         }
         assert_eq!(
             open(&mut second, b"second", READ, 0).err(),
-            Some(Status(10015))
+            Some(SHARE_DENIED)
         );
         Ok(())
     })
@@ -638,7 +636,7 @@ fn claiming_a_delegation_never_granted_is_reclaim_bad() -> Result<()> {
         first.set(Handle::Real(node));
         for delegation in [1, 2] {
             let r = reclaim_open(&mut first, b"first", READ, 0, delegation);
-            assert_eq!(r.err(), Some(Status(10034)), "delegation type {delegation}");
+            assert_eq!(r.err(), Some(RECLAIM_BAD), "delegation type {delegation}");
         }
         let r = reclaim_open(&mut first, b"first", READ, 0, 99);
         assert_eq!(r.err(), Some(BAD_XDR));

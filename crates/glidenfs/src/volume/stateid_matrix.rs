@@ -6,11 +6,9 @@
 //! server's own tables to decide an outcome. Each case runs on a fresh volume
 //! because CLOSE and FREE_STATEID destroy what the next case needs.
 use super::*;
+use crate::status::{BAD_STATE, LOCKS_HELD, OLD_STATEID};
 
 const OK: u32 = 0;
-const OLD: u32 = 10024;
-const BAD: u32 = 10025;
-const LOCKS_HELD: u32 = 10037;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -104,7 +102,7 @@ fn io(op: Op) -> bool {
 
 // RFC 8881 8.2.3, 8.2.4, 18.38.3, 18.48.3: the status of `op` given `id`.
 fn expect(op: Op, id: Id) -> u32 {
-    let success = if op == Op::Free { LOCKS_HELD } else { OK };
+    let success = if op == Op::Free { LOCKS_HELD.0 } else { OK };
     match id {
         Id::Special(seq, byte) => {
             // Anonymous and the READ bypass are valid only where 8.2.3 says.
@@ -113,13 +111,13 @@ fn expect(op: Op, id: Id) -> u32 {
             if io(op) && (anonymous || bypass) {
                 OK
             } else {
-                BAD
+                BAD_STATE.0
             }
         }
         // 8.2.3: the current stateid is replaced by the open's stateid. A
         // special stateid is never valid in TEST_STATEID (18.48.3).
-        Id::Current if op == Op::Test => BAD,
-        Id::Current if op == Op::Locku => BAD, // an open stateid is the wrong type
+        Id::Current if op == Op::Test => BAD_STATE.0,
+        Id::Current if op == Op::Locku => BAD_STATE.0, // an open stateid is the wrong type
         Id::Current => success,
         Id::Real {
             slot,
@@ -130,7 +128,7 @@ fn expect(op: Op, id: Id) -> u32 {
         } => {
             let uses_fh = !matches!(op, Op::Free | Op::Test);
             if client != 1 || (uses_fh && !same_fh) || !live {
-                return BAD;
+                return BAD_STATE.0;
             }
             let wants = match op {
                 Op::Close | Op::Downgrade | Op::LockNew => Some(Slot::Open),
@@ -138,11 +136,11 @@ fn expect(op: Op, id: Id) -> u32 {
                 _ => None,
             };
             if wants.is_some_and(|w| w != slot) {
-                return BAD;
+                return BAD_STATE.0;
             }
             match seq {
-                Seq::Future => BAD,
-                Seq::Stale => OLD,
+                Seq::Future => BAD_STATE.0,
+                Seq::Stale => OLD_STATEID.0,
                 Seq::Zero | Seq::Current => match op {
                     Op::Test => OK,
                     _ => success,

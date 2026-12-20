@@ -14,6 +14,7 @@
 
 mod rpc;
 mod server;
+mod status;
 mod xdr;
 pub use server::{serve, serve_until};
 

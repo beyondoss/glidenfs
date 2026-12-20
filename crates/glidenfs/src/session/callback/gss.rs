@@ -5,6 +5,7 @@
 //! `bash verify/kerberos.sh cargo test -p glidenfs --features krb5i callback::gss`.
 use super::*;
 use crate::rpc::krb5i::Acceptor;
+use crate::status::{INVAL, NOENT};
 use crate::volume::Volume;
 use libgssapi::{
     context::{ClientCtx, CtxFlags, SecurityContext},
@@ -259,7 +260,7 @@ fn an_unknown_fore_handle_is_noent_even_beside_a_good_offer() -> Result<()> {
         vec![gss(2, &[9; 16])?, gss(2, &f.handle)?],
         vec![none(), gss(2, b"")?],
     ] {
-        assert_eq!(control(&f, &session, &alts), Err(Status(2)));
+        assert_eq!(control(&f, &session, &alts), Err(NOENT));
     }
     // The failed updates changed nothing (§18.33.3).
     assert!(matches!(security(&session)?.security, Security::Gss(_)));

@@ -105,7 +105,9 @@ impl Pool {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut counts = self.pool.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut counts) = crate::session::lock(&self.pool.counts) else {
+            return;
+        };
         let Counts { connected, shared } = &mut *counts;
         if let Some(n) = connected.get_mut(self.export) {
             *n -= 1;

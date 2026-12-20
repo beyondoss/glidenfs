@@ -1,5 +1,6 @@
 //! Advisory ACCESS for the effective identity used by filesystem operations.
 use super::*;
+use crate::status::{INVAL, IO, STALE};
 use rustix::{fs::Access, io::Errno};
 
 const READ: u32 = 1;
@@ -36,7 +37,7 @@ impl Handle {
             Ok(()) => Ok(true),
             Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
             Err(Errno::STALE) => Err(STALE),
-            Err(_) => Err(Status(5)),
+            Err(_) => Err(IO),
         };
         let mut granted = 0;
         if supported & READ != 0 && allowed(Access::READ_OK)? {
@@ -60,7 +61,12 @@ impl Handle {
                     AtFlags::EMPTY_PATH,
                     fs::StatxFlags::empty(),
                 )
-                .map_err(|_| Status(5))?;
+                .map_err(|err| {
+                    // APPEND decides whether MODIFY and DELETE are granted.
+                    // An unknown answer must not grant either.
+                    crate::server::report(format_args!("statx for ACCESS failed: {err}"));
+                    IO
+                })?;
                 if stat.stx_attributes.contains(fs::StatxAttributes::APPEND) {
                     granted &= !(MODIFY | DELETE);
                 }
@@ -73,6 +79,7 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::INVAL;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     #[test]

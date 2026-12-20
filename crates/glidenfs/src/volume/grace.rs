@@ -3,6 +3,7 @@
 //! No new conflicting state until every eligible client has finished or
 //! remaining eligibility has been durably withdrawn at the deadline.
 use super::*;
+use crate::status::{COMPLETE_ALREADY, DELAY, GRACE, IO, NO_GRACE, SERVERFAULT};
 use glidenfs_kernels::grace::{
     Admission, Completion, Request, Standing, admit, complete, completion,
 };
@@ -13,8 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const GRACE: Status = Status(10013);
-const IO: Status = Status(5);
 type Record = [u8; 32];
 
 struct Client {
@@ -79,9 +78,12 @@ impl Grace {
     }
 
     fn persist(&self, book: &Book) -> Result<()> {
-        self.snapshot.store(&book.records).map_err(|_| {
+        self.snapshot.store(&book.records).map_err(|err| {
             // A failure after rename has an uncertain outcome. Never try
             // to recover by overwriting it with later in-memory changes.
+            crate::server::report(format_args!(
+                "recovery snapshot write failed, new state refused: {err}"
+            ));
             self.failed.store(true, Ordering::Release);
             IO
         })
@@ -259,20 +261,20 @@ impl Volume {
         let Some(grace) = &self.grace else {
             let mut done = lock(&self.reclaimed)?;
             return match complete(done.contains(&client)) {
-                Completion::Already => Err(Status(10054)),
+                Completion::Already => Err(COMPLETE_ALREADY),
                 Completion::Done => {
                     done.insert(client);
                     Ok(())
                 }
             };
         };
-        let fault = |_| Status(10006);
+        let fault = |_| SERVERFAULT;
         let mut book = grace.enter(Instant::now).map_err(fault)?;
-        let active = book.clients.get(&client).ok_or(Status(10006))?;
+        let active = book.clients.get(&client).ok_or(SERVERFAULT)?;
         // Other holders of `reclaimed` never wait on the book, and the book
         // lock held here serialises completions, so this check stays true.
         if complete(lock(&self.reclaimed)?.contains(&client)) == Completion::Already {
-            return Err(Status(10054));
+            return Err(COMPLETE_ALREADY);
         }
         let record = active.record;
         // A client with no prior grant participates in the next restart
@@ -362,6 +364,7 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{DELAY, GRACE, IO, NO_GRACE, SERVERFAULT};
 
     const KEY: [u8; 32] = [7; 32];
     const A: ClientId = ClientId(1);
@@ -581,7 +584,7 @@ mod tests {
             v.confirm(A, b"first", 1, None)?;
             let staging = path.join(".glidenfs-clients.tmp");
             std::fs::create_dir(&staging)?;
-            assert_eq!(v.complete(A), Err(Status(10006)));
+            assert_eq!(v.complete(A), Err(SERVERFAULT));
             // The failed completion recorded nothing: a retry is not COMPLETE_ALREADY.
             assert!(!lock(&v.reclaimed)?.contains(&A));
             assert_eq!(v.ordinary_io(), Err(IO));

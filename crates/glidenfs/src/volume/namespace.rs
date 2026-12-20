@@ -1,6 +1,10 @@
 //! Directory mutations. Take both directory locks in handle order for rename.
 use super::*;
 use crate::nfs::Budget;
+use crate::status::{
+    ACCESS, ATTRNOTSUPP, BADOWNER, BADTYPE, FBIG, INVAL, ISDIR, NO_FH, NOENT, NOTDIR, NOTSUPP,
+    PERM, ROFS, STALE, WRONG_TYPE, XDEV,
+};
 
 enum Create<'a> {
     Directory,
@@ -11,7 +15,7 @@ enum Create<'a> {
 // Both startup scans need to list and traverse every directory as its owner.
 fn check_directory_mode(mode: u32) -> Result<()> {
     if mode & 0o500 != 0o500 {
-        return Err(Status(13));
+        return Err(ACCESS);
     }
     Ok(())
 }
@@ -68,7 +72,7 @@ fn local_id(name: &[u8]) -> Result<u32> {
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&id| id != u32::MAX && rustix::path::DecInt::new(id).as_bytes() == name)
-        .ok_or(Status(10039)) // BADOWNER
+        .ok_or(BADOWNER) // BADOWNER
 }
 
 impl Attributes {
@@ -82,7 +86,7 @@ impl Attributes {
         let m = file.metadata()?;
         if self.owner.is_some_and(|id| id != m.uid()) || self.group.is_some_and(|id| id != m.gid())
         {
-            return Err(Status(1)); // PERM
+            return Err(PERM); // PERM
         }
         Ok(())
     }
@@ -94,7 +98,7 @@ impl Attributes {
             .owner
             .is_some_and(|id| id != rustix::process::geteuid().as_raw())
         {
-            return Err(Status(1));
+            return Err(PERM);
         }
         if let Some(group) = self.group {
             let m = dir.metadata()?;
@@ -104,7 +108,7 @@ impl Attributes {
                 rustix::process::getegid().as_raw()
             };
             if group != inherited {
-                return Err(Status(1));
+                return Err(PERM);
             }
         }
         Ok(())
@@ -112,7 +116,7 @@ impl Attributes {
 
     pub(super) fn check_size(&self, maximum: u64) -> Result<()> {
         if self.size.is_some_and(|len| len > maximum) {
-            return Err(Status(27)); // NFS4ERR_FBIG
+            return Err(FBIG); // NFS4ERR_FBIG
         }
         Ok(())
     }
@@ -194,12 +198,12 @@ impl Attributes {
                     if (value | mask) & !0o7777 != 0 {
                         return Err(INVAL);
                     }
-                    return Err(Status(10032)); // valid but not advertised
+                    return Err(ATTRNOTSUPP); // valid but not advertised
                 }
                 _ => {
                     #[cfg(debug_assertions)]
                     crate::server::report(format_args!("unsupported attribute {bit}"));
-                    return Err(Status(10032));
+                    return Err(ATTRNOTSUPP);
                 }
             }
         }
@@ -222,10 +226,10 @@ impl Files<'_> {
                 fs::FileType::RegularFile => match reopen(node, 1) {
                     Ok(file) => Some(file),
                     // An owner can restore permissions even after chmod 000.
-                    Err(Status(13)) => None,
+                    Err(ACCESS) => None,
                     Err(e) => return Err(e),
                 },
-                fs::FileType::Symlink if a.mode.is_some() => return Err(Status(10032)),
+                fs::FileType::Symlink if a.mode.is_some() => return Err(ATTRNOTSUPP),
                 fs::FileType::Fifo | fs::FileType::Socket | fs::FileType::Symlink => None,
                 fs::FileType::BlockDevice | fs::FileType::CharacterDevice if a.mode.is_none() => {
                     None
@@ -383,7 +387,7 @@ impl Files<'_> {
             5 => Create::Link(x.opaque(4096)?),
             6 => Create::Special(fs::FileType::Socket),
             7 => Create::Special(fs::FileType::Fifo),
-            _ => return Err(Status(10007)), // NFS4ERR_BADTYPE, including devices
+            _ => return Err(BADTYPE), // NFS4ERR_BADTYPE, including devices
         };
         let name = component(x)?;
         let a = Attributes::for_create(x)?;
@@ -441,8 +445,8 @@ impl Files<'_> {
         let (saved, _) = self.saved.as_ref().ok_or(NO_FH)?;
         match (saved, self.handle()?) {
             (Handle::Real(source), Handle::Real(target)) => Ok((source.clone(), target.clone())),
-            (Handle::Pseudo, Handle::Pseudo) => Err(Status(30)),
-            _ => Err(Status(18)),
+            (Handle::Pseudo, Handle::Pseudo) => Err(ROFS),
+            _ => Err(XDEV),
         }
     }
     pub(super) fn remove(
@@ -561,9 +565,9 @@ impl Files<'_> {
         let name = component(x)?;
         budget.check(x, 20)?;
         let (file, dir) = self.namespace_pair()?;
-        dir.directory_or(Status(20))?;
+        dir.directory_or(NOTDIR)?;
         if file.kind == fs::FileType::Directory {
-            return Err(Status(21));
+            return Err(ISDIR);
         }
         // linkat through the pinned descriptor follows a symlink, so a link to
         // the symlink itself cannot be made without CAP_DAC_READ_SEARCH.
@@ -599,6 +603,7 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{ATTRNOTSUPP, BADOWNER, FBIG, INVAL, NO_FH, PERM, ROFS};
 
     // Linux ext4 and tmpfs validate SEEK_SET against the regular file
     // offset limit without growing the inode or allocating any data.
@@ -633,7 +638,7 @@ mod tests {
                 owner: Some(m.uid().wrapping_add(1)),
                 ..Attributes::default()
             };
-            assert_eq!(other.check_ownership(&foreign), Err(Status(1)));
+            assert_eq!(other.check_ownership(&foreign), Err(PERM));
             Ok(())
         };
         let result = run();
@@ -664,7 +669,7 @@ mod tests {
         attrs.check_size(max)?;
         for len in [max + 1, u64::MAX] {
             attrs.size = Some(len);
-            assert_eq!(attrs.check_size(max), Err(Status(27)));
+            assert_eq!(attrs.check_size(max), Err(FBIG));
         }
         Ok(())
     }
@@ -679,7 +684,7 @@ mod tests {
         ops.set(Handle::Pseudo);
         assert!(matches!(ops.namespace_pair(), Err(NO_FH)));
         ops.saved = Some((Handle::Pseudo, None));
-        assert!(matches!(ops.namespace_pair(), Err(Status(30))));
+        assert!(matches!(ops.namespace_pair(), Err(ROFS)));
         ops.current = None;
         assert!(matches!(ops.namespace_pair(), Err(NO_FH)));
         std::fs::remove_dir_all(root)?;
@@ -702,9 +707,9 @@ mod tests {
             "4294967296",
             "alice@example.org",
         ] {
-            assert_eq!(local_id(name.as_bytes()), Err(Status(10039)));
+            assert_eq!(local_id(name.as_bytes()), Err(BADOWNER));
         }
-        assert_eq!(local_id(&[0xff]), Err(Status(10039)));
+        assert_eq!(local_id(&[0xff]), Err(BADOWNER));
     }
 
     #[test]
@@ -769,7 +774,7 @@ mod tests {
             Attributes::for_setattr(&mut Input(&args.0)).err()
         };
         for bit in 0..32 {
-            let expected = Some(if bit < 12 { Status(10032) } else { INVAL });
+            let expected = Some(if bit < 12 { ATTRNOTSUPP } else { INVAL });
             assert_eq!(set(1 << bit, 0), expected);
             assert_eq!(set(0, 1 << bit), expected);
         }

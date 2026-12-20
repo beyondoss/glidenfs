@@ -1,6 +1,7 @@
 //! OPEN creates on the dedicated Linux filesystem. The verifier travels
 //! with the inode, independently of the volatile session reply cache.
 use super::*;
+use crate::status::{EXIST, INVAL, IO};
 use namespace::Attributes;
 
 pub(super) const EXCLUSIVE_ATTRS: u128 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37);
@@ -37,21 +38,21 @@ impl Record {
             }
             Err(e) => return Err(e.into()),
         }
-        .ok_or(Status(5))?;
+        .ok_or(IO)?;
         let mut records = names
             .split(|&b| b == 0)
             .filter_map(|name| name.strip_prefix(VERIFIER.as_bytes()))
             .filter(|suffix| suffix.is_empty() || suffix.starts_with(b"."));
-        let suffix = records.next().ok_or(Status(17))?;
+        let suffix = records.next().ok_or(EXIST)?;
         if records.next().is_some() {
-            return Err(Status(5));
+            return Err(IO);
         }
         let record = if suffix.is_empty() {
             // Legacy records have a 24-byte value. Never change permissions
             // to recover an unreadable one.
             let mut bytes = [0; 24];
             if fs::getxattr(path, VERIFIER, &mut bytes[..])? != bytes.len() {
-                return Err(Status(5));
+                return Err(IO);
             }
             let mut fields = Input(&bytes);
             Self {
@@ -62,30 +63,28 @@ impl Record {
             Self::decode(suffix)?
         };
         if record.bits & !EXCLUSIVE_ATTRS != 0 {
-            return Err(Status(5));
+            return Err(IO);
         }
         Ok(record)
     }
 
     fn decode(suffix: &[u8]) -> Result<Self> {
-        let fields = suffix.strip_prefix(b".v1.").ok_or(Status(5))?;
-        let (id, tail) = fields.split_at_checked(16).ok_or(Status(5))?;
-        let mask = tail.strip_prefix(b".").ok_or(Status(5))?;
+        let fields = suffix.strip_prefix(b".v1.").ok_or(IO)?;
+        let (id, tail) = fields.split_at_checked(16).ok_or(IO)?;
+        let mask = tail.strip_prefix(b".").ok_or(IO)?;
         if mask.len() != 32
             || !id
                 .iter()
                 .chain(mask)
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
-            return Err(Status(5));
+            return Err(IO);
         }
-        let id = std::str::from_utf8(id).map_err(|_| Status(5))?;
-        let mask = std::str::from_utf8(mask).map_err(|_| Status(5))?;
+        let id = std::str::from_utf8(id).map_err(|_| IO)?;
+        let mask = std::str::from_utf8(mask).map_err(|_| IO)?;
         Ok(Self {
-            verifier: u64::from_str_radix(id, 16)
-                .map_err(|_| Status(5))?
-                .to_be_bytes(),
-            bits: u128::from_str_radix(mask, 16).map_err(|_| Status(5))?,
+            verifier: u64::from_str_radix(id, 16).map_err(|_| IO)?.to_be_bytes(),
+            bits: u128::from_str_radix(mask, 16).map_err(|_| IO)?,
         })
     }
 }
@@ -120,7 +119,7 @@ impl Creation {
     pub(super) fn existing(&self, node: &Node, a: &mut Attributes) -> Result<()> {
         match self {
             Self::Existing => {}
-            Self::Guarded => return Err(Status(17)),
+            Self::Guarded => return Err(EXIST),
             Self::Unchecked => {
                 let truncate = a.size == Some(0);
                 *a = Attributes::default();
@@ -131,11 +130,11 @@ impl Creation {
             }
             Self::Exclusive(verifier) => {
                 if !node.file.metadata()?.is_file() {
-                    return Err(Status(17));
+                    return Err(EXIST);
                 }
                 let record = Record::read(&node.file)?;
                 if record.verifier != *verifier {
-                    return Err(Status(17));
+                    return Err(EXIST);
                 }
                 *a = Attributes::default();
                 a.bits = record.bits;
@@ -201,6 +200,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{ATTRNOTSUPP, EXIST, INVAL, IO};
 
     fn temporary_inode() -> Result<File> {
         let dir = File::open(std::env::temp_dir())?;
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn exclusive_legacy_and_ambiguous_records() -> Result<()> {
         let file = temporary_inode()?;
-        assert_eq!(Record::read(&file).err(), Some(Status(17)));
+        assert_eq!(Record::read(&file).err(), Some(EXIST));
         let mut legacy = Vec::from(88u64.to_be_bytes());
         legacy.extend_from_slice(&EXCLUSIVE_ATTRS.to_be_bytes());
         fs::fsetxattr(&file, VERIFIER, &legacy, fs::XattrFlags::CREATE)?;
@@ -244,11 +244,11 @@ mod tests {
             (88u64.to_be_bytes(), EXCLUSIVE_ATTRS)
         );
         fs::fsetxattr(&file, record.name(), &[], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&file).err(), Some(Status(5)));
+        assert_eq!(Record::read(&file).err(), Some(IO));
         fs::fremovexattr(&file, VERIFIER)?;
         let other = Record { bits: 0, ..record };
         fs::fsetxattr(&file, other.name(), &[], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&file).err(), Some(Status(5)));
+        assert_eq!(Record::read(&file).err(), Some(IO));
         Ok(())
     }
 
@@ -263,11 +263,11 @@ mod tests {
         ] {
             let name = format!("{VERIFIER}{suffix}");
             fs::fsetxattr(&file, &name, &[], fs::XattrFlags::CREATE)?;
-            assert_eq!(Record::read(&file).err(), Some(Status(5)));
+            assert_eq!(Record::read(&file).err(), Some(IO));
             fs::fremovexattr(&file, &name)?;
         }
         fs::fsetxattr(&file, VERIFIER, &[0; 23], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&file).err(), Some(Status(5)));
+        assert_eq!(Record::read(&file).err(), Some(IO));
         Ok(())
     }
 
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(decode(0, 3)?, (1 << 33, Some(0o640)));
         for extra in [1, 1 << 31, u32::MAX] {
             assert_eq!(decode(extra, 3), Err(INVAL));
-            assert_eq!(decode(extra, 1), Err(Status(10032)));
+            assert_eq!(decode(extra, 1), Err(ATTRNOTSUPP));
         }
         let mut short = Output::default();
         short.words(&[1, 3, 0, 88, 5, 0, 2, 0, 0]);

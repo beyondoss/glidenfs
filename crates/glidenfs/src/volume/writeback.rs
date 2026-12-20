@@ -2,11 +2,10 @@
 //! of failure. Keep an independent one from before the first UNSTABLE
 //! write until a whole-file sync. A duplicate FD shares the error cursor.
 use super::*;
+use crate::status::{FBIG, IO, ISDIR};
 use glidenfs_kernels::commit::{Batch, Target, observe, select};
 use std::sync::{MutexGuard, atomic::AtomicUsize};
 
-const IO: Status = Status(5);
-const FBIG: Status = Status(27);
 const MAX_WRITE: usize = 65536;
 
 /// Whether `offset + len` fits under the export's maximum file size.
@@ -267,10 +266,7 @@ impl Node {
 impl Volume {
     // All connection workers have joined. No mutex is held over storage I/O.
     pub(crate) fn drain(&self) -> io::Result<()> {
-        let handles = self
-            .handles
-            .lock()
-            .map_err(|_| io::Error::other("handle table poisoned"))?;
+        let handles = crate::session::lock_io(&self.handles)?;
         let nodes: Vec<_> = handles.objects.values().cloned().collect();
         drop(handles);
         let mut failed = false;
@@ -308,7 +304,7 @@ impl Files<'_> {
         //= rfc8881.txt#section-18.3.3
         //# On success, the current filehandle retains its value.
         let Handle::Real(node) = self.handle()? else {
-            return Err(Status(21));
+            return Err(ISDIR);
         };
         let export = &self.volume.writeback;
         // Server side only. Finish the flush before appending the verifier.

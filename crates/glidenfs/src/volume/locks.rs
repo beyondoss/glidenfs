@@ -1,6 +1,10 @@
 //! Export-local NFS byte-range locks. All remote access must go through this
 //! instance. Lock ranges use inclusive ends so EOF needs no sentinel arithmetic.
 use super::*;
+use crate::status::{
+    BAD_STATE, DELAY, DENIED, INVAL, ISDIR, LOCK_RANGE, LOCKS_HELD, OPENMODE, RECLAIM_CONFLICT,
+    SYMLINK, WRONG_TYPE,
+};
 
 const MAX_OWNERS: usize = 4096;
 const MAX_RANGES_PER_STATE: usize = 4096;
@@ -118,7 +122,7 @@ impl Owner {
         // Only a strict subrange unlock can grow the interval set.
         // RFC 8881 §18.12.4 permits LOCK_RANGE for a non-exact unlock.
         // Retain every lock and stateid so an exact release remains possible.
-        let full = if acquire { DELAY } else { Status(10028) };
+        let full = if acquire { DELAY } else { LOCK_RANGE };
         let held = current.changed_ranges(range, acquire);
         if held.len() > MAX_RANGES_PER_STATE {
             return Err(full);
@@ -199,11 +203,11 @@ impl Files<'_> {
     /// locks. The pseudo root is a directory.
     fn lockable(&self) -> Result<Arc<Node>> {
         match self.handle()? {
-            Handle::Pseudo => Err(Status(21)),
+            Handle::Pseudo => Err(ISDIR),
             Handle::Real(node) => match node.kind {
                 fs::FileType::RegularFile => Ok(node.clone()),
-                fs::FileType::Directory => Err(Status(21)),
-                fs::FileType::Symlink => Err(Status(10029)),
+                fs::FileType::Directory => Err(ISDIR),
+                fs::FileType::Symlink => Err(SYMLINK),
                 _ => Err(WRONG_TYPE),
             },
         }
@@ -231,7 +235,7 @@ impl Files<'_> {
         let opens = lock(&self.volume.opens)?;
         if let Some(open) = opens.get(&id.other).filter(|o| o.client == self.client) {
             id.check(open.id)?;
-            return Err(Status(10037));
+            return Err(LOCKS_HELD);
         }
         let mut owners = lock(&self.volume.locks)?;
         let p = owners
@@ -241,7 +245,7 @@ impl Files<'_> {
         let owner = owners.get(p).ok_or(BAD_STATE)?;
         id.check(owner.state)?;
         if !owner.held.is_empty() {
-            return Err(Status(10037));
+            return Err(LOCKS_HELD);
         }
         budget.check(x, 0)?;
         owners.swap_remove(p);
@@ -339,7 +343,7 @@ impl Files<'_> {
             {
                 if matches!(grant, Some(grace::Grant::Reclaim(..))) {
                     // §15.1.9.5: the reclaim, not an ordinary request, lost.
-                    return Err(Status(10035));
+                    return Err(RECLAIM_CONFLICT);
                 }
                 let (offset, length) = conflict.denied(region);
                 out.quad(offset);
@@ -347,7 +351,7 @@ impl Files<'_> {
                 out.word(if conflict.write { 2 } else { 1 });
                 out.quad(other.client.0);
                 out.opaque(&other.name)?;
-                return Err(Status(10010));
+                return Err(DENIED);
             }
         }
         Ok(prior)
@@ -398,7 +402,7 @@ impl Files<'_> {
             }
             let need = if region.write { 2 } else { 1 };
             if open.access & need == 0 {
-                return Err(Status(10038));
+                return Err(OPENMODE);
             }
         }
         let prior = self.scan_conflicts(&owners, &node, region, (key, &name), &grant, out)?;
@@ -442,6 +446,10 @@ mod rfc_gaps;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{
+        BAD_STATE, DELAY, DENIED, GRACE, INVAL, LOCK_RANGE, LOCKS_HELD, OLD_STATEID,
+        RECLAIM_CONFLICT, STALE, WRONG_TYPE,
+    };
     #[test]
     fn finite_ranges_check_the_exclusive_end() -> Result<()> {
         let parse = |start, len| {
@@ -543,10 +551,10 @@ mod tests {
             assert_ne!(left.other, right.other);
             assert_eq!(files.lock_open(left)?, a.other);
             assert_eq!(files.lock_open(right)?, b.other);
-            assert_eq!(probe(&mut other, 1, 1), Err(Status(10010)));
+            assert_eq!(probe(&mut other, 1, 1), Err(DENIED));
             probe(&mut other, 1, 2)?;
-            assert_eq!(probe(&mut other, 2, 2), Err(Status(10010)));
-            assert_eq!(probe(&mut other, 1, 6), Err(Status(10010)));
+            assert_eq!(probe(&mut other, 2, 2), Err(DENIED));
+            assert_eq!(probe(&mut other, 1, 6), Err(DENIED));
             probe(&mut files, 2, 6)?;
 
             // Unlocking via A also removes B's byte 3. Only A advances.
@@ -564,7 +572,7 @@ mod tests {
             assert_eq!(files.state, Some(left.next()));
             assert_eq!(files.lock_open(right)?, b.other);
             probe(&mut other, 2, 3)?;
-            assert_eq!(probe(&mut other, 2, 4), Err(Status(10010)));
+            assert_eq!(probe(&mut other, 2, 4), Err(DENIED));
 
             let mut args = Output::default();
             args.word(0);
@@ -575,7 +583,7 @@ mod tests {
                 Budget::UNLIMITED,
             )?;
             probe(&mut other, 2, 4)?;
-            assert_eq!(probe(&mut other, 1, 6), Err(Status(10010)));
+            assert_eq!(probe(&mut other, 1, 6), Err(DENIED));
             Ok(())
         })
     }
@@ -614,7 +622,7 @@ mod tests {
                     &mut Output::default(),
                     Budget::UNLIMITED
                 ),
-                Err(Status(10028))
+                Err(LOCK_RANGE)
             );
             {
                 let owners = lock(&volume.locks)?;
@@ -839,7 +847,7 @@ mod tests {
             let mut files = volume.compound(ClientId(1));
             files.set(Handle::Real(node));
             let id = open(&mut files, b"owner")?;
-            assert_eq!(free(&mut files, id).err(), Some(Status(10037)));
+            assert_eq!(free(&mut files, id).err(), Some(LOCKS_HELD));
             assert_eq!(test_ids(&files, &[id])?, [0]);
             let mut close = Output::default();
             close.word(0);
@@ -860,7 +868,7 @@ mod tests {
             let id = open(&mut files, b"owner")?;
             let state = acquire(&mut files, id, 2, 0, 3)?;
             // ST-F04 and ST-F07: refused, still valid, same seqid.
-            assert_eq!(free(&mut files, state).err(), Some(Status(10037)));
+            assert_eq!(free(&mut files, state).err(), Some(LOCKS_HELD));
             assert_eq!(files.lock_open(state)?, id.other);
             // ST-F14: LOCKU leaves the stateid valid, and FREE_STATEID takes it.
             let unlocked = release(&mut files, state, 0, 3)?;
@@ -919,7 +927,7 @@ mod tests {
             assert_eq!(free(&mut other, second).err(), Some(BAD_STATE));
             assert_eq!(test_ids(&other, &[second])?, [10025]);
             assert_eq!(free(&mut files, second.next()).err(), Some(BAD_STATE));
-            assert_eq!(free(&mut files, state).err(), Some(Status(10024)));
+            assert_eq!(free(&mut files, state).err(), Some(OLD_STATEID));
             // Seqid zero means "current" and is accepted.
             let zero = StateId { seq: 0, ..second };
             assert!(free(&mut files, zero).is_ok());
@@ -944,7 +952,7 @@ mod tests {
             let short = full.0.get(..8).ok_or(BAD_STATE)?;
             assert_eq!(
                 bare.operation(45, &mut Input(short), &mut out, Budget::UNLIMITED),
-                Err(Status(10036))
+                Err(BAD_XDR)
             );
             assert_eq!(files.lock_open(state)?, id.other);
             assert!(free(&mut bare, state)?.0.is_empty());
@@ -965,9 +973,9 @@ mod tests {
             assert_eq!(free(&mut files, special(1, 0)).err(), Some(BAD_STATE));
             let id = open(&mut files, b"owner")?;
             files.state = Some(id);
-            assert_eq!(free(&mut files, special(1, 0)).err(), Some(Status(10037)));
+            assert_eq!(free(&mut files, special(1, 0)).err(), Some(LOCKS_HELD));
             let state = acquire(&mut files, id, 2, 0, 3)?;
-            assert_eq!(free(&mut files, special(1, 0)).err(), Some(Status(10037)));
+            assert_eq!(free(&mut files, special(1, 0)).err(), Some(LOCKS_HELD));
             let state = release(&mut files, state, 0, 3)?;
             assert_eq!(files.state, Some(state));
             assert!(free(&mut files, special(1, 0)).is_ok());
@@ -1031,7 +1039,7 @@ mod tests {
                 let mut args = Output::default();
                 args.word(count);
                 let r = files.test_stateids(&mut Input(&args.0), &mut Output::default());
-                assert_eq!(r, Err(Status(10036)), "count {count}");
+                assert_eq!(r, Err(BAD_XDR), "count {count}");
             }
             Ok(())
         })
@@ -1122,8 +1130,6 @@ mod tests {
             }
         }
     }
-
-    const BAD_XDR_STATUS: Status = Status(10036);
 
     pub(super) fn lock_args(
         kind: u32,
@@ -1220,7 +1226,7 @@ mod tests {
                 ] {
                     assert_eq!(
                         run(&mut files, op, &args).0,
-                        Err(BAD_XDR_STATUS),
+                        Err(BAD_XDR),
                         "op {op} kind {kind}"
                     );
                 }
@@ -1260,12 +1266,12 @@ mod tests {
             // so a finite conflict must be narrowed to a range that still
             // conflicts with the request (§18.11.4 allows any such range).
             let (status, out) = run(&mut other, 13, &lockt_args(1, 0, 1)?);
-            assert_eq!(status, Err(Status(10010)));
+            assert_eq!(status, Err(DENIED));
             let (offset, length) = denial(&out)?;
             assert_ne!(length, u64::MAX);
             assert_eq!(offset, 0);
             let (status, out) = run(&mut other, 13, &lockt_args(1, u64::MAX - 1, 1)?);
-            assert_eq!(status, Err(Status(10010)));
+            assert_eq!(status, Err(DENIED));
             assert_eq!(denial(&out)?, (u64::MAX - 1, 1));
             // Byte 2^64-1 itself is free.
             run(&mut other, 13, &lockt_args(2, u64::MAX, u64::MAX)?).0?;
@@ -1353,10 +1359,7 @@ mod tests {
             let mut stranger = volume.compound(ClientId(3));
             stranger.set(Handle::Real(node.clone()));
             // A reclaim is still pending: the table may be missing locks.
-            assert_eq!(
-                run(&mut stranger, 13, &lockt_args(2, 0, 1)?).0,
-                Err(Status(10013))
-            );
+            assert_eq!(run(&mut stranger, 13, &lockt_args(2, 0, 1)?).0, Err(GRACE));
             for client in [FIRST, SECOND] {
                 volume.complete(client)?;
             }
@@ -1376,13 +1379,13 @@ mod tests {
             let b = reclaim_open(&mut second, b"second")?;
             run(&mut first, 12, &lock_args(2, true, a, 0, 10)?).0?;
             let (status, _) = run(&mut second, 12, &lock_args(1, true, b, 5, 1)?);
-            assert_eq!(status, Err(Status(10035)));
+            assert_eq!(status, Err(RECLAIM_CONFLICT));
             // Outside grace the same conflict is an ordinary denial.
             for client in [FIRST, SECOND] {
                 volume.complete(client)?;
             }
             let (status, out) = run(&mut second, 12, &lock_args(1, false, b, 5, 1)?);
-            assert_eq!(status, Err(Status(10010)));
+            assert_eq!(status, Err(DENIED));
             assert_eq!(denial(&out)?, (0, 10));
             Ok(())
         })

@@ -3,10 +3,10 @@
 //! case it derives from. `mut_principal_ignored` in the kernels crate is the
 //! behavior before binding and turns these red.
 use super::*;
+use crate::status::{BAD_SESSION, CLID_INUSE, NOT_SAME, PERM, STALE_CLIENT};
 use std::time::Duration;
 
 const UPDATE_FLAG: u32 = UPDATE;
-const INUSE: Status = Status(10017);
 
 fn alice() -> Principal {
     Principal::Gss(b"alice@GLIDENFS.TEST".to_vec())
@@ -109,7 +109,7 @@ fn another_principal_cannot_replace_a_client_with_live_state() -> Result<()> {
     for verifier in [1, 2] {
         assert_eq!(
             w.exchange(&bob(), b"owner", verifier, 0),
-            Err(INUSE),
+            Err(CLID_INUSE),
             "verifier {verifier}"
         );
     }
@@ -124,16 +124,13 @@ fn another_principal_cannot_replace_a_client_with_live_state() -> Result<()> {
 fn update_by_another_principal_is_perm_and_a_wrong_verifier_is_not_same() -> Result<()> {
     let w = World::new()?;
     let (client, _session, _links) = w.confirmed(&alice(), b"owner")?;
-    assert_eq!(w.exchange(&bob(), b"owner", 1, UPDATE_FLAG), Err(Status(1)));
-    assert_eq!(
-        w.exchange(&bob(), b"owner", 9, UPDATE_FLAG),
-        Err(Status(10027))
-    );
+    assert_eq!(w.exchange(&bob(), b"owner", 1, UPDATE_FLAG), Err(PERM));
+    assert_eq!(w.exchange(&bob(), b"owner", 9, UPDATE_FLAG), Err(NOT_SAME));
     // Same principal: the update is allowed (case 6) and changes nothing.
     assert_eq!(w.exchange(&alice(), b"owner", 1, UPDATE_FLAG)?, client);
     assert_eq!(
         w.exchange(&alice(), b"owner", 9, UPDATE_FLAG),
-        Err(Status(10027))
+        Err(NOT_SAME)
     );
     Ok(())
 }
@@ -146,7 +143,7 @@ fn another_principal_cannot_confirm_a_pending_client() -> Result<()> {
     let mut links = Bindings::default();
     for _ in 0..2 {
         // The second, identical attempt must give the identical error.
-        assert_eq!(w.create(&bob(), client, 1, &mut links), Err(INUSE));
+        assert_eq!(w.create(&bob(), client, 1, &mut links), Err(CLID_INUSE));
     }
     assert_eq!(w.sessions()?, 0);
     // A keeps its pending id and confirms it.
@@ -162,7 +159,7 @@ fn a_disclosed_client_id_creates_no_session_and_replays_nothing() -> Result<()> 
     let (client, session, _links) = w.confirmed(&alice(), b"owner")?;
     let mut links = Bindings::default();
     for seq in [1, 2] {
-        assert_eq!(w.create(&bob(), client, seq, &mut links), Err(INUSE));
+        assert_eq!(w.create(&bob(), client, seq, &mut links), Err(CLID_INUSE));
     }
     assert_eq!(w.sessions()?, 1);
     assert!(w.s.find(session).is_ok());

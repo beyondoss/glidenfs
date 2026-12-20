@@ -1,6 +1,7 @@
 //! RFC 8881 §§2.10.6.1, 20.8–9. A request to lower the forechannel
 //! limit is advisory until we can account for pipelined requests.
 use super::*;
+use crate::status::DELAY;
 
 // One snapshot for the hot SEQUENCE path. All values are slot IDs,
 // bounded by the server's 16-slot ceiling. Writes hold the routes mutex.
@@ -375,6 +376,7 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{DELAY, MISORDERED};
     fn channel() -> Backchannel {
         Backchannel::new(
             Callback {

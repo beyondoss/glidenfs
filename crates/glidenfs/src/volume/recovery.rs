@@ -224,7 +224,7 @@ impl Volume {
         volume
             .handles
             .get_mut()
-            .map_err(|_| io::Error::other("handle table poisoned"))?
+            .map_err(|e| io::Error::other(e.to_string()))?
             .catalog = catalog;
         Ok(volume)
     }

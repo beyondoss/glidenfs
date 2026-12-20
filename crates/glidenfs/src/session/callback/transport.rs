@@ -1,6 +1,7 @@
 //! A single owner reads and writes each TCP stream, even when another
 //! transport changes its callback parameters via BACKCHANNEL_CTL.
 use super::*;
+use crate::status::DELAY;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::io::Errno;
 use std::{net::TcpStream, os::fd::OwnedFd};
@@ -102,7 +103,9 @@ impl Drop for Link {
         let Some(channel) = self.channel.upgrade() else {
             return;
         };
-        let mut routes = channel.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut routes) = crate::session::lock(&channel.routes) else {
+            return;
+        };
         if routes.retired {
             return;
         }

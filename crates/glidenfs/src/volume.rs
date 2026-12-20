@@ -1,5 +1,9 @@
 //! Each authority holds a pinned volume directory. No client-supplied absolute
 //! paths, process working-directory changes or path concatenation during lookup.
+use crate::status::{
+    ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, ISDIR, NAMETOOLONG, NO_FH, NOENT, NOTDIR,
+    NOTSUPP, ROFS, STALE, SYMLINK, WRONG_TYPE,
+};
 use crate::{
     nfs::Budget,
     session::{ClientId, lock, random},
@@ -50,15 +54,6 @@ mod storage;
 mod tests;
 mod writeback;
 use state::{Grants, Other, StateId};
-const BAD_STATE: Status = Status(10025);
-const NO_FH: Status = Status(10020);
-const NOTSUPP: Status = Status(10004);
-const NO_GRACE: Status = Status(10033);
-const INVAL: Status = Status(22);
-const DELAY: Status = Status(10008);
-const NOENT: Status = Status(2);
-const STALE: Status = Status(70);
-const WRONG_TYPE: Status = Status(10083);
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
@@ -142,7 +137,7 @@ impl Node {
     fn directory_or(&self, other: Status) -> Result<()> {
         match self.kind {
             fs::FileType::Directory => Ok(()),
-            fs::FileType::Symlink => Err(Status(10029)),
+            fs::FileType::Symlink => Err(SYMLINK),
             _ => Err(other),
         }
     }
@@ -435,7 +430,7 @@ impl Volume {
         // the refusal is reported as ACCESS, a listed status for all three.
         .map_err(|e| {
             if e == rustix::io::Errno::XDEV {
-                Status(13)
+                ACCESS
             } else {
                 Status::from(e)
             }
@@ -456,7 +451,7 @@ impl Volume {
     fn lookup(&self, id: &[u8]) -> Result<Arc<Node>> {
         // An impossible encoding differs from a valid handle whose object disappeared.
         if id.len() != CHILD_ID_BYTES && id.len() != self.root.id.len() {
-            return Err(Status(10001));
+            return Err(BADHANDLE);
         }
         if let Some(node) = self.pinned(id)? {
             self.contained(&node)?;
@@ -523,7 +518,7 @@ impl Files<'_> {
     // The client has sent its RECLAIM_COMPLETE; a repeat is not a failure here.
     fn reclaimed(&self) -> Result<()> {
         match self.volume.complete(self.client) {
-            Err(Status(10054)) => Ok(()),
+            Err(crate::status::COMPLETE_ALREADY) => Ok(()),
             result => result,
         }
     }
@@ -533,21 +528,21 @@ fn component<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
     // component4 has no XDR bound. Check maxname only after decoding.
     let name = x.opaque(usize::MAX)?;
     if name.len() > MAX_NAME as usize {
-        return Err(Status(63));
+        return Err(NAMETOOLONG);
     }
     if name.is_empty() {
         return Err(INVAL);
     }
     if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
-        return Err(Status(10041));
+        return Err(BADNAME);
     }
     Ok(name)
 }
 fn reopen(node: &Node, access: u32) -> Result<File> {
     match node.kind {
         fs::FileType::RegularFile => {}
-        fs::FileType::Directory => return Err(Status(21)),
-        fs::FileType::Symlink => return Err(Status(10029)),
+        fs::FileType::Directory => return Err(ISDIR),
+        fs::FileType::Symlink => return Err(SYMLINK),
         _ => return Err(WRONG_TYPE),
     }
     reopen_file(&node.file, access)
@@ -576,7 +571,7 @@ impl Files<'_> {
     fn node(&self) -> Result<Arc<Node>> {
         match self.handle()? {
             Handle::Real(n) => Ok(n.clone()),
-            Handle::Pseudo => Err(Status(30)),
+            Handle::Pseudo => Err(ROFS),
         }
     }
     // The pseudo-root holds no open, so a stateid presented there matches
@@ -597,7 +592,7 @@ impl Files<'_> {
             Handle::Pseudo if name == b"v000" => Ok(self.volume.root.clone()),
             Handle::Pseudo => Err(NOENT),
             Handle::Real(parent) => {
-                parent.directory_or(Status(20))?;
+                parent.directory_or(NOTDIR)?;
                 let _guard = lock(&parent.namespace)?;
                 self.volume.open_child(parent, name)
             }
@@ -612,10 +607,10 @@ impl Files<'_> {
         }
         let meta = dir.file.metadata()?;
         if meta.is_symlink() {
-            return Err(Status(10029));
+            return Err(SYMLINK);
         }
         if !meta.is_dir() {
-            return Err(Status(20));
+            return Err(NOTDIR);
         }
         if meta.nlink() == 0 {
             return Err(STALE);
@@ -676,7 +671,7 @@ impl Files<'_> {
                     // NOTDIR for this SECINFO_NO_NAME type error.
                     if matches!(self.handle()?, Handle::Real(dir) if dir.kind == fs::FileType::Symlink)
                     {
-                        return Err(Status(20));
+                        return Err(NOTDIR);
                     }
                     self.parent()?;
                 }

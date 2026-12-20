@@ -120,7 +120,7 @@ impl std::fmt::Debug for Peer {
 
 impl Peer {
     fn live<T>(&self, f: impl FnOnce(&mut Context) -> Option<T>) -> Option<T> {
-        let mut ctx = self.0.lock().ok()?;
+        let mut ctx = crate::session::lock(&self.0).ok()?;
         if !matches!(ctx.phase, Phase::Active(_)) || Instant::now() >= ctx.until {
             return None;
         }
@@ -206,10 +206,10 @@ fn close_all<C>(
 ) -> io::Result<()> {
     let mut first = None;
     for entry in table.values() {
-        match entry.lock() {
+        match crate::session::lock_io(entry) {
             Ok(mut ctx) => close(&mut ctx),
-            Err(_) => {
-                first.get_or_insert_with(|| io::Error::other("context unavailable"));
+            Err(e) => {
+                first.get_or_insert(e);
             }
         }
     }
@@ -219,10 +219,7 @@ fn close_all<C>(
 
 impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
-        let mut table = self
-            .contexts
-            .lock()
-            .map_err(|_| io::Error::other("context table unavailable"))?;
+        let mut table = crate::session::lock_io(&self.contexts)?;
         // A callback holds its context beyond this table. Close it too.
         close_all(&mut table, |ctx| ctx.phase = Phase::Closed)
     }
@@ -274,12 +271,12 @@ impl Acceptor {
         })
     }
     fn lookup(&self, handle: &[u8]) -> Result<Arc<Mutex<Context>>> {
-        let table = self.contexts.lock().map_err(|_| Failure::Context)?;
+        let table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
         table.get(handle).cloned().ok_or(Failure::Credential)
     }
     fn create(&self, source: Option<IpAddr>) -> Result<(Handle, Arc<Mutex<Context>>)> {
         let now = Instant::now();
-        let mut table = self.contexts.lock().map_err(|_| Failure::Context)?;
+        let mut table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
         table.retain(|_, entry| {
             // Only recycle unused handles. A request can release the GSS
             // mutex while retaining an Arc through reply signing.
@@ -327,7 +324,7 @@ impl Acceptor {
             ),
             _ => return Err(Failure::BadCred),
         };
-        let mut ctx = context.lock().map_err(|_| Failure::Context)?;
+        let mut ctx = crate::session::lock(&context).or(Err(Failure::Context))?;
         if !matches!(ctx.phase, Phase::Negotiating) || Instant::now() >= ctx.until {
             return Err(Failure::Credential);
         }
@@ -491,7 +488,7 @@ impl Acceptor {
             return Err(Failure::BadVerifier);
         }
         let entry = self.lookup(handle)?;
-        let mut ctx = entry.lock().map_err(|_| Failure::Context)?;
+        let mut ctx = crate::session::lock(&entry).or(Err(Failure::Context))?;
         if !matches!(ctx.phase, Phase::Active(_)) {
             return Err(Failure::Credential);
         }
@@ -590,7 +587,7 @@ impl Acceptor {
             return Ok(());
         }
         let bytes = out.0.get(body..).ok_or(Failure::Silent)?;
-        let mut ctx = entry.lock().map_err(|_| Failure::Silent)?;
+        let mut ctx = crate::session::lock(&entry).or(Err(Failure::Silent))?;
         if service == PRIVACY {
             // RFC 2203 §5.3.3.4.3: databody_priv is the wrapped seq_num and
             // results. Only a sealed token is privacy.
@@ -692,9 +689,7 @@ impl Acceptor {
         let (id, context) = self
             .create(None)
             .map_err(|_| io::Error::other("table full"))?;
-        let mut ctx = context
-            .lock()
-            .map_err(|_| io::Error::other("context unavailable"))?;
+        let mut ctx = crate::session::lock_io(&context)?;
         ctx.gss = server;
         ctx.conf = ctx
             .gss

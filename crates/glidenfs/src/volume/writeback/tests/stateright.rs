@@ -3,6 +3,7 @@
 //! The epoch model explores restarts with simulated storage.
 //! Kernel writeback, lock fairness and actual crashes are outside these bounds.
 use super::*;
+use crate::status::{ACCESS, IO};
 use ::stateright::{Checker, Model, Property, StateRecorder};
 use std::{collections::HashSet, os::unix::fs::PermissionsExt};
 
@@ -163,7 +164,7 @@ fn replay(volume: &Volume, node: &Arc<Node>, path: &Path, steps: &[Step]) -> Res
     let dirty = last_write > synced;
     if steps.last() == Some(&Deny) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
-        require(node.flush_commit(export, target) == Err(Status(13)))?;
+        require(node.flush_commit(export, target) == Err(ACCESS))?;
         require(lock(&node.pending)?.witness.is_some() == dirty)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     } else {

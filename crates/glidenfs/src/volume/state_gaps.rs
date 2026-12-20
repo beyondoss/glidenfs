@@ -2,13 +2,7 @@
 //! value is quoted from RFC 8881 in the comment above its test, never from
 //! what the code returns. Section numbers are RFC 8881.
 use super::*;
-
-const GRACE_: u32 = 10013;
-const NO_GRACE_: u32 = 10033;
-const BAD_STATEID: u32 = 10025;
-const BADXDR: u32 = 10036;
-const LOCKED: u32 = 10012;
-const NOFH: u32 = 10020;
+use crate::status::{BAD_STATE, BAD_XDR, GRACE, LOCKED, NO_FH, NO_GRACE, ROFS, SERVERFAULT};
 
 fn code<T>(r: Result<T>) -> u32 {
     r.err().map_or(0, |e| e.0)
@@ -106,7 +100,7 @@ fn special(seq: u32, byte: u8) -> StateId {
 // 18.16.3: CLAIM_NULL and CLAIM_FH are ordinary opens, so they get GRACE until
 // the client's RECLAIM_COMPLETE; CLAIM_PREVIOUS has no role without a grace
 // period (NO_GRACE, 15.1.9.3); the CUR delegation claims are valid in grace
-// and designate a delegation that was never granted (BAD_STATEID, in the OPEN
+// and designate a delegation that was never granted (BAD_STATE.0, in the OPEN
 // error list); the PREV delegation claims are optional, refused with NO_GRACE
 // (not NOTSUPP, which 15.2 omits from OPEN) once the GRACE gate has passed;
 // open_claim_type4 values above 6 do not decode; a create must carry a name,
@@ -119,45 +113,52 @@ fn open_claim_types_follow_18_16_3() -> Result<()> {
     let with = |head: &[u32], tail: &[u32]| [head, tail].concat();
     // (label, open-how and claim words, name, on the file, GRACE state, after)
     let table: Vec<Claim> = vec![
-        ("NULL", with(NULL, &[]), b"item", false, GRACE_, 0),
-        ("FH", with(FH, &[]), b"", true, GRACE_, 0),
-        ("create NULL", with(CREATE, &[]), b"fresh", false, GRACE_, 0),
-        ("create FH", vec![1, 1, 0, 0, 4], b"", true, GRACE_, 22),
-        ("PREVIOUS", vec![0, 1, 0], b"", true, NO_GRACE_, NO_GRACE_),
+        ("NULL", with(NULL, &[]), b"item", false, GRACE.0, 0),
+        ("FH", with(FH, &[]), b"", true, GRACE.0, 0),
+        (
+            "create NULL",
+            with(CREATE, &[]),
+            b"fresh",
+            false,
+            GRACE.0,
+            0,
+        ),
+        ("create FH", vec![1, 1, 0, 0, 4], b"", true, GRACE.0, 22),
+        ("PREVIOUS", vec![0, 1, 0], b"", true, NO_GRACE.0, NO_GRACE.0),
         (
             "create PREVIOUS",
             vec![1, 1, 0, 0, 1, 0],
             b"",
             true,
-            NO_GRACE_,
-            NO_GRACE_,
+            NO_GRACE.0,
+            NO_GRACE.0,
         ),
         (
             "DELEGATE_CUR",
             with(&[0, 2], &stateid),
             b"item",
             false,
-            BAD_STATEID,
-            BAD_STATEID,
+            BAD_STATE.0,
+            BAD_STATE.0,
         ),
         (
             "DELEG_CUR_FH",
             with(&[0, 5], &stateid),
             b"",
             true,
-            BAD_STATEID,
-            BAD_STATEID,
+            BAD_STATE.0,
+            BAD_STATE.0,
         ),
         (
             "DELEGATE_PREV",
             vec![0, 3],
             b"item",
             false,
-            GRACE_,
-            NO_GRACE_,
+            GRACE.0,
+            NO_GRACE.0,
         ),
-        ("DELEG_PREV_FH", vec![0, 6], b"", true, GRACE_, NO_GRACE_),
-        ("claim 7", vec![0, 7], b"", true, BADXDR, BADXDR),
+        ("DELEG_PREV_FH", vec![0, 6], b"", true, GRACE.0, NO_GRACE.0),
+        ("claim 7", vec![0, 7], b"", true, BAD_XDR.0, BAD_XDR.0),
     ];
     for (label, tail, name, on_file, before, after) in table {
         for (complete, want) in [(false, before), (true, after)] {
@@ -254,14 +255,14 @@ fn open_arguments_that_do_not_decode_are_badxdr() -> Result<()> {
         let mut files = at(volume, 1, b"item")?;
         files.reclaimed()?;
         let long = open_args(0, 3, 0, 0, &[7; 1025], FH, b"")?;
-        assert_eq!(code(open(&mut files, &long)), BADXDR);
+        assert_eq!(code(open(&mut files, &long)), BAD_XDR.0);
         let exact = open_args(0, 3, 0, 0, &[7; 1024], FH, b"")?;
         open(&mut files, &exact)?;
         let whole = open_args(0, 3, 0, 0, b"short", FH, b"")?;
         for cut in [0, 4, 8, 12, 16, 24, 28, whole.0.len() - 4] {
             let mut part = Output::default();
             part.0.extend_from_slice(whole.0.get(..cut).ok_or(BAD_XDR)?);
-            assert_eq!(code(open(&mut files, &part)), BADXDR, "cut at {cut}");
+            assert_eq!(code(open(&mut files, &part)), BAD_XDR.0, "cut at {cut}");
         }
         Ok(())
     })
@@ -332,7 +333,7 @@ fn open_of_a_non_regular_object_gets_its_specific_type_error() -> Result<()> {
 // 18.2.4: CLOSE returns the invalid special stateid (seqid NFS4_UINT32_MAX,
 // other zero) and keeps the current filehandle (16.2); 18.2.3: it frees byte-
 // range locks the server MAY free; CLOSE without a filehandle is NOFILEHANDLE;
-// the closed stateid is BAD_STATEID afterwards.
+// the closed stateid is BAD_STATE.0 afterwards.
 #[test]
 fn close_returns_the_invalid_stateid_frees_locks_and_keeps_the_filehandle() -> Result<()> {
     fixture(|volume, _| {
@@ -364,8 +365,8 @@ fn close_returns_the_invalid_stateid_frees_locks_and_keeps_the_filehandle() -> R
         ids.word(1);
         held.encode(&mut ids);
         let out = op(&mut files, 55, &ids)?;
-        assert_eq!(Input(&out).quad()?, (1 << 32) | u64::from(BAD_STATEID));
-        assert_eq!(code(op(&mut files, 4, &close)), BAD_STATEID);
+        assert_eq!(Input(&out).quad()?, (1 << 32) | u64::from(BAD_STATE.0));
+        assert_eq!(code(op(&mut files, 4, &close)), BAD_STATE.0);
         let mut b = at(volume, 2, b"item")?;
         b.reclaimed()?;
         let other = plain(&mut b, b"p", 3, 0)?;
@@ -380,7 +381,7 @@ fn close_returns_the_invalid_stateid_frees_locks_and_keeps_the_filehandle() -> R
         args.opaque(b"theirs")?;
         op(&mut b, 12, &args)?;
         let mut bare = volume.compound(ClientId(1));
-        assert_eq!(code(op(&mut bare, 4, &close)), NOFH);
+        assert_eq!(code(op(&mut bare, 4, &close)), NO_FH.0);
         Ok(())
     })
 }
@@ -404,9 +405,9 @@ fn anonymous_and_bypass_stateids_honour_an_opens_deny_mode() -> Result<()> {
         code(op(files, op_number, &args))
     };
     for (deny, read, write) in [
-        (2, 0, LOCKED),
-        (1, LOCKED, 0),
-        (3, LOCKED, LOCKED),
+        (2, 0, LOCKED.0),
+        (1, LOCKED.0, 0),
+        (3, LOCKED.0, LOCKED.0),
         (0, 0, 0),
     ] {
         fixture(|volume, _| {
@@ -428,7 +429,7 @@ fn anonymous_and_bypass_stateids_honour_an_opens_deny_mode() -> Result<()> {
 // 16.2.3.1.2 Figures 4 and 5: the current stateid follows OPEN, LOCK and LOCKU
 // and is saved and restored with the filehandle by SAVEFH and RESTOREFH; 8.2.3
 // and Figure 6: (1, 0) with no current stateid (PUTFH resets it to the special
-// (0, 0)) is BAD_STATEID. Figure 5 itself WRITEs (1, 0) after a PUTFH, which
+// (0, 0)) is BAD_STATE.0. Figure 5 itself WRITEs (1, 0) after a PUTFH, which
 // contradicts Figure 6 and 8.2.3; the contradiction is left to the audit note.
 #[test]
 fn the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
@@ -442,7 +443,7 @@ fn the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
         };
         let mut files = at(volume, 1, b"item")?;
         files.reclaimed()?;
-        assert_eq!(read(&mut files), BAD_STATEID, "PUTFH leaves (0, 0)");
+        assert_eq!(read(&mut files), BAD_STATE.0, "PUTFH leaves (0, 0)");
         let sid1 = plain(&mut files, b"o", 3, 0)?;
         assert_eq!(read(&mut files), 0, "OPEN sets the current stateid");
         let mut lock_args = Output::default();
@@ -467,7 +468,7 @@ fn the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
         assert_eq!(files.state, Some(sid3));
         op(&mut files, 32, &Output::default())?; // SAVEFH
         files.set(Handle::Real(volume.open_child(&volume.root, b"elsewhere")?));
-        assert_eq!(read(&mut files), BAD_STATEID, "a stateid of another file");
+        assert_eq!(read(&mut files), BAD_STATE.0, "a stateid of another file");
         op(&mut files, 31, &Output::default())?; // RESTOREFH
         assert_eq!(files.state, Some(sid3));
         assert_eq!(read(&mut files), 0);
@@ -477,7 +478,7 @@ fn the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
         special(1, 0).encode(&mut close);
         op(&mut files, 21, &stateid_then(sid1, &[0, 3, 0]))?; // downgrade bumps it
         op(&mut files, 4, &close)?;
-        assert_eq!(read(&mut files), BAD_STATEID, "after CLOSE");
+        assert_eq!(read(&mut files), BAD_STATE.0, "after CLOSE");
         Ok(())
     })
 }
@@ -501,7 +502,7 @@ fn a_stateid_works_from_another_session_of_the_same_client() -> Result<()> {
 
 // 8.2.4 and 18.48.3: a stateid from a previous server instance is never
 // recognised ("session semantics prevent" it; TEST_STATEID does not consider a
-// previous instance): BAD_STATEID everywhere.
+// previous instance): BAD_STATE.0 everywhere.
 #[test]
 fn stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
     fixture(|volume, path| {
@@ -527,7 +528,7 @@ fn stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
             };
             assert_eq!(
                 code(op(&mut files, number, &args)),
-                BAD_STATEID,
+                BAD_STATE.0,
                 "op {number}"
             );
         }
@@ -536,7 +537,7 @@ fn stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
         old.encode(&mut ids);
         assert_eq!(
             Input(&op(&mut files, 55, &ids)?).quad()?,
-            (1 << 32) | u64::from(BAD_STATEID)
+            (1 << 32) | u64::from(BAD_STATE.0)
         );
         Ok(())
     })
@@ -544,7 +545,7 @@ fn stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
 
 // 8.4.2.1: during grace READ and non-reclaim locking get GRACE; releasing and
 // testing state stays available: TEST_STATEID, FREE_STATEID, CLOSE and
-// OPEN_DOWNGRADE answer on their merits (BAD_STATEID here, never GRACE).
+// OPEN_DOWNGRADE answer on their merits (BAD_STATE.0 here, never GRACE).
 #[test]
 fn releasing_and_testing_state_stays_available_during_grace() -> Result<()> {
     let path = std::env::temp_dir().join(format!(
@@ -575,25 +576,25 @@ fn releasing_and_testing_state_stays_available_during_grace() -> Result<()> {
         ghost.encode(&mut read);
         read.quad(0);
         read.word(1);
-        assert_eq!(code(op(&mut files, 25, &read)), GRACE_, "READ waits");
+        assert_eq!(code(op(&mut files, 25, &read)), GRACE.0, "READ waits");
         let mut ids = Output::default();
         ids.word(1);
         ghost.encode(&mut ids);
         assert_eq!(
             Input(&op(&mut files, 55, &ids)?).quad()?,
-            (1 << 32) | u64::from(BAD_STATEID)
+            (1 << 32) | u64::from(BAD_STATE.0)
         );
         let mut close = Output::default();
         close.word(0);
         ghost.encode(&mut close);
-        assert_eq!(code(op(&mut files, 4, &close)), BAD_STATEID);
+        assert_eq!(code(op(&mut files, 4, &close)), BAD_STATE.0);
         assert_eq!(
             code(op(&mut files, 45, &stateid_then(ghost, &[]))),
-            BAD_STATEID
+            BAD_STATE.0
         );
         assert_eq!(
             code(op(&mut files, 21, &stateid_then(ghost, &[0, 3, 0]))),
-            BAD_STATEID
+            BAD_STATE.0
         );
         Ok(())
     })();
@@ -620,7 +621,7 @@ fn parallel_opens_of_one_owner_get_distinct_ordered_seqids() -> Result<()> {
                 .collect();
             threads
                 .into_iter()
-                .map(|t| t.join().map_err(|_| Status(10006))?)
+                .map(|t| t.join().map_err(|_| SERVERFAULT)?)
                 .collect()
         })?;
         let first = ids.first().ok_or(BAD_XDR)?;
@@ -715,5 +716,5 @@ fn a_truncating_open_without_write_access_leaves_the_file_alone() -> Result<()> 
 // a privileged fixture this suite does not have.)
 #[test]
 fn a_read_only_filesystem_error_maps_to_rofs() {
-    assert_eq!(Status::from(rustix::io::Errno::ROFS), Status(30));
+    assert_eq!(Status::from(rustix::io::Errno::ROFS), ROFS);
 }

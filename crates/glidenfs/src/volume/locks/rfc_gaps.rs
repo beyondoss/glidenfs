@@ -4,12 +4,11 @@
 //! code returned. Test names carry the row id.
 use super::tests::{FIRST, SECOND, denial, lock_args, reclaim_open, restart, run};
 use super::*;
+use crate::status::{
+    BAD_STATE, DELAY, DENIED, INVAL, LOCKS_HELD, OLD_STATEID, OPENMODE, WRONG_TYPE,
+};
 
 const MAX: u64 = u64::MAX;
-const OLD: Status = Status(10024);
-const DENIED: Status = Status(10010);
-const OPENMODE: Status = Status(10038);
-const LOCKS_HELD: Status = Status(10037);
 
 /// A disposable export with two regular files, a fifo and a socket.
 fn lab(test: impl FnOnce(&Volume) -> Result<()>) -> Result<()> {
@@ -440,7 +439,11 @@ fn lk_32_seqids_compare_across_the_wrap() -> Result<()> {
         for after in [1_u32, 2, 5] {
             let old = StateId { seq: before, other };
             let new = StateId { seq: after, other };
-            assert_eq!(old.check(new), Err(OLD), "{before} is older than {after}");
+            assert_eq!(
+                old.check(new),
+                Err(OLD_STATEID),
+                "{before} is older than {after}"
+            );
             assert_eq!(
                 new.check(old),
                 Err(BAD_STATE),
@@ -464,7 +467,7 @@ fn lk_36_lock_stateid_validation_for_locku_and_lock() -> Result<()> {
         let cur = granted(&mut f, 12, &existing((1, 2, 1), first, 0))?;
         assert_eq!(cur.seq, 2);
         let cases = [
-            (ident(1, cur.other.0), Err(OLD)),
+            (ident(1, cur.other.0), Err(OLD_STATEID)),
             (ident(3, cur.other.0), Err(BAD_STATE)),
             (ident(100, cur.other.0), Err(BAD_STATE)),
             (ident(cur.seq, [9; 12]), Err(BAD_STATE)),
@@ -706,7 +709,7 @@ fn lk_43_new_lock_owner_checks_the_open_stateid_seqid() -> Result<()> {
         assert_eq!((second.other, second.seq), (first.other, first.seq + 1));
         assert_eq!(
             status(&mut a, 12, &new_owner((2, 0, 1), first, (0, 0, 1), b"n")?),
-            Err(OLD)
+            Err(OLD_STATEID)
         );
         for bad in [
             ident(second.seq + 1, second.other.0),
@@ -775,7 +778,7 @@ fn lk_48_test_stateid_reports_each_lock_stateid() -> Result<()> {
                 open,
             ],
         )?;
-        assert_eq!(got, [0, 0, OLD.0, BAD_STATE.0, BAD_STATE.0, 0]);
+        assert_eq!(got, [0, 0, OLD_STATEID.0, BAD_STATE.0, BAD_STATE.0, 0]);
         Ok(())
     })
 }

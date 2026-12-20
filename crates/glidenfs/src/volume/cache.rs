@@ -1,6 +1,7 @@
 //! Stable identities and names outlive resident descriptors. All catalog
 //! updates occur under handles, inside the relevant directory locks.
 use super::*;
+use crate::status::{DELAY, NO_SPACE, NOENT, STALE};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,7 +50,7 @@ impl Catalog {
 
     fn reserve(&mut self, route: Route) -> Result<()> {
         if self.free == 0 {
-            return Err(Status(28));
+            return Err(NO_SPACE);
         }
         if !self.reserved.insert(route) {
             return Err(DELAY);

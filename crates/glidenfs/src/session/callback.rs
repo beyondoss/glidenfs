@@ -4,6 +4,7 @@ mod gss;
 mod recall;
 mod transport;
 use super::*;
+use crate::status::{DELAY, INVAL, NOENT};
 use glidenfs_kernels::callback_security::{Choice, Offered, choose};
 use recall::{Recall, Window};
 use std::sync::atomic::AtomicU32;
@@ -173,7 +174,7 @@ impl Offer {
             })
             .collect();
         let security = match choose(sessions.protected(), &offered) {
-            Choice::UnknownHandle => return Err(Status(2)),
+            Choice::UnknownHandle => return Err(NOENT),
             Choice::NoUsable => Security::Unavailable,
             Choice::Pick(i) => match alts.into_iter().nth(i) {
                 Some((Alt::None, _)) => Security::AuthNone,
@@ -330,7 +331,9 @@ impl Drop for Session {
         // A callback worker can still be finishing an RPC after the
         // registry released the session and its slot reservation.
         let channel = &self.callback;
-        let mut routes = channel.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut routes) = lock(&channel.routes) else {
+            return;
+        };
         routes.retired = true;
         channel
             .paths

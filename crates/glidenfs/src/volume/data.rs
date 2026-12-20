@@ -1,5 +1,6 @@
 //! Per-export OPEN data descriptors.
 use super::*;
+use crate::status::DELAY;
 use std::sync::atomic::AtomicUsize;
 
 // State occupies memory even when every owner shares the same descriptor.
@@ -66,6 +67,7 @@ impl Slots {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{BAD_STATE, DELAY, OPENMODE};
 
     fn fixture(test: impl FnOnce(&mut Volume, Arc<Node>) -> Result<()>) -> Result<()> {
         let path =
@@ -181,7 +183,7 @@ mod tests {
             let first = open(&mut files, 0, 1)?;
             let second = open(&mut files, 1, 1)?;
             assert_eq!(open(&mut files, 0, 2), Err(DELAY));
-            assert!(matches!(io(&files, first, 2), Err(Status(10038))));
+            assert!(matches!(io(&files, first, 2), Err(OPENMODE)));
             close(&mut files, second)?;
             let both = open(&mut files, 0, 2)?;
             assert_eq!(both, first.next());
@@ -191,7 +193,7 @@ mod tests {
             close(&mut files, peer)?;
             let read = downgrade(&mut files, both, 1)?;
             assert_eq!(read, both.next());
-            assert!(matches!(io(&files, read, 2), Err(Status(10038))));
+            assert!(matches!(io(&files, read, 2), Err(OPENMODE)));
             assert_eq!(
                 fs::fcntl_getfl(&*io(&files, read, 1)?)? & OFlags::RWMODE,
                 OFlags::RDONLY
@@ -237,7 +239,7 @@ mod tests {
                 io(&files, read, 1)?.as_raw_fd(),
                 io(&files, peer, 1)?.as_raw_fd()
             );
-            assert!(matches!(io(&files, read, 2), Err(Status(10038))));
+            assert!(matches!(io(&files, read, 2), Err(OPENMODE)));
             io(&files, both, 2)?;
             Ok(())
         })
@@ -263,7 +265,7 @@ mod tests {
                 let fd = io(&files, id, access)?;
                 assert_eq!(fs::fcntl_getfl(&*fd)? & OFlags::RWMODE, flags);
                 drop(fd);
-                assert!(matches!(io(&files, id, 3 ^ access), Err(Status(10038))));
+                assert!(matches!(io(&files, id, 3 ^ access), Err(OPENMODE)));
                 // A privileged test process may still be allowed to reopen mode 000.
                 let node = files.node()?;
                 let expected = reopen(&node, access).map(|_| ());

@@ -2,6 +2,7 @@
 //! negotiation. The registry lock serializes all grants for one export.
 //! Final session release can happen outside that lock.
 use super::*;
+use crate::status::NO_SPACE;
 use std::sync::atomic::AtomicUsize;
 
 const PROCESS_BYTES: usize = 512 << 20;

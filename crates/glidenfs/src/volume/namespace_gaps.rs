@@ -7,6 +7,7 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
+use crate::status::{ACCESS, ATTRNOTSUPP, INVAL, NOTSUPP, SAME};
 
 struct Tree(std::path::PathBuf);
 impl Tree {
@@ -125,9 +126,9 @@ fn a_mount_point_in_the_export_is_refused_with_a_listed_status() -> Result<()> {
     let volume = dev_with_a_mount()?;
     let mut ops = volume.compound(ClientId(1));
     ops.set(Handle::Real(volume.root.clone()));
-    assert_eq!(op(&mut ops, 15, &name(b"shm")?).err(), Some(Status(13)));
+    assert_eq!(op(&mut ops, 15, &name(b"shm")?).err(), Some(ACCESS));
     ops.set(Handle::Real(volume.root.clone()));
-    assert_eq!(op(&mut ops, 28, &name(b"shm")?).err(), Some(Status(13)));
+    assert_eq!(op(&mut ops, 28, &name(b"shm")?).err(), Some(ACCESS));
     Ok(())
 }
 
@@ -350,18 +351,18 @@ fn attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()> {
             assert_eq!(got, Some(INVAL), "SETATTR read-only {n}");
         } else if !has && n != 74 {
             // 74 (mode_set_masked) decodes a body first: masked_mode_validity_precedes_support.
-            assert_eq!(got, Some(Status(10032)), "SETATTR unsupported {n}");
+            assert_eq!(got, Some(ATTRNOTSUPP), "SETATTR unsupported {n}");
         }
         // VERIFY / NVERIFY (§18.15.4, §18.31.4): rdattr_error and set-only ids
         // are INVAL; an unsupported attribute is ATTRNOTSUPP; a supported one
         // compares by value, so its own GETATTR value is SAME / matches.
-        for (code, same) in [(37, Ok::<(), Status>(())), (17, Err(Status(10009)))] {
+        for (code, same) in [(37, Ok::<(), Status>(())), (17, Err(SAME))] {
             ops.set(file.clone());
             let got = op(&mut ops, code, &mask_args(n, &data)?).map(drop);
             let want = if n == 11 || write_only {
                 Err(INVAL)
             } else if !has {
-                Err(Status(10032))
+                Err(ATTRNOTSUPP)
             } else {
                 same
             };
@@ -372,7 +373,7 @@ fn attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()> {
             if volatile {
                 let mismatch = Status(if code == 37 { 10027 } else { 0 });
                 assert!(
-                    got.is_ok() || got == Err(mismatch) || got == Err(Status(10009)),
+                    got.is_ok() || got == Err(mismatch) || got == Err(SAME),
                     "op {code} attribute {n}: {got:?}"
                 );
             } else {
@@ -403,11 +404,7 @@ fn a_directory_mode_without_owner_read_and_search_is_refused_with_access() -> Re
         let value = mode.to_be_bytes();
         ops.set(Handle::Real(volume.root.clone()));
         let made = create_dir(&mut ops, b"m", &[0, 1 << 1], &value).map(drop);
-        assert_eq!(
-            made.err(),
-            (!ok).then_some(Status(13)),
-            "CREATE mode {mode:o}"
-        );
+        assert_eq!(made.err(), (!ok).then_some(ACCESS), "CREATE mode {mode:o}");
         std::fs::create_dir_all(tree.0.join("m"))?;
         let dir = Handle::Real(volume.open_child(&volume.root, b"m")?);
         ops.set(dir);
@@ -417,7 +414,7 @@ fn a_directory_mode_without_owner_read_and_search_is_refused_with_access() -> Re
         let changed = op(&mut ops, 34, &set.0).map(drop);
         assert_eq!(
             changed.err(),
-            (!ok).then_some(Status(13)),
+            (!ok).then_some(ACCESS),
             "SETATTR mode {mode:o}"
         );
         std::fs::set_permissions(
@@ -441,7 +438,7 @@ fn link_of_a_symlink_is_not_supported_and_makes_no_name() -> Result<()> {
     ops.set(Handle::Real(volume.open_child(&volume.root, b"s")?));
     op(&mut ops, 32, &[])?;
     ops.set(Handle::Real(volume.root.clone()));
-    assert_eq!(op(&mut ops, 11, &name(b"s2")?).err(), Some(Status(10004)));
+    assert_eq!(op(&mut ops, 11, &name(b"s2")?).err(), Some(NOTSUPP));
     assert!(!tree.0.join("s2").exists() && std::fs::symlink_metadata(tree.0.join("s2")).is_err());
     Ok(())
 }

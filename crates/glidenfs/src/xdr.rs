@@ -2,8 +2,8 @@
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Status(pub u32);
+pub(crate) use crate::status::BAD_XDR;
 pub(crate) type Result<T> = std::result::Result<T, Status>;
-pub(crate) const BAD_XDR: Status = Status(10036);
 
 pub(crate) struct Input<'a>(pub &'a [u8]);
 impl<'a> Input<'a> {
