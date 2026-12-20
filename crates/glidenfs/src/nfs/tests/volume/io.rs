@@ -180,7 +180,7 @@ fn read_offset_count_and_eof_table() -> Result<()> {
                     assert_eq!(data.len() as u64, expected, "{label}");
                     assert_eq!(eof, offset.saturating_add(expected) >= size, "{label}");
                     let start = usize::try_from(offset.min(size)).map_err(|_| BAD_XDR)?;
-                    assert_eq!(data, content[start..start + data.len()], "{label}: bytes");
+                    assert_eq!(Some(data.as_slice()), content.get(start..start + data.len()), "{label}: bytes");
                 }
             }
         }
