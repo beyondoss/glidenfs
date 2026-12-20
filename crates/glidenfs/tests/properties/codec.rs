@@ -501,38 +501,61 @@ fn setattr_values_round_trip(tc: TestCase) {
 /// and leaves the first client's session working.
 #[hegel::test(settings())]
 fn client_owner_round_trips(tc: TestCase) {
-    let owner = tc.draw(g::opaque(1, 1024));
+    let owner = tc.draw(g::opaque(1, OWNER_LIMIT));
     let flip = tc.draw(gs::integers::<usize>().max_value(owner.len()));
-    check(|| {
-        let mut c = Client::with_owner(1, &owner)?;
-        let mut ops = Enc::default();
-        ops.word(nfs::EXCHANGE_ID)
-            .quad(c.exchange_verifier)
-            .opaque(&owner)
-            .words(&[0, 0, 0]);
-        let conn = c.conns.first_mut().ok_or("no connection")?;
-        let again = conn.compound(&ops, 1)?;
-        let mut d = Dec(&again.results);
-        d.ok(nfs::EXCHANGE_ID)?;
-        let (id, _, flags) = (d.quad()?, d.word()?, d.word()?);
-        if id != c.clientid || flags & 0x8000_0000 == 0 {
-            return fail(format!(
-                "same owner gave client {id:x}/{flags:x}, was {:x}",
-                c.clientid
-            ));
-        }
-        let mut other = owner.clone();
-        match other.get_mut(flip) {
-            Some(byte) => *byte ^= 1,
-            None => other.push(0),
-        }
-        let second = Client::with_owner(1, &other)?;
-        if second.clientid == c.clientid {
-            return fail("two owners share a client id");
-        }
-        // The first client is untouched by the second one's arrival.
-        c.list().map(drop)
-    });
+    check(|| owner_round_trip(&owner, flip));
+}
+
+/// co_ownerid is `opaque<NFS4_OPAQUE_LIMIT>` (RFC 8881 §3.2, §18.35.1) and
+/// NFS4_OPAQUE_LIMIT is 1024: an owner of 1025 bytes is BADXDR (10036), so
+/// the "different owner" must stay inside the domain. Hegel found that case
+/// at 2000 cases: a 1024-byte owner with `flip == len` appended a byte.
+const OWNER_LIMIT: usize = 1024;
+
+/// A different owner of the same domain: one byte flipped, or one byte
+/// appended when that still fits in `OWNER_LIMIT` (else the last byte flips).
+fn other_owner(owner: &[u8], flip: usize) -> Vec<u8> {
+    let mut other = owner.to_vec();
+    if flip == other.len() && other.len() < OWNER_LIMIT {
+        other.push(0);
+    } else if let Some(byte) = other.get_mut(flip.min(owner.len().saturating_sub(1))) {
+        *byte ^= 1;
+    }
+    other
+}
+
+fn owner_round_trip(owner: &[u8], flip: usize) -> Res<()> {
+    let mut c = Client::with_owner(1, owner)?;
+    let mut ops = Enc::default();
+    ops.word(nfs::EXCHANGE_ID)
+        .quad(c.exchange_verifier)
+        .opaque(owner)
+        .words(&[0, 0, 0]);
+    let conn = c.conns.first_mut().ok_or("no connection")?;
+    let again = conn.compound(&ops, 1)?;
+    let mut d = Dec(&again.results);
+    d.ok(nfs::EXCHANGE_ID)?;
+    let (id, _, flags) = (d.quad()?, d.word()?, d.word()?);
+    if id != c.clientid || flags & 0x8000_0000 == 0 {
+        return fail(format!(
+            "same owner gave client {id:x}/{flags:x}, was {:x}",
+            c.clientid
+        ));
+    }
+    let other = other_owner(owner, flip);
+    let second = Client::with_owner(1, &other)?;
+    if second.clientid == c.clientid {
+        return fail("two owners share a client id");
+    }
+    // The first client is untouched by the second one's arrival.
+    c.list().map(drop)
+}
+
+/// The case Hegel shrank to at 2000 cases: a maximal owner with the flip
+/// index one past its end.
+#[test]
+fn client_owner_at_the_limit_round_trips() {
+    check(|| owner_round_trip(&[0; OWNER_LIMIT], OWNER_LIMIT));
 }
 
 /// RFC 8881 §14.4, §18.23 and §18.13: a component name is an opaque that
