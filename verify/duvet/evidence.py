@@ -480,6 +480,14 @@ def collect(root, out, run, src, data):
             "--unstable", "--record-unstable", run, cwd=root)
     data["restart"] = json.loads(execute("restart.json", "python3", "-I", "-B",
                                          "verify/duvet/commit_restart.py", run))
+    for mode in ("hold", "disconnect"):
+        name = "resend-" + mode
+        flags = ("--disconnect",) if mode == "disconnect" else ()
+        execute(name + ".log", sys.executable, "-B", src / "verify/unstable.py", server,
+                "--probe", run / "mount-probe", "--record", run / name, *flags, cwd=root)
+    data["resend"] = json.loads(execute("resend.json", "python3", "-I", "-B",
+                                        "verify/duvet/commit_resend.py", run,
+                                        data["linux"]["release"], data["linux"]["image"]))
     if os.environ.get("GLIDENFS_RANGE_CUTS") == "1":
         # Keep private disks and logs outside the temporary Cargo build.
         # Record the new trial directly from this invocation, never a glob.
@@ -627,7 +635,7 @@ def recheck(root, run, name, *args):
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
-                    "writeback": "writeback.json"}[name]
+                    "writeback": "writeback.json", "resend": "resend.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
             f"changed {name} evidence or decoder failed")
     return json.loads(check.stdout)
@@ -652,6 +660,46 @@ def writeback_summary(root, run, data):
             f"Linux **{result['verdicts']['linux']}**. Four guests, file held open and closed, "
             "38 controls. GlideNFS returned IO on COMMIT and retry while a second export on "
             "the same server completed WRITE, COMMIT and READ.")
+
+
+RESEND_CONTROLS = [
+    "missing rollback", "new inode", "early fsync", "relay source", "lock reclaim", "lock owner",
+    "resend offset", "resend payload", "final verifier", "final range", "retry principal",
+    "retry identity", "retry handle", "retry range", "highest slot", "CREATE_SESSION identity",
+    "fore grant", "session identity", "slot progression", "SEQUENCE echo",
+]
+
+
+def resend_paths(mode):
+    name = "resend-" + mode
+    return {name + ".log", name + ".log.stderr"} | {name + "/" + f for f in (
+        "observations.json", "before.wire", "after.wire", "baseline", "dirty", "rollback", "synced")}
+
+
+def resend_summary(root, run, data):
+    kernel, files = data["linux"], data["files"]
+    result = recheck(root, run, "resend", kernel["release"], kernel["image"])
+    require(result == data["resend"] and result["kernel"] == kernel and "resend.json" in files
+            and result["server"] == files["server"] and result["probe"] == files["mount-probe"]
+            and set(result["trials"]) == {"hold", "disconnect"}, "incomplete Linux resend evidence")
+    observations = []
+    for mode in ("hold", "disconnect"):
+        row = result["trials"][mode]
+        old, new = row["verifiers"]
+        require(old != new and row["files"] == {name: files[name] for name in resend_paths(mode)}
+                and row["connections"] == (1 if mode == "hold" else 2)
+                and row["controls"] == RESEND_CONTROLS + (["held release"] if mode == "hold" else [])
+                and row["guest"]["commit_errors"] == [-10052, 0, 0] and row["guest"]["unlock"] is True,
+                "incomplete Linux resend trial")
+        session = row["session"]
+        first, last = session["highest_slotids"]
+        xid = "unchanged" if session["held_xid"] == session["retry_xid"] else "changed"
+        observations.append(f"{mode} · highest slot {first}→{last}, XID {xid}")
+    return (f"[Linux fsync and resend]({run.name}/resend.json) · " + ". ".join(observations)
+            + ". Both original calls were withheld. The replacement returned BADSESSION at SEQUENCE. "
+            "Linux reclaimed the open and lock, observed a changed COMMIT verifier, resent two 64 KiB "
+            "ranges and committed them before unlock. Same-inode readback matched. This models loss "
+            "by restoring the last stable bytes. Cached replay and physical persistence remain open.")
 
 
 def restart_summary(root, run, data):
@@ -813,6 +861,7 @@ def build_summary(root, out, report):
             "changed COMMIT evidence")
     observations = commit_pilot.observations(data, trials)
     observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
+    observations["resend"] = resend_summary(root, directory, data)
     pilot = commit_pilot.render(observations)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()

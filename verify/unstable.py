@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
 import select
@@ -13,7 +14,7 @@ import tempfile
 from threading import Event
 
 from krb5i import Xdr, require
-from restart import prepare, running
+from restart import instance, prepare
 from restart_mount import guest, terminate
 
 FIRST = b"client A creation\n"
@@ -105,7 +106,19 @@ def read_record(stream):
     return header, body
 
 
-def observe(client, port, stop, before=None, delayed=None):
+class Capture:
+    """Keep the original single-fragment records in relay observation order."""
+
+    def __init__(self):
+        self.frames = bytearray()
+        self.sources = []
+
+    def append(self, source, frame):
+        self.frames.extend(frame)
+        self.sources.append(source)
+
+
+def observe(client, port, stop, capture, before=None, delayed=None):
     # Only the local synthetic guest connects here. Never alter a record.
     # The first COMMIT is either held for the replacement or lost with
     # the old connection. In the latter case Linux must send it again.
@@ -132,6 +145,7 @@ def observe(client, port, stop, before=None, delayed=None):
             stream.settimeout(10)
             stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if before is not None and frame is not None:
+            capture.append("R", frame)  # Release held request to the new process.
             server.sendall(frame)
         while not stop.is_set():
             for src in select.select([server, client], [], [], 0.2)[0]:
@@ -148,9 +162,11 @@ def observe(client, port, stop, before=None, delayed=None):
                         handle = fh
                         require(xid not in pending, "duplicate outstanding xid")
                         if op == 5 and before is None:
+                            capture.append("H", header + body)  # Withheld from the old process.
                             print("First COMMIT reached the crash point", flush=True)
                             return (header + body, handle, xid), complete()
                         pending[xid] = (op, offset)
+                    capture.append("C", header + body)
                     server.sendall(header + body)
                 else:
                     tracked = pending.pop(int.from_bytes(body[:4], "big"), None)
@@ -169,11 +185,27 @@ def observe(client, port, stop, before=None, delayed=None):
                                 require(offset not in written, "duplicate WRITE offset")
                                 written[offset] = level
                             print(f"OK op={op} offset={offset} committed={level} new_boot={before is not None}", flush=True)
+                    capture.append("S", header + body)
                     client.sendall(header + body)
     return complete()
 
 
-def verify(base, binary, probe, disconnect):
+def verify(base, binary, probe, disconnect, record=None):
+    if record:
+        record.mkdir(mode=0o700)
+    before, after = Capture(), Capture()
+    snapshots = {}
+    # These are relay observations, not a guest clock or a storage barrier.
+    def readback(step):
+        boundary = [len(before.frames), len(after.frames)]
+        with path.open("rb") as f:
+            info = os.fstat(f.fileno())
+            data = f.read()
+        snapshots[step] = {"device": info.st_dev, "inode": info.st_ino, "boundary": boundary}
+        if record:
+            (record / step).write_bytes(data)
+        return data
+
     os.environ.update(GLIDENFS_TRACE_RESTART="1",
                       GLIDENFS_VERIFY_RESEND="disconnect" if disconnect else "hold")
     command = [binary, "--recovery"]
@@ -191,18 +223,19 @@ def verify(base, binary, probe, disconnect):
 
         def accept():
             client = sockets.enter_context(listener.accept()[0])
-            return client, observe(client, ports[0], stop)
+            return client, observe(client, ports[0], stop, before)
 
-        with running(command, (), crash=True):
+        with instance(command, (), crash=True) as (first_pid, _):
             first = pool.submit(accept)
             a = clients.enter_context(guest("client-a", listener.getsockname()[1], probe, "", 20, False))
             a.step("create")
             a.step("hold-lock")
-            require(path.read_bytes() == FIRST, "stable baseline missing")
+            require(readback("baseline") == FIRST, "stable baseline missing")
             ino = path.stat().st_ino
             a.send("sync-two-blocks")
             client, (delayed, old) = first.result(timeout=20)
-            require(old is not None and path.read_bytes() == EXPECTED, "unstable write not visible")
+            require(old is not None and readback("dirty") == EXPECTED, "unstable write not visible")
+        connections = [client.getpeername()[1]]
         if disconnect:
             client.shutdown(socket.SHUT_RDWR)
             client.close()
@@ -215,25 +248,34 @@ def verify(base, binary, probe, disconnect):
             f.write(FIRST)
             f.flush()
             os.fsync(f.fileno())
-        require(path.stat().st_ino == ino and path.read_bytes() == FIRST, "rollback failed")
-        with running(command, ()):
+        require(path.stat().st_ino == ino and readback("rollback") == FIRST, "rollback failed")
+        with instance(command, ()) as (second_pid, _):
             if disconnect:
                 listener.settimeout(125)
                 client = sockets.enter_context(listener.accept()[0])
+                connections.append(client.getpeername()[1])
                 print("Client reconnected", flush=True)
-            second = pool.submit(observe, client, ports[0], stop, old, delayed)
+            second = pool.submit(observe, client, ports[0], stop, after, old, delayed)
             try:
                 a.expect("MOUNT OK sync-two-blocks", 45)
             finally:
                 if second.done():
                     second.result()
-            require(path.stat().st_ino == ino and path.read_bytes() == EXPECTED,
+            require(path.stat().st_ino == ino and readback("synced") == EXPECTED,
                     "fsync succeeded without restoring the file")
             a.step("unlock")
             a.step("check-two-blocks")
             a.unmount()
             stop.set()
             second.result(timeout=10)
+        if record:
+            for name, capture in (("before", before), ("after", after)):
+                (record / (name + ".wire")).write_bytes(capture.frames)
+            details = {"pids": [first_pid, second_pid], "connections": connections,
+                       "port": listener.getsockname()[1], "snapshots": snapshots,
+                       "mode": os.environ["GLIDENFS_VERIFY_RESEND"],
+                       "before": "".join(before.sources), "after": "".join(after.sources)}
+            (record / "observations.json").write_text(json.dumps(details, sort_keys=True) + "\n")
     print("PASS Linux recovered both unstable blocks during fsync")
 
 
@@ -243,8 +285,9 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--disconnect", action="store_true", help="lose the first COMMIT and connection")
+    parser.add_argument("--record", type=Path, help="new private directory for synthetic relay frames and readbacks")
     args = parser.parse_args()
     for p in (args.binary, args.probe):
         print("SHA-256", hashlib.sha256(p.read_bytes()).hexdigest(), p, flush=True)
     with tempfile.TemporaryDirectory(prefix="unstable.", dir="target") as root:
-        verify(Path(root), args.binary.resolve(strict=True), args.probe.resolve(strict=True), args.disconnect)
+        verify(Path(root), args.binary.resolve(strict=True), args.probe.resolve(strict=True), args.disconnect, args.record)

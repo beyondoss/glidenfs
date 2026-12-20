@@ -74,6 +74,48 @@ This models loss before COMMIT. It cannot demonstrate actual device failure.
   lock and byte checks apply. Allow time for the QEMU forwarding path
   to propagate the disconnect.
 
+## Linux resend recording
+
+The [build profile](duvet/README.md#recording-a-build) runs both mounted
+loss cases with the same retained server and mount probe. Each audit uses
+[the independent reader](duvet/commit_resend.py) and pinned pynfs bindings.
+Keep the two private directories `resend-hold/` and `resend-disconnect/`
+with their sibling `.log` and `.log.stderr` files and the build index.
+
+* `before.wire` and `after.wire` contain single-fragment RPC records with
+  TCP record markers. In `observations.json`, C and S name the sending
+  endpoint, including for CB_NULL in the reverse direction. H marks the
+  withheld COMMIT. R releases those exact bytes in hold mode. Disconnect
+  requires a new connection and a guest retransmission. The recorded ports
+  belong to the host relay. Check guest TCP events separately.
+* Match the kernel trace to the BADSESSION reply by RPC XID and operation
+  53 (SEQUENCE). On this kernel the decimal fileid suffix matches the inode
+  and the trace prints the CRC32 of the filehandle. Compare the full opaque
+  handle on the wire. Check OPEN and LOCK reclaim, the changed verifier,
+  both WRITE payloads and the final successful COMMIT before LOCKU.
+* On the same device and inode, compare `baseline` after LOCK and
+  `rollback` with the 18-byte synced seed. Compare `dirty` and `synced`
+  with the two 64 KiB blocks. The driver kills the original server and
+  restores the seed while it is stopped. Dirty and rollback share a relay
+  byte boundary. Their order and process death depend on the driver.
+  The synced readback follows fsync and precedes unlock.
+
+This describes one kernel, mount and AUTH_SYS traffic pattern. Different
+setup or callback traffic can make the check inconclusive. The wire capture shows
+which bytes Linux resent. It cannot identify the source of those bytes in
+the client cache or establish physical storage loss.
+
+Repeat the decode on the recording host with the same kernel image.
+
+```sh
+set -eu
+read -r run _ < target/duvet/evidence.current
+dir="$PWD/target/duvet/$run"
+release=$(uname -r)
+image=$(sha256sum "/boot/vmlinuz-$release" | cut -d' ' -f1)
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_resend.py "$dir" "$release" "$image" | cmp - "$dir/resend.json"
+```
+
 ## Three-instance recording
 
 The [build profile](duvet/README.md#recording-a-build) runs the AUTH_SYS

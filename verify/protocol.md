@@ -9,14 +9,14 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [twelve recorded trials](results.md#commit-prefix-and-suffix-at-430c93f)
-precede the target classification proof and mounted reader. Record a
-fresh build with storage enabled. Require `commit::observe`, exact counter
-checks, both stable drain paths, the seeded wrap, the cross-inode failure
-and both mounted cache profiles. Then bring the two Linux resend cases
-in [unstable.py](unstable.py) into the recording. Independently decode
-the before and after exchanges and check same-inode readback. Account
-for the held and disconnected COMMIT separately.
+**Resume here.** Check a fresh storage-enabled recording against the
+[twelve earlier trials](results.md#commit-prefix-and-suffix-at-430c93f).
+Require `commit::observe`, exact counter checks, both stable drain paths,
+the seeded wrap, the cross-inode failure, both mounted cache profiles and
+both [Linux resends](restart.md#linux-resend-recording). Independently
+review the results. Connect each COMMIT behavior to the exact cases,
+production path, proof where applicable and review for this build in the
+automatic worklist. Keep every outstanding check visible.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
@@ -730,7 +730,11 @@ Check the mapping from volume to server identity and loss without restart. A fen
 must never acknowledge fresh data under a verifier that could hide loss.
 
 **Client recovery.** Byte 1271128 and lines 25019–30 assign recovery of
-old-verifier UNSTABLE4 results to the client. Observe the Linux resend.
+old-verifier UNSTABLE4 results to the client. The [two mounted loss
+cases](restart.md#linux-resend-recording) check the observable sequence
+for bytes 1124102, 1127384 and 1127898. They cover a COMMIT mismatch and
+two available buffers. Single-buffer recovery, repeated mismatches, a
+WRITE mismatch and actual eviction decisions remain separate.
 For an UNSTABLE4 request returning DATA_SYNC4 or UNSTABLE4, expect a
 later COMMIT for outstanding data or metadata unless the client fails
 (24975–81). A DATA_SYNC4 result lets the client release the data buffer

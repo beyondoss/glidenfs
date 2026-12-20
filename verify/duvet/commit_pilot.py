@@ -263,6 +263,11 @@ def render(facts=None):
     for offset, reason in CLIENT.items():
         detail = " " + facts["mounted"] if offset == 1126457 and "mounted" in facts else ""
         lines.append(f"- Byte {offset} · {reason}{detail}")
+    if "resend" in facts:
+        lines += ["", "**Client observations · 1124102, 1127384, 1127898**", "",
+                  facts["resend"], "",
+                  "The resends show the bytes were available. Buffer eviction, cache internals, "
+                  "single-buffer recovery and repeated mismatches remain unobserved."]
     lines += ["", "#### COMMIT errors · Tables 12 and 14", "",
               "An allowed status needs a matching condition. An earlier failure at SEQUENCE or PUTFH "
               "does not count as a COMMIT result. Counts exclude reconnect and storage trials.", "",

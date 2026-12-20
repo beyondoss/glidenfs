@@ -114,7 +114,10 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_writeback.py "$dir" "$ker
 
 The [three-start recovery test](../restart.md#three-instance-recording)
 needs an ext4 checkout target even when the build runs on tmpfs. Each
-audit rechecks its exchanges and backing observations.
+audit rechecks its exchanges and backing observations. The [Linux resend
+recordings](../restart.md#linux-resend-recording) use the same filesystem
+requirement. Both a held COMMIT and a disconnected client must pass the
+wire, kernel trace and backing file checks for the recorded build.
 
 For the [twelve storage-VM cuts](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before

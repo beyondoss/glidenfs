@@ -241,6 +241,18 @@ This tests one visible directory mutation. It cannot establish the number
 of sync calls, internal cache use, durability or retry during a blocked sync.
 Those require separate observations.
 
+The [mounted Linux loss cases](restart.md#linux-resend-recording) withhold
+the request **before** the original server can process it. After restart
+the old session fails at SEQUENCE (§2.10.13.1.4). Check the session,
+slot, sequence, cache flag, principal, filehandle and COMMIT range.
+Report the RPC XID and highest slot separately. In a diagnostic disconnect
+Linux kept its XID and slot 0 but raised `sa_highest_slotid` from 0 to 1.
+This field reports slot usage within the grant (§§2.10.6.1 and 18.46.3).
+The retry identity in §2.10.13.1.2 uses the actual slot. A false retry
+under §2.10.6.1.3.1 requires an existing cached tuple. Neither loss case
+creates one. These observations leave argument changes on cached retries
+an independent question.
+
 ### COMMIT during a sync
 
 Use the [twelve storage trials](linux/persistent.md#commit-range-recovery).
