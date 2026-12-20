@@ -384,6 +384,8 @@ impl Files<'_> {
 }
 
 #[cfg(test)]
+mod rfc_gaps;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1066,7 +1068,13 @@ mod tests {
 
     const BAD_XDR_STATUS: Status = Status(10036);
 
-    fn lock_args(kind: u32, reclaim: bool, open: StateId, lo: u64, len: u64) -> Result<Output> {
+    pub(super) fn lock_args(
+        kind: u32,
+        reclaim: bool,
+        open: StateId,
+        lo: u64,
+        len: u64,
+    ) -> Result<Output> {
         let mut args = Output::default();
         args.words(&[kind, u32::from(reclaim)]);
         args.quad(lo);
@@ -1098,7 +1106,7 @@ mod tests {
         args
     }
 
-    fn run(files: &mut Files<'_>, op: u32, args: &Output) -> (Result<()>, Vec<u8>) {
+    pub(super) fn run(files: &mut Files<'_>, op: u32, args: &Output) -> (Result<()>, Vec<u8>) {
         let mut out = Output::default();
         let status = files.locks(op, &mut Input(&args.0), &mut out, Budget::UNLIMITED);
         (status, out.0)
@@ -1113,10 +1121,7 @@ mod tests {
             let cases = [
                 (Handle::Pseudo, 21),
                 (Handle::Real(volume.root.clone()), 21),
-                (
-                    Handle::Real(volume.open_child(&volume.root, b"dir")?),
-                    21,
-                ),
+                (Handle::Real(volume.open_child(&volume.root, b"dir")?), 21),
                 (
                     Handle::Real(volume.open_child(&volume.root, b"link")?),
                     10029,
@@ -1133,7 +1138,11 @@ mod tests {
                     (13, lockt_args(2, 0, 1)?),
                     (14, locku_args(2, open, 0, 1)),
                 ] {
-                    assert_eq!(run(&mut files, op, &args).0, Err(Status(expected)), "op {op}");
+                    assert_eq!(
+                        run(&mut files, op, &args).0,
+                        Err(Status(expected)),
+                        "op {op}"
+                    );
                 }
             }
             Ok(())
@@ -1163,7 +1172,7 @@ mod tests {
         })
     }
 
-    fn denial(out: &[u8]) -> Result<(u64, u64)> {
+    pub(super) fn denial(out: &[u8]) -> Result<(u64, u64)> {
         let mut x = Input(out);
         Ok((x.quad()?, x.quad()?))
     }
@@ -1231,8 +1240,8 @@ mod tests {
         })
     }
 
-    const FIRST: ClientId = ClientId(1);
-    const SECOND: ClientId = ClientId(2);
+    pub(super) const FIRST: ClientId = ClientId(1);
+    pub(super) const SECOND: ClientId = ClientId(2);
 
     fn recovering(path: &Path) -> Result<Volume> {
         let mut volume = Volume::new(&path.join("v000"))?;
@@ -1241,7 +1250,7 @@ mod tests {
     }
 
     // Both clients were eligible when the previous server stopped.
-    fn restart(test: impl FnOnce(&Volume, Arc<Node>) -> Result<()>) -> Result<()> {
+    pub(super) fn restart(test: impl FnOnce(&Volume, Arc<Node>) -> Result<()>) -> Result<()> {
         let path = std::env::temp_dir().join(format!(
             "glidenfs-lock-grace-{:x}",
             u64::from_be_bytes(random()?)
@@ -1269,7 +1278,7 @@ mod tests {
         result
     }
 
-    fn reclaim_open(files: &mut Files<'_>, owner: &[u8]) -> Result<StateId> {
+    pub(super) fn reclaim_open(files: &mut Files<'_>, owner: &[u8]) -> Result<StateId> {
         let mut args = Output::default();
         args.words(&[0, 3, 0]);
         args.quad(0);
