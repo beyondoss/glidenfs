@@ -15,7 +15,16 @@ volume_uuid=$(reclaim_uuid /dev/vdb)
 test "$state_uuid" != "$volume_uuid"
 key=/export/.glidenfs-key
 records=/export/.glidenfs-clients
+epoch=/export/.glidenfs-epoch
 file=/export/v000/d000/data
+
+reclaim_epoch() {
+    test -f "$epoch" && test ! -L "$epoch" || exit 1
+    test "$(stat -c '%a:%u:%h:%s' "$epoch")" = 600:1000:1:48
+    test "$(head -c 8 "$epoch")" = GNFSEP01
+    counter=$(od -An -tx1 -j 8 -N 8 "$epoch" | tr -d ' ')
+    echo "RECLAIM_EPOCH $boot $counter"
+}
 
 reclaim_state() {
     # Hash only durable state. SQLite's shared memory is a transient index.
@@ -24,7 +33,8 @@ reclaim_state() {
         test "$(stat -c '%a:%u:%h:%s' "$records")" = 600:1000:1:73
         test "$(head -c 8 "$records")" = GNFSCL02
         test "$(od -An -tu1 -j 40 -N 1 "$records" | tr -d ' ')" = 1
-        sha256sum "$key" "$records" >/run/digests
+        reclaim_epoch
+        sha256sum "$key" "$records" "$epoch" >/run/digests
     else
         db=/var/lib/nfs/nfsdcld/main.sqlite
         test -s "$db"
@@ -55,9 +65,7 @@ reclaim_prepare() {
         test "$command" = resume
         reclaim_image RECOVERED
     elif [ -x /bin/glidenfs ]; then
-        head -c 32 /dev/urandom >"$key"
-        chmod 600 "$key"
-        chown 1000:1000 /export "$key"
+        seed_recovery /export
     fi
 }
 
@@ -72,6 +80,7 @@ reclaim_run() {
         read -r command
         exit 1
     fi
+    if [ -x /bin/glidenfs ]; then reclaim_epoch; fi
     reclaim_image CHECKED
     read -r command
     test "$command" = observe

@@ -1,11 +1,10 @@
 //! The export's single recovery writer replaces the entire client map.
 //! Only the committed name is authoritative, even after an interrupted rename.
-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use super::durable::Directory;
+use rustix::fs::OFlags;
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    io::{self, Read},
     path::Path,
 };
 
@@ -21,7 +20,7 @@ pub(super) type Records = BTreeMap<[u8; 32], Kind>;
 pub(super) use glidenfs_kernels::grace::Kind;
 
 pub(super) struct Snapshot {
-    dir: File,
+    dir: Directory,
     key: [u8; 32],
 }
 
@@ -30,18 +29,6 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "invalid recovery client snapshot",
     )
-}
-
-fn private(file: &File) -> io::Result<()> {
-    let m = file.metadata()?;
-    if !m.is_file()
-        || m.nlink() != 1
-        || m.mode() & 0o7777 != 0o600
-        || m.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(invalid());
-    }
-    Ok(())
 }
 
 // The first 24 bytes identify the owner. Exactly one incarnation per owner.
@@ -53,32 +40,13 @@ fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
 }
 
 impl Snapshot {
-    fn existing(&self, name: &str, flags: OFlags) -> io::Result<Option<File>> {
-        let file = match fs::openat2(
-            &self.dir,
-            name,
-            flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        private(&file)?;
-        Ok(Some(file))
-    }
-
     pub(super) fn load(root: &Path, key: &[u8; 32]) -> io::Result<(Self, Records)> {
-        let dir = File::from(fs::openat2(
-            fs::CWD,
-            root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )?);
+        let dir = Directory::open(root)?;
         let snapshot = Self { dir, key: *key };
-        let Some(file) = snapshot.existing(FILE, OFlags::RDONLY | OFlags::NONBLOCK)? else {
+        let Some(file) = snapshot
+            .dir
+            .existing(FILE, OFlags::RDONLY | OFlags::NONBLOCK)?
+        else {
             return Ok((snapshot, Records::new()));
         };
         let mut bytes = Vec::new();
@@ -125,22 +93,7 @@ impl Snapshot {
         }
         bytes.extend_from_slice(blake3::keyed_hash(&self.key, &bytes).as_bytes());
 
-        self.existing(FILE, OFlags::PATH)?;
-        if self.existing(TEMP, OFlags::PATH)?.is_some() {
-            // A previous process stopped before publishing its snapshot.
-            fs::unlinkat(&self.dir, TEMP, AtFlags::empty())?;
-        }
-        let mut file = File::from(fs::openat(
-            &self.dir,
-            TEMP,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        private(&file)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::renameat(&self.dir, TEMP, &self.dir, FILE)?;
-        self.dir.sync_all()
+        self.dir.replace(FILE, TEMP, &bytes)
     }
 }
 

@@ -422,7 +422,15 @@ a 16-byte object ID. The server uses the safe Rust interface to
 [name_to_handle_at](https://docs.rs/name-to-handle-at/0.1.0/name_to_handle_at/).
 It never passes client handles to the kernel for reopening. Separate
 domains give the pseudoroot and EXCHANGE_ID owner their stable IDs.
-The write verifier and transient client and session IDs are fresh.
+Client and session IDs are transient. With recovery enabled, each
+attachment [reserves a write verifier](crates/glidenfs/src/volume/epoch.rs)
+under the export lock before serving. Persist the next counter with the
+same file sync, rename and directory sync used by client snapshots.
+A failed barrier aborts startup. A crash can skip a value. An exhausted
+counter stops new attachments. WRITE and COMMIT read the same immutable
+eight bytes without touching the counter file. This requires the
+[provisioning and fencing contract](verify/restart.md#server-contract).
+Ephemeral exports still draw a random verifier.
 
 At recovery startup, walk the tree under exclusive control. Retain all
 parent IDs and byte names per object. The ordinary fixture learns names

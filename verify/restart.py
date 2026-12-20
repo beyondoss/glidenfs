@@ -273,12 +273,15 @@ def prepare(base, command, machine=None):
             root = base / name
             folder = root / "v000/old"
             folder.mkdir(parents=True)
-            key = root / ".glidenfs-key"
-            with key.open("xb") as f:
-                os.fchmod(f.fileno(), 0o600)
-                f.write(os.urandom(32))
-                f.flush()
-                os.fsync(f.fileno())
+            state = [(".glidenfs-key", os.urandom(32))]
+            if "--recovery" in command:
+                state.append((".glidenfs-epoch", b"GNFSNEW1"))
+            for filename, contents in state:
+                with (root / filename).open("xb") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write(contents)
+                    f.flush()
+                    os.fsync(f.fileno())
             for file in ("item", "victim", "replacement"):
                 (folder / file).write_bytes(os.urandom(32))
             sock = stack.enter_context(socket.socket())

@@ -1,4 +1,4 @@
-//! NFSv4.1 COMMIT batch selection and storage failures (RFC 8881 §§15 and 18.3).
+//! NFSv4.1 COMMIT batches, storage failures and WRITE verifiers (RFC 8881 §§15, 18.3, 18.32).
 // Verus generates undocumented accessors for variants with fields.
 #![allow(missing_docs)]
 use vstd::prelude::*;
@@ -27,6 +27,36 @@ pub fn append_verifier(out: &mut Vec<u8>, verifier: &[u8; 8])
 {
     out.extend_from_slice(verifier);
     assert(out@ =~= old(out)@ + verifier@);
+}
+
+/// Reserve a strictly later epoch. The caller holds exclusive access
+/// and must persist the reservation before serving the first request.
+pub fn next_epoch(previous: u64) -> (next: Option<u64>)
+    ensures
+        next is None <==> previous == u64::MAX,
+        next matches Some(value) ==> value == previous + 1 && value > previous,
+{
+    previous.checked_add(1)
+}
+
+/// A fixed export mask makes the epoch recoverable from its verifier.
+pub fn encode_epoch(epoch: u64, mask: u64) -> (verifier: u64)
+    ensures
+        verifier == (epoch ^ mask),
+        (verifier ^ mask) == epoch,
+{
+    assert(((epoch ^ mask) ^ mask) == epoch) by (bit_vector);
+    epoch ^ mask
+}
+
+/// Distinct reservations for one export cannot produce the same verifier.
+pub proof fn epoch_encoding_is_injective(a: u64, b: u64, mask: u64)
+    requires
+        a != b,
+    ensures
+        (a ^ mask) != (b ^ mask),
+{
+    assert(a != b ==> (a ^ mask) != (b ^ mask)) by (bit_vector);
 }
 
 /// What the caller saw before waiting for the serial sync lock.

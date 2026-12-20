@@ -196,6 +196,26 @@ both dirty and clean COMMITs. In a separate test, compare nine fresh
 volume constructions over one unchanged directory. Repeated draws
 can falsify uniqueness. Distinct draws cannot establish it for all time.
 
+### Write verifier after restart
+
+For a [provisioned export](restart.md#server-contract), reserve an epoch
+before publishing the volume. The [kernel](../crates/kernels/src/commit.rs)
+proves checked increment, exhaustion and injectivity of XOR with a fixed
+per-export mask. The [Stateright test](../crates/glidenfs/src/volume/writeback/tests/stateright.rs)
+calls those functions across 156 prefixes of up to three interrupted
+reservations between two startups, at zero and near exhaustion. After
+rename and before directory sync it explores both possible names.
+Publishing too early must admit reuse in the negative control.
+
+Those proofs assume exclusive ownership, a fixed mask, no rollback
+and durable state after directory sync. Check file handling separately.
+For [three process starts](restart.md#three-instance-recording), verify
+the exact relation among returned verifiers. On the [persistent pair](linux/persistent.md#commit-after-reclaim),
+check the same relation on GlideNFS, unchanged committed state across
+reboot before serving, epoch one before and after the cut and epoch two
+after reattachment. For Linux check only the protocol-visible change.
+Keep losses without restart and ephemeral mode separate.
+
 On the replacement connection, distinguish the cached COMMIT from fresh
 requests. The [decoder](duvet/commit_wire.py) checks 32 successive WRITEs
 and the following whole-file COMMIT. Match the target, order, stateid,

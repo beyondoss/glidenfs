@@ -92,7 +92,11 @@ crossing operation. An incomplete record cannot verify a row. Other behaviors st
 decision checks exist and pass. Linux discrepancies remain visible.
 
 [Verifier continuity](../methodology.md#commit-verifier-scope) and uniqueness
-share one Duvet sentence. The attached decision covers continuity only.
+share one Duvet sentence. Its decision covers continuity. The separate
+[restart decision](../methodology.md#write-verifier-after-restart)
+requires both loss clauses, three process starts, both persistent
+recoveries, caller tests, Stateright histories and the Verus increment
+and encoding proofs. It applies to a fenced recovery export.
 [Slot and reply decisions](../methodology.md#slot-progress-across-commit-retries)
 require the production contracts, Stateright and caller tests where
 applicable, plus fresh decodes on both peers. A later error may follow

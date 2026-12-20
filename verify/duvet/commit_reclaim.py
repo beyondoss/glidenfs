@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import reclaim_disk
 
-from commit_restart import channel
+from commit_restart import channel, check_epochs, drift
 from commit_wire import checked, decode, pairs, require, server_id, stateid, words
 
 
@@ -136,6 +136,8 @@ def wire(first, second, candidate, owner):
             require(write(5 + returned, PENDING, 2) == new, "resend verifier")
             require(commit(6 + returned) == new, "COMMIT verifier")
             read(7 + returned, True)
+    if candidate:
+        check_epochs(old, new)
     return dict(returned=bool(returned), old_verifier=old.hex(), new_verifier=new.hex(), intact=recovered == PENDING,
                 recovered_sha256=sha256(recovered).hexdigest(), fh_sha256=sha256(handle).hexdigest())
 
@@ -181,6 +183,10 @@ def controls(first, second, candidate, owner):
     req, res = changed[4 + returned]
     changed[4 + returned] = req, res[:96] + first[6][1][-8:] + res[104:]
     yield reject("unchanged verifier", (first, changed))
+    if candidate:
+        # Both COMMIT replies have GETFH after the verifier. WRITE ends with it.
+        changed = drift(second, ((4, 96), (6, -8), (7, 96)))
+        yield reject("verifier epoch", (first, changed))
 
 
 def digest(path):
@@ -198,6 +204,19 @@ def boot_identity(trace, volume):
     require(first[0] != second[0] and first[1:] == second[1:]
             and first[1] != first[2] == volume, "reclaim volume or state")
     return [first[0], second[0]]
+
+
+def check_reservations(trace, boots, candidate):
+    # Before power loss, after reboot before service, and after reattachment.
+    # The first two state digests must also agree, including the full epoch record.
+    events = [s for s in trace.splitlines() if s.startswith(("RECLAIM_STATE", "RECLAIM_EPOCH"))]
+    expected = [f"RECLAIM_STATE {boot}" for boot in boots]
+    if candidate:
+        expected = [f"RECLAIM_EPOCH {boots[0]} 0000000000000001", expected[0],
+                    f"RECLAIM_EPOCH {boots[1]} 0000000000000001", expected[1],
+                    f"RECLAIM_EPOCH {boots[1]} 0000000000000002"]
+    require([" ".join(s.split()[:2]) if s.startswith("RECLAIM_STATE ") else s for s in events] == expected,
+            "reclaim epoch record")
 
 
 def storage_directory(output, target, glide):
@@ -234,6 +253,7 @@ def trial(directory, candidate, target, server, glide, kernel):
             f"{disk['disk']['replay/read.img']}  replay/read.img" in output.splitlines(), "reclaim image")
     trace = (directory / "server.stderr").read_text()
     boots = boot_identity(trace, disk["volume_uuid"])
+    check_reservations(trace, boots, candidate)
 
     def hashes(suffix):
         return re.findall(r"^([0-9a-f]{64})  .+" + re.escape(suffix) + "$", trace, re.M)

@@ -90,8 +90,8 @@ impl Channel<'_> {
             Self::Signed(_) => Err("raw RPC unavailable on signed channel".into()),
             Self::Live { stream, capture } => {
                 write_frame(*capture, req, 0)?;
-                send_call(stream, req)?;
-                let reply = record(*stream)?;
+                send_call(stream, req).map_err(|e| format!("sending RPC call: {e}"))?;
+                let reply = record(*stream).map_err(|e| format!("receiving RPC reply: {e}"))?;
                 write_frame(*capture, &reply, 0)?;
                 Ok(reply)
             }
@@ -125,6 +125,30 @@ impl Channel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_exchange_preserves_call_and_reports_reply_phase() -> Result<()> {
+        use std::net::{Shutdown, TcpListener};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(io)?;
+        let mut stream = TcpStream::connect(listener.local_addr().map_err(io)?).map_err(io)?;
+        let (mut peer, _) = listener.accept().map_err(io)?;
+        peer.shutdown(Shutdown::Write).map_err(io)?;
+        let mut capture = Vec::new();
+        let mut channel = Channel::Live {
+            stream: &mut stream,
+            capture: &mut capture,
+        };
+        assert!(
+            channel
+                .send(b"call")
+                .is_err_and(|e| e.starts_with("receiving RPC reply"))
+        );
+        assert_eq!(record(&mut peer)?, b"call");
+        let mut frames = capture.as_slice();
+        assert_eq!(read_frame(&mut frames)?, b"call");
+        assert!(frames.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn fragmented_records_are_bounded_and_exact() -> Result<()> {

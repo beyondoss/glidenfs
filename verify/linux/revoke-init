@@ -30,7 +30,7 @@ chmod 644 "$KRB5_CONFIG"
 mkfifo /run/control
 diagnose() {
     echo "FAIL ${phase:-setup}"
-    cat /run/replies /run/errors /run/test/trace /proc/net/tcp
+    cat /run/replies /run/errors /run/revoke-trace /proc/net/tcp
     poweroff -f
 }
 trap diagnose EXIT
@@ -44,8 +44,8 @@ pending_sync() {
     # strace writes the decoded descriptor before delaying the syscall.
     # A live tracer alone would not prove the target sync is outstanding.
     kill -0 "$tracer"
-    grep -Fq "<$1>" /run/test/trace
-    ! grep -q ' = ' /run/test/trace
+    grep -Fq "<$1>" /run/revoke-trace
+    ! grep -q ' = ' /run/revoke-trace
 }
 replies() {
     test "$(wc -l </run/replies)" -eq "$1"
@@ -72,6 +72,19 @@ await() {
         usleep 10000
     done
 }
+seed_export() (
+    set -C
+    mkdir -p "$1/v000"
+    head -c 32 /dev/urandom >"$1/.glidenfs-key"
+    printf GNFSNEW1 >"$1/.glidenfs-epoch"
+    chown -R 1000:1000 "$1"
+)
+attached() {
+    awk -v tracer="$tracer" '
+        $1 == "TracerPid:" { if ($2 != tracer) exit 1; n++ }
+        END { if (n != ARGC - 1) exit 1 }
+    ' /proc/"$server"/task/*/status
+}
 start() {
     phase=$1
     action=$2
@@ -81,33 +94,38 @@ start() {
     mkdir "$base"
     chmod 755 "$base"
     for name in first second; do
-        mkdir -p "$base/$name/v000"
-        head -c 32 /dev/urandom >"$base/$name/.glidenfs-key"
-        chown -R 1000:1000 "$base/$name"
+        seed_export "$base/$name"
     done
     /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-        /bin/strace --kill-on-exit -qq -f -yy -T -o /run/test/trace -e trace=fsync \
-        -e "inject=fsync:$action" "$@" /bin/glidenfs --recovery \
+        /bin/glidenfs --recovery \
         --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
         127.0.0.1 2049 "$base/first" alice@GLIDENFS.TEST \
         127.0.0.1 2050 "$base/second" bob@GLIDENFS.TEST \
         </run/control >/run/replies 2>/run/errors &
-    tracer=$!
+    server=$!
     exec 3>/run/control
     await 200 grep -qx READY /run/replies
     test "$(listeners)" -eq 2
     probe 2049 allowed
     probe 2050 allowed
+    # Startup also fsyncs both export directories to publish their epochs.
+    # Attach after READY so only revocation is subject to fault injection.
+    # The tracer must not keep the control pipe open during the EOF test.
+    /bin/strace -qq -f -yy -T -o /run/revoke-trace -e trace=fsync \
+        -e "inject=fsync:$action" "$@" -p "$server" 3>&- &
+    tracer=$!
+    await 200 attached
     echo "REVOKE 2049" >&3
 }
 finish() {
     exec 3>&-
     status=0
-    wait "$tracer" || status=$?
+    wait "$server" || status=$?
+    wait "$tracer"
     test "$status" -eq 1
     grep -qx 'grant controller closed' /run/errors
     cat /run/replies
-    grep fsync /run/test/trace
+    grep fsync /run/revoke-trace
 }
 
 storage_cut() {
@@ -115,9 +133,7 @@ storage_cut() {
     if [ "$phase" = cut ]; then
         chmod 755 /storage
         for name in d000 second; do
-            mkdir -p "/storage/$name/v000"
-            head -c 32 /dev/urandom >"/storage/$name/.glidenfs-key"
-            chown -R 1000:1000 "/storage/$name"
+            seed_export "/storage/$name"
         done
         head -c 32 /dev/urandom >/storage/d000/data
         sync
@@ -171,6 +187,30 @@ case " $(cat /proc/cmdline) " in
     *" revoke=replay "*) storage_cut replay; exit 1 ;;
 esac
 chmod 755 /storage
+# A failed reservation must stop recovery startup before any grant.
+# Run on the same private filesystem as the revocation tests.
+for nth in 1 2; do
+    phase=epoch$nth
+    base=/storage/$phase
+    seed_export "$base"
+    status=0
+    timeout 5 /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/strace --kill-on-exit -qq -f -yy -o /run/test/epoch -e trace=fsync \
+        -e "inject=fsync:error=EIO:when=$nth" /bin/glidenfs --recovery \
+        127.0.0.1 2049 "$base" 127.0.0.1 >/run/replies 2>/run/errors || status=$?
+    cat /run/test/epoch
+    test "$status" -eq 1
+    test ! -s /run/replies
+    test "$(listeners)" -eq 0
+    expected=$base
+    if [ "$nth" -eq 1 ]; then
+        expected=$base/.glidenfs-epoch.tmp
+        test "$(cat "$base/.glidenfs-epoch")" = GNFSNEW1
+    else
+        test "$(od -An -tx1 -j 8 -N 8 "$base/.glidenfs-epoch" | tr -d ' ')" = 0000000000000001
+    fi
+    grep -F "<$expected>" /run/test/epoch | grep -q 'EIO.*INJECTED'
+done
 start controller delay_enter=5s:when=1
 exec 3>&-
 await 100 test -f "$base/first/.glidenfs-revoked"
@@ -179,7 +219,7 @@ test "$(listeners)" -eq 0 || { echo 'admission remained open after controller EO
 pending_sync "$base/first/.glidenfs-revoked"
 test "$(cat /run/replies)" = READY
 finish
-grep -Eq '= 0 +[(]DELAYED[)] +<[5-9]\.' /run/test/trace
+grep -Eq '= 0 +[(]DELAYED[)] +<[5-9]\.' /run/revoke-trace
 
 for nth in 1 2; do
     start "error$nth" "error=EIO:when=$nth"
@@ -193,13 +233,13 @@ for nth in 1 2; do
     replies 3
     expected=$base/first
     if [ "$nth" -eq 1 ]; then expected=$expected/.glidenfs-revoked; fi
-    grep -F "<$expected>" /run/test/trace | grep -q 'EIO.*INJECTED'
-    test "$(grep -c 'fsync(' /run/test/trace)" -eq "$nth"
+    grep -F "<$expected>" /run/revoke-trace | grep -q 'EIO.*INJECTED'
+    test "$(grep -c 'fsync(' /run/revoke-trace)" -eq "$nth"
 done
 
 # Path filtering delays only A's directory fsync. B must finish first.
 start parallel delay_enter=5s:when=1 -P /storage/parallel/first
-await 100 grep -Fq "<$base/first>" /run/test/trace
+await 100 grep -Fq "<$base/first>" /run/revoke-trace
 probe 2049 revoked
 probe 2050 allowed
 echo 'REVOKE 2050' >&3
@@ -211,7 +251,7 @@ test -f "$base/second/.glidenfs-revoked"
 await 600 grep -qx 'REVOKED 2049' /run/replies
 finish
 replies 3
-grep -Eq '= 0 +[(]DELAYED[)] +<[5-9]\.' /run/test/trace
+grep -Eq '= 0 +[(]DELAYED[)] +<[5-9]\.' /run/revoke-trace
 umount /storage
 trap - EXIT
 echo GLIDENFS_REVOCATION_PASS

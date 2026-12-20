@@ -136,11 +136,16 @@ new WRITE. XID 15 reads the baseline through EOF and issues another
 COMMIT. Require both verifiers to match each other and differ from
 the lost WRITE's verifier. Check the backing file again before XID 16
 resends the overwrite with FILE_SYNC. On the third instance, READ must
-return the resent bytes through EOF. The reader also rejects 18 changed
+return the resent bytes through EOF. The reader also rejects 19 changed
 inputs including an IO reply, stale verifiers and wrong pre-resend bytes.
 
 Require three distinct write verifiers across the three
-starts, including the first and last. Compare the driver’s observations
+starts, including the first and last. In this freshly provisioned fixture
+each start consumes one epoch. Decode each eight-byte result in network
+order and XOR it with the corresponding start number (1, 2, 3). All must
+yield the same mask. Change all verifiers in the second start together
+to test this check independently of within-start agreement and uniqueness.
+Compare the driver’s observations
 of the inode and byte hashes with the WRITE payloads. The driver alone
 observes process death and performs the rollback. This cannot establish
 lifetime uniqueness or prove that storage lost data.
@@ -357,7 +362,29 @@ with `GLIDENFS_LOCAL_REPLAY=1` avoid relying on those later writes.
 The optional `--recovery` flag precedes all other server arguments.
 For each trusted private ROOT directory the launcher provisions
 `v000/` and a distinct `.glidenfs-key` with 32 random bytes, one link,
-owned by the server UID and mode 0600. The server manages
+owned by the server UID and mode 0600. Provision a second private file
+`.glidenfs-epoch` with the same owner, mode and link count. Its initial
+contents are the eight ASCII bytes `GNFSNEW1` without a newline.
+Create it exclusively when provisioning the identity, before first
+startup. Persist both files and their parent directory together.
+
+**Upgrade boundary.** Earlier versions had no epoch record. Recovery
+startup now refuses an absent record. Before enabling this format, fence
+the old server, settle outstanding writes and provision the initial record
+once for a known legacy export. No guarantee covers earlier random draws.
+Never recreate an absent record on an initialized export. Treat lost
+state as loss of the identity. Never alternate server generations.
+
+The server replaces the initial marker with `GNFSEP01`, an eight-byte
+big-endian counter starting at one and a 32-byte keyed BLAKE3 tag bound
+to the export key and root handle. Only the committed name is authoritative.
+Keep it together with the key and client snapshot, including across VM
+replacement. A stale `.glidenfs-epoch.tmp` is never used to recover a
+counter. A missing or invalid committed record, overflow or failure to
+persist a reservation stops startup. The record cannot detect restoration
+of an older valid copy or a fresh marker by the trusted launcher.
+
+The server manages
 `.glidenfs-clients` and its staging file next to the export. Keep the
 entire directory together. A missing snapshot authorizes no reclaims.
 An invalid snapshot prevents startup. The server reads `GNFSCL01`

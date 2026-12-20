@@ -1,7 +1,6 @@
-//! One inode, initial UNSTABLE WRITE, two callers and an optional overtaker.
-//! Stateright chooses orders at the boundaries where pending is unlocked.
-//! Replay real Rust transitions on a fresh file. Kernel writeback, lock
-//! fairness and crashes are outside this bound.
+//! The batch model replays one inode, two callers and an optional overtaker
+//! on a fresh file. The epoch model explores restarts with simulated storage.
+//! Kernel writeback, lock fairness and actual crashes are outside these bounds.
 use super::*;
 use ::stateright::{Checker, Model, Property, StateRecorder};
 use std::{collections::HashSet, os::unix::fs::PermissionsExt};
@@ -273,4 +272,95 @@ fn commit_coverage_under_reordering() {
         checker.unique_state_count(),
         histories.len()
     );
+}
+
+// One exclusive writer, one fixed mask, no rollback after directory sync.
+// Assume file sync precedes rename. Until directory sync completes, the
+// committed name can recover either the old or new contents.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Cut {
+    BeforeRename,
+    RenamedOld,
+    RenamedNew,
+    DirectorySynced,
+    Published,
+}
+
+struct Epochs;
+
+impl Model for Epochs {
+    type State = Vec<Cut>;
+    type Action = Cut;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![Vec::new()]
+    }
+
+    fn actions(&self, history: &Self::State, out: &mut Vec<Cut>) {
+        use Cut::*;
+        if history.len() < 3 {
+            out.extend([
+                BeforeRename,
+                RenamedOld,
+                RenamedNew,
+                DirectorySynced,
+                Published,
+            ]);
+        }
+    }
+
+    fn next_state(&self, history: &Self::State, cut: Cut) -> Option<Self::State> {
+        let mut next = history.clone();
+        next.push(cut);
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::<Self>::always(
+            "a restart cannot reuse an issued verifier or wrap the durable epoch",
+            |_, history| {
+                epochs_unique(0, history, false) && epochs_unique(u64::MAX - 4, history, false)
+            },
+        )]
+    }
+}
+
+fn epochs_unique(mut durable: u64, history: &[Cut], publish_at_rename: bool) -> bool {
+    use glidenfs_kernels::commit::{encode_epoch, next_epoch};
+    const MASK: u64 = 0x8000_1234_5678_ffff;
+    let mut issued = HashSet::new();
+    // Publish once before the cuts, then try serving again after the last.
+    for cut in [Cut::Published]
+        .into_iter()
+        .chain(history.iter().copied())
+        .chain([Cut::Published])
+    {
+        let Some(next) = next_epoch(durable) else {
+            return durable == u64::MAX;
+        };
+        if durable == u64::MAX || next != durable + 1 {
+            return false;
+        }
+        if matches!(cut, Cut::RenamedNew | Cut::DirectorySynced | Cut::Published) {
+            durable = next;
+        }
+        if cut == Cut::Published || (publish_at_rename && cut != Cut::BeforeRename) {
+            let verifier = encode_epoch(next, MASK);
+            if verifier ^ MASK != next || !issued.insert(verifier) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn write_verifier_survives_interrupted_reservations() {
+    // Negative control. Publishing at rename can expose the same verifier
+    // twice if recovery sees the old name and retries the reservation.
+    assert!(!epochs_unique(0, &[Cut::RenamedOld], true));
+    let checker = Epochs.checker().spawn_bfs().join();
+    assert!(checker.is_done());
+    checker.assert_properties();
+    assert_eq!(checker.unique_state_count(), 1 + 5 + 25 + 125);
 }

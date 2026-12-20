@@ -27,6 +27,8 @@ mod attrs;
 mod cache;
 mod creation;
 mod data;
+mod durable;
+mod epoch;
 mod grace;
 mod snapshot;
 use creation::Creation;
@@ -305,7 +307,6 @@ impl Volume {
         Ok(Self {
             root,
             max_file_size,
-            recovery,
             identity_key,
             open_limit: data::state_limit(exports),
             data_slots: data::Slots::new(handles.limit),
@@ -318,7 +319,15 @@ impl Volume {
             //# This cookie MUST be unchanged during a single
             //# instance of the NFSv4.1 server and MUST be unique between instances
             //# of the NFSv4.1 server.
-            verifier: random()?,
+            verifier: match &recovery {
+                Some(index) => epoch::reserve(
+                    path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+                    &index.key,
+                    &index.root,
+                )?,
+                None => random()?,
+            },
+            recovery,
             writeback: writeback::Writeback::default(),
         })
     }

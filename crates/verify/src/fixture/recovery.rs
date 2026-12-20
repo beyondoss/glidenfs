@@ -687,16 +687,23 @@ fn trial(
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
+                // The trace can advance after the last reply. A late sync
+                // helps diagnose the failure but cannot turn it into success.
+                let started = Instant::now();
+                let trace = snapshot_sync(&mut guest, Duration::from_secs(2));
                 if let Some(stats) = timing {
-                    // The trace can advance after the last reply. Keep the two intervals distinct.
-                    let started = Instant::now();
-                    let trace = snapshot_sync(&mut guest, Duration::from_secs(2));
                     let _ = writeln!(
                         log,
                         "retry_failed polls={} delays={} elapsed_ns={} snapshot_ns={} trace={trace:?} error={error}",
                         stats.polls,
                         stats.delays,
                         stats.elapsed.as_nanos(),
+                        started.elapsed().as_nanos()
+                    );
+                } else {
+                    let _ = writeln!(
+                        log,
+                        "range_failed snapshot_ns={} trace={trace:?} error={error}",
                         started.elapsed().as_nanos()
                     );
                 }

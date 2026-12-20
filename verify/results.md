@@ -6,6 +6,51 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Persistent write verifier epochs
+
+**Focused checks only.** Trial `epint.Bnj6X56J` used Linux
+`6.12.74+deb13+1-amd64` and the debug server built with
+`RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs --features krb5i`.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `dec1aa430d72a626538cc0e4b00a900e205d7154f34293ff583dfbcb49bd08ca` |
+| Server | `3d30f29ab16f7c2c4bd20f755cec9dc2f4396ac396af9e44da4a4e8c823e537d` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+
+At f87e37b a recovery server reached READY with no epoch record. This
+build refused startup. Two exports without client snapshots each
+advanced from 1 through 9 across nine starts. All nine competing
+launches failed. A restrictive umask (0277) exposed a file mode failure.
+Setting permissions on the newly created staging descriptor fixed it.
+The [signed restart tests](kerberos.md#revocation-across-restart) passed.
+Injecting a sync failure at either the staging file or the parent
+directory stopped startup before READY.
+
+The [three-start check](restart.md#three-instance-recording) validated
+23 exchanges and rejected 19 changed inputs. All three verifiers gave
+the same mask after removing the start number. In the separate
+[persistent reclaim trial](linux/persistent.md#commit-after-reclaim)
+both peers lost the 4,096 unstable bytes. After reclaim, READ and the
+backing file showed the original bytes before resend. The verifier
+changed and FILE_SYNC4 restored the write. The candidate's epoch was
+1 before the interruption, still 1 after recovery before reattachment,
+and 2 after startup. Two offline readings agreed byte for byte and
+rejected 21 altered inputs per peer.
+
+Verus checked 44 functions with zero errors. Removing any of the three
+epoch proofs failed evidence validation. Stateright checked 156 histories
+of up to three interruptions from both zero and near exhaustion using the
+production counter and encoding functions. Publishing at rename allowed
+reuse in the negative control. Local tests passed (180 server library,
+100 verifier and 181 Python). Five server and 32 verifier tests were
+ignored in those Rust runs.
+
+These checks assume one writer and no rollback of synced state. See the
+[provisioning and migration limits](restart.md#server-contract). They
+do not establish non-restart loss handling, uniqueness on ephemeral
+exports or a combined release verdict.
+
 ## Incomplete COMMIT recording at f87e37b
 
 Run `evidence-7xs7xi5z`, storage trial `6dec12cdf55c381e`, stopped

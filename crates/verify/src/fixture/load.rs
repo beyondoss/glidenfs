@@ -66,13 +66,18 @@ fn launch_exports(
         if recovery {
             let mut key = [0; 32];
             File::open("/dev/urandom")?.read_exact(&mut key)?;
-            let mut file = File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(root.join(".glidenfs-key"))?;
-            file.write_all(&key)?;
-            file.sync_all()?;
+            for (name, contents) in [
+                (".glidenfs-key", key.as_slice()),
+                (".glidenfs-epoch", b"GNFSNEW1"),
+            ] {
+                let mut file = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(root.join(name))?;
+                file.write_all(contents)?;
+                file.sync_all()?;
+            }
             File::open(&root)?.sync_all()?;
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;

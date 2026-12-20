@@ -96,7 +96,11 @@ if [ "$resume" = 1 ]; then
 else
     chmod 755 /storage
     mkdir -p /storage/export/v000/d000
-    head -c 32 /dev/urandom >"$key"
+    (
+        set -C
+        head -c 32 /dev/urandom >"$key"
+        printf GNFSNEW1 >/storage/export/.glidenfs-epoch
+    )
     chown -R 1000:1000 /storage/export
     sync
 fi

@@ -26,8 +26,7 @@ launch_recovery() {
 }
 if [ -x /bin/glidenfs ]; then
     umask 077
-    head -c 32 /dev/urandom >/export/.glidenfs-key
-    chown 1000:1000 /export /export/.glidenfs-key
+    seed_recovery /export
     chmod 700 /export
     launch_recovery
 else

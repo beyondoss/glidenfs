@@ -84,8 +84,9 @@ def verify(binary, base):
         revoke(child, a)
         revoke(child, a)
         witness(second, b, bob)
-    # A retired export no longer needs its key or its old catalog.
+    # A retired export no longer needs its key, epoch or old catalog.
     (first / ".glidenfs-key").unlink()
+    (first / ".glidenfs-epoch").unlink()
     # Change principal, listener order and port assignments.
     with server([*args[:4], HOST, str(a), second, args[-1], HOST, str(b), first, args[-1]]):
         disabled(b)
@@ -133,6 +134,9 @@ def permissions(binary, base):
     args = [binary, "--recovery", "--krb5i", SERVICE, "--control-stdin"]
     a, _ = prepare(base, args)
     with server(args, umask=0o277) as child:
+        for name in ("first", "second"):
+            epoch = base / name / ".glidenfs-epoch"
+            require(epoch.stat().st_mode & 0o7777 == 0o600, "wrong epoch mode under umask")
         revoke(child, a)
     with server(args) as child:
         disabled(a)

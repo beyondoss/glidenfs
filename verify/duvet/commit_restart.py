@@ -50,6 +50,25 @@ def writer_lock(client, opened, owner, locked):
     return stateid(locked)
 
 
+def check_epochs(*verifiers):
+    # These fixtures start with fresh recovery state and no warm-up process.
+    # Removing each big-endian start number must leave the same export mask.
+    masks = {int.from_bytes(value, "big") ^ start for start, value in enumerate(verifiers, 1)}
+    require(len(masks) == 1 and all(len(value) == 8 for value in verifiers), "verifier epoch")
+
+
+def drift(stream, positions):
+    # Alter every verifier in one start alike. Changing a high bit preserves
+    # both within-start agreement and distinctness across the three starts.
+    changed = list(stream)
+    for index, offset in positions:
+        request, response = stream[index]
+        reply = bytearray(response)
+        reply[offset] ^= 0x80
+        changed[index] = request, bytes(reply)
+    return changed
+
+
 def check(stream, backing):
     require(len(stream) == 23, "RPC roster")
     for xid, (call, _) in enumerate(stream, 1):
@@ -133,10 +152,11 @@ def check(stream, backing):
             unlock = args[2].oplocku
             require(stateid(unlock.lock_stateid) == lock_id
                     and (unlock.locktype, unlock.offset, unlock.length) == (2, 3, 11), "LOCKU")
-        verifiers.append(verifier.hex())
+        verifiers.append(verifier)
 
     require(len(identities) == 1 and len(sessions) == 3, "restart identities")
     require(len(set(verifiers)) == 3, "verifier reuse")
+    check_epochs(*verifiers)
     inode = backing["baseline"][0]
     initial = [inode, sha256(baseline).hexdigest()]
     updated = [inode, sha256(pending).hexdigest()]
@@ -144,7 +164,7 @@ def check(stream, backing):
         "baseline": initial, "pending": updated, "rollback": initial,
         "before_commit": initial, "before_resend": initial, "resent": updated, "recovered": updated,
     }, "backing observations")
-    return verifiers, clean_loss
+    return [value.hex() for value in verifiers], clean_loss
 
 
 def controls(stream, backing):
@@ -184,6 +204,8 @@ def controls(stream, backing):
     request, response = bad[21]
     bad[21] = request, response[:-8] + stream[7][1][-8:]
     yield reject("verifier reuse", bad)
+    # Both COMMIT replies and the FILE_SYNC resend end in the second verifier.
+    yield reject("verifier epoch", drift(stream, ((13, -8), (14, -8), (15, -8))))
     for stage in ("rollback", "before_commit", "before_resend"):
         yield reject("backing observations", stream, {**backing, stage: backing["pending"]})
 

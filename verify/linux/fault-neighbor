@@ -94,9 +94,7 @@ neighbor_observe() {
 neighbor_recovery() {
     return_trial=1
     for root in /export /export/healthy; do
-        head -c 32 /dev/urandom >"$root/.glidenfs-key"
-        chmod 600 "$root/.glidenfs-key"
-        chown 1000:1000 "$root" "$root/.glidenfs-key"
+        seed_recovery "$root"
     done
 }
 

@@ -31,8 +31,8 @@ ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "57adea31f224a6bbfa048a32335e516a90a81c6c9ef9ecb2a9c2bd55c0a14249"
-LINKS = "59adc9f94eaca8f6c88c1bc15da47f6a0fecd1b0a10be69d4a55802ec2f8f479"
+INVENTORY = "68baebe81986534d0d017388e3a80dbb5715e7bfaaf92b84b5f0cd49b72b542f"
+LINKS = "3b149bb76e04eadc349b7ef3c7221028311589a40e7acfdb5f6e49b356372ba0"
 
 
 def require(condition, reason):
@@ -100,7 +100,8 @@ def prepare(run, refresh, offline=False):
         # These unkeyed sentences begin or end mid-line.
         # Use reviewed byte intervals in the errata-corrected text.
         corrected = text.encode()
-        for start in (*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *commit_pilot.CHANNEL_PROSE):
+        for start in (*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID,
+                      commit_pilot.LOSS_PROSE, *commit_pilot.CHANNEL_PROSE):
             section, end = commit_pilot.RELATED[start]
             quote = corrected[start:end].decode()
             print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'

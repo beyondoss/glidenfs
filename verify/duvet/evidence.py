@@ -44,6 +44,13 @@ DRAIN = "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_p
 ADMITTED = "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode"
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
+EPOCH_PROOFS = ("commit::next_epoch", "commit::encode_epoch", "commit::epoch_encoding_is_injective")
+EPOCH_TESTS = (
+    "glidenfs volume::epoch::tests::successive_reservations_survive_interrupted_staging",
+    "glidenfs volume::epoch::tests::missing_damaged_foreign_and_exhausted_epochs_stop_startup",
+    "glidenfs volume::epoch::tests::reservation_requires_private_state",
+    "glidenfs volume::writeback::tests::stateright::write_verifier_survives_interrupted_reservations",
+)
 CLEAN_REOPEN = "glidenfs volume::writeback::tests::commit_after_independent_sync_and_reattach"
 SELECTED_SYNC = "glidenfs volume::writeback::tests::commit_syncs_only_the_selected_witness"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
@@ -153,7 +160,7 @@ COMPOUND_TESTS = (
     REOPEN,
     TAGGED_SEQUENCE,
 )
-REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
+REQUIRED_TESTS = {*EPOCH_TESTS, SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
                   *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, *INSTANCE_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -248,6 +255,7 @@ def proofs(raw):
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
     required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF, COMPOUND_PROOF, FRAGMENT_PROOF))
+    required.update(EPOCH_PROOFS)
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -721,13 +729,14 @@ def handle_witnesses(roster):
                for key in ("writer", "observer", "current", "restored"))
 
 
+EPOCH_SOURCES = (1124102, commit_pilot.LOSS_PROSE)
 RANGE_SOURCES = (1123474, 1123785, 1125539, 1125762, 1126457)
 
 
 def commit_links(report, data, files):
     # Source pairs are not verdicts. Only range_decisions attaches storage evidence.
     offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
-                      *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES,
+                      *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES, *EPOCH_SOURCES,
                       1123092, 1123244, 1123314, 1124770, 1124853, 1270984])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, REVOKED)),
@@ -1079,8 +1088,8 @@ def restart_summary(root, run, data):
     require(result == data.get("restart") and result["server"] == files["server"]
             and result["bindings"] == data["commit"]["bindings"]
             and result["exchanges"] == 23 and len(set(result["verifiers"])) == 3
-            and len(result["controls"]) == 18
-            and {"verifier reuse", "lost WRITE verifier", "empty COMMIT verifier", "pre-resend READ",
+            and len(result["controls"]) == 19
+            and {"verifier epoch", "verifier reuse", "lost WRITE verifier", "empty COMMIT verifier", "pre-resend READ",
                  "operation results"} <= set(result["controls"])
             and result["captures"] == {name: files[name] for name in
                                        ("restart.wire", "restart-observations.json", "restart.log")},
@@ -1112,6 +1121,8 @@ def reclaim_summary(root, run, data, glide):
             "incomplete reclaim record")
     for peer, row in trials.items():
         expected = RECLAIM_CONTROLS.copy()
+        if peer == "candidate":
+            expected.append("verifier epoch")
         if peer == "linux" and row["returned"] is True:
             expected.insert(1, "DELEGRETURN")
         else:
@@ -1226,7 +1237,9 @@ def mount_observation(directory, files, kernel):
 def commit_pair(report, data, offset):
     """Check the exact pair after audit has validated the full quotation and range."""
     links = (report.parent / "links.tsv").read_text().splitlines()
-    if offset in RANGE_SOURCES:
+    if offset in EPOCH_SOURCES:
+        level, source, test = "AUTO", "glidenfs/src/volume/epoch", None
+    elif offset in RANGE_SOURCES:
         level, source, test = "AUTO", "glidenfs/src/volume/writeback", "recovery"
     elif offset in SLOT_SOURCES:
         level, source, test = SLOT_SOURCES[offset]
@@ -1242,7 +1255,7 @@ def commit_pair(report, data, offset):
         source = f"glidenfs/src/{module}"
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
-    expected = [f"verify/src/wire/{test}"]
+    expected = [source] if test is None else [f"verify/src/wire/{test}"]
     if offset == 1124853:
         expected = ["glidenfs/src/volume/writeback/tests"]
     if offset == 1125762:
@@ -1250,6 +1263,26 @@ def commit_pair(report, data, offset):
     paths = ", ".join(rf"TEST crates/{path}\.rs:[1-9]\d*" for path in expected)
     return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
         rf"{level}\tCITATION crates/{source}\.rs:[1-9]\d*, {paths}", rows[0]) is not None)
+
+
+def restart_decisions(report, run, data, passed, reclaim):
+    """After exact wire and disk rechecks for the three-start and persistent profiles."""
+    if "range_trial" not in data and reclaim is None:
+        return {}
+    require(data.get("range_trial") and reclaim and reclaim.keys() == {"candidate", "linux"}
+            and all(commit_pair(report, data, n) for n in EPOCH_SOURCES)
+            and set(EPOCH_PROOFS + (SUCCESS_PROOF,)) <= set(data["verus"]["functions"])
+            and all(passed.get(name) == "PASS" for name in EPOCH_TESTS)
+            and data["tests"].get(RECOVERY) == "PASS"
+            and "verifier epoch" in data["restart"]["controls"]
+            and "verifier epoch" in reclaim["candidate"]["controls"],
+            "incomplete COMMIT restart evidence")
+    return {"restart": f"[Three starts]({run}/restart.json) and [persistent reclaim]({run}/reclaim.json) "
+            "confirmed the expected changes for a provisioned recovery export. "
+            f"[Verus]({run}/proof.json) proves increment and encoding. "
+            f"[Caller and model tests]({run}/tests.xml) cover interruption and exhaustion. "
+            "Requires exclusive ownership and no rollback after sync. Ephemeral mode, migration "
+            "and losses without restart remain separate."}
 
 
 def empty_decisions(report, run, data, passed, reclaim):
@@ -1456,7 +1489,7 @@ def continuity_decision(report, run, data, passed):
             f"Both operations use [the proved encoder]({run}/proof.json). "
             f"[Caller tests]({run}/tests.xml) cover two files, two clients and all requested stability modes. "
             f"[Each stream pair]({run}/commit.json) matched 54 WRITE and 47 COMMIT results, including "
-            "fresh calls after reconnect. This covers continuity only. Random draws may repeat across starts.")
+            "fresh calls after reconnect. This covers continuity only. Ephemeral attachments still sample random values.")
 
 
 def stateid_decision(report, run, data, passed):
@@ -1534,6 +1567,11 @@ def commit_decisions(run, functions, passed):
                       "Verified functions · " + ", ".join(f"`{name}`" for name in names), "",
                       *(f"- PASS `{case}`" for case in cases), ""])
 
+    decision("Write verifier on recovery startup · §§18.3.3 and 18.32.3 · 1124102, 1268772",
+             "commit", "volume/epoch", EPOCH_PROOFS, EPOCH_TESTS,
+             "Verus proves checked advance and injectivity under a fixed export mask. Stateright models "
+             "interrupted reservations including both rename outcomes. This assumes one fenced writer "
+             "and persistent state after directory sync. It excludes rollback and ephemeral mode.")
     decision("Outstanding writes and clean sync · §§18.3.3–4 · 1123474, 1124853",
              "commit", "volume/writeback", ("commit::observe", "commit::select"),
              (SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, WRAP, DRAIN, DISJOINT),
@@ -1639,6 +1677,7 @@ def build_summary(root, out, report):
                 "handle": handle_decision(report, run, data, passed),
                 "stateid": stateid_decision(report, run, data, passed),
                 "continuous": continuity_decision(report, run, data, passed)}
+    verified.update(restart_decisions(report, run, data, passed, reclaim))
     verified.update(empty_decisions(report, run, data, passed, reclaim))
     verified.update(range_decisions(report, run, data, passed, trials))
     verified.update(admission_decisions(report, run, data, passed))

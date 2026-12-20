@@ -72,6 +72,9 @@ class PersistentReclaim(unittest.TestCase):
                                     "lost_bytes": 4096, "intact": False, "captures": dict.fromkeys(ev.RECLAIM_FILES, "a")}
                     for key in ev.RECLAIM_FILES:
                         data["files"][f"reclaim/{peer}/{key}"] = "a"
+                with self.assertRaisesRegex(ValueError, "reclaim"):
+                    ev.reclaim_summary(run, run, data, "glide")
+                trials["candidate"]["controls"].append("verifier epoch")
                 self.assertEqual(ev.reclaim_summary(run, run, data, "glide"), trials)
                 for change in ({"controls": []}, {"returned": True}, {"lost_bytes": -1},
                                {"intact": True}, {"captures": {"before.wire": "other"}}):

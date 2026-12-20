@@ -192,7 +192,9 @@ data through an older binary. There is no online re-grant operation.
 Run the [restart check](revocation.py) as an unprivileged user with
 `target` on ext4. The [fault test](linux/revocation.sh) also requires
 the [guest prerequisites](linux/README.md) and strace with syscall
-injection support.
+injection support. It checks that both reservation barriers stop
+startup on IO failure. It then starts the unprivileged server normally
+and attaches the guest tracer after READY to isolate revocation syncs.
 
 ```sh
 cargo build --locked --release -p glidenfs --features krb5i

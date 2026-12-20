@@ -5,25 +5,22 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#two-dirty-files-and-one-commit) has 1,220 extracted
-rows, 1,187 without both links and 33 with both links. These
+The [COMMIT audit](results.md#persistent-write-verifier-epochs) has 1,221 extracted
+rows, 1,186 without both links and 35 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
 verified 26 of 39 behaviors, including clean COMMIT and an empty flush
 after observed loss. The [f87e37b recording](results.md#incomplete-commit-recording-at-f87e37b)
 stopped at Linux SelectedCommit. Both peers passed a separate rerun.
-Capture the direction of RPC failures and a sync trace before teardown.
-Preserve both the eight-second socket timeout and the separate three-second
-retry deadline. Repeat all sixteen storage trials together.
+The [persistent verifier checks](results.md#persistent-write-verifier-epochs)
+passed in isolation. Record all sixteen storage trials and reclaim on
+one build, then reproduce the worklist offline. On RPC failure, preserve
+the send or receive error and sync trace before teardown. Keep the
+eight-second socket timeout and separate three-second retry deadline.
 
-Next address verifier reuse across starts. The [volume constructor](../crates/glidenfs/src/volume.rs)
-draws eight random bytes on each attachment. This permits repeats. Test
-repeated startup with no client records and unchanged records. Evaluate
-reserving a persistent per-export counter under the export lock before
-serving the first request. Require a new value after interruption at each
-publication boundary. Account for initial provisioning, missing state,
-overflow and the [no-rollback assumption](restart.md#server-contract).
+Next check associated metadata across link count changes and the dirty
+data sync boundary. Keep in-place loss and ephemeral verifier reuse open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
@@ -53,7 +50,7 @@ and open comparisons. Keep the pilot open until each applicable behavior
 has passing evidence, all required proofs pass and every discrepancy is
 resolved.
 
-[COMMIT](#commit-obligations) has ten paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
+[COMMIT](#commit-obligations) has eleven paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
 [sixteen storage trials](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
@@ -738,8 +735,7 @@ whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wi
 and [wire observations](results.md#commit-wire-profile-at-f61f130) with the separate
 [storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
 
-Of the four unpaired blocks here, only 1124102 includes a server rule.
-The last three apply to client memory management and recovery.
+All three unpaired §18.3 blocks concern client memory management and recovery.
 For example, one recovered interior range can supply the byte observations
 for 1123785, 1125539, 1125762 and 1126457. It leaves the zero-count case,
 metadata checks and client decisions separate.
@@ -751,7 +747,7 @@ metadata checks and client decisions separate.
 | 1123314 | 21529–34 | Server, paired. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
 | 1123474 | 21538–42 | Server, paired. Flush previously unstable data for the [selected file](methodology.md#one-selected-file-with-two-dirty-files), including another client's writes. Check recovered bytes. |
 | 1123785 | 21544–48 | Server, paired for range behavior. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
-| 1124102 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
+| 1124102 | 21550–59 | Server, paired for restart. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
 | 1124770 | 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |
 | 1124853 | 21565–74 | Server, paired for clean sync. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Observe [delayed storage errors](methodology.md#delayed-writeback-evidence) separately from successful flushes. |
 | 1125539 | 21576–79 | Server, paired for range behavior. Support range flush as above. Client buffer reclamation explains its use. |
@@ -767,7 +763,9 @@ changing the verifier. Track this unkeyed clause alongside 1124102 for
 both restart and non-restart loss. Lines 24964–73 (byte 1270984) require one verifier within an instance
 and uniqueness across instances. Check both separately. The
 [three-instance test](restart.md#three-instance-recording) rejects
-reuse including A→B→A. A fresh random draw per volume is probabilistic.
+reuse including A→B→A. Recovery exports now reserve a persistent counter
+under the [server contract](restart.md#server-contract). Ephemeral
+exports still draw a random verifier on each attachment.
 Check [verifier scope](methodology.md#commit-verifier-scope) and loss without restart. A fenced export
 must never acknowledge fresh data under a verifier that could hide loss.
 The [late completion test](../crates/glidenfs/src/volume/writeback/tests.rs)
