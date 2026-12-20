@@ -564,7 +564,9 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     let mut ops = super::decode::Ops::new(&mut slots);
     super::decode::request(&mut ops, &mut Input(input.0), count)?;
     assert_eq!(input.word()?, 53);
-    let seq = Sequence::read(&mut input)?;
+    let mut seq = Sequence::read(&mut input)?;
+    // The later retries come from the test principal, the caller of record.
+    seq.caller = session::Caller::new(Some(Arc::new(session::test_principal())), None);
     let session = f.export.sessions.find(seq.id)?;
     // Pause the actual slot reservation before executing its suffix.
     let mut out = Output(vec![0; 48]);
