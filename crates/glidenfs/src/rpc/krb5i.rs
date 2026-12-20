@@ -189,6 +189,26 @@ fn negotiation_room(table: &HashMap<Handle, Arc<Mutex<Context>>>, source: Option
     admission::may_negotiate(export, mine)
 }
 
+/// Close every entry, then empty the table, even when an entry is poisoned.
+/// A poisoned context still reaches a callback `Peer`, so skipping it would
+/// leave it `Active`. The first failure is returned after the sweep.
+fn close_all<C>(
+    table: &mut HashMap<Handle, Arc<Mutex<C>>>,
+    close: impl Fn(&mut C),
+) -> io::Result<()> {
+    let mut first = None;
+    for entry in table.values() {
+        match entry.lock() {
+            Ok(mut ctx) => close(&mut ctx),
+            Err(_) => {
+                first.get_or_insert_with(|| io::Error::other("context unavailable"));
+            }
+        }
+    }
+    table.clear();
+    first.map_or(Ok(()), Err)
+}
+
 impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
         let mut table = self
@@ -196,14 +216,7 @@ impl Acceptor {
             .lock()
             .map_err(|_| io::Error::other("context table unavailable"))?;
         // A callback holds its context beyond this table. Close it too.
-        for entry in table.values() {
-            entry
-                .lock()
-                .map_err(|_| io::Error::other("context unavailable"))?
-                .phase = Phase::Closed;
-        }
-        table.clear();
-        Ok(())
+        close_all(&mut table, |ctx| ctx.phase = Phase::Closed)
     }
 
     /// The live context a client's `gcbp_handle_from_server` names (RFC 8881 §18.33.3).
@@ -667,5 +680,25 @@ mod tests {
             }
         }
         assert!(matches!(w.record(0x8000_0000), Err(Failure::Context)));
+    }
+
+    #[test]
+    fn clear_closes_every_context_even_past_a_poisoned_one() {
+        let poisoned = Arc::new(Mutex::new(false));
+        let p = poisoned.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = p.lock();
+            panic!("poison");
+        })
+        .join();
+        let healthy: Vec<_> = (0..8).map(|_| Arc::new(Mutex::new(false))).collect();
+        let mut table: HashMap<Handle, Arc<Mutex<bool>>> = HashMap::new();
+        table.insert([0; 16], poisoned);
+        for (i, h) in healthy.iter().enumerate() {
+            table.insert([i as u8 + 1; 16], h.clone());
+        }
+        assert!(close_all(&mut table, |c| *c = true).is_err());
+        assert!(table.is_empty());
+        assert!(healthy.iter().all(|h| *h.lock().unwrap()));
     }
 }
