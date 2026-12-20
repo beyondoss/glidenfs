@@ -1106,7 +1106,7 @@ RESEND_CONTROLS = [
     "missing rollback", "new inode", "early fsync", "relay source", "lock reclaim", "lock owner",
     "resend offset", "resend payload", "final verifier", "final range", "retry principal",
     "retry identity", "retry handle", "retry range", "highest slot", "CREATE_SESSION identity",
-    "fore grant", "session identity", "slot progression", "SEQUENCE echo",
+    "backchannel grant", "fore grant", "session identity", "slot progression", "SEQUENCE echo",
 ]
 
 
@@ -1132,9 +1132,12 @@ def resend_summary(root, run, data):
                 and row["guest"]["commit_errors"] == [-10052, 0, 0] and row["guest"]["unlock"] is True,
                 "incomplete Linux resend trial")
         session = row["session"]
+        binds = session.get("extra_binds")
+        require(isinstance(binds, list) and len(binds) == 2 and all(type(n) is int and n >= 0 for n in binds),
+                "missing explicit bind counts")
         first, last = session["highest_slotids"]
         xid = "unchanged" if session["held_xid"] == session["retry_xid"] else "changed"
-        observations.append(f"{mode} · highest slot {first}→{last}, XID {xid}")
+        observations.append(f"{mode} · highest slot {first}→{last}, XID {xid}, extra binds {binds[0]}→{binds[1]}")
     return (f"[Linux fsync and resend]({run.name}/resend.json) · " + ". ".join(observations)
             + ". Both original calls were withheld. The replacement returned BADSESSION at SEQUENCE. "
             "Linux reclaimed the open and lock, observed a changed COMMIT verifier, resent two 64 KiB "

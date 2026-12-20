@@ -693,6 +693,17 @@ under §2.10.6.1.3.1 requires an existing cached tuple. Neither loss case
 creates one. These observations leave argument changes on cached retries
 an independent question.
 
+Check how the connection was associated on each boot. In this
+fixture the client uses SP4_NONE and the server grants
+`CREATE_SESSION4_FLAG_CONN_BACK_CHAN` on the creating connection.
+[§18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)
+associates both channels. Require the granted flags, AUTH_SYS callback
+parameters and a matching CB_NULL exchange on each boot. Count any
+additional BIND_CONN_TO_SESSION calls. For each require a standalone
+operation with the same session, both directions, TCP and success.
+[§18.34.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.34.3)
+allows redundant associations. The number of extra calls can vary.
+
 ### Empty COMMIT after recovery
 
 Run `cargo test --locked -p glidenfs --lib commit_after_independent_sync_and_reattach`.

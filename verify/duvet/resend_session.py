@@ -21,6 +21,7 @@ def controls(before, after, mode):
 
     retry, _ = retry_order(after, mode)
     grant = next(i for i, row in enumerate(after) if row.args[0].argop == 43 and row.status == 0)
+    first_seq = next(i for i in range(grant+1, len(after)) if after[i].ops[0] == 53)
     rejected = []
     changes = [
         ("retry principal", retry, False, 48, 1),
@@ -29,10 +30,11 @@ def controls(before, after, mode):
         ("retry range", retry, False, -4, 1),
         ("highest slot", retry, False, 108, 128),
         ("CREATE_SESSION identity", grant, False, 84, 1),
+        ("backchannel grant", grant, True, 64, 2),
         ("fore grant", grant, True, 84, 128),
-        ("session identity", grant + 1, False, 84, 1),
-        ("slot progression", grant + 1, False, 100, 1),
-        ("SEQUENCE echo", grant + 1, True, 64, 1)]
+        ("session identity", first_seq, False, 84, 1),
+        ("slot progression", first_seq, False, 100, 1),
+        ("SEQUENCE echo", first_seq, True, 64, 1)]
     if mode == "hold":
         # Even a different AUTH_SYS timestamp would disprove verbatim forwarding.
         changes.append(("held release", retry, False, 32, 1))
@@ -83,7 +85,10 @@ def session(row, client):
     grant = row.res[0].opcreate_session.csr_resok4
     require(arg.csa_clientid == client.eir_clientid
             and arg.csa_sequence == client.eir_sequenceid == grant.csr_sequence
-            and arg.csa_flags == 3 and grant.csr_flags == 2, "CREATE_SESSION identity")
+            and arg.csa_flags == 3, "CREATE_SESSION identity")
+    # §18.36.3. CREATE_SESSION already associated this TCP connection
+    # with both channels. The reader also requires a matching CB_NULL.
+    require(grant.csr_flags == 2, "backchannel grant")
     fore, offer = channel(grant.csr_fore_chan_attrs), channel(arg.csa_fore_chan_attrs)
     require(all(0 < n <= limit for n, limit in zip(fore, offer, strict=True))
             and fore[2] <= fore[1], "fore grant")
@@ -138,8 +143,8 @@ def traffic(rows, sid, fore):
         sequence(row, sid, fore)
         if row.end is not None:
             slots[slot], ends[slot] = seq.sa_sequenceid, row.end
-    require(binds == 1, "session binding count")
-    return slots
+    # §18.34.3 permits redundant successful binds. Count every one.
+    return slots, binds
 
 
 def check(before, after, mode):
@@ -176,8 +181,8 @@ def check(before, after, mode):
             and reset.csa_clientid == old.eir_clientid and reset.csa_sequence == old.eir_sequenceid + 1
             and destroy.args[0].opdestroy_session.dsa_sessionid == fresh
             and release.args[0].opdestroy_clientid.dca_clientid == new.eir_clientid, "restart binding")
-    slots = traffic(before[3:], sid, fore)
-    current = traffic(after[cut+4:-2], fresh, limits)
+    slots, old_binds = traffic(before[3:], sid, fore)
+    current, new_binds = traffic(after[cut+4:-2], fresh, limits)
     a = held.args[0].opsequence
     b = sequence(retry, sid, fore)
     if probe_index is not None:
@@ -195,6 +200,7 @@ def check(before, after, mode):
         require(commit.offset == commit.count == 0, "retry range")
     require(mode == "disconnect" or held.call == retry.call, "held release")
     return old.eir_clientid, new.eir_clientid, program, callback, {
+        "extra_binds": [old_binds, new_binds],
         "session_ids": [sid.hex(), fresh.hex()], "fore_grant": [fore, limits],
         "slot_sequences": [{str(k): v for k, v in s.items()} for s in (slots, current)],
         "old_sequence_only": optional, "held_xid": held.call[:4].hex(), "retry_xid": retry.call[:4].hex(),

@@ -6,6 +6,28 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT recording at 1a6db70
+
+Run `evidence-6jgoidd5` used the [recording procedure](duvet/README.md#recording-a-build)
+with `GLIDENFS_RANGE_CUTS=1`. The 320 selected Rust tests passed and
+Verus verified 47 functions. Both Linux fsync probes recovered both
+blocks. The independent resend reader rejected the disconnect trial
+before the storage cuts. It required exactly one explicit bind on
+each boot. The rejected trial had zero on the first boot and one
+after restart. The held trial had one on each boot.
+
+Both CREATE_SESSION grants associated the two channels. Each boot
+had a matching CB_NULL call and reply. The [corrected check](methodology.md#slot-progress-across-commit-retries)
+reproduced all six resend traces from this run and the two preceding
+recordings. It rejected a changed grant in every case. The original
+recording remains failed. No verdicts transfer to the next build.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `bd6f9cb727e36531cf868d0f2dfccf7aebbccd284c6de6339b8ddfb19642e553` |
+| Server | `26ccad8c549ff9519737846b36621e1370e7f6ec60fb277d37bc6a43c6ab27f8` |
+| Verifier | `10e69d19947fc42c32fc63fa680a7e40d6a3e733496f2f9353cb9e14a31c5bc6` |
+
 ## COMMIT channel boundaries
 
 **Focused checks only.** Follow the [input](methodology.md#commit-input-boundaries)

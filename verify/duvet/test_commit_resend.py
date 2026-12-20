@@ -8,6 +8,23 @@ import resend_session
 
 
 class Readback(unittest.TestCase):
+    def test_extra_bind_on_an_already_associated_connection(self):
+        from types import SimpleNamespace as Obj
+        sid = b"a" * 16
+        arg = Obj(bctsa_sessid=sid, bctsa_dir=3, bctsa_use_conn_in_rdma_mode=False)
+        ok = Obj(bctsr_sessid=sid, bctsr_dir=3, bctsr_use_conn_in_rdma_mode=False)
+        row = Obj(ops=(41,), args=[Obj(opbind_conn_to_session=arg)],
+                  res=[Obj(opbind_conn_to_session=Obj(bctsr_resok4=ok))])
+        # The session grant and CB_NULL are checked separately from these extra calls.
+        for count in (0, 1, 2):
+            self.assertEqual(resend_session.traffic([row] * count, sid, []), ({}, count))
+        for obj, key, value in [(arg, "bctsa_sessid", bytes(16)), (ok, "bctsr_sessid", bytes(16)),
+                                (arg, "bctsa_dir", 1), (ok, "bctsr_dir", 2),
+                                (arg, "bctsa_use_conn_in_rdma_mode", True),
+                                (ok, "bctsr_use_conn_in_rdma_mode", True)]:
+            with unittest.mock.patch.object(obj, key, value), self.assertRaisesRegex(ValueError, "session binding"):
+                resend_session.traffic([row], sid, [])
+
     def test_stale_request_order(self):
         from types import SimpleNamespace
         retry = SimpleNamespace(ops=(53, 22, 5))
@@ -76,7 +93,7 @@ class Attachment(unittest.TestCase):
             trials[mode] = {
                 "files": artifacts, "connections": 1 if mode == "hold" else 2,
                 "controls": list(evidence.RESEND_CONTROLS) + (["held release"] if mode == "hold" else []),
-                "session": {"highest_slotids": [0, int(mode == "disconnect")],
+                "session": {"extra_binds": [0, 1], "highest_slotids": [0, int(mode == "disconnect")],
                             "held_xid": "12345678", "retry_xid": "12345678"},
                 "guest": {"commit_errors": [-10052, 0, 0], "unlock": True},
                 "verifiers": ["01" * 8, "02" * 8],
@@ -89,6 +106,10 @@ class Attachment(unittest.TestCase):
             text = commit_pilot.render({"resend": report()})
             self.assertIn("retained/resend.json", text)
             self.assertIn("0→1", text)
+            self.assertIn("extra binds 0→1", text)
+            for invalid in ([], None, [1], [-1, 1], [True, 1]):
+                with patch.dict(trials["hold"]["session"], extra_binds=invalid), self.assertRaises(ValueError):
+                    report()
             self.assertNotIn("resend.json", commit_pilot.render())
             for name in list(files):
                 with patch.dict(files):
