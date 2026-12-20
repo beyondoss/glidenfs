@@ -55,9 +55,13 @@ start_storage() {
     fi
     check_disk
     nbd_port=$(shuf -i 24000-29999 -n1)
+    local -a extra=()
+    if [[ $phase == first && $mode == nfs-writeback ]]; then
+        extra=(writeback)
+    fi
     coproc CACHE {
         exec env -i PATH="$PATH" GLIDENFS_TEST_TOKEN="$token" setpriv --pdeathsig TERM bash "$source_dir/cache-guest.sh" \
-            "$glide" "$disk" "${endpoint##*:}" "$nbd_port" "$phase" "${GLIDENFS_STALE_WAL_PID:-0}"
+            "$glide" "$disk" "${endpoint##*:}" "$nbd_port" "$phase" "${GLIDENFS_STALE_WAL_PID:-0}" "${extra[@]}"
     }
     guest_pid=$CACHE_PID
     input=${CACHE[1]}

@@ -24,7 +24,12 @@ const MARKER: &[u8] = &[b'x'; 31];
 // Cargo runs tests in the crate directory. Run the CLI from the repo root.
 fn workspace() -> PathBuf {
     if cfg!(test) {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+        // The recorder compiles in temporary storage. Persistent trials need
+        // the checkout's ext4 target so the disk evidence survives the build.
+        std::env::var_os("GLIDENFS_FIXTURE_ROOT").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            PathBuf::from,
+        )
     } else {
         PathBuf::from(".")
     }

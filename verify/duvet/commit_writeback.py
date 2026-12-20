@@ -40,8 +40,7 @@ class Writer:
                 and write.data == payload and done.count == len(payload), "UNSTABLE WRITE")
         return done.writeverf
 
-    def write_and_read(self):
-        payload = b"M" * 4096
+    def write_and_read(self, payload=b"M" * 4096):
         verifier = self.write(0, payload)
         read, res = self.call(7, 6, [25])
         data = res[0].opread.resok4

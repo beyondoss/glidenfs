@@ -1,0 +1,121 @@
+# Sourced only in the first cache VM. Map the freshly allocated 512 MiB
+# image before mounting it. Replays always use the original disk directly.
+[ "$$" -eq 1 ] && [ "$phase" = first ] && [ -x /bin/cache-dmsetup ] || exit 2
+wb_stage=ready
+wb_file=/cache/state/fixture.cache
+
+cache_mapper() {
+    cache-dmsetup --noudevsync --noudevrules "$@"
+}
+
+writeback_create() {
+    test "$(cat /sys/block/vda/size)" = 1048576
+    wb_linear='0 1048576 linear /dev/vda 0'
+    mkdir -p /dev/mapper
+    cache_mapper create cache --table "$wb_linear"
+    test -b /dev/dm-0
+    wb_dev=$(cat /sys/class/block/dm-0/dev)
+}
+
+# Both filefrag and dm use 512-byte sectors here. The NFS filesystem may
+# start a 4096-byte write 1024 bytes into a cache page. Require the entire
+# range within one initialized extent and preserve the exact FIEMAP row.
+cache_sector() {
+    cache-filefrag -v -b512 "$wb_file" >/run/wb-map || return 1
+    awk -v start="$wb_logical" '
+        $1 ~ /^[0-9]+:$/ {
+            line=$0
+            gsub(/\.\.|:/, " ")
+            if ($2 > start || $3 < start+7) next
+            for (i=1; i<=6; i++) if ($i !~ /^[0-9]+$/) exit 1
+            if ($2%8 || $4%8 || $6%8 || $3+1 != $2+$6 || $5+1 != $4+$6 ||
+                $3>=131072 || $4<8 || $5>=1048576) exit 1
+            for (i=7; i<=NF; i++) if ($i !~ /^([0-9]+|last|eof|last,eof)$/) exit 1
+            print line >"/run/wb-extent"
+            printf "%d\n", $4+start-$2
+            matched++
+        }
+        END {if (matched!=1) exit 1}
+    ' /run/wb-map
+}
+
+writeback_read() {
+    test -f "$wb_file" && test ! -L "$wb_file" || exit 1
+    test "$(stat -c '%i:%s:%h' "$wb_file")" = "$wb_inode:67108864:1"
+    current_sector=$(cache_sector)
+    test "$current_sector" = "$wb_sector"
+    cat /run/wb-extent
+    cache-dd if=/dev/vda iflag=direct bs=512 skip="$wb_sector" count=8 of=/run/wb-raw status=none
+    cache-dd if="$wb_file" iflag=direct bs=512 skip="$wb_logical" count=8 of=/run/wb-file status=none
+    cmp /run/wb-zero /run/wb-raw
+    cmp /run/wb-zero /run/wb-file
+    sha256sum /run/wb-raw /run/wb-file
+}
+
+writeback_arm() {
+    case "$1" in ''|*[!0-9]*|0?*|?????????*) exit 1 ;; esac
+    test "$1" -le 67104768
+    test "$(($1 % 512))" -eq 0
+    wb_logical=$(($1 / 512))
+    capacity
+    test "$(stat -f -c %S /cache)" = 4096
+    grep -q "^[0-9]* [0-9]* $wb_dev / /cache " /proc/self/mountinfo
+    wb_inode=$(stat -c %i "$wb_file")
+    echo "CACHE_WRITEBACK boot=$(cat /proc/sys/kernel/random/boot_id) daemon=$daemon dev=$wb_dev inode=$wb_inode offset=$1"
+    sync
+    wb_sector=$(cache_sector)
+    wb_next=$((wb_sector + 8))
+    test "$wb_next" -lt 1048576
+    cache-dd if=/dev/zero of=/run/wb-zero bs=4096 count=1 status=none
+    writeback_read
+
+    mkdir /tracing
+    mount -t tracefs tracefs /tracing
+    echo mono >/tracing/trace_clock
+    grep -Fq '[mono]' /tracing/trace_clock
+    wb_key="dev ${wb_dev%:*},${wb_dev#*:} ino $wb_inode "
+    wb_devno=$(( (${wb_dev%:*} << 20) | ${wb_dev#*:} ))
+    for event in /tracing/events/ext4/ext4_sync_file_enter /tracing/events/ext4/ext4_sync_file_exit; do
+        echo "dev == $wb_devno && ino == $wb_inode" >"$event/filter"
+        echo 1 >"$event/enable"
+    done
+    : >/tracing/trace
+    test "$(cat /tracing/tracing_on)" = 1
+    if grep -q 'cache error mapped to EIO' /tmp/glide.log; then exit 1; fi
+    cache_mapper load cache --table "0 $wb_sector linear /dev/vda 0
+$wb_sector 8 error
+$wb_next $((1048576 - wb_next)) linear /dev/vda $wb_next"
+    cache_mapper resume --noflush --nolockfs cache
+    cache_mapper table cache
+    wb_stage=armed
+    echo WRITEBACK_ARMED
+}
+
+writeback_restore() {
+    # Preserve the daemon's failure before any independent direct read.
+    echo 0 >/tracing/tracing_on
+    awk -v key="$wb_key" -v cache_flush=1 -f /cache-sync /tracing/per_cpu/cpu*/stats /tracing/trace
+    for i in $(seq 1 100); do
+        if grep -q 'cache error mapped to EIO' /tmp/glide.log; then break; fi
+        usleep 10000
+    done
+    test "$(grep -c 'cache error mapped to EIO' /tmp/glide.log)" = 1
+    grep 'cache error mapped to EIO' /tmp/glide.log | grep -Fq 'Input/output error (os error 5)'
+    dmesg | grep -F 'Buffer I/O error on device dm-0, logical block '
+    cache_mapper load cache --table "$wb_linear"
+    cache_mapper resume --noflush --nolockfs cache
+    cache_mapper table cache
+    writeback_read
+    healthy
+    capacity
+    wb_stage=restored
+    echo WRITEBACK_RESTORED
+}
+
+writeback_command() {
+    case "$wb_stage:$1" in
+        ready:writeback\ *) writeback_arm "${1#writeback }" ;;
+        armed:restore) writeback_restore ;;
+        *) exit 1 ;;
+    esac
+}

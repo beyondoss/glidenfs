@@ -69,6 +69,7 @@ LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
 WRITEBACK_SUITE = LIVE.split()[0]
 WRITEBACK = {"linux": "linux_delayed_writeback", "candidate": "live_delayed_writeback"}
 OVERLAP = "live_overlapping_writeback"
+CACHE_WRITEBACK = "live_cache_writeback"
 FENCE_MODEL = "glidenfs volume::writeback::tests::stateright::delayed_sync_failure_fences_overlapping_writes_and_commits"
 WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
@@ -549,7 +550,7 @@ def collect(root, out, run, src, data):
     live = {key for key in tests if key.startswith(LIVE)}
     require(REQUIRED_TESTS <= expected and RECOVERY in tests
             and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
-                    for name in (*WRITEBACK.values(), OVERLAP))
+                    for name in (*WRITEBACK.values(), OVERLAP, CACHE_WRITEBACK))
             and tests.get(TAG_CASE) == "IGNORED"
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
@@ -703,6 +704,19 @@ def collect(root, out, run, src, data):
                                      "verify/duvet/commit_reclaim.py", run, run / "reclaim",
                                      root / "target", data["linux"]["image"]))
         require(reclaim["glidefs"] == before == digest(glide), "changed reclaim executable")
+        name = CACHE_WRITEBACK
+        key = WRITEBACK_SUITE + " fixture::writeback::" + name
+        tests[key] = "INCOMPLETE"
+        execute(name, binaries[WRITEBACK_SUITE], "fixture::writeback::" + name, *WRITEBACK_ARGS,
+                GLIDENFS_FIXTURE_ROOT=str(root), GLIDENFS_STORAGE_VM="1", GLIDENFS_TRACE_COMMIT="1",
+                GLIDENFS_TRACE_WRITERS="1", GLIDENFS_CACHE_WRITEBACK="1",
+                CANDIDATE=str(server), GLIDEFS=str(glide))
+        trial = cache_directory(root, run)
+        cache = json.loads(execute("cache_writeback.json", "python3", "-I", "-B",
+                                   "verify/duvet/commit_cache_writeback.py", run, trial,
+                                   root / "target", data["linux"]["image"]))
+        require(cache["glidefs"] == before == digest(glide), "changed cache executable")
+        tests[key] = "PASS"
     for path in engine_files(target, binaries["glidenfs::properties"]):
         require(digest(path) == digest(engine / path.name), "changed Hegel engine")
     for path in binaries.values():
@@ -904,7 +918,7 @@ def recheck(root, run, name, *args):
     reader = root / f"verify/duvet/commit_{name}.py"
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    record = run / {"reclaim": "reclaim.json", "range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
+    record = run / {"cache_writeback": "cache_writeback.json", "reclaim": "reclaim.json", "range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
                     **{k: f"{k}.json" for k in BOUNDARY_CONTROLS},
                     "overlap": "overlap.json", "writeback": "writeback.json", "resend": "resend.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
@@ -1186,6 +1200,43 @@ RECLAIM_CONTROLS = [
 ]
 RECLAIM_FILES = {"manifest", "before.wire", "after.wire", "storage.log", "storage.stderr",
                  "server.log", "server.stderr"}
+
+
+def cache_directory(root, run):
+    log = (run / (CACHE_WRITEBACK + ".stderr")).read_text()
+    match = re.fullmatch(r"Private artifacts: (/.+/target/verification/[0-9a-f]{16})\n", log)
+    require(match, "cache writeback diagnostics")
+    trial = Path(match[1])
+    require(trial.parent == root / "target/verification" and trial.resolve(strict=True) == trial,
+            "wrong cache evidence directory")
+    return trial
+
+
+def cache_summary(root, run, data, glide):
+    name = CACHE_WRITEBACK
+    logs = {name, name + ".stderr", "cache_writeback.json"}
+    test = "fixture::writeback::" + name
+    key = WRITEBACK_SUITE + " " + test
+    if "range_trial" not in data:
+        require(all(not (run / log).exists() for log in logs) and data["tests"][key] == "IGNORED",
+                "unattached cache writeback evidence")
+        return ""
+    trial = cache_directory(root, run)
+    spec = json.loads((run / "list.json").read_bytes())["rust-suites"][WRITEBACK_SUITE]
+    command = [spec["binary-path"], test, *WRITEBACK_ARGS]
+    require([step for step in data["commands"] if step["log"] == name]
+            == [dict(log=name, exit=0, argv=command)] and spec["testcases"][test]["ignored"]
+            and logs <= data["files"].keys() and data["tests"][key] == "PASS"
+            and re.fullmatch(r"\nrunning 1 test\ntest " + re.escape(test) + r" \.\.\. Starting vm\nStarting vm\nok\n\n"
+                             r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                             r"\d+ filtered out; finished in \d+\.\d+s\n\n", (run / name).read_text()),
+            "cache writeback harness")
+    result = recheck(root, run, "cache_writeback", trial, root / "target", data["linux"]["image"])
+    require(result["server"] == data["files"]["server"] and result["glidefs"] == glide,
+            "cache writeback build")
+    return (f" [GlideFS cache writeback]({run.name}/cache_writeback.json) · both peers returned IO "
+            "on COMMIT and replay. A new COMMIT returned IO on GlideNFS and a changed verifier "
+            "on Linux. Both recovered the seed and recorded a filesystem error.")
 
 
 def reclaim_summary(root, run, data, glide):
@@ -1802,6 +1853,9 @@ def build_summary(root, out, report):
             "changed COMMIT evidence")
     observations = commit_pilot.observations(data, trials)
     glide = json.loads((directory / "ranges.json").read_bytes())["glidefs"] if trials else None
+    cache = cache_summary(root, directory, data, glide)
+    for key in (5, "delayed", "loss"):
+        observations[key] += cache
     reclaim = reclaim_summary(root, directory, data, glide)
     if reclaim:
         lost = ", ".join(f"{name} {row['lost_bytes']}" for name, row in sorted(reclaim.items()))

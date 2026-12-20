@@ -978,6 +978,26 @@ was durable at acknowledgment. The [60 schedules](#two-inodes-and-a-delayed-sync
 check publication of a failure at production lock boundaries. Neither
 test covers a failure invisible to all of the server's descriptors.
 
+### Loss in the storage cache
+
+The [cache trial](linux/persistent.md#cache-disk-write-loss-under-commit)
+takes the same observation to the layer below the guest. The ext4 sync
+fails because the cache VM's disk write is held and then lost, not because
+the NFS guest's own mapping fails. Compare the peers at three points:
+COMMIT, its retry and a fresh COMMIT on a new serial. GlideNFS reported IO
+at all three. Linux reported IO at the first two and success with a changed
+verifier at the third. Section 18.3.3 requires that verifier change once
+service continues after possible loss. The trial does not decide whether
+GlideNFS may return IO indefinitely. The descriptor discrepancy above and
+the verifier obligations for events other than restart stay open.
+
+Recovery has two checks. Both seeds must survive byte for byte and the
+pending overwrite must be absent. The recovered ext4 state must be recorded
+as it is. Here it was "clean with errors", which a clean fsck would hide.
+Do not count the diagnostics 595cb5b8bee73ec6 or b1ab9541b8197c16, which
+exposed a second cache sync and the journal warning. Never transfer this
+evidence to another server build.
+
 ## Worked example — OPEN share reservations
 
 [§9.7](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.7) compares

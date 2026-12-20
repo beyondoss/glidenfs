@@ -13,6 +13,7 @@
 }
 /ext4_sync_file_(enter|exit):/ {
     events++
+    if (cache_flush) print "CACHE_SYNC", $0
     if (!index($0, key)) next
     pid = $1
     sub(/^.*-/, "", pid)
@@ -31,6 +32,8 @@
         begin[pid] = us
         next
     }
+    if (cache_flush && (starts != ends+1 ||
+        (ends == 0 ? $0 !~ / ret -5$/ : $0 !~ / ret 0$/))) bad = 1
     if (!ends++) print
     if ($5 == "ext4_sync_file_exit:" && $0 ~ / ret -5$/) io_error = 1
     if ($5 != "ext4_sync_file_exit:" || $0 !~ / ret 0$/) failed++
@@ -56,6 +59,11 @@ END {
         exit 0
     }
     print "EXT4_SYNC", key, "enter", starts+0, "exit", ends+0, "failed", failed+0, "intact", intact+0
+    if (cache_flush) {
+        # The first FLUSH fails. The next FLUSH follows the journal abort.
+        if (!intact || starts != 2 || ends != 2 || failed != 1 || !io_error) exit 1
+        exit 0
+    }
     if (expect_eio) {
         if (!intact || starts != 1 || ends != 1 || failed != 1 || !io_error) exit 1
         exit 0

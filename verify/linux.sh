@@ -80,6 +80,10 @@ install -m755 "$(dirname "$0")/linux/init" "$root/init"
 if [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
     [[ $# == 4 && $restart == 0 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
     install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-commit"
+    if [[ ${GLIDENFS_CACHE_WRITEBACK:-0} == 1 ]]; then
+        [[ ${GLIDENFS_TRACE_WRITERS:-0} == 1 && ${GLIDENFS_STORAGE_VM:-0} == 1 ]] || exit 2
+        add_tool /usr/sbin/filefrag extent-filefrag
+    fi
 elif [[ $budget == 1 ]]; then
     install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-budget"
     echo "$GLIDENFS_BUDGET_TRIAL" >"$root/budget-trial"
@@ -194,7 +198,8 @@ boot_vm() {
             # diagnostics on stderr and the control protocol on stdout.
             exec 2> >(python3 -u -c '
 import sys, time
-with open("nbd.trace", "x") as log:
+import os
+with open("nbd.trace", "x", buffering=1 if os.getenv("GLIDENFS_CACHE_WRITEBACK") == "1" else -1) as log:
     for line in sys.stdin:
         if line.startswith(("nbd_send_request ", "nbd_receive_simple_reply ")):
             print(time.monotonic_ns(), line, end="", file=log)

@@ -3,13 +3,14 @@
 set -euo pipefail
 umask 077
 mode=${2:-clean}
-if [[ $EUID == 0 || $# -gt 2 || ! ${1:-}:$mode =~ ^(file:clean|minio:(clean|crash-same|crash-fresh|rotation|rotation-clean|nfs|nfs-drained|remount))$ ]]; then
+if [[ $EUID == 0 || $# -gt 2 || ! ${1:-}:$mode =~ ^(file:clean|minio:(clean|crash-same|crash-fresh|rotation|rotation-clean|nfs|nfs-writeback|nfs-drained|remount))$ ]]; then
     echo 'Run as an unprivileged user with persistent.sh file or persistent.sh minio [crash-same|crash-fresh|rotation|rotation-clean|remount]' >&2
     exit 2
 fi
 backend=$1
 storage_vm=${GLIDENFS_STORAGE_VM:-0}
 [[ $storage_vm == 0 || ( $storage_vm == 1 && $mode == nfs* ) ]] || exit 2
+if [[ $mode == nfs-writeback ]]; then [[ $storage_vm == 1 ]] || exit 2; fi
 if [[ $mode == remount ]]; then
     storage_vm=1
     candidate=$(realpath -e "${CANDIDATE:?Set CANDIDATE to the development server}")
@@ -226,7 +227,11 @@ check_ext4() {
     local -x LC_ALL=C TZ=UTC0
     timeout 10 debugfs -R stats "$image" >superblock.log
     grep -q '^Filesystem magic number:  *0xEF53' superblock.log
-    grep -q '^Filesystem state:  *clean$' superblock.log
+    if [[ $mode == nfs-writeback && $image == replay.img ]]; then
+        grep -q '^Filesystem state:  *clean with errors$' superblock.log
+    else
+        grep -q '^Filesystem state:  *clean$' superblock.log
+    fi
     if grep -Eq 'needs_recovery|orphan_present' superblock.log; then return 1; fi
     # A guest RTC can round into the next second at unmount. Wait only
     # for that small skew before the first read-only check. A larger

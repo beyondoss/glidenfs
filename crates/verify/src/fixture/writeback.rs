@@ -194,3 +194,151 @@ fn live_overlapping_writeback() -> Result<()> {
     }
     Ok(())
 }
+
+fn cache_trial(
+    dir: &Path,
+    bin: Option<&Path>,
+    glide: &Path,
+    nonce: u64,
+    log: &mut File,
+) -> Result<()> {
+    use super::recovery::instruct;
+    use wire::writeback::CacheStep;
+    fs::create_dir(dir)?;
+    let model = dir.join("model");
+    seed(&model)?;
+    let (mut storage, store) = recovery::start(dir, glide, "nfs-writeback", false)?;
+    writeln!(log, "store={} owner={nonce}", store.display())?;
+    let socket = store.join("first/state/nbd");
+    let mut guest = paired::launch(dir, "vm", bin, None, Some(&socket))?;
+    witness(&mut guest, None, &model, log, None)?;
+    let stderr = fs::read_to_string(dir.join("vm/stderr"))?;
+    let mut offsets = stderr
+        .lines()
+        .filter_map(|s| s.strip_prefix("CACHE_TARGET "));
+    let offset: u64 = offsets.next().ok_or("no NBD extent")?.parse()?;
+    if offsets.next().is_some()
+        || !offset.is_multiple_of(512)
+        || !(512..=(1 << 26) - 4096).contains(&offset)
+    {
+        return Err("invalid NBD extent".into());
+    }
+    let mut stream = paired::link(&guest)?;
+    instruct(
+        &mut storage,
+        format!("arm\nwriteback {offset}\n").as_bytes(),
+    )?;
+    storage.wait_for("ARMED", 0)?;
+    let trace = dir.join("vm/nbd.trace");
+    writeln!(log, "offset={offset} start={}", fs::metadata(&trace)?.len())?;
+    let mut capture = File::create_new(dir.join("client.wire"))?;
+    let mut sync = None;
+    let outcomes = wire::writeback::cache_writeback(&mut stream, &mut capture, nonce, |step| {
+        let mut action = || -> Result<()> {
+            match step {
+                CacheStep::Hold => {
+                    instruct(&mut storage, b"hold\n")?;
+                    storage.wait_for("HELD", 0)?;
+                }
+                CacheStep::Pending => {
+                    let pos = fs::metadata(&guest.log)?.len();
+                    guest.signal("-URG")?;
+                    guest.wait_for("OBSERVED HELD", pos)?;
+                }
+                CacheStep::Resume => {
+                    instruct(&mut storage, b"resume\n")?;
+                    storage.wait_for("RESUMED", 0)?;
+                }
+                CacheStep::Restore => {
+                    let pos = fs::metadata(&guest.log)?.len();
+                    guest.signal("-USR2")?;
+                    sync = Some(guest.wait_for("OBSERVED SYNC", pos));
+                    instruct(&mut storage, b"restore\n")?;
+                    storage.wait_for("RESTORED_MAPPING", 0)?;
+                }
+            }
+            Ok(())
+        };
+        action().map_err(|e| e.to_string())
+    })?;
+    writeln!(log, "outcomes={outcomes:?}")?;
+    fs::copy(&trace, dir.join("nbd.before-cut"))?;
+    instruct(&mut storage, b"crash\n")?;
+    storage.wait_for("DEAD", 0)?;
+    if guest.child.try_wait()?.is_some() {
+        return Err("NFS guest exited before storage cut".into());
+    }
+    drop(guest);
+    drop(stream);
+    instruct(&mut storage, b"recover\n")?;
+    let recovered = recovery::wait_recovery(&mut storage, &store)?;
+    let data = fs::read(store.join("data"))?;
+    let mut pending = [b'M'; 4096];
+    pending[..8].copy_from_slice(&nonce.to_be_bytes());
+    let first = data.get(..4096).ok_or("short image")?;
+    writeln!(
+        log,
+        "recovered={recovered} changed_bytes={} retained={}",
+        first.iter().filter(|b| **b != 0).count(),
+        first == pending
+    )?;
+    sync.ok_or("missing sync sample")??;
+    if !recovered
+        || data.len() != 1 << 20
+        || !data.iter().all(|b| *b == 0)
+        || fs::read(store.join("item"))? != MARKER
+        || outcomes[0] != Commit::Error(5)
+        || outcomes[1]
+            != if bin.is_some() {
+                Commit::Error(5)
+            } else {
+                Commit::NewVerifier
+            }
+        || !fs::read_to_string(&storage.log)?
+            .lines()
+            .any(|line| line == "JOURNAL_IO_ERROR")
+    {
+        return Err("unconfirmed COMMIT error or backing state".into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable NFS and persistent GlideFS VMs"]
+fn live_cache_writeback() -> Result<()> {
+    for key in [
+        "GLIDENFS_STORAGE_VM",
+        "GLIDENFS_TRACE_COMMIT",
+        "GLIDENFS_TRACE_WRITERS",
+        "GLIDENFS_CACHE_WRITEBACK",
+    ] {
+        if std::env::var(key).as_deref() != Ok("1") {
+            return Err(format!("requires {key}").into());
+        }
+    }
+    let bin = fs::canonicalize(std::env::var_os("CANDIDATE").ok_or("missing CANDIDATE")?)?;
+    let glide = fs::canonicalize(std::env::var_os("GLIDEFS").ok_or("missing GLIDEFS")?)?;
+    let base = workspace().join("target/verification");
+    fs::create_dir_all(&base)?;
+    let dir = base.canonicalize()?.join(format!("{:016x}", random()?));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    eprintln!("Private artifacts: {}", dir.display());
+    let mut log = File::create_new(dir.join("manifest"))?;
+    writeln!(
+        log,
+        "candidate={} storage={}",
+        digest(&bin)?,
+        digest(&glide)?
+    )?;
+    let nonce = random()?;
+    let mut failed = false;
+    for (label, server) in [("candidate", Some(bin.as_path())), ("linux", None)] {
+        let result = cache_trial(&dir.join(label), server, &glide, nonce, &mut log);
+        writeln!(log, "{label} {result:?}")?;
+        failed |= result.is_err();
+    }
+    if failed {
+        return Err("cache writeback trial failed".into());
+    }
+    Ok(())
+}

@@ -24,9 +24,15 @@ if [ "$phase" = replay ] || [ "$phase" = journal ]; then
     grep -q '^Filesystem features:.* needs_recovery' /run/header
     grep -E '^Filesystem (UUID|features):' /run/header
 fi
-mount -t ext4 -o rw,errors=remount-ro /dev/vda /cache
+cache_device=/dev/vda
+if [ -f /cache-writeback ]; then
+    . /cache-writeback
+    writeback_create
+    cache_device=/dev/dm-0
+fi
+mount -t ext4 -o rw,errors=remount-ro "$cache_device" /cache
 capacity() {
-    grep -q '^/dev/vda /cache ext4 rw,' /proc/mounts
+    grep -q "^$cache_device /cache ext4 rw," /proc/mounts
     stat -f -c '%b %a' /cache | awk '
         $1>0 && $2>0 {u=1-$2/$1; print "CACHE utilization", u; ok=u<0.8}
         END {exit !ok}' >&2
@@ -125,8 +131,13 @@ for i in $(seq 1 600); do
     usleep 100000
 done
 if [ "$phase" = first ]; then
+    export_body='{"size_gb":0.0625,"transport":"nbd"}'
+    if [ -f /cache-writeback ]; then
+        # Keep the synchronized NFS seed on the active inode until the cut.
+        export_body='{"size_gb":0.0625,"transport":"nbd","flush_mode":"manual"}'
+    fi
     code=$(curl -q --noproxy '*' --max-time 30 -sS -X PUT -H 'Content-Type: application/json' \
-        -d '{"size_gb":0.0625,"transport":"nbd"}' -o /tmp/create.json -w '%{http_code}' \
+        -d "$export_body" -o /tmp/create.json -w '%{http_code}' \
         'http://127.0.0.1:10810/api/exports/fixture?intent=create&holder=1:1&class=instance')
     echo "Holder API HTTP $code" >&2
     case "$code" in 200|201) ;; *) exit 1 ;; esac
@@ -149,7 +160,14 @@ if [ -f /stale-pid ]; then
     echo "CACHE unrelated PID $unrelated alive through recovery"
 fi
 echo READY
-while read -r command; do
+next_command() {
+    if [ -f /cache-writeback ]; then
+        IFS= read -r -n 32 -t 240 command
+    else
+        read -r command
+    fi
+}
+while next_command; do
     healthy
     case "$command" in
         counters)
@@ -158,7 +176,12 @@ while read -r command; do
             read -r counters </sys/class/block/vda/stat
             echo "CACHE_IO uptime=$uptime dev=vda stat=$counters"
             ;;
+        writeback\ *|restore)
+            test -f /cache-writeback
+            writeback_command "$command"
+            ;;
         drain)
+            if [ -f /cache-writeback ]; then test "$wb_stage" = ready; fi
             offset=$(wc -l </tmp/glide.log)
             kill -USR1 "$daemon"
             for i in $(seq 1 600); do
@@ -174,6 +197,7 @@ while read -r command; do
             echo DRAINED
             ;;
         stop)
+            test ! -f /cache-writeback
             kill -TERM "$daemon"
             wait "$daemon"
             wait "$logger"

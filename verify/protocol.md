@@ -11,9 +11,10 @@ are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [773abf7 recording](results.md#partial-commit-recording-at-773abf7)
 verified 32 of 39 server behaviors and reproduced an identical worklist
-offline. Next, finish the cache writeback trial
-from branch `handoff/commit-cache-writeback`, then close the seven open
-behaviors listed there. Three are SEQUENCE slot rules shared with the
+offline. The [cache writeback trial](results.md#cache-writeback-trial-at-7255253969526888)
+is merged and its reader is revalidated, but the recorder integration has no
+end-to-end run: do that in the next combined recording. Then close the seven
+open behaviors listed there. Three are SEQUENCE slot rules shared with the
 sessions audit. The [error columns and session grants](methodology.md#dead-sessions)
 are separate for each peer.
 

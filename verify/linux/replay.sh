@@ -22,4 +22,7 @@ timeout 45 qemu-system-x86_64 -nodefaults -no-user-config -display none -monitor
     -drive file=replay.img,format=raw,if=virtio >recovery-console.log 2>&1
 tr -d '\r' <recovery-console.log >journal.log
 grep -qx GLIDENFS_UNMOUNTED journal.log
-if grep -Ei '(EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O error|kernel panic' journal.log >&2; then exit 1; fi
+if grep -Ei '(EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O error|kernel panic' journal.log >&2; then
+    if [[ ${1:-} == nfs-writeback ]]; then exit 44; fi
+    exit 1
+fi

@@ -6,6 +6,33 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Cache writeback trial at 7255253969526888
+
+Focused run `7255253969526888` used release server
+`9ac0b938a36773d612899cb5f03dc82d08ee3419b7f8bda0f14510e4f05e99d6` and
+passed. The independent reader reproduced it, including 11 wire controls
+across both peers. This is a focused trial. It is not part of a combined
+recording and it adds no verified server behavior: the seven open behaviors
+and the 1,227-row inventory (40 paired, 1,187 unpaired) are unchanged.
+
+| Peer | COMMIT | Replay | Fresh COMMIT, new serial |
+| --- | --- | --- | --- |
+| GlideNFS | IO | IO | IO |
+| Linux | IO | IO | success, changed verifier |
+
+Both original 1 MiB seeds survived and the pending 4096-byte overwrite was
+absent. ext4 recorded "clean with errors"; a clean fsck alone does not
+establish clean recovery. Diagnostics 595cb5b8bee73ec6 and b1ab9541b8197c16
+are not passing runs.
+
+Revalidation of the reader on the merged tree: the Python suite of 226 tests
+passed, the 14 focused cache reader tests passed and the readback of the
+private evidence succeeded with JSON on standard output and an empty
+standard error. A wrong server or kernel identity, a changed capture, a
+manifest naming another build and missing files were each rejected.
+The recorder integration (`GLIDENFS_FIXTURE_ROOT`, `audit.py --record`) has
+not had an end-to-end run.
+
 ## Partial COMMIT recording at 773abf7
 
 Run `evidence-fogzvcgs` repeated the combined profile with the

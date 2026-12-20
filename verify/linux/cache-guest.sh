@@ -3,7 +3,8 @@
 set +x
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/dev/shm
-[[ $# == 6 && $6 =~ ^[01]$ && ${GLIDENFS_TEST_TOKEN:-} =~ ^[a-f0-9]{48}$ ]] || exit 2
+[[ ( $# == 6 || ( $# == 7 && $7 == writeback && $5 == first && $6 == 0 ) ) &&
+    $6 =~ ^[01]$ && ${GLIDENFS_TEST_TOKEN:-} =~ ^[a-f0-9]{48}$ ]] || exit 2
 token=$GLIDENFS_TEST_TOKEN
 unset GLIDENFS_TEST_TOKEN GLIDENFS_RESTART_NET
 glide=$(realpath -e "$1")
@@ -45,7 +46,15 @@ if [[ $phase == replay && $6 == 1 ]]; then touch "$root/stale-pid"; fi
 echo "$phase" >"$root/phase"
 printf '%s\n' "$token" >"$root/token"
 unset token
-build_image virtio_blk ext4
+modules=(virtio_blk ext4)
+if [[ $# == 7 ]]; then
+    modules+=(dm_mod)
+    for name in dmsetup filefrag dd; do add_tool "$(command -v "$name")" "cache-$name"; done
+    install -m644 "$src/cache-writeback" "$root/cache-writeback"
+    install -m644 "$src/sync.awk" "$root/cache-sync"
+    sha256sum "$root/cache-writeback" "$root/cache-sync" >&2
+fi
+build_image "${modules[@]}"
 forward="hostfwd=tcp:127.0.0.1:$port-10.0.2.15:10809"
 forward+=",guestfwd=tcp:10.0.2.100:9000-cmd:/usr/bin/nc -N -n 127.0.0.1 $adapter_port"
 exec 3<&0
@@ -60,7 +69,29 @@ status=0
 wait "$pid" || status=$?
 pid=
 [[ -s $tmp/diagnostics ]]
-if grep -Eiq '(EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O error|kernel panic|Cache guest failed' "$tmp/diagnostics"; then
+diagnostics=$tmp/diagnostics
+if [[ $# == 7 ]]; then
+    [[ $status == 137 ]]
+    serial=$phase/serial.log
+    [[ $(grep -cx WRITEBACK_ARMED "$serial") == 1 && $(grep -cx WRITEBACK_RESTORED "$serial") == 1 ]]
+    [[ $(grep -c 'cache error mapped to EIO' "$phase/glide.log") == 1 ]]
+    grep 'cache error mapped to EIO' "$phase/glide.log" | grep -Fq 'Input/output error (os error 5)'
+    # The kernel reports every affected 4 KiB buffer. Accept exactly those
+    # diagnostics for this mapping, retaining the original log on stderr.
+    sector=$(awk '$2==8 && $3=="error" {print $1}' "$serial")
+    [[ $sector =~ ^[1-9][0-9]{0,6}$ ]] && ((sector + 8 < 1048576)) || exit 1
+    diagnostics=$tmp/checked
+    tr -d '\r' <"$tmp/diagnostics" | awk -v sector="$sector" '
+        BEGIN {first=int(sector/8); last=int((sector+7)/8)}
+        /^(\[ *[0-9]+\.[0-9]+\] )?Buffer I\/O error on device dm-0, logical block [0-9]+$/ {
+            if ($NF < first || $NF > last || seen[$NF]++) bad=1
+            next
+        }
+        {print}
+        END {if (bad || !seen[first] || !seen[last]) exit 1}
+    ' >"$diagnostics"
+fi
+if grep -Eiq '(EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O error|kernel panic|Cache guest failed' "$diagnostics"; then
     exit 1
 fi
 if [[ $phase == journal ]]; then

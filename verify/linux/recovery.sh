@@ -40,6 +40,11 @@ echo READY
 arm_timeout=90
 if [[ ${GLIDENFS_RECLAIM:-0} == 1 ]]; then arm_timeout=150; fi
 read -rt "$arm_timeout" command && [[ $command == arm ]] || exit 1
+if [[ $mode == nfs-writeback ]]; then
+    read -rt 15 command && [[ $command =~ ^writeback\ [1-9][0-9]{0,7}$ ]] || exit 1
+    echo "$command" >&"$input"
+    expect_guest WRITEBACK_ARMED
+fi
 if [[ $mode == nfs-drained ]]; then
     # Drain the mounted, synchronized seed once before testing the ACK.
     drain_seed
@@ -53,6 +58,12 @@ if [[ $command == hold && $storage_vm == 1 ]]; then
     hold_storage
     read -rt 8 command && [[ $command == resume ]] || exit 1
     resume_storage
+    read -rt 30 command || exit 1
+fi
+if [[ $mode == nfs-writeback && $command == restore ]]; then
+    echo restore >&"$input"
+    expect_guest WRITEBACK_RESTORED
+    echo RESTORED_MAPPING
     read -rt 30 command || exit 1
 fi
 # Only sample the cache on failure. Keep successful replies adjacent to the cut.
@@ -125,7 +136,16 @@ if [[ $magic != 53ef ]]; then
     exit 43
 fi
 sha256sum -c hashes
-bash "$source_dir/replay.sh"
+if [[ $mode == nfs-writeback ]]; then
+    # An aborted journal is evidence here. Never treat it as clean recovery.
+    code=0
+    bash "$source_dir/replay.sh" nfs-writeback || code=$?
+    [[ $code == 44 ]] || exit 1
+    python3 -B "$source_dir/../duvet/cache_recovery.py" journal.log
+    echo "JOURNAL_IO_ERROR"
+else
+    bash "$source_dir/replay.sh"
+fi
 sha256sum -c hashes
 check_ext4 replay.img
 timeout 10 debugfs -R 'ls -p /d000' replay.img >entries

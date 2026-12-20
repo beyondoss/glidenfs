@@ -219,6 +219,39 @@ runs. They cannot distinguish data in local cache from data already
 published. Use the [separate object inventory test](#losing-both-vms-with-the-cache-disk-intact)
 for that distinction.
 
+### Cache disk write loss under COMMIT
+
+The `live_cache_writeback` trial runs one NFS guest against the storage VM
+of the [dedicated cache disk](#dedicated-cache-disk-for-acknowledgement-cuts).
+It records the cache guest's `CACHE_IO` samples, the NBD request trace up to
+the cut and the recovered ext4 image for each peer.
+
+1. Seed a 1 MiB volume and a marker item. Sync and hash both. The NBD extent
+   of the first 4096 bytes comes from `filefrag` in the NFS guest.
+2. Arm a hold on that extent. Write 4096 bytes unstable over NFS, read them
+   back and COMMIT. Hold writeback to the cache VM and signal the NFS guest
+   to leave a sync pending.
+3. Release the hold and restore the mapping. Record the COMMIT and replay
+   outcomes and a fresh COMMIT on a new serial.
+4. Kill the storage VM, recover and read the volume. Require both seeds
+   unchanged, the pending overwrite absent and the `JOURNAL_IO_ERROR` marker.
+
+Run `verify/duvet/commit_cache_writeback.py <record> <trial> <target> <kernel>`
+for the independent readback. It decodes both captured streams, checks the
+cache guest, NBD trace and ext4 recovery, and prints one JSON document on
+standard output. Diagnostics go to standard error only. It rejects a
+different server, kernel or storage build, a changed or truncated capture and
+any missing file. Its eleven wire controls (five GlideNFS, six Linux) each
+need a named rejection.
+
+Observed on run 7255253969526888: both peers returned IO on COMMIT and on
+replay. A fresh COMMIT returned IO on GlideNFS and success with a changed
+verifier on Linux. Both 1 MiB seeds survived and the pending 4096-byte
+overwrite was absent. ext4 recorded "clean with errors". A clean fsck alone
+does not establish clean recovery: read the journal state too. Diagnostics
+595cb5b8bee73ec6 (a second cache sync) and b1ab9541b8197c16 (a journal
+warning) do not count as passing. The trial adds observations only.
+
 ## Signed server comparison on persistent storage
 
 Use the [private Kerberos realm](../kerberos.md) and the

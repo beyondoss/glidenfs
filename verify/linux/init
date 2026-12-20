@@ -355,7 +355,9 @@ while read -r command; do
         echo 0 >/tracing/tracing_on
         echo "EXT4_SELECTED dev ${device%:*},${device#*:} data $inode item $item_inode" >&2
         commit_progress sync
-        awk -v key="$sync_key" -f /trace-commit /tracing/per_cpu/cpu*/stats /tracing/trace ||
+        failed_sync=0
+        if [ -x /bin/extent-filefrag ]; then failed_sync=1; fi
+        awk -v key="$sync_key" -v expect_eio="$failed_sync" -f /trace-commit /tracing/per_cpu/cpu*/stats /tracing/trace ||
             { echo "OBSERVED INVALID"; continue; }
         echo "OBSERVED SYNC"
     elif [ "$command" = trace-budget-final ] && [ -f /trace-budget ]; then
@@ -551,6 +553,16 @@ while read -r command; do
         echo "OBSERVED $result"
     elif [ "$command" = observe ]; then
         sync
+        if [ -x /bin/extent-filefrag ]; then
+            extent-filefrag -b512 -v data >/run/nfs-extents
+            cat /run/nfs-extents >&2
+            target=$(awk '$1=="0:" && $2=="0.." && $4 ~ /^[0-9]+[.][.]$/ &&
+                $6+0>=8 && $3+1==$6+0 && $5+1==$4+$6 && !/unwritten|delalloc|unknown_loc/ {
+                    print $4*512
+                }' /run/nfs-extents)
+            test "$target" -gt 0
+            echo "CACHE_TARGET $target" >&2
+        fi
         extra=
         count=$(find . -mindepth 1 -maxdepth 1 -print0 | tr -cd '\000' | wc -c)
         if [ "$count" -eq 3 ]; then

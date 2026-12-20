@@ -254,3 +254,45 @@ pub(crate) fn overlap(
         writer.delayed_commit(&other.handle)?,
     ])
 }
+
+pub(crate) enum CacheStep {
+    Hold,
+    Pending,
+    Resume,
+    Restore,
+}
+
+pub(crate) fn cache_writeback(
+    stream: &mut TcpStream,
+    capture: &mut std::fs::File,
+    nonce: u64,
+    mut step: impl FnMut(CacheStep) -> Result<()>,
+) -> Result<[Commit; 2]> {
+    let (mut t, file) = open_named(stream, capture, nonce, "data")?;
+    let mut bytes = [b'M'; BLOCK];
+    bytes[..8].copy_from_slice(&nonce.to_be_bytes());
+    ensure(
+        t.write_payload(&file, 0, 1, &bytes)? == 0,
+        "WRITE must be unstable",
+    )?;
+    t.update(0, &bytes)?;
+    t.read(&file, 0, BLOCK, None)?;
+    let mut req = t.commit_request(&file.handle, 0, 0)?;
+    let xid = t.number(&mut req, false)?;
+    let Channel::Live { stream, capture } = &mut t.channel else {
+        return Err("cache writeback requires live stream".into());
+    };
+    step(CacheStep::Hold)?;
+    transport::write_frame(*capture, &req.args.0, 0)?;
+    transport::send_call(stream, &req.args.0)?;
+    step(CacheStep::Pending)?;
+    recovery::require_pending(stream).map_err(|e| e.to_string())?;
+    step(CacheStep::Resume)?;
+    let reply = transport::record(*stream)?;
+    transport::write_frame(*capture, &reply, 0)?;
+    let mut xdr = Xdr(&reply);
+    xdr.expect("cache COMMIT XID", xid)?;
+    let first = t.finish_delayed(&file.handle, req, xdr.0)?;
+    step(CacheStep::Restore)?;
+    Ok([first, t.delayed_commit(&file.handle)?])
+}
