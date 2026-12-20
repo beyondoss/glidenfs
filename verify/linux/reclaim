@@ -1,0 +1,94 @@
+#!/bin/busybox sh
+# Sourced by the paired NFS guest before either filesystem is mounted.
+test "$$" -eq 1
+if grep -qw 'glidenfs.resume=1' /proc/cmdline; then resume=1; fi
+reclaim_uuid() {
+    dumpe2fs -h "$1" >/run/header
+    if [ "$resume" = 1 ]; then
+        grep -q '^Filesystem features:.* needs_recovery' /run/header
+    fi
+    awk '/^Filesystem UUID:/ {print $3}' /run/header
+}
+boot=$(cat /proc/sys/kernel/random/boot_id)
+state_uuid=$(reclaim_uuid /dev/vda)
+volume_uuid=$(reclaim_uuid /dev/vdb)
+test "$state_uuid" != "$volume_uuid"
+key=/export/.glidenfs-key
+records=/export/.glidenfs-clients
+file=/export/v000/d000/data
+
+reclaim_state() {
+    # Hash only durable state. SQLite's shared memory is a transient index.
+    if [ -x /bin/glidenfs ]; then
+        test "$(stat -c '%a:%u:%h:%s' "$key")" = 600:1000:1:32
+        test "$(stat -c '%a:%u:%h:%s' "$records")" = 600:1000:1:73
+        test "$(head -c 8 "$records")" = GNFSCL02
+        test "$(od -An -tu1 -j 40 -N 1 "$records" | tr -d ' ')" = 1
+        sha256sum "$key" "$records" >/run/digests
+    else
+        db=/var/lib/nfs/nfsdcld/main.sqlite
+        test -s "$db"
+        sha256sum "$db" >/run/digests
+        for part in "$db-wal" "$db-journal"; do
+            if [ -f "$part" ]; then sha256sum "$part" >>/run/digests; fi
+        done
+    fi
+    identity=$(sha256sum /run/digests)
+    echo "RECLAIM_STATE $boot $state_uuid $volume_uuid ${identity%% *}"
+}
+
+reclaim_image() {
+    test -f "$file" && test ! -L "$file" || exit 1
+    test "$(stat -c '%a:%u:%g:%h' "$file")" = 644:1000:1000:1
+    attrs=$(stat -c '%i %s %Y' "$file")
+    data=$(sha256sum "$file")
+    echo "OBSERVED $1 $attrs ${data%% *}"
+}
+
+reclaim_prepare() {
+    # Neither service nor PID 1 should pin vdb via its working directory.
+    cd /
+    grep -q '^/dev/vdb /export/v000 ext4 rw,' /proc/mounts
+    if [ "$resume" = 1 ]; then
+        reclaim_state
+        read -r command
+        test "$command" = resume
+        reclaim_image RECOVERED
+    elif [ -x /bin/glidenfs ]; then
+        head -c 32 /dev/urandom >"$key"
+        chmod 600 "$key"
+        chown 1000:1000 /export "$key"
+    fi
+}
+
+reclaim_run() {
+    read -r command
+    test "$command" = observe
+    if [ "$resume" = 0 ]; then
+        sync
+        reclaim_state
+        reclaim_image BASELINE
+        # The next WRITE is outstanding when the VM goes away. Never sync it.
+        read -r command
+        exit 1
+    fi
+    reclaim_image CHECKED
+    read -r command
+    test "$command" = observe
+    reclaim_image RESTORED
+    read -r command
+    test "$command" = finish
+    if [ -x /bin/glidenfs ]; then
+        kill -TERM "${server:?}"
+        wait "$server"
+    else
+        echo 0 >/proc/fs/nfsd/threads
+        grep -qx 0 /proc/fs/nfsd/threads
+        exportfs -ua
+        exportfs -f
+    fi
+    umount /export/v000
+    if grep -q ' /export/v000 ' /proc/mounts; then exit 1; fi
+    echo 'OBSERVED STOPPED'
+    read -r command
+}

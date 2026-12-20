@@ -6,6 +6,31 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## First COMMIT after persistent reclaim
+
+**Focused check only.** Use the [paired reboot commands](linux/persistent.md#commit-after-reclaim)
+with the ff78125 release server and GlideFS executable. The first Linux
+attempt in `recl.0Nm1sMoH` stopped at the reclaimed OPEN. Linux granted a
+write delegation and requested immediate recall. The driver had assumed
+OPEN_DELEGATE_NONE. The [updated client](restart.py) returned the
+delegation before RECLAIM_COMPLETE. The independent reader also checks
+the returned stateid. See [§18.16.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16.3).
+
+In `recl.hrTfJ3YW`, Linux and GlideNFS each lost the entire 4096-byte
+UNSTABLE overwrite. The first COMMIT after reclaim returned success,
+a changed verifier and the saved handle. Both the independent disk image
+and READ showed the stable baseline. After FILE_SYNC4 resend and COMMIT,
+READ and the unmounted image showed all 4096 replacement bytes. Both
+recoveries preserved inode, size, ownership, mode, untouched bytes and
+the other file. The Linux client fixture and this wire driver are separate.
+
+The reader rejected 21 wire changes for Linux and 20 for GlideNFS.
+A second read produced identical JSON. Twelve truncated records and
+a wrong kernel digest were rejected. All 167 Python checks passed.
+This supplements the existing simulated loss test. A fresh combined
+recording is needed. Two changed verifier samples cannot establish
+uniqueness across server starts.
+
 ## Partial COMMIT recording at ff78125
 
 **24 of 39 verified, 38 observed.** All fourteen storage trials passed.

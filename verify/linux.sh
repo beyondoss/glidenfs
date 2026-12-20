@@ -9,6 +9,7 @@ if [[ $# -lt 1 || $# -gt 4 || ! $port =~ ^[1-9][0-9]{3,4}$ ]] || ((port < 1024 |
 fi
 fault=${GLIDENFS_FAULT:-0}
 restart=${GLIDENFS_RESTART:-0}
+reclaim=${GLIDENFS_RECLAIM:-0}
 crash=${GLIDENFS_CRASH_VM:-0}
 storage_cut=${GLIDENFS_CRASH_STORAGE:-0}
 budget=${GLIDENFS_TRACE_BUDGET:-0}
@@ -39,6 +40,15 @@ elif [[ -v GLIDENFS_FAULT_NEIGHBOR_PORT ]]; then
 fi
 # shellcheck source=verify/linux/image.sh
 source "$(dirname "$0")/linux/image.sh"
+if [[ $reclaim != 0 ]]; then
+    [[ $reclaim == 1 && $# == 4 && -z $3 && -z $link_dir && -z ${SUITE_DIR:-} &&
+       $restart == 0 && $crash == 0 && $storage_cut == 0 && $fault == 0 &&
+       ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 0 && ${GLIDENFS_SQLITE:-0} == 0 &&
+       ${GLIDENFS_TRACE_COMMIT:-0} == 0 ]] || exit 2
+    add_tool "$(command -v dumpe2fs)" dumpe2fs
+    install -m644 "$(dirname "$0")/linux/reclaim" "$root/reclaim"
+    sha256sum "$root/reclaim" >&2
+fi
 if [[ $storage_cut != 0 ]]; then
     [[ $storage_cut == 1 && $crash == 1 && $# == 4 ]] || exit 2
     touch "$root/storage-cut"
@@ -198,7 +208,7 @@ boot_vm
 cut=0
 before=
 trap 'echo observe >&"$input"' USR1
-if [[ $crash == 1 ]]; then
+if [[ $crash == 1 || $reclaim == 1 ]]; then
     # Bash can resume a blocked serial read after a trap. Kill the VM here
     # so that its output pipe closes even if the guest never speaks again.
     trap '[[ -n $before && $cut == 0 ]] || exit 1; cut=1; kill -KILL "$pid"' USR2
@@ -232,7 +242,7 @@ while :; do
         [[ $status == 137 ]]
         echo 'Server QEMU exited 137 after SIGKILL' >&2
         cut=2
-        if [[ $storage_cut == 1 ]]; then
+        if [[ $storage_cut == 1 || $reclaim == 1 ]]; then
             echo 'OBSERVED NFS_DEAD'
             read -rt 230 command
             [[ $command == resume && -S $4 ]]
@@ -241,11 +251,27 @@ while :; do
     fi
     if IFS= read -r -u "$output" line; then
         line=${line%$'\r'}
-        if [[ $restart == 1 && $line =~ (EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O\ error ]]; then
+        if [[ ( $restart == 1 || $reclaim == 1 ) && $line =~ (EXT4-fs|JBD2).*(warn|error|abort|corrupt|failed)|I/O\ error ]]; then
             echo "$line" >&2
             exit 1
         fi
         case "$line" in
+            RECLAIM_STATE\ *)
+                [[ $reclaim == 1 && $line =~ ^RECLAIM_STATE\ ([0-9a-f-]{36})\ ([0-9a-f-]{36}\ [0-9a-f-]{36}\ [0-9a-f]{64})$ ]] || exit 1
+                echo "$line" >&2
+                if [[ $cut == 0 && -z $before ]]; then
+                    original_boot=${BASH_REMATCH[1]}
+                    before=${BASH_REMATCH[2]}
+                else
+                    [[ $cut == 2 && $original_boot != "${BASH_REMATCH[1]}" && $before == "${BASH_REMATCH[2]}" ]] || exit 1
+                    echo resume >&"$input"
+                fi ;;
+            'OBSERVED RESTORED '*)
+                if [[ $reclaim == 1 ]]; then
+                    [[ $cut == 2 ]] || exit 1
+                    trap 'echo finish >&"$input"' USR2
+                fi
+                echo "$line" ;;
             STATE\ *)
                 [[ $crash == 1 && $line =~ ^STATE\ ([0-9a-f-]{36})\ ([0-9a-f-]{36}\ [0-9]+\ [0-9a-f]{64})$ ]] || exit 1
                 if [[ $cut == 0 && -z $before ]]; then

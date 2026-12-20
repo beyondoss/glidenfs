@@ -17,10 +17,15 @@ ip addr add 10.0.2.15/24 dev eth0
 ip link set eth0 up
 if [ -x /restart-init ]; then exec /restart-init; fi
 mkdir -p /export /run/rpc_pipefs /var/lib/nfs/nfsdcld /proc/fs/nfsd
-if [ -f /load.keytab ]; then
+resume=0
+if [ -f /reclaim ]; then
+    # shellcheck source=verify/linux/reclaim
+    . /reclaim
+fi
+if [ -f /load.keytab ] || [ -f /reclaim ]; then
     mkdir /private
     mount -t ext4 /dev/vda /private
-    mkdir /private/export /private/state
+    if [ "$resume" = 0 ]; then mkdir /private/export /private/state; fi
     mount -o bind /private/export /export
     mount -o bind /private/state /var/lib/nfs/nfsdcld
     test "$(stat -c %d /export)" = "$(stat -c %d /var/lib/nfs/nfsdcld)"
@@ -28,7 +33,7 @@ if [ -f /load.keytab ]; then
 else
     mount -t ext4 /dev/vda /export
 fi
-mkdir /export/v000
+if [ "$resume" = 0 ]; then mkdir /export/v000; fi
 disk=/dev/vdb
 if [ -f /fault ]; then
     . /fault
@@ -45,7 +50,7 @@ else
 fi
 # The disposable mkfs may add an empty, root-only recovery directory.
 # Both servers expose a tree fully traversable by the fixture identity.
-if [ -e /export/v000/lost+found ] || [ -L /export/v000/lost+found ]; then
+if [ "$resume" = 0 ] && { [ -e /export/v000/lost+found ] || [ -L /export/v000/lost+found ]; }; then
     rmdir /export/v000/lost+found
 fi
 tree_snapshot() {
@@ -83,7 +88,7 @@ owner_snapshot() {
         stat -c '%a %u:%g %i %h' owner group other public
     )
 }
-mkdir /export/v000/d000
+if [ "$resume" = 0 ]; then mkdir /export/v000/d000; fi
 if [ -s /suite-dir ]; then
     suite=/export/v000/$(cat /suite-dir)
     mkdir -m 700 "$suite" "$suite/tmp"
@@ -146,10 +151,13 @@ if [ -s /suite-dir ]; then
     fi
 fi
 cd /export/v000/d000
-printf '%031d' 0 | tr 0 x >item
-dd if=/dev/zero of=data bs=1M count=1 2>/dev/null
-chown 1000:1000 . .. item data
-chmod 700 . ..
+if [ "$resume" = 0 ]; then
+    printf '%031d' 0 | tr 0 x >item
+    dd if=/dev/zero of=data bs=1M count=1 2>/dev/null
+    chown 1000:1000 . .. item data
+    chmod 700 . ..
+fi
+if [ -f /reclaim ]; then reclaim_prepare; fi
 if [ -f /fault-neighbor ]; then
     . /fault-neighbor
     neighbor_seed
@@ -221,6 +229,8 @@ if [ -x /bin/glidenfs ]; then
                 neighbor_recovery
                 set -- --recovery "$@"
             fi
+        elif [ -f /reclaim ]; then
+            set -- --recovery "$@"
         elif [ "$security" = krb5i ]; then
             chmod 755 /etc
             head -c 32 /dev/urandom >/export/.glidenfs-key
@@ -245,7 +255,7 @@ if [ -x /bin/glidenfs ]; then
             "$@" </dev/null &
             server=$!
         fi
-        if [ -z "${return_trial:-}" ]; then
+        if [ -z "${return_trial:-}" ] && [ ! -f /reclaim ]; then
             (while kill -0 "$server" 2>/dev/null; do sleep 1; done; poweroff -f) &
         fi
     fi
@@ -280,7 +290,7 @@ while grep -q '^0\.' /proc/uptime; do usleep 50000; done
 # Reboot comparisons exercise up to 1,000 clients. Use the same lease
 # and initial grace as GlideNFS on both sides of the Linux restart.
 lease=12
-if [ -f /suite-reboot ] || [ "$security" = krb5i ]; then lease=90; fi
+if [ -f /suite-reboot ] || [ "$security" = krb5i ] || [ -f /reclaim ]; then lease=90; fi
 start_nfsd() {
     echo '-3 +4 -4.0 +4.1 -4.2' >/proc/fs/nfsd/versions
     echo "$lease" >/proc/fs/nfsd/nfsv4gracetime
@@ -295,16 +305,21 @@ rpc.mountd -F -N 2 -N 3 &
 mountd=$!
 wait_for_fd "$cld" /nfsd/cld
 wait_for_fd "$mountd" /rpc/nfsd.fh/channel
-for _ in $(seq 1 "$((lease+18))"); do
-    grep -qx Y /proc/fs/nfsd/v4_end_grace && break
-    sleep 1
-done
-grep -qx Y /proc/fs/nfsd/v4_end_grace
+if [ "$resume" = 1 ]; then
+    grep -qx N /proc/fs/nfsd/v4_end_grace
+else
+    for _ in $(seq 1 "$((lease+18))"); do
+        grep -qx Y /proc/fs/nfsd/v4_end_grace && break
+        sleep 1
+    done
+    grep -qx Y /proc/fs/nfsd/v4_end_grace
+fi
 grep -qx 4 /proc/fs/nfsd/threads
 cat /proc/fs/nfsd/versions
 dmesg | grep NFSD || true
 echo READY
 fi
+if [ -f /reclaim ]; then reclaim_run; exit 1; fi
 if [ -f /suite-reboot ]; then . /suite-reboot; fi
 # Read only guest kernel counters, even when storage is held or dead.
 commit_progress() {

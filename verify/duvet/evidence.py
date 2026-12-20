@@ -651,6 +651,14 @@ def collect(root, out, run, src, data):
                                     "verify/duvet/commit_range.py", run, trial))
         require(result["glidefs"] == before == digest(glide), "changed GlideFS executable")
         data["range_trial"] = trial.name
+        # Reboot both services after an acknowledged UNSTABLE write.
+        # Keep private disk images in the checkout just like range recovery.
+        execute("reclaim.log", sys.executable, "-B", root / "verify/reclaim.py", server, glide,
+                run / "reclaim", cwd=root)
+        reclaim = json.loads(execute("reclaim.json", "python3", "-I", "-B",
+                                     "verify/duvet/commit_reclaim.py", run, run / "reclaim",
+                                     root / "target", data["linux"]["image"]))
+        require(reclaim["glidefs"] == before == digest(glide), "changed reclaim executable")
     for path in engine_files(target, binaries["glidenfs::properties"]):
         require(digest(path) == digest(engine / path.name), "changed Hegel engine")
     for path in binaries.values():
@@ -851,7 +859,7 @@ def recheck(root, run, name, *args):
     reader = root / f"verify/duvet/commit_{name}.py"
     check = subprocess.run([root / "target/pynfs-env/bin/python3", "-I", "-B",
                             reader, run, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    record = run / {"range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
+    record = run / {"reclaim": "reclaim.json", "range": "ranges.json", "restart": "restart.json", "wire": "commit.json",
                     **{k: f"{k}.json" for k in BOUNDARY_CONTROLS},
                     "writeback": "writeback.json", "resend": "resend.json"}[name]
     require(check.returncode == 0 and check.stdout == record.read_bytes(),
@@ -1056,6 +1064,43 @@ def restart_summary(root, run, data):
             and result["captures"] == {name: files[name] for name in
                                        ("restart.wire", "restart-observations.json", "restart.log")},
             "incomplete restart evidence")
+
+
+RECLAIM_CONTROLS = [
+    "RPC roster", "RPC identity", "reclaim identity", "restart identities", "SEQUENCE identity",
+    "OPEN reclaim", "RECLAIM_COMPLETE", "WRITE stability", "WRITE verifier", "filehandle",
+    "COMMIT range", "COMMIT GETFH", "slot grant", "READ request", "recovered READ",
+    "WRITE payload or state", "resend verifier", "COMMIT verifier", "resend READ", "unchanged verifier",
+]
+RECLAIM_FILES = {"manifest", "before.wire", "after.wire", "storage.log", "storage.stderr",
+                 "server.log", "server.stderr"}
+
+
+def reclaim_summary(root, run, data, glide):
+    if "range_trial" not in data:
+        require(not any((run / name).exists() for name in ("reclaim", "reclaim.log", "reclaim.json")),
+                "unattached reclaim evidence")
+        return None
+    kernel = data["linux"]["image"]
+    result = recheck(root, run, "reclaim", run / "reclaim", root / "target", kernel)
+    files = data["files"]
+    trials = result["trials"]
+    require(result["server"] == files["server"] and result["kernel"] == kernel
+            and result["glidefs"] == glide and trials.keys() == {"linux", "candidate"}
+            and {"reclaim.log", "reclaim.json", "reclaim/verdict"} <= files.keys(),
+            "incomplete reclaim record")
+    for peer, row in trials.items():
+        expected = RECLAIM_CONTROLS.copy()
+        if peer == "linux" and row["returned"] is True:
+            expected.insert(1, "DELEGRETURN")
+        else:
+            require(row["returned"] is False, "unexpected reclaim delegation")
+        count = row["lost_bytes"]
+        require(type(count) is int and 0 <= count <= 4096 and row["intact"] is (count == 0)
+                and row["controls"] == expected and row["captures"].keys() == RECLAIM_FILES
+                and all(files.get(f"reclaim/{peer}/{k}") == v for k, v in row["captures"].items()),
+                "incomplete reclaim evidence")
+    return trials
 
 
 def timely_retry(row):
@@ -1515,6 +1560,16 @@ def build_summary(root, out, report):
             and recheck(root, directory, "wire") == data["commit"],
             "changed COMMIT evidence")
     observations = commit_pilot.observations(data, trials)
+    glide = json.loads((directory / "ranges.json").read_bytes())["glidefs"] if trials else None
+    reclaim = reclaim_summary(root, directory, data, glide)
+    if reclaim:
+        lost = ", ".join(f"{name} {row['lost_bytes']}" for name, row in sorted(reclaim.items()))
+        observation = (f" [GlideFS reboot]({run}/reclaim.json) · first COMMIT after OPEN reclaim "
+                       f"returned a changed verifier before resend. Bytes lost out of 4096 · {lost}. "
+                       "Both peers returned the replacement bytes after FILE_SYNC4 resend.")
+        observations["restart"] += observation
+        if all(row["lost_bytes"] == 4096 for row in reclaim.values()):
+            observations["clean_loss"] += observation
     observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
     observations["resend"] = resend_summary(root, directory, data)
     observations["sequence_exception"] = tagged_sequence_observation(run, passed)

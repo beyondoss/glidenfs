@@ -53,14 +53,14 @@ def rpc(sock, *ops, status=0, capture=None):
 
 
 class Session:
-    def __init__(self, sock, verifier, owner=b"client", *, capture=None):
+    def __init__(self, sock, verifier, owner=b"client", *, capture=None, linux=False):
         self.sock = sock
         self.capture = capture
         result = rpc(sock, words(42) + verifier + opaque(owner) + words(0, 0, 0), capture=capture)
         result.expect(42, 0)
         self.client = result.take(8)
         first = result.word()
-        result.expect(0x10000, 0)  # non-pNFS, SP4_NONE
+        result.expect(0x20001 if linux else 0x10000, 0)  # fixture roles, SP4_NONE
         self.minor = result.take(8)
         self.major, self.scope = result.opaque(), result.opaque()
         require(self.major and self.scope, "empty server owner or scope")
@@ -77,12 +77,12 @@ class Session:
         result.end()
         self.seq = 0
 
-    def sequence(self):
+    def sequence(self, cache=True):
         self.seq += 1
-        return words(53) + self.id + words(self.seq, 0, 1, 1)
+        return words(53) + self.id + words(self.seq, 0, 1, cache)
 
-    def request(self, *ops, status=0):
-        result = rpc(self.sock, self.sequence(), *ops, status=status, capture=self.capture)
+    def request(self, *ops, status=0, cache=True):
+        result = rpc(self.sock, self.sequence(cache), *ops, status=status, capture=self.capture)
         result.expect(53, 0)
         require(result.take(16) == self.id, "unexpected session")
         result.expect(self.seq, 0, 1, 1)
@@ -144,14 +144,27 @@ class Session:
         result.expect(22, 0, int.from_bytes(operation[:4], "big"), status)
         result.end()
 
-    def open_file(self, handle, reclaim, deny=0):
+    def open_file(self, handle, reclaim, deny=0, *, return_recalled=False):
         result = self.request(put(handle), self.opening(reclaim, deny))
         result.expect(22, 0, 18, 0)
         state = result.take(16)
         result.take(20)
         require(not result.word() & 2, "unexpected OPEN_CONFIRM")
         result.take(result.word() * 4)
-        result.expect(0)  # OPEN_DELEGATE_NONE
+        delegation = result.word()
+        if reclaim and return_recalled and delegation == 2:
+            # RFC 8881 §18.16.3. Linux may grant a write delegation with
+            # immediate recall. No data has been written under this grant.
+            recalled = result.take(16)
+            result.expect(1, 1)  # recall, NFS_LIMIT_SIZE
+            result.take(8)  # limit
+            result.take(12)  # permissions
+            result.opaque()
+            result.end()
+            result = self.request(put(handle), words(8) + recalled)
+            result.expect(22, 0, 8, 0)
+        else:
+            require(delegation == 0, "unexpected OPEN delegation")
         result.end()
         return state
 

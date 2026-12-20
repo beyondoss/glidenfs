@@ -10,21 +10,13 @@ rows, 1,189 without both links and 31 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [ff78125 recording](results.md#partial-commit-recording-at-ff78125)
-verified 24 of 39 behaviors. Both peers passed all fourteen storage trials.
-
-Next check [persistent recovery](linux/persistent.md#commit-range-recovery)
-after a reboot with outstanding UNSTABLE data. Compare the pre-cut
-WRITE verifier to the first post-reclaim COMMIT before resend, along
-with recovered bytes and metadata. All fourteen trials cut after COMMIT.
-They cannot establish turnover after possible loss.
-
-Keep an independent image before resend. The [ordinary replay](linux/replay.sh)
-mounts a copy offline. For live reclaim reuse the original cache disk and
-[remount handoff](linux/persistent-remount.sh). Skip the fresh guest's
-directory creation and zero-file initialization. Preserve server recovery
-state, reconnect [during grace](linux/suite-reboot) and reclaim the saved
-OPEN with [CLAIM_PREVIOUS](restart.py) before RECLAIM_COMPLETE. Distinguish
-recovery of the original bytes from repair by a client retry.
+verified 24 of 39 behaviors before adding [paired reclaim](results.md#first-commit-after-persistent-reclaim).
+Repeat the [full storage profile](duvet/README.md#recording-a-build)
+and offline readback. Keep the evidence for actual loss separate from a
+trial where all uncommitted bytes survived. Check the empty flush after
+loss against the production clean path and batch contracts. Account for
+verifier reuse across starts separately. The current generator samples
+eight random bytes on each attachment and cannot rule out a repeat.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

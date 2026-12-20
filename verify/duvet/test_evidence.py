@@ -385,7 +385,8 @@ class Evidence(unittest.TestCase):
             ev.current(self.root, self.out)
 
     def test_require_fresh_decode(self):
-        for kind, report in [("resend", "resend.json"), ("range", "ranges.json"), ("restart", "restart.json"), ("wire", "commit.json")]:
+        for kind, report in [("resend", "resend.json"), ("reclaim", "reclaim.json"),
+                              ("range", "ranges.json"), ("restart", "restart.json"), ("wire", "commit.json")]:
             (self.run / report).write_bytes(b"{}")
             with self.subTest(kind=kind), patch.object(ev.subprocess, "run") as run:
                 run.return_value.stdout = b"{}"

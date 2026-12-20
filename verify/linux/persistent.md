@@ -640,3 +640,37 @@ side regions to pass. Losing either endpoint or changing a clean guard must
 fail. Whole-file flushing remains permitted. The test cannot attribute every
 sync to an individual RPC or establish physical power-loss safety. The cache
 disk and MinIO survive.
+
+## COMMIT after reclaim
+
+Use the same local environment as [range recovery](#commit-range-recovery).
+The combined recording runs the pair under `GLIDENFS_RANGE_CUTS=1`.
+For a focused run use the server and generated XDR bindings in a private
+build directory. Keep the images in their original locations.
+
+```sh
+read -r run _ < target/duvet/evidence.current
+build="$PWD/target/duvet/$run"
+work=$(mktemp -d "$PWD/target/reclaim.XXXXXXXX")
+TMPDIR=/dev/shm python3 -B verify/reclaim.py "$build/server" "$GLIDEFS" "$work/paired"
+kernel=$(sha256sum "/boot/vmlinuz-$(uname -r)" | cut -d' ' -f1)
+target/pynfs-env/bin/python3 -I -B verify/duvet/commit_reclaim.py "$build" "$work/paired" "$PWD/target" "$kernel" >"$work/check.json"
+```
+
+Start each peer with its own state disk and disposable GlideFS volume.
+Write 4096 A bytes with FILE_SYNC4. Sync the guest and record the durable
+recovery state and filesystem UUIDs. Overwrite the block with B bytes
+using UNSTABLE4. After the reply stop the storage VM, then the NFS VM,
+keeping the connection open through both cuts. The cache disk and
+object store survive.
+
+Recover the original volume, copy it and independently replay the copy's
+journal before restarting NFS on the original. Require a new boot with
+the original state and filesystem identities. Reclaim the saved OPEN
+during grace, return an immediately recalled delegation if present, and
+finish reclaim. Issue COMMIT(0, 0) followed by GETFH before any resend.
+Require a changed verifier and compare READ with the recovered copy.
+Resend the one buffer with FILE_SYNC4 and check a fresh COMMIT and READ.
+After unmount, check the repaired bytes on the original export. The
+[reader](../duvet/commit_reclaim.py) counts old bytes and accepts partial
+persistence. If none were lost, the trial cannot show repair after loss.

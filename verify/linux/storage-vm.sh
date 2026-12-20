@@ -77,7 +77,7 @@ start_storage() {
     if [[ $phase == journal ]]; then return 0; fi
     # shellcheck disable=SC2034 # The controller reads this URL.
     volume=nbd://127.0.0.1:$nbd_port/fixture
-    if [[ $phase == first || ( $phase == replay && $mode == remount ) ]]; then
+    if [[ $phase == first || ( $phase == replay && ( $mode == remount || ${reclaim:-0} == 1 ) ) ]]; then
         if [[ $phase == first ]]; then mkdir first/state; fi
         socket=$tmp/first/state/nbd
         [[ ! -e $socket ]]

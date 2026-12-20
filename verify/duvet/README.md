@@ -230,6 +230,11 @@ recovered inodes. Controls change the file ID and timestamp, drop required
 bytes and exercise permitted values outside each range. Retain the original paths. Changing
 or losing these artifacts invalidates the attachment.
 
+The same option runs [persistent reclaim](../linux/persistent.md#commit-after-reclaim)
+against both servers. Preserve the two stores and the recording's
+`reclaim/` directory. Offline readback compares the saved wire replies,
+guest snapshots and independent images before and after resend.
+
 Check for `## Exact build evidence` in `target/duvet/worklist.md` and
 the range trial if requested. Recording must fail when the readers
 cannot reproduce the results. An ordinary source audit can still publish

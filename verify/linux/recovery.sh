@@ -37,7 +37,9 @@ if [[ $storage_vm == 1 ]]; then wait_seed; fi
 drain_seed
 echo READY
 # Distinguish initial image transfer disconnects from the live QEMU link.
-read -rt 90 command && [[ $command == arm ]] || exit 1
+arm_timeout=90
+if [[ ${GLIDENFS_RECLAIM:-0} == 1 ]]; then arm_timeout=150; fi
+read -rt "$arm_timeout" command && [[ $command == arm ]] || exit 1
 if [[ $mode == nfs-drained ]]; then
     # Drain the mounted, synchronized seed once before testing the ACK.
     drain_seed
@@ -65,8 +67,13 @@ if grep -Ei 'disconnect|Draining export|Shutdown complete' first/after-arm >&2; 
     exit 1
 fi
 read -rt 30 command || exit 1
+reclaim=0
 case "$command" in
     recover) ;;
+    recover-reclaim)
+        [[ $storage_vm == 1 && $mode == nfs ]] || exit 1
+        reclaim=1
+        ;;
     recover-journal) [[ $storage_vm == 1 && $mode == nfs ]] || exit 1 ;;
     recover-spill)
         [[ ${GLIDENFS_SQLITE_REPLAY:-0} == 1 ]] || exit 1
@@ -123,6 +130,20 @@ for name in "${names[@]}"; do
     timeout 30 debugfs -R "cat /d000/$name" replay.img >"$name"
 done
 sha256sum replay.img entries "${names[@]}" >>hashes
+
+if [[ $reclaim == 1 ]]; then
+    # Capture the independent image before any client can repair lost bytes.
+    # Only now let the second NFS guest mount the original export.
+    echo REPLAYED
+    read -rt 150 command && [[ $command == restored ]] || exit 1
+    timeout 30 qemu-img convert -f raw -O raw "$volume" restored.img
+    sha256sum restored.img >restored.sha256
+    mkdir restored
+    (cd restored && check_ext4 ../restored.img)
+    sha256sum -c restored.sha256
+    sha256sum -c hashes
+    echo RESTORED
+fi
 
 # Keep the byte witness even on a separate operational failure. The driver
 # reports both checks and fails the command if either one failed.
