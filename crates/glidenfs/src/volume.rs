@@ -639,9 +639,12 @@ impl Files<'_> {
             6 => self.create(x, out, budget)?,
             11 => self.link(x, out, budget)?,
             27 => {
-                let node = self.node()?;
-                if !node.file.metadata()?.is_symlink() {
-                    return Err(INVAL);
+                // RFC 8881 §18.24.4: anything but a symlink is WRONG_TYPE.
+                let Handle::Real(node) = self.handle()? else {
+                    return Err(WRONG_TYPE);
+                };
+                if node.kind != fs::FileType::Symlink {
+                    return Err(WRONG_TYPE);
                 }
                 out.opaque(fs::readlinkat(&node.file, "", Vec::new())?.as_bytes())?;
             }
@@ -1586,6 +1589,22 @@ mod tests {
         assert_eq!(page(&mut ops, cookie, verifier).err(), Some(Status(10027)));
         // A cookie the server never issued stays NOT_SAME once the verifier is stale.
         assert_eq!(page(&mut ops, cookie + 1, verifier).err(), Some(Status(10027)));
+        Ok(())
+    }
+
+    #[test]
+    fn readlink_of_a_non_symlink_is_wrong_type() -> Result<()> {
+        let e = Escape::new()?;
+        std::fs::write(e.export.join("f"), b"x")?;
+        std::fs::create_dir(e.export.join("d"))?;
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Pseudo);
+        assert_eq!(op(&mut ops, 27, &[]).err(), Some(WRONG_TYPE));
+        for object in [b"f", b"d"] {
+            ops.set(Handle::Real(volume.open_child(&volume.root, object)?));
+            assert_eq!(op(&mut ops, 27, &[]).err(), Some(WRONG_TYPE));
+        }
         Ok(())
     }
 }
