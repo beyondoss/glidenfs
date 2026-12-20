@@ -1,0 +1,350 @@
+//! OPEN, CLOSE and the stateid-resolved read path of the current handle.
+use super::*;
+
+impl Files<'_> {
+    pub(crate) fn open(
+        &mut self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        self.volume.writeback.ready()?;
+        x.word()?;
+        let requested = x.word()?;
+        let access = requested & 3;
+        let want = requested & 0xff00;
+        if requested & !0x3ff03 != 0 || want > 0x500 {
+            return Err(INVAL);
+        }
+        let deny = x.word()?;
+        let mut shares = Scan::new(Modes { access, deny }).ok_or(INVAL)?;
+        x.quad()?;
+        let owner = x.opaque(1024)?;
+        let (create, mut attrs) = Creation::decode(x)?;
+        let claim = x.word()?;
+        // open_claim_type4 is an XDR enum 0..=6 (RFC 8881 §18.16.1); a
+        // discriminant outside it is a decode error, before any state gate.
+        if claim > 6 {
+            return Err(BAD_XDR);
+        }
+        // RFC 8881 18.16.3: CLAIM_DELEGATE_CUR and CLAIM_DELEG_CUR_FH are
+        // valid during and after grace, so RECLAIM_COMPLETE state never
+        // gates them. No delegation is ever granted, so the stateid they
+        // present designates nothing.
+        if matches!(claim, 2 | 5) {
+            StateId::decode(x)?;
+            if claim == 2 {
+                component(x)?;
+            }
+            return Err(BAD_STATE);
+        }
+        if claim > 6 {
+            // open_claim_type4 is an XDR enum.
+            return Err(BAD_XDR);
+        }
+        let grant = self.volume.grant(self.client, claim == 1)?;
+        // RFC 8881 18.16.3 lets a server decline CLAIM_DELEGATE_PREV and
+        // CLAIM_DELEG_PREV_FH, and 15.2 omits NOTSUPP from OPEN. This server
+        // never grants a delegation and CREATE_SESSION purges the previous
+        // incarnation's state, so the client "has no current role in
+        // reclaiming" one (15.1.9.3): NO_GRACE, after the GRACE gate above.
+        if matches!(claim, 3 | 6) {
+            if claim == 3 {
+                component(x)?;
+            }
+            return Err(NO_GRACE);
+        }
+        // 18.16.3: OPEN4_CREATE names the file, so the claim must carry a
+        // name: CLAIM_NULL (or a delegation claim). CLAIM_PREVIOUS and
+        // CLAIM_FH carry none, so a create with them is INVAL.
+        if matches!(claim, 1 | 4) && !matches!(create, Creation::Existing) {
+            return Err(INVAL);
+        }
+        if claim == 1 {
+            // open_delegation_type4 is an XDR enum (RFC 4506 4.3): NONE, READ,
+            // WRITE, NONE_EXT. No delegation is ever granted, so claiming one
+            // is a reclaim that could not have existed (RFC 8881 15.1.9.4).
+            match x.word()? {
+                0 => {}
+                1..=3 => return Err(Status(10034)),
+                _ => return Err(BAD_XDR),
+            }
+        }
+        let parent = self.node()?;
+        let _guard = lock(&parent.namespace)?;
+        let before = parent.change()?;
+        let mut publish = None;
+        let mut sync_parent = None;
+        let current = match claim {
+            0 => {
+                let name = component(x)?;
+                match self.volume.open_child(&parent, name) {
+                    Ok(node) => {
+                        create.existing(&node, &mut attrs)?;
+                        if matches!(create, Creation::Exclusive(_)) {
+                            sync_parent = Some(parent.directory()?);
+                        }
+                        Some(node)
+                    }
+                    Err(NOENT) if !matches!(create, Creation::Existing) => {
+                        sync_parent = Some(parent.directory()?);
+                        publish = Some(name);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            1 | 4 => Some(parent.clone()),
+            // Delegation claims and out-of-range values returned above.
+            _ => return Err(BAD_XDR),
+        };
+        // Preflight the reply before staging or changing a file.
+        budget.open(x, attrs.bits, requested)?;
+        attrs.check_size(self.volume.max_file_size)?;
+        let mut fresh = match &current {
+            Some(node) => reopen(node, access)?,
+            None => create.stage(&parent, &attrs, access, &self.volume.writeback)?,
+        };
+        // Serialize new denies and truncation with outstanding anonymous
+        // I/O, including through hard links. Do not wait with the parent
+        // directory locked. A newly staged file has no other users.
+        let _exclusive = match &current {
+            Some(node) if deny != 0 || attrs.size.is_some() => {
+                Some(node.anonymous.try_write().map_err(|e| match e {
+                    TryLockError::WouldBlock => Status(10008), // DELAY
+                    TryLockError::Poisoned(_) => Status(10006),
+                })?)
+            }
+            _ => None,
+        };
+        let mut opens = lock(&self.volume.opens)?;
+        // A CLAIM_FH compound can hold an Arc across final retirement.
+        if let Some(node) = &current
+            && node.detached()
+            && !Arc::ptr_eq(node, &self.volume.pinned(&node.id)?.ok_or(STALE)?)
+        {
+            return Err(STALE);
+        }
+        let mut grants = Grants::default();
+        grants.add(access, deny);
+        let mut upgrade = None;
+        // A union of the requested and previous modes can only be the
+        // original request or READ|WRITE. Collect both in the deny scan.
+        let mut requested_fd = None;
+        let mut both_fd = None;
+        //= rfc8881.txt#section-9.7
+        //# file_state used in the algorithm includes bits that reflect all
+        //# current opens, including those for the open-owner making the new OPEN request.
+        for other in opens
+            .values()
+            .filter(|o| current.as_ref().is_some_and(|n| Arc::ptr_eq(n, &o.node)))
+        {
+            let same = other.client == self.client && other.owner == owner;
+            let held = Modes {
+                access: other.access,
+                deny: other.deny,
+            };
+            if !shares.add(held, same) {
+                // A reclaim that collides with another reclaimed share is
+                // RECLAIM_CONFLICT (RFC 8881 15.1.9.5), as for LOCK.
+                return Err(Status(if claim == 1 { 10035 } else { 10015 }));
+            }
+            if other.access == access {
+                requested_fd = Some(&other.fd);
+            }
+            if other.access == 3 {
+                both_fd = Some(&other.fd);
+            }
+            if same {
+                upgrade = Some((other.id.next(), &other.fd));
+                grants = other.grants;
+                grants.add(access, deny);
+            }
+        }
+        // Only reopen for an upgrade after every reservation has passed.
+        let granted = shares.granted();
+        if granted.access != access {
+            fresh = reopen(current.as_ref().ok_or(BAD_STATE)?, granted.access)?;
+        }
+        let Modes { access, deny } = granted;
+        let (state, replacing) = if let Some((next, old)) = upgrade {
+            (next, Some(old))
+        } else {
+            let fresh = self.volume.fresh_stateid()?;
+            if opens.len() >= self.volume.open_limit {
+                return Err(DELAY);
+            }
+            (fresh, None)
+        };
+        let fd = self.volume.data_slots.retain(
+            fresh,
+            if access == 3 { both_fd } else { requested_fd },
+            replacing,
+        )?;
+        let (node, after) = grace::Grant::install(grant, || {
+            let node = if let Some(node) = &current {
+                if let Some(size) = attrs.size {
+                    let _barrier = node.barrier(&self.volume.writeback)?;
+                    node.modify(|| fd.set_len(size))?;
+                    self.volume.writeback.sync(&fd)?;
+                }
+                node.clone()
+            } else {
+                let name = publish.ok_or(INVAL)?;
+                let node = self.volume.pin(fd.try_clone()?, cache::Source::Staged)?;
+                let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
+                if let Err(e) = self.volume.publish(&parent, name, || {
+                    mutate_namespace([&parent, &node], || {
+                        fs::linkat(fs::CWD, staged, &parent.file, name, AtFlags::SYMLINK_FOLLOW)?;
+                        self.volume.remember(&node, &parent, name)
+                    })
+                }) {
+                    node.detached.store(true, Ordering::Release);
+                    drop(opens);
+                    self.volume.retire(&node)?;
+                    return Err(e);
+                }
+                node
+            };
+            if let Some(dir) = sync_parent {
+                self.volume.writeback.sync(&dir)?;
+            }
+            let after = parent.change()?;
+            opens.insert(
+                state.other,
+                Open {
+                    id: state,
+                    grants,
+                    owner: owner.to_vec(),
+                    client: self.client,
+                    node: node.clone(),
+                    fd,
+                    access,
+                    deny,
+                },
+            );
+            Ok((node, after))
+        })?;
+        self.set(Handle::Real(node));
+        self.state = Some(state);
+        state.encode(out);
+        change_info(out, before, after);
+        // LOCKTYPE_POSIX only: nothing sends CB_NOTIFY_LOCK, so MAY_NOTIFY_LOCK
+        // (0x20) would promise a callback that never comes (§18.16.3).
+        out.word(0x04);
+        attrs::bitmap(out, attrs.bits)?;
+        match want {
+            0 if requested & 0x30000 == 0 => out.word(0),
+            0x400 => out.words(&[3, 0]), // WND4_NOT_WANTED
+            0x500 => out.words(&[3, 7]), // WND4_CANCELLED
+            _ => out.words(&[3, 3]),     // WND4_NOT_SUPP_FTYPE
+        }
+        Ok(())
+    }
+    pub(super) fn fd(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
+        // The pseudo-root is a directory: READ, WRITE and size SETATTR have no
+        // ROFS arm for it (RFC 8881 §§18.22.3, 18.32.4, 18.30.4).
+        let Handle::Real(node) = self.handle()? else {
+            return Err(Status(21));
+        };
+        let id = self.stateid(x, false)?;
+        if (id.seq == 0 && id.other.0 == [0; 12])
+            || (id.seq == u32::MAX && id.other.0 == [0xff; 12])
+        {
+            // No bypass for all-ones READ. Keep the share check valid until
+            // this anonymous operation finishes, including size SETATTR.
+            let shares = node.anonymous.read().map_err(|_| Status(10006))?;
+            if lock(&self.volume.opens)?
+                .values()
+                .any(|o| Arc::ptr_eq(&o.node, node) && o.deny & access != 0)
+            {
+                return Err(Status(10012));
+            }
+            return Ok(IoFile::Anonymous {
+                file: reopen(node, access)?,
+                _shares: shares,
+            });
+        }
+        let opens = lock(&self.volume.opens)?;
+        let (open, current) = match opens.get(&id.other) {
+            Some(o) => (o, o.id),
+            None => {
+                let (key, state) = self.lock_entry(id)?;
+                (opens.get(&key).ok_or(BAD_STATE)?, state)
+            }
+        };
+        if open.client != self.client || !Arc::ptr_eq(node, &open.node) {
+            return Err(BAD_STATE);
+        }
+        id.check(current)?;
+        if open.access & access == 0 {
+            return Err(Status(10038));
+        }
+        Ok(IoFile::Open(open.fd.clone()))
+    }
+    pub(super) fn close(
+        &mut self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        x.word()?;
+        let state = self.stateid(x, true)?;
+        let node = self.stateid_node()?;
+        let mut opens = lock(&self.volume.opens)?;
+        let open = opens.get(&state.other).ok_or(BAD_STATE)?;
+        if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
+            return Err(BAD_STATE);
+        }
+        state.check(open.id)?;
+        budget.check(x, 16)?;
+        // Take every fallible guard before changing state, so CLOSE either
+        // releases everything or returns an error with all state intact
+        // (RFC 8881 18.2.4) and a retry reaches the same outcome.
+        let mut locks = lock(&self.volume.locks)?;
+        let mut handles = if node.detached() {
+            Some(lock(&self.volume.handles)?)
+        } else {
+            None
+        };
+        locks::Owner::release(&mut locks, &state.other);
+        opens.remove(&state.other);
+        self.state = None;
+        if let Some(handles) = handles.as_mut()
+            && !opens.values().any(|o| Arc::ptr_eq(&node, &o.node))
+        {
+            handles.forget(&node);
+        }
+        out.words(&[u32::MAX, 0, 0, 0]);
+        Ok(())
+    }
+    pub(super) fn read(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        let fd = self.fd(x, 1)?;
+        let offset = x.quad()?;
+        let request = x.word()? as usize;
+        let count = request
+            .min(65536)
+            .min(budget.available(x).saturating_sub(8) & !3);
+        // An empty read at EOF is valid. A short read before EOF must
+        // leave enough space to make progress on the next request.
+        if count == 0 && request != 0 && offset < fd.metadata()?.len() {
+            budget.check(x, 12)?;
+        }
+        let pos = out.0.len();
+        out.words(&[0, 0]);
+        let start = out.0.len();
+        out.0.resize(start + count, 0);
+        // An offset above i64::MAX is past any file: pread would reject it
+        // as negative. RFC 8881 18.22.3 answers OK, no data, eof TRUE.
+        let n = if i64::try_from(offset).is_ok() {
+            fd.read_at(out.0.get_mut(start..).ok_or(BAD_XDR)?, offset)?
+        } else {
+            0
+        };
+        out.0.resize(start + n.next_multiple_of(4), 0);
+        let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
+        out.patch(pos, u32::from(eof))?;
+        out.patch(pos + 4, u32::try_from(n).map_err(|_| BAD_XDR)?)?;
+        Ok(())
+    }
+}
