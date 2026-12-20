@@ -312,7 +312,7 @@ fn a_callback_after_destroy_session_arrives_on_the_new_session() -> Result<()> {
     old.bind(&export.sessions.find(first)?, 2)?;
     export
         .sessions
-        .destroy_session(&mut Input(&first), None, true, Budget::UNLIMITED, &old)?;
+        .destroy_session(first, None, true, Budget::UNLIMITED, &old)?;
     let second = create(&export, client, 2, &offer(&[sys(FIRST)?])?)?;
     let mut bindings = Bindings::default();
     bring_up(&export, second, &mut bindings)?;
@@ -347,7 +347,7 @@ fn an_unanswered_callback_does_not_stop_the_new_session_from_getting_one() -> Re
     let destroy = |export: &Export, bindings: &Bindings| {
         export
             .sessions
-            .destroy_session(&mut Input(&first), None, true, Budget::UNLIMITED, bindings)
+            .destroy_session(first, None, true, Budget::UNLIMITED, bindings)
     };
     if let Err(refused) = destroy(&export, &old) {
         assert!(

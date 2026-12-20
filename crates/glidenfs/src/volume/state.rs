@@ -7,7 +7,7 @@ use crate::status::{BAD_STATE, DELAY, EXPIRED, INVAL, OLD_STATEID};
 pub(super) struct Other(pub(super) [u8; 12]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StateId {
+pub(crate) struct StateId {
     pub(super) seq: u32,
     pub(super) other: Other,
 }
@@ -29,7 +29,7 @@ impl StateId {
             other: Other(other),
         })
     }
-    pub(super) fn decode(x: &mut Input<'_>) -> Result<Self> {
+    pub(crate) fn decode(x: &mut Input<'_>) -> Result<Self> {
         Ok(Self {
             seq: x.word()?,
             other: Other(x.fixed()?),
@@ -108,20 +108,21 @@ impl Volume {
     }
 }
 impl Files<'_> {
-    /// The stateid at `x`, refused as EXPIRED when a conflict revoked it from
-    /// this client and the client has not freed it (RFC 8881 §8.4.3).
-    pub(super) fn stateid(&self, x: &mut Input<'_>, exact: bool) -> Result<StateId> {
-        let id = self.stateid_unrevoked(x, exact)?;
+    /// The stateid an operation names: the special current stateid stands for
+    /// the one the COMPOUND last produced (RFC 8881 §16.2.3.1.2). Refused as
+    /// EXPIRED when a conflict revoked it from this client and the client has
+    /// not freed it (RFC 8881 §8.4.3).
+    pub(super) fn resolve(&self, id: StateId, exact: bool) -> Result<StateId> {
+        let id = self.resolve_unrevoked(id, exact)?;
         if self.volume.courtesy.revoked(self.client, id.other)? {
             return Err(EXPIRED);
         }
         Ok(id)
     }
 
-    /// `stateid` without the revocation check: FREE_STATEID acknowledges a
+    /// `resolve` without the revocation check: FREE_STATEID acknowledges a
     /// revoked stateid, so it has to name one.
-    pub(super) fn stateid_unrevoked(&self, x: &mut Input<'_>, exact: bool) -> Result<StateId> {
-        let id = StateId::decode(x)?;
+    pub(super) fn resolve_unrevoked(&self, id: StateId, exact: bool) -> Result<StateId> {
         if id.seq == 1 && id.other.0 == [0; 12] {
             let current = self.state.ok_or(BAD_STATE)?;
             return Ok(if exact {
@@ -135,14 +136,13 @@ impl Files<'_> {
 
     pub(super) fn downgrade(
         &mut self,
-        x: &mut Input<'_>,
+        args: &args::DowngradeArgs,
         out: &mut Output,
         budget: crate::nfs::Budget,
     ) -> Result<()> {
-        let id = self.stateid(x, true)?;
-        x.word()?;
-        let access = x.word()? & !0xff00;
-        let deny = x.word()?;
+        let id = self.resolve(args.stateid, true)?;
+        let access = args.access & !0xff00;
+        let deny = args.deny;
         if !(1..=3).contains(&access) || deny > 3 {
             return Err(INVAL);
         }
@@ -154,7 +154,7 @@ impl Files<'_> {
         }
         id.check(open.id)?;
         let remaining = open.grants.downgrade(access, deny)?;
-        budget.check(x, 16)?;
+        budget.check(16)?;
         let replacement = if open.access != access {
             let compatible = opens
                 .values()
@@ -181,9 +181,10 @@ impl Files<'_> {
         Ok(())
     }
 
-    pub(super) fn test_stateids(&self, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
-        let count = x.word()?;
-        let mut ids = Input(x.take((count as usize).checked_mul(16).ok_or(BAD_XDR)?)?);
+    /// `ids` is TEST_STATEID's stateid list, a whole number of stateids.
+    pub(super) fn test_stateids(&self, ids: &[u8], out: &mut Output) -> Result<()> {
+        let count = u32::try_from(ids.len() / 16).ok().ok_or(BAD_XDR)?;
+        let mut ids = Input(ids);
         let opens = lock(&self.volume.opens)?;
         let locks = lock(&self.volume.locks)?;
         out.word(count);

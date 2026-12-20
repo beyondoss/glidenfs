@@ -2,17 +2,19 @@
 //! before writing the reply, even if the peer has already disconnected.
 mod budget;
 mod decode;
-use crate::status::{
-    INVAL, NO_FH, NOT_ONLY_OP, NOTSUPP, OP_ILLEGAL, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT,
-    WRONGSEC,
-};
+mod op;
+use crate::status::{NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT, WRONGSEC};
 use crate::{
-    session::{Action, Bindings, Sequence, Session},
+    session::{Action, Bindings, MAX_OPS, Sequence, Session},
     volume::Files,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 pub(crate) use budget::{Budget, error_size};
+#[cfg(test)]
+pub(crate) use decode::rest as decode_operation;
+use decode::{Ops, Slot};
 use glidenfs_kernels::admission::Principal;
+pub(crate) use op::Op;
 
 // Keep the lease pinned until the RPC layer has sent the complete reply.
 pub(crate) struct Call<'a> {
@@ -55,17 +57,6 @@ impl<'a> Call<'a> {
     }
 }
 
-// Prohibited v4.0 operations and unknown opcodes have mandatory errors,
-// including as the second operation of an uncached retry (§2.10.6.1.3).
-fn opcode(x: &mut Input<'_>) -> (u32, Result<()>) {
-    match x.word() {
-        Ok(op @ (20 | 30 | 35 | 36 | 39)) => (op, Err(NOTSUPP)),
-        Ok(op @ 3..=58) => (op, Ok(())),
-        Ok(_) => (10044, Err(OP_ILLEGAL)),
-        Err(e) => (10044, Err(e)),
-    }
-}
-
 pub(crate) fn compound(
     x: &mut Input<'_>,
     out: &mut Output,
@@ -100,15 +91,69 @@ pub(crate) fn compound(
     }
     // RFC 8881 §16.2.3, the second pass: an XDR decode error is
     // NFS4ERR_BADXDR for the whole request.
-    if let Err(e) = decode::request(Input(x.0), count) {
+    let decoded = match decode::tier(count) {
+        1 => decoded::<1>(x, count, out, export, call, identity)?,
+        4 => decoded::<4>(x, count, out, export, call, identity)?,
+        8 => decoded::<8>(x, count, out, export, call, identity)?,
+        _ => decoded::<{ MAX_OPS as usize }>(x, count, out, export, call, identity)?,
+    };
+    let Decoded::Answered { status, done } = decoded else {
+        let Decoded::Malformed(e) = decoded else {
+            return Err(SERVERFAULT);
+        };
         // No operation ran: the results array stays empty.
         return out.patch(status_pos, e.0);
+    };
+    //= rfc8881.txt#section-16.2.3
+    //# If the
+    //# results array length is non-zero, this status must be equivalent to
+    //# the status of the last operation that was executed within the
+    //# COMPOUND procedure.
+    out.patch(status_pos, status)?;
+    out.patch(count_pos, done)
+}
+
+enum Decoded {
+    /// The request is not well-formed XDR: no operation ran.
+    Malformed(Status),
+    Answered {
+        status: u32,
+        done: u32,
+    },
+}
+
+// Decode a COMPOUND of at most `N` operations into the stack, then answer it.
+fn decoded<const N: usize>(
+    x: &mut Input<'_>,
+    count: u32,
+    out: &mut Output,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+    identity: &[u8],
+) -> Result<Decoded> {
+    let mut slots: [Slot<'_>; N] = [const { None }; N];
+    let mut ops = Ops::new(&mut slots);
+    if let Err(e) = decode::request(&mut ops, x, count) {
+        return Ok(Decoded::Malformed(e));
     }
-    let (op, valid) = opcode(x);
-    out.words(&[op, 0]);
+    let (status, done) = answer(&ops, count, out, export, call, identity)?;
+    Ok(Decoded::Answered { status, done })
+}
+
+// The reply to a decoded COMPOUND: its status and result count. A failure of
+// the first operation is that operation's result.
+fn answer(
+    ops: &Ops<'_, '_>,
+    count: u32,
+    out: &mut Output,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+    identity: &[u8],
+) -> Result<(u32, u32)> {
+    let op = ops.get(0).ok_or(SERVERFAULT)?;
+    out.words(&[op.code(), 0]);
     let start = out.0.len();
-    let (status, done) = match valid.and_then(|()| first(op, count, x, out, export, call, identity))
-    {
+    let (status, done) = match first(op, ops, count, out, export, call, identity) {
         Ok(values) => values,
         Err(e) => {
             out.0.truncate(start);
@@ -119,58 +164,49 @@ pub(crate) fn compound(
     #[cfg(debug_assertions)]
     if status != 0 {
         crate::server::report(format_args!(
-            "first={op} completed={done}/{count} status={status}"
+            "first={} completed={done}/{count} status={status}",
+            op.code()
         ));
     }
-    //= rfc8881.txt#section-16.2.3
-    //# If the
-    //# results array length is non-zero, this status must be equivalent to
-    //# the status of the last operation that was executed within the
-    //# COMPOUND procedure.
-    out.patch(status_pos, status)?;
-    out.patch(count_pos, done)
+    Ok((status, done))
 }
 
 // The first operation of a decoded COMPOUND: SEQUENCE, or a lone session
 // operation.
 fn first(
-    op: u32,
+    op: &Op<'_>,
+    ops: &Ops<'_, '_>,
     count: u32,
-    x: &mut Input<'_>,
     out: &mut Output,
     export: &crate::server::Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<(u32, u32)> {
-    if op == 53 {
-        return sequenced(count, x, out, export, call, identity);
+    match op {
+        Op::Refused { status, .. } => return Err(*status),
+        Op::Sequence(seq) => return sequenced(seq, ops, count, out, export, call, identity),
+        _ => {}
     }
     let sessions = &export.sessions;
     sessions.expire(&export.volume, std::time::Instant::now())?;
-    if count != 1 && matches!(op, 41..=44 | 57) {
-        return Err(NOT_ONLY_OP);
-    }
     match op {
-        41 => {
-            let id = x.fixed()?;
-            let direction = x.word()?;
-            let _rdma_offer = x.boolean()?;
-            let session = sessions.find(id)?;
-            let granted = call.bindings.bind(&session, direction)?;
-            out.0.extend_from_slice(&id);
+        Op::BindConn { id, direction } => {
+            let session = sessions.find(*id)?;
+            let granted = call.bindings.bind(&session, *direction)?;
+            out.0.extend_from_slice(id);
             out.words(&[granted, 0]);
         }
-        42 => sessions.exchange_for(
-            x,
+        Op::ExchangeId(args) => sessions.exchange_for(
+            args,
             out,
             Budget::UNLIMITED,
             call.bindings.principal.as_deref().ok_or(SERVERFAULT)?,
             Some(&export.volume),
         )?,
-        43 => {
+        Op::CreateSession(args) => {
             let who = call.bindings.principal.clone().ok_or(SERVERFAULT)?;
             sessions.create_for(
-                x,
+                args,
                 out,
                 &export.volume,
                 Budget::UNLIMITED,
@@ -178,11 +214,14 @@ fn first(
                 &who,
             )?
         }
-        44 => sessions.destroy_session(x, None, true, Budget::UNLIMITED, call.bindings)?,
-        57 => {
-            let who = call.bindings.principal.as_deref().ok_or(SERVERFAULT)?;
-            sessions.destroy_client_for(x, &export.volume, Budget::UNLIMITED, who)?
+        Op::DestroySession(id) => {
+            sessions.destroy_session(*id, None, true, Budget::UNLIMITED, call.bindings)?
         }
+        Op::DestroyClientid(id) => {
+            let who = call.bindings.principal.as_deref().ok_or(SERVERFAULT)?;
+            sessions.destroy_client_for(*id, &export.volume, Budget::UNLIMITED, who)?
+        }
+        _ if count != 1 && matches!(op.code(), 41..=44 | 57) => return Err(NOT_ONLY_OP),
         _ => return Err(OP_NOT_IN_SESSION),
     }
     Ok((0, 1))
@@ -190,14 +229,15 @@ fn first(
 
 // A COMPOUND that opens with SEQUENCE: admit it, then replay or execute.
 fn sequenced(
+    seq: &Sequence,
+    ops: &Ops<'_, '_>,
     count: u32,
-    x: &mut Input<'_>,
     out: &mut Output,
     export: &crate::server::Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<(u32, u32)> {
-    let mut seq = Sequence::read(x)?;
+    let mut seq = *seq;
     let (session, mut pin) = export.sessions.admit(seq.id, &export.volume)?;
     seq.reclaim_needed = export.volume.reclaim_needed(session.client)?;
     seq.revoked = export.volume.some_state_revoked(session.client)?;
@@ -223,8 +263,9 @@ fn sequenced(
     match action {
         Action::Cached { status, count } => Ok((status, count)),
         Action::Uncached => {
-            let (op, valid) = opcode(x);
-            let status = valid.err().map_or(10068, |e| e.0);
+            let (op, status) = ops.get(1).map_or((decode::ILLEGAL, BAD_XDR.0), |op| {
+                (op.code(), decode::opcode_status(op.code()))
+            });
             out.words(&[op, status]);
             if op == 34 {
                 out.word(0);
@@ -233,7 +274,7 @@ fn sequenced(
         }
         Action::Execute(reservation) => {
             let start = out.0.len();
-            let (status, done) = execute(x, out, &session, count, &reservation, export, call)?;
+            let (status, done) = execute(ops, out, &session, count, &reservation, export, call)?;
             reservation.finish(status, done, out.0.get(start..).ok_or(BAD_XDR)?)?;
             Ok((status, done))
         }
@@ -250,74 +291,73 @@ struct Execution<'a> {
 
 impl Execution<'_> {
     // One operation, after SEQUENCE.
-    fn run(
-        &mut self,
-        op: u32,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-        following: u32,
-    ) -> Result<()> {
+    fn run(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget, following: u32) -> Result<()> {
         let (export, session) = (self.export, self.session);
         let (files, bindings) = (&mut self.files, &mut *self.bindings);
         match op {
-            18 => files.open(x, out, budget),
-            40 => session.backchannel_ctl(x, budget, &export.sessions),
-            41 => Err(NOT_ONLY_OP),
-            42 => bindings
+            Op::Refused { status, .. } => Err(*status),
+            Op::Open(request) => files.open_request(request, out, budget),
+            Op::BackchannelCtl(offer) => session.backchannel_ctl(offer, budget, &export.sessions),
+            Op::ExchangeId(args) => bindings
                 .principal
                 .clone()
                 .ok_or(SERVERFAULT)
                 .and_then(|who| {
                     export
                         .sessions
-                        .exchange_for(x, out, budget, &who, Some(&export.volume))
+                        .exchange_for(args, out, budget, &who, Some(&export.volume))
                 }),
-            43 => bindings
-                .principal
-                .clone()
-                .ok_or(SERVERFAULT)
-                .and_then(|who| {
-                    export
-                        .sessions
-                        .create_for(x, out, &export.volume, budget, bindings, &who)
-                }),
-            44 => {
-                export
-                    .sessions
-                    .destroy_session(x, Some(session), following == 0, budget, bindings)
+            Op::CreateSession(args) => {
+                bindings
+                    .principal
+                    .clone()
+                    .ok_or(SERVERFAULT)
+                    .and_then(|who| {
+                        export.sessions.create_for(
+                            args,
+                            out,
+                            &export.volume,
+                            budget,
+                            bindings,
+                            &who,
+                        )
+                    })
             }
-            57 => bindings
-                .principal
-                .clone()
-                .ok_or(SERVERFAULT)
-                .and_then(|who| {
-                    export
-                        .sessions
-                        .destroy_client_for(x, &export.volume, budget, &who)
-                }),
-            53 => Err(SEQUENCE_POS),
-            58 => x.boolean().and_then(|one| {
-                if one && !files.has_handle() {
-                    Err(NO_FH)
-                } else {
-                    budget.check(x, 0)?;
-                    // No migrating filesystems: a per-filesystem completion
-                    // changes nothing (§18.51.3).
-                    if one {
-                        Ok(())
-                    } else {
-                        export.volume.complete(session.client)
-                    }
+            Op::DestroySession(id) => export.sessions.destroy_session(
+                *id,
+                Some(session),
+                following == 0,
+                budget,
+                bindings,
+            ),
+            Op::DestroyClientid(id) => {
+                bindings
+                    .principal
+                    .clone()
+                    .ok_or(SERVERFAULT)
+                    .and_then(|who| {
+                        export
+                            .sessions
+                            .destroy_client_for(*id, &export.volume, budget, &who)
+                    })
+            }
+            Op::ReclaimComplete(one_fs) => {
+                if *one_fs && !files.has_handle() {
+                    return Err(NO_FH);
                 }
-            }),
-            // EXCHANGE_ID currently accepts only SP4_NONE (§18.47.3).
-            54 => {
-                x.opaque(usize::MAX)?;
-                x.opaque(usize::MAX)?;
-                Err(INVAL)
+                budget.check(0)?;
+                // No migrating filesystems: a per-filesystem completion
+                // changes nothing (§18.51.3).
+                if *one_fs {
+                    Ok(())
+                } else {
+                    export.volume.complete(session.client)
+                }
             }
-            _ => files.operation(op, x, out, budget),
+            // Decoding refuses these anywhere but first.
+            Op::Sequence(_) => Err(SEQUENCE_POS),
+            Op::BindConn { .. } | Op::Misplaced(_) => Err(NOT_ONLY_OP),
+            _ => files.execute(op, out, budget),
         }
     }
 }
@@ -325,12 +365,8 @@ impl Execution<'_> {
 // RFC 8881 §2.6.3.1.1.5: a put-filehandle operation made under a service the
 // export refuses fails WRONGSEC, except when SECINFO or SECINFO_NO_NAME follows
 // so the client can learn the accepted ones.
-fn refuse_wrongsec(wrongsec: bool, op: u32, x: &Input<'_>, result: Result<()>) -> Result<()> {
-    if wrongsec
-        && matches!(op, 22 | 23 | 24 | 31)
-        && result.is_ok()
-        && !matches!(Input(x.0).word(), Ok(33 | 52))
-    {
+fn refuse_wrongsec(wrongsec: bool, op: u32, next: u32, result: Result<()>) -> Result<()> {
+    if wrongsec && matches!(op, 22 | 23 | 24 | 31) && result.is_ok() && !matches!(next, 33 | 52) {
         Err(WRONGSEC)
     } else {
         result
@@ -366,7 +402,7 @@ fn record_error(
 }
 
 fn execute(
-    x: &mut Input<'_>,
+    ops: &Ops<'_, '_>,
     out: &mut Output,
     session: &Session,
     count: u32,
@@ -389,41 +425,43 @@ fn execute(
     //# and the status of that operation is NFS4_OK, then the next operation
     //# in the COMPOUND procedure is executed.
     for index in 1..count {
-        let (op, valid) = opcode(x);
+        let op = ops.get(index).ok_or(SERVERFAULT)?;
+        let code = op.code();
         let offset = out.0.len();
-        out.words(&[op, 0]);
+        out.words(&[code, 0]);
         let following = count - index - 1;
         // Skip the TCP record marker in the negotiated response size.
         let budget = Budget::new(
             (limit + 4).saturating_sub(out.0.len()),
             following,
             reservation.too_big.0,
-        );
+        )
+        .before(ops.code(index + 1), ops.code(index + 2));
         // Earlier operations in this COMPOUND may have blocked past another
         // client's deadline. Recheck before granting a lock or share.
-        let result = if matches!(op, 12 | 13 | 18) {
+        let result = if matches!(code, 12 | 13 | 18) {
             export
                 .sessions
                 .expire(&export.volume, std::time::Instant::now())
         } else {
-            valid
+            Ok(())
         };
-        let result = result.and_then(|()| run.run(op, x, out, budget, following));
-        let result = refuse_wrongsec(wrongsec, op, x, result);
+        let result = result.and_then(|()| run.run(op, out, budget, following));
+        let result = refuse_wrongsec(wrongsec, code, ops.code(index + 1), result);
         // Read-only responses can be sized after encoding. A failure may
         // itself carry data (LOCK_DENIED or a partially applied SETATTR).
         let result = match result {
-            Ok(()) => budget.check(x, out.0.len() - offset - 8),
+            Ok(()) => budget.check(out.0.len() - offset - 8),
             Err(_) if out.0.len() > limit + 4 => {
                 out.0.truncate(offset + 8);
                 Err(Status(reservation.too_big.0))
             }
             Err(e) => Err(e),
         };
-        let error = record_error(op, offset, result, out)?;
+        let error = record_error(code, offset, result, out)?;
         // The header is already present, and index < count <= u32::MAX.
         if let Some(stop) =
-            glidenfs_kernels::reply::finish_operation(&mut out.0, offset + 8, op, index, error)
+            glidenfs_kernels::reply::finish_operation(&mut out.0, offset + 8, code, index, error)
         {
             //= rfc8881.txt#section-16.2.3
             //# The server continues this

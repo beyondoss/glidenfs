@@ -306,7 +306,7 @@ fn reconnect_and_churn_do_not_retain_destroyed_sessions() -> Result<()> {
             } else {
                 &reconnected
             };
-            s.destroy_session(&mut Input(id), None, true, Budget::UNLIMITED, transport)?;
+            s.destroy_session(Input(id).fixed()?, None, true, Budget::UNLIMITED, transport)?;
         }
         assert!(lock(&s.table)?.sessions.is_empty());
         assert!(
@@ -353,7 +353,7 @@ fn creation_replay_is_separate_from_session_slots_and_lifetime() -> Result<()> {
     bindings.attach(&active);
     assert_eq!(
         s.destroy_session(
-            &mut Input(&first),
+            Input(&first).fixed()?,
             Some(&active),
             false,
             Budget::UNLIMITED,
@@ -362,11 +362,17 @@ fn creation_replay_is_separate_from_session_slots_and_lifetime() -> Result<()> {
         Err(NOT_ONLY_OP)
     );
     assert_eq!(
-        s.destroy_session(&mut Input(&first), None, true, Budget::UNLIMITED, &bindings),
+        s.destroy_session(
+            Input(&first).fixed()?,
+            None,
+            true,
+            Budget::UNLIMITED,
+            &bindings
+        ),
         Err(DELAY)
     );
     s.destroy_session(
-        &mut Input(&first),
+        Input(&first).fixed()?,
         Some(&active),
         true,
         Budget::UNLIMITED,
@@ -844,7 +850,7 @@ fn callback_retirement_rejects_a_late_acknowledgement() -> Result<()> {
     assert_eq!(in_flight.status(), 0);
     export
         .sessions
-        .destroy_session(&mut Input(&id), None, true, Budget::UNLIMITED, &a)?;
+        .destroy_session(Input(&id).fixed()?, None, true, Budget::UNLIMITED, &a)?;
     assert_eq!(in_flight.status(), CB_PATH_DOWN);
     b.back.reply(1, &[0; 16], &export)?;
     assert_eq!(in_flight.status(), CB_PATH_DOWN);
@@ -1206,7 +1212,7 @@ fn replay_space_is_reserved_only_once_and_cached_failure_survives_reuse() -> Res
         Err(NO_SPACE)
     );
     let id = ids.first().ok_or(BAD_SESSION)?;
-    s.destroy_session(&mut Input(id), None, true, Budget::UNLIMITED, &link)?;
+    s.destroy_session(Input(id).fixed()?, None, true, Budget::UNLIMITED, &link)?;
     assert_eq!(
         offered_session(&s, &volume, client, seq, &mut link),
         Err(NO_SPACE)
@@ -1715,9 +1721,13 @@ fn destroy_clientid_removes_once_and_is_stale_after() -> Result<()> {
     assert_eq!(destroy(id), Err(CLIENTID_BUSY), "sessions exist");
     let mut link = Bindings::default();
     link.attach(&export.sessions.find(session)?);
-    export
-        .sessions
-        .destroy_session(&mut Input(&session), None, true, Budget::UNLIMITED, &link)?;
+    export.sessions.destroy_session(
+        Input(&session).fixed()?,
+        None,
+        true,
+        Budget::UNLIMITED,
+        &link,
+    )?;
     destroy(id)?;
     assert_eq!(destroy(id), Err(STALE_CLIENT));
     // Only the named client was touched.

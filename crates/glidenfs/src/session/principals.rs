@@ -57,7 +57,7 @@ impl World {
         arg.words(&[flags, 0, 0]);
         let mut reply = Output::default();
         self.s.exchange_for(
-            &mut Input(&arg.0),
+            &ExchangeArgs::decode(&mut Input(&arg.0))?,
             &mut reply,
             Budget::UNLIMITED,
             who,
@@ -82,7 +82,7 @@ impl World {
         arg.words(&[0, 0]);
         let mut reply = Output::default();
         self.s.create_for(
-            &mut Input(&arg.0),
+            &CreateSessionArgs::decode(&mut Input(&arg.0))?,
             &mut reply,
             &self.volume,
             Budget::UNLIMITED,
@@ -103,15 +103,24 @@ impl World {
     fn destroy(&self, session: SessionId, bindings: &Bindings) -> Result<()> {
         let mut arg = Output::default();
         arg.0.extend_from_slice(&session);
-        self.s
-            .destroy_session(&mut Input(&arg.0), None, true, Budget::UNLIMITED, bindings)
+        self.s.destroy_session(
+            Input(&arg.0).fixed()?,
+            None,
+            true,
+            Budget::UNLIMITED,
+            bindings,
+        )
     }
 
     fn destroy_client(&self, who: &Principal, client: ClientId) -> Result<()> {
         let mut arg = Output::default();
         arg.quad(client.0);
-        self.s
-            .destroy_client_for(&mut Input(&arg.0), &self.volume, Budget::UNLIMITED, who)
+        self.s.destroy_client_for(
+            ClientId(Input(&arg.0).quad()?),
+            &self.volume,
+            Budget::UNLIMITED,
+            who,
+        )
     }
 
     fn sessions(&self) -> Result<usize> {

@@ -3,15 +3,14 @@
 use crate::xdr::{Input, Result, Status};
 use glidenfs_kernels::reply;
 
-fn next_opcode(x: &Input<'_>) -> u32 {
+/// The bytes a failure of the operation that follows `x` takes in the reply.
+pub(crate) fn error_size(x: &Input<'_>) -> usize {
     // A truncated opcode takes the status-only error path.
-    Input(x.0).word().unwrap_or(0)
+    reply::error_size(Input(x.0).word().unwrap_or(0))
 }
 
-pub(crate) fn error_size(x: &Input<'_>) -> usize {
-    // SETATTR always returns an attrsset bitmap, even when nothing was set.
-    reply::error_size(next_opcode(x))
-}
+/// GETFH's opcode, which OPEN and CREATE reserve room for (RFC 8881 §18.8).
+const GETFH: u32 = 10;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
@@ -19,6 +18,10 @@ pub(crate) struct Budget {
     room: usize,
     following: u32,
     overflow: u32,
+    // The opcodes of the next two operations of the COMPOUND, 0 where there
+    // is none: the reserve for the next failure depends on them.
+    next: u32,
+    then: u32,
 }
 
 impl Budget {
@@ -27,6 +30,8 @@ impl Budget {
         room: usize::MAX,
         following: 0,
         overflow: 10066,
+        next: 0,
+        then: 0,
     };
 
     pub(super) fn new(room: usize, following: u32, overflow: u32) -> Self {
@@ -34,26 +39,36 @@ impl Budget {
             room,
             following,
             overflow,
+            next: 0,
+            then: 0,
         }
     }
 
-    pub(crate) fn available(self, next: &Input<'_>) -> usize {
+    /// The opcodes of the operations after this one.
+    pub(super) fn before(self, next: u32, then: u32) -> Self {
+        Self { next, then, ..self }
+    }
+
+    /// The reserve for the operation that follows reads its opcode from the
+    /// bytes after the one under test (unit tests hand operations over alone).
+    #[cfg(test)]
+    pub(crate) fn peeking(self, rest: &Input<'_>) -> Self {
+        let mut x = Input(rest.0);
+        let next = x.word().unwrap_or(0);
+        let then = x.word().unwrap_or(0);
+        self.before(next, then)
+    }
+
+    pub(crate) fn available(self) -> usize {
         if self.following == 0 {
             self.room
         } else {
-            self.room.saturating_sub(error_size(next))
+            self.room.saturating_sub(reply::error_size(self.next))
         }
     }
 
-    pub(crate) fn check_end(self, x: &Input<'_>) -> Result<()> {
-        if self.following == 0 {
-            x.end()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check(self, next: &Input<'_>, bytes: usize) -> Result<()> {
-        if reply::fits(self.room, bytes, self.following, next_opcode(next)) {
+    pub(crate) fn check(self, bytes: usize) -> Result<()> {
+        if reply::fits(self.room, bytes, self.following, self.next) {
             Ok(())
         } else {
             //= rfc8881.txt#section-2.10.6.4
@@ -65,29 +80,29 @@ impl Budget {
         }
     }
 
-    fn with_handle(self, next: &Input<'_>, bytes: usize) -> Result<()> {
-        let mut rest = Input(next.0);
-        if self.following != 0 && rest.word() == Ok(10) {
+    fn with_handle(self, bytes: usize) -> Result<()> {
+        if self.following != 0 && self.next == GETFH {
             // OPEN and CREATE always return a pinned child with a 16-byte FH.
             // GETFH needs opcode, status, length and that handle.
             return Self {
                 following: self.following - 1,
+                next: self.then,
                 ..self
             }
-            .check(&rest, bytes + 28);
+            .check(bytes + 28);
         }
-        self.check(next, bytes)
+        self.check(bytes)
     }
 
-    pub(crate) fn open(self, next: &Input<'_>, bits: u128, requested: u32) -> Result<()> {
+    pub(crate) fn open(self, bits: u128, requested: u32) -> Result<()> {
         let delegation = if requested & 0x3ff00 == 0 { 4 } else { 8 };
-        self.with_handle(next, 16 + 20 + 4 + bitmap_size(bits) + delegation)
+        self.with_handle(16 + 20 + 4 + bitmap_size(bits) + delegation)
     }
-    pub(crate) fn create(self, next: &Input<'_>, bits: u128) -> Result<()> {
-        self.with_handle(next, 20 + bitmap_size(bits))
+    pub(crate) fn create(self, bits: u128) -> Result<()> {
+        self.with_handle(20 + bitmap_size(bits))
     }
-    pub(crate) fn setattr(self, next: &Input<'_>, bits: u128) -> Result<()> {
-        self.check(next, bitmap_size(bits))
+    pub(crate) fn setattr(self, bits: u128) -> Result<()> {
+        self.check(bitmap_size(bits))
     }
 }
 

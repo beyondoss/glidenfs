@@ -297,15 +297,8 @@ impl Files<'_> {
     //= rfc8881.txt#section-16.2.3.1.2
     //# The current stateid may only be changed by an
     //# operation that modifies the current filehandle or returns a stateid.
-    pub(super) fn commit(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        //= rfc8881.txt#section-18.3.1
-        //# struct COMMIT4args {
-        //#     /* CURRENT_FH: file */
-        //#     offset4 offset;
-        //#     count4 count;
-        //# };
-        x.0 = glidenfs_kernels::commit::after_args(x.0).ok_or(BAD_XDR)?;
-        budget.check(x, 8)?;
+    pub(super) fn commit(&self, out: &mut Output, budget: Budget) -> Result<()> {
+        budget.check(8)?;
         // The pseudo-root is a directory. COMMIT has no ROFS error arm.
         //= rfc8881.txt#section-18.3.3
         //# On success, the current filehandle retains its value.
@@ -340,20 +333,19 @@ impl Files<'_> {
         Ok(())
     }
 
-    pub(super) fn write(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        let fd = self.fd(x, 2)?;
-        let offset = x.quad()?;
-        let requested = x.word()?;
-        if requested > 2 {
-            // stable_how4 is an XDR enum (RFC 8881 §§15.1.1.1, 18.32.1).
-            return Err(BAD_XDR);
-        }
+    pub(super) fn write(
+        &self,
+        args: &args::WriteArgs<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        let fd = self.fd(args.stateid, 2)?;
+        let (offset, requested) = (args.offset, args.stable);
         // The session already bounds the request. Writing fewer bytes than
         // sent is allowed (§18.32.3), so an oversize payload is cut to the
         // advertised maxwrite instead of failing as BADXDR.
-        let bytes = x.opaque(usize::MAX)?;
-        let bytes = bytes.get(..MAX_WRITE).unwrap_or(bytes);
-        budget.check(x, 16)?;
+        let bytes = args.data.get(..MAX_WRITE).unwrap_or(args.data);
+        budget.check(16)?;
         // FBIG is decided here, not by pwrite: an offset above i64::MAX would
         // reach the kernel as a negative offset and come back as EINVAL.
         if !extent_fits(offset, bytes.len(), self.volume.max_file_size) {

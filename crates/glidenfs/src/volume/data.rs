@@ -120,14 +120,15 @@ mod tests {
     fn io<'a>(files: &'a Files<'_>, id: StateId, access: u32) -> Result<IoFile<'a>> {
         let mut args = Output::default();
         id.encode(&mut args);
-        files.fd(&mut Input(&args.0), access)
+        files.fd_wire(&mut Input(&args.0), access)
     }
 
     fn close(files: &mut Files<'_>, id: StateId) -> Result<()> {
         let mut args = Output::default();
         args.word(0);
         id.encode(&mut args);
-        files.close(
+        files.operation(
+            4,
             &mut Input(&args.0),
             &mut Output::default(),
             Budget::UNLIMITED,
@@ -139,7 +140,7 @@ mod tests {
         id.encode(&mut args);
         args.words(&[0, access, 0]);
         let mut out = Output::default();
-        files.downgrade(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+        files.operation(21, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 

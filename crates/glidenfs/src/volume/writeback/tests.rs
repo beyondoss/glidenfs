@@ -245,7 +245,7 @@ fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
     }
 
     // COMMIT can flush the inode without mutable access to the compound's handles.
-    type SharedCommit<'v> = fn(&Files<'v>, &mut Input<'_>, &mut Output, Budget) -> Result<()>;
+    type SharedCommit<'v> = fn(&Files<'v>, &mut Output, Budget) -> Result<()>;
     let _: SharedCommit<'_> = Files::commit;
 
     for dirty in [false, true] {
@@ -384,7 +384,7 @@ fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
         std::fs::hard_link(path, path.with_file_name("alias"))?;
         let mut files = volume.compound(ClientId(1));
         files.set(Handle::Real(node.clone()));
-        let held = files.fd(&mut Input(&[0; 16]), 2)?;
+        let held = files.fd_wire(&mut Input(&[0; 16]), 2)?;
         // Never risk hanging this regression test on the old global guard.
         assert!(volume.opens.try_lock().is_ok());
         deny_write(volume, Some(node), 0)?;
@@ -394,11 +394,11 @@ fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
         drop(held);
         deny_write(volume, None, 2)?;
         for id in [[0; 16], [0xff; 16]] {
-            assert!(matches!(files.fd(&mut Input(&id), 2), Err(LOCKED)));
-            files.fd(&mut Input(&id), 1)?;
+            assert!(matches!(files.fd_wire(&mut Input(&id), 2), Err(LOCKED)));
+            files.fd_wire(&mut Input(&id), 1)?;
         }
         volume.release_clients(|client| client == ClientId(2))?;
-        files.fd(&mut Input(&[0; 16]), 2)?;
+        files.fd_wire(&mut Input(&[0; 16]), 2)?;
         Ok(())
     })
 }

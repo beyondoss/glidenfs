@@ -131,7 +131,7 @@ fn id_arg(id: StateId) -> Output {
 }
 
 fn free(files: &mut Files<'_>, id: StateId) -> Result<()> {
-    files.locks(
+    files.operation(
         45,
         &mut Input(&id_arg(id).0),
         &mut Output::default(),
@@ -146,7 +146,7 @@ fn test_ids(files: &Files<'_>, ids: &[StateId]) -> Result<Vec<u32>> {
         id.encode(&mut a);
     }
     let mut out = Output::default();
-    files.test_stateids(&mut Input(&a.0), &mut out)?;
+    files.test_stateids_wire(&mut Input(&a.0), &mut out)?;
     let mut x = Input(&out.0);
     let n = x.word()?;
     (0..n).map(|_| x.word()).collect()
@@ -156,7 +156,12 @@ fn close(files: &mut Files<'_>, id: StateId) -> Result<()> {
     let mut a = Output::default();
     a.word(0);
     id.encode(&mut a);
-    files.close(&mut Input(&a.0), &mut Output::default(), Budget::UNLIMITED)
+    files.operation(
+        4,
+        &mut Input(&a.0),
+        &mut Output::default(),
+        Budget::UNLIMITED,
+    )
 }
 
 fn downgrade(files: &mut Files<'_>, id: StateId, access: u32) -> Result<StateId> {
@@ -164,12 +169,12 @@ fn downgrade(files: &mut Files<'_>, id: StateId, access: u32) -> Result<StateId>
     id.encode(&mut a);
     a.words(&[0, access, 0]);
     let mut out = Output::default();
-    files.downgrade(&mut Input(&a.0), &mut out, Budget::UNLIMITED)?;
+    files.operation(21, &mut Input(&a.0), &mut out, Budget::UNLIMITED)?;
     StateId::decode(&mut Input(&out.0))
 }
 
 fn io(files: &Files<'_>, id: StateId, access: u32) -> Result<()> {
-    files.fd(&mut Input(&id_arg(id).0), access).map(|_| ())
+    files.fd_wire(&mut Input(&id_arg(id).0), access).map(|_| ())
 }
 
 /// RFC 8881 §18.10.3, restated for the three operations by §18.11.3 and

@@ -5,7 +5,7 @@ use crate::status::{
     NOTSUPP, ROFS, STALE, SYMLINK, WRONG_TYPE,
 };
 use crate::{
-    nfs::Budget,
+    nfs::{Budget, Op},
     session::{ClientId, lock, random},
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
@@ -27,7 +27,9 @@ use std::{
 };
 
 mod access;
+pub(crate) mod args;
 mod attrs;
+pub(crate) use attrs::Bitmap;
 mod cache;
 mod courtesy;
 mod creation;
@@ -67,8 +69,12 @@ mod storage;
 mod tests;
 #[cfg(test)]
 mod unprivileged;
+#[cfg(test)]
+mod wire;
 mod writeback;
-use state::{Grants, Other, StateId};
+use args::Secinfo;
+pub(crate) use state::StateId;
+use state::{Grants, Other};
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
@@ -629,27 +635,9 @@ impl Files<'_> {
     }
 }
 
-/// Consume CREATE's createattrs (RFC 8881 §18.4.1) without acting on them.
-/// Only BADXDR means the attributes are malformed; any other error is a
-/// refusal the operation itself reports.
-pub(crate) fn skip_create_attributes(x: &mut Input<'_>) -> Result<()> {
-    namespace::Attributes::for_create(x).map(drop)
-}
-
-/// Consume SETATTR's obj_attributes (RFC 8881 §18.30.1); see
-/// [`skip_create_attributes`].
-pub(crate) fn skip_setattr_attributes(x: &mut Input<'_>) -> Result<()> {
-    namespace::Attributes::for_setattr(x).map(drop)
-}
-
-/// Consume OPEN's openhow (RFC 8881 §18.16.1); see [`skip_create_attributes`].
-pub(crate) fn skip_open_how(x: &mut Input<'_>) -> Result<()> {
-    Creation::decode(x).map(drop)
-}
-
-fn component<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
-    // component4 has no XDR bound. Check maxname only after decoding.
-    let name = x.opaque(usize::MAX)?;
+/// A component4 as decoded: it has no XDR bound, so maxname and the name
+/// rules are checked when the operation runs (RFC 8881 §14.2).
+fn component(name: &[u8]) -> Result<&[u8]> {
     if name.len() > MAX_NAME as usize {
         return Err(NAMETOOLONG);
     }
@@ -768,38 +756,29 @@ impl Files<'_> {
         self.state = state;
         Ok(())
     }
-    fn secinfo(
-        &mut self,
-        op: u32,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-    ) -> Result<()> {
-        if op == 33 {
-            let name = component(x)?;
-            match self.handle()? {
-                Handle::Real(dir) => {
-                    Volume::metadata(&Volume::child_descriptor(dir, name)?)?;
-                }
-                Handle::Pseudo if name == b"v000" => {}
-                Handle::Pseudo => return Err(NOENT),
-            }
-        } else {
-            match x.word()? {
-                0 => {
-                    self.handle()?;
-                }
-                1 => {
-                    // §15.2 permits SYMLINK for LOOKUPP but only
-                    // NOTDIR for this SECINFO_NO_NAME type error.
-                    if matches!(self.handle()?, Handle::Real(dir) if dir.kind == fs::FileType::Symlink)
-                    {
-                        return Err(NOTDIR);
+    fn secinfo(&mut self, op: &Secinfo<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        match *op {
+            Secinfo::Name(name) => {
+                let name = component(name)?;
+                match self.handle()? {
+                    Handle::Real(dir) => {
+                        Volume::metadata(&Volume::child_descriptor(dir, name)?)?;
                     }
-                    self.parent()?;
+                    Handle::Pseudo if name == b"v000" => {}
+                    Handle::Pseudo => return Err(NOENT),
                 }
-                // secinfo_style4 is an XDR enum (RFC 8881 §18.45.1).
-                _ => return Err(BAD_XDR),
+            }
+            Secinfo::CurrentFh => {
+                self.handle()?;
+            }
+            Secinfo::Parent => {
+                // §15.2 permits SYMLINK for LOOKUPP but only
+                // NOTDIR for this SECINFO_NO_NAME type error.
+                if matches!(self.handle()?, Handle::Real(dir) if dir.kind == fs::FileType::Symlink)
+                {
+                    return Err(NOTDIR);
+                }
+                self.parent()?;
             }
         }
         if let Some(services) = self.services {
@@ -810,7 +789,7 @@ impl Files<'_> {
                 .into_iter()
                 .filter(|service| services.accepts(*service))
                 .collect();
-            budget.check(x, 4 + 28 * accepted.len())?;
+            budget.check(4 + 28 * accepted.len())?;
             out.word(u32::try_from(accepted.len()).map_err(|_| BAD_XDR)?);
             for service in accepted {
                 out.word(6);
@@ -835,61 +814,55 @@ impl Files<'_> {
         out.opaque(fs::readlinkat(&node.file, "", Vec::new())?.as_bytes())?;
         Ok(())
     }
-    pub(crate) fn operation(
-        &mut self,
-        op: u32,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-    ) -> Result<()> {
+    /// Run one decoded operation on the current filehandle.
+    pub(crate) fn execute(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        let code = op.code();
         // Leave state release and exact replay available after storage loss.
-        if matches!(op, 11 | 13 | 25 | 28 | 29 | 34 | 38) {
+        if matches!(code, 11 | 13 | 25 | 28 | 29 | 34 | 38) {
             self.volume.ordinary_io()?;
-        } else if op == 6 {
+        } else if code == 6 {
             self.volume.recovery_ready()?;
         }
-        if matches!(op, 5 | 6 | 11 | 25 | 28 | 29 | 34 | 38) {
+        if matches!(code, 5 | 6 | 11 | 25 | 28 | 29 | 34 | 38) {
             self.volume.writeback.ready()?;
         }
         match op {
-            24 | 23 => self.set(Handle::Pseudo),
-            22 => {
-                let id = x.opaque(128)?;
-                self.set(if id == self.volume.pseudo {
+            Op::PutPubFh | Op::PutRootFh => self.set(Handle::Pseudo),
+            Op::PutFh(id) => {
+                self.set(if *id == self.volume.pseudo {
                     Handle::Pseudo
                 } else {
                     Handle::Real(self.volume.lookup(id)?)
                 });
             }
-            32 => self.saved = Some((self.handle()?.clone(), self.state)),
-            31 => self.restore_fh()?,
-            15 => self.set(Handle::Real(self.child(component(x)?)?)),
-            16 => self.set(self.parent()?),
-            33 | 52 => self.secinfo(op, x, out, budget)?,
-            10 => out.opaque(match self.handle()? {
+            Op::SaveFh => self.saved = Some((self.handle()?.clone(), self.state)),
+            Op::RestoreFh => self.restore_fh()?,
+            Op::Lookup(name) => self.set(Handle::Real(self.child(component(name)?)?)),
+            Op::LookupP => self.set(self.parent()?),
+            Op::Secinfo(secinfo) => self.secinfo(secinfo, out, budget)?,
+            Op::GetFh => out.opaque(match self.handle()? {
                 Handle::Pseudo => &self.volume.pseudo,
                 Handle::Real(n) => &n.id,
             })?,
-            6 => self.create(x, out, budget)?,
-            11 => self.link(x, out, budget)?,
-            27 => self.readlink(out)?,
-            29 => self.rename(x, out, budget)?,
-            34 => self.setattrs(x, out, budget)?,
-            12..=14 | 45 => self.locks(op, x, out, budget)?,
-            9 => self.attrs(x, out)?,
-            17 | 37 => self.verify(op, x, out)?,
-            26 => self.list(x, out, budget)?,
-            3 => {
-                let requested = x.word()?;
-                out.words(&self.handle()?.access(requested)?);
-            }
-            21 => self.downgrade(x, out, budget)?,
-            55 => self.test_stateids(x, out)?,
-            4 => self.close(x, out, budget)?,
-            38 => self.write(x, out, budget)?,
-            25 => self.read(x, out, budget)?,
-            5 => self.commit(x, out, budget)?,
-            28 => self.remove(x, out, budget)?,
+            Op::Create(args) => self.create(args, out, budget)?,
+            Op::Link(name) => self.link(name, out, budget)?,
+            Op::ReadLink => self.readlink(out)?,
+            Op::Rename { old, new } => self.rename((old, new), out, budget)?,
+            Op::Setattr(args) => self.setattrs(args, out, budget)?,
+            Op::Lock(args) | Op::Lockt(args) => self.locks(args, out, budget)?,
+            Op::Locku(args) => self.unlock(args, out, budget)?,
+            Op::FreeStateid(id) => self.free_lock_stateid(*id, budget)?,
+            Op::Getattr(bits) => self.attrs(*bits, out)?,
+            Op::Verify(args) => self.verify(args, out)?,
+            Op::Readdir(args) => self.list(args, out, budget)?,
+            Op::Access(requested) => out.words(&self.handle()?.access(*requested)?),
+            Op::OpenDowngrade(args) => self.downgrade(args, out, budget)?,
+            Op::TestStateid(ids) => self.test_stateids(ids, out)?,
+            Op::Close(id) => self.close(*id, out, budget)?,
+            Op::Write(args) => self.write(args, out, budget)?,
+            Op::Read(args) => self.read(args, out, budget)?,
+            Op::Commit => self.commit(out, budget)?,
+            Op::Remove(name) => self.remove(name, out, budget)?,
             _ => return Err(NOTSUPP),
         }
         Ok(())

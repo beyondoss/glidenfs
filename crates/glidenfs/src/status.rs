@@ -29,7 +29,6 @@ pub(crate) const DENIED: Status = Status(10010);
 pub(crate) const EXPIRED: Status = Status(10011);
 pub(crate) const LOCKED: Status = Status(10012);
 pub(crate) const GRACE: Status = Status(10013);
-#[cfg(test)]
 pub(crate) const SHARE_DENIED: Status = Status(10015);
 pub(crate) const WRONGSEC: Status = Status(10016);
 pub(crate) const CLID_INUSE: Status = Status(10017);

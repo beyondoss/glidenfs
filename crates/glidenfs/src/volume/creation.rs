@@ -89,6 +89,7 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Creation {
     Existing,
     Unchecked,

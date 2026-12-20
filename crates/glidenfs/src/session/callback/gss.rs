@@ -112,7 +112,7 @@ fn create(f: &Fixture, bindings: &mut Bindings, alts: &[Output]) -> Result<(Sess
 fn control(f: &Fixture, session: &Session, alts: &[Output]) -> Result<()> {
     let arg = offer(alts);
     let mut x = Input(&arg.0);
-    session.backchannel_ctl(&mut x, Budget::UNLIMITED, &f.export.sessions)
+    session.backchannel_ctl(&Offer::read(&mut x), Budget::UNLIMITED, &f.export.sessions)
 }
 
 fn security(session: &Session) -> Result<Callback> {

@@ -280,16 +280,27 @@ writing the reply. A COMPOUND stops at the first error. Earlier effects can
 remain visible. State and replies are in memory only.
 
 A request is decoded in full before any operation runs (RFC 8881 §16.2.3, the
-second pass). After the header, `nfs/decode.rs` walks every operation's
-arguments on a copy of the cursor, borrowing the request and allocating
-nothing, then requires the input to be exhausted. A COMPOUND that does not
-decode has no effect, does not touch the slot, and answers NFS4ERR_BADXDR
-with no results. An operation refused whatever its arguments (unknown opcode,
-SEQUENCE or a session operation out of place) ends the walk. COMPOUNDs longer
-than `MAX_OPS` skip it, since SEQUENCE refuses them with TOO_MANY_OPS first.
-Execution then reads the same arguments again, so each operation's reader
-and its entry in the walk must agree; the tests in `nfs/tests/decode.rs` cut
-every operation at every byte to hold them together.
+second pass), and decoded once. After the header, `nfs/decode.rs` reads each
+operation into an `Op` (`nfs/op.rs`): a typed enum whose variants borrow the
+request buffer. The decoded operations live in a fixed array on the stack, one
+slot per `MAX_OPS`, so decoding allocates nothing per operation. Decoding then
+requires the input to be exhausted. A COMPOUND that does not decode has no
+effect, does not touch the slot, and answers NFS4ERR_BADXDR with no results.
+An operation refused whatever its arguments (unknown opcode, SEQUENCE or a
+session operation out of place) is decoded as `Op::Refused` and ends decoding,
+as does a reader whose own refusal is the operation's answer (attributes, an
+open's createhow, a callback offer): that refusal is kept in the `Op` as a
+`Result` and reported when the operation runs, at the point the RFC orders it.
+COMPOUNDs longer than `MAX_OPS` decode only the first operation, since SEQUENCE
+refuses them with TOO_MANY_OPS first.
+
+Execution takes `&Op` and never reads the request: argument checks that depend
+on state (a stateid, a name, a range) run in the operation, after the checks
+the RFC orders before them. `Budget` carries the opcodes of the next two
+operations for the reply reserve. Because there is one reader, a request that
+decodes cannot fail to decode while executing, so no operation has a partial
+effect from a malformed argument. The tests in `nfs/tests/decode.rs` cut every
+operation at every byte to hold that.
 
 The [replay kernel](crates/kernels/src/session_replay.rs) holds that decision as a
 pure function of the slot's phase, the request's sequence ID and whether the

@@ -6,6 +6,9 @@ use crate::status::{
     PERM, ROFS, STALE, WRONG_TYPE, XDEV,
 };
 
+/// Largest linktext this server decodes for CREATE of a symlink.
+pub(super) const LINK_LIMIT: usize = 4096;
+
 enum Create<'a> {
     Directory,
     Link(&'a [u8]),
@@ -27,7 +30,7 @@ fn chmod_pinned(file: &File, mode: Mode) -> io::Result<()> {
     fs::chmodat(fs::CWD, path, mode, AtFlags::empty()).map_err(Into::into)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Attributes {
     pub(super) mode: Option<u32>,
     pub size: Option<u64>,
@@ -281,14 +284,13 @@ impl Files<'_> {
 
     pub(super) fn setattrs(
         &self,
-        x: &mut Input<'_>,
+        args: &args::SetattrArgs,
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
         let node = self.node()?;
-        let mut state = Input(x.take(16)?);
-        let a = Attributes::for_setattr(x)?;
-        budget.setattr(x, a.bits)?;
+        let a = args.attrs.as_ref().map_err(|e| *e)?;
+        budget.setattr(a.bits)?;
         // Validate before any mode change. SETATTR's error set includes
         // WRONG_TYPE, but neither ISDIR nor SYMLINK (RFC 8881 §15.2).
         if a.size.is_some() && node.kind != fs::FileType::RegularFile {
@@ -298,12 +300,12 @@ impl Files<'_> {
         let _guard = lock(&node.namespace)?;
         a.check_ownership(&node.file)?;
         let mut applied = 0;
-        let metadata_fd = Self::metadata_fd(&node, &a)?;
-        let data_fd = a.size.map(|_| self.fd(&mut state, 2)).transpose()?;
+        let metadata_fd = Self::metadata_fd(&node, a)?;
+        let data_fd = a.size.map(|_| self.fd(args.stateid, 2)).transpose()?;
         let _barrier = node.barrier(&self.volume.writeback)?;
         let mutation = Self::apply_setattrs(
             &node,
-            &a,
+            a,
             data_fd.as_deref(),
             metadata_fd.as_ref(),
             &mut applied,
@@ -378,19 +380,19 @@ impl Files<'_> {
 
     pub(super) fn create(
         &mut self,
-        x: &mut Input<'_>,
+        args: &args::CreateArgs<'_>,
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
-        let target = match x.word()? {
+        let target = match args.kind {
             2 => Create::Directory,
-            5 => Create::Link(x.opaque(4096)?),
+            5 => Create::Link(args.link),
             6 => Create::Special(fs::FileType::Socket),
             7 => Create::Special(fs::FileType::Fifo),
             _ => return Err(BADTYPE), // NFS4ERR_BADTYPE, including devices
         };
-        let name = component(x)?;
-        let a = Attributes::for_create(x)?;
+        let name = component(args.name)?;
+        let a = args.attrs.as_ref().map_err(|e| *e)?;
         if a.size.is_some() {
             return Err(INVAL);
         }
@@ -399,7 +401,7 @@ impl Files<'_> {
         } else {
             a.bits
         };
-        budget.create(x, applied)?;
+        budget.create(applied)?;
         let dir = self.node()?;
         let _guard = lock(&dir.namespace)?;
         let before = dir.change()?;
@@ -449,14 +451,9 @@ impl Files<'_> {
             _ => Err(XDEV),
         }
     }
-    pub(super) fn remove(
-        &mut self,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-    ) -> Result<()> {
-        let name = component(x)?;
-        budget.check(x, 20)?;
+    pub(super) fn remove(&mut self, name: &[u8], out: &mut Output, budget: Budget) -> Result<()> {
+        let name = component(name)?;
+        budget.check(20)?;
         let dir = self.node()?;
         let _guard = lock(&dir.namespace)?;
         let before = dir.change()?;
@@ -483,10 +480,15 @@ impl Files<'_> {
         change_info(out, before, dir.change()?);
         Ok(())
     }
-    pub(super) fn rename(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        let old = component(x)?;
-        let new = component(x)?;
-        budget.check(x, 40)?;
+    pub(super) fn rename(
+        &self,
+        (old, new): (&[u8], &[u8]),
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        let old = component(old)?;
+        let new = component(new)?;
+        budget.check(40)?;
         let (source, dest) = self.namespace_pair()?;
         let (first, second) = if source.id < dest.id {
             (&source, &dest)
@@ -563,9 +565,9 @@ impl Files<'_> {
         change_info(out, b, dest.change()?);
         Ok(())
     }
-    pub(super) fn link(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        let name = component(x)?;
-        budget.check(x, 20)?;
+    pub(super) fn link(&self, name: &[u8], out: &mut Output, budget: Budget) -> Result<()> {
+        let name = component(name)?;
+        budget.check(20)?;
         let (file, dir) = self.namespace_pair()?;
         dir.directory_or(NOTDIR)?;
         if file.kind == fs::FileType::Directory {

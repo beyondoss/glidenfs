@@ -1,8 +1,12 @@
 //! OPEN, CLOSE and the stateid-resolved read path of the current handle.
-use super::{namespace::Attributes, *};
+use super::{
+    args::{self, Claim},
+    namespace::Attributes,
+    *,
+};
 use crate::status::{
-    BAD_STATE, DELAY, INVAL, ISDIR, LOCKED, NO_GRACE, NOENT, OPENMODE, RECLAIM_BAD, SERVERFAULT,
-    STALE,
+    BAD_STATE, DELAY, INVAL, ISDIR, LOCKED, NO_GRACE, NOENT, OPENMODE, RECLAIM_BAD,
+    RECLAIM_CONFLICT, SERVERFAULT, SHARE_DENIED, STALE,
 };
 
 /// OPEN4args past its claim gates (RFC 8881 18.16.1).
@@ -15,7 +19,7 @@ struct OpenArgs<'x> {
     owner: &'x [u8],
     create: Creation,
     attrs: Attributes,
-    claim: u32,
+    claim: Claim<'x>,
 }
 
 /// Where an OPEN lands: the existing node, or a name to publish a staged file under.
@@ -34,63 +38,60 @@ struct Scanned<'o> {
 }
 
 impl Files<'_> {
-    fn open_args<'x>(&self, x: &mut Input<'x>) -> Result<(OpenArgs<'x>, Option<grace::Grant<'_>>)> {
-        x.word()?;
-        let requested = x.word()?;
+    fn open_args<'x>(
+        &self,
+        req: &args::OpenRequest<'x>,
+    ) -> Result<(OpenArgs<'x>, Option<grace::Grant<'_>>)> {
+        let requested = req.requested;
         let access = requested & 3;
         let want = requested & 0xff00;
         if requested & !0x3ff03 != 0 || want > 0x500 {
             return Err(INVAL);
         }
-        let deny = x.word()?;
+        let deny = req.deny;
         let shares = Scan::new(Modes { access, deny }).ok_or(INVAL)?;
-        x.quad()?;
-        let owner = x.opaque(1024)?;
-        let (create, attrs) = Creation::decode(x)?;
-        let claim = x.word()?;
-        // open_claim_type4 is an XDR enum 0..=6 (RFC 8881 §18.16.1); a
-        // discriminant outside it is a decode error, before any state gate.
-        if claim > 6 {
-            return Err(BAD_XDR);
-        }
+        let (create, attrs) = req.create.as_ref().map_err(|e| *e)?;
+        let claim = req.claim.ok_or(SERVERFAULT)?;
         // RFC 8881 18.16.3: CLAIM_DELEGATE_CUR and CLAIM_DELEG_CUR_FH are
         // valid during and after grace, so RECLAIM_COMPLETE state never
         // gates them. No delegation is ever granted, so the stateid they
         // present designates nothing.
-        if matches!(claim, 2 | 5) {
-            StateId::decode(x)?;
-            if claim == 2 {
-                component(x)?;
+        match claim {
+            Claim::DelegateCur(file) => {
+                component(file)?;
+                return Err(BAD_STATE);
             }
-            return Err(BAD_STATE);
+            Claim::DelegCurFh => return Err(BAD_STATE),
+            _ => {}
         }
-        let grant = self.volume.grant(self.client, claim == 1)?;
+        let grant = self
+            .volume
+            .grant(self.client, matches!(claim, Claim::Previous(_)))?;
         // RFC 8881 18.16.3 lets a server decline CLAIM_DELEGATE_PREV and
         // CLAIM_DELEG_PREV_FH, and 15.2 omits NOTSUPP from OPEN. This server
         // never grants a delegation and CREATE_SESSION purges the previous
         // incarnation's state, so the client "has no current role in
         // reclaiming" one (15.1.9.3): NO_GRACE, after the GRACE gate above.
-        if matches!(claim, 3 | 6) {
-            if claim == 3 {
-                component(x)?;
+        match claim {
+            Claim::DelegatePrev(file) => {
+                component(file)?;
+                return Err(NO_GRACE);
             }
-            return Err(NO_GRACE);
+            Claim::DelegPrevFh => return Err(NO_GRACE),
+            _ => {}
         }
         // 18.16.3: OPEN4_CREATE names the file, so the claim must carry a
         // name: CLAIM_NULL (or a delegation claim). CLAIM_PREVIOUS and
         // CLAIM_FH carry none, so a create with them is INVAL.
-        if matches!(claim, 1 | 4) && !matches!(create, Creation::Existing) {
+        if matches!(claim, Claim::Previous(_) | Claim::Fh) && !matches!(create, Creation::Existing)
+        {
             return Err(INVAL);
         }
-        if claim == 1 {
-            // open_delegation_type4 is an XDR enum (RFC 4506 4.3): NONE, READ,
-            // WRITE, NONE_EXT. No delegation is ever granted, so claiming one
-            // is a reclaim that could not have existed (RFC 8881 15.1.9.4).
-            match x.word()? {
-                0 => {}
-                1..=3 => return Err(RECLAIM_BAD),
-                _ => return Err(BAD_XDR),
-            }
+        // open_delegation_type4 is an XDR enum (RFC 4506 4.3): NONE, READ,
+        // WRITE, NONE_EXT. No delegation is ever granted, so claiming one
+        // is a reclaim that could not have existed (RFC 8881 15.1.9.4).
+        if matches!(claim, Claim::Previous(1..=3)) {
+            return Err(RECLAIM_BAD);
         }
         let args = OpenArgs {
             requested,
@@ -98,28 +99,23 @@ impl Files<'_> {
             want,
             deny,
             shares,
-            owner,
-            create,
-            attrs,
+            owner: req.owner,
+            create: *create,
+            attrs: attrs.clone(),
             claim,
         };
         Ok((args, grant))
     }
 
-    fn open_target<'x>(
-        &self,
-        x: &mut Input<'x>,
-        parent: &Arc<Node>,
-        args: &mut OpenArgs<'_>,
-    ) -> Result<Target<'x>> {
+    fn open_target<'x>(&self, parent: &Arc<Node>, args: &mut OpenArgs<'x>) -> Result<Target<'x>> {
         let mut target = Target {
             current: None,
             publish: None,
             sync_parent: None,
         };
         match args.claim {
-            0 => {
-                let name = component(x)?;
+            Claim::Null(name) => {
+                let name = component(name)?;
                 match self.volume.open_child(parent, name) {
                     Ok(node) => {
                         args.create.existing(&node, &mut args.attrs)?;
@@ -135,9 +131,9 @@ impl Files<'_> {
                     Err(e) => return Err(e),
                 }
             }
-            1 | 4 => target.current = Some(parent.clone()),
-            // Delegation claims and out-of-range values returned above.
-            _ => return Err(BAD_XDR),
+            Claim::Previous(_) | Claim::Fh => target.current = Some(parent.clone()),
+            // Delegation claims returned in `open_args`.
+            _ => return Err(SERVERFAULT),
         }
         Ok(target)
     }
@@ -190,7 +186,11 @@ impl Files<'_> {
             if !args.shares.add(held, same) {
                 // A reclaim that collides with another reclaimed share is
                 // RECLAIM_CONFLICT (RFC 8881 15.1.9.5), as for LOCK.
-                return Err(Status(if args.claim == 1 { 10035 } else { 10015 }));
+                return Err(if matches!(args.claim, Claim::Previous(_)) {
+                    RECLAIM_CONFLICT
+                } else {
+                    SHARE_DENIED
+                });
             }
             if other.access == args.access {
                 scanned.requested_fd = Some(&other.fd);
@@ -274,14 +274,14 @@ impl Files<'_> {
         Ok(())
     }
 
-    pub(crate) fn open(
+    pub(crate) fn open_request(
         &mut self,
-        x: &mut Input<'_>,
+        req: &args::OpenRequest<'_>,
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
         self.volume.writeback.ready()?;
-        let (mut args, grant) = self.open_args(x)?;
+        let (mut args, grant) = self.open_args(req)?;
         let parent = self.node()?;
         let _guard = lock(&parent.namespace)?;
         let before = parent.change()?;
@@ -289,9 +289,9 @@ impl Files<'_> {
             current,
             publish,
             sync_parent,
-        } = self.open_target(x, &parent, &mut args)?;
+        } = self.open_target(&parent, &mut args)?;
         // Preflight the reply before staging or changing a file.
-        budget.open(x, args.attrs.bits, args.requested)?;
+        budget.open(args.attrs.bits, args.requested)?;
         args.attrs.check_size(self.volume.max_file_size)?;
         let mut fresh = match &current {
             Some(node) => reopen(node, args.access)?,
@@ -396,13 +396,13 @@ impl Files<'_> {
         self.state = Some(state);
         Self::encode_open_reply(out, &args, state, (before, after))
     }
-    pub(super) fn fd(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
+    pub(super) fn fd(&self, id: StateId, access: u32) -> Result<IoFile<'_>> {
         // The pseudo-root is a directory: READ, WRITE and size SETATTR have no
         // ROFS arm for it (RFC 8881 §§18.22.3, 18.32.4, 18.30.4).
         let Handle::Real(node) = self.handle()? else {
             return Err(ISDIR);
         };
-        let id = self.stateid(x, false)?;
+        let id = self.resolve(id, false)?;
         if (id.seq == 0 && id.other.0 == [0; 12])
             || (id.seq == u32::MAX && id.other.0 == [0xff; 12])
         {
@@ -441,14 +441,8 @@ impl Files<'_> {
         }
         Ok(IoFile::Open(open.fd.clone()))
     }
-    pub(super) fn close(
-        &mut self,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-    ) -> Result<()> {
-        x.word()?;
-        let state = self.stateid(x, true)?;
+    pub(super) fn close(&mut self, id: StateId, out: &mut Output, budget: Budget) -> Result<()> {
+        let state = self.resolve(id, true)?;
         let node = self.stateid_node()?;
         let mut opens = lock(&self.volume.opens)?;
         let open = opens.get(&state.other).ok_or(BAD_STATE)?;
@@ -456,7 +450,7 @@ impl Files<'_> {
             return Err(BAD_STATE);
         }
         state.check(open.id)?;
-        budget.check(x, 16)?;
+        budget.check(16)?;
         // Take every fallible guard before changing state, so CLOSE either
         // releases everything or returns an error with all state intact
         // (RFC 8881 18.2.4) and a retry reaches the same outcome.
@@ -477,17 +471,22 @@ impl Files<'_> {
         out.words(&[u32::MAX, 0, 0, 0]);
         Ok(())
     }
-    pub(super) fn read(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        let fd = self.fd(x, 1)?;
-        let offset = x.quad()?;
-        let request = x.word()? as usize;
+    pub(super) fn read(
+        &self,
+        args: &args::ReadArgs,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        let fd = self.fd(args.stateid, 1)?;
+        let offset = args.offset;
+        let request = args.count as usize;
         let count = request
             .min(65536)
-            .min(budget.available(x).saturating_sub(8) & !3);
+            .min(budget.available().saturating_sub(8) & !3);
         // An empty read at EOF is valid. A short read before EOF must
         // leave enough space to make progress on the next request.
         if count == 0 && request != 0 && offset < fd.metadata()?.len() {
-            budget.check(x, 12)?;
+            budget.check(12)?;
         }
         let pos = out.0.len();
         out.words(&[0, 0]);

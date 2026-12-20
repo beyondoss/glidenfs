@@ -13,9 +13,10 @@ use crate::status::{
 use crate::{
     nfs::{Budget, error_size},
     volume::Volume,
-    xdr::{BAD_XDR, Input, Output, Result, Status},
+    xdr::{BAD_XDR, Input, Output, Result, Status, refusable},
 };
-use callback::{Backchannel, Callback, Offer};
+pub(crate) use callback::Offer;
+use callback::{Backchannel, Callback};
 use glidenfs_kernels::{
     admission::{Principal, same_principal},
     principal::{self as binding, Exchange, Held},
@@ -71,7 +72,7 @@ const NON_PNFS: u32 = 0x0001_0000;
 
 #[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
 pub(crate) struct ClientId(pub u64);
-type SessionId = [u8; 16];
+pub(crate) type SessionId = [u8; 16];
 
 /// The principal the unit tests act as unless a test says otherwise.
 #[cfg(test)]
@@ -432,6 +433,7 @@ impl Registry {
 }
 // RFC 8881 §18.35. Decode the complete union before deciding whether the
 // offer is usable. Counted lists borrow the RPC record and allocate nothing.
+#[derive(Clone, Copy)]
 enum StateProtection {
     None,
     Machine,
@@ -536,46 +538,28 @@ impl Sessions {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
-        self.exchange_for(x, out, budget, &test_principal(), None)
+        let args = ExchangeArgs::decode(x)?;
+        x.end()?;
+        self.exchange_for(&args, out, budget, &test_principal(), None)
     }
 
     pub(crate) fn exchange_for(
         &self,
-        x: &mut Input<'_>,
+        args: &ExchangeArgs<'_>,
         out: &mut Output,
         budget: Budget,
         who: &Principal,
         volume: Option<&Volume>,
     ) -> Result<()> {
-        let verifier = x.quad()?;
-        let owner = x.opaque(1024)?;
-        let flags = x.word()?;
-        let protection = StateProtection::read(x)?;
-        // nii_date is an nfstime4, whose nseconds must stay below 10^9
-        // (RFC 8881 §3.3.1), and nii_domain and nii_name are utf8str_cis, so
-        // INVAL for non-UTF-8 outside filenames is allowed by §14.4.
-        let valid_impl = if x.boolean()? {
-            let domain = x.opaque(usize::MAX)?;
-            let name = x.opaque(usize::MAX)?;
-            x.quad()?;
-            x.word()? < 1_000_000_000
-                && std::str::from_utf8(domain).is_ok()
-                && std::str::from_utf8(name).is_ok()
-        } else {
-            true
-        };
-        budget.check_end(x)?;
-        if flags & !(UPDATE | 0x0007_0103) != 0 || !valid_impl {
+        let flags = args.flags;
+        if flags & !(UPDATE | 0x0007_0103) != 0 || !args.valid_impl {
             return Err(INVAL);
         }
-        protection.validate(self.protected())?;
+        args.protection.validate(self.protected())?;
         // clientid, sequence, flags, SP4_NONE, owner, scope, no impl ID.
-        budget.check(
-            x,
-            8 + 12 + 8 + 2 * (4 + self.owner.len().next_multiple_of(4)) + 4,
-        )?;
+        budget.check(8 + 12 + 8 + 2 * (4 + self.owner.len().next_multiple_of(4)) + 4)?;
         let mut table = lock(&self.table)?;
-        let id = table.exchange(owner, verifier, flags & UPDATE != 0, who, volume)?;
+        let id = table.exchange(args.owner, args.verifier, flags & UPDATE != 0, who, volume)?;
         let client = table.clients.get(&id).ok_or(STALE_CLIENT)?;
         let flags = if client.confirmed {
             CONFIRMED | NON_PNFS
@@ -600,34 +584,31 @@ impl Sessions {
         budget: Budget,
         bindings: &mut Bindings,
     ) -> Result<()> {
-        self.create_for(x, out, volume, budget, bindings, &test_principal())
+        let args = CreateSessionArgs::decode(x)?;
+        x.end()?;
+        self.create_for(&args, out, volume, budget, bindings, &test_principal())
     }
 
     pub(crate) fn create_for(
         &self,
-        x: &mut Input<'_>,
+        args: &CreateSessionArgs,
         out: &mut Output,
         volume: &Volume,
         budget: Budget,
         bindings: &mut Bindings,
         who: &Principal,
     ) -> Result<()> {
-        let client = ClientId(x.quad()?);
-        let seq = x.word()?;
-        let flags = x.word()?;
-        //= rfc8881.txt#section-2.10.6.4
-        //# When the
-        //# session is created (Section 18.36), for each channel (fore and back),
-        //# the client and server negotiate the maximum-sized request they will
-        //# send or process (ca_maxrequestsize), the maximum-sized reply they
-        //# will return or process (ca_maxresponsesize), and the maximum-sized
-        //# reply they will store in the reply cache (ca_maxresponsesize_cached).
-        let fore = Channel::read(x)?;
-        let back = Channel::read(x)?;
-        let offer = Offer::read(x)?;
-        budget.check_end(x)?;
+        let CreateSessionArgs {
+            client,
+            seq,
+            flags,
+            fore,
+            back,
+            ..
+        } = *args;
+        let offer = args.offer.as_ref().map_err(|e| *e)?;
         // Session ID, sequence, flags and two seven-word channel descriptors.
-        budget.check(x, 16 + 8 + 2 * 28)?;
+        budget.check(16 + 8 + 2 * 28)?;
         let mut table = lock(&self.table)?;
         table.expire(volume, Instant::now())?;
         let record = table.clients.get(&client).ok_or(STALE_CLIENT)?;
@@ -694,14 +675,13 @@ impl Sessions {
     }
     pub(crate) fn destroy_session(
         &self,
-        x: &mut Input<'_>,
+        id: SessionId,
         current: Option<&Session>,
         last: bool,
         budget: Budget,
         bindings: &Bindings,
     ) -> Result<()> {
-        let id: SessionId = x.fixed()?;
-        budget.check(x, 0)?;
+        budget.check(0)?;
         let mut table = lock(&self.table)?;
         let target = table.sessions.get(&id).ok_or(BAD_SESSION)?;
         let same = current.is_some_and(|s| std::ptr::eq(s, target.as_ref()));
@@ -726,7 +706,7 @@ impl Sessions {
         volume: &Volume,
         budget: Budget,
     ) -> Result<()> {
-        self.destroy_client_for(x, volume, budget, &test_principal())
+        self.destroy_client_for(ClientId(x.quad()?), volume, budget, &test_principal())
     }
 
     /// RFC 8881 18.50.3 and 15.1.6.4: only the principal that established the
@@ -734,13 +714,12 @@ impl Sessions {
     /// or not the record is busy. `binding::destroy_client` decides.
     pub(crate) fn destroy_client_for(
         &self,
-        x: &mut Input<'_>,
+        id: ClientId,
         volume: &Volume,
         budget: Budget,
         who: &Principal,
     ) -> Result<()> {
-        let id = ClientId(x.quad()?);
-        budget.check(x, 0)?;
+        budget.check(0)?;
         let mut t = lock(&self.table)?;
         if let Some(record) = t.clients.get(&id)
             && !binding::destroy_client(same_principal(&record.principal, who))
@@ -761,40 +740,87 @@ impl Sessions {
     }
 }
 
-/// Consume the arguments of EXCHANGE_ID (RFC 8881 §18.35.1) without acting on
-/// them. Only BADXDR means the arguments are malformed; any other error is a
-/// refusal the operation itself reports.
-pub(crate) fn skip_exchange_id(x: &mut Input<'_>) -> Result<()> {
-    x.quad()?;
-    x.opaque(1024)?;
-    x.word()?;
-    StateProtection::read(x)?;
-    if x.boolean()? {
-        x.opaque(usize::MAX)?;
-        x.opaque(usize::MAX)?;
-        x.quad()?;
-        x.word()?;
+/// EXCHANGE_ID4args (RFC 8881 §18.35.1), decoded whole.
+pub(crate) struct ExchangeArgs<'a> {
+    verifier: u64,
+    owner: &'a [u8],
+    flags: u32,
+    protection: StateProtection,
+    /// nii_date is an nfstime4, whose nseconds must stay below 10^9
+    /// (RFC 8881 §3.3.1), and nii_domain and nii_name are utf8str_cis, so
+    /// INVAL for non-UTF-8 outside filenames is allowed by §14.4.
+    valid_impl: bool,
+}
+
+impl<'a> ExchangeArgs<'a> {
+    pub(crate) fn decode(x: &mut Input<'a>) -> Result<Self> {
+        let verifier = x.quad()?;
+        let owner = x.opaque(1024)?;
+        let flags = x.word()?;
+        let protection = StateProtection::read(x)?;
+        let valid_impl = if x.boolean()? {
+            let domain = x.opaque(usize::MAX)?;
+            let name = x.opaque(usize::MAX)?;
+            x.quad()?;
+            x.word()? < 1_000_000_000
+                && std::str::from_utf8(domain).is_ok()
+                && std::str::from_utf8(name).is_ok()
+        } else {
+            true
+        };
+        Ok(Self {
+            verifier,
+            owner,
+            flags,
+            protection,
+            valid_impl,
+        })
     }
-    Ok(())
 }
 
-/// Consume the arguments of CREATE_SESSION (RFC 8881 §18.36.1); see
-/// [`skip_exchange_id`].
-pub(crate) fn skip_create_session(x: &mut Input<'_>) -> Result<()> {
-    x.quad()?;
-    x.word()?;
-    x.word()?;
-    Channel::read(x)?;
-    Channel::read(x)?;
-    Offer::read(x).map(drop)
+/// CREATE_SESSION4args (RFC 8881 §18.36.1). The callback offer is decoded
+/// whole, but a refusal in it is the operation's own answer, so it is kept
+/// for [`Sessions::create_for`] to report.
+pub(crate) struct CreateSessionArgs {
+    client: ClientId,
+    seq: u32,
+    flags: u32,
+    fore: Channel,
+    back: Channel,
+    offer: Result<Offer>,
 }
 
-/// Consume the arguments of BACKCHANNEL_CTL (RFC 8881 §18.33.1); see
-/// [`skip_exchange_id`].
-pub(crate) fn skip_backchannel_ctl(x: &mut Input<'_>) -> Result<()> {
-    Offer::read(x).map(drop)
+impl CreateSessionArgs {
+    /// The callback offer was refused: the COMPOUND ends at this operation.
+    pub(crate) fn refused(&self) -> bool {
+        self.offer.is_err()
+    }
+    pub(crate) fn decode(x: &mut Input<'_>) -> Result<Self> {
+        let client = ClientId(x.quad()?);
+        let seq = x.word()?;
+        let flags = x.word()?;
+        //= rfc8881.txt#section-2.10.6.4
+        //# When the
+        //# session is created (Section 18.36), for each channel (fore and back),
+        //# the client and server negotiate the maximum-sized request they will
+        //# send or process (ca_maxrequestsize), the maximum-sized reply they
+        //# will return or process (ca_maxresponsesize), and the maximum-sized
+        //# reply they will store in the reply cache (ca_maxresponsesize_cached).
+        let fore = Channel::read(x)?;
+        let back = Channel::read(x)?;
+        let offer = refusable(Offer::read(x))?;
+        Ok(Self {
+            client,
+            seq,
+            flags,
+            fore,
+            back,
+            offer,
+        })
+    }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Sequence {
     pub id: SessionId,
     serial: u32,

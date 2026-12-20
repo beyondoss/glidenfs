@@ -136,13 +136,14 @@ const SET_ONLY: u128 = (1 << 48) | (1 << 54) | (1 << 63) | (1 << 70) | (1 << 72)
 
 // bitmap4 is unbounded on the wire. Only GETATTR and READDIR may
 // discard unknown requested bits. Never truncate an update or comparison.
-struct Bitmap<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct Bitmap<'a> {
     bits: u128,
     extra: &'a [u8],
 }
 
 impl<'a> Bitmap<'a> {
-    fn read(x: &mut Input<'a>) -> Result<Self> {
+    pub(crate) fn read(x: &mut Input<'a>) -> Result<Self> {
         let n = x.word()?;
         let mut bits = 0;
         for i in 0..n.min(4) {
@@ -153,11 +154,11 @@ impl<'a> Bitmap<'a> {
         Ok(Self { bits, extra })
     }
 
-    fn exact(self) -> Option<u128> {
+    pub(super) fn exact(self) -> Option<u128> {
         self.extra.iter().all(|&b| b == 0).then_some(self.bits)
     }
 
-    fn readable(self) -> Result<u128> {
+    pub(super) fn readable(self) -> Result<u128> {
         if self.bits & SET_ONLY != 0 {
             return Err(INVAL);
         }
@@ -254,9 +255,9 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
 }
 
 impl Files<'_> {
-    pub(super) fn verify(&self, op: u32, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
-        let bits = mask(x)?;
-        let expected = x.opaque(usize::MAX)?;
+    pub(super) fn verify(&self, args: &args::VerifyArgs<'_>, out: &mut Output) -> Result<()> {
+        let bits = args.mask.exact().ok_or(ATTRNOTSUPP)?;
+        let expected = args.expected;
         let handle = self.handle()?;
         if bits & ((1 << 11) | SET_ONLY) != 0 {
             return Err(INVAL);
@@ -274,14 +275,14 @@ impl Files<'_> {
             equal(bits, current.opaque(usize::MAX)?, expected)
         })();
         out.0.truncate(start);
-        match (op, result?) {
+        match (args.op, result?) {
             (17, true) => Err(SAME),
             (37, false) => Err(NOT_SAME),
             _ => Ok(()),
         }
     }
-    pub(super) fn attrs(&self, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
-        let requested = Bitmap::read(x)?.readable()?;
+    pub(super) fn attrs(&self, requested: Bitmap<'_>, out: &mut Output) -> Result<()> {
+        let requested = requested.readable()?;
         self.encode(self.handle()?, requested, out)
     }
     fn encode(&self, h: &Handle, requested: u128, out: &mut Output) -> Result<()> {
@@ -443,14 +444,17 @@ impl Files<'_> {
         Ok(())
     }
 
-    pub(super) fn list(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        let cookie = x.quad()?;
-        let verifier = x.quad()?;
-        let _dircount = x.word()?;
-        let max = x.word()? as usize;
-        let attrs = Bitmap::read(x)?.readable()?;
+    pub(super) fn list(
+        &self,
+        args: &args::ReaddirArgs<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        let (cookie, verifier) = (args.cookie, args.verifier);
+        let max = args.max as usize;
+        let attrs = args.attrs.readable()?;
         let start = out.0.len();
-        let channel = budget.available(x);
+        let channel = budget.available();
         // READDIR4resok always includes a cookie verifier, terminator and EOF.
         if max < 16 {
             return Err(TOOSMALL);
@@ -495,7 +499,7 @@ impl Files<'_> {
                     if size > max {
                         return Err(TOOSMALL);
                     }
-                    budget.check(x, size)?;
+                    budget.check(size)?;
                 }
                 return Ok(false);
             }
@@ -711,7 +715,7 @@ fn metadata_scans_keep_only_handles_the_client_requested() -> Result<()> {
             let mut req = Output::default();
             req.words(&[0, 0, 0, 0, 65536, 65536, 1, bits]);
             let mut out = Output::default();
-            ops.list(&mut Input(&req.0), &mut out, Budget::UNLIMITED)?;
+            ops.operation(26, &mut Input(&req.0), &mut out, Budget::UNLIMITED)?;
             let mut x = Input(&out.0);
             x.quad()?;
             let mut entries = 0;
@@ -760,7 +764,7 @@ fn paginated_listing(volume: &Volume, count: usize, max: u32) -> Result<usize> {
         request.quad(verifier);
         request.words(&[max, max, 0]);
         let mut out = Output::default();
-        ops.list(&mut Input(&request.0), &mut out, Budget::UNLIMITED)?;
+        ops.operation(26, &mut Input(&request.0), &mut out, Budget::UNLIMITED)?;
         assert!(out.0.len() <= max as usize);
         let mut x = Input(&out.0);
         let change = x.quad()?;
@@ -848,12 +852,13 @@ fn readdir_distinguishes_stale_verifiers_and_invalid_cookies() -> Result<()> {
         let mut ops = volume.compound(ClientId(1));
         ops.set(Handle::Real(volume.root.clone()));
         let current = volume.root.change()?;
-        let list = |cookie, verifier| {
+        let mut list = |cookie, verifier| {
             let mut req = Output::default();
             req.quad(cookie);
             req.quad(verifier);
             req.words(&[4096, 4096, 0]);
-            ops.list(
+            ops.operation(
+                26,
                 &mut Input(&req.0),
                 &mut Output::default(),
                 Budget::UNLIMITED,
@@ -952,11 +957,11 @@ fn readdir_only_pins_returned_handles() -> Result<()> {
         let volume = Volume::new(&root)?;
         let mut ops = volume.compound(ClientId(1));
         ops.set(Handle::Real(volume.root.clone()));
-        let list = |max| {
+        let mut list = |max| {
             let mut req = Output::default();
             req.words(&[0, 0, 0, 0, max, max, 1, 1 << 19]);
             let mut out = Output::default();
-            ops.list(&mut Input(&req.0), &mut out, Budget::UNLIMITED)?;
+            ops.operation(26, &mut Input(&req.0), &mut out, Budget::UNLIMITED)?;
             Ok::<_, Status>(out.0)
         };
         // 16 bytes of framing plus 52 bytes per entry.

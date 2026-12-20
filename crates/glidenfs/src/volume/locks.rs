@@ -29,9 +29,13 @@ struct Region {
     write: bool,
 }
 impl Region {
+    #[cfg(test)]
     fn parse(x: &mut Input<'_>, kind: u32) -> Result<Self> {
-        let lo = x.quad()?;
-        let hi = match x.quad()? {
+        let (lo, length) = (x.quad()?, x.quad()?);
+        Self::new(lo, length, kind)
+    }
+    fn new(lo: u64, length: u64, kind: u32) -> Result<Self> {
+        let hi = match length {
             0 => return Err(INVAL),
             u64::MAX => u64::MAX,
             // RFC 8881 §18.10.3 bounds offset + length, *before*
@@ -252,10 +256,10 @@ impl Files<'_> {
     }
     // FREE_STATEID of a lock stateid that holds no locks (RFC 8881 18.38).
     // Freeing a stateid a conflict revoked acknowledges the loss (§8.4.3).
-    fn free_lock_stateid(&mut self, x: &mut Input<'_>, budget: Budget) -> Result<()> {
-        let id = self.stateid_unrevoked(x, false)?;
+    pub(super) fn free_lock_stateid(&mut self, id: StateId, budget: Budget) -> Result<()> {
+        let id = self.resolve_unrevoked(id, false)?;
         if self.volume.courtesy.revoked(self.client, id.other)? {
-            budget.check(x, 0)?;
+            budget.check(0)?;
             self.volume.courtesy.acknowledge(self.client, id.other)?;
             return Ok(());
         }
@@ -274,31 +278,29 @@ impl Files<'_> {
         if !owner.held.is_empty() {
             return Err(LOCKS_HELD);
         }
-        budget.check(x, 0)?;
+        budget.check(0)?;
         owners.swap_remove(p);
         Ok(())
     }
 
-    fn unlock(
+    pub(super) fn unlock(
         &mut self,
-        x: &mut Input<'_>,
+        args: &args::UnlockArgs,
         out: &mut Output,
         budget: Budget,
-        kind: u32,
-        node: &Arc<Node>,
     ) -> Result<()> {
-        x.word()?;
-        let state = self.stateid(x, false)?;
-        let region = Region::parse(x, kind)?;
+        let node = self.lockable()?;
+        let state = self.resolve(args.stateid, false)?;
+        let region = Region::new(args.offset, args.length, args.kind)?;
         let mut owners = lock(&self.volume.locks)?;
         let index = owners
             .iter()
             .position(|l| {
-                l.has_key(state.other) && l.client == self.client && Arc::ptr_eq(&l.node, node)
+                l.has_key(state.other) && l.client == self.client && Arc::ptr_eq(&l.node, &node)
             })
             .ok_or(BAD_STATE)?;
         state.check(owners.get(index).ok_or(BAD_STATE)?.state)?;
-        budget.check(x, 16)?;
+        budget.check(16)?;
         let updated = Owner::modify(&mut owners, index, region, false)?;
         updated.encode(out);
         self.state = Some(updated);
@@ -309,35 +311,31 @@ impl Files<'_> {
     // through its open stateid, or an existing one through its lock stateid.
     fn lock_owner(
         &self,
-        op: u32,
-        x: &mut Input<'_>,
+        named: &args::LockOwner<'_>,
         node: &Arc<Node>,
         opens: &HashMap<Other, Open>,
         owners: &[Owner],
     ) -> Result<(Other, Vec<u8>)> {
-        if op == 13 {
-            x.quad()?;
-            Ok((Other([0; 12]), x.opaque(1024)?.to_vec()))
-        } else if x.boolean()? {
-            x.word()?;
-            let id = self.stateid(x, false)?;
-            x.word()?;
-            x.quad()?;
-            let open = opens
-                .get(&id.other)
-                .filter(|o| o.client == self.client && Arc::ptr_eq(&o.node, node))
-                .ok_or(BAD_STATE)?;
-            id.check(open.id)?;
-            Ok((id.other, x.opaque(1024)?.to_vec()))
-        } else {
-            let id = self.stateid(x, false)?;
-            x.word()?;
-            let owner = owners
-                .iter()
-                .find(|l| l.has_key(id.other) && l.client == self.client)
-                .ok_or(BAD_STATE)?;
-            id.check(owner.state)?;
-            Ok((owner.open, owner.name.clone()))
+        match *named {
+            args::LockOwner::Named(name) => Ok((Other([0; 12]), name.to_vec())),
+            args::LockOwner::New { open: id, name } => {
+                let id = self.resolve(id, false)?;
+                let open = opens
+                    .get(&id.other)
+                    .filter(|o| o.client == self.client && Arc::ptr_eq(&o.node, node))
+                    .ok_or(BAD_STATE)?;
+                id.check(open.id)?;
+                Ok((id.other, name.to_vec()))
+            }
+            args::LockOwner::Existing(id) => {
+                let id = self.resolve(id, false)?;
+                let owner = owners
+                    .iter()
+                    .find(|l| l.has_key(id.other) && l.client == self.client)
+                    .ok_or(BAD_STATE)?;
+                id.check(owner.state)?;
+                Ok((owner.open, owner.name.clone()))
+            }
         }
     }
 
@@ -418,45 +416,34 @@ impl Files<'_> {
         Ok(())
     }
 
+    /// LOCK, or LOCKT when the owner is named rather than a stateid.
     pub(super) fn locks(
         &mut self,
-        op: u32,
-        x: &mut Input<'_>,
+        args: &args::LockArgs<'_>,
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
-        if op == 45 {
-            return self.free_lock_stateid(x, budget);
-        }
-        let target = self.lockable();
-        let kind = x.word()?;
-        // nfs_lock_type4 is an XDR enum: a value outside 1..=4 does not decode.
-        if !(1..=4).contains(&kind) {
-            return Err(BAD_XDR);
-        }
-        let node = target?;
-        if op == 13 {
+        let node = self.lockable()?;
+        let test = matches!(args.owner, args::LockOwner::Named(_));
+        if test {
             // A LOCKT answered before reclaims finish can hide unreclaimed
             // locks (§8.4.2.1). The RFC lists NFS4ERR_GRACE for LOCKT.
             self.volume.ordinary_io()?;
         }
-        if op == 14 {
-            return self.unlock(x, out, budget, kind, &node);
-        }
-        let grant = if op == 12 {
-            match self.volume.grant(self.client, x.boolean()?)? {
+        let grant = if test {
+            None
+        } else {
+            match self.volume.grant(self.client, args.reclaim)? {
                 // A LOCK needs an OPEN. Its first grant can only be OPEN.
                 Some(grace::Grant::First(..)) => return Err(BAD_STATE),
                 grant => grant,
             }
-        } else {
-            None
         };
-        let region = Region::parse(x, kind)?;
+        let region = Region::new(args.offset, args.length, args.kind)?;
         let opens = lock(&self.volume.opens)?;
         let mut owners = lock(&self.volume.locks)?;
-        let (key, name) = self.lock_owner(op, x, &node, &opens, &owners)?;
-        if op == 12 {
+        let (key, name) = self.lock_owner(&args.owner, &node, &opens, &owners)?;
+        if !test {
             let open = opens.get(&key).ok_or(BAD_STATE)?;
             if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
                 return Err(BAD_STATE);
@@ -466,14 +453,14 @@ impl Files<'_> {
                 return Err(OPENMODE);
             }
         }
-        if op == 12 {
+        if !test {
             self.revoke_yielding_locks(&mut owners, &node, region)?;
         }
         let prior = self.scan_conflicts(&owners, &node, region, (key, &name), &grant, out)?;
-        if op == 13 {
+        if test {
             return Ok(());
         }
-        budget.check(x, 16)?;
+        budget.check(16)?;
         let active = if let Some(index) = prior {
             index
         } else {
@@ -563,7 +550,7 @@ mod tests {
         args.quad(0);
         args.opaque(b"shared")?;
         let mut out = Output::default();
-        files.locks(12, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+        files.operation(12, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 
@@ -574,7 +561,7 @@ mod tests {
         args.quad(1);
         args.quad(0);
         args.opaque(b"shared")?;
-        files.locks(
+        files.operation(
             13,
             &mut Input(&args.0),
             &mut Output::default(),
@@ -631,7 +618,7 @@ mod tests {
             left.encode(&mut args);
             args.quad(3);
             args.quad(1);
-            files.locks(
+            files.operation(
                 14,
                 &mut Input(&args.0),
                 &mut Output::default(),
@@ -645,7 +632,8 @@ mod tests {
             let mut args = Output::default();
             args.word(0);
             b.encode(&mut args);
-            files.close(
+            files.operation(
+                4,
                 &mut Input(&args.0),
                 &mut Output::default(),
                 Budget::UNLIMITED,
@@ -684,7 +672,7 @@ mod tests {
             args.quad(1);
             args.quad(1);
             assert_eq!(
-                files.locks(
+                files.operation(
                     14,
                     &mut Input(&args.0),
                     &mut Output::default(),
@@ -718,7 +706,7 @@ mod tests {
             state.next().encode(&mut args);
             args.quad(1);
             args.quad(1);
-            files.locks(
+            files.operation(
                 14,
                 &mut Input(&args.0),
                 &mut Output::default(),
@@ -783,7 +771,8 @@ mod tests {
             for _ in 0..2 {
                 assert!(
                     files
-                        .close(
+                        .operation(
+                            4,
                             &mut Input(&args.0),
                             &mut Output::default(),
                             Budget::UNLIMITED
@@ -819,7 +808,7 @@ mod tests {
         args.quad(lo);
         args.quad(len);
         let mut out = Output::default();
-        files.locks(14, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+        files.operation(14, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
         StateId::decode(&mut Input(&out.0))
     }
 
@@ -830,7 +819,7 @@ mod tests {
             id.encode(&mut args);
         }
         let mut out = Output::default();
-        files.test_stateids(&mut Input(&args.0), &mut out)?;
+        files.test_stateids_wire(&mut Input(&args.0), &mut out)?;
         let mut x = Input(&out.0);
         let count = x.word()?;
         (0..count).map(|_| x.word()).collect()
@@ -920,7 +909,8 @@ mod tests {
             let mut close = Output::default();
             close.word(0);
             id.encode(&mut close);
-            files.close(
+            files.operation(
+                4,
                 &mut Input(&close.0),
                 &mut Output::default(),
                 Budget::UNLIMITED,
@@ -1106,7 +1096,7 @@ mod tests {
             for count in [u32::MAX, 1, 4] {
                 let mut args = Output::default();
                 args.word(count);
-                let r = files.test_stateids(&mut Input(&args.0), &mut Output::default());
+                let r = files.test_stateids_wire(&mut Input(&args.0), &mut Output::default());
                 assert_eq!(r, Err(BAD_XDR), "count {count}");
             }
             Ok(())
@@ -1149,7 +1139,8 @@ mod tests {
                         remove_item(volume)
                     });
                     start.wait();
-                    files.close(
+                    files.operation(
+                        4,
                         &mut Input(&args.0),
                         &mut Output::default(),
                         Budget::UNLIMITED,
@@ -1239,7 +1230,7 @@ mod tests {
 
     pub(super) fn run(files: &mut Files<'_>, op: u32, args: &Output) -> (Result<()>, Vec<u8>) {
         let mut out = Output::default();
-        let status = files.locks(op, &mut Input(&args.0), &mut out, Budget::UNLIMITED);
+        let status = files.operation(op, &mut Input(&args.0), &mut out, Budget::UNLIMITED);
         (status, out.0)
     }
 

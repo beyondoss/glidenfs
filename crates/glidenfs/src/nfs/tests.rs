@@ -41,7 +41,7 @@ fn reply_space_includes_the_next_error_without_overflow() {
                     } else {
                         Err(Status(overflow))
                     };
-                    assert_eq!(budget.check(&Input(input), bytes), expected);
+                    assert_eq!(budget.peeking(&Input(input)).check(bytes), expected);
                 }
             }
         }
@@ -551,6 +551,9 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     input.take(8)?;
     let identity = input.0;
     let count = input.word()?;
+    let mut slots: [super::decode::Slot<'_>; 4] = [const { None }; 4];
+    let mut ops = super::decode::Ops::new(&mut slots);
+    super::decode::request(&mut ops, &mut Input(input.0), count)?;
     assert_eq!(input.word()?, 53);
     let seq = Sequence::read(&mut input)?;
     let session = f.export.sessions.find(seq.id)?;
@@ -568,7 +571,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
 
     let start = out.0.len();
     let result = execute(
-        &mut input,
+        &ops,
         &mut out,
         &session,
         count,

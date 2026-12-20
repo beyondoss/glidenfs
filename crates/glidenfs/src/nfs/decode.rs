@@ -1,300 +1,280 @@
-//! RFC 8881 §16.2.3 second pass: decode the whole COMPOUND before executing
-//! any of it. A request that is not well-formed XDR has no side effect, not
-//! even a SEQUENCE slot, and fails as NFS4ERR_BADXDR.
+//! RFC 8881 §16.2.3 second pass: decode the whole COMPOUND, once, before
+//! executing any of it. A request that is not well-formed XDR has no side
+//! effect, not even a SEQUENCE slot, and fails as NFS4ERR_BADXDR.
 //!
-//! The pass borrows the request and keeps no state: each operation's
-//! arguments are walked on a copy of the cursor and the execute pass reads
-//! them again. Only BADXDR from the readers shared with execution counts as
-//! malformed. Any other error is a refusal the operation reports itself, and
-//! it ends the COMPOUND at that operation, so nothing after it is decoded.
+//! Each operation is read exactly once into an [`Op`] that borrows the
+//! request, and execution never reads the request again. Only BADXDR from a
+//! reader counts as malformed. Any other error is a refusal the operation
+//! reports itself when it runs, and it ends the COMPOUND at that operation, so
+//! nothing after it is decoded.
+use super::Op;
 use crate::{
-    session::{self, MAX_OPS, Sequence},
-    volume,
-    xdr::{BAD_XDR, Input, Result},
+    session::{ClientId, CreateSessionArgs, ExchangeArgs, MAX_OPS, Offer, Sequence},
+    status::{NOT_ONLY_OP, NOTSUPP, OP_ILLEGAL, SEQUENCE_POS},
+    volume::{
+        Bitmap, StateId,
+        args::{
+            CreateArgs, DowngradeArgs, LockArgs, OpenRequest, ReadArgs, ReaddirArgs, Secinfo,
+            SetattrArgs, UnlockArgs, VerifyArgs, WriteArgs,
+        },
+    },
+    xdr::{BAD_XDR, Input, Result, Status, refusable},
 };
 
-/// stateid4: seqid and 12 opaque bytes (RFC 8881 §8.2.2).
-const STATEID: usize = 16;
-/// sessionid4 (RFC 8881 §2.10.3).
-const SESSION_ID: usize = 16;
-/// READDIR's cookie, cookieverf, dircount and maxcount (RFC 8881 §18.23.1).
-const READDIR_FIXED: usize = 8 + 8 + 4 + 4;
 /// NFS4_FHSIZE (RFC 8881 §2.2.5).
 const FH_SIZE: usize = 128;
-/// NFS4_OPAQUE_LIMIT as this server applies it to owners (RFC 8881 §18.10.1).
-const OWNER_LIMIT: usize = 1024;
-/// Largest linktext this server decodes for CREATE of a symlink.
-const LINK_LIMIT: usize = 4096;
+/// stateid4: seqid and 12 opaque bytes (RFC 8881 §8.2.2).
+const STATEID: usize = 16;
+/// The opcode a reply carries for an operation that is not one.
+pub(super) const ILLEGAL: u32 = 10044;
+/// NFS4ERR_RETRY_UNCACHED_REP (RFC 8881 §15.1.10.5).
+const RETRY_UNCACHED_REP: u32 = 10068;
 
-/// Whether the operations after this one are still decoded.
-enum Flow {
-    Next,
-    Stop,
+/// One slot per operation of a COMPOUND.
+pub(super) type Slot<'a> = Option<Op<'a>>;
+
+/// The decoded operations of one COMPOUND, in slots the caller keeps on its
+/// stack (a COMPOUND has at most [`MAX_OPS`]), so decoding allocates nothing
+/// per operation and never moves an operation once it is written.
+pub(super) struct Ops<'s, 'a> {
+    slots: &'s mut [Slot<'a>],
 }
 
-/// Decode `count` operations from `x`. More than [`MAX_OPS`] never run, so
-/// the session's TOO_MANY_OPS answers first and nothing is decoded.
-pub(super) fn request(mut x: Input<'_>, count: u32) -> Result<()> {
-    if count > MAX_OPS {
-        return Ok(());
+impl<'s, 'a> Ops<'s, 'a> {
+    pub(super) fn new(slots: &'s mut [Slot<'a>]) -> Self {
+        Self { slots }
     }
-    for index in 0..count {
-        let op = x.word()?;
-        let flow = if index == 0 {
-            first(op, count, &mut x)?
-        } else {
-            args(op, &mut x)?
+
+    pub(super) fn get(&self, index: u32) -> Option<&Op<'a>> {
+        self.slots.get(index as usize)?.as_ref()
+    }
+
+    /// The opcode at `index`, or 0 where the COMPOUND has none.
+    pub(super) fn code(&self, index: u32) -> u32 {
+        self.get(index).map_or(0, Op::code)
+    }
+}
+
+/// How many slots a COMPOUND of `count` operations needs: the smallest tier
+/// that holds it, or one where only the first operation is decoded.
+pub(super) fn tier(count: u32) -> usize {
+    match count {
+        0..=4 => 4,
+        5..=8 => 8,
+        9..=MAX_OPS => MAX_OPS as usize,
+        _ => 1,
+    }
+}
+
+/// Decode `count` operations from `x` into `ops`. More than [`MAX_OPS`] never
+/// run, so the session's TOO_MANY_OPS answers first and only the first
+/// operation, which carries the session, is decoded.
+pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) -> Result<()> {
+    let wide = count > MAX_OPS;
+    for (index, slot) in (0..count).zip(ops.slots.iter_mut()) {
+        let code = match x.word() {
+            Ok(code) => code,
+            // The first operation of an oversized request answers itself.
+            Err(e) if wide => {
+                *slot = Some(Op::Refused {
+                    code: ILLEGAL,
+                    status: e,
+                });
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
-        if matches!(flow, Flow::Stop) {
+        let read = if index == 0 {
+            first(code, count, x, slot)
+        } else {
+            rest(code, x, slot)
+        };
+        match read {
+            Err(e) if wide => {
+                *slot = Some(Op::Refused { code, status: e });
+            }
+            read => read?,
+        }
+        if wide || slot.as_ref().is_some_and(Op::ends_decode) {
             return Ok(());
         }
     }
     x.end()
 }
 
+/// Prohibited v4.0 operations and unknown opcodes have mandatory errors,
+/// including as the second operation of an uncached retry (§2.10.6.1.3).
+fn unsupported(code: u32) -> Option<Op<'static>> {
+    match code {
+        20 | 30 | 35 | 36 | 39 => Some(Op::Refused {
+            code,
+            status: NOTSUPP,
+        }),
+        3..=58 => None,
+        _ => Some(Op::Refused {
+            code: ILLEGAL,
+            status: OP_ILLEGAL,
+        }),
+    }
+}
+
+/// The status an uncached retry answers for the operation after SEQUENCE
+/// (§2.10.6.1.3): the operation's own refusal if its opcode has one, else
+/// that the reply was not cached.
+pub(super) fn opcode_status(code: u32) -> u32 {
+    match unsupported(code) {
+        Some(Op::Refused { status, .. }) => status.0,
+        _ => RETRY_UNCACHED_REP,
+    }
+}
+
 // The first operation is SEQUENCE, or a lone session operation. Anything
 // else is refused before its arguments are read (§2.10.6.2, §18.34.3).
-fn first(op: u32, count: u32, x: &mut Input<'_>) -> Result<Flow> {
-    match op {
-        53 => refusal(Sequence::read(x)),
-        41 if count == 1 => {
-            x.take(SESSION_ID)?;
-            let direction = x.word()?;
-            x.boolean()?;
-            // channel_dir_from_client4 is an XDR enum (§15.1.1.1).
-            if matches!(direction, 1 | 2 | 3 | 7) {
-                Ok(Flow::Next)
-            } else {
-                Err(BAD_XDR)
-            }
-        }
-        42 | 43 | 44 | 57 if count == 1 => args(op, x),
-        _ => Ok(Flow::Stop),
-    }
-}
-
-// The arguments of one operation at any position. Operations that are
-// refused whatever their arguments (unknown, prohibited, misplaced) stop the
-// walk: their arguments have no defined encoding here.
-fn args(op: u32, x: &mut Input<'_>) -> Result<Flow> {
-    match op {
-        // ACCESS
-        3 => {
-            x.word()?;
-        }
-        // CLOSE: seqid, stateid
-        4 => {
-            x.word()?;
-            x.take(STATEID)?;
-        }
-        // COMMIT
-        5 => x.0 = glidenfs_kernels::commit::after_args(x.0).ok_or(BAD_XDR)?,
-        6 => return create(x),
-        // GETATTR
-        9 => bitmap(x)?,
-        // GETFH, LOOKUPP, PUTPUBFH, PUTROOTFH, READLINK, RESTOREFH, SAVEFH
-        10 | 16 | 23 | 24 | 27 | 31 | 32 => {}
-        // LINK, LOOKUP, REMOVE, SECINFO
-        11 | 15 | 28 | 33 => {
-            x.opaque(usize::MAX)?;
-        }
-        12..=14 | 45 => lock(op, x)?,
-        // NVERIFY, VERIFY
-        17 | 37 => {
-            bitmap(x)?;
-            x.opaque(usize::MAX)?;
-        }
-        18 => return open(x),
-        // OPEN_DOWNGRADE: stateid, seqid, share_access, share_deny
-        21 => {
-            x.take(STATEID)?;
-            x.take(12)?;
-        }
-        // PUTFH
-        22 => {
-            x.opaque(FH_SIZE)?;
-        }
-        // READ: stateid, offset, count
-        25 => {
-            x.take(STATEID)?;
-            x.quad()?;
-            x.word()?;
-        }
-        // READDIR: cookie, verifier, dircount, maxcount, attr_request
-        26 => {
-            x.take(READDIR_FIXED)?;
-            bitmap(x)?;
-        }
-        // RENAME
-        29 => {
-            x.opaque(usize::MAX)?;
-            x.opaque(usize::MAX)?;
-        }
-        // SETATTR: stateid, obj_attributes
-        34 => {
-            x.take(STATEID)?;
-            return refusal(volume::skip_setattr_attributes(x));
-        }
-        // WRITE: stateid, offset, stable, data
-        38 => {
-            x.take(STATEID)?;
-            x.quad()?;
-            // stable_how4 is an XDR enum (§15.1.1.1).
-            if x.word()? > 2 {
-                return Err(BAD_XDR);
-            }
-            x.opaque(usize::MAX)?;
-        }
-        40 => return refusal(session::skip_backchannel_ctl(x)),
-        42 => return refusal(session::skip_exchange_id(x)),
-        43 => return refusal(session::skip_create_session(x)),
-        // DESTROY_SESSION
-        44 => {
-            x.take(SESSION_ID)?;
-        }
-        // SECINFO_NO_NAME: secinfo_style4 is an XDR enum (§18.45.1).
-        52 => {
-            if x.word()? > 1 {
-                return Err(BAD_XDR);
-            }
-        }
-        // TEST_STATEID
-        55 => {
-            let count = usize::try_from(x.word()?).unwrap_or(usize::MAX);
-            x.take(count.saturating_mul(STATEID))?;
-        }
-        // DESTROY_CLIENTID
-        57 => {
-            x.quad()?;
-        }
-        // RECLAIM_COMPLETE
-        58 => {
-            x.boolean()?;
-        }
-        _ => return Ok(Flow::Stop),
-    }
-    Ok(Flow::Next)
-}
-
-/// bitmap4: a count and that many words, with no upper bound (§3.3.7).
-fn bitmap(x: &mut Input<'_>) -> Result<()> {
-    let words = usize::try_from(x.word()?).unwrap_or(usize::MAX);
-    x.take(words.saturating_mul(4))?;
-    Ok(())
-}
-
-// A reader shared with execution: malformed is BADXDR, anything else is the
-// operation's own refusal and ends the walk.
-fn refusal<T>(read: Result<T>) -> Result<Flow> {
-    match read {
-        Ok(_) => Ok(Flow::Next),
-        Err(BAD_XDR) => Err(BAD_XDR),
-        Err(_) => Ok(Flow::Stop),
-    }
-}
-
-// An offset and a length (§18.10.1).
-fn region(x: &mut Input<'_>) -> Result<()> {
-    x.quad()?;
-    x.quad()?;
-    Ok(())
-}
-
-// LOCK, LOCKT, LOCKU and FREE_STATEID (§§18.10.1, 18.11.1, 18.12.1, 18.38.1).
-fn lock(op: u32, x: &mut Input<'_>) -> Result<()> {
-    if op == 45 {
-        x.take(STATEID)?;
+fn first<'a>(code: u32, count: u32, x: &mut Input<'a>, slot: &mut Slot<'a>) -> Result<()> {
+    if let Some(refused) = unsupported(code) {
+        *slot = Some(refused);
         return Ok(());
     }
-    // nfs_lock_type4 is an XDR enum: a value outside 1..=4 does not decode.
-    if !(1..=4).contains(&x.word()?) {
-        return Err(BAD_XDR);
+    match code {
+        53 => *slot = Some(Op::Sequence(Sequence::read(x)?)),
+        41 if count == 1 => *slot = Some(bind_conn(x)?),
+        42 | 43 | 44 | 57 if count == 1 => return session(code, x, slot),
+        _ => *slot = Some(Op::Misplaced(code)),
     }
-    match op {
-        // seqid, lock_stateid, offset, length
-        14 => {
-            x.word()?;
-            x.take(STATEID)?;
-            region(x)
+    Ok(())
+}
+
+fn bind_conn<'a>(x: &mut Input<'a>) -> Result<Op<'a>> {
+    let id = x.fixed()?;
+    let direction = x.word()?;
+    x.boolean()?;
+    // channel_dir_from_client4 is an XDR enum (§15.1.1.1).
+    if matches!(direction, 1 | 2 | 3 | 7) {
+        Ok(Op::BindConn { id, direction })
+    } else {
+        Err(BAD_XDR)
+    }
+}
+
+// One operation at any position after the first. Operations that are refused
+// whatever their arguments (unknown, prohibited, misplaced) are not read:
+// their arguments have no defined encoding here.
+pub(crate) fn rest<'a>(code: u32, x: &mut Input<'a>, slot: &mut Slot<'a>) -> Result<()> {
+    if let Some(refused) = unsupported(code) {
+        *slot = Some(refused);
+        return Ok(());
+    }
+    match code {
+        40..=44 | 53 | 54 | 57 | 58 => session(code, x, slot),
+        _ => filehandle(code, x, slot),
+    }
+}
+
+// The operations of the current filehandle, in opcode order. Those the
+// server does not implement have no encoding to read. Each arm writes its
+// operation straight into the slot.
+fn filehandle<'a>(code: u32, x: &mut Input<'a>, slot: &mut Slot<'a>) -> Result<()> {
+    match code {
+        3 => *slot = Some(Op::Access(x.word()?)),
+        4 => {
+            x.word()?; // seqid
+            *slot = Some(Op::Close(StateId::decode(x)?));
         }
-        // offset, length, owner
-        13 => {
-            region(x)?;
-            x.quad()?;
-            x.opaque(OWNER_LIMIT)?;
-            Ok(())
+        5 => {
+            //= rfc8881.txt#section-18.3.1
+            //# struct COMMIT4args {
+            //#     /* CURRENT_FH: file */
+            //#     offset4 offset;
+            //#     count4 count;
+            //# };
+            x.0 = glidenfs_kernels::commit::after_args(x.0).ok_or(BAD_XDR)?;
+            *slot = Some(Op::Commit);
         }
-        // reclaim, offset, length, then a new or an existing lock owner
+        6 => *slot = Some(Op::Create(CreateArgs::decode(x)?)),
+        9 => *slot = Some(Op::Getattr(Bitmap::read(x)?)),
+        10 => *slot = Some(Op::GetFh),
+        11 => *slot = Some(Op::Link(x.opaque(usize::MAX)?)),
+        12 => *slot = Some(Op::Lock(LockArgs::decode(code, x)?)),
+        13 => *slot = Some(Op::Lockt(LockArgs::decode(code, x)?)),
+        14 => *slot = Some(Op::Locku(UnlockArgs::decode(x)?)),
+        15 => *slot = Some(Op::Lookup(x.opaque(usize::MAX)?)),
+        16 => *slot = Some(Op::LookupP),
+        17 | 37 => *slot = Some(Op::Verify(VerifyArgs::decode(code, x)?)),
+        18 => *slot = Some(Op::Open(OpenRequest::decode(x)?)),
+        21 => *slot = Some(Op::OpenDowngrade(DowngradeArgs::decode(x)?)),
+        22 => *slot = Some(Op::PutFh(x.opaque(FH_SIZE)?)),
+        23 => *slot = Some(Op::PutPubFh),
+        24 => *slot = Some(Op::PutRootFh),
+        25 => *slot = Some(Op::Read(ReadArgs::decode(x)?)),
+        26 => *slot = Some(Op::Readdir(ReaddirArgs::decode(x)?)),
+        27 => *slot = Some(Op::ReadLink),
+        28 => *slot = Some(Op::Remove(x.opaque(usize::MAX)?)),
+        29 => {
+            let old = x.opaque(usize::MAX)?;
+            *slot = Some(Op::Rename {
+                old,
+                new: x.opaque(usize::MAX)?,
+            });
+        }
+        31 => *slot = Some(Op::RestoreFh),
+        32 => *slot = Some(Op::SaveFh),
+        33 => *slot = Some(Op::Secinfo(Secinfo::named(x)?)),
+        34 => *slot = Some(Op::Setattr(SetattrArgs::decode(x)?)),
+        38 => *slot = Some(Op::Write(WriteArgs::decode(x)?)),
+        45 => *slot = Some(Op::FreeStateid(StateId::decode(x)?)),
+        52 => *slot = Some(Op::Secinfo(Secinfo::nameless(x)?)),
+        // TEST_STATEID: a count and that many stateids.
+        55 => {
+            let count = usize::try_from(x.word()?).unwrap_or(usize::MAX);
+            *slot = Some(Op::TestStateid(x.take(count.saturating_mul(STATEID))?));
+        }
         _ => {
-            x.boolean()?;
-            region(x)?;
-            if x.boolean()? {
-                // open_seqid, open_stateid, lock_seqid, lock_owner
-                x.word()?;
-                x.take(STATEID)?;
-                x.word()?;
-                x.quad()?;
-                x.opaque(OWNER_LIMIT)?;
-            } else {
-                // lock_stateid, lock_seqid
-                x.take(STATEID)?;
-                x.word()?;
-            }
-            Ok(())
+            *slot = Some(Op::Refused {
+                code,
+                status: NOTSUPP,
+            });
         }
     }
+    Ok(())
 }
 
-// CREATE: createtype4, component, createattrs (§18.4.1).
-fn create(x: &mut Input<'_>) -> Result<Flow> {
-    match x.word()? {
-        // NF4LNK: linktext
-        5 => {
-            x.opaque(LINK_LIMIT)?;
-        }
-        // NF4BLK, NF4CHR: specdata
-        3 | 4 => {
-            x.take(8)?;
-        }
-        _ => {}
-    }
-    x.opaque(usize::MAX)?;
-    refusal(volume::skip_create_attributes(x))
+// The session operations and the operations that never run after the first.
+fn session<'a>(code: u32, x: &mut Input<'a>, slot: &mut Slot<'a>) -> Result<()> {
+    let op = match code {
+        40 => Op::BackchannelCtl(refusable(Offer::read(x))?),
+        // BIND_CONN is only the first operation (§18.34.3).
+        41 => Op::Refused {
+            code,
+            status: NOT_ONLY_OP,
+        },
+        42 => Op::ExchangeId(ExchangeArgs::decode(x)?),
+        43 => Op::CreateSession(CreateSessionArgs::decode(x)?),
+        44 => Op::DestroySession(x.fixed()?),
+        53 => Op::Refused {
+            code,
+            status: SEQUENCE_POS,
+        },
+        // SET_SSV: the state protection this server grants never allows it
+        // (§18.47.3), so its arguments are read for the answer and nothing more.
+        54 => Op::Refused {
+            code,
+            status: set_ssv(x),
+        },
+        57 => Op::DestroyClientid(ClientId(x.quad()?)),
+        58 => Op::ReclaimComplete(x.boolean()?),
+        _ => Op::Refused {
+            code,
+            status: NOTSUPP,
+        },
+    };
+    *slot = Some(op);
+    Ok(())
 }
 
-// OPEN: seqid, share_access, share_deny, owner, openhow, open_claim4
-// (§18.16.1).
-fn open(x: &mut Input<'_>) -> Result<Flow> {
-    x.take(12)?;
-    x.quad()?;
-    x.opaque(OWNER_LIMIT)?;
-    if matches!(refusal(volume::skip_open_how(x))?, Flow::Stop) {
-        return Ok(Flow::Stop);
+/// SET_SSV4args are two opaques; a malformed one is the answer, else INVAL.
+fn set_ssv(x: &mut Input<'_>) -> Status {
+    match x.opaque(usize::MAX).and_then(|_| x.opaque(usize::MAX)) {
+        Ok(_) => crate::status::INVAL,
+        Err(e) => e,
     }
-    // open_claim_type4 is an XDR enum 0..=6 (§18.16.1).
-    match x.word()? {
-        // CLAIM_NULL, CLAIM_DELEGATE_PREV: file
-        0 | 3 => {
-            x.opaque(usize::MAX)?;
-        }
-        // CLAIM_PREVIOUS: open_delegation_type4 (an XDR enum 0..=3)
-        1 => {
-            if x.word()? > 3 {
-                return Err(BAD_XDR);
-            }
-        }
-        // CLAIM_DELEGATE_CUR: delegate_stateid, file
-        2 => {
-            x.take(STATEID)?;
-            x.opaque(usize::MAX)?;
-        }
-        // CLAIM_FH, CLAIM_DELEG_PREV_FH carry nothing
-        4 | 6 => {}
-        // CLAIM_DELEG_CUR_FH: delegate_stateid
-        5 => {
-            x.take(STATEID)?;
-        }
-        _ => return Err(BAD_XDR),
-    }
-    Ok(Flow::Next)
 }

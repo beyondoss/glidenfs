@@ -88,13 +88,13 @@ enum Alt {
     },
 }
 
-pub(super) struct Offer {
+pub(crate) struct Offer {
     program: u32,
     alts: Vec<Alt>,
 }
 
 impl Offer {
-    pub(super) fn read(x: &mut Input<'_>) -> Result<Self> {
+    pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
         let program = x.word()?;
         let count = x.word()?;
         // The fixture accepts up to 16 alternatives. Validate all of them.
@@ -151,13 +151,13 @@ impl Offer {
     // `callback_security::choose` decides. An unknown handle invalidates even
     // a mixed offer. Delay the semantic check until CREATE_SESSION can
     // record its per-client replay result.
-    pub(super) fn resolve(self, sessions: &Sessions) -> Result<Callback> {
+    pub(super) fn resolve(&self, sessions: &Sessions) -> Result<Callback> {
         // Pair each alternative with the live context its handle names.
-        let alts: Vec<(Alt, Option<Peer>)> = self
+        let alts: Vec<(&Alt, Option<Peer>)> = self
             .alts
-            .into_iter()
+            .iter()
             .map(|alt| {
-                let peer = match &alt {
+                let peer = match alt {
                     Alt::Gss { from_server, .. } => sessions.peer(from_server),
                     _ => None,
                 };
@@ -190,11 +190,11 @@ impl Offer {
                     },
                     _,
                 )) => Security::AuthSys {
-                    stamp,
-                    machine,
-                    uid,
-                    gid,
-                    groups,
+                    stamp: *stamp,
+                    machine: machine.clone(),
+                    uid: *uid,
+                    gid: *gid,
+                    groups: groups.clone(),
                 },
                 Some((
                     Alt::Gss {
@@ -202,7 +202,10 @@ impl Offer {
                         ..
                     },
                     Some(peer),
-                )) => Security::Gss(Gss { handle, peer }),
+                )) => Security::Gss(Gss {
+                    handle: handle.clone(),
+                    peer,
+                }),
                 _ => return Err(INVAL),
             },
         };
@@ -238,13 +241,12 @@ impl Sessions {
 impl Session {
     pub(crate) fn backchannel_ctl(
         &self,
-        x: &mut Input<'_>,
+        offer: &Result<Offer>,
         budget: Budget,
         sessions: &Sessions,
     ) -> Result<()> {
-        let callback = Offer::read(x)?.resolve(sessions)?;
-        budget.check_end(x)?;
-        budget.check(x, 0)?;
+        let callback = offer.as_ref().map_err(|e| *e)?.resolve(sessions)?;
+        budget.check(0)?;
         let mut routes = lock(&self.callback.routes)?;
         routes.epoch = routes.epoch.checked_add(1).ok_or(DELAY)?;
         routes.config = callback;

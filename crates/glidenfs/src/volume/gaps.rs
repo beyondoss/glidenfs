@@ -147,12 +147,10 @@ fn read_offset_count_and_eof_table() -> Result<()> {
                 for offset in offsets {
                     for count in counts {
                         let (eof, data) =
-                            read(&mut files, id, offset, count as u32, Budget::UNLIMITED).map_err(
-                                |e| {
+                            read(&mut files, id, offset, count as u32, Budget::UNLIMITED)
+                                .inspect_err(|&e| {
                                     eprintln!("size {size} offset {offset} count {count}: {e:?}");
-                                    e
-                                },
-                            )?;
+                                })?;
                         let available = size.saturating_sub(offset);
                         let expected = count.min(available).min(65_536);
                         let reaches = offset.saturating_add(expected) >= size;

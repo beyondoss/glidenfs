@@ -1,9 +1,19 @@
 //! Checked XDR primitives. Borrow counted fields directly from the RPC record.
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Status(pub u32);
 pub(crate) use crate::status::BAD_XDR;
 pub(crate) type Result<T> = std::result::Result<T, Status>;
+
+/// A reader's own refusal (any status but BADXDR) is the operation's answer,
+/// not a malformed request: it is kept for the operation to report when it
+/// runs, and only BADXDR fails the decode (RFC 8881 §16.2.3).
+pub(crate) fn refusable<T>(read: Result<T>) -> Result<Result<T>> {
+    match read {
+        Err(BAD_XDR) => Err(BAD_XDR),
+        other => Ok(other),
+    }
+}
 
 pub(crate) struct Input<'a>(pub &'a [u8]);
 impl<'a> Input<'a> {
