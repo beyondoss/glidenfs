@@ -2,6 +2,8 @@
 mod admission;
 pub(crate) use admission::PreAuthSlot;
 #[cfg(feature = "krb5i")]
+pub(crate) use admission::{Counted, Slot};
+#[cfg(feature = "krb5i")]
 pub(crate) mod control;
 mod revocation;
 use crate::{rpc, session::Sessions};
@@ -423,7 +425,7 @@ fn accept(
     listener.set_nonblocking(true)?;
     let unauthenticated = admission::PreAuth::default();
     let unauthenticated = &unauthenticated;
-    let sources = admission::Sources::default();
+    let sources = admission::Sources::new(glidenfs_kernels::admission::may_connect);
     let sources = &sources;
     thread::scope(|scope| {
         let mut readers = Readers {
@@ -490,9 +492,10 @@ fn accept(
                 }
             }
             // A Kerberos listener cannot know a peer before its first signed
-            // RPC. Such connections draw on a small pool of their own.
+            // RPC. Such connections draw on a small pool of their own, and
+            // one address holds only a part of it, taken first.
             let preauth = if matches!(access, Access::Principals) {
-                let Some(slot) = unauthenticated.acquire() else {
+                let Some(slot) = unauthenticated.acquire(peer.ip()) else {
                     continue;
                 };
                 Some(slot)
@@ -500,14 +503,10 @@ fn accept(
                 None
             };
             // One address cannot take the whole listener (Linux nconnect
-            // stays legal). An attested listener's peer set bounds sources.
-            let source = if matches!(access, Access::Principals) {
-                let Some(slot) = sources.acquire(peer.ip()) else {
-                    continue;
-                };
-                Some(slot)
-            } else {
-                None
+            // stays legal), whether it is a Kerberos client or an attested
+            // peer: a grant names up to 64 of them.
+            let Some(source) = sources.acquire(&peer.ip()) else {
+                continue;
             };
             let Some(permit) = pool.acquire(index) else {
                 continue;
@@ -550,9 +549,11 @@ fn handle(
     stream: &TcpStream,
     export: &Export,
     stop: &AtomicBool,
-    preauth: Option<PreAuthSlot<'_>>,
+    preauth: Option<PreAuthSlot>,
     principal: Option<Arc<Principal>>,
 ) -> io::Result<()> {
+    // Until the first signed RPC the connection runs on the pre-authentication
+    // deadline, for writes as for reads; `rpc::tcp_connection` enforces it.
     let timeout = Some(rpc::IDLE);
     stream.set_nodelay(true)?;
     stream.set_read_timeout(timeout)?;

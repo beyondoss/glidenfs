@@ -62,18 +62,27 @@ sheds its own records and never evicts another principal's.
 
 Before a peer is authenticated it can hold only bounded resources. A
 `--krb5i` connection with no authenticated RPC yet takes a slot from a pool of
-16 per listener, separate from the 256-connection ceiling, and has 5 seconds in
-total (not per read) to make one before it is closed. The slot is released at
-the first signed RPC; the normal 180-second idle timeout then applies. At most
-16 GSS contexts per export, and 4 per source address, may be negotiating at
-once (`admission::may_negotiate`, Verus). An INIT never evicts or counts
-against an established context, and a refused INIT is rejected exactly like an
-unknown handle. One source address may hold at most 32 connections on a
-`--krb5i` listener (`admission::may_connect`, Verus; 32 keeps Linux `nconnect`,
-up to 16 per mount, legal), counted from accept; a 33rd is closed unanswered
-and a closed connection frees its place. Attested peers are admitted at accept
-and take no pre-authentication slot and no per-source cap: the grant's peer
-set already bounds the sources.
+16 per listener (`admission::PRE_AUTH_POOL`), separate from the 256-connection
+ceiling, and has 5 seconds in total (not per read or write) to make one before
+it is closed: a peer that never reads its replies loses the slot as a silent
+one does. One source address holds at most 4 of the 16
+(`admission::may_preauth_from`, Verus), taken before the pool, so it can
+never fill the pool for everyone else. The slot is released at the first
+signed RPC; the normal 180-second idle timeout then applies. At most 16 GSS
+contexts per export, and 4 per source address, may be negotiating at once
+(`admission::may_negotiate`, Verus), and a negotiation belongs to the address
+that began it: another address's CONTINUE is an unknown handle and leaves the
+context alone. An INIT never evicts or counts against an established context,
+and a refused INIT is rejected exactly like an unknown handle. An export keeps
+at most 64 contexts, and one principal at most 8 established
+(`admission::may_establish`, Verus), so one grant member cannot fill the
+table. One source address may hold at most 32 connections on any listener,
+Kerberos or attested (`admission::may_connect`, Verus; 32 keeps Linux
+`nconnect`, up to 16 per mount, legal), counted from accept; a 33rd is closed
+unanswered and a closed connection frees its place. Attested peers are
+admitted at accept and take no pre-authentication slot, but a grant names up
+to 64 of them, so each is held to the per-address cap. After revocation a
+connection that sends an RPC REPLY is closed like one that sends a call.
 Process-wide pools share one rule, `glidenfs_kernels::budget` (Verus), applied
 by `pool::Pool` and nothing else: each export has a floor no neighbour can take
 (`total / exports`, at most the ceiling), never exceeds its ceiling, and is

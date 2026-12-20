@@ -30,6 +30,9 @@ mut_judge_ignores_service = []
 mut_negotiate_unbounded = []
 # Negative control: one source address may open any number of connections.
 mut_connect_unbounded = []
+# Negative controls: one source holds the whole pre-authentication pool; one principal holds every context.
+mut_preauth_source_unbounded = []
+mut_establish_unbounded = []
 # Negative controls: another principal reuses a record; a live record is replaced.
 mut_principal_ignored = []
 # Negative control: a tenant below its floor is refused when nothing is shared.

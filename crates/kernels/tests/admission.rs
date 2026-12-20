@@ -146,3 +146,33 @@ fn one_source_is_bounded_on_a_kerberos_listener() {
     // Linux nconnect (up to 16 per mount) stays legal.
     const { assert!(CONNECTIONS_PER_SOURCE >= 16) };
 }
+
+/// M4: one source cannot hold the pre-authentication pool, and at its cap it
+/// still frees a place by closing one. `mut_preauth_source_unbounded` turns
+/// this red.
+#[test]
+fn one_source_is_bounded_in_the_pre_auth_pool() {
+    use glidenfs_kernels::admission::{
+        PRE_AUTH_PER_SOURCE, PRE_AUTH_POOL, may_preauth_from, may_preauth_pool,
+    };
+    assert!(may_preauth_from(0));
+    assert!(may_preauth_from(PRE_AUTH_PER_SOURCE - 1));
+    assert!(!may_preauth_from(PRE_AUTH_PER_SOURCE));
+    assert!(may_preauth_pool(PRE_AUTH_POOL - 1));
+    assert!(!may_preauth_pool(PRE_AUTH_POOL));
+    // A source at its cap leaves the pool room for another address.
+    const { assert!(PRE_AUTH_PER_SOURCE < PRE_AUTH_POOL) };
+}
+
+/// M4: one principal stops at its cap of established contexts; another
+/// principal is unaffected. `mut_establish_unbounded` turns this red.
+#[test]
+fn one_principal_is_bounded_in_established_contexts() {
+    use glidenfs_kernels::admission::{
+        CONTEXTS_PER_EXPORT, ESTABLISHED_PER_PRINCIPAL, may_establish,
+    };
+    assert!(may_establish(0));
+    assert!(may_establish(ESTABLISHED_PER_PRINCIPAL - 1));
+    assert!(!may_establish(ESTABLISHED_PER_PRINCIPAL));
+    const { assert!(ESTABLISHED_PER_PRINCIPAL < CONTEXTS_PER_EXPORT) };
+}

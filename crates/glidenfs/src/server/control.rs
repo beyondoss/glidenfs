@@ -17,7 +17,7 @@ impl Grant {
             .ok()
             .map(|_| Permit(&self.0))
     }
-    fn revoke(&self) {
+    pub(crate) fn revoke(&self) {
         self.0.fetch_or(REVOKED, Ordering::AcqRel);
     }
     fn drained(&self) -> bool {

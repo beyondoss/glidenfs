@@ -1,85 +1,119 @@
 //! One guaranteed admission slot per listener. Remaining slots are shared.
 //! The lock covers counter updates only, never thread creation or RPCs.
 use crate::pool::Shape;
-use glidenfs_kernels::admission::may_connect;
+use glidenfs_kernels::admission::{may_connect, may_preauth_from, may_preauth_pool};
 use std::{
     collections::HashMap,
+    hash::Hash,
     net::IpAddr,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+/// A count per key, refusing at a cap the kernel decides. An entry exists
+/// only while its key holds a slot, so the map never outgrows what it counts.
+/// The lock covers counter updates only.
+pub(crate) struct Counted<K> {
+    allow: fn(usize) -> bool,
+    held: Arc<Mutex<HashMap<K, usize>>>,
+}
+
+/// One place held under a key. Dropped when the connection or context ends.
+pub(crate) struct Slot<K: Hash + Eq> {
+    held: Arc<Mutex<HashMap<K, usize>>>,
+    key: K,
+}
+
+impl<K: Hash + Eq + Clone> Counted<K> {
+    /// `allow` is the kernel's decision for a key already holding `n`.
+    pub(crate) fn new(allow: fn(usize) -> bool) -> Self {
+        Self {
+            allow,
+            held: Arc::default(),
+        }
+    }
+
+    /// Refuse, rather than queue, once the key is at its cap. A poisoned
+    /// table refuses too: a panic already stops the server.
+    pub(crate) fn acquire(&self, key: &K) -> Option<Slot<K>> {
+        let mut held = self.held.lock().ok()?;
+        let n = held.get(key).copied().unwrap_or(0);
+        if !(self.allow)(n) {
+            return None;
+        }
+        held.insert(key.clone(), n + 1);
+        Some(Slot {
+            held: Arc::clone(&self.held),
+            key: key.clone(),
+        })
+    }
+}
+
+impl<K: Hash + Eq> Drop for Slot<K> {
+    fn drop(&mut self) {
+        let Ok(mut held) = self.held.lock() else {
+            return;
+        };
+        if let Some(n) = held.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The connections each source address holds on one listener.
+pub(super) type Sources = Counted<IpAddr>;
 
 /// Connections per listener that have not yet made an authenticated RPC.
 /// They hold a thread and a descriptor, so they get their own small pool
 /// (verify/isolation-design.md 3.3, M4): a flood of silent peers on one
 /// export cannot fill the export's connection slots or any other export's.
-pub(super) const PRE_AUTH: usize = 16;
+/// One source address holds at most `PRE_AUTH_PER_SOURCE` of the pool, taken
+/// first, so it can never fill the pool for everyone else.
+pub(super) struct PreAuth {
+    in_pool: Arc<AtomicUsize>,
+    sources: Counted<IpAddr>,
+}
 
-/// A listener's pre-authentication count.
-#[derive(Default)]
-pub(super) struct PreAuth(AtomicUsize);
+impl Default for PreAuth {
+    fn default() -> Self {
+        Self {
+            in_pool: Arc::default(),
+            sources: Counted::new(may_preauth_from),
+        }
+    }
+}
 
 /// One pre-authentication connection. Dropped when it authenticates or ends.
-pub(crate) struct PreAuthSlot<'a>(&'a AtomicUsize);
+pub(crate) struct PreAuthSlot {
+    in_pool: Arc<AtomicUsize>,
+    _source: Slot<IpAddr>,
+}
 
 impl PreAuth {
-    /// Refuse, rather than queue, once the pool is full.
-    pub(super) fn acquire(&self) -> Option<PreAuthSlot<'_>> {
-        self.0
+    /// Refuse, rather than queue, once the source or the pool is full. The
+    /// source's own cap is taken first: a refused source never touches the pool.
+    pub(super) fn acquire(&self, ip: IpAddr) -> Option<PreAuthSlot> {
+        let source = self.sources.acquire(&ip)?;
+        self.in_pool
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < PRE_AUTH).then_some(n + 1)
+                may_preauth_pool(n).then_some(n + 1)
             })
-            .ok()
-            .map(|_| PreAuthSlot(&self.0))
+            .ok()?;
+        Some(PreAuthSlot {
+            in_pool: Arc::clone(&self.in_pool),
+            _source: source,
+        })
     }
 }
 
-impl Drop for PreAuthSlot<'_> {
+impl Drop for PreAuthSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// The connections each source address holds on one Kerberos listener. The
-/// kernel ([`may_connect`]) decides; this only keeps the counts. An entry
-/// exists only while its address holds a connection, so the map never holds
-/// more entries than the listener has connections.
-#[derive(Default)]
-pub(super) struct Sources(Mutex<HashMap<IpAddr, usize>>);
-
-/// One connection held by a source address. Dropped when the connection ends.
-pub(crate) struct SourceSlot<'a> {
-    sources: &'a Sources,
-    ip: IpAddr,
-}
-
-impl Sources {
-    /// Refuse, rather than queue, once the address is at its cap. A
-    /// poisoned table refuses too: a panic already stops the server.
-    pub(super) fn acquire(&self, ip: IpAddr) -> Option<SourceSlot<'_>> {
-        let mut held = self.0.lock().ok()?;
-        let n = held.get(&ip).copied().unwrap_or(0);
-        if !may_connect(n) {
-            return None;
-        }
-        held.insert(ip, n + 1);
-        Some(SourceSlot { sources: self, ip })
-    }
-}
-
-impl Drop for SourceSlot<'_> {
-    fn drop(&mut self) {
-        let Ok(mut held) = self.sources.0.lock() else {
-            return;
-        };
-        if let Some(n) = held.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                held.remove(&self.ip);
-            }
-        }
+        self.in_pool.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -97,37 +131,54 @@ pub(super) const CONNECTIONS: Shape = Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glidenfs_kernels::admission::{CONNECTIONS_PER_SOURCE, PRE_AUTH_PER_SOURCE, PRE_AUTH_POOL};
+
+    fn ip(n: usize) -> IpAddr {
+        IpAddr::from([10, 0, 0, u8::try_from(n).unwrap_or(255)])
+    }
 
     #[test]
     fn silent_peers_fill_only_their_own_pre_auth_pool() {
         let (a, b) = (PreAuth::default(), PreAuth::default());
-        let held: Vec<_> = (0..PRE_AUTH).filter_map(|_| a.acquire()).collect();
-        assert_eq!(held.len(), PRE_AUTH);
-        assert!(a.acquire().is_none());
+        // Enough addresses, each at its cap, fill the pool.
+        let held: Vec<_> = (0..PRE_AUTH_POOL)
+            .filter_map(|i| a.acquire(ip(i / PRE_AUTH_PER_SOURCE)))
+            .collect();
+        assert_eq!(held.len(), PRE_AUTH_POOL);
+        assert!(a.acquire(ip(200)).is_none());
         // Another export's pool is untouched.
-        assert!(b.acquire().is_some());
+        assert!(b.acquire(ip(200)).is_some());
         // An authenticated (dropped) slot is reusable at once.
         drop(held);
-        assert!(a.acquire().is_some());
+        assert!(a.acquire(ip(200)).is_some());
+    }
+
+    #[test]
+    fn one_source_cannot_fill_the_pre_auth_pool() {
+        let pool = PreAuth::default();
+        let held: Vec<_> = (0..PRE_AUTH_POOL)
+            .filter_map(|_| pool.acquire(ip(1)))
+            .collect();
+        assert_eq!(held.len(), PRE_AUTH_PER_SOURCE);
+        assert!(pool.acquire(ip(2)).is_some());
     }
 
     /// T2.4 (M4): one source address stops at the kernel's cap, another
     /// address is unaffected, and a closed connection frees its place.
     #[test]
     fn one_source_cannot_hold_more_than_its_cap_on_a_kerberos_listener() {
-        use glidenfs_kernels::admission::CONNECTIONS_PER_SOURCE;
-        let (a, b) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
-        let sources = Sources::default();
+        let (a, b) = (ip(1), ip(2));
+        let sources = Sources::new(may_connect);
         let mut held: Vec<_> = (0..CONNECTIONS_PER_SOURCE)
-            .filter_map(|_| sources.acquire(a))
+            .filter_map(|_| sources.acquire(&a))
             .collect();
         assert_eq!(held.len(), CONNECTIONS_PER_SOURCE);
-        assert!(sources.acquire(a).is_none());
-        assert!(sources.acquire(b).is_some());
+        assert!(sources.acquire(&a).is_none());
+        assert!(sources.acquire(&b).is_some());
         held.pop();
-        assert!(sources.acquire(a).is_some());
+        assert!(sources.acquire(&a).is_some());
         drop(held);
-        let empty = sources.0.lock().map(|m| m.len());
+        let empty = sources.held.lock().map(|m| m.len());
         assert_eq!(empty.ok(), Some(0));
     }
 }

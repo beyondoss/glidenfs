@@ -265,7 +265,24 @@ Status (isolation-2): the per-source part is covered. A Kerberos listener caps
 one source address at 32 connections (`admission::may_connect`, Verus, mutant
 `mut_connect_unbounded`; real-TCP test `a_kerberos_listener_caps_one_source_address`
 in `crates/glidenfs/tests/krb5_sources.rs`, lead decision: 32 keeps nconnect
-legal; attested listeners get no cap, the peer set bounds them).
+legal). Superseded (secfix): attested listeners are capped too, a grant
+names up to 64 peers.
+
+Status (secfix, security audit of 640d313): five holes closed, each with a
+real-TCP or dispatcher attack test written red first and a kernel decision
+in `admission.rs` (Verus, liveness partner, red mutant):
+(1) pre-auth pool per-source cap 4, taken before the pool of 16
+(`may_preauth_from`; `a_silent_source_cannot_fill_the_pre_auth_pool`;
+mutant `mut_preauth_source_unbounded`); (2) the 5 s pre-auth deadline covers
+writes (`a_peer_that_never_reads_loses_its_pre_auth_slot`); (3) 8 established
+contexts per principal, 64 per export (`may_establish`;
+`one_principal_cannot_fill_the_export_with_contexts`; mutant
+`mut_establish_unbounded`); (4) attested peers capped at 32 connections like
+Kerberos sources (`an_attested_peer_cannot_take_the_whole_export`; mutant
+`mut_connect_unbounded`); (5) a REPLY record passes the revocation barrier
+and closes a revoked connection (`a_revoked_listener_closes_a_connection_that_sends_a_reply`),
+and CONTINUE is bound to the source that began the context
+(`a_continue_from_another_source_is_an_unknown_handle`).
 
 Status (isolation-3): (a) and (b) are covered. Writeback permits (1024 per
 process, 128 per export) and lock-owner records (16,384 per process, 4096 per

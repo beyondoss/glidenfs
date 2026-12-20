@@ -7,7 +7,7 @@
 //! `admission::judge` (glidenfs_kernels::admission).
 use crate::{
     nfs::Call,
-    server::Export,
+    server::{Counted, Export, Slot},
     xdr::{Input, Output, Status},
 };
 use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant, Principal};
@@ -31,7 +31,7 @@ const INIT: u32 = 1;
 const CONTINUE: u32 = 2;
 const DESTROY: u32 = 3;
 const WINDOW: u32 = u64::BITS;
-const MAX_CONTEXTS: usize = 64;
+const MAX_CONTEXTS: usize = admission::CONTEXTS_PER_EXPORT;
 const IDLE_CONTEXT: Duration = Duration::from_secs(180);
 const MAX_TOKEN: usize = 65536;
 type Handle = [u8; 16];
@@ -98,6 +98,16 @@ struct Context {
     back_seq: u32,
     // GSS_C_CONF_FLAG was established: privacy is possible.
     conf: bool,
+    /// The place this context holds in its principal's cap while established.
+    /// Released when the context closes, however it closes.
+    established: Option<Slot<Vec<u8>>>,
+}
+
+impl Context {
+    fn close(&mut self) {
+        self.phase = Phase::Closed;
+        self.established = None;
+    }
 }
 
 /// The established context behind a callback. RFC 8881 §2.10.8.2: the
@@ -160,6 +170,8 @@ pub(crate) struct Acceptor {
     target: Vec<u8>,
     admission: Grant,
     contexts: Mutex<HashMap<Handle, Arc<Mutex<Context>>>>,
+    /// Established contexts per principal, capped by the admission kernel.
+    established: Counted<Vec<u8>>,
 }
 
 fn principal(name: &str) -> io::Result<Name> {
@@ -221,7 +233,7 @@ impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
         let mut table = crate::session::lock_io(&self.contexts)?;
         // A callback holds its context beyond this table. Close it too.
-        close_all(&mut table, |ctx| ctx.phase = Phase::Closed)
+        close_all(&mut table, Context::close)
     }
 
     /// The live context a client's `gcbp_handle_from_server` names (RFC 8881 §18.33.3).
@@ -276,6 +288,7 @@ impl Acceptor {
                 services: Services::standard(),
             },
             contexts: Mutex::default(),
+            established: Counted::new(admission::may_establish),
         })
     }
     /// Whether a call by `who` under `service` gets WRONGSEC on filehandle
@@ -324,6 +337,7 @@ impl Acceptor {
             last_use: now,
             back_seq: 0,
             conf: false,
+            established: None,
         }));
         table.insert(id, Arc::clone(&ctx));
         Ok((id, ctx))
@@ -346,12 +360,17 @@ impl Acceptor {
             _ => return Err(Failure::BadCred),
         };
         let mut ctx = crate::session::lock(&context).or(Err(Failure::Context))?;
-        if !matches!(ctx.phase, Phase::Negotiating) || Instant::now() >= ctx.until {
+        // A negotiation belongs to the address that began it. Anyone else's
+        // CONTINUE is an unknown handle and leaves the context untouched.
+        if ctx.source != source
+            || !matches!(ctx.phase, Phase::Negotiating)
+            || Instant::now() >= ctx.until
+        {
             return Err(Failure::Credential);
         }
         // Fail closed even when a completed context fails a subsequent
         // identity check. Preserve the final mutual authentication token.
-        ctx.phase = Phase::Closed;
+        ctx.close();
         let reply = match ctx.gss.step(token, None) {
             Ok(token) => token,
             Err(error) => {
@@ -393,6 +412,13 @@ impl Acceptor {
             ctx.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
             ctx.verifier(WINDOW, out)?;
             ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
+            // One principal cannot hold every context of the export. The
+            // place is the last thing taken: nothing after it can fail.
+            ctx.established = Some(
+                self.established
+                    .acquire(&source.to_vec())
+                    .ok_or(Failure::Rejected)?,
+            );
             ctx.phase = Phase::Active(Window::default());
         } else {
             out.words(&[0, 0, 0, 0]);
@@ -515,11 +541,11 @@ impl Acceptor {
         }
         let now = Instant::now();
         if now.saturating_duration_since(ctx.last_use) >= IDLE_CONTEXT {
-            ctx.phase = Phase::Closed;
+            ctx.close();
             return Err(Failure::Credential);
         }
         if now >= ctx.until {
-            ctx.phase = Phase::Closed;
+            ctx.close();
             return Err(Failure::Context);
         }
         ctx.gss
@@ -559,7 +585,7 @@ impl Acceptor {
         }
         if control == DESTROY {
             x.end()?;
-            ctx.phase = Phase::Closed;
+            ctx.close();
             return Ok(());
         }
         let plain: Vec<u8>;
@@ -757,6 +783,7 @@ mod tests {
             last_use: now,
             back_seq: 0,
             conf: false,
+            established: None,
         }))
     }
 
@@ -801,6 +828,61 @@ mod tests {
             }
         }
         assert!(!negotiation_room(&table, ip(5)), "export cap of 16");
+    }
+
+    /// Attack: a peer that did not begin a negotiation presents the handle
+    /// in a CONTINUE (it learned or guessed it). Guarantee (ARCHITECTURE.md
+    /// "Who can access a volume?"): a negotiation belongs to the address
+    /// that began it. Anyone else's CONTINUE is rejected like an unknown
+    /// handle and does not end the owner's negotiation. (A krb5 handshake
+    /// completes in one INIT, so only a unit test can hold a context open.)
+    #[test]
+    fn a_continue_from_another_source_is_an_unknown_handle() -> io::Result<()> {
+        let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
+        let owner = Some(IpAddr::from([10, 0, 0, 1]));
+        let other = Some(IpAddr::from([10, 0, 0, 2]));
+        let (id, context) = acceptor
+            .create(owner)
+            .map_err(|_| io::Error::other("create"))?;
+        let mut out = Output::default();
+        let result = acceptor.establish(CONTINUE, &id, b"token", other, &mut out);
+        assert!(matches!(result, Err(Failure::Credential)));
+        assert!(out.0.is_empty(), "the foreign peer got a GSS reply");
+        let ctx = crate::session::lock_io(&context)?;
+        assert!(
+            matches!(ctx.phase, Phase::Negotiating),
+            "the foreign CONTINUE ended the owner's negotiation"
+        );
+        Ok(())
+    }
+
+    /// Attack: a connection admitted before its listener's grant was revoked
+    /// keeps sending, now as RPC REPLY records (RFC 5531 section 9, msg_type
+    /// 1), which carry no call and so never meet the revocation check. Guarantee:
+    /// after revocation nothing a connection sends changes state. The reply
+    /// is ignored and the connection closed, with nothing written back.
+    #[test]
+    fn a_revoked_listener_closes_a_connection_that_sends_a_reply() -> io::Result<()> {
+        let Peer2 {
+            acceptor,
+            mut export,
+            ..
+        } = peer()?;
+        acceptor.grant.revoke();
+        export.sessions.integrity = Some(acceptor);
+        let mut input = Vec::new();
+        // A reply to a callback, then an AUTH_NONE NULL call.
+        put(&mut input, &[0x8000_0010, 9, 1, 0, 0]);
+        put(&mut input, &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]);
+        let mut written = Vec::new();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ended = crate::rpc::connection(input.as_slice(), &mut written, &export, &stop);
+        assert!(
+            ended.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+            "the connection was not closed by the revocation"
+        );
+        assert!(written.is_empty(), "wrote {written:?} after revocation");
+        Ok(())
     }
 
     #[test]

@@ -46,9 +46,10 @@ pub(crate) struct Link<'a> {
     pub(crate) on_auth: &'a mut dyn FnMut(),
 }
 
-/// Reads fail with `TimedOut` once the total pre-authentication deadline
-/// has passed, however slowly the peer sends. A drip of bytes cannot keep a
-/// connection (and its thread) alive.
+/// Reads and writes fail with `TimedOut` once the total pre-authentication
+/// deadline has passed, however slowly the peer sends or reads. A drip of
+/// bytes, or a peer that never reads its replies, cannot keep a connection
+/// (and its thread) alive.
 struct Deadline<'a> {
     stream: &'a std::net::TcpStream,
     until: &'a std::cell::Cell<Option<std::time::Instant>>,
@@ -56,11 +57,7 @@ struct Deadline<'a> {
 
 impl Read for Deadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(until) = self.until.get() {
-            let left = until
-                .checked_duration_since(std::time::Instant::now())
-                .filter(|left| !left.is_zero())
-                .ok_or(io::ErrorKind::TimedOut)?;
+        if let Some(left) = self.left()? {
             self.stream.set_read_timeout(Some(left))?;
         }
         let mut stream = self.stream;
@@ -68,11 +65,40 @@ impl Read for Deadline<'_> {
     }
 }
 
+impl Deadline<'_> {
+    /// The time left before the deadline, or `TimedOut` once it has passed.
+    fn left(&self) -> io::Result<Option<std::time::Duration>> {
+        self.until
+            .get()
+            .map(|until| {
+                until
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| io::ErrorKind::TimedOut.into())
+            })
+            .transpose()
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(left) = self.left()? {
+            self.stream.set_write_timeout(Some(left))?;
+        }
+        let mut stream = self.stream;
+        stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn tcp_connection(
     stream: &std::net::TcpStream,
     sessions: &crate::server::Export,
     stop: &AtomicBool,
-    preauth: Option<crate::server::PreAuthSlot<'_>>,
+    preauth: Option<crate::server::PreAuthSlot>,
     principal: Option<std::sync::Arc<glidenfs_kernels::admission::Principal>>,
 ) -> io::Result<()> {
     let mut bindings = crate::session::Bindings::default();
@@ -86,6 +112,7 @@ pub(crate) fn tcp_connection(
         if slot.take().is_some() {
             until.set(None);
             let _ = stream.set_read_timeout(Some(IDLE));
+            let _ = stream.set_write_timeout(Some(IDLE));
         }
     };
     let result = drive(
@@ -96,7 +123,10 @@ pub(crate) fn tcp_connection(
                 until: &until,
             },
         ),
-        stream,
+        Deadline {
+            stream,
+            until: &until,
+        },
         sessions,
         stop,
         &mut bindings,
@@ -174,6 +204,21 @@ fn drive<R: Read>(
         match x.word().map_err(|_| invalid())? {
             0 => {}
             1 => {
+                // A reply carries no call, so it never meets the revocation
+                // barrier below. It changes callback state, so it enters the
+                // same way: after revocation the connection closes.
+                #[cfg(feature = "krb5i")]
+                let _permit = sessions
+                    .sessions
+                    .integrity
+                    .as_ref()
+                    .map(|acceptor| {
+                        acceptor
+                            .grant
+                            .enter()
+                            .ok_or(io::ErrorKind::PermissionDenied)
+                    })
+                    .transpose()?;
                 bindings
                     .back
                     .reply(xid, x.0, sessions)

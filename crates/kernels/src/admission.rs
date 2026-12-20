@@ -435,17 +435,87 @@ pub const NEGOTIATING_PER_EXPORT: usize = 16;
 /// Most of those one source address may hold.
 pub const NEGOTIATING_PER_SOURCE: usize = 4;
 
-/// Most connections one source address may hold open on a Kerberos listener.
+/// Most connections one source address may hold open on any listener.
 /// Linux `nconnect` opens up to 16 per mount, so 32 leaves a client two
-/// mounts of headroom. An attested listener has no such cap: its peer set
-/// already bounds the sources (verify/isolation-design.md 3.3).
+/// mounts of headroom. A grant names up to 64 peers or principals, so
+/// without this one admitted peer could take all of an export's connections
+/// (verify/isolation-design.md 3.3).
 pub const CONNECTIONS_PER_SOURCE: usize = 32;
 
+/// Connections per listener that have not yet made an authenticated RPC.
+pub const PRE_AUTH_POOL: usize = 16;
+/// Most of that pool one source address may hold. Taken before the pool.
+pub const PRE_AUTH_PER_SOURCE: usize = 4;
+
+/// Whether a source address already holding `from_source` pre-authentication
+/// connections may hold one more.
+pub fn may_preauth_from(from_source: usize) -> (ok: bool)
+    ensures
+        ok <==> from_source < PRE_AUTH_PER_SOURCE,
+        // Liveness: a source holding nothing is accepted, and one that
+        // closes a connection can open another.
+        from_source == 0 ==> ok,
+        from_source + 1 == PRE_AUTH_PER_SOURCE ==> ok,
+{
+    #[cfg(feature = "mut_preauth_source_unbounded")]
+    return true;
+    from_source < PRE_AUTH_PER_SOURCE
+}
+
+/// Whether the listener's pre-authentication pool, holding `in_pool`, has
+/// room for one more.
+pub fn may_preauth_pool(in_pool: usize) -> (ok: bool)
+    ensures
+        ok <==> in_pool < PRE_AUTH_POOL,
+        in_pool == 0 ==> ok,
+{
+    in_pool < PRE_AUTH_POOL
+}
+
+/// Liveness: whatever one source address holds, within its cap, the pool
+/// still has room for another address. Silence from one address cannot stop
+/// any other from authenticating.
+pub proof fn one_source_leaves_the_pool_room(held_by_source: nat)
+    requires held_by_source <= PRE_AUTH_PER_SOURCE,
+    ensures held_by_source < PRE_AUTH_POOL,
+{
+}
+
+/// Most GSS contexts one export keeps, established or negotiating.
+pub const CONTEXTS_PER_EXPORT: usize = 64;
+/// Most established contexts one principal may hold on an export. A grant
+/// names up to 64 principals, so without this one member could hold every
+/// context and no other member could establish.
+pub const ESTABLISHED_PER_PRINCIPAL: usize = 8;
+
+/// Whether a principal already holding `held` established contexts on this
+/// export may complete another.
+pub fn may_establish(held: usize) -> (ok: bool)
+    ensures
+        ok <==> held < ESTABLISHED_PER_PRINCIPAL,
+        // Liveness: a principal holding nothing can establish, and one that
+        // loses a context can establish again.
+        held == 0 ==> ok,
+        held + 1 == ESTABLISHED_PER_PRINCIPAL ==> ok,
+{
+    #[cfg(feature = "mut_establish_unbounded")]
+    return true;
+    held < ESTABLISHED_PER_PRINCIPAL
+}
+
+/// Liveness: at its cap, one principal leaves room in the export's table
+/// for another principal's context.
+pub proof fn one_principal_leaves_the_table_room(held: nat)
+    requires held <= ESTABLISHED_PER_PRINCIPAL,
+    ensures held < CONTEXTS_PER_EXPORT,
+{
+}
+
 /// Whether one more connection may be accepted from a source address that
-/// already holds `from_source` on this Kerberos listener. A Kerberos
-/// listener cannot name a peer before its first signed RPC, so this, the
-/// pre-authentication pool and the per-export connection floors, not the
-/// grant, bound what one address can hold.
+/// already holds `from_source` on this listener. A Kerberos listener cannot
+/// name a peer before its first signed RPC, and an attested peer is one of
+/// up to 64, so this and the per-export connection floors, not the grant,
+/// bound what one address can hold.
 pub fn may_connect(from_source: usize) -> (ok: bool)
     ensures
         ok <==> from_source < CONNECTIONS_PER_SOURCE,
