@@ -1375,6 +1375,86 @@ fn reclaim_complete_for_one_fs_needs_a_filehandle_and_completes_nothing() -> Res
     Ok(())
 }
 
+// ST-O39. RFC 8881 2.10.6.1.3: a request retransmitted on the same slot with
+// the same sequence ID gets the cached reply and does not execute again. A
+// GUARDED create is the witness: a second execution would be NFS4ERR_EXIST,
+// and a second OPEN of the file would bump the stateid's seqid.
+#[test]
+fn a_replayed_open_returns_the_cached_reply_and_does_not_open_again() -> Result<()> {
+    const CACHE_THIS: usize = 44; // byte offset of sa_cachethis in the request
+    let f = Fixture::new()?;
+    let session = f.session(256)?;
+    let mut open = open_in(&f, session, 1, CREATE_NULL, b"item")?;
+    open.patch(CACHE_THIS, 1)?;
+    let first = f.dispatch(&open)?;
+    let second = f.dispatch(&open)?;
+    assert_eq!(first.0, second.0);
+    let mut x = Input(&first.0);
+    x.take(28)?;
+    assert_eq!(x.word()?, 0, "the first OPEN succeeded");
+    // The next sequence ID runs: the file exists now, so the same create is EXIST.
+    let mut again = open_in(&f, session, 2, CREATE_NULL, b"item")?;
+    again.patch(CACHE_THIS, 1)?;
+    f.run(&again, 17, 4)?;
+    Ok(())
+}
+
+// ST-O28. RFC 8881 18.16.4: a server that does not grant BIND_PRINC_STATEID
+// "MUST NOT require" the credentials of a later READ or WRITE to match the
+// OPEN's. This server never grants it, so a stateid works for whichever
+// principal the session's RPCs carry.
+#[test]
+fn an_open_stateid_works_for_another_principal_of_the_same_session() -> Result<()> {
+    const LOOKUP_ITEM: &[u32] = &[15, 4, 0x6974_656d];
+    let f = Fixture::new()?;
+    fs::write(f.root.join("item"), b"data")?;
+    let session = f.session(256)?;
+    let open = open_in(&f, session, 1, &[0, 0], b"item")?;
+    let out = f.dispatch(&open)?;
+    let mut x = Input(&out.0);
+    x.take(28)?;
+    assert_eq!(x.word()?, 0);
+    x.opaque(1024)?;
+    assert_eq!(x.word()?, 4);
+    x.take(44)?;
+    assert_eq!([x.word()?, x.word()?, x.word()?, x.word()?], [24, 0, 15, 0]);
+    assert_eq!((x.word()?, x.word()?), (18, 0));
+    let stateid: [u8; 16] = x.fixed()?;
+    let bob = kernels_principal_bob();
+    for (serial, who) in [(2, None), (3, Some(bob))] {
+        let mut read = f.steps(
+            session,
+            serial,
+            &[PUTROOTFH, &[15, 4, 0x7630_3030], LOOKUP_ITEM],
+        )?;
+        read.patch(8, 5)?;
+        read.word(25);
+        read.0.extend_from_slice(&stateid);
+        read.words(&[0, 0, 4]);
+        let mut bindings = Bindings::default();
+        if let Some(who) = who {
+            bindings.principal = Some(std::sync::Arc::new(who));
+        }
+        let mut out = Output::default();
+        out.words(&[0, 1, 1, 0, 0, 0, 0]);
+        compound(
+            &mut Input(&read.0),
+            &mut out,
+            &f.export,
+            &mut Call::new(read.0.len() + 64, &mut bindings),
+        )?;
+        let mut x = Input(&out.0);
+        x.take(28)?;
+        assert_eq!(x.word()?, 0, "serial {serial}");
+        assert!(out.0.ends_with(b"data"), "serial {serial}");
+    }
+    Ok(())
+}
+
+fn kernels_principal_bob() -> glidenfs_kernels::admission::Principal {
+    glidenfs_kernels::admission::Principal::Gss(b"bob@GLIDENFS.TEST".to_vec())
+}
+
 #[test]
 fn a_non_reclaim_open_waits_for_the_global_reclaim_complete() -> Result<()> {
     let f = Fixture::new()?;

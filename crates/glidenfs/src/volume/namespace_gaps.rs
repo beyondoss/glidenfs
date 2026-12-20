@@ -7,7 +7,7 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
-use crate::status::{ACCESS, ATTRNOTSUPP, INVAL, NOTSUPP, SAME};
+use crate::status::{ACCESS, ATTRNOTSUPP, INVAL, NOTSUPP, PERM, SAME};
 
 pub(super) struct Tree(pub(super) std::path::PathBuf);
 impl Tree {
@@ -86,8 +86,28 @@ fn create_applies_client_set_times() -> Result<()> {
     Ok(())
 }
 
+// OPEN4_CREATE UNCHECKED4 of `name` with createattrs, as the dispatcher decodes it.
+fn open_create(ops: &mut Files<'_>, name: &[u8], bitmap: &[u32], attrs: &[u8]) -> Result<Vec<u8>> {
+    let mut a = Output::default();
+    a.words(&[0, 1, 0]); // seqid, share_access READ, share_deny NONE
+    a.quad(0);
+    a.opaque(b"owner")?;
+    a.words(&[1, 0]); // OPEN4_CREATE, UNCHECKED4
+    a.word(u32::try_from(bitmap.len()).map_err(|_| INVAL)?);
+    a.words(bitmap);
+    a.opaque(attrs)?;
+    a.word(0); // CLAIM_NULL
+    a.opaque(name)?;
+    let mut out = Output::default();
+    ops.reclaimed()?;
+    ops.open(&mut Input(&a.0), &mut out, Budget::UNLIMITED)?;
+    Ok(out.0)
+}
+
 // RFC 8881 §18.16.3: OPEN4_CREATE UNCHECKED4/GUARDED4 take createattrs with the
-// same rule; the new file's time_modify is the client's value.
+// same rule; the new file's time_modify is the client's value. §18.16.2
+// (OPEN4resok): attrset "indicates which attributes were" set, so it names
+// time_modify_set, as CREATE's does.
 #[test]
 fn open_create_applies_client_set_times() -> Result<()> {
     const T: i64 = 1_000_000_000;
@@ -95,18 +115,42 @@ fn open_create_applies_client_set_times() -> Result<()> {
     let volume = Volume::new(&tree.0)?;
     let mut ops = volume.compound(ClientId(1));
     ops.set(Handle::Real(volume.root.clone()));
-    let mut a = Output::default();
-    a.words(&[0, 1, 0]); // seqid, share_access READ, share_deny NONE
-    a.quad(0);
-    a.opaque(b"owner")?;
-    a.words(&[1, 0]); // OPEN4_CREATE, UNCHECKED4
-    a.words(&[2, 0, 1 << 22]);
-    a.opaque(&client_time(T))?;
-    a.word(0); // CLAIM_NULL
-    a.opaque(b"f")?;
-    ops.reclaimed()?;
-    ops.open(&mut Input(&a.0), &mut Output::default(), Budget::UNLIMITED)?;
+    let reply = open_create(&mut ops, b"f", &[0, 1 << 22], &client_time(T))?;
     assert_eq!(std::fs::metadata(tree.0.join("f"))?.mtime(), T);
+    let mut x = Input(&reply);
+    x.take(16)?; // stateid
+    x.word()?;
+    x.quad()?;
+    x.quad()?; // change_info4
+    x.word()?; // rflags
+    assert_eq!(x.word()?, 2, "attrset bitmap length");
+    assert_eq!((x.word()?, x.word()?), (0, 1 << 22), "attrset");
+    Ok(())
+}
+
+// RFC 8881 §18.16.3: createattrs may carry owner (attribute 36). The server
+// does not transfer ownership (ARCHITECTURE.md "Whose files are these"): the
+// new file belongs to the caller, so naming another user is NFS4ERR_PERM
+// (15.2 lists PERM for OPEN) before the file is published, and naming the
+// caller's own id is applied.
+#[test]
+fn open_create_naming_another_owner_is_perm_and_publishes_nothing() -> Result<()> {
+    let tree = Tree::new()?;
+    let mine = std::fs::metadata(&tree.0)?.uid();
+    let attr = |uid: u32| -> Result<Vec<u8>> {
+        let mut v = Output::default();
+        v.opaque(uid.to_string().as_bytes())?;
+        Ok(v.0)
+    };
+    let volume = Volume::new(&tree.0)?;
+    let mut ops = volume.compound(ClientId(1));
+    ops.set(Handle::Real(volume.root.clone()));
+    let other = open_create(&mut ops, b"f", &[0, 1 << 4], &attr(mine.wrapping_add(1))?);
+    assert_eq!(other.err(), Some(PERM));
+    assert!(!tree.0.join("f").try_exists()?);
+    ops.set(Handle::Real(volume.root.clone()));
+    open_create(&mut ops, b"f", &[0, 1 << 4], &attr(mine)?)?;
+    assert_eq!(std::fs::metadata(tree.0.join("f"))?.uid(), mine);
     Ok(())
 }
 
