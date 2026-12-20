@@ -1081,10 +1081,9 @@ fn read_args(offset: u64, count: u32) -> Output {
     arg
 }
 
-//= rfc8881.txt#section-18.22.3
-//# If the current filehandle is not a regular file, an error will be
-//# returned to the client.  In the case where the current filehandle
-//# represents an object of type NF4DIR, NFS4ERR_ISDIR is returned.
+// RFC 8881 section 18.22.3 (READ): a directory current filehandle gets
+// NFS4ERR_ISDIR.  The sentence carries no requirement keyword, so it is
+// not a Duvet annotation.
 #[test]
 fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
     fixture(|volume, _, _| {
@@ -1103,8 +1102,9 @@ fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
     })
 }
 
-//= rfc8881.txt#section-18.32.3
-//# NFS4ERR_FBIG
+// RFC 8881 section 15.1.4.4: NFS4ERR_FBIG when a write would grow the file
+// beyond the server's limit.  Not a requirement sentence, so not a Duvet
+// annotation.
 #[test]
 fn write_beyond_the_maximum_file_size_is_fbig() -> Result<()> {
     fixture(|volume, node, path| {

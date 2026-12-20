@@ -446,7 +446,10 @@ fn a_flood_of_unconfirmed_records_never_blocks_a_new_owner() -> Result<()> {
     assert!(table.clients.contains_key(&confirmed));
     assert!(table.clients.contains_key(&last));
     assert!(!table.clients.contains_key(&first));
-    assert_eq!(table.clients.values().filter(|c| !c.confirmed).count(), 1024);
+    assert_eq!(
+        table.clients.values().filter(|c| !c.confirmed).count(),
+        1024
+    );
     Ok(())
 }
 
@@ -489,7 +492,8 @@ fn an_execution_that_never_finishes_leaves_an_uncached_retryable_slot() -> Resul
         return Err(MISORDERED);
     };
     assert_eq!(
-        s.begin(&first, b"req", 2, 80, 0, &mut Output::default()).err(),
+        s.begin(&first, b"req", 2, 80, 0, &mut Output::default())
+            .err(),
         Some(DELAY)
     );
     // The error path of the caller drops the reservation unfinished.
@@ -499,7 +503,8 @@ fn an_execution_that_never_finishes_leaves_an_uncached_retryable_slot() -> Resul
         Action::Uncached
     ));
     assert_eq!(
-        s.begin(&first, b"other", 2, 80, 0, &mut Output::default()).err(),
+        s.begin(&first, b"other", 2, 80, 0, &mut Output::default())
+            .err(),
         Some(FALSE_RETRY)
     );
     assert!(matches!(
@@ -541,7 +546,10 @@ fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Res
         ..serial(1, false)
     };
     let out = || Output::default();
-    assert_eq!(s.begin(&at(9, 0), b"r", 1, 80, 0, &mut out()).err(), Some(Status(10053)));
+    assert_eq!(
+        s.begin(&at(9, 0), b"r", 1, 80, 0, &mut out()).err(),
+        Some(Status(10053))
+    );
     assert!(matches!(
         s.begin(&at(1, 0), b"r", 1, 80, 0, &mut out())?,
         Action::Execute(_)
@@ -1441,7 +1449,13 @@ fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Resul
         assert_eq!(result.err(), Some(Status(status)));
         let mut out = Output::default();
         let replay = s.begin(&first, b"one", 2, 80, 0, &mut out)?;
-        assert!(matches!(replay, Action::Cached { status: 0, count: 2 }));
+        assert!(matches!(
+            replay,
+            Action::Cached {
+                status: 0,
+                count: 2
+            }
+        ));
         assert!(out.0.ends_with(b"cached tail"));
     }
     assert!(matches!(
@@ -1494,7 +1508,13 @@ fn create_session_grants_never_exceed_the_offer_or_use_rdma() -> Result<()> {
         }
         arg.words(&[123, 1, 0]);
         let mut reply = Output::default();
-        s.create(&mut Input(&arg.0), &mut reply, &vol, Budget::UNLIMITED, &mut Bindings::default())?;
+        s.create(
+            &mut Input(&arg.0),
+            &mut reply,
+            &vol,
+            Budget::UNLIMITED,
+            &mut Bindings::default(),
+        )?;
         let mut x = Input(&reply.0);
         x.fixed::<16>()?;
         assert_eq!(x.word()?, seq);
