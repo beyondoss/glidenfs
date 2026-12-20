@@ -632,6 +632,91 @@ impl Files<'_> {
         let key = Key::from(&parent.metadata()?);
         self.volume.cold_parent(dir, key).map(Handle::Real)
     }
+    fn restore_fh(&mut self) -> Result<()> {
+        let (handle, state) = self.saved.clone().ok_or(NO_FH)?;
+        // A saved object removed later in the COMPOUND is STALE at its
+        // next use (RFC 8881 §15.1.2.7); one still held by an OPEN is
+        // kept in the handle table and remains usable.
+        if let Handle::Real(node) = &handle
+            && node.detached()
+            && !self
+                .volume
+                .pinned(&node.id)?
+                .is_some_and(|live| Arc::ptr_eq(&live, node))
+        {
+            return Err(STALE);
+        }
+        self.current = Some(handle);
+        self.state = state;
+        Ok(())
+    }
+    fn secinfo(
+        &mut self,
+        op: u32,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        if op == 33 {
+            let name = component(x)?;
+            match self.handle()? {
+                Handle::Real(dir) => {
+                    Volume::metadata(&Volume::child_descriptor(dir, name)?)?;
+                }
+                Handle::Pseudo if name == b"v000" => {}
+                Handle::Pseudo => return Err(NOENT),
+            }
+        } else {
+            match x.word()? {
+                0 => {
+                    self.handle()?;
+                }
+                1 => {
+                    // §15.2 permits SYMLINK for LOOKUPP but only
+                    // NOTDIR for this SECINFO_NO_NAME type error.
+                    if matches!(self.handle()?, Handle::Real(dir) if dir.kind == fs::FileType::Symlink)
+                    {
+                        return Err(Status(20));
+                    }
+                    self.parent()?;
+                }
+                // secinfo_style4 is an XDR enum (RFC 8881 §18.45.1).
+                _ => return Err(BAD_XDR),
+            }
+        }
+        if let Some(services) = self.services {
+            // RFC 8881 §18.29, Kerberos V5, default QOP: one entry
+            // for each service the export accepts (§2.6.3.1.1.5).
+            use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY};
+            let accepted: Vec<u32> = [NONE, INTEGRITY, PRIVACY]
+                .into_iter()
+                .filter(|service| services.accepts(*service))
+                .collect();
+            budget.check(x, 4 + 28 * accepted.len())?;
+            out.word(u32::try_from(accepted.len()).map_err(|_| BAD_XDR)?);
+            for service in accepted {
+                out.word(6);
+                out.opaque(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2])?;
+                out.words(&[0, service]);
+            }
+        } else {
+            out.words(&[1, 1]);
+        }
+        self.current = None;
+        self.state = None;
+        Ok(())
+    }
+    fn readlink(&self, out: &mut Output) -> Result<()> {
+        // RFC 8881 §18.24.4: anything but a symlink is WRONG_TYPE.
+        let Handle::Real(node) = self.handle()? else {
+            return Err(WRONG_TYPE);
+        };
+        if node.kind != fs::FileType::Symlink {
+            return Err(WRONG_TYPE);
+        }
+        out.opaque(fs::readlinkat(&node.file, "", Vec::new())?.as_bytes())?;
+        Ok(())
+    }
     pub fn operation(
         &mut self,
         op: u32,
@@ -659,90 +744,17 @@ impl Files<'_> {
                 });
             }
             32 => self.saved = Some((self.handle()?.clone(), self.state)),
-            31 => {
-                let (handle, state) = self.saved.clone().ok_or(NO_FH)?;
-                // A saved object removed later in the COMPOUND is STALE at its
-                // next use (RFC 8881 §15.1.2.7); one still held by an OPEN is
-                // kept in the handle table and remains usable.
-                if let Handle::Real(node) = &handle
-                    && node.detached()
-                    && !self
-                        .volume
-                        .pinned(&node.id)?
-                        .is_some_and(|live| Arc::ptr_eq(&live, node))
-                {
-                    return Err(STALE);
-                }
-                self.current = Some(handle);
-                self.state = state;
-            }
+            31 => self.restore_fh()?,
             15 => self.set(Handle::Real(self.child(component(x)?)?)),
             16 => self.set(self.parent()?),
-            33 | 52 => {
-                if op == 33 {
-                    let name = component(x)?;
-                    match self.handle()? {
-                        Handle::Real(dir) => {
-                            Volume::metadata(&Volume::child_descriptor(dir, name)?)?;
-                        }
-                        Handle::Pseudo if name == b"v000" => {}
-                        Handle::Pseudo => return Err(NOENT),
-                    }
-                } else {
-                    match x.word()? {
-                        0 => {
-                            self.handle()?;
-                        }
-                        1 => {
-                            // §15.2 permits SYMLINK for LOOKUPP but only
-                            // NOTDIR for this SECINFO_NO_NAME type error.
-                            if matches!(self.handle()?, Handle::Real(dir) if dir.kind == fs::FileType::Symlink)
-                            {
-                                return Err(Status(20));
-                            }
-                            self.parent()?;
-                        }
-                        // secinfo_style4 is an XDR enum (RFC 8881 §18.45.1).
-                        _ => return Err(BAD_XDR),
-                    }
-                }
-                if let Some(services) = self.services {
-                    // RFC 8881 §18.29, Kerberos V5, default QOP: one entry
-                    // for each service the export accepts (§2.6.3.1.1.5).
-                    use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY};
-                    let accepted: Vec<u32> = [NONE, INTEGRITY, PRIVACY]
-                        .into_iter()
-                        .filter(|service| services.accepts(*service))
-                        .collect();
-                    budget.check(x, 4 + 28 * accepted.len())?;
-                    out.word(u32::try_from(accepted.len()).map_err(|_| BAD_XDR)?);
-                    for service in accepted {
-                        out.word(6);
-                        out.opaque(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2])?;
-                        out.words(&[0, service]);
-                    }
-                } else {
-                    out.words(&[1, 1]);
-                }
-                self.current = None;
-                self.state = None;
-            }
+            33 | 52 => self.secinfo(op, x, out, budget)?,
             10 => out.opaque(match self.handle()? {
                 Handle::Pseudo => &self.volume.pseudo,
                 Handle::Real(n) => &n.id,
             })?,
             6 => self.create(x, out, budget)?,
             11 => self.link(x, out, budget)?,
-            27 => {
-                // RFC 8881 §18.24.4: anything but a symlink is WRONG_TYPE.
-                let Handle::Real(node) = self.handle()? else {
-                    return Err(WRONG_TYPE);
-                };
-                if node.kind != fs::FileType::Symlink {
-                    return Err(WRONG_TYPE);
-                }
-                out.opaque(fs::readlinkat(&node.file, "", Vec::new())?.as_bytes())?;
-            }
+            27 => self.readlink(out)?,
             29 => self.rename(x, out, budget)?,
             34 => self.setattrs(x, out, budget)?,
             12..=14 | 45 => self.locks(op, x, out, budget)?,
@@ -759,33 +771,7 @@ impl Files<'_> {
             38 => self.write(x, out, budget)?,
             25 => self.read(x, out, budget)?,
             5 => self.commit(x, out, budget)?,
-            28 => {
-                let name = component(x)?;
-                budget.check(x, 20)?;
-                let dir = self.node()?;
-                let _guard = lock(&dir.namespace)?;
-                let before = dir.change()?;
-                let child = self.volume.open_child(&dir, name)?;
-                let parent = dir.directory()?;
-                let barrier = child.barrier(&self.volume.writeback)?;
-                mutate_namespace([&dir, &child], || {
-                    child.remove_link(|directory| {
-                        let flags = if directory {
-                            AtFlags::REMOVEDIR
-                        } else {
-                            AtFlags::empty()
-                        };
-                        fs::unlinkat(&dir.file, name, flags)
-                    })?;
-                    lock(&self.volume.handles)?
-                        .catalog
-                        .unlink(&child, &dir, name)
-                })?;
-                drop(barrier);
-                self.volume.retire(&child)?;
-                self.volume.writeback.sync(&parent)?;
-                change_info(out, before, dir.change()?);
-            }
+            28 => self.remove(x, out, budget)?,
             _ => return Err(NOTSUPP),
         }
         Ok(())

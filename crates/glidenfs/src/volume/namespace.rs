@@ -408,6 +408,39 @@ impl Files<'_> {
             _ => Err(Status(18)),
         }
     }
+    pub(super) fn remove(
+        &mut self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        let name = component(x)?;
+        budget.check(x, 20)?;
+        let dir = self.node()?;
+        let _guard = lock(&dir.namespace)?;
+        let before = dir.change()?;
+        let child = self.volume.open_child(&dir, name)?;
+        let parent = dir.directory()?;
+        let barrier = child.barrier(&self.volume.writeback)?;
+        mutate_namespace([&dir, &child], || {
+            child.remove_link(|directory| {
+                let flags = if directory {
+                    AtFlags::REMOVEDIR
+                } else {
+                    AtFlags::empty()
+                };
+                fs::unlinkat(&dir.file, name, flags)
+            })?;
+            lock(&self.volume.handles)?
+                .catalog
+                .unlink(&child, &dir, name)
+        })?;
+        drop(barrier);
+        self.volume.retire(&child)?;
+        self.volume.writeback.sync(&parent)?;
+        change_info(out, before, dir.change()?);
+        Ok(())
+    }
     pub(super) fn rename(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         let old = component(x)?;
         let new = component(x)?;
