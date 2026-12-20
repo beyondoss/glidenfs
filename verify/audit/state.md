@@ -202,7 +202,7 @@ revoked state exists.
 | ST-H15 | §9.10 CLOSE and OPEN_DOWNGRADE "should generally be sent with a non-zero seqid" so a lost upgrade is detected | SHOULD | C | C | server side is `state.rs:44-47` | PBT | n | - | covered |
 | ST-H16 | §9.1.1 open-owner and lock-owner namespaces are separate; owner scoped by client | u | S | A | open key `(client, owner bytes)` `volume.rs:771`; lock owners keyed by name and open | `SHARE` Requester vary client, owner | n | - | covered |
 | ST-H17 | §9.5 multiple open-owners yield multiple open stateids on one file | u | S | A | `volume.rs:771` | SHARE OtherOwner | n | - | covered |
-| ST-H18 | §9.11 reclaim opens use CLAIM_PREVIOUS with the current FH being the file | u | S | A | `volume.rs:708-728` | pynfs REBT (reboot profile) | y | grace kernel | recovery lane |
+| ST-H18 | §9.11 reclaim opens use CLAIM_PREVIOUS with the current FH being the file | u | S | A | `volume.rs:708-728` | pynfs REBT (reboot profile) | y | grace kernel | covered: `volume/gaps.rs::a_reclaim_open_needs_the_file_as_the_current_filehandle` (NOFILEHANDLE, ISDIR, then success) |
 
 ### 2.6 OPEN (§18.16)
 
@@ -296,9 +296,9 @@ revoked state exists.
 | ST-K07 | "Any locks not reclaimed ... become non-reclaimable" | u | S | A | `grace.rs:240-268` | `prior_completion_holds_grace_without_granting_reclaim` (`grace.rs:382`) | n | grace kernel | covered (unit); recovery lane |
 | ST-K08 | §18.51.4 grace may end when all known clients complete | u | S | A | `finish_if_empty` | unit tests `grace.rs` | n | grace kernel | covered: crates/glidenfs/src/volume/gaps.rs::read_write_and_size_setattr_wait_for_the_grace_period (ordinary IO resumes once every pending client completed), volume/grace.rs::progress_extends_recovery_but_cannot_hold_it_indefinitely, kernels/tests/grace.rs |
 | ST-K09 | §18.51.4 per-fs misuse: SHOULD be ignored where migration unsupported | SHOULD | S | A | `session.rs:702-703` ("No migrating filesystems here") | none | n | - | covered: `reclaim_complete_for_one_fs_needs_a_filehandle_and_completes_nothing` (rca_one_fs TRUE completes nothing) |
-| ST-K10 | §8.4.2.1 server "SHOULD NOT terminate the grace period before a time equal to the lease period"; grace at least the previous lease | SHOULD/must | S | A | `grace.rs:117,173-175` | recovery tests | n | - | recovery lane |
+| ST-K10 | §8.4.2.1 server "SHOULD NOT terminate the grace period before a time equal to the lease period"; grace at least the previous lease | SHOULD/must | S | A | `grace.rs:117,173-175` | recovery tests | n | - | covered: `volume/grace.rs::tests::grace_lasts_at_least_one_lease_period` (deadline at least one `LEASE_SECONDS`, pending client kept until then) |
 | ST-K11 | §8.4.2.1 during grace READ, WRITE and non-reclaim locking get GRACE unless safe | must | S | A | `grace.rs:271-279`, `volume.rs:545` | recovery tests | y | - | covered: crates/glidenfs/src/volume/gaps.rs::read_write_and_size_setattr_wait_for_the_grace_period (GRACE) + volume/state_gaps.rs::releasing_and_testing_state_stays_available_during_grace |
-| ST-K12 | §18.51 RECLAIM_COMPLETE arrives in a session of a confirmed client only | u | S | A | via SEQUENCE admission | - | n | - | covered by session lane |
+| ST-K12 | §18.51 RECLAIM_COMPLETE arrives in a session of a confirmed client only | u | S | A | via SEQUENCE admission | - | n | - | covered: `session/lifecycle.rs::reclaim_complete_needs_a_session_of_a_confirmed_client` (OP_NOT_IN_SESSION outside a session, BADSESSION for a client with none) |
 
 ### 2.10 Prohibited and refused (cross-cutting)
 

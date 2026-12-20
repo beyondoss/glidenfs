@@ -8,7 +8,9 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
-use crate::status::{BAD_STATE, FBIG, GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED};
+use crate::status::{
+    BAD_STATE, FBIG, GRACE, ISDIR, NO_FH, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED,
+};
 use std::process::Command;
 
 const ANONYMOUS: [u8; 16] = [0; 16];
@@ -651,6 +653,25 @@ fn claiming_a_delegation_never_granted_is_reclaim_bad() -> Result<()> {
         let r = reclaim_open(&mut first, b"first", READ, 0, 99);
         assert_eq!(r.err(), Some(BAD_XDR));
         // None is a valid reclaim afterwards: the refusals changed nothing.
+        reclaim_open(&mut first, b"first", READ, 0, 0)?;
+        Ok(())
+    })
+}
+
+// ST-H18. RFC 8881 9.11 and 18.16.3: CLAIM_PREVIOUS names the file by the
+// current filehandle alone, so it needs one (15.2: NFS4ERR_NOFILEHANDLE) and
+// it must be a file: a directory is NFS4ERR_ISDIR (an OPEN of a directory).
+// The refusals leave the client's reclaim intact.
+#[test]
+fn a_reclaim_open_needs_the_file_as_the_current_filehandle() -> Result<()> {
+    restart(|volume, node| {
+        let mut first = volume.compound(FIRST);
+        let r = reclaim_open(&mut first, b"first", READ, 0, 0);
+        assert_eq!(r.err(), Some(NO_FH), "no current filehandle");
+        first.set(Handle::Real(volume.root.clone()));
+        let r = reclaim_open(&mut first, b"first", READ, 0, 0);
+        assert_eq!(r.err(), Some(ISDIR), "directory");
+        first.set(Handle::Real(node));
         reclaim_open(&mut first, b"first", READ, 0, 0)?;
         Ok(())
     })

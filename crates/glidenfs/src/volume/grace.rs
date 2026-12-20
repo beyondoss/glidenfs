@@ -538,6 +538,31 @@ mod tests {
         Ok(())
     }
 
+    // ST-K10. RFC 8881 8.4.2.1: the server "SHOULD NOT terminate the grace
+    // period before a time equal to the lease period" of the previous
+    // instance (`session::LEASE_SECONDS`), so a pending client keeps its
+    // reclaim authority until the whole lease has passed.
+    #[test]
+    fn grace_lasts_at_least_one_lease_period() -> Result<()> {
+        fixture(|path| {
+            eligible(path)?;
+            let lease = Duration::from_secs(u64::from(crate::session::LEASE_SECONDS));
+            let begun = Instant::now();
+            let v = server(path)?; // starts the grace period
+            let grace = v.grace.as_ref().ok_or(IO)?;
+            assert!(*grace.deadline.get().ok_or(IO)? >= begun + lease);
+            for elapsed in [Duration::ZERO, lease / 2, lease - Duration::from_millis(1)] {
+                assert_eq!(
+                    grace.enter(|| begun + elapsed)?.pending.len(),
+                    1,
+                    "{elapsed:?}"
+                );
+            }
+            assert!(grace.enter(|| Instant::now() + lease)?.pending.is_empty());
+            Ok(())
+        })
+    }
+
     #[test]
     fn failed_first_open_stays_a_participant_after_restart() -> Result<()> {
         fixture(|path| {

@@ -2195,3 +2195,42 @@ fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_comple
     std::fs::remove_dir_all(&dir)?;
     result
 }
+
+// ST-K12. RFC 8881 18.51.3 and 2.10.6.1: RECLAIM_COMPLETE is not one of the
+// operations allowed outside a session, so as the first operation of a
+// COMPOUND it is NFS4ERR_OP_NOT_IN_SESSION; behind a SEQUENCE for a session
+// that does not exist (a client that never confirmed has none) it is
+// NFS4ERR_BADSESSION.
+#[test]
+fn reclaim_complete_needs_a_session_of_a_confirmed_client() -> Result<()> {
+    let export = open_export()?;
+    let mut call = Output::default();
+    call.words(&[0, 1, 1, 58, 0]);
+    let mut reply = Output::default();
+    crate::nfs::compound(
+        &mut Input(&call.0),
+        &mut reply,
+        &export,
+        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
+    )?;
+    let mut expected = Output::default();
+    expected.words(&[10071, 0, 1, 58, 10071]);
+    assert_eq!(reply.0, expected.0);
+    // An EXCHANGE_ID without CREATE_SESSION leaves the client unconfirmed.
+    exchange(&export.sessions, 1, 0)?;
+    let seq = Seq {
+        id: [7; 16],
+        serial: 1,
+        slot: 0,
+        highest: 0,
+        cache: false,
+    };
+    let mut ops = Output::default();
+    ops.words(&[58, 0]);
+    let mut link = Bindings::default();
+    assert_eq!(
+        run(&export, &seq, 1, &ops.0, &mut link)?.status,
+        BAD_SESSION.0
+    );
+    Ok(())
+}
