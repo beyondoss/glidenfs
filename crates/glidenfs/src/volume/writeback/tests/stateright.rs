@@ -1,5 +1,6 @@
 //! The batch model replays one inode, two callers and an optional overtaker
-//! on a fresh file. The epoch model explores restarts with simulated storage.
+//! on a fresh file. The fence model overlaps two inodes on one export.
+//! The epoch model explores restarts with simulated storage.
 //! Kernel writeback, lock fairness and actual crashes are outside these bounds.
 use super::*;
 use ::stateright::{Checker, Model, Property, StateRecorder};
@@ -272,6 +273,132 @@ fn commit_coverage_under_reordering() {
         checker.unique_state_count(),
         histories.len()
     );
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Race {
+    WriteFirst,
+    WriteSecond,
+    FailFirst,
+    FinishSecond,
+    FollowSecond,
+}
+
+struct Fence;
+
+impl Model for Fence {
+    type State = Vec<Race>;
+    type Action = Race;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![Vec::new()]
+    }
+
+    fn actions(&self, history: &Self::State, out: &mut Vec<Race>) {
+        use Race::*;
+        for action in [
+            WriteFirst,
+            WriteSecond,
+            FailFirst,
+            FinishSecond,
+            FollowSecond,
+        ] {
+            if !history.contains(&action)
+                && (action != FollowSecond || history.contains(&FinishSecond))
+            {
+                out.push(action);
+            }
+        }
+    }
+
+    fn next_state(&self, history: &Self::State, action: Race) -> Option<Self::State> {
+        let mut next = history.clone();
+        next.push(action);
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::<Self>::always(
+            "a failed sync fences both inodes without consuming later writes",
+            |_, history| history.len() < 5 || fixture(|v, n, p| race(v, n, p, history)).is_ok(),
+        )]
+    }
+}
+
+// Start two flushes with a follower waiting on the second. Delay the first
+// fsync error until FailFirst. O_PATH exercises the real error path, without
+// simulating device loss. Read back live bytes only.
+fn race(volume: &Volume, first: &Arc<Node>, path: &Path, history: &[Race]) -> Result<()> {
+    use Race::*;
+    let export = &volume.writeback;
+    let other = path.with_file_name("other");
+    std::fs::write(&other, b"original")?;
+    let second = volume.open_child(&volume.root, b"other")?;
+    require(first.key != second.key)?;
+    for node in [first, &second] {
+        require(write(volume, node, 0, b"previous")? == 0)?;
+    }
+    let (guard, Commit::Flush(mut witness)) = first.begin_commit(export, first.commit_target()?)?
+    else {
+        return Err(IO);
+    };
+    witness.file = first.file.try_clone()?;
+    let mut failing = Some((guard, Commit::Flush(witness)));
+    let mut healthy = Some(second.begin_commit(export, second.commit_target()?)?);
+    let queued = second.commit_target()?;
+    require(queued == Target::InFlight)?;
+
+    // Derive the permitted successes solely from the scheduled error.
+    let mut expected = Ok(());
+    for step in history {
+        match step {
+            FailFirst => {
+                require(first.finish_commit(export, failing.take().ok_or(IO)?) == Err(IO))?;
+                expected = Err(IO);
+            }
+            FinishSecond => {
+                require(second.finish_commit(export, healthy.take().ok_or(IO)?) == expected)?;
+            }
+            FollowSecond => require(second.flush_commit(export, queued) == expected)?,
+            WriteFirst | WriteSecond => {
+                let node = if *step == WriteFirst { first } else { &second };
+                require(
+                    write_at(volume, node, 4, 0, b"next")
+                        == if expected.is_ok() { Ok(0) } else { Err(IO) },
+                )?;
+            }
+        }
+        require(export.ready() == expected)?;
+    }
+
+    let before_failure = history.iter().take_while(|&&step| step != FailFirst);
+    for (node, file, step) in [
+        (first, path, WriteFirst),
+        (&second, other.as_path(), WriteSecond),
+    ] {
+        let written = before_failure.clone().any(|&s| s == step);
+        require(commit(volume, node) == Err(IO))?;
+        require(lock(&node.pending)?.witness.is_some() == written)?;
+        require(std::fs::read(file)? == if written { b"prevnext" } else { b"previous" })?;
+    }
+    require(volume.drain().is_err())?;
+    require(export.available.load(Ordering::Relaxed) == PER_EXPORT)
+}
+
+#[test]
+fn delayed_sync_failure_fences_overlapping_writes_and_commits() {
+    let (record, states) = StateRecorder::new_with_accessor();
+    let checker = Fence
+        .checker()
+        .threads(1)
+        .visitor(record)
+        .spawn_bfs()
+        .join();
+    assert!(checker.is_done());
+    checker.assert_properties();
+    // Five events, with only FinishSecond < FollowSecond constrained by sync.
+    let histories: HashSet<_> = states().into_iter().filter(|s| s.len() == 5).collect();
+    assert_eq!(histories.len(), 60);
 }
 
 // One exclusive writer, one fixed mask, no rollback after directory sync.

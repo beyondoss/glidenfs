@@ -539,6 +539,22 @@ Use threaded tests for blocking, independent storage faults for delayed
 errors and recovered images for persistence. The model does not prove
 all interleavings or the underlying storage contract.
 
+### Two inodes and a delayed sync error
+
+Run `cargo test --locked -p glidenfs --lib delayed_sync_failure_fences_overlapping_writes_and_commits`.
+The [Stateright model](../crates/glidenfs/src/volume/writeback/tests/stateright.rs)
+starts one production flush on each file and queues another COMMIT
+on the second. Order two new UNSTABLE writes, both sync completions
+and the queued COMMIT. The second sync must complete before the queued
+COMMIT can proceed. This leaves 60 schedules. A descriptor opened with
+`O_PATH` forces the first sync to fail at its scheduled completion.
+
+Predict acceptance from the position of that failure. Compare fresh
+COMMIT results, pending witnesses and both files' live bytes, then check
+the export returns all descriptor permits on drain. The failure is
+a descriptor error. Device loss, replay and physical recovery require
+separate observations.
+
 ### Saved handle after last-link removal
 
 Use the [paired Linux setup](duvet/README.md#recording-a-build) with the
