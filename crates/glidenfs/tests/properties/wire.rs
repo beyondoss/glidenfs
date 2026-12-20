@@ -28,6 +28,9 @@ pub(crate) fn fail<T>(why: impl Into<String>) -> Res<T> {
 pub(crate) mod nfs {
     pub(crate) const OK: u32 = 0;
     pub(crate) const INVAL: u32 = 22;
+    pub(crate) const STALE: u32 = 70;
+    pub(crate) const DELAY: u32 = 10008;
+    pub(crate) const BADSESSION: u32 = 10052;
     pub(crate) const BAD_STATEID: u32 = 10025;
     pub(crate) const OLD_STATEID: u32 = 10024;
     pub(crate) const DENIED: u32 = 10010;
@@ -39,6 +42,7 @@ pub(crate) mod nfs {
     pub(crate) const SEQ_FALSE_RETRY: u32 = 10076;
     pub(crate) const MINOR_VERS_MISMATCH: u32 = 10021;
 
+    pub(crate) const ACCESS: u32 = 3;
     pub(crate) const CLOSE: u32 = 4;
     pub(crate) const COMMIT: u32 = 5;
     pub(crate) const CREATE: u32 = 6;
@@ -208,8 +212,12 @@ struct Server {
     port: u16,
 }
 
+fn properties_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("glidenfs-properties")
+}
+
 fn start() -> Res<Server> {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("glidenfs-properties");
+    let root = properties_root();
     if root.exists() {
         std::fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {e}", root.display()))?;
     }
@@ -369,8 +377,12 @@ pub(crate) fn parse_compound(body: &[u8]) -> Res<Compound> {
 
 impl Conn {
     pub(crate) fn open() -> Res<Self> {
-        let stream =
-            TcpStream::connect(("127.0.0.1", server()?.port)).map_err(|e| e.to_string())?;
+        Self::open_at(server()?.port)
+    }
+
+    /// A connection to the loopback listener on `port`.
+    pub(crate) fn open_at(port: u16) -> Res<Self> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
         let ok = stream
             .set_nodelay(true)
             .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(60))))
@@ -543,6 +555,9 @@ pub(crate) struct Client {
     pub(crate) exchange_verifier: u64,
     name: String,
     opens: Vec<(Vec<u8>, [u8; 12])>,
+    /// The listener this client talks to and the export root behind it.
+    port: u16,
+    root: PathBuf,
 }
 
 impl Client {
@@ -563,7 +578,24 @@ impl Client {
 
     fn start(slots: u32, owner: &[u8], n: u64, limits: ReplyLimits) -> Res<Self> {
         server_alive()?;
-        let mut conn = Conn::open()?;
+        Self::start_on(server()?.port, properties_root(), slots, owner, n, limits)
+    }
+
+    /// A client of the export served on `port`, whose root is `root`.
+    pub(crate) fn on(port: u16, root: PathBuf, slots: u32, owner: &[u8]) -> Res<Self> {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::start_on(port, root, slots, owner, n, LIMITS)
+    }
+
+    fn start_on(
+        port: u16,
+        root: PathBuf,
+        slots: u32,
+        owner: &[u8],
+        n: u64,
+        limits: ReplyLimits,
+    ) -> Res<Self> {
+        let mut conn = Conn::open_at(port)?;
 
         let mut ops = Enc::default();
         ops.word(nfs::EXCHANGE_ID)
@@ -627,6 +659,8 @@ impl Client {
             exchange_verifier: n,
             name,
             opens: Vec::new(),
+            port,
+            root,
         };
         let mut ops = Enc::default();
         ops.words(&[nfs::RECLAIM_COMPLETE, 0]);
@@ -676,10 +710,7 @@ impl Client {
 
     /// The directory this client owns, on the host.
     pub(crate) fn host_dir(&self) -> PathBuf {
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join("glidenfs-properties")
-            .join("v000")
-            .join(&self.name)
+        self.root.join("v000").join(&self.name)
     }
 
     /// CLOSE a file this client opened. Returns the operation's status.
@@ -703,7 +734,7 @@ impl Client {
     }
 
     pub(crate) fn extra_conn(&mut self) -> Res<usize> {
-        self.conns.push(Conn::open()?);
+        self.conns.push(Conn::open_at(self.port)?);
         Ok(self.conns.len() - 1)
     }
 

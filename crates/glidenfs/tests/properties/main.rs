@@ -14,6 +14,7 @@ mod generators;
 mod locks;
 mod sessions;
 mod stateids;
+mod tenants;
 mod wire;
 
 pub(crate) use wire::Res;
