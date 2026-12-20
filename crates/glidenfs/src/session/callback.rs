@@ -544,28 +544,3 @@ impl Callback {
         out.opaque(&tag)
     }
 }
-
-#[cfg(test)]
-mod handle_tests {
-    use super::*;
-
-    fn offer_with(from_server: usize) -> Result<Output> {
-        let mut out = Output::default();
-        out.words(&[0x4000_0000, 1, 6, 1]);
-        out.opaque(&vec![7; from_server])?;
-        out.opaque(b"back")?;
-        Ok(out)
-    }
-
-    // Kept: decoder edge case of the callback credential list that no wire test can reach.
-    #[test]
-    fn an_oversized_gss_handle_is_rejected_at_the_credential_limit() -> Result<()> {
-        let fits = offer_with(MAX_HANDLE)?;
-        assert!(Offer::read(&mut Input(&fits.0)).is_ok());
-        let too_long = offer_with(MAX_HANDLE + 1)?;
-        assert!(matches!(Offer::read(&mut Input(&too_long.0)), Err(BAD_XDR)));
-        let huge = offer_with(1 << 20)?;
-        assert!(matches!(Offer::read(&mut Input(&huge.0)), Err(BAD_XDR)));
-        Ok(())
-    }
-}

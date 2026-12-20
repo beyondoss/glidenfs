@@ -435,34 +435,6 @@ mod tests {
         out.0
     }
 
-    // SQ17. RFC 8881 18.46.3: BACKCHANNEL_FAULT, "the server has lost track
-    // of the sequence ID for a slot in the backchannel", is reported on the
-    // session's SEQUENCE replies and, as the client "MUST" then destroy the
-    // session, never clears by itself: not by a disconnect, a rebinding or a
-    // later callback reply.
-    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
-    #[test]
-    fn a_backchannel_fault_persists_in_every_sequence_status() -> Result<()> {
-        const BACKCHANNEL_FAULT: u32 = 0x400;
-        let c = channel();
-        let mut routes = lock(&c.routes)?;
-        routes.recall.stage = Stage::Ready;
-        let call = send(&mut routes, &c)?;
-        assert_eq!(c.status() & BACKCHANNEL_FAULT, 0);
-        let mut out = Output::default();
-        out.words(&[0, 0, 0, 0, 10063, 0, 1, 11, 10063]);
-        routes.receive_recall(&c, &call, &out.0)?;
-        for _ in 0..3 {
-            assert_eq!(c.status() & BACKCHANNEL_FAULT, BACKCHANNEL_FAULT);
-        }
-        routes.disconnected();
-        routes.confirmed = 1;
-        c.paths.store(1, Ordering::Release);
-        c.update_loss(&routes);
-        assert_eq!(c.status() & BACKCHANNEL_FAULT, BACKCHANNEL_FAULT);
-        Ok(())
-    }
-
     // CB16, the half in this module. A CB_SEQUENCE reply that executed
     // (status 0) is the one that renews the client's lease; a failed
     // CB_SEQUENCE does not.
@@ -488,45 +460,6 @@ mod tests {
         Ok(())
     }
 
-    // SS3. RFC 8881 2.10.3: a session has separate fore and back channel slot
-    // tables. Fore SEQUENCE IDs and the CB_SEQUENCE serial advance independently.
-    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
-    #[test]
-    fn fore_and_back_slot_tables_advance_independently() -> Result<()> {
-        let channel = Arc::new(channel());
-        let space = space::Space::new(8192);
-        let session = Session {
-            client: ClientId(1),
-            callback: Arc::clone(&channel),
-            fore: Channel {
-                request: 7168,
-                response: 8192,
-                cached: 1024,
-                ops: 4,
-                slots: 1,
-            },
-            slots: vec![Mutex::new(Slot::New)].into_boxed_slice(),
-            charge: space.charge(8192)?,
-        };
-        lock(&channel.routes)?.confirmed = 1;
-        channel.paths.store(1, Ordering::Release);
-        channel.request();
-        for serial in 1..=3 {
-            accept(&session, &seq(0, serial), 1)?;
-        }
-        assert_eq!(lock(&channel.routes)?.recall.serial, 1, "fore traffic");
-        let call = send(&mut *lock(&channel.routes)?, &channel)?;
-        lock(&channel.routes)?.receive_recall(&channel, &call, &reply(1, 0))?;
-        assert_eq!(lock(&channel.routes)?.recall.serial, 2, "one callback");
-        accept(&session, &seq(0, 4), 1)?;
-        let mut out = Output::default();
-        assert!(matches!(
-            session.begin(&seq(0, 2), b"low", 1, 128, 0, &mut out),
-            Err(MISORDERED)
-        ));
-        Ok(())
-    }
-
     #[test]
     fn retry_while_the_original_is_running_is_not_a_fatal_fault() -> Result<()> {
         let c = channel();
@@ -541,41 +474,6 @@ mod tests {
         assert!(routes.recall.stage == Stage::Retry);
         assert_eq!(routes.recall.serial, 1);
         assert_eq!(c.status(), CB_PATH_DOWN);
-        Ok(())
-    }
-
-    // RFC 8881 §19.2.5: a client may answer a CB_COMPOUND with one of these
-    // statuses and a zero-length result array. The callback failed; the
-    // connection stays open and the serial is unchanged (R-2, CB08).
-    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
-    #[test]
-    fn zero_result_error_reply_fails_the_call_but_keeps_the_connection() -> Result<()> {
-        let c = channel();
-        for status in [
-            22, 10006, 10008, 10021, 10036, 10040, 10065, 10066, 10067, 10070,
-        ] {
-            let mut routes = lock(&c.routes)?;
-            routes.recall.stage = Stage::Ready;
-            let call = send(&mut routes, &c)?;
-            let mut out = Output::default();
-            out.words(&[0, 0, 0, 0, status, 0, 0]);
-            assert_eq!(
-                routes.receive_recall(&c, &call, &out.0)?,
-                Outcome::SequenceFailed,
-                "status {status}"
-            );
-            assert_eq!(routes.recall.serial, 1);
-            assert!(routes.recall.stage == Stage::Retry);
-        }
-        // OK with no results, or any other status, is malformed.
-        for status in [0, 10004, 10063] {
-            let mut routes = lock(&c.routes)?;
-            routes.recall.stage = Stage::Ready;
-            let call = send(&mut routes, &c)?;
-            let mut out = Output::default();
-            out.words(&[0, 0, 0, 0, status, 0, 0]);
-            assert_eq!(routes.receive_recall(&c, &call, &out.0), Err(BAD_XDR));
-        }
         Ok(())
     }
 

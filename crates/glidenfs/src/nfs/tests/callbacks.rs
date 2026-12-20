@@ -3,6 +3,7 @@
 //! of `session::callback::credentials`). Every expectation comes from the RFC
 //! text quoted at the test, written before the server code was read.
 use super::*;
+use crate::session::SessionId;
 use crate::session::callback_client::{
     Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, answer, bring_up, recall, started, sys,
 };
@@ -74,5 +75,221 @@ fn successive_callbacks_on_a_slot_count_up_by_one() -> Result<()> {
         assert_eq!(seq, last + 1, "slot {slot}: {last} then {seq}");
         answer(&export, id, &mut bindings, &call, seq)?;
     }
+    Ok(())
+}
+
+// RFC 8881 §19.2.3: "Contained within the CB_COMPOUND results is a "status"
+// field. This status MUST be equal to the status of the last operation that
+// was executed within the CB_COMPOUND procedure." A reply whose status
+// disagrees with its last operation (OK over a failed CB_RECALL_SLOT, or an
+// error over successful operations) is not a valid reply, so it must not be
+// taken as the slot's answer: the server never counts it as accepted. Any
+// callback it sends afterwards on that slot repeats sequenceid 1 (the request
+// was never answered) rather than moving on to 2.
+#[test]
+fn a_cb_compound_status_that_disagrees_with_its_last_operation_is_not_an_answer() -> Result<()> {
+    const INVAL_STATUS: u32 = 22;
+    for (top, last) in [(0, INVAL_STATUS), (INVAL_STATUS, 0)] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bring_up(&export, id, &mut bindings)?;
+        let call = recall(&export, id, &mut bindings)?;
+        let mut out = Output::default();
+        out.words(&[0, 0, 0, 0, top, 0, 2, OP_CB_SEQUENCE, 0]);
+        out.0.extend_from_slice(&id);
+        out.words(&[1, 0, 0, 0, OP_CB_RECALL_SLOT, last]);
+        let _ = deliver(&export, &mut bindings, call.xid, &out.0);
+        restage(&export, id)?;
+        if let Some(again) = next_call(&mut bindings)?
+            && again.procedure == CB_COMPOUND
+        {
+            assert_eq!(cb_sequence(&again)?.1[0], 1, "top {top}, last {last}");
+        }
+    }
+    Ok(())
+}
+
+/// One fore-channel SEQUENCE (RFC 8881 §18.46) on slot 0 as a COMPOUND:
+/// the COMPOUND status and, when it executed, `sr_status_flags`.
+fn fore_sequence(export: &Export, id: SessionId, serial: u32) -> Result<(u32, u32)> {
+    let mut call = Output::default();
+    call.words(&[0, 1, 1, 53]);
+    call.0.extend_from_slice(&id);
+    call.words(&[serial, 0, 0, 0]);
+    let mut reply = Output(vec![0; 28]);
+    crate::nfs::compound(
+        &mut Input(&call.0),
+        &mut reply,
+        export,
+        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
+    )?;
+    let mut x = Input(reply.0.get(28..).ok_or(BAD_XDR)?);
+    let status = x.word()?;
+    if status != 0 {
+        return Ok((status, 0));
+    }
+    // tag, resarray count, opcode, op status, sessionid, seqid, slotid,
+    // highest_slotid, target_highest_slotid, flags.
+    x.take(4 + 4 + 4 + 4 + 16 + 4 * 4)?;
+    Ok((status, x.word()?))
+}
+
+// SQ17. RFC 8881 §18.46.3: SEQ4_STATUS_BACKCHANNEL_FAULT, "the server has lost
+// track of the sequence ID for a slot in the backchannel", is reported on
+// SEQUENCE; the client "MUST" then destroy the session, so the flag never
+// clears by itself: not on later SEQUENCEs, not by dropping the back
+// connection and binding a new one that answers its probe.
+#[test]
+fn a_backchannel_fault_stays_in_every_sequence_status() -> Result<()> {
+    const BACKCHANNEL_FAULT: u32 = 0x400;
+    const SEQ_MISORDERED: u32 = 10063;
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    assert_eq!(fore_sequence(&export, id, 1)?.1 & BACKCHANNEL_FAULT, 0);
+    let call = recall(&export, id, &mut bindings)?;
+    // The client answers CB_SEQUENCE with SEQ_MISORDERED: the server's
+    // callback sequence ID for the slot no longer matches the client's.
+    let mut out = Output::default();
+    out.words(&[
+        0,
+        0,
+        0,
+        0,
+        SEQ_MISORDERED,
+        0,
+        1,
+        OP_CB_SEQUENCE,
+        SEQ_MISORDERED,
+    ]);
+    let _ = deliver(&export, &mut bindings, call.xid, &out.0);
+    for serial in 2..5 {
+        let (status, flags) = fore_sequence(&export, id, serial)?;
+        assert_eq!(status, 0);
+        assert_eq!(
+            flags & BACKCHANNEL_FAULT,
+            BACKCHANNEL_FAULT,
+            "SEQUENCE {serial}"
+        );
+    }
+    let mut rebound = Bindings::default();
+    bring_up(&export, id, &mut rebound)?;
+    let (_, flags) = fore_sequence(&export, id, 5)?;
+    assert_eq!(
+        flags & BACKCHANNEL_FAULT,
+        BACKCHANNEL_FAULT,
+        "after a rebinding"
+    );
+    Ok(())
+}
+
+// SS3. RFC 8881 §2.10.3: a session has separate fore and back channel slot tables.
+// Three fore SEQUENCEs on slot 0 do not move the callback sequence ID (the
+// first CB_SEQUENCE is 1); one answered callback does not move the fore
+// slot's (the next fore SEQUENCE is 4, and a repeat of 2 is
+// NFS4ERR_SEQ_MISORDERED, §18.46.3).
+#[test]
+fn fore_and_back_slot_tables_advance_independently() -> Result<()> {
+    const SEQ_MISORDERED: u32 = 10063;
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    for serial in 1..=3 {
+        assert_eq!(fore_sequence(&export, id, serial)?.0, 0);
+    }
+    let call = recall(&export, id, &mut bindings)?;
+    assert_eq!(
+        cb_sequence(&call)?.1[0],
+        1,
+        "fore traffic moved the callback slot"
+    );
+    answer(&export, id, &mut bindings, &call, 1)?;
+    let call = recall(&export, id, &mut bindings)?;
+    assert_eq!(cb_sequence(&call)?.1[0], 2, "one callback, one step");
+    assert_eq!(
+        fore_sequence(&export, id, 4)?.0,
+        0,
+        "a callback moved the fore slot"
+    );
+    assert_eq!(fore_sequence(&export, id, 2)?.0, SEQ_MISORDERED);
+    Ok(())
+}
+
+// R-2, CB08. RFC 8881 §19.2.5: a client may answer a CB_COMPOUND with one of these
+// statuses and a zero-length result array. The callback failed; the
+// connection stays open and the serial is unchanged, so the next callback on
+// the slot repeats sequenceid 1. Any other status with no results (OK, or one
+// §19.2.5 does not list) is not a reply to the call the server made: the
+// server refuses it.
+#[test]
+fn a_zero_result_error_reply_fails_the_call_but_keeps_the_connection() -> Result<()> {
+    for status in [
+        22, 10006, 10008, 10021, 10036, 10040, 10065, 10066, 10067, 10070,
+    ] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bring_up(&export, id, &mut bindings)?;
+        let call = recall(&export, id, &mut bindings)?;
+        let mut out = Output::default();
+        out.words(&[0, 0, 0, 0, status, 0, 0]);
+        deliver(&export, &mut bindings, call.xid, &out.0)?;
+        let again = recall(&export, id, &mut bindings)?;
+        assert_eq!(
+            cb_sequence(&again)?.1[0],
+            1,
+            "status {status}: serial moved"
+        );
+    }
+    for status in [0, 10004, 10063] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bring_up(&export, id, &mut bindings)?;
+        let call = recall(&export, id, &mut bindings)?;
+        let mut out = Output::default();
+        out.words(&[0, 0, 0, 0, status, 0, 0]);
+        assert_eq!(
+            deliver(&export, &mut bindings, call.xid, &out.0),
+            Err(BAD_XDR),
+            "status {status}"
+        );
+    }
+    Ok(())
+}
+
+/// A CREATE_SESSION whose one callback alternative is RPCSEC_GSS with a
+/// `handle_len`-byte gcbp_handle_from_server: the COMPOUND status.
+fn create_with_gss_handle(handle_len: usize) -> Result<u32> {
+    let f = Fixture::new()?;
+    let mut arg = Output::default();
+    arg.quad(1);
+    arg.opaque(&random::<8>()?)?;
+    arg.words(&[0, 0, 0]);
+    let mut reply = Output::default();
+    f.export
+        .sessions
+        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    let client = Input(&reply.0).quad()?;
+    let mut x = Output::default();
+    x.words(&[0, 1, 1, 43]);
+    x.quad(client);
+    x.words(&[1, 0]);
+    for _ in 0..2 {
+        x.words(&[0, 8192, 256, 0, 16, 1, 0]);
+    }
+    // cb_program, one alternative: RPCSEC_GSS, rpc_gss_svc_integrity, the
+    // server-chosen handle, the client-chosen handle.
+    x.words(&[0x4000_0000, 1, 6, 2]);
+    x.opaque(&vec![7; handle_len])?;
+    x.opaque(b"back")?;
+    Ok(f.outcome(&x)?.0)
+}
+
+// RFC 8881 §18.36.3 carries the GSS handles as XDR opaques; RFC 5531 §8.2 bounds
+// an opaque_auth body at 400 bytes, so a handle that cannot fit one is
+// malformed (NFS4ERR_BADXDR, §16.2.3), and one that fits is not.
+#[test]
+fn an_oversized_gss_callback_handle_is_badxdr() -> Result<()> {
+    const BADXDR: u32 = 10036;
+    // 400 bytes of credential less the 16 of version, procedure, sequence and
+    // service, less the 4-byte length of the opaque.
+    const FITS: usize = 400 - 16 - 4;
+    assert_ne!(create_with_gss_handle(FITS)?, BADXDR);
+    assert_eq!(create_with_gss_handle(FITS + 1)?, BADXDR);
+    assert_eq!(create_with_gss_handle(1 << 20)?, BADXDR);
     Ok(())
 }
