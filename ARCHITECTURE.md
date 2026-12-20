@@ -197,9 +197,12 @@ through a third-party library.
 
 A blocking thread per admitted connection processes one COMPOUND at a time.
 Each server invocation accepts at most 256 exports and 512 simultaneous connections,
-with at most 256 per export. Each configured export reserves one connection
-slot. A short-held mutex accounts for the remaining shared slots on connect
-and disconnect. New connections over either limit close without an RPC
+with at most 256 per export. Each configured export reserves a floor of
+`max(2, 512 / exports)` slots (at most 256): a fore channel, a back channel and
+a spare, whatever its neighbours hold. The `budget` kernel (Verus) grants a
+slot below the floor always, above it only from the shared remainder and never
+past the ceiling; startup refuses floors that do not fit. A short-held mutex
+accounts for the shared slots on connect and disconnect. New connections over either limit close without an RPC
 reply. Transient OS resource failures during poll, accept or worker spawn
 pause that listener for 100 ms. Fatal listener failures and worker panics
 still stop the process. A slot reserves neither a descriptor nor OS memory.

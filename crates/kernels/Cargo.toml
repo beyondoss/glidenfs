@@ -25,6 +25,8 @@ mut_admit_any_path = []
 mut_negotiate_unbounded = []
 # Negative controls: another principal reuses a record; a live record is replaced.
 mut_principal_ignored = []
+# Negative control: a tenant below its floor is refused when nothing is shared.
+mut_budget_ignores_floor = []
 mut_replace_live = []
 
 [dependencies]

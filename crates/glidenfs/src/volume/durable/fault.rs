@@ -65,7 +65,10 @@ mod armed {
             }
             match &self.1 {
                 Action::Kill => {
-                    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)?;
+                    rustix::process::kill_process(
+                        rustix::process::getpid(),
+                        rustix::process::Signal::KILL,
+                    )?;
                     std::thread::park();
                     Ok(())
                 }
@@ -84,23 +87,42 @@ mod armed {
 
     /// Fire the armed plan if it names this point.
     pub(in crate::volume) fn hit(point: Point) -> io::Result<()> {
-        let plan = PLAN.get_or_init(|| std::env::var("GLIDENFS_FAULT").ok().and_then(|t| Plan::parse(&t)));
+        let plan = PLAN.get_or_init(|| {
+            std::env::var("GLIDENFS_FAULT")
+                .ok()
+                .and_then(|t| Plan::parse(&t))
+        });
         plan.as_ref().map_or(Ok(()), |plan| plan.run(point))
     }
 }
 
 #[cfg(all(test, feature = "fixture"))]
 mod tests {
-    use super::{Point, armed::{Action, Plan}};
+    use super::{
+        Point,
+        armed::{Action, Plan},
+    };
 
     #[test]
     fn plans_parse_exactly_and_fire_only_at_their_point() {
-        assert_eq!(Plan::parse("attach=kill"), Some(Plan(Point::Attach, Action::Kill)));
+        assert_eq!(
+            Plan::parse("attach=kill"),
+            Some(Plan(Point::Attach, Action::Kill))
+        );
         assert_eq!(
             Plan::parse("epoch-staged=stall:/x/ready"),
             Some(Plan(Point::EpochStaged, Action::Stall("/x/ready".into())))
         );
-        for bad in ["", "attach", "attach=", "attach=stall", "attach=stall:", "wal=kill", "attach=kill:1", "=kill"] {
+        for bad in [
+            "",
+            "attach",
+            "attach=",
+            "attach=stall",
+            "attach=stall:",
+            "wal=kill",
+            "attach=kill:1",
+            "=kill",
+        ] {
             assert_eq!(Plan::parse(bad), None, "{bad}");
         }
         let plan = Plan(Point::EpochStaged, Action::Error);

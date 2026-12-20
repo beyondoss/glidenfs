@@ -437,7 +437,12 @@ mod tests {
     #[cfg(feature = "fixture")]
     fn child(dir: &Path, plan: &str) -> io::Result<std::process::Child> {
         std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "volume::epoch::tests::staging_child", "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                "volume::epoch::tests::staging_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(DIR, dir)
             .env("GLIDENFS_FAULT", plan)
             .spawn()
