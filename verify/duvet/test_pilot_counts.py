@@ -27,7 +27,7 @@ class PilotCounts(unittest.TestCase):
                  "neighbor": "healthy", "pnfs": "No layout", "mounted": "fsync",
                  "resend": "Resent", "range": " ", 13: None}
         text = pilot.render(facts)
-        self.assertIn("Server behaviors observed · 2/39 · 37 unobserved", text)
+        self.assertIn("Server behaviors observed · 3/39 · 36 unobserved", text)
         self.assertIn("GlideNFS · 1/19 · 1 seen only at other operations · 17 unobserved", text)
         self.assertIn("Linux · 0/19 · 0 seen only at other operations · 19 unobserved", text)
         for code in (13, 10078):
