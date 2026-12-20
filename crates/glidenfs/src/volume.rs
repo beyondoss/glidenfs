@@ -246,6 +246,9 @@ pub(crate) struct Volume {
     locks: Mutex<Vec<locks::Owner>>,
     opens: Mutex<HashMap<Other, Open>>,
     verifier: [u8; 8],
+    // Source of unique stateid "other" values (see StateId::new).
+    boot: [u8; 4],
+    stateids: std::sync::atomic::AtomicU64,
     writeback: writeback::Writeback,
 }
 pub(crate) struct LockedRoot(File);
@@ -325,6 +328,8 @@ impl Volume {
             handles: Mutex::new(handles),
             opens: Mutex::default(),
             locks: Mutex::default(),
+            boot: random()?,
+            stateids: std::sync::atomic::AtomicU64::new(0),
             //= rfc8881.txt#section-18.32.3
             //# This cookie MUST be unchanged during a single
             //# instance of the NFSv4.1 server and MUST be unique between instances
@@ -499,6 +504,15 @@ impl Files<'_> {
         match self.handle()? {
             Handle::Real(n) => Ok(n.clone()),
             Handle::Pseudo => Err(Status(30)),
+        }
+    }
+    // The pseudo-root holds no open, so a stateid presented there matches
+    // no table entry for the current filehandle: BAD_STATEID (RFC 8881
+    // 8.2.4), not the ROFS that node() gives for namespace operations.
+    fn stateid_node(&self) -> Result<Arc<Node>> {
+        match self.handle()? {
+            Handle::Real(n) => Ok(n.clone()),
+            Handle::Pseudo => Err(BAD_STATE),
         }
     }
     fn set(&mut self, h: Handle) {
@@ -699,6 +713,17 @@ impl Files<'_> {
         let owner = x.opaque(1024)?;
         let (create, mut attrs) = Creation::decode(x)?;
         let claim = x.word()?;
+        // RFC 8881 18.16.3: CLAIM_DELEGATE_CUR and CLAIM_DELEG_CUR_FH are
+        // valid during and after grace, so RECLAIM_COMPLETE state never
+        // gates them. No delegation is ever granted, so the stateid they
+        // present designates nothing.
+        if matches!(claim, 2 | 5) {
+            StateId::decode(x)?;
+            if claim == 2 {
+                component(x)?;
+            }
+            return Err(BAD_STATE);
+        }
         if claim != 1 && !complete {
             return Err(Status(10013));
         }
@@ -808,13 +833,8 @@ impl Files<'_> {
         let (state, replacing) = if let Some((next, old)) = upgrade {
             (next, Some(old))
         } else {
-            let fresh = StateId::new()?;
-            if opens.len() >= self.volume.open_limit
-                || opens.contains_key(&fresh.other)
-                || lock(&self.volume.locks)?
-                    .iter()
-                    .any(|o| o.has_key(fresh.other))
-            {
+            let fresh = self.volume.fresh_stateid()?;
+            if opens.len() >= self.volume.open_limit {
                 return Err(DELAY);
             }
             (fresh, None)
@@ -930,7 +950,7 @@ impl Files<'_> {
     fn close(&mut self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         x.word()?;
         let state = self.stateid(x, true)?;
-        let node = self.node()?;
+        let node = self.stateid_node()?;
         let mut opens = lock(&self.volume.opens)?;
         let open = opens.get(&state.other).ok_or(BAD_STATE)?;
         if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
@@ -938,11 +958,23 @@ impl Files<'_> {
         }
         state.check(open.id)?;
         budget.check(x, 16)?;
-        self.release_locks(&state.other)?;
+        // Take every fallible guard before changing state, so CLOSE either
+        // releases everything or returns an error with all state intact
+        // (RFC 8881 18.2.4) and a retry reaches the same outcome.
+        let mut locks = lock(&self.volume.locks)?;
+        let mut handles = if node.detached() {
+            Some(lock(&self.volume.handles)?)
+        } else {
+            None
+        };
+        locks::Owner::release(&mut locks, &state.other);
         opens.remove(&state.other);
         self.state = None;
-        drop(opens);
-        self.volume.retire(&node)?;
+        if let Some(handles) = handles.as_mut()
+            && !opens.values().any(|o| Arc::ptr_eq(&node, &o.node))
+        {
+            handles.forget(&node);
+        }
         out.words(&[u32::MAX, 0, 0, 0]);
         Ok(())
     }

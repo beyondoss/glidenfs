@@ -79,6 +79,10 @@ pub(super) struct Owner {
     held: Vec<Region>,
 }
 impl Owner {
+    // Drop every lock owner under one open. Infallible: callers hold the guard.
+    pub(super) fn release(owners: &mut Vec<Owner>, open: &Other) {
+        owners.retain(|l| l.open != *open);
+    }
     pub(super) fn has_key(&self, other: Other) -> bool {
         self.state.other == other
     }
@@ -210,10 +214,6 @@ impl Files<'_> {
             .ok_or(BAD_STATE)?;
         id.check(owner.state)?;
         Ok(owner.open)
-    }
-    pub(super) fn release_locks(&self, id: &Other) -> Result<()> {
-        lock(&self.volume.locks)?.retain(|l| l.open != *id);
-        Ok(())
     }
     pub(super) fn locks(
         &mut self,
@@ -358,10 +358,7 @@ impl Files<'_> {
             if owners.len() >= MAX_OWNERS {
                 return Err(DELAY);
             }
-            let mut state = StateId::new()?;
-            if opens.contains_key(&state.other) || owners.iter().any(|o| o.has_key(state.other)) {
-                return Err(DELAY);
-            }
+            let mut state = self.volume.fresh_stateid()?;
             state.seq = 0;
             let index = owners.len();
             owners.push(Owner {
@@ -651,13 +648,15 @@ mod tests {
             args.word(0);
             id.encode(&mut args);
             for _ in 0..2 {
-                assert!(files
-                    .close(
-                        &mut Input(&args.0),
-                        &mut Output::default(),
-                        Budget::UNLIMITED
-                    )
-                    .is_err());
+                assert!(
+                    files
+                        .close(
+                            &mut Input(&args.0),
+                            &mut Output::default(),
+                            Budget::UNLIMITED
+                        )
+                        .is_err()
+                );
                 assert!(lock(&volume.opens)?.contains_key(&id.other));
                 assert_eq!(files.lock_open(state)?, id.other);
             }
@@ -786,7 +785,11 @@ mod tests {
             let mut close = Output::default();
             close.word(0);
             id.encode(&mut close);
-            files.close(&mut Input(&close.0), &mut Output::default(), Budget::UNLIMITED)
+            files.close(
+                &mut Input(&close.0),
+                &mut Output::default(),
+                Budget::UNLIMITED,
+            )
         })
     }
 

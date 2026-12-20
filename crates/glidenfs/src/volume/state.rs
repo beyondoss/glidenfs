@@ -11,11 +11,18 @@ pub(super) struct StateId {
     pub(super) other: Other,
 }
 impl StateId {
-    pub(super) fn new() -> Result<Self> {
-        let other = random()?;
-        if other == [0; 12] || other == [0xff; 12] {
+    // RFC 8881 8.2.4: an "other" is never reused within a client ID. The
+    // volume hands out one 64-bit counter value per allocation, so no two
+    // opens or lock owners of this volume instance ever share one. The boot
+    // nonce keeps a restarted instance's values apart from the last one's.
+    pub(super) fn new(boot: [u8; 4], counter: u64) -> Result<Self> {
+        // All-ones is reserved (RFC 8881 8.2.3) and the counter starts at 1.
+        if counter == 0 || counter == u64::MAX {
             return Err(DELAY);
         }
+        let mut other = [0; 12];
+        other[..4].copy_from_slice(&boot);
+        other[4..].copy_from_slice(&counter.to_be_bytes());
         Ok(Self {
             seq: 1,
             other: Other(other),
@@ -84,6 +91,16 @@ impl Grants {
         })
     }
 }
+impl Volume {
+    pub(super) fn fresh_stateid(&self) -> Result<StateId> {
+        let counter = self
+            .stateids
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or(DELAY)?;
+        StateId::new(self.boot, counter)
+    }
+}
 impl Files<'_> {
     pub(super) fn stateid(&self, x: &mut Input<'_>, exact: bool) -> Result<StateId> {
         let id = StateId::decode(x)?;
@@ -111,7 +128,7 @@ impl Files<'_> {
         if !(1..=3).contains(&access) || deny > 3 {
             return Err(INVAL);
         }
-        let node = self.node()?;
+        let node = self.stateid_node()?;
         let mut opens = lock(&self.volume.opens)?;
         let open = opens.get(&id.other).ok_or(BAD_STATE)?;
         if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
@@ -182,6 +199,21 @@ mod tests {
         assert_eq!(last.check(next), Err(Status(10024)));
         assert_eq!(next.check(last), Err(BAD_STATE));
         assert_eq!(StateId { seq: 0, ..last }.check(last), Ok(()));
+    }
+    // RFC 8881 8.2.3 and 8.2.4: "other" is never reserved and never reused.
+    #[test]
+    fn stateid_others_are_distinct_and_never_special() -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for counter in 1..=1000 {
+            let id = StateId::new([0xff; 4], counter)?;
+            assert!(seen.insert(id.other));
+            assert_ne!(id.other.0, [0; 12]);
+            assert_ne!(id.other.0, [0xff; 12]);
+            assert_eq!(id.seq, 1);
+        }
+        assert_eq!(StateId::new([0; 4], 0), Err(DELAY));
+        assert_eq!(StateId::new([0xff; 4], u64::MAX), Err(DELAY));
+        Ok(())
     }
     #[test]
     fn downgrade_cannot_split_or_restore_grants() -> Result<()> {

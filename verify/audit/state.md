@@ -323,7 +323,7 @@ data. Premise check for the brief: delegations are not granted, so no
 delegation rows were required; FREE_STATEID exists as op 45 inside
 `locks()` (`volume.rs:625`, `locks.rs:196-217`).
 
-**B1 (protocol, high) FREE_STATEID has no direct test and rides a
+**B1 REFUTED (fix lane): B1 (protocol, high) FREE_STATEID has no direct test and rides a
 substitution rule the RFC does not state for it.** `locks.rs:197` calls
 `stateid(x, false)`, so `FREE_STATEID((1,0))` frees the *current* open or
 lock stateid. RFC 8881 §18.38 never mentions current-stateid use and
@@ -341,7 +341,7 @@ until then the choice is undocumented. Severity low unless Linux
 disagrees; kept first because FREE_STATEID is the program's required
 probe.
 
-**B2 (protocol, medium) lock-stateid `other` reuse after FREE_STATEID.**
+**B2 FIXED (fix lane): B2 (protocol, medium) lock-stateid `other` reuse after FREE_STATEID.**
 `StateId::new` draws 96 random bits and rejects only live collisions
 (`state.rs:14-24`, `volume.rs:800-806`, `locks.rs:321-326`). §8.2.4 requires
 that an `other` is "never reused for a different purpose within a client
@@ -351,7 +351,7 @@ proved. Test sketch: kernel property "no allocation ever returns an
 `other` seen earlier for this client" over a bounded counter model;
 production fix is a per-volume counter encoded into `other`.
 
-**B3 (protocol, medium) CLOSE is not atomic and not idempotent on a
+**B3 FIXED (fix lane): B3 (protocol, medium) CLOSE is not atomic and not idempotent on a
 failed final cleanup.** `volume.rs:925-930` releases the lock owners,
 removes the open and clears `self.state`, then `retire(&node)?` can return
 an error from a poisoned `handles` mutex. The client sees an error but the
@@ -362,7 +362,7 @@ CLOSE a detached file, expect either success with state gone or an error
 with the open and its lock owners still present and a second CLOSE
 returning the same result. The existing test only covers `release_clients`.
 
-**B4 (protocol, medium) unsupported delegation claims return GRACE before
+**B4 FIXED (fix lane): B4 (protocol, medium) unsupported delegation claims return GRACE before
 RECLAIM_COMPLETE; two flags decide the same thing.** `volume.rs:691`
 returns NFS4ERR_GRACE for every non-CLAIM_PREVIOUS claim while
 `session.reclaim_complete()` is false, ahead of the claim switch that
@@ -374,7 +374,7 @@ period". The gate is also a second copy of the kernel's `Wait` decision
 client, no RECLAIM_COMPLETE, `OPEN(claim=CLAIM_DELEG_CUR_FH, ...)`;
 expected from the RFC: not NFS4ERR_GRACE (BAD_STATEID or NOTSUPP).
 
-**B5 (protocol, low) CLOSE and OPEN_DOWNGRADE on the pseudo-root FH return
+**B5 FIXED (fix lane): B5 (protocol, low) CLOSE and OPEN_DOWNGRADE on the pseudo-root FH return
 NFS4ERR_ROFS.** `volume.rs:489-491` `node()` returns Status(30) for the
 pseudo handle and `close` calls it before looking at the stateid
 (`volume.rs:918`; same in `state.rs:117`). §8.2.4: "selected table entry
@@ -384,7 +384,7 @@ already fixed the same pattern for COMMIT (`verify/results.md` pseudo-root
 paragraph, Linux returned ISDIR). Test sketch: `PUTROOTFH; CLOSE(any
 stateid)` expect NFS4ERR_BAD_STATEID.
 
-**B6 (protocol, low) seqid ordering uses a 2^31 window, not the §8.2.2
+**B6 OPEN DESIGN QUESTION (fix lane): B6 (protocol, low) seqid ordering uses a 2^31 window, not the §8.2.2
 rule.** `state.rs:45-47`. The RFC treats a value as wrapped only when one
 side is below the client's total slot count and the other above
 NFS4_UINT32_MAX minus that count; otherwise the order is numeric. Test
@@ -395,7 +395,7 @@ which is not < 2^31, and returns BAD_STATEID. Reaching the case needs 2^31
 changes of one stateid, so severity is low; the kernel proof (batch 2)
 must either adopt the RFC rule or record the deviation.
 
-**B7 (availability, low-medium) state caps are shared and linear scans run
+**B7 OPEN DESIGN QUESTION (fix lane): B7 (availability, low-medium) state caps are shared and linear scans run
 under global mutexes.** One export holds at most `open_limit` = min(65536 /
 exports, 1024) opens (`data.rs:7-9`) and 4096 lock owners (`locks.rs:5`)
 across every client; one client can take all of them and every other
@@ -408,7 +408,7 @@ not the RFC; and TEST_STATEID with 60,000 ids while a second client issues
 GETATTR, measure p99. Needs a decision from team-lead (quota vs per-tenant
 export).
 
-**B8 (security, needs decision) OPEN access checks use the server's OS
+**B8 ROUTED (fix lane): B8 (security, needs decision) OPEN access checks use the server's OS
 identity, not the caller's.** §18.16.4 "If the requester's READ or WRITE
 operation is not authorized ... MUST return NFS4ERR_ACCESS". `reopen_file`
 (`volume.rs:467-475`) opens through `/proc/self/fd` as the server process.
@@ -451,3 +451,67 @@ only difference found is Linux's (documented at `shares.rs:190-201`).
    (EID9) to the same run. Needs a lease kernel for proofs.
 6. **Resource and perf fixture.** B7: quota and TEST_STATEID scan on one
    volume, measured n >= 30.
+
+## 5. Fix lane results
+
+Tests are in `crates/glidenfs/src/volume/locks.rs` (dispatcher level through
+`Files::operation`/`open`/`close`) and `volume/state.rs`; expected values
+come from the RFC text cited in each test. Tests 1-3 were run RED on the
+unfixed code, then GREEN.
+
+- **B1 refuted.** RFC 8881 §8.2.3: the stateid (seqid 1, other 0) "is the
+  current stateid ... the last stateid returned by an operation within the
+  COMPOUND" for any operation that takes a stateid, and §16.2.3.1.2 says an
+  operation that "uses a stateid as an argument but does not return a
+  stateid" leaves the current stateid unchanged. FREE_STATEID takes a
+  stateid, so substituting the current one (seqid 0) is required, and with
+  none established BAD_STATEID is required. The code already did exactly
+  this. `free_stateid_current_stateid_follows_the_rfc` pins it (current open
+  -> LOCKS_HELD, current lock stateid with no ranges -> freed, current
+  stateid unchanged afterwards, none -> BAD_STATEID).
+- **B2 fixed.** `other` is now boot nonce (4 random bytes) plus a per-volume
+  64-bit counter (`Volume::fresh_stateid`, `StateId::new`), so a value is
+  never reused within a volume instance and the live-collision DELAY checks
+  are gone. Test `stateid_others_are_distinct_and_never_special`. No Verus
+  proof: uniqueness is by construction (counter), the decision is not a
+  state machine; say so if a proof is wanted.
+- **B3 fixed.** CLOSE takes the lock-owner and handle-table guards before
+  mutating, then removes locks, the open and the detached handle without a
+  fallible step (`Files::close`). Test
+  `close_failure_preserves_opens_and_locks` (poisoned handle table: error,
+  open and lock owners intact, the retry returns the same error).
+- **B4 fixed.** CLAIM_DELEGATE_CUR (2) and CLAIM_DELEG_CUR_FH (5) are
+  valid during and after grace (§18.16.3), so the RECLAIM_COMPLETE gate no
+  longer applies. No delegation is ever granted, so the delegation stateid
+  they carry designates nothing: BAD_STATEID. NFS4ERR_NOTSUPP is not in the
+  OPEN error list (§15.2), BAD_STATEID is. Test
+  `delegation_current_claims_are_never_grace` (both claims, with and
+  without RECLAIM_COMPLETE).
+- **B5 fixed.** CLOSE and OPEN_DOWNGRADE on the pseudo-root return
+  BAD_STATEID (`Files::stateid_node`). Test
+  `close_and_downgrade_on_the_pseudo_root_are_bad_stateid`.
+- Rows now independently tested: ST-F01..F05, F07, F10..F16 (not F06, F08,
+  F09: N), ST-T01, T02 (n=0 and n>1), T04, T05, T07, T08, S11, S17, S18, S25
+  in part: `free_stateid_*` and `test_stateid_*` in `volume/locks.rs`. ST-F17
+  and S23 by B2. No recorded run is attached to any of these rows.
+
+### Open design questions
+
+1. **B6 seqid order.** §8.2.2's wrap rule ("one seqid less than the slot
+   count and another greater than MAX minus the slot count: the former is
+   treated as lower, despite being numerically greater") contradicts itself
+   (the former is numerically smaller, and "lower" would be the numeric
+   order), and needs the client's total slot count in `StateId::check`.
+   Recommendation: keep the 2^31 serial-number window (RFC 1982), which is
+   the only self-consistent reading of the wrap intent, and record the
+   deviation for distances over 2^31 (needs 2^31 changes of one stateid).
+2. **CLAIM_DELEGATE_PREV (3) and CLAIM_DELEG_PREV_FH (6)** still return
+   NOTSUPP, which is outside the OPEN error list. The RFC allows not
+   supporting them; recommendation: NFS4ERR_NO_GRACE (§15.1.9.3: "no
+   current role in reclaiming", in the OPEN list). Not changed: it is not
+   backed by a MUST and needs a Linux comparison.
+3. **B4 second flag.** `session.reclaim` and the grace book `complete` still
+   decide RECLAIM_COMPLETE separately; merge into the grace kernel.
+4. **B7** per-client open and lock quotas, and the TEST_STATEID scan under
+   global mutexes: product decision (quota vs per-tenant export).
+5. **B8** routed to the identity lane (single OS identity per export).
