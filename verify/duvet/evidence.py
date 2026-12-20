@@ -580,9 +580,11 @@ def collect(root, out, run, src, data):
     data["tests"] = tests
     data["harnesses"] = {suite: path.name for suite, path in binaries.items()}
     try:
-        # The glidenfs/krb5i tests acquire real GSS contexts: run them in the private realm.
+        # The glidenfs/krb5i tests acquire real GSS contexts: run them in the private
+        # realm. kdb5_util and krb5kdc live in /usr/sbin, absent from a non-login PATH.
         execute("rust.log", "bash", "verify/kerberos.sh", "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
-                "--config-file", "verify/duvet/nextest.toml", "-P", "evidence", "-j", "4")
+                "--config-file", "verify/duvet/nextest.toml", "-P", "evidence", "-j", "4",
+                PATH=env["PATH"] + os.pathsep + "/usr/sbin")
     finally:
         xml = target / "nextest/evidence/results.xml"
         if xml.exists():
