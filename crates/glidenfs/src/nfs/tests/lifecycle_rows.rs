@@ -5,8 +5,8 @@ use super::principals::who;
 use super::session_rows::SequenceResults;
 use super::*;
 use crate::status::{
-    BAD_SESSION, BADSLOT, CLIENTID_BUSY, FALSE_RETRY, MISORDERED, OP_NOT_IN_SESSION, SEQUENCE_POS,
-    STALE_CLIENT,
+    BAD_SESSION, BADSLOT, CLIENTID_BUSY, FALSE_RETRY, INVAL, MISORDERED, OP_NOT_IN_SESSION,
+    SEQUENCE_POS, STALE_CLIENT,
 };
 use std::time::{Duration, Instant};
 
@@ -419,5 +419,34 @@ fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_comple
     assert_eq!(flags(&after, held, 5, &[])? & RESTART_RECLAIM_NEEDED, 0);
     assert_eq!(flags(&after, stranger, 2, &[])? & RESTART_RECLAIM_NEEDED, 0);
     drop(before);
+    Ok(())
+}
+
+// RFC 8881 §18.35.3: bits not defined for eia_flags MUST get NFS4ERR_INVAL.
+// §18.35.4 case 2: a retry with the same verifier after confirmation returns
+// the same client ID, CONFIRMED_R set, and no new record; §2.4.3: the same
+// owner and verifier "MUST NOT delete state", so the session stays usable
+// after any number of retransmissions.
+#[test]
+fn exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut by = who("alice");
+    for bit in [0x4, 0x8, 0x10, 0x200, 0x8_0000, 0x100_0000, 0x2000_0000] {
+        assert_eq!(
+            f.exchange_as(&mut by, b"client", 1, bit)?.0,
+            INVAL.0,
+            "{bit:#x}"
+        );
+    }
+    let (status, id, flags) = f.exchange_flags_as(&mut by, b"client", 1, 0)?;
+    assert_eq!((status, flags & CONFIRMED_R), (OK, 0));
+    let (status, session) = f.create_as(&mut by, id, 1)?;
+    assert_eq!(status, OK);
+    for _ in 0..2 {
+        let (status, again, flags) = f.exchange_flags_as(&mut by, b"client", 1, 0)?;
+        assert_eq!((status, again), (OK, id));
+        assert_ne!(flags & CONFIRMED_R, 0);
+        assert_eq!(f.answers(session, 1)?, OK);
+    }
     Ok(())
 }

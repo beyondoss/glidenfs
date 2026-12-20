@@ -564,6 +564,7 @@ fn owner_round_trip(owner: &[u8], flip: usize) -> Res<()> {
 
 /// The case Hegel shrank to at 2000 cases: a maximal owner with the flip
 /// index one past its end.
+// Kept: a property test of the codec limits, not a protocol row.
 #[test]
 fn client_owner_at_the_limit_round_trips() {
     check(|| owner_round_trip(&[0; OWNER_LIMIT], OWNER_LIMIT));
@@ -620,6 +621,7 @@ fn names_round_trip_through_open_lookup_and_readdir(tc: TestCase) {
 
 /// Two cases that hold one owner at the same time must not fail each other:
 /// the shared server has one client per owner.
+// Kept: a property test of the codec limits, not a protocol row.
 #[test]
 fn concurrent_cases_with_one_owner_do_not_collide() {
     let case = || {

@@ -412,6 +412,7 @@ fn delayed_replacement_preserves_old_session_and_replays_error() -> Result<()> {
     Ok(())
 }
 
+// Kept: needs a request held in flight or a callback reply, which no COMPOUND from a client can arrange.
 #[test]
 fn a_delayed_create_session_does_not_consume_its_sequence() -> Result<()> {
     let s = Sessions::new()?;
@@ -458,6 +459,7 @@ fn serial(serial: u32, cache: bool) -> Sequence {
     }
 }
 
+// Kept: needs a request held in flight or a callback reply, which no COMPOUND from a client can arrange.
 #[test]
 fn an_execution_that_never_finishes_leaves_an_uncached_retryable_slot() -> Result<()> {
     // RFC 8881 §2.10.6.2: a retry gets DELAY only while the original runs.
@@ -1363,31 +1365,6 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
     result
 }
 
-#[test]
-fn exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry() -> Result<()> {
-    // RFC 8881 §18.35.3: bits not defined for eia_flags MUST get INVAL.
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    for bit in [0x4, 0x8, 0x10, 0x200, 0x8_0000, 0x100_0000, 0x2000_0000] {
-        assert_eq!(exchange(&s, 1, bit).err(), Some(INVAL), "{bit:#x}");
-    }
-    // §18.35.4 case 2: a retry with the same verifier after confirmation
-    // returns the same client ID, CONFIRMED_R set, and no new record.
-    let (id, seq, flags) = exchange(&s, 1, 0)?;
-    assert_eq!(flags & 0x8000_0000, 0);
-    let session = create(&s, &vol, id, seq, 123)?;
-    let (again, _, flags) = exchange(&s, 1, 0)?;
-    assert_eq!(again, id);
-    assert_ne!(flags & 0x8000_0000, 0);
-    assert_eq!(lock(&s.table)?.clients.len(), 1);
-    assert_eq!(s.find(session)?.client, id);
-    // §2.4.3: the same owner and verifier "MUST NOT delete state": after
-    // another retransmission the session is still usable.
-    exchange(&s, 1, 0)?;
-    assert!(s.find(session).is_ok());
-    Ok(())
-}
-
 // ---- Independent RFC 8881 tests for the remaining sessions gap rows ----
 // Expectations come from the RFC text quoted per test, not from the code.
 
@@ -1625,6 +1602,7 @@ fn flags_at(export: &crate::server::Export, id: SessionId, serial: u32) -> Resul
 // responses of the session until a connection is associated with the
 // session's a backchannel"). The client-wide CB_PATH_DOWN (0x1) is set too,
 // since the client then has no operational path at all.
+// Kept: needs a request held in flight or a callback reply, which no COMPOUND from a client can arrange.
 #[test]
 fn losing_the_only_back_connection_sets_cb_path_down_session_until_one_is_bound() -> Result<()> {
     const CB_PATH_DOWN_SESSION: u32 = 0x200;
@@ -1667,6 +1645,7 @@ fn losing_the_only_back_connection_sets_cb_path_down_session_until_one_is_bound(
 
 // CB16. RFC 8881 20.9.3: "when the server receives the CB_SEQUENCE reply,
 // renew the lease of state related to the client ID."
+// Kept: needs a request held in flight or a callback reply, which no COMPOUND from a client can arrange.
 #[test]
 fn a_callback_reply_renews_the_clients_lease() -> Result<()> {
     let (export, id) = callback_fixture()?;

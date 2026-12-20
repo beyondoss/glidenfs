@@ -212,6 +212,7 @@ fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
     Ok(wire)
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn an_integrity_offer_is_chosen_over_unprotected_ones() -> Result<()> {
     let f = fixture()?;
@@ -225,6 +226,7 @@ fn an_integrity_offer_is_chosen_over_unprotected_ones() -> Result<()> {
     Ok(())
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn an_offer_with_no_usable_credential_claims_no_backchannel() -> Result<()> {
     let f = fixture()?;
@@ -248,6 +250,7 @@ fn an_offer_with_no_usable_credential_claims_no_backchannel() -> Result<()> {
     Ok(())
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn an_unknown_fore_handle_is_noent_even_beside_a_good_offer() -> Result<()> {
     let f = fixture()?;
@@ -284,6 +287,7 @@ fn probed() -> Result<(Fixture, Bindings, Arc<Session>, SessionId, Vec<u8>)> {
     Ok((f, bindings, session, id, wire))
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn a_probe_reply_the_client_did_not_sign_for_this_call_leaves_the_path_down() -> Result<()> {
     for variant in 0..4 {
@@ -320,6 +324,7 @@ fn a_probe_reply_the_client_did_not_sign_for_this_call_leaves_the_path_down() ->
     Ok(())
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn probe_and_slot_recall_use_rpcsec_gss_integrity_and_a_forward_sequence() -> Result<()> {
     let (mut f, mut bindings, session, id, wire) = probed()?;
@@ -358,6 +363,7 @@ fn probe_and_slot_recall_use_rpcsec_gss_integrity_and_a_forward_sequence() -> Re
     Ok(())
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn revoking_the_export_ends_its_callbacks() -> Result<()> {
     let (mut f, mut bindings, session, _, wire) = probed()?;
@@ -375,6 +381,7 @@ fn revoking_the_export_ends_its_callbacks() -> Result<()> {
     Ok(())
 }
 
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
 #[test]
 fn bind_conn_to_session_accepts_a_back_direction_on_the_integrity_export() -> Result<()> {
     let f = fixture()?;

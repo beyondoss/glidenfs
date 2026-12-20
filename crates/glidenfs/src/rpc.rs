@@ -420,6 +420,7 @@ mod null_procedure {
     // RFC 8881 §16.1: NULL has a void argument and a void result, and the
     // server should do no unnecessary work: the reply is the bare accepted
     // header (RC01, RC02). Trailing argument bytes are not void.
+    // Kept: already RPC-record in, record out through `connection`; no COMPOUND is involved.
     #[test]
     fn null_takes_and_returns_nothing() -> io::Result<()> {
         let mut expected = Output::default();

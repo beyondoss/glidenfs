@@ -384,6 +384,7 @@ mod tests {
         assert_eq!(compare_lines("field", &linux, &linux, &mut log, &events), 0);
     }
 
+    // Kept: tests the verification harness itself, which has no server behind it.
     #[test]
     fn open_may_notify_lock_is_an_optional_feature_the_candidate_lacks() {
         let mut log = String::new();

@@ -99,6 +99,7 @@ pub(crate) fn cascades(cuts: &[Cut], depth: usize) -> Vec<(Cut, Vec<Recovery>)> 
 mod cascade_tests {
     use super::*;
 
+    // Kept: tests the verification harness's own planner, which has no server behind it.
     #[test]
     fn every_nondecreasing_interruption_sequence_is_planned_once() {
         let plan = cascades(&[Cut::FileSync, Cut::Commit], 2);
@@ -118,6 +119,7 @@ mod cascade_tests {
         assert!(plan.contains(&(Cut::FileSync, vec![])));
     }
 
+    // Kept: tests the verification harness's own planner, which has no server behind it.
     #[test]
     fn depth_zero_is_the_single_cut_trials() {
         assert_eq!(cascades(&[Cut::Rename], 0), vec![(Cut::Rename, vec![])]);

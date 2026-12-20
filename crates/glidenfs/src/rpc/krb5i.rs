@@ -980,6 +980,7 @@ mod tests {
 
     /// M4 / T2.2: one source stops at 4 negotiating contexts, the export at
     /// 16, and established contexts neither count nor are displaced.
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn negotiation_is_capped_per_source_and_per_export_not_by_established() {
         let ip = |n: u8| Some(IpAddr::from([10, 0, 0, n]));
@@ -1019,6 +1020,7 @@ mod tests {
     /// that began it. Anyone else's CONTINUE is rejected like an unknown
     /// handle and does not end the owner's negotiation. (A krb5 handshake
     /// completes in one INIT, so only a unit test can hold a context open.)
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn a_continue_from_another_source_is_an_unknown_handle() -> io::Result<()> {
         let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
@@ -1177,6 +1179,7 @@ mod tests {
     // RFC 2203 §5.3.2: the three services. NULL and an empty COMPOUND (tag,
     // minorversion 1, no operations) under each, with replies protected as the
     // call's service says (§5.3.3.4).
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn krb5_krb5i_and_krb5p_calls_are_answered_under_their_own_service() -> io::Result<()> {
         let mut p = peer()?;
@@ -1203,6 +1206,7 @@ mod tests {
 
     // Result bodies of every padded size round-trip under privacy, so the
     // reply token's overhead is exactly what the size accounting reserved.
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn reply_sizes_match_the_reserved_trailer_for_every_tag_length() -> io::Result<()> {
         let mut p = peer()?;
@@ -1226,6 +1230,7 @@ mod tests {
     // RFC 2203 §5.3.2.3 and RFC 4121 §4.2.2: privacy data must be encrypted.
     // A wrap token that only signs, and a token that is not a wrap token, are
     // not privacy and are refused with GARBAGE_ARGS (§5.3.3.4.3).
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn privacy_arguments_that_are_not_encrypted_are_refused() -> io::Result<()> {
         let mut p = peer()?;
@@ -1265,6 +1270,7 @@ mod tests {
 
     // A context that was not established with confidentiality cannot carry
     // privacy: AUTH_TOOWEAK (RFC 2203 §5.3.3.3), while integrity still works.
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn privacy_needs_a_confidential_context() -> io::Result<()> {
         let mut p = peer()?;
@@ -1324,6 +1330,7 @@ mod tests {
         assert!(matches!(w.record(0x8000_0000), Err(Failure::Context)));
     }
 
+    // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn clear_closes_every_context_even_past_a_poisoned_one() {
         let poisoned = Arc::new(Mutex::new(false));

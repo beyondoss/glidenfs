@@ -167,6 +167,7 @@ mod tests {
     /// floor, whichever order they arrive in. The last row is two exports,
     /// one of them hammering: the hammerer stops at what the floors leave it
     /// (`hammer` holds) and the other still gets its floor.
+    // Kept as a unit test: per-export connection arithmetic over a 512-unit pool; a wire test would need 512 live sockets, and the decision itself is the proven `budget` kernel.
     #[test]
     fn a_full_process_leaves_every_export_its_floor() -> io::Result<()> {
         let small = Shape {
@@ -206,6 +207,7 @@ mod tests {
         Ok(())
     }
 
+    // Kept as a unit test: per-export connection arithmetic over a 512-unit pool; a wire test would need 512 live sockets, and the decision itself is the proven `budget` kernel.
     #[test]
     fn no_export_exceeds_its_ceiling_and_a_released_slot_is_reusable() -> io::Result<()> {
         let shape = CONNECTIONS;
@@ -219,6 +221,7 @@ mod tests {
         Ok(())
     }
 
+    // Kept as a unit test: per-export connection arithmetic over a 512-unit pool; a wire test would need 512 live sockets, and the decision itself is the proven `budget` kernel.
     #[test]
     fn concurrent_reservations_and_cancelled_spawns_release_capacity() -> io::Result<()> {
         let pool = Pool::new(CONNECTIONS, 8)?;

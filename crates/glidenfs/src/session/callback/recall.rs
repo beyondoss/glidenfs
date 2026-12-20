@@ -440,6 +440,7 @@ mod tests {
     // session's SEQUENCE replies and, as the client "MUST" then destroy the
     // session, never clears by itself: not by a disconnect, a rebinding or a
     // later callback reply.
+    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
     #[test]
     fn a_backchannel_fault_persists_in_every_sequence_status() -> Result<()> {
         const BACKCHANNEL_FAULT: u32 = 0x400;
@@ -465,6 +466,7 @@ mod tests {
     // CB16, the half in this module. A CB_SEQUENCE reply that executed
     // (status 0) is the one that renews the client's lease; a failed
     // CB_SEQUENCE does not.
+    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
     #[test]
     fn only_an_executed_callback_reply_asks_for_a_lease_renewal() -> Result<()> {
         let c = channel();
@@ -488,6 +490,7 @@ mod tests {
 
     // SS3. RFC 8881 2.10.3: a session has separate fore and back channel slot
     // tables. Fore SEQUENCE IDs and the CB_SEQUENCE serial advance independently.
+    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
     #[test]
     fn fore_and_back_slot_tables_advance_independently() -> Result<()> {
         let channel = Arc::new(channel());
@@ -544,6 +547,7 @@ mod tests {
     // RFC 8881 §19.2.5: a client may answer a CB_COMPOUND with one of these
     // statuses and a zero-length result array. The callback failed; the
     // connection stays open and the serial is unchanged (R-2, CB08).
+    // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
     #[test]
     fn zero_result_error_reply_fails_the_call_but_keeps_the_connection() -> Result<()> {
         let c = channel();

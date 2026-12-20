@@ -557,6 +557,7 @@ mod handle_tests {
         Ok(out)
     }
 
+    // Kept: decoder edge case of the callback credential list that no wire test can reach.
     #[test]
     fn an_oversized_gss_handle_is_rejected_at_the_credential_limit() -> Result<()> {
         let fits = offer_with(MAX_HANDLE)?;

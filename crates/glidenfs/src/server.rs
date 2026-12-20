@@ -788,6 +788,7 @@ mod production {
         }
     }
 
+    // Kept: startup-argument decoding and the non-fixture build refusal; the integration tests build with the fixture feature, so no wire test reaches this.
     #[test]
     fn trusted_loopback_fixture_is_not_constructible() -> io::Result<()> {
         let dir = root("prod-fixture")?;
@@ -803,6 +804,7 @@ mod production {
     }
 
     /// Every local process reaches loopback, so it is no tenant's own path.
+    // Kept: startup-argument decoding and the non-fixture build refusal; the integration tests build with the fixture feature, so no wire test reaches this.
     #[test]
     fn an_attested_listener_on_loopback_is_refused() -> io::Result<()> {
         let dir = root("prod-attested")?;
@@ -817,6 +819,7 @@ mod production {
         ])
     }
 
+    // Kept: startup-argument decoding and the non-fixture build refusal; the integration tests build with the fixture feature, so no wire test reaches this.
     #[test]
     fn attested_grants_are_one_to_sixty_four_peers_on_a_path() {
         let path = Ipv4Addr::new(10, 1, 0, 1);
@@ -836,6 +839,7 @@ mod production {
         assert!(tenant_path("::1").is_err());
     }
 
+    // Kept: startup-argument decoding and the non-fixture build refusal; the integration tests build with the fixture feature, so no wire test reaches this.
     #[test]
     fn ephemeral_storage_is_not_constructible() -> io::Result<()> {
         let dir = root("prod-ephemeral")?;
