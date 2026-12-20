@@ -29,6 +29,7 @@ use std::{
 mod access;
 mod attrs;
 mod cache;
+mod courtesy;
 mod creation;
 mod data;
 mod durable;
@@ -264,7 +265,7 @@ impl std::ops::Deref for IoFile<'_> {
 /// | 3 | `opens` | then `locks`, `handles`, `reclaimed` (`release_clients`); `handles` (`retire`) |
 /// | 4 | `locks` | then `handles`, `reclaimed` |
 /// | 5 | `handles` | then `reclaimed` |
-/// | 6 | `reclaimed` | a leaf: nothing is taken under it |
+/// | 6 | `reclaimed`, `courtesy` (volume/courtesy.rs) | leaves: only a pool's counts are taken under them |
 /// | 7 | `writeback.sync`, then `pending`, then the node's `generation` | after `opens` (volume/writeback.rs) |
 /// | 8 | a pool's counts (pool.rs): `writeback` permits, `lock_share` units | a leaf, taken last under any lock above, never held across a call |
 ///
@@ -291,6 +292,7 @@ pub(crate) struct Volume {
     writeback: writeback::Writeback,
     /// This export's share of the process lock-owner pool (rank 4, with `locks`).
     lock_share: crate::pool::Share,
+    courtesy: courtesy::Table,
 }
 /// The process-wide pools every export's volume draws on
 /// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
@@ -298,12 +300,14 @@ pub(crate) struct Volume {
 pub(crate) struct Pools {
     writeback: Arc<crate::pool::Pool>,
     locks: Arc<crate::pool::Pool>,
+    courtesy: Arc<crate::pool::Pool>,
 }
 
 /// One export's handles on [`Pools`].
 pub(crate) struct Shares {
     writeback: crate::pool::Share,
     locks: crate::pool::Share,
+    courtesy: crate::pool::Share,
 }
 
 impl Pools {
@@ -311,6 +315,7 @@ impl Pools {
         Ok(Self {
             writeback: crate::pool::Pool::new(writeback::SHAPE, exports)?,
             locks: crate::pool::Pool::new(locks::SHAPE, exports)?,
+            courtesy: crate::pool::Pool::new(courtesy::SHAPE, exports)?,
         })
     }
     pub(crate) fn share(&self, export: usize) -> io::Result<Shares> {
@@ -318,6 +323,7 @@ impl Pools {
         Ok(Shares {
             writeback: self.writeback.share(export).ok_or_else(unknown)?,
             locks: self.locks.share(export).ok_or_else(unknown)?,
+            courtesy: self.courtesy.share(export).ok_or_else(unknown)?,
         })
     }
 }
@@ -329,6 +335,20 @@ impl Shares {
         Self {
             writeback: crate::pool::Share::solo(writeback::SHAPE),
             locks: crate::pool::Share::solo(locks::SHAPE),
+            courtesy: crate::pool::Share::solo(courtesy::SHAPE),
+        }
+    }
+    /// The same pools with room for `cap` courtesy clients and no more.
+    #[cfg(test)]
+    pub(crate) fn with_courtesy_cap(self, cap: usize) -> Self {
+        let shape = crate::pool::Shape {
+            total: cap,
+            ceiling: cap,
+            min_floor: cap,
+        };
+        Self {
+            courtesy: crate::pool::Share::solo(shape),
+            ..self
         }
     }
 }
@@ -439,6 +459,7 @@ impl Volume {
             recovery,
             writeback: writeback::Writeback::new(shares.writeback),
             lock_share: shares.locks,
+            courtesy: courtesy::Table::new(shares.courtesy),
         })
     }
     pub(crate) fn compound(&self, client: ClientId) -> Files<'_> {

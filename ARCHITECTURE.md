@@ -309,6 +309,48 @@ the request path checks expiry before conflicting operations. Expiry retires
 the whole client's sessions, open state and locks. A disconnected client can
 return during the lease. A socket's 180-second I/O timeout is separate.
 
+### Courtesy clients
+
+Sandbox guests are paused and resumed, so a lease can lapse while the guest is
+frozen. [RFC 8881 §8.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.3)
+lets the server renew an expired lease and [§8.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.3)
+lets it keep an expired client's locks until a conflicting request arrives. A
+confirmed client that holds opens or locks when its lease lapses becomes a
+*courtesy client* instead of being discarded. It keeps its session, opens and
+locks. A client with no state is discarded as before.
+
+The transitions are `glidenfs_kernels::courtesy` (Verus), called by
+`Registry::settle` and the `volume/courtesy.rs` table.
+
+* **Resume.** Any SEQUENCE that succeeds (a replay too) returns the client to
+  service with the state it held. The registry's next scan is re-armed because
+  the client's lease runs again.
+* **Conflict.** An OPEN share check (§9.7), a LOCK range, and an anonymous I/O
+  check against a deny mode never wait on a courtesy holder. The request
+  revokes the holder's conflicting state and proceeds in the same call, with no
+  DELAY: §8.4.3 says expired locks "do not prevent such a conflicting lock from
+  being granted", and nothing in §8.3 or §8.4.3 asks the server to delay it.
+  LOCKT ignores a courtesy holder, as the LOCK it predicts would succeed.
+* **Revocation is per stateid.** §8.4.3 "must revoke all locks associated with
+  a given stateid, even if the conflict is with only a subset": the lock owner
+  (or the open, with its lock states) is removed whole and the rest of the
+  client's state stays. The stateid is remembered per client. Operations on it
+  fail with EXPIRED, the client's SEQUENCE replies carry
+  SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID on it
+  acknowledges the loss, which clears the bit once none is left.
+  ALL_STATE_REVOKED is never sent: a conflict revokes part of a client's state
+  and the lease is renewed (§18.46.3 forbids renewing under that bit).
+* **Bounds.** Each export draws courtesy slots from a `pool::Pool` ruled by
+  `glidenfs_kernels::budget`: a floor of 16 per export, 1,024 at most, 4,096 per
+  process, so no export's courtesy clients take another's slots and a client
+  with live state is never refused room by one. When the pool is full the
+  courtesy client whose lease lapsed first is discarded, and a hold lasts at
+  most 24 hours from the lapse. Discarding is the old expiry: the sessions go
+  and the client sees BADSESSION.
+* **Restart.** The table is in memory. A restart goes through grace and reclaim
+  as for any client, and the recovery records of courtesy clients are kept
+  while they hold state.
+
 ### Callback probes
 
 CREATE_SESSION and BIND_CONN_TO_SESSION can establish a return path on

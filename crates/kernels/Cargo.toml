@@ -40,6 +40,11 @@ mut_budget_ignores_floor = []
 # Negative control: a released unit above the floor never returns to the shared remainder.
 mut_budget_leaks_shared = []
 mut_replace_live = []
+# Negative controls: a courtesy client blocks a conflict; never ages out; a resume discards; the pool expires the newest.
+mut_courtesy_blocks_conflict = []
+mut_courtesy_never_ages = []
+mut_courtesy_resume_discards = []
+mut_courtesy_newest = []
 # Negative control: a full table sheds the principal holding the fewest records, so a flood evicts others.
 mut_pending_smallest = []
 

@@ -8,6 +8,7 @@ use crate::{
 };
 use std::{fs, path::PathBuf};
 
+mod courtesy;
 mod decode;
 mod gaps;
 mod independent;

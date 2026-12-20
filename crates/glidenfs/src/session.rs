@@ -806,6 +806,9 @@ pub(crate) struct Sequence {
     next_error: usize,
     /// The client owes a reclaim: set by the dispatcher from `Volume::reclaim_needed`.
     pub(crate) reclaim_needed: bool,
+    /// The client lost state to a conflict while its lease had lapsed: set by
+    /// the dispatcher from `Volume::some_state_revoked`.
+    pub(crate) revoked: bool,
 }
 impl Sequence {
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
@@ -817,6 +820,7 @@ impl Sequence {
             cache: x.boolean()?,
             next_error: error_size(x),
             reclaim_needed: false,
+            revoked: false,
         })
     }
 }
@@ -959,6 +963,9 @@ impl Drop for Reservation<'_> {
 /// SEQ4_STATUS_RESTART_RECLAIM_NEEDED (RFC 8881 18.46.3), decided by
 /// `Volume::reclaim_needed` through the grace kernel.
 const RESTART_RECLAIM_NEEDED: u32 = 0x100;
+/// SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (RFC 8881 18.46.3): set until the
+/// client frees every stateid it lost.
+const EXPIRED_SOME_STATE_REVOKED: u32 = 0x10;
 pub(crate) enum Action<'a> {
     Execute(Reservation<'a>),
     Cached { status: u32, count: u32 },
@@ -1009,6 +1016,11 @@ impl Session {
             self.callback.status()
                 | if seq.reclaim_needed {
                     RESTART_RECLAIM_NEEDED
+                } else {
+                    0
+                }
+                | if seq.revoked {
+                    EXPIRED_SOME_STATE_REVOKED
                 } else {
                     0
                 },

@@ -1,6 +1,7 @@
 //! RFC 8881 §§8.3, 8.4.3. One renewable lease across all a client's sessions.
 use super::*;
 use crate::status::BAD_SESSION;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub(crate) const LEASE_SECONDS: u32 = 90;
@@ -65,7 +66,7 @@ impl Registry {
         // scans triggered solely by a previously pinned overdue client.
         self.next_expiry = Some(now);
         self.overdue.clear();
-        let mut expired = std::collections::HashSet::new();
+        let mut lapsed = Vec::new();
         let mut next = None;
         for (&id, c) in &self.clients {
             // A final pin writes its renewal *before* releasing its reference.
@@ -76,12 +77,49 @@ impl Registry {
                 if active {
                     self.overdue.push(id);
                 } else {
-                    expired.insert(id);
+                    lapsed.push((id, due));
                 }
             } else {
                 next = Some(next.map_or(due, |t: Instant| t.min(due)));
             }
         }
+        let (expired, kept) = self.settle(volume, lapsed, now)?;
+        next = [next, kept].into_iter().flatten().min();
+        self.discard(volume, expired)?;
+        self.next_expiry = next;
+        Ok(())
+    }
+
+    /// RFC 8881 §8.3, §8.4.3. A lapsed client that holds state stays a
+    /// courtesy client (`glidenfs_kernels::courtesy`); any other lapsed
+    /// client, and any courtesy client past its hold time or its pool slot,
+    /// is expired. Returns those to expire and when courtesy next ends.
+    fn settle(
+        &self,
+        volume: &Volume,
+        lapsed: Vec<(ClientId, Instant)>,
+        now: Instant,
+    ) -> Result<(HashSet<ClientId>, Option<Instant>)> {
+        let mut expired = HashSet::new();
+        let mut keep = Vec::new();
+        for (id, due) in lapsed {
+            let stateful = self.clients.get(&id).is_some_and(|c| c.confirmed)
+                && (volume.courtesy_holds(id)? || volume.has_state(id)?);
+            if stateful {
+                keep.push((id, due));
+            } else {
+                expired.insert(id);
+            }
+        }
+        // Oldest first, so a full pool expires the client that lapsed first.
+        keep.sort_by_key(|&(_, due)| due);
+        expired.extend(volume.courtesy_lapse(&keep)?);
+        let aged = volume.courtesy_age(now)?;
+        expired.extend(aged.discard);
+        Ok((expired, aged.next))
+    }
+
+    fn discard(&mut self, volume: &Volume, mut expired: HashSet<ClientId>) -> Result<()> {
         if !expired.is_empty() {
             volume.withdraw(|id| expired.contains(&id))?;
             // Invalidate first. A later metadata error during handle cleanup
@@ -92,12 +130,17 @@ impl Registry {
                 volume.release_clients(|id| expired.contains(&id))?;
             }
         }
-        self.next_expiry = next;
         Ok(())
     }
 }
 
 impl Sessions {
+    /// A courtesy client's SEQUENCE succeeded: its lease runs again, so the
+    /// next scan may be due before the courtesy hold time ends.
+    pub(crate) fn rearm(&self, now: Instant) -> Result<()> {
+        lock(&self.table)?.deadline(now);
+        Ok(())
+    }
     pub(crate) fn expire(&self, volume: &Volume, now: Instant) -> Result<()> {
         lock(&self.table)?.expire(volume, now)
     }

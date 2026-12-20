@@ -207,6 +207,52 @@ impl Files<'_> {
         Ok(scanned)
     }
 
+    // RFC 8881 §8.4.3: state under an expired lease "MUST be revoked as
+    // necessary so as to avoid interfering with such conflicting requests".
+    // Revoke each open of another client that `conflicts` and whose holder
+    // yields, with the lock states under it, and remember them as revoked.
+    pub(super) fn revoke_yielding_opens(
+        &self,
+        opens: &mut HashMap<Other, Open>,
+        node: &Arc<Node>,
+        conflicts: impl Fn(&Open) -> bool,
+    ) -> Result<()> {
+        let mut gone = Vec::new();
+        for open in opens
+            .values()
+            .filter(|o| o.client != self.client && Arc::ptr_eq(&o.node, node) && conflicts(o))
+        {
+            if self.volume.courtesy.yields(open.client)? {
+                gone.push((open.client, open.id.other));
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        // Take every fallible guard before changing state.
+        let mut locks = lock(&self.volume.locks)?;
+        let mut handles = if node.detached() {
+            Some(lock(&self.volume.handles)?)
+        } else {
+            None
+        };
+        for &(client, open) in &gone {
+            let mut lost = locks::Owner::under(&locks, &open);
+            lost.push(open);
+            self.volume.courtesy.revoke(client, lost)?;
+        }
+        for (_, open) in &gone {
+            locks::Owner::release(&mut locks, open);
+            opens.remove(open);
+        }
+        if let Some(handles) = handles.as_mut()
+            && !opens.values().any(|o| Arc::ptr_eq(node, &o.node))
+        {
+            handles.forget(node);
+        }
+        Ok(())
+    }
+
     fn encode_open_reply(
         out: &mut Output,
         args: &OpenArgs<'_>,
@@ -261,6 +307,20 @@ impl Files<'_> {
             && !Arc::ptr_eq(node, &self.volume.pinned(&node.id)?.ok_or(STALE)?)
         {
             return Err(STALE);
+        }
+        if let Some(node) = &current {
+            let request = Modes {
+                access: args.access,
+                deny: args.deny,
+            };
+            // The share check of §9.7, as `scan_opens` makes it.
+            self.revoke_yielding_opens(&mut opens, node, |o| {
+                let held = Modes {
+                    access: o.access,
+                    deny: o.deny,
+                };
+                Scan::new(request).is_some_and(|mut scan| !scan.add(held, false))
+            })?;
         }
         let Scanned {
             grants,
@@ -349,12 +409,16 @@ impl Files<'_> {
             // No bypass for all-ones READ. Keep the share check valid until
             // this anonymous operation finishes, including size SETATTR.
             let shares = node.anonymous.read().map_err(|_| SERVERFAULT)?;
-            if lock(&self.volume.opens)?
+            let mut opens = lock(&self.volume.opens)?;
+            // A deny mode held under an expired lease does not refuse this.
+            self.revoke_yielding_opens(&mut opens, node, |o| o.deny & access != 0)?;
+            if opens
                 .values()
                 .any(|o| Arc::ptr_eq(&o.node, node) && o.deny & access != 0)
             {
                 return Err(LOCKED);
             }
+            drop(opens);
             return Ok(IoFile::Anonymous {
                 file: reopen(node, access)?,
                 _shares: shares,

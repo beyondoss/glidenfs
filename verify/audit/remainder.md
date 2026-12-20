@@ -712,7 +712,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | COMP4b | st_compound.testInvalidMinor2 | errors | `--errors`; required PASS on both fixtures | ~ remainder RC03, RC04 | yes | - |
 | COMP5 | st_compound.testUndefined | xdr | `--xdr`; required PASS on both fixtures | ~ remainder RC07, IL01-IL03 | yes | - |
 | COPY5 | st_copy.testZeroLengthCopy | v4.2 | Standalone; both fixtures stop at EXCHANGE_ID with MINOR_VERS_MISMATCH, no case body runs | ~ remainder RC03 (minor 2 refused) | yes (inapplicable: minor 1 only, nfs.rs:54; §16.2.3) | - |
-| COUR1 | st_courtesy.testLockSleepLockU | courtesy | `--courtesy COUR1`; Linux renews after 24 s, GlideNFS BADSESSION after 180 s; pair kept red with the upstream warning | = ST-L04, ST-R02, LK-52 | yes (§8.4 allows discarding state; red by design) | a decision on ST-L04 (renew after expiry) would flip it |
+| COUR1 | st_courtesy.testLockSleepLockU | courtesy | `--courtesy COUR1`; recorded before the courtesy lane: Linux renews after 24 s, GlideNFS BADSESSION after 180 s | = ST-L04, ST-R02, LK-52 | yes | courtesy clients now renew (ST-L04 fixed); needs-recording: rerun the pair on a build with the courtesy lane |
 | COUR2 | st_courtesy.testLockSleepLock | lease | `--lease` (780 s cap per side); PASS on both | ~ state ST-L04, ST-R02; io-recovery SS-10; locking LK-51, LK-52 | yes | - |
 | COUR3 | st_courtesy.testShareReservation00 | lease | `--lease` (780 s cap per side); PASS on both | ~ state ST-L04, ST-R02; io-recovery SS-10; locking LK-51, LK-52 | yes | - |
 | COUR4 | st_courtesy.testShareReservationDB01 | extended | `--extended`; required PASS on both fixtures | ~ state ST-L04, ST-R02; io-recovery SS-10; locking LK-51, LK-52 | yes | - |

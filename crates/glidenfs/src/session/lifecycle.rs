@@ -115,6 +115,7 @@ fn solo_sequence_exceeding_cache_does_not_advance_slot() -> Result<()> {
         cache: true,
         next_error: 0,
         reclaim_needed: false,
+        revoked: false,
     };
     assert_eq!(
         s.begin(&seq, b"x", 1, 80, 0, &mut Output::default()).err(),
@@ -496,6 +497,7 @@ fn serial(serial: u32, cache: bool) -> Sequence {
         cache,
         next_error: 0,
         reclaim_needed: false,
+        revoked: false,
     }
 }
 
@@ -600,6 +602,7 @@ fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Re
             cache: true,
             next_error: 8,
             reclaim_needed: false,
+            revoked: false,
         })
         .collect();
     let pending = std::sync::Barrier::new(16);
@@ -1224,6 +1227,7 @@ fn replay_slot_request_cost() -> Result<()> {
         cache: true,
         next_error: 8,
         reclaim_needed: false,
+        revoked: false,
     };
     let mut out = Output::default();
     for (n, cache) in [(96, true), (4096, true), (4096, false)] {
@@ -1307,6 +1311,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         cache: true,
         next_error: 8,
         reclaim_needed: false,
+        revoked: false,
     };
     let mut address = None;
     for cache in [true, false, true] {

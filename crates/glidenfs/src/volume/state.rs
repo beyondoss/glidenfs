@@ -1,7 +1,7 @@
 //! The opaque identity survives upgrades. Its serial describes one version
 //! of the open or lock state (RFC 8881 §§8.2.2–3).
 use super::*;
-use crate::status::{BAD_STATE, DELAY, INVAL, OLD_STATEID};
+use crate::status::{BAD_STATE, DELAY, EXPIRED, INVAL, OLD_STATEID};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Other(pub(super) [u8; 12]);
@@ -108,7 +108,19 @@ impl Volume {
     }
 }
 impl Files<'_> {
+    /// The stateid at `x`, refused as EXPIRED when a conflict revoked it from
+    /// this client and the client has not freed it (RFC 8881 §8.4.3).
     pub(super) fn stateid(&self, x: &mut Input<'_>, exact: bool) -> Result<StateId> {
+        let id = self.stateid_unrevoked(x, exact)?;
+        if self.volume.courtesy.revoked(self.client, id.other)? {
+            return Err(EXPIRED);
+        }
+        Ok(id)
+    }
+
+    /// `stateid` without the revocation check: FREE_STATEID acknowledges a
+    /// revoked stateid, so it has to name one.
+    pub(super) fn stateid_unrevoked(&self, x: &mut Input<'_>, exact: bool) -> Result<StateId> {
         let id = StateId::decode(x)?;
         if id.seq == 1 && id.other.0 == [0; 12] {
             let current = self.state.ok_or(BAD_STATE)?;
@@ -177,6 +189,10 @@ impl Files<'_> {
         out.word(count);
         for _ in 0..count {
             let id = StateId::decode(&mut ids)?;
+            if self.volume.courtesy.revoked(self.client, id.other)? {
+                out.word(EXPIRED.0);
+                continue;
+            }
             let current = opens
                 .get(&id.other)
                 .filter(|o| o.client == self.client)

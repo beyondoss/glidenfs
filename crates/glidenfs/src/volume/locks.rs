@@ -99,6 +99,14 @@ impl Owner {
     pub(super) fn release(owners: &mut Vec<Owner>, open: &Other) {
         owners.retain(|l| l.open != *open);
     }
+    /// The lock stateids under one open.
+    pub(super) fn under(owners: &[Owner], open: &Other) -> Vec<Other> {
+        owners
+            .iter()
+            .filter(|l| l.open == *open)
+            .map(|l| l.state.other)
+            .collect()
+    }
     pub(super) fn has_key(&self, other: Other) -> bool {
         self.state.other == other
     }
@@ -178,6 +186,7 @@ impl Volume {
     // Only called while the registry blocks admission and all in-flight
     // operations for the superseded client have drained.
     pub(crate) fn release_clients(&self, retired_client: impl Fn(ClientId) -> bool) -> Result<()> {
+        self.courtesy.retire(&retired_client)?;
         let mut opens = lock(&self.opens)?;
         let mut locks = lock(&self.locks)?;
         // Acquire all fallible guards before changing any client state.
@@ -242,8 +251,14 @@ impl Files<'_> {
         Ok(open)
     }
     // FREE_STATEID of a lock stateid that holds no locks (RFC 8881 18.38).
+    // Freeing a stateid a conflict revoked acknowledges the loss (§8.4.3).
     fn free_lock_stateid(&mut self, x: &mut Input<'_>, budget: Budget) -> Result<()> {
-        let id = self.stateid(x, false)?;
+        let id = self.stateid_unrevoked(x, false)?;
+        if self.volume.courtesy.revoked(self.client, id.other)? {
+            budget.check(x, 0)?;
+            self.volume.courtesy.acknowledge(self.client, id.other)?;
+            return Ok(());
+        }
         let opens = lock(&self.volume.opens)?;
         if let Some(open) = opens.get(&id.other).filter(|o| o.client == self.client) {
             id.check(open.id)?;
@@ -353,6 +368,11 @@ impl Files<'_> {
                 .iter()
                 .find(|r| r.overlaps(region) && (r.write || region.write))
             {
+                // A holder under an expired lease never blocks (§8.4.3). A
+                // LOCK has already revoked it; LOCKT only asks.
+                if self.volume.courtesy.yields(other.client)? {
+                    continue;
+                }
                 if matches!(grant, Some(grace::Grant::Reclaim(..))) {
                     // §15.1.9.5: the reclaim, not an ordinary request, lost.
                     return Err(RECLAIM_CONFLICT);
@@ -367,6 +387,35 @@ impl Files<'_> {
             }
         }
         Ok(prior)
+    }
+
+    // RFC 8881 §8.4.3: locks under an expired lease "MUST be revoked as
+    // necessary so as to avoid interfering with such conflicting requests".
+    // "It must revoke all locks associated with a given stateid, even if the
+    // conflict is with only a subset": the whole lock state goes.
+    fn revoke_yielding_locks(
+        &self,
+        owners: &mut Vec<Owner>,
+        node: &Arc<Node>,
+        region: Region,
+    ) -> Result<()> {
+        let mut gone = Vec::new();
+        for other in owners.iter().filter(|o| {
+            o.client != self.client
+                && Arc::ptr_eq(&o.node, node)
+                && o.held
+                    .iter()
+                    .any(|r| r.overlaps(region) && (r.write || region.write))
+        }) {
+            if self.volume.courtesy.yields(other.client)? {
+                gone.push((other.client, other.state.other));
+            }
+        }
+        for &(client, state) in &gone {
+            self.volume.courtesy.revoke(client, [state])?;
+        }
+        owners.retain(|o| !gone.iter().any(|&(_, state)| o.has_key(state)));
+        Ok(())
     }
 
     pub(super) fn locks(
@@ -416,6 +465,9 @@ impl Files<'_> {
             if open.access & need == 0 {
                 return Err(OPENMODE);
             }
+        }
+        if op == 12 {
+            self.revoke_yielding_locks(&mut owners, &node, region)?;
         }
         let prior = self.scan_conflicts(&owners, &node, region, (key, &name), &grant, out)?;
         if op == 13 {

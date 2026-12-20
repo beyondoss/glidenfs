@@ -26,6 +26,7 @@ pub(crate) const BADTYPE: Status = Status(10007);
 pub(crate) const DELAY: Status = Status(10008);
 pub(crate) const SAME: Status = Status(10009);
 pub(crate) const DENIED: Status = Status(10010);
+pub(crate) const EXPIRED: Status = Status(10011);
 pub(crate) const LOCKED: Status = Status(10012);
 pub(crate) const GRACE: Status = Status(10013);
 #[cfg(test)]

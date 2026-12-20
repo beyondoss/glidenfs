@@ -621,6 +621,7 @@ mod tests {
             cache: true,
             next_error: 8,
             reclaim_needed: false,
+            revoked: false,
         }
     }
 

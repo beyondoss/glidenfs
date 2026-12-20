@@ -200,6 +200,7 @@ fn sequenced(
     let mut seq = Sequence::read(x)?;
     let (session, mut pin) = export.sessions.admit(seq.id, &export.volume)?;
     seq.reclaim_needed = export.volume.reclaim_needed(session.client)?;
+    seq.revoked = export.volume.some_state_revoked(session.client)?;
     //= rfc8881.txt#section-2.10.6.4
     //# A replier MAY return NFS4ERR_REQ_TOO_BIG
     //# as the status for the first operation (SEQUENCE or CB_SEQUENCE) in
@@ -213,6 +214,11 @@ fn sequenced(
     // SP4_NONE allows implicit association, including a retransmission.
     call.bindings.attach(&session);
     pin.accept();
+    // RFC 8881 §8.3: a SEQUENCE on a lapsed lease renews it, and a courtesy
+    // client returns to service with the state it held.
+    if export.volume.courtesy_resume(session.client)? {
+        export.sessions.rearm(std::time::Instant::now())?;
+    }
     call.pin = Some(pin);
     match action {
         Action::Cached { status, count } => Ok((status, count)),
