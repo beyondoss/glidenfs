@@ -205,17 +205,36 @@ fn mutate_namespace<const N: usize>(
     Ok(())
 }
 
-// The steps after a namespace change took effect: fault seam and catalog
-// updates. The change is on the file system and cannot be taken back, so an
-// error reply would tell the client it did not happen, and a retry would act
-// on a changed namespace (fail loud: it happened exactly once, or it failed
-// and was cleaned up). The catalog is a cache of routes for cold handles; a
-// route it failed to record only makes that handle STALE. The failure is
-// reported, never returned.
-fn after_effect(op: &str, steps: impl FnOnce() -> Result<()>) {
-    if let Err(status) = steps() {
+impl Volume {
+    // The steps after a namespace change took effect: fault seam and catalog
+    // updates. The change is on the file system and cannot be taken back, so an
+    // error reply would tell the client it did not happen, and a retry would act
+    // on a changed namespace (fail loud: it happened exactly once, or it failed
+    // and was cleaned up). The catalog is a cache of routes for cold handles. If
+    // its update failed it may disagree with the disk, so the entries of the
+    // `affected` objects are dropped: the next LOOKUP registers the routes it
+    // reads from the disk, and a cold handle of one is STALE until then. The
+    // failure is reported with a count (`catalog_repairs`), never returned.
+    fn after_effect<'a>(
+        &self,
+        op: &str,
+        affected: impl IntoIterator<Item = &'a Node>,
+        steps: impl FnOnce() -> Result<()>,
+    ) {
+        let Err(status) = steps() else { return };
+        let repaired = lock(&self.handles).map(|mut handles| {
+            for node in affected {
+                handles.catalog.forget(&node.id);
+            }
+        });
+        let count = self
+            .catalog_repairs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         crate::server::report(format_args!(
-            "{op} took effect; the handle catalog was not updated: {status:?}"
+            "catalog_repairs={count}: {op} took effect; the handle catalog was not updated \
+             ({status:?}); entries dropped: {}",
+            repaired.is_ok()
         ));
     }
 }
@@ -310,6 +329,9 @@ pub(crate) struct Volume {
     // Source of unique stateid "other" values (see StateId::new).
     boot: [u8; 4],
     stateids: std::sync::atomic::AtomicU64,
+    /// Namespace changes whose catalog update failed and was repaired by
+    /// dropping the affected entries (`after_effect`).
+    catalog_repairs: std::sync::atomic::AtomicU64,
     writeback: writeback::Writeback,
     /// This export's share of the process lock-owner pool (rank 4, with `locks`).
     lock_share: crate::pool::Share,
@@ -465,6 +487,7 @@ impl Volume {
             locks: Mutex::default(),
             boot: random()?,
             stateids: std::sync::atomic::AtomicU64::new(0),
+            catalog_repairs: std::sync::atomic::AtomicU64::new(0),
             //= rfc8881.txt#section-18.32.3
             //# This cookie MUST be unchanged during a single
             //# instance of the NFSv4.1 server and MUST be unique between instances

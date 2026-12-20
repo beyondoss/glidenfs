@@ -8,6 +8,10 @@ use super::namespace_gaps::{fixture, getattr_one, handle, name, op, readdir};
 use super::*;
 use crate::status::{ACCESS, BAD_XDR, DELAY, INVAL, IO, SERVERFAULT, STALE};
 
+fn name_arg(n: &str) -> Result<Vec<u8>> {
+    name(n.as_bytes())
+}
+
 fn exists(t: &Path, n: &str) -> bool {
     t.join(n).symlink_metadata().is_ok()
 }
@@ -16,6 +20,7 @@ const OP_SAVEFH: u32 = 32;
 const OP_LINK: u32 = 11;
 const OP_REMOVE: u32 = 28;
 const OP_RENAME: u32 = 29;
+const OP_LOOKUP: u32 = 15;
 const ERRNO_NOENT: &str = "errno:2";
 const ERRNO_XDEV: &str = "errno:18";
 /// fattr4 ids that need the file system statistics (RFC 8881 §5.8.2).
@@ -68,6 +73,8 @@ struct Case {
     run: fn(&Volume, &mut Files<'_>) -> Result<Vec<u8>>,
     /// Whether the change is visible on the backing file system.
     performed: fn(&Path) -> bool,
+    /// The names the change touched, for the LOOKUPs after the fault.
+    names: [&'static str; 2],
 }
 
 const POST_EFFECT: [(&str, Case); 3] = [
@@ -84,6 +91,7 @@ const POST_EFFECT: [(&str, Case); 3] = [
                 op(ops, OP_RENAME, &a.0)
             },
             performed: |t| exists(t, "moved") && !exists(t, "f"),
+            names: ["f", "moved"],
         },
     ),
     (
@@ -95,6 +103,7 @@ const POST_EFFECT: [(&str, Case); 3] = [
                 op(ops, OP_LINK, &name(b"g")?)
             },
             performed: |t| exists(t, "g"),
+            names: ["f", "g"],
         },
     ),
     (
@@ -106,6 +115,7 @@ const POST_EFFECT: [(&str, Case); 3] = [
                 op(ops, OP_REMOVE, &name(b"f")?)
             },
             performed: |t| !exists(t, "f"),
+            names: ["f", "f"],
         },
     ),
 ];
@@ -127,6 +137,8 @@ fn a_change_that_took_effect_is_reported_as_done() -> Result<()> {
         (case.run)(&volume, &mut volume.compound(ClientId(1)))?;
         assert!((case.performed)(&t.0), "control run of {operation}");
         let (t, volume) = fixture()?;
+        let object = volume.open_child(&volume.root, b"f")?.id.clone();
+        assert!(lock(&volume.handles)?.catalog.knows(&object));
         let replied = {
             let _armed = fault::arm(case.plan)?;
             (case.run)(&volume, &mut volume.compound(ClientId(1)))
@@ -137,6 +149,35 @@ fn a_change_that_took_effect_is_reported_as_done() -> Result<()> {
             "{operation} replied {:?} with the change {}",
             replied.as_ref().err(),
             if performed { "made" } else { "not made" }
+        );
+        // Fail loud and cleaned up: the failure was counted, the catalog
+        // dropped what it could no longer vouch for, and a LOOKUP of every
+        // name the change touched answers what the disk holds.
+        assert_eq!(
+            volume
+                .catalog_repairs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(
+            !lock(&volume.handles)?.catalog.knows(&object),
+            "{operation}"
+        );
+        let mut ops = volume.compound(ClientId(1));
+        for name in case.names {
+            ops.set(Handle::Real(volume.root.clone()));
+            let found = op(&mut ops, OP_LOOKUP, &name_arg(name)?);
+            assert_eq!(
+                found.is_ok(),
+                exists(&t.0, name),
+                "{operation}: LOOKUP {name}"
+            );
+        }
+        let known = lock(&volume.handles)?.catalog.knows(&object);
+        assert_eq!(
+            known,
+            exists(&t.0, case.names[1]),
+            "{operation}: catalog after LOOKUP"
         );
     }
     Ok(())

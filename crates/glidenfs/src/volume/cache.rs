@@ -103,6 +103,18 @@ impl Catalog {
         Ok(())
     }
 
+    /// Drop everything recorded for `id` and give back the names it held.
+    pub(super) fn forget(&mut self, id: &[u8]) {
+        if let Some(entry) = self.entries.remove(id) {
+            self.free += 1 + entry.aliases.len();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn knows(&self, id: &[u8]) -> bool {
+        self.entries.contains_key(id)
+    }
+
     pub(super) fn change(&self, id: &[u8]) -> Option<u64> {
         self.entries.get(id)?.change
     }

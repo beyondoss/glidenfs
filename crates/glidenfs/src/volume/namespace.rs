@@ -16,6 +16,9 @@ enum Create<'a> {
 }
 
 // Both startup scans need to list and traverse every directory as its owner.
+/// The permission, set-ID and sticky bits of st_mode (RFC 8881 §6.2.4).
+const MODE_BITS: u32 = 0o7777;
+
 fn check_directory_mode(mode: u32) -> Result<()> {
     if mode & 0o500 != 0o500 {
         return Err(ACCESS);
@@ -178,8 +181,9 @@ impl Attributes {
                     if mode & !0o7777 != 0 {
                         return Err(INVAL);
                     }
-                    // Preserve sticky and rwx, but never grant set-ID privileges.
-                    result.mode = Some(mode & 0o1777);
+                    // RFC 8881 §6.2.4 defines MODE4_SUID and MODE4_SGID; the apply
+                    // step reads the mode back (see `apply_mode`).
+                    result.mode = Some(mode);
                 }
                 36 => result.owner = Some(local_id(a.opaque(usize::MAX)?)?),
                 37 => result.group = Some(local_id(a.opaque(usize::MAX)?)?),
@@ -244,6 +248,35 @@ impl Files<'_> {
         })
     }
 
+    // RFC 8881 §18.30.3: attrsset names what "was successfully set". The host
+    // can drop set-ID bits (a non-member of the group loses setgid) or refuse
+    // them, so the mode is read back; anything but the requested value
+    // restores the old mode and answers PERM (§6.2.4 MODE4_SUID/SGID), which
+    // keeps SETATTR atomic and never lists a mode that was not set.
+    fn apply_mode(node: &Node, mode: u32, metadata_fd: Option<&File>) -> io::Result<bool> {
+        let chmod = |bits: u32| -> io::Result<()> {
+            let bits = Mode::from_bits_truncate(bits);
+            match metadata_fd {
+                Some(fd) => fs::fchmod(fd, bits).map_err(Into::into),
+                None => chmod_pinned(&node.file, bits),
+            }
+        };
+        let read = || -> io::Result<u32> {
+            let stat = match metadata_fd {
+                Some(fd) => fs::fstat(fd)?,
+                None => fs::fstat(&node.file)?,
+            };
+            Ok(stat.st_mode & MODE_BITS)
+        };
+        let old = read()?;
+        chmod(mode)?;
+        if read()? == mode {
+            return Ok(true);
+        }
+        chmod(old)?;
+        Ok(false)
+    }
+
     // Apply the attributes in order, recording each one that took effect so a
     // failure partway reports the successful prefix (RFC 8881 18.30.3).
     fn apply_setattrs(
@@ -258,11 +291,14 @@ impl Files<'_> {
             *applied |= 1 << 4;
         }
         if let Some(mode) = a.mode {
-            let mode = Mode::from_bits_truncate(mode);
-            node.modify(|| match metadata_fd {
-                Some(fd) => fs::fchmod(fd, mode).map_err(Into::into),
-                None => chmod_pinned(&node.file, mode),
+            let mut honoured = false;
+            node.modify(|| {
+                honoured = Self::apply_mode(node, mode, metadata_fd)?;
+                Ok(())
             })?;
+            if !honoured {
+                return Err(PERM);
+            }
             *applied |= 1 << 33;
         }
         if let Some(times) = &a.times {
@@ -408,7 +444,8 @@ impl Files<'_> {
         let parent = dir.directory()?;
         a.check_parent(&parent)?;
         let slot = self.volume.reserve_slot()?;
-        let mode = Mode::from_bits_truncate(a.mode.unwrap_or(0o700));
+        // CREATE never grants set-ID privileges; SETATTR does (`apply_mode`).
+        let mode = Mode::from_bits_truncate(a.mode.unwrap_or(0o700) & 0o1777);
         self.volume.publish(&dir, name, || {
             mutate_namespace([&dir], || {
                 match target {
@@ -469,7 +506,7 @@ impl Files<'_> {
                 };
                 fs::unlinkat(&dir.file, name, flags)
             })?;
-            after_effect("REMOVE", || {
+            self.volume.after_effect("REMOVE", [&*child], || {
                 durable::fault::hit(durable::fault::Point::Unlinked)?;
                 lock(&self.volume.handles)?
                     .catalog
@@ -545,19 +582,23 @@ impl Files<'_> {
                     Some(victim) => victim.remove_link(|_| rename())?,
                     None => rename()?,
                 }
-                after_effect("RENAME", || {
-                    durable::fault::hit(durable::fault::Point::Renamed)?;
-                    let mut handles = lock(&self.volume.handles)?;
-                    if let Some(victim) = &replaced {
-                        handles.catalog.unlink(victim, &dest, new)?;
-                    }
-                    handles.catalog.unlink(&moved, &source, old)?;
-                    handles.catalog.remember(
-                        &moved.id,
-                        moved.key.1,
-                        cache::Route::new(&dest.id, new),
-                    )
-                });
+                self.volume.after_effect(
+                    "RENAME",
+                    [&*moved].into_iter().chain(replaced.as_deref()),
+                    || {
+                        durable::fault::hit(durable::fault::Point::Renamed)?;
+                        let mut handles = lock(&self.volume.handles)?;
+                        if let Some(victim) = &replaced {
+                            handles.catalog.unlink(victim, &dest, new)?;
+                        }
+                        handles.catalog.unlink(&moved, &source, old)?;
+                        handles.catalog.remember(
+                            &moved.id,
+                            moved.key.1,
+                            cache::Route::new(&dest.id, new),
+                        )
+                    },
+                );
                 Ok(())
             })?;
             drop(barrier);
@@ -603,7 +644,7 @@ impl Files<'_> {
                         }
                     },
                 )?;
-                after_effect("LINK", || {
+                self.volume.after_effect("LINK", [&*file], || {
                     durable::fault::hit(durable::fault::Point::Linked)?;
                     self.volume.remember(&file, &dir, name)
                 });
@@ -729,14 +770,14 @@ mod tests {
     }
 
     #[test]
-    fn mode_preserves_sticky_filters_set_id_and_rejects_undefined_bits() {
+    fn mode_keeps_every_defined_bit_and_rejects_undefined_bits() {
         let parse = |mode| {
             let mut args = Output::default();
             args.words(&[2, 0, 2, 4, mode]);
             Attributes::for_setattr(&mut Input(&args.0)).map(|attrs| attrs.mode)
         };
         for mode in 0..=0o7777 {
-            assert_eq!(parse(mode), Ok(Some(mode & !0o6000)));
+            assert_eq!(parse(mode), Ok(Some(mode)));
         }
         for bit in 12..32 {
             assert_eq!(parse(0o1700 | (1 << bit)), Err(INVAL));

@@ -930,12 +930,12 @@ fn readdir_cookies_start_above_two_and_dircount_zero_is_no_hint() -> Result<()> 
     Ok(())
 }
 
-// §6.2.4: set-ID bits are never granted; a request for them is not an error
-// and the reply's attrset names mode as set, while the file shows no set-ID.
+// §6.2.4 defines MODE4_SUID and MODE4_SGID: a SETATTR for them is honoured,
+// the reply's attrset names mode as set and the file shows both bits.
 // §18.30.3: the stateid "MAY be zero" when size is not set, so a bogus one is
 // ignored for a mode-only SETATTR.
 #[test]
-fn setattr_mode_never_grants_set_id_and_ignores_the_stateid_without_size() -> Result<()> {
+fn setattr_mode_grants_set_id_and_ignores_the_stateid_without_size() -> Result<()> {
     let (t, volume) = fixture()?;
     let mut ops = volume.compound(ClientId(1));
     ops.set(handle(&volume, b"f")?);
@@ -950,6 +950,6 @@ fn setattr_mode_never_grants_set_id_and_ignores_the_stateid_without_size() -> Re
         (2, 0, 1 << 1),
         "attrset names mode"
     );
-    assert_eq!(std::fs::metadata(t.0.join("f"))?.mode() & 0o7000, 0);
+    assert_eq!(std::fs::metadata(t.0.join("f"))?.mode() & 0o7000, 0o6000);
     Ok(())
 }
