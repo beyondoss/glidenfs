@@ -217,6 +217,17 @@ impl Node {
     ) -> Result<()> {
         match batch {
             Commit::Covered => export.ready(),
+            //= rfc8881.txt#section-18.3.4
+            //# The COMMIT operation is similar in operation and semantics to the
+            //# POSIX fsync() [22] system interface that synchronizes a file's state
+            //# with the disk (file data and metadata is flushed to disk or stable
+            //# storage).  COMMIT performs the same operation for a client, flushing
+            //# any unsynchronized data and metadata on the server to the server's
+            //# disk or stable storage for the specified file.  Like fsync(), it may
+            //# be that there is some modified data or no modified data to
+            //# synchronize.  The data may have been synchronized by the server's
+            //# normal periodic buffer synchronization activity.  COMMIT should
+            //# return NFS4_OK, unless there has been an unexpected error.
             Commit::Empty(file) => export.sync(&file),
             // A whole-file flush covers the requested range. Eviction is up to the client.
             //= rfc8881.txt#section-18.3.4

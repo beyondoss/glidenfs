@@ -858,6 +858,53 @@ fn concurrent_writers_and_committers_share_one_inode_barrier() -> Result<()> {
 }
 
 #[test]
+fn commit_after_independent_sync_and_reattach() -> Result<()> {
+    fixture(|volume, node, path| {
+        assert_eq!(write(volume, node, 0, b"modified")?, 0);
+        // A different descriptor can finish writeback without clearing
+        // this server's pending witness. Both COMMITs still have to work.
+        std::fs::File::open(path)?.sync_all()?;
+        assert!(matches!(node.commit_target()?, Target::Waiting(_)));
+        //= rfc8881.txt#section-18.3.4
+        //= type=test
+        //# The COMMIT operation is similar in operation and semantics to the
+        //# POSIX fsync() [22] system interface that synchronizes a file's state
+        //# with the disk (file data and metadata is flushed to disk or stable
+        //# storage).  COMMIT performs the same operation for a client, flushing
+        //# any unsynchronized data and metadata on the server to the server's
+        //# disk or stable storage for the specified file.  Like fsync(), it may
+        //# be that there is some modified data or no modified data to
+        //# synchronize.  The data may have been synchronized by the server's
+        //# normal periodic buffer synchronization activity.  COMMIT should
+        //# return NFS4_OK, unless there has been an unexpected error.
+        commit(volume, node)?;
+        assert_eq!(node.commit_target()?, Target::Empty);
+        commit(volume, node)?;
+
+        // Reopen the stable file with no previous in-memory witnesses.
+        // The separate paired crash trial establishes actual data loss.
+        let next = Volume::new(path.parent().ok_or(BAD_XDR)?)?;
+        let reopened = next.open_child(&next.root, b"file")?;
+        assert_eq!(reopened.commit_target()?, Target::Empty);
+        //= rfc8881.txt#section-18.3.4
+        //= type=test
+        //# The server implementation of COMMIT is reasonably simple.  If the
+        //# server receives a full file COMMIT request, that is, starting at
+        //# offset zero and count zero, it should do the equivalent of applying
+        //# fsync() to the entire file.  Otherwise, it should arrange to have the
+        //# modified data in the range specified by offset and count to be
+        //# flushed to stable storage.  In both cases, any metadata associated
+        //# with the file must be flushed to stable storage before returning.  It
+        //# is not an error for there to be nothing to flush on the server.  This
+        //# means that the data and metadata that needed to be flushed have
+        //# already been flushed or lost during the last server failure.
+        commit(&next, &reopened)?;
+        assert_eq!(std::fs::read(path)?, b"modified");
+        Ok(())
+    })
+}
+
+#[test]
 fn clean_commit_checks_the_sync_result() -> Result<()> {
     fixture(|volume, node, _| {
         let export = &volume.writeback;

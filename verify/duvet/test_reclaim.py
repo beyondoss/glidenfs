@@ -79,3 +79,31 @@ class PersistentReclaim(unittest.TestCase):
                         ev.reclaim_summary(run, run, data, "glide")
                 with self.assertRaisesRegex(ValueError, "reclaim"):
                     ev.reclaim_summary(run, run, data, "other")
+
+    def test_empty_commit_needs_actual_loss(self):
+        import evidence as ev
+        cases = (ev.CLEAN_SYNC, ev.CLEAN_REOPEN, ev.BATCHES, ev.SELECTION, ev.SNAPSHOT)
+        passed = dict.fromkeys(cases, "PASS")
+        methods = ["commit::observe", "commit::select", "commit::append_verifier"]
+        data = {"verus": {"functions": methods}, "tests": {ev.LIVE + "operations": "PASS", ev.RECOVERY: "PASS"}}
+        trials = {peer: {"lost_bytes": 4096} for peer in ("candidate", "linux")}
+        with patch.object(ev, "commit_pair", return_value=True):
+            def decisions():
+                return ev.empty_decisions(None, "record", data, passed, trials)
+            self.assertEqual(set(decisions()), {"clean", "clean_loss"})
+            for peer in trials:
+                for lost in (0, 1, 4095):
+                    with patch.dict(trials[peer], lost_bytes=lost):
+                        self.assertEqual(set(decisions()), {"clean"})
+            for live in (ev.LIVE + "operations", ev.RECOVERY):
+                with patch.dict(data["tests"], {live: "IGNORED"}), self.assertRaisesRegex(ValueError, "empty COMMIT"):
+                    decisions()
+            for case in cases:
+                with patch.dict(passed, {case: "IGNORED"}), self.assertRaisesRegex(ValueError, "empty COMMIT"):
+                    decisions()
+            for name in methods:
+                with patch.dict(data["verus"], functions=list(set(methods) - {name})), \
+                        self.assertRaisesRegex(ValueError, "empty COMMIT"):
+                    decisions()
+            with patch.object(ev, "commit_pair", return_value=False), self.assertRaisesRegex(ValueError, "empty COMMIT"):
+                decisions()

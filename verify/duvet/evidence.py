@@ -44,6 +44,7 @@ DRAIN = "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_p
 ADMITTED = "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode"
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
+CLEAN_REOPEN = "glidenfs volume::writeback::tests::commit_after_independent_sync_and_reattach"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
 REVOKED = "glidenfs volume::writeback::tests::revoked_commit_keeps_the_writeback_error_for_an_authorized_flush"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
@@ -151,7 +152,7 @@ COMPOUND_TESTS = (
     REOPEN,
     TAGGED_SEQUENCE,
 )
-REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
+REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
                   *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, *INSTANCE_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -726,7 +727,7 @@ def commit_links(report, data, files):
     # Source pairs are not verdicts. Only range_decisions attaches storage evidence.
     offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
                       *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES,
-                      1123092, 1123244, 1123314, 1124770, 1270984])
+                      1123092, 1123244, 1123314, 1124770, 1124853, 1270984])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
@@ -1052,6 +1053,25 @@ def resend_summary(root, run, data):
             "by restoring the last stable bytes. Cached replay and physical persistence remain open.")
 
 
+def recovery_model(run, data):
+    # The long Stateright run is an explicit invocation outside ordinary JUnit.
+    suite, test = RECOVERY.split(" ", 1)
+    harness = data["harnesses"][suite]
+    steps = [step for step in data["commands"] if step["log"] == "two_restarts"]
+    require(len(steps) == 1 and steps[0]["exit"] == 0 and steps[0]["argv"]
+            and Path(steps[0]["argv"][0]).parts[-4:] == ("target", "debug", "deps", harness)
+            and steps[0]["argv"][1:] == [test, "--exact", "--ignored", "--nocapture", "--test-threads=1"]
+            and data["tests"].get(RECOVERY) == "PASS"
+            and {"two_restarts", "two_restarts.stderr", harness} <= data["files"].keys(),
+            "missing recovery model invocation")
+    prefix = f"running 1 test\ntest {test} ... ok\n\n"
+    result = (r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+              r"\d+ filtered out; finished in \d+\.\d+s")
+    require(re.fullmatch(re.escape(prefix) + result, (run / "two_restarts").read_text().strip())
+            and re.fullmatch(r"[1-9]\d* unique states, 2048 terminal histories, 576 original",
+                             (run / "two_restarts.stderr").read_text().strip()), "incomplete recovery model")
+
+
 def restart_summary(root, run, data):
     result = recheck(root, run, "restart")
     files = data["files"]
@@ -1215,9 +1235,35 @@ def commit_pair(report, data, offset):
         source = f"glidenfs/src/{module}"
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
+    expected = [f"verify/src/wire/{test}"]
+    if offset == 1124853:
+        expected = ["glidenfs/src/volume/writeback/tests"]
+    if offset == 1125762:
+        expected.insert(0, "glidenfs/src/volume/writeback/tests")
+    paths = ", ".join(rf"TEST crates/{path}\.rs:[1-9]\d*" for path in expected)
     return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
-        rf"{level}\tCITATION crates/{source}\.rs:[1-9]\d*, "
-        rf"TEST crates/verify/src/wire/{test}\.rs:[1-9]\d*", rows[0]) is not None)
+        rf"{level}\tCITATION crates/{source}\.rs:[1-9]\d*, {paths}", rows[0]) is not None)
+
+
+def empty_decisions(report, run, data, passed, reclaim):
+    """After the wire, three-start and optional persistent profiles were checked."""
+    require(all(commit_pair(report, data, n) for n in (1124853, 1125762))
+            and {"commit::observe", "commit::select", SUCCESS_PROOF} <= set(data["verus"]["functions"])
+            and all(passed.get(case) == "PASS" for case in
+                    (CLEAN_SYNC, CLEAN_REOPEN, BATCHES, SELECTION, SNAPSHOT))
+            and data["tests"].get(LIVE + "operations") == data["tests"].get(RECOVERY) == "PASS",
+            "incomplete empty COMMIT evidence")
+    refs = (f" [Verus]({run}/proof.json) checks selection given the snapshot. "
+            f"[Callers]({run}/tests.xml) exercise empty sync success and failure.")
+    decisions = {"clean": f"[Both peers]({run}/commit.json) succeeded on the untouched item. "
+                 "GlideNFS also succeeded after sync through an independent descriptor, with and "
+                 "without an outstanding write witness." + refs}
+    if (reclaim and reclaim.keys() == {"linux", "candidate"}
+            and all(row["lost_bytes"] == 4096 for row in reclaim.values())):
+        decisions["clean_loss"] = (f"[Both recovered files]({run}/reclaim.json) held the stable baseline. "
+                                   "The first COMMIT succeeded before any resend. "
+                                   f"[Three starts]({run}/restart.json) also cover simulated loss." + refs)
+    return decisions
 
 
 def range_decisions(report, run, data, passed, trials):
@@ -1549,6 +1595,7 @@ def build_summary(root, out, report):
     require({"proof.json", "commit.json", "restart.json"} <= data["files"].keys()
             and proofs((directory / "proof.json").read_text()) == data["verus"],
             "missing reports or changed proof summary")
+    recovery_model(directory, data)
     restart_summary(root, directory, data)
     for profile in ("args", "limits", "uncached", "stale"):
         boundary_result(profile, root, directory, data)
@@ -1581,6 +1628,7 @@ def build_summary(root, out, report):
                 "handle": handle_decision(report, run, data, passed),
                 "stateid": stateid_decision(report, run, data, passed),
                 "continuous": continuity_decision(report, run, data, passed)}
+    verified.update(empty_decisions(report, run, data, passed, reclaim))
     verified.update(range_decisions(report, run, data, passed, trials))
     verified.update(admission_decisions(report, run, data, passed))
     verified.update(compound_decisions(report, run, data, passed))

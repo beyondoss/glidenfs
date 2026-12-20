@@ -6,15 +6,16 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
 The [COMMIT audit](results.md#single-observer-after-sixteen-writers) has 1,220 extracted
-rows, 1,189 without both links and 31 with both links. These
+rows, 1,188 without both links and 32 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [ff78125 recording](results.md#partial-commit-recording-at-ff78125)
 verified 24 of 39 behaviors before adding [paired reclaim](results.md#first-commit-after-persistent-reclaim).
 Repeat the [full storage profile](duvet/README.md#recording-a-build)
 and offline readback. Keep the evidence for actual loss separate from a
-trial where all uncommitted bytes survived. Check the empty flush after
-loss against the production clean path and batch contracts. Account for
+trial where all uncommitted bytes survived. Recheck the [empty flush](methodology.md#empty-commit-after-recovery)
+against the production clean path and batch contracts, then check
+two dirty files and only one COMMIT target. Account for
 verifier reuse across starts separately. The current generator samples
 eight random bytes on each attachment and cannot rule out a repeat.
 
@@ -46,7 +47,7 @@ and open comparisons. Keep the pilot open until each applicable behavior
 has passing evidence, all required proofs pass and every discrepancy is
 resolved.
 
-[COMMIT](#commit-obligations) has eight paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
+[COMMIT](#commit-obligations) has nine paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
 [fourteen storage trials](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
@@ -731,7 +732,7 @@ whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wi
 and [wire observations](results.md#commit-wire-profile-at-f61f130) with the separate
 [storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
 
-Of the six unpaired blocks here, three describe at least one server
+Of the five unpaired blocks here, two describe at least one server
 behavior. The last three apply to client memory management and recovery.
 For example, one recovered interior range can supply the byte observations
 for 1123785, 1125539, 1125762 and 1126457. It leaves the zero-count case,
@@ -746,7 +747,7 @@ metadata checks and client decisions separate.
 | 1123785 | 21544–48 | Server, paired for range behavior. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
 | 1124102 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
 | 1124770 | 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |
-| 1124853 | 21565–74 | Server. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Observe [delayed storage errors](methodology.md#delayed-writeback-evidence) separately from successful flushes. |
+| 1124853 | 21565–74 | Server, paired for clean sync. Synchronize dirty data and metadata. Expect success even after background sync in the absence of errors. Observe [delayed storage errors](methodology.md#delayed-writeback-evidence) separately from successful flushes. |
 | 1125539 | 21576–79 | Server, paired for range behavior. Support range flush as above. Client buffer reclamation explains its use. |
 | 1125762 | 21581–90 | Server, paired for range behavior. Whole-file flush for (0, 0), otherwise cover the requested extent. Both require associated metadata before success. Nothing dirty is valid, including after loss. |
 | 1126457 | 21592–21605 | Mixed, paired for the server's range behavior. Range, metadata, status and verifier repeat the server rules above. Reuse and close policies belong to the client that manages the buffers. |

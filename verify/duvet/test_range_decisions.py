@@ -15,6 +15,8 @@ class RangeDecisions(unittest.TestCase):
             links = report.with_name("links.tsv")
             rows = [f"rfc8881.txt\t{n}\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:1, "
                     "TEST crates/verify/src/wire/recovery.rs:2\n" for n in offsets]
+            rows[2] = rows[2].replace("TEST crates/verify", "TEST crates/glidenfs/src/volume/writeback/tests.rs:3, "
+                                      "TEST crates/verify")
             links.write_text("".join(rows))
             functions = ["commit::after_args", "commit::observe", "commit::select"]
             tests = (ev.ARGUMENT_TEST, ev.SNAPSHOT, ev.SELECTION, ev.BATCHES, ev.WRAP, ev.DRAIN, ev.DISJOINT)

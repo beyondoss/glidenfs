@@ -630,6 +630,25 @@ under §2.10.6.1.3.1 requires an existing cached tuple. Neither loss case
 creates one. These observations leave argument changes on cached retries
 an independent question.
 
+### Empty COMMIT after recovery
+
+Run `cargo test --locked -p glidenfs --lib commit_after_independent_sync_and_reattach`.
+The test uses a separate file descriptor to synchronize an acknowledged
+UNSTABLE write. The first COMMIT still sees a pending witness. The next
+COMMIT has none. A newly attached volume also starts with no witness.
+The companion `clean_commit_checks_the_sync_result` requires IO on an
+actual sync error, even in the empty case.
+
+The [paired reboot](linux/persistent.md#commit-after-reclaim) covers the
+case that reattachment alone misses. Require both peers to have lost
+all 4096 uncommitted bytes. Confirm success with a changed verifier,
+unchanged handle, baseline READ and recovered disk before resend.
+Any surviving new bytes leave the full-loss verdict open. Require both
+the simulated three-start and persistent cases on the same build.
+Verus checks selection for supplied snapshots. The two-restart Stateright
+model checks client eligibility, including 2048 terminal histories.
+Neither establishes a universal storage guarantee or verifier uniqueness.
+
 ### One COMMIT after sixteen writers
 
 Racing sixteen COMMIT calls lets several syncs finish before the storage

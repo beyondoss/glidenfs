@@ -189,7 +189,7 @@ class Evidence(unittest.TestCase):
     def test_commit_requires_both_profiles_and_builds(self):
         offsets = (135621, 135724, 148048, 148144, 148720, 148815, 149196, 149379, 149538,
                    1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1123785, 1124770,
-                   1125539, 1125762, 1126457,
+                   1124853, 1125539, 1125762, 1126457,
                    1270984, 1332961, 1333403, 1334208, 1335400, 1335957)
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
@@ -383,6 +383,27 @@ class Evidence(unittest.TestCase):
         (self.run / "proof.json").unlink()
         with self.assertRaisesRegex(ValueError, "proof.json"):
             ev.current(self.root, self.out)
+
+    def test_recovery_model_requires_the_executed_harness(self):
+        test = ev.RECOVERY.split(" ", 1)[1]
+        args = ["/scratch/target/debug/deps/glidenfs-123", test, "--exact", "--ignored",
+                "--nocapture", "--test-threads=1"]
+        step = {"log": "two_restarts", "exit": 0, "argv": args}
+        data = {"tests": {ev.RECOVERY: "PASS"}, "commands": [step], "harnesses": {"glidenfs": "glidenfs-123"},
+                "files": {"two_restarts": "ok", "two_restarts.stderr": "ok", "glidenfs-123": "ok"}}
+        out, err = self.run / "two_restarts", self.run / "two_restarts.stderr"
+        out.write_text(boundary_output(test))
+        err.write_text("4517 unique states, 2048 terminal histories, 576 original\n")
+        ev.recovery_model(self.run, data)
+        for key, value in (("exit", 1), ("argv", args[:-1]), ("argv", ["/wrong"] + args[1:])):
+            with patch.dict(step, {key: value}), self.assertRaisesRegex(ValueError, "recovery model"):
+                ev.recovery_model(self.run, data)
+        for path, old, new in ((out, "1 passed", "0 passed"), (err, "2048", "2047"), (err, "576", "0")):
+            saved = path.read_text()
+            path.write_text(saved.replace(old, new))
+            with self.assertRaisesRegex(ValueError, "recovery model"):
+                ev.recovery_model(self.run, data)
+            path.write_text(saved)
 
     def test_require_fresh_decode(self):
         for kind, report in [("resend", "resend.json"), ("reclaim", "reclaim.json"),

@@ -24,11 +24,11 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1189)
+        self.assertEqual(audit.report(self.run_dir), 1188)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Check applicability"), 1189)
-        self.assertEqual(report.count("Check behavioral evidence"), 31)
+        self.assertEqual(report.count("Check applicability"), 1188)
+        self.assertEqual(report.count("Check behavioral evidence"), 32)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
         for start in (1080503, 1080660, 1082079):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))

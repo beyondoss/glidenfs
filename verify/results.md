@@ -6,6 +6,18 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Empty COMMIT controls
+
+**Focused checks only.** The [independent sync and reattachment test](methodology.md#empty-commit-after-recovery)
+passed. All 175 active library tests and 169 Python checks passed.
+Five library tests were ignored. Formatting and workspace Clippy passed.
+Removing the three new annotations reproduced the previous link digest.
+The inventory is unchanged with 32 of 1220 exact pairs. The recorder
+now rechecks the separate Stateright invocation against its executable,
+exit status, result and history counts. Changing these in isolation
+prevented acceptance. Fresh build evidence is required for both clean
+COMMIT and the empty flush after actual loss.
+
 ## First COMMIT after persistent reclaim
 
 **Focused check only.** Use the [paired reboot commands](linux/persistent.md#commit-after-reclaim)
