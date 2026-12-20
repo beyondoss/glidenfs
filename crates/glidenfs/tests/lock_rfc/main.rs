@@ -42,7 +42,10 @@ enum Out {
     Granted(StateId),
     /// LOCKT found no conflict.
     Free,
-    Denied { lo: u64, len: u64 },
+    Denied {
+        lo: u64,
+        len: u64,
+    },
     Status(u32),
 }
 
@@ -92,10 +95,21 @@ fn parse_lock(status: u32, body: &[u8]) -> Res<Out> {
     }
 }
 
-fn lock_new(c: &mut Client, fh: &[u8], open: StateId, span: (u32, u64, u64), owner: &[u8]) -> Res<Out> {
+fn lock_new(
+    c: &mut Client,
+    fh: &[u8],
+    open: StateId,
+    span: (u32, u64, u64),
+    owner: &[u8],
+) -> Res<Out> {
     let mut a = Enc::default();
     a.words(&[span.0, 0]).quad(span.1).quad(span.2);
-    a.word(1).word(0).stateid(open).word(0).quad(c.clientid).opaque(owner);
+    a.word(1)
+        .word(0)
+        .stateid(open)
+        .word(0)
+        .quad(c.clientid)
+        .opaque(owner);
     let (status, body) = exec(c, fh, nfs::LOCK, &a)?;
     parse_lock(status, &body)
 }
@@ -117,14 +131,21 @@ fn granted(out: Res<Out>) -> Res<StateId> {
 
 fn locku(c: &mut Client, fh: &[u8], id: StateId, span: (u64, u64)) -> Res<Out> {
     let mut a = Enc::default();
-    a.words(&[WRITE_LT, 0]).stateid(id).quad(span.0).quad(span.1);
+    a.words(&[WRITE_LT, 0])
+        .stateid(id)
+        .quad(span.0)
+        .quad(span.1);
     let (status, body) = exec(c, fh, nfs::LOCKU, &a)?;
     parse_lock(status, &body)
 }
 
 fn lockt(c: &mut Client, fh: &[u8], span: (u32, u64, u64)) -> Res<Out> {
     let mut a = Enc::default();
-    a.word(span.0).quad(span.1).quad(span.2).quad(c.clientid).opaque(b"probe");
+    a.word(span.0)
+        .quad(span.1)
+        .quad(span.2)
+        .quad(c.clientid)
+        .opaque(b"probe");
     let (status, body) = exec(c, fh, nfs::LOCKT, &a)?;
     if status == nfs::OK {
         return Ok(Out::Free);
@@ -172,7 +193,12 @@ impl Lab {
         let b = Client::new(2)?;
         let open = a.open(3, 0, b"a-open", How::Create(b"f"))?;
         Ok((
-            Self { a, b, fh: open.fh, a_open: open.id },
+            Self {
+                a,
+                b,
+                fh: open.fh,
+                a_open: open.id,
+            },
             guard,
         ))
     }
@@ -204,7 +230,13 @@ fn lk_21_a_blocking_lock_type_is_denied_while_in_conflict_and_granted_once_free(
     verdict(|| {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
-        let held = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 10), b"a"))?;
+        let held = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 10),
+            b"a",
+        ))?;
         let bopen = lab.b_open(b"w")?;
         for kind in [READW_LT, WRITEW_LT] {
             let got = lock_new(&mut lab.b, &fh, bopen, (kind, 5, 2), b"b")?;
@@ -230,7 +262,13 @@ fn lk_25_an_overlapping_relock_by_the_same_owner_is_ok_or_lock_range_never_denie
     verdict(|| {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
-        let first = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 10), b"a"))?;
+        let first = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 10),
+            b"a",
+        ))?;
         match lock_old(&mut lab.a, &fh, first, (WRITE_LT, 5, 10))? {
             Out::Granted(second) => {
                 assert_eq!(second.other, first.other);
@@ -244,7 +282,10 @@ fn lk_25_an_overlapping_relock_by_the_same_owner_is_ok_or_lock_range_never_denie
                     assert!(!free_byte(&mut lab.b, &fh, byte)?, "held byte {byte} lost");
                 }
                 for byte in [10, 12, 14] {
-                    assert!(free_byte(&mut lab.b, &fh, byte)?, "refused byte {byte} locked");
+                    assert!(
+                        free_byte(&mut lab.b, &fh, byte)?,
+                        "refused byte {byte} locked"
+                    );
                 }
             }
             other => return fail(format!("relock answered {other:?}")),
@@ -263,7 +304,13 @@ fn lk_31_seqid_moves_by_one_on_change_and_by_zero_or_one_without() {
     verdict(|| {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
-        let s1 = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 10), b"a"))?;
+        let s1 = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 10),
+            b"a",
+        ))?;
         let s2 = granted(lock_old(&mut lab.a, &fh, s1, (WRITE_LT, 20, 5)))?;
         assert_eq!((s2.other, s2.seq), (s1.other, s1.seq + 1));
         let s3 = match lock_old(&mut lab.a, &fh, s2, (WRITE_LT, 20, 5))? {
@@ -291,16 +338,36 @@ fn lk_34_a_lock_through_another_open_owner_leaves_the_first_stateids_seqid_alone
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
         let second_open = lab.a_open_as(b"second-open")?;
-        let left = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 10), b"same-owner"))?;
-        let right = granted(lock_new(&mut lab.a, &fh, second_open, (WRITE_LT, 2, 4), b"same-owner"))?;
+        let left = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 10),
+            b"same-owner",
+        ))?;
+        let right = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            second_open,
+            (WRITE_LT, 2, 4),
+            b"same-owner",
+        ))?;
         if left.other == right.other {
             assert!(right.seq > left.seq);
             return Ok(());
         }
-        assert_eq!(test_stateid(&mut lab.a, &fh, left)?, nfs::OK, "left's seqid moved");
+        assert_eq!(
+            test_stateid(&mut lab.a, &fh, left)?,
+            nfs::OK,
+            "left's seqid moved"
+        );
         let again = granted(lock_old(&mut lab.a, &fh, left, (WRITE_LT, 30, 1)))?;
         assert_eq!(again.seq, left.seq + 1);
-        assert_eq!(test_stateid(&mut lab.a, &fh, right)?, nfs::OK, "right's seqid moved");
+        assert_eq!(
+            test_stateid(&mut lab.a, &fh, right)?,
+            nfs::OK,
+            "right's seqid moved"
+        );
         Ok(())
     });
 }
@@ -318,8 +385,20 @@ fn lk_44_closing_one_open_owner_never_unlocks_what_another_stateid_still_holds()
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
         let second_open = lab.a_open_as(b"second-open")?;
-        let left = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 10), b"same-owner"))?;
-        let right = granted(lock_new(&mut lab.a, &fh, second_open, (WRITE_LT, 2, 2), b"same-owner"))?;
+        let left = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 10),
+            b"same-owner",
+        ))?;
+        let right = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            second_open,
+            (WRITE_LT, 2, 2),
+            b"same-owner",
+        ))?;
         let closed = close(&mut lab.a, &fh, second_open)?;
         assert!([nfs::OK, LOCKS_HELD].contains(&closed), "CLOSE: {closed}");
         for byte in [0, 1, 4, 5, 9] {
@@ -328,7 +407,10 @@ fn lk_44_closing_one_open_owner_never_unlocks_what_another_stateid_still_holds()
         assert!(free_byte(&mut lab.b, &fh, 10)?);
         if closed == LOCKS_HELD {
             for byte in [2, 3] {
-                assert!(!free_byte(&mut lab.b, &fh, byte)?, "refused CLOSE freed {byte}");
+                assert!(
+                    !free_byte(&mut lab.b, &fh, byte)?,
+                    "refused CLOSE freed {byte}"
+                );
             }
             assert_eq!(test_stateid(&mut lab.a, &fh, right)?, nfs::OK);
         }
@@ -350,7 +432,13 @@ fn lk_50_a_full_owner_table_refuses_with_a_listed_error_and_loses_nothing() {
         let mut first = None;
         let mut refused = None;
         for i in 0_u32..20_000 {
-            match lock_new(&mut lab.a, &fh, lab.a_open, (READ_LT, u64::from(i), 1), &i.to_be_bytes())? {
+            match lock_new(
+                &mut lab.a,
+                &fh,
+                lab.a_open,
+                (READ_LT, u64::from(i), 1),
+                &i.to_be_bytes(),
+            )? {
                 Out::Granted(id) => {
                     first.get_or_insert(id);
                 }
@@ -365,12 +453,25 @@ fn lk_50_a_full_owner_table_refuses_with_a_listed_error_and_loses_nothing() {
         assert!([DELAY, SERVERFAULT].contains(&got), "refused with {got}");
         // The locks are READ_LT, so a WRITE_LT probe sees them.
         let write_probe = |c: &mut Client, byte| lockt(c, &fh, (WRITE_LT, byte, 1));
-        assert_eq!(write_probe(&mut lab.b, at)?, Out::Free, "the refused byte is locked");
-        assert!(matches!(write_probe(&mut lab.b, 0)?, Out::Denied { .. }), "an earlier lock was lost");
+        assert_eq!(
+            write_probe(&mut lab.b, at)?,
+            Out::Free,
+            "the refused byte is locked"
+        );
+        assert!(
+            matches!(write_probe(&mut lab.b, 0)?, Out::Denied { .. }),
+            "an earlier lock was lost"
+        );
         let held = first.ok_or("no grant")?;
         let held = granted(locku(&mut lab.a, &fh, held, (0, 1)))?;
         assert_eq!(free_stateid(&mut lab.a, &fh, held)?, nfs::OK);
-        granted(lock_new(&mut lab.a, &fh, lab.a_open, (READ_LT, at, 1), b"after"))?;
+        granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (READ_LT, at, 1),
+            b"after",
+        ))?;
         // Release everything this test took from the shared export.
         assert_eq!(close(&mut lab.a, &fh, lab.a_open)?, nfs::OK);
         Ok(())
@@ -389,7 +490,13 @@ fn lk_61_owner_names_are_scoped_by_client_and_by_kind() {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
         let same_open = lab.a_open_as(b"same")?;
-        let held = granted(lock_new(&mut lab.a, &fh, same_open, (WRITE_LT, 0, 10), b"same"))?;
+        let held = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            same_open,
+            (WRITE_LT, 0, 10),
+            b"same",
+        ))?;
         let b_open = lab.b_open(b"same")?;
         assert_ne!(same_open.other, b_open.other);
         let theirs = lock_new(&mut lab.b, &fh, b_open, (WRITE_LT, 5, 2), b"same")?;
@@ -412,14 +519,32 @@ fn lk_62_a_freed_lock_stateid_other_is_never_handed_out_again() {
     verdict(|| {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
-        let first = granted(lock_new(&mut lab.a, &fh, lab.a_open, (READ_LT, 0, 1), b"first"))?;
+        let first = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (READ_LT, 0, 1),
+            b"first",
+        ))?;
         let first = granted(locku(&mut lab.a, &fh, first, (0, 1)))?;
         assert_eq!(free_stateid(&mut lab.a, &fh, first)?, nfs::OK);
         let second = lab.a.open(3, 0, b"g-open", How::Create(b"g"))?;
         for i in 0_u32..100 {
             let name = i.to_be_bytes();
-            let mine = granted(lock_new(&mut lab.a, &fh, lab.a_open, (READ_LT, 5, 1), &name))?;
-            let theirs = granted(lock_new(&mut lab.a, &second.fh, second.id, (READ_LT, 5, 1), &name))?;
+            let mine = granted(lock_new(
+                &mut lab.a,
+                &fh,
+                lab.a_open,
+                (READ_LT, 5, 1),
+                &name,
+            ))?;
+            let theirs = granted(lock_new(
+                &mut lab.a,
+                &second.fh,
+                second.id,
+                (READ_LT, 5, 1),
+                &name,
+            ))?;
             assert_ne!(mine.other, first.other);
             assert_ne!(theirs.other, first.other);
         }
@@ -441,7 +566,13 @@ fn lk_63_a_retired_handle_is_stale_and_a_still_open_one_is_not() {
     verdict(|| {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
-        let held = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 10), b"a"))?;
+        let held = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 10),
+            b"a",
+        ))?;
         let b_open = lab.b_open(b"b")?;
         let mut remove = Enc::default();
         remove.opaque(b"f");
@@ -450,7 +581,10 @@ fn lk_63_a_retired_handle_is_stale_and_a_still_open_one_is_not() {
         // Unlinked but open: the object still exists.
         assert!(!free_byte(&mut lab.b, &fh, 0)?, "lock lost with the name");
         assert_eq!(close(&mut lab.a, &fh, lab.a_open)?, nfs::OK);
-        assert_eq!(lock_old(&mut lab.a, &fh, held, (WRITE_LT, 20, 1))?, Out::Status(nfs::BAD_STATEID));
+        assert_eq!(
+            lock_old(&mut lab.a, &fh, held, (WRITE_LT, 20, 1))?,
+            Out::Status(nfs::BAD_STATEID)
+        );
         assert_eq!(close(&mut lab.b, &fh, b_open)?, nfs::OK);
         for _ in 0..2 {
             assert_eq!(lockt(&mut lab.b, &fh, (READ_LT, 0, 1))?, Out::Status(STALE));
@@ -472,7 +606,13 @@ fn lk_64_a_range_budget_refusal_is_listed_and_applies_nothing() {
     verdict(|| {
         let (mut lab, _guard) = Lab::new()?;
         let fh = lab.fh.clone();
-        let mut state = granted(lock_new(&mut lab.a, &fh, lab.a_open, (WRITE_LT, 0, 1), b"a"))?;
+        let mut state = granted(lock_new(
+            &mut lab.a,
+            &fh,
+            lab.a_open,
+            (WRITE_LT, 0, 1),
+            b"a",
+        ))?;
         let mut refused = None;
         for i in 1_u64..70_000 {
             match lock_old(&mut lab.a, &fh, state, (WRITE_LT, 2 * i, 1))? {
@@ -487,8 +627,14 @@ fn lk_64_a_range_budget_refusal_is_listed_and_applies_nothing() {
         let (at, got) = refused.ok_or("the range table never filled")?;
         assert!([DELAY, SERVERFAULT, LOCK_RANGE].contains(&got), "{got}");
         assert!(!free_byte(&mut lab.b, &fh, 0)?, "first range lost");
-        assert!(!free_byte(&mut lab.b, &fh, 2 * (at - 1))?, "last range lost");
-        assert!(free_byte(&mut lab.b, &fh, 2 * at)?, "refused range is locked");
+        assert!(
+            !free_byte(&mut lab.b, &fh, 2 * (at - 1))?,
+            "last range lost"
+        );
+        assert!(
+            free_byte(&mut lab.b, &fh, 2 * at)?,
+            "refused range is locked"
+        );
         let state = granted(locku(&mut lab.a, &fh, state, (0, 1)))?;
         granted(lock_old(&mut lab.a, &fh, state, (WRITE_LT, 2 * at, 1)))?;
         assert_eq!(close(&mut lab.a, &fh, lab.a_open)?, nfs::OK);
