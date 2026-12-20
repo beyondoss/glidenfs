@@ -45,7 +45,7 @@ fn putfh_rejects_impossible_handle_lengths() -> Result<()> {
         assert_eq!(got, BADHANDLE.0, "length {len}");
     }
     assert_eq!(
-        f.at(&mut p, Place::Handle(&vec![7; 129]), &noop)?.status,
+        f.at(&mut p, Place::Handle(&[7; 129]), &noop)?.status,
         BADXDR.0,
         "length 129"
     );

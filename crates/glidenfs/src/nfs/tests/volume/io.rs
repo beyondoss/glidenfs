@@ -95,14 +95,13 @@ fn w_16_r_06_read_and_write_name_the_type_error_of_the_current_filehandle() -> R
     Ok(())
 }
 
+// RFC 8881 18.32.3: "If so, the actual number of bytes written starting at
+// location, offset, is returned." This server writes at most its advertised
+// maximum transfer, 65,536 bytes: a larger WRITE is short at exactly that
+// count, the file then holds exactly the first count bytes at the offset, and
+// the RFC names no BADXDR for the larger count.
 //= rfc8881.txt#section-18.32.3
 //# The server MAY write fewer bytes than requested by the client.
-//
-// RFC 8881 18.32.3: "If so, the actual number of bytes written starting at location,
-// offset, is returned." This server writes at most its advertised maximum
-// transfer, 65,536 bytes: a larger WRITE is short at exactly that count, the
-// file then holds exactly the first count bytes at the offset, and the RFC
-// names no BADXDR for the larger count.
 #[test]
 fn w_24_a_write_above_the_advertised_maximum_is_a_short_write() -> Result<()> {
     const WIRE_MAX: usize = 65_536;
