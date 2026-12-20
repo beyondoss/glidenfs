@@ -43,6 +43,87 @@ impl Cut {
     }
 }
 
+/// Where a second failure can land while the volume is returning to service
+/// after a cut. Ordered by the recovery sequence, so a later stage can only
+/// be reached by surviving the earlier ones.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Recovery {
+    /// The backing daemon replays its write-ahead log.
+    DaemonReplay,
+    /// The server has staged its next write-verifier epoch but not published it.
+    EpochReservation,
+    /// A fresh guest replays the ext4 journal.
+    JournalReplay,
+}
+
+#[cfg(test)]
+impl Recovery {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::DaemonReplay,
+        Self::EpochReservation,
+        Self::JournalReplay,
+    ];
+}
+
+/// Cascading failures (RFC 8881 stable storage: repeated power losses and
+/// software failures): one acknowledged-operation cut, then up to `depth`
+/// further cuts, each inside a recovery stage no earlier than the previous
+/// one. A repeat in the same stage is one more interruption of that stage.
+/// Test-only until the recorder runs the plan. The list is exhaustive and deterministic so a recording can name the plan
+/// and an evidence reader can reject a missing schedule.
+#[cfg(test)]
+pub(crate) fn cascades(cuts: &[Cut], depth: usize) -> Vec<(Cut, Vec<Recovery>)> {
+    fn extend(prefix: &mut Vec<Recovery>, depth: usize, out: &mut Vec<Vec<Recovery>>) {
+        out.push(prefix.clone());
+        if prefix.len() == depth {
+            return;
+        }
+        let floor = prefix.last().copied();
+        for stage in Recovery::ALL {
+            if floor.is_none_or(|last| stage >= last) {
+                prefix.push(stage);
+                extend(prefix, depth, out);
+                prefix.pop();
+            }
+        }
+    }
+    let mut tails = Vec::new();
+    extend(&mut Vec::new(), depth, &mut tails);
+    cuts.iter()
+        .flat_map(|cut| tails.iter().map(move |tail| (*cut, tail.clone())))
+        .collect()
+}
+
+#[cfg(test)]
+mod cascade_tests {
+    use super::*;
+
+    #[test]
+    fn every_nondecreasing_interruption_sequence_is_planned_once() {
+        let plan = cascades(&[Cut::FileSync, Cut::Commit], 2);
+        // Sequences over 3 stages: 1 empty + 3 of length 1 + 6 non-decreasing of length 2.
+        assert_eq!(plan.len(), 2 * (1 + 3 + 6));
+        let unique: std::collections::HashSet<_> =
+            plan.iter().cloned().map(|(c, t)| (c as u8, t)).collect();
+        assert_eq!(unique.len(), plan.len());
+        assert!(plan.contains(&(
+            Cut::Commit,
+            vec![Recovery::DaemonReplay, Recovery::JournalReplay]
+        )));
+        assert!(!plan.contains(&(
+            Cut::Commit,
+            vec![Recovery::JournalReplay, Recovery::DaemonReplay]
+        )));
+        assert!(plan.contains(&(Cut::FileSync, vec![])));
+    }
+
+    #[test]
+    fn depth_zero_is_the_single_cut_trials() {
+        assert_eq!(cascades(&[Cut::Rename], 0), vec![(Cut::Rename, vec![])]);
+    }
+}
+
 pub(crate) enum SyncStep<'a> {
     Linked,
     Hold,

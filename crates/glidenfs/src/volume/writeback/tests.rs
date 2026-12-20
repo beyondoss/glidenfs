@@ -536,6 +536,34 @@ impl Volume {
     }
 }
 
+// RFC 8881 18.3.3 and 18.32.3: a server event that may lose uncommitted
+// data must change the write verifier. A failed durability barrier is such an
+// event and the export has no in-place recovery, so it fails closed: no
+// WRITE or COMMIT on any inode of the fenced export returns a verifier, the
+// old one included. A client holding the old verifier therefore never sees
+// a success that hides the loss.
+#[test]
+fn fenced_export_returns_no_verifier_from_any_write_or_commit() -> Result<()> {
+    fixture(|volume, node, path| {
+        std::fs::write(path.with_file_name("clean"), b"clean")?;
+        let clean = volume.open_child(&volume.root, b"clean")?;
+        assert_eq!(write(volume, node, 0, b"first")?, 0);
+        lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
+        assert_eq!(commit(volume, node), Err(IO));
+        for target in [node, &clean] {
+            assert_eq!(commit_reply(volume, ClientId(3), target), Err(IO));
+            for stable in [0, 1, 2] {
+                assert_eq!(
+                    write_reply(volume, ClientId(3), target, 0, stable, b"x"),
+                    Err(IO),
+                    "stable {stable}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
     #[derive(Clone, Copy, Debug)]

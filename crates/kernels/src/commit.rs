@@ -59,6 +59,17 @@ pub proof fn epoch_encoding_is_injective(a: u64, b: u64, mask: u64)
     assert(a != b ==> (a ^ mask) != (b ^ mask)) by (bit_vector);
 }
 
+/// Across instances of one export every later reservation has a verifier
+/// unlike every earlier one, so no instance reuses a predecessor's value.
+pub proof fn later_instance_has_a_new_verifier(earlier: u64, later: u64, mask: u64)
+    requires
+        earlier < later,
+    ensures
+        (earlier ^ mask) != (later ^ mask),
+{
+    epoch_encoding_is_injective(earlier, later, mask);
+}
+
 /// What the caller saw before waiting for the serial sync lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {

@@ -9,6 +9,85 @@ The [COMMIT audit](results.md#commit-channel-boundaries) has 1,227 extracted
 rows, 1,187 without both links and 40 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
+**Closing the four storage and verifier rows.** Plan from lane `commit-close`.
+
+*Unique verifier (1270984).* An instance is one attachment of an export:
+`Volume::new`, reached only from server startup, so a process start,
+a restart and a re-attach each begin one. Recovery mode reserves exactly one
+epoch per instance. [`epoch::reserve`](../crates/glidenfs/src/volume/epoch.rs)
+publishes `epoch+1` (keyed record, both syncs) before the first request, and
+the verifier is `epoch ^ mask`. Verus proves checked advance, injectivity
+and `later_instance_has_a_new_verifier` (any later epoch encodes differently,
+no bound). Test `every_attachment_reserves_a_distinct_decodable_verifier`
+decodes 64 consecutive attachments. Default (ephemeral) mode draws 64 random
+bits per instance, so uniqueness there is probabilistic (n^2/2^65), not
+proved. Do not close the row for ephemeral exports. Recommendation to the
+lead: close it for recovery mode and record ephemeral mode as the stated
+limit. The recorder needs a `verified["unique"]` decision in
+[evidence.py](duvet/evidence.py) naming `later_instance_has_a_new_verifier`
+and the new test (both are now in `EPOCH_PROOFS` and `EPOCH_TESTS`) plus
+the three-start restart.json decode.
+
+*Loss without restart (1124102, 1268772).* Option (b). The only
+events that can lose uncommitted data without a restart are a failed
+durability barrier (fsync or syncfs error, including an error consumed once
+by another descriptor) and the writeback error that fsync reports a single
+time. [`finish_sync`](../crates/glidenfs/src/volume/writeback.rs) sets a
+permanent export-wide fence on the first error. Every WRITE, COMMIT and every
+state-changing operation checks `ready()` at dispatch, and WRITE and
+COMMIT check it again before appending a verifier, so no WRITE or COMMIT on
+any inode of the export returns a verifier after the event: the old one is
+never confirmed and no new one is issued. Cache eviction cannot lose data
+(the pending witness holds the descriptor), and detach/re-attach is a new
+instance. RFC 8881 §18.3.3 requires the verifier to vary at an event that
+may lose data so the client can detect the loss; its purpose is that the
+client never sees a success that hides it. A fenced export returns IO to every
+verifier-bearing reply, so the client keeps its dirty buffers, which is the
+detection the text asks for, and the obligation to vary a value is met
+vacuously because the old value is never returned again. This reading is
+the least literal one: a stricter reading wants a changed value, which would
+need an in-place recovery path the export does not have. Keep that absence
+separate. Regression `fenced_export_returns_no_verifier_from_any_write_or_commit`
+(three stability levels, dirty and clean inode, COMMIT) passes on current code
+and goes red if any such path appends the verifier. The row stays open
+until the lead accepts the reading; the recording evidence is the existing
+IO-after-loss trials.
+
+*Delayed error (1124853).* Linux nfsd FAILED in the other-descriptor trial
+because a second descriptor consumed the one-shot writeback error, then COMMIT
+returned success with the original verifier after the data was lost. §18.3.3
+("must vary the value ... at each server event ... that may lead to a loss of
+uncommitted data") and §18.32.3 ("will not destroy any data without changing
+the value of writeverf") make that a Linux deviation: the RFC decides, not
+the reference. Classify it "reference deviates; RFC decides". GlideNFS's
+check is unchanged (IO on every call). Tooling gap: evidence.py has no
+resolved-deviation state. [`writeback_checks`](duvet/evidence.py) accepts
+a Linux `FAILED` only with four `SameVerifier` outcomes, but
+[`WRITEBACK_FAILURE`](duvet/evidence.py) is rendered under "Reference
+discrepancies" as an open FAILED, and
+[`commit_pilot.observations`](duvet/commit_pilot.py) writes `FAILED` into the
+delayed row. It needs (1) a `deviations` table keyed by test name with the
+RFC byte and section, checked against the recorded outcome, (2) the pilot
+row to render "Reference deviates; RFC decides" only when that entry
+matches exactly, and (3) the recorder exit to treat a matched deviation as
+not-partial. Not changed here, so the gate is not weakened.
+
+*Cascading failures (26898).* One cut covers one loss point. Recording spec:
+for each acknowledged-operation cut in `FileSync`, `Commit`, `RangeCommit`,
+`Rename`, `Remove`, run every schedule from
+`cascades(cuts, 2)` ([recovery.rs](../crates/verify/src/wire/recovery.rs),
+currently 10 schedules per cut): a second and third kill inside GlideFS WAL
+replay, between epoch staging and publication, and during the fresh guest's
+ext4 journal replay, never moving to an earlier stage. After the last kill,
+recover once uninterrupted and require the existing checks (superblock, e2fsck
+-fn, directory and byte model, changed verifier, resend). Run on the
+persistent GlideFS path with the dedicated cache disk and pre-drained and
+default profiles, one volume per schedule, GlideNFS and Linux. Hardware
+failures outside the medium are covered by the cache-disk write loss trial.
+Missing today: the recorder does not execute the plan (the planner is test
+only), the kill-during-replay hooks in the storage fixture, and the
+epoch-staging kill (needs a fault point between temp write and rename).
+
 **Resume here.** The [773abf7 recording](results.md#partial-commit-recording-at-773abf7)
 verified 32 of 39 server behaviors and reproduced an identical worklist
 offline. The [cache writeback trial](results.md#cache-writeback-trial-at-7255253969526888)

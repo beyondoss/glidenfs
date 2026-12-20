@@ -193,6 +193,33 @@ mod tests {
             .write_all(bytes)
     }
 
+    // One instance is one attachment of an export (`Volume::new`), the only
+    // production path being server startup. Each recovery-mode attachment
+    // reserves exactly one epoch, published durably before the first request.
+    // The verifier is epoch ^ mask, so n attachments give n distinct,
+    // decodable verifiers.
+    #[test]
+    fn every_attachment_reserves_a_distinct_decodable_verifier() -> io::Result<()> {
+        fixture(|dir| {
+            create(&dir.join(FILE), NEW)?;
+            let first = u64::from_be_bytes(reserve(dir, &KEY, ROOT)?);
+            let mask = first ^ 1;
+            let mut seen = std::collections::HashSet::from([first]);
+            for epoch in 2..=64u64 {
+                let verifier = u64::from_be_bytes(reserve(dir, &KEY, ROOT)?);
+                assert_eq!(verifier ^ mask, epoch);
+                assert!(seen.insert(verifier));
+            }
+            // A different export identity has its own counter, never this one.
+            let other = dir.join("other");
+            DirBuilder::new().mode(0o700).create(&other)?;
+            create(&other.join(FILE), NEW)?;
+            let theirs = u64::from_be_bytes(reserve(&other, &KEY, b"other root")?);
+            assert_eq!(theirs ^ mask, 1);
+            Ok(())
+        })
+    }
+
     #[test]
     fn successive_reservations_survive_interrupted_staging() -> io::Result<()> {
         fixture(|dir| {

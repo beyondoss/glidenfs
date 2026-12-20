@@ -53,9 +53,11 @@ GRANT_TESTS = (
 )
 GRANT_CONTROLS = tuple(f"{side} {field}" for side in ("writer", "observer")
                        for field in ("session request", "session grant", "server role"))
-EPOCH_PROOFS = ("commit::next_epoch", "commit::encode_epoch", "commit::epoch_encoding_is_injective")
+EPOCH_PROOFS = ("commit::next_epoch", "commit::encode_epoch", "commit::epoch_encoding_is_injective",
+               "commit::later_instance_has_a_new_verifier")
 EPOCH_TESTS = (
     "glidenfs volume::epoch::tests::successive_reservations_survive_interrupted_staging",
+    "glidenfs volume::epoch::tests::every_attachment_reserves_a_distinct_decodable_verifier",
     "glidenfs volume::epoch::tests::missing_damaged_foreign_and_exhausted_epochs_stop_startup",
     "glidenfs volume::epoch::tests::reservation_requires_private_state",
     "glidenfs volume::writeback::tests::stateright::write_verifier_survives_interrupted_reservations",
@@ -105,6 +107,7 @@ STORAGE_TESTS = (
     "glidenfs volume::writeback::tests::unrelated_linux_errno_cannot_become_stale_by_number",
     "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
     "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
+    "glidenfs volume::writeback::tests::fenced_export_returns_no_verifier_from_any_write_or_commit",
 )
 HANDLE_TEST = "glidenfs volume::writeback::tests::successful_commit_preserves_current_and_saved_handles"
 INSTANCE_TESTS = (
