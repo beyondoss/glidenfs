@@ -148,7 +148,10 @@ fn revoking_one_export_cuts_off_its_open_connection_and_leaves_the_other() -> Re
     // RFC 5531 section 9: a REPLY record (msg_type 1) carries no call, so it
     // never meets the revocation check; the connection is still closed and
     // nothing is written back.
-    send(&mut replier.stream, &[9, 1, 0, 0, 0].map(u32::to_be_bytes).concat())?;
+    send(
+        &mut replier.stream,
+        &[9, 1, 0, 0, 0].map(u32::to_be_bytes).concat(),
+    )?;
     assert!(
         record(&mut replier.stream).is_err(),
         "a revoked connection answered a REPLY record"

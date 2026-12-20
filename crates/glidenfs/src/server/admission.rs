@@ -131,9 +131,7 @@ pub(super) const CONNECTIONS: Shape = Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidenfs_kernels::admission::{
-        CONNECTIONS_PER_SOURCE, PRE_AUTH_PER_SOURCE, PRE_AUTH_POOL, may_connect,
-    };
+    use glidenfs_kernels::admission::{PRE_AUTH_PER_SOURCE, PRE_AUTH_POOL};
 
     fn ip(n: usize) -> IpAddr {
         IpAddr::from([10, 0, 0, u8::try_from(n).unwrap_or(255)])
