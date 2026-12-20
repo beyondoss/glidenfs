@@ -288,7 +288,7 @@ impl LockedRoot {
 
 impl Volume {
     #[cfg(test)]
-    pub fn new(path: &Path) -> io::Result<Self> {
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
         Self::build(path, 1, false)
     }
     #[cfg(test)]
@@ -362,7 +362,7 @@ impl Volume {
             writeback: writeback::Writeback::default(),
         })
     }
-    pub fn compound(&self, client: ClientId) -> Files<'_> {
+    pub(crate) fn compound(&self, client: ClientId) -> Files<'_> {
         Files {
             volume: self,
             services: None,
@@ -567,7 +567,7 @@ fn change_info(out: &mut Output, before: u64, after: u64) {
     out.quad(after);
 }
 impl Files<'_> {
-    pub fn has_handle(&self) -> bool {
+    pub(crate) fn has_handle(&self) -> bool {
         self.current.is_some()
     }
     fn handle(&self) -> Result<&Handle> {
@@ -717,7 +717,7 @@ impl Files<'_> {
         out.opaque(fs::readlinkat(&node.file, "", Vec::new())?.as_bytes())?;
         Ok(())
     }
-    pub fn operation(
+    pub(crate) fn operation(
         &mut self,
         op: u32,
         x: &mut Input<'_>,

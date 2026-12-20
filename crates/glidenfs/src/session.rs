@@ -518,11 +518,16 @@ impl Sessions {
 
     /// Unit tests act as [`test_principal`] and have no volume state.
     #[cfg(test)]
-    pub fn exchange(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+    pub(crate) fn exchange(
+        &self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
         self.exchange_for(x, out, budget, &test_principal(), None)
     }
 
-    pub fn exchange_for(
+    pub(crate) fn exchange_for(
         &self,
         x: &mut Input<'_>,
         out: &mut Output,
@@ -572,7 +577,7 @@ impl Sessions {
     }
     /// Unit tests act as [`test_principal`].
     #[cfg(test)]
-    pub fn create(
+    pub(crate) fn create(
         &self,
         x: &mut Input<'_>,
         out: &mut Output,
@@ -583,7 +588,7 @@ impl Sessions {
         self.create_for(x, out, volume, budget, bindings, &test_principal())
     }
 
-    pub fn create_for(
+    pub(crate) fn create_for(
         &self,
         x: &mut Input<'_>,
         out: &mut Output,
@@ -665,14 +670,14 @@ impl Sessions {
         session.back.encode(out);
         Ok(())
     }
-    pub fn find(&self, id: SessionId) -> Result<Arc<Session>> {
+    pub(crate) fn find(&self, id: SessionId) -> Result<Arc<Session>> {
         lock(&self.table)?
             .sessions
             .get(&id)
             .cloned()
             .ok_or(BAD_SESSION)
     }
-    pub fn destroy_session(
+    pub(crate) fn destroy_session(
         &self,
         x: &mut Input<'_>,
         current: Option<&Session>,
@@ -698,7 +703,12 @@ impl Sessions {
         table.sessions.remove(&id);
         Ok(())
     }
-    pub fn destroy_client(&self, x: &mut Input<'_>, volume: &Volume, budget: Budget) -> Result<()> {
+    pub(crate) fn destroy_client(
+        &self,
+        x: &mut Input<'_>,
+        volume: &Volume,
+        budget: Budget,
+    ) -> Result<()> {
         let id = ClientId(x.quad()?);
         budget.check(x, 0)?;
         let mut t = lock(&self.table)?;
@@ -725,7 +735,7 @@ pub(crate) struct Sequence {
     next_error: usize,
 }
 impl Sequence {
-    pub fn read(x: &mut Input<'_>) -> Result<Self> {
+    pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
         Ok(Self {
             id: x.fixed()?,
             serial: x.word()?,
@@ -825,7 +835,7 @@ pub(crate) struct Reservation<'a> {
     pub too_big: Status,
 }
 impl Reservation<'_> {
-    pub fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
+    pub(crate) fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
         let request_len = self.request.len();
         debug_assert!(!self.seq.cache || tail.len() <= self.buffer.capacity() - request_len);
         let mut bytes = std::mem::take(&mut self.buffer);
@@ -875,7 +885,7 @@ pub(crate) enum Action<'a> {
     Uncached,
 }
 impl Session {
-    pub fn begin<'a>(
+    pub(crate) fn begin<'a>(
         &'a self,
         seq: &'a Sequence,
         request: &'a [u8],

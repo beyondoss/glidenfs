@@ -25,7 +25,7 @@ fn chmod_pinned(file: &File, mode: Mode) -> io::Result<()> {
 
 #[derive(Default)]
 pub(super) struct Attributes {
-    pub mode: Option<u32>,
+    pub(super) mode: Option<u32>,
     pub size: Option<u64>,
     pub bits: u128,
     owner: Option<u32>,
