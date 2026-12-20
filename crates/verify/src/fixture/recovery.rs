@@ -141,6 +141,62 @@ struct PartialCommit {
     committed: std::ops::Range<usize>,
 }
 
+fn range_profile(profile: &str) -> Option<&'static [Cut]> {
+    Some(match profile {
+        "range-commit" => &[
+            Cut::RangeCommit,
+            Cut::EofCommit,
+            Cut::BlockedCommit,
+            Cut::InteriorCommit,
+            Cut::PrefixCommit,
+            Cut::SuffixCommit,
+            Cut::SharedCommit,
+            Cut::SelectedCommit,
+            Cut::LinkedCommit,
+        ],
+        "extension-commit" => &[Cut::RangeCommit],
+        "eof-commit" => &[Cut::EofCommit],
+        "blocked-commit" => &[Cut::BlockedCommit],
+        "interior-commit" => &[Cut::InteriorCommit],
+        "prefix-commit" => &[Cut::PrefixCommit],
+        "suffix-commit" => &[Cut::SuffixCommit],
+        "shared-commit" => &[Cut::SharedCommit],
+        "selected-commit" => &[Cut::SelectedCommit],
+        "linked-commit" => &[Cut::LinkedCommit],
+        _ => return None,
+    })
+}
+
+#[test]
+fn focused_pairs_cover_the_complete_range_profile() -> Result<()> {
+    let names = [
+        "extension",
+        "eof",
+        "blocked",
+        "interior",
+        "prefix",
+        "suffix",
+        "shared",
+        "selected",
+        "linked",
+    ];
+    let all = range_profile("range-commit").ok_or("missing combined range profile")?;
+    assert_eq!(all.len(), names.len());
+    for (name, &cut) in names.into_iter().zip(all) {
+        assert!(range_cut(cut));
+        assert_eq!(
+            range_profile(&format!("{name}-commit")),
+            Some([cut].as_slice())
+        );
+    }
+    assert_eq!(
+        range_profile("suffix-commit"),
+        Some([Cut::SuffixCommit].as_slice())
+    );
+    assert_eq!(range_profile("unknown"), None);
+    Ok(())
+}
+
 fn range_cut(cut: Cut) -> bool {
     cut.extension() || partial_commit(cut).is_some() || cut.observer_writers().is_some()
 }
@@ -744,11 +800,11 @@ fn trial(
                 // helps diagnose the failure but cannot turn it into success.
                 let started = Instant::now();
                 let trace = snapshot_sync(&mut guest, Duration::from_secs(2));
+                let snapshot_ns = started.elapsed().as_nanos();
+                let cache = instruct(&mut storage, b"diagnose\n").and_then(|()| {
+                    storage.wait_with_timeout("DIAGNOSED", 0, Duration::from_secs(2))
+                });
                 if let Some(stats) = timing {
-                    let snapshot_ns = started.elapsed().as_nanos();
-                    let cache = instruct(&mut storage, b"diagnose\n").and_then(|()| {
-                        storage.wait_with_timeout("DIAGNOSED", 0, Duration::from_secs(2))
-                    });
                     let _ = writeln!(
                         log,
                         "retry_failed polls={} delays={} elapsed_ns={} snapshot_ns={snapshot_ns} trace={trace:?} cache={cache:?} error={error}",
@@ -759,8 +815,7 @@ fn trial(
                 } else {
                     let _ = writeln!(
                         log,
-                        "range_failed snapshot_ns={} trace={trace:?} error={error}",
-                        started.elapsed().as_nanos()
+                        "range_failed snapshot_ns={snapshot_ns} trace={trace:?} cache={cache:?} error={error}"
                     );
                 }
                 let _ = save_wire();
@@ -953,37 +1008,17 @@ pub(crate) fn recovery(
             Some("special") => ("nfs", &[Cut::Fifo, Cut::Socket][..]),
             Some("after-mount") => ("nfs", &[Cut::AfterMount][..]),
             Some("after-load") => ("nfs", &[Cut::AfterLoad][..]),
-            Some(
-                profile @ ("range-commit" | "shared-commit" | "selected-commit" | "blocked-commit"
-                | "linked-commit"),
-            ) => {
+            Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),
+            Some("first-commit") => ("nfs", &[Cut::FirstCommit][..]),
+            Some(profile) => {
+                let cuts = range_profile(profile).ok_or("unknown recovery mode")?;
                 for name in ["GLIDENFS_STORAGE_VM", "GLIDENFS_TRACE_COMMIT"] {
                     if std::env::var(name).as_deref() != Ok("1") {
                         return Err(format!("{profile} requires {name}=1").into());
                     }
                 }
-                let cuts = match profile {
-                    "shared-commit" => &[Cut::SharedCommit][..],
-                    "blocked-commit" => &[Cut::BlockedCommit][..],
-                    "linked-commit" => &[Cut::LinkedCommit][..],
-                    "selected-commit" => &[Cut::SelectedCommit][..],
-                    _ => &[
-                        Cut::RangeCommit,
-                        Cut::EofCommit,
-                        Cut::BlockedCommit,
-                        Cut::InteriorCommit,
-                        Cut::PrefixCommit,
-                        Cut::SuffixCommit,
-                        Cut::SharedCommit,
-                        Cut::SelectedCommit,
-                        Cut::LinkedCommit,
-                    ][..],
-                };
                 ("nfs", cuts)
             }
-            Some("group-commit") => ("nfs", &[Cut::GroupCommit][..]),
-            Some("first-commit") => ("nfs", &[Cut::FirstCommit][..]),
-            _ => return Err("unknown recovery mode".into()),
         };
         let bin = fs::canonicalize(bin)?;
         let glide = fs::canonicalize(glide)?;

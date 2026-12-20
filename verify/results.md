@@ -6,6 +6,31 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Focused suffix recovery
+
+Run `501c3daea9648705` used the [0fee22f server and GlideFS](#incomplete-commit-recording-at-0fee22f)
+with the same eight-second socket limit and a debug verifier. Its
+source SHA-256 was `9b41e09a904595f83acb7c04361e64f985909e808a4f934f896c9b26a4993e68`.
+The verifier SHA-256 was `63c47af0a99456bee6b2ad0cb466a9d3ede00f0859c97fc083885774aae2b176`.
+Build with `RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs-verify --features krb5i`
+and use the [suffix-commit pair](linux/persistent.md#commit-range-recovery).
+
+Both peers passed. The sync intervals were 8.015 ms on GlideNFS and
+45.953 ms on Linux. These single samples cannot explain the earlier
+timeout. Two passes of the independent reader over each capture and recovered image
+agreed. Both recovered bytes [1040421, 1048576) and the new mtime.
+The candidate reader accepted old, mixed and new prefix data. It
+rejected six changes covering both suffix endpoints, the untouched
+guard, corrupt prefix data, nonzero count and unchanged mtime.
+
+The previous verifier rejected `suffix-commit` as unknown. All nine
+pairs now have a focused mode. All 104 active verifier tests and 202
+Python tests passed. The verifier suite ignored 32 tests. Formatting
+and verifier Clippy passed. A shell control substituted the storage
+commands and checked normal and held failures and successful cuts.
+Only the failure branches requested diagnostics after the RPC. The
+full recording remains open.
+
 ## Incomplete COMMIT recording at 0fee22f
 
 **17 of 18 storage trials passed.** Run `evidence-2273bnv5`, storage

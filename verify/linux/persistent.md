@@ -534,7 +534,17 @@ target/pynfs-env/bin/python3 -I -B verify/duvet/commit_range.py "$dir" "$trial" 
 
 For an isolated run with built executables, use
 `GLIDENFS_STORAGE_VM=1 GLIDENFS_TRACE_COMMIT=1 "$v" recovery "$CANDIDATE" "$GLIDEFS" range-commit`.
-Each peer runs nine cases on fresh volumes. For the first three write exactly 4096 bytes
+Each peer runs nine cases on fresh volumes. To reproduce one pair,
+replace `range-commit` with `extension-commit`, `eof-commit`,
+`blocked-commit`, `interior-commit`, `prefix-commit`, `suffix-commit`,
+`shared-commit`, `selected-commit` or `linked-commit`. The paired
+diagnostics keep the same guests, checks and timeouts. The build
+worklist requires all 18 trials together. On an RPC error look for
+`range_failed` or `retry_failed` in the manifest. Compare the guest
+sync trace with `CACHE_IO` in the storage log. The samples follow
+the error and can include work completed after the timeout.
+
+For the first three write exactly 4096 bytes
 at 1048613 to a 1 MiB zero file. Require UNSTABLE4. In the first two cases issue COMMIT
 at that offset with count 4096 or zero, followed by GETFH in the same
 compound. Check the verifier and handle before requesting storage VM

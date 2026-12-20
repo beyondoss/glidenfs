@@ -9,29 +9,23 @@ The [COMMIT audit](results.md#commit-errors-by-peer-and-session-grants) has 1,22
 rows, 1,189 without both links and 36 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Reproduce the [suffix timeout](results.md#incomplete-commit-recording-at-0fee22f)
-at the original eight-second socket limit. The diagnostic trace
-showed 8.539583 seconds in ext4 sync. Keep the incomplete result.
-Repeat the [combined recording](duvet/README.md#recording-a-build)
-with range cuts enabled. Check the two error columns, all eight session
-grants and the [DEADSESSION disposition](methodology.md#dead-sessions)
-on offline readback. Keep other profiles open.
+**Resume here.** Run all eighteen storage trials and reclaim together
+using the [combined recording](duvet/README.md#recording-a-build)
+with range cuts enabled. Compare the worklist to an offline readback.
+Check both error columns, the eight grants and the
+[DEADSESSION disposition](methodology.md#dead-sessions).
+Keep in-place loss and ephemeral verifier reuse open.
 
 The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
-verified 26 of 39 behaviors, including clean COMMIT and an empty flush
-after observed loss. The [f87e37b recording](results.md#incomplete-commit-recording-at-f87e37b)
-stopped at Linux SelectedCommit. Both peers passed a separate rerun.
-The [54181aa recording](results.md#incomplete-commit-recording-at-54181aa)
-passed both selected-file cases but the GlideNFS blocked sync was
-still in progress at the three-second retry deadline. The final NFS
-guest trace showed one sync entry and no exit. Preserve the timeout.
-The [focused linked extension and held sync](results.md#linked-extension-and-held-sync)
-passed on both peers. Record all eighteen storage trials and reclaim
-together. Reopen the artifacts offline and check the original worklist
-against the new one. If the deadline recurs, compare the cache guest's
-`CACHE_IO` samples with the NFS guest's `COMMIT_IO` and sync events.
-The old trace cannot identify a cause. Keep in-place loss and ephemeral
-verifier reuse open.
+verified 26 of 39 behaviors. Subsequent combined runs stopped at
+[Linux SelectedCommit](results.md#incomplete-commit-recording-at-f87e37b),
+[GlideNFS BlockedCommit](results.md#incomplete-commit-recording-at-54181aa)
+and [GlideNFS SuffixCommit](results.md#incomplete-commit-recording-at-0fee22f).
+All three passed separate reruns, most recently the
+[focused suffix pair](results.md#focused-suffix-recovery).
+Keep the original failures. If a timeout recurs, compare the cache
+guest's `CACHE_IO` samples with the NFS guest's `COMMIT_IO` and sync
+events. The previous traces cannot identify a cause.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
