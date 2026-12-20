@@ -67,7 +67,7 @@ fn parse(wire: &[u8]) -> Result<Call> {
             body.end()?;
             Cred::Sys { uid, gid }
         }
-        flavor => panic!("unexpected callback flavor {flavor}"),
+        _ => return Err(INVAL),
     };
     assert_eq!(x.word()?, AUTH_NONE, "verifier flavor");
     assert_eq!(x.opaque(400)?, b"", "verifier body");
