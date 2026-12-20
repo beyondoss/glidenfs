@@ -2,8 +2,6 @@
 mod callback;
 mod lease;
 mod pending;
-#[cfg(test)]
-mod principals;
 mod space;
 use crate::status::{
     BAD_SESSION, BADSLOT, CLID_INUSE, CLIENTID_BUSY, CONN_NOT_BOUND_TO_SESSION, DELAY, FALSE_RETRY,
