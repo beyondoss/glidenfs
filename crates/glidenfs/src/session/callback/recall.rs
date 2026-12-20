@@ -215,12 +215,19 @@ impl Session {
     }
 }
 
+// An upper bound on a Kerberos MIC token (RFC 4121 §4.2.6.1: 16 bytes of
+// header and a checksum).
+const GSS_MIC: usize = 64;
+
 impl Callback {
     fn fits(&self, limit: u32) -> bool {
         // Empty tag, CB_SEQUENCE without referring calls and CB_RECALL_SLOT.
         let auth = match &self.security {
             Security::Unavailable => return false,
             Security::AuthNone => 0,
+            // Credential and verifier, and the MIC and lengths around the body.
+            Security::Gss(g) if g.peer.is_live() => 44 + g.handle.len().next_multiple_of(4) + 2 * GSS_MIC,
+            Security::Gss(_) => return false,
             Security::AuthSys {
                 machine, groups, ..
             } => 20 + machine.len().next_multiple_of(4) + groups.len() * 4,
@@ -234,7 +241,7 @@ impl Callback {
 pub(super) struct Outstanding {
     pub(super) xid: u32,
     pub(super) epoch: u64,
-    sys: bool,
+    reply: Reply,
 }
 
 #[derive(PartialEq, Debug)]
@@ -255,18 +262,20 @@ impl Routes {
             return Ok(None);
         }
         *xid = xid.checked_add(1).ok_or(DELAY)?;
-        self.config.encode_header(out, *xid, 1)?;
+        let reply = self.config.encode_header(out, *xid, 1)?;
+        let body = out.0.len();
         out.words(&[0, 1, 0, 2, 11]);
         out.0.extend_from_slice(&channel.id);
         // One slot. Reduction is idempotent, including for clients with
         // no callback payload cache. No delegation refers to earlier calls.
         out.words(&[self.recall.serial, 0, 0, 0, 0, 10, channel.window().target]);
+        Callback::seal(out, body, &reply)?;
         debug_assert!(out.0.len() - 4 <= channel.back.request as usize);
         self.recall.stage = Stage::Sent;
         Ok(Some(Outstanding {
             xid: *xid,
             epoch: self.epoch,
-            sys: self.config.sys(),
+            reply,
         }))
     }
 
@@ -289,8 +298,9 @@ impl Routes {
         if bytes.len() + 8 > channel.back.response as usize {
             return Err(BAD_XDR);
         }
-        let mut x = Input(bytes);
-        if !Callback::accepted(&mut x, call.sys)? {
+        let bytes = call.reply.open(bytes)?;
+        let mut x = Input(&bytes);
+        if !Callback::accepted(&mut x, call.reply.sys())? {
             self.recall.stage = Stage::Retry;
             return Ok(Outcome::Rejected);
         }

@@ -152,9 +152,6 @@ fn first(
                 return Err(BAD_XDR);
             }
             let session = sessions.find(id)?;
-            if sessions.protected() && matches!(direction, 2 | 7) {
-                return Err(Status(10004));
-            }
             let granted = call.bindings.bind(&session, direction)?;
             out.0.extend_from_slice(&id);
             out.words(&[granted, 0]);
@@ -206,8 +203,7 @@ fn execute(
         };
         let result = result.and_then(|()| match op {
             18 => files.open(x, out, session.reclaim_complete(), budget),
-            40 if export.sessions.protected() => Err(Status(10004)),
-            40 => session.backchannel_ctl(x, budget),
+            40 => session.backchannel_ctl(x, budget, &export.sessions),
             41 => Err(Status(10081)),
             42 => export.sessions.exchange(x, out, budget),
             43 => export

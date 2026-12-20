@@ -1,11 +1,46 @@
 //! Callback negotiation and path health (RFC 8881 §§18.33–36, 18.46, 19.1).
+#[cfg(all(test, feature = "krb5i"))]
+mod gss;
 mod recall;
 mod transport;
 use super::*;
+use glidenfs_kernels::callback_security::{Choice, Offered, choose};
 use recall::{Recall, Window};
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 pub(crate) use transport::Links;
+
+#[cfg(feature = "krb5i")]
+pub(super) use crate::rpc::krb5i::Peer;
+// Without the feature no RPCSEC_GSS context can exist.
+#[cfg(not(feature = "krb5i"))]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum Peer {}
+#[cfg(not(feature = "krb5i"))]
+impl Peer {
+    pub(super) fn is_live(&self) -> bool {
+        match *self {}
+    }
+    pub(super) fn seq(&self) -> Option<u32> {
+        match *self {}
+    }
+    pub(super) fn mic(&self, _: &[u8]) -> Option<Vec<u8>> {
+        match *self {}
+    }
+    pub(super) fn verify(&self, _: &[u8], _: &[u8]) -> bool {
+        match *self {}
+    }
+}
+
+/// RFC 8881 §18.36.3 `gss_cb_handles4` after resolution: the back handle
+/// the client maps to the context, and the context itself. The service is
+/// always integrity.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct Gss {
+    handle: Box<[u8]>,
+    peer: Peer,
+}
 
 #[derive(Default, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -13,6 +48,7 @@ pub(super) enum Security {
     #[default]
     Unavailable,
     AuthNone,
+    Gss(Gss),
     AuthSys {
         stamp: u32,
         machine: Box<[u8]>,
@@ -29,76 +65,138 @@ pub(super) struct Callback {
     pub(super) security: Security,
 }
 
+enum Alt {
+    None,
+    Sys {
+        stamp: u32,
+        machine: Box<[u8]>,
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+    },
+    Gss {
+        service: u32,
+        from_server: Box<[u8]>,
+        from_client: Box<[u8]>,
+    },
+}
+
 pub(super) struct Offer {
-    callback: Callback,
-    missing_context: bool,
+    program: u32,
+    alts: Vec<Alt>,
 }
 
 impl Offer {
     pub(super) fn read(x: &mut Input<'_>) -> Result<Self> {
         let program = x.word()?;
         let count = x.word()?;
-        // The fixture accepts up to 16 alternatives and retains only the
-        // first supported credential. Validate all remaining alternatives.
+        // The fixture accepts up to 16 alternatives. Validate all of them.
         if count > 16 {
             return Err(INVAL);
         }
-        let mut security = Security::Unavailable;
-        let mut missing_context = false;
+        let mut alts = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            match x.word()? {
-                0 => {
-                    if security == Security::Unavailable {
-                        security = Security::AuthNone;
-                    }
-                }
+            alts.push(match x.word()? {
+                0 => Alt::None,
                 1 => {
                     let stamp = x.word()?;
-                    let machine = x.opaque(255)?;
+                    let machine = x.opaque(255)?.into();
                     let uid = x.word()?;
                     let gid = x.word()?;
                     let n = x.word()?;
                     if n > 16 {
                         return Err(BAD_XDR);
                     }
-                    if security == Security::Unavailable {
-                        security = Security::AuthSys {
-                            stamp,
-                            machine: machine.into(),
-                            uid,
-                            gid,
-                            groups: (0..n).map(|_| x.word()).collect::<Result<_>>()?,
-                        };
-                    } else {
-                        x.take(n as usize * 4)?;
+                    Alt::Sys {
+                        stamp,
+                        machine,
+                        uid,
+                        gid,
+                        groups: (0..n).map(|_| x.word()).collect::<Result<_>>()?,
                     }
                 }
                 6 => {
-                    if !matches!(x.word()?, 1..=3) {
+                    let service = x.word()?;
+                    if !matches!(service, 1..=3) {
                         return Err(BAD_XDR);
                     }
-                    // Both opaque handles are borrowed within the RPC record.
-                    x.opaque(usize::MAX)?;
-                    x.opaque(usize::MAX)?;
-                    missing_context = true;
+                    let from_server = x.opaque(usize::MAX)?.into();
+                    // RFC 5531 §8.2: a credential body is at most 400 bytes.
+                    // A longer back handle could never be sent.
+                    let from_client = x.opaque(256).map_err(|_| INVAL)?.into();
+                    Alt::Gss {
+                        service,
+                        from_server,
+                        from_client,
+                    }
                 }
                 _ => return Err(BAD_XDR),
-            }
+            });
         }
-        Ok(Self {
-            callback: Callback { program, security },
-            missing_context,
-        })
+        Ok(Self { program, alts })
     }
 
-    // An unknown handle invalidates even a mixed offer. Delay the semantic
-    // check until CREATE_SESSION can record its per-client replay result.
-    pub(super) fn resolve(self) -> Result<Callback> {
-        if self.missing_context {
-            Err(Status(2))
-        } else {
-            Ok(self.callback)
-        }
+    // RFC 8881 §2.10.8.2: use an offered flavor, never an unoffered one.
+    // `callback_security::choose` decides. An unknown handle invalidates even
+    // a mixed offer. Delay the semantic check until CREATE_SESSION can
+    // record its per-client replay result.
+    pub(super) fn resolve(self, sessions: &Sessions) -> Result<Callback> {
+        let peers: Vec<Option<Peer>> = self
+            .alts
+            .iter()
+            .map(|alt| match alt {
+                Alt::Gss { from_server, .. } => sessions.peer(from_server),
+                _ => None,
+            })
+            .collect();
+        let offered: Vec<Offered> = self
+            .alts
+            .iter()
+            .zip(&peers)
+            .map(|(alt, peer)| match alt {
+                Alt::None => Offered::AuthNone,
+                Alt::Sys { .. } => Offered::AuthSys,
+                Alt::Gss { service, .. } => Offered::Gss {
+                    service: *service,
+                    known: peer.is_some(),
+                },
+            })
+            .collect();
+        let security = match choose(sessions.protected(), &offered) {
+            Choice::UnknownHandle => return Err(Status(2)),
+            Choice::NoUsable => Security::Unavailable,
+            Choice::Pick(i) => match (self.alts.into_iter().nth(i), peers.into_iter().nth(i)) {
+                (Some(Alt::None), _) => Security::AuthNone,
+                (
+                    Some(Alt::Sys {
+                        stamp,
+                        machine,
+                        uid,
+                        gid,
+                        groups,
+                    }),
+                    _,
+                ) => Security::AuthSys {
+                    stamp,
+                    machine,
+                    uid,
+                    gid,
+                    groups,
+                },
+                (
+                    Some(Alt::Gss {
+                        from_client: handle,
+                        ..
+                    }),
+                    Some(Some(peer)),
+                ) => Security::Gss(Gss { handle, peer }),
+                _ => return Err(INVAL),
+            },
+        };
+        Ok(Callback {
+            program: self.program,
+            security,
+        })
     }
 }
 
@@ -121,8 +219,13 @@ impl Sessions {
 }
 
 impl Session {
-    pub(crate) fn backchannel_ctl(&self, x: &mut Input<'_>, budget: Budget) -> Result<()> {
-        let callback = Offer::read(x)?.resolve()?;
+    pub(crate) fn backchannel_ctl(
+        &self,
+        x: &mut Input<'_>,
+        budget: Budget,
+        sessions: &Sessions,
+    ) -> Result<()> {
+        let callback = Offer::read(x)?.resolve(sessions)?;
         budget.check_end(x)?;
         budget.check(x, 0)?;
         let mut routes = lock(&self.callback.routes)?;
@@ -225,18 +328,85 @@ impl Drop for Session {
     }
 }
 
-impl Callback {
+/// How a callback's reply is verified. Retained per call: BACKCHANNEL_CTL
+/// can change a session's credentials while an earlier callback is on the wire.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum Reply {
+    Plain,
+    Sys,
+    /// The call's RPCSEC_GSS sequence number, which the reply verifier must sign.
+    Gss {
+        peer: Peer,
+        seq: u32,
+    },
+}
+
+impl Reply {
+    pub(super) fn sys(&self) -> bool {
+        matches!(self, Self::Sys)
+    }
+
+    // RFC 2203 §5.3.3.2 and §5.3.3.4.2. An accepted reply to an integrity
+    // call carries a verifier that is a MIC of the call's sequence number
+    // and results wrapped as `{seq_num, results}` with their MIC. Return
+    // the reply as if no RPCSEC_GSS were used. A rejected or failed reply
+    // has nothing to verify and only ends the attempt.
+    pub(super) fn open<'a>(&self, bytes: &'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>> {
+        let Self::Gss { peer, seq } = self else {
+            return Ok(bytes.into());
+        };
+        let mut x = Input(bytes);
+        if x.word()? != 0 {
+            return Ok(bytes.into());
+        }
+        let flavor = x.word()?;
+        let verifier = x.opaque(400)?;
+        let status = x.word()?;
+        let mut plain = vec![0; 12];
+        if status != 0 {
+            plain.extend_from_slice(&status.to_be_bytes());
+            plain.extend_from_slice(x.0);
+            return Ok(plain.into());
+        }
+        if flavor != 6 || !peer.verify(&seq.to_be_bytes(), verifier) {
+            return Err(BAD_XDR);
+        }
+        let body = x.opaque(usize::MAX)?;
+        let tag = x.opaque(usize::MAX)?;
+        x.end()?;
+        if !peer.verify(body, tag) {
+            return Err(BAD_XDR);
+        }
+        let mut data = Input(body);
+        if data.word()? != *seq {
+            return Err(BAD_XDR);
+        }
+        plain.extend_from_slice(&0u32.to_be_bytes());
+        plain.extend_from_slice(data.0);
+        Ok(plain.into())
+    }
+
     // RFC 5531 Appendix A. Validate the shorthand but keep sending the
     // original credential. An accepted void result must end at SUCCESS.
-    fn check_null(&self, mut reply: Input<'_>) -> Result<()> {
-        if !Self::accepted(&mut reply, self.sys())? {
+    pub(super) fn check_null(&self, reply: &[u8]) -> Result<()> {
+        let reply = self.open(reply)?;
+        let mut reply = Input(&reply);
+        if !Callback::accepted(&mut reply, self.sys())? {
             return Err(BAD_XDR);
         }
         reply.end()
     }
+}
 
-    fn sys(&self) -> bool {
-        matches!(self.security, Security::AuthSys { .. })
+impl Callback {
+    /// The credential can still be used: RPCSEC_GSS contexts end.
+    pub(super) fn usable(&self) -> bool {
+        match &self.security {
+            Security::Unavailable => false,
+            Security::Gss(g) => g.peer.is_live(),
+            _ => true,
+        }
     }
 
     // RFC 5531 §9. Distinguish a definitive RPC rejection (false)
@@ -283,7 +453,9 @@ impl Callback {
         Ok(false)
     }
 
-    fn encode_header(&self, out: &mut Output, xid: u32, procedure: u32) -> Result<()> {
+    // Without RPCSEC_GSS support the credential arm cannot run.
+    #[cfg_attr(not(feature = "krb5i"), allow(unreachable_code))]
+    fn encode_header(&self, out: &mut Output, xid: u32, procedure: u32) -> Result<Reply> {
         // RFC 5662 NFS_CB version 1 and Linux nfsd agree here, despite
         // §18.36.3 of RFC 8881 naming version 4 in the prose.
         out.0.clear();
@@ -311,8 +483,43 @@ impl Callback {
                 let size = u32::try_from(out.0.len() - offset - 4).map_err(|_| BAD_XDR)?;
                 out.patch(offset, size)?;
             }
+            Security::Gss(Gss { handle, peer }) => {
+                // RFC 2203 §5.3.1: the credential names the back handle and the
+                // integrity service the client chose; the verifier is a MIC of
+                // the header through the credential.
+                let seq = peer.seq().ok_or(INVAL)?;
+                let size = u32::try_from(16 + 4 + handle.len().next_multiple_of(4))
+                    .map_err(|_| BAD_XDR)?;
+                out.words(&[6, size, 1, 0, seq, 2]);
+                out.opaque(handle)?;
+                let tag = peer.mic(out.0.get(4..).ok_or(INVAL)?).ok_or(INVAL)?;
+                out.word(6);
+                out.opaque(&tag)?;
+                return Ok(Reply::Gss {
+                    peer: peer.clone(),
+                    seq,
+                });
+            }
         }
         out.words(&[0, 0]);
-        Ok(())
+        Ok(if self.security == Security::AuthNone {
+            Reply::Plain
+        } else {
+            Reply::Sys
+        })
+    }
+
+    // RFC 2203 §5.3.2.2. Wrap the arguments written after the header.
+    fn seal(out: &mut Output, body: usize, reply: &Reply) -> Result<()> {
+        let Reply::Gss { peer, seq } = reply else {
+            return Ok(());
+        };
+        let args = out.0.split_off(body);
+        let mut data = Vec::with_capacity(4 + args.len());
+        data.extend_from_slice(&seq.to_be_bytes());
+        data.extend_from_slice(&args);
+        let tag = peer.mic(&data).ok_or(INVAL)?;
+        out.opaque(&data)?;
+        out.opaque(&tag)
     }
 }

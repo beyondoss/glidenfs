@@ -212,6 +212,32 @@ last backchannel connection or a pending recall without a usable route.
 After a credential change a probe can fit even when the queued recall
 exceeds the negotiated request size. That session still reports loss.
 
+### Callback security
+
+RFC 8881 §2.10.8.2: the server uses an offered flavor and no other.
+`callback_security::choose` (Verus-proved, crates/kernels) decides from
+the offered list and whether the export is protected. An open export takes
+the first AUTH_NONE or AUTH_SYS offer. The krb5i export never sends an
+unprotected callback, which keeps the AUTH_SYS-only-on-attested rule of
+`verify/isolation-design.md` D1. It takes the first RPCSEC_GSS offer for
+the integrity service whose `gcbp_handle_from_server` names a live
+context of that export. A handle that names no context fails the whole
+request with NOENT. If nothing offered is usable, CREATE_SESSION clears
+`CONN_BACK_CHAN` and the session has no callback path. RPCSEC_GSS privacy
+and plain-authentication offers are not honored.
+
+A chosen offer keeps a handle to the fore channel's GSS context
+(`rpc::krb5i::Peer`) and the client's back handle. Every use checks that
+the context is still active, so revocation, DESTROY and expiry end
+callbacks as they end the fore channel. The credential is `{1, DATA, seq,
+integrity, back handle}`. The verifier is a MIC of the call header through
+the credential, and the body is `{seq, args}` with its MIC (RFC 2203
+§5.3). Sequence numbers come from one counter per context, so each back
+handle sees increasing numbers. Each outstanding call retains its sequence
+number. A reply is accepted only if its verifier is a MIC of that number
+and its body checks and echoes it. Otherwise the probe never confirms a
+path, and a malformed body closes the transport.
+
 ### Returning slots under pressure
 
 When a new CREATE_SESSION cannot reserve even one slot, its cached

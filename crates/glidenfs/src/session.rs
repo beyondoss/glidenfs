@@ -413,6 +413,14 @@ impl Sessions {
             }),
         })
     }
+    #[cfg(feature = "krb5i")]
+    fn peer(&self, handle: &[u8]) -> Option<callback::Peer> {
+        self.integrity.as_ref()?.peer(handle)
+    }
+    #[cfg(not(feature = "krb5i"))]
+    fn peer(&self, _: &[u8]) -> Option<callback::Peer> {
+        None
+    }
     pub(crate) fn protected(&self) -> bool {
         #[cfg(feature = "krb5i")]
         return self.integrity.is_some();
@@ -480,8 +488,6 @@ impl Sessions {
         //# will return or process (ca_maxresponsesize), and the maximum-sized
         //# reply they will store in the reply cache (ca_maxresponsesize_cached).
         let fore = Channel::read(x)?;
-        // Never establish an unprotected callback on an integrity-only export.
-        let flags = if self.protected() { flags & !2 } else { flags };
         let back = Channel::read(x)?;
         let offer = Offer::read(x)?;
         budget.check_end(x)?;
@@ -491,9 +497,16 @@ impl Sessions {
         table.expire(volume, Instant::now())?;
         let prev = table.clients.get(&client).ok_or(STALE_CLIENT)?.serial;
         if seq == prev.wrapping_add(1) {
-            let result = offer
-                .resolve()
-                .and_then(|callback| table.create(client, flags, fore, back, callback, volume));
+            let result = offer.resolve(self).and_then(|callback| {
+                // Never claim a callback on an integrity-only export when the
+                // client offered no RPCSEC_GSS context it may use (§2.10.8.2).
+                let flags = if self.protected() && !callback.usable() {
+                    flags & !2
+                } else {
+                    flags
+                };
+                table.create(client, flags, fore, back, callback, volume)
+            });
             let c = table.clients.get_mut(&client).ok_or(STALE_CLIENT)?;
             // RFC 8881 §15.1.1.3: DELAY is a transient refusal, and nothing
             // was created. Leave the slot so the same csa_sequenceid retries.

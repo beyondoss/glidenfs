@@ -93,7 +93,7 @@ struct Link {
 #[derive(PartialEq)]
 enum Probe {
     Down,
-    Pending(u32),
+    Pending(u32, Reply),
     Up,
 }
 
@@ -226,16 +226,18 @@ impl Links {
         let Some(link) = self
             .peers
             .iter_mut()
-            .find(|l| l.state == Probe::Pending(xid))
+            .find(|l| matches!(l.state, Probe::Pending(x, _) if x == xid))
         else {
             return Ok(());
         };
-        link.state = Probe::Down;
+        let Probe::Pending(_, check) = std::mem::replace(&mut link.state, Probe::Down) else {
+            return Ok(());
+        };
         if let Some(channel) = link.channel.upgrade() {
             let mut routes = lock(&channel.routes)?;
             if !routes.retired
                 && link.epoch == Some(routes.epoch)
-                && routes.config.check_null(Input(payload)).is_ok()
+                && check.check_null(payload).is_ok()
             {
                 routes.confirmed += 1;
                 channel.paths.fetch_add(1, Ordering::AcqRel);
@@ -270,16 +272,18 @@ impl Link {
         }
         self.epoch = Some(routes.epoch);
         self.state = Probe::Down;
-        if routes.config.security == Security::Unavailable {
+        if !routes.config.usable() {
             return Ok(false);
         }
         // Never recycle a callback XID on this transport.
         *xid = xid.checked_add(1).ok_or(DELAY)?;
-        routes.config.encode_header(out, *xid, 0)?;
+        let reply = routes.config.encode_header(out, *xid, 0)?;
+        let body = out.0.len();
+        Callback::seal(out, body, &reply)?;
         if out.0.len() - 4 > channel.back.request as usize {
             return Ok(false);
         }
-        self.state = Probe::Pending(*xid);
+        self.state = Probe::Pending(*xid, reply);
         Ok(true)
     }
 }

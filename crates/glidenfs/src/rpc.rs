@@ -106,9 +106,6 @@ fn drive<R: Read>(
         match x.word().map_err(|_| invalid())? {
             0 => {}
             1 => {
-                if sessions.sessions.protected() {
-                    return Err(invalid());
-                }
                 bindings
                     .back
                     .reply(xid, x.0, sessions)

@@ -106,7 +106,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | id | RFC and quote | kw | party | disp | production | existing check | cmp | proof | status |
 |---|---|---|---|---|---|---|---|---|---|
 | SS1 | §2.10.1 "A single session MUST NOT serve multiple clients" | MUST | server | applicable | session.rs:129-137 `client` fixed at creation; no re-parent | none | n | - | gap |
-| SS2 | §2.10.3 "NFSv4.1 servers MUST support backchannels" | MUST | server | applicable; on the integrity (krb5i) export BIND back, CONN_BACK_CHAN and BACKCHANNEL_CTL are refused (NOTSUPP / flag masked) | nfs.rs:149-151,205; session.rs:471 | verify/protection.md:67 area (callback refusal acknowledged); verify/protocol.md:1053 | y | - | open (S-4): design recorded in section 3, needs RPCSEC_GSS callbacks and a KDC run |
+| SS2 | §2.10.3 "NFSv4.1 servers MUST support backchannels" | MUST | server | applicable; on the integrity (krb5i) export BIND back, CONN_BACK_CHAN and BACKCHANNEL_CTL are refused (NOTSUPP / flag masked) | nfs.rs:149-151,205; session.rs:471 | verify/protection.md:67 area (callback refusal acknowledged); verify/protocol.md:1053 | y | - | fixed (S-4); `needs-recording`: a Linux sec=krb5i client sends CREATE_SESSION with CONN_BACK_CHAN and an RPCSEC_GSS offer (service integrity, its own back handle), then the server's CB_NULL arrives carrying that handle with a header MIC and the client accepts it (nfsd/kernel log shows no `RPC: authentication error` and the session loses CB_PATH_DOWN). In-process KDC tests: `session::callback::gss` |
 | SS3 | §2.10.3 each session has separate fore/back reply caches ("slot table") | unkeyed | server | applicable | session.rs:134 fore slots; callback.rs:156-193 back window | README "Returning slots under pressure" (callbacks lane) | n | - | gap (callbacks lane) |
 | SS4 | §2.10.3.1 CREATE_SESSION: "the connection that transported the request is automatically associated with the fore channel, and optionally the backchannel" | unkeyed | server | applicable | session.rs:501-507 | LC:256-300 `reconnect_and_churn_do_not_retain_destroyed_sessions` asserts `original.fore.len()==ids.len()` after each create and the same for a second Bindings after replay | n | - | covered (fore only; the back direction at CONN_BACK_CHAN is not asserted) |
 | SS5 | §2.10.3.1 SP4_NONE: SEQUENCE on another connection "automatically associated with the fore channel" | unkeyed | server | applicable | nfs.rs:117 | NT:873-896 asserts a second Bindings becomes associated by a SEQUENCE (status 0 at 888-889) and may then DESTROY | n | bind_kernel | covered |
@@ -250,7 +250,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | BC1 | §18.33.3 "BACKCHANNEL_CTL MUST appear in a COMPOUND that starts with SEQUENCE" | MUST | server | applicable: OP_NOT_IN_SESSION | nfs.rs:162 | LC:607-622 asserts the exact reply | n | - | covered |
 | BC2 | §18.33.3 replaces the callback program; adds (not replaces) RPCSEC_GSS handles | MUST | server | applicable: program and security replaced; no GSS handles retained | callback.rs:124-137 | LC:504-560 `callback_update_and_replay` | n | - | covered |
 | BC3 | §18.33.3 unknown gcbp_handle_from_server: "MUST return NOENT" | MUST | server | applicable | callback.rs:87-93 | LC:562-586 | n | - | covered |
-| BC4 | §18.33.3 BACKCHANNEL_CTL on the integrity export | MUST (§2.10.3) | server | refused with NOTSUPP | nfs.rs:205 | LC:588 `callback_update_must_fit_before_it_is_published` (does not cover protected) | y | - | open (S-4): see SS2 |
+| BC4 | §18.33.3 BACKCHANNEL_CTL on the integrity export | MUST (§2.10.3) | server | accepts a live integrity RPCSEC_GSS offer; unknown handle NOENT; no usable offer: OK and no path | callback.rs `Offer::resolve`, kernels `callback_security::choose` | `session::callback::gss::an_integrity_offer_is_chosen_over_unprotected_ones`, `an_unknown_fore_handle_is_noent_even_beside_a_good_offer`, `an_offer_with_no_usable_credential_claims_no_backchannel` | y | callback_security (Verus) | fixed (S-4); `needs-recording`: see SS2 |
 | BC5 | §18.33.3 reply size and replay of BACKCHANNEL_CTL | unkeyed | server | applicable | callback.rs:124-137, budget | LC:588-606 asserts REP_TOO_BIG_TO_CACHE (10067) | n | - | covered |
 | SP1 | §2.10.8.3 SP4_NONE: no enforcement | - | server | applicable | session.rs:330-385 | LC | n | - | covered |
 | SP2 | §2.10.8.3 SP4_MACH_CRED/SP4_SSV protection options | MUST | both | see CL10: unsupported | session.rs:373-384 | verify/protection.md | y | - | gap (CL10) |
@@ -354,28 +354,27 @@ csr_flags must not claim a channel it does not provide); BIND back must not
 answer NOTSUPP when RPCSEC_GSS callback contexts are offered. Needs a decision
 that RPCSEC_GSS callback contexts are required to claim conformance.
 
-*Disposition (fix lane `sessions`): open design question, not changed.*
-The MUST is real: §2.10.3 "NFSv4.1 servers MUST support backchannels"
-(line 2053-2054), and §18.34.3 gives BIND_CONN_TO_SESSION no way to decline a
-BACK-only bind except an error. §2.10.8.2 lets the server use any offered
-flavor but no unoffered one. Today RPCSEC_GSS offers (flavor 6) are never
-resolved on any export (`Offer::resolve` returns NOENT for every GSS handle),
-so on the integrity export the server has no flavor it considers safe: the
-in-tree policy is "never an unprotected callback on an integrity-only export"
-(session.rs:470, rpc.rs:106). Honoring the MUST without dropping that policy
-needs RPCSEC_GSS callbacks: resolve `gcbp_handle_from_server` against the
-Acceptor's contexts (NOENT if absent), frame each CB_COMPOUND with the
-credential `{seq_num, gcbp_service, gcbp_handle_from_client}` and a MIC
-verifier from the shared context, wrap the body for integrity, and verify the
-client's reply verifier and body (RFC 2203 §5.3), then route type-1 replies on
-the protected export through that check instead of rejecting them. That is
-new code in krb5i.rs and callback/transport.rs that only a KDC-backed run
-(verify/kerberos.sh) can exercise, so it is not done blind. Alternative the
-lead may prefer: accept the client-authorized AUTH_SYS/AUTH_NONE callback on the
-integrity export, dropping the policy; weaker, because a network attacker could
-forge callback replies, so recommended against. Recommendation: implement the
-RPCSEC_GSS integrity callback behind a pure framing kernel (header, MIC input,
-sequence window) with unit tests using a fake MIC, then one KDC recording.
+*Disposition (fix lane `sessions-2`): fixed.* The lead chose to implement
+RPCSEC_GSS callbacks. RFC 8881 §2.10.8.2: the server may use any offered
+flavor and MUST NOT use an unoffered one; §18.36.3: the back credential is
+`{gcbp_service, handle_from_client}` on the context named by
+`gcbp_handle_from_server`, sharing the fore GSS context but not its sequence
+state. The decision is the pure kernel `callback_security::choose` (Verus:
+protected never picks AUTH_NONE/AUTH_SYS; completeness for a live integrity
+offer; unknown handle iff some offered handle is unknown; first usable wins;
+mutant `mut_callback_downgrade` red in Verus and in
+`crates/kernels/tests/callback_security.rs`). Isolation D1 holds: a krb5i
+export never sends an unprotected callback, so privacy and plain-service
+offers are declined too (integrity is the export's service). Framing is in
+`Callback::encode_header`/`seal` and `Reply::open` (callback.rs); contexts are
+shared through `krb5i::Peer`, which fails closed after revocation, DESTROY
+and expiry. Tests (KDC, `bash verify/kerberos.sh cargo test -p glidenfs
+--features krb5i --lib callback::gss`, 7 pass) write the client side of every
+frame from RFC 2203 with libgssapi: header MIC, credential fields, wrapped
+body, reply verifier/body MIC, forged and mis-numbered replies leave the path
+down, revocation silences callbacks, BIND back and BACKCHANNEL_CTL accepted.
+`verify/krb5i.py` still passes. Wire evidence with a Linux client remains a
+recording (`needs-recording`, rows SS2 and BC4).
 
 **S-5 (protocol deviation, low). BAD_HIGH_SLOT misused.** Rule: §15.1.11.3
 BAD_HIGH_SLOT is "highest_slot argument ... exceeds the replier's enforced

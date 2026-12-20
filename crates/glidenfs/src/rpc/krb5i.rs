@@ -81,6 +81,64 @@ struct Context {
     phase: Phase,
     until: Instant,
     last_use: Instant,
+    // RFC 8881 §18.36.3: callbacks use this context with their own sequence
+    // numbers. One counter serves every back handle, so each handle's
+    // numbers only increase.
+    back_seq: u32,
+}
+
+/// The established context behind a callback. RFC 8881 §2.10.8.2: the
+/// fore and back RPCSEC_GSS contexts share one GSS context. Every use
+/// checks that the context is still active: revocation, DESTROY and
+/// expiry end callbacks as they end the fore channel.
+#[derive(Clone)]
+pub(crate) struct Peer(Arc<Mutex<Context>>);
+
+impl PartialEq for Peer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Peer {}
+impl std::fmt::Debug for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Peer")
+    }
+}
+
+impl Peer {
+    fn live<T>(&self, f: impl FnOnce(&mut Context) -> Option<T>) -> Option<T> {
+        let mut ctx = self.0.lock().ok()?;
+        if !matches!(ctx.phase, Phase::Active(_)) || Instant::now() >= ctx.until {
+            return None;
+        }
+        f(&mut ctx)
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.live(|_| Some(())).is_some()
+    }
+
+    /// RFC 2203 §5: sequence numbers stop below 0x80000000.
+    pub(crate) fn seq(&self) -> Option<u32> {
+        self.live(|ctx| {
+            let seq = ctx.back_seq;
+            if seq >= 0x8000_0000 {
+                return None;
+            }
+            ctx.back_seq += 1;
+            Some(seq)
+        })
+    }
+
+    pub(crate) fn mic(&self, message: &[u8]) -> Option<Vec<u8>> {
+        self.live(|ctx| ctx.gss.get_mic(message).ok().map(|tag| tag.to_vec()))
+    }
+
+    pub(crate) fn verify(&self, message: &[u8], tag: &[u8]) -> bool {
+        self.live(|ctx| ctx.gss.verify_mic(message, tag).ok())
+            .is_some()
+    }
 }
 
 pub(crate) struct Acceptor {
@@ -109,11 +167,25 @@ fn principal(name: &str) -> io::Result<Name> {
 
 impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
-        self.contexts
+        let mut table = self
+            .contexts
             .lock()
-            .map_err(|_| io::Error::other("context table unavailable"))?
-            .clear();
+            .map_err(|_| io::Error::other("context table unavailable"))?;
+        // A callback holds its context beyond this table. Close it too.
+        for entry in table.values() {
+            entry
+                .lock()
+                .map_err(|_| io::Error::other("context unavailable"))?
+                .phase = Phase::Closed;
+        }
+        table.clear();
         Ok(())
+    }
+
+    /// The live context a client's `gcbp_handle_from_server` names (RFC 8881 §18.33.3).
+    pub(crate) fn peer(&self, handle: &[u8]) -> Option<Peer> {
+        let peer = Peer(self.lookup(handle).ok()?);
+        peer.is_live().then_some(peer)
     }
     pub(crate) fn new(service: &str, grant: &str) -> io::Result<Self> {
         let target = principal(service)?;
@@ -160,6 +232,7 @@ impl Acceptor {
             phase: Phase::Negotiating,
             until: now + Duration::from_secs(30),
             last_use: now,
+            back_seq: 0,
         }));
         table.insert(id, Arc::clone(&ctx));
         Ok((id, ctx))
@@ -433,6 +506,35 @@ impl Context {
             return Err(Failure::Credential);
         }
         Ok(args)
+    }
+}
+
+#[cfg(test)]
+impl Acceptor {
+    /// Run the handshake in process and register the result as an established context.
+    pub(crate) fn adopt_for_test(
+        &self,
+        client: &mut libgssapi::context::ClientCtx,
+    ) -> io::Result<Handle> {
+        let mut server = ServerCtx::new(Some(self.service.clone()));
+        let mut token: Option<Vec<u8>> = None;
+        while let Some(out) = client
+            .step(token.as_deref(), None)
+            .map_err(io::Error::other)?
+        {
+            token = server
+                .step(&out, None)
+                .map_err(io::Error::other)?
+                .map(|b| b.to_vec());
+        }
+        let (id, context) = self.create().map_err(|_| io::Error::other("table full"))?;
+        let mut ctx = context
+            .lock()
+            .map_err(|_| io::Error::other("context unavailable"))?;
+        ctx.gss = server;
+        ctx.until = Instant::now() + Duration::from_secs(3600);
+        ctx.phase = Phase::Active(Window::default());
+        Ok(id)
     }
 }
 
