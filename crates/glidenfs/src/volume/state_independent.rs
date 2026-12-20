@@ -472,3 +472,57 @@ fn st_o01_an_open_owner_over_the_opaque_limit_is_badxdr() -> Result<()> {
         Ok(())
     })
 }
+
+// OPEN4args tail for an OPEN4_CREATE (GUARDED, no attrs) of CLAIM_NULL.
+const CREATE_NULL: &[u32] = &[1, 1, 0, 0, 0];
+const OPEN_NOCREATE_NULL: &[u32] = &[0, 0];
+
+// The rflags word of a successful OPEN reply: stateid, change_info4, rflags.
+fn open_rflags(reply: &[u8]) -> Result<u32> {
+    let mut x = Input(reply);
+    StateId::decode(&mut x)?;
+    x.take(20)?; // atomic, before, after
+    x.word()
+}
+
+// 18.16.3: "OPEN4_RESULT_CONFIRM is deprecated and MUST NOT be returned by an
+// NFSv4.1 server." The other defined result flags are LOCKTYPE_POSIX (0x4),
+// PRESERVE_UNLINKED (0x8, "MAY return") and MAY_NOTIFY_LOCK (0x20, "a hint
+// only"); the RFC leaves their setting to the server, so a conforming reply
+// carries no bit outside those three and never CONFIRM, for a create and for
+// an open of an existing file.
+#[test]
+fn st_o15_open_result_flags_are_only_the_defined_optional_ones() -> Result<()> {
+    const ALLOWED: u32 = 0x4 | 0x8 | 0x20;
+    fixture(|volume, _| {
+        let mut files = at(volume, 1, b"")?;
+        files.reclaimed()?;
+        for (tail, name) in [(CREATE_NULL, &b"made"[..]), (OPEN_NOCREATE_NULL, b"item")] {
+            files.set(Handle::Real(volume.root.clone()));
+            let out = open(&mut files, &open_args(0, 3, 0, 0, b"o", tail, name)?)?;
+            let flags = open_rflags(&out)?;
+            assert_eq!(flags & 0x2, 0, "CONFIRM returned: {flags:#x}");
+            assert_eq!(flags & !ALLOWED, 0, "undefined result flag: {flags:#x}");
+        }
+        Ok(())
+    })
+}
+
+// 18.16.3: "If the component is of zero length, NFS4ERR_INVAL will be
+// returned." This holds for a plain open of an existing directory's
+// component and for a create; nothing is opened or created by either.
+#[test]
+fn st_o17_a_zero_length_component_is_inval() -> Result<()> {
+    fixture(|volume, path| {
+        let mut files = at(volume, 1, b"")?;
+        files.reclaimed()?;
+        for tail in [OPEN_NOCREATE_NULL, CREATE_NULL] {
+            files.set(Handle::Real(volume.root.clone()));
+            let mut args = open_args(0, 3, 0, 0, b"o", tail, b"")?;
+            args.opaque(b"")?; // the zero-length component open_args omits
+            assert_eq!(code(open(&mut files, &args)), INVAL.0, "{tail:?}");
+        }
+        assert_eq!(std::fs::read_dir(path)?.count(), 5, "nothing was created");
+        Ok(())
+    })
+}

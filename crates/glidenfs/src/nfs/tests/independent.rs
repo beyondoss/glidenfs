@@ -2,11 +2,13 @@
 //! `state.md` (independence pass, 12-20). Every expectation is quoted from
 //! RFC 8881 in the comment above its test; the server was not consulted.
 use super::*;
-use crate::status::{BAD_SESSION, OP_NOT_IN_SESSION};
+use crate::session::ClientId;
+use crate::status::{BAD_SESSION, OP_NOT_IN_SESSION, TOOSMALL};
 
 const OP_FREE_STATEID: u32 = 45;
 const OP_TEST_STATEID: u32 = 55;
 const OP_GETFH: u32 = 10;
+const OP_OPEN: u32 = 18;
 const OPEN_NULL: &[u32] = &[0, 0]; // OPEN4_NOCREATE, CLAIM_NULL (name follows)
 const OK: u32 = 0;
 
@@ -248,5 +250,270 @@ fn st_o03_open_makes_the_opened_file_the_current_filehandle() -> Result<()> {
         opened.ends_with(handle),
         "GETFH after OPEN is the opened file"
     );
+    Ok(())
+}
+
+const BAD_HIGH_SLOT: u32 = 10077;
+const REP_TOO_BIG: u32 = 10066;
+const EXCHGID4_FLAG_USE_NON_PNFS: u32 = 0x1_0000;
+const EXCHGID4_FLAG_USE_PNFS_MDS: u32 = 0x2_0000;
+const EXCHGID4_FLAG_USE_PNFS_DS: u32 = 0x4_0000;
+
+// EXCHANGE_ID with the given eia_flags; returns (eir_clientid, eir_flags).
+fn exchange_with(f: &Fixture, owner: &[u8], flags: u32) -> Result<(u64, u32)> {
+    let mut arg = Output::default();
+    arg.quad(1);
+    arg.opaque(owner)?;
+    arg.words(&[flags, 0, 0]);
+    let mut reply = Output::default();
+    f.export
+        .sessions
+        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    let mut x = Input(&reply.0);
+    let client = x.quad()?;
+    x.word()?; // eir_sequenceid
+    Ok((client, x.word()?))
+}
+
+// 18.35.3: "The client MAY request zero or more of EXCHGID4_FLAG_USE_NON_PNFS,
+// EXCHGID4_FLAG_USE_PNFS_DS, or EXCHGID4_FLAG_USE_PNFS_MDS, even though some
+// combinations ... are contradictory. However, the server MUST only return
+// the following acceptable combinations" (Table 8): PNFS_MDS; PNFS_MDS |
+// PNFS_DS; PNFS_DS; NON_PNFS; PNFS_DS | NON_PNFS. So for every one of the
+// eight possible requests the reply's role bits are one of those five (in
+// particular never zero roles, and never NON_PNFS together with PNFS_MDS).
+#[test]
+fn cl8_exchange_id_replies_only_with_an_acceptable_role_combination() -> Result<()> {
+    let f = Fixture::new()?;
+    let (non, mds, ds) = (
+        EXCHGID4_FLAG_USE_NON_PNFS,
+        EXCHGID4_FLAG_USE_PNFS_MDS,
+        EXCHGID4_FLAG_USE_PNFS_DS,
+    );
+    let acceptable = [mds, mds | ds, ds, non, ds | non];
+    for requested in 0..8u32 {
+        let (_, flags) = exchange_with(&f, format!("cl8-{requested}").as_bytes(), requested << 16)?;
+        let roles = flags & (non | mds | ds);
+        assert!(
+            acceptable.contains(&roles),
+            "requested {requested:#05b}: replied roles {roles:#x}"
+        );
+    }
+    Ok(())
+}
+
+// 18.35.4 item 1: a co_ownerid with no client record gets "a new shorthand
+// client ID" and "the following unconfirmed record is added"; the confirmed
+// record of another owner is not among the things that item changes. 18.35.4
+// also says an unconfirmed record "is not confirmed within a lease period
+// SHOULD be removed", so a flood of unconfirmed owners may be cleaned up, but
+// a client ID that has been confirmed keeps its state and its session. After
+// 2,000 further owners, the confirmed client's session still serves SEQUENCE
+// and its OPEN stateid is still valid.
+#[test]
+fn cl25_a_flood_of_unconfirmed_owners_leaves_a_confirmed_client_intact() -> Result<()> {
+    let f = Fixture::new()?;
+    let (session, client) = f.fresh_session(256)?;
+    f.export.volume.complete(client)?;
+    let id = created_item(&f, session, 1)?;
+    for n in 0..2000u32 {
+        exchange_with(&f, format!("flood-{n}").as_bytes(), 0)?;
+    }
+    let still = f.steps(session, 2, &[&test_args(&[id])])?;
+    assert_eq!(f.run(&still, OK, 2)?, be(&[OP_TEST_STATEID, OK, 1, OK]));
+    Ok(())
+}
+
+// SEQUENCE alone on `slot`, naming `highest` as sa_highest_slotid.
+fn sequence_with_highest(session: [u8; 16], serial: u32, highest: u32) -> Output {
+    let mut x = Output::default();
+    x.words(&[0, 1, 1, 53]);
+    x.0.extend_from_slice(&session);
+    x.words(&[serial, 0, highest, 0]);
+    x
+}
+
+// 15.1.11.3: "The highest_slot argument in a Sequence operation exceeds the
+// replier's enforced highest_slotid" is NFS4ERR_BAD_HIGH_SLOT; 2.10.6.1: the
+// replier's enforced highest_slotid "SHOULD be no less than the
+// highest_slotid the requester indicated", and "the server MAY return
+// NFS4ERR_BAD_HIGH_SLOT" only once it has forcibly lowered it. RFC leaves
+// the choice, so the allowed outcomes for a highest_slot far above the table
+// are success or BAD_HIGH_SLOT, and nothing else; the slot itself is valid, so
+// BADSLOT would be wrong. The next sequence on the slot must work either way
+// if the first was refused (a refused SEQUENCE does not consume it), or move
+// on if it executed.
+#[test]
+fn sl9_a_highest_slot_above_the_table_is_ok_or_bad_high_slot() -> Result<()> {
+    let f = Fixture::new()?;
+    let (session, _) = f.fresh_session(256)?;
+    let (status, _) = f.outcome(&sequence_with_highest(session, 1, 50))?;
+    assert!(status == OK || status == BAD_HIGH_SLOT, "status {status}");
+    let next = if status == OK { 2 } else { 1 };
+    assert_eq!(f.outcome(&sequence_with_highest(session, next, 0))?.0, OK);
+    Ok(())
+}
+
+// CREATE_SESSION with `headerpad` and `ird` (an IRD array of one element when
+// given) offered on both channels and a back channel of 2 operations and 3
+// requests; returns the reply decoded as the two channel_attrs4.
+fn offered_attrs(
+    f: &Fixture,
+    owner: &[u8],
+    headerpad: u32,
+    ird: Option<u32>,
+) -> Result<[[u32; 7]; 2]> {
+    let (client, _) = exchange_with(f, owner, 0)?;
+    let ird_words: Vec<u32> = ird.map_or(vec![0], |v| vec![1, v]);
+    let mut arg = Output::default();
+    arg.quad(client);
+    arg.words(&[1, 0]);
+    for (ops, requests) in [(16, 1), (2, 3)] {
+        arg.words(&[headerpad, 8192, 8192, 256, ops, requests]);
+        arg.words(&ird_words);
+    }
+    arg.words(&[0, 0]);
+    let mut reply = Output::default();
+    f.export.sessions.create(
+        &mut Input(&arg.0),
+        &mut reply,
+        &f.export.volume,
+        Budget::UNLIMITED,
+        &mut Bindings::default(),
+    )?;
+    let mut x = Input(&reply.0);
+    x.take(24)?; // sessionid, sequence, flags
+    let mut channels = [[0; 7]; 2];
+    for channel in &mut channels {
+        for slot in channel.iter_mut().take(6) {
+            *slot = x.word()?;
+        }
+        let count = x.word()?;
+        channel[6] = if count == 0 { u32::MAX } else { x.word()? };
+    }
+    Ok(channels)
+}
+
+// 18.36.3: ca_headerpadsize: the server "MAY decrease this value but MUST NOT
+// increase it"; ca_rdma_ird: "the server MAY decrease this value, but MUST
+// NOT increase it" (an empty array offers none, so none may come back); and
+// ca_maxoperations / ca_maxrequests: "For the backchannel, the server MUST NOT
+// change the value the client offers." Offers of zero, one, a small and a
+// large padding all come back no larger; the back channel is as offered.
+#[test]
+fn cs26_create_session_never_raises_a_headerpad_or_ird_offer() -> Result<()> {
+    let f = Fixture::new()?;
+    for (n, (headerpad, ird)) in [(0, None), (1, Some(1)), (64, Some(4)), (4096, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let channels = offered_attrs(&f, format!("cs26-{n}").as_bytes(), headerpad, ird)?;
+        for (name, c) in ["fore", "back"].into_iter().zip(channels) {
+            assert!(c[0] <= headerpad, "{name} headerpad {} > {headerpad}", c[0]);
+            match ird {
+                None => assert_eq!(c[6], u32::MAX, "{name}: IRD returned though none offered"),
+                Some(offered) => {
+                    assert!(c[6] == u32::MAX || c[6] <= offered, "{name} IRD {}", c[6])
+                }
+            }
+        }
+        assert_eq!(
+            (channels[1][4], channels[1][5]),
+            (2, 3),
+            "back channel counts"
+        );
+    }
+    Ok(())
+}
+
+// A fresh client's session offering `response` bytes (and as much reply
+// cache) on both channels. 18.36.3 lets the server change the fore channel's
+// values, so the limit it GRANTED is returned; None when the offer is
+// TOOSMALL (nothing could be carried), which 18.36.3 permits.
+fn granted_session(f: &Fixture, response: u32) -> Result<Option<([u8; 16], ClientId, u32)>> {
+    let (client, _) = exchange_with(f, &random::<8>()?, 0)?;
+    let mut arg = Output::default();
+    arg.quad(client);
+    arg.words(&[1, 0]);
+    for _ in 0..2 {
+        arg.words(&[0, 8192, response, response, 16, 1, 0]);
+    }
+    arg.words(&[0, 0]);
+    let mut reply = Output::default();
+    match f.export.sessions.create(
+        &mut Input(&arg.0),
+        &mut reply,
+        &f.export.volume,
+        Budget::UNLIMITED,
+        &mut Bindings::default(),
+    ) {
+        Err(e) if e == TOOSMALL => return Ok(None),
+        other => other?,
+    }
+    let mut x = Input(&reply.0);
+    let session = x.fixed()?;
+    x.take(12)?;
+    x.word()?; // ca_maxrequestsize
+    Ok(Some((session, ClientId(client), x.word()?)))
+}
+
+// 2.10.6.4: "If a reply exceeds ca_maxresponsesize, the reply will have the
+// status NFS4ERR_REP_TOO_BIG. A replier MAY return NFS4ERR_REP_TOO_BIG as the
+// status for the first operation (SEQUENCE ...), or it MAY opt to return it
+// on a subsequent operation"; and "A server MAY return NFS4ERR_REP_TOO_BIG
+// ... on a filehandle-changing operation if the reply would be too large on
+// the next operation." So how early the refusal comes is the server's choice,
+// but the reply it actually sends can never exceed ca_maxresponsesize, and
+// the only status it may give the COMPOUND here is OK or REP_TOO_BIG. A
+// SEQUENCE, PUTROOTFH, LOOKUP, OPEN(create), GETFH request is tried against a
+// sweep of response limits, with room to spare at the top of the sweep. An
+// OPEN that the reply budget refused did not execute: its file does not exist
+// (rows SL29, SL31, ST-O33).
+#[test]
+fn sl29_a_reply_never_exceeds_the_response_limit_and_only_ever_says_rep_too_big() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut limits: Vec<u32> = (120..=400).step_by(8).collect();
+    limits.push(8192);
+    let mut tried = 0;
+    for offered in limits {
+        let Some((session, client, limit)) = granted_session(&f, offered)? else {
+            continue;
+        };
+        tried += 1;
+        f.export.volume.complete(client)?;
+        let name = format!("sl29-{offered}");
+        let mut request = open_in(&f, session, 1, CREATE_NULL, name.as_bytes())?;
+        request.patch(8, 5)?;
+        request.word(OP_GETFH);
+        let reply = f.dispatch(&request)?;
+        let mut x = Input(&reply.0);
+        x.take(28)?;
+        let status = x.word()?;
+        assert!(
+            status == OK || status == REP_TOO_BIG,
+            "limit {limit}: compound status {status}"
+        );
+        // An OPEN that was refused (or never reached) created nothing: its
+        // status is REP_TOO_BIG or it is absent from the reply.
+        x.opaque(1024)?;
+        let results = x.word()?;
+        let opened = if results >= 4 {
+            x.take(44 + 16)?; // SEQUENCE, PUTROOTFH, LOOKUP results
+            x.word()? == OP_OPEN && x.word()? == OK
+        } else {
+            false
+        };
+        let exists = f.root.join(&name).exists() || f.root.join("v000").join(&name).exists();
+        assert_eq!(exists, opened, "limit {limit}: OPEN reported {opened}");
+        assert!(
+            reply.0.len() - 4 <= usize::try_from(limit).unwrap_or(usize::MAX),
+            "limit {limit}: reply of {} bytes",
+            reply.0.len() - 4
+        );
+        if offered == 8192 {
+            assert_eq!(status, OK, "a reply with room is never refused");
+        }
+    }
+    assert!(tried >= 2, "the sweep exercised only {tried} limit(s)");
     Ok(())
 }
