@@ -1241,4 +1241,164 @@ mod tests {
         std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
         result.map_err(|s| format!("{s:?}"))
     }
+
+    // Adversarial confinement tests (namespace lane). The export is a
+    // subdirectory of a scratch tree; "outside" is a sibling the host owns.
+    struct Escape {
+        base: std::path::PathBuf,
+        export: std::path::PathBuf,
+        outside: std::path::PathBuf,
+    }
+    impl Escape {
+        fn new() -> Result<Self> {
+            let base = std::env::temp_dir().join(format!(
+                "glidenfs-escape-{:x}",
+                u64::from_be_bytes(random()?)
+            ));
+            let export = base.join("export");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&export)?;
+            std::fs::create_dir_all(&outside)?;
+            std::fs::write(outside.join("secret"), b"secret")?;
+            Ok(Self {
+                base,
+                export,
+                outside,
+            })
+        }
+    }
+    impl Drop for Escape {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+    fn op(ops: &mut Files<'_>, code: u32, args: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Output::default();
+        ops.operation(code, &mut Input(args), &mut out, Budget::UNLIMITED)?;
+        Ok(out.0)
+    }
+    fn name(n: &[u8]) -> Result<Vec<u8>> {
+        let mut w = Output::default();
+        w.opaque(n)?;
+        Ok(w.0)
+    }
+    #[test]
+    fn lookupp_after_directory_leaves_the_export_never_reaches_outside() -> Result<()> {
+        let e = Escape::new()?;
+        std::fs::create_dir_all(e.export.join("a/kid"))?;
+        let volume = Volume::new(&e.export)?;
+        let a = volume.open_child(&volume.root, b"a")?;
+        let kid = volume.open_child(&a, b"kid")?;
+        let mut ops = volume.compound(ClientId(1));
+        // Host side: move the pinned directory out of the export.
+        std::fs::rename(e.export.join("a/kid"), e.outside.join("kid"))?;
+        for _ in 0..2 {
+            ops.set(Handle::Real(kid.clone()));
+            // LOOKUPP must refuse: its parent is now outside the export.
+            let got = op(&mut ops, 16, &[]);
+            assert!(got.is_err(), "LOOKUPP escaped the export: {got:?}");
+            let got = op(&mut ops, 52, &1u32.to_be_bytes());
+            assert!(got.is_err(), "SECINFO_NO_NAME parent escaped: {got:?}");
+        }
+        // Moving the whole directory under a pinned export directory is
+        // legitimate and must follow the new parent.
+        std::fs::rename(e.outside.join("kid"), e.export.join("kid"))?;
+        ops.set(Handle::Real(kid.clone()));
+        op(&mut ops, 16, &[])?;
+        assert!(matches!(&ops.current, Some(Handle::Real(n)) if Arc::ptr_eq(n, &volume.root)));
+        Ok(())
+    }
+
+    #[test]
+    fn lookupp_of_a_directory_moved_to_the_exports_parent_is_refused() -> Result<()> {
+        let e = Escape::new()?;
+        std::fs::create_dir(e.export.join("d"))?;
+        let volume = Volume::new(&e.export)?;
+        let d = volume.open_child(&volume.root, b"d")?;
+        let mut ops = volume.compound(ClientId(1));
+        // Parent of the moved directory is the export root's own parent.
+        std::fs::rename(e.export.join("d"), e.base.join("d"))?;
+        ops.set(Handle::Real(d));
+        assert!(op(&mut ops, 16, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_handles_never_traverse_or_mutate_their_target() -> Result<()> {
+        let e = Escape::new()?;
+        std::os::unix::fs::symlink(&e.outside, e.export.join("out"))?;
+        std::os::unix::fs::symlink("..", e.export.join("up"))?;
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        for link in [b"out".as_slice(), b"up"] {
+            ops.set(Handle::Real(volume.root.clone()));
+            op(&mut ops, 15, &name(link)?)?;
+            let sym = ops.current.clone();
+            assert!(matches!(&sym, Some(Handle::Real(n)) if n.kind == fs::FileType::Symlink));
+            // Every namespace operation through the symlink handle fails.
+            for target in [&b"secret"[..], b"..", b"x"] {
+                ops.current = sym.clone();
+                let Ok(args) = name(target) else { continue };
+                assert!(op(&mut ops, 15, &args).is_err());
+                ops.current = sym.clone();
+                assert!(op(&mut ops, 28, &args).is_err());
+            }
+            ops.current = sym.clone();
+            assert!(op(&mut ops, 16, &[]).is_err());
+            // READLINK reveals text only; it does not follow.
+            ops.current = sym.clone();
+            op(&mut ops, 27, &[])?;
+        }
+        assert_eq!(std::fs::read(e.outside.join("secret"))?, b"secret");
+        assert_eq!(std::fs::read_dir(&e.outside)?.count(), 1);
+        // LOOKUP of the name "secret" through a path-shaped name is not a component.
+        ops.set(Handle::Real(volume.root.clone()));
+        assert_eq!(
+            op(&mut ops, 15, &name(b"out/secret")?).err(),
+            Some(Status(10041))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_swapped_between_lookup_and_next_operation_does_not_escape() -> Result<()> {
+        let e = Escape::new()?;
+        std::fs::create_dir(e.export.join("d"))?;
+        std::fs::write(e.export.join("d/inner"), b"in")?;
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Real(volume.root.clone()));
+        op(&mut ops, 15, &name(b"d")?)?;
+        let d = ops.current.clone();
+        // Host swaps the directory for a symlink to the outside tree.
+        std::fs::rename(e.export.join("d"), e.base.join("d-moved"))?;
+        std::os::unix::fs::symlink(&e.outside, e.export.join("d"))?;
+        // The held handle still names the original directory object.
+        ops.current = d.clone();
+        assert!(op(&mut ops, 15, &name(b"secret")?).is_err());
+        ops.current = d;
+        op(&mut ops, 15, &name(b"inner")?)?;
+        // A fresh LOOKUP of the swapped name yields the symlink, not its target.
+        ops.set(Handle::Real(volume.root.clone()));
+        op(&mut ops, 15, &name(b"d")?)?;
+        assert!(matches!(&ops.current, Some(Handle::Real(n)) if n.kind == fs::FileType::Symlink));
+        assert!(op(&mut ops, 15, &name(b"secret")?).is_err());
+        // Swap during the opposite order: LOOKUP symlink-to-be after planting.
+        std::fs::remove_file(e.export.join("d"))?;
+        std::os::unix::fs::symlink(&e.outside, e.export.join("late"))?;
+        ops.set(Handle::Real(volume.root.clone()));
+        op(&mut ops, 15, &name(b"late")?)?;
+        assert!(op(&mut ops, 15, &name(b"secret")?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn open_through_a_planted_symlink_is_refused() -> Result<()> {
+        let e = Escape::new()?;
+        std::os::unix::fs::symlink(e.outside.join("secret"), e.export.join("s"))?;
+        let volume = Volume::new(&e.export)?;
+        let node = volume.open_child(&volume.root, b"s")?;
+        assert_eq!(reopen(&node, 1).err(), Some(Status(10029)));
+        Ok(())
+    }
 }
