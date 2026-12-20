@@ -9,7 +9,7 @@ mod space;
 use crate::status::{
     BAD_SESSION, BADSLOT, CLID_INUSE, CLIENTID_BUSY, CONN_NOT_BOUND_TO_SESSION, DELAY, FALSE_RETRY,
     INVAL, MISORDERED, NOENT, NOT_ONLY_OP, NOT_SAME, NOTSUPP, PERM, SERVERFAULT, STALE_CLIENT,
-    TOOSMALL,
+    TOOSMALL, WRONG_CRED,
 };
 use crate::{
     nfs::{Budget, error_size},
@@ -729,15 +729,35 @@ impl Sessions {
         table.sessions.remove(&id);
         Ok(())
     }
+    /// Unit tests act as [`test_principal`].
+    #[cfg(test)]
     pub(crate) fn destroy_client(
         &self,
         x: &mut Input<'_>,
         volume: &Volume,
         budget: Budget,
     ) -> Result<()> {
+        self.destroy_client_for(x, volume, budget, &test_principal())
+    }
+
+    /// RFC 8881 18.50.3 and 15.1.6.4: only the principal that established the
+    /// client ID may destroy it; any other gets NFS4ERR_WRONG_CRED, whether
+    /// or not the record is busy. `binding::destroy_client` decides.
+    pub(crate) fn destroy_client_for(
+        &self,
+        x: &mut Input<'_>,
+        volume: &Volume,
+        budget: Budget,
+        who: &Principal,
+    ) -> Result<()> {
         let id = ClientId(x.quad()?);
         budget.check(x, 0)?;
         let mut t = lock(&self.table)?;
+        if let Some(record) = t.clients.get(&id)
+            && !binding::destroy_client(same_principal(&record.principal, who))
+        {
+            return Err(WRONG_CRED);
+        }
         if t.clients.get(&id).is_some_and(Client::pinned)
             || t.sessions.values().any(|s| s.client == id)
             || volume.has_state(id)?
@@ -759,6 +779,8 @@ pub(crate) struct Sequence {
     highest: u32,
     cache: bool,
     next_error: usize,
+    /// The client owes a reclaim: set by the dispatcher from `Volume::reclaim_needed`.
+    pub(crate) reclaim_needed: bool,
 }
 impl Sequence {
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
@@ -769,6 +791,7 @@ impl Sequence {
             highest: x.word()?,
             cache: x.boolean()?,
             next_error: error_size(x),
+            reclaim_needed: false,
         })
     }
 }
@@ -924,7 +947,6 @@ impl Session {
         count: u32,
         len: usize,
         trailer: usize,
-        reclaim_needed: bool,
         out: &mut Output,
     ) -> Result<Action<'a>> {
         //= rfc8881.txt#section-18.36.3
@@ -959,7 +981,12 @@ impl Session {
             seq.slot,
             window.highest,
             window.target,
-            self.callback.status() | if reclaim_needed { RESTART_RECLAIM_NEEDED } else { 0 },
+            self.callback.status()
+                | if seq.reclaim_needed {
+                    RESTART_RECLAIM_NEEDED
+                } else {
+                    0
+                },
         ]);
         let (bound, overflow) =
             //= rfc8881.txt#section-18.36.3

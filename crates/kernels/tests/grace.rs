@@ -1,7 +1,9 @@
 //! RECLAIM_COMPLETE and reclaim admission against RFC 8881 18.51.3 and
 //! 18.16.3, independent of the Verus proof. Run with `mut_complete_twice` or
 //! `mut_reclaim_after_complete` to see each rule go red.
-use glidenfs_kernels::grace::{Admission, Completion, Kind, Request, Standing, admit, complete, reclaim_needed};
+use glidenfs_kernels::grace::{
+    Admission, Completion, Kind, Request, Standing, admit, complete, reclaim_needed,
+};
 
 #[test]
 fn second_global_reclaim_complete_is_complete_already() {

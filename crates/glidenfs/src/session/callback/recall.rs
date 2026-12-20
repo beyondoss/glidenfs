@@ -507,12 +507,13 @@ mod tests {
             highest: slot,
             cache: true,
             next_error: 8,
+            reclaim_needed: false,
         }
     }
 
     fn accept(s: &Session, seq: &Sequence, count: u32) -> Result<u32> {
         let mut out = Output::default();
-        let Action::Execute(r) = s.begin(seq, b"low", count, 128, 0, false, &mut out)? else {
+        let Action::Execute(r) = s.begin(seq, b"low", count, 128, 0, &mut out)? else {
             return Err(MISORDERED);
         };
         r.finish(0, count, &[])?;
@@ -545,7 +546,7 @@ mod tests {
         };
         let high = seq(15, 1);
         let Action::Execute(pending) =
-            session.begin(&high, b"busy", 2, 128, 0, false, &mut Output::default())?
+            session.begin(&high, b"busy", 2, 128, 0, &mut Output::default())?
         else {
             return Err(MISORDERED);
         };
@@ -568,7 +569,7 @@ mod tests {
         assert_eq!(accept(&session, &seq(1, 1), 2)?, 7);
         assert!(space.charge(1).is_err());
         assert!(matches!(
-            session.begin(&high, b"busy", 2, 128, 0, false, &mut Output::default())?,
+            session.begin(&high, b"busy", 2, 128, 0, &mut Output::default())?,
             Action::Cached { .. }
         ));
         assert_eq!(accept(&session, &seq(0, 4), 2)?, 7);

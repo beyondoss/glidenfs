@@ -133,11 +133,12 @@ fn first(
 ) -> Result<(u32, u32)> {
     let sessions = &export.sessions;
     if op == 53 {
-        let seq = Sequence::read(x)?;
+        let mut seq = Sequence::read(x)?;
         if count == 1 {
             x.end()?;
         }
         let (session, mut pin) = sessions.admit(seq.id, &export.volume)?;
+        seq.reclaim_needed = export.volume.reclaim_needed(session.client)?;
         //= rfc8881.txt#section-2.10.6.4
         //# A replier MAY return NFS4ERR_REQ_TOO_BIG
         //# as the status for the first operation (SEQUENCE or CB_SEQUENCE) in
@@ -147,8 +148,7 @@ fn first(
         //# COMPOUND or CB_COMPOUND request (which means that at least one
         //# operation did execute and that the state of the slot in the reply
         //# cache does change).
-        let reclaim = export.volume.reclaim_needed(session.client)?;
-        let action = session.begin(&seq, identity, count, call.len, call.trailer, reclaim, out)?;
+        let action = session.begin(&seq, identity, count, call.len, call.trailer, out)?;
         // SP4_NONE allows implicit association, including a retransmission.
         call.bindings.attach(&session);
         pin.accept();
@@ -210,7 +210,10 @@ fn first(
             )?
         }
         44 => sessions.destroy_session(x, None, true, Budget::UNLIMITED, call.bindings)?,
-        57 => sessions.destroy_client(x, &export.volume, Budget::UNLIMITED)?,
+        57 => {
+            let who = call.bindings.principal.as_deref().ok_or(SERVERFAULT)?;
+            sessions.destroy_client_for(x, &export.volume, Budget::UNLIMITED, who)?
+        }
         _ => return Err(OP_NOT_IN_SESSION),
     }
     x.end()?;
@@ -280,7 +283,15 @@ fn execute(
                     .sessions
                     .destroy_session(x, Some(session), following == 0, budget, bindings)
             }
-            57 => export.sessions.destroy_client(x, &export.volume, budget),
+            57 => bindings
+                .principal
+                .clone()
+                .ok_or(SERVERFAULT)
+                .and_then(|who| {
+                    export
+                        .sessions
+                        .destroy_client_for(x, &export.volume, budget, &who)
+                }),
             53 => Err(SEQUENCE_POS),
             58 => x.boolean().and_then(|one| {
                 if one && !files.has_handle() {

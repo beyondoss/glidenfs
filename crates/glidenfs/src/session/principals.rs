@@ -3,7 +3,9 @@
 //! case it derives from. `mut_principal_ignored` in the kernels crate is the
 //! behavior before binding and turns these red.
 use super::*;
-use crate::status::{BAD_SESSION, CLID_INUSE, NOT_SAME, PERM, STALE_CLIENT};
+use crate::status::{
+    BAD_SESSION, CLID_INUSE, CLIENTID_BUSY, NOT_SAME, PERM, STALE_CLIENT, WRONG_CRED,
+};
 use std::time::Duration;
 
 const UPDATE_FLAG: u32 = UPDATE;
@@ -94,6 +96,13 @@ impl World {
         arg.0.extend_from_slice(&session);
         self.s
             .destroy_session(&mut Input(&arg.0), None, true, Budget::UNLIMITED, bindings)
+    }
+
+    fn destroy_client(&self, who: &Principal, client: ClientId) -> Result<()> {
+        let mut arg = Output::default();
+        arg.quad(client.0);
+        self.s
+            .destroy_client_for(&mut Input(&arg.0), &self.volume, Budget::UNLIMITED, who)
     }
 
     fn sessions(&self) -> Result<usize> {
@@ -209,5 +218,23 @@ fn an_expired_lease_never_blocks_another_principal() -> Result<()> {
     let fresh = w.exchange(&bob(), b"owner", 5, 0)?;
     assert_ne!(fresh, client);
     assert_eq!(w.s.find(session).map(|_| ()), Err(BAD_SESSION));
+    Ok(())
+}
+
+/// TI-15 / RFC 8881 18.50.3 and 15.1.6.4: DESTROY_CLIENTID is an operation
+/// that manipulates state; another principal gets NFS4ERR_WRONG_CRED, busy
+/// or not, and the record stays intact. The owner still gets CLIENTID_BUSY
+/// while sessions exist and succeeds once none are left.
+#[test]
+fn another_principal_cannot_destroy_a_client_id() -> Result<()> {
+    let w = World::new()?;
+    let (client, session, links) = w.confirmed(&alice(), b"owner")?;
+    assert_eq!(w.destroy_client(&bob(), client), Err(WRONG_CRED), "busy");
+    assert_eq!(w.destroy_client(&alice(), client), Err(CLIENTID_BUSY));
+    w.destroy(session, &links)?;
+    assert_eq!(w.destroy_client(&bob(), client), Err(WRONG_CRED), "idle");
+    assert_eq!(w.exchange(&alice(), b"owner", 1, 0)?, client);
+    assert_eq!(w.destroy_client(&alice(), client), Ok(()));
+    assert_eq!(w.destroy_client(&bob(), client), Err(STALE_CLIENT));
     Ok(())
 }

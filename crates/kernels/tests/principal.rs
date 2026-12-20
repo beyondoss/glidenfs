@@ -1,7 +1,7 @@
 //! RFC 8881 18.35.4 scenarios 1-9 and 18.36.4 phase 3 against the binding
 //! kernel. The `mut_principal_ignored` and `mut_replace_live` features must
 //! turn these red.
-use glidenfs_kernels::principal::{Exchange, Held, create_session, exchange};
+use glidenfs_kernels::principal::{Exchange, Held, create_session, destroy_client, exchange};
 
 fn held(same_principal: bool, same_verifier: bool, live: bool) -> Option<Held> {
     Some(Held {
@@ -65,4 +65,11 @@ fn the_owner_is_never_locked_out() {
 #[test]
 fn a_foreign_principal_cannot_confirm_or_replay_a_create_session() {
     assert!(!create_session(false));
+}
+
+/// RFC 8881 18.50.3, 15.1.6.4: only the establishing principal destroys a client ID.
+#[test]
+fn only_the_establishing_principal_destroys_a_client_id() {
+    assert!(destroy_client(true));
+    assert!(!destroy_client(false));
 }

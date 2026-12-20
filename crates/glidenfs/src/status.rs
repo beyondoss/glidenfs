@@ -61,4 +61,7 @@ pub(crate) const OP_NOT_IN_SESSION: Status = Status(10071);
 pub(crate) const CLIENTID_BUSY: Status = Status(10074);
 pub(crate) const FALSE_RETRY: Status = Status(10076);
 pub(crate) const NOT_ONLY_OP: Status = Status(10081);
+/// NFS4ERR_WRONG_CRED, RFC 8881 15.1.6.4.
+const WRONG_CRED_CODE: u32 = 10082;
+pub(crate) const WRONG_CRED: Status = Status(WRONG_CRED_CODE);
 pub(crate) const WRONG_TYPE: Status = Status(10083);

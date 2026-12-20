@@ -110,4 +110,16 @@ pub fn create_session(same_principal: bool) -> (proceed: bool)
     same_principal
 }
 
+/// DESTROY_CLIENTID against a record established by `same_principal` or not
+/// (RFC 8881 18.50.3, 15.1.6.4 "a principal that was not allowed to modify
+/// that piece of state"). Checked before the busy test, so that a foreign
+/// principal learns nothing about the record.
+pub fn destroy_client(same_principal: bool) -> (proceed: bool)
+    ensures proceed == same_principal,
+{
+    #[cfg(feature = "mut_principal_ignored")]
+    return true;
+    same_principal
+}
+
 } // verus!
