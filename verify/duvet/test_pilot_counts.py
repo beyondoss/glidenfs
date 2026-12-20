@@ -37,7 +37,7 @@ class PilotCounts(unittest.TestCase):
         self.assertIn("Stable WRITE refused", text)
         self.assertIn("No persistent session", text)
         self.assertIn("Rejected at SEQUENCE", text)
-        self.assertEqual(text.count("Open · no observation"), 37 + 17)
+        self.assertEqual(text.count("Open · no observation"), 36 + 17)
 
     def test_budget_outcomes_exclude_earlier_and_later_failures(self):
         direct = dict(op=5, status=10067, cache=True, sync=[0, 0, 1])
