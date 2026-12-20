@@ -731,6 +731,26 @@ crash during grace can still recover the previous set if competing
 access has not resumed. The snapshot records clients, not specific
 grants. The snapshot alone cannot establish which grants a client may reclaim. This limits the fixture to trusted clients.
 
+## How is request cost measured?
+
+`cargo bench -p glidenfs --bench compound` (release; run it on E2B with
+`gnfs-e2b.sh`, never in main-check) starts a real in-process server and drives
+one loopback connection. Each case is 32 samples of 2,000 requests; it prints
+the p50 and p95 of the per-sample mean. Cases: an RPC NULL (the floor: loopback
+and RPC framing, no COMPOUND), SEQUENCE+PUTROOTFH+GETATTR, a 5-op OPEN, a
+64 KiB WRITE, and EXCHANGE_ID with a new owner each call (the client-table
+scan and, past 1,024 unconfirmed clients, the oldest-first eviction). Subtract
+the NULL row to read the COMPOUND cost. Compare one case before and after a
+request-path change, on the same machine. Reference run (E2B, 4 vCPU):
+
+| Case | p50 ns | p95 ns |
+| --- | --- | --- |
+| NULL (floor) | 40,992 | 47,384 |
+| SEQUENCE+PUTROOTFH+GETATTR | 45,339 | 52,277 |
+| 5-op OPEN | 56,845 | 62,770 |
+| WRITE 64 KiB | 142,393 | 159,241 |
+| EXCHANGE_ID new owner | 74,565 | 81,852 |
+
 ## Limits of this implementation
 
 - An export can hold 4,096 lock owners and 65,536 ranges, with up to

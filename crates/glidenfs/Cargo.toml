@@ -33,3 +33,9 @@ stateright = "=0.31.0"
 # Attack tests connect from a chosen source address.
 rustix = { version = "1.1.6", features = ["net"] }
 hegeltest = "0.50.4"
+
+# Per-request cost of the COMPOUND path; `cargo bench -p glidenfs --bench compound`.
+[[bench]]
+name = "compound"
+harness = false
+required-features = ["fixture"]
