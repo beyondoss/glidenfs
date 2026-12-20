@@ -373,3 +373,12 @@ isolation bullet under "What would qualify a release?"; `verify/identity.md`
 rows CSESS9, EID5e, EID5g, EID6g as the step 3 acceptance; the audit rows
 TI-02, TI-11, TI-12, TI-14, TI-15, TI-26, TI-27, S-6, SB-T1..T4 move to
 covered only with a recorded red-to-green on the same build.
+
+## 7. Lead decisions (2026-12-20)
+
+- **D1.** Production supports two grant kinds. `Krb5i` (a principal set) for clients that can hold keys. `Attested` for sandbox guests: the platform keeps secrets out of guests, so guests cannot hold Kerberos keys. An Attested listener is reachable only through a host-assigned per-tenant path (a vsock CID, or a per-guest network path the host owns), and the grant names that path. The admission kernel takes the transport evidence as input. AUTH_SYS is accepted only on Attested listeners; any AUTH_SYS body on a Krb5i or unattested listener is denied. The Attested evidence source is part of the implementation lane: name exactly what the host guarantees and test spoofing from another tenant's path.
+- **D2.** Strict binding: yes, landed after the Linux client check of which credential Linux uses for session operations.
+- **D3.** Machine principals only in the MVP.
+- **D4.** S-1 is vacuous under the one-identity mapping (RFC 8881 §2.10.6.1: the replier "is permitted (but not always obligated)" to return SEQ_FALSE_RETRY). It reopens with D1's Attested grant if distinct AUTH_SYS identities are honored.
+- **D5.** Ship the default budgets; measure under load later.
+- **D6.** The trusted loopback fixture moves behind a cargo feature so it cannot be built into a production binary.
