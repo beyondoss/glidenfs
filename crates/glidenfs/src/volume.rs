@@ -39,6 +39,8 @@ mod grace;
 mod snapshot;
 use creation::Creation;
 #[cfg(all(test, feature = "fixture"))]
+mod fault_red;
+#[cfg(all(test, feature = "fixture"))]
 mod fault_rows;
 #[cfg(test)]
 mod gaps;
