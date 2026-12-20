@@ -299,6 +299,15 @@ fn an_attested_peer_cannot_take_the_whole_export() -> std::io::Result<()> {
 #[test]
 fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::io::Result<()> {
     use std::net::Ipv4Addr;
+    // The attack holds 512 client sockets and the server holds 512 more.
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: limits.maximum,
+            maximum: limits.maximum,
+        },
+    )?;
     let stop = AtomicBool::new(false);
     let dirs = [root("iso-conn-1")?, root("iso-conn-2")?, root("iso-conn-3")?];
     let ports = [free_port()?, free_port()?, free_port()?];
