@@ -30,6 +30,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| Status(10006))
 }
 const NO_SPACE: Status = Status(28);
+const PENDING_CLIENTS: usize = 1024;
 const DELAY: Status = Status(10008);
 const STALE_CLIENT: Status = Status(10022);
 const BAD_SESSION: Status = Status(10052);
@@ -207,15 +208,27 @@ impl Registry {
             }
             return Ok(id);
         }
-        if pending.is_none() && self.clients.len() >= 1024 {
-            return Err(DELAY);
-        }
         let id = ClientId(u64::from_be_bytes(random()?));
         if self.clients.contains_key(&id) {
             return Err(DELAY);
         }
         if let Some(old) = pending {
             self.clients.remove(&old);
+        } else if self.clients.values().filter(|c| !c.confirmed).count() >= PENDING_CLIENTS {
+            // RFC 8881 §18.35.4: an unconfirmed record SHOULD be removed
+            // within a lease. Bound the table by the oldest, never by
+            // refusing every later owner. Confirmed records are not counted;
+            // their number is bounded by session space.
+            let mut oldest = None;
+            for (&id, c) in self.clients.iter().filter(|(_, c)| !c.confirmed) {
+                let at = *lock(&c.last_renewal)?;
+                if oldest.is_none_or(|(_, first)| at < first) {
+                    oldest = Some((id, at));
+                }
+            }
+            if let Some((id, _)) = oldest {
+                self.clients.remove(&id);
+            }
         }
         let now = Instant::now();
         self.deadline(now);
@@ -423,7 +436,7 @@ impl Sessions {
             true
         };
         budget.check_end(x)?;
-        if owner.is_empty() || flags & !(UPDATE | 0x0007_0103) != 0 || !valid_impl {
+        if flags & !(UPDATE | 0x0007_0103) != 0 || !valid_impl {
             return Err(INVAL);
         }
         protection.validate(self.protected())?;
@@ -482,6 +495,11 @@ impl Sessions {
                 .resolve()
                 .and_then(|callback| table.create(client, flags, fore, back, callback, volume));
             let c = table.clients.get_mut(&client).ok_or(STALE_CLIENT)?;
+            // RFC 8881 §15.1.1.3: DELAY is a transient refusal, and nothing
+            // was created. Leave the slot so the same csa_sequenceid retries.
+            if result.as_ref().is_err_and(|e| *e == DELAY) {
+                return Err(DELAY);
+            }
             c.serial = seq;
             if result.is_ok() && !c.confirmed {
                 *lock(&c.last_renewal)? = Instant::now();
@@ -666,6 +684,7 @@ pub(crate) struct Reservation<'a> {
     request: &'a [u8],
     buffer: Vec<u8>,
     granted: u32,
+    finished: bool,
     pub limit: usize,
     pub too_big: Status,
 }
@@ -673,11 +692,12 @@ impl Reservation<'_> {
     pub fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
         let request_len = self.request.len();
         debug_assert!(!self.seq.cache || tail.len() <= self.buffer.capacity() - request_len);
+        let mut bytes = std::mem::take(&mut self.buffer);
         let replayable =
-            replay::record_reply(&mut self.buffer, self.request, tail, self.seq.cache, count);
+            replay::record_reply(&mut bytes, self.request, tail, self.seq.cache, count);
         *lock(self.slot)? = Slot::Done {
             serial: self.seq.serial,
-            bytes: self.buffer,
+            bytes,
             request_len,
             granted: self.granted,
             //= rfc8881.txt#section-2.10.6.4
@@ -687,7 +707,30 @@ impl Reservation<'_> {
             //# or csa_cachethis is TRUE.
             reply: replayable.then_some(Reply { status, count }),
         };
+        self.finished = true;
         Ok(())
+    }
+}
+// An execution that ends without `finish` (an encoding error, a failed
+// slot lock, an unwinding panic) still ran, so its sequence ID is spent.
+// Record it as finished with no cached reply: a retry gets
+// RETRY_UNCACHED_REP and the next ID runs, never DELAY or MISORDERED forever.
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut bytes = std::mem::take(&mut self.buffer);
+        replay::record_reply(&mut bytes, self.request, &[], false, 2);
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Slot::Done {
+            serial: self.seq.serial,
+            bytes,
+            request_len: self.request.len(),
+            granted: self.granted,
+            reply: None,
+        };
+        debug_assert_eq!(slot.phase(), replay::aborted(self.seq.serial));
     }
 }
 pub(crate) enum Action<'a> {
@@ -715,9 +758,6 @@ impl Session {
         trailer: usize,
         out: &mut Output,
     ) -> Result<Action<'a>> {
-        if seq.slot > seq.highest {
-            return Err(Status(10077));
-        }
         //= rfc8881.txt#section-18.36.3
         //# If a requester sends a
         //# request that exceeds ca_maxrequestsize, the error
@@ -820,6 +860,7 @@ impl Session {
                 Ok(Action::Execute(Reservation {
                     buffer,
                     granted: window.highest,
+                    finished: false,
                     slot,
                     seq,
                     request,

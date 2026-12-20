@@ -89,7 +89,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | CL22 | §18.35.4 case 8: UPD, wrong verifier: NOT_SAME, record intact | unkeyed | server | applicable | session.rs:196-198 | LC:312 | n | - | covered |
 | CL23 | §18.35.4 case 9: UPD, wrong principal: PERM, record intact | unkeyed | server | applicable in principle; no principal | missing | pynfs EID6a/c/e/g (cross-principal) named | y | - | gap (S-6) |
 | CL24 | §18.35.4 "Any unconfirmed record that is not confirmed within a lease period SHOULD be removed" | SHOULD | server | applicable | session.rs:222,lease.rs:87 (confirmed filter) | LC:815-831 `failed_sequence_and_unconfirmed_clients_do_not_pin_capacity` (assertion on capacity, not on removal; removal not read) | n | lease kernel | gap |
-| CL25 | §18.35.4 pending cap | - | server | not in RFC; implementation limit: 1024 clients (confirmed plus pending) answer DELAY | session.rs:210 | none | n | - | gap (availability, S-8) |
+| CL25 | §18.35.4 pending cap | - | server | not in RFC; implementation limit: 1024 clients (confirmed plus pending) answer DELAY | session.rs:210 | none | n | - | covered (S-8 fixed): `a_flood_of_unconfirmed_records_never_blocks_a_new_owner`; cap counts unconfirmed records only and evicts the oldest |
 | CL26 | §2.4.3 "EXCHANGE_ID for an owner with no state or expired lease: MUST allow and confirm if followed by CREATE_SESSION" | MUST | server | applicable | session.rs:50-94 (lease.rs), 202-235 | none (needs expiry then re-EXCHANGE_ID with same owner) | y | lease kernel | gap |
 | CL27 | §2.4.3 same principal + new verifier: after confirming CREATE_SESSION server deletes state; same verifier "MUST NOT delete state" | MUST | server | applicable | session.rs:298-305 (old removed only at confirmation), 202-209 | LC:306-322 asserts the old session survives until the new CREATE_SESSION (314-318); same-verifier non-deletion not asserted | n | client_kernel | gap |
 | CL28 | §2.4.2 "As long as there are sessions, opens, locks, delegations, layouts, or wants, the server MUST NOT release the client ID" | MUST | server | applicable: only lease expiry releases, and a pinned client is never expired | lease.rs:50-94 | LC:786-813 `expiry_retires_the_whole_client_only_after_the_last_reply` | n | lease kernel | covered |
@@ -120,7 +120,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SS13 | §18.34.3 reply: FORE->FORE, BACK->BACK, FORE_OR_BOTH->FORE or BOTH, BACK_OR_BOTH->BACK or BOTH | MUST | server | applicable: new fore bind of 3 returns FORE (1); back of 7 returns BOTH (3) | session.rs:95-108 | NT:912-938: dir 3 from fresh -> 0 status; granted value not asserted (only status) | y | bind_kernel | gap |
 | SS14 | §18.34.3 re-bind of an already associated connection "no effect, MUST respond NFS4_OK, unless the client is demanding changes ... then MUST return NFS4ERR_INVAL" | MUST | server | applicable | session.rs:108-109 | NT:912-938 asserts OK for repeats ([1,3,1]) and INVAL for [2],[7] over FORE, and for [1],[3] over BACK | y | bind_kernel | covered |
 | SS15 | §18.34.3 BIND to unknown session | unkeyed | server | applicable: BADSESSION | nfs.rs:151 `find` | none in repo | n | - | gap |
-| SS16 | §15.1.1.1 enumerations outside the XDR enum: BADXDR. bctsa_dir values other than 1,2,3,7 | MUST | server | applicable; code answers INVAL (22) | session.rs:109 | NT:912 asserts 22 for dir 4, locking in the deviation | y | - | suspected-bug (S-7) |
+| SS16 | §15.1.1.1 enumerations outside the XDR enum: BADXDR. bctsa_dir values other than 1,2,3,7 | MUST | server | applicable; code answers INVAL (22) | session.rs:109 | NT:912 asserts 22 for dir 4, locking in the deviation | y | - | covered (S-7 fixed): `binding_preserves_the_direction_of_each_association` asserts BADXDR for dir 0,4,5,6,8,u32::MAX |
 | SS17 | §18.34.3 bctsa_use_conn_in_rdma_mode: non-RDMA transport | unkeyed | server | applicable: parsed (boolean BADXDR), answered false | nfs.rs:149-155 | none | n | - | gap |
 | SS18 | §18.34.3 SP4_MACH_CRED / SP4_SSV: BIND must use the machine/SSV credential | MUST | server | inapplicable: SP4_NONE only | - | - | n | - | covered (vacuous) |
 | SS19 | §2.10.8.3 hijack: session ID must resist guessing; BIND/DESTROY with SP4_NONE need no principal | unkeyed (security) | server | applicable: 128-bit random ids; isolation by export | session.rs:265; exports own separate registries (`Export.sessions`) | none for cross-export isolation; none for guessing | n | - | gap (S-6, tenant isolation) |
@@ -139,7 +139,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SL6 | §2.10.6.1 retransmission, original executed: return cached reply | MUST (§18.46.3 "replies with what is recorded") | server | applicable | session.rs:779-797 | SP Retry asserts byte-identical reply (without_xid) at 190-210; NT:247 | n | session_replay | covered |
 | SL7 | §2.10.6.1 misordered retry (id less) and misordered new (two or more): "MUST return NFS4ERR_SEQ_MISORDERED" | MUST | server | applicable | session.rs:657 | SP Skew asserts SEQ_MISORDERED for every other delta (228-250); session.rs:868 | n | session_replay | covered |
 | SL8 | §2.10.6.1 slot ID, sequence ID and session ID replace XID: replier MUST return the XID of the request | MUST | server | applicable | rpc.rs:121 `out.words([0,xid,1])` | SP compares replies `without_xid`, so XID echo is not asserted | n | - | gap |
-| SL9 | §2.10.6.1 highest_slotid: requester MUST indicate the highest outstanding slot | MUST | client | client-only. Server side: slot > sa_highestslotid answered BAD_HIGH_SLOT | session.rs:718-720 | none | y | - | suspected-bug (S-5) |
+| SL9 | §2.10.6.1 highest_slotid: requester MUST indicate the highest outstanding slot | MUST | client | client-only. Server side: slot > sa_highestslotid answered BAD_HIGH_SLOT | session.rs:718-720 | none | y | - | covered (S-5 fixed): no BAD_HIGH_SLOT from slot > sa_highest_slotid |
 | SL10 | §2.10.6.1 sr_highest_slotid "SHOULD be no less than the highest_slotid the requester indicated" | SHOULD | server | applicable: returns window.highest (>= table-1 until a recall lowers it) | session.rs:740,748-753 | README "Returning slots under pressure" (callbacks lane) | n | window_kernel | gap |
 | SL11 | §2.10.6.1 forced lowering: server MAY return BAD_HIGH_SLOT "unless the slot ID is greater than the new enforced highest and the request is a retry" | MAY | server | applicable: never compares sa_highestslotid with the enforced highest | session.rs:718 compares only slot with sa_highestslotid | none | y | window_kernel | gap (optional behavior unimplemented) |
 | SL12 | §2.10.6.1 "SHOULD retain the slots it wants to retire until the requester sends highest_slotid <= new enforced" | SHOULD | server | applicable | callback/recall.rs:168-212 (retain until solo SEQUENCE proves receipt) | recall.rs:463,526 tests (slot release) | n | window_kernel | covered (callbacks lane credits) |
@@ -152,7 +152,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SL19 | §2.10.6.1.3 second op illegal or prohibited (SETCLIENTID): "MUST NOT ever return RETRY_UNCACHED_REP; MUST return OP_ILLEGAL/BADXDR/NOTSUPP" | MUST | server | applicable | nfs.rs:30-37,122-130 | NT:815-833 `mandatory_errors_survive_an_uncached_retry` asserts 10004/10044 for ops 20,30,35,36,39,59,10044 | n | - | covered |
 | SL20 | §2.10.6.1.3 second op can fail otherwise: "MAY return another status provided the operation is not executed" | MAY | server | applicable | nfs.rs:122-130 | NT:722-764 | n | - | covered |
 | SL21 | §2.10.6.1.3.1 false retry: server "permitted but not obligated" to return SEQ_FALSE_RETRY when ops/args differ | MAY | server | applicable: request bytes after the tag compared | session.rs:644-660; nfs.rs:47 | SP FalseRetry asserts either original reply or FALSE_RETRY (214-226); session.rs:866 asserts FALSE_RETRY | n | session_replay | covered |
-| SL22 | §2.10.6.1.3.1 retry by a different user (translated): "MUST return NFS4ERR_SEQ_FALSE_RETRY" | MUST | server | applicable in principle: AUTH_SYS credentials are parsed and discarded, request identity excludes the RPC credential and tag | nfs.rs:47 identity starts after minorversion; rpc.rs:171-183 | SP `a_retry_by_another_user_is_a_false_retry` (sessions.rs:325-361) is `#[ignore]`d with the same finding | y | session_replay | suspected-bug (S-1, disputed: see section 3) |
+| SL22 | §2.10.6.1.3.1 retry by a different user (translated): "MUST return NFS4ERR_SEQ_FALSE_RETRY" | MUST | server | applicable in principle: AUTH_SYS credentials are parsed and discarded, request identity excludes the RPC credential and tag | nfs.rs:47 identity starts after minorversion; rpc.rs:171-183 | SP `a_retry_by_another_user_is_a_false_retry` (sessions.rs:325-361) is `#[ignore]`d with the same finding | y | session_replay | refuted-as-bug (S-1): all AUTH_SYS users translate to one local identity, so the retry is not a false retry; reopen with distinct AUTH_SYS identities (isolation lane) |
 | SL23 | §2.10.6.1.3.1 retry has illegal/prohibited op: MAY FALSE_RETRY, "MUST do so if users differ" | MAY | server | applicable | session.rs:644-660 | none | n | - | gap |
 | SL24 | §2.10.6.2 retry while original in progress: "SHOULD return NFS4ERR_DELAY" (MAY MISORDERED) | SHOULD | server | applicable | session.rs:613 (kernel Delay) | session.rs:864 asserts Running+same serial = DELAY; NT:484 `pending_commit_rejects_duplicate...`; LC:399 `concurrent_slots_admit_one_execution...` | n | session_replay | covered |
 | SL25 | §2.10.6.2 requester MUST NOT retry unless the connection disconnected | MUST | client | client-only | - | - | n | - | n/a |
@@ -166,7 +166,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SL33 | §2.10.6.5 persistence, DEADSESSION | MUST | server | inapplicable: PERSIST never granted, cache is volatile (kernels grant_flags) | session.rs:324 | LC:183-218 asserts PERSIST cleared | n | - | covered |
 | SL34 | §2.10.6.5 "execution and placement of results in the persistent cache MUST be atomic" | MUST | server | inapplicable (volatile cache); in-memory atomicity at `finish` | session.rs:673-691 | - | n | - | covered |
 | SL35 | volatile loss on restart: a retry after restart returns BADSESSION; non-idempotent op may repeat after grace | unkeyed | server | applicable | all sessions in memory (session.rs:66-73) | restart.md recordings (restart lane) | y | - | gap (restart lane) |
-| SL36 | liveness: every slot is eventually freed | design | server | applicable: `Reservation` has no Drop, so an Err after `begin` leaves the slot Running (retries DELAY, next id MISORDERED) | session.rs:663-692, nfs.rs:130-135 | none | n | slot liveness ranking | gap (S-3) |
+| SL36 | liveness: every slot is eventually freed | design | server | applicable: `Reservation` has no Drop, so an Err after `begin` leaves the slot Running (retries DELAY, next id MISORDERED) | session.rs:663-692, nfs.rs:130-135 | none | n | slot liveness ranking | covered (S-3 fixed): `an_execution_that_never_finishes_leaves_an_uncached_retryable_slot`; kernel `aborted` |
 | SL37 | §2.10.6.1.3 / replay buffer allocation failure leaves old replay intact | design | server | applicable | session.rs:612-626 (`prepare`) | LC:1099 `replay_buffer_survives_failed_growth_and_reuses_storage` | n | - | covered |
 
 ### 2.4 SEQUENCE operation and COMPOUND rules (§18.46, §2.10.2.1)
@@ -185,13 +185,13 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SQ10 | §8.3 / §2.10.12 "MUST NOT allow lease or session timer to expire while the rest of the compound runs; after the response is sent set expiry no sooner than now+lease" | MUST | server | applicable | lease.rs:10-36 (pin until Drop after write), rpc.rs:143 | LC:786-813, 857-880 | n | lease kernel | covered |
 | SQ11 | §2.10.12 session inactivity timer: "MAY"; "MUST NOT be less than lease_time" | MAY | server | applicable: no per-session timer; sessions live until client expiry or destroy | - | - | n | - | covered (no timer exists) |
 | SQ12 | §18.46.3 sa_slotid index; slot beyond the table: BADSLOT | MUST (15.1.11.2) | server | applicable | session.rs:734 | SP BadSlot asserts BADSLOT (258-272); NT:1048 | y | session_replay | covered |
-| SQ13 | §15.1.11.3 BAD_HIGH_SLOT: "highest_slot argument ... exceeds the replier's enforced highest_slotid" | unkeyed | server | applicable; implemented as slot>sa_highestslotid instead | session.rs:718-720 | none | y | - | suspected-bug (S-5) |
+| SQ13 | §15.1.11.3 BAD_HIGH_SLOT: "highest_slot argument ... exceeds the replier's enforced highest_slotid" | unkeyed | server | applicable; implemented as slot>sa_highestslotid instead | session.rs:718-720 | none | y | - | covered (S-5 fixed): `a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation`; the optional forced-lowering BAD_HIGH_SLOT stays unimplemented (SL11) |
 | SQ14 | §18.46.3 sr_highest_slotid and sr_target_highest_slotid | unkeyed | server | applicable | session.rs:740,746-757 | README "Returning slots under pressure" | n | window_kernel | gap (callbacks lane) |
 | SQ15 | §18.46.3 status flag CB_PATH_DOWN (0x1): "bit remains set on all SEQUENCE responses on all sessions of the client until at least one backchannel is available" | MUST (§2.10.13.2.4 "MUST indicate") | server | applicable | callback.rs:195-211 | README "Callback probes" live checks (callbacks lane); protocol.md:597 | y | flags_kernel | covered (callbacks lane credits) |
 | SQ16 | §18.46.3 CB_PATH_DOWN_SESSION (0x200) set when session has no operational backchannel | MUST | server | applicable | callback.rs:207; transport.rs:114 | same | y | flags_kernel | gap (callbacks lane) |
 | SQ17 | §18.46.3 BACKCHANNEL_FAULT (0x400) | unkeyed | server | applicable | callback.rs:208-210, recall.rs:309-312 | recall.rs:387 test | y | flags_kernel | gap (callbacks lane) |
 | SQ18 | §18.46.3 CB_GSS_CONTEXTS_EXPIRING/EXPIRED (0x2, 0x4) | SHOULD/MUST | server | inapplicable: no GSS callback contexts | callback.rs:195 | - | n | - | covered (vacuous) |
-| SQ19 | §18.46.3 EXPIRED_ALL_STATE_REVOKED, EXPIRED_SOME, ADMIN_STATE_REVOKED, RECALLABLE_STATE_REVOKED (0x8-0x40): "remains set until acknowledged by FREE_STATEID" | unkeyed | server | applicable in principle: expiry drops the whole client (BADSESSION), so these bits are never set; revocations (server/revocation.rs) set no flag | callback.rs:195-211 | none | y | flags_kernel | gap (courtesy/reclaim lane; see S-11) |
+| SQ19 | §18.46.3 EXPIRED_ALL_STATE_REVOKED, EXPIRED_SOME, ADMIN_STATE_REVOKED, RECALLABLE_STATE_REVOKED (0x8-0x40): "remains set until acknowledged by FREE_STATEID" | unkeyed | server | applicable in principle: expiry drops the whole client (BADSESSION), so these bits are never set; revocations (server/revocation.rs) set no flag | callback.rs:195-211 | none | y | flags_kernel | inapplicable until a feature revokes individual state (S-11 disposition) |
 | SQ20 | §18.46.3 RESTART_RECLAIM_NEEDED (0x100): "every SEQUENCE returns it until global RECLAIM_COMPLETE" | MUST | server | applicable after restart with a grace period; flag word has no such bit | callback.rs:195-211, volume/grace.rs | none | y | flags_kernel (shares grace kernel) | gap (reclaim lane) |
 | SQ21 | §18.46.3 LEASE_MOVED, DEVID_CHANGED, DEVID_DELETED | n/a | server | inapplicable: no migration, no pNFS | - | - | n | - | covered (vacuous) |
 | SQ22 | §18.46.4 "server MUST maintain a mapping of session ID to client ID to validate stateid-taking operations" | MUST | server | applicable | session.rs:130,`compound(session.client)` nfs.rs:171 | stateid lane | n | - | gap (stateid lane) |
@@ -222,7 +222,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | CS16 | §18.36.4 phase 2: sequence not equal and more than one greater: SEQ_MISORDERED, slot unchanged | MUST | server | applicable | session.rs:491-493 | LC:314 asserts MISORDERED for the skipped id | y | client_kernel | covered |
 | CS17 | §18.36.4 phase 2 vs failure: slot "is set to csa_sequenceid" before later phases, so a failed CREATE_SESSION still consumes the id and the failure is the cached result | unkeyed | server | applicable; matches the RFC text (Linux may differ) | session.rs:484-490 | LC:220-252 asserts replays of cached TOOSMALL; results.md "CSESS29" discrepancy noted in protocol.md:566 | y | client_kernel | covered (documented) |
 | CS18 | §18.36.4 retry rules: retry with same csa_sequence; may arrive in a compound with another or no SEQUENCE | MUST | both | applicable | session.rs:451-513 (no SEQUENCE dependency) | LC:324-366 (no SEQUENCE); NT:none for retry inside a compound with a different SEQUENCE | n | - | gap |
-| CS19 | §18.36.4 phase 3: confirmation atomic with session creation; "if session not created, no changes to client records" | MUST | server | applicable: `volume.confirm` and old-client release run before the final `charge`/insert; failures between them leave volume book ahead of registry (S-10) | session.rs:298-315 | LC:306-322, 367-386 (DELAY and INCUMBENT preserved); no fault-injected confirm failure | n | client_kernel | gap (S-10) |
+| CS19 | §18.36.4 phase 3: confirmation atomic with session creation; "if session not created, no changes to client records" | MUST | server | applicable: `volume.confirm` and old-client release run before the final `charge`/insert; failures between them leave volume book ahead of registry (S-10) | session.rs:298-315 | LC:306-322, 367-386 (DELAY and INCUMBENT preserved); no fault-injected confirm failure | n | client_kernel | narrowed (S-10): the only fallible step after `confirm` is a poisoned mutex, which stops the server; see S-10 disposition |
 | CS20 | §18.36.4 phase 3 unsuccessful confirmation: record under another principal: CLID_INUSE | MUST | server | applicable in principle; no principal | missing | pynfs CSESS9/10 named | y | - | gap (S-6) |
 | CS21 | §18.36.4 phase 4: "if not enough space, NFS4ERR_NOSPC" | MUST | server | applicable | session.rs:291-297, space.rs:104-117 | LC:978-1018, 1055-1098, 1143-1171 | n | resource_ledger | covered |
 | CS22 | §18.36.4 phase 4: each slot starts with sequence 0 and a contrived SEQ_MISORDERED reply; "first SEQUENCE ... MUST have sequence ID equal to 1" | MUST | server | applicable | session.rs:312 `Slot::New` | session.rs:870 | n | session_replay | covered |
@@ -282,6 +282,19 @@ slot 1 seq 1 (cache true and false); a second connection with uid 70000 sends
 the identical compound; expected: SEQUENCE status 10076 and no execution; A's
 own retry then returns the original reply.
 
+*Disposition (fix lane `sessions`, lead decision): not a bug.* RFC 8881
+§2.10.6.1.3.1 (lines 2788-2804 of the pinned text) defines a false retry by
+a principal "that translates to a different user", says the replier "is
+permitted (but not always obligated)" to return NFS4ERR_SEQ_FALSE_RETRY, and
+that "Translations of particularly privileged user values to other users due
+to the lack of appropriately secure credentials, as configured on the
+replier, should be applied before determining whether the users are the same
+or different". GlideNFS maps every AUTH_SYS user to one local identity, so
+the users never differ and the MUST ("If the replier determines the users are
+different") is not triggered. The property test stays `#[ignore]`d with a
+pointer to this row. Reopen trigger: honoring distinct AUTH_SYS identities
+(the isolation lane).
+
 **S-2 (protocol violation, low). CREATE_SESSION answered DELAY is cached and
 consumes csa_sequence.** Rule: §18.36.4 phase 2 caches the result of the slot,
 so the replay is literal RFC behavior, but the trigger is the server's own
@@ -297,6 +310,16 @@ to confirm which behavior the Linux client expects (it re-runs EXCHANGE_ID),
 then decide whether DELAY should bypass the cache. No RFC rule is violated
 today, so this is a design finding, not a violation.
 
+*Disposition: fixed.* Reading: §18.36.4 phase 2 caches the result of a
+processed request, and §15.1.1.3 defines NFS4ERR_DELAY as "retry the same
+request later". A DELAY here is the server's own transient refusal (an old
+incarnation pinned, a session ID collision) detected before any record
+changes, so the request was not processed: the slot keeps its sequence ID and
+the same csa_sequenceid retries. Terminal errors (NOSPC, INVAL, NOT_SAME...)
+still cache and replay. Tests: `delayed_replacement_preserves_old_session_and_replays_error`
+(updated: the retry with the same sequence now succeeds),
+`a_delayed_create_session_does_not_consume_its_sequence`.
+
 **S-3 (liveness). `Reservation` has no abort path.** Rule: §2.10.6.2 and the
 liveness requirement that a retry eventually gets the cached reply. Evidence:
 `begin` stores `Slot::Running` (session.rs:818); `first` propagates an `Err`
@@ -309,6 +332,13 @@ poison one slot mutex (unit test with a panicking thread holding it) and call
 `finish`; expected after the error: a retry of the same id returns DELAY only
 while the original runs, then a defined terminal outcome (cached reply or
 destruction of the session), never a slot stuck in Running.
+
+*Disposition: fixed.* `Reservation` now has a `Drop`: an execution that ends
+without `finish` records the slot as `Done` with no cached reply
+(`session_replay::aborted`, Verus lemma `aborted_is_terminal`). A retry gets
+RETRY_UNCACHED_REP, a different request FALSE_RETRY, the next ID runs; the
+caller still sees the error. Test:
+`an_execution_that_never_finishes_leaves_an_uncached_retryable_slot`.
 
 **S-4 (protocol violation, profile). Backchannel refused on the integrity
 export.** Rule: §2.10.3 "NFSv4.1 servers MUST support backchannels"; §18.33.3.
@@ -337,6 +367,11 @@ any enforced value) or at minimum the error not documented as the enforced
 highest case. Linux nfsd returns BADSLOT for any out-of-range slot and ignores
 highest (unverified from memory).
 
+*Disposition: fixed.* §15.1.11.3 ties BAD_HIGH_SLOT to the highest_slot
+argument against the replier's enforced highest_slotid, never to
+sa_slotid > sa_highestslot. The check is removed; a slot outside the table is
+BADSLOT. Test: `a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation`.
+
 **S-6 (security / tenant isolation). No principal binding for clients and
 sessions.** Rules: §2.4.3 "MUST return NFS4ERR_CLID_INUSE"; §18.35.4 cases 3
 and 9 (CLID_INUSE, PERM); §18.36.4 phase 3 (CLID_INUSE). Evidence: no
@@ -362,6 +397,10 @@ returns INVAL; NT:912-938 asserts 22 for dir 4. Sketch: BIND_CONN_TO_SESSION
 with dir 0, 4, 5, 6, 8: expected status 10036 (BADXDR). Linux comparison
 needed.
 
+*Disposition: fixed.* BIND_CONN_TO_SESSION validates bctsa_dir (1, 2, 3, 7)
+after decoding the arguments and before the session lookup; anything else is
+BADXDR (§15.1.1.1). Test: `binding_preserves_the_direction_of_each_association`.
+
 **S-8 (availability, low). Pending-client cap counts all clients.** `Registry::
 exchange` refuses new owners at 1024 clients including confirmed ones
 (session.rs:210). An unauthenticated EXCHANGE_ID flood occupies every record
@@ -371,6 +410,14 @@ distinct owners EXCHANGE_ID without CREATE_SESSION, then a legitimate owner:
 expected eventually OK (record admitted by evicting an unconfirmed one) or at
 least a bounded DELAY (it is bounded by the lease only).
 
+*Disposition: fixed.* The cap counts unconfirmed records only (confirmed
+records are bounded by session space) and a full table evicts its oldest
+unconfirmed record instead of answering DELAY to every later owner (§18.35.4
+"SHOULD be removed" after a lease). Recommendation, open: an unauthenticated
+flood can still evict a legitimate pending record before its CREATE_SESSION;
+only per-principal limits (isolation lane, S-6) close that. Test:
+`a_flood_of_unconfirmed_records_never_blocks_a_new_owner`.
+
 **S-9 (protocol deviation, low). EXCHANGE_ID rejects an empty co_ownerid and
 non-UTF-8 or out-of-range impl ids.** session.rs:426,415-424. §18.35.1 XDR
 gives co_ownerid `<NFS4_OPAQUE_LIMIT>` (zero length legal); impl id domain
@@ -379,6 +426,11 @@ validated by XDR as <10^9 elsewhere. The nanosecond and UTF-8 checks have a
 basis in the type definitions (utf8str), the empty-owner INVAL has none.
 Sketch: EXCHANGE_ID with a zero-length owner: expected OK (a client record for
 the empty owner) per XDR; Linux compare needed.
+
+*Disposition: fixed for the empty owner.* co_ownerid is
+`opaque<NFS4_OPAQUE_LIMIT>`, so zero length is legal; the INVAL is removed.
+The UTF-8 and nanosecond checks on the implementation ID stay: §14.5 says an
+invalid UTF-8 string "should" get NFS4ERR_INVAL. Test: `an_empty_owner_is_a_legal_client`.
 
 **S-10 (atomicity, gap). CREATE_SESSION partial failure after confirmation.**
 Rule: §18.36.4 "If the session is not successfully created, then no changes are
@@ -393,12 +445,29 @@ caller only on Ok, session.rs:486-489) while the grace book has the client.
 old client and sessions intact, volume book unchanged, a retry with the next
 id succeeds with exactly one confirmation.
 
+*Disposition: narrowed, no code change.* After `volume.confirm` the remaining
+steps are `release_clients` and `space.charge`. `release_clients` acquires all
+its fallible guards (three mutexes) before changing anything, so its only
+failure is a poisoned mutex, which means a panic already stopped the server
+(server.rs:339,360). `charge` follows `plan` under the registry lock, where
+the only concurrent change is a refund, and runs after the old sessions are
+dropped so their refund is in the free count. No injectable failure exists;
+the one real non-atomic step is `Grace::confirm` removing a record before
+`persist` (volume/grace.rs), which belongs to the restart/reclaim lane.
+
 **S-11 (flags gap, shared with courtesy/reclaim lanes).** The SEQUENCE flag word
 never carries EXPIRED_*, ADMIN_STATE_REVOKED, RECALLABLE_STATE_REVOKED or
 RESTART_RECLAIM_NEEDED (callback.rs:195-211 builds only 0x1, 0x200, 0x400).
 Revocation exists (server/revocation.rs) but sets no flag. Sketch: admin-revoke
 a lock stateid, SEQUENCE: expected ADMIN_STATE_REVOKED (0x20) until
 FREE_STATEID.
+
+*Disposition: inapplicable today.* The server never revokes individual
+state: lease expiry drops the whole client (BADSESSION) and
+server/revocation.rs fences a whole export. EXPIRED_* and *_REVOKED bits have
+no event to report. Reopen when a feature revokes a stateid (courtesy
+expiry, admin revoke); the flag word then needs a pure kernel fed by that
+event.
 
 COMMIT-pilot items shared with these rows (listed so no lane double-counts):
 slot preservation on a SEQUENCE error (SL15, Linux 84-byte difference,

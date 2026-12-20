@@ -260,6 +260,25 @@ pub fn finished(serial: u32, cache: bool, ops: u32) -> (slot: Phase)
     Phase::Done { serial, replayable: replayable(cache, ops) }
 }
 
+/// The slot after a request that started but never produced a reply. It ran,
+/// so its ID is spent; nothing is cached, so a retry is not replayable.
+pub fn aborted(serial: u32) -> (slot: Phase)
+    ensures
+        slot == (Phase::Done { serial, replayable: false }),
+{
+    Phase::Done { serial, replayable: false }
+}
+
+/// An aborted request is terminal: its ID never runs again, a retry sees a
+/// finished request, and the next ID is new (§2.10.6.2, no stuck slot).
+pub proof fn aborted_is_terminal(serial: u32)
+    ensures
+        !is_new(Phase::Done { serial, replayable: false }, serial),
+        is_retry(Phase::Done { serial, replayable: false }, serial),
+        is_new(Phase::Done { serial, replayable: false }, succ(serial)),
+{
+}
+
 /// One execution per (slot, ID). After a request starts, or finishes, the
 /// same ID is not a new request again.
 pub proof fn executes_once(slot: Phase, serial: u32, cache: bool, ops: u32)

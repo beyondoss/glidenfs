@@ -374,10 +374,178 @@ fn delayed_replacement_preserves_old_session_and_replays_error() -> Result<()> {
     assert_eq!(create(&s, &vol, next, 1, 123), Err(DELAY));
     assert_eq!(s.find(first)?.client, old);
     drop(admitted);
-    assert_eq!(create(&s, &vol, next, 1, 123), Err(DELAY));
-    let second = create(&s, &vol, next, 2, 123)?;
+    // RFC 8881 §15.1.1.3: DELAY asks the requester to retry the same request.
+    // The condition was transient and nothing was created, so the retry with
+    // the same csa_sequenceid runs again instead of replaying DELAY.
+    let second = create(&s, &vol, next, 1, 123)?;
     assert_eq!(s.find(second)?.client, next);
     assert_eq!(s.find(first).err(), Some(BAD_SESSION));
+    // Once a session exists, a replay of that sequence returns it (§18.36.4).
+    assert_eq!(create(&s, &vol, next, 1, 123)?, second);
+    Ok(())
+}
+
+#[test]
+fn a_delayed_create_session_does_not_consume_its_sequence() -> Result<()> {
+    let s = Sessions::new()?;
+    let vol = Volume::new(std::path::Path::new("."))?;
+    let (old, ..) = exchange(&s, 1, 0)?;
+    let first = create(&s, &vol, old, 1, 123)?;
+    let admitted = s.find(first)?;
+    let (next, ..) = exchange(&s, 2, 0)?;
+    assert_eq!(create(&s, &vol, next, 1, 123), Err(DELAY));
+    // The slot is unchanged, so skipping ahead is still misordered.
+    assert_eq!(create(&s, &vol, next, 2, 123), Err(MISORDERED));
+    drop(admitted);
+    create(&s, &vol, next, 1, 123)?;
+    Ok(())
+}
+
+fn exchange_owner(s: &Sessions, owner: &[u8]) -> Result<ClientId> {
+    let mut arg = Output::default();
+    arg.quad(1);
+    arg.opaque(owner)?;
+    arg.words(&[0, 0, 0]);
+    let mut reply = Output::default();
+    s.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    Ok(ClientId(Input(&reply.0).quad()?))
+}
+
+#[test]
+fn an_empty_owner_is_a_legal_client() -> Result<()> {
+    // RFC 8881 §18.35.1: co_ownerid is opaque<NFS4_OPAQUE_LIMIT>, so a
+    // zero-length string satisfies the XDR.
+    let s = Sessions::new()?;
+    let id = exchange_owner(&s, b"")?;
+    assert!(lock(&s.table)?.clients.contains_key(&id));
+    Ok(())
+}
+
+#[test]
+fn a_flood_of_unconfirmed_records_never_blocks_a_new_owner() -> Result<()> {
+    // RFC 8881 §18.35.4 item 5: an unconfirmed record that is not confirmed
+    // within a lease SHOULD be removed. A full pending table drops its oldest
+    // record rather than refusing every later owner.
+    let s = Sessions::new()?;
+    let vol = Volume::new(std::path::Path::new("."))?;
+    let (confirmed, ..) = exchange(&s, 1, 0)?;
+    create(&s, &vol, confirmed, 1, 123)?;
+    let first = exchange_owner(&s, &0u32.to_be_bytes())?;
+    {
+        let table = lock(&s.table)?;
+        let c = table.clients.get(&first).ok_or(STALE_CLIENT)?;
+        let aged = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+        *lock(&c.last_renewal)? = aged.ok_or(STALE_CLIENT)?;
+    }
+    for n in 1..1024u32 {
+        exchange_owner(&s, &n.to_be_bytes())?;
+    }
+    // Confirmed records do not count against the pending cap.
+    let last = exchange_owner(&s, b"late")?;
+    let table = lock(&s.table)?;
+    assert!(table.clients.contains_key(&confirmed));
+    assert!(table.clients.contains_key(&last));
+    assert!(!table.clients.contains_key(&first));
+    assert_eq!(table.clients.values().filter(|c| !c.confirmed).count(), 1024);
+    Ok(())
+}
+
+fn solo_session() -> Result<Session> {
+    let chan = Channel {
+        request: 8192,
+        response: 8192,
+        cached: 4096,
+        ops: 16,
+        slots: 1,
+    };
+    Ok(Session {
+        client: ClientId(1),
+        reclaim: Arc::default(),
+        callback: Arc::default(),
+        fore: chan,
+        slots: vec![Mutex::new(Slot::New)].into(),
+        charge: space::Space::new(8192).charge(8192)?,
+    })
+}
+
+fn serial(serial: u32, cache: bool) -> Sequence {
+    Sequence {
+        id: [1; 16],
+        serial,
+        slot: 0,
+        highest: 0,
+        cache,
+        next_error: 0,
+    }
+}
+
+#[test]
+fn an_execution_that_never_finishes_leaves_an_uncached_retryable_slot() -> Result<()> {
+    // RFC 8881 §2.10.6.2: a retry gets DELAY only while the original runs.
+    let s = solo_session()?;
+    let first = serial(1, true);
+    let out = &mut Output::default();
+    let Action::Execute(running) = s.begin(&first, b"req", 2, 80, 0, out)? else {
+        return Err(MISORDERED);
+    };
+    assert_eq!(
+        s.begin(&first, b"req", 2, 80, 0, &mut Output::default()).err(),
+        Some(DELAY)
+    );
+    // The error path of the caller drops the reservation unfinished.
+    drop(running);
+    assert!(matches!(
+        s.begin(&first, b"req", 2, 80, 0, &mut Output::default())?,
+        Action::Uncached
+    ));
+    assert_eq!(
+        s.begin(&first, b"other", 2, 80, 0, &mut Output::default()).err(),
+        Some(FALSE_RETRY)
+    );
+    assert!(matches!(
+        s.begin(&serial(2, false), b"next", 2, 80, 0, &mut Output::default())?,
+        Action::Execute(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Result<()> {
+    // RFC 8881 §15.1.11.3 defines BAD_HIGH_SLOT by the highest_slot argument
+    // against the replier's enforced highest_slotid. A slot beyond the table
+    // is BADSLOT (§15.1.11.2) whatever highest_slot says.
+    let chan = Channel {
+        request: 8192,
+        response: 8192,
+        cached: 4096,
+        ops: 16,
+        slots: 4,
+    };
+    let s = Session {
+        client: ClientId(1),
+        reclaim: Arc::default(),
+        callback: Arc::new(Backchannel::new(
+            Callback::default(),
+            Arc::default(),
+            [1; 16],
+            Channel::default(),
+            3,
+        )),
+        fore: chan,
+        slots: (0..4).map(|_| Mutex::new(Slot::New)).collect(),
+        charge: space::Space::new(1 << 20).charge(1 << 20)?,
+    };
+    let at = |slot, highest| Sequence {
+        slot,
+        highest,
+        ..serial(1, false)
+    };
+    let out = || Output::default();
+    assert_eq!(s.begin(&at(9, 0), b"r", 1, 80, 0, &mut out()).err(), Some(Status(10053)));
+    assert!(matches!(
+        s.begin(&at(1, 0), b"r", 1, 80, 0, &mut out())?,
+        Action::Execute(_)
+    ));
     Ok(())
 }
 
@@ -1065,7 +1233,8 @@ fn replacement_waits_for_a_live_session_then_reuses_the_exact_budget() -> Result
     assert_eq!(offered_session(&s, &volume, next, 1, &mut link), Err(DELAY));
     assert!(Arc::ptr_eq(&s.find(id)?, &active));
     drop(active);
-    assert_eq!(offered_session(&s, &volume, next, 2, &mut link)?.1, 1);
+    // DELAY did not consume csa_sequenceid 1 (RFC 8881 §15.1.1.3).
+    assert_eq!(offered_session(&s, &volume, next, 1, &mut link)?.1, 1);
     assert_eq!(s.find(id).err(), Some(BAD_SESSION));
     Ok(())
 }
@@ -1134,6 +1303,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         } else {
             assert!(matches!(replay, Action::Uncached));
         }
+        drop(replay);
         seq.serial += 1;
     }
     Ok(())
@@ -1202,7 +1372,7 @@ fn small_offers_cannot_exceed_object_limit_and_replacement_reuses_positions() ->
     let active = s.find(first_id)?;
     assert_eq!(small(replacement, 1, &mut link), Err(DELAY));
     drop(active);
-    let new = small(replacement, 2, &mut link)?;
+    let new = small(replacement, 1, &mut link)?;
     assert_eq!(s.find(first_id).err(), Some(BAD_SESSION));
     assert_eq!(s.find(new)?.client, replacement);
     assert_eq!(lock(&s.table)?.sessions.len(), 1);

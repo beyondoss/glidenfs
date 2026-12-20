@@ -321,7 +321,7 @@ fn slot_table_replays_and_rejects_as_the_rfc_requires(tc: TestCase) {
 /// cached reply for the original user, whose own retry still returns the
 /// original reply.
 #[hegel::test(settings())]
-#[ignore = "bug: a retry by another AUTH_SYS user replays the cached reply instead of SEQ_FALSE_RETRY, see PR"]
+#[ignore = "not a bug while every AUTH_SYS user is one local identity (RFC 8881 2.10.6.1.3.1), reopen with distinct identities: verify/audit/sessions.md S-1, row SL22"]
 fn a_retry_by_another_user_is_a_false_retry(tc: TestCase) {
     let (op, cache) = (tc.draw(g::mutation()), tc.draw(gs::booleans()));
     let other = tc.draw(gs::integers::<u32>().min_value(1001).max_value(70000));

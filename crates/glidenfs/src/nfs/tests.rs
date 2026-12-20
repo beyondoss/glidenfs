@@ -913,7 +913,10 @@ fn binding_preserves_the_direction_of_each_association() -> Result<()> {
     let f = Fixture::new()?;
     let id = f.session(256)?;
     let mut link = Bindings::default();
-    assert_eq!(status(&f, &mut link, &standalone(41, &id, &[4, 0]))?, 22);
+    // RFC 8881 §15.1.1.1: a value outside channel_dir_from_client4 is BADXDR.
+    for dir in [0, 4, 5, 6, 8, u32::MAX] {
+        assert_eq!(status(&f, &mut link, &standalone(41, &id, &[dir, 0]))?, 10036);
+    }
     assert_eq!(status(&f, &mut link, &standalone(44, &id, &[]))?, 10055);
     for dir in [1, 3, 1] {
         assert_eq!(status(&f, &mut link, &standalone(41, &id, &[dir, 1]))?, 0);

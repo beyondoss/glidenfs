@@ -147,6 +147,10 @@ fn first(
             let direction = x.word()?;
             let _rdma_offer = x.boolean()?;
             x.end()?;
+            // RFC 8881 §15.1.1.1: an enum value outside the XDR is BADXDR.
+            if !matches!(direction, 1 | 2 | 3 | 7) {
+                return Err(BAD_XDR);
+            }
             let session = sessions.find(id)?;
             if sessions.protected() && matches!(direction, 2 | 7) {
                 return Err(Status(10004));
