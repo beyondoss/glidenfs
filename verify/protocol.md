@@ -9,24 +9,27 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [c997555 recording](results.md#commit-recording-at-c997555)
-reproduced the storage and reply-size comparisons. The independent
-review of the 12 stopping-point differences is specific to that build.
-The [input boundaries](results.md#commit-input-boundaries) passed in focused
-runs. The [aaecdcd recording](results.md#incomplete-commit-recording-at-aaecdcd)
-stopped at the libtest output check. Repeat with the corrected reader
-and all twelve storage cuts. Check
-that `args.json`, `limits.json` and the request admission proof are
-attached to that build. Keep RPC rejection separate from BADXDR and
-SEQUENCE errors separate from COMMIT results.
-Connect each COMMIT behavior to the exact cases,
-production path, outcome and applicable proof for this build in the
-automatic worklist. Keep every outstanding check visible.
+**Resume here.** The [40f8d3d recording](results.md#commit-recording-at-40f8d3d)
+attached both input profiles, the admission proof and all twelve storage
+cuts. The subsequent [tagged SEQUENCE test](methodology.md#a-sequence-error-larger-than-the-grant)
+reached the oversized error exception at byte 149044 via the dispatcher.
+Next, send that case over TCP to both peers. Use the returned response
+grant to size each tag. Check the prior cached reply, the replacement
+file and the corrected serial. Preserve differences in what each peer
+negotiates or returns. Record transport observations separately from
+dispatcher and storage results. Keep RPC rejection separate from BADXDR
+and SEQUENCE errors separate from COMMIT results.
+
+The current worklist tracks 39 server behaviors including channel limits,
+seven client passages and 19 possible COMMIT errors. Evidence for each
+must name its production path, test and applicable proof on one build.
+Re-run the combined profile on the candidate after focused fixes.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
-and open comparisons. Keep the pilot open until every applicable behavior has passing evidence,
-all required proofs pass and every discrepancy is resolved.
+and open comparisons. Keep the pilot open until each applicable behavior
+has passing evidence, all required proofs pass and every discrepancy is
+resolved.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the

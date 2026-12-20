@@ -6,6 +6,41 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT recording at 40f8d3d
+
+**Collected with one failure. Pilot open.** Repeat the
+[build profile](duvet/README.md#recording-a-build) with
+`GLIDENFS_RANGE_CUTS=1`. Private run `evidence-wewd0w5z` used
+Linux 6.12.74+deb13+1-amd64 and storage trial `92773a4d85118685`.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `d677aba369aca2570dd99111e5a43352f4e70ae24c3dbc084a38b4c82d25a7e8` |
+| Server | `93168d0ddeff8362e38d7ec2846c45fbdf2058d4f84a60f05c82a7a1e4275b41` |
+| Verifier | `c1e77d7b665185f23280badac24e9719204ad1823da5c7bdb9835a362d559690` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `6fc4641c73a910dcc1895a903cb137f0f51b8fe169d71818ff99be0b89069f4a` |
+
+The worklist attached 296 passes, 21 ignored and one failure.
+Verus verified 33 functions including `session_replay::admit_request`.
+Stateright completed replay, two restarts and 174 terminal COMMIT batch
+histories. Both peers passed 114 selected pynfs cases, both mounted
+profiles and all six persistent cuts each. The storage profile uses
+the conditional-delete adapter with surviving cache and object storage.
+
+The corrected reader attached `args.json` and `limits.json`. Both peers
+accepted 16 operations and 8192 bytes. Both rejected 17 operations and
+8196 bytes at SEQUENCE, preserving the previous reply and accepting the
+corrected serial. All 24 final reply statuses agreed. The same
+[12 stopping points differed](#paired-commit-reply-limits).
+No cached duplicate added a sync. Linux again returned success with
+the original verifier after [observed loss](#commit-delayed-writeback-at-706fc8b).
+GlideNFS returned IO with and without CLOSE. Keep the Linux test failed.
+
+The newer automatic filehandle check, expanded channel worklist and
+tagged SEQUENCE test postdate this recording. The offline audit at
+`57ce1b2` refused to attach these results to the changed source.
+
 ## COMMIT reply exception and worklist checks
 
 The [tagged SEQUENCE check](methodology.md#a-sequence-error-larger-than-the-grant)
