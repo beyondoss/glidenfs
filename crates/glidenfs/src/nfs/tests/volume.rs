@@ -7,11 +7,14 @@ use super::*;
 
 mod io;
 mod namespace;
+mod open;
 mod state;
 
 /// Where the current filehandle points when the operation under test runs.
 #[derive(Clone, Copy)]
 pub(super) enum Place<'a> {
+    /// No current filehandle: SEQUENCE and the operation alone.
+    Nothing,
     /// The pseudo-root (PUTROOTFH).
     Pseudo,
     /// The export root.
@@ -123,6 +126,11 @@ impl Fixture {
         let mut count = 2;
         let mut setup = 1; // PUTROOTFH
         match place {
+            Place::Nothing => {
+                x.0.truncate(x.0.len() - 4);
+                count = 1;
+                setup = 0;
+            }
             Place::Pseudo => {}
             Place::Root | Place::Child(_) => {
                 x.words(&[15, 4, 0x7630_3030]); // LOOKUP v000
@@ -144,7 +152,7 @@ impl Fixture {
                 x.word(22);
                 x.opaque(fh)?;
             }
-            Place::Pseudo | Place::Root => {}
+            Place::Nothing | Place::Pseudo | Place::Root => {}
         }
         for op in ops {
             x.0.extend_from_slice(&op.0);
@@ -217,17 +225,51 @@ pub(super) fn open_fh(access: u32, deny: u32, owner: &[u8]) -> Result<Output> {
 
 /// OPEN with the given open-how and claim words after the owner.
 pub(super) fn open_claim(access: u32, deny: u32, owner: &[u8], tail: &[u32]) -> Result<Output> {
+    open_named(access, deny, owner, tail, b"")
+}
+
+/// OPEN with the open-how and claim words, then the name a CLAIM_NULL carries.
+pub(super) fn open_named(
+    access: u32,
+    deny: u32,
+    owner: &[u8],
+    tail: &[u32],
+    name: &[u8],
+) -> Result<Output> {
+    open_with(0, access, deny, 0, owner, tail, name)
+}
+
+/// OPEN with every field of its arguments up to the claim: the seqid, the
+/// share modes, the owner's clientid and the owner, then `tail` and `name`.
+pub(super) fn open_with(
+    seqid: u32,
+    access: u32,
+    deny: u32,
+    clientid: u64,
+    owner: &[u8],
+    tail: &[u32],
+    name: &[u8],
+) -> Result<Output> {
     let mut a = Output::default();
-    a.words(&[OP_OPEN, 0, access, deny, 0, 0]);
+    a.words(&[OP_OPEN, seqid, access, deny]);
+    a.quad(clientid);
     a.opaque(owner)?;
     a.words(tail);
+    if !name.is_empty() {
+        a.opaque(name)?;
+    }
     Ok(a)
 }
 
 /// CLOSE with the stateid.
 pub(super) fn close(id: Stateid) -> Output {
+    close_seq(0, id)
+}
+
+/// CLOSE with an explicit seqid (ignored by the server, RFC 8881 18.2.3).
+pub(super) fn close_seq(seqid: u32, id: Stateid) -> Output {
     let mut a = Output::default();
-    a.words(&[OP_CLOSE, 0]);
+    a.words(&[OP_CLOSE, seqid]);
     stateid_words(&mut a, id);
     a
 }
@@ -337,10 +379,15 @@ pub(super) fn lock_test(kind: u32, offset: u64, len: u64, owner: &[u8]) -> Resul
 
 /// OPEN_DOWNGRADE to `access` and `deny`.
 pub(super) fn downgrade(id: Stateid, access: u32, deny: u32) -> Output {
+    downgrade_seq(0, id, access, deny)
+}
+
+/// OPEN_DOWNGRADE with an explicit seqid (ignored, RFC 8881 18.18.3).
+pub(super) fn downgrade_seq(seqid: u32, id: Stateid, access: u32, deny: u32) -> Output {
     let mut a = Output::default();
     a.word(OP_OPEN_DOWNGRADE);
     stateid_words(&mut a, id);
-    a.words(&[0, access, deny]);
+    a.words(&[seqid, access, deny]);
     a
 }
 

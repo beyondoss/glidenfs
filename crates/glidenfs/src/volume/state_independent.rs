@@ -36,57 +36,6 @@ fn unlock(files: &mut Files<'_>, held: StateId, len: u64) -> Result<StateId> {
     StateId::decode(&mut Input(&op(files, OP_LOCKU, &a)?))
 }
 
-// 18.18.3: "The bits in share_access SHOULD equal the union of the share_access
-// bits ... specified for some subset of the OPENs in effect for the current
-// open-owner on the current file." After OPEN(READ) and OPEN(WRITE) by one
-// owner neither has been closed, so {OPEN(READ)} is a subset in effect and a
-// downgrade to READ respects the constraint. "If the above constraints are
-// not respected, the server SHOULD return the error NFS4ERR_INVAL": this
-// request respects them, so INVAL is wrong, and the closing sentence ("it is
-// not possible for the OPEN_DOWNGRADE request to be denied") leaves success.
-// Share deny: the same holds for deny NONE (the union over a subset).
-#[test]
-fn st_d05_downgrade_to_a_subset_of_the_opens_in_effect_succeeds() -> Result<()> {
-    fixture(|volume, _| {
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        plain(&mut files, b"o", 1, 0)?;
-        let id = plain(&mut files, b"o", 2, 0)?;
-        assert_eq!(
-            code(op(
-                &mut files,
-                OP_OPEN_DOWNGRADE,
-                &stateid_then(id, &[0, 1, 0])
-            )),
-            0
-        );
-        Ok(())
-    })
-}
-
-// 18.18.3: a share_access that is no union of the access of any subset of
-// the opens in effect "SHOULD" draw NFS4ERR_INVAL: after only OPEN(READ), a
-// downgrade to BOTH or WRITE adds access the client never opened; likewise a
-// share_deny no open specified (OPEN deny NONE, downgrade deny BOTH).
-#[test]
-fn st_d05_downgrade_cannot_add_access_or_deny_no_open_asked_for() -> Result<()> {
-    for (access, deny) in [(2, 0), (3, 0), (1, 3), (1, 1), (1, 2)] {
-        fixture(|volume, _| {
-            let mut files = at(volume, 1, b"item")?;
-            files.reclaimed()?;
-            let id = plain(&mut files, b"o", 1, 0)?;
-            let got = code(op(
-                &mut files,
-                OP_OPEN_DOWNGRADE,
-                &stateid_then(id, &[0, access, deny]),
-            ));
-            assert_eq!(got, INVAL.0, "access {access} deny {deny}");
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
 trait WithSeqid {
     fn with_seqid(self) -> Output;
 }
