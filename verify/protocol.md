@@ -963,7 +963,13 @@ The audit resolves both tables against RFC 5662 and regenerates
 Verus covers all 32-bit input statuses. A fenced export returns IO.
 Otherwise the mapping preserves eight storage statuses, converts PERM to
 ACCESS and maps remaining statuses to SERVERFAULT. The earlier
-[OS error conversion](../crates/glidenfs/src/volume.rs) defaults to IO.
+[OS error conversion](../crates/glidenfs/src/volume.rs) maps named Linux
+errors to NFS status numbers. ESTALE maps to STALE. ECOMM maps to the
+default IO even on hosts where its errno equals NFS STALE. The named
+[conversion tests](../crates/glidenfs/src/volume/writeback/tests.rs)
+cover both rustix and std errors before COMMIT filters the result.
+These are local decisions. Neither a STALE result on a fresh PUTFH nor
+a constructed ESTALE error counts as STALE on the wire at COMMIT.
 Decoding, budget and missing handle errors bypass the storage mapping.
 The [ordered caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
 admits a COMMIT, forces another inode on the export to fail a sync

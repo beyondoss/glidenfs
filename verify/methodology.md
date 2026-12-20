@@ -595,6 +595,25 @@ captures when a reader changes and run the affected tests after each fix.
 Use a fresh combined run for acceptance. Track missing proofs and
 unresolved differences separately from source links.
 
+### Error conversion and overlapping writes
+
+Check the OS error conversion separately from the Verus storage contract.
+[Use named errno constants](../crates/glidenfs/src/volume/writeback/tests.rs)
+on the input side and [RFC status values](fixtures/commit-errors.in) for
+the final COMMIT status. Check host errors that collide numerically with
+unrelated NFS codes. Verify that a failed sync fences the export even
+when that same error at reopen would allow a retry.
+
+A second UNSTABLE write during a detached flush needs a new file
+description. Mark its file position and verify the first description
+does not move. After the first flush fails, check that the second
+description retains the marker through rejected calls until shutdown.
+Separately issue a disjoint DATA_SYNC or FILE_SYNC write before the
+first COMMIT. Force only the older retained descriptor to fail sync.
+The newer bytes can be written, but neither this WRITE nor the first
+COMMIT may return success. These local tests exercise the actual Rust
+paths. The guest below covers delayed device failure.
+
 ### Delayed writeback evidence
 
 Run the [two fixtures](linux/README.md#delayed-writeback) against the

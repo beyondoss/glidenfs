@@ -73,6 +73,12 @@ BOUNDARY_CONTROLS = {
 }
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
               "operations", "orders", "owners", "shares"} | {"commit_" + k for k in BOUNDARY_CONTROLS}
+STORAGE_TESTS = (
+    "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
+    "glidenfs volume::writeback::tests::unrelated_linux_errno_cannot_become_stale_by_number",
+    "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
+    "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
+)
 INPUT_TESTS = (
     "glidenfs nfs::tests::request_limits_are_inclusive_before_slot_selection",
     "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush",
@@ -89,7 +95,8 @@ REPLAY_CASES = (
     "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error",
 )
 REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
-                  SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS, *INPUT_TESTS}
+                  SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
+                  *STORAGE_TESTS, *INPUT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -1078,11 +1085,13 @@ def commit_decisions(run, functions, passed):
              "174 histories on one inode. Stable drains and a seeded wrap are separate tests. "
              "Sampling, generation reuse, scheduling and durability remain open.")
     decision("Delayed errors · §18.3.4 · 1124853", "commit", "volume/writeback",
-             ("commit::storage_error",), (ERROR_SET, BARRIER, REVOKED, ISOLATION, ADMITTED),
+             ("commit::storage_error",), (ERROR_SET, BARRIER, REVOKED, ISOLATION, ADMITTED, *STORAGE_TESTS),
              "The mapping covers every status and supplied fence state. Tests inject errors "
              "or substitute file descriptors. Another inode fails after admission and before completion. "
-             "OS error conversion, fence races and delayed device "
-             "errors need separate evidence.")
+             "The Linux conversion tests distinguish ESTALE from ECOMM. A new stable WRITE "
+             "must report an older pending failure. Concurrent batches keep distinct file descriptions. "
+             "The proof starts after OS error conversion. Fence races and delayed device errors "
+             "need separate evidence.")
     decision("COMMIT argument and request boundaries · §§2.10.6.4, 18.3.1 and 18.36.3",
              "session_replay", "session", (INPUT_PROOF,), INPUT_TESTS,
              "The proof covers the supplied lengths and operation count, including exact fits. "

@@ -6,6 +6,16 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Linux error conversion and overlapping writes
+
+On `91040af` both new Linux conversion tests failed. ESTALE (116 on
+this host) produced IO, while ECOMM (70) produced STALE. Named errno
+conversion corrected both. The [writeback suite](methodology.md#error-conversion-and-overlapping-writes)
+also checked the retained file description during a second UNSTABLE
+write and failure of a stable WRITE on an older pending sync error.
+Reproduce with `cargo test --locked -p glidenfs --features krb5i --lib volume::writeback::tests -- --test-threads=1`.
+These local results do not establish a direct STALE response over NFS.
+
 ## Returning to service after ext4 writeback loss
 
 Focused [writeback pair](linux/README.md#delayed-writeback) on the

@@ -48,23 +48,37 @@ const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
 impl From<io::Error> for Status {
-    fn from(e: io::Error) -> Self {
-        match e.raw_os_error() {
-            Some(
-                n @ (1 | 2 | 5 | 6 | 13 | 17 | 18 | 20 | 21 | 22 | 27 | 28 | 30 | 31 | 63 | 66 | 69
-                | 70),
-            ) => Self(u32::try_from(n).unwrap_or(5)),
-            Some(39) => Self(66),
-            Some(36) => Self(63),
-            Some(40) => Self(10029),
-            Some(24 | 23 | 12) => DELAY,
-            _ => Self(5),
-        }
+    fn from(error: io::Error) -> Self {
+        rustix::io::Errno::from_io_error(&error).map_or(Self(5), Self::from)
     }
 }
+
 impl From<rustix::io::Errno> for Status {
-    fn from(e: rustix::io::Errno) -> Self {
-        io::Error::from(e).into()
+    fn from(errno: rustix::io::Errno) -> Self {
+        use rustix::io::Errno;
+        // RFC 5662 nfsstat4 numbers are independent of the host errno ABI.
+        match errno {
+            Errno::PERM => Self(1),
+            Errno::NOENT => NOENT,
+            Errno::NXIO => Self(6),
+            Errno::ACCESS => Self(13),
+            Errno::EXIST => Self(17),
+            Errno::XDEV => Self(18),
+            Errno::NOTDIR => Self(20),
+            Errno::ISDIR => Self(21),
+            Errno::INVAL => INVAL,
+            Errno::FBIG => Self(27),
+            Errno::NOSPC => Self(28),
+            Errno::ROFS => Self(30),
+            Errno::MLINK => Self(31),
+            Errno::NAMETOOLONG => Self(63),
+            Errno::NOTEMPTY => Self(66),
+            Errno::DQUOT => Self(69),
+            Errno::STALE => STALE,
+            Errno::LOOP => Self(10029),
+            Errno::MFILE | Errno::NFILE | Errno::NOMEM => DELAY,
+            _ => Self(5),
+        }
     }
 }
 

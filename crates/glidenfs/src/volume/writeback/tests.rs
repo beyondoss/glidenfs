@@ -205,6 +205,46 @@ fn budget_exhaustion_requires_stable_writes_until_permits_return() -> Result<()>
 }
 
 #[test]
+fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
+    for stable in [1, 2] {
+        fixture(|volume, node, path| {
+            assert_eq!(write(volume, node, 0, b"previous")?, 0);
+            // Fault only the retained descriptor. The anonymous stable WRITE
+            // gets a fresh writable description and touches a different block.
+            lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
+            volume.writeback.ready()?;
+            let mut files = volume.compound(ClientId(2));
+            files.set(Handle::Real(node.clone()));
+            let mut args = Output::default();
+            args.words(&[0; 4]);
+            args.quad(4096);
+            args.word(stable);
+            args.opaque(b"next")?;
+            let mut out = Output::default();
+            let result = files.operation(38, &mut Input(&args.0), &mut out, Budget::UNLIMITED);
+            assert_eq!(result, Err(IO), "stable_how={stable}");
+            assert!(out.0.is_empty());
+            assert_eq!(volume.writeback.ready(), Err(IO));
+
+            // The store ran before the old witness failed. A fresh successful
+            // fsync cannot clear the fence or make the first COMMIT succeed.
+            let mut bytes = [0; 4];
+            File::open(path)?.read_exact_at(&mut bytes, 4096)?;
+            assert_eq!(&bytes, b"next");
+            reopen(node, 2)?.sync_all()?;
+            assert_eq!(commit(volume, node), Err(IO));
+            assert!(lock(&node.pending)?.is_empty());
+            assert_eq!(
+                volume.writeback.available.load(Ordering::Relaxed),
+                PER_EXPORT
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn first_commit_barrier_failure_reports_io() {
     for errno in [5, 13, 24, 28, 30, 122] {
         let export = Writeback::default();
@@ -487,7 +527,7 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
         let export = &volume.writeback;
         assert_eq!(write(volume, node, 0, b"previous")?, 0);
         let queued = node.commit_target()?;
-        let (serial, Commit::Flush(batch)) = node.begin_commit(export, queued)? else {
+        let (serial, Commit::Flush(mut batch)) = node.begin_commit(export, queued)? else {
             return Err(IO);
         };
         assert!(node.sync.try_lock().is_err());
@@ -495,10 +535,21 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
         assert_eq!(during, Target::InFlight);
         assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
         assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 2);
-        let mut batch = batch;
+        // A dup shares both the file position and the writeback error cursor.
+        // Mark the second description so we can also detect a later reopen.
+        {
+            let pending = lock(&node.pending)?;
+            let next = pending.witness.as_ref().ok_or(IO)?;
+            fs::seek(&next.file, fs::SeekFrom::Start(7))?;
+            assert_eq!(fs::tell(&batch.file)?, 0);
+        }
         batch.file = node.file.try_clone()?;
-        assert_eq!(node.sync_batch(export, batch), Err(IO));
-        drop(serial);
+        assert_eq!(
+            node.finish_commit(export, (serial, Commit::Flush(batch))),
+            Err(IO)
+        );
+        assert_eq!(export.ready(), Err(IO));
+        assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT - 1);
         assert_eq!(node.flush_commit(export, queued), Err(IO));
         assert_eq!(node.flush_commit(export, during), Err(IO));
         assert_eq!(commit(volume, node), Err(IO));
@@ -508,7 +559,14 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
         assert!(matches!(node.barrier(export), Err(IO)));
         assert_eq!(std::fs::read(path)?, b"nextdata");
         assert_eq!(descriptors(path)?, 2);
+        {
+            let pending = lock(&node.pending)?;
+            assert_eq!(pending.taken, 1);
+            assert_eq!(fs::tell(&pending.witness.as_ref().ok_or(IO)?.file)?, 7);
+        }
         assert!(volume.drain().is_err());
+        assert!(lock(&node.pending)?.is_empty());
+        assert_eq!(export.ready(), Err(IO));
         assert_eq!(export.available.load(Ordering::Relaxed), PER_EXPORT);
         assert_eq!(descriptors(path)?, 1);
         Ok(())
@@ -600,4 +658,42 @@ fn commit_consumes_exactly_twelve_bytes_before_flush() -> Result<()> {
         assert_eq!(node.commit_target()?, Target::Empty);
         Ok(())
     })
+}
+
+#[test]
+fn linux_errno_is_translated_before_commit_filters_storage_errors() {
+    use rustix::io::Errno;
+    let export = Writeback::default();
+    // Feed both filesystem APIs through the actual pre-barrier error path.
+    for (errno, status, commit_status) in [
+        (Errno::STALE, 70, 70),
+        (Errno::PERM, 1, 13),
+        (Errno::ACCESS, 13, 13),
+        (Errno::MFILE, 10008, 10008),
+        (Errno::NFILE, 10008, 10008),
+        (Errno::NOMEM, 10008, 10008),
+        (Errno::ROFS, 30, 10006),
+        (Errno::NAMETOOLONG, 63, 10006),
+        (Errno::NOTEMPTY, 66, 10006),
+        (Errno::DQUOT, 69, 10006),
+    ] {
+        let error = Status::from(io::Error::from(errno));
+        assert_eq!(error, Status(status), "{errno}");
+        assert_eq!(Status::from(errno), error);
+        assert_eq!(export.commit_error(error), Status(commit_status), "{errno}");
+    }
+    assert_eq!(export.ready(), Ok(()));
+}
+
+#[test]
+fn unrelated_linux_errno_cannot_become_stale_by_number() {
+    use rustix::io::Errno;
+    // On Linux x86-64 these collide with NFS STALE, DQUOT, NOTEMPTY and NAMETOOLONG.
+    let export = Writeback::default();
+    for errno in [Errno::COMM, Errno::SRMNT, Errno::REMOTE, Errno::NOSR] {
+        let error = Status::from(io::Error::from(errno));
+        assert_eq!(error, IO, "{errno}");
+        assert_eq!(Status::from(errno), error);
+        assert_eq!(export.commit_error(error), IO);
+    }
 }
