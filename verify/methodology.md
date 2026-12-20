@@ -414,6 +414,25 @@ Use threaded tests for blocking, independent storage faults for delayed
 errors and recovered images for persistence. The model does not prove
 all interleavings or the underlying storage contract.
 
+### Saved handle after last-link removal
+
+Use the [paired Linux setup](duvet/README.md#recording-a-build) with the
+release server as CANDIDATE. Run the following from the repository root.
+
+```sh
+cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_stale -- --exact --ignored --nocapture --test-threads=1
+```
+
+[Create](../crates/verify/src/wire/commit_stale.rs) a new file with
+GUARDED4, close it, and check its type, single link, fh_expire_type,
+verifier and filehandle. In one COMPOUND, save the filehandle, remove the
+only name via the directory, restore the saved handle, COMMIT and GETFH.
+The [reader](duvet/commit_stale.py) checks the entire result prefix.
+Record the failing operation even if COMMIT never ran. On success, compare
+the verifier and handle with the baseline. Present the handle again in a
+new RPC, then separately check the name is gone. The saved reference can
+remain usable after the last name disappears.
+
 ### Uncached COMMIT after reconnect
 
 Use the [paired Linux setup](duvet/README.md#recording-a-build).

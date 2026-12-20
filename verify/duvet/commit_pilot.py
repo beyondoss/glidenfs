@@ -216,7 +216,7 @@ ERRORS = {
         "Inject an unmapped status at reopen and check a fresh COMMIT after clearing the fault."),
     ("NFS4ERR_STALE", 70): (
         "The server knows the object was removed. PUTFH may reject the stale handle before COMMIT.",
-        "Remove the object after successful handle selection and record whether COMMIT detects removal."),
+        "Check whether the saved reference can become stale during COMMIT. Distinguish earlier and later errors."),
     ("NFS4ERR_SYMLINK", 10029): (
         "COMMIT targets a symbolic link.",
         "Restore a saved symlink handle before COMMIT and check SYMLINK takes precedence over WRONG_TYPE."),
@@ -406,6 +406,26 @@ def budget_error(trials, code):
             "No observed sync on rejection or cached retry. Each fresh control synced once.")
 
 
+def stale_observations(trials):
+    """A stale saved handle does not imply STALE at COMMIT."""
+    allowed = {(31, 70, "RESTOREFH", None), (5, 70, "COMMIT", 70),
+               (10, 70, "GETFH", 0), (10, 0, None, 0)}
+    notes, direct = [], []
+    for peer, label, expiry in (("candidate", "GlideNFS", 2), ("linux", "Linux", 0)):
+        row = trials[peer]
+        require((row["terminal"], row["status"], row["stale_at"], row["commit_status"]) in allowed
+                and (row["fh_expire_type"], row["putfh"], row["lookup"]) == (expiry, 70, 2),
+                "stale saved lifetime evidence")
+        if row["commit_status"] == 70:
+            direct.append(label)
+        notes.append(f"{label} fh_expire_type {expiry} · " +
+                     (f"STALE at {row['stale_at']}" if row["stale_at"] else "success through GETFH"))
+    facts = {"saved_lifetime": ". ".join(notes) + ". Both peers returned STALE on fresh PUTFH and NOENT on LOOKUP."}
+    if direct:
+        facts[70] = " and ".join(direct) + " returned STALE at COMMIT after last-link removal."
+    return facts
+
+
 def observations(data, trials):
     """Called only after re-reading the profile, proofs, tests and captures."""
     run = data["run"]
@@ -459,6 +479,8 @@ def observations(data, trials):
     facts[10068] = link("uncached.json", "Both original COMMITs returned NOFILEHANDLE. "
                         f"After reconnect GlideNFS returned RETRY_UNCACHED_REP and Linux returned {result}. "
                         "Neither returned GETFH. Both accepted the next sequence.")
+    for key, text in stale_observations(data["stale"]["trials"]).items():
+        facts[key] = link("stale.json", text)
     direct = {code for _, code in ERRORS if code in facts and code != 10078}
     limits = data["limits"]["trials"]
     for key, text in request_observations(limits).items():
@@ -525,6 +547,8 @@ def render(facts=None):
         if key == "handle" and key in witnessed and facts.get("handle_pairs") == 84:
             remaining = "Wire checks passed · 84 originals and 84 duplicates across both peers and profiles."
         lines.append(f"| {offsets} | {behavior} | {observed(key)} | {remaining} |")
+    if "saved_lifetime" in facts:
+        lines += ["", "**Saved handle after last-link removal** · " + facts["saved_lifetime"]]
     lines += ["", "**Neighboring export** · " + observed("neighbor") +
               " This isolation check is separate from §18.3.", "",
               "#### Client responsibilities", "",

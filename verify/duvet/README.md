@@ -103,6 +103,11 @@ records eleven exchanges per peer in `uncached.json`. Twelve controls
 check the request, original and retry errors, reconnect, slot advancement,
 and backing data. Require the second result at COMMIT itself.
 
+The [saved-handle case](../methodology.md#saved-handle-after-last-link-removal)
+records thirteen exchanges per peer in `stale.json`. Thirteen controls
+check the object, reported filehandle lifetime, result order and backing
+data. Only STALE at opcode 5 counts toward direct COMMIT errors.
+
 The [mounted reader](mounted.py) compares all 15 controller steps with
 the ordered results from each Linux guest on both servers under both
 cache profiles. It checks probe and kernel identities, mount options and

@@ -6,6 +6,18 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Saved handle after last-link removal
+
+Focused [paired trial](methodology.md#saved-handle-after-last-link-removal)
+`fc91f096b284ee7e` used the server from the 5a299eb recording and verifier
+`cafbd6e9df56ec45d56c898678fd0932f11eebf8fb36e065477d33c8418e3fba`.
+GlideNFS reported fh_expire_type 2 and Linux reported 0. Both returned
+the original verifier and filehandle through GETFH after REMOVE. Both
+returned STALE on the next PUTFH and NOENT on LOOKUP. The independent
+reader rejected all 13 altered inputs and the evidence check re-read
+both captures. No direct COMMIT error was observed. The prior combined
+recording predates this test.
+
 ## COMMIT recording at 5a299eb
 
 **Collected with two failed Linux comparisons. Pilot open.** Private run

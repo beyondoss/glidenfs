@@ -23,8 +23,8 @@ COMMIT after reactivation with the last successful WRITE before loss.
 The current export fence prevents a fresh success. It cannot demonstrate
 a verifier change without restart. Keep the two obligations separate.
 For the blocked-sync timeout, capture guest block progress at the existing
-held and final snapshots without relaxing the deadline. In the saved-handle
-test, record which operation observes STALE after last-link removal.
+held and final snapshots without relaxing the deadline. The focused [saved-handle trial](results.md#saved-handle-after-last-link-removal)
+reached STALE only at a fresh PUTFH. Keep STALE at COMMIT open.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each
@@ -934,7 +934,7 @@ The following cases remain open or depend on negotiated features.
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks the full RPC size before the slot changes. SEQUENCE rejection preserves both the sequence ID and the cached reply. See the [crossing-operation SHOULD](methodology.md#commit-input-boundaries). A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
-| STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. Test known removal after a handle was set, recording whether COMMIT sees it. |
+| STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. After last-link REMOVE, both servers accepted COMMIT on the restored handle. Only a fresh PUTFH returned STALE. Direct COMMIT status remains open. |
 | FHEXPIRED (10014) | With FH4_VOLATILE_ANY, check expiry for a surviving object after restart (§4.2.3). Distinguish rejection at PUTFH from expiry at COMMIT. |
 | MOVED (10019) | Conditional on a filesystem absent or inaccessible at this address. If COMMIT returns MOVED, check required fs_locations support (§11.3). |
 | DELAY (10008) | Induce transient resource exhaustion at COMMIT reopen. Retry with a different slot or sequence. DELAY at SEQUENCE instead retains both (§15.1.1.3). |

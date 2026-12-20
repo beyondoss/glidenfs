@@ -54,6 +54,9 @@ WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success 
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
 TAG_REFERENCE = "Linux nfsd tagged SEQUENCE comparison"
 BOUNDARY_CONTROLS = {
+    "stale": ["roster", "guarded", "closed stateid", "expiry", "link count", "saved file",
+              "removed name", "placement", "fresh handle", "fresh error payload",
+              "missing name", "manifest", "backing"],
     "uncached": ["roster", "cachethis", "range", "original status", "error payload",
                  "trailing GETFH", "retry identity", "retry status", "next sequence",
                  "ports", "manifest", "backing"],
@@ -828,6 +831,8 @@ def boundary_checks(profile, run, data, decoded):
                     and all(r["result"] == "BADXDR" or
                             (peer == "linux" and r["bytes"] % 4 and r["result"] == "GARBAGE_ARGS")
                             for r in rows[:-1]), "incomplete args evidence")
+    elif profile == "stale":
+        commit_pilot.stale_observations(decoded["trials"])
     elif profile == "uncached":
         for peer, trial in decoded["trials"].items():
             ports = trial["ports"]
@@ -1102,7 +1107,7 @@ def build_summary(root, out, report):
             and proofs((directory / "proof.json").read_text()) == data["verus"],
             "missing reports or changed proof summary")
     restart_summary(root, directory, data)
-    for profile in ("args", "limits", "uncached"):
+    for profile in ("args", "limits", "uncached", "stale"):
         boundary_result(profile, root, directory, data)
     tags = boundary_result("tags", root, directory, data)
     budget = budget_summary(root, directory, data)

@@ -238,6 +238,20 @@ fn live_ext4_commit_limits() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_commit_stale() -> Result<()> {
+    ext4_pair(|server, dir, peer, nonce, log, _| {
+        wire::commit_stale::check(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            log,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_commit_tags() -> Result<()> {
     ext4_pair(|server, dir, peer, nonce, log, _| {
         let data = wire::commit_tags::check(
