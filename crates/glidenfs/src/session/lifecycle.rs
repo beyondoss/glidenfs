@@ -1558,6 +1558,8 @@ fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
     renew(period + std::time::Duration::from_secs(1))?;
     s.expire(&vol, now)?;
     assert!(lock(&s.table)?.sessions.is_empty());
+    Ok(())
+}
 
 // ---- Independent RFC 8881 tests for the remaining sessions gap rows ----
 // Expectations come from the RFC text quoted per test, not from the code.
@@ -1801,7 +1803,6 @@ fn create_slots(export: &crate::server::Export, slots: u32) -> Result<(ClientId,
         &mut Bindings::default(),
     )?;
     let id: SessionId = Input(&reply.0).fixed()?;
-    export.sessions.find(id)?.reclaim(false)?;
     Ok((client, id))
 }
 
