@@ -774,6 +774,10 @@ impl Files<'_> {
         if meta.nlink() == 0 {
             return Err(STALE);
         }
+        // A directory the host moved out of the export has no parent inside
+        // it: STALE (RFC 8881 §15.1.2.7), never the retryable DELAY that
+        // `cold_parent` answers for a parent it cannot match.
+        self.volume.contained(dir)?;
         // Never add authority via "..". Match the observed parent against
         // a live capability or a verified descent through the catalog.
         let parent = File::from(fs::openat2(

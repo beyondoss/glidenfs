@@ -3,6 +3,8 @@
 mod budget;
 mod decode;
 mod op;
+#[cfg(test)]
+pub(crate) mod seam;
 use crate::status::{
     BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT, WRONGSEC,
 };
@@ -437,6 +439,8 @@ fn execute(
     //# and the status of that operation is NFS4_OK, then the next operation
     //# in the COMPOUND procedure is executed.
     for index in 1..count {
+        #[cfg(test)]
+        seam::before(index);
         let op = ops.get(index).ok_or(SERVERFAULT)?;
         let code = op.code();
         let offset = out.0.len();

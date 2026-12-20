@@ -485,3 +485,106 @@ fn nl_28_link_of_another_exports_file_creates_nothing_in_either_export() -> Resu
     assert_eq!(fs::metadata(other.root.join("f"))?.nlink(), 1);
     Ok(())
 }
+
+use crate::nfs::seam;
+use crate::status::{NOENT, STALE};
+
+const OP_LOOKUPP: u32 = 16;
+const OP_SECINFO_NO_NAME: u32 = 52;
+/// RFC 8881 §18.45.1: secinfo_style4 SECINFO_STYLE4_PARENT.
+const SECINFO_STYLE4_PARENT: u32 = 1;
+
+/// A scratch tree beside the export: `out/secret` is outside the export, and
+/// `dest` is the export's own parent directory. Removed on drop.
+struct Beside {
+    out: PathBuf,
+    moved_to_parent: PathBuf,
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.out);
+        let _ = fs::remove_dir_all(&self.moved_to_parent);
+    }
+}
+
+// NL-25. RFC 8881 §18.14.3 (LOOKUPP): "If there is no parent directory, an
+// NFS4ERR_NOENT error must be returned." RFC 8881 §15.1.2.7: NFS4ERR_STALE is
+// "A current or saved filehandle value ... refers to an object that no longer
+// exists" in this file system. The host renames a directory out of the export
+// (first to a sibling tree, then to the export's own parent) after PUTFH
+// resolved it and before the next operation of the same COMPOUND. LOOKUPP and
+// SECINFO_NO_NAME(PARENT) then have no parent inside the export and must
+// answer NOENT or STALE, the COMPOUND must stop there (no later GETFH runs),
+// and nothing outside the export is touched. The move happens between
+// operations through the `nfs::seam` hook, the only way to hit this window.
+#[test]
+fn nl_25_parent_of_a_directory_moved_out_mid_compound_is_noent_or_stale() -> Result<()> {
+    let tag = u64::from_be_bytes(random()?);
+    for (round, to_export_parent) in [false, true].into_iter().enumerate() {
+        for code in [OP_LOOKUPP, OP_SECINFO_NO_NAME] {
+            let f = Fixture::new()?;
+            let tmp = f.root.parent().ok_or(BAD_XDR)?.to_path_buf();
+            let beside = Beside {
+                out: tmp.join(format!("glidenfs-nl25-out-{tag:x}-{round}-{code}")),
+                moved_to_parent: tmp.join(format!("glidenfs-nl25-kid-{tag:x}-{round}-{code}")),
+            };
+            fs::create_dir_all(&beside.out)?;
+            fs::write(beside.out.join("secret"), b"secret")?;
+            fs::create_dir_all(f.root.join("a/kid"))?;
+            let mut w = Wire::new(&f)?;
+            let mut fetch = Request::default();
+            fetch.at(&[b"v000", b"a", b"kid"])?.op(OP_GETFH);
+            let fetched = w.send(&fetch)?;
+            let mut x = fetched.results();
+            Reply::skip_path(&mut x, 3)?;
+            Reply::ok(&mut x, OP_GETFH)?;
+            let kid = x.opaque(usize::MAX)?.to_vec();
+
+            let (from, to) = (
+                f.root.join("a/kid"),
+                if to_export_parent {
+                    beside.moved_to_parent.clone()
+                } else {
+                    beside.out.join("kid")
+                },
+            );
+            // Operation 1 (0-based; SEQUENCE is 0) is PUTFH.
+            let _armed = seam::arm(1, move || {
+                let _ = fs::rename(from, to);
+            });
+            let mut req = Request::default();
+            req.op(OP_PUTFH).body.opaque(&kid)?;
+            req.op(code);
+            if code == OP_SECINFO_NO_NAME {
+                req.body.word(SECINFO_STYLE4_PARENT);
+            }
+            req.op(OP_GETFH);
+            let reply = w.send(&req)?;
+            assert!(
+                !f.root.join("a/kid").exists(),
+                "round {round} op {code}: the host move did not happen"
+            );
+            assert!(
+                [NOENT.0, STALE.0].contains(&reply.status),
+                "round {round} op {code}: want NOENT or STALE, got {}",
+                reply.status
+            );
+            // PUTFH ok, then the refused op; GETFH never ran.
+            let mut r = reply.results();
+            Reply::ok(&mut r, OP_PUTFH)?;
+            assert_eq!(r.word()?, code, "round {round}: refused op");
+            assert_eq!(r.word()?, reply.status);
+            assert!(
+                r.0.is_empty(),
+                "round {round} op {code}: ran past the error"
+            );
+            assert_eq!(fs::read(beside.out.join("secret"))?, b"secret");
+            assert_eq!(
+                fs::read_dir(&beside.out)?.count(),
+                1 + usize::from(!to_export_parent)
+            );
+        }
+    }
+    Ok(())
+}
