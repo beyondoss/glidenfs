@@ -374,6 +374,30 @@ impl Routes {
 }
 
 #[cfg(test)]
+impl Sessions {
+    /// Test control for the rows that need the server to have lowered the
+    /// fore-channel's enforced highest slot ID (RFC 8881 §2.10.6.1): set the
+    /// enforced and target highest slot IDs of `id` to `highest` at once.
+    /// Production lowers them only through the recall above, after a
+    /// backchannel round trip; a test cannot wait for that without a client.
+    pub(crate) fn lower_enforced_highest_for_test(
+        &self,
+        id: SessionId,
+        highest: u32,
+    ) -> Result<()> {
+        let table = lock(&self.table)?;
+        let session = table.sessions.get(&id).ok_or(crate::status::BAD_SESSION)?;
+        let channel = &session.callback;
+        let _routes = lock(&channel.routes)?;
+        let mut window = channel.window();
+        window.highest = highest;
+        window.target = highest;
+        channel.window.store(window.packed(), Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::status::{DELAY, MISORDERED};
@@ -718,30 +742,6 @@ mod tests {
         assert_eq!(routes.receive_recall(&c, &call, &reply(2, 0)), Err(BAD_XDR));
         routes.receive_recall(&c, &call, &success)?;
         assert!(routes.recall.stage == Stage::Accepted);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl Sessions {
-    /// Test control for the rows that need the server to have lowered the
-    /// fore-channel's enforced highest slot ID (RFC 8881 §2.10.6.1): set the
-    /// enforced and target highest slot IDs of `id` to `highest` at once.
-    /// Production lowers them only through the recall above, after a
-    /// backchannel round trip; a test cannot wait for that without a client.
-    pub(crate) fn lower_enforced_highest_for_test(
-        &self,
-        id: SessionId,
-        highest: u32,
-    ) -> Result<()> {
-        let table = lock(&self.table)?;
-        let session = table.sessions.get(&id).ok_or(crate::status::BAD_SESSION)?;
-        let channel = &session.callback;
-        let _routes = lock(&channel.routes)?;
-        let mut window = channel.window();
-        window.highest = highest;
-        window.target = highest;
-        channel.window.store(window.packed(), Ordering::Release);
         Ok(())
     }
 }

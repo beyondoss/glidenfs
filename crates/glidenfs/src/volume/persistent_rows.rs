@@ -105,7 +105,7 @@ fn persistent_filehandles_are_honored_after_a_restart() -> Result<()> {
     assert_eq!(op(&mut ops, OP_PUTFH, &name(&doomed)?).err(), Some(STALE));
     // The hard link made while the server was down is the same object.
     at(&volume, &mut ops, &[b"alias"])?;
-    assert_eq!(getfh(&mut ops)?, before[1], "hard link");
+    assert_eq!(Some(&getfh(&mut ops)?), before.get(1), "hard link");
     Ok(())
 }
 

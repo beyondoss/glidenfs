@@ -130,12 +130,13 @@ mod armed {
     }
 
     /// Arm `<point>=<action>` for this thread until the guard drops. A text
-    /// that is not a plan is a bug in the test, so it panics.
+    /// that is not a plan is an error, so a typo in a test cannot pass as an
+    /// unarmed run.
     #[cfg(test)]
-    pub(in crate::volume) fn arm(text: &str) -> Armed {
-        let plan = Plan::parse(text).unwrap_or_else(|| panic!("not a fault plan: {text}"));
+    pub(in crate::volume) fn arm(text: &str) -> io::Result<Armed> {
+        let plan = Plan::parse(text).ok_or(io::ErrorKind::InvalidInput)?;
         LOCAL.with(|local| *local.borrow_mut() = Some(plan));
-        Armed
+        Ok(Armed)
     }
 
     static PLAN: OnceLock<Option<Plan>> = OnceLock::new();

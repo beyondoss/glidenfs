@@ -36,7 +36,7 @@ fn a_statistics_attribute_that_cannot_be_read_fails_the_getattr() -> Result<()> 
     for attr in STATFS_ATTRS {
         ops.set(Handle::Real(volume.root.clone()));
         {
-            let _armed = fault::arm(&format!("statvfs={ERRNO_IO}"));
+            let _armed = fault::arm(&format!("statvfs={ERRNO_IO}"))?;
             let err = getattr_one(&mut ops, attr).err();
             assert!(
                 err.as_ref().is_some_and(|e| GETATTR_LISTED.contains(e)),
@@ -65,13 +65,13 @@ fn each_post_effect_point_fires_at_its_call_site() -> Result<()> {
     let (t, volume) = fixture()?;
     let mut ops = volume.compound(ClientId(1));
     {
-        let _armed = fault::arm(&format!("linked={ERRNO_IO}"));
+        let _armed = fault::arm(&format!("linked={ERRNO_IO}"))?;
         saved_in_root(&mut ops, &volume, b"f")?;
         assert_eq!(op(&mut ops, OP_LINK, &name(b"g")?).err(), Some(IO));
     }
     assert!(t.0.join("g").exists(), "the link had taken effect");
     {
-        let _armed = fault::arm(&format!("renamed={ERRNO_IO}"));
+        let _armed = fault::arm(&format!("renamed={ERRNO_IO}"))?;
         ops.set(Handle::Real(volume.root.clone()));
         op(&mut ops, OP_SAVEFH, &[])?;
         let mut a = Output::default();
@@ -81,7 +81,7 @@ fn each_post_effect_point_fires_at_its_call_site() -> Result<()> {
     }
     assert!(t.0.join("h").exists() && !t.0.join("g").exists());
     {
-        let _armed = fault::arm(&format!("unlinked={ERRNO_IO}"));
+        let _armed = fault::arm(&format!("unlinked={ERRNO_IO}"))?;
         ops.set(Handle::Real(volume.root.clone()));
         assert_eq!(op(&mut ops, OP_REMOVE, &name(b"h")?).err(), Some(IO));
     }
@@ -97,13 +97,14 @@ fn each_post_effect_point_fires_at_its_call_site() -> Result<()> {
 // rdattr_error requested the READDIR succeeds. READDIR changes nothing.
 #[test]
 fn an_unreadable_entry_fails_the_whole_readdir_with_a_listed_status() -> Result<()> {
-    for plan in [ERRNO_IO] {
+    let plan = ERRNO_IO;
+    {
         let (t, volume) = fixture()?;
         let mut ops = volume.compound(ClientId(1));
         ops.set(Handle::Real(volume.root.clone()));
         let before = readdir(&mut ops, &[ATTR_TYPE])?;
         {
-            let _armed = fault::arm(&format!("readdir-entry={plan}"));
+            let _armed = fault::arm(&format!("readdir-entry={plan}"))?;
             let err = readdir(&mut ops, &[ATTR_TYPE]).err();
             assert!(
                 err.as_ref().is_some_and(|e| READDIR_LISTED.contains(e)),
