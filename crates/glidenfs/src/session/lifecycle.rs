@@ -1409,3 +1409,101 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
     std::fs::remove_dir_all(path)?;
     result
 }
+
+#[test]
+fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Result<()> {
+    // RFC 8881 §2.10.6.1.2: a SEQUENCE error neither advances the slot's
+    // sequence ID nor modifies its cache. §2.10.6.4 lets the reply that
+    // reports REP_TOO_BIG itself exceed the grant.
+    let s = solo_session()?;
+    let first = serial(1, true);
+    let Action::Execute(r) = s.begin(&first, b"one", 2, 80, 0, &mut Output::default())? else {
+        return Err(MISORDERED);
+    };
+    r.finish(0, 2, b"cached tail")?;
+    let next = serial(2, true);
+    let roomy = Sequence {
+        next_error: 8,
+        ..serial(2, true)
+    };
+    let uncached = serial(2, false);
+    // TOO_MANY_OPS, REQ_TOO_BIG, REP_TOO_BIG_TO_CACHE and REP_TOO_BIG at
+    // SEQUENCE, and the same when no room is left for the next error.
+    let errors = [
+        (&next, 17, 80, 0, 10070),
+        (&next, 2, 8193, 0, 10065),
+        (&next, 1, 80, 9000, 10067),
+        (&uncached, 1, 80, 9000, 10066),
+        (&roomy, 2, 80, 8156, 10067),
+    ];
+    for (seq, count, len, trailer, status) in errors {
+        let result = s.begin(seq, b"two", count, len, trailer, &mut Output::default());
+        assert_eq!(result.err(), Some(Status(status)));
+        let mut out = Output::default();
+        let replay = s.begin(&first, b"one", 2, 80, 0, &mut out)?;
+        assert!(matches!(replay, Action::Cached { status: 0, count: 2 }));
+        assert!(out.0.ends_with(b"cached tail"));
+    }
+    assert!(matches!(
+        s.begin(&next, b"two", 2, 80, 0, &mut Output::default())?,
+        Action::Execute(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry() -> Result<()> {
+    // RFC 8881 §18.35.3: bits not defined for eia_flags MUST get INVAL.
+    let s = Sessions::new()?;
+    let vol = Volume::new(std::path::Path::new("."))?;
+    for bit in [0x4, 0x8, 0x10, 0x200, 0x8_0000, 0x100_0000, 0x2000_0000] {
+        assert_eq!(exchange(&s, 1, bit).err(), Some(INVAL), "{bit:#x}");
+    }
+    // §18.35.4 case 2: a retry with the same verifier after confirmation
+    // returns the same client ID, CONFIRMED_R set, and no new record.
+    let (id, seq, flags) = exchange(&s, 1, 0)?;
+    assert_eq!(flags & 0x8000_0000, 0);
+    let session = create(&s, &vol, id, seq, 123)?;
+    let (again, _, flags) = exchange(&s, 1, 0)?;
+    assert_eq!(again, id);
+    assert_ne!(flags & 0x8000_0000, 0);
+    assert_eq!(lock(&s.table)?.clients.len(), 1);
+    assert_eq!(s.find(session)?.client, id);
+    Ok(())
+}
+
+#[test]
+fn create_session_grants_never_exceed_the_offer_or_use_rdma() -> Result<()> {
+    // RFC 8881 §18.36.3: the server MAY decrease the sizes and MUST NOT
+    // increase them; CONN_RDMA is never granted on this transport.
+    let s = Sessions::new()?;
+    let vol = Volume::new(std::path::Path::new("."))?;
+    let (client, ..) = exchange(&s, 1, 0)?;
+    for (seq, offer) in [
+        (1, [300, 300, 100, 3, 1]),
+        (2, [8192, 8192, 8192, 128, 8]),
+        (3, [u32::MAX, u32::MAX, u32::MAX, u32::MAX, 64]),
+    ] {
+        let mut arg = Output::default();
+        arg.quad(client.0);
+        arg.words(&[seq, 4 | 2]);
+        for _ in 0..2 {
+            arg.words(&[0]);
+            arg.words(&offer);
+            arg.word(0);
+        }
+        arg.words(&[123, 1, 0]);
+        let mut reply = Output::default();
+        s.create(&mut Input(&arg.0), &mut reply, &vol, Budget::UNLIMITED, &mut Bindings::default())?;
+        let mut x = Input(&reply.0);
+        x.fixed::<16>()?;
+        assert_eq!(x.word()?, seq);
+        assert_eq!(x.word()? & 4, 0);
+        x.word()?;
+        let granted = [x.word()?, x.word()?, x.word()?, x.word()?, x.word()?];
+        for (got, asked) in granted.into_iter().zip(offer) {
+            assert!(got <= asked, "{granted:?} exceeds {offer:?}");
+        }
+    }
+    Ok(())
+}

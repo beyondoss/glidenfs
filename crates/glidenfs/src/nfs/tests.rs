@@ -1152,3 +1152,94 @@ fn oversized_commit_preserves_remove_and_write_prefix() -> Result<()> {
     assert_eq!(fs::read(victim)?, b"third");
     Ok(())
 }
+
+#[test]
+fn session_operations_without_sequence_must_be_the_only_operation() -> Result<()> {
+    // RFC 8881 §§18.34.3, 18.35.3, 18.36.3, 18.37.3, 18.50.3: without a
+    // SEQUENCE these operations MUST be alone, else NFS4ERR_NOT_ONLY_OP.
+    let f = Fixture::new()?;
+    for op in [41, 42, 43, 44, 57] {
+        let mut request = Output::default();
+        request.words(&[0, 1, 2, op]);
+        let mut link = Bindings::default();
+        assert_eq!(status(&f, &mut link, &request)?, 10081, "op {op}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sequence_after_the_first_operation_is_sequence_pos() -> Result<()> {
+    // RFC 8881 §18.46.3: SEQUENCE MUST be first, else NFS4ERR_SEQUENCE_POS.
+    let f = Fixture::new()?;
+    let id = f.session(256)?;
+    let mut request = standalone(53, &id, &[1, 0, 0, 1]);
+    request.patch(8, 2)?;
+    request.word(53);
+    request.0.extend_from_slice(&id);
+    request.words(&[2, 0, 0, 1]);
+    assert_eq!(status(&f, &mut Bindings::default(), &request)?, 10064);
+    Ok(())
+}
+
+#[test]
+fn bind_to_an_unknown_session_is_badsession() -> Result<()> {
+    // RFC 8881 §18.34.3 and §15.1.11.1: the session ID is unknown.
+    let f = Fixture::new()?;
+    let request = standalone(41, &[9; 16], &[1, 0]);
+    assert_eq!(status(&f, &mut Bindings::default(), &request)?, 10052);
+    Ok(())
+}
+
+#[test]
+fn bind_grants_the_requested_channel_and_stays_off_rdma() -> Result<()> {
+    // RFC 8881 §18.34.3: FORE->FORE, BACK->BACK, FORE_OR_BOTH->FORE or BOTH,
+    // BACK_OR_BOTH->BACK or BOTH. This transport never uses RDMA mode.
+    let f = Fixture::new()?;
+    let id = f.session(256)?;
+    for (asked, allowed) in [(1, &[1][..]), (2, &[2]), (3, &[1, 3]), (7, &[2, 3])] {
+        let mut out = Output::default();
+        out.words(&[0, 1, 1, 0, 0, 0, 0]);
+        let request = standalone(41, &id, &[asked, 1]);
+        compound(
+            &mut Input(&request.0),
+            &mut out,
+            &f.export,
+            &mut Call::new(request.0.len() + 64, &mut Bindings::default()),
+        )?;
+        let mut x = Input(&out.0);
+        x.take(28)?;
+        assert_eq!(x.word()?, 0);
+        x.opaque(1024)?;
+        assert_eq!((x.word()?, x.word()?, x.word()?), (1, 41, 0));
+        assert_eq!(x.fixed::<16>()?, id);
+        let granted = x.word()?;
+        assert!(allowed.contains(&granted), "asked {asked}, granted {granted}");
+        assert_eq!(x.word()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn destroy_clientid_is_busy_while_the_client_has_a_session() -> Result<()> {
+    // RFC 8881 §18.50.3: a client ID with sessions MUST get CLIENTID_BUSY,
+    // also from a SEQUENCE on a session of the same client; an unknown
+    // client ID is STALE_CLIENTID.
+    let f = Fixture::new()?;
+    let id = f.session(256)?;
+    let client = f.export.sessions.find(id)?.client;
+    let mut standalone_destroy = Output::default();
+    standalone_destroy.words(&[0, 1, 1, 57]);
+    standalone_destroy.quad(client.0);
+    let mut link = Bindings::default();
+    assert_eq!(status(&f, &mut link, &standalone_destroy)?, 10074);
+    let mut inside = standalone(53, &id, &[1, 0, 0, 1]);
+    inside.patch(8, 2)?;
+    inside.word(57);
+    inside.quad(client.0);
+    assert_eq!(status(&f, &mut link, &inside)?, 10074);
+    let mut unknown = Output::default();
+    unknown.words(&[0, 1, 1, 57]);
+    unknown.quad(client.0 ^ 1);
+    assert_eq!(status(&f, &mut link, &unknown)?, 10022);
+    Ok(())
+}
