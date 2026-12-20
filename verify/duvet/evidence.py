@@ -53,6 +53,7 @@ WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
                      "verifier after observed writeback loss in both CLOSE variants.")
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
+TAG_CASE = LIVE + "commit_tags"
 TAG_REFERENCE = "Linux nfsd tagged SEQUENCE comparison"
 BOUNDARY_CONTROLS = {
     "stale": ["roster", "guarded", "closed stateid", "expiry", "link count", "saved file",
@@ -373,6 +374,29 @@ def writeback_checks(run, data, decoded):
     require(len(paths) == 2, "reused writeback directory")
 
 
+def active_cases(live):
+    require(live == {LIVE + name for name in LIVE_CASES}, "unexpected live test roster")
+    return sorted(live - {TAG_CASE})
+
+
+def active_boundaries():
+    return [key for key in BOUNDARY_CONTROLS if key != "tags"]
+
+
+def partial_reference(data):
+    """No fresh verdict for either side of the paused comparison."""
+    name = "live_ext4_commit_tags"
+    require(data["state"] == "partial"
+            and all(data["tests"].get(k) == "BLOCKED" for k in (TAG_CASE, TAG_REFERENCE))
+            and "tags" not in data and name not in data["references"]
+            and not any(k.startswith((name, "tags.json")) for k in data["files"])
+            and not any(c["log"] in (name, "tags.json") for c in data["commands"]),
+            "invalid partial COMMIT evidence")
+    return ("**BLOCKED** · The paired tagged SEQUENCE comparison is paused after a "
+            "[reference guest fault](../../verify/results.md#partial-recording-at-983dfe1). "
+            "Neither peer has a result for this case on this build.")
+
+
 def collect(root, out, run, src, data):
     require(os.access(root / "target/pynfs-env/bin/python3", os.X_OK),
             "missing target/pynfs-env/bin/python3, follow verify/suite.md")
@@ -443,7 +467,7 @@ def collect(root, out, run, src, data):
     require(REQUIRED_TESTS <= expected and RECOVERY in tests
             and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
                     for name in WRITEBACK.values())
-            and live == {LIVE + name for name in LIVE_CASES}
+            and tests.get(TAG_CASE) == "IGNORED"
             and listing["test-count"] == len(tests), "unexpected test roster")
     properties = {key for key in tests if key.startswith("glidenfs::properties ")}
     require(len(properties) >= 19 and len(properties & expected) >= 18,
@@ -475,7 +499,8 @@ def collect(root, out, run, src, data):
     data["linux"] = {"release": os.uname().release,
                      "image": digest(Path("/boot/vmlinuz-" + os.uname().release))}
     references = data["references"] = {}
-    for key in [RECOVERY, *sorted(live)]:
+    tests[TAG_CASE] = tests[TAG_REFERENCE] = "BLOCKED"
+    for key in [RECOVERY, *active_cases(live)]:
         tests[key] = "INCOMPLETE"
         suite, test = key.split(" ", 1)
         name = test.split("::")[-1]
@@ -530,11 +555,9 @@ def collect(root, out, run, src, data):
         shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
     data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
                                         "verify/duvet/commit_wire.py", run))
-    for profile in BOUNDARY_CONTROLS:
+    for profile in active_boundaries():
         data[profile] = json.loads(execute(f"{profile}.json", "python3", "-I", "-B",
                                            f"verify/duvet/commit_{profile}.py", run, data["linux"]["image"]))
-        if profile == "tags":
-            tests[TAG_REFERENCE] = data[profile]["trials"]["linux"]["verdict"]
         boundary_checks(profile, run, data, data[profile])
     for name in WRITEBACK.values():
         key = WRITEBACK_SUITE + " fixture::writeback::" + name
@@ -764,12 +787,13 @@ def track(root, out, source, report):
         data["shares"] = share_links(report, data)
         selected = ["server", "verifier", *data["commit"]["captures"], *data["commit"]["bindings"]]
         data["commit_offsets"] = commit_links(report, data, {k: digest(run / k) for k in selected})
-        data["state"] = "collected"
+        data["state"] = "partial"
     except (Exception, KeyboardInterrupt) as error:
         data["error"] = str(error) or type(error).__name__
         raise
     finally:
         publish(out, run, data)
+    return data["state"]
 
 
 def recheck(root, run, name, *args):
@@ -1202,7 +1226,7 @@ def build_summary(root, out, report):
     require(data["duvet"] == digest(report), "Duvet source mapping changed")
     run = data["run"]
     details = f"[Per-test results and artifact hashes]({run}/results.json)"
-    if data["state"] != "collected":
+    if data["state"] != "partial":
         return False, f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
     directory = out / run
     upstream_verifier(directory, data["files"], replay=data)
@@ -1214,7 +1238,7 @@ def build_summary(root, out, report):
     restart_summary(root, directory, data)
     for profile in ("args", "limits", "uncached", "stale"):
         boundary_result(profile, root, directory, data)
-    tags = boundary_result("tags", root, directory, data)
+    held = partial_reference(data)
     budget = budget_summary(root, directory, data)
     writeback = writeback_summary(root, directory, data)
     ranges, trials = range_summary(root, directory, data)
@@ -1226,15 +1250,8 @@ def build_summary(root, out, report):
     observations["resend"] = resend_summary(root, directory, data)
     observations["sequence_exception"] = tagged_sequence_observation(run, passed)
     observations["reopen"] = reopen_observation(run, passed)
-    linux = tags["trials"]["linux"]
-    outcomes = ", ".join(f"{r['tag']} bytes {r['result']}" for r in linux["rows"])
-    serials = ", ".join(f"{mode} {linux['serials'][mode] or 'incomplete'}"
-                        for mode in ("control", "direct", "replay", "overflow"))
     for key in ("slot_id", "slot_cache", "sequence_exception"):
-        observations[key] += (f" [TCP tags]({run}/tags.json) · GlideNFS returned 512 and 516 bytes, "
-                              "replayed the original READ and accepted serial 6. In four new sessions "
-                              "GlideNFS accepted serial 2. "
-                              f"Linux {linux['verdict']} ({outcomes}). Linux COMMIT serials ({serials}).")
+        observations[key] += " Paired TCP tag comparison blocked."
     verified = {"args": argument_decision(report, run, data, passed),
                 "success": success_decision(report, run, data, passed),
                 "handle": handle_decision(report, run, data, passed)}
@@ -1243,7 +1260,7 @@ def build_summary(root, out, report):
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}
     lines = [
-        "## Exact build evidence", "",
+        "## Exact build evidence · partial", "", held, "",
         f"Server `{files['server']}` · verifier `{files['verifier']}`",
         f"Source `{data['source']}` · {details}", "",
         f"Rust and live tests · {dict(Counter(tests.values()))}. "

@@ -6,6 +6,20 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial recording at 983dfe1
+
+**Failed before attachment.** Private run `evidence-b2dgsqhp` recorded
+297 passes, 31 ignored, one incomplete test and 35 Verus functions
+verified. The reference guest faulted during the paired tagged SEQUENCE
+comparison. The client stopped without a complete reply. The candidate
+half never ran. The worklist correctly fell back to inventory only.
+No inference about GlideNFS or the cause of the guest fault follows.
+
+The live comparison is paused. Keep the original logs private and
+retain the earlier failed comparisons. The [recorder](duvet/README.md#recording-a-build)
+can still check independent cases. Its partial results cannot close
+the pilot or substantiate either side of the missing comparison.
+
 ## COMMIT success payload and filehandle controls
 
 The [success payload](methodology.md#commit-success-payload) module

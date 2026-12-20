@@ -106,9 +106,8 @@ It separates cached successes from cached later errors. The
 [oversized SEQUENCE error](../methodology.md#a-sequence-error-larger-than-the-grant)
 requires a named passing dispatcher test and the
 [paired TCP captures](../methodology.md#tagged-commit-over-tcp).
-The tag reader rechecks 16 controls and records the Linux comparison
-separately. A successful fixture exit alone cannot clear a failed
-Linux result. Read `tags.json` and the reference discrepancies together.
+The paired comparison is blocked. Historical captures do not count
+towards a new build. The dispatcher observation remains separate.
 
 The [uncached reconnect case](../methodology.md#uncached-commit-after-reconnect)
 records eleven exchanges per peer in `uncached.json`. Twelve controls
@@ -155,6 +154,16 @@ also requires a shared receiver for the production method. See the
 Filehandle preservation cannot establish durability.
 
 ## Recording a build
+
+**Current recordings are partial.** The [paused comparison](../results.md#partial-recording-at-983dfe1)
+stays on the roster. The fixture and reference verdict both show
+BLOCKED. The recorder rejects a stale report, capture, command or
+passing verdict for either. It checks the remaining profile and writes
+the worklist before exiting nonzero with `partial recording saved`.
+Only that exact outcome indicates a successful partial recording.
+An unexpected failure, missing dependency or broken readback prevents
+attachment. Recheck the partial record using
+`python3 -B verify/duvet/audit.py --offline`.
 
 Run on a trusted Linux host with the [KVM fixtures](../linux/README.md),
 [upstream client](../suite.md#live-comparison) and

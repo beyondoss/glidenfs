@@ -508,7 +508,7 @@ def update(args):
         require(source == evidence.source_id(ROOT), "source changed while auditing")
         try:
             if args.record:
-                evidence.track(ROOT, OUT, source, run / "report.json")
+                state = evidence.track(ROOT, OUT, source, run / "report.json")
         finally:
             require(source == evidence.source_id(ROOT), "source changed during verification")
             attached, info = evidence.summary(ROOT, OUT, run / "report.json")
@@ -519,6 +519,8 @@ def update(args):
     print(f"Verification worklist in {current}", flush=True)
     if args.record:
         require(attached, "recorded evidence did not pass independent readback")
+        if state == "partial":
+            raise SystemExit("partial recording saved · blocked reference comparison remains open")
     if args.strict and missing:
         raise SystemExit(f"unpaired Duvet requirements: {missing}")
     print(f"Checked source links for {SECTION}. Server conformance remains open.")

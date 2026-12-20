@@ -544,5 +544,29 @@ class Evidence(unittest.TestCase):
                 ev.junit(report, {"a b"})
 
 
+class PartialReference(unittest.TestCase):
+    def test_held_fixture_cannot_run_or_supply_evidence(self):
+        name = ev.LIVE + "commit_tags"
+        live = {ev.LIVE + k for k in ev.LIVE_CASES}
+        self.assertIn(name, live)
+        self.assertEqual(set(ev.active_cases(live)), live - {name})
+        self.assertEqual(set(ev.active_boundaries()), set(ev.BOUNDARY_CONTROLS) - {"tags"})
+        with self.assertRaises(ValueError):
+            ev.active_cases(live - {name})
+        record = {"state": "partial", "tests": {name: "BLOCKED", ev.TAG_REFERENCE: "BLOCKED"},
+                  "files": {}, "references": {}, "commands": []}
+        self.assertIn("BLOCKED", ev.partial_reference(record))
+        for key in (name, ev.TAG_REFERENCE):
+            for status in ("PASS", "FAILED", "IGNORED", None):
+                with patch.dict(record["tests"], {key: status}), self.assertRaises(ValueError):
+                    ev.partial_reference(record)
+        for change in (dict(state="collected"), dict(tags={}), dict(files={"tags.json": "abc"}),
+                       dict(files={"live_ext4_commit_tags-capture/linux/manifest": "abc"}),
+                       dict(references={"live_ext4_commit_tags": []}),
+                       dict(commands=[{"log": "live_ext4_commit_tags"}])):
+            with patch.dict(record, change), self.assertRaises(ValueError):
+                ev.partial_reference(record)
+
+
 if __name__ == "__main__":
     unittest.main()

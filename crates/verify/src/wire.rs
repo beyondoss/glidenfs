@@ -16,8 +16,6 @@ pub(crate) mod commit_limits;
 #[cfg(test)]
 pub(crate) mod commit_stale;
 #[cfg(test)]
-pub(crate) mod commit_tags;
-#[cfg(test)]
 pub(crate) mod commit_uncached;
 mod conformance;
 #[cfg(test)]

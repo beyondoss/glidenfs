@@ -9,7 +9,9 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Run the [combined profile](duvet/README.md#recording-a-build)
+**Resume here.** The [983dfe1 recording](results.md#partial-recording-at-983dfe1)
+stopped on a reference guest fault. Keep that comparison blocked and
+its captures offline. Run the remaining [combined profile](duvet/README.md#recording-a-build)
 including the twelve storage trials. The [c5fa7ff recording](results.md#commit-recording-at-c5fa7ff)
 verified argument framing and rejected six evidence controls. On the
 new source require three separate verdicts for arguments, the success

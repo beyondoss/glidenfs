@@ -287,47 +287,11 @@ comparison below checks transport behavior separately.
 
 #### Tagged COMMIT over TCP
 
-With the [local guest prerequisites](duvet/README.md#recording-a-build),
-run the [paired case](../crates/verify/src/wire/commit_tags.rs).
-
-```sh
-cargo build --locked -p glidenfs --features krb5i --release
-CANDIDATE="$(realpath "${CARGO_TARGET_DIR:-target}/release/glidenfs")" cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_tags -- --exact --ignored --nocapture --test-threads=1
-```
-
-Both peers first grant 512 reply bytes. Prime the slot with a cached
-READ of zeros followed by a WRITE of 32 different bytes at offset zero.
-Offer tags of 468 and 469 bytes with caching disabled. Check the original
-reply after each rejection. A repeated READ would now see the new bytes.
-Correct the request on serial 6 and verify COMMIT's verifier. Check the
-first 64 bytes over NFS and the entire 1 MiB backing file independently.
-The second 32 bytes detect execution of the tagged request's WRITE.
-
-Linux can reject these tags at RPC. Keep the OPEN and create four new
-one-slot sessions on each peer. Linux grants 128 bytes and GlideNFS
-requires at least 256. Prime and replay a cached PUTROOTFH at serial 1
-in every session. A SEQUENCE error must preserve both the serial and
-the prior reply (§2.10.6.1.2). Check the first successful COMMIT serial
-and verifier in each case.
-
-| Trial | Before COMMIT at serial 2 |
-| --- | --- |
-| Control | No further calls |
-| Direct | Tagged request whose SEQUENCE error fits exactly (84 or 212 bytes of tag) |
-| Replay | Same tagged request, then replay serial 1 |
-| Overflow | Add a byte to the tag (one XDR word), then replay serial 1 if the reply is complete |
-
-If Linux returns SEQ_FALSE_RETRY, retain the failure and check the
-same COMMIT with serial 3 separately. Retire the session after an
-incomplete result. The comparison isolates replay within each peer.
-The small grants differ across peers.
-
-The [reader](duvet/commit_tags.py) checks the grants and request bytes
-and distinguishes RPC rejection, complete errors and the observed
-incomplete reference result. It requires the subsequent session cleanup,
-final file observations and matching diagnostics. An incomplete NFS
-result can only contribute a failed reference verdict. A broken capture
-or unexpected reply blocks attachment. No storage durability follows.
+This comparison is [paused](results.md#partial-recording-at-983dfe1).
+The live fixture is disabled. Keep the prior captures offline and the
+discrepancy open. The dispatcher test checks the local SEQUENCE decision.
+It cannot establish interoperability. Require a suitable reference
+environment and a fresh matching pair before claiming a TCP result.
 
 ### COMMIT reply limits
 

@@ -143,6 +143,17 @@ class Traceability(unittest.TestCase):
             self.assertIn("Build evidence unavailable", (out / "worklist.md").read_text())
             audit.main(["--offline"])
 
+    def test_partial_record_keeps_worklist_and_exits_nonzero(self):
+        out = self.run_dir / "partial"
+        out.mkdir()
+        for key in ("tools", "inputs"):
+            (out / key).symlink_to(audit.OUT / key, target_is_directory=True)
+        with patch.object(audit, "OUT", out), patch.object(audit.evidence, "track", return_value="partial"), \
+                patch.object(audit.evidence, "summary", return_value=(True, "partial result")):
+            with self.assertRaisesRegex(SystemExit, "partial"):
+                audit.main(["--record", "--offline"])
+            self.assertIn("partial result", (out / "worklist.md").read_text())
+
     def test_incomplete_cache(self):
         target = self.run_dir / "worklist.md"
         target.write_text("old results")
