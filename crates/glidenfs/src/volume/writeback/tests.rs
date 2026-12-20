@@ -214,6 +214,19 @@ fn first_commit_barrier_failure_reports_io() {
     }
 }
 
+impl Volume {
+    // The dispatcher fixture uses the same O_PATH fault as the local
+    // writeback tests. Exercise the actual barrier and fence publication.
+    pub(crate) fn fail_commit_for_test(&self, name: &[u8]) -> Result<()> {
+        let node = self.open_child(&self.root, name)?;
+        assert_eq!(write(self, &node, 0, b"fault")?, 0);
+        lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
+        assert_eq!(commit(self, &node), Err(IO));
+        assert_eq!(self.writeback.ready(), Err(IO));
+        Ok(())
+    }
+}
+
 #[test]
 fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
     #[derive(Clone, Copy, Debug)]

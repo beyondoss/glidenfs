@@ -251,6 +251,62 @@ fn cached_successful_prefix_survives_failed_tail() -> Result<()> {
 }
 
 #[test]
+fn cached_commit_survives_export_fence_but_fresh_commit_reports_io() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    fs::write(f.root.join("other"), b"other")?;
+
+    // Get the filehandle and verifier from a real anonymous UNSTABLE WRITE.
+    let mut write = f.request(256, 3)?;
+    write.word(15);
+    write.opaque(b"file")?;
+    write.words(&[38, 0, 0, 0, 0, 0, 0, 0]);
+    write.opaque(b"written!")?;
+    write.word(10);
+    let reply = f.run(&write, 0, 6)?;
+    let mut result = Input(&reply);
+    for word in [24, 0, 15, 0, 15, 0, 38, 0, 8, 0] {
+        assert_eq!(result.word()?, word);
+    }
+    let verifier = result.fixed::<8>()?;
+    assert_eq!(result.word()?, 10);
+    assert_eq!(result.word()?, 0);
+    let handle = result.opaque(128)?;
+    assert!(!handle.is_empty());
+    result.end()?;
+
+    let session = f.session(256)?;
+    let commit = |serial| -> Result<Output> {
+        let mut request = Output::default();
+        request.words(&[0, 1, 4, 53]);
+        request.0.extend_from_slice(&session);
+        request.words(&[serial, 0, 0, 1, 22]);
+        request.opaque(handle)?;
+        request.words(&[5, 0, 0, 0, 10]);
+        Ok(request)
+    };
+    let original = commit(1)?;
+    let success = f.run(&original, 0, 4)?;
+    let mut expected = Output::default();
+    expected.words(&[22, 0, 5, 0]);
+    expected.0.extend_from_slice(&verifier);
+    expected.words(&[10, 0]);
+    expected.opaque(handle)?;
+    assert_eq!(success, expected.0);
+
+    // Re-execution would now hit the fence. Only the next sequence may
+    // report IO, with no verifier or trailing GETFH.
+    f.export.volume.fail_commit_for_test(b"other")?;
+    assert_eq!(f.run(&original, 0, 4)?, success);
+    let mut failure = Output::default();
+    failure.words(&[22, 0, 5, 5]);
+    assert_eq!(f.run(&commit(2)?, 5, 3)?, failure.0);
+    assert_eq!(fs::read(path)?, b"written!");
+    Ok(())
+}
+
+#[test]
 fn reserve_setattr_error_bitmap_before_earlier_removal() -> Result<()> {
     let f = Fixture::new()?;
     let path = f.root.join("file");

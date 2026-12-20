@@ -17,12 +17,20 @@ COMMIT. Two occurred only at SEQUENCE. Keep both Linux comparison
 failures and the earlier blocked-sync timeout open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
-observed a changed verifier on the first COMMIT after remount. Next check
-an exact replay of a cached success after the fence against a fresh call
-on that export. Determine whether the export can ever return to service
-without a new instance. Do not count a restart as in-place rotation.
-For the blocked-sync timeout, capture guest block progress at the existing
-held and final snapshots without relaxing the deadline. The focused [saved-handle trial](results.md#saved-handle-after-last-link-removal)
+observed a changed verifier on the first COMMIT after remount. The
+[dispatcher regression](../crates/glidenfs/src/nfs/tests.rs) checks the
+same export after a barrier failure. An exact replay preserves the earlier
+successful COMMIT and GETFH. The next serial stops at COMMIT with IO.
+
+[Writeback](../crates/glidenfs/src/volume/writeback.rs) sets the failed
+flag permanently. [Server startup](../crates/glidenfs/src/server.rs) is
+the only production attachment path. The restart trial cannot establish
+an in-place verifier change. Next, check for losses that never publish a
+fence, especially during concurrent WRITE and COMMIT. Treat the absence
+of an in-place recovery path separately from the obligation to detect
+loss. For the blocked-sync timeout, capture guest block progress at the
+existing held and final snapshots without relaxing the deadline.
+The [saved-handle trial](results.md#saved-handle-after-last-link-removal)
 reached STALE only at a fresh PUTFH. Keep STALE at COMMIT open.
 
 The current worklist tracks 39 server behaviors including channel limits,

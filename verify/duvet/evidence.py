@@ -83,6 +83,7 @@ REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "executes_once", "wraps", "first_use"))
 REPLAY_CASES = (
     REPLAY,
+    "glidenfs nfs::tests::cached_commit_survives_export_fence_but_fresh_commit_reports_io",
     "glidenfs session::tests::check_sequence_transitions",
     "glidenfs session::tests::check_slot_phase_matches_kernel",
     "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error",
@@ -1091,7 +1092,8 @@ def commit_decisions(run, functions, passed):
     decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
              REPLAY_PROOFS, (*REPLAY_CASES, BUDGET_TESTS[0]),
              "The proof covers slot decisions for supplied identity and cache inputs. Stateright "
-             "checks one slot and three operations. Concurrent slots use synthetic replies. "
+             "checks one slot and three operations. The dispatcher test replays a pre-fence COMMIT success "
+             "and requires IO on the next serial. Concurrent slots use synthetic replies. "
              "COMMIT reply limits are exercised separately. Caller locking, request identity, "
              "physical sync counts and persistence remain open.")
     decision("Reply space and the pending write · §2.10.6.4 · 1123244", "reply", "nfs/budget",

@@ -135,6 +135,16 @@ verifier. Both controls must fail even when the neighboring WRITE and
 COMMIT agree. An error reply on the primary carries no verifier, so the
 test leaves rotation after non-restart loss open.
 
+The [dispatcher regression](../crates/glidenfs/src/nfs/tests.rs) obtains
+a verifier from an UNSTABLE WRITE, caches a successful COMMIT followed
+by GETFH, then fails a real sync on another inode using a descriptor
+that cannot be synced. Retry the original request after the fence is
+visible. Compare every result after SEQUENCE, including the original
+verifier and handle. Change only the serial and require IO at COMMIT
+with no verifier or GETFH. The build report requires this test by name.
+This exercises the dispatcher locally. The ext4 guest checks IO retries
+and recovery in separate sessions.
+
 ### COMMIT within a compound
 
 To separate COMMIT status from compound status, use the handle of a

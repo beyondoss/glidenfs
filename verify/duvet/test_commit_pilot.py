@@ -166,7 +166,9 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
                  ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
-                 ev.REVOKED, ev.REPLAY, *ev.INPUT_TESTS, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
+                 ev.REVOKED, ev.REPLAY,
+                 "glidenfs nfs::tests::cached_commit_survives_export_fence_but_fresh_commit_reports_io",
+                 *ev.INPUT_TESTS, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
                  "glidenfs session::tests::check_slot_phase_matches_kernel",
                  "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error"]
         passed = dict.fromkeys(cases, "PASS")
