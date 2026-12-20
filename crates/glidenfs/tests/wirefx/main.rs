@@ -18,6 +18,7 @@ mod server;
 #[path = "../properties/wire.rs"]
 mod wire;
 
+mod grace;
 mod session;
 
 /// Status codes (RFC 8881 §15.1) and operation numbers (§16.2.1) the shared
