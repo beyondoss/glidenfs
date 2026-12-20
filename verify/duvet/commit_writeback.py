@@ -7,8 +7,14 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import open_file, pairs, require, sequenced, stateid, words
+from commit_wire import decode, server_id, open_file, pairs, require, sequenced, stateid, words
 from writeback_guest import guest, guest_controls
+
+
+def logical_server(stream):
+    # open_file binds this EXCHANGE_ID to the granted session.
+    scope, major, _ = server_id(decode(stream[0])[1].resarray[0].opexchange_id.eir_resok4)
+    return [scope.hex(), major.hex()]
 
 
 def wire(stream, candidate, nonce, close):
@@ -55,7 +61,7 @@ def wire(stream, candidate, nonce, close):
         fenced, _ = call(-1, 9 + int(close), [38, 10], 5)
         require(stateid(fenced.stateid) == (0, bytes(12)) and fenced.offset == 4096
                 and fenced.stable == 2 and fenced.data == b"next", "fenced WRITE")
-    return {"session": sid.hex(), "fh": handle.hex(), "writeverf": done.writeverf.hex(),
+    return {"identity": logical_server(stream), "session": sid.hex(), "fh": handle.hex(), "writeverf": done.writeverf.hex(),
             "flags": flags, "outcomes": outcomes, "verdict": "FAIL" if "SameVerifier" in outcomes else "PASS"}
 
 
@@ -120,6 +126,7 @@ def split_stream(stream, close):
 
 def neighbor(stream, seed, primary):
     sid, handle, state = open_file(stream, True, seed)
+    require(logical_server(stream) != primary["identity"], "neighbor server identity")
     require(sid.hex() != primary["session"] and handle.hex() != primary["fh"], "neighbor export")
 
     def call(seq, *ops):
@@ -132,6 +139,7 @@ def neighbor(stream, seed, primary):
     require(write.offset == write.stable == done.committed == 0 and done.count == 4096
             and stateid(write.stateid) == state
             and write.data == seed.to_bytes(8, "big") + b"r"*4088, "neighbor WRITE")
+    require(done.writeverf.hex() != primary["writeverf"], "neighbor verifier")
     commit, res = call(6, 5, 10)
     require(commit.offset == commit.count == 0 and res[1].opgetfh.resok4.object == handle
             and res[0].opcommit.resok4.writeverf == done.writeverf, "neighbor COMMIT")
@@ -143,6 +151,14 @@ def neighbor(stream, seed, primary):
 
 
 def neighbor_controls(stream, seed, primary):
+    def reject(reason, bad):
+        try:
+            neighbor(bad, seed, primary)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+            return reason
+        raise ValueError(f"accepted mutation: {reason}")
+
     for reason, index, side, offset in [
         ("neighbor WRITE", 6, 0, -1), ("neighbor handle", 7, 0, 124),
         ("neighbor COMMIT", 7, 1, 96), ("neighbor READ", 8, 1, -1)
@@ -153,13 +169,29 @@ def neighbor_controls(stream, seed, primary):
         altered[offset] ^= 1
         pair[side] = bytes(altered)
         bad[index] = tuple(pair)
-        try:
-            neighbor(bad, seed, primary)
-        except ValueError as error:
-            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
-            yield reason
-        else:
-            raise ValueError(f"accepted mutation: {reason}")
+        yield reject(reason, bad)
+
+    # Keep the neighboring grant and its WRITE/COMMIT agreement intact.
+    # Change only the advertised logical server or the verifier it uses.
+    from xdrdef.nfs4_pack import NFS4Packer
+
+    def repack(index, result):
+        out = NFS4Packer()
+        out.pack_COMPOUND4res(result)
+        return stream[index][0], stream[index][1][:24] + out.get_buffer()
+
+    bad = stream.copy()
+    result = decode(stream[0])[1]
+    exchange = result.resarray[0].opexchange_id.eir_resok4
+    exchange.eir_server_scope, exchange.eir_server_owner.so_major_id = map(bytes.fromhex, primary["identity"])
+    bad[0] = repack(0, result)
+    yield reject("neighbor server identity", bad)
+    bad = stream.copy()
+    for index in (6, 7):
+        result = decode(stream[index])[1]
+        result.resarray[2].switch.resok4.writeverf = bytes.fromhex(primary["writeverf"])
+        bad[index] = repack(index, result)
+    yield reject("neighbor verifier", bad)
 
 
 def readback(run, kernel):

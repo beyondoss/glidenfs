@@ -281,7 +281,8 @@ def writeback_checks(run, data, decoded):
     suite = data["harnesses"][WRITEBACK_SUITE]
     require(decoded["server"] == digest(run / "server") and decoded["kernel"] == data["linux"]["image"]
             and len(decoded["captures"]) == 14 and len(decoded["trials"]) == 4
-            and len(set(decoded["controls"])) == len(decoded["controls"]) == 38
+            and len(set(decoded["controls"])) == len(decoded["controls"]) == 40
+            and {"neighbor server identity", "neighbor verifier"} <= set(decoded["controls"])
             and decoded["verdicts"].keys() == WRITEBACK.keys(), "incomplete writeback evidence")
     paths = set()
     for peer, name in WRITEBACK.items():
@@ -611,6 +612,7 @@ def commit_links(report, data, files):
         require(files.get(key) and files[key] == result["bindings"].get(key), "wrong COMMIT binding")
     require(sorted(result["controls"]) == sorted([
         "verifier", "GETFH", "SEQUENCE identity", "callback flags", "operation results",
+        "observer scope", "observer major", "observer minor", "observer sequence",
         "COMMIT LOOKUP compound", "COMMIT LOOKUP operation", "COMMIT LOOKUP roster",
         "single COMMIT status", "first COMMIT roster", "first COMMIT arguments", "first COMMIT status",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
@@ -747,8 +749,8 @@ def writeback_summary(root, run, data):
                 "changed writeback verdict")
     return (f"[Delayed writeback]({run.name}/writeback.json) · GlideNFS PASS, "
             f"Linux **{result['verdicts']['linux']}**. Four guests, file held open and closed, "
-            "38 controls. GlideNFS returned IO on COMMIT and retry while a second export on "
-            "the same server completed WRITE, COMMIT and READ.")
+            "40 controls. GlideNFS returned IO on COMMIT and retry while a second export on "
+            "the same GlideNFS process completed WRITE, COMMIT and READ.")
 
 
 RESEND_CONTROLS = [

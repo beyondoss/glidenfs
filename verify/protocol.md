@@ -739,7 +739,7 @@ lines 24964–73 (byte 1270984) require one verifier within an instance
 and uniqueness across instances. Check both separately. The
 [three-instance test](restart.md#three-instance-recording) rejects
 reuse including A→B→A. A fresh random draw per volume is probabilistic.
-Check the mapping from volume to server identity and loss without restart. A fenced export
+Check [verifier scope](methodology.md#commit-verifier-scope) and loss without restart. A fenced export
 must never acknowledge fresh data under a verifier that could hide loss.
 
 **Client recovery.** Byte 1271128 and lines 25019–30 assign recovery of

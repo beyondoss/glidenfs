@@ -110,6 +110,31 @@ cases distinguish the two targets by status. Two regular files could
 both return success even if the wrong inode was synced. Keep that
 storage question separate from handle preservation.
 
+### COMMIT verifier scope
+
+Bind each COMMIT session to its CREATE_SESSION grant, then match the
+client ID and sequence number to EXCHANGE_ID. Compare the writer and
+observer on the same endpoint. Require the same scope, major ID and
+minor ID during that run. Compare the writer’s WRITE verifier on
+`data` with both clients’ COMMIT results, including the observer’s
+COMMIT on `item`. Change each identity field and the observer’s
+EXCHANGE_ID sequence independently. Each change must fail readback.
+
+Use the scope and major ID to identify a logical server across restarts.
+[§2.10.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.4)
+allows the minor ID to change. The [restart reader](duvet/commit_restart.py)
+checks three observed verifiers for one logical server. It cannot prove
+that future draws will never repeat.
+
+For [delayed writeback](#delayed-writeback-evidence), two exports
+within the same GlideNFS process have separate logical server identities.
+Require distinct WRITE verifiers in this fixture as an isolation check.
+Replace the neighbor’s identity with the primary’s, then separately
+replace both its WRITE and COMMIT verifiers with the primary’s WRITE
+verifier. Both controls must fail even when the neighboring WRITE and
+COMMIT agree. An error reply on the primary carries no verifier, so the
+test leaves rotation after non-restart loss open.
+
 ### COMMIT within a compound
 
 To separate COMMIT status from compound status, use the handle of a

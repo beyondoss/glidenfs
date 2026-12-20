@@ -35,7 +35,7 @@ SERVER = {
     "whole": ((1125762, 1126457), "Flush the whole file for (0, 0)",
               "Cut after a sync covering several disjoint dirty extents."),
     "continuous": ((1270984,), "Keep one verifier throughout a server instance",
-                   "Check verifier scope across files and exports for one server identity."),
+                   "Review the volume lifetime and verify continuity across a transport change."),
     "unique": ((1270984,), "Use a unique verifier for each server instance",
                "Check reuse beyond three starts, including restarts without loss."),
     "restart": ((1124102,), "Change verifier on a restart that can lose data",
@@ -185,7 +185,8 @@ def wire_observations(report):
         "success": f"{ok[0]} GlideNFS and {ok[1]} Linux success pairs decoded with an eight-byte verifier.",
         "error": "No error payload on the decoded COMMIT failures.",
         "stop": "No trailing GETFH result on handle, type and access failures.",
-        "continuous": "WRITE verifier matched on the same file, another file and retries.",
+        "continuous": "Both sessions used the same advertised server identity. The writer’s data WRITE "
+                      "verifier matched COMMIT on data and item, including the observer’s retries.",
         "handle": "Both peers in both profiles matched 21 GETFH originals and 21 duplicates each, "
                   "including eight successes with saved handles. Four also checked the saved value after restore.",
         "clean": "Both peers succeeded on item. The decoded COMMIT windows contain no WRITE to it.",
@@ -279,7 +280,8 @@ def observations(data, trials):
         "GlideNFS returned IO on four fresh calls and their retries. " + ref)
     facts["loss"] = link("writeback.json", "GlideNFS refused the subsequent stable WRITE. " + ref)
     facts["neighbor"] = link("writeback.json",
-        "Same PID, two devices. The other export committed and read back 4096 bytes.")
+        "Same PID, two devices. Separate logical server identities and distinct WRITE verifiers. "
+        "The other export committed and read back 4096 bytes.")
     facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
     for code in (10066, 10067):
         facts[code] = link("tests.xml", "commit::reply_budget passed in loopback. No storage trace.")

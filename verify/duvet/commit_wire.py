@@ -109,29 +109,46 @@ def stateid(value):
     return value.seqid, value.other
 
 
+def server_id(exchange):
+    # §2.10.4. Compare the minor ID only within a live profile. It may
+    # change on restart. Use the scope and major ID for logical identity.
+    owner = exchange.eir_server_owner
+    require(exchange.eir_server_scope and owner.so_major_id, "empty server identity")
+    return exchange.eir_server_scope, owner.so_major_id, owner.so_minor_id
+
+
 def setup(stream, session, writer, candidate, *, min_ops=0):
     client = state = None
-    roles = {}
+    exchanges = {}
     handles = {}
     # Decode only successful exchanges, grants and lookup/open shapes used
     # to assign the handles. Ignore other sessions in the same capture.
     for pair in stream:
         call = pair[0]
         if call[76:84] == words(1, 42) and pair[1][24:28] == words(0):
-            _, res = decode(pair)
+            args, res = decode(pair)
+            require([a.argop for a in args] == [r.resop for r in res.resarray] == [42]
+                    and res.status == res.resarray[0].opexchange_id.eir_status == 0, "EXCHANGE_ID")
             exchange = res.resarray[0].opexchange_id.eir_resok4
-            roles[exchange.eir_clientid] = exchange.eir_flags & 0x70000
+            exchanges[exchange.eir_clientid] = exchange
         if call[76:84] == words(1, 43):
             args, res = decode(pair)
             if res.status:
                 continue
+            require([a.argop for a in args] == [r.resop for r in res.resarray] == [43]
+                    and res.resarray[0].opcreate_session.csr_status == 0, "CREATE_SESSION")
             grant = res.resarray[0].opcreate_session.csr_resok4
             if grant.csr_sessionid == session:
                 req = args[0].opcreate_session
                 require(client is None and req.csa_flags == grant.csr_flags == 0, "session grant")
                 require(grant.csr_fore_chan_attrs.ca_maxoperations >= min_ops, "COMMIT operation grant")
                 client = req.csa_clientid
-                require(roles.get(client) == (0x10000 if candidate else 0x20000), "server role")
+                matched = exchanges.get(client)
+                require(matched is not None and matched.eir_flags & 0x70000 ==
+                        (0x10000 if candidate else 0x20000), "server role")
+                require(matched.eir_sequenceid == req.csa_sequence == grant.csr_sequence,
+                        "EXCHANGE_ID sequence")
+                identity = server_id(matched)
         if not writer or call[76:84] != words(4, 53) or call[84:100] != session:
             continue
         if not call.endswith(words(10)) or call[116:120] not in (words(22), words(24)):
@@ -155,7 +172,7 @@ def setup(stream, session, writer, candidate, *, min_ops=0):
     require(client is not None, "missing session grant")
     if writer:
         require(len(set(handles.values())) == 4 and all(handles.values()), "missing handles")
-    return client, handles, state
+    return client, handles, state, identity
 
 
 def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None, stop=None):
@@ -265,7 +282,7 @@ def check_access(directory, reader, writer, candidate):
         ident = decode(stream[0])[0][0].opexchange_id.eia_clientowner
         require(ident.co_ownerid == f"bench-{owner}-0".encode(), "access client")
         sid = decode(stream[2])[0][0].opsequence.sa_sessionid
-        client, handles, _ = setup(stream[:7], sid, stream is reader, candidate)
+        client, handles, _, _ = setup(stream[:7], sid, stream is reader, candidate)
         sessions.add(sid)
         clients.add(client)
         if stream is reader:
@@ -483,9 +500,9 @@ def termination(streams, candidate, manifest, guest):
     first = decode(writer[i])[0][0].opsequence
     sid, seq = first.sa_sessionid, first.sa_sequenceid
     name = b"commit-parent-" + sid.hex().encode()
-    client, handles, _ = setup(writer[:window(writer, True)[2]-23], sid, True, candidate, min_ops=8)
+    client, handles, _, _ = setup(writer[:window(writer, True)[2]-23], sid, True, candidate, min_ops=8)
     other = decode(observer[2])[0][0].opsequence.sa_sessionid
-    second, _, _ = setup(observer[:2], other, False, candidate, min_ops=4)
+    second, _, _, _ = setup(observer[:2], other, False, candidate, min_ops=4)
     require(sid != other and client != second, "COMMIT CREATE clients")
     root = handles[b"d000"]
 
@@ -665,6 +682,7 @@ def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
     clients, sessions, flags, outcomes = set(), set(), [], []
+    identities = set()
     witnesses = {k: [] for k in ("writer", "observer", "current", "restored", "saved")}
     verifier = None
     for writer, stream in zip((True, False), streams, strict=True):
@@ -675,10 +693,11 @@ def check(streams, candidate):
         # two duplicates. Together they use 21 consecutive sequence IDs.
         setup_end = start - 23 if writer else start
         # §18.36.3 counts the entire request, even after a failing operation.
-        client, handles, state = setup(stream[:setup_end], sid, writer, candidate,
-                                       min_ops=8 if writer else 4)
+        client, handles, state, identity = setup(stream[:setup_end], sid, writer, candidate,
+                                                 min_ops=8 if writer else 4)
         sessions.add(sid)
         clients.add(client)
+        identities.add(identity)
         if writer:
             file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
             names = {handle: name.decode() for name, handle in handles.items()}
@@ -771,6 +790,7 @@ def check(streams, candidate):
             later = later_failure(stream, sid, file, verifier, candidate)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
+    require(len(identities) == 1, "COMMIT server identity")
     return flags, levels, outcomes, witnesses, stateids, later
 
 
@@ -880,6 +900,34 @@ def controls(streams):
         else:
             raise ValueError("accepted undersized grant")
 
+    # Change only the observer’s successful EXCHANGE_ID. Neither the
+    # CREATE_SESSION nor any WRITE or COMMIT result changes.
+    from xdrdef.nfs4_pack import NFS4Packer
+    request, reply = observer[0]
+    for name in ("scope", "major", "minor", "sequence"):
+        result = decode(observer[0])[1]
+        exchange = result.resarray[0].opexchange_id.eir_resok4
+        owner = exchange.eir_server_owner
+        if name == "scope":
+            exchange.eir_server_scope += b"x"
+        elif name == "major":
+            owner.so_major_id += b"x"
+        elif name == "minor":
+            owner.so_minor_id ^= 1
+        else:
+            exchange.eir_sequenceid ^= 1
+        packer = NFS4Packer()
+        packer.pack_COMPOUND4res(result)
+        bad = [(request, reply[:24] + packer.get_buffer()), *observer[1:]]
+        try:
+            check([writer, bad], True)
+        except ValueError as error:
+            expected = "EXCHANGE_ID sequence" if name == "sequence" else "COMMIT server identity"
+            require(str(error) == expected, f"wrong observer {name} rejection")
+            yield "observer " + name
+        else:
+            raise ValueError(f"accepted changed observer {name}")
+
     # Drop each original together with its retry, including the observer.
     # A different error could mask a hole in the roster itself.
     for source, stream in enumerate(streams):
@@ -954,7 +1002,7 @@ def reconnect(stream, manifest, candidate):
     flags = []
     a, r = checked(stream[retry], [53, 22, 5, 10, 22, 32, 29], sid, seq, candidate, flags)
     _, _, start = window(stream, True)
-    client, handles, state = setup(stream[:start-23], sid, True, candidate)
+    client, handles, state, _ = setup(stream[:start-23], sid, True, candidate)
     file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
     require(a[1].opputfh.object == r[3].opgetfh.resok4.object == file
             and (a[2].opcommit.offset, a[2].opcommit.count) == (37, 601)
@@ -972,7 +1020,7 @@ def reconnect(stream, manifest, candidate):
             "reconnect observer roster")
     begin = grants[0]
     observer = decode(stream[end-4])[0][0].opsequence.sa_sessionid
-    other, _, _ = setup(stream[begin:end], observer, False, candidate)
+    other, _, _, _ = setup(stream[begin:end], observer, False, candidate)
     require(other != client and sid != observer, "reconnect observer identity")
     checked(stream[begin+2], [53, 58], observer, 1, candidate, [])
     for offset, name, op in [(3, b"v000", 24), (4, b"d000", 22)]:
