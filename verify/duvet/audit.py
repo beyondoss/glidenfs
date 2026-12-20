@@ -231,12 +231,50 @@ def check_operations(run):
             "operation inventory differs from RFC 8881 tables 16 and 17")
 
 
+# Pinned RFC 8881 byte offset -> (field, section TOML line).
+# Identical words occur under different fields, even in the same section.
+REPEATED_FIELDS = {
+    1213472: ("share_access", 47),
+    1213704: ("share_deny", 54),
+    1306460: ("spo_must_enforce", 736),
+    1307569: ("spo_must_allow", 762),
+    1333887: ("ca_maxresponsesize", 355),
+    1334608: ("ca_maxresponsesize_cached", 371),
+    1335795: ("ca_maxoperations", 379),
+    1335882: ("ca_maxoperations", 386),
+    1336459: ("ca_maxrequests", 402),
+    1336546: ("ca_maxrequests", 409),
+    1336808: ("ca_rdma_ird", 416),
+}
+
+
+def repeated_field(run, section, origin, level, words, text):
+    # Duvet normalizes whitespace when aligning. The generated quote
+    # preserves the original line breaks, which distinguish these fields.
+    file, line = origin.rsplit(":", 1)
+    require(file == f".duvet/requirements/rfc8881/{section}.toml", "unexpected repeated field source")
+    lines = (run / file).read_text().splitlines(keepends=True)
+    block = "".join(lines[int(line)-1:])
+    require(block.startswith("[[spec]]"), "missing repeated field extraction")
+    spec = tomllib.loads(block.partition("\n[[spec]]")[0])["spec"][0]
+    quote = spec["quote"].strip()
+    require(spec["level"] == level and quote.split() == words, "changed repeated field quote")
+    pattern = rb"\n *".join(re.escape(part.strip().encode()) for part in quote.splitlines())
+    matches = list(re.finditer(pattern, text))
+    require(len(matches) == 1 and matches[0].start() in REPEATED_FIELDS, "ambiguous repeated field")
+    start, end = matches[0].span()
+    field, expected_line = REPEATED_FIELDS[start]
+    require(line == str(expected_line), f"wrong repeated field at {origin}")
+    return start, end, field
+
+
 def worklist(run, sections, texts, rows, missing):
     # Keep repeated matches distinct, including Duvet aligning several
     # different sentences to the exact same text in one section.
     spans = Counter((name, bounds) for name, bounds, *_ in rows)
     by_section = defaultdict(list)
     locations = set()
+    fields = set()
 
     def locate(name, start, end):
         matches = [label for left, right, label in sections[name] if left <= start and end <= right]
@@ -257,10 +295,17 @@ def worklist(run, sections, texts, rows, missing):
         action = ("Review applicability, missing " + " and ".join(need)
                   if need else "Check behavioral evidence")
         if spans[name, bounds] > 1:
-            action += f". Repeated source span (`{origin}`)"
+            # Retain the raw offset, origin and unpaired status. A link at
+            # the shared location could otherwise cover unrelated fields.
+            require(name == "rfc8881.txt" and not kinds, "review links to repeated fields")
+            start, end, field = repeated_field(run, section, origin, level, words, texts[name])
+            require(start not in fields and locate(name, start, end) == section, "wrong repeated field")
+            fields.add(start)
+            action += f". Repeated source span (`{origin}`). Field `{field}` at byte {start}"
         detail = f" {links}" if links else ""
         by_section[name, section].append((offset, f"{action}.{detail} {level}", " ".join(words)))
 
+    require(fields == REPEATED_FIELDS.keys(), "incomplete repeated field roster")
     commit_pilot.check_sources([offset for (name, section), items in by_section.items()
                                 if name == "rfc8881.txt" and section.startswith("section-18.3.")
                                 for offset, _, _ in items])

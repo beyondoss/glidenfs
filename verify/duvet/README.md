@@ -40,9 +40,11 @@ Start with required operations whose definition sections have no
 extracted rules. Read their prose and check cross-cutting requirements.
 The table counts only the listed sections and their subsections.
 Use the source list below it to check applicability, add missing links
-and inspect unmatched keywords. Repeated spans keep the distinct Duvet
-extraction locations. Compare them to the original text before assigning
-a rule to a field. The section numbers are checked against the headings.
+and inspect unmatched keywords. For 11 extractions that share spans, the
+worklist keeps each raw Duvet location and shows the field and byte
+offset recovered from the original line breaks. The audit checks the
+section, extraction line and unique match for each quote. Links at a
+shared span require separate review before they can count for any field.
 
 The file reflects the last audit. Edits require another run. Audits in
 one checkout take a file lock, remove the old worklist and replace it

@@ -41,6 +41,34 @@ class Traceability(unittest.TestCase):
         audit.audit(self.run_dir)
         self.assertEqual(report, (self.run_dir / "worklist.md").read_text())
 
+    def test_repeated_fields(self):
+        audit.report(self.run_dir)
+        report = (self.run_dir / "worklist.md").read_text()
+        for byte, field in (
+            (1213472, "share_access"), (1213704, "share_deny"),
+            (1306460, "spo_must_enforce"), (1307569, "spo_must_allow"),
+            (1333887, "ca_maxresponsesize"), (1334608, "ca_maxresponsesize_cached"),
+            (1336808, "ca_rdma_ird"), (1335795, "ca_maxoperations"),
+            (1335882, "ca_maxoperations"), (1336459, "ca_maxrequests"),
+            (1336546, "ca_maxrequests"),
+        ):
+            marker = f"Field `{field}` at byte {byte}"
+            self.assertEqual(report.count(marker), 1, marker)
+        # Reuse the response quote for the cached response. All the words
+        # still match. The preserved line breaks now select the wrong field.
+        path = self.run_dir / ".duvet/requirements/rfc8881/section-18.36.3.toml"
+        original = path.read_text()
+        lines = original.splitlines(keepends=True)
+        path.write_text("".join(lines[:373] + lines[357:359] + [lines[376], "\n"] + lines[377:]))
+        with self.assertRaisesRegex(ValueError, "repeated field"):
+            audit.audit(self.run_dir)
+
+        # A swap still has all eleven distinct quotes and byte offsets.
+        lines[357:359], lines[418:420] = lines[418:420], lines[357:359]
+        path.write_text("".join(lines))
+        with self.assertRaisesRegex(ValueError, "repeated field"):
+            audit.audit(self.run_dir)
+
     def test_commit_source_blocks(self):
         audit.report(self.run_dir)
         data = json.loads((self.run_dir / "report.json").read_bytes())
