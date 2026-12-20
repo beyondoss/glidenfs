@@ -42,16 +42,16 @@ fn bitmap_of(n: u32) -> Vec<u32> {
 
 /// A client with its own slot, sending one COMPOUND at a time.
 pub(super) struct Wire<'a> {
-    f: &'a Fixture,
-    session: [u8; 16],
-    serial: u32,
+    pub(super) f: &'a Fixture,
+    pub(super) session: [u8; 16],
+    pub(super) serial: u32,
 }
 
 /// One COMPOUND under construction: the operations after SEQUENCE.
 #[derive(Default)]
 pub(super) struct Request {
-    body: Output,
-    ops: u32,
+    pub(super) body: Output,
+    pub(super) ops: u32,
 }
 
 impl Request {
@@ -152,6 +152,16 @@ impl Reply {
 impl<'a> Wire<'a> {
     pub(super) fn new(f: &'a Fixture) -> Result<Self> {
         let (session, client) = f.sized_session(256, 8192, 65536)?;
+        f.export.volume.complete(client)?;
+        Ok(Self {
+            f,
+            session,
+            serial: 1,
+        })
+    }
+    /// A client whose channels carry `request` and `response` bytes.
+    pub(super) fn sized(f: &'a Fixture, request: u32, response: u32) -> Result<Self> {
+        let (session, client) = f.sized_session(256, request, response)?;
         f.export.volume.complete(client)?;
         Ok(Self {
             f,

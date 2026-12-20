@@ -17,12 +17,12 @@ const AUTH_NONE: u32 = 0;
 const AUTH_SYS: u32 = 1;
 /// RFC 8881 §20: CB_COMPOUND is procedure 1, CB_NULL procedure 0.
 const CB_NULL: u32 = 0;
-const CB_COMPOUND: u32 = 1;
+pub(crate) const CB_COMPOUND: u32 = 1;
 /// RFC 8881 §20.8 and §20.9.
-const OP_CB_SEQUENCE: u32 = 11;
-const OP_CB_RECALL_SLOT: u32 = 10;
+pub(crate) const OP_CB_SEQUENCE: u32 = 11;
+pub(crate) const OP_CB_RECALL_SLOT: u32 = 10;
 /// The pynfs uid/gid pairs of testCBSecParms and testCBSecParmsChange.
-const FIRST: (u32, u32) = (17, 19);
+pub(crate) const FIRST: (u32, u32) = (17, 19);
 const SECOND: (u32, u32) = (29, 31);
 /// An accepted reply with an empty verifier and SUCCESS, past xid and
 /// message type (RFC 5531 §9): what a client answers CB_NULL with.
@@ -30,16 +30,16 @@ const NULL_REPLY: [u32; 4] = [0, 0, 0, 0];
 
 /// The credential of a call, as the receiver decodes it.
 #[derive(Debug, PartialEq, Eq)]
-enum Cred {
+pub(crate) enum Cred {
     None,
     Sys { uid: u32, gid: u32 },
 }
 
-struct Call {
-    xid: u32,
-    procedure: u32,
-    cred: Cred,
-    args: Vec<u8>,
+pub(crate) struct Call {
+    pub(crate) xid: u32,
+    pub(crate) procedure: u32,
+    pub(crate) cred: Cred,
+    pub(crate) args: Vec<u8>,
 }
 
 /// RFC 5531 §8.2 from the receiver's side: record mark, then the call.
@@ -87,7 +87,7 @@ fn export() -> Result<Export> {
 }
 
 /// An AUTH_SYS alternative of a callback offer (RFC 5531 §8.2 authsys_parms).
-fn sys(uid_gid: (u32, u32)) -> Result<Vec<u8>> {
+pub(crate) fn sys(uid_gid: (u32, u32)) -> Result<Vec<u8>> {
     let mut alt = Output::default();
     alt.words(&[AUTH_SYS, 13]);
     alt.opaque(b"fake name")?;
@@ -153,7 +153,7 @@ fn create(export: &Export, client: ClientId, serial: u32, offer: &[u8]) -> Resul
     Input(&reply.0).fixed()
 }
 
-fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
+pub(crate) fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
     let mut wire = Vec::new();
     bindings
         .back
@@ -163,7 +163,7 @@ fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
 }
 
 /// The server's next call on the back connection, if it wrote one.
-fn next_call(bindings: &mut Bindings) -> Result<Option<Call>> {
+pub(crate) fn next_call(bindings: &mut Bindings) -> Result<Option<Call>> {
     let wire = flush(bindings)?;
     if wire.is_empty() {
         return Ok(None);
@@ -182,7 +182,11 @@ fn recall_reply(session: SessionId, serial: u32) -> Vec<u8> {
 }
 
 /// Bind a back connection, answer the CB_NULL probe, and return its call.
-fn bring_up(export: &Export, session: SessionId, bindings: &mut Bindings) -> Result<Call> {
+pub(crate) fn bring_up(
+    export: &Export,
+    session: SessionId,
+    bindings: &mut Bindings,
+) -> Result<Call> {
     bindings.bind(&export.sessions.find(session)?, 2)?;
     let probe = next_call(bindings)?.ok_or(INVAL)?;
     assert_eq!(probe.procedure, CB_NULL);
@@ -191,14 +195,18 @@ fn bring_up(export: &Export, session: SessionId, bindings: &mut Bindings) -> Res
     Ok(probe)
 }
 
+/// Make the server want to recall slots on `session` again.
+pub(crate) fn restage(export: &Export, session: SessionId) -> Result<()> {
+    let session = export.sessions.find(session)?;
+    let mut routes = lock(&session.callback.routes)?;
+    routes.recall.stage = recall::Stage::Ready;
+    routes.notify();
+    Ok(())
+}
+
 /// Make the server want to recall slots on `session` and collect the call.
-fn recall(export: &Export, session: SessionId, bindings: &mut Bindings) -> Result<Call> {
-    {
-        let session = export.sessions.find(session)?;
-        let mut routes = lock(&session.callback.routes)?;
-        routes.recall.stage = recall::Stage::Ready;
-        routes.notify();
-    }
+pub(crate) fn recall(export: &Export, session: SessionId, bindings: &mut Bindings) -> Result<Call> {
+    restage(export, session)?;
     let call = next_call(bindings)?.ok_or(INVAL)?;
     assert_eq!(call.procedure, CB_COMPOUND);
     let mut head = Output::default();
@@ -211,7 +219,17 @@ fn recall(export: &Export, session: SessionId, bindings: &mut Bindings) -> Resul
     Ok(call)
 }
 
-fn answer(
+/// The client's raw RPC reply to the call `xid`, as the server receives it.
+pub(crate) fn deliver(
+    export: &Export,
+    bindings: &mut Bindings,
+    xid: u32,
+    reply: &[u8],
+) -> Result<()> {
+    bindings.back.reply(xid, reply, export)
+}
+
+pub(crate) fn answer(
     export: &Export,
     session: SessionId,
     bindings: &mut Bindings,
@@ -223,7 +241,7 @@ fn answer(
         .reply(call.xid, &recall_reply(session, serial), export)
 }
 
-fn started(alts: &[Vec<u8>]) -> Result<(Export, SessionId, Bindings)> {
+pub(crate) fn started(alts: &[Vec<u8>]) -> Result<(Export, SessionId, Bindings)> {
     let export = export()?;
     let (client, ..) = exchange(&export.sessions, 1, 0)?;
     let session = create(&export, client, 1, &offer(alts)?)?;

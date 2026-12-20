@@ -8,11 +8,13 @@ use crate::{
 };
 use std::{fs, path::PathBuf};
 
+mod callbacks;
 mod courtesy;
 mod decode;
 mod independent;
 mod independent_b;
 mod independent_b_red;
+mod independent_c;
 mod lifecycle_rows;
 mod principals;
 mod remainder;
