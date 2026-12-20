@@ -53,9 +53,20 @@ class Pilot(unittest.TestCase):
             self.assertIn(ref, text)
         self.assertIn("COMMIT pilot · open", text)
 
+    def test_unkeyed_write_verifier_guarantee_reuses_both_loss_cases(self):
+        self.assertEqual(pilot.RELATED[1268772], ("18.32.3", 1269001))
+        for key in ("restart", "loss"):
+            self.assertEqual(pilot.SERVER[key][0], (1124102, 1268772))
+        text = pilot.render({"restart": "Simulated rollback", "loss": "Stable WRITE refused"})
+        self.assertIn("Server behaviors observed · 1/39", text)
+        rows = [line for line in text.splitlines() if "§18.32.3 · 1268772" in line]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any("Open · no observation. Stable WRITE refused" in row for row in rows))
+
     def test_related_sources_require_their_own_sections_and_extractions(self):
         sections = {26898: "1.7", 1080503: "16.2.3", 1080660: "16.2.3", 1082079: "16.2.3",
-                    1086830: "16.2.3.1.2", 1270984: "18.32.3", 1271128: "18.32.3"}
+                    1086830: "16.2.3.1.2", 1268772: "18.32.3",
+                    1270984: "18.32.3", 1271128: "18.32.3"}
 
         for section, starts in {
             "2.10.6.1.2": [134656, 134756],
@@ -85,6 +96,8 @@ class Pilot(unittest.TestCase):
                 del extracted[offset]
                 pilot.check_related(locate, extracted)
         with patch.dict(extracted, {148621: "MUST"}), self.assertRaisesRegex(ValueError, "COMMIT sources"):
+            pilot.check_related(locate, extracted)
+        with patch.dict(extracted, {1268772: "MUST"}), self.assertRaisesRegex(ValueError, "COMMIT sources"):
             pilot.check_related(locate, extracted)
         with patch.dict(sections, {1086830: "16.2.3"}), self.assertRaisesRegex(ValueError, "COMMIT sources"):
             pilot.check_related(locate, extracted)

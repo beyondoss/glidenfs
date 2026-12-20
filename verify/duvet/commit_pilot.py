@@ -38,9 +38,9 @@ SERVER = {
                    "Check the volume lifetime and verify continuity across a transport change."),
     "unique": ((1270984,), "Use a unique verifier for each server instance",
                "Check reuse beyond three starts, including restarts without loss."),
-    "restart": ((1124102,), "Change verifier on a restart that can lose data",
+    "restart": ((1124102, 1268772), "Change verifier on a restart that can lose data",
                 "Verify turnover after actual storage loss in addition to simulated rollback."),
-    "loss": ((1124102,), "Change verifier on every non-restart event that may lose uncommitted data",
+    "loss": ((1124102, 1268772), "Change verifier on every non-restart event that may lose uncommitted data",
              "Check verifier rotation on return to service. Refusal alone cannot show rotation."),
     "handle": ((1124770,), "Preserve the current handle on success",
                "Check the saved and current handles on every original and duplicate across both profiles."),
@@ -122,6 +122,8 @@ RELATED = {
     1080660: ("16.2.3", 1080819),
     1082079: ("16.2.3", 1082244),
     1086830: ("16.2.3.1.2", 1086947),
+    # The first clause forbids discarding unstable data without changing writeverf.
+    1268772: ("18.32.3", 1269001),
     1270984: ("18.32.3", 1271126),
     1271128: ("18.32.3", 1271326),
     1332961: ("18.36.3", 1333173),
@@ -154,7 +156,7 @@ def check_sources(offsets):
     actual = Counter(offset for sources, _, _ in SERVER.values() for offset in sources)
     actual.update(CLIENT.keys())
     related = dict.fromkeys(RELATED, 1)
-    related[1270984] = 2
+    related[1268772] = related[1270984] = 2
     require(sorted(offsets) == sorted(expected) and actual == (expected | related), "changed COMMIT dispositions")
 
 

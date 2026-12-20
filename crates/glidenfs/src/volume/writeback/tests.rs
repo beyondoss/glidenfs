@@ -251,6 +251,18 @@ fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
             assert_eq!(commit(volume, first), Err(IO));
             assert_eq!(export.ready(), Err(IO));
             assert_eq!(second.finish_commit(export, admitted), Err(IO), "{case:?}");
+
+            // A late completion must not clear the fence for fresh calls,
+            // even when the original inode can sync again on a fresh fd.
+            reopen(first, 2)?.sync_all()?;
+            assert_eq!(export.ready(), Err(IO));
+            let before = std::fs::read(path)?;
+            for requested in 0..=2 {
+                assert_eq!(commit(volume, &second), Err(IO));
+                assert_eq!(write(volume, first, requested, b"rejected"), Err(IO));
+                assert_eq!(commit(volume, first), Err(IO));
+            }
+            assert_eq!(std::fs::read(path)?, before);
             Ok(())
         })?;
     }

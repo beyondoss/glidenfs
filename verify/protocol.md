@@ -746,12 +746,19 @@ metadata checks and client decisions separate.
 | 1128863 | 21631–33 | Client. The same guidance applies to page and buffer caches. Neither is controlled by this server. |
 
 **Server verifier.** [§18.32.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.32.3)
-lines 24964–73 (byte 1270984) require one verifier within an instance
+lines 24924–28 (byte 1268772) prohibit discarding unstable data without
+changing the verifier. Track this unkeyed clause alongside 1124102 for
+both restart and non-restart loss. Lines 24964–73 (byte 1270984) require one verifier within an instance
 and uniqueness across instances. Check both separately. The
 [three-instance test](restart.md#three-instance-recording) rejects
 reuse including A→B→A. A fresh random draw per volume is probabilistic.
 Check [verifier scope](methodology.md#commit-verifier-scope) and loss without restart. A fenced export
 must never acknowledge fresh data under a verifier that could hide loss.
+The [late completion test](../crates/glidenfs/src/volume/writeback/tests.rs)
+covers empty, flushing and already-covered commits. After a failure on
+another inode, even a successful direct sync on a new descriptor must
+leave the export fenced. Check new COMMITs on both inodes and all three
+WRITE stability levels. This exercises fresh calls only.
 
 **Client recovery.** Byte 1271128 and lines 25019–30 assign recovery of
 old-verifier UNSTABLE4 results to the client. The [two mounted loss
