@@ -186,6 +186,7 @@ pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
 // RFC 8881 §4.2. Only a recovery export reproduces every handle after a
 // restart (§4.2.2). A default export draws a fresh identity key per boot, and
 // its cache may evict a handle, so a handle can stop resolving at any time.
+const RDATTR_ERROR: u128 = 1 << 11;
 pub(super) const fn fh_expire_type(recovery: bool) -> u32 {
     if recovery {
         0 // FH4_PERSISTENT
@@ -414,10 +415,26 @@ impl Files<'_> {
                 out.words(&[0, 0]);
             } else if let Some(dir) = dir {
                 // Leave unknown children unpinned until their entry fits.
-                let file = Volume::child_descriptor(dir, name)?;
-                let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
-                if let Some(range) = self.encode_metadata(snapshot, false, None, attrs, out)? {
-                    issue = Some((file, range));
+                let entry = Volume::child_descriptor(dir, name).and_then(|file| {
+                    let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
+                    Ok((file, snapshot))
+                });
+                match entry {
+                    Ok((file, snapshot)) => {
+                        if let Some(range) = self.encode_metadata(snapshot, false, None, attrs, out)?
+                        {
+                            issue = Some((file, range));
+                        }
+                    }
+                    // RFC 8881 §18.23.3: a per-entry failure is reported in
+                    // rdattr_error when the client asked for it; otherwise the
+                    // whole READDIR fails.
+                    Err(Status(code)) if attrs & RDATTR_ERROR != 0 => {
+                        bitmap(out, RDATTR_ERROR)?;
+                        out.word(4);
+                        out.word(code);
+                    }
+                    Err(e) => return Err(e),
                 }
             } else {
                 self.encode(&Handle::Real(self.volume.root.clone()), attrs, out)?;

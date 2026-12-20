@@ -30,7 +30,7 @@ pub(super) struct Attributes {
     pub bits: u128,
     owner: Option<u32>,
     group: Option<u32>,
-    times: Option<fs::Timestamps>,
+    pub(super) times: Option<fs::Timestamps>,
 }
 
 const SET_TIMES: u128 = (1 << 48) | (1 << 54);
@@ -119,8 +119,10 @@ impl Attributes {
 
     pub(super) fn for_create(x: &mut Input<'_>) -> Result<Self> {
         let bits = attrs::mask(x)?;
-        // RFC 8881 §§5.8.2.38, 5.8.2.44 and 6.2.5 restrict these to SETATTR.
-        if bits & ((1 << 74) | SET_TIMES) != 0 {
+        // RFC 8881 §18.4.3: createattrs may carry any writable attribute, and
+        // time_access_set/time_modify_set are writable (Table 5). Only
+        // mode_set_masked (§5.8.2.46 / 6.2.5) is SETATTR-only.
+        if bits & (1 << 74) != 0 {
             return Err(INVAL);
         }
         Self::parse(bits, x)
@@ -350,6 +352,14 @@ impl Files<'_> {
         })?;
         let child = Volume::child_descriptor(&dir, name)?;
         a.check_ownership(&child)?;
+        if let Some(times) = a.times.as_ref().filter(|_| applied != 0) {
+            fs::utimensat(
+                &child,
+                c"",
+                times,
+                AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+        }
         if matches!(target, Create::Directory) {
             let fd = fs::openat2(
                 &dir.file,
@@ -496,7 +506,17 @@ impl Files<'_> {
         let parent = dir.directory()?;
         self.volume.publish(&dir, name, || {
             mutate_namespace([&dir, &file], || {
-                fs::linkat(fs::CWD, path, &dir.file, name, AtFlags::SYMLINK_FOLLOW)?;
+                // The source is held, so ENOENT here means its last name is gone:
+                // the object no longer exists (RFC 8881 §15.1.2.7).
+                fs::linkat(fs::CWD, path, &dir.file, name, AtFlags::SYMLINK_FOLLOW).map_err(
+                    |e| {
+                        if e == rustix::io::Errno::NOENT {
+                            STALE
+                        } else {
+                            Status::from(e)
+                        }
+                    },
+                )?;
                 self.volume.remember(&file, &dir, name)
             })
         })?;
@@ -637,10 +657,8 @@ mod tests {
         for bit in [16, 22] {
             let mut args = Output::default();
             args.words(&[2, 0, 1 << bit, 4, 0]);
-            assert_eq!(
-                Attributes::for_create(&mut Input(&args.0)).err(),
-                Some(INVAL)
-            );
+            // §18.4.3: writable attributes are valid in createattrs.
+            assert!(Attributes::for_create(&mut Input(&args.0)).is_ok());
             let times = Attributes::for_setattr(&mut Input(&args.0))?
                 .times
                 .ok_or(INVAL)?;

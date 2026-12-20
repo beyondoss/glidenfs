@@ -177,6 +177,9 @@ impl Creation {
         if let Some(mode) = a.mode {
             fs::fchmod(&staged, Mode::from_bits_truncate(mode))?;
         }
+        if let Some(times) = &a.times {
+            fs::futimens(&staged, times)?;
+        }
         export.sync(&staged)?;
         Ok(narrow.unwrap_or(staged))
     }

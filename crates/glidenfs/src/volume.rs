@@ -34,6 +34,8 @@ mod snapshot;
 use creation::Creation;
 #[cfg(test)]
 mod gaps;
+#[cfg(test)]
+mod namespace_gaps;
 mod locks;
 mod namespace;
 mod recovery;
@@ -424,7 +426,11 @@ impl Volume {
             OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
             RESOLVE,
-        )?;
+        )
+        // The export never crosses a mount point (RESOLVE_NO_XDEV). XDEV is
+        // not in the LOOKUP, REMOVE or READDIR error lists (RFC 8881 §15.2), so
+        // the refusal is reported as ACCESS, a listed status for all three.
+        .map_err(|e| if e == rustix::io::Errno::XDEV { Status(13) } else { Status::from(e) })?;
         Ok(fd.into())
     }
     fn retire(&self, node: &Arc<Node>) -> Result<()> {
@@ -645,6 +651,18 @@ impl Files<'_> {
             32 => self.saved = Some((self.handle()?.clone(), self.state)),
             31 => {
                 let (handle, state) = self.saved.clone().ok_or(NO_FH)?;
+                // A saved object removed later in the COMPOUND is STALE at its
+                // next use (RFC 8881 §15.1.2.7); one still held by an OPEN is
+                // kept in the handle table and remains usable.
+                if let Handle::Real(node) = &handle
+                    && node.detached()
+                    && !self
+                        .volume
+                        .pinned(&node.id)?
+                        .is_some_and(|live| Arc::ptr_eq(&live, node))
+                {
+                    return Err(STALE);
+                }
                 self.current = Some(handle);
                 self.state = state;
             }

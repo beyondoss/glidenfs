@@ -319,6 +319,15 @@ files through its own live descriptors in /proc/self/fd. Directory changes
 take per-directory locks, ordered by handle for rename. Byte-range locks
 coordinate clients of this server. External writers bypass those locks.
 
+An export never crosses a mount point. LOOKUP, REMOVE and OPEN of a name that
+is a mount point return ACCESS (XDEV is not in their RFC 8881 §15.2 lists),
+and READDIR reports such an entry in `rdattr_error` when the client asked for
+it and fails otherwise. LINK of a symlink returns NOTSUPP: `linkat` through the
+pinned descriptor would follow the link and `AT_EMPTY_PATH` needs a capability
+the server does not hold. A wire filehandle is re-proved to lie under the
+export root each time PUTFH resolves it from the cache (two procfs readlinks,
+about 2 µs); an object the host has moved out of the export is STALE.
+
 READDIR returns ordinal cookies. One optional checkpoint per pinned directory
 records the change value, cookie, local directory offset and first omitted
 name. A continuation first checks the cookie verifier, then checks the
