@@ -421,7 +421,8 @@ impl Files<'_> {
                 });
                 match entry {
                     Ok((file, snapshot)) => {
-                        if let Some(range) = self.encode_metadata(snapshot, false, None, attrs, out)?
+                        if let Some(range) =
+                            self.encode_metadata(snapshot, false, None, attrs, out)?
                         {
                             issue = Some((file, range));
                         }

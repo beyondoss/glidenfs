@@ -11,8 +11,10 @@ use super::*;
 struct Tree(std::path::PathBuf);
 impl Tree {
     fn new() -> Result<Self> {
-        let p =
-            std::env::temp_dir().join(format!("glidenfs-nsgap-{:x}", u64::from_be_bytes(random()?)));
+        let p = std::env::temp_dir().join(format!(
+            "glidenfs-nsgap-{:x}",
+            u64::from_be_bytes(random()?)
+        ));
         std::fs::create_dir(&p)?;
         Ok(Self(p))
     }
@@ -47,7 +49,7 @@ fn create_dir(ops: &mut Files<'_>, n: &[u8], bitmap: &[u32], attrs: &[u8]) -> Re
 fn client_time(sec: i64) -> Vec<u8> {
     let mut t = Output::default();
     t.word(1);
-    t.quad(sec as u64);
+    t.quad(u64::try_from(sec).unwrap_or(0));
     t.word(0);
     t.0
 }
@@ -96,7 +98,8 @@ fn open_create_applies_client_set_times() -> Result<()> {
     a.opaque(&client_time(T))?;
     a.word(0); // CLAIM_NULL
     a.opaque(b"f")?;
-    ops.open(&mut Input(&a.0), &mut Output::default(), true, Budget::UNLIMITED)?;
+    ops.reclaimed()?;
+    ops.open(&mut Input(&a.0), &mut Output::default(), Budget::UNLIMITED)?;
     assert_eq!(std::fs::metadata(tree.0.join("f"))?.mtime(), T);
     Ok(())
 }
@@ -106,7 +109,9 @@ fn open_create_applies_client_set_times() -> Result<()> {
 fn dev_with_a_mount() -> Result<Volume> {
     let mount = std::fs::read_to_string("/proc/self/mountinfo")?;
     assert!(
-        mount.lines().any(|l| l.split(' ').nth(4) == Some("/dev/shm")),
+        mount
+            .lines()
+            .any(|l| l.split(' ').nth(4) == Some("/dev/shm")),
         "environment lacks a /dev/shm mount"
     );
     Ok(Volume::new(Path::new("/dev"))?)
@@ -191,7 +196,7 @@ fn component_name_validity_table_holds_for_every_name_operation() -> Result<()> 
     let src = Handle::Real(volume.open_child(&volume.root, b"src")?);
     for (bad, want) in table {
         let mut ops = volume.compound(ClientId(1));
-        let mut at_root = |ops: &mut Files<'_>| ops.set(root.clone());
+        let at_root = |ops: &mut Files<'_>| ops.set(root.clone());
         let mut both = Output::default();
         both.opaque(b"src")?;
         both.opaque(bad)?;
@@ -203,23 +208,51 @@ fn component_name_validity_table_holds_for_every_name_operation() -> Result<()> 
         create.opaque(bad)?;
         create.words(&[0, 0]);
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 15, &name(bad)?).err(), Some(Status(want)), "LOOKUP {bad:?}");
+        assert_eq!(
+            op(&mut ops, 15, &name(bad)?).err(),
+            Some(Status(want)),
+            "LOOKUP {bad:?}"
+        );
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 28, &name(bad)?).err(), Some(Status(want)), "REMOVE {bad:?}");
+        assert_eq!(
+            op(&mut ops, 28, &name(bad)?).err(),
+            Some(Status(want)),
+            "REMOVE {bad:?}"
+        );
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 33, &name(bad)?).err(), Some(Status(want)), "SECINFO {bad:?}");
+        assert_eq!(
+            op(&mut ops, 33, &name(bad)?).err(),
+            Some(Status(want)),
+            "SECINFO {bad:?}"
+        );
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 6, &create.0).err(), Some(Status(want)), "CREATE {bad:?}");
+        assert_eq!(
+            op(&mut ops, 6, &create.0).err(),
+            Some(Status(want)),
+            "CREATE {bad:?}"
+        );
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 29, &rename_old.0).err(), Some(Status(want)), "RENAME old {bad:?}");
+        assert_eq!(
+            op(&mut ops, 29, &rename_old.0).err(),
+            Some(Status(want)),
+            "RENAME old {bad:?}"
+        );
         // RENAME newname, with a valid oldname, from root to root.
         ops.saved = Some((root.clone(), None));
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 29, &both.0).err(), Some(Status(want)), "RENAME new {bad:?}");
+        assert_eq!(
+            op(&mut ops, 29, &both.0).err(),
+            Some(Status(want)),
+            "RENAME new {bad:?}"
+        );
         // LINK newname: saved is the source file, current the directory.
         ops.saved = Some((src.clone(), None));
         at_root(&mut ops);
-        assert_eq!(op(&mut ops, 11, &name(bad)?).err(), Some(Status(want)), "LINK {bad:?}");
+        assert_eq!(
+            op(&mut ops, 11, &name(bad)?).err(),
+            Some(Status(want)),
+            "LINK {bad:?}"
+        );
     }
     // Nothing was created or removed by any refused request.
     assert_eq!(std::fs::read_dir(&tree.0)?.count(), 1);
@@ -283,7 +316,10 @@ fn attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()> {
         supported.extend((0..32).filter(|b| word & (1 << b) != 0).map(|b| w * 32 + b));
     }
     for n in REQUIRED {
-        assert!(supported.contains(&n), "REQUIRED attribute {n} is advertised");
+        assert!(
+            supported.contains(&n),
+            "REQUIRED attribute {n} is advertised"
+        );
     }
     for n in 0..=80_u32 {
         let write_only = WRITE_ONLY.contains(&n);
@@ -335,7 +371,10 @@ fn attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()> {
             let volatile = matches!(n, 21..=23 | 42..=44) && has;
             if volatile {
                 let mismatch = Status(if code == 37 { 10027 } else { 0 });
-                assert!(got.is_ok() || got == Err(mismatch) || got == Err(Status(10009)), "op {code} attribute {n}: {got:?}");
+                assert!(
+                    got.is_ok() || got == Err(mismatch) || got == Err(Status(10009)),
+                    "op {code} attribute {n}: {got:?}"
+                );
             } else {
                 assert_eq!(got, want, "op {code} attribute {n}");
             }
@@ -353,11 +392,22 @@ fn a_directory_mode_without_owner_read_and_search_is_refused_with_access() -> Re
     let tree = Tree::new()?;
     let volume = Volume::new(&tree.0)?;
     let mut ops = volume.compound(ClientId(1));
-    for (mode, ok) in [(0o000_u32, false), (0o300, false), (0o100, false), (0o400, false), (0o500, true), (0o700, true)] {
+    for (mode, ok) in [
+        (0o000_u32, false),
+        (0o300, false),
+        (0o100, false),
+        (0o400, false),
+        (0o500, true),
+        (0o700, true),
+    ] {
         let value = mode.to_be_bytes();
         ops.set(Handle::Real(volume.root.clone()));
         let made = create_dir(&mut ops, b"m", &[0, 1 << 1], &value).map(drop);
-        assert_eq!(made.err(), (!ok).then_some(Status(13)), "CREATE mode {mode:o}");
+        assert_eq!(
+            made.err(),
+            (!ok).then_some(Status(13)),
+            "CREATE mode {mode:o}"
+        );
         std::fs::create_dir_all(tree.0.join("m"))?;
         let dir = Handle::Real(volume.open_child(&volume.root, b"m")?);
         ops.set(dir);
@@ -365,8 +415,15 @@ fn a_directory_mode_without_owner_read_and_search_is_refused_with_access() -> Re
         set.0.extend_from_slice(&[0; 16]);
         set.0.extend_from_slice(&mask_args(33, &value)?);
         let changed = op(&mut ops, 34, &set.0).map(drop);
-        assert_eq!(changed.err(), (!ok).then_some(Status(13)), "SETATTR mode {mode:o}");
-        std::fs::set_permissions(tree.0.join("m"), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        assert_eq!(
+            changed.err(),
+            (!ok).then_some(Status(13)),
+            "SETATTR mode {mode:o}"
+        );
+        std::fs::set_permissions(
+            tree.0.join("m"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )?;
         std::fs::remove_dir(tree.0.join("m"))?;
     }
     Ok(())
@@ -395,7 +452,13 @@ fn fixture() -> Result<(Tree, Volume)> {
     std::fs::create_dir(tree.0.join("d"))?;
     std::fs::create_dir(tree.0.join("d/sub"))?;
     std::os::unix::fs::symlink("f", tree.0.join("l"))?;
-    fs::mknodat(fs::CWD, tree.0.join("p"), fs::FileType::Fifo, Mode::from_raw_mode(0o600), 0)?;
+    fs::mknodat(
+        fs::CWD,
+        tree.0.join("p"),
+        fs::FileType::Fifo,
+        Mode::from_raw_mode(0o600),
+        0,
+    )?;
     let volume = Volume::new(&tree.0)?;
     Ok((tree, volume))
 }
@@ -428,7 +491,9 @@ fn every_operation_needing_a_current_filehandle_reports_nofilehandle() -> Result
     readdir.words(&[4096, 4096, 0]);
     let mut setattr = Output::default();
     setattr.0.extend_from_slice(&[0; 16]);
-    setattr.0.extend_from_slice(&mask_args(33, &0o600_u32.to_be_bytes())?);
+    setattr
+        .0
+        .extend_from_slice(&mask_args(33, &0o600_u32.to_be_bytes())?);
     let mut rename = Output::default();
     rename.opaque(b"a")?;
     rename.opaque(b"b")?;
@@ -455,9 +520,17 @@ fn every_operation_needing_a_current_filehandle_reports_nofilehandle() -> Result
     }
     // LINK needs both: neither set, then only the saved one.
     let mut ops = volume.compound(ClientId(1));
-    assert_eq!(status_of(op(&mut ops, 11, &name(b"x")?)), Some(10020), "LINK");
+    assert_eq!(
+        status_of(op(&mut ops, 11, &name(b"x")?)),
+        Some(10020),
+        "LINK"
+    );
     ops.saved = Some((handle(&volume, b"f")?, None));
-    assert_eq!(status_of(op(&mut ops, 11, &name(b"x")?)), Some(10020), "LINK saved only");
+    assert_eq!(
+        status_of(op(&mut ops, 11, &name(b"x")?)),
+        Some(10020),
+        "LINK saved only"
+    );
     Ok(())
 }
 
@@ -479,11 +552,19 @@ fn savefh_restorefh_carry_the_stateid_and_namespace_operations_clear_it() -> Res
     assert!(ops.state.is_none());
     ops.state = Some(second);
     op(&mut ops, 32, &[])?; // overwrites the first save
-    assert!(matches!(&ops.saved, Some((Handle::Real(n), Some(_))) if matches!(&d, Handle::Real(m) if Arc::ptr_eq(n, m))));
+    assert!(
+        matches!(&ops.saved, Some((Handle::Real(n), Some(_))) if matches!(&d, Handle::Real(m) if Arc::ptr_eq(n, m)))
+    );
     ops.set(f.clone());
     op(&mut ops, 31, &[])?;
-    assert!(matches!(&ops.current, Some(Handle::Real(n)) if matches!(&d, Handle::Real(m) if Arc::ptr_eq(n, m))));
-    assert_eq!(ops.state.map(|s| s.other), Some(second.other), "RESTOREFH restores the saved stateid");
+    assert!(
+        matches!(&ops.current, Some(Handle::Real(n)) if matches!(&d, Handle::Real(m) if Arc::ptr_eq(n, m)))
+    );
+    assert_eq!(
+        ops.state.map(|s| s.other),
+        Some(second.other),
+        "RESTOREFH restores the saved stateid"
+    );
     let putfh = {
         let mut w = Output::default();
         w.opaque(&volume.pseudo)?;
@@ -590,12 +671,24 @@ fn namespace_errors_and_retained_filehandles() -> Result<()> {
     create.words(&[0, 0]);
     // CREATE under a non-directory (§18.4.3): NOTDIR.
     ops.set(handle(&volume, b"f")?);
-    assert_eq!(status_of(op(&mut ops, 6, &create.0)), Some(20), "CREATE in a file");
+    assert_eq!(
+        status_of(op(&mut ops, 6, &create.0)),
+        Some(20),
+        "CREATE in a file"
+    );
     // REMOVE and READDIR under a non-directory: NOTDIR.
     ops.set(handle(&volume, b"f")?);
-    assert_eq!(status_of(op(&mut ops, 28, &name(b"x")?)), Some(20), "REMOVE in a file");
+    assert_eq!(
+        status_of(op(&mut ops, 28, &name(b"x")?)),
+        Some(20),
+        "REMOVE in a file"
+    );
     ops.set(handle(&volume, b"f")?);
-    assert_eq!(status_of(readdir(&mut ops, &[])), Some(20), "READDIR of a file");
+    assert_eq!(
+        status_of(readdir(&mut ops, &[])),
+        Some(20),
+        "READDIR of a file"
+    );
     // REMOVE of an absent name: NOENT; the current handle is kept on success.
     let dir = handle(&volume, b"d")?;
     ops.set(dir.clone());
@@ -603,16 +696,22 @@ fn namespace_errors_and_retained_filehandles() -> Result<()> {
     ops.set(dir.clone());
     std::fs::write(t.0.join("d/gone"), b"")?;
     op(&mut ops, 28, &name(b"gone")?)?;
-    assert!(matches!((&ops.current, &dir), (Some(Handle::Real(a)), Handle::Real(b)) if Arc::ptr_eq(a, b)));
+    assert!(
+        matches!((&ops.current, &dir), (Some(Handle::Real(a)), Handle::Real(b)) if Arc::ptr_eq(a, b))
+    );
     // READDIR retains the current filehandle; dircount 0 means "no hint".
     let before = ops.current.clone();
     readdir(&mut ops, &[])?;
-    assert!(matches!((&ops.current, &before), (Some(Handle::Real(a)), Some(Handle::Real(b))) if Arc::ptr_eq(a, b)));
+    assert!(
+        matches!((&ops.current, &before), (Some(Handle::Real(a)), Some(Handle::Real(b))) if Arc::ptr_eq(a, b))
+    );
     // READLINK retains it too.
     ops.set(handle(&volume, b"l")?);
     let link = ops.current.clone();
     op(&mut ops, 27, &[])?;
-    assert!(matches!((&ops.current, &link), (Some(Handle::Real(a)), Some(Handle::Real(b))) if Arc::ptr_eq(a, b)));
+    assert!(
+        matches!((&ops.current, &link), (Some(Handle::Real(a)), Some(Handle::Real(b))) if Arc::ptr_eq(a, b))
+    );
     // size in createattrs on a directory is invalid for the type (§18.4.3).
     ops.set(Handle::Real(volume.root.clone()));
     let mut sized = Output::default();
@@ -629,7 +728,11 @@ fn namespace_errors_and_retained_filehandles() -> Result<()> {
     let mut rename = Output::default();
     rename.opaque(b"d")?;
     rename.opaque(b"inside")?;
-    assert_eq!(status_of(op(&mut ops, 29, &rename.0)), Some(22), "RENAME into itself");
+    assert_eq!(
+        status_of(op(&mut ops, 29, &rename.0)),
+        Some(22),
+        "RENAME into itself"
+    );
     // GET_DIR_DELEGATION is not offered (§18.39 lets a server say NOTSUPP).
     ops.set(Handle::Real(volume.root.clone()));
     assert!(op(&mut ops, 46, &[0; 24]).is_err());
@@ -657,7 +760,11 @@ fn a_removed_object_is_stale_for_a_fresh_and_a_saved_filehandle() -> Result<()> 
     std::fs::remove_dir(t.0.join("d/sub"))?;
     ops.set(Handle::Real(volume.root.clone()));
     op(&mut ops, 28, &name(b"d")?)?;
-    assert_eq!(status_of(op(&mut ops, 22, &name(&id)?)), Some(70), "PUTFH of a removed directory");
+    assert_eq!(
+        status_of(op(&mut ops, 22, &name(&id)?)),
+        Some(70),
+        "PUTFH of a removed directory"
+    );
     // A saved file removed later in the compound: its next use is STALE.
     ops.set(handle(&volume, b"f")?);
     op(&mut ops, 32, &[])?;
@@ -665,7 +772,11 @@ fn a_removed_object_is_stale_for_a_fresh_and_a_saved_filehandle() -> Result<()> 
     op(&mut ops, 28, &name(b"f")?)?;
     // STALE is in RESTOREFH's own error list (§15.2); it must not hand the
     // dead object to the next operation.
-    assert_eq!(status_of(op(&mut ops, 31, &[])), Some(70), "RESTOREFH of a removed file");
+    assert_eq!(
+        status_of(op(&mut ops, 31, &[])),
+        Some(70),
+        "RESTOREFH of a removed file"
+    );
     Ok(())
 }
 
@@ -694,11 +805,19 @@ fn the_filehandle_attribute_equals_getfh_for_every_object_type() -> Result<()> {
         ops.set(handle(&volume, object)?);
         let (bits, data) = getattr_one(&mut ops, 19)?;
         assert_eq!(bits, [19]);
-        assert_eq!(Input(&data).opaque(usize::MAX)?, getfh(&mut ops)?, "{object:?}");
+        assert_eq!(
+            Input(&data).opaque(usize::MAX)?,
+            getfh(&mut ops)?,
+            "{object:?}"
+        );
     }
     ops.set(Handle::Pseudo);
     let (_, data) = getattr_one(&mut ops, 19)?;
-    assert_eq!(Input(&data).opaque(usize::MAX)?, getfh(&mut ops)?, "pseudo-root");
+    assert_eq!(
+        Input(&data).opaque(usize::MAX)?,
+        getfh(&mut ops)?,
+        "pseudo-root"
+    );
     Ok(())
 }
 
@@ -756,10 +875,15 @@ fn setattr_mode_never_grants_set_id_and_ignores_the_stateid_without_size() -> Re
     ops.set(handle(&volume, b"f")?);
     let mut set = Output::default();
     set.0.extend_from_slice(&[0xee; 16]);
-    set.0.extend_from_slice(&mask_args(33, &0o6755_u32.to_be_bytes())?);
+    set.0
+        .extend_from_slice(&mask_args(33, &0o6755_u32.to_be_bytes())?);
     let reply = op(&mut ops, 34, &set.0)?;
     let mut x = Input(&reply);
-    assert_eq!((x.word()?, x.word()?, x.word()?), (2, 0, 1 << 1), "attrset names mode");
+    assert_eq!(
+        (x.word()?, x.word()?, x.word()?),
+        (2, 0, 1 << 1),
+        "attrset names mode"
+    );
     assert_eq!(std::fs::metadata(t.0.join("f"))?.mode() & 0o7000, 0);
     Ok(())
 }

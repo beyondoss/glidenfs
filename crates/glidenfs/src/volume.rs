@@ -34,10 +34,10 @@ mod snapshot;
 use creation::Creation;
 #[cfg(test)]
 mod gaps;
-#[cfg(test)]
-mod namespace_gaps;
 mod locks;
 mod namespace;
+#[cfg(test)]
+mod namespace_gaps;
 mod recovery;
 mod state;
 #[cfg(test)]
@@ -430,7 +430,13 @@ impl Volume {
         // The export never crosses a mount point (RESOLVE_NO_XDEV). XDEV is
         // not in the LOOKUP, REMOVE or READDIR error lists (RFC 8881 §15.2), so
         // the refusal is reported as ACCESS, a listed status for all three.
-        .map_err(|e| if e == rustix::io::Errno::XDEV { Status(13) } else { Status::from(e) })?;
+        .map_err(|e| {
+            if e == rustix::io::Errno::XDEV {
+                Status(13)
+            } else {
+                Status::from(e)
+            }
+        })?;
         Ok(fd.into())
     }
     fn retire(&self, node: &Arc<Node>) -> Result<()> {
