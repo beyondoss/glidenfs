@@ -3,7 +3,9 @@
 //! sentence before the production code for that behaviour was read.
 use super::independent_b::{Reply, Request, Wire};
 use super::*;
+use crate::volume::ext4::Ext4;
 use std::os::unix::fs::MetadataExt;
+use std::process::Command;
 
 const OP_GETFH: u32 = 10;
 const OP_LOOKUPP: u32 = 16;
@@ -607,6 +609,92 @@ fn il_06_an_illegal_opcode_stops_the_compound_with_op_illegal() -> Result<()> {
         assert_eq!(r.word()?, OP_ILLEGAL, "resop of opcode {op}");
         assert_eq!(r.word()?, OP_ILLEGAL, "status of opcode {op}");
         assert!(r.0.is_empty(), "results after the illegal operation");
+    }
+    Ok(())
+}
+
+/// Clears the append-only attribute again so the fixture can be removed.
+pub(super) struct Appendable(std::path::PathBuf);
+
+impl Appendable {
+    pub(super) fn set(path: std::path::PathBuf) -> Result<Self> {
+        let status = Command::new("sudo")
+            .args(["-n", "chattr", "+a"])
+            .arg(&path)
+            .status()?;
+        assert!(status.success(), "chattr +a {path:?}");
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Appendable {
+    fn drop(&mut self) {
+        let _ = Command::new("sudo")
+            .args(["-n", "chattr", "-a"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+// RFC 8881 §18.1.3: "ACCESS4_MODIFY  Rewrite existing file data or modify
+// existing directory entries. ACCESS4_EXTEND  Write new data or add directory
+// entries. ACCESS4_DELETE  Delete an existing directory entry." and "The reply's
+// access field MUST NOT contain more values than the supported field", "the
+// 'access' represents the access rights available to the user for the
+// filehandle provided". On a file the file system holds append-only
+// (chattr +a), the rights available are the ones that work: rewriting existing
+// data and deleting the file fail. So ACCESS must not offer MODIFY or DELETE,
+// the refused operations leave the file as it was.
+#[test]
+fn nr_35_access_on_an_append_only_file_offers_neither_modify_nor_delete() -> Result<()> {
+    const READ: u32 = 1;
+    const MODIFY: u32 = 4;
+    const EXTEND: u32 = 8;
+    const DELETE: u32 = 16;
+    let ext4 = Ext4::new()?;
+    let f = Fixture {
+        root: ext4.export(),
+        export: Export {
+            sessions: Sessions::new()?,
+            volume: ext4.attach()?,
+        },
+    };
+    fs::write(f.root.join("f"), b"abc")?;
+    let _append_only = Appendable::set(f.root.join("f"))?;
+    let mut w = Wire::new(&f)?;
+    let mut req = Request::default();
+    req.at(&[V, b"f"])?.op(3);
+    req.body.word(READ | MODIFY | EXTEND | DELETE);
+    let reply = w.send(&req)?;
+    assert_eq!(reply.status, 0, "ACCESS");
+    let mut x = reply.results();
+    Reply::skip_path(&mut x, 2)?;
+    Reply::ok(&mut x, 3)?;
+    let (supported, access) = (x.word()?, x.word()?);
+    assert_eq!(access & !supported, 0, "access beyond supported");
+    let write = |w: &mut Wire<'_>, offset: u64| -> Result<u32> {
+        let mut req = Request::default();
+        req.at(&[V, b"f"])?.op(OP_WRITE);
+        req.body.words(&[0; 4]);
+        req.body.quad(offset);
+        req.body.word(2);
+        req.body.opaque(b"Z")?;
+        Ok(w.send(&req)?.status)
+    };
+    assert_ne!(
+        write(&mut w, 0)?,
+        0,
+        "rewrote existing data of an append-only file"
+    );
+    let mut req = Request::default();
+    req.at(&[V])?.named(28, b"f")?;
+    assert_ne!(w.send(&req)?.status, 0, "removed an append-only file");
+    assert_eq!(fs::read(f.root.join("f"))?, b"abc");
+    if supported & MODIFY != 0 {
+        assert_eq!(access & MODIFY, 0, "MODIFY offered");
+    }
+    if supported & DELETE != 0 {
+        assert_eq!(access & DELETE, 0, "DELETE offered");
     }
     Ok(())
 }

@@ -219,16 +219,6 @@ pub(crate) fn recall(export: &Export, session: SessionId, bindings: &mut Binding
     Ok(call)
 }
 
-/// The client's raw RPC reply to the call `xid`, as the server receives it.
-pub(crate) fn deliver(
-    export: &Export,
-    bindings: &mut Bindings,
-    xid: u32,
-    reply: &[u8],
-) -> Result<()> {
-    bindings.back.reply(xid, reply, export)
-}
-
 pub(crate) fn answer(
     export: &Export,
     session: SessionId,

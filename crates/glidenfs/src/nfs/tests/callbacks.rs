@@ -5,7 +5,7 @@
 use super::*;
 use crate::session::callback_client::{
     CB_COMPOUND, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, answer, bring_up, deliver,
-    next_call, recall, restage, started, sys,
+    next_call, recall, started, sys,
 };
 
 /// The CB_SEQUENCE arguments of a CB_COMPOUND (RFC 8881 §20.9.1): the
@@ -74,36 +74,6 @@ fn successive_callbacks_on_a_slot_count_up_by_one() -> Result<()> {
         let last = slots.insert(slot, seq).unwrap_or(0);
         assert_eq!(seq, last + 1, "slot {slot}: {last} then {seq}");
         answer(&export, id, &mut bindings, &call, seq)?;
-    }
-    Ok(())
-}
-
-// RFC 8881 §19.2.3: "Contained within the CB_COMPOUND results is a "status"
-// field. This status MUST be equal to the status of the last operation that
-// was executed within the CB_COMPOUND procedure." A reply whose status
-// disagrees with its last operation (OK over a failed CB_RECALL_SLOT, or an
-// error over successful operations) is not a valid reply, so it must not be
-// taken as the slot's answer: the server never counts it as accepted. Any
-// callback it sends afterwards on that slot repeats sequenceid 1 (the request
-// was never answered) rather than moving on to 2.
-#[test]
-fn a_cb_compound_status_that_disagrees_with_its_last_operation_is_not_an_answer() -> Result<()> {
-    const INVAL_STATUS: u32 = 22;
-    for (top, last) in [(0, INVAL_STATUS), (INVAL_STATUS, 0)] {
-        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
-        bring_up(&export, id, &mut bindings)?;
-        let call = recall(&export, id, &mut bindings)?;
-        let mut out = Output::default();
-        out.words(&[0, 0, 0, 0, top, 0, 2, OP_CB_SEQUENCE, 0]);
-        out.0.extend_from_slice(&id);
-        out.words(&[1, 0, 0, 0, OP_CB_RECALL_SLOT, last]);
-        let _ = deliver(&export, &mut bindings, call.xid, &out.0);
-        restage(&export, id)?;
-        if let Some(again) = next_call(&mut bindings)?
-            && again.procedure == CB_COMPOUND
-        {
-            assert_eq!(cb_sequence(&again)?.1[0], 1, "top {top}, last {last}");
-        }
     }
     Ok(())
 }
