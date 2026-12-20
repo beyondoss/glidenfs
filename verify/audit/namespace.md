@@ -409,3 +409,9 @@ Batches that share one fixture or one recording:
 - **B7 restart and expiry**: NF-11, NF-13/NF-14/NB-2, NA-14b; shares `restart.py` with the isolation lane's SB-T7/B6.
 - **B8 ACCESS matrix**: NR-30, NR-31, NR-33, NR-35, NR-36 (object type by mode by requested bit, as a non-root and as root identity).
 - **B9 special-object namespace**: NB-3 (LINK of FIFO, socket, symlink), NB-8 (READLINK on every type), NB-10, NC-26, NC-37; one guest with every object type, reusing `special.rs`.
+
+## Lead decisions (2026-12-20)
+
+- **D-1** (names stored as bytes, no UTF-8 check): accept the recommendation. Advertise `fs_charset_cap` with FSCHARSET_CAP4_CONTAINS_NON_UTF8 so the departure is declared, and test that the attribute is returned and that a non-UTF-8 name round-trips byte-exact.
+- **NB-2** (`fh_expire_type` says FH4_VOLATILE_ANY, handles behave as persistent): advertise what is true. Establish from the code and the restart tests which expiry the handles actually have in default and restart mode. Then either advertise that value, or implement FHEXPIRED; prefer the advertisement unless volatility is needed.
+- **Priority:** the adversarial escape tests (LOOKUPP or `..` after a directory is moved out of the export; a planted or swapped symlink) come before the other gaps. The primitives look right, but security claims need the attack test.
