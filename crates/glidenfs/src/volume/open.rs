@@ -1,14 +1,36 @@
 //! OPEN, CLOSE and the stateid-resolved read path of the current handle.
-use super::*;
+use super::{namespace::Attributes, *};
+
+/// OPEN4args past its claim gates (RFC 8881 18.16.1).
+struct OpenArgs<'x> {
+    requested: u32,
+    access: u32,
+    want: u32,
+    deny: u32,
+    shares: Scan,
+    owner: &'x [u8],
+    create: Creation,
+    attrs: Attributes,
+    claim: u32,
+}
+
+/// Where an OPEN lands: the existing node, or a name to publish a staged file under.
+struct Target<'x> {
+    current: Option<Arc<Node>>,
+    publish: Option<&'x [u8]>,
+    sync_parent: Option<File>,
+}
+
+/// What the deny scan learned from the existing opens of one node.
+struct Scanned<'o> {
+    grants: Grants,
+    upgrade: Option<(StateId, &'o Arc<data::Descriptor>)>,
+    requested_fd: Option<&'o Arc<data::Descriptor>>,
+    both_fd: Option<&'o Arc<data::Descriptor>>,
+}
 
 impl Files<'_> {
-    pub(crate) fn open(
-        &mut self,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-    ) -> Result<()> {
-        self.volume.writeback.ready()?;
+    fn open_args<'x>(&self, x: &mut Input<'x>) -> Result<(OpenArgs<'x>, Option<grace::Grant<'_>>)> {
         x.word()?;
         let requested = x.word()?;
         let access = requested & 3;
@@ -17,10 +39,10 @@ impl Files<'_> {
             return Err(INVAL);
         }
         let deny = x.word()?;
-        let mut shares = Scan::new(Modes { access, deny }).ok_or(INVAL)?;
+        let shares = Scan::new(Modes { access, deny }).ok_or(INVAL)?;
         x.quad()?;
         let owner = x.opaque(1024)?;
-        let (create, mut attrs) = Creation::decode(x)?;
+        let (create, attrs) = Creation::decode(x)?;
         let claim = x.word()?;
         // open_claim_type4 is an XDR enum 0..=6 (RFC 8881 §18.16.1); a
         // discriminant outside it is a decode error, before any state gate.
@@ -37,10 +59,6 @@ impl Files<'_> {
                 component(x)?;
             }
             return Err(BAD_STATE);
-        }
-        if claim > 6 {
-            // open_claim_type4 is an XDR enum.
-            return Err(BAD_XDR);
         }
         let grant = self.volume.grant(self.client, claim == 1)?;
         // RFC 8881 18.16.3 lets a server decline CLAIM_DELEGATE_PREV and
@@ -70,53 +88,168 @@ impl Files<'_> {
                 _ => return Err(BAD_XDR),
             }
         }
-        let parent = self.node()?;
-        let _guard = lock(&parent.namespace)?;
-        let before = parent.change()?;
-        let mut publish = None;
-        let mut sync_parent = None;
-        let current = match claim {
+        let args = OpenArgs {
+            requested,
+            access,
+            want,
+            deny,
+            shares,
+            owner,
+            create,
+            attrs,
+            claim,
+        };
+        Ok((args, grant))
+    }
+
+    fn open_target<'x>(
+        &self,
+        x: &mut Input<'x>,
+        parent: &Arc<Node>,
+        args: &mut OpenArgs<'_>,
+    ) -> Result<Target<'x>> {
+        let mut target = Target {
+            current: None,
+            publish: None,
+            sync_parent: None,
+        };
+        match args.claim {
             0 => {
                 let name = component(x)?;
-                match self.volume.open_child(&parent, name) {
+                match self.volume.open_child(parent, name) {
                     Ok(node) => {
-                        create.existing(&node, &mut attrs)?;
-                        if matches!(create, Creation::Exclusive(_)) {
-                            sync_parent = Some(parent.directory()?);
+                        args.create.existing(&node, &mut args.attrs)?;
+                        if matches!(args.create, Creation::Exclusive(_)) {
+                            target.sync_parent = Some(parent.directory()?);
                         }
-                        Some(node)
+                        target.current = Some(node);
                     }
-                    Err(NOENT) if !matches!(create, Creation::Existing) => {
-                        sync_parent = Some(parent.directory()?);
-                        publish = Some(name);
-                        None
+                    Err(NOENT) if !matches!(args.create, Creation::Existing) => {
+                        target.sync_parent = Some(parent.directory()?);
+                        target.publish = Some(name);
                     }
                     Err(e) => return Err(e),
                 }
             }
-            1 | 4 => Some(parent.clone()),
+            1 | 4 => target.current = Some(parent.clone()),
             // Delegation claims and out-of-range values returned above.
             _ => return Err(BAD_XDR),
-        };
-        // Preflight the reply before staging or changing a file.
-        budget.open(x, attrs.bits, requested)?;
-        attrs.check_size(self.volume.max_file_size)?;
-        let mut fresh = match &current {
-            Some(node) => reopen(node, access)?,
-            None => create.stage(&parent, &attrs, access, &self.volume.writeback)?,
-        };
-        // Serialize new denies and truncation with outstanding anonymous
-        // I/O, including through hard links. Do not wait with the parent
-        // directory locked. A newly staged file has no other users.
-        let _exclusive = match &current {
-            Some(node) if deny != 0 || attrs.size.is_some() => {
-                Some(node.anonymous.try_write().map_err(|e| match e {
+        }
+        Ok(target)
+    }
+
+    // Serialize new denies and truncation with outstanding anonymous I/O,
+    // including through hard links. Do not wait with the parent directory
+    // locked. A newly staged file has no other users.
+    fn open_exclusive<'n>(
+        current: &'n Option<Arc<Node>>,
+        args: &OpenArgs<'_>,
+    ) -> Result<Option<std::sync::RwLockWriteGuard<'n, ()>>> {
+        match current {
+            Some(node) if args.deny != 0 || args.attrs.size.is_some() => {
+                Ok(Some(node.anonymous.try_write().map_err(|e| match e {
                     TryLockError::WouldBlock => Status(10008), // DELAY
                     TryLockError::Poisoned(_) => Status(10006),
-                })?)
+                })?))
             }
-            _ => None,
+            _ => Ok(None),
+        }
+    }
+
+    // A union of the requested and previous modes can only be the original
+    // request or READ|WRITE, so collect both descriptors in the deny scan.
+    fn scan_opens<'o>(
+        &self,
+        opens: &'o HashMap<Other, Open>,
+        current: Option<&Arc<Node>>,
+        args: &mut OpenArgs<'_>,
+    ) -> Result<Scanned<'o>> {
+        let mut scanned = Scanned {
+            grants: Grants::default(),
+            upgrade: None,
+            requested_fd: None,
+            both_fd: None,
         };
+        scanned.grants.add(args.access, args.deny);
+        //= rfc8881.txt#section-9.7
+        //# file_state used in the algorithm includes bits that reflect all
+        //# current opens, including those for the open-owner making the new OPEN request.
+        for other in opens
+            .values()
+            .filter(|o| current.is_some_and(|n| Arc::ptr_eq(n, &o.node)))
+        {
+            let same = other.client == self.client && other.owner == args.owner;
+            let held = Modes {
+                access: other.access,
+                deny: other.deny,
+            };
+            if !args.shares.add(held, same) {
+                // A reclaim that collides with another reclaimed share is
+                // RECLAIM_CONFLICT (RFC 8881 15.1.9.5), as for LOCK.
+                return Err(Status(if args.claim == 1 { 10035 } else { 10015 }));
+            }
+            if other.access == args.access {
+                scanned.requested_fd = Some(&other.fd);
+            }
+            if other.access == 3 {
+                scanned.both_fd = Some(&other.fd);
+            }
+            if same {
+                scanned.upgrade = Some((other.id.next(), &other.fd));
+                scanned.grants = other.grants;
+                scanned.grants.add(args.access, args.deny);
+            }
+        }
+        Ok(scanned)
+    }
+
+    fn encode_open_reply(
+        out: &mut Output,
+        args: &OpenArgs<'_>,
+        state: StateId,
+        change: (u64, u64),
+    ) -> Result<()> {
+        state.encode(out);
+        change_info(out, change.0, change.1);
+        // LOCKTYPE_POSIX only: nothing sends CB_NOTIFY_LOCK, so MAY_NOTIFY_LOCK
+        // (0x20) would promise a callback that never comes (§18.16.3).
+        out.word(0x04);
+        attrs::bitmap(out, args.attrs.bits)?;
+        match args.want {
+            0 if args.requested & 0x30000 == 0 => out.word(0),
+            0x400 => out.words(&[3, 0]), // WND4_NOT_WANTED
+            0x500 => out.words(&[3, 7]), // WND4_CANCELLED
+            _ => out.words(&[3, 3]),     // WND4_NOT_SUPP_FTYPE
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        self.volume.writeback.ready()?;
+        let (mut args, grant) = self.open_args(x)?;
+        let parent = self.node()?;
+        let _guard = lock(&parent.namespace)?;
+        let before = parent.change()?;
+        let Target {
+            current,
+            publish,
+            sync_parent,
+        } = self.open_target(x, &parent, &mut args)?;
+        // Preflight the reply before staging or changing a file.
+        budget.open(x, args.attrs.bits, args.requested)?;
+        args.attrs.check_size(self.volume.max_file_size)?;
+        let mut fresh = match &current {
+            Some(node) => reopen(node, args.access)?,
+            None => args
+                .create
+                .stage(&parent, &args.attrs, args.access, &self.volume.writeback)?,
+        };
+        let _exclusive = Self::open_exclusive(&current, &args)?;
         let mut opens = lock(&self.volume.opens)?;
         // A CLAIM_FH compound can hold an Arc across final retirement.
         if let Some(node) = &current
@@ -125,45 +258,15 @@ impl Files<'_> {
         {
             return Err(STALE);
         }
-        let mut grants = Grants::default();
-        grants.add(access, deny);
-        let mut upgrade = None;
-        // A union of the requested and previous modes can only be the
-        // original request or READ|WRITE. Collect both in the deny scan.
-        let mut requested_fd = None;
-        let mut both_fd = None;
-        //= rfc8881.txt#section-9.7
-        //# file_state used in the algorithm includes bits that reflect all
-        //# current opens, including those for the open-owner making the new OPEN request.
-        for other in opens
-            .values()
-            .filter(|o| current.as_ref().is_some_and(|n| Arc::ptr_eq(n, &o.node)))
-        {
-            let same = other.client == self.client && other.owner == owner;
-            let held = Modes {
-                access: other.access,
-                deny: other.deny,
-            };
-            if !shares.add(held, same) {
-                // A reclaim that collides with another reclaimed share is
-                // RECLAIM_CONFLICT (RFC 8881 15.1.9.5), as for LOCK.
-                return Err(Status(if claim == 1 { 10035 } else { 10015 }));
-            }
-            if other.access == access {
-                requested_fd = Some(&other.fd);
-            }
-            if other.access == 3 {
-                both_fd = Some(&other.fd);
-            }
-            if same {
-                upgrade = Some((other.id.next(), &other.fd));
-                grants = other.grants;
-                grants.add(access, deny);
-            }
-        }
+        let Scanned {
+            grants,
+            upgrade,
+            requested_fd,
+            both_fd,
+        } = self.scan_opens(&opens, current.as_ref(), &mut args)?;
         // Only reopen for an upgrade after every reservation has passed.
-        let granted = shares.granted();
-        if granted.access != access {
+        let granted = args.shares.granted();
+        if granted.access != args.access {
             fresh = reopen(current.as_ref().ok_or(BAD_STATE)?, granted.access)?;
         }
         let Modes { access, deny } = granted;
@@ -183,7 +286,7 @@ impl Files<'_> {
         )?;
         let (node, after) = grace::Grant::install(grant, || {
             let node = if let Some(node) = &current {
-                if let Some(size) = attrs.size {
+                if let Some(size) = args.attrs.size {
                     let _barrier = node.barrier(&self.volume.writeback)?;
                     node.modify(|| fd.set_len(size))?;
                     self.volume.writeback.sync(&fd)?;
@@ -215,7 +318,7 @@ impl Files<'_> {
                 Open {
                     id: state,
                     grants,
-                    owner: owner.to_vec(),
+                    owner: args.owner.to_vec(),
                     client: self.client,
                     node: node.clone(),
                     fd,
@@ -227,19 +330,7 @@ impl Files<'_> {
         })?;
         self.set(Handle::Real(node));
         self.state = Some(state);
-        state.encode(out);
-        change_info(out, before, after);
-        // LOCKTYPE_POSIX only: nothing sends CB_NOTIFY_LOCK, so MAY_NOTIFY_LOCK
-        // (0x20) would promise a callback that never comes (§18.16.3).
-        out.word(0x04);
-        attrs::bitmap(out, attrs.bits)?;
-        match want {
-            0 if requested & 0x30000 == 0 => out.word(0),
-            0x400 => out.words(&[3, 0]), // WND4_NOT_WANTED
-            0x500 => out.words(&[3, 7]), // WND4_CANCELLED
-            _ => out.words(&[3, 3]),     // WND4_NOT_SUPP_FTYPE
-        }
-        Ok(())
+        Self::encode_open_reply(out, &args, state, (before, after))
     }
     pub(super) fn fd(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
         // The pseudo-root is a directory: READ, WRITE and size SETATTR have no
