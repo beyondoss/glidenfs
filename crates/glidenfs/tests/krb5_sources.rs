@@ -13,7 +13,7 @@ use std::{
     io::{Error, Result, Write},
     net::{Ipv4Addr, TcpStream},
     sync::atomic::Ordering,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use support::{
     BOTH, Reply, STOP, Signed, connect_from, eventually, free_port, record, send, serial, start,
@@ -237,5 +237,43 @@ fn one_principal_cannot_fill_the_export_with_contexts() -> Result<()> {
         "bob was locked out: {}",
         String::from_utf8_lossy(&bob.stdout)
     );
+    Ok(())
+}
+
+/// Attack: a peer sends a valid record marker and then one body byte every
+/// 250 ms, so no single read ever waits long. The pre-authentication
+/// deadline (5 s, RFC 2203 negotiation included) is a total for the
+/// connection, not per read: the dripper is cut off at about 5 s, not kept
+/// alive by each byte. Authenticating lifts the deadline: an established
+/// connection stays open past it.
+#[test]
+fn a_peer_that_drips_bytes_loses_its_pre_auth_slot() -> Result<()> {
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let _turn = serial();
+    let port = free_port()?;
+    let server = start("krb5-preauth-drip", &[port])?;
+    let mut established = eventually(port, Duration::from_secs(10))?;
+    let mut slow = connect_from(port, peer(3), None)?;
+    let started = Instant::now();
+    // A last fragment of 256 bytes, which the peer never completes.
+    slow.write_all(&0x8000_0100_u32.to_be_bytes())?;
+    let cut_off = loop {
+        if started.elapsed() > 2 * DEADLINE {
+            break None;
+        }
+        if let Err(e) = slow.write_all(b"x") {
+            break Some(e);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let took = started.elapsed();
+    established.null(3)?;
+    finish(server)?;
+    assert!(cut_off.is_some(), "a dripping peer outlived {took:?}");
+    assert!(
+        took >= DEADLINE - Duration::from_secs(1),
+        "cut off early: {took:?}"
+    );
+    assert!(took < 2 * DEADLINE, "cut off late: {took:?}");
     Ok(())
 }

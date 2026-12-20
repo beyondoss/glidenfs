@@ -382,56 +382,6 @@ mod tests {
         Ok(())
     }
 
-    /// M4: the pre-authentication deadline is a total, not per read. A peer
-    /// that drips one byte at a time cannot keep its connection alive.
-    #[test]
-    fn pre_auth_deadline_bounds_total_time_not_each_read() -> io::Result<()> {
-        use std::{
-            cell::Cell,
-            net::{TcpListener, TcpStream},
-            time::{Duration, Instant},
-        };
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let client = TcpStream::connect(listener.local_addr()?)?;
-        let (server, _) = listener.accept()?;
-        let drip = std::thread::spawn(move || {
-            let mut client = client;
-            for _ in 0..60 {
-                if client.write_all(b"x").is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
-        let started = Instant::now();
-        let until = Cell::new(Some(started + Duration::from_millis(400)));
-        let mut reader = Deadline {
-            stream: &server,
-            until: &until,
-        };
-        let mut byte = [0; 1];
-        let error = loop {
-            if let Err(e) = reader.read(&mut byte) {
-                break e;
-            }
-        };
-        let took = started.elapsed();
-        drop(server);
-        let _ = drip.join();
-        assert!(
-            matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ),
-            "{error:?}"
-        );
-        assert!(took >= Duration::from_millis(350), "{took:?}");
-        assert!(took < Duration::from_millis(1500), "{took:?}");
-        // Authenticating lifts the deadline.
-        until.set(None);
-        Ok(())
-    }
-
     #[test]
     fn record_limits_precede_allocation() {
         let mut buf = Vec::new();
