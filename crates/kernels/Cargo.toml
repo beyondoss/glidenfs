@@ -18,6 +18,9 @@ mut_callback_downgrade = []
 # Negative controls: a second RECLAIM_COMPLETE succeeds; a reclaim is accepted after the client completed.
 mut_complete_twice = []
 mut_reclaim_after_complete = []
+# Negative controls: RESTART_RECLAIM_NEEDED is never reported; it outlives the client's RECLAIM_COMPLETE.
+mut_reclaim_flag_never = []
+mut_reclaim_flag_after_complete = []
 # Negative controls: a foreign name or another path is admitted. Verus and the tests must go red.
 mut_admit_any_name = []
 mut_admit_any_path = []

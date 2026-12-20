@@ -116,12 +116,12 @@ fn solo_sequence_exceeding_cache_does_not_advance_slot() -> Result<()> {
         next_error: 0,
     };
     assert_eq!(
-        s.begin(&seq, b"x", 1, 80, 0, &mut Output::default()).err(),
+        s.begin(&seq, b"x", 1, 80, 0, false, &mut Output::default()).err(),
         Some(REP_TOO_BIG_TO_CACHE)
     );
     seq.cache = false;
     assert!(matches!(
-        s.begin(&seq, b"y", 1, 80, 0, &mut Output::default())?,
+        s.begin(&seq, b"y", 1, 80, 0, false, &mut Output::default())?,
         Action::Execute(_)
     ));
     Ok(())
@@ -503,27 +503,27 @@ fn an_execution_that_never_finishes_leaves_an_uncached_retryable_slot() -> Resul
     let s = solo_session()?;
     let first = serial(1, true);
     let out = &mut Output::default();
-    let Action::Execute(running) = s.begin(&first, b"req", 2, 80, 0, out)? else {
+    let Action::Execute(running) = s.begin(&first, b"req", 2, 80, 0, false, out)? else {
         return Err(MISORDERED);
     };
     assert_eq!(
-        s.begin(&first, b"req", 2, 80, 0, &mut Output::default())
+        s.begin(&first, b"req", 2, 80, 0, false, &mut Output::default())
             .err(),
         Some(DELAY)
     );
     // The error path of the caller drops the reservation unfinished.
     drop(running);
     assert!(matches!(
-        s.begin(&first, b"req", 2, 80, 0, &mut Output::default())?,
+        s.begin(&first, b"req", 2, 80, 0, false, &mut Output::default())?,
         Action::Uncached
     ));
     assert_eq!(
-        s.begin(&first, b"other", 2, 80, 0, &mut Output::default())
+        s.begin(&first, b"other", 2, 80, 0, false, &mut Output::default())
             .err(),
         Some(FALSE_RETRY)
     );
     assert!(matches!(
-        s.begin(&serial(2, false), b"next", 2, 80, 0, &mut Output::default())?,
+        s.begin(&serial(2, false), b"next", 2, 80, 0, false, &mut Output::default())?,
         Action::Execute(_)
     ));
     Ok(())
@@ -561,11 +561,11 @@ fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Res
     };
     let out = || Output::default();
     assert_eq!(
-        s.begin(&at(9, 0), b"r", 1, 80, 0, &mut out()).err(),
+        s.begin(&at(9, 0), b"r", 1, 80, 0, false, &mut out()).err(),
         Some(BADSLOT)
     );
     assert!(matches!(
-        s.begin(&at(1, 0), b"r", 1, 80, 0, &mut out())?,
+        s.begin(&at(1, 0), b"r", 1, 80, 0, false, &mut out())?,
         Action::Execute(_)
     ));
     Ok(())
@@ -609,7 +609,7 @@ fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Re
                 jobs.push(scope.spawn(move || -> Result<bool> {
                     let request = sequence.slot.to_be_bytes();
                     let decision =
-                        session.begin(sequence, &request, 2, 128, 0, &mut Output::default());
+                        session.begin(sequence, &request, 2, 128, 0, false, &mut Output::default());
                     // No winner can complete until both contenders for
                     // every slot have been through the real admission path.
                     pending.wait();
@@ -638,7 +638,7 @@ fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Re
         let request = sequence.slot.to_be_bytes();
         let mut out = Output::default();
         assert!(matches!(
-            session.begin(sequence, &request, 2, 128, 0, &mut out)?,
+            session.begin(sequence, &request, 2, 128, 0, false, &mut out)?,
             Action::Cached {
                 status: 2,
                 count: 2
@@ -1226,7 +1226,7 @@ fn replay_slot_request_cost() -> Result<()> {
                 seq.serial += 1;
                 out.0.clear();
                 let Action::Execute(r) =
-                    session.begin(&seq, std::hint::black_box(&request), 2, n + 80, 0, &mut out)?
+                    session.begin(&seq, std::hint::black_box(&request), 2, n + 80, 0, false, &mut out)?
                 else {
                     return Err(MISORDERED);
                 };
@@ -1303,7 +1303,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         seq.cache = cache;
         let request = seq.serial.to_be_bytes();
         let mut out = Output::default();
-        let Action::Execute(r) = session.begin(&seq, &request, 2, 80, 0, &mut out)? else {
+        let Action::Execute(r) = session.begin(&seq, &request, 2, 80, 0, false, &mut out)? else {
             return Err(MISORDERED);
         };
         let ptr = r.buffer.as_ptr();
@@ -1312,7 +1312,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         let slot = session.slots.first().ok_or(BAD_SESSION)?;
         assert_eq!(lock(slot)?.prepare(usize::MAX), Err(DELAY));
         let mut out = Output::default();
-        let replay = session.begin(&seq, &request, 2, 80, 0, &mut out)?;
+        let replay = session.begin(&seq, &request, 2, 80, 0, false, &mut out)?;
         if cache {
             assert!(matches!(
                 replay,
@@ -1440,7 +1440,7 @@ fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Resul
     // reports REP_TOO_BIG itself exceed the grant.
     let s = solo_session()?;
     let first = serial(1, true);
-    let Action::Execute(r) = s.begin(&first, b"one", 2, 80, 0, &mut Output::default())? else {
+    let Action::Execute(r) = s.begin(&first, b"one", 2, 80, 0, false, &mut Output::default())? else {
         return Err(MISORDERED);
     };
     r.finish(0, 2, b"cached tail")?;
@@ -1460,10 +1460,10 @@ fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Resul
         (&roomy, 2, 80, 8156, 10067),
     ];
     for (seq, count, len, trailer, status) in errors {
-        let result = s.begin(seq, b"two", count, len, trailer, &mut Output::default());
+        let result = s.begin(seq, b"two", count, len, trailer, false, &mut Output::default());
         assert_eq!(result.err(), Some(Status(status)));
         let mut out = Output::default();
-        let replay = s.begin(&first, b"one", 2, 80, 0, &mut out)?;
+        let replay = s.begin(&first, b"one", 2, 80, 0, false, &mut out)?;
         assert!(matches!(
             replay,
             Action::Cached {
@@ -1474,7 +1474,7 @@ fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Resul
         assert!(out.0.ends_with(b"cached tail"));
     }
     assert!(matches!(
-        s.begin(&next, b"two", 2, 80, 0, &mut Output::default())?,
+        s.begin(&next, b"two", 2, 80, 0, false, &mut Output::default())?,
         Action::Execute(_)
     ));
     Ok(())
@@ -2104,4 +2104,84 @@ fn replies_carry_the_xid_of_their_own_request_including_retries() -> Result<()> 
     }
     assert_eq!(xids, [0xaaaa_0001, 0xbbbb_0002, 0xcccc_0003]);
     Ok(())
+}
+
+fn restart_export(dir: &std::path::Path) -> Result<crate::server::Export> {
+    let mut volume = Volume::new(std::path::Path::new("."))?;
+    volume.test_grace(dir)?;
+    Ok(crate::server::Export {
+        sessions: Sessions::new()?,
+        volume,
+    })
+}
+
+fn enroll(export: &crate::server::Export, owner: &[u8]) -> Result<(ClientId, SessionId)> {
+    let mut arg = Output::default();
+    arg.quad(1);
+    arg.opaque(owner)?;
+    arg.words(&[0, 0, 0]);
+    let mut reply = Output::default();
+    export
+        .sessions
+        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    let mut x = Input(&reply.0);
+    let client = ClientId(x.quad()?);
+    let seq = x.word()?;
+    let id = create(&export.sessions, &export.volume, client, seq, 123)?;
+    Ok((client, id))
+}
+
+// RFC 8881 §18.46.3: SEQ4_STATUS_RESTART_RECLAIM_NEEDED is "set ... due to
+// server restart, the client must reclaim locking state. Until the client
+// sends a global RECLAIM_COMPLETE (Section 18.51), every SEQUENCE operation
+// will return" it. A client that held no state before the restart has
+// nothing to reclaim, so it never sees the flag.
+#[test]
+fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_complete() -> Result<()> {
+    const RESTART_RECLAIM_NEEDED: u32 = 0x100;
+    let dir = std::env::temp_dir().join(format!(
+        "glidenfs-reclaim-flag-{:x}",
+        u64::from_be_bytes(random()?)
+    ));
+    std::fs::create_dir(&dir)?;
+    let result = (|| {
+        {
+            let before = restart_export(&dir)?;
+            let (holder, _) = enroll(&before, b"holder")?;
+            before.volume.complete(holder)?;
+            before.volume.publish_first_state(holder)?;
+        }
+        let after = restart_export(&dir)?;
+        let (_, held) = enroll(&after, b"holder")?;
+        let (_, stranger) = enroll(&after, b"stranger")?;
+        let flags = |id, serial, ops: &[u8], count| -> Result<u32> {
+            let seq = Seq {
+                id,
+                serial,
+                slot: 0,
+                highest: 0,
+                cache: false,
+            };
+            let answer = run(&after, &seq, count, ops, &mut Bindings::default())?;
+            assert_eq!(answer.status, 0);
+            Ok(answer.sequence.ok_or(BAD_XDR)?[4])
+        };
+        for serial in 1..=3 {
+            assert_eq!(
+                flags(held, serial, &[], 0)? & RESTART_RECLAIM_NEEDED,
+                RESTART_RECLAIM_NEEDED,
+                "SEQUENCE {serial} before RECLAIM_COMPLETE"
+            );
+        }
+        assert_eq!(flags(stranger, 1, &[], 0)? & RESTART_RECLAIM_NEEDED, 0);
+        // The RECLAIM_COMPLETE's own SEQUENCE still precedes it.
+        let mut ops = Output::default();
+        ops.words(&[58, 0]);
+        flags(held, 4, &ops.0, 1)?;
+        assert_eq!(flags(held, 5, &[], 0)? & RESTART_RECLAIM_NEEDED, 0);
+        assert_eq!(flags(stranger, 2, &[], 0)? & RESTART_RECLAIM_NEEDED, 0);
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&dir)?;
+    result
 }

@@ -5,7 +5,7 @@
 use super::*;
 use crate::status::{COMPLETE_ALREADY, DELAY, GRACE, IO, NO_GRACE, SERVERFAULT};
 use glidenfs_kernels::grace::{
-    Admission, Completion, Request, Standing, admit, complete, completion,
+    Admission, Completion, Request, Standing, admit, complete, completion, reclaim_needed,
 };
 use snapshot::{Kind, Records, Snapshot};
 use std::{
@@ -290,6 +290,38 @@ impl Volume {
         book.pending.remove(&record);
         grace.finish_if_empty(&book);
         Ok(())
+    }
+
+    /// Whether this client's SEQUENCE reports SEQ4_STATUS_RESTART_RECLAIM_NEEDED
+    /// (RFC 8881 18.46.3). The decision is `grace::reclaim_needed`.
+    pub(crate) fn reclaim_needed(&self, client: ClientId) -> Result<bool> {
+        let Some(grace) = &self.grace else {
+            return Ok(false);
+        };
+        // Nothing is pending once the last client completes or is withdrawn:
+        // the common SEQUENCE takes no lock.
+        if !grace.waiting.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let book = grace.enter(Instant::now)?;
+        let Some(active) = book.clients.get(&client) else {
+            return Ok(false);
+        };
+        let record = active.record;
+        let who = Standing {
+            record: book.records.get(&record).copied(),
+            complete: lock(&self.reclaimed)?.contains(&client),
+            pending: book.pending.contains(&record),
+            waiting: !book.pending.is_empty(),
+        };
+        Ok(reclaim_needed(who))
+    }
+
+    /// Test fixture: the first state the client publishes, which makes its
+    /// record eligible to reclaim after the next restart.
+    #[cfg(test)]
+    pub(crate) fn publish_first_state(&self, client: ClientId) -> Result<()> {
+        Grant::install(self.grant(client, false)?, || Ok(()))
     }
 
     pub(super) fn ordinary_io(&self) -> Result<()> {

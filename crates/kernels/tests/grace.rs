@@ -1,7 +1,7 @@
 //! RECLAIM_COMPLETE and reclaim admission against RFC 8881 18.51.3 and
 //! 18.16.3, independent of the Verus proof. Run with `mut_complete_twice` or
 //! `mut_reclaim_after_complete` to see each rule go red.
-use glidenfs_kernels::grace::{Admission, Completion, Kind, Request, Standing, admit, complete};
+use glidenfs_kernels::grace::{Admission, Completion, Kind, Request, Standing, admit, complete, reclaim_needed};
 
 #[test]
 fn second_global_reclaim_complete_is_complete_already() {
@@ -44,4 +44,31 @@ fn an_eligible_pending_client_reclaims_only_before_completing() {
         Request::Reclaim,
     );
     assert_eq!(before, Admission::Reclaim);
+}
+
+// RFC 8881 18.46.3: "Until the client sends a global RECLAIM_COMPLETE, every
+// SEQUENCE operation will return SEQ4_STATUS_RESTART_RECLAIM_NEEDED." Only a
+// client with reclaim authority has anything to reclaim. Run with
+// `mut_reclaim_flag_never` or `mut_reclaim_flag_after_complete` to see it red.
+#[test]
+fn restart_reclaim_needed_is_exactly_an_eligible_pending_client_before_completing() {
+    for record in [None, Some(Kind::Participant), Some(Kind::Eligible)] {
+        for complete in [false, true] {
+            for pending in [false, true] {
+                for waiting in [false, true] {
+                    let who = Standing {
+                        record,
+                        complete,
+                        pending,
+                        waiting,
+                    };
+                    assert_eq!(
+                        reclaim_needed(who),
+                        record == Some(Kind::Eligible) && pending && !complete,
+                        "{who:?}"
+                    );
+                }
+            }
+        }
+    }
 }

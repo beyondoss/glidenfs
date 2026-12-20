@@ -908,6 +908,9 @@ impl Drop for Reservation<'_> {
         debug_assert_eq!(slot.phase(), replay::aborted(self.seq.serial));
     }
 }
+/// SEQ4_STATUS_RESTART_RECLAIM_NEEDED (RFC 8881 18.46.3), decided by
+/// `Volume::reclaim_needed` through the grace kernel.
+const RESTART_RECLAIM_NEEDED: u32 = 0x100;
 pub(crate) enum Action<'a> {
     Execute(Reservation<'a>),
     Cached { status: u32, count: u32 },
@@ -921,6 +924,7 @@ impl Session {
         count: u32,
         len: usize,
         trailer: usize,
+        reclaim_needed: bool,
         out: &mut Output,
     ) -> Result<Action<'a>> {
         //= rfc8881.txt#section-18.36.3
@@ -955,7 +959,7 @@ impl Session {
             seq.slot,
             window.highest,
             window.target,
-            self.callback.status(),
+            self.callback.status() | if reclaim_needed { RESTART_RECLAIM_NEEDED } else { 0 },
         ]);
         let (bound, overflow) =
             //= rfc8881.txt#section-18.36.3

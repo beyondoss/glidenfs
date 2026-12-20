@@ -515,7 +515,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     // Pause the actual slot reservation before executing its suffix.
     let mut out = Output(vec![0; 48]);
     let Action::Execute(active) =
-        session.begin(&seq, identity, count, file.first.0.len() + 64, 0, &mut out)?
+        session.begin(&seq, identity, count, file.first.0.len() + 64, 0, false, &mut out)?
     else {
         return Err(BAD_XDR);
     };

@@ -103,6 +103,27 @@ pub enum Request {
     New,
 }
 
+/// Whether SEQUENCE reports SEQ4_STATUS_RESTART_RECLAIM_NEEDED to this client
+/// (RFC 8881 18.46.3: "Until the client sends a global RECLAIM_COMPLETE, every
+/// SEQUENCE operation will return" it). It is exactly the clients `admit`
+/// would let reclaim: eligible, still pending, not yet complete.
+pub fn reclaim_needed(who: Standing) -> (result: bool)
+    ensures
+        result <==> (!who.complete && who.pending && who.record == Some(Kind::Eligible)),
+        who.complete ==> !result,
+        who.record != Some(Kind::Eligible) ==> !result,
+{
+    #[cfg(feature = "mut_reclaim_flag_never")]
+    {
+        return false;
+    }
+    #[cfg(feature = "mut_reclaim_flag_after_complete")]
+    {
+        return who.pending && matches!(who.record, Some(Kind::Eligible));
+    }
+    matches!(admit(who, Request::Reclaim), Admission::Reclaim)
+}
+
 /// Decide for a confirmed client after checking the deadline and storage fence.
 pub fn admit(who: Standing, request: Request) -> (result: Admission)
     ensures

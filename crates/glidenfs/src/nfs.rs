@@ -147,7 +147,8 @@ fn first(
         //# COMPOUND or CB_COMPOUND request (which means that at least one
         //# operation did execute and that the state of the slot in the reply
         //# cache does change).
-        let action = session.begin(&seq, identity, count, call.len, call.trailer, out)?;
+        let reclaim = export.volume.reclaim_needed(session.client)?;
+        let action = session.begin(&seq, identity, count, call.len, call.trailer, reclaim, out)?;
         // SP4_NONE allows implicit association, including a retransmission.
         call.bindings.attach(&session);
         pin.accept();
