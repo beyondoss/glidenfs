@@ -1,6 +1,8 @@
 //! Client and session state belongs to one export. RFC 8881 sections 2.10 and 18.
 mod callback;
 mod lease;
+#[cfg(test)]
+mod principals;
 mod space;
 use crate::{
     nfs::{Budget, error_size},
@@ -8,7 +10,11 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use callback::{Backchannel, Callback, Offer};
-use glidenfs_kernels::session_replay::{self as replay, Phase, Verdict};
+use glidenfs_kernels::{
+    admission::{Principal, same_principal},
+    principal::{self as binding, Exchange, Held},
+    session_replay::{self as replay, Phase, Verdict},
+};
 pub(crate) use lease::{LEASE_SECONDS, Pin};
 pub(crate) use space::Partition;
 use std::time::Instant;
@@ -46,7 +52,15 @@ const NON_PNFS: u32 = 0x0001_0000;
 pub(crate) struct ClientId(pub u64);
 type SessionId = [u8; 16];
 
+/// The principal the unit tests act as unless a test says otherwise.
+#[cfg(test)]
+pub(crate) fn test_principal() -> Principal {
+    Principal::Peer(0)
+}
+
 struct Client {
+    /// Who established this record (RFC 8881 §18.35.4 item 3).
+    principal: Principal,
     last_renewal: Arc<Mutex<Instant>>,
     owner: Vec<u8>,
     verifier: u64,
@@ -80,12 +94,26 @@ pub(crate) struct Sessions {
 
 // Each transport owns these associations. Weak references cannot keep
 // slots or leases alive or identify a later allocation at this address.
-#[derive(Default)]
+#[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Bindings {
     fore: Vec<Weak<Session>>,
     pub(crate) back: callback::Links,
+    /// The caller of the RPC being served, issued by the admission kernel.
+    /// Set per RPC: a GSS connection can carry several principals.
+    pub(crate) principal: Option<Arc<Principal>>,
 }
 
+/// Unit tests act as one principal unless they say otherwise.
+#[cfg(test)]
+impl Default for Bindings {
+    fn default() -> Self {
+        Self {
+            fore: Vec::new(),
+            back: callback::Links::default(),
+            principal: Some(Arc::new(test_principal())),
+        }
+    }
+}
 impl Bindings {
     // RFC 8881 §18.34.3. An existing association cannot change direction.
     pub(crate) fn bind(&mut self, session: &Arc<Session>, requested: u32) -> Result<u32> {
@@ -188,24 +216,80 @@ impl Registry {
             .find_map(|(&id, c)| (c.confirmed == confirmed && c.owner == owner).then_some(id))
     }
 
-    fn exchange(&mut self, owner: &[u8], verifier: u64, update: bool) -> Result<ClientId> {
+    /// Whether a record has state a collision must not destroy: a live
+    /// session, an in-flight call, or opens and locks (RFC 8881 §18.35.4
+    /// case 3). Expired leases were removed by `expire` before this runs.
+    fn in_use(&self, id: ClientId, volume: Option<&Volume>) -> Result<bool> {
+        let Some(c) = self.clients.get(&id) else {
+            return Ok(false);
+        };
+        // An in-flight call keeps the lease alive. Otherwise an expired
+        // lease never protects state (§18.35.4 case 3), even before the
+        // periodic scan has removed it.
+        let lease = std::time::Duration::from_secs(LEASE_SECONDS.into());
+        if !c.pinned() && *lock(&c.last_renewal)? + lease <= Instant::now() {
+            return Ok(false);
+        }
+        Ok(c.pinned()
+            || self.sessions.values().any(|s| s.client == id)
+            || volume.map_or(Ok(false), |v| v.has_state(id))?)
+    }
+
+    /// Delete a confirmed record that has no live state, with its leftovers.
+    fn retire(&mut self, volume: &Volume, id: ClientId) -> Result<()> {
+        volume.withdraw(|c| c == id)?;
+        // Invalidate first, as `expire` does.
+        self.sessions.retain(|_, s| s.client != id);
+        if self.clients.remove(&id).is_some_and(|c| c.confirmed) {
+            volume.release_clients(|c| c == id)?;
+        }
+        Ok(())
+    }
+
+    /// RFC 8881 §18.35.4. `glidenfs_kernels::principal::exchange` picks the
+    /// scenario from what the caller's principal and the record say.
+    fn exchange(
+        &mut self,
+        owner: &[u8],
+        verifier: u64,
+        update: bool,
+        who: &Principal,
+        volume: Option<&Volume>,
+    ) -> Result<ClientId> {
+        if let Some(volume) = volume {
+            self.expire(volume, Instant::now())?;
+        }
         let confirmed = self.by_owner(owner, true);
-        if update {
-            let id = confirmed.ok_or(Status(2))?;
-            if self.clients.get(&id).ok_or(STALE_CLIENT)?.verifier != verifier {
-                return Err(Status(10027));
+        let held = match confirmed {
+            None => None,
+            Some(id) => {
+                let c = self.clients.get(&id).ok_or(STALE_CLIENT)?;
+                let same = same_principal(&c.principal, who);
+                Some(Held {
+                    same_principal: same,
+                    same_verifier: c.verifier == verifier,
+                    live: !same && self.in_use(id, volume)?,
+                })
             }
-            return Ok(id);
+        };
+        match (binding::exchange(held, update), confirmed) {
+            (Exchange::NoEnt, _) => return Err(Status(2)),
+            (Exchange::NotSame, _) => return Err(Status(10027)),
+            (Exchange::Perm, _) => return Err(Status(1)),
+            (Exchange::InUse, _) => return Err(Status(10017)),
+            (Exchange::Update, Some(id)) => return Ok(id),
+            (Exchange::Reuse, Some(id)) => {
+                if let Some(old) = self.by_owner(owner, false) {
+                    self.clients.remove(&old);
+                }
+                return Ok(id);
+            }
+            (Exchange::Replace, Some(id)) => {
+                self.retire(volume.ok_or(Status(10006))?, id)?;
+            }
+            _ => {}
         }
         let pending = self.by_owner(owner, false);
-        if let Some(id) = confirmed
-            && self.clients.get(&id).ok_or(STALE_CLIENT)?.verifier == verifier
-        {
-            if let Some(old) = pending {
-                self.clients.remove(&old);
-            }
-            return Ok(id);
-        }
         let id = ClientId(u64::from_be_bytes(random()?));
         if self.clients.contains_key(&id) {
             return Err(DELAY);
@@ -233,6 +317,7 @@ impl Registry {
         self.clients.insert(
             id,
             Client {
+                principal: who.clone(),
                 last_renewal: Arc::new(Mutex::new(now)),
                 owner: owner.to_vec(),
                 verifier,
@@ -431,7 +516,20 @@ impl Sessions {
         false
     }
 
+    /// Unit tests act as [`test_principal`] and have no volume state.
+    #[cfg(test)]
     pub fn exchange(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+        self.exchange_for(x, out, budget, &test_principal(), None)
+    }
+
+    pub fn exchange_for(
+        &self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        budget: Budget,
+        who: &Principal,
+        volume: Option<&Volume>,
+    ) -> Result<()> {
         let verifier = x.quad()?;
         let owner = x.opaque(1024)?;
         let flags = x.word()?;
@@ -457,7 +555,7 @@ impl Sessions {
             8 + 12 + 8 + 2 * (4 + self.owner.len().next_multiple_of(4)) + 4,
         )?;
         let mut table = lock(&self.table)?;
-        let id = table.exchange(owner, verifier, flags & UPDATE != 0)?;
+        let id = table.exchange(owner, verifier, flags & UPDATE != 0, who, volume)?;
         let client = table.clients.get(&id).ok_or(STALE_CLIENT)?;
         let flags = if client.confirmed {
             CONFIRMED | NON_PNFS
@@ -472,6 +570,8 @@ impl Sessions {
         out.word(0);
         Ok(())
     }
+    /// Unit tests act as [`test_principal`].
+    #[cfg(test)]
     pub fn create(
         &self,
         x: &mut Input<'_>,
@@ -479,6 +579,18 @@ impl Sessions {
         volume: &Volume,
         budget: Budget,
         bindings: &mut Bindings,
+    ) -> Result<()> {
+        self.create_for(x, out, volume, budget, bindings, &test_principal())
+    }
+
+    pub fn create_for(
+        &self,
+        x: &mut Input<'_>,
+        out: &mut Output,
+        volume: &Volume,
+        budget: Budget,
+        bindings: &mut Bindings,
+        who: &Principal,
     ) -> Result<()> {
         let client = ClientId(x.quad()?);
         let seq = x.word()?;
@@ -498,7 +610,15 @@ impl Sessions {
         budget.check(x, 16 + 8 + 2 * 28)?;
         let mut table = lock(&self.table)?;
         table.expire(volume, Instant::now())?;
-        let prev = table.clients.get(&client).ok_or(STALE_CLIENT)?.serial;
+        let record = table.clients.get(&client).ok_or(STALE_CLIENT)?;
+        // §18.36.4 phase 3 "Unsuccessful Confirmation": a record held by
+        // another principal is CLID_INUSE, with no change. Decided before the
+        // sequence slot, so a foreign principal can neither confirm the
+        // record nor read a cached reply that names a session.
+        if !binding::create_session(same_principal(&record.principal, who)) {
+            return Err(Status(10017));
+        }
+        let prev = record.serial;
         if seq == prev.wrapping_add(1) {
             let result = offer.resolve(self).and_then(|callback| {
                 // Never claim a callback on an integrity-only export when the

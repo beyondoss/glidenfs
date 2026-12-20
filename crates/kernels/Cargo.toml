@@ -23,6 +23,9 @@ mut_admit_any_name = []
 mut_admit_any_path = []
 # Negative control: pre-authentication negotiation is unbounded.
 mut_negotiate_unbounded = []
+# Negative controls: another principal reuses a record; a live record is replaced.
+mut_principal_ignored = []
+mut_replace_live = []
 
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"

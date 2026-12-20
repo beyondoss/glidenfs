@@ -39,6 +39,8 @@ pub(crate) const PRE_AUTH: std::time::Duration = std::time::Duration::from_secs(
 pub(crate) struct Link<'a> {
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) source: Option<std::net::IpAddr>,
+    /// The attested peer, for listeners that admit at accept.
+    pub(crate) principal: Option<std::sync::Arc<glidenfs_kernels::admission::Principal>>,
     /// Called once, after the first authenticated RPC.
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) on_auth: &'a mut dyn FnMut(),
@@ -71,6 +73,7 @@ pub(crate) fn tcp_connection(
     sessions: &crate::server::Export,
     stop: &AtomicBool,
     preauth: Option<crate::server::PreAuthSlot<'_>>,
+    principal: Option<std::sync::Arc<glidenfs_kernels::admission::Principal>>,
 ) -> io::Result<()> {
     let mut bindings = crate::session::Bindings::default();
     let until = std::cell::Cell::new(
@@ -106,6 +109,7 @@ pub(crate) fn tcp_connection(
         },
         &mut Link {
             source: stream.peer_addr().ok().map(|a| a.ip()),
+            principal,
             on_auth: &mut authenticated,
         },
     );
@@ -131,6 +135,7 @@ pub(crate) fn connection(
         |_, _| Ok(true),
         &mut Link {
             source: None,
+            principal: Some(std::sync::Arc::new(crate::session::test_principal())),
             on_auth: &mut || {},
         },
     )
@@ -184,7 +189,8 @@ fn drive<R: Read>(
         //# request, including the RPC headers (including security flavor
         //# credentials and verifiers) but excludes any RPC transport
         //# framing headers.
-        let mut call = crate::nfs::Call::new(request.len(), bindings);
+        bindings.principal.clone_from(&link.principal);
+        let mut call = crate::nfs::Call::unauthenticated(request.len(), bindings);
         call.source = link.source;
         #[cfg(feature = "krb5i")]
         if let Some(acceptor) = &sessions.sessions.integrity {

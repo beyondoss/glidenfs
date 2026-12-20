@@ -9,7 +9,7 @@ use crate::{
     server::Export,
     xdr::{Input, Output, Status},
 };
-use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant};
+use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant, Principal};
 use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY, Services};
 use libgssapi::{
     context::{CtxFlags, SecurityContext, ServerCtx},
@@ -85,6 +85,8 @@ enum Phase {
 struct Context {
     /// The transport peer that began this negotiation.
     source: Option<IpAddr>,
+    /// Who completed the negotiation, issued by the admission kernel.
+    principal: Option<Arc<Principal>>,
     gss: ServerCtx,
     phase: Phase,
     until: Instant,
@@ -297,6 +299,7 @@ impl Acceptor {
         }
         let ctx = Arc::new(Mutex::new(Context {
             source,
+            principal: None,
             gss: ServerCtx::new(Some(self.service.clone())),
             phase: Phase::Negotiating,
             until: now + Duration::from_secs(30),
@@ -365,9 +368,10 @@ impl Acceptor {
             // context is (RFC 2203 section 5.2.3.1): no oracle for the set.
             let source = info.source_name.export().map_err(|_| Failure::BadCred)?;
             let who = admission::admit(&self.admission, Evidence::Name(&source), Flavor::Gss);
-            if !matches!(who, Decision::Admit(_)) {
+            let Decision::Admit(who) = who else {
                 return Err(Failure::Rejected);
-            }
+            };
+            ctx.principal = Some(Arc::new(who));
             ctx.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
             ctx.verifier(WINDOW, out)?;
             ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
@@ -513,6 +517,7 @@ impl Acceptor {
         }
         ctx.last_use = now;
         call.authenticated = true;
+        call.admit(ctx.principal.clone());
         // RFC 8881 §2.6.3.1: a refused service is not an RPC error. The call
         // runs and each put-filehandle operation answers WRONGSEC.
         call.wrongsec = !self.services.accepts(service);
@@ -715,6 +720,7 @@ mod tests {
         let now = Instant::now();
         Arc::new(Mutex::new(Context {
             source,
+            principal: None,
             gss: ServerCtx::new(None),
             phase: Phase::Negotiating,
             until: now + Duration::from_secs(30),

@@ -1012,7 +1012,7 @@ fn overdue_pin_sweep_cost() -> Result<()> {
     let due = Instant::now() + Duration::from_secs(90);
     let mut registry = lock(&s.table)?;
     for n in 0..1023u32 {
-        registry.exchange(&n.to_be_bytes(), 1, false)?;
+        registry.exchange(&n.to_be_bytes(), 1, false, &test_principal(), None)?;
     }
     registry.expire(&vol, due)?;
     assert_eq!(registry.clients.len(), 1024);
@@ -1321,7 +1321,8 @@ fn crowded_export_can_reconnect_without_exceeding_replay_space() -> Result<()> {
     let mut clients = Vec::new();
     let mut links = Bindings::default();
     for owner in 0_u32..1001 {
-        let client = lock(&s.table)?.exchange(&owner.to_be_bytes(), 1, false)?;
+        let client =
+            lock(&s.table)?.exchange(&owner.to_be_bytes(), 1, false, &test_principal(), None)?;
         create_on(&s, &volume, client, 1, 1, 2128, &mut links)?;
         clients.push(client);
     }

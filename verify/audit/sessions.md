@@ -395,7 +395,7 @@ sa_slotid > sa_highestslot. The check is removed; a slot outside the table is
 BADSLOT. Test: `a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation`.
 
 **S-6 (security / tenant isolation). No principal binding for clients and
-sessions.** Rules: §2.4.3 "MUST return NFS4ERR_CLID_INUSE"; §18.35.4 cases 3
+sessions.** *Disposition (isolation lane): EXCHANGE_ID cases 3, 8, 9 and CREATE_SESSION phase 3 are fixed (`principal` kernel, `session/principals.rs`). BIND, SEQUENCE and DESTROY_* binding is open pending decision D2's Linux credential check.* Rules: §2.4.3 "MUST return NFS4ERR_CLID_INUSE"; §18.35.4 cases 3
 and 9 (CLID_INUSE, PERM); §18.36.4 phase 3 (CLID_INUSE). Evidence: no
 credential is stored with a client (session.rs:48-57) and none checked in
 `Registry::exchange`/`create`. Any AUTH_SYS caller with the owner string can

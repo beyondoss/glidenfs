@@ -6,6 +6,7 @@ pub mod admission;
 pub mod callback_security;
 pub mod commit;
 pub mod grace;
+pub mod principal;
 pub mod reply;
 pub mod service;
 pub mod session_replay;

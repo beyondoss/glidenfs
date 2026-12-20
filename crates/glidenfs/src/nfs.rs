@@ -6,6 +6,7 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 pub(crate) use budget::{Budget, error_size};
+use glidenfs_kernels::admission::Principal;
 
 // Keep the lease pinned until the RPC layer has sent the complete reply.
 pub(crate) struct Call<'a> {
@@ -25,7 +26,17 @@ pub(crate) struct Call<'a> {
     pin: Option<crate::session::Pin>,
 }
 impl<'a> Call<'a> {
+    /// A call from the test principal.
+    #[cfg(test)]
     pub(crate) fn new(len: usize, bindings: &'a mut Bindings) -> Self {
+        Self::unauthenticated(len, bindings)
+    }
+    /// The admitted caller, from the GSS context.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    pub(crate) fn admit(&mut self, who: Option<std::sync::Arc<Principal>>) {
+        self.bindings.principal = who;
+    }
+    pub(crate) fn unauthenticated(len: usize, bindings: &'a mut Bindings) -> Self {
         Self {
             len,
             trailer: 0,
@@ -175,8 +186,24 @@ fn first(
             out.0.extend_from_slice(&id);
             out.words(&[granted, 0]);
         }
-        42 => sessions.exchange(x, out, Budget::UNLIMITED)?,
-        43 => sessions.create(x, out, &export.volume, Budget::UNLIMITED, call.bindings)?,
+        42 => sessions.exchange_for(
+            x,
+            out,
+            Budget::UNLIMITED,
+            call.bindings.principal.as_deref().ok_or(Status(10006))?,
+            Some(&export.volume),
+        )?,
+        43 => {
+            let who = call.bindings.principal.clone().ok_or(Status(10006))?;
+            sessions.create_for(
+                x,
+                out,
+                &export.volume,
+                Budget::UNLIMITED,
+                call.bindings,
+                &who,
+            )?
+        }
         44 => sessions.destroy_session(x, None, true, Budget::UNLIMITED, call.bindings)?,
         57 => sessions.destroy_client(x, &export.volume, Budget::UNLIMITED)?,
         _ => return Err(Status(10071)),
@@ -225,10 +252,24 @@ fn execute(
             18 => files.open(x, out, budget),
             40 => session.backchannel_ctl(x, budget, &export.sessions),
             41 => Err(Status(10081)),
-            42 => export.sessions.exchange(x, out, budget),
-            43 => export
-                .sessions
-                .create(x, out, &export.volume, budget, bindings),
+            42 => bindings
+                .principal
+                .clone()
+                .ok_or(Status(10006))
+                .and_then(|who| {
+                    export
+                        .sessions
+                        .exchange_for(x, out, budget, &who, Some(&export.volume))
+                }),
+            43 => bindings
+                .principal
+                .clone()
+                .ok_or(Status(10006))
+                .and_then(|who| {
+                    export
+                        .sessions
+                        .create_for(x, out, &export.volume, budget, bindings, &who)
+                }),
             44 => {
                 export
                     .sessions

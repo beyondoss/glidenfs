@@ -5,7 +5,7 @@ pub(crate) use admission::PreAuthSlot;
 pub(crate) mod control;
 mod revocation;
 use crate::{rpc, session::Sessions};
-use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, admit};
+use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, Principal, admit};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -82,27 +82,62 @@ enum Access {
     Fixture(Peers),
 }
 
+/// The outcome of admission at accept.
+enum Admitted {
+    /// No reply bytes, connection closed.
+    Refused,
+    /// RPCSEC_GSS: the principal arrives with the first signed RPC.
+    Pending,
+    /// The transport peer, attested by the grant.
+    As(Arc<Principal>),
+}
+
 impl Access {
     /// Admission before any byte is read. A refused peer gets no reply.
-    fn admits(&self, stream: &TcpStream, peer: SocketAddr) -> bool {
-        match self {
-            Self::Principals => true,
-            Self::Attested(grant) => {
-                let (Ok(local), IpAddr::V4(peer)) = (stream.local_addr(), peer.ip()) else {
-                    return false;
-                };
-                let IpAddr::V4(local) = local.ip() else {
-                    return false;
-                };
-                let evidence = Evidence::Path {
-                    local: local.into(),
-                    peer: peer.into(),
-                };
-                matches!(admit(grant, evidence, Flavor::Sys), Decision::Admit(_))
-            }
+    fn admit(&self, stream: &TcpStream, peer: SocketAddr) -> Admitted {
+        let grant = match self {
+            Self::Principals => return Admitted::Pending,
+            Self::Attested(grant) => grant,
             #[cfg(feature = "fixture")]
-            Self::Fixture(peers) => matches!(peer.ip(), IpAddr::V4(a) if peers.contains(a)),
+            Self::Fixture(peers) => {
+                return match peer.ip() {
+                    IpAddr::V4(a) if peers.contains(a) => fixture_principal(a),
+                    _ => Admitted::Refused,
+                };
+            }
+        };
+        let (Ok(local), IpAddr::V4(peer)) = (stream.local_addr(), peer.ip()) else {
+            return Admitted::Refused;
+        };
+        let IpAddr::V4(local) = local.ip() else {
+            return Admitted::Refused;
+        };
+        let evidence = Evidence::Path {
+            local: local.into(),
+            peer: peer.into(),
+        };
+        match admit(grant, evidence, Flavor::Sys) {
+            Decision::Admit(who) => Admitted::As(Arc::new(who)),
+            Decision::Deny => Admitted::Refused,
         }
+    }
+}
+
+/// The fixture's addresses were checked by [`Peers`]. The kernel still
+/// issues its principal, from a one-peer grant on a path of its own.
+#[cfg(feature = "fixture")]
+fn fixture_principal(peer: Ipv4Addr) -> Admitted {
+    let grant = Grant::Attested {
+        path: 0,
+        peers: vec![peer.into()],
+    };
+    let evidence = Evidence::Path {
+        local: 0,
+        peer: peer.into(),
+    };
+    match admit(&grant, evidence, Flavor::Sys) {
+        Decision::Admit(who) => Admitted::As(Arc::new(who)),
+        Decision::Deny => Admitted::Refused,
     }
 }
 
@@ -438,9 +473,11 @@ fn accept(
             let Some(export) = export else {
                 continue;
             };
-            if !access.admits(&stream, peer) {
-                continue;
-            }
+            let principal = match access.admit(&stream, peer) {
+                Admitted::Refused => continue,
+                Admitted::Pending => None,
+                Admitted::As(who) => Some(who),
+            };
             if readers.sockets.len() == admission::PER_EXPORT {
                 readers.sockets.retain(|s| s.strong_count() != 0);
                 if readers.sockets.len() == admission::PER_EXPORT {
@@ -465,7 +502,7 @@ fn accept(
             let result = thread::Builder::new().spawn_scoped(scope, move || {
                 let _permit = permit;
                 let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&stream, export, stop, preauth)
+                if let Err(e) = handle(&stream, export, stop, preauth, principal)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     report(format_args!("connection: {e}"));
@@ -498,12 +535,13 @@ fn handle(
     export: &Export,
     stop: &AtomicBool,
     preauth: Option<PreAuthSlot<'_>>,
+    principal: Option<Arc<Principal>>,
 ) -> io::Result<()> {
     let timeout = Some(rpc::IDLE);
     stream.set_nodelay(true)?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    rpc::tcp_connection(stream, export, stop, preauth)
+    rpc::tcp_connection(stream, export, stop, preauth, principal)
 }
 
 #[cfg(feature = "fixture")]

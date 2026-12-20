@@ -29,6 +29,21 @@ bound) turns evidence into a principal. Default deny.
 
 The old fixed-peer form is the fixture build's trusted loopback fixture.
 
+A client record remembers the principal that established it (the context's
+principal on a `--krb5i` listener, the attested peer address otherwise). The
+[`principal`](crates/kernels/src/principal.rs) kernel (Verus) decides
+EXCHANGE_ID by RFC 8881 section 18.35.4 cases 1 to 9: another principal gets
+CLID_INUSE while the record has live state (a session, an open or lock, an
+in-flight call, an unexpired lease), replaces it at once when it has none,
+and gets PERM for an update and NOT_SAME for a wrong verifier. CREATE_SESSION
+by another principal is CLID_INUSE before the sequence slot is read, so a
+client id disclosed in LOCK4denied neither confirms a record nor replays a
+cached reply that names a session. A foreign principal can still replace an
+unconfirmed record (case 4 names no principal). BIND_CONN_TO_SESSION,
+SEQUENCE and DESTROY_* are not yet bound to the creating principal: a session
+id is still a bearer secret there (strict binding waits for the Linux
+credential check, decision D2).
+
 Before a peer is authenticated it can hold only bounded resources. A
 `--krb5i` connection with no authenticated RPC yet takes a slot from a pool of
 16 per listener, separate from the 256-connection ceiling, and has 5 seconds in

@@ -173,6 +173,26 @@ fn copy(a: &[u8]) -> (v: Vec<u8>)
     v
 }
 
+/// Whether two principals are the same caller.
+pub open spec fn same_spec(a: Principal, b: Principal) -> bool {
+    match (a, b) {
+        (Principal::Gss(x), Principal::Gss(y)) => x@ == y@,
+        (Principal::Peer(x), Principal::Peer(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Byte-comparable principal equality. A GSS name never equals a peer.
+pub fn same_principal(a: &Principal, b: &Principal) -> (r: bool)
+    ensures r == same_spec(*a, *b),
+{
+    match (a, b) {
+        (Principal::Gss(x), Principal::Gss(y)) => same(x.as_slice(), y.as_slice()),
+        (Principal::Peer(x), Principal::Peer(y)) => *x == *y,
+        _ => false,
+    }
+}
+
 /// Whether `name` is one of `names`.
 fn member(names: &[Vec<u8>], name: &[u8]) -> (r: bool)
     ensures r == has_name(names@, name@),
