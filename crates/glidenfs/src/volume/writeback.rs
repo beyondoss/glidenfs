@@ -359,11 +359,12 @@ impl Files<'_> {
                 return Ok(0);
             }
             let mut generation = lock(&node.generation)?;
+            let next = next_change(*generation)?;
             let n = fd.write_at(bytes, offset)?;
             if n == 0 {
                 return Err(IO);
             }
-            *generation = generation.wrapping_add(1);
+            *generation = next;
             u32::try_from(n).map_err(|_| BAD_XDR)
         };
         let unstable = if requested == 0 {

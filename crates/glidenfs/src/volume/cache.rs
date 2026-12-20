@@ -303,7 +303,7 @@ impl Volume {
     // generation with the old size. No I/O while holding the table lock.
     pub(super) fn entry_snapshot(&self, file: &File, change: bool) -> Result<(Metadata, u64)> {
         let metadata = Self::metadata(file)?;
-        let seed = seed_change(&metadata);
+        let seed = self.change_seed;
         if !change {
             return Ok((metadata, seed));
         }
@@ -330,7 +330,7 @@ impl Volume {
             let fresh = Self::metadata(file)?;
             let handles = lock(&self.handles)?;
             if !handles.objects.contains_key(&key) && handles.catalog.change(&id) == before {
-                let change = before.unwrap_or_else(|| seed_change(&fresh));
+                let change = before.unwrap_or(self.change_seed);
                 return Ok((fresh, change));
             }
         }

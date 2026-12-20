@@ -151,5 +151,67 @@ fn the_change_attribute_never_repeats_across_a_restart() -> Result<()> {
     unique.sort_unstable();
     unique.dedup();
     assert_eq!(unique.len(), states.len(), "{states:?}");
+    drop(ops);
+    drop(volume);
+    the_change_attribute_never_repeats_across_an_eviction(&ext4)
+}
+
+/// The change attribute of the child directory `d` of the root, read through
+/// a compound of its own so that no handle of `d` outlives the call.
+fn change_of_d(volume: &Volume) -> Result<u64> {
+    let mut ops = volume.compound(ClientId(1));
+    at(volume, &mut ops, &[b"d"])?;
+    Input(&getattr_one(&mut ops, ATTR_CHANGE)?.1).quad()
+}
+
+/// Make one entry in `d`, a new state of `d`.
+fn mutate_d(volume: &Volume) -> Result<()> {
+    let mut ops = volume.compound(ClientId(1));
+    at(volume, &mut ops, &[b"d"])?;
+    let entry = format!("e{}", random::<4>()?.map(|b| format!("{b:02x}")).concat());
+    create_dir(&mut ops, entry.as_bytes(), &[], &[])?;
+    Ok(())
+}
+
+// NA-14b, eviction half. RFC 8881 §5.8.1.4 and §10.2 as above: two different
+// states of one directory must never report the same change value, whether or
+// not the server dropped its handle for the directory in between. Mutate `d`,
+// push it out of the handle table, mutate it again within the same ext4
+// timestamp tick, and compare every state's value. Run from the restart test
+// (one test, both halves, NA-14b). This half passed before the epoch scheme:
+// it fails if an evicted object reseeds instead of resuming.
+fn the_change_attribute_never_repeats_across_an_eviction(ext4: &Ext4) -> Result<()> {
+    let export = ext4.export();
+    for other in ["x1", "x2", "x3", "x4"] {
+        std::fs::create_dir(export.join(other))?;
+    }
+    let volume = ext4.attach()?;
+    // Room for two idle handles, so each LOOKUP below evicts the oldest.
+    lock(&volume.handles)?.limit = 2;
+    let mut ops = volume.compound(ClientId(1));
+    mkdir(&volume, &mut ops, "d")?;
+    drop(ops);
+    let id = volume.open_child(&volume.root, b"d")?.id.clone();
+    let mut states = vec![change_of_d(&volume)?];
+    for _ in 0..MUTATIONS {
+        mutate_d(&volume)?;
+        states.push(change_of_d(&volume)?);
+    }
+    for other in ["x1", "x2", "x3", "x4"] {
+        volume.open_child(&volume.root, other.as_bytes())?;
+    }
+    assert!(volume.pinned(&id)?.is_none(), "d was not evicted");
+    // `d` did not change while it was evicted.
+    assert_eq!(Some(change_of_d(&volume)?), states.last().copied());
+    for _ in 0..MUTATIONS {
+        mutate_d(&volume)?;
+        states.push(change_of_d(&volume)?);
+    }
+    let mut unique = states.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    // One value per distinct state: initial, then each mutation, with the
+    // eviction in the middle of them.
+    assert_eq!(unique.len(), states.len(), "{states:?}");
     Ok(())
 }

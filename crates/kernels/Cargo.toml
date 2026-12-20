@@ -52,6 +52,10 @@ mut_courtesy_newest = []
 # Negative control: a full table sheds the principal holding the fewest records, so a flood evicts others.
 mut_pending_smallest = []
 
+# Negative controls: every epoch seeds the same value; a mutation can step into the next epoch's values.
+mut_change_seed_ignores_epoch = []
+mut_change_advance_leaks_epoch = []
+
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"
 

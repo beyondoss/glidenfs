@@ -2,7 +2,7 @@
 //! paths, process working-directory changes or path concatenation during lookup.
 use crate::status::{
     ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, ISDIR, NAMETOOLONG, NO_FH, NOENT, NOTDIR,
-    NOTSUPP, ROFS, STALE, SYMLINK, WRONG_TYPE, XDEV,
+    NOTSUPP, ROFS, SERVERFAULT, STALE, SYMLINK, WRONG_TYPE, XDEV,
 };
 use crate::{
     nfs::{Budget, Op},
@@ -177,8 +177,9 @@ impl Node {
 
     fn modify(&self, op: impl FnOnce() -> io::Result<()>) -> Result<()> {
         let mut generation = lock(&self.generation)?;
+        let next = next_change(*generation)?;
         op()?;
-        *generation = generation.wrapping_add(1);
+        *generation = next;
         Ok(())
     }
 }
@@ -198,9 +199,13 @@ fn mutate_namespace<const N: usize>(
             previous = Some(&node.id);
         }
     }
+    let next = guards
+        .iter()
+        .map(|guard| next_change(**guard))
+        .collect::<Result<Vec<_>>>()?;
     op()?;
-    for mut guard in guards {
-        *guard = guard.wrapping_add(1);
+    for (guard, next) in guards.iter_mut().zip(next) {
+        **guard = next;
     }
     Ok(())
 }
@@ -239,14 +244,15 @@ impl Volume {
     }
 }
 
-// Unpinned READDIR entries and newly pinned handles start with the same
-// seed. Once pinned, mutations advance the generation even within one tick.
-fn seed_change(m: &Metadata) -> u64 {
-    u64::try_from(m.ctime())
-        .unwrap_or_default()
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(u64::try_from(m.ctime_nsec()).unwrap_or_default())
+// The value after one more mutation. An exhausted sequence fails the
+// operation before it takes effect (kernels::change::advance).
+fn next_change(current: u64) -> Result<u64> {
+    glidenfs_kernels::change::advance(current).ok_or_else(|| {
+        crate::server::report(format_args!("change attribute sequence exhausted"));
+        SERVERFAULT
+    })
 }
+
 struct Handles {
     catalog: cache::Catalog,
     limit: usize,
@@ -326,6 +332,8 @@ pub(crate) struct Volume {
     locks: Mutex<Vec<locks::Owner>>,
     opens: Mutex<HashMap<Other, Open>>,
     verifier: [u8; 8],
+    // First change value of every object in this instance (kernels::change).
+    change_seed: u64,
     // Source of unique stateid "other" values (see StateId::new).
     boot: [u8; 4],
     stateids: std::sync::atomic::AtomicU64,
@@ -458,6 +466,22 @@ impl Volume {
         if !persistent {
             recovery::object_id(&identity_key, &file, &metadata)?;
         }
+        // The epoch is durable before this export serves (epoch::reserve), so
+        // every change value of this instance lies above every earlier one's.
+        // An export without recovery state has no earlier instance to repeat.
+        let (verifier, epoch) = match &recovery {
+            Some(index) => {
+                let verifier = epoch::reserve(
+                    path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+                    &index.key,
+                    &index.root,
+                )?;
+                (verifier, epoch::counter(verifier, &index.key))
+            }
+            None => (random()?, 1),
+        };
+        let change_seed = glidenfs_kernels::change::seed(epoch)
+            .ok_or_else(|| io::Error::other("change attribute epochs exhausted"))?;
         let root = Arc::new(Node {
             key,
             kind: fs::FileType::Directory,
@@ -468,7 +492,7 @@ impl Volume {
             id: root_id,
             file,
             namespace: Mutex::new(None),
-            generation: Mutex::new(seed_change(&metadata)),
+            generation: Mutex::new(change_seed),
         });
         let mut handles = Handles::new(exports, catalog);
         handles.by_id.insert(root.id.clone(), root.clone());
@@ -492,14 +516,8 @@ impl Volume {
             //# This cookie MUST be unchanged during a single
             //# instance of the NFSv4.1 server and MUST be unique between instances
             //# of the NFSv4.1 server.
-            verifier: match &recovery {
-                Some(index) => epoch::reserve(
-                    path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-                    &index.key,
-                    &index.root,
-                )?,
-                None => random()?,
-            },
+            verifier,
+            change_seed,
             recovery,
             writeback: writeback::Writeback::new(shares.writeback),
             lock_share: shares.locks,
@@ -548,12 +566,7 @@ impl Volume {
             id: id.clone(),
             file,
             namespace: Mutex::new(None),
-            generation: Mutex::new(
-                handles
-                    .catalog
-                    .change(&id)
-                    .unwrap_or_else(|| seed_change(&metadata)),
-            ),
+            generation: Mutex::new(handles.catalog.change(&id).unwrap_or(self.change_seed)),
         });
         let retired = handles.admit(&node, &source)?;
         drop(handles);

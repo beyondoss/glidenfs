@@ -155,12 +155,23 @@ pub(super) fn reserve(root: &Path, key: &[u8; 32], handle: &[u8]) -> io::Result<
     //# the data and metadata at a level less than that requested by the
     //# client.
     dir.replace(FILE, TEMP, &record(next, floor, binding.as_bytes()))?;
+    Ok(encode_epoch(next, mask(key)).to_be_bytes())
+}
+
+fn mask(key: &[u8; 32]) -> u64 {
     let mut mask = [0; 8];
     blake3::Hasher::new_keyed(key)
         .update(b"glidenfs/write-mask/v1")
         .finalize_xof()
         .fill(&mut mask);
-    Ok(encode_epoch(next, u64::from_be_bytes(mask)).to_be_bytes())
+    u64::from_be_bytes(mask)
+}
+
+/// The counter a verifier from `reserve` carries. The change attribute folds
+/// it into every value (`glidenfs_kernels::change`), so a later instance never
+/// repeats an earlier one's value.
+pub(super) fn counter(verifier: [u8; 8], key: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(verifier) ^ mask(key)
 }
 
 #[cfg(test)]

@@ -531,7 +531,8 @@ opens and locks without querying storage again. A failed cleanup lock
 acquisition during replacement leaves the incumbent state intact.
 
 Under the exclusive-writer assumption, each pinned inode has a generation
-seeded from its initial ctime. Successful mutations advance it before sync.
+(the `change` attribute) seeded from the instance's change seed, `epoch << 40`.
+Successful mutations advance it by one before sync.
 An error during a potentially partial write conservatively invalidates
 the previous value. Metadata and generation are sampled together. Multi-inode
 changes lock generations in handle order after namespace and state locks.
@@ -539,8 +540,25 @@ The same object appears at most once in that lock set. READDIR uses this
 generation for known children even when filehandles were not requested.
 The [handle cache](crates/glidenfs/src/volume/cache.rs) saves the
 generation before evicting an idle object. A cold READDIR rechecks the
-generation across stat. Entries never issued use the initial ctime
-seed. Counters remain volatile across restarts.
+generation across stat. Entries never issued use the instance seed.
+
+The change attribute never repeats for different contents of an object, across
+a restart, a crash or an eviction (RFC 8881 §5.8.1.4, §10.2). A value is
+`epoch << 40 | sequence` ([kernel](crates/kernels/src/change.rs), proved in
+Verus). The epoch is the write-verifier counter of the export, which
+[`epoch::reserve`](crates/glidenfs/src/volume/epoch.rs) increments and fsyncs
+before the export serves, so it is larger than every earlier instance's, even
+one that died mid-write. Within an instance an object starts at sequence 0 and
+gains one per mutation, so its values strictly increase and stay inside the
+instance's epoch. Two values of different epochs differ, and two of one epoch
+differ by sequence, so no value of any earlier instance is issued again.
+Eviction keeps the generation in the catalog, and a cold object resumes from it
+(same epoch, no repeat). The cost is one fsync per start, none per write. After
+a restart an unchanged object reports a new value, one cache revalidation.
+Nothing reads a clock, so a clock stepping back cannot repeat a value. Limits:
+2^24 - 1 starts per export (startup refuses beyond) and 2^40 - 1 mutations of
+one object per instance (the 2^40th fails with SERVERFAULT before it takes
+effect). `change_attr_type` is not advertised, so no ordering is promised.
 
 ### Exclusive creation
 
