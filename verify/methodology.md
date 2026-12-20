@@ -136,6 +136,37 @@ on the wire. This decision covers successful encoding only.
 The requirements on verifier lifetime at 1124102 and flushing at
 1126457 remain separate even though both repeat the success rule.
 
+### COMMIT completion inside COMPOUND
+
+The three sentences at corrected RFC 8881 §16.2.3 offsets 1080503,
+1080660 and 1082079 begin or end mid-line. Extract the exact spans
+as AUTO. Check the [execution loop](../crates/glidenfs/src/nfs.rs)
+and [wire assertions](../crates/verify/src/wire/conformance/commit.rs)
+independently. Their application here is scoped to COMMIT.
+
+[finish_operation](../crates/kernels/src/reply.rs) receives the patched
+reply, the payload start just after status, an opcode, a zero-based
+index below u32::MAX and the operation error, if any. Verus proves
+that success preserves the reply and allows continuation. Failure
+returns the error and completed count. COMMIT failure preserves exactly
+the prefix through status. SETATTR and denied lock replies have their
+own body rules. This assumes the standard Vec truncation contract.
+The surrounding Rust code writes the header and acts on the decision.
+
+Test all 19 error discriminants at that boundary with a suffix present.
+Keep error production and placement as separate obligations. In isolated
+copies, keep the suffix, return the zero-based index or return no stop
+decision on failure. Each must fail the corresponding Verus contract.
+
+Require the [dispatcher](../crates/glidenfs/src/nfs/tests.rs) to suppress
+REMOVE on error and on cached replay. A new serial must remove the file,
+then replay must leave a replacement untouched. Compare the entire reply
+and file contents. Separately check first-position rejection, a later
+LOOKUP failure after COMMIT and GETFH, and the uncached retry.
+The independent wire reader also requires the failed directory COMMIT
+to suppress CREATE. An observer and the backing store check the absence
+of that child. The identical CREATE tail without COMMIT must succeed.
+
 ### COMMIT verifier scope
 
 Bind each COMMIT session to its CREATE_SESSION grant, then match the

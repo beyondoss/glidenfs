@@ -79,6 +79,11 @@ pub(crate) fn compound(
             "first={op} completed={done}/{count} status={status}"
         ));
     }
+    //= rfc8881.txt#section-16.2.3
+    //# If the
+    //# results array length is non-zero, this status must be equivalent to
+    //# the status of the last operation that was executed within the
+    //# COMPOUND procedure.
     out.patch(status_pos, status)?;
     out.patch(count_pos, done)
 }
@@ -162,6 +167,10 @@ fn execute(
     let limit = reservation.limit;
     let mut files = export.volume.compound(session.client);
     files.integrity = export.sessions.protected();
+    //= rfc8881.txt#section-16.2.3
+    //# If an operation is executed by the server
+    //# and the status of that operation is NFS4_OK, then the next operation
+    //# in the COMPOUND procedure is executed.
     for index in 1..count {
         let (op, valid) = opcode(x);
         let offset = out.0.len();
@@ -238,18 +247,26 @@ fn execute(
         //# default:
         //#     void;
         //# };
-        if let Err(e) = result {
+        let error = if let Err(e) = result {
             #[cfg(debug_assertions)]
             crate::server::report(format_args!("operation={op} status={}", e.0));
-            if op == 34 {
-                if out.0.len() == offset + 8 {
-                    out.word(0);
-                }
-            } else if e.0 != 10010 {
-                out.0.truncate(offset + 8);
+            if op == 34 && out.0.len() == offset + 8 {
+                out.word(0);
             }
             out.patch(offset + 4, e.0)?;
-            return Ok((e.0, index + 1));
+            Some(e.0)
+        } else {
+            None
+        };
+        // The header is already present, and index < count <= u32::MAX.
+        if let Some(stop) =
+            glidenfs_kernels::reply::finish_operation(&mut out.0, offset + 8, op, index, error)
+        {
+            //= rfc8881.txt#section-16.2.3
+            //# The server continues this
+            //# process until there are no more operations to be executed or until
+            //# one of the operations has a status value other than NFS4_OK.
+            return Ok(stop);
         }
     }
     Ok((0, count))

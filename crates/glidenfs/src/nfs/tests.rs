@@ -107,7 +107,7 @@ impl Fixture {
         Ok(x)
     }
 
-    fn run(&self, request: &Output, status: u32, count: u32) -> Result<Vec<u8>> {
+    fn dispatch(&self, request: &Output) -> Result<Output> {
         let mut out = Output::default();
         // TCP marker and AUTH_NONE-verifier RPC accepted header.
         out.words(&[0, 1, 1, 0, 0, 0, 0]);
@@ -117,6 +117,11 @@ impl Fixture {
             &self.export,
             &mut Call::new(request.0.len() + 64, &mut Bindings::default()),
         )?;
+        Ok(out)
+    }
+
+    fn run(&self, request: &Output, status: u32, count: u32) -> Result<Vec<u8>> {
+        let out = self.dispatch(request)?;
         let mut x = Input(&out.0);
         x.take(28)?;
         assert_eq!(x.word()?, status);
@@ -324,6 +329,74 @@ fn commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write() -> R
         assert!(!volume.pending_for_test(b"file")?);
         assert_eq!(fs::read(f.root.join("file"))?, b"written!");
     }
+    Ok(())
+}
+
+#[test]
+fn commit_error_stops_before_remove_and_success_removes_only_once() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut file = dirty_file(&f)?;
+    let path = f.root.join("victim");
+    fs::write(&path, b"original")?;
+    // Extend both COMMIT GETFH requests with PUTROOTFH, LOOKUP and REMOVE.
+    for request in [&mut file.first, &mut file.next] {
+        request.patch(8, 7)?;
+        request.words(&[24, 15]);
+        request.opaque(b"v000")?;
+        request.word(28);
+        request.opaque(b"victim")?;
+    }
+
+    // Read the directory change attribute before either attempt so the
+    // expected REMOVE result does not depend on the reply under test.
+    let mut probe = f.request(256, 1)?;
+    probe.words(&[9, 1, 8]);
+    let attrs = f.run(&probe, 0, 4)?;
+    let mut attrs = Input(&attrs);
+    for word in [24, 0, 15, 0, 9, 0, 1, 8, 8] {
+        assert_eq!(attrs.word()?, word);
+    }
+    let before = attrs.quad()?;
+    attrs.end()?;
+
+    // Compare the entire COMPOUND, including SEQUENCE on this single
+    // slot session without a backchannel. Skip only the dummy RPC header.
+    let session = file.first.0.get(16..32).ok_or(BAD_XDR)?;
+    let check = |request: &Output, serial, status, count, tail: &[u8]| -> Result<()> {
+        let mut expected = Output::default();
+        expected.words(&[status, 0, count, 53, 0]);
+        expected.0.extend_from_slice(session);
+        expected.words(&[serial, 0, 0, 0, 1]);
+        expected.0.extend_from_slice(tail);
+        assert_eq!(
+            f.dispatch(request)?.0.get(28..),
+            Some(expected.0.as_slice())
+        );
+        Ok(())
+    };
+
+    // A one-shot error leaves REMOVE executable. The replay must still
+    // stop at COMMIT even though the next reopen would now succeed.
+    let volume = &f.export.volume;
+    volume.fail_next_commit_reopen(rustix::io::Errno::MFILE)?;
+    let mut failure = Output::default();
+    failure.words(&[22, 0, 5, 10008]);
+    for _ in 0..2 {
+        check(&file.first, 1, 10008, 3, &failure.0)?;
+        assert_eq!(fs::read(&path)?, b"original");
+        assert!(volume.pending_for_test(b"file")?);
+    }
+
+    let mut success = Output(file.success);
+    success.words(&[24, 0, 15, 0, 28, 0, 1]);
+    success.quad(before);
+    success.quad(before.wrapping_add(1));
+    check(&file.next, 2, 0, 7, &success.0)?;
+    assert!(!volume.pending_for_test(b"file")?);
+    assert!(!path.try_exists()?);
+    fs::write(&path, b"replacement")?;
+    check(&file.next, 2, 0, 7, &success.0)?;
+    assert_eq!(fs::read(path)?, b"replacement");
     Ok(())
 }
 
@@ -659,4 +732,37 @@ fn request_limits_are_inclusive_before_slot_selection() {
             assert_eq!(admit_request(extra, usize::MAX, 0, ops, bytes), Err(10070));
         }
     }
+}
+
+#[test]
+fn commit_compound_status_follows_the_last_executed_operation() -> Result<()> {
+    let f = Fixture::new()?;
+    // COMMIT outside a session stops immediately, even with a trailing GETFH.
+    let mut expected = Output::default();
+    expected.words(&[10071, 0, 1, 5, 10071]);
+    for count in [1, 2] {
+        let mut request = Output::default();
+        request.words(&[0, 1, count, 5, 0, 37, 601]);
+        if count == 2 {
+            request.word(10);
+        }
+        assert_eq!(
+            f.dispatch(&request)?.0.get(28..),
+            Some(expected.0.as_slice())
+        );
+    }
+
+    // After a successful COMMIT and GETFH, LOOKUP on this regular file
+    // fails with NOTDIR. The final GETFH must have no result.
+    let mut file = dirty_file(&f)?;
+    file.first.patch(8, 6)?;
+    file.first.word(15);
+    file.first.opaque(b"child")?;
+    file.first.word(10);
+    let mut result = Output(file.success);
+    result.words(&[15, 20]);
+    for _ in 0..2 {
+        assert_eq!(f.run(&file.first, 20, 5)?, result.0);
+    }
+    Ok(())
 }

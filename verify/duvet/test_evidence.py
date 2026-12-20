@@ -189,7 +189,7 @@ class Evidence(unittest.TestCase):
     def test_commit_requires_both_profiles_and_builds(self):
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
-            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1123092, 1123244, 1123314, 1124770)))
+            f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in (1080503, 1080660, 1082079, 1123092, 1123244, 1123314, 1124770)))
         data = {"profiles": {"conformance": "passed"}, "tests": {ev.LIVE + "operations": "PASS"}}
         budget = "glidenfs::properties commit::reply_budget"
         pending = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
@@ -277,7 +277,7 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "COMMIT handle witnesses"):
             ev.commit_links(report, data, files)
         result["handles"] = witnesses()
-        self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
+        self.assertEqual(ev.commit_links(report, data, files), [1080503, 1080660, 1082079, 1123092, 1123244, 1123314, 1124770])
         for kind, changes in (("stateids", [dict(close="unknown"), dict(retired=[0] * 4)]),
                               ("stopped", [dict(parent=18), dict(child=19), dict(after=5),
                                            dict(before=[]), dict(backing="missing")])):

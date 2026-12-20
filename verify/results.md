@@ -6,6 +6,21 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMPOUND dispatch controls
+
+[COMMIT completion](methodology.md#commit-completion-inside-compound)
+adds three unkeyed AUTO rows and six locations to Duvet. The previous
+fingerprints match after excluding exactly these rows and reverting
+the adjacent error-arm line. The 1,201 unpaired rows are unchanged.
+
+Standalone Verus verified four functions in reply.rs with zero errors.
+Preserving the suffix on failure, returning the wrong count and allowing
+continuation after failure each failed a postcondition. Six COMMIT
+kernel tests, 168 server library tests, 98 verifier tests and 142
+Python checks passed. Five server and 32 verifier tests were ignored
+in this focused run. Formatting and workspace Clippy passed.
+No wire verdict follows from those checks.
+
 ## Partial recording at 983dfe1
 
 **Failed before attachment.** Private run `evidence-b2dgsqhp` recorded

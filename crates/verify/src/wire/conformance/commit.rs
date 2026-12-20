@@ -128,6 +128,11 @@ impl Trace<'_> {
         //# };
         result.expect("COMMIT", 5)?;
         result.expect("COMMIT status", status)?;
+        //= rfc8881.txt#section-16.2.3
+        //= type=test
+        //# The server continues this
+        //# process until there are no more operations to be executed or until
+        //# one of the operations has a status value other than NFS4_OK.
         result.end()?;
         let retry = self.exchange(&mut req, true)?;
         ensure(
@@ -384,6 +389,12 @@ impl Trace<'_> {
         req.args.words(&[10]);
 
         let reply = self.exchange(&mut req, false)?;
+        //= rfc8881.txt#section-16.2.3
+        //= type=test
+        //# If the
+        //# results array length is non-zero, this status must be equivalent to
+        //# the status of the last operation that was executed within the
+        //# COMPOUND procedure.
         let body = self.response(&reply, &req, 20, 5)?;
         let mut res = Xdr(body);
         res.op(22)?;
@@ -392,6 +403,11 @@ impl Trace<'_> {
             Some(res.quad()?) == self.verifier,
             "COMMIT verifier changed",
         )?;
+        //= rfc8881.txt#section-16.2.3
+        //= type=test
+        //# If an operation is executed by the server
+        //# and the status of that operation is NFS4_OK, then the next operation
+        //# in the COMPOUND procedure is executed.
         res.op(10)?;
         ensure(res.opaque(128)? == data, "COMMIT changed current handle")?;
         res.expect("LOOKUP", 15)?;

@@ -107,9 +107,18 @@ REPLAY_CASES = (
     "glidenfs session::tests::check_slot_phase_matches_kernel",
     "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error",
 )
+COMPOUND_PROOF = "reply::finish_operation"
+COMPOUND_TESTS = (
+    "glidenfs-kernels::commit commit_finishes_on_each_error_without_an_error_payload",
+    "glidenfs-kernels::commit result_cleanup_preserves_setattr_and_denied_lock_payloads",
+    "glidenfs nfs::tests::commit_compound_status_follows_the_last_executed_operation",
+    "glidenfs nfs::tests::commit_error_stops_before_remove_and_success_removes_only_once",
+    REOPEN,
+    TAGGED_SEQUENCE,
+)
 REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
-                  *STORAGE_TESTS, *INPUT_TESTS}
+                  *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, HANDLE_TEST, *COMPOUND_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
 VERUS = "0.2026.11.02.8bf68ee"
 
@@ -201,7 +210,7 @@ def proofs(raw):
     required = {"commit::observe", "commit::select", "commit::storage_error",
                 "shares::Scan::new", "shares::Scan::add", "shares::Scan::granted",
                 "shares::distribute", "shares::associate", "grace::admit", "grace::completion"}
-    required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF))
+    required.update((ARGUMENT_PROOF, SUCCESS_PROOF, INPUT_PROOF, COMPOUND_PROOF))
     required.update(REPLAY_PROOFS)
     required.update(BUDGET_PROOFS)
     require(required <= set(functions) and doc["verification-results"]["verified"] >= len(required),
@@ -670,7 +679,7 @@ def handle_witnesses(roster):
 def commit_links(report, data, files):
     # Wire observations only. The paragraph about verifier turnover and
     # the entire storage contract require independent evidence.
-    offsets = [1123092, 1123244, 1123314, 1124770]
+    offsets = [*commit_pilot.COMPOUND, 1123092, 1123244, 1123314, 1124770]
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
@@ -1095,12 +1104,38 @@ def mount_observation(directory, files, kernel):
 def commit_pair(report, data, offset):
     """Check the exact pair after audit has validated the full quotation and range."""
     links = (report.parent / "links.tsv").read_text().splitlines()
-    source = "nfs" if offset == 1123314 else "volume/writeback"
+    source = "nfs" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback"
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
     return (offset in data["commit_offsets"] and len(rows) == 1 and re.fullmatch(
         rf"AUTO\tCITATION crates/glidenfs/src/{source}\.rs:[1-9]\d*, "
         r"TEST crates/verify/src/wire/conformance/commit\.rs:[1-9]\d*", rows[0]) is not None)
+
+
+def compound_decisions(report, run, data, passed):
+    """After fresh checks of the wire roster, effects, error bodies and boundary profiles."""
+    require(all(commit_pair(report, data, n) for n in (*commit_pilot.COMPOUND, 1123314))
+            and COMPOUND_PROOF in data["verus"]["functions"]
+            and all(passed.get(test) == "PASS" for test in COMPOUND_TESTS)
+            and all(data["tests"].get(LIVE + name) == "PASS" for name in
+                    ("operations", "commit_access", "commit_args", "commit_budget", "commit_uncached")),
+            "incomplete COMMIT compound evidence")
+    references = (f" [Decision]({run}/proof.json) · [dispatcher](../../crates/glidenfs/src/nfs.rs) · "
+                  f"[tests]({run}/tests.xml) · [wire]({run}/commit.json)")
+    return {
+        "error": "The executed error retains only the prefix through the COMMIT status. "
+                 "All 19 error discriminants were supplied to the encoder decision. "
+                 f"Standalone and [uncached]({run}/uncached.json) replies end at status. "
+                 "This verifies encoding only. Error reachability is tracked separately." + references,
+        "stop": "The first failed operation ends execution with its own result. "
+                "A second client checked suppressed CREATE. The dispatcher checked suppressed REMOVE, "
+                "replay and a successful control." + references,
+        "continue": "Success leaves the result intact and permits the next operation. "
+                    "GETFH and CLOSE ran on the wire. The dispatcher executed a later REMOVE once." + references,
+        "status": "Error returns its status and one-based result count. The tests checked COMMIT first, "
+                  "successful completion, failure at COMMIT and a later NOTDIR after GETFH, "
+                  "including cached replies." + references,
+    }
 
 
 def success_decision(report, run, data, passed):
@@ -1198,6 +1233,11 @@ def commit_decisions(run, functions, passed):
              (SUCCESS_PROOF,), SUCCESS_TESTS,
              "The contract starts with the supplied verifier and covers only the success payload. "
              "It relies on the standard vector extension contract.")
+    decision("COMMIT in COMPOUND · §§16.2.3 and 18.3.2", "reply", "nfs",
+             (COMPOUND_PROOF,), COMPOUND_TESTS,
+             "Given a patched result header, payload boundary and zero-based index below u32::MAX, "
+             "the proof covers payload cleanup, continuation and the error status and count. "
+             "The dispatcher loop, header patching and replay paths are tested separately.")
     decision("Request boundaries · §§2.10.6.4 and 18.36.3",
              "session_replay", "session", (INPUT_PROOF,), (INPUT_TESTS[0],),
              "The proof covers the supplied lengths and operation count, including exact fits. "
@@ -1255,6 +1295,7 @@ def build_summary(root, out, report):
     verified = {"args": argument_decision(report, run, data, passed),
                 "success": success_decision(report, run, data, passed),
                 "handle": handle_decision(report, run, data, passed)}
+    verified.update(compound_decisions(report, run, data, passed))
     pilot = commit_pilot.render(observations, verified=verified)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()

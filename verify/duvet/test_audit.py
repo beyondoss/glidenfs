@@ -28,7 +28,12 @@ class Traceability(unittest.TestCase):
 
         report = (self.run_dir / "worklist.md").read_text()
         self.assertEqual(report.count("Check applicability"), 1201)
-        self.assertEqual(report.count("Check behavioral evidence"), 8)
+        self.assertEqual(report.count("Check behavioral evidence"), 11)
+        linked = (self.run_dir / "links.tsv").read_text().splitlines()
+        for start in (1080503, 1080660, 1082079):
+            row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
+            self.assertIn("CITATION crates/glidenfs/src/nfs.rs:", row)
+            self.assertIn("TEST crates/verify/src/wire/conformance/commit.rs:", row)
         self.assertEqual(report.count("Check unmatched"), 57)
         self.assertEqual(report.count("Repeated source span"), 11)
         self.assertIn("| ACCESS | REQ | 18.1 | 13 |", report)

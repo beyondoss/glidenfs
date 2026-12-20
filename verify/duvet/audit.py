@@ -31,8 +31,8 @@ ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "c59d790f6b93640edae71c0531ddeb3d24ccaf42973ad87b2b869b22bacb5fc6"
-LINKS = "fe36b269f00feb0c8ee90b43ba119814e35b1c46a3aa621d18c37a2590cadb9f"
+INVENTORY = "b79c23e592c3fac972a380ba097d80ec6cbc4fea7bbf552f4a7b0d6b7f19493b"
+LINKS = "db307a7172c8f344511a291187ead58f0d23e2e83df294c9bcbd6e82375c5fa3"
 
 
 def require(condition, reason):
@@ -97,6 +97,14 @@ def prepare(run, refresh, offline=False):
             require(body.count(quote) == 1, f"missing or ambiguous supplement {start}")
             print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'
                   f'level = "{level}"\nquote = {json.dumps(quote)}', file=out)
+        # The three unkeyed COMPOUND rules begin or end mid-line.
+        # Use reviewed byte intervals in the errata-corrected text.
+        corrected = text.encode()
+        for start in commit_pilot.COMPOUND:
+            section, end = commit_pilot.RELATED[start]
+            quote = corrected[start:end].decode()
+            print(f'[[spec]]\ntarget = "rfc8881.txt#section-{section}"\n'
+                  f'level = "AUTO"\nquote = {json.dumps(quote)}', file=out)
     (run / ".duvet").mkdir()
     shutil.copy(HERE / "config.toml", run / ".duvet")
     for src in (ROOT / "crates").rglob("*.rs"):

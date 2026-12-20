@@ -89,6 +89,7 @@ class Pilot(unittest.TestCase):
         extracted = dict.fromkeys([134656, 134756, 135724, 149196, 149379, 149538,
                                    1270984, 1271128, 1334446, 1335957], "MUST")
         extracted.update(dict.fromkeys([148144, 148815, 149044], "MAY"))
+        extracted.update(dict.fromkeys([1080503, 1080660, 1082079], "AUTO"))
         extracted[148621] = "SHOULD"
         pilot.check_related(locate, extracted)
         for offset in extracted:
@@ -236,12 +237,51 @@ class Pilot(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     decide()
 
+    def test_compound_decisions_require_exact_callers_and_source_positions(self):
+        offsets = [1080503, 1080660, 1082079, 1123314]
+        pairs = [f"rfc8881.txt\t{n}\tAUTO\tCITATION crates/glidenfs/src/nfs.rs:10, "
+                 "TEST crates/verify/src/wire/conformance/commit.rs:24\n" for n in offsets]
+        passed = dict.fromkeys([
+            "glidenfs-kernels::commit commit_finishes_on_each_error_without_an_error_payload",
+            "glidenfs-kernels::commit result_cleanup_preserves_setattr_and_denied_lock_payloads",
+            "glidenfs nfs::tests::commit_compound_status_follows_the_last_executed_operation",
+            "glidenfs nfs::tests::commit_error_stops_before_remove_and_success_removes_only_once",
+            ev.REOPEN, ev.TAGGED_SEQUENCE], "PASS")
+        live = {ev.LIVE + name: "PASS" for name in ("operations", "commit_access", "commit_args",
+                                                     "commit_budget", "commit_uncached")}
+        data = dict(commit_offsets=offsets, verus=dict(functions=["reply::finish_operation"]), tests=live)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            links = report.parent / "links.tsv"
+            links.write_text("".join(pairs))
+
+            def decide():
+                return ev.compound_decisions(report, "run", data, passed)
+
+            decisions = decide()
+            self.assertEqual(set(decisions), {"error", "stop", "continue", "status"})
+            for verdict in decisions.values():
+                for path in ("proof.json", "tests.xml", "commit.json", "nfs.rs"):
+                    self.assertIn(path, verdict)
+            for roster in (passed, live):
+                for key in roster:
+                    for outcome in (None, "FAILED", "IGNORED", "BLOCKED", "TIMEOUT"):
+                        with patch.dict(roster, {key: outcome}), self.assertRaises(ValueError):
+                            decide()
+            with patch.dict(data, verus=dict(functions=["reply::fits"])), self.assertRaises(ValueError):
+                decide()
+            for row in pairs:
+                for replacement in ("", row * 2, row.replace("nfs.rs", "volume/writeback.rs")):
+                    links.write_text("".join(pairs).replace(row, replacement))
+                    with self.assertRaises(ValueError):
+                        decide()
+
     def test_commit_decisions_need_named_results(self):
-        functions = ["commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
+        functions = ["reply::finish_operation", "commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "finished", "executes_once", "wraps", "first_use")]
-        cases = ["glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
+        cases = [*ev.COMPOUND_TESTS, "glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
                  "glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation",
                  "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_fence_on_another_inode",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
@@ -296,7 +336,7 @@ class Pilot(unittest.TestCase):
             results = [ev.summary(root, root, report)]
             (root / "evidence.current").write_text("evidence-missing 0")
             results.append(ev.summary(root, root, report))
-            for state in ("failed", "collected"):
+            for state in ("failed", "partial", "collected"):
                 data = {"duvet": ev.digest(report), "run": "missing", "state": state}
                 with patch.object(ev, "current", return_value=data):
                     results.append(ev.summary(root, root, report))

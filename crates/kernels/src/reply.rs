@@ -42,4 +42,40 @@ pub fn fits(room: usize, bytes: usize, following: u32, opcode: u32) -> (ok: bool
     bytes <= room && (following == 0 || error_size(opcode) <= room - bytes)
 }
 
+/// Finish one operation after its status word is patched. A failure
+/// terminates the compound. Only SETATTR and denied LOCK/LOCKT replies
+/// can retain an error body here. The caller supplies the payload start.
+#[inline]
+pub fn finish_operation(
+    out: &mut Vec<u8>,
+    payload: usize,
+    opcode: u32,
+    index: u32,
+    error: Option<u32>,
+) -> (stop: Option<(u32, u32)>)
+    requires
+        payload <= old(out).len(),
+        index < u32::MAX,
+    ensures
+        stop is Some <==> error is Some,
+        stop matches Some((status, done)) ==> error == Some(status) && done == index + 1,
+        error is None ==> final(out)@ == old(out)@,
+        error is Some && opcode == 5 ==> final(out)@ == old(out)@[..payload],
+        error is Some && opcode != 34 &&
+            !((opcode == 12 || opcode == 13) && error == Some(10010))
+            ==> final(out)@ == old(out)@[..payload],
+        opcode == 34 || ((opcode == 12 || opcode == 13) && error == Some(10010))
+            ==> final(out)@ == old(out)@,
+{
+    match error {
+        None => None,
+        Some(status) => {
+            if opcode != 34 && !((opcode == 12 || opcode == 13) && status == 10010) {
+                out.truncate(payload);
+            }
+            Some((status, index + 1))
+        },
+    }
+}
+
 } // verus!

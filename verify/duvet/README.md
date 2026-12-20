@@ -78,7 +78,11 @@ the argument and conformance captures on one build. The success
 payload requires both §18.3.2 locations, the production append proof,
 prefix and reply budget tests, and the operations, access and budget
 profiles. The [handle check](#current-filehandle-preservation) uses
-the Rust type system and caller and wire tests. An incomplete
+the Rust type system and caller and wire tests. The
+[COMPOUND decisions](../methodology.md#commit-completion-inside-compound)
+also require the three §16.2.3 pairs, exact error body, stop, continuation
+and status checks. The three generic sentences have only been tested
+here for COMMIT. An incomplete
 record cannot verify a row. Other behaviors stay open until their own
 decision checks exist and pass. Linux discrepancies remain visible.
 
