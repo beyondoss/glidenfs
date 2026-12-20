@@ -6,7 +6,11 @@ use crate::status::{
     STALE_CLIENT, TOOSMALL,
 };
 
-fn exchange(s: &Sessions, verifier: u64, flags: u32) -> Result<(ClientId, u32, u32)> {
+pub(in crate::session) fn exchange(
+    s: &Sessions,
+    verifier: u64,
+    flags: u32,
+) -> Result<(ClientId, u32, u32)> {
     let mut arg = Output::default();
     arg.quad(verifier);
     arg.opaque(b"client")?;
@@ -654,7 +658,7 @@ fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Re
 
 // Exercise the real COMPOUND dispatcher. A sentinel PUTROOTFH after the
 // update checks both argument consumption and stop-on-first-error.
-fn control(
+pub(in crate::session) fn control(
     export: &crate::server::Export,
     id: SessionId,
     slot: u32,

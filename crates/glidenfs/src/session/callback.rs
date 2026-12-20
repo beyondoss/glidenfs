@@ -1,4 +1,6 @@
 //! Callback negotiation and path health (RFC 8881 §§18.33–36, 18.46, 19.1).
+#[cfg(test)]
+mod credentials;
 #[cfg(all(test, feature = "krb5i"))]
 mod gss;
 mod recall;
