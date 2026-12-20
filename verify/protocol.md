@@ -33,8 +33,9 @@ the only production attachment path. The restart trial cannot establish
 an in-place verifier change. Next, check for losses that never publish a
 fence, especially during concurrent WRITE and COMMIT. Treat the absence
 of an in-place recovery path separately from the obligation to detect
-loss. For the blocked-sync timeout, capture guest block progress at the
-existing held and final snapshots without relaxing the deadline.
+loss. For the blocked-sync timeout, compare the new guest `COMMIT_IO` markers
+at held and final snapshots against per-inode sync events. Preserve the
+original three-second deadline.
 The [saved-handle trial](results.md#saved-handle-after-last-link-removal)
 reached STALE only at a fresh PUTFH. Keep STALE at COMMIT open.
 

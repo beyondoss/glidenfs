@@ -554,6 +554,14 @@ On failure inspect `retry_failed`, `rpc.wire` and the final `EXT4_SYNC`
 in `vm/stderr` when available. An incomplete sync may yield OBSERVED
 INVALID. Keep the trial failed even if the sync eventually finishes.
 
+At the two held snapshots and final trace check, `COMMIT_IO` in
+`vm/stderr` records guest uptime and the block device's sysfs counters.
+Compare completed writes, requests in flight and flush counts to check
+whether the guest saw device progress between snapshots. The counters
+include unrelated traffic on that device. Only the per-inode trace
+identifies the tested sync. Diagnostics never extend the retry window
+or substitute for a successful exit and a validated reply.
+
 In the fourth case keep the 1 MiB length and overwrite two adjacent
 4096-byte blocks starting at 524288. Each WRITE carries the trial nonce
 followed by a distinct fill byte. Both replies must be UNSTABLE4 with

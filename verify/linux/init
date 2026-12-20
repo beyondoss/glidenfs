@@ -160,6 +160,9 @@ if [ -f /trace-commit ] || [ -f /trace-budget ]; then
     echo mono >/tracing/trace_clock
     grep -Fq '[mono]' /tracing/trace_clock
     device=$(cat /sys/class/block/vdb/dev)
+    if [ -f /trace-commit ]; then
+        grep -q "^[0-9]* [0-9]* $device / /export/v000 " /proc/self/mountinfo
+    fi
     inode=$(stat -c %i data)
     sync_key="dev ${device%:*},${device#*:} ino $inode "
     # Restrict both the held-entry wait and budget counts to this file.
@@ -303,11 +306,17 @@ dmesg | grep NFSD || true
 echo READY
 fi
 if [ -f /suite-reboot ]; then . /suite-reboot; fi
+# Read only guest kernel counters, even when storage is held or dead.
+commit_progress() {
+    read -r uptime _ </proc/uptime || uptime=unavailable
+    read -r counters <"/sys/dev/block/$device/stat" || counters=unavailable
+    echo "COMMIT_IO $1 uptime=$uptime dev=$device stat=$counters" >&2
+}
 commit_step=0
 while read -r command; do
     if [ "$command" = trace-commit ] && [ -f /trace-commit ]; then
-        # After a cut or failed retry, read only guest trace memory.
         echo 0 >/tracing/tracing_on
+        commit_progress sync
         awk -v key="$sync_key" -f /trace-commit /tracing/per_cpu/cpu*/stats /tracing/trace ||
             { echo "OBSERVED INVALID"; continue; }
         echo "OBSERVED SYNC"
@@ -338,6 +347,7 @@ while read -r command; do
             if grep -q '^entries:[[:space:]]*[1-9]' /tracing/per_cpu/cpu*/stats; then break; fi
             sleep 0.01
         done
+        commit_progress held
         awk -v key="$sync_key" -v held=1 -f /trace-commit /tracing/per_cpu/cpu*/stats /tracing/trace ||
             { echo "OBSERVED INVALID"; continue; }
         echo "OBSERVED HELD"
