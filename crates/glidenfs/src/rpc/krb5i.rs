@@ -702,7 +702,12 @@ impl Acceptor {
 }
 
 #[cfg(test)]
-#[allow(clippy::cast_possible_truncation, clippy::indexing_slicing)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 mod tests {
     use super::*;
 
