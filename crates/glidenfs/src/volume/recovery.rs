@@ -69,6 +69,8 @@ impl Index {
         metadata: &Metadata,
         exports: usize,
     ) -> io::Result<(Self, cache::Catalog)> {
+        // Typed refusal first: tmpfs, ramfs, or a mount without device flush.
+        storage::require_durable(file)?;
         if fs::fstatfs(file)?.f_type != 0xef53 {
             return Err(io::Error::other("recovery requires an ext4 export"));
         }

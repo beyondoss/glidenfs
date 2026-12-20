@@ -71,7 +71,7 @@ real-client comparison. Status: covered, gap (no independent check), bug
 | W-05 | 18.32.3 UNSTABLE4 "The only guarantees ... will not destroy any data without changing the value of writeverf and ... will not commit ... at a level less than that requested" | M | S | A | `writeback.rs:359-375` UNSTABLE only with a held witness and a non-detached inode, else falls back to FILE_SYNC; `epoch.rs:45-86`, `volume.rs:322-331` | `writeback/tests.rs:424-465` witness and permit fallback; `epoch.rs:119-160` successive epochs; `verify/restart.py` `unstable()` lost-write cut. Process death only, host page cache survives (verify/restart.md "Loss of uncommitted writes") | y | - | covered for process loss; host loss open (D-05) |
 | W-06 | 18.32.3 Table 20: valid (stable, committed) pairs; "MAY commit at a stronger level"; "MUST commit at a level at least as high as that committed" | M | S | A | `writeback.rs:376-390` returns committed in {0,2} only | `writeback/tests.rs:52-54` `ALLOWED.contains` on every WRITE issued by the unit tests (generated from the RFC table by `verify/duvet/audit.py`) | n | `committed_floor(requested,witness_ok,detached)` pure decision, currently inline in `write()`; candidate for a kernel beside `commit::select` | covered (pair); decision unproven |
 | W-07 | 18.32.3 writeverf "MUST be unchanged during a single instance" | M | S | A | `volume.rs:322-331` immutable `verifier`; `writeback.rs:391` | `writeback/tests.rs:76-110` same verifier across clients, files, levels | n | - | see COMMIT pilot |
-| W-08 | 18.32.3 writeverf "MUST be unique between instances of the NFSv4.1 server" | M | S | A | recovery mode `epoch.rs:45-86` counter XOR mask; ephemeral mode `volume.rs:331` `random()` 64 bits | `epoch.rs:119-160, 163-198` (recovery); ephemeral: none | n | counter monotonicity, see COMMIT pilot | see COMMIT pilot; ephemeral gap (D-06) |
+| W-08 | 18.32.3 writeverf "MUST be unique between instances of the NFSv4.1 server" | M | S | A | recovery mode `epoch.rs:45-86` counter XOR mask; ephemeral mode `volume.rs:331` `random()` 64 bits | `epoch.rs:119-160, 163-198` (recovery); ephemeral: none | n | counter monotonicity, see COMMIT pilot | see COMMIT pilot; ephemeral gap (D-06) accepted, B-7 |
 | W-09 | 18.32.3 "If the cookie changes, then the client MUST assume ... lost" | M | C | C | client | - | - | - | client-only |
 | W-10 | 18.32.3 "Except when special stateids are used, the stateid ... represents a value returned from a previous byte-range LOCK or OPEN request or the stateid associated with a delegation" | - | S | A | `volume.rs:874-913` `fd()`: open table lookup, `lock_open` for lock stateids, delegation arm absent (none granted) | `data.rs:117-120, 183, 264` through `io()`; `verify/pynfs.tsv` OPEN30/OPEN31, CSID3, CSID4 (pynfs runs recorded in results.md) | n | `classify_stateid(seq,other)` -> {Anonymous, Bypass, Current, Regular, Invalid}: pure, candidate kernel | covered (open and lock stateids) |
 | W-11 | 18.32.3 "The stateid identifies the associated owners ... to verify that the associated locks are still valid (e.g., have not been revoked)" | - | S | A | stateid not in `opens` or `locks` -> BAD_STATEID (10025) `volume.rs:895-902`; revoked state is deleted, never kept (no ADMIN_REVOKED, see RV-03) | `data.rs:158` closed state returns BAD_STATE | n | - | covered |
@@ -79,15 +79,15 @@ real-client comparison. Status: covered, gap (no independent check), bug
 | W-13 | 18.32.3 all-ones stateid "MUST NOT allow the WRITE operation to bypass locking checks ... treated as if all bits zero" | M | S | A | `volume.rs:879-883` both special values take the same arm | none (anonymous arm tested above, all-ones not) | y | same as W-12 | gap |
 | W-14 | 18.32.4 "If mandatory byte-range locking is in effect ... MUST return NFS4ERR_LOCKED" | M | S | I | server implements advisory locks only; `volume/locks.rs` has no I/O hook; no mandatory-lock mode bit is honoured (grep for mandatory in `src/` finds none). §9.1.2 permits advisory ("When byte-range locks are advisory, they ... have no effect on READs or WRITEs") | n/a | y (Linux nfsd also advisory unless `-o mand`) | - | inapplicable |
 | W-15 | 18.32.4 client LOCKED handling (try LOCK, then LOCKU) | S | C | C | client | - | - | - | client-only |
-| W-16 | 18.32.4 "If the current filehandle is of type NF4DIR ... NFS4ERR_ISDIR ... symbolic link ... SYMLINK ... otherwise WRONG_TYPE" | M | S | A | anonymous stateid: `reopen()` `volume.rs:458-466` gives ISDIR/SYMLINK/WRONG_TYPE. Real open stateid on such a handle: node mismatch gives BAD_STATEID first (`volume.rs:903`). Pseudo-root: `Status(30)` ROFS at `volume.rs:876` | `data.rs` none for type errors; `commit_on_pseudo_root_is_a_directory_error` is COMMIT only | y | - | bug B-3, gap |
+| W-16 | 18.32.4 "If the current filehandle is of type NF4DIR ... NFS4ERR_ISDIR ... symbolic link ... SYMLINK ... otherwise WRONG_TYPE" | M | S | A | anonymous stateid: `reopen()` `volume.rs:458-466` gives ISDIR/SYMLINK/WRONG_TYPE. Real open stateid on such a handle: node mismatch gives BAD_STATEID first (`volume.rs:903`). Pseudo-root: `Status(30)` ROFS at `volume.rs:876` | `data.rs` none for type errors; `commit_on_pseudo_root_is_a_directory_error` is COMMIT only | y | - | covered for the pseudo-root (B-3 fixed: ISDIR, `read_and_write_on_the_pseudo_root_are_directory_errors`); real-stateid ordering still open |
 | W-17 | 18.32.4 "SHOULD NOT" change time_modified and change on zero count | S | S | A | `writeback.rs:348-350` returns before `write_at`; generation unchanged | `writeback/tests.rs:405-421` asserts change, mtime, size unchanged | n | - | covered |
 | W-18 | 18.32.4 "Stable storage ... survives repeated power failures, hardware failures, repeated software crashes" | - | S | A | storage contract, see D-02 and D-05 | - | y | - | see COMMIT pilot, D rows |
 | W-19 | 18.32.4 "If the server is committing all WRITE requests to stable storage, then it SHOULD return FILE_SYNC4" | S | S | A | stable branch returns 2 (`writeback.rs:387`) | `writeback/tests.rs:459` | n | - | covered |
 | W-20 | 18.32.4 "Some implementations may return NOSPC instead of DQUOT" and Table 12 list (DQUOT, FBIG, NOSPC, IO) | MAY | S | A | `volume.rs:63-89` errno map: NOSPC 28, DQUOT 69, FBIG 27, ROFS 30; any other errno becomes IO (5) | none for WRITE; OPEN size path `check_size` `namespace.rs:114` has FBIG tests (protocol.md "Resizing files") | y | - | gap |
-| W-21 | 15.2 WRITE offset beyond max file size: FBIG; the server never compares `offset+len` with `max_file_size` (`volume.rs:228`, `attrs.rs:6`); the kernel decides. Offsets above `i64::MAX` reach `pwrite` as a negative offset and return EINVAL | - | S | A | `writeback.rs:352` `fd.write_at(bytes, offset)` | none | y | `write_extent_ok(offset,len,max)` pure | gap, see B-5 |
+| W-21 | 15.2 WRITE offset beyond max file size: FBIG; the server never compares `offset+len` with `max_file_size` (`volume.rs:228`, `attrs.rs:6`); the kernel decides. Offsets above `i64::MAX` reach `pwrite` as a negative offset and return EINVAL | - | S | A | `writeback.rs:352` `fd.write_at(bytes, offset)` | none | y | `write_extent_ok(offset,len,max)` pure | fixed: `write_beyond_the_maximum_file_size_is_fbig` |
 | W-22 | 18.32.4 delegation conflict "those delegations MUST be recalled" | M | S | I | no delegation is granted (OPEN returns type NONE, `volume.rs:863-870`) | `verify/protocol.md` "Optional operation refusals" | n | - | inapplicable |
 | W-23 | 18.32.1 `stable_how4` valid values 0..2; invalid enum is BADXDR (§15.1.1.1) | M | S | A | `writeback.rs:338-341` | `verify/protocol.md` "WRITE inputs to COMMIT": BADXDR for 3 and 0xffffffff on both peers | n | - | see COMMIT pilot |
-| W-24 | 18.32.1 `data<>` with no XDR bound; server accepts at most 65,536 bytes and returns BADXDR above that | - | S | A | `writeback.rs:342`; attrs `maxwrite` = 65,536 (`attrs.rs:296`) | none | y | - | gap, see B-6 |
+| W-24 | 18.32.1 `data<>` with no XDR bound; server accepts at most 65,536 bytes and returns BADXDR above that | - | S | A | `writeback.rs:342`; attrs `maxwrite` = 65,536 (`attrs.rs:296`) | none | y | - | fixed: `write_above_the_advertised_maximum_is_a_short_write` |
 | W-25 | 18.32.3 "On success, the current filehandle retains its value" | M | S | A | `volume.rs:535-657` WRITE does not call `set`, state stays | `writeback/tests.rs:203-300` is for COMMIT; WRITE: `verify/protocol.md` "WRITE inputs to COMMIT" follows the same handle into COMMIT | n | - | see COMMIT pilot |
 | W-26 | 18.32.3 "The server MAY write fewer bytes" after a partial failure plus client retry (NFS4ERR_IO only if nothing written) | S | S | A | same as W-01 | none | y | - | gap |
 | W-27 | 8.4 / 8.4.2.1 WRITE during grace: "must reject READ and WRITE operations ... with NFS4ERR_GRACE, unless it can guarantee that these may be done safely" | M | S | A | `volume.rs:545-546` WRITE and READ call `ordinary_io()` `grace.rs:271-279`: GRACE while `waiting` and `pending` non-empty, IO if the recovery book failed | `grace.rs:359-371` (`ordinary_io` is GRACE then Ok); `verify/restart.py` edges `open`, `read` (premature OPEN and READ refused); REBT2 to 4 | y | covered by `grace::admit` plus a `serves_io(waiting,pending)` predicate | covered |
@@ -104,7 +104,7 @@ real-client comparison. Status: covered, gap (no independent check), bug
 | R-03 | 18.22.3 count zero "succeeds and returns zero bytes ... subject to access permissions checking" | M | S | A | `volume.rs:936-952`: `count==0` path still runs `fd()`; `n=0`, `eof = offset>=len` | none | n | - | gap |
 | R-04 | 18.22.3 "The server may choose to return fewer bytes than specified" | MAY | S | A | `volume.rs:938-941` caps at 65,536 and at the negotiated reply budget | `verify/protocol.md` "reply size"/`commit_budget` family is COMMIT; READ budget: none | y | - | gap |
 | R-05 | 18.22.3 eof "TRUE" when offset+count equals or exceeds size, "otherwise FALSE"; empty file always TRUE | M | S | A | `volume.rs:951-952` | none | n | `read_eof` | gap |
-| R-06 | 18.22.3 ISDIR, SYMLINK, WRONG_TYPE by object type | M | S | A | anonymous: `reopen()` `volume.rs:458-466`. Pseudo-root: `Status(30)` ROFS, not in the READ error list (Table 12 READ row has no ROFS) | none | y | - | bug B-3 |
+| R-06 | 18.22.3 ISDIR, SYMLINK, WRONG_TYPE by object type | M | S | A | anonymous: `reopen()` `volume.rs:458-466`. Pseudo-root: `Status(30)` ROFS, not in the READ error list (Table 12 READ row has no ROFS) | none | y | - | covered for the pseudo-root (B-3 fixed, same test) |
 | R-07 | 18.22.3 special stateid zero "MAY allow the READ ... subject to mandatory byte-range locks or the current share deny modes" | MAY | S | A | `volume.rs:879-893` | `writeback/tests.rs:395` covers WRITE; READ against `deny=1`: none | y | `anonymous_denied` | gap |
 | R-08 | 18.22.3 all-ones stateid "MAY allow READ operations to bypass locking checks" | MAY | S | A | not bypassed; treated as anonymous (`volume.rs:879-883`) | none | y | - | gap (permitted, document) |
 | R-09 | 18.22.4 "If mandatory byte-range locking is in effect ... WRITE_LT locked by an owner not associated with the stateid ... LOCKED" | M | S | I | advisory locking only, see W-14 | - | y | - | inapplicable |
@@ -131,12 +131,12 @@ real-client comparison. Status: covered, gap (no independent check), bug
 | id | RFC and quote | Kw | P | Disp | Production path | Existing independent check | Cmp | Proof candidate | Status |
 |---|---|---|---|---|---|---|---|---|---|
 | D-01 | FILE_SYNC4 and DATA_SYNC4 reach stable storage before the reply | M | S | A | `fsync(2)` on the open descriptor (`File::sync_all`, `writeback.rs:62`); parent directory fsync only on create/link paths (`volume.rs` OPEN create `sync_parent`) | COMMIT pilot: 18 storage trials (`linux/persistent.md#commit-range-recovery`) | y | - | see COMMIT pilot |
-| D-02 | Stable storage "survives repeated power failures" | - | S | A | rests on three unasserted facts: ext4 mounted with barriers, the block device honours FLUSH/FUA, GlideFS NBD FLUSH waits for WAL+data sync (`persistent.md` "Scope and recovery contract", GlideFS rev 457387d7). The server checks only `f_type == ext4` (`src/volume/recovery.rs:72`, `attrs.rs:7`) and never reads mount options | `verify/linux/persistent.sh` crash-same passes; crash-fresh returns zeros (documented) | y | - | gap, see B-4 |
+| D-02 | Stable storage "survives repeated power failures" | - | S | A | rests on three unasserted facts: ext4 mounted with barriers, the block device honours FLUSH/FUA, GlideFS NBD FLUSH waits for WAL+data sync (`persistent.md` "Scope and recovery contract", GlideFS rev 457387d7). The server checks only `f_type == ext4` (`src/volume/recovery.rs:72`, `attrs.rs:7`) and never reads mount options | `verify/linux/persistent.sh` crash-same passes; crash-fresh returns zeros (documented) | y | - | partial: `nobarrier`/`barrier=0` refused at start (`volume/storage.rs`); a device that lies about FLUSH stays outside the server (RFC 18.32.4 excludes storage failure) |
 | D-03 | Failure of a sync must not return success under the same verifier | M | S | A | `writeback.rs:69-79` `finish_sync` sets the sticky `failed` flag; fresh WRITE/READ/COMMIT/OPEN return IO | `writeback/tests.rs:467-505, 595-625, 838-889` | y | `commit::storage_error` kernel (existing) | see COMMIT pilot |
 | D-04 | Loss of uncommitted data changes writeverf | M | S | A | `epoch.rs:45-86` | `epoch.rs` tests; `restart.py unstable`, `unstable.py` | y | - | see COMMIT pilot |
 | D-05 | Host (power) loss between an UNSTABLE reply and COMMIT changes the verifier on the next start | M | S | A | next attach reserves a new epoch before serving (`volume.rs:322-331`) | `restart_mount.py --crash-vm`, `linux/persistent.md` double crash; process death only for page-cache loss (`restart.md` "Loss of uncommitted writes") | y | - | partially covered; in-place loss (storage lost, process alive) open per protocol.md |
 | D-06 | Ephemeral mode verifier unique per instance | M | S | A | `volume.rs:331` `random()` 64 bits; no persistence | none | n | - | gap, accepted risk 2^-64 per pair, see B-7 |
-| D-07 | Export root on non-durable storage | M | S | A | recovery mode requires ext4 (`recovery.rs:72`). Ephemeral mode accepts any filesystem: on tmpfs `fsync` is a no-op yet WRITE replies FILE_SYNC4 | `verify/restart.py --ephemeral` runs under `/dev/shm` by design | y | - | gap, see B-4 |
+| D-07 | Export root on non-durable storage | M | S | A | recovery mode requires ext4 (`recovery.rs:72`). Ephemeral mode accepts any filesystem: on tmpfs `fsync` is a no-op yet WRITE replies FILE_SYNC4 | `verify/restart.py --ephemeral` runs under `/dev/shm` by design | y | - | fixed for recovery (production) exports: typed refusal on tmpfs/ramfs (`storage.rs`); ephemeral mode is fixture-only, gated by isolation D6 |
 | D-08 | Failed `fsync` on the shared compatible-owner descriptor consumes the errseq for a different writer | - | S | A | `data.rs:46-48` shared `Descriptor`; independent witness (`writeback.rs:112-122`) keeps its own cursor | `writeback/tests.rs:467-505` older witness failure reaches the stable writer; cross-owner shared-descriptor consumption test: none | y | - | gap |
 | D-09 | Server shutdown drains witnesses, exits unsuccessfully on failure | S | S | A | `writeback.rs:262-284` | `writeback/tests.rs:595-625` | n | - | covered |
 
@@ -247,6 +247,8 @@ real-client comparison. Status: covered, gap (no independent check), bug
 
 ### B-3 READ and WRITE on the pseudo-root return NFS4ERR_ROFS (30), not NFS4ERR_ISDIR. Severity: protocol violation, low.
 
+**Status: FIXED. `fd()` returns ISDIR (21) for the pseudo-root; this also covers size SETATTR (§18.30.4). Test `read_and_write_on_the_pseudo_root_are_directory_errors`.**
+
 * Evidence: `src/volume.rs:874-878` `fd()` returns `Status(30)` for
   `Handle::Pseudo`. COMMIT handles the same case as ISDIR
   (`writeback.rs:303-305`, test at `writeback/tests.rs:341`).
@@ -259,6 +261,8 @@ real-client comparison. Status: covered, gap (no independent check), bug
   comparison before it is a bug.
 
 ### B-4 FILE_SYNC4 is replied without any check that the storage can be stable. Severity: silent data loss on misconfiguration.
+
+**Status: FIXED for production (recovery) exports. `volume/storage.rs` `require_durable` runs before the ext4 check in `Index::load` and refuses tmpfs, ramfs and mounts with `nobarrier` or `barrier=0` (read from `/proc/self/mountinfo` for the export device) with a typed `NotDurable` error. Tests: `memory_filesystems_are_refused`, `disabled_flush_is_refused`, `options_are_read_per_device`, `a_real_tmpfs_directory_is_refused`. Ephemeral mode (any directory, FILE_SYNC4 on tmpfs) is not checked here: it stays a fixture and the isolation lane gates it behind the D6 cargo feature. A block device that ignores FLUSH is not detectable by the server.**
 
 * Evidence: `src/volume/recovery.rs:72` requires ext4 only in recovery mode.
   Ephemeral mode (`src/volume.rs:292-298`) accepts any directory, including a
@@ -279,6 +283,8 @@ real-client comparison. Status: covered, gap (no independent check), bug
 
 ### B-5 WRITE beyond the maximum file size is decided by the kernel, and an extreme offset becomes EINVAL. Severity: protocol, low; availability if RLIMIT_FSIZE is set.
 
+**Status: FIXED. `extent_fits` in `writeback.rs` returns FBIG when `offset+len` overflows or exceeds `max_file_size`, before any pwrite; `main.rs` installs a no-op SIGXFSZ handler so RLIMIT_FSIZE fails the write (EFBIG maps to 27) instead of killing the process. Test `write_beyond_the_maximum_file_size_is_fbig` (the SIGXFSZ handler is untested: needs a process-level test).**
+
 * Evidence: `writeback.rs:347-358` has no `offset+len <= max_file_size` check
   although `max_file_size` is held (`volume.rs:228`). An offset above
   `i64::MAX` reaches `pwrite` as a negative offset and returns EINVAL. The
@@ -292,6 +298,8 @@ real-client comparison. Status: covered, gap (no independent check), bug
 
 ### B-6 WRITE data above 65,536 bytes is rejected with BADXDR instead of a short write. Severity: protocol, low.
 
+**Status: FIXED. The session caps ca_maxrequestsize at 69,632 (`session.rs:149`), so data in (65,536, ~69,000] reached the WRITE decoder. It is now cut to 65,536 and the short count returned (§18.32.3 MAY write fewer). Test `write_above_the_advertised_maximum_is_a_short_write`.**
+
 * Evidence: `writeback.rs:342` `x.opaque(65536)`. `maxwrite` is advertised
   as 65,536 (`attrs.rs:296`), so a conforming client never sends more. A
   client that sends 128 KiB receives NFS4ERR_BADXDR for a well-formed XDR
@@ -304,12 +312,16 @@ real-client comparison. Status: covered, gap (no independent check), bug
 
 ### B-7 Ephemeral write verifier is a random 64-bit value. Severity: protocol, accepted risk.
 
+**Status: ACCEPTED (2^-64 per restart pair); no change.**
+
 * Evidence: `volume.rs:331`. §18.32.3 "MUST be unique between instances".
   Recovery mode is a counter (`epoch.rs`). Probability 2^-64 per restart pair.
   Record as documented and accepted unless the lead wants a boot-time or
   persistent counter even for ephemeral exports.
 
 ### B-8 The client snapshot does not detect rollback. Severity: edge-condition hole under operator error.
+
+**Status: OPEN DESIGN QUESTION. Detecting a restored snapshot needs a monotonic anchor the operator cannot also roll back. Binding the snapshot to the epoch counter in the same directory only detects a partial rollback (one file restored, the other not). Recommendation: bind the snapshot MAC to the epoch counter now (cheap, catches partial restores), and document that a whole-directory rollback needs a launcher-held counter outside the volume. Not implemented.**
 
 * Evidence: `snapshot.rs:56-66` authenticates content only. A restored older
   valid snapshot can resurrect an Eligible record that edge condition 1 had
@@ -321,6 +333,8 @@ real-client comparison. Status: covered, gap (no independent check), bug
   NO_GRACE. Observed (from code): granted.
 
 ### B-9 Reclaim conflicts return SHARE_DENIED or DENIED, never RECLAIM_CONFLICT. Severity: protocol, low.
+
+**Status: DEFERRED to the locking lane (lead decision: RECLAIM_CONFLICT tests live there; locks.rs is theirs).**
 
 * Evidence: `volume.rs:777`, `locks.rs:311`; no occurrence of 10035 in `src/`.
   §15.1.9 and Table 12 list RECLAIM_CONFLICT for OPEN and LOCK. The text does

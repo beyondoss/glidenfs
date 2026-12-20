@@ -6,6 +6,13 @@ use glidenfs_kernels::commit::{Batch, Target, observe, select};
 use std::sync::{MutexGuard, atomic::AtomicUsize};
 
 const IO: Status = Status(5);
+const FBIG: Status = Status(27);
+const MAX_WRITE: usize = 65536;
+
+/// Whether `offset + len` fits under the export's maximum file size.
+fn extent_fits(offset: u64, len: usize, max: u64) -> bool {
+    offset.checked_add(len as u64).is_some_and(|end| end <= max)
+}
 const PER_EXPORT: usize = 128;
 const PROCESS: usize = 1024;
 static AVAILABLE: AtomicUsize = AtomicUsize::new(PROCESS);
@@ -339,8 +346,17 @@ impl Files<'_> {
             // stable_how4 is an XDR enum (RFC 8881 §§15.1.1.1, 18.32.1).
             return Err(BAD_XDR);
         }
-        let bytes = x.opaque(65536)?;
+        // The session already bounds the request. Writing fewer bytes than
+        // sent is allowed (§18.32.3), so an oversize payload is cut to the
+        // advertised maxwrite instead of failing as BADXDR.
+        let bytes = x.opaque(usize::MAX)?;
+        let bytes = bytes.get(..MAX_WRITE).unwrap_or(bytes);
         budget.check(x, 16)?;
+        // FBIG is decided here, not by pwrite: an offset above i64::MAX would
+        // reach the kernel as a negative offset and come back as EINVAL.
+        if !extent_fits(offset, bytes.len(), self.volume.max_file_size) {
+            return Err(FBIG);
+        }
         let node = self.node()?;
         let export = &self.volume.writeback;
         export.ready()?;

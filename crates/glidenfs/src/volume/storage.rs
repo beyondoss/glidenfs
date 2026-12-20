@@ -1,0 +1,134 @@
+//! The export's backing store must be able to keep what FILE_SYNC4 and
+//! DATA_SYNC4 acknowledge (RFC 8881 §18.32.4 stable storage). Refuse to start
+//! on one that cannot, with a typed error, rather than claim durability the
+//! filesystem does not give.
+use rustix::fs;
+use std::{fmt, fs::File, io, os::unix::fs::MetadataExt};
+
+const TMPFS: u64 = 0x0102_1994;
+const RAMFS: u64 = 0x8584_58f6;
+
+/// Why a backing store cannot persist an acknowledged write.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotDurable {
+    /// Memory-backed filesystem: `fsync` succeeds and nothing is kept.
+    Volatile(&'static str),
+    /// Mount option that turns the device flush into a no-op.
+    NoFlush(&'static str),
+}
+
+impl fmt::Display for NotDurable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Volatile(kind) => write!(f, "export is on {kind}, which cannot persist writes"),
+            Self::NoFlush(opt) => write!(f, "export mount option {opt} disables device flush"),
+        }
+    }
+}
+
+impl std::error::Error for NotDurable {}
+
+/// Pure decision: filesystem type and every mount/superblock option string
+/// that applies to the export's device.
+pub(crate) fn verdict<'a>(
+    f_type: u64,
+    options: impl IntoIterator<Item = &'a str>,
+) -> Result<(), NotDurable> {
+    match f_type {
+        TMPFS => return Err(NotDurable::Volatile("tmpfs")),
+        RAMFS => return Err(NotDurable::Volatile("ramfs")),
+        _ => {}
+    }
+    for opts in options {
+        for opt in opts.split(',') {
+            match opt {
+                "nobarrier" => return Err(NotDurable::NoFlush("nobarrier")),
+                "barrier=0" => return Err(NotDurable::NoFlush("barrier=0")),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Option strings of every mountinfo entry on `dev` (a "major:minor" id).
+fn device_options(mountinfo: &str, dev: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut head = head.split(' ');
+        if head.nth(2) != Some(dev) {
+            continue;
+        }
+        out.extend(head.nth(2).map(str::to_owned)); // per-mount options
+        out.extend(tail.split(' ').nth(2).map(str::to_owned)); // superblock options
+    }
+    out
+}
+
+/// Fail before READY unless the export's store can persist acknowledged writes.
+pub(crate) fn require_durable(file: &File) -> io::Result<()> {
+    let st = fs::fstatfs(file)?;
+    let dev = file.metadata()?.dev();
+    let id = format!("{}:{}", fs::major(dev), fs::minor(dev));
+    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let options = device_options(&info, &id);
+    verdict(
+        st.f_type.cast_unsigned(),
+        options.iter().map(String::as_str),
+    )
+    .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_filesystems_are_refused() {
+        assert_eq!(verdict(TMPFS, []), Err(NotDurable::Volatile("tmpfs")));
+        assert_eq!(verdict(RAMFS, []), Err(NotDurable::Volatile("ramfs")));
+        assert_eq!(
+            verdict(0xef53, ["rw,relatime", "rw,errors=remount-ro"]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn disabled_flush_is_refused() {
+        assert_eq!(
+            verdict(0xef53, ["rw,nobarrier"]),
+            Err(NotDurable::NoFlush("nobarrier"))
+        );
+        assert_eq!(
+            verdict(0xef53, ["rw", "rw,barrier=0"]),
+            Err(NotDurable::NoFlush("barrier=0"))
+        );
+    }
+
+    #[test]
+    fn options_are_read_per_device() {
+        let info = "36 35 8:1 / /x rw,relatime shared:1 - ext4 /dev/sda1 rw,nobarrier\n\
+                    37 35 8:2 / /y rw master:2 - ext4 /dev/sda2 rw\n";
+        assert_eq!(device_options(info, "8:1"), ["rw,relatime", "rw,nobarrier"]);
+        assert_eq!(device_options(info, "8:2"), ["rw", "rw"]);
+    }
+
+    #[test]
+    fn a_real_tmpfs_directory_is_refused() -> io::Result<()> {
+        let dir = std::path::Path::new("/dev/shm");
+        let file = File::open(dir)?;
+        if fs::fstatfs(&file)?.f_type.cast_unsigned() != TMPFS {
+            return Err(io::Error::other("/dev/shm is not tmpfs"));
+        }
+        let err = require_durable(&file).err().ok_or(io::ErrorKind::Other)?;
+        let inner = err.get_ref().ok_or(io::ErrorKind::Other)?;
+        assert_eq!(
+            inner.downcast_ref::<NotDurable>(),
+            Some(&NotDurable::Volatile("tmpfs"))
+        );
+        Ok(())
+    }
+}

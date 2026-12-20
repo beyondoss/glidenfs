@@ -1057,3 +1057,95 @@ fn unrelated_linux_errno_cannot_become_stale_by_number() {
         assert_eq!(export.commit_error(error), IO);
     }
 }
+
+fn io_status(files: &mut Files<'_>, op: u32, args: &Output) -> Result<Vec<u8>> {
+    let mut out = Output::default();
+    files.operation(op, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
+    Ok(out.0)
+}
+
+fn write_args(offset: u64, stable: u32, data: &[u8]) -> Result<Output> {
+    let mut arg = Output::default();
+    arg.words(&[0; 4]);
+    arg.quad(offset);
+    arg.word(stable);
+    arg.opaque(data)?;
+    Ok(arg)
+}
+
+fn read_args(offset: u64, count: u32) -> Output {
+    let mut arg = Output::default();
+    arg.words(&[0; 4]);
+    arg.quad(offset);
+    arg.word(count);
+    arg
+}
+
+//= rfc8881.txt#section-18.22.3
+//# If the current filehandle is not a regular file, an error will be
+//# returned to the client.  In the case where the current filehandle
+//# represents an object of type NF4DIR, NFS4ERR_ISDIR is returned.
+#[test]
+fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
+    fixture(|volume, _, _| {
+        let mut files = volume.compound(ClientId(1));
+        let mut out = Output::default();
+        files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
+        assert_eq!(
+            io_status(&mut files, 25, &read_args(0, 4096)),
+            Err(Status(21))
+        );
+        for stable in 0..3 {
+            let args = write_args(0, stable, b"data")?;
+            assert_eq!(io_status(&mut files, 38, &args), Err(Status(21)));
+        }
+        Ok(())
+    })
+}
+
+//= rfc8881.txt#section-18.32.3
+//# NFS4ERR_FBIG
+#[test]
+fn write_beyond_the_maximum_file_size_is_fbig() -> Result<()> {
+    fixture(|volume, node, path| {
+        let max = volume.max_file_size;
+        let mut files = volume.compound(ClientId(1));
+        files.set(Handle::Real(node.clone()));
+        for (offset, data) in [
+            (max, &b"x"[..]),
+            (max - 1, b"xy"),
+            (1 << 63, b"x"),
+            (u64::MAX, b"x"),
+            (u64::MAX, b""),
+        ] {
+            for stable in [0, 2] {
+                let args = write_args(offset, stable, data)?;
+                assert_eq!(
+                    io_status(&mut files, 38, &args),
+                    Err(Status(27)),
+                    "{offset}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(path)?, b"original");
+        Ok(())
+    })
+}
+
+//= rfc8881.txt#section-18.32.3
+//# The server MAY write fewer bytes than requested by the client.
+#[test]
+fn write_above_the_advertised_maximum_is_a_short_write() -> Result<()> {
+    fixture(|volume, node, path| {
+        let mut files = volume.compound(ClientId(1));
+        files.set(Handle::Real(node.clone()));
+        let data = vec![7u8; 68_000];
+        for stable in [0, 2] {
+            let reply = io_status(&mut files, 38, &write_args(0, stable, &data)?)?;
+            assert_eq!(Input(&reply).word()?, 65_536);
+        }
+        commit(volume, node)?;
+        assert_eq!(std::fs::read(path)?, vec![7u8; 65_536]);
+        Ok(())
+    })
+}

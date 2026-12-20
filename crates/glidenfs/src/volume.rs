@@ -36,6 +36,7 @@ mod locks;
 mod namespace;
 mod recovery;
 mod state;
+mod storage;
 mod writeback;
 use state::{Grants, Other, StateId};
 const BAD_STATE: Status = Status(10025);
@@ -874,8 +875,10 @@ impl Files<'_> {
         Ok(())
     }
     fn fd(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
+        // The pseudo-root is a directory: READ, WRITE and size SETATTR have no
+        // ROFS arm for it (RFC 8881 §§18.22.3, 18.32.4, 18.30.4).
         let Handle::Real(node) = self.handle()? else {
-            return Err(Status(30));
+            return Err(Status(21));
         };
         let id = self.stateid(x, false)?;
         if (id.seq == 0 && id.other.0 == [0; 12])
