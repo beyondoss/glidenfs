@@ -39,13 +39,24 @@ crosses two writes with dirty bytes on either side. The [batch model](methodolog
 checks a bounded set of histories. Verus covers target classification and batch
 selection given accurate inputs. Loss, replay, caller obligations and independent review
 remain open.
-After COMMIT, review the other six required
-definitions without extracted rows, starting with FREE_STATEID (§18.38).
-Reconcile the five repeated spans
-and 57 unmatched keyword occurrences. Work through the remaining sections
-in protocol order, including the updates, XDR, errata and unkeyed rules.
+
+### After the COMMIT pilot
+
+Start with FREE_STATEID (§18.38). Check that we can reuse
+the workflow to recover a definition missed by keyword extraction.
+Read the five other required definitions with no extracted rows alongside
+their dependencies (TEST_STATEID, LOOKUP, PUTROOTFH, SAVEFH and RESTOREFH).
+
+Prioritize sessions and replay, OPEN and CLOSE, WRITE and READ, locking,
+then namespace operations. Sessions determine which requests can run
+again. OPEN and CLOSE determine which state the data and lock operations
+may use. Pull a dependency forward when it blocks a check. Keep an
+independent pass in RFC order for omissions, including updates, XDR,
+errata, unkeyed rules, the five repeated spans and 57 unmatched keywords.
 Use the [operation inventory](operations.tsv) and [independent checks](#partial-paths-and-independent-acceptance-tests)
 to catch gaps beyond keyword extraction.
+
+### Coverage milestone
 
 **Done means** every source row has a reviewed disposition and every
 applicable behavior has a precise RFC reference, production path,
