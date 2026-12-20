@@ -23,6 +23,8 @@ mut_admit_any_name = []
 mut_admit_any_path = []
 # Negative control: pre-authentication negotiation is unbounded.
 mut_negotiate_unbounded = []
+# Negative control: one source address may open any number of connections.
+mut_connect_unbounded = []
 # Negative controls: another principal reuses a record; a live record is replaced.
 mut_principal_ignored = []
 # Negative control: a tenant below its floor is refused when nothing is shared.

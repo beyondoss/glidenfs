@@ -1,8 +1,10 @@
 //! One guaranteed admission slot per listener. Remaining slots are shared.
 //! The lock covers counter updates only, never thread creation or RPCs.
-use glidenfs_kernels::budget;
+use glidenfs_kernels::{admission::may_connect, budget};
 use std::{
+    collections::HashMap,
     io,
+    net::IpAddr,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -37,6 +39,47 @@ impl PreAuth {
 impl Drop for PreAuthSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The connections each source address holds on one Kerberos listener. The
+/// kernel ([`may_connect`]) decides; this only keeps the counts. An entry
+/// exists only while its address holds a connection, so the map never holds
+/// more entries than the listener has connections.
+#[derive(Default)]
+pub(super) struct Sources(Mutex<HashMap<IpAddr, usize>>);
+
+/// One connection held by a source address. Dropped when the connection ends.
+pub(crate) struct SourceSlot<'a> {
+    sources: &'a Sources,
+    ip: IpAddr,
+}
+
+impl Sources {
+    /// Refuse, rather than queue, once the address is at its cap. A
+    /// poisoned table refuses too: a panic already stops the server.
+    pub(super) fn acquire(&self, ip: IpAddr) -> Option<SourceSlot<'_>> {
+        let mut held = self.0.lock().ok()?;
+        let n = held.get(&ip).copied().unwrap_or(0);
+        if !may_connect(n) {
+            return None;
+        }
+        held.insert(ip, n + 1);
+        Some(SourceSlot { sources: self, ip })
+    }
+}
+
+impl Drop for SourceSlot<'_> {
+    fn drop(&mut self) {
+        let Ok(mut held) = self.sources.0.lock() else {
+            return;
+        };
+        if let Some(n) = held.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -179,6 +222,26 @@ mod tests {
         // An authenticated (dropped) slot is reusable at once.
         drop(held);
         assert!(a.acquire().is_some());
+    }
+
+    /// T2.4 (M4): one source address stops at the kernel's cap, another
+    /// address is unaffected, and a closed connection frees its place.
+    #[test]
+    fn one_source_cannot_hold_more_than_its_cap_on_a_kerberos_listener() {
+        use glidenfs_kernels::admission::CONNECTIONS_PER_SOURCE;
+        let (a, b) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let sources = Sources::default();
+        let mut held: Vec<_> = (0..CONNECTIONS_PER_SOURCE)
+            .filter_map(|_| sources.acquire(a))
+            .collect();
+        assert_eq!(held.len(), CONNECTIONS_PER_SOURCE);
+        assert!(sources.acquire(a).is_none());
+        assert!(sources.acquire(b).is_some());
+        held.pop();
+        assert!(sources.acquire(a).is_some());
+        drop(held);
+        let empty = sources.0.lock().map(|m| m.len());
+        assert_eq!(empty.ok(), Some(0));
     }
 
     #[test]

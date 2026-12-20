@@ -52,8 +52,12 @@ the first signed RPC; the normal 180-second idle timeout then applies. At most
 16 GSS contexts per export, and 4 per source address, may be negotiating at
 once (`admission::may_negotiate`, Verus). An INIT never evicts or counts
 against an established context, and a refused INIT is rejected exactly like an
-unknown handle. Attested peers are admitted at accept and take no
-pre-authentication slot.
+unknown handle. One source address may hold at most 32 connections on a
+`--krb5i` listener (`admission::may_connect`, Verus; 32 keeps Linux `nconnect`,
+up to 16 per mount, legal), counted from accept; a 33rd is closed unanswered
+and a closed connection frees its place. Attested peers are admitted at accept
+and take no pre-authentication slot and no per-source cap: the grant's peer
+set already bounds the sources.
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical
 paths. It cannot detect all bind mounts, preexisting hard links or other

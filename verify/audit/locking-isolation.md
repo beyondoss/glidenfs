@@ -261,6 +261,12 @@ back connection. Expected under "no tenant is starved to one connection": the
 second connection to C is admitted (needs a documented per-export minimum >1).
 Today: closed without a reply.
 
+Status (isolation-2): the per-source part is covered. A Kerberos listener caps
+one source address at 32 connections (`admission::may_connect`, Verus, mutant
+`mut_connect_unbounded`; real-TCP test `a_kerberos_listener_caps_one_source_address`
+in `crates/glidenfs/tests/krb5_sources.rs`, lead decision: 32 keeps nconnect
+legal; attested listeners get no cap, the peer set bounds them).
+
 ### SB-A1 (protocol violation, medium) LOCK, LOCKT, LOCKU on non-regular files return the wrong error
 
 Evidence: `locks.rs:216-221` returns `WRONG_TYPE` (10083) for every

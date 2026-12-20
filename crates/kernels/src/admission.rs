@@ -285,6 +285,30 @@ pub const NEGOTIATING_PER_EXPORT: usize = 16;
 /// Most of those one source address may hold.
 pub const NEGOTIATING_PER_SOURCE: usize = 4;
 
+/// Most connections one source address may hold open on a Kerberos listener.
+/// Linux `nconnect` opens up to 16 per mount, so 32 leaves a client two
+/// mounts of headroom. An attested listener has no such cap: its peer set
+/// already bounds the sources (verify/isolation-design.md 3.3).
+pub const CONNECTIONS_PER_SOURCE: usize = 32;
+
+/// Whether one more connection may be accepted from a source address that
+/// already holds `from_source` on this Kerberos listener. A Kerberos
+/// listener cannot name a peer before its first signed RPC, so this, the
+/// pre-authentication pool and the per-export connection floors, not the
+/// grant, bound what one address can hold.
+pub fn may_connect(from_source: usize) -> (ok: bool)
+    ensures
+        ok <==> from_source < CONNECTIONS_PER_SOURCE,
+        // Liveness: a source holding nothing is always accepted; a source
+        // that closes one connection can open one again.
+        from_source == 0 ==> ok,
+        from_source + 1 == CONNECTIONS_PER_SOURCE ==> ok,
+{
+    #[cfg(feature = "mut_connect_unbounded")]
+    return true;
+    from_source < CONNECTIONS_PER_SOURCE
+}
+
 /// Whether one more context may begin negotiating (RFC 2203 section 5.2.2),
 /// given how many this export and this source address already have in
 /// flight. Negotiation happens before authentication, so these caps, not

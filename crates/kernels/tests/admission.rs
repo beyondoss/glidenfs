@@ -132,3 +132,16 @@ fn negotiation_is_bounded_per_export_and_per_source() {
     ));
     assert!(may_negotiate(NEGOTIATING_PER_SOURCE, 0));
 }
+
+/// M4: one source address stops at the cap and a closed connection frees a
+/// place. `mut_connect_unbounded` turns this red.
+#[test]
+fn one_source_is_bounded_on_a_kerberos_listener() {
+    use glidenfs_kernels::admission::{CONNECTIONS_PER_SOURCE, may_connect};
+    assert!(may_connect(0));
+    assert!(may_connect(CONNECTIONS_PER_SOURCE - 1));
+    assert!(!may_connect(CONNECTIONS_PER_SOURCE));
+    assert!(!may_connect(CONNECTIONS_PER_SOURCE + 1));
+    // Linux nconnect (up to 16 per mount) stays legal.
+    const { assert!(CONNECTIONS_PER_SOURCE >= 16) };
+}

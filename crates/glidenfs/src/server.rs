@@ -420,6 +420,8 @@ fn accept(
     listener.set_nonblocking(true)?;
     let unauthenticated = admission::PreAuth::default();
     let unauthenticated = &unauthenticated;
+    let sources = admission::Sources::default();
+    let sources = &sources;
     thread::scope(|scope| {
         let mut readers = Readers {
             sockets: Vec::new(),
@@ -494,6 +496,16 @@ fn accept(
             } else {
                 None
             };
+            // One address cannot take the whole listener (Linux nconnect
+            // stays legal). An attested listener's peer set bounds sources.
+            let source = if matches!(access, Access::Principals) {
+                let Some(slot) = sources.acquire(peer.ip()) else {
+                    continue;
+                };
+                Some(slot)
+            } else {
+                None
+            };
             let Some(permit) = pool.acquire(index) else {
                 continue;
             };
@@ -501,6 +513,7 @@ fn accept(
             readers.sockets.push(Arc::downgrade(&stream));
             let result = thread::Builder::new().spawn_scoped(scope, move || {
                 let _permit = permit;
+                let _source = source;
                 let _panic = StopOnPanic(stop);
                 if let Err(e) = handle(&stream, export, stop, preauth, principal)
                     && e.kind() != io::ErrorKind::UnexpectedEof
