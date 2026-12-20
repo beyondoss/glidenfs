@@ -125,6 +125,15 @@ impl Node {
         }
         Ok(())
     }
+    // RFC 8881 §18.13.4: a symbolic link as the current filehandle is
+    // NFS4ERR_SYMLINK, every other non-directory is NFS4ERR_NOTDIR.
+    fn directory_or(&self, other: Status) -> Result<()> {
+        match self.kind {
+            fs::FileType::Directory => Ok(()),
+            fs::FileType::Symlink => Err(Status(10029)),
+            _ => Err(other),
+        }
+    }
     fn detached(&self) -> bool {
         self.detached.load(Ordering::Acquire)
     }
@@ -501,6 +510,7 @@ impl Files<'_> {
             Handle::Pseudo if name == b"v000" => Ok(self.volume.root.clone()),
             Handle::Pseudo => Err(NOENT),
             Handle::Real(parent) => {
+                parent.directory_or(Status(20))?;
                 let _guard = lock(&parent.namespace)?;
                 self.volume.open_child(parent, name)
             }
@@ -1399,6 +1409,26 @@ mod tests {
         let volume = Volume::new(&e.export)?;
         let node = volume.open_child(&volume.root, b"s")?;
         assert_eq!(reopen(&node, 1).err(), Some(Status(10029)));
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_and_link_on_a_non_directory_current_handle() -> Result<()> {
+        let e = Escape::new()?;
+        std::os::unix::fs::symlink(&e.outside, e.export.join("l"))?;
+        std::fs::write(e.export.join("f"), b"x")?;
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        for (object, status) in [(&b"l"[..], 10029), (b"f", 20)] {
+            ops.set(Handle::Real(volume.open_child(&volume.root, object)?));
+            assert_eq!(op(&mut ops, 15, &name(b"x")?).err(), Some(Status(status)));
+        }
+        // LINK: source regular file saved, destination directory is a symlink.
+        ops.set(Handle::Real(volume.open_child(&volume.root, b"f")?));
+        op(&mut ops, 32, &[])?;
+        ops.set(Handle::Real(volume.open_child(&volume.root, b"l")?));
+        assert_eq!(op(&mut ops, 11, &name(b"x")?).err(), Some(Status(10029)));
+        assert!(!e.outside.join("x").exists());
         Ok(())
     }
 }

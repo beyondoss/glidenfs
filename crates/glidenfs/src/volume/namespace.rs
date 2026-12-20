@@ -482,6 +482,7 @@ impl Files<'_> {
         let name = component(x)?;
         budget.check(x, 20)?;
         let (file, dir) = self.namespace_pair()?;
+        dir.directory_or(Status(20))?;
         if file.kind == fs::FileType::Directory {
             return Err(Status(21));
         }

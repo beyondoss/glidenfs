@@ -113,7 +113,7 @@ has commit, grace, reply, session_replay, shares only).
 | NL-06 | §14.5 / §15.1.7.2 BADNAME for a valid name the filesystem cannot hold (`/`, NUL) | SHOULD | S | A | same | `vol.rs:1085-1093` | n | K2 | covered |
 | NL-07 | §15.1.7.3 NAMETOOLONG above maxname (255), checked after XDR decode (component4 has no XDR bound) | MUST | S | A | `vol.rs:444-450` | `vol.rs:963-973`; NS:376-377 (255 gives NOENT, 256 gives 63, for LOOKUP and SECINFO) | n | K2 | covered |
 | NL-08 | §18.13.4 "this operation does not follow symbolic links" | unkeyed | S | A | `vol.rs:394-403` O_PATH, `NOFOLLOW`, `RESOLVE` (`vol.rs:41-44`) | none (NS:356-363 creates a symlink but obtains its handle from CREATE, never from LOOKUP) | n | - | gap (security batch B4) |
-| NL-09 | §18.13.4 "If the current filehandle supplied is not a directory but a symbolic link, the error NFS4ERR_SYMLINK is returned ... For all other non-directory file types, NFS4ERR_NOTDIR" | MUST | S | A | `vol.rs:498-507`: `open_child` calls `openat2(dirfd = symlink O_PATH fd)`, ENOTDIR maps to 20 (`vol.rs:70`); no symlink pre-check (compare `parent()` `vol.rs:515-517`) | none; no pynfs LOOKUP case | y | K1 | suspected-bug NB-1 |
+| NL-09 | §18.13.4 "If the current filehandle supplied is not a directory but a symbolic link, the error NFS4ERR_SYMLINK is returned ... For all other non-directory file types, NFS4ERR_NOTDIR" | MUST | S | A | `vol.rs:498-507`: `open_child` calls `openat2(dirfd = symlink O_PATH fd)`, ENOTDIR maps to 20 (`vol.rs:70`); no symlink pre-check (compare `parent()` `vol.rs:515-517`) | none; no pynfs LOOKUP case | y | K1 | FIXED NB-1 (test `lookup_and_link_on_a_non_directory_current_handle`) |
 | NL-10 | §18.13.3 "does not exist or ... no permission to evaluate the component": error returned (NOENT, ACCESS) | MUST | S | A | `vol.rs:394-403` errno map `vol.rs:58-84` | NOENT: NS:329-330; ACCESS on a search-denied directory: none | n | K5 | covered (NOENT); gap (ACCESS) |
 | NL-11 | §18.13.4 "LOOKUP requests [can] cross mountpoints"; §15.2 LOOKUP list has no XDEV | unkeyed | S | A | pseudo to `v000` only (`vol.rs:500`); an in-export mount point gives XDEV (`RESOLVE` has NO_XDEV, `vol.rs:41-44`, XDEV maps `vol.rs:68`) | pseudo crossing: NS:285-306, pynfs LKPP4; in-export mount point: none | y | K5 | suspected-bug NB-9 |
 | NL-12 | §18.13 WRONGSEC | SHOULD | S | I | TI-08 | canonical TI-08 | n | - | covered (I) |
@@ -272,7 +272,7 @@ symlink confinement) are implemented with the right primitives
 of status gap, listed first in batch B4. Remaining findings are protocol
 violations, ranked by how firmly the RFC speaks.
 
-**NB-1 (protocol, MUST) LOOKUP on a symlink handle returns NOTDIR, not SYMLINK.**
+**NB-1 FIXED (test lookup_and_link_on_a_non_directory_current_handle; LOOKUP and LINK) (protocol, MUST) LOOKUP on a symlink handle returns NOTDIR, not SYMLINK.**
 Code: `vol.rs:498-507` `child()` calls `open_child` which calls
 `openat2(dirfd = parent.file ...)` (`vol.rs:394-403`); the parent descriptor of a
 symlink handle is an `O_PATH|O_NOFOLLOW` fd to the link, so the kernel returns
@@ -415,3 +415,8 @@ Batches that share one fixture or one recording:
 - **D-1** (names stored as bytes, no UTF-8 check): accept the recommendation. Advertise `fs_charset_cap` with FSCHARSET_CAP4_CONTAINS_NON_UTF8 so the departure is declared, and test that the attribute is returned and that a non-UTF-8 name round-trips byte-exact.
 - **NB-2** (`fh_expire_type` says FH4_VOLATILE_ANY, handles behave as persistent): advertise what is true. Establish from the code and the restart tests which expiry the handles actually have in default and restart mode. Then either advertise that value, or implement FHEXPIRED; prefer the advertisement unless volatility is needed.
 - **Priority:** the adversarial escape tests (LOOKUPP or `..` after a directory is moved out of the export; a planted or swapped symlink) come before the other gaps. The primitives look right, but security claims need the attack test.
+
+## Fix log (lane namespace)
+
+- Escape tests (`volume.rs` tests `lookupp_after_directory_leaves_the_export_never_reaches_outside`, `lookupp_of_a_directory_moved_to_the_exports_parent_is_refused`, `symlink_handles_never_traverse_or_mutate_their_target`, `symlink_swapped_between_lookup_and_next_operation_does_not_escape`, `open_through_a_planted_symlink_is_refused`): all GREEN on unfixed code. NL-25 and NL-27 now have the adversarial test. Observation, not a fix: a handle held for a directory the host moves out of the export still serves LOOKUP of that directory's own children (it is a descriptor-backed capability); LOOKUPP from it is refused. Hard links across exports are not creatable through NFS; a host-side link is an ordinary in-export inode.
+- NB-1: fixed for LOOKUP and LINK (`Node::directory_or`).
