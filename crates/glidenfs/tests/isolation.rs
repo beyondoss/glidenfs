@@ -2,7 +2,10 @@
 //! An attested listener admits the peers the host attests on its own path
 //! and gives every other peer no reply bytes at all. Needs the `fixture`
 //! feature: loopback is the only path an unprivileged test can use.
-#![cfg(feature = "fixture")]
+#[cfg(not(feature = "fixture"))]
+compile_error!(
+    "this test drives the trusted loopback fixture: run it with `--features fixture` (mise run check does)"
+);
 
 use std::{
     ffi::OsString,

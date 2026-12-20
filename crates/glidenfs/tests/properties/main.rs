@@ -8,6 +8,11 @@
 //! `generators` holds every strategy. `wire` holds the client: XDR, RPC
 //! framing, session setup and the operation encoders.
 
+#[cfg(not(feature = "fixture"))]
+compile_error!(
+    "this test drives the trusted loopback fixture: run it with `--features fixture` (mise run check does)"
+);
+
 mod codec;
 mod commit;
 mod generators;
