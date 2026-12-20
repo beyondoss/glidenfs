@@ -14,7 +14,9 @@ reproduced the storage and reply-size comparisons. The independent
 review of the 12 stopping-point differences is specific to that build.
 CURRENT_FH still needs a fresh independent review. The
 [input boundaries](results.md#commit-input-boundaries) passed in focused
-runs. Next, record the new source with all twelve storage cuts and check
+runs. The [aaecdcd recording](results.md#incomplete-commit-recording-at-aaecdcd)
+stopped at the libtest output check. Repeat with the corrected reader
+and all twelve storage cuts. Check
 that `args.json`, `limits.json` and the request admission proof are
 attached to that build. Keep RPC rejection separate from BADXDR and
 SEQUENCE errors separate from COMMIT results.

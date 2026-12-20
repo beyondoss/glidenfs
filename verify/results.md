@@ -6,6 +6,21 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT recording at aaecdcd
+
+Private run `evidence-o6nyimkk` stopped at the argument evidence check
+before writeback, client resend and persistent recovery. The two Linux
+mount policies completed on both servers. Both passed all 114 extended
+pynfs cases. Verus verified 33 functions. No full result attaches.
+
+The reader expected libtest to print the verdict on the same line as
+the test name. With `--nocapture`, the argument and limit fixtures print
+each peer name before the verdict. The budget fixture is silent. The
+[regression tests](duvet/test_evidence.py) now exercise the observed
+formats and require a single successful test with its summary.
+Replaying the three readers on the retained inputs checked 24 file
+hashes and 39 controls. This diagnosis leaves the original run incomplete.
+
 ## COMMIT input boundaries
 
 **Focused checks, pilot open.** The [paired inputs](methodology.md#commit-input-boundaries)

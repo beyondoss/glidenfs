@@ -9,6 +9,12 @@ import commit_range as cr
 import evidence as ev
 
 
+def boundary_output(test, progress=""):
+    return (f"\nrunning 1 test\ntest {test} ... {progress}ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+            "126 filtered out; finished in 3.40s\n\n")
+
+
 class Evidence(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -72,7 +78,7 @@ class Evidence(unittest.TestCase):
         key = ev.LIVE + "commit_budget"
         test = key.split()[1]
         (self.run / (name + ".stderr")).write_text("Private artifacts: /tmp/run/target/verification/0123456789abcdef\n")
-        (self.run / name).write_text(f"test {test} ... ok\n")
+        (self.run / name).write_text(boundary_output(test))
         argv = ["/tmp/run/target/debug/deps/probe", test, *ev.WRITEBACK_ARGS]
         step = dict(log=name, argv=argv, exit=0)
         cases = {key: "PASS"}
@@ -107,7 +113,8 @@ class Evidence(unittest.TestCase):
             test = key.split()[1]
             (self.run / (name + ".stderr")).write_text(
                 "Private artifacts: /tmp/run/target/verification/0123456789abcdef\n")
-            (self.run / name).write_text(f"test {test} ... ok\n")
+            output = boundary_output(test, "Starting linux\nStarting candidate\n")
+            (self.run / name).write_text(output)
             argv = ["/tmp/run/target/debug/deps/probe", test, *ev.WRITEBACK_ARGS]
             step = dict(log=name, argv=argv, exit=0)
             peers = ("linux", "candidate")
@@ -133,6 +140,15 @@ class Evidence(unittest.TestCase):
             data[profile] = result
             with patch.object(ev, "recheck", return_value=result):
                 ev.boundary_result(profile, self.root, self.run, data)
+                for bad in (output.replace(test, test + "_other"),
+                            output.replace("Starting candidate\n", ""),
+                            output.replace("\nok\n", "\nFAILED\n"),
+                            output.replace("1 passed", "0 passed"),
+                            output.split("test result")[0], output + output):
+                    (self.run / name).write_text(bad)
+                    with self.assertRaisesRegex(ValueError, "test missing or changed"):
+                        ev.boundary_result(profile, self.root, self.run, data)
+                (self.run / name).write_text(output)
                 for mapping, change in [
                     *invalid, (step, dict(exit=1)), (result, dict(kernel="other")),
                     (result, dict(server="other")), (result, dict(controls=result["controls"][:-1])),

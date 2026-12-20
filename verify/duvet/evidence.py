@@ -765,9 +765,15 @@ def boundary_checks(profile, run, data, decoded):
                                              paths[0]), f"{profile} artifact directory")
     binary = Path(paths[0].removeprefix("Private artifacts: ")).parents[1] / "debug/deps" / harness
     steps = [step for step in data["commands"] if step["log"] == name]
+    # With --nocapture, the paired fixture prints between libtest's
+    # test name and its verdict. The budget fixture runs silently.
+    progress = "" if profile == "budget" else "Starting linux\nStarting candidate\n"
+    prefix = f"running 1 test\ntest {test} ... {progress}ok\n\n"
+    summary = (r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+               r"\d+ filtered out; finished in \d+\.\d+s")
     require(steps == [dict(log=name, argv=[str(binary), test, *WRITEBACK_ARGS], exit=0)]
             and data["tests"].get(key) == "PASS"
-            and f"test {test} ... ok" in (run / name).read_text().splitlines(),
+            and re.fullmatch(re.escape(prefix) + summary, (run / name).read_text().strip()),
             f"{profile} test missing or changed")
     peers = {"linux", "candidate"}
     captures = {f"{name}-capture/{peer}/{file}" for peer in peers
