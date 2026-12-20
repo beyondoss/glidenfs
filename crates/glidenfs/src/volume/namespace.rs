@@ -208,6 +208,73 @@ impl Attributes {
     }
 }
 impl Files<'_> {
+    // The descriptor a mode or time change goes through; None when the node
+    // is changed through its pinned O_PATH handle instead.
+    fn metadata_fd(node: &Arc<Node>, a: &Attributes) -> Result<Option<File>> {
+        Ok(if a.mode.is_some() || a.times.is_some() {
+            match node.kind {
+                fs::FileType::Directory => {
+                    if let Some(mode) = a.mode {
+                        check_directory_mode(mode)?;
+                    }
+                    Some(node.directory()?)
+                }
+                fs::FileType::RegularFile => match reopen(node, 1) {
+                    Ok(file) => Some(file),
+                    // An owner can restore permissions even after chmod 000.
+                    Err(Status(13)) => None,
+                    Err(e) => return Err(e),
+                },
+                fs::FileType::Symlink if a.mode.is_some() => return Err(Status(10032)),
+                fs::FileType::Fifo | fs::FileType::Socket | fs::FileType::Symlink => None,
+                fs::FileType::BlockDevice | fs::FileType::CharacterDevice if a.mode.is_none() => {
+                    None
+                }
+                _ => return Err(WRONG_TYPE),
+            }
+        } else {
+            None
+        })
+    }
+
+    // Apply the attributes in order, recording each one that took effect so a
+    // failure partway reports the successful prefix (RFC 8881 18.30.3).
+    fn apply_setattrs(
+        node: &Arc<Node>,
+        a: &Attributes,
+        data_fd: Option<&File>,
+        metadata_fd: Option<&File>,
+        applied: &mut u128,
+    ) -> Result<()> {
+        if let (Some(len), Some(fd)) = (a.size, data_fd) {
+            node.modify(|| fd.set_len(len))?;
+            *applied |= 1 << 4;
+        }
+        if let Some(mode) = a.mode {
+            let mode = Mode::from_bits_truncate(mode);
+            node.modify(|| match metadata_fd {
+                Some(fd) => fs::fchmod(fd, mode).map_err(Into::into),
+                None => chmod_pinned(&node.file, mode),
+            })?;
+            *applied |= 1 << 33;
+        }
+        if let Some(times) = &a.times {
+            // Truncation changes mtime, so apply explicit times last.
+            // The pinned O_PATH descriptor also names the symlink itself.
+            node.modify(|| {
+                fs::utimensat(
+                    &node.file,
+                    c"",
+                    times,
+                    AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .map_err(Into::into)
+            })?;
+            *applied |= a.bits & SET_TIMES;
+        }
+        Ok(())
+    }
+
     pub(super) fn setattrs(
         &self,
         x: &mut Input<'_>,
@@ -227,61 +294,16 @@ impl Files<'_> {
         let _guard = lock(&node.namespace)?;
         a.check_ownership(&node.file)?;
         let mut applied = 0;
-        let metadata_fd = if a.mode.is_some() || a.times.is_some() {
-            match node.kind {
-                fs::FileType::Directory => {
-                    if let Some(mode) = a.mode {
-                        check_directory_mode(mode)?;
-                    }
-                    Some(node.directory()?)
-                }
-                fs::FileType::RegularFile => match reopen(&node, 1) {
-                    Ok(file) => Some(file),
-                    // An owner can restore permissions even after chmod 000.
-                    Err(Status(13)) => None,
-                    Err(e) => return Err(e),
-                },
-                fs::FileType::Symlink if a.mode.is_some() => return Err(Status(10032)),
-                fs::FileType::Fifo | fs::FileType::Socket | fs::FileType::Symlink => None,
-                fs::FileType::BlockDevice | fs::FileType::CharacterDevice if a.mode.is_none() => {
-                    None
-                }
-                _ => return Err(WRONG_TYPE),
-            }
-        } else {
-            None
-        };
+        let metadata_fd = Self::metadata_fd(&node, &a)?;
         let data_fd = a.size.map(|_| self.fd(&mut state, 2)).transpose()?;
         let _barrier = node.barrier(&self.volume.writeback)?;
-        let mutation = (|| -> Result<()> {
-            if let (Some(len), Some(fd)) = (a.size, &data_fd) {
-                node.modify(|| fd.set_len(len))?;
-                applied |= 1 << 4;
-            }
-            if let Some(mode) = a.mode {
-                let mode = Mode::from_bits_truncate(mode);
-                node.modify(|| match &metadata_fd {
-                    Some(fd) => fs::fchmod(fd, mode).map_err(Into::into),
-                    None => chmod_pinned(&node.file, mode),
-                })?;
-                applied |= 1 << 33;
-            }
-            if let Some(times) = &a.times {
-                // Truncation changes mtime, so apply explicit times last.
-                // The pinned O_PATH descriptor also names the symlink itself.
-                node.modify(|| {
-                    fs::utimensat(
-                        &node.file,
-                        c"",
-                        times,
-                        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
-                    )
-                    .map_err(Into::into)
-                })?;
-                applied |= a.bits & SET_TIMES;
-            }
-            Ok(())
-        })();
+        let mutation = Self::apply_setattrs(
+            &node,
+            &a,
+            data_fd.as_deref(),
+            metadata_fd.as_ref(),
+            &mut applied,
+        );
         attrs::bitmap(out, if mutation.is_ok() { a.bits } else { applied })?;
         // Sync any successful prefix even if a subsequent attribute failed.
         if applied != 0 {
@@ -306,6 +328,50 @@ impl Files<'_> {
         }
         mutation
     }
+    // Make a freshly created object match what was asked, then make that durable:
+    // mkdir inherits SGID, and a restrictive umask can mask requested bits.
+    fn settle_created(
+        &self,
+        target: &Create<'_>,
+        dir: &Arc<Node>,
+        name: &[u8],
+        child: &File,
+        parent: &File,
+        mode: Mode,
+    ) -> Result<()> {
+        if matches!(target, Create::Directory) {
+            let fd = fs::openat2(
+                &dir.file,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                RESOLVE,
+            )?;
+            // mkdir inherits SGID from a setgid parent. Even a redundant
+            // chmod can clear it when the caller is outside that group.
+            let actual = Mode::from_raw_mode(fs::fstat(&fd)?.st_mode);
+            let intended = mode | (actual & Mode::SGID);
+            if actual != intended {
+                fs::fchmod(&fd, intended)?;
+            }
+            self.volume.writeback.sync(&File::from(fd))?;
+        } else if let Create::Special(kind) = *target {
+            let stat = fs::fstat(child)?;
+            if fs::FileType::from_raw_mode(stat.st_mode) != kind {
+                return Err(STALE);
+            }
+            if Mode::from_raw_mode(stat.st_mode) != mode {
+                // A restrictive umask can mask requested bits. Correct the
+                // pinned inode without opening a FIFO or socket for I/O.
+                chmod_pinned(child, mode)?;
+                // O_PATH cannot be fsynced. The chmod can be in a later
+                // transaction than the directory entry.
+                self.volume.writeback.sync_filesystem(parent)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn create(
         &mut self,
         x: &mut Input<'_>,
@@ -360,36 +426,7 @@ impl Files<'_> {
                 AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
             )?;
         }
-        if matches!(target, Create::Directory) {
-            let fd = fs::openat2(
-                &dir.file,
-                name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-                RESOLVE,
-            )?;
-            // mkdir inherits SGID from a setgid parent. Even a redundant
-            // chmod can clear it when the caller is outside that group.
-            let actual = Mode::from_raw_mode(fs::fstat(&fd)?.st_mode);
-            let intended = mode | (actual & Mode::SGID);
-            if actual != intended {
-                fs::fchmod(&fd, intended)?;
-            }
-            self.volume.writeback.sync(&File::from(fd))?;
-        } else if let Create::Special(kind) = target {
-            let stat = fs::fstat(&child)?;
-            if fs::FileType::from_raw_mode(stat.st_mode) != kind {
-                return Err(STALE);
-            }
-            if Mode::from_raw_mode(stat.st_mode) != mode {
-                // A restrictive umask can mask requested bits. Correct the
-                // pinned inode without opening a FIFO or socket for I/O.
-                chmod_pinned(&child, mode)?;
-                // O_PATH cannot be fsynced. The chmod can be in a later
-                // transaction than the directory entry.
-                self.volume.writeback.sync_filesystem(&parent)?;
-            }
-        }
+        self.settle_created(&target, &dir, name, &child, &parent, mode)?;
         self.volume.writeback.sync(&parent)?;
         self.set(Handle::Real(
             self.volume
