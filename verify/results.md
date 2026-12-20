@@ -6,6 +6,43 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Incomplete COMMIT recording at 0fee22f
+
+**17 of 18 storage trials passed.** Run `evidence-2273bnv5`, storage
+trial `4eee05052fe4d583`, used Linux `6.12.74+deb13+1-amd64`. Repeat
+the [recording procedure](duvet/README.md#recording-a-build) with
+`GLIDENFS_RANGE_CUTS=1` on `0fee22f`. The recorder exited nonzero.
+Reclaim did not run. Offline regeneration reproduced the incomplete
+worklist byte for byte. No verdicts attach to this recording.
+
+Both peers completed two UNSTABLE4 writes at XIDs 8 and 9, followed
+by GETATTR and GETFH. The final XID 11 was SEQUENCE, PUTFH,
+COMMIT(1040421, 0), GETFH. Linux returned success and recovered the
+required suffix. The GlideNFS capture ends with the request. The
+client hit EAGAIN waiting for the reply with its eight-second socket
+timeout. The diagnostic trace recorded one ext4 sync on inode 14,
+from guest uptime 15.720023 to 24.259606 seconds, returning zero.
+That 8.539583-second interval exceeded the configured timeout.
+The guest and client clocks are separate. No reply or recovered bytes
+were observed for this case. The trace cannot identify the cause of
+the slow sync.
+
+Both peers passed blocked, selected, shared and linked COMMIT. After
+resuming the blocked sync, GlideNFS validated poll 14 in 133.411 ms and
+Linux validated poll 2 in 10.856 ms. Preserve the [earlier timeout](#incomplete-commit-recording-at-54181aa).
+The named test results include 329 passes, 21 ignored, two blocked
+entries for the tagged SEQUENCE comparison and the Linux delayed
+writeback failure. Both peers passed 114 selected upstream cases.
+Verus verified 44 functions with zero errors.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `8cd93ea2673e26ab5d857fc11a9075fef747c0271b8e32d7cddf5235612686c2` |
+| Server | `db2b54e123b358a3fca73a85af057aa7e0ec3314011a8bce50b90deb5e320361` |
+| Verifier | `b734a5768f683514a8962164695120024a45fe76bd50ab4a1f7b1e8040a5cb50` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `32e1276f674c1233df599d397ae14a39705b04839565e4dd016e905c5126fa84` |
+
 ## COMMIT errors by peer and session grants
 
 **Focused checks only.** Source SHA-256

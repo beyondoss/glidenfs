@@ -9,8 +9,10 @@ The [COMMIT audit](results.md#commit-errors-by-peer-and-session-grants) has 1,22
 rows, 1,189 without both links and 36 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Preserve the 0fee22f storage results before switching
-builds. Repeat the [combined recording](duvet/README.md#recording-a-build)
+**Resume here.** Reproduce the [suffix timeout](results.md#incomplete-commit-recording-at-0fee22f)
+at the original eight-second socket limit. The diagnostic trace
+showed 8.539583 seconds in ext4 sync. Keep the incomplete result.
+Repeat the [combined recording](duvet/README.md#recording-a-build)
 with range cuts enabled. Check the two error columns, all eight session
 grants and the [DEADSESSION disposition](methodology.md#dead-sessions)
 on offline readback. Keep other profiles open.
