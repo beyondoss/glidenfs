@@ -532,8 +532,8 @@ claim open.
   network. Authenticate each principal, authorize each export, enforce actual
   permissions, and demonstrate revocation on live connections. Bound work,
   memory and descriptors per tenant and globally. Verify containment when
-  one volume stalls, fails or saturates its quota. Resolve material findings
-  from an independent security review of the release path.
+  one volume stalls, fails or saturates its quota. Resolve material security
+  findings on the release path and verify each fix on that build.
 * **Persistence.** Verify acknowledged file contents and namespace changes
   after abrupt loss of the server, the storage process and the host. Include
   stable writes, COMMIT, writeback errors, lease recovery, shutdown and upgrade.

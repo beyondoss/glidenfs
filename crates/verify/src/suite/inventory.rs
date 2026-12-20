@@ -18,7 +18,7 @@ pub(super) struct Inventory<'a> {
     groups: BTreeMap<&'a str, usize>,
 }
 
-// Moving a group into the runnable profile requires a deliberate review.
+// Keep group totals in sync with the pinned registry and runnable profiles.
 const GROUPS: &[(&str, usize)] = &[
     ("smoke", 15),
     ("normal", 86),

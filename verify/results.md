@@ -283,7 +283,7 @@ reader checked the 16 exchanges using the retained XDR bindings.
 The [reader controls](methodology.md#commit-within-a-compound) rejected
 the missing duplicate and incorrect statuses. The runs retained Linux
 RENAME, undefined mode and EXCLUSIVE4_1 differences. These diagnostics
-leave storage and build-specific review open.
+leave storage and build-specific evidence open.
 
 SHA-256 digests of the test harness and verifier respectively
 
@@ -562,7 +562,7 @@ the fixture for this call.
 The 80 original and retry pairs per peer are separate from those calls.
 GlideNFS and Linux respectively returned 47 and 52 successes, seven and
 two ACCESS errors, and the same remaining errors. The [permission policy](protocol.md#commit-permissions)
-needs separate review. The clean-file observation refers only to the
+still needs verification. The clean-file observation refers only to the
 decoded windows. It does not establish the absence of every dirty byte.
 The client recovery summary is abbreviated. A single buffer also calls
 for FILE_SYNC4 under [§18.3.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.4).
@@ -713,7 +713,7 @@ reader rejected all eight undersized grants and accepted the exact
 minimums. This extra check was outside the recorded profile.
 
 The [callback flag difference](protocol.md#callback-flags-on-commit-retries),
-delayed writeback observations and end-to-end review remain open.
+delayed writeback observations and end-to-end verification remain open.
 The strict source check still reports 1,201 unpaired rows, 57 unmatched
 keywords and five repeated spans.
 
@@ -1172,7 +1172,7 @@ unstable WRITE and COMMIT.
 **Open.** [Reproduce the profile](duvet/README.md#recording-a-build).
 The [remaining work](protocol.md#commit-obligations) includes additional
 errors, dirty metadata and range crash cuts, write stability, verifier
-loss, concurrent batch coverage, automatic evidence and final review.
+loss, concurrent batch coverage and automatic evidence.
 The separate storage, client and fault trials below use the same
 release server. They are outside the automatic attachment.
 
