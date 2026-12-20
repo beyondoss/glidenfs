@@ -1816,7 +1816,10 @@ pub(super) fn run(
     })
 }
 
-pub(super) fn create_slots(export: &crate::server::Export, slots: u32) -> Result<(ClientId, SessionId)> {
+pub(super) fn create_slots(
+    export: &crate::server::Export,
+    slots: u32,
+) -> Result<(ClientId, SessionId)> {
     let (client, ..) = exchange(&export.sessions, 1, 0)?;
     let mut arg = Output::default();
     arg.quad(client.0);

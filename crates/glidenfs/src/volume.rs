@@ -32,27 +32,27 @@ mod cache;
 mod creation;
 mod data;
 mod durable;
+mod epoch;
 #[cfg(test)]
 mod ext4;
-mod epoch;
 mod grace;
 mod snapshot;
 use creation::Creation;
-#[cfg(test)]
-mod gaps;
 #[cfg(all(test, feature = "fixture"))]
 mod fault_rows;
+#[cfg(test)]
+mod gaps;
 mod locks;
 mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
 #[cfg(test)]
 mod namespace_rows;
-#[cfg(test)]
-mod persistent_rows;
+mod open;
 #[cfg(test)]
 mod permission_rows;
-mod open;
+#[cfg(test)]
+mod persistent_rows;
 mod recovery;
 mod state;
 #[cfg(test)]
@@ -63,9 +63,9 @@ mod state_independent;
 mod stateid_matrix;
 mod storage;
 #[cfg(test)]
-mod unprivileged;
-#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unprivileged;
 mod writeback;
 use state::{Grants, Other, StateId};
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH

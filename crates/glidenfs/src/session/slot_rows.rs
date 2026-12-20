@@ -40,7 +40,9 @@ fn a_slot_above_the_lowered_highest_is_retired_together_with_its_badslot() -> Re
     let original = on_slot(id, ABOVE, 1, ABOVE);
     let first = run(&export, &original, 1, &PUTROOTFH, &mut bindings)?;
     assert_eq!((first.status, first.count), (0, CACHED_RESULTS));
-    export.sessions.lower_enforced_highest_for_test(id, LOWERED)?;
+    export
+        .sessions
+        .lower_enforced_highest_for_test(id, LOWERED)?;
     let next = run(
         &export,
         &on_slot(id, ABOVE, 2, LOWERED),
@@ -78,7 +80,9 @@ fn a_retry_above_the_lowered_highest_is_replayed() -> Result<()> {
     let mut bindings = Bindings::default();
     let original = on_slot(id, ABOVE, 1, ABOVE);
     run(&export, &original, 1, &PUTROOTFH, &mut bindings)?;
-    export.sessions.lower_enforced_highest_for_test(id, LOWERED)?;
+    export
+        .sessions
+        .lower_enforced_highest_for_test(id, LOWERED)?;
     let retry = run(&export, &original, 1, &PUTROOTFH, &mut bindings)?;
     assert_eq!((retry.status, retry.count), (0, CACHED_RESULTS));
     Ok(())
@@ -93,7 +97,9 @@ fn a_retry_above_the_lowered_highest_is_replayed() -> Result<()> {
 fn a_request_within_the_lowered_highest_reports_the_new_limit() -> Result<()> {
     let export = open_export()?;
     let (_, id) = create_slots(&export, 8)?;
-    export.sessions.lower_enforced_highest_for_test(id, LOWERED)?;
+    export
+        .sessions
+        .lower_enforced_highest_for_test(id, LOWERED)?;
     let reply = run(
         &export,
         &on_slot(id, LOWERED, 1, LOWERED),

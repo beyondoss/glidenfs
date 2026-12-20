@@ -96,7 +96,11 @@ fn persistent_filehandles_are_honored_after_a_restart() -> Result<()> {
         let Handle::Real(node) = ops.handle()? else {
             return Err(BADHANDLE);
         };
-        assert_eq!(node.key.1, std::fs::symlink_metadata(&expected)?.ino(), "{path:?}");
+        assert_eq!(
+            node.key.1,
+            std::fs::symlink_metadata(&expected)?.ino(),
+            "{path:?}"
+        );
     }
     assert_eq!(op(&mut ops, OP_PUTFH, &name(&doomed)?).err(), Some(STALE));
     // The hard link made while the server was down is the same object.

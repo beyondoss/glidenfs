@@ -403,9 +403,9 @@ impl Files<'_> {
             .map_err(Status::from)
             .and_then(|()| Volume::child_descriptor(dir, name))
             .and_then(|file| {
-            let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
-            Ok((file, snapshot))
-        });
+                let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
+                Ok((file, snapshot))
+            });
         match entry {
             Ok((file, snapshot)) => Ok(self
                 .encode_metadata(snapshot, false, None, attrs, out)?

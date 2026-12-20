@@ -41,10 +41,10 @@ pub(in crate::volume) fn hit(_: Point) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "fixture")]
-pub(in crate::volume) use armed::hit;
 #[cfg(all(test, feature = "fixture"))]
 pub(in crate::volume) use armed::arm;
+#[cfg(feature = "fixture")]
+pub(in crate::volume) use armed::hit;
 
 #[cfg(feature = "fixture")]
 mod armed {

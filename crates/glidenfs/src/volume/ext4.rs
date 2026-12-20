@@ -58,10 +58,8 @@ fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
 impl Ext4 {
     /// A fresh ext4 mount holding `export/`, the key and the epoch file.
     pub(super) fn new() -> io::Result<Self> {
-        let dir = std::env::temp_dir().join(format!(
-            "glidenfs-ext4-{:x}",
-            u64::from_be_bytes(random()?)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("glidenfs-ext4-{:x}", u64::from_be_bytes(random()?)));
         let mount = dir.join("mount");
         std::fs::create_dir_all(&mount)?;
         let this = Self { dir, mount };

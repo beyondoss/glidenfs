@@ -49,7 +49,6 @@ fn a_statistics_attribute_that_cannot_be_read_fails_the_getattr() -> Result<()> 
     Ok(())
 }
 
-
 pub(super) fn saved_in_root(ops: &mut Files<'_>, volume: &Volume, object: &[u8]) -> Result<()> {
     ops.set(handle(volume, object)?);
     op(ops, OP_SAVEFH, &[])?;
