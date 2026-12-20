@@ -1,7 +1,7 @@
 //! The admission kernel against attacks derived from the isolation design
 //! (verify/isolation-design.md M1) and RFC 5531 / RFC 2203 flavors. Each
 //! case names the invariant. `mut_admit_*` features must turn them red.
-use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, Principal, admit};
+use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, Principal, Services, admit};
 
 const A: u32 = 0x0a00_0001;
 const B: u32 = 0x0a00_0002;
@@ -11,6 +11,7 @@ const PATH_B: u32 = 0x0a01_0002;
 fn krb(names: &[&[u8]]) -> Grant {
     Grant::Krb5i {
         principals: names.iter().map(|n| n.to_vec()).collect(),
+        services: Services::standard(),
     }
 }
 

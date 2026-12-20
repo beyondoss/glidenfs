@@ -3,14 +3,15 @@
 //! that export, independently of TCP connections.
 //! All three Kerberos services are implemented: krb5 (authentication, RFC
 //! 2203 §5.3.2.1), krb5i (integrity, §5.3.2.2) and krb5p (privacy, §5.3.2.3).
-//! Which of them an export accepts is `Services` (glidenfs_kernels::service).
+//! Which of them an export accepts is the grant's `Services`, judged per call by
+//! `admission::judge` (glidenfs_kernels::admission).
 use crate::{
     nfs::Call,
     server::Export,
     xdr::{Input, Output, Status},
 };
 use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant, Principal};
-use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY, Services};
+use glidenfs_kernels::admission::{INTEGRITY, NONE, PRIVACY, Services, Verdict};
 use libgssapi::{
     context::{CtxFlags, SecurityContext, ServerCtx},
     credential::{Cred, CredUsage},
@@ -158,7 +159,6 @@ pub(crate) struct Acceptor {
     service: Cred,
     target: Vec<u8>,
     admission: Grant,
-    services: Services,
     contexts: Mutex<HashMap<Handle, Arc<Mutex<Context>>>>,
 }
 
@@ -230,8 +230,8 @@ impl Acceptor {
         peer.is_live().then_some(peer)
     }
     /// The services this export accepts.
-    pub(crate) fn services(&self) -> Services {
-        self.services
+    pub(crate) fn services(&self) -> Option<Services> {
+        admission::offered(&self.admission)
     }
 
     /// Replace the default (integrity and privacy). At least one service.
@@ -239,7 +239,13 @@ impl Acceptor {
         if !(services.none || services.integrity || services.privacy) {
             return Err(io::Error::other("no RPCSEC_GSS service accepted"));
         }
-        self.services = services;
+        let Grant::Krb5i { principals, .. } = self.admission else {
+            return Err(io::Error::other("not a Kerberos grant"));
+        };
+        self.admission = Grant::Krb5i {
+            principals,
+            services,
+        };
         Ok(self)
     }
 
@@ -265,10 +271,25 @@ impl Acceptor {
             grant: crate::server::control::Grant::default(),
             service,
             target: target.export().map_err(io::Error::other)?.to_vec(),
-            admission: Grant::Krb5i { principals },
-            services: Services::standard(),
+            admission: Grant::Krb5i {
+                principals,
+                services: Services::standard(),
+            },
             contexts: Mutex::default(),
         })
+    }
+    /// Whether a call by `who` under `service` gets WRONGSEC on filehandle
+    /// operations. A caller the grant does not admit is rejected like an
+    /// unknown context.
+    fn wrongsec(&self, who: Option<&Principal>, service: u32) -> Result<bool> {
+        let Some(Principal::Gss(name)) = who else {
+            return Err(Failure::Rejected);
+        };
+        match admission::judge(&self.admission, Evidence::Name(name), Flavor::Gss, service) {
+            Verdict::Allow => Ok(false),
+            Verdict::Wrongsec => Ok(true),
+            Verdict::Deny => Err(Failure::Rejected),
+        }
     }
     fn lookup(&self, handle: &[u8]) -> Result<Arc<Mutex<Context>>> {
         let table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
@@ -512,12 +533,14 @@ impl Acceptor {
         if service == PRIVACY && !ctx.conf {
             return Err(Failure::Weak);
         }
+        // One kernel decision for who may call and under which service.
+        let wrongsec = self.wrongsec(ctx.principal.as_deref(), service)?;
         ctx.last_use = now;
         call.authenticated = true;
         call.admit(ctx.principal.clone());
         // RFC 8881 §2.6.3.1: a refused service is not an RPC error. The call
         // runs and each put-filehandle operation answers WRONGSEC.
-        call.wrongsec = !self.services.accepts(service);
+        call.wrongsec = wrongsec;
         let verifier_size = ctx.verifier(seq, out)?;
         call.trailer = if service == INTEGRITY {
             verifier_size
@@ -695,6 +718,18 @@ impl Acceptor {
             .gss
             .info()
             .is_ok_and(|info| info.flags.contains(CtxFlags::GSS_C_CONF_FLAG));
+        // The same admission the handshake applies: only a granted principal.
+        let source = ctx
+            .gss
+            .info()
+            .and_then(|info| info.source_name.export())
+            .map_err(io::Error::other)?;
+        let Decision::Admit(who) =
+            admission::admit(&self.admission, Evidence::Name(&source), Flavor::Gss)
+        else {
+            return Err(io::Error::other("principal outside the grant"));
+        };
+        ctx.principal = Some(Arc::new(who));
         ctx.until = Instant::now() + Duration::from_secs(3600);
         ctx.phase = Phase::Active(Window::default());
         Ok(id)
@@ -1026,7 +1061,7 @@ mod tests {
         assert!(
             Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")
                 .and_then(|a| a.accept(all))
-                .is_ok_and(|a| a.services().accepts(NONE))
+                .is_ok_and(|a| a.services().is_some_and(|s| s.accepts(NONE)))
         );
         let none = Services {
             none: false,

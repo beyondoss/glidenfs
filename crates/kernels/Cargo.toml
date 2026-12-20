@@ -21,6 +21,8 @@ mut_reclaim_after_complete = []
 # Negative controls: a foreign name or another path is admitted. Verus and the tests must go red.
 mut_admit_any_name = []
 mut_admit_any_path = []
+# Negative control: a refused RPCSEC_GSS service is allowed. Verus and the tests must go red.
+mut_judge_ignores_service = []
 # Negative control: pre-authentication negotiation is unbounded.
 mut_negotiate_unbounded = []
 # Negative control: one source address may open any number of connections.

@@ -7,6 +7,16 @@
 //! address the connection arrived on). Evidence of the other kind, or an
 //! RPC credential flavor the grant does not use, is denied. AUTH_SYS
 //! bodies are client-asserted, so they never select a principal.
+//!
+//! A `Krb5i` grant also names which RPCSEC_GSS services the export accepts
+//! (RFC 2203 §5, RFC 8881 §§2.2.1.1.1.1, 2.6.3.1). A server must implement
+//! krb5, krb5i and krb5p, but each export chooses which it accepts. A call
+//! under a service the export refuses is not an RPC error: session operations
+//! still work and every operation that sets the current filehandle answers
+//! NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows, which lists
+//! exactly the accepted services. The default accepts integrity and privacy
+//! and refuses authentication only. [`judge`] is the one decision for every
+//! call, so who may call and how are never two parallel checks.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 // Verus proves every index below is in bounds (loop invariants).
@@ -48,6 +58,8 @@ pub enum Grant {
     Krb5i {
         /// Permitted machine principals.
         principals: Vec<Vec<u8>>,
+        /// The RPCSEC_GSS services this export accepts.
+        services: Services,
     },
     /// The one host-owned path and the peers the host attests on it.
     Attested {
@@ -76,6 +88,55 @@ pub enum Decision {
     Deny,
 }
 
+/// RFC 2203 §5: rpc_gss_svc_none (krb5).
+pub const NONE: u32 = 1;
+/// RFC 2203 §5: rpc_gss_svc_integrity (krb5i).
+pub const INTEGRITY: u32 = 2;
+/// RFC 2203 §5: rpc_gss_svc_privacy (krb5p).
+pub const PRIVACY: u32 = 3;
+
+/// The services one export accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Services {
+    pub none: bool,
+    pub integrity: bool,
+    pub privacy: bool,
+}
+
+impl Services {
+    /// Integrity and privacy.
+    pub fn standard() -> (s: Services)
+        ensures
+            !s.allows(NONE) && s.allows(INTEGRITY) && s.allows(PRIVACY),
+    {
+        Services { none: false, integrity: true, privacy: true }
+    }
+
+    /// True when the export accepts at least one service.
+    pub open spec fn nonempty(self) -> bool {
+        self.none || self.integrity || self.privacy
+    }
+
+    /// Only the three defined services are ever accepted, and only if enabled.
+    pub open spec fn allows(self, service: u32) -> bool {
+        (service == NONE && self.none) || (service == INTEGRITY && self.integrity) || (service
+            == PRIVACY && self.privacy)
+    }
+
+    /// The decision production calls for every GSS DATA call.
+    pub fn accepts(self, service: u32) -> (b: bool)
+        ensures
+            b == self.allows(service),
+            // No service number outside RFC 2203's three is accepted.
+            b ==> service == NONE || service == INTEGRITY || service == PRIVACY,
+            // An export that accepts nothing refuses everything.
+            !self.nonempty() ==> !b,
+    {
+        (service == NONE && self.none) || (service == INTEGRITY && self.integrity) || (service
+            == PRIVACY && self.privacy)
+    }
+}
+
 /// Whether `name` is one of `names`.
 pub open spec fn has_name(names: Seq<Vec<u8>>, name: Seq<u8>) -> bool {
     exists|i: int| 0 <= i < names.len() && (#[trigger] names[i])@ == name
@@ -84,7 +145,7 @@ pub open spec fn has_name(names: Seq<Vec<u8>>, name: Seq<u8>) -> bool {
 /// Whether the grant admits this evidence under this flavor.
 pub open spec fn admits(grant: Grant, evidence: Evidence, flavor: Flavor) -> bool {
     match grant {
-        Grant::Krb5i { principals } => match (evidence, flavor) {
+        Grant::Krb5i { principals, .. } => match (evidence, flavor) {
             (Evidence::Name(name), Flavor::Gss) => has_name(principals@, name@),
             _ => false,
         },
@@ -108,7 +169,7 @@ pub open spec fn is_caller(decision: Decision, evidence: Evidence) -> bool {
 /// The grant lists nobody.
 pub open spec fn empty(grant: Grant) -> bool {
     match grant {
-        Grant::Krb5i { principals } => principals@.len() == 0,
+        Grant::Krb5i { principals, .. } => principals@.len() == 0,
         Grant::Attested { peers, .. } => peers@.len() == 0,
     }
 }
@@ -251,7 +312,7 @@ pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision
             ==> decision is Admit,
 {
     match grant {
-        Grant::Krb5i { principals } => match (evidence, flavor) {
+        Grant::Krb5i { principals, .. } => match (evidence, flavor) {
             (Evidence::Name(name), Flavor::Gss) => {
                 #[cfg(feature = "mut_admit_any_name")]
                 return Decision::Admit(Principal::Gss(copy(name)));
@@ -277,6 +338,95 @@ pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision
             },
             _ => Decision::Deny,
         },
+    }
+}
+
+/// What a call gets: a caller outside the grant is denied, a member calling
+/// under a service the export refuses gets WRONGSEC on filehandle operations,
+/// any other member call proceeds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    /// Uniform reject (RFC 2203 §5.2.3.1), never an oracle for the grant.
+    Deny,
+    /// Run the call; each put-filehandle operation answers NFS4ERR_WRONGSEC.
+    Wrongsec,
+    /// Run the call.
+    Allow,
+}
+
+/// Whether the grant refuses calls under this RPCSEC_GSS service. An attested
+/// grant carries no GSS service: AUTH_SYS has none.
+pub open spec fn refuses_service(grant: Grant, service: u32) -> bool {
+    match grant {
+        Grant::Krb5i { services, .. } => !services.allows(service),
+        Grant::Attested { .. } => false,
+    }
+}
+
+/// Whether the grant admits this evidence (the exec form of [`admits`]).
+fn admitted(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (b: bool)
+    ensures b == admits(*grant, evidence, flavor),
+{
+    match grant {
+        Grant::Krb5i { principals, .. } => match (evidence, flavor) {
+            (Evidence::Name(name), Flavor::Gss) => member(principals.as_slice(), name),
+            _ => false,
+        },
+        Grant::Attested { path, peers } => match (evidence, flavor) {
+            (Evidence::Path { local, peer }, Flavor::Sys) => {
+                local == *path && has_peer(peers.as_slice(), peer)
+            },
+            _ => false,
+        },
+    }
+}
+
+/// The decision production calls for every call on a context or connection
+/// already established: who may call, and under which service. It allocates
+/// nothing, so it costs a membership scan per call.
+pub fn judge(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor, service: u32) -> (v: Verdict)
+    ensures
+        // Default deny, exactly as [`admit`].
+        (v is Deny) == !admits(*grant, evidence, flavor),
+        // A member under a refused service is never allowed.
+        (v is Wrongsec) == (admits(*grant, evidence, flavor) && refuses_service(*grant, service)),
+        (v is Allow) == (admits(*grant, evidence, flavor) && !refuses_service(*grant, service)),
+        // (d) Liveness: a member under an accepted service is allowed.
+        (admits(*grant, evidence, flavor) && !refuses_service(*grant, service)) ==> v is Allow,
+        // Only the three services of RFC 2203 §5 are allowed on a Kerberos grant.
+        (grant is Krb5i && v is Allow) ==> (service == NONE || service == INTEGRITY || service
+            == PRIVACY),
+{
+    if !admitted(grant, evidence, flavor) {
+        return Verdict::Deny;
+    }
+    #[cfg(feature = "mut_judge_ignores_service")]
+    return Verdict::Allow;
+    match grant {
+        Grant::Krb5i { services, .. } => {
+            if services.accepts(service) {
+                Verdict::Allow
+            } else {
+                Verdict::Wrongsec
+            }
+        },
+        Grant::Attested { .. } => Verdict::Allow,
+    }
+}
+
+/// The services a SECINFO answer lists: exactly those the grant accepts, or
+/// `None` for a grant that has no GSS service.
+pub fn offered(grant: &Grant) -> (s: Option<Services>)
+    ensures
+        match (grant, s) {
+            (Grant::Krb5i { services, .. }, Some(offered)) => offered == *services,
+            (Grant::Attested { .. }, None) => true,
+            _ => false,
+        },
+{
+    match grant {
+        Grant::Krb5i { services, .. } => Some(*services),
+        Grant::Attested { .. } => None,
     }
 }
 

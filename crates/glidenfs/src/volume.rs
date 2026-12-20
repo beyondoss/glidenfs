@@ -574,7 +574,7 @@ enum Handle {
 }
 pub(crate) struct Files<'a> {
     /// The RPCSEC_GSS services an export accepts; `None` for AUTH_SYS.
-    pub(crate) services: Option<glidenfs_kernels::service::Services>,
+    pub(crate) services: Option<glidenfs_kernels::admission::Services>,
     volume: &'a Volume,
     client: ClientId,
     current: Option<Handle>,
@@ -752,7 +752,7 @@ impl Files<'_> {
         if let Some(services) = self.services {
             // RFC 8881 §18.29, Kerberos V5, default QOP: one entry
             // for each service the export accepts (§2.6.3.1.1.5).
-            use glidenfs_kernels::service::{INTEGRITY, NONE, PRIVACY};
+            use glidenfs_kernels::admission::{INTEGRITY, NONE, PRIVACY};
             let accepted: Vec<u32> = [NONE, INTEGRITY, PRIVACY]
                 .into_iter()
                 .filter(|service| services.accepts(*service))

@@ -205,7 +205,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         [flag, list, rest @ ..] if service.is_some() && flag == "--krb5-services" => {
             (parse_services(list.to_str().ok_or_else(invalid)?)?, rest)
         }
-        _ => (glidenfs_kernels::service::Services::standard(), args),
+        _ => (glidenfs_kernels::admission::Services::standard(), args),
     };
     #[cfg(feature = "krb5i")]
     let (controlled, args) = match args {
@@ -358,8 +358,8 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
 
 /// `krb5`, `krb5i` and `krb5p`, comma separated, each at most once.
 #[cfg(feature = "krb5i")]
-fn parse_services(list: &str) -> io::Result<glidenfs_kernels::service::Services> {
-    let mut services = glidenfs_kernels::service::Services {
+fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Services> {
+    let mut services = glidenfs_kernels::admission::Services {
         none: false,
         integrity: false,
         privacy: false,

@@ -162,13 +162,16 @@ arguments and results unprotected under a signed header, krb5i signs them
 and krb5p wraps them with confidentiality (the reply token must carry the
 Sealed flag, RFC 4121 §4.2.2, and adds the request token's overhead, which
 is reserved like the MIC). Each export accepts a set of services
-(`glidenfs_kernels::service::Services`, launcher flag
+(`glidenfs_kernels::admission::Services`, part of the `--krb5i` grant, launcher flag
 `--krb5-services krb5,krb5i,krb5p`, default `krb5i,krb5p`). A call under a
 refused service is not an RPC error: SEQUENCE and session operations run,
 and a put-filehandle operation answers NFS4ERR_WRONGSEC unless SECINFO or
 SECINFO_NO_NAME follows (RFC 8881 §2.6.3.1.1.5). SECINFO lists exactly the
-accepted services. The admission kernel of the isolation design should take
-`Services::accepts` as one of its inputs.
+accepted services. Every call is judged by one kernel
+decision, `admission::judge(grant, evidence, flavor, service)`: a caller outside
+the grant is denied, a member under a refused service gets WRONGSEC, any other
+member proceeds. The context handshake uses `admission::admit` over the same
+grant. SECINFO lists `admission::offered(grant)`.
 
 The [trusted controller](crates/glidenfs/src/server/control.rs) can revoke
 an export. A completed RPC record must acquire a permit before admission.

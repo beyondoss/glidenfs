@@ -281,7 +281,7 @@ fn a_refused_service_gets_wrongsec_from_put_operations_only() -> Result<()> {
 #[cfg(feature = "krb5i")]
 #[test]
 fn secinfo_no_name_lists_exactly_the_accepted_services() -> Result<()> {
-    use glidenfs_kernels::service::Services;
+    use glidenfs_kernels::admission::Services;
     let mut f = Fixture::new()?;
     let acceptor =
         crate::rpc::krb5i::Acceptor::new("nfs/localhost@GLIDENFS.TEST", "alice@GLIDENFS.TEST")?;

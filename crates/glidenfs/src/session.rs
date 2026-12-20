@@ -526,9 +526,9 @@ impl Sessions {
     }
     /// The RPCSEC_GSS services this export accepts, or `None` when it is not
     /// a Kerberos export.
-    pub(crate) fn services(&self) -> Option<glidenfs_kernels::service::Services> {
+    pub(crate) fn services(&self) -> Option<glidenfs_kernels::admission::Services> {
         #[cfg(feature = "krb5i")]
-        return self.integrity.as_ref().map(|a| a.services());
+        return self.integrity.as_ref().and_then(|a| a.services());
         #[cfg(not(feature = "krb5i"))]
         None
     }
