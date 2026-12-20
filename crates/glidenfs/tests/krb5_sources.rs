@@ -8,21 +8,24 @@
 
 mod support;
 
-use glidenfs_kernels::admission::CONNECTIONS_PER_SOURCE;
+use glidenfs_kernels::admission::{CONNECTIONS_PER_SOURCE, ESTABLISHED_PER_PRINCIPAL};
 use std::{
-    io::{Error, Result},
+    io::{Error, Result, Write},
+    net::Ipv4Addr,
     sync::atomic::Ordering,
     time::Duration,
 };
-use support::{STOP, Signed, eventually, start};
+use support::{
+    BOTH, STOP, Signed, connect_from, eventually, free_port, serial, start_granting, words,
+};
+use support::start;
 
 /// T2.4 (M4): 32 authenticated connections from one address are served; the
 /// 33rd gets no reply; closing one frees its place (liveness).
 #[test]
 fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port();
+    let _turn = serial();
+    let port = free_port()?;
     let server = start("krb5-sources", &[port])?;
     let mut held = Vec::new();
     for _ in 0..CONNECTIONS_PER_SOURCE {
@@ -44,5 +47,161 @@ fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
         CONNECTIONS_PER_SOURCE + 1
     );
     assert!(again.is_ok(), "{:?}", again.err());
+    Ok(())
+}
+
+/// Stop the listener and report its own exit error, if any.
+fn finish(server: std::thread::JoinHandle<Result<()>>) -> Result<()> {
+    STOP.store(true, Ordering::Release);
+    server
+        .join()
+        .map_err(|_| Error::other("server thread panicked"))?
+}
+
+fn peer(n: u8) -> Ipv4Addr {
+    Ipv4Addr::new(127, 0, 0, n)
+}
+
+/// Pre-authentication denial of service. Attack: one address opens as many
+/// silent TCP connections as it can to a Kerberos listener, holding the
+/// listener's whole pre-authentication pool so that no other address can
+/// authenticate. Guarantee (ARCHITECTURE.md "Who can access a volume?"): an
+/// unauthenticated peer holds only bounded resources, and one address cannot
+/// take the listener from the others. A second address still authenticates.
+#[test]
+fn a_silent_source_cannot_fill_the_pre_auth_pool() -> Result<()> {
+    let _turn = serial();
+    let port = free_port()?;
+    let server = start("krb5-preauth-source", &[port])?;
+    // The listener is up once a connection from the victim's address works.
+    drop(eventually(port, Duration::from_secs(10))?);
+    let silent: Vec<_> = (0..32)
+        .map(|_| connect_from(port, peer(2), None))
+        .collect::<Result<_>>()?;
+    let victim = Signed::connect(port);
+    drop(silent);
+    finish(server)?;
+    assert!(
+        victim.is_ok(),
+        "another address was locked out: {:?}",
+        victim.err()
+    );
+    Ok(())
+}
+
+/// One reply-less RPC NULL under AUTH_NONE, repeated to fill a buffer.
+fn null_calls() -> Vec<u8> {
+    let mut record = Vec::new();
+    words(&mut record, &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]);
+    record.repeat(20_000)
+}
+
+/// Attack: a peer sends NULL calls and never reads the replies, so the
+/// server blocks in `write`. The pre-authentication deadline (5 s, RFC 2203
+/// negotiation included) bounds the whole connection, not only its reads: a
+/// peer that never reads loses its slot, and another address then
+/// authenticates.
+#[test]
+fn a_peer_that_never_reads_loses_its_pre_auth_slot() -> Result<()> {
+    let _turn = serial();
+    let port = free_port()?;
+    let server = start("krb5-preauth-write", &[port])?;
+    drop(eventually(port, Duration::from_secs(10))?);
+    let flood = null_calls();
+    // Four addresses at the per-source cap fill the 16-slot pool.
+    let stalled: Vec<_> = (2..6)
+        .flat_map(|n| (0..4).map(move |_| n))
+        .map(|n| {
+            let flood = flood.clone();
+            std::thread::spawn(move || -> Result<bool> {
+                let mut stream = connect_from(port, peer(n), Some(4096))?;
+                stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+                // Write until the server stops reading: it is blocked in write.
+                for _ in 0..4096 {
+                    if let Err(e) = stream.write_all(&flood) {
+                        let stalled = matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        );
+                        // Hold the connection open, unread, until the test ends.
+                        std::thread::sleep(Duration::from_secs(12));
+                        return Ok(stalled);
+                    }
+                }
+                Ok(false)
+            })
+        })
+        .collect();
+    // Past the 5 second deadline, with every peer still not reading.
+    std::thread::sleep(Duration::from_secs(8));
+    let victim = Signed::connect(port);
+    let mut filled = true;
+    for flooder in stalled {
+        filled &= flooder.join().map_err(|_| Error::other("flooder panicked"))??;
+    }
+    finish(server)?;
+    assert!(filled, "a flooder never filled the server's send buffer");
+    assert!(
+        victim.is_ok(),
+        "non-reading peers still hold the pool: {:?}",
+        victim.err()
+    );
+    Ok(())
+}
+
+/// The child half of the next test: connects as the principal in the
+/// ccache the parent chose, and fails unless a context is established.
+#[test]
+fn child_connects_as_the_caller_in_its_environment() -> Result<()> {
+    let Ok(port) = std::env::var("GLIDENFS_CHILD_PORT") else {
+        // Run alone, nothing to do: the parent test starts this one.
+        return Ok(());
+    };
+    let port = port.parse().map_err(Error::other)?;
+    Signed::connect(port).map(drop)
+}
+
+/// Attack: one member of the grant (alice) establishes contexts until the
+/// export's table is full, so no other member can ever establish. Guarantee:
+/// "contexts, windows and grants are per export" and one grant member is not
+/// the whole grant: alice stops at her per-principal cap, and bob, the other
+/// member, still establishes.
+#[test]
+fn one_principal_cannot_fill_the_export_with_contexts() -> Result<()> {
+    let _turn = serial();
+    let port = free_port()?;
+    let server = start_granting("krb5-principal-cap", &[port], BOTH)?;
+    let mut held = vec![eventually(port, Duration::from_secs(10))?];
+    // Two addresses, so the per-source connection cap is not what stops her.
+    for attempt in 0..(2 * CONNECTIONS_PER_SOURCE) {
+        let source = peer(1 + u8::try_from(attempt % 2).map_err(Error::other)?);
+        match Signed::connect_from(port, source) {
+            Ok(client) => held.push(client),
+            Err(_) => break,
+        }
+    }
+    let bob_ccache =
+        std::env::var("GLIDENFS_BOB_CCACHE").map_err(|e| Error::other(format!("bob: {e}")))?;
+    let bob = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "child_connects_as_the_caller_in_its_environment",
+            "--test-threads=1",
+        ])
+        .env("KRB5CCNAME", bob_ccache)
+        .env("GLIDENFS_CHILD_PORT", port.to_string())
+        .output()?;
+    let count = held.len();
+    drop(held);
+    finish(server)?;
+    assert_eq!(
+        count, ESTABLISHED_PER_PRINCIPAL,
+        "alice established {count} contexts"
+    );
+    assert!(
+        bob.status.success(),
+        "bob was locked out: {}",
+        String::from_utf8_lossy(&bob.stdout)
+    );
     Ok(())
 }

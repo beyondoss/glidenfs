@@ -11,20 +11,53 @@ use libgssapi::{
 use std::{
     ffi::OsString,
     io::{Error, Read, Result, Write},
-    net::TcpStream,
+    net::{Ipv4Addr, SocketAddrV4, TcpStream},
     path::PathBuf,
-    sync::atomic::AtomicBool,
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 pub const SERVICE: &str = "nfs/localhost@GLIDENFS.TEST";
 pub const PRINCIPAL: &str = "alice@GLIDENFS.TEST";
+/// A second grant member, for tests that need two principals.
+pub const BOTH: &str = "alice@GLIDENFS.TEST,bob@GLIDENFS.TEST";
 /// RFC 2203 section 5: the flavor, the INIT and DATA procedures, integrity.
 pub const GSS: u32 = 6;
 pub const INIT: u32 = 1;
 pub const DATA: u32 = 0;
 pub const INTEGRITY: u32 = 2;
 pub static STOP: AtomicBool = AtomicBool::new(false);
+
+/// The tests of one binary share [`STOP`] and one loopback block: they take
+/// turns, and each starts with the flag clear.
+pub fn serial() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    STOP.store(false, Ordering::Release);
+    turn
+}
+
+/// A connection to `127.0.0.1:port` made from the loopback address `source`
+/// (the whole 127.0.0.0/8 block is local), so one test can be several
+/// peers. `receive_buffer` shrinks the client's receive buffer before it
+/// connects, so a peer that never reads backs the server up quickly.
+pub fn connect_from(
+    port: u16,
+    source: Ipv4Addr,
+    receive_buffer: Option<usize>,
+) -> Result<TcpStream> {
+    use rustix::net::{AddressFamily, SocketType, bind, connect, socket, sockopt};
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+    if let Some(size) = receive_buffer {
+        sockopt::set_socket_recv_buffer_size(&fd, size)?;
+    }
+    bind(&fd, &SocketAddrV4::new(source, 0))?;
+    connect(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+    Ok(TcpStream::from(fd))
+}
 
 pub fn words(out: &mut Vec<u8>, w: &[u32]) {
     for w in w {
@@ -105,7 +138,12 @@ pub fn call_header(xid: u32, cred: &[u8]) -> Result<Vec<u8>> {
 
 impl Signed {
     pub fn connect(port: u16) -> Result<Self> {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        Self::connect_from(port, Ipv4Addr::LOCALHOST)
+    }
+
+    /// As [`Self::connect`], from the loopback address `source`.
+    pub fn connect_from(port: u16, source: Ipv4Addr) -> Result<Self> {
+        let mut stream = connect_from(port, source, None)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let target =
             Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(Error::other)?;
@@ -186,6 +224,15 @@ impl Signed {
 /// One Kerberos listener per port, every one granting alice, each on its own
 /// fresh root. The server runs until [`STOP`].
 pub fn start(name: &str, ports: &[u16]) -> Result<std::thread::JoinHandle<Result<()>>> {
+    start_granting(name, ports, PRINCIPAL)
+}
+
+/// As [`start`], granting the comma-separated `principals`.
+pub fn start_granting(
+    name: &str,
+    ports: &[u16],
+    principals: &str,
+) -> Result<std::thread::JoinHandle<Result<()>>> {
     let mut args: Vec<OsString> = vec!["--krb5i".into(), SERVICE.into()];
     for (n, port) in ports.iter().enumerate() {
         let root = fresh_root(&format!("{name}-{n}"))?;
@@ -193,7 +240,7 @@ pub fn start(name: &str, ports: &[u16]) -> Result<std::thread::JoinHandle<Result
             "127.0.0.1".into(),
             port.to_string().into(),
             root.into_os_string(),
-            PRINCIPAL.into(),
+            principals.into(),
         ]);
     }
     Ok(std::thread::spawn(move || {

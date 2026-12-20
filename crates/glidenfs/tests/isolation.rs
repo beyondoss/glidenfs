@@ -234,3 +234,56 @@ fn one_principals_unconfirmed_flood_cannot_evict_anothers_record() -> std::io::R
     assert!(ended.is_ok(), "{ended:?}");
     result
 }
+
+/// Attack: one attested peer, one of up to 64 the grant names, opens
+/// connections until the export's 256 are all its own. Guarantee
+/// (ARCHITECTURE.md "Who can access a volume?", verify/isolation-design.md
+/// 3.3): one peer cannot take an export from the others. Peer A stops at its
+/// cap; peer B, on the same export, is still served.
+#[test]
+fn an_attested_peer_cannot_take_the_whole_export() -> std::io::Result<()> {
+    use std::net::Ipv4Addr;
+    let stop = AtomicBool::new(false);
+    let dir = root("iso-attested-cap")?;
+    let port = free_port()?;
+    let args: Vec<OsString> = [
+        "--attested".as_ref(),
+        "127.0.0.1".as_ref(),
+        port.to_string().as_ref(),
+        dir.as_os_str(),
+        "127.0.0.2,127.0.0.3".as_ref(),
+    ]
+    .iter()
+    .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+    .collect();
+    let served = std::thread::scope(|scope| {
+        let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
+        let work = || -> std::io::Result<Vec<u8>> {
+            drop(connect(port)?); // the listener is up
+            // Peer A holds more connections than an export has room for.
+            let attacker = (0..300)
+                .map(|_| connect_from(Ipv4Addr::new(127, 0, 0, 2), port))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let reply = null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 3), port)?)?;
+            drop(attacker);
+            Ok(reply)
+        };
+        let reply = work();
+        stop.store(true, Ordering::Release);
+        let ended = server
+            .join()
+            .map_err(|_| std::io::Error::other("server thread panicked"))?;
+        assert!(ended.is_ok(), "{ended:?}");
+        reply
+    })?;
+    let mut expected = Vec::new();
+    for w in [0x8000_0018_u32, 7, 1, 0, 0, 0, 0] {
+        expected.extend_from_slice(&w.to_be_bytes());
+    }
+    assert_eq!(
+        served.get(..28),
+        Some(expected.as_slice()),
+        "peer B was shut out: {served:?}"
+    );
+    Ok(())
+}
