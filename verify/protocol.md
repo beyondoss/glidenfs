@@ -9,13 +9,15 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Repeat the [focused compound checks](results.md#commit-before-a-failing-lookup-and-without-sequence)
-in a [full recording](duvet/README.md#recording-a-build) with storage enabled.
-The [previous recording](results.md#commit-storage-timeouts-at-b9bd561)
-passed the two Linux resends but lost two Linux storage comparisons.
-Require both peers in both compound profiles and all twelve storage
-trials on the same build. Then
-independently review [CURRENT_FH preservation](duvet/README.md#reviewing-current-filehandle-preservation).
+**Resume here.** The [26f4791 recording](results.md#commit-storage-and-compound-results-at-26f4791)
+passed all twelve cuts and received an independent pass for CURRENT_FH
+only. The [identity checks](methodology.md#commit-verifier-scope) and
+Mr Boxington integration changed the verification source. Require a new
+[recording](duvet/README.md#recording-a-build) with storage enabled and
+a new review. Next, prove the production reply space decision before
+COMMIT flushes. Cover both reply limits, the final operation, a following
+SETATTR and other following operations. Keep dispatch, slot completion
+and the evidence of actual sync separate from the arithmetic proof.
 Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.
@@ -704,7 +706,7 @@ the recovered bytes with the GlideFS cache disk retained.
 yielded no native keyword rows. Duvet now tracks all 14 source blocks.
 Lines below refer to the original RFC before errata. The
 [worklist](duvet/README.md#automatic-worklist) uses corrected byte offsets.
-Every server behavior remains open. “Paired” means exact source links only.
+Only a build-specific review can close a behavior. “Paired” means exact source links only.
 
 [Files::commit](../crates/glidenfs/src/volume/writeback.rs) requests
 whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wire/conformance/commit.rs)

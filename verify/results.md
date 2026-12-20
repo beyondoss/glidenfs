@@ -6,6 +6,62 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT storage and compound results at 26f4791
+
+**Collected, pilot open.** Repeat the [build recording](duvet/README.md#recording-a-build)
+with `GLIDENFS_RANGE_CUTS=1`, the persistent fixture tools and
+`CARGO_BUILD_JOBS=1`. The private run `evidence-kq1gsgmi` recorded
+storage trial `efea3212dd6a63ab`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source | `44a5ca6503ea7ae46e62160e4b485be60145ae4884560b6989b144191e74b9bd` |
+| Server | `6d2eb4b046f9d2ad104ef472572780eee30dcca65360675301232c94a61b4d59` |
+| Verifier | `0e471a1686c82d7a6ea0d772892a0842d375c3ed2412ef51d43ea81e25cc466e` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `1794e4a0cf47339f4a5d01824eaa58f1666302d68499ea1ef97d4d61fb17be0f` |
+
+All twelve cuts passed readback on retained cache disks. Each peer
+recovered the extension and gap with both counts, the interior slice,
+the whole file after a blocked sync, and prefix and suffix overwrites
+with their changed modification times. During the blocked sync GlideNFS
+returned three DELAY results at SEQUENCE and Linux returned thirteen.
+Both Linux client resend profiles passed after simulated loss.
+
+Both peers passed 114 selected pynfs cases and 15 mounted steps with
+each cache policy. Both compound profiles reproduced the [LOOKUP and
+session checks](#commit-before-a-failing-lookup-and-without-sequence)
+and [CLOSE and CREATE checks](#focused-commit-compound-observations).
+The independent reader rejected 48 individual controls, 34 pair
+omissions and four changed duplicate GETFH results.
+
+There were 290 passes, 21 ignored tests and one failure. Linux again
+returned success with the original verifier after observed writeback
+loss. [The delayed writeback finding](#commit-delayed-writeback-at-706fc8b)
+and earlier reference differences remain open. Verus verified 29
+contracts. Stateright covered 174 terminal COMMIT batch histories.
+
+Private-copy checks rejected a changed upstream outcome, a truncated
+rollback record, an incorrect callback flag, missing pairs of results,
+a different candidate and missing proofs. A missing storage profile
+removed all recovery observations. The strict source audit still failed
+with 1,201 unpaired rows.
+
+**Reviewed pass for byte 1124770 only.** The independent reviewer checked
+all 314 recorded artifact hashes, the production path, 84 successful
+originals and 84 duplicates across two peers and two profiles. The
+[review procedure](duvet/README.md#reviewing-current-filehandle-preservation)
+attached the decision to this build only. The offline audit displayed
+exactly one reviewed pass and rejected a stale results digest.
+Review SHA-256
+`43d827ac6e9d84baf24f130d9d128ee9ca7bbec7782dfaee29fdb1578348809f`.
+The decision covers the current filehandle after success. It leaves
+sync target selection and durability separate.
+
+The later identity reader at `5b9b33c` reproduced the same observations
+and rejected six additional controls on these captures. That diagnostic
+does not transfer the recording or any review to the changed source.
+
 ## COMMIT before a failing LOOKUP and without SEQUENCE
 
 The [paired and mixed commands](#focused-commit-compound-observations)
