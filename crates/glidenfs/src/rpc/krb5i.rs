@@ -5,6 +5,7 @@
 //! 2203 §5.3.2.1), krb5i (integrity, §5.3.2.2) and krb5p (privacy, §5.3.2.3).
 //! Which of them an export accepts is the grant's `Services`, judged per call by
 //! `admission::judge` (glidenfs_kernels::admission).
+use super::{AUTH_BODY_MAX, GARBAGE_ARGS, NFS_PROGRAM, NFS_VERSION, PROC_UNAVAIL};
 use crate::{
     nfs::Call,
     server::{Counted, Export, Slot},
@@ -51,6 +52,15 @@ impl From<Status> for Failure {
     }
 }
 type Result<T> = std::result::Result<T, Failure>;
+
+/// A server-side fault, not a peer's mistake: report the source error and
+/// fail the call with `failure`.
+fn fault<E: std::fmt::Display>(what: &'static str, failure: Failure) -> impl FnOnce(E) -> Failure {
+    move |error| {
+        crate::server::report(format_args!("krb5i {what}: {error}"));
+        failure
+    }
+}
 
 #[derive(Default)]
 struct Window {
@@ -321,7 +331,7 @@ impl Acceptor {
                         && now.saturating_duration_since(ctx.last_use) < IDLE_CONTEXT
                 })
         });
-        let id = crate::session::random().map_err(|_| Failure::Context)?;
+        let id = crate::session::random().map_err(fault("entropy", Failure::Context))?;
         if table.contains_key(&id) {
             return Err(Failure::Context);
         }
@@ -354,7 +364,7 @@ impl Acceptor {
         let (id, context) = match proc {
             INIT if handle.is_empty() => self.create(source)?,
             CONTINUE => (
-                handle.try_into().map_err(|_| Failure::BadCred)?,
+                handle.try_into().or(Err(Failure::BadCred))?,
                 self.lookup(handle)?,
             ),
             _ => return Err(Failure::BadCred),
@@ -386,40 +396,7 @@ impl Acceptor {
         }
         let complete = ctx.gss.is_complete();
         if complete {
-            let info = ctx.gss.info().map_err(|_| Failure::Context)?;
-            if !info.open
-                || info.local
-                || info.mechanism != GSS_MECH_KRB5
-                || !info
-                    .flags
-                    .contains(CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG)
-                || info
-                    .flags
-                    .intersects(CtxFlags::GSS_C_ANON_FLAG | CtxFlags::GSS_C_DELEG_FLAG)
-                || info.lifetime.is_zero()
-                || *info.target_name.export().map_err(|_| Failure::BadCred)? != self.target
-            {
-                return Err(Failure::BadCred);
-            }
-            // A principal outside the grant is rejected exactly as an unknown
-            // context is (RFC 2203 section 5.2.3.1): no oracle for the set.
-            let source = info.source_name.export().map_err(|_| Failure::BadCred)?;
-            let who = admission::admit(&self.admission, Evidence::Name(&source), Flavor::Gss);
-            let Decision::Admit(who) = who else {
-                return Err(Failure::Rejected);
-            };
-            ctx.principal = Some(Arc::new(who));
-            ctx.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
-            ctx.verifier(WINDOW, out)?;
-            ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
-            // One principal cannot hold every context of the export. The
-            // place is the last thing taken: nothing after it can fail.
-            ctx.established = Some(
-                self.established
-                    .acquire(&source.to_vec())
-                    .ok_or(Failure::Rejected)?,
-            );
-            ctx.phase = Phase::Active(Window::default());
+            self.complete(&mut ctx, out)?;
         } else {
             out.words(&[0, 0, 0, 0]);
             ctx.phase = Phase::Negotiating;
@@ -427,6 +404,56 @@ impl Acceptor {
         out.opaque(&id)?;
         out.words(&[u32::from(!complete), 0, WINDOW]);
         out.opaque(reply)?;
+        Ok(())
+    }
+
+    /// The last step of a negotiation: the established context must meet the
+    /// grant's requirements and its principal must be in the grant.
+    fn complete(&self, ctx: &mut Context, out: &mut Output) -> Result<()> {
+        let info = ctx
+            .gss
+            .info()
+            .map_err(fault("context info", Failure::Context))?;
+        if !info.open
+            || info.local
+            || info.mechanism != GSS_MECH_KRB5
+            || !info
+                .flags
+                .contains(CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG)
+            || info
+                .flags
+                .intersects(CtxFlags::GSS_C_ANON_FLAG | CtxFlags::GSS_C_DELEG_FLAG)
+            || info.lifetime.is_zero()
+            || *info
+                .target_name
+                .export()
+                .map_err(fault("target name", Failure::BadCred))?
+                != self.target
+        {
+            return Err(Failure::BadCred);
+        }
+        // A principal outside the grant is rejected exactly as an unknown
+        // context is (RFC 2203 section 5.2.3.1): no oracle for the set.
+        let source = info
+            .source_name
+            .export()
+            .map_err(fault("source name", Failure::BadCred))?;
+        let who = admission::admit(&self.admission, Evidence::Name(&source), Flavor::Gss);
+        let Decision::Admit(who) = who else {
+            return Err(Failure::Rejected);
+        };
+        ctx.principal = Some(Arc::new(who));
+        ctx.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
+        ctx.verifier(WINDOW, out)?;
+        ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
+        // One principal cannot hold every context of the export. The
+        // place is the last thing taken: nothing after it can fail.
+        ctx.established = Some(
+            self.established
+                .acquire(&source.to_vec())
+                .ok_or(Failure::Rejected)?,
+        );
+        ctx.phase = Phase::Active(Window::default());
         Ok(())
     }
 
@@ -466,99 +493,70 @@ impl Acceptor {
             out.words(&[1, 0, 2, 2]);
             return Ok(());
         }
-        let program = x.word()?;
-        let version = x.word()?;
-        let procedure = x.word()?;
-        let flavor = x.word()?;
-        let mut cred = Input(x.opaque(400)?);
-        let header = request
-            .get(..request.len() - x.0.len())
-            .ok_or(Failure::BadCred)?;
-        let verifier = x.word()?;
-        let mic = x.opaque(400)?;
-        if flavor == 0
-            && procedure == 0
-            && cred.0.is_empty()
-            && verifier == 0
-            && mic.is_empty()
-            && x.0.is_empty()
-        {
-            out.words(&[0, 0, 0]);
-            if program != 100003 {
-                out.word(1)
-            } else if version != 4 {
-                out.words(&[2, 4, 4])
-            } else {
-                out.word(0)
-            }
+        let head = CallHeader::parse(request, x)?;
+        if head.is_null_call() {
+            head.answer_null(out);
             return Ok(());
         }
-        if flavor != GSS {
+        if head.flavor != GSS {
             return Err(Failure::Weak);
         }
-        let rpc_version = cred.word()?;
-        let control = cred.word()?;
-        if rpc_version != 1 {
-            return Err(if matches!(control, INIT | CONTINUE) {
-                Failure::Rejected
-            } else {
-                Failure::BadCred
-            });
+        let cred = Credential::parse(Input(head.cred))?;
+        if matches!(cred.control, INIT | CONTINUE) {
+            return self.negotiate(&head, &cred, call, out);
         }
-        let seq = cred.word()?;
-        let service = cred.word()?;
-        let handle = cred.opaque(16)?;
-        cred.end()?;
-        if matches!(control, INIT | CONTINUE) {
-            if procedure != 0 || program != 100003 || version != 4 {
-                return Err(Failure::BadCred);
-            }
-            if verifier != 0 || !mic.is_empty() {
-                return Err(Failure::BadVerifier);
-            }
-            let token = x.opaque(MAX_TOKEN)?;
-            x.end()?;
-            return self
-                .establish(control, handle, token, call.source, out)
-                .map_err(|err| match err {
-                    Failure::Credential | Failure::Context => Failure::Rejected,
-                    other => other,
-                });
-        }
-        if !matches!(control, DATA | DESTROY) || (control == DESTROY && procedure != 0) {
+        if !matches!(cred.control, DATA | DESTROY)
+            || (cred.control == DESTROY && head.procedure != 0)
+            || !matches!(cred.service, NONE | INTEGRITY | PRIVACY)
+        {
             return Err(Failure::BadCred);
         }
-        if !matches!(service, NONE | INTEGRITY | PRIVACY) {
-            return Err(Failure::BadCred);
-        }
-        if verifier != GSS {
+        if head.verifier != GSS {
             return Err(Failure::BadVerifier);
         }
-        let entry = self.lookup(handle)?;
+        self.serve(&head, &cred, export, call, out)
+    }
+
+    /// RFC 2203 §5.2.2: INIT and CONTINUE carry a NULL call whose verifier
+    /// is empty and whose argument is the GSS token.
+    fn negotiate(
+        &self,
+        head: &CallHeader<'_>,
+        cred: &Credential<'_>,
+        call: &Call<'_>,
+        out: &mut Output,
+    ) -> Result<()> {
+        if head.procedure != 0 || head.program != NFS_PROGRAM || head.version != NFS_VERSION {
+            return Err(Failure::BadCred);
+        }
+        if head.verifier != 0 || !head.mic.is_empty() {
+            return Err(Failure::BadVerifier);
+        }
+        let mut body = Input(head.body);
+        let token = body.opaque(MAX_TOKEN)?;
+        body.end()?;
+        self.establish(cred.control, cred.handle, token, call.source, out)
+            .map_err(|err| match err {
+                Failure::Credential | Failure::Context => Failure::Rejected,
+                other => other,
+            })
+    }
+
+    /// A DATA or DESTROY call on an established context.
+    fn serve(
+        &self,
+        head: &CallHeader<'_>,
+        cred: &Credential<'_>,
+        export: &Export,
+        call: &mut Call<'_>,
+        out: &mut Output,
+    ) -> Result<()> {
+        let (seq, service) = (cred.seq, cred.service);
+        let entry = self.lookup(cred.handle)?;
         let mut ctx = crate::session::lock(&entry).or(Err(Failure::Context))?;
-        if !matches!(ctx.phase, Phase::Active(_)) {
-            return Err(Failure::Credential);
-        }
         let now = Instant::now();
-        if now.saturating_duration_since(ctx.last_use) >= IDLE_CONTEXT {
-            ctx.close();
-            return Err(Failure::Credential);
-        }
-        if now >= ctx.until {
-            ctx.close();
-            return Err(Failure::Context);
-        }
-        ctx.gss
-            .verify_mic(header, mic)
-            .map_err(|_| Failure::Credential)?;
-        let Phase::Active(window) = &mut ctx.phase else {
-            return Err(Failure::Credential);
-        };
-        window.record(seq)?;
-        // Privacy needs a context that was established with confidentiality.
-        if service == PRIVACY && !ctx.conf {
-            return Err(Failure::Weak);
-        }
+        ctx.check_usable(now)?;
+        ctx.accept_call(head, seq, service)?;
         // One kernel decision for who may call and under which service.
         let wrongsec = self.wrongsec(ctx.principal.as_deref(), service)?;
         ctx.last_use = now;
@@ -574,90 +572,182 @@ impl Acceptor {
             0
         };
         let status = out.0.len() - 4;
-        if program != 100003 || version != 4 {
+        if head.program != NFS_PROGRAM || head.version != NFS_VERSION {
             out.0.truncate(status);
-            if program != 100003 {
+            if head.program != NFS_PROGRAM {
                 out.word(1)
             } else {
                 out.words(&[2, 4, 4])
             }
             return Ok(());
         }
-        if control == DESTROY {
-            x.end()?;
+        if cred.control == DESTROY {
+            Input(head.body).end()?;
             ctx.close();
             return Ok(());
         }
-        let plain: Vec<u8>;
-        let mut args = match service {
-            // RFC 2203 §5.3.2.1: the arguments and results are not protected.
-            NONE => x,
-            INTEGRITY => match ctx.arguments(x, seq) {
-                Ok(args) => args,
-                Err(_) => {
-                    out.patch(status, 4)?;
-                    return Ok(());
-                }
-            },
-            _ => match ctx.private_arguments(x, seq) {
-                Ok((bytes, overhead)) => {
-                    // The reply token has the request token's overhead.
-                    call.trailer = overhead;
-                    plain = bytes;
-                    Input(&plain)
-                }
-                Err(_) => {
-                    out.patch(status, 4)?;
-                    return Ok(());
-                }
-            },
+        let Ok(arguments) = ctx.arguments(Input(head.body), seq, service) else {
+            out.patch(status, GARBAGE_ARGS)?;
+            return Ok(());
         };
+        // The reply token has the request token's overhead.
+        call.trailer = arguments.trailer.unwrap_or(call.trailer);
         // Avoid holding either GSS mutex during filesystem work.
         drop(ctx);
         if service != NONE {
             out.words(&[0, seq]);
         }
         let body = status + if service == NONE { 4 } else { 8 };
-        let result = match procedure {
-            0 => args.end(),
-            1 => crate::nfs::compound(&mut args, out, export, call),
-            _ => {
-                out.0.truncate(status);
-                out.word(3);
-                return Ok(());
-            }
-        };
-        if result.is_err() {
-            out.0.truncate(status);
-            out.word(4);
+        if !run_procedure(head.procedure, arguments.input(), out, export, call, status) {
             return Ok(());
         }
         if service == NONE {
             return Ok(());
         }
-        let bytes = out.0.get(body..).ok_or(Failure::Silent)?;
         let mut ctx = crate::session::lock(&entry).or(Err(Failure::Silent))?;
-        if service == PRIVACY {
-            // RFC 2203 §5.3.3.4.3: databody_priv is the wrapped seq_num and
-            // results. Only a sealed token is privacy.
-            let wrapped = ctx.gss.wrap(true, bytes).map_err(|_| Failure::Silent)?;
-            if !sealed(&wrapped) || wrapped.len().next_multiple_of(4) - bytes.len() != call.trailer
-            {
-                return Err(Failure::Silent);
-            }
-            out.0.truncate(body - 4);
-            out.opaque(&wrapped)?;
-            return Ok(());
+        ctx.protect_results(service, out, body, call.trailer)
+    }
+}
+
+/// Run the NFS procedure. False when the reply was already replaced by a
+/// PROC_UNAVAIL or GARBAGE_ARGS status.
+fn run_procedure(
+    procedure: u32,
+    mut args: Input<'_>,
+    out: &mut Output,
+    export: &Export,
+    call: &mut Call<'_>,
+    status: usize,
+) -> bool {
+    let result = match procedure {
+        0 => args.end(),
+        1 => crate::nfs::compound(&mut args, out, export, call),
+        _ => {
+            out.0.truncate(status);
+            out.word(PROC_UNAVAIL);
+            return false;
         }
-        let tag = ctx.gss.get_mic(bytes).map_err(|_| Failure::Silent)?;
-        // MIT Kerberos uses a fixed MIC size for a given context.
-        if tag.len().next_multiple_of(4) + 4 != call.trailer {
-            return Err(Failure::Silent);
+    };
+    if result.is_err() {
+        out.0.truncate(status);
+        out.word(GARBAGE_ARGS);
+        return false;
+    }
+    true
+}
+
+/// RFC 5531 §9: the call header, with the cred, verifier and body split out.
+struct CallHeader<'a> {
+    program: u32,
+    version: u32,
+    procedure: u32,
+    flavor: u32,
+    cred: &'a [u8],
+    /// Every byte the header MIC covers: the call up to the verifier.
+    signed: &'a [u8],
+    verifier: u32,
+    mic: &'a [u8],
+    body: &'a [u8],
+}
+
+impl<'a> CallHeader<'a> {
+    /// `x` sits after the RPC version word.
+    fn parse(request: &'a [u8], mut x: Input<'a>) -> Result<Self> {
+        let program = x.word()?;
+        let version = x.word()?;
+        let procedure = x.word()?;
+        let flavor = x.word()?;
+        let cred = x.opaque(AUTH_BODY_MAX)?;
+        let signed = request
+            .get(..request.len() - x.0.len())
+            .ok_or(Failure::BadCred)?;
+        let verifier = x.word()?;
+        let mic = x.opaque(AUTH_BODY_MAX)?;
+        Ok(Self {
+            program,
+            version,
+            procedure,
+            flavor,
+            cred,
+            signed,
+            verifier,
+            mic,
+            body: x.0,
+        })
+    }
+
+    /// RFC 5531 §7.2.1: the unauthenticated NULL probe.
+    fn is_null_call(&self) -> bool {
+        self.flavor == 0
+            && self.procedure == 0
+            && self.cred.is_empty()
+            && self.verifier == 0
+            && self.mic.is_empty()
+            && self.body.is_empty()
+    }
+
+    fn answer_null(&self, out: &mut Output) {
+        out.words(&[0, 0, 0]);
+        if self.program != NFS_PROGRAM {
+            out.word(1)
+        } else if self.version != NFS_VERSION {
+            out.words(&[2, 4, 4])
+        } else {
+            out.word(0)
         }
-        let length = u32::try_from(bytes.len()).map_err(|_| Failure::Silent)?;
-        out.patch(body - 4, length)?;
-        out.opaque(&tag)?;
-        Ok(())
+    }
+}
+
+/// RFC 2203 §5: rpc_gss_cred_vers_1_t.
+struct Credential<'a> {
+    control: u32,
+    seq: u32,
+    service: u32,
+    handle: &'a [u8],
+}
+
+impl<'a> Credential<'a> {
+    fn parse(mut cred: Input<'a>) -> Result<Self> {
+        let rpc_version = cred.word()?;
+        let control = cred.word()?;
+        if rpc_version != 1 {
+            return Err(if matches!(control, INIT | CONTINUE) {
+                Failure::Rejected
+            } else {
+                Failure::BadCred
+            });
+        }
+        let seq = cred.word()?;
+        let service = cred.word()?;
+        let handle = cred.opaque(size_of::<Handle>())?;
+        cred.end()?;
+        Ok(Self {
+            control,
+            seq,
+            service,
+            handle,
+        })
+    }
+}
+
+/// The decoded arguments of one call.
+struct Arguments<'a> {
+    plain: Plain<'a>,
+    /// Privacy only: the bytes the reply token adds to the plain results.
+    trailer: Option<usize>,
+}
+
+enum Plain<'a> {
+    Wire(&'a [u8]),
+    Unwrapped(Vec<u8>),
+}
+
+impl Arguments<'_> {
+    fn input(&self) -> Input<'_> {
+        match &self.plain {
+            Plain::Wire(bytes) => Input(bytes),
+            Plain::Unwrapped(bytes) => Input(bytes),
+        }
     }
 }
 
@@ -668,11 +758,104 @@ fn sealed(token: &[u8]) -> bool {
 }
 
 impl Context {
+    /// The context is active and neither idle nor expired; an idle or expired
+    /// one closes.
+    fn check_usable(&mut self, now: Instant) -> Result<()> {
+        if !matches!(self.phase, Phase::Active(_)) {
+            return Err(Failure::Credential);
+        }
+        if now.saturating_duration_since(self.last_use) >= IDLE_CONTEXT {
+            self.close();
+            return Err(Failure::Credential);
+        }
+        if now >= self.until {
+            self.close();
+            return Err(Failure::Context);
+        }
+        Ok(())
+    }
+
+    /// RFC 2203 §5.3.3.1: the header MIC verifies, the sequence number is
+    /// inside the window and unseen, and privacy only on a confidential
+    /// context.
+    fn accept_call(&mut self, head: &CallHeader<'_>, seq: u32, service: u32) -> Result<()> {
+        self.gss
+            .verify_mic(head.signed, head.mic)
+            .or(Err(Failure::Credential))?;
+        let Phase::Active(window) = &mut self.phase else {
+            return Err(Failure::Credential);
+        };
+        window.record(seq)?;
+        if service == PRIVACY && !self.conf {
+            return Err(Failure::Weak);
+        }
+        Ok(())
+    }
+
+    fn arguments<'a>(&mut self, x: Input<'a>, seq: u32, service: u32) -> Result<Arguments<'a>> {
+        Ok(match service {
+            // RFC 2203 §5.3.2.1: the arguments and results are not protected.
+            NONE => Arguments {
+                plain: Plain::Wire(x.0),
+                trailer: None,
+            },
+            INTEGRITY => Arguments {
+                plain: Plain::Wire(self.integrity_arguments(x, seq)?.0),
+                trailer: None,
+            },
+            _ => {
+                let (bytes, overhead) = self.private_arguments(x, seq)?;
+                Arguments {
+                    plain: Plain::Unwrapped(bytes),
+                    trailer: Some(overhead),
+                }
+            }
+        })
+    }
+
+    /// RFC 2203 §5.3.2.2 and §5.3.2.3: sign or seal the results that start at
+    /// `body` in `out`. A reply that cannot be protected is dropped.
+    fn protect_results(
+        &mut self,
+        service: u32,
+        out: &mut Output,
+        body: usize,
+        trailer: usize,
+    ) -> Result<()> {
+        let bytes = out.0.get(body..).ok_or(Failure::Silent)?;
+        if service == PRIVACY {
+            // RFC 2203 §5.3.3.4.3: databody_priv is the wrapped seq_num and
+            // results. Only a sealed token is privacy.
+            let wrapped = self
+                .gss
+                .wrap(true, bytes)
+                .map_err(fault("wrap", Failure::Silent))?;
+            if !sealed(&wrapped) || wrapped.len().next_multiple_of(4) - bytes.len() != trailer {
+                return Err(Failure::Silent);
+            }
+            out.0.truncate(body - 4);
+            out.opaque(&wrapped)?;
+            return Ok(());
+        }
+        let tag = self
+            .gss
+            .get_mic(bytes)
+            .map_err(fault("get_mic", Failure::Silent))?;
+        // MIT Kerberos uses a fixed MIC size for a given context.
+        if tag.len().next_multiple_of(4) + 4 != trailer {
+            return Err(Failure::Silent);
+        }
+        let length = u32::try_from(bytes.len()).map_err(fault("result length", Failure::Silent))?;
+        out.patch(body - 4, length)?;
+        out.opaque(&tag)?;
+        Ok(())
+    }
+
     fn verifier(&mut self, value: u32, out: &mut Output) -> Result<usize> {
         let tag = self
             .gss
             .get_mic(&value.to_be_bytes())
-            .map_err(|_| Failure::Context)?;
+            .map_err(fault("verifier", Failure::Context))?;
         if tag.len() > 400 {
             return Err(Failure::Context);
         }
@@ -682,13 +865,13 @@ impl Context {
         Ok(4 + tag.len().next_multiple_of(4))
     }
 
-    fn arguments<'a>(&mut self, mut x: Input<'a>, seq: u32) -> Result<Input<'a>> {
+    fn integrity_arguments<'a>(&mut self, mut x: Input<'a>, seq: u32) -> Result<Input<'a>> {
         let body = x.opaque(super::MAX_RECORD)?;
         let tag = x.opaque(MAX_TOKEN)?;
         x.end()?;
         self.gss
             .verify_mic(body, tag)
-            .map_err(|_| Failure::Credential)?;
+            .or(Err(Failure::Credential))?;
         let mut args = Input(body);
         if args.word()? != seq {
             return Err(Failure::Credential);
@@ -704,7 +887,7 @@ impl Context {
         if !sealed(wrapped) {
             return Err(Failure::Credential);
         }
-        let plain = self.gss.unwrap(wrapped).map_err(|_| Failure::Credential)?;
+        let plain = self.gss.unwrap(wrapped).or(Err(Failure::Credential))?;
         let overhead = wrapped
             .len()
             .checked_sub(plain.len())

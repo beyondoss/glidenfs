@@ -6,9 +6,23 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const LAST: u32 = 1 << 31;
+/// RFC 8881 §2.6: the NFS program number and the minor-version-bearing RPC
+/// version it is served at.
+const NFS_PROGRAM: u32 = 100003;
+const NFS_VERSION: u32 = 4;
+/// RFC 5531 §8.2: an `opaque_auth` body is at most 400 bytes.
+const AUTH_BODY_MAX: usize = 400;
+/// RFC 5531 §9: `accept_stat` PROC_UNAVAIL and GARBAGE_ARGS.
+const PROC_UNAVAIL: u32 = 3;
+const GARBAGE_ARGS: u32 = 4;
 const MAX_RECORD: usize = 1024 * 1024;
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+/// A malformed record, keeping the decoder's reason.
+fn malformed(reason: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}"))
 }
 
 fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -172,8 +186,8 @@ pub(crate) fn connection(
 }
 
 pub(crate) fn send(out: &mut Output, socket: &mut impl Write) -> io::Result<()> {
-    let len = u32::try_from(out.0.len() - 4).map_err(|_| invalid())?;
-    out.patch(0, LAST | len).map_err(|_| invalid())?;
+    let len = u32::try_from(out.0.len() - 4).map_err(malformed)?;
+    out.patch(0, LAST | len).map_err(malformed)?;
     socket.write_all(&out.0)
 }
 
@@ -200,29 +214,11 @@ fn drive<R: Read>(
             break;
         }
         let mut x = Input(&request);
-        let xid = x.word().map_err(|_| invalid())?;
-        match x.word().map_err(|_| invalid())? {
+        let xid = x.word().map_err(malformed)?;
+        match x.word().map_err(malformed)? {
             0 => {}
             1 => {
-                // A reply carries no call, so it never meets the revocation
-                // barrier below. It changes callback state, so it enters the
-                // same way: after revocation the connection closes.
-                #[cfg(feature = "krb5i")]
-                let _permit = sessions
-                    .sessions
-                    .integrity
-                    .as_ref()
-                    .map(|acceptor| {
-                        acceptor
-                            .grant
-                            .enter()
-                            .ok_or(io::ErrorKind::PermissionDenied)
-                    })
-                    .transpose()?;
-                bindings
-                    .back
-                    .reply(xid, x.0, sessions)
-                    .map_err(|_| invalid())?;
+                backchannel_reply(xid, x.0, sessions, bindings)?;
                 continue;
             }
             _ => return Err(invalid()),
@@ -257,11 +253,38 @@ fn drive<R: Read>(
         }
         if dispatch(&mut x, &mut out, sessions, &mut call).is_err() {
             out.0.truncate(12);
-            out.words(&[0, 0, 0, 4]);
+            out.words(&[0, 0, 0, GARBAGE_ARGS]);
         }
         send(&mut out, &mut socket)?;
     }
     Ok(())
+}
+
+/// A reply carries no call, so it never meets the revocation barrier in
+/// [`drive`]. It changes callback state, so it enters the same way: after
+/// revocation the connection closes.
+fn backchannel_reply(
+    xid: u32,
+    payload: &[u8],
+    sessions: &crate::server::Export,
+    bindings: &mut crate::session::Bindings,
+) -> io::Result<()> {
+    #[cfg(feature = "krb5i")]
+    let _permit = sessions
+        .sessions
+        .integrity
+        .as_ref()
+        .map(|acceptor| {
+            acceptor
+                .grant
+                .enter()
+                .ok_or(io::ErrorKind::PermissionDenied)
+        })
+        .transpose()?;
+    bindings
+        .back
+        .reply(xid, payload, sessions)
+        .map_err(malformed)
 }
 
 fn dispatch(
@@ -278,9 +301,9 @@ fn dispatch(
     let vers = input.word()?;
     let proc = input.word()?;
     let flavor = input.word()?;
-    let cred = input.opaque(400)?;
+    let cred = input.opaque(AUTH_BODY_MAX)?;
     let verifier = input.word()?;
-    let mac = input.opaque(400)?;
+    let mac = input.opaque(AUTH_BODY_MAX)?;
     if verifier != 0 || !mac.is_empty() {
         out.words(&[1, 1, 3]);
         return Ok(());
@@ -296,7 +319,10 @@ fn dispatch(
             if count > 16 {
                 return Err(BAD_XDR);
             }
-            auth.take(usize::try_from(count).map_err(|_| BAD_XDR)? * 4)?;
+            let Ok(words) = usize::try_from(count) else {
+                return Err(BAD_XDR);
+            };
+            auth.take(words * 4)?;
             auth.end()?;
         }
         _ => {
@@ -306,16 +332,16 @@ fn dispatch(
     }
     out.words(&[0, 0, 0]);
     match (prog, vers, proc) {
-        (100003, 4, 0) => {
+        (NFS_PROGRAM, NFS_VERSION, 0) => {
             input.end()?;
             out.word(0);
         }
-        (100003, 4, 1) => {
+        (NFS_PROGRAM, NFS_VERSION, 1) => {
             out.word(0);
             crate::nfs::compound(input, out, sessions, call)?;
         }
-        (100003, 4, _) => out.word(3),
-        (100003, _, _) => out.words(&[2, 4, 4]),
+        (NFS_PROGRAM, NFS_VERSION, _) => out.word(PROC_UNAVAIL),
+        (NFS_PROGRAM, _, _) => out.words(&[2, 4, 4]),
         _ => out.word(1),
     }
     Ok(())
