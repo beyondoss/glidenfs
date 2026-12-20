@@ -39,7 +39,7 @@ SERVER = {
     "unique": ((1270984,), "Use a unique verifier for each server instance",
                "Check reuse beyond three starts, including restarts without loss."),
     "restart": ((1124102, 1268772), "Change verifier on a restart that can lose data",
-                "Verify turnover after actual storage loss in addition to simulated rollback."),
+                "Check verifier turnover on the persistent GlideFS path."),
     "loss": ((1124102, 1268772), "Change verifier on every non-restart event that may lose uncommitted data",
              "Check verifier rotation on return to service. Refusal alone cannot show rotation."),
     "handle": ((1124770,), "Preserve the current handle on success",
@@ -51,7 +51,7 @@ SERVER = {
     "clean": ((1124853, 1125762), "Succeed when nothing is dirty and no error occurred",
               "Observe a completed background sync before COMMIT independently."),
     "clean_loss": ((1125762,), "Do not treat an empty flush after server failure as an error",
-                   "Repeat after real storage loss and compare the reference at the same recovery point."),
+                   "Compare Linux after the same remount and test loss on the persistent GlideFS path."),
     "delayed": ((1124853,), "Report an unexpected delayed writeback error",
                 "Exercise GlideFS device failure separately from guest ext4 failure."),
     "request_size": ((1332961,), "Count XDR bytes including RPC headers, credentials and verifiers, excluding transport framing",
@@ -465,6 +465,11 @@ def observations(data, trials):
         "The other export committed and read back 4096 bytes.")
     facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
     facts["clean_loss"] = link("restart.json", clean_loss_observation(data["restart"]))
+    returned = link("writeback.json", "After observed ext4 loss, the first COMMIT and retry on the "
+                    "restarted server succeeded with a changed verifier. Same logical server and handle. "
+                    "READ and direct file and device reads agreed on the original 8192 bytes before resend.")
+    for key in ("restart", "clean_loss", "unique"):
+        facts[key] += " " + returned
     partial = data["args"]["trials"]
     facts["args"] += " " + link("args.json", "All 12 partial lengths and the exact GETFH boundary, twice.")
     rpc = [str(r["bytes"]) for r in partial["linux"] if r["result"] == "GARBAGE_ARGS"]

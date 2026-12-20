@@ -214,6 +214,10 @@ if [ -x /bin/glidenfs ]; then
             neighbor_relays
             set -- 127.0.0.1 3049 /export 127.0.0.1 \
                    127.0.0.1 3050 /export/healthy 127.0.0.1
+            if grep -q -- '-true$' /fault-trial; then
+                neighbor_recovery
+                set -- --recovery "$@"
+            fi
         elif [ "$security" = krb5i ]; then
             chmod 755 /etc
             head -c 32 /dev/urandom >/export/.glidenfs-key
@@ -238,7 +242,9 @@ if [ -x /bin/glidenfs ]; then
             "$@" </dev/null &
             server=$!
         fi
-        (while kill -0 "$server" 2>/dev/null; do sleep 1; done; poweroff -f) &
+        if [ -z "${return_trial:-}" ]; then
+            (while kill -0 "$server" 2>/dev/null; do sleep 1; done; poweroff -f) &
+        fi
     fi
 else
 opts=sync,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,sec=$security
@@ -339,7 +345,13 @@ while read -r command; do
         awk -f /trace-moves /run/moves || { echo "OBSERVED INVALID"; continue; }
         echo "OBSERVED MOVES 16"
     elif [ -f /fault ]; then
-        if [ -f /fault-neighbor ] && [ "$command" = observe ]; then neighbor_observe; fi
+        if [ "$command" = reattach ]; then
+            neighbor_reattach
+            continue
+        fi
+        if [ -f /fault-neighbor ] && [ "$command" = observe ] && [ "$phase" != returned ]; then
+            neighbor_observe
+        fi
         fault_command "$command"
     elif [ "$command" = sqlite-raw ] && [ -x /bin/sqlite-raw ]; then
         sqlite-raw || echo 'OBSERVED INVALID'

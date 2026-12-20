@@ -16,12 +16,11 @@ behaviors and 13 of 19 error conditions. Eleven statuses occurred at
 COMMIT. Two occurred only at SEQUENCE. Keep both Linux comparison
 failures and the earlier blocked-sync timeout open.
 
-Next, follow a failed writeback barrier through return to service. Check
-which operations can still return a verifier before restart, distinguish
-an exact replay from a fresh call and compare the first successful
-COMMIT after reactivation with the last successful WRITE before loss.
-The current export fence prevents a fresh success. It cannot demonstrate
-a verifier change without restart. Keep the two obligations separate.
+The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
+observed a changed verifier on the first COMMIT after remount. Next check
+an exact replay of a cached success after the fence against a fresh call
+on that export. Determine whether the export can ever return to service
+without a new instance. Do not count a restart as in-place rotation.
 For the blocked-sync timeout, capture guest block progress at the existing
 held and final snapshots without relaxing the deadline. The focused [saved-handle trial](results.md#saved-handle-after-last-link-removal)
 reached STALE only at a fresh PUTFH. Keep STALE at COMMIT open.

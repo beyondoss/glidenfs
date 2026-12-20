@@ -18,7 +18,11 @@ def guest(directory: Path, server: str | None, kernel: str, healthy: bytes | Non
 
 
 def observations(stdout, trace, server, kernel, healthy, trial):
-    require(stdout == "READY\nFAULT EIO\nFAULT OLD\nFAULT OLD\n", "guest markers")
+    returning = server is not None and trial.endswith("-true")
+    markers = "READY\nFAULT EIO\nFAULT OLD\nFAULT OLD\n"
+    if returning:
+        markers += "FAULT REATTACHED\nFAULT OLD\n"
+    require(stdout == markers, "guest markers")
     image, _, body = trace.partition("Filesystem type is: ef53\n")
     boots = re.findall(r"^FAULT TRIAL (\S+) boot=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", image, re.M)
     require(len(boots) == 1 and boots[0][0] == trial and trace.count("FAULT TRIAL") == 1, "guest trial")
@@ -78,6 +82,24 @@ def observations(stdout, trace, server, kernel, healthy, trial):
         result.update(pid=int(before[2]), start=int(before[3]), sockets=sockets,
                       fault=before[6], healthy=before[7], healthy_sha256=[before[8], digest])
     direct()
+    if returning:
+        # The same guest remounts the same file and starts a new server.
+        target = f"fault={result['fault']} block={block}"
+        original = f"boot={result['boot']} pid={result['pid']} start={result['start']}"
+        old = re.fullmatch(rf"FAULT RETURN phase=before {original} {target} clients=([0-9a-f]{{64}})",
+                           next(rows, ""))
+        require(old, "return identity")
+        require(next(rows, None) == "FAULT UNMOUNTED", "return unmount")
+        direct()
+        new = re.fullmatch(rf"FAULT RETURN phase=after boot={result['boot']} pid=([0-9]+) start=([0-9]+) "
+                           rf"{target} clients=([0-9a-f]{{64}})", next(rows, ""))
+        require(new, "return identity")
+        pid, started = map(int, new.group(1, 2))
+        require(pid > 1 and pid != result["pid"], "return pid")
+        require(started > result["start"], "return start")
+        require(new[3] == old[1], "return clients")
+        direct()
+        result.update(observations=6, return_pid=pid, return_start=started, clients=old[1])
     require(next(rows, None) is None, "direct reads")
     return result
 
@@ -85,7 +107,7 @@ def observations(stdout, trace, server, kernel, healthy, trial):
 def guest_controls(directory, server, kernel, healthy, trial):
     stdout = (directory / "stdout").read_text()
     log = (directory / "stderr").read_text()
-    for reason, changed in [
+    controls = [
         ("guest markers", log),
         ("guest trial", log.replace("FAULT TRIAL ", "FAULT TRIAL 0")),
         ("guest image", log.replace(kernel, "0"*64)),
@@ -95,11 +117,22 @@ def guest_controls(directory, server, kernel, healthy, trial):
         ("fault mapping", log.replace(" 8 error", " 16 error")),
         ("fault EIO", log.replace(EIO, "")),
         ("direct reads", log.replace(ZERO, sha256(bytes(4096)).hexdigest(), 1)),
-        ("neighbor identity", re.sub(r"(phase=after .* pid=)\d+", r"\g<1>1", log)),
+        ("neighbor identity", re.sub(r"(FAULT NEIGHBOR phase=after .* pid=)\d+", r"\g<1>1", log)),
         ("neighbor listeners", re.sub(r"sockets=(\d+):\d+", r"sockets=\1:\1", log)),
         ("neighbor devices", re.sub(r"(fault=(\d+):\d+ healthy=)\d+:", r"\1\2:", log)),
         ("neighbor data", log.replace(sha256(healthy).hexdigest(), "0"*64)),
-    ]:
+    ]
+    if server is not None and trial.endswith("-true"):
+        row = observations(stdout, log, server, kernel, healthy, trial)
+        changed_clients = f"{int(row['clients'], 16) ^ 1:064x}"
+        controls += [
+            ("return identity", re.sub(r"(FAULT RETURN phase=before .* block=)\d+", r"\g<1>0", log)),
+            ("return unmount", log.replace("FAULT UNMOUNTED", "")),
+            ("return pid", log.replace(f"pid={row['return_pid']} ", f"pid={row['pid']} ")),
+            ("return start", log.replace(f"start={row['return_start']} ", f"start={row['start']} ")),
+            ("return clients", log.replace(f"clients={row['clients']}", f"clients={changed_clients}", 1)),
+        ]
+    for reason, changed in controls:
         try:
             markers = stdout.replace("FAULT OLD", "FAULT UPDATED", 1) if reason == "guest markers" else stdout
             observations(markers, changed, server, kernel, healthy, trial)

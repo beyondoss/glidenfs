@@ -206,6 +206,7 @@ elif [[ $restart == 1 ]]; then
     trap 'echo restart >&"$input"' USR2
 elif [[ $fault == 1 ]]; then
     trap 'echo writeback >&"$input"' USR2
+    trap 'echo reattach >&"$input"' URG
 elif [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then
     trap 'echo sqlite-raw >&"$input"' USR2
 elif [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
@@ -264,7 +265,7 @@ while :; do
                 trap 'echo finish >&"$input"' USR2
                 echo "$line" ;;
             READY|OBSERVED\ *) echo "$line" ;;
-            'FAULT EIO'|'FAULT OLD'|'FAULT UPDATED') [[ $fault == 1 ]] || exit 1; echo "$line" ;;
+            'FAULT EIO'|'FAULT OLD'|'FAULT UPDATED'|'FAULT REATTACHED') [[ $fault == 1 ]] || exit 1; echo "$line" ;;
             *) echo "$line" >&2 ;;
         esac
     else

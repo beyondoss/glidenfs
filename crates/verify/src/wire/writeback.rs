@@ -92,6 +92,33 @@ fn open_data<'a>(
     Ok((trace, file))
 }
 
+pub(crate) struct Original {
+    nonce: u64,
+    session: Id,
+    handle: Vec<u8>,
+    verifier: u64,
+}
+
+impl Original {
+    pub(crate) fn reattached(self, stream: &mut TcpStream, capture: &mut impl Write) -> Result<()> {
+        let (mut trace, file) = open_data(stream, capture, self.nonce)?;
+        ensure(trace.session != self.session, "reattachment reused session")?;
+        ensure(
+            file.handle == self.handle,
+            "reattachment changed filehandle",
+        )?;
+        // Compare both COMMIT replies with the original primary WRITE.
+        // No WRITE is sent on the new session before reading the lost
+        // block and the block targeted by the refused stable WRITE.
+        trace.verifier = Some(self.verifier);
+        ensure(
+            trace.delayed_commit(&file.handle)? == Commit::NewVerifier,
+            "reattached COMMIT did not succeed with a new verifier",
+        )?;
+        trace.read(&file, 0, 2 * BLOCK, None)
+    }
+}
+
 pub(crate) fn exercise(
     stream: &mut TcpStream,
     healthy: Option<&mut TcpStream>,
@@ -99,7 +126,7 @@ pub(crate) fn exercise(
     nonce: u64,
     close: bool,
     inject: impl FnOnce() -> Result<()>,
-) -> Result<[Commit; 2]> {
+) -> Result<([Commit; 2], Original)> {
     // Append both streams to one file in issue order.
     let (mut primary, mut other) = (capture, capture);
     let (mut trace, file) = open_data(stream, &mut primary, nonce)?;
@@ -144,5 +171,11 @@ pub(crate) fn exercise(
     if candidate && outcomes == [Commit::Error(5), Commit::Error(5)] {
         trace.expect_write_error(&file.handle)?;
     }
-    Ok(outcomes)
+    let original = Original {
+        nonce,
+        session: trace.session,
+        handle: file.handle,
+        verifier: trace.verifier.ok_or("missing primary WRITE verifier")?,
+    };
+    Ok((outcomes, original))
 }

@@ -307,12 +307,26 @@ def writeback_log(run, name, code, verdict):
     return Path(match[1])
 
 
+WRITEBACK_CONTROLS = [
+    "neighbor ordering", "OPEN sequence", "OPEN state", "RPC roster", "EXCHANGE_ID", "CREATE_SESSION",
+    "UNSTABLE WRITE", "READ payload", "CLOSE", "filehandle", "COMMIT range", "different retry",
+    "SEQUENCE identity", "COMMIT status", "cachethis", "fenced WRITE", "terminal status", "error payload",
+    "COMMIT sentinel", "WRITE sentinel", "result after IO", "neighbor WRITE", "neighbor handle",
+    "neighbor COMMIT", "neighbor READ", "neighbor server identity", "neighbor verifier", "guest markers",
+    "guest trial", "guest image", "guest server", "guest scripts", "fault extent", "fault mapping",
+    "fault EIO", "direct reads", "neighbor identity", "neighbor listeners", "neighbor devices",
+    "neighbor data", "return identity", "return unmount", "return pid", "return start", "return clients",
+    "reattached roster", "reattached scope", "reattached major", "reattached session", "reattached handle",
+    "reattached range", "reattached verifier", "reattached retry", "reattached READ state", "reattached READ bytes",
+]
+
+
 def writeback_checks(run, data, decoded):
     suite = data["harnesses"][WRITEBACK_SUITE]
     require(decoded["server"] == digest(run / "server") and decoded["kernel"] == data["linux"]["image"]
-            and len(decoded["captures"]) == 14 and len(decoded["trials"]) == 4
-            and len(set(decoded["controls"])) == len(decoded["controls"]) == 40
-            and {"neighbor server identity", "neighbor verifier"} <= set(decoded["controls"])
+            and len(decoded["captures"]) == 15 and len(decoded["trials"]) == 4
+            and "live_delayed_writeback-capture/candidate-close-true/reattached.wire" in decoded["captures"]
+            and decoded["controls"] == WRITEBACK_CONTROLS
             and decoded["verdicts"].keys() == WRITEBACK.keys(), "incomplete writeback evidence")
     paths = set()
     for peer, name in WRITEBACK.items():
@@ -893,7 +907,7 @@ def writeback_summary(root, run, data):
                 "changed writeback verdict")
     return (f"[Delayed writeback]({run.name}/writeback.json) · GlideNFS PASS, "
             f"Linux **{result['verdicts']['linux']}**. Four guests, file held open and closed, "
-            "40 controls. GlideNFS returned IO on COMMIT and retry while a second export on "
+            f"{len(WRITEBACK_CONTROLS)} controls. GlideNFS returned IO on COMMIT and retry while a second export on "
             "the same GlideNFS process completed WRITE, COMMIT and READ.")
 
 

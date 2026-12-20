@@ -36,7 +36,7 @@ fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Com
         server.wait_for("FAULT EIO", offset)?;
         server.observe("FAULT OLD")
     };
-    let result = wire::writeback::exercise(
+    let (result, original) = wire::writeback::exercise(
         &mut socket,
         neighbor.as_mut(),
         &capture,
@@ -45,6 +45,18 @@ fn trial(dir: &Path, bin: Option<&Path>, close: bool, nonce: u64) -> Result<[Com
         || inject().map_err(|e| e.to_string()),
     )?;
     server.observe("FAULT OLD")?;
+    if bin.is_some() && close {
+        drop(socket);
+        drop(neighbor);
+        let offset = fs::metadata(&server.log)?.len();
+        server.signal("-URG")?;
+        server.wait_for("FAULT REATTACHED", offset)?;
+        let mut stream = paired::link(&server)?;
+        let mut after = File::create_new(dir.join("reattached.wire"))?;
+        original.reattached(&mut stream, &mut after)?;
+        drop(stream);
+        server.observe("FAULT OLD")?;
+    }
     Ok(result)
 }
 

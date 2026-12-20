@@ -88,6 +88,16 @@ device must match across the first 8192 bytes at all four observations.
 The error mapping covers only the first 4096 bytes. Linux runs the
 single-export comparison without a neighbor or the extra fenced WRITE.
 
+The candidate CLOSE guest enables recovery from startup. After those
+four observations, disconnect both sockets. Stop the original server,
+unmount the data filesystem, verify the mount is absent and remount the
+same restored mapping without reseeding it. Check both direct reads.
+Restart only the primary export, retaining its key and client snapshot.
+The [separate capture](../duvet/commit_writeback.py) `reattached.wire`
+must show the same server scope, major ID and filehandle, a new session
+and a changed COMMIT verifier before any resend. Require agreement on
+the replay, then READ both blocks via NFS and check them directly again.
+
 The fixture supplies `GLIDENFS_FAULT_TRIAL` with the wire nonce and CLOSE
 choice. Each guest echoes this value and its boot ID before arming the
 fault. Each guest's `client.wire` preserves issue order across connections.

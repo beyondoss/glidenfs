@@ -163,7 +163,9 @@ TMPDIR=/dev/shm mise run verify:evidence
 The [delayed writeback pair](../linux/README.md#delayed-writeback) needs
 the device-mapper fixture tools. A collected profile may contain a
 **FAILED** Linux comparison. It records that verdict only after checking
-all four original COMMITs, their retries and the two Linux guest logs. Any
+all four original COMMITs, their retries and the two Linux guest logs.
+The candidate CLOSE trial also requires the first COMMIT after remount,
+its replay and recovered data. Check all 15 files and 55 named controls. Any
 incomplete run, unexpected failure or failing candidate blocks attachment.
 To repeat just the [independent readback](../methodology.md#delayed-writeback-evidence)
 without starting guests, use the recorded kernel digest.

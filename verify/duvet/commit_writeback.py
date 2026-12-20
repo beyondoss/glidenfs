@@ -194,6 +194,80 @@ def neighbor_controls(stream, seed, primary):
     yield reject("neighbor verifier", bad)
 
 
+def check_return(primary, identity, sid, handle, verifier, data):
+    require(identity == primary["identity"], "reattached identity")
+    require(sid.hex() != primary["session"], "reattached session")
+    require(handle.hex() == primary["fh"], "reattached handle")
+    require(verifier != bytes.fromhex(primary["writeverf"]), "reattached verifier")
+    require(data == bytes(8192), "reattached READ bytes")
+
+
+def reattached(stream, seed, primary):
+    # Six setup RPCs, the first COMMIT and its replay, then READ. No resend.
+    require(len(stream) == 9, "reattached roster")
+    sid, handle, state = open_file(stream, True, seed)
+    identity = logical_server(stream)
+    for i in (6, 7):
+        args, res = sequenced(stream[i], [22, 5, 10], sid, 5, True, [],
+                              retry=stream[6] if i == 7 else None)
+        op = args[2].opcommit
+        require(args[1].opputfh.object == res[3].opgetfh.resok4.object == handle, "reattached handle")
+        require(op.offset == op.count == 0, "reattached range")
+        if i == 6:
+            verifier = res[2].opcommit.resok4.writeverf
+    args, res = sequenced(stream[8], [22, 25], sid, 6, True, [])
+    read, done = args[2].opread, res[2].opread.resok4
+    require(args[1].opputfh.object == handle and stateid(read.stateid) == state, "reattached READ state")
+    require(read.offset == 0 and read.count == 8192 and not done.eof, "reattached READ range")
+    check_return(primary, identity, sid, handle, verifier, done.data)
+    return dict(identity=identity, session=sid.hex(), fh=handle.hex(), writeverf=verifier.hex(),
+                read_sha256=sha256(done.data).hexdigest(), commit_xid=7, retry_xid=8, read_xid=9)
+
+
+def return_controls(stream, seed, primary):
+    def reject(reason, bad, expected=primary):
+        try:
+            reattached(bad, seed, expected)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected failure for {reason}: {error}")
+            return reason
+        raise ValueError(f"accepted mutation: {reason}")
+
+    yield reject("reattached roster", stream[:7] + stream[8:])
+    # Change one side of each cross-trace comparison without invalidating
+    # either session's internal consistency.
+    for i, part in enumerate(("scope", "major")):
+        identity = primary["identity"].copy()
+        identity[i] += "00"
+        reject("reattached identity", stream, dict(primary, identity=identity))
+        yield "reattached " + part
+    sid, _, _ = open_file(stream, True, seed)
+    yield reject("reattached session", stream, dict(primary, session=sid.hex()))
+    yield reject("reattached handle", stream, dict(primary, fh=primary["fh"] + "00"))
+    bad = stream.copy()
+    for i in (6, 7):
+        q, r = stream[i]
+        bad[i] = q[:-8] + words(1, 10), r
+    yield reject("reattached range", bad)
+    # Preserve replay equality when reusing the failed WRITE's verifier.
+    for i in (6, 7):
+        q, r = stream[i]
+        bad[i] = q, r[:96] + bytes.fromhex(primary["writeverf"]) + r[104:]
+    yield reject("reattached verifier", bad)
+    for label, index, side, offset, reason in (
+            ("reattached retry", 7, 1, 96, "different retry"),
+            ("reattached READ state", 8, 0, -13, "reattached READ state"),
+            ("reattached READ bytes", 8, 1, -4096, "reattached READ bytes")):
+        bad = stream.copy()
+        pair = list(bad[index])
+        altered = bytearray(pair[side])
+        altered[offset] ^= 1
+        pair[side] = bytes(altered)
+        bad[index] = tuple(pair)
+        reject(reason, bad)
+        yield label
+
+
 def readback(run, kernel):
     sys.path.insert(0, str(run))
     server = sha256((run / "server").read_bytes()).hexdigest()
@@ -244,10 +318,17 @@ def readback(run, kernel):
                 record(directory / path)
             row["guest"] = guest(directory, server if candidate else None, kernel, payload, trial)
             trials[label] = row
+            recovered = directory / "reattached.wire"
+            require(recovered.is_file() == (candidate and close), "reattached capture")
             if candidate and close:
+                after = list(pairs(record(recovered)))
+                row["reattached"] = reattached(after, seed, row)
+                require(row["reattached"]["read_sha256"] == row["guest"]["direct_sha256"],
+                        "reattached backing")
                 controls.extend(wire_controls(stream, seed))
                 controls.extend(neighbor_controls(other, healthy_seed, row))
                 controls.extend(guest_controls(directory, server, kernel, payload, trial))
+                controls.extend(return_controls(after, seed, row))
         # Only a complete, independently explained reference failure is
         # reportable. Never infer it from a nonzero test exit.
         if "SameVerifier" in outcomes:
@@ -257,7 +338,7 @@ def readback(run, kernel):
             verdicts[peer] = "PASS"
     require(len({row["guest"]["boot"] for row in trials.values()}) == 4,
             "reused writeback guest")
-    require(len({v for k, v in captures.items() if k.endswith(".wire")}) == 4, "reused writeback capture")
+    require(len({v for k, v in captures.items() if k.endswith(".wire")}) == 5, "reused writeback capture")
     return {"server": server, "kernel": kernel, "verdicts": verdicts, "trials": trials,
             "controls": controls, "captures": captures}
 

@@ -88,3 +88,60 @@ neighbor_observe() {
     echo "FAULT NEIGHBOR phase=$phase $current sha256=${digest%% *}" >&2
     phase=$next_phase
 }
+
+# Only the closed-file trial restarts. Keep both export identities and
+# their client records on vda, outside the data volume being remounted.
+neighbor_recovery() {
+    return_trial=1
+    for root in /export /export/healthy; do
+        head -c 32 /dev/urandom >"$root/.glidenfs-key"
+        chmod 600 "$root/.glidenfs-key"
+        chown 1000:1000 "$root" "$root/.glidenfs-key"
+    done
+}
+
+return_identity() {
+    test "$(readlink "/proc/$server/exe")" = /bin/glidenfs
+    start=$(awk '{print $22}' "/proc/$server/stat")
+    clients=$(sha256sum /export/.glidenfs-clients)
+    echo "FAULT RETURN phase=$1 boot=$(cat /proc/sys/kernel/random/boot_id) pid=$server start=$start fault=$(stat -c '%d:%i' data) block=$block clients=${clients%% *}" >&2
+}
+
+neighbor_reattach() {
+    test "$return_trial" = 1 && test "$phase" = done || exit 1
+    test -z "$witness"
+    test -s /export/.glidenfs-clients
+    return_identity before
+    kill -KILL "$server"
+    status=0
+    wait "$server" || status=$?
+    test "$status" -eq 137
+    # The two one-shot relays also inherited the data directory.
+    wait "$fault_relay" || :
+    wait "$healthy_relay" || :
+    cd /
+    umount /export/v000
+    if grep -q ' /export/v000 ' /proc/mounts; then exit 1; fi
+    echo 'FAULT UNMOUNTED' >&2
+    mount -t ext4 /dev/dm-0 /export/v000
+    grep -q '^/dev/dm-0 /export/v000 ext4 ' /proc/mounts
+    cd /export/v000/d000
+    fault_read
+    cmp /run/actual /run/zero
+    # The primary port is now free. Launch the same logical server
+    # directly on it, without opening a second neighbor connection.
+    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/glidenfs --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null >/run/returned &
+    server=$!
+    for _ in $(seq 1 300); do
+        kill -0 "$server"
+        if grep -qx READY /run/returned; then
+            return_identity after
+            phase=returned
+            echo 'FAULT REATTACHED'
+            return
+        fi
+        usleep 10000
+    done
+    exit 1
+}

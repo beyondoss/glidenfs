@@ -6,6 +6,28 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Returning to service after ext4 writeback loss
+
+Focused [writeback pair](linux/README.md#delayed-writeback) on the
+5a299eb server with verifier executable
+`fbc281d3adca72dd74a811b97ceffd3b61aac534b4b97ab508cfe2d8e9d95e7c`.
+GlideNFS `098fe1c8e8403f19` passed. Linux `975e41e908ad789d` failed.
+All four original Linux COMMITs and retries retained the old verifier
+after observed loss. GlideNFS reported IO, including on the subsequent
+stable WRITE. The neighboring export remained usable.
+
+In the candidate CLOSE guest, after a process restart and ext4 remount,
+the first successful COMMIT and its retry carried a new verifier before
+any resend. Server scope, major ID, filehandle, client snapshot and inode
+matched. The new session read the original 8192 zeros, including the lost
+4 KiB overwrite and adjacent block. Six direct file and device checks
+agreed. The [reader](duvet/commit_writeback.py) rejected all 55 controls
+and reproduced report
+`678c508e9773826a1170507fb5f39a7d5623267309524b00a66b7c766a6e5254`.
+The remount extension ran only on GlideNFS. Linux recovery, verifier
+rotation without restart, and GlideFS loss remain open. This focused
+recording does not update the combined results below.
+
 ## Saved handle after last-link removal
 
 Focused [paired trial](methodology.md#saved-handle-after-last-link-removal)

@@ -596,6 +596,18 @@ checks the error mapping, fsync witness, direct reads and the neighboring
 export's process, listeners and payload. The streams establish order
 within each recording. The fixture coordinates their relative timing.
 
+On the candidate CLOSE trial, follow the original WRITE through process
+loss and a remount of the same guest ext4 filesystem. Require the same
+boot, device, inode, extent start and client snapshot digest, with a new
+PID and later start time. Check the original and new logical server,
+opaque filehandle and session using independent EXCHANGE_ID and
+CREATE_SESSION results. Compare the new COMMIT verifier directly to the
+original UNSTABLE reply. Check the first COMMIT and duplicate before any
+resend, then compare the 8192-byte READ to both direct reads. Original
+zeros distinguish the lost overwrite and refused adjacent WRITE from
+recovery of either payload. This observes restart following a real error.
+It leaves verifier changes within a running server open.
+
 Compare the decoded outcomes to the manifest, named test, process exit
 and diagnostics. Preserve Linux's failure only when all four original
 COMMITs and retries succeed with the original verifier despite observed
