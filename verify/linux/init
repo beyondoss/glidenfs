@@ -429,6 +429,20 @@ while read -r command; do
         tree_snapshot >/tmp/tree-final
         cmp /tmp/tree-seed /tmp/tree-final
         echo "OBSERVED CLEAN ${suite##*/} nodev block char fifo socket"
+    elif [ "$command" = observe ] && [ -d commit-parent-* ]; then
+        (
+            set -- commit-parent-*
+            test "$#" -eq 1
+            test ! -L "$1"
+            cd "$1"
+            test ! -L child
+            child=absent
+            if [ -e child ]; then
+                test -d child
+                child=$(stat -c %i child)
+            fi
+            echo "OBSERVED COMMIT-CREATE $1 $(stat -c %i .) $child"
+        )
     elif [ "$command" = observe ] && { [ -f forbidden ] || [ -f exclusive2 ] || [ -f exclusive3 ] || [ -f exclusive-all ] || [ -f exclusive-sized ] || [ -f exclusive-write ]; }; then
         for name in forbidden exclusive2 exclusive3 exclusive-all exclusive-sized exclusive-write; do
             if [ -f "$name" ]; then

@@ -166,6 +166,7 @@ impl Trace<'_> {
             client != other && self.session != observer.session && parent == dir,
             "observer must be a second client of the same directory",
         )?;
+        self.commit_before_create(observer, &dir, &mut witness, log)?;
         self.guarded_updates(observer, client, &dir, &item, backing, log)?;
         self.exclusive_permissions(peer, &dir, client, observer, &mut witness, log)?;
         let finding = self.hard_links(peer, &dir, &item, backing, log)?;
@@ -214,6 +215,7 @@ impl Trace<'_> {
         self.read(&file, 0, BLOCK, None)?;
         self.file_changes(&dir, &file)?;
         self.close(&file, false)?;
+        self.commit_current_stateid(&dir, client, &file.handle)?;
         writeln!(
             log,
             "32 rapid overwrites, contents and GETATTR/READDIR change matched"

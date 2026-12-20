@@ -446,14 +446,16 @@ def collect(root, out, run, src, data):
     roster = execute("roster", verifier, "suite", "extended-cases").split()
     repo = Path(os.environ.get("PYNFS", root / "target/pynfs-src")).resolve()
     try:
-        execute("upstream.log", "bash", "verify/pynfs.sh", "--extended", repo, server)
+        execute("upstream.log", "bash", "verify/pynfs.sh", "--verifier", verifier,
+                "--extended", repo, server)
     finally:
         for capture in target.glob("pynfs.*/second"):
             for peer in ("linux", "second"):
                 shutil.copytree(capture.parent / peer, run / peer, ignore=shutil.ignore_patterns("vol"))
             require((run / "second/fixture.sha256").read_text().strip() == candidate, "wrong pynfs server")
             data["upstream"] = outcomes(run, roster)
-    shutil.copy(target / "debug/glidenfs-verify", run / "suite-verifier")
+    upstream_verifier(run, {"verifier": digest(target / "release/glidenfs-verify"),
+                            "upstream.log": digest(run / "upstream.log")})
     execute("compare.log", verifier, "suite", "compare-extended", run / "linux", run / "second")
     require("upstream" in data, "missing upstream captures")
     bindings, = target.glob("pynfs.*/pynfs/nfs4.1")
@@ -518,6 +520,14 @@ def collect(root, out, run, src, data):
     require(candidate == digest(server) and digest(verifier) == digest(target / "release/glidenfs-verify"),
             "changed release executable")
     require(data["source"] == source_id(src) == source_id(root), "changed verification source")
+
+
+def upstream_verifier(run, files):
+    raw = (run / "upstream.log").read_bytes()
+    hashes = re.findall(rb"^pynfs verifier (.*)$", raw, re.M)
+    require(sha256(raw).hexdigest() == files.get("upstream.log")
+            and digest(run / "verifier") == files.get("verifier")
+            and hashes == [files["verifier"].encode()], "wrong pynfs verifier")
 
 
 def paired_offsets(report):
@@ -590,6 +600,8 @@ def commit_links(report, data, files):
         "first COMMIT roster", "first COMMIT arguments", "first COMMIT status",
         "different retry", "COMMIT roster", "type", "short COMMIT", "boundary",
         "writer operation grant", "observer operation grant",
+        "current CLOSE stateid", "COMMIT CREATE backing", "COMMIT CREATE observer",
+        "COMMIT CREATE tail", "COMMIT CREATE XID", "COMMIT CREATE status",
         "saved pair", "saved range", "saved verifier", "current GETFH",
         "saved GETFH", "restored GETFH", "saved directory",
         "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
@@ -616,13 +628,27 @@ def commit_links(report, data, files):
             require(len(flags) == count and all(type(f) is int and f in (0, 1) for f in flags)
                     and (peer == "linux" or flags == [1] * count),
                     f"missing or invalid COMMIT observations for {directory}")
-            for name in expected:
+            names = expected if access or directory == "conformance/candidate" else (*expected, "stdout")
+            for name in names:
                 path = f"{directory}/{name}"
                 require(files.get(path), f"missing COMMIT capture {path}")
                 captures[path] = files[path]
     require(captures == result["captures"], "wrong COMMIT captures")
     require(len(set(captures.values())) == len(captures), "duplicate COMMIT capture")
     handle_witnesses(result.get("handles"))
+    states, stopped = result.get("stateids", {}), result.get("stopped", {})
+    require(states.keys() == stopped.keys() == result["handles"].keys(), "COMMIT compound profiles")
+    for profile, state in states.items():
+        require(state in ({"close": form, "retired": [10025] * 4} for form in ("invalid", "incremented")),
+                "COMMIT current stateid")
+        row = stopped[profile]
+        parent, child, before, after = (row.get(key) for key in ("parent", "child", "before", "after"))
+        require(isinstance(before, list) and len(before) == 7
+                and all(type(value) is int for value in [parent, child, after, *before])
+                and parent == before[2] > 0 and child > 0 and parent != child
+                and before[0] != after and before[4] == 0o700 and 0 <= before[6] < 10**9
+                and row.get("backing") == ("local" if profile == "conformance/candidate" else "guest"),
+                "COMMIT CREATE effects")
     return offsets
 
 
@@ -896,6 +922,7 @@ def build_summary(root, out, report):
     if data["state"] != "collected":
         return False, f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
     directory = out / run
+    upstream_verifier(directory, data["files"])
     passed = recheck_tests(directory, data)
     require(REQUIRED_TESTS <= passed.keys(), "missing named JUnit result")
     require({"proof.json", "commit.json", "restart.json"} <= data["files"].keys()

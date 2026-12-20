@@ -16,11 +16,11 @@ SERVER = {
     "continue": ((1080503,), "Execute the next operation after a successful COMMIT",
                  "Check a following operation with an independently observable effect."),
     "stop": ((1080660,), "Stop the compound at a failed COMMIT",
-             "Verify a trailing mutation had no effect even when no result was returned."),
+             "Compare a different trailing mutation and independently review the observed order."),
     "status": ((1082079,), "Return the last executed operation's status for a nonempty result array",
                "Check COMMIT failure and a later failure after COMMIT success."),
     "stateid": ((1086830,), "Leave the current stateid unchanged across COMMIT",
-                "Use CLOSE with the current stateid after OPEN and COMMIT in one compound."),
+                "Check current and saved stateids across RESTOREFH and review the dispatch path."),
     "storage": ((26898,), "Recover committed data after cascading power losses, OS failures "
                 "and hardware failures outside the storage medium",
                 "Test repeated failures including during recovery. One VM cut covers only one loss point."),
@@ -255,6 +255,14 @@ def observations(data, trials):
     facts = {k: link("commit.json", v) for k, v in wire_observations(data["commit"]).items()}
     for key, value in recovery_observations(trials).items():
         facts[key] = link("ranges.json", value)
+    # commit_links validates both paired profiles, including both peers.
+    states = data["commit"]["stateids"]
+    forms = ", ".join(sorted({r["close"] for r in states.values()}))
+    facts["stateid"] = link("commit.json", "Both peers closed the OPEN with the current stateid after "
+                             f"GETFH and COMMIT. CLOSE results were {forms}. TEST_STATEID confirmed retirement.")
+    facts["stop"] = link("commit.json", "Both peers stopped at directory COMMIT with ISDIR. An independent "
+                          "client and backing checks found no child before or after the duplicate. The same "
+                          "CREATE without COMMIT succeeded.")
     result = data["writeback"]
     for close in ("true", "false"):
         row = result["trials"]["candidate-close-" + close]

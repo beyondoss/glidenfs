@@ -110,6 +110,38 @@ cases distinguish the two targets by status. Two regular files could
 both return success even if the wrong inode was synced. Keep that
 storage question separate from handle preservation.
 
+### COMMIT within a compound
+
+A client can use the current stateid after OPEN
+([§16.2.3.1.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3.1.2)).
+To test preservation, first close the original data OPEN. Use a fresh
+owner in a single SEQUENCE, PUTFH, OPEN, GETFH, COMMIT, CLOSE compound.
+Match GETFH to the known file and COMMIT to the write verifier. Pass the
+special current stateid to CLOSE. A subsequent PUTFH in the middle would
+change the state under test. Check the returned CLOSE stateid and use
+TEST_STATEID to confirm retirement of the exact OPEN. Replace the
+special CLOSE argument with the explicit OPEN stateid in the capture.
+This can give the same reply while bypassing the property. The reader
+must reject it.
+
+To test termination under [§16.2.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-16.2.3),
+create a private directory named for the writer session. On that handle,
+send COMMIT followed by CREATE of a child directory and GETFH. Both the
+original and its duplicate must return ISDIR at COMMIT with no later
+result. Use a second session to check absence and compare the parent's
+change, size, fileid, maximum file size, mode and modification time before
+the first request, between requests and after the duplicate.
+
+As a positive control, issue the identical CREATE and GETFH suffix on
+the same parent without COMMIT. The second client must find the created
+child with the returned handle. At each stage match the parent inode and
+absence or child inode to the backing filesystem. The host fixture uses
+direct metadata reads. The guests also retain the observations in their
+stdout. The session-specific name distinguishes runs on fresh filesystems
+that reuse inode numbers. Check both streams' latest RPC XIDs against the
+driver log. The driver establishes the order across connections. These
+observations cannot exclude a transient change reversed between checks.
+
 ### COMMIT reply limits
 
 Use [Hegel](../crates/glidenfs/tests/properties/commit.rs) for interacting
@@ -326,9 +358,10 @@ it has no slot. Read size, mode and ownership from the recovered directory
 listing. An unchanged mode can confirm the observed value but cannot show
 that an update persisted. Keep the remaining check visible in either case.
 
-The [worklist](duvet/README.md#commit-worklist) still needs explicit
-decisions on applicable proof scope, outstanding differences and review
-before it can close any row. The source-link count measures a separate task.
+The [worklist](duvet/README.md#commit-worklist) can attach an independent
+[CURRENT_FH review](duvet/README.md#reviewing-current-filehandle-preservation)
+to the recorded build. Other rules still need explicit decisions on proof
+scope, outstanding differences and review. Source links count separately.
 
 ### Delayed writeback evidence
 

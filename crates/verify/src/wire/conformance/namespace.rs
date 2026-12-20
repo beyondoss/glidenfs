@@ -47,15 +47,58 @@ fn crossing(reply: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((root, volume))
 }
 
+// The positive control uses exactly the same CREATE and GETFH tail.
+fn mkdir_args(args: &mut Call, name: &str) -> Result<()> {
+    args.words(&[6, 2]);
+    args.opaque(name.as_bytes())?;
+    args.words(&[2, 0, 2, 4, 0o700, 10]);
+    Ok(())
+}
+
+const CHILD: &str = "child";
+
+fn check_creation(
+    backing: &mut Backing<'_>,
+    log: &mut impl Write,
+    name: &str,
+    parent: u64,
+    child: Option<u64>,
+    positions: (usize, usize),
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let expected = child.map_or_else(|| "absent".to_owned(), |ino| ino.to_string());
+    let line = format!("OBSERVED COMMIT-CREATE {name} {parent} {expected}");
+    match backing {
+        Backing::Guest(observe) => observe(&line)?,
+        Backing::Local(root) => {
+            let dir = root.join(name);
+            let meta = dir.symlink_metadata().map_err(|e| e.to_string())?;
+            ensure(meta.is_dir() && meta.ino() == parent, "wrong COMMIT parent")?;
+            match dir.join(CHILD).symlink_metadata() {
+                Ok(m) => ensure(
+                    m.is_dir() && Some(m.ino()) == child,
+                    "unexpected CREATE effect",
+                )?,
+                Err(e) if child.is_none() && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    writeln!(
+        log,
+        "{line} writer={} observer={}",
+        positions.0, positions.1
+    )
+    .map_err(|e| e.to_string())
+}
+
 impl Trace<'_> {
     fn mkdir(&mut self, dir: &[u8], name: &str) -> Result<Vec<u8>> {
         self.last_change = Some(self.object_change(dir)?);
         let mut req = self.sequence("CREATE directory", 4, true)?;
         req.replay = true;
         req.args.putfh(dir)?;
-        req.args.words(&[6, 2]);
-        req.args.opaque(name.as_bytes())?;
-        req.args.words(&[2, 0, 2, 4, 0o700, 10]);
+        mkdir_args(&mut req.args, name)?;
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
         res.op(22)?;
@@ -66,6 +109,73 @@ impl Trace<'_> {
             "wrong mkdir attrset",
         )?;
         self.handle(res, None)
+    }
+
+    // RFC 8881 §§16.2 and 18.3. Check the namespace as well as the result
+    // count. Only the other client issues requests before the duplicate.
+    pub(super) fn commit_before_create(
+        &mut self,
+        observer: &mut Trace<'_>,
+        dir: &[u8],
+        backing: &mut Backing<'_>,
+        log: &mut impl Write,
+    ) -> Result<()> {
+        // Bind each backing observation to this writer's session, even
+        // when clean ext4 images allocate the same inode numbers.
+        let name = format!("commit-parent-{:032x}", u128::from_be_bytes(self.session));
+        let parent = self.mkdir(dir, &name)?;
+        observer.entry(dir, &name, Some(&parent))?;
+        observer.entry(&parent, CHILD, None)?;
+        let before = observer.size_attrs(&parent)?;
+        check_creation(
+            backing,
+            log,
+            &name,
+            before.ino,
+            None,
+            (self.report.pairs, observer.report.pairs),
+        )?;
+
+        let mut req = self.sequence("directory COMMIT before CREATE", 5, true)?;
+        req.args.putfh(&parent)?;
+        req.args.words(&[5, 0, 0, 0]);
+        mkdir_args(&mut req.args, CHILD)?;
+        for duplicate in [false, true] {
+            let reply = self.exchange(&mut req, duplicate)?;
+            let mut res = Xdr(self.response(&reply, &req, 21, 3)?);
+            res.op(22)?;
+            res.expect("COMMIT", 5)?;
+            res.expect("ISDIR", 21)?;
+            res.end()?;
+            observer.entry(&parent, CHILD, None)?;
+            ensure(
+                observer.size_attrs(&parent)? == before,
+                "failed COMMIT changed directory metadata",
+            )?;
+            check_creation(
+                backing,
+                log,
+                &name,
+                before.ino,
+                None,
+                (self.report.pairs, observer.report.pairs),
+            )?;
+        }
+
+        let child = self.mkdir(&parent, CHILD)?;
+        observer.entry(&parent, CHILD, Some(&child))?;
+        let ino = observer.size_attrs(&child)?.ino;
+        check_creation(
+            backing,
+            log,
+            &name,
+            before.ino,
+            Some(ino),
+            (self.report.pairs, observer.report.pairs),
+        )?;
+        self.remove(&parent, CHILD)?;
+        self.last_change = Some(self.object_change(dir)?);
+        self.remove(dir, &name)
     }
 
     fn move_request(&mut self, from: &[u8], old: &str, to: &[u8], new: &str) -> Result<Request> {

@@ -21,6 +21,23 @@ class Evidence(unittest.TestCase):
         (self.run / "proof.json").write_bytes(b"results")
         (self.root / "Cargo.lock").write_text("locked")
 
+    def test_same_verifier_drives_upstream_and_comparison(self):
+        verifier = self.run / "verifier"
+        verifier.write_bytes(b"release")
+        path = self.run / "upstream.log"
+        record = f"pynfs verifier {ev.digest(verifier)}"
+        path.write_text(record + "\n")
+        files = {"verifier": ev.digest(verifier), "upstream.log": ev.digest(path)}
+        ev.upstream_verifier(self.run, files)
+        for log in ("", "pynfs verifier wrong", record + "\n" + record):
+            path.write_text(log + "\n")
+            with self.assertRaisesRegex(ValueError, "pynfs verifier"):
+                ev.upstream_verifier(self.run, {**files, "upstream.log": ev.digest(path)})
+        path.write_text(record + "\n")
+        verifier.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "pynfs verifier"):
+            ev.upstream_verifier(self.run, files)
+
     def test_writeback_failure_requires_exact_linux_result(self):
         name = "linux_delayed_writeback"
         test = "fixture::writeback::" + name
@@ -101,6 +118,18 @@ class Evidence(unittest.TestCase):
         result["controls"] += ["reconnect log", "reconnect transport", "reconnect retry roster",
                                "reconnect verifier", "reconnect entry", "reconnect revision"]
         result["reconnect"] = dict.fromkeys(result["checks"], 1)
+        result["controls"] += ["current CLOSE stateid", "COMMIT CREATE backing", "COMMIT CREATE observer",
+                               "COMMIT CREATE tail", "COMMIT CREATE XID", "COMMIT CREATE status"]
+        result["stateids"] = {}
+        result["stopped"] = {}
+        for key in result["checks"]:
+            local = key == "conformance/candidate"
+            if not local:
+                path = key + "/stdout"
+                files[path] = result["captures"][path] = ev.sha256(path.encode()).hexdigest()
+            result["stateids"][key] = {"close": "invalid", "retired": [10025] * 4}
+            result["stopped"][key] = {"parent": 19, "child": 20, "before": [5, 4096, 19, 1 << 62, 448, 0, 43],
+                                      "after": 6, "backing": "local" if local else "guest"}
         result["levels"] = {name: [0, 1, 2, 0, 2, 2] for name in result["checks"]}
         for name in result["checks"]:
             result["checks"][name] = [1] * 44
@@ -142,6 +171,17 @@ class Evidence(unittest.TestCase):
             ev.commit_links(report, data, files)
         result["handles"] = witnesses()
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
+        for kind, changes in (("stateids", [dict(close="unknown"), dict(retired=[0] * 4)]),
+                              ("stopped", [dict(parent=18), dict(child=19), dict(after=5),
+                                           dict(before=[]), dict(backing="missing")])):
+            for profile, row in result[kind].items():
+                for change in changes:
+                    bad = {**result[kind], profile: {**row, **change}}
+                    with self.assertRaisesRegex(ValueError, "COMMIT"):
+                        ev.commit_links(report, {**data, "commit": {**result, kind: bad}}, files)
+                missing = {k: v for k, v in result[kind].items() if k != profile}
+                with self.assertRaisesRegex(ValueError, "COMMIT"):
+                    ev.commit_links(report, {**data, "commit": {**result, kind: missing}}, files)
         for name in result["levels"]:
             with self.assertRaisesRegex(ValueError, "reconnect"):
                 ev.commit_links(report, {**data, "commit": {**result, "reconnect":
@@ -162,7 +202,9 @@ class Evidence(unittest.TestCase):
                 ev.commit_links(report, data, {**files, key: "changed"})
         copied = dict(result["captures"])
         for key in copied:
-            copied[key] = copied[key.replace("live_ext4_operations-capture", "conformance")]
+            equivalent = key.replace("live_ext4_operations-capture", "conformance")
+            if equivalent in copied:
+                copied[key] = copied[equivalent]
         with self.assertRaisesRegex(ValueError, "duplicate COMMIT"):
             ev.commit_links(report, {**data, "commit": {**result, "captures": copied}}, {**files, **copied})
         data["tests"][ev.LIVE + "operations"] = "IGNORED"

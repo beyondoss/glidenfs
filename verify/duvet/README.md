@@ -190,6 +190,11 @@ require a particular candidate, set `CANDIDATE` to that binary. A byte
 mismatch aborts recording. Without this variable, the recorded identity
 always refers to the retained server in that run.
 
+The recorder passes the retained release verifier to
+`verify/pynfs.sh --verifier` for case selection, registry checks and
+comparison. Audit its logged digest against the release verifier. The
+standalone script builds a debug verifier by default.
+
 | Evidence | What it establishes |
 | --- | --- |
 | Nextest list and JUnit, Cargo doctests | Named tests ran against test builds from this source. Ignored tests stay visible. |
@@ -197,9 +202,10 @@ always refers to the retained server in that run.
 | Stateright | The [replay model](../replay.md), two-restart recovery and [COMMIT batch model](../methodology.md#commit-batch-histories) check bounded histories. |
 | Verus | The kernel crate passed whole-crate verification. The raw `proof.json` is a stream of JSON objects including dependencies. Only the GlideNFS report supplies the kernel verdict and function list. These are source contracts, with a separate compiler and proof toolchain. |
 | Eight paired ext4 cases and five CLI profiles | The release server ran against live fixtures. Each trial checks its recorded server digest. Linux findings remain separate. |
-| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 34 calls and 34 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. One first-position COMMIT per peer and profile checks OP_NOT_IN_SESSION. Re-decode on each audit. Require 38 individual controls and 34 pair omissions to fail for the expected reason. |
+| [COMMIT decoder](commit_wire.py) | Pinned pynfs bindings check 34 calls and 34 retries on each peer in release and ext4. The separate access test adds 12 calls and 12 retries per peer. One first-position COMMIT per peer and profile checks OP_NOT_IN_SESSION. Re-decode on each audit. Require 44 individual controls, 34 pair omissions and the duplicate GETFH control on each profile and peer to fail for the expected reason. |
 | [Reconnect](../methodology.md#commit-after-disconnect) | Check one separate COMMIT and its subsequent RENAME marker per peer in each profile, with independent observation before the retry. Only the driver sees the original send and socket close. |
 | [WRITE stability](../protocol.md#write-inputs-to-commit) | Regenerate Table 20 and check nine possible pairs. Decode empty and one-byte writes for all three levels in both paired profiles. |
+| [COMMIT in a compound](../methodology.md#commit-within-a-compound) | Check CLOSE with the current stateid followed by TEST_STATEID. For ISDIR, check the omitted CREATE on both clients and the backing filesystem. Count these separately from the 34 pairs. |
 | Extended pynfs | Both peers have original per-case outcomes for the 114 selected tests. The other 152 cases remain unrun in this profile. |
 
 Each Nextest process for `glidenfs::properties` clears the same temporary

@@ -158,7 +158,7 @@ def setup(stream, session, writer, candidate, *, min_ops=0):
     return client, handles, state
 
 
-def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None):
+def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None, stop=None):
     if short is None:
         args, result = decode(pair, invalid_write=status == 10036 and 38 in ops)
     else:
@@ -168,10 +168,12 @@ def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=N
         require(pair[0][116:] == prefix + words(5) + bytes(short), "short COMMIT")
         args, result = decode((pair[0] + bytes(12-short), pair[1]))
     res = result.resarray
+    expected_ops = ops[:stop] if stop else (ops[:-1] if status and ops[-1] == 10 else ops)
     require([a.argop for a in args] == ops and result.status == status
-            and [r.resop for r in res] == (ops[:-1] if status and ops[-1] == 10 else ops)
+            and [r.resop for r in res] == expected_ops
             and res[0].opsequence.sr_status == 0
-            and all(r.switch.status == 0 for r in res[1:-1]), "operation results")
+            and all((r.optest_stateid.tsr_status if r.resop == 55 else r.switch.status) == 0
+                    for r in res[1:-1]), "operation results")
     terminal = res[-1].switch
     require((terminal.rcr_status if res[-1].resop == 58 else terminal.status) == status, "terminal status")
     a, r = args[0].opsequence, res[0].opsequence.sr_resok4
@@ -468,6 +470,178 @@ def saved_commits(call, file, item, directory, verifier, names, witnesses):
                         witnesses["saved"].append(names[res[-1].opgetfh.resok4.object])
 
 
+def termination(streams, candidate, manifest, guest):
+    """§16.2.3. Observe the effect of an identical CREATE with and without COMMIT."""
+    writer, observer = streams
+    child = b"child"
+    tail = words(6, 2, 5) + b"child\0\0\0" + words(2, 0, 2, 4, 0o700, 10)
+    hits = [i for i, (q, _) in enumerate(writer) if q[76:84] == words(5, 53)
+            and q.endswith(words(5, 0, 0, 0) + tail)]
+    require(len(hits) == 2 and hits[0] >= 3 and hits[1] == hits[0]+1
+            and hits[0]+9 < len(writer) and len(observer) >= 14, "COMMIT CREATE roster")
+    i = hits[0]
+    first = decode(writer[i])[0][0].opsequence
+    sid, seq = first.sa_sessionid, first.sa_sequenceid
+    name = b"commit-parent-" + sid.hex().encode()
+    client, handles, _ = setup(writer[:window(writer, True)[2]-23], sid, True, candidate, min_ops=8)
+    other = decode(observer[2])[0][0].opsequence.sa_sessionid
+    second, _, _ = setup(observer[:2], other, False, candidate, min_ops=4)
+    require(sid != other and client != second, "COMMIT CREATE clients")
+    root = handles[b"d000"]
+
+    def create(index, number, fh, entry):
+        before, revision = sequenced(writer[index-1], [22, 9], sid, number-1, candidate, [])
+        attrs = revision[2].opgetattr.resok4.obj_attributes
+        require(before[1].opputfh.object == fh and before[2].opgetattr.attr_request ==
+                attrs.attrmask == [8] and len(attrs.attr_vals) == 8, "CREATE change")
+        for n in range(2):
+            args, res = sequenced(writer[index+n], [22, 6, 10], sid, number, candidate, [],
+                                  retry=writer[index] if n else None)
+            op, result = args[2].opcreate, res[2].opcreate.resok4
+            require(args[1].opputfh.object == fh and op.objtype.type == 2 and op.objname == entry
+                    and op.createattrs.attrmask == [0, 2] and op.createattrs.attr_vals == words(0o700)
+                    and result.attrset == [0, 2] and result.cinfo.before == int.from_bytes(attrs.attr_vals, "big")
+                    and result.cinfo.after != result.cinfo.before, "positive CREATE")
+        return res[3].opgetfh.resok4.object, result.cinfo
+
+    parent, _ = create(i-2, seq-1, root, name)
+    require(parent and parent not in handles.values(), "new parent handle")
+    for duplicate in range(2):
+        args, res = checked(writer[i+duplicate], [53, 22, 5, 6, 10], sid, seq, candidate, [],
+                            status=21, retry=writer[i] if duplicate else None, stop=3)
+        require(args[1].opputfh.object == parent and res[-1].opcommit.status == 21,
+                "directory COMMIT before CREATE")
+    created, change = create(i+3, seq+2, parent, child)
+    require(created and created != parent and created not in handles.values()
+            and writer[i+3][0].endswith(tail), "positive CREATE target")
+
+    def lookup(index, fh, entry, result):
+        args, res = sequenced(observer[index], [22, 15, 10], other, index-1,
+                              candidate, [], 0 if result else 2)
+        require(args[1].opputfh.object == fh and args[2].oplookup.objname == entry
+                and (not result or res[3].opgetfh.resok4.object == result), "CREATE observer")
+
+    def snapshot(index, fh):
+        args, res = checked(observer[index], [53, 22, 9, 10], other, index-1, candidate, [])
+        attrs = res[2].opgetattr.resok4.obj_attributes
+        require(not args[0].opsequence.sa_cachethis and args[1].opputfh.object ==
+                res[3].opgetfh.resok4.object == fh and args[2].opgetattr.attr_request ==
+                attrs.attrmask == [0x08100018, 0x00200002] and len(attrs.attr_vals) == 48,
+                "CREATE observer attributes")
+        values = struct.unpack(">QQQQIqI", attrs.attr_vals)
+        require(values[2] > 0 and values[4] == 0o700 and values[-1] < 10**9, "CREATE metadata")
+        return values
+
+    lookup(5, root, name, parent)
+    snapshots = []
+    for index in (6, 8, 10):
+        lookup(index, parent, child, None)
+        snapshots.append(snapshot(index+1, parent))
+    require(len(set(snapshots)) == 1 and snapshots[0][0] == change.before, "failed COMMIT changed parent")
+    lookup(12, parent, child, created)
+    parent_ino, child_ino = snapshots[0][2], snapshot(13, created)[2]
+    require(parent_ino != child_ino, "CREATE inode identity")
+    prefix = f"OBSERVED COMMIT-CREATE {name.decode()} {parent_ino} "
+    observations = [prefix + "absent"] * 3 + [prefix + str(child_ino)]
+
+    def xid(stream, pos):
+        return int.from_bytes(stream[pos][0][:4], "big")
+
+    # XIDs restart for each Trace. Require consecutive values only within
+    # this operation window. The earlier pending-client probe has its own.
+    for stream, start, count in ((writer, i-3, 8), (observer, 5, 9)):
+        initial = xid(stream, start)
+        require(all(xid(stream, start+n) == initial+n for n in range(count)), "CREATE XID progression")
+
+    # The driver samples the last completed request on each connection.
+    marks = [(i-1, 7), (i, 9), (i+1, 11), (i+4, 13)]
+    expected = [f"{line} writer={xid(writer, w)} observer={xid(observer, o)}"
+                for line, (w, o) in zip(observations, marks, strict=True)]
+    for log, lines in [(manifest, expected), (guest, observations)]:
+        if log is not None:
+            require([line for line in log.splitlines() if line.startswith("OBSERVED COMMIT-CREATE")] ==
+                    lines, "COMMIT CREATE backing")
+    return {"parent": parent_ino, "child": child_ino, "before": list(snapshots[0]), "after": change.after,
+            "backing": "guest" if guest is not None else "local"}
+
+
+def termination_controls(streams, manifest):
+    writer, observer = streams
+    i = next(pos for pos, (q, _) in enumerate(writer)
+             if q[76:84] == words(5, 53) and q.endswith(words(5, 0, 0, 0, 6, 2, 5) +
+                                                        b"child\0\0\0" + words(2, 0, 2, 4, 0o700, 10)))
+    for label, stream, pos, reply, offset, expected in (
+        ("COMMIT CREATE status", 0, i+1, 1, -1, "terminal status"),
+        ("COMMIT CREATE tail", 0, i+3, 0, -5, "positive CREATE"),
+        ("COMMIT CREATE observer", 1, 8, 0, -12, "CREATE observer"),
+        ("COMMIT CREATE XID", 0, i+1, None, None, "CREATE XID progression"),
+        ("COMMIT CREATE backing", None, None, None, None, "COMMIT CREATE backing"),
+    ):
+        edited = [writer.copy(), observer.copy()]
+        log = manifest
+        if stream is None:
+            log = manifest.replace("OBSERVED COMMIT-CREATE ", "MISSING ", 1)
+        elif reply is None:
+            reused = writer[i-1][0][:4]
+            call, result = writer[pos]
+            edited[stream][pos] = (reused + call[4:], reused + result[4:])
+        else:
+            pair = list(edited[stream][pos])
+            raw = bytearray(pair[reply])
+            raw[offset] ^= 1
+            pair[reply] = bytes(raw)
+            edited[stream][pos] = tuple(pair)
+        try:
+            termination(edited, True, log, None)
+        except ValueError as error:
+            require(str(error) == expected, f"wrong rejection for {label}: {error}")
+            yield label
+        else:
+            raise ValueError(f"accepted mutation: {label}")
+
+
+def current_position(stream):
+    # GETFH, COMMIT and CLOSE are a fixed 44-byte tail after OPEN.
+    hits = [i for i, (q, _) in enumerate(stream) if q[76:84] == words(6, 53)
+            and q[-44:-36] == words(10, 5) and q[-24:-20] == words(4)]
+    require(len(hits) == 1 and 0 < hits[0] < len(stream) - 1, "current stateid roster")
+    return hits[0]
+
+
+def current_stateid(stream, sid, client, handles, previous, verifier, candidate):
+    # Outside the paired window. The original data OPEN was explicitly closed.
+    i = current_position(stream)
+    seq = decode(stream[i])[0][0].opsequence.sa_sequenceid
+    file = handles[b"data"]
+    args, _ = sequenced(stream[i-1], [22, 4], sid, seq-1, candidate, [])
+    require(args[1].opputfh.object == file and args[2].opclose.seqid == 0
+            and stateid(args[2].opclose.open_stateid) == previous, "previous data CLOSE")
+
+    args, res = sequenced(stream[i], [22, 18, 10, 5, 4], sid, seq, candidate, [])
+    op, opened = args[2].opopen, res[2].opopen.resok4
+    fresh = stateid(opened.stateid)
+    require(args[1].opputfh.object == handles[b"d000"] and op.owner.clientid == client
+            and op.owner.owner == b"commit-current" and op.share_access == 3
+            and op.seqid == op.share_deny == op.openhow.opentype == op.claim.claim == 0
+            and op.claim.file == b"data" and res[3].opgetfh.resok4.object == file
+            and fresh != previous and fresh[0] == 1 and fresh[1] not in (bytes(12), b"\xff"*12)
+            and not (opened.rflags & 2) and opened.delegation.delegation_type == 0, "current OPEN")
+    require(args[4].opcommit.offset == args[4].opcommit.count == 0
+            and res[4].opcommit.resok4.writeverf == verifier, "current COMMIT")
+    require(args[5].opclose.seqid == 0 and stateid(args[5].opclose.open_stateid) == (1, bytes(12)),
+            "current CLOSE stateid")
+    closed = stateid(res[5].opclose.open_stateid)
+    invalid = (0xffffffff, bytes(12))
+    require(closed in (invalid, (2, fresh[1])), "current CLOSE result")
+
+    args, res = sequenced(stream[i+1], [55, 24], sid, seq+1, candidate, [])
+    retired = res[1].optest_stateid.tsr_resok4.tsr_status_codes
+    require([stateid(s) for s in args[1].optest_stateid.ts_stateids] ==
+            [fresh, (0, fresh[1]), (0, bytes(12)), (0xffffffff, b"\xff"*12)]
+            and retired == [10025]*4, "retired OPEN stateid")
+    return {"close": "invalid" if closed == invalid else "incremented", "retired": retired}
+
+
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
@@ -574,9 +748,10 @@ def check(streams, candidate):
             commit(directory, (0, 0), 21)
             commit(b"", (0, 0), 21)
             saved_commits(call, file, item, directory, verifier, names, witnesses)
+            stateids = current_stateid(stream, sid, client, handles, state, verifier, candidate)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
-    return flags, levels, outcomes, witnesses
+    return flags, levels, outcomes, witnesses, stateids
 
 
 def duplicate_control(streams, candidate):
@@ -615,12 +790,17 @@ def controls(streams):
         ("saved pair", 32, 124), ("saved range", 32, -13), ("saved verifier", 32, 112),
         ("current GETFH", 32, 132), ("saved GETFH", 32, -((len(saved) + 3) & ~3)),
         ("restored GETFH", 44, 140), ("saved directory", 52, None),
+        ("current CLOSE stateid", current_position(writer) - start, None),
     ]:
         bad = writer.copy()
         pos = start + index
         request, reply = bad[pos]
         if reason == "COMMIT roster":
             del bad[pos]
+        elif reason == "current CLOSE stateid":
+            # A successful explicit CLOSE would say nothing about the current stateid.
+            explicit = decode((request, reply))[1].resarray[2].opopen.resok4.stateid
+            bad[pos] = request[:-16] + words(explicit.seqid) + explicit.other, reply
         elif reason == "invalid WRITE roster":
             del bad[pos:pos+2]
         elif reason == "WRITE stability":
@@ -889,6 +1069,7 @@ def main(run):
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
     captures, checks, levels, reconnects, statuses, first, handles = {}, {}, {}, {}, {}, {}, {}
+    stateids, stopped = {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -898,18 +1079,26 @@ def main(run):
                 raw = (run / path).read_bytes()
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
-            flags, stability, outcomes, observations = check(streams, peer == "candidate")
+            flags, stability, outcomes, observations, stateids[directory] = check(streams, peer == "candidate")
             checks[directory], levels[directory], statuses[directory] = flags, stability, outcomes
             observations["duplicate_rejected"] = duplicate_control(streams, peer == "candidate")
             handles[directory] = observations
             path = f"{directory}/manifest"
             raw = (run / path).read_bytes()
             captures[path] = sha256(raw).hexdigest()
+            guest = None
+            if directory != "conformance/candidate":
+                log = f"{directory}/stdout"
+                data = (run / log).read_bytes()
+                captures[log] = sha256(data).hexdigest()
+                guest = data.decode()
+            stopped[directory] = termination(streams, peer == "candidate", raw.decode(), guest)
             first[directory] = first_commit(streams[0])
             reconnects[directory] = reconnect(streams[0], raw.decode(), peer == "candidate")
             if directory == "conformance/candidate":
                 rejected = list(controls(streams))
                 rejected.extend(first_controls(streams[0]))
+                rejected.extend(termination_controls(streams, raw.decode()))
                 rejected.extend(reconnect_controls(streams[0], raw.decode()))
     for peer in ("linux", "candidate"):
         directory = f"live_ext4_commit_access-capture/{peer}"
@@ -925,7 +1114,8 @@ def main(run):
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
                       "checks": checks, "statuses": statuses, "controls": rejected, "levels": levels,
-                      "reconnect": reconnects, "first": first, "handles": handles}, sort_keys=True))
+                      "reconnect": reconnects, "first": first, "handles": handles,
+                      "stateids": stateids, "stopped": stopped}, sort_keys=True))
 
 
 if __name__ == "__main__":

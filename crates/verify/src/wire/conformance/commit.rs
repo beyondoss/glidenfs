@@ -329,6 +329,51 @@ impl Trace<'_> {
         .map_err(|e| e.to_string())
     }
 
+    // RFC 8881 §16.2.3.1.2. Neither GETFH nor COMMIT sets a new
+    // filehandle or returns a stateid. CLOSE must still use OPEN's state.
+    pub(super) fn commit_current_stateid(
+        &mut self,
+        dir: &[u8],
+        client: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        ensure(
+            self.limits.ops >= 6,
+            "insufficient operations for current stateid",
+        )?;
+        let mut req = self.sequence("OPEN GETFH COMMIT CLOSE current stateid", 6, true)?;
+        req.args.putfh(dir)?;
+        req.args.words(&[18, 0, 3, 0]);
+        req.args.quad(client);
+        req.args.opaque(b"commit-current")?;
+        req.args.words(&[0, 0]); // NOCREATE, CLAIM_NULL
+        req.args.opaque(b"data")?;
+        req.args.words(&[10, 5, 0, 0, 0]);
+        req.args.words(&[4, 0, 1, 0, 0, 0]);
+
+        let reply = self.rpc(req)?;
+        // Successful COMMIT and CLOSE results have fixed widths including their
+        // operation numbers and statuses (16 and 24 bytes respectively).
+        let (prefix, tail) = reply.split_last_chunk::<40>().ok_or("short COMMIT CLOSE")?;
+        let opened = self.open_result(prefix, false, Some(data))?;
+        let mut res = Xdr(tail);
+        res.op(5)?;
+        ensure(
+            Some(res.quad()?) == self.verifier,
+            "COMMIT verifier changed",
+        )?;
+        res.op(4)?;
+        let seq = res.word()?;
+        let other = res.take(12)?;
+        ensure(
+            (seq == u32::MAX && other == [0; 12])
+                || (seq == 2 && Some(other) == opened.state.get(4..)),
+            "unrelated CLOSE stateid",
+        )?;
+        res.end()?;
+        self.test_ids(&opened.state, &[10025; 4])
+    }
+
     // RFC 8881 §18.46.3. A first-position COMMIT must fail before
     // checking the missing filehandle, even on a session's connection.
     pub(super) fn sessionless_commit(&mut self, log: &mut impl Write) -> Result<()> {

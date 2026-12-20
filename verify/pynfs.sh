@@ -6,9 +6,17 @@ umask 077
 minor=1
 case_arg=()
 root=$(cd "$(dirname "$0")/.." && pwd)
-verify=$root/target/debug/glidenfs-verify
 if (( EUID == 0 )); then echo "Run unprivileged" >&2; exit 2; fi
-(cd "$root" && cargo build --locked -p glidenfs-verify --target-dir "$root/target")
+if [[ ${1:-} == --verifier ]]; then
+    verify=$(realpath -e "${2:?expected a trusted verifier binary}")
+    [[ -f $verify && -x $verify ]] || { echo "Expected a verifier executable" >&2; exit 2; }
+    shift 2
+else
+    verify=$root/target/debug/glidenfs-verify
+    (cd "$root" && cargo build --locked -p glidenfs-verify --target-dir "$root/target")
+fi
+hash=$(sha256sum < "$verify")
+echo "pynfs verifier ${hash%% *}"
 if [[ ${1:-} == --case ]]; then
     route=$("$verify" suite route "${2:-}")
     read -r -a options <<<"$route"
@@ -153,7 +161,7 @@ elif [[ ${1:-} == --baseline ]]; then
     shift
 fi
 if (( $# < 1 || $# > 2 || EUID == 0 )); then
-    echo "usage: bash verify/pynfs.sh [--case ID|--baseline|--expanded|--extended|--tree|--identity|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
+    echo "usage: bash verify/pynfs.sh [--verifier TRUSTED_VERIFIER_BINARY] [--case ID|--baseline|--expanded|--extended|--tree|--identity|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
     exit 2
 fi
 

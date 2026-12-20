@@ -6,6 +6,52 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Focused COMMIT compound observations
+
+Two independent reviewers decoded the [new cases](methodology.md#commit-within-a-compound)
+on both peers in the paired ext4 run `fd516e2e81a73f60` and the mixed
+Linux guest and tmpfs run `521f523c5b674450`.
+
+* CLOSE accepted the current stateid after OPEN, GETFH and COMMIT.
+  TEST_STATEID returned BAD_STATEID for the grant, its sequence-zero
+  form and both special controls.
+* COMMIT on a directory stopped the compound at ISDIR on both attempts.
+  A second client saw unchanged parent attributes and no child at all
+  three checks. The backing directory agreed. Removing COMMIT allowed
+  the same CREATE suffix to succeed. These observations cover the
+  checkpoints only.
+
+The checkout-backed attempt `1caa88ecf4407b6b` timed out on the candidate
+at pair 58, file timestamps (OS error 11). The tmpfs run leaves that
+failure open. The mixed run also retained Linux differences on RENAME,
+link count and change, undefined mode bits and EXCLUSIVE4_1.
+
+To repeat with the [fixture prerequisites](README.md), export
+`CANDIDATE` as the absolute path of the retained b9bd561 release server.
+Use a private tmpfs directory for the mixed run.
+
+```sh
+cargo test --locked -p glidenfs-verify --features krb5i fixture::paired::live_ext4_operations -- --exact --ignored --nocapture --test-threads=1
+cargo build --locked -p glidenfs-verify --features krb5i
+verifier=$(realpath "${CARGO_TARGET_DIR:-target}/debug/glidenfs-verify")
+scratch=$(mktemp -d /dev/shm/glidenfs-focus.XXXXXXXX)
+mkdir "$scratch/target"
+ln -s "$PWD/verify" "$scratch/verify"
+(cd "$scratch" && "$verifier" conformance "$CANDIDATE")
+```
+
+Observed SHA-256 digests, in server, test harness and verifier order
+
+```text
+6d2eb4b046f9d2ad104ef472572780eee30dcca65360675301232c94a61b4d59
+e15f0895f3dbed317c5981a2406470b65466e3cea1c8f83b6d581f232c3363a7
+206eaa191c5723d1c5e5496c85f364373c34b9cdab47697bc30409f057aea5c5
+```
+
+The verifier unit run passed 98 tests with 26 ignored. All 89 Python
+checks passed. These diagnostics reuse a prior server and cannot close
+a rule for a fresh build.
+
 ## COMMIT storage timeouts at b9bd561
 
 **Incomplete profile.** The [recording](duvet/README.md#recording-a-build)
