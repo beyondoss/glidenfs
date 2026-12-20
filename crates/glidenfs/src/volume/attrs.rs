@@ -146,10 +146,20 @@ pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
     }
     Ok(())
 }
+// RFC 8881 §4.2. Only a recovery export reproduces every handle after a
+// restart (§4.2.2). A default export draws a fresh identity key per boot, and
+// its cache may evict a handle, so a handle can stop resolving at any time.
+pub(super) const fn fh_expire_type(recovery: bool) -> u32 {
+    if recovery {
+        0 // FH4_PERSISTENT
+    } else {
+        2 // FH4_VOLATILE_ANY
+    }
+}
 fn supported() -> u128 {
     [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 33,
-        34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 48, 51, 52, 53, 54, 55, 75,
+        34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 48, 51, 52, 53, 54, 55, 75, 76,
     ]
     .into_iter()
     .fold(0, |bits, i| bits | (1u128 << i))
@@ -171,7 +181,7 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
         same &= match attr {
             0 | 75 => Some(mask(&mut a)?) == Bitmap::read(&mut b)?.exact(),
             5..=7 | 9 | 15 | 26 | 34 => a.boolean()? == b.boolean()?,
-            1 | 2 | 10 | 28 | 29 | 35 => a.word()? == b.word()?,
+            1 | 2 | 10 | 28 | 29 | 35 | 76 => a.word()? == b.word()?,
             3 | 4 | 20..=23 | 27 | 30 | 31 | 41..=45 | 55 => a.quad()? == b.quad()?,
             8 => a.take(16)? == b.take(16)?,
             19 => a.opaque(128)? == b.opaque(128)?,
@@ -258,7 +268,7 @@ impl Files<'_> {
             match attr {
                 0 => bitmap(out, supported())?,
                 1 => out.word(nfs_type(fs::FileType::from_raw_mode(m.mode()))?),
-                2 => out.word(2), // FH4_VOLATILE_ANY
+                2 => out.word(fh_expire_type(self.volume.recovery.is_some())),
                 3 => out.quad(generation),
                 4 => out.quad(m.len()),
                 5 | 6 | 9 | 15 | 17 | 18 | 26 | 34 => out.word(1),
@@ -307,6 +317,8 @@ impl Files<'_> {
                 52 => time(out, m.ctime(), m.ctime_nsec())?,
                 53 => time(out, m.mtime(), m.mtime_nsec())?,
                 75 => bitmap(out, creation::EXCLUSIVE_ATTRS)?,
+                // §14.4: names are bytes; FSCHARSET_CAP4_CONTAINS_NON_UTF8.
+                76 => out.word(1),
                 _ => return Err(NOTSUPP),
             }
         }

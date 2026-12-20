@@ -281,7 +281,7 @@ fn attr_value<'a>(d: &mut Dec<'a>, attr: u32) -> Res<&'a [u8]> {
     let before = d.0;
     match attr {
         0 | 75 => drop(d.bitmap()?),
-        1 | 2 | 10 | 11 | 28 | 29 | 33 | 35 | 41 => {
+        1 | 2 | 10 | 11 | 28 | 29 | 33 | 35 | 41 | 76 => {
             d.take(4 * if attr == 41 { 2 } else { 1 })?;
         }
         5..=7 | 9 | 15 | 26 | 34 => drop(d.boolean()?),

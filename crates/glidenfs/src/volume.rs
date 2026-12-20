@@ -1463,4 +1463,54 @@ mod tests {
         assert!(!e.outside.join("x").exists());
         Ok(())
     }
+
+    // RFC 8881 §4.2.2: persistent handles survive a restart; §4.2.3 volatile
+    // ones may expire at any time. Only a recovery export keeps its ids
+    // across restarts, so only it may advertise FH4_PERSISTENT.
+    #[test]
+    fn fh_expire_type_describes_the_handles_the_export_really_gives() -> Result<()> {
+        let e = Escape::new()?;
+        let expire = |volume: &Volume| -> Result<u32> {
+            let mut ops = volume.compound(ClientId(1));
+            ops.set(Handle::Real(volume.root.clone()));
+            let mut args = Output::default();
+            attrs::bitmap(&mut args, 1 << 2)?;
+            let out = op(&mut ops, 9, &args.0)?;
+            Input(out.get(out.len() - 4..).ok_or(BAD_XDR)?).word()
+        };
+        let volume = Volume::new(&e.export)?;
+        assert!(volume.recovery.is_none());
+        assert_eq!(expire(&volume)?, attrs::fh_expire_type(false));
+        assert_eq!(attrs::fh_expire_type(false), 2); // FH4_VOLATILE_ANY
+        assert_eq!(attrs::fh_expire_type(true), 0); // FH4_PERSISTENT
+        Ok(())
+    }
+
+    // RFC 8881 §14.4 and §5.8.2.11. Names are bytes. The departure from
+    // "UTF-8 only" is declared with FSCHARSET_CAP4_CONTAINS_NON_UTF8.
+    #[test]
+    fn non_utf8_names_round_trip_and_fs_charset_cap_declares_them() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let e = Escape::new()?;
+        let raw: &[u8] = b"\xff\xfe-latin1-\xe9";
+        std::fs::write(e.export.join(std::ffi::OsStr::from_bytes(raw)), b"x")?;
+        let volume = Volume::new(&e.export)?;
+        let mut ops = volume.compound(ClientId(1));
+        ops.set(Handle::Real(volume.root.clone()));
+        let mut args = Output::default();
+        attrs::bitmap(&mut args, 1 << 76)?;
+        let out = op(&mut ops, 9, &args.0)?;
+        assert_eq!(Input(out.get(out.len() - 4..).ok_or(BAD_XDR)?).word()?, 1);
+        // LOOKUP by the same bytes finds the file, and READDIR returns them unchanged.
+        op(&mut ops, 15, &name(raw)?)?;
+        ops.set(Handle::Real(volume.root.clone()));
+        let mut list = Output::default();
+        list.quad(0);
+        list.quad(0);
+        list.words(&[4096, 4096]);
+        attrs::bitmap(&mut list, 0)?;
+        let out = op(&mut ops, 26, &list.0)?;
+        assert!(out.windows(raw.len()).any(|w| w == raw));
+        Ok(())
+    }
 }
