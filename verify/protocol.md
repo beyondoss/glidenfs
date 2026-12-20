@@ -9,14 +9,11 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with evidence to review. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** Check a fresh storage-enabled recording against the
-[twelve earlier trials](results.md#commit-prefix-and-suffix-at-430c93f).
-Require `commit::observe`, exact counter checks, both stable drain paths,
-the seeded wrap, the cross-inode failure, both mounted cache profiles and
-both [Linux resends](restart.md#linux-resend-recording). Independently
-review the results, beginning with [CURRENT_FH preservation](duvet/README.md#reviewing-current-filehandle-preservation).
-The [reopen READs](results.md#incomplete-commit-profile-at-53cc958)
-need a fresh recording after the reader correction.
+**Resume here.** The [new recording](results.md#commit-storage-timeouts-at-b9bd561)
+passed the two Linux resends but lost two Linux storage comparisons.
+Check current stateid preservation and observable COMPOUND termination.
+Rerun all twelve trials on one build when host contention permits, and
+independently review [CURRENT_FH preservation](duvet/README.md#reviewing-current-filehandle-preservation).
 Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.

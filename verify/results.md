@@ -6,6 +6,48 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT storage timeouts at b9bd561
+
+**Incomplete profile.** The [recording](duvet/README.md#recording-a-build)
+`evidence-5ino5ye1` completed all twelve attempts in
+`cb24c291a08e1e24`. The storage driver reported six passes on GlideNFS
+and four on Linux. Two Linux trials failed. The command exited 1 before
+the combined independent storage readback. No behavior earned closure.
+
+* RangeCommit recorded the successful UNSTABLE4 WRITE at XID 7, followed
+  by the COMMIT and GETFH call at XID 8 with no recorded reply.
+  The driver reported OS error 11 with an eight-second socket timeout.
+  The trace cannot show whether the server executed COMMIT.
+* BlockedCommit timed out waiting for the storage guest's initial READY.
+  This attempt never checked a blocked sync. Heavy host I/O pressure
+  coincided with both failures. Causation is unresolved.
+
+The recorder counted 290 passes, 21 ignored tests, 29 verified contracts
+and the [Linux delayed writeback failure](#commit-delayed-writeback-at-706fc8b).
+Both peers passed 114 selected upstream cases each and all 15 mounted
+steps under both cache policies. Earlier reference differences remain open.
+
+The [Linux resend reader](restart.md#linux-resend-recording) passed both
+trials and rejected all 41 altered inputs. Neither reopen emitted READs.
+The held request kept its highest slot at 0. The disconnected retry
+changed it from 0 to 1. Both kept the XID. Separate readback rejected
+truncation of the held request stream, replacement stream, guest trace
+and synced image in private copies.
+
+An independent reviewer decoded both client streams on both servers
+for the conformance and live ext4 profiles. Each of the four combinations
+preserved CURRENT_FH across 21 original successes and 21 duplicates.
+Changing only the duplicate's GETFH failed in each combination.
+The reviewer traced COMMIT's shared receiver and GETFH dispatch in
+the Rust source. No review was attached to this failed build.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `8246ae00717858f7f6b8fc1ed245fc9c3d6c72b0c6b432540ea39862feabf48a` |
+| Server | `6d2eb4b046f9d2ad104ef472572780eee30dcca65360675301232c94a61b4d59` |
+| Verifier | `eedc898e1d569d18759206d6b952a79ee9d8967f46b855acd5b16748ccb77c1f` |
+| Private results.json | `6683c5da3fd220d1a123140260f55b1664e5999859e09f8d49dc7a8f523bcfa8` |
+
 ## Incomplete COMMIT profile at 53cc958
 
 **No profile verdict.** The [storage-enabled recording](duvet/README.md#recording-a-build)
