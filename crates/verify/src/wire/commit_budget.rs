@@ -33,6 +33,14 @@ pub(crate) fn check(
             0x10000
         };
         ensure(flags & 0x70000 == role, "wrong COMMIT budget peer")?;
+        //= rfc8881.txt#section-2.10.6.4
+        //= type=test
+        //# When the
+        //# session is created (Section 18.36), for each channel (fore and back),
+        //# the client and server negotiate the maximum-sized request they will
+        //# send or process (ca_maxrequestsize), the maximum-sized reply they
+        //# will return or process (ca_maxresponsesize), and the maximum-sized
+        //# reply they will store in the reply cache (ca_maxresponsesize_cached).
         let create = Trace::session_request_with_response(client, first, cached, 1, response)?;
         let reply = t
             .rpc(create)
@@ -45,6 +53,13 @@ pub(crate) fn check(
             g.cached, g.response, g.request, g.ops, g.slots
         )
         .map_err(|e| e.to_string())?;
+        //= rfc8881.txt#section-18.36.3
+        //= type=test
+        //# ca_maxresponsesize_cached:
+        //# Like ca_maxresponsesize, but the maximum size of a reply that
+        //# will be stored in the reply cache (Section 2.10.6.1). For each
+        //# channel, the server MAY decrease this value, but MUST NOT
+        //# increase it.
         ensure(
             (8192..=1048576).contains(&g.request)
                 && (256..=cached).contains(&g.cached)
@@ -206,6 +221,12 @@ impl Probe {
             }
         }
         res.end()?;
+        //= rfc8881.txt#section-18.36.3
+        //= type=test
+        //# ca_maxresponsesize:
+        //# The maximum size of a COMPOUND or CB_COMPOUND reply that the
+        //# requester will accept from the replier including RPC headers
+        //# (see the ca_maxrequestsize definition).
         let bytes = reply.len() + 4;
         if peer == Peer::GlideNfs {
             //= rfc8881.txt#section-18.36.3

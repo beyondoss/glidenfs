@@ -38,7 +38,7 @@ class Limits(unittest.TestCase):
     def test_late_error_and_unmodified_sibling(self):
         from commit_limits import backing
         start = sha256(bytes(1048576)).hexdigest()
-        end = b"S"*8000 + b"R"*4 + bytes(1048576 - 8004)
+        end = (b"S"*8000 + bytes(192) + b"R"*8004).ljust(1048576, b"\0")
         item = sha256(b"x"*31).hexdigest()
         obs = [f"OBSERVED data={d} item={item}" for d in (start, sha256(end).hexdigest())]
         output = "READY\n" + "\n".join(obs) + "\n"

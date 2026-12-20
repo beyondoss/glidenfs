@@ -146,3 +146,19 @@ fn slot_keeps_request_and_only_the_requested_reply() {
         assert_eq!(buffer, [b"request".as_slice(), expected].concat());
     }
 }
+
+#[test]
+fn rpc_reply_capacity_excludes_only_the_record_marker() {
+    use glidenfs_kernels::reply::capacity;
+
+    for bound in [0, 1, 256, 512, 515, 69632, u32::MAX] {
+        for framed in [0, 3, 4, 5, 84, 256, 260, 261, 516, usize::MAX] {
+            for trailer in [0, 1, 4, 32, 256, usize::MAX] {
+                let expected = (bound as usize)
+                    .checked_sub(trailer)
+                    .and_then(|limit| Some((limit, limit.checked_sub(framed.checked_sub(4)?)?)));
+                assert_eq!(capacity(bound, framed, trailer), expected);
+            }
+        }
+    }
+}

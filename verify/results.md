@@ -6,6 +6,34 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT channel boundaries
+
+**Focused checks only.** Follow the [input](methodology.md#commit-input-boundaries)
+and [reply](methodology.md#commit-reply-limits) checks. For the wire
+case use the [72b6c4b server and kernel](#partial-commit-recording-at-72b6c4b)
+and run the following with `CANDIDATE` set to its absolute path.
+
+```sh
+RUSTFLAGS=-Dwarnings cargo test --locked -p glidenfs-verify --features krb5i \
+  --bin glidenfs-verify fixture::paired::live_ext4_commit_limits \
+  -- --exact --ignored --nocapture --test-threads=1
+```
+
+Trial `971be58a8fc30c89` used debug harness SHA-256
+`9c5b94ba81b21038d2d0d8451167afe6e0df430c48586db77a559fd27e3b5244`.
+Both peers stopped at SEQUENCE on the 8196-byte request, replayed
+serial 6 and accepted the 8192-byte correction at serial 7.
+Neither changed the rejected WRITE's separate extent. The reader
+rejected all 13 controls. The previous layout could mask a partial WRITE.
+
+The new dispatcher checks passed ten request excesses, six fresh
+reply envelopes and five cached retries. Counting the four-byte TCP
+marker broke both Verus postconditions and returned 10067 instead of
+success on the exact cached fit. Restoring the calculation verified
+47 functions with zero errors. The two recovered prose spans and four
+new pairs bring the inventory to 1,227 rows, 40 paired and 1,187
+unpaired. The repeated grant rules retain their separate locations.
+
 ## Partial COMMIT recording at 72b6c4b
 
 **30 of 39 server behaviors verified, 38 observed.** The new

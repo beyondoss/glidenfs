@@ -148,6 +148,12 @@ impl Channel {
         x.word()?;
         let request = x.word()?.min(69632);
         let response = x.word()?.min(69632);
+        //= rfc8881.txt#section-18.36.3
+        //# ca_maxresponsesize_cached:
+        //# Like ca_maxresponsesize, but the maximum size of a reply that
+        //# will be stored in the reply cache (Section 2.10.6.1). For each
+        //# channel, the server MAY decrease this value, but MUST NOT
+        //# increase it.
         let cached = x.word()?.min(2128).min(response);
         let ops = x.word()?;
         let slots = x.word()?;
@@ -453,6 +459,13 @@ impl Sessions {
         let client = ClientId(x.quad()?);
         let seq = x.word()?;
         let flags = x.word()?;
+        //= rfc8881.txt#section-2.10.6.4
+        //# When the
+        //# session is created (Section 18.36), for each channel (fore and back),
+        //# the client and server negotiate the maximum-sized request they will
+        //# send or process (ca_maxrequestsize), the maximum-sized reply they
+        //# will return or process (ca_maxresponsesize), and the maximum-sized
+        //# reply they will store in the reply cache (ca_maxresponsesize_cached).
         let fore = Channel::read(x)?;
         // Never establish an unprotected callback on an integrity-only export.
         let flags = if self.protected() { flags & !2 } else { flags };
@@ -710,8 +723,14 @@ impl Session {
         //# request that exceeds ca_maxrequestsize, the error
         //# NFS4ERR_REQ_TOO_BIG will be returned per the description in
         //# Section 2.10.6.4.
-        replay::admit_request(count, len, request.len(), self.fore.ops, self.fore.request)
-            .map_err(Status)?;
+        let admission =
+            replay::admit_request(count, len, request.len(), self.fore.ops, self.fore.request);
+        // Use the explicit SEQUENCE alternative. We already have the
+        // complete length and can reject before a REMOVE or WRITE takes effect.
+        //= rfc8881.txt#section-2.10.6.4
+        //# The replier SHOULD set NFS4ERR_REQ_TOO_BIG on
+        //# the operation that exceeds ca_maxrequestsize.
+        admission.map_err(Status)?;
         let slot = self.slots.get(seq.slot as usize).ok_or(Status(10053))?;
         let mut state = lock(slot)?;
         //= rfc8881.txt#section-2.10.6.1.3
@@ -745,13 +764,15 @@ impl Session {
         //# size of the reply would exceed this value, the replier will return
         //# NFS4ERR_REP_TOO_BIG, per the description in Section 2.10.6.4.
         let too_big = Status(overflow);
-        let limit = bound as usize;
-        // The integrity checksum follows the body. Reserve it before
-        // executing anything, including when replaying on a new context.
-        let limit = limit.checked_sub(trailer).ok_or(Status(too_big.0))?;
-        // The four-byte TCP record marker is outside the RPC reply.
-        let minimum = out.0.len().saturating_sub(4) + if count > 1 { seq.next_error } else { 0 };
-        if limit < minimum {
+        // Replay can arrive on a context with different RPC overhead.
+        //= rfc8881.txt#section-18.36.3
+        //# ca_maxresponsesize:
+        //# The maximum size of a COMPOUND or CB_COMPOUND reply that the
+        //# requester will accept from the replier including RPC headers
+        //# (see the ca_maxrequestsize definition).
+        let (limit, room) = glidenfs_kernels::reply::capacity(bound, out.0.len(), trailer)
+            .ok_or(Status(overflow))?;
+        if count > 1 && room < seq.next_error {
             return Err(too_big);
         }
         match decision {
@@ -763,7 +784,7 @@ impl Session {
                     ..
                 } => {
                     let tail = bytes.get(*request_len..).ok_or(BAD_XDR)?;
-                    if out.0.len().saturating_sub(4) + tail.len() > limit {
+                    if tail.len() > room {
                         return Err(too_big);
                     }
                     out.0.extend_from_slice(tail);

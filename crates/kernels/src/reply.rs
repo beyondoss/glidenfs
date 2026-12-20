@@ -28,6 +28,26 @@ pub fn limit(response: u32, cached: u32, cache_requested: bool) -> (result: (u32
     }
 }
 
+/// Exclude the TCP record marker and reserve the pending RPC trailer.
+/// Return the limit through the body and the bytes left after this prefix.
+#[inline]
+pub fn capacity(bound: u32, framed: usize, trailer: usize) -> (result: Option<(usize, usize)>)
+    ensures
+        result is Some <==> 4 <= framed && framed as int - 4 + trailer <= bound,
+        result matches Some((limit, room)) ==> {
+            &&& limit as int + trailer == bound
+            &&& room as int + framed - 4 == limit
+        },
+{
+    let maximum = bound as usize;
+    if framed < 4 || trailer > maximum {
+        return None;
+    }
+    let limit = maximum - trailer;
+    let prefix = framed - 4;
+    if prefix > limit { None } else { Some((limit, limit - prefix)) }
+}
+
 /// Bytes for opcode and status, plus SETATTR's empty attrsset bitmap.
 #[inline]
 pub fn error_size(opcode: u32) -> (size: usize)

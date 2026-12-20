@@ -24,12 +24,19 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1189)
+        self.assertEqual(audit.report(self.run_dir), 1187)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Check applicability"), 1189)
-        self.assertEqual(report.count("Check behavioral evidence"), 36)
+        self.assertEqual(report.count("Check applicability"), 1187)
+        self.assertEqual(report.count("Check behavioral evidence"), 40)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
+        for start, level in [(147679, "AUTO"), (1333677, "AUTO"), (1334446, "MUST")]:
+            row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\t{level}\t"))
+            self.assertIn("CITATION crates/glidenfs/src/session.rs:", row)
+            self.assertIn("TEST crates/verify/src/wire/commit_budget.rs:", row)
+        crossing, = (s for s in linked if s.startswith("rfc8881.txt\t148621\tSHOULD\t"))
+        self.assertIn("CITATION crates/glidenfs/src/session.rs:", crossing)
+        self.assertIn("TEST crates/verify/src/wire/commit_limits.rs:", crossing)
         grant, = (s for s in linked if s.startswith("rfc8881.txt\t1330013\tMUST\t"))
         self.assertIn("CITATION crates/glidenfs/src/session.rs:", grant)
         self.assertIn("TEST crates/glidenfs/src/session/lifecycle.rs:", grant)

@@ -94,7 +94,7 @@ class Pilot(unittest.TestCase):
                                    1270984, 1271128, 1334446, 1335957, 153455, 1330013], "MUST")
         extracted.update(dict.fromkeys([148144, 148815, 149044, 153861], "MAY"))
         extracted.update(dict.fromkeys([135621, 1080503, 1080660, 1082079, 1086830, 1268772,
-                                        148048, 148720, 1332961, 1333403, 1334208, 1335400,
+                                        147679, 148048, 148720, 1332961, 1333403, 1333677, 1334208, 1335400,
                                         57805, 942817, 1431700, 1432538], "AUTO"))
         extracted[148621] = "SHOULD"
         pilot.check_related(locate, extracted)
@@ -284,7 +284,7 @@ class Pilot(unittest.TestCase):
 
     def test_commit_decisions_need_named_results(self):
         functions = [ev.GRANT_PROOF, *ev.EPOCH_PROOFS, "session_replay::reserve_fragment", "reply::finish_operation", "commit::append_verifier", "commit::after_args", "commit::observe", "commit::select", "commit::storage_error",
-                     "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
+                     "reply::limit", "reply::capacity", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",
                 "replayable", "record_reply", "finished", "executes_once", "wraps", "first_use")]
         cases = ["glidenfs-kernels::commit slot_keeps_request_and_only_the_requested_reply",
@@ -304,7 +304,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
                  "glidenfs volume::writeback::tests::failed_commit_fences_the_next_batch_without_losing_its_descriptor",
                  "glidenfs nfs::tests::cached_commit_survives_export_fence_but_fresh_commit_reports_io",
-                 *ev.INPUT_TESTS, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
+                 ev.ARGUMENT_TEST, *ev.INPUT_TESTS, *ev.BUDGET_TESTS, "glidenfs session::tests::check_sequence_transitions",
                  "glidenfs session::tests::check_slot_phase_matches_kernel",
                  "glidenfs session::lifecycle::concurrent_slots_admit_one_execution_each_then_replay_their_own_error"]
         passed = dict.fromkeys(cases, "PASS")

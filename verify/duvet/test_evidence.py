@@ -232,10 +232,10 @@ class Evidence(unittest.TestCase):
             ev.share_links(report, data)
 
     def test_commit_requires_both_profiles_and_builds(self):
-        offsets = (135621, 135724, 148048, 148144, 148720, 148815, 149196, 149379, 149538,
+        offsets = (135621, 135724, 147679, 148048, 148144, 148621, 148720, 148815, 149196, 149379, 149538,
                    1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1123474, 1123785, 1124102, 1124770,
                    1124853, 1125539, 1125762, 1126457,
-                   1268772, 1270984, 1330013, 1332961, 1333403, 1334208, 1335400, 1335957)
+                   1268772, 1270984, 1330013, 1332961, 1333403, 1333677, 1334208, 1334446, 1335400, 1335957)
         report = self.run / "report.json"
         (self.run / "links.tsv").write_text("".join(
             f"rfc8881.txt\t{n}\tAUTO\tCITATION impl, TEST test\n" for n in offsets))
@@ -244,6 +244,8 @@ class Evidence(unittest.TestCase):
         pending = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
         space = "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow"
         required = [ev.BATCHES, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget, pending, space,
+                    "glidenfs-kernels::commit rpc_reply_capacity_excludes_only_the_record_marker",
+                    "glidenfs nfs::tests::commit_reply_counts_rpc_verifier_and_trailer_on_execution_and_replay",
                     "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"]
         data["tests"].update(dict.fromkeys(required, "PASS"))
         files = {"server": "s", "verifier": "v"}

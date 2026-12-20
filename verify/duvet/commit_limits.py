@@ -77,7 +77,8 @@ def check(stream, candidate, nonce, log):
                     and s.sr_status_flags in ((1,) if candidate else (0, 1)), "limits slot")
         if payload is not None:
             write = args[2].opwrite
-            require(stateid(write.stateid) == state and write.offset == write.stable == 0
+            require(stateid(write.stateid) == state and write.stable == 0
+                    and write.offset == (8192 if error == 10065 else 0)
                     and write.data == payload, "limits WRITE")
             if n >= 3 and not codes[2][1]:
                 done = results[2].opwrite.resok4
@@ -127,15 +128,17 @@ def check(stream, candidate, nonce, log):
         previous = (xid+2, exact, 0, fit)
         seq = corrected+1
 
-    # A late request-size error at COMMIT leaves four bytes of the longer
-    # WRITE past the corrected request. All other bytes beyond it were zero.
+    # The oversized WRITE targets a separate 8 KiB window. A later
+    # correction at zero cannot erase any evidence of partial execution.
     prefix = report["request"]["terminal"] == 5
-    expected = b"S"*(request-fixed) + (b"R"*4 if prefix else b"")
+    expected = (b"S"*(request-fixed)).ljust(8192, b"\0")
+    if prefix:
+        expected += b"R"*(request+4-fixed)
     image = expected.ljust(1 << 20, b"\0")
     args, result, _ = call(16, seq, [53, 22, 25])
     read, done = args[2].opread, result[2].opread.resok4
-    require(stateid(read.stateid) == state and read.offset == 0 and read.count == 8192
-            and not done.eof and done.data == image[:8192], "limits readback")
+    require(stateid(read.stateid) == state and read.offset == 0 and read.count == 16384
+            and not done.eof and done.data == image[:16384], "limits readback")
     args, result, _ = call(17, seq+1, [53, 22, 4])
     close = args[2].opclose
     require(close.seqid == 0 and stateid(close.open_stateid) == state
@@ -146,7 +149,7 @@ def check(stream, candidate, nonce, log):
         decode((req, res))
         require(req[76:] == words(1, op) + value and res[24:] == words(0, 0, 1, op, 0), "limits destroy")
     require(log[1:-1] == manifest, "limits manifest")
-    report.update(prefix_write=prefix, verifier=verifier.hex())
+    report.update(prefix_offset=8192, prefix_write=prefix, verifier=verifier.hex())
     return report, image
 
 
@@ -168,6 +171,8 @@ def controls(stream, nonce, log, stdout):
             ("exact operation verifier", 10, "verifier"),
             ("size error", 12, "status"),
             ("request length", 12, "boundary"),
+            ("overlapping prefix", 12, "WRITE"),
+            ("partial prefix", 16, "readback"),
             ("corrected sequence", 14, "SEQUENCE"),
             ("readback", 16, "readback"),
             ("backing data", 0, "backing data"),
@@ -182,6 +187,12 @@ def controls(stream, nonce, log, stdout):
             elif name == "request length":
                 n = len(decode((q, r))[0][2].opwrite.data)
                 q = q[:-20-n] + words(n-4) + q[-16-n:-20] + q[-16:]
+            elif name == "overlapping prefix":
+                n = len(decode((q, r))[0][2].opwrite.data)
+                # Low offset word, stable_how, length, payload, COMMIT.
+                q = q[:-28-n] + words(0) + q[-24-n:]
+            elif name == "partial prefix":
+                r = r[:-8192] + b"R" + r[-8191:]
             elif name.endswith("error"):
                 wrong = words(10070 if xid == 12 else 10065)
                 r = r[:24] + wrong + r[28:-4] + wrong

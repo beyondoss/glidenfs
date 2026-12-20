@@ -344,12 +344,23 @@ the TCP record marker. Change only one limit at a time. Check the
 previous cached reply and reuse the sequence number after rejection
 at SEQUENCE. If a peer rejects later, require the error reply on replay
 and use the next sequence number. Check the final file independently
-for bytes left by a WRITE before a later error.
+for bytes left by a WRITE before a later error. Put the oversized
+request's WRITE at offset 8192 and the correction at zero. READ both
+8 KiB windows and check the entire backing file. Reject a one-byte
+effect in the second window even if the corrected WRITE succeeded.
+
+Run `cargo test --locked -p glidenfs --lib oversized_commit_preserves_remove_and_write_prefix`.
+Move the limit through the four words of COMMIT and into WRITE, with
+both cache policies. Require no removal or data change. Replay the
+prior REMOVE after recreating its target. At the exact limit require
+both effects, then replay and check the recreated name again.
 
 RFC 8881 §2.10.6.4 allows rejection at SEQUENCE and recommends reporting
 the crossing operation for an oversized request. GlideNFS rejects at
-SEQUENCE because the record length is already known. This avoids a
-partial WRITE and preserves the slot. The [admission proof](../crates/kernels/src/session_replay.rs)
+SEQUENCE because the record length is already known. This exception
+costs the client a precise error location. It avoids applying REMOVE
+or WRITE on a request already known to exceed the grant, and leaves
+the slot available for correction. The [admission proof](../crates/kernels/src/session_replay.rs)
 checks the supplied values, including the operation-count-first policy
 when both limits are exceeded. These paired calls do not exercise
 simultaneous excess, reconnect or storage durability.
@@ -388,6 +399,22 @@ It cannot establish interoperability. Require a suitable reference
 environment and a fresh matching pair before claiming a TCP result.
 
 ### COMMIT reply limits
+
+Run `cargo test --locked -p glidenfs --lib commit_reply_counts_rpc_verifier_and_trailer_on_execution_and_replay`
+and `cargo test --locked -p glidenfs-kernels --test commit rpc_reply_capacity_excludes_only_the_record_marker`.
+Vary the synthetic RPC verifier and trailer independently. Require a fit
+at 212 cached bytes and 256 uncached bytes. One word over must leave the
+write pending. A wider replay must preserve the cached success. After a
+cached error a narrower envelope must return the same error and READ
+bytes. These calls test envelope accounting without generating tokens.
+The paired AUTH_SYS calls check the actual RPC lengths on both peers.
+The COMMIT decision covers the negotiated forechannel. Backchannel and
+RDMA obligations stay separate.
+
+Verus checks `capacity` against the full prefix, excluding the four-byte
+record marker and reserving the trailer. In a disposable copy change
+`let prefix = framed - 4` to `let prefix = framed`. Require a failed
+postcondition and a failed exact-fit dispatcher test.
 
 Prove the [production sizing functions](../crates/kernels/src/reply.rs)
 with Verus. For all grants, the bound is the response limit or, when

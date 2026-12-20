@@ -31,8 +31,8 @@ ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "ace6c0ac5d59966b426f604a89014338993028c190a17c470a241ac92d39ca70"
-LINKS = "bd94efaccf156719c2c1142c047b7b7d5cf8d1dac066daff6aced70032ae873f"
+INVENTORY = "46345ef412ac169bb560c0fef938aef2bd8d9fafcb2fa2f8b035f22ab29228b5"
+LINKS = "2d7e23fd771fd087f97b131a6811d195afc0e20e910ce7c23e5b71cd80a64303"
 
 
 def require(condition, reason):

@@ -22,13 +22,15 @@ REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
 BARRIER = "glidenfs volume::writeback::tests::first_commit_barrier_failure_reports_io"
-BUDGET_PROOFS = ("reply::limit", "reply::error_size", "reply::fits")
+BUDGET_PROOFS = ("reply::limit", "reply::capacity", "reply::error_size", "reply::fits")
 TAGGED_SEQUENCE = "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"
 SHORT_REPLY = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
 REPLY_TESTS = (
     "glidenfs::properties commit::reply_budget",
     SHORT_REPLY,
     "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow",
+    "glidenfs-kernels::commit rpc_reply_capacity_excludes_only_the_record_marker",
+    "glidenfs nfs::tests::commit_reply_counts_rpc_verifier_and_trailer_on_execution_and_replay",
 )
 BUDGET_TESTS = (*REPLY_TESTS, TAGGED_SEQUENCE)
 WRITE_TESTS = (
@@ -87,7 +89,8 @@ BOUNDARY_CONTROLS = {
     "args": ["roster", "prefix", "length", "cachethis", "terminal", "payload", "candidate RPC",
              "aligned RPC", "RPC duplicate", "range", "GETFH", "verifier", "manifest", "backing"],
     "limits": ["grant", "operation count", "operations error", "saved slot", "exact operation verifier",
-               "size error", "request length", "corrected sequence", "readback", "backing data", "manifest"],
+               "size error", "request length", "overlapping prefix", "partial prefix",
+               "corrected sequence", "readback", "backing data", "manifest"],
     "budget": ["grant", "SEQUENCE", "READ", "range", "data", "outcome", "replay", "verifier",
                "sync row-0-after", "sync row-0-replay", "sync row-1-after", "manifest",
                "equal outcome", "backing data"],
@@ -119,7 +122,7 @@ SUCCESS_TESTS = (
 )
 INPUT_TESTS = (
     "glidenfs nfs::tests::request_limits_are_inclusive_before_slot_selection",
-    ARGUMENT_TEST,
+    "glidenfs nfs::tests::oversized_commit_preserves_remove_and_write_prefix",
 )
 INPUT_PROOF = "session_replay::admit_request"
 FRAGMENT_PROOF = "session_replay::reserve_fragment"
@@ -130,11 +133,15 @@ FRAGMENT_TESTS = (
 REQUEST_SOURCES = {
     148048: ("AUTO", "kernels/src/session_replay"),
     148144: ("MAY", "glidenfs/src/nfs"),
+    148621: ("SHOULD", "glidenfs/src/session"),
     1332961: ("AUTO", "glidenfs/src/rpc"),
     1333403: ("AUTO", "glidenfs/src/session"),
     1335957: ("MUST", "kernels/src/session_replay"),
 }
 REPLY_SOURCES = {
+    147679: ("AUTO", "glidenfs/src/session"),
+    1333677: ("AUTO", "glidenfs/src/session"),
+    1334446: ("MUST", "glidenfs/src/session"),
     148720: ("AUTO", "kernels/src/reply"),
     148815: ("MAY", "glidenfs/src/nfs/budget"),
     149379: ("MUST", "kernels/src/reply"),
@@ -1436,11 +1443,17 @@ def range_decisions(report, run, data, passed, trials):
 
 def admission_decisions(report, run, data, passed):
     """After boundary_result checks the request grant, both peers, slot and corrected request."""
+    trials = data["limits"]["trials"]
     require(all(commit_pair(report, data, n) for n in REQUEST_SOURCES)
             and {INPUT_PROOF, FRAGMENT_PROOF} <= set(data["verus"]["functions"])
-            and all(passed.get(case) == "PASS" for case in (INPUT_TESTS[0], *FRAGMENT_TESTS))
+            and all(passed.get(case) == "PASS" for case in (*INPUT_TESTS, *FRAGMENT_TESTS))
             and data["tests"].get(LIVE + "commit_limits") == "PASS"
-            and data["limits"]["trials"]["candidate"].get("prefix_write") is False,
+            and trials.keys() == {"candidate", "linux"}
+            and trials["candidate"].get("request", {}).get("terminal") == 53
+            and all(trial.get("prefix_offset") == 8192
+                    and trial.get("request", {}).get("terminal") in (53, 22, 38, 5)
+                    and trial.get("prefix_write") is (trial["request"]["terminal"] == 5)
+                    for trial in trials.values()),
             "incomplete COMMIT request evidence")
     refs = (f" [Verus]({run}/proof.json) · [caller]({run}/tests.xml) · [wire]({run}/limits.json)")
     return {
@@ -1454,7 +1467,13 @@ def admission_decisions(report, run, data, passed):
                       "Only forechannel COMPOUND is covered." + refs,
         "request_place": "[Session admission](../../crates/glidenfs/src/session.rs) rejects before "
                          "slot selection. No prefix WRITE, previous reply retained and corrected serial accepted. "
-                         "The SHOULD on the crossing operation remains separate." + refs,
+                         "See the separate placement decision below." + refs,
+        "crossing": "**SHOULD exception** · [GlideNFS](../../crates/glidenfs/src/session.rs) "
+                    "rejects at SEQUENCE because it already has the complete length. "
+                    "Early rejection avoids a partial mutation and keeps the slot reusable. "
+                    "The client loses the precise crossing location. Paired READ and backing checks "
+                    "cover the rejected WRITE separately from the correction. The dispatcher test "
+                    "also covers REMOVE and both cache policies." + refs,
     }
 
 
@@ -1508,6 +1527,11 @@ def reply_decisions(report, run, data, passed):
             and data["tests"].get(LIVE + "commit_budget") == "PASS"
             and trials.keys() == {"linux", "candidate"} and all(len(rows) == 24 for rows in trials.values()),
             "incomplete COMMIT reply prerequisites")
+    for rows in trials.values():
+        for row in rows:
+            require(type(row.get("bytes")) is int and 0 < row["bytes"] <= row["response"]
+                    and type(row["cache"]) is bool and (not row["cache"] or row["bytes"] <= row["cached"]),
+                    "COMMIT reply outside channel grant")
     # Linux may stop before COMMIT. Its different stopping points stay visible.
     outcomes = Counter()
     for r in trials["candidate"]:
@@ -1524,6 +1548,11 @@ def reply_decisions(report, run, data, passed):
     refs = (f" [Verus]({run}/proof.json) · [Hegel and callers]({run}/tests.xml) · "
             f"[replies and syncs]({run}/budget.json)")
     return {
+        "response_size": "All 24 replies per peer fit the observed forechannel grants. "
+                         "[GlideNFS](../../crates/glidenfs/src/session.rs) counts RPC bytes "
+                         "excluding the record marker. The dispatcher test varies the verifier and trailer "
+                         "on execution and replay. These widths are synthetic. The wire trials use AUTH_SYS. "
+                         "Callback channel negotiation remains separate." + refs,
         "response_over": "Five uncached GlideNFS overflows returned REP_TOO_BIG within the grant. "
                          "Cached requests with equal limits are checked separately." + refs,
         "response_place": "Three uncached rejections at COMMIT issued no sync. GETFH and SETATTR each "
@@ -1720,7 +1749,7 @@ def commit_decisions(run, functions, passed):
              "The proof covers prefix preservation and length after reserving one fragment. "
              "Reading the bytes, assembling all fragments and passing the length are tested in Rust.")
     decision("Request boundaries · §§2.10.6.4 and 18.36.3",
-             "session_replay", "session", (INPUT_PROOF,), (INPUT_TESTS[0],),
+             "session_replay", "session", (INPUT_PROOF,), INPUT_TESTS,
              "The proof covers the supplied lengths and operation count, including exact fits. "
              "It assumes the RPC length and grants are correct.")
     decision("Retry and reply caching · §§2.10.6.1–2 and 18.46.3", "session_replay", "session",
@@ -1734,9 +1763,9 @@ def commit_decisions(run, functions, passed):
     decision("Reply space and the pending write · §2.10.6.4 · 1123244", "reply", "nfs/budget",
              BUDGET_PROOFS, BUDGET_TESTS,
              "For supplied inputs the proof covers the effective [channel limit]"
-             "(../../crates/glidenfs/src/session.rs), the next size error and exact fit "
+             "(../../crates/glidenfs/src/session.rs), the prefix and trailer, the next size error and exact fit "
              "without overflow. The cached error wins ties. The writeback test checks pending state directly. "
-             "Parsing, remaining room, actual sync and slot completion "
+             "Parsing, RPC token generation, actual sync and slot completion "
              "need separate evidence.")
     return "\n".join(lines)
 

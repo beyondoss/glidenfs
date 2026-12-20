@@ -59,6 +59,12 @@ pub(crate) fn check(
         let mut failed = over.send(&mut t, &file)?;
         // A SEQUENCE error preserves the previous slot reply. A later
         // error consumes this sequence and must itself be replayable.
+        // COMMIT crosses by four bytes. Inspect the actual stopping point
+        // and check the prefix through a later READ.
+        //= rfc8881.txt#section-2.10.6.4
+        //= type=test
+        //# The replier SHOULD set NFS4ERR_REQ_TOO_BIG on
+        //# the operation that exceeds ca_maxrequestsize.
         let cached = if failed.count == 1 {
             &mut prior
         } else {
@@ -76,7 +82,7 @@ pub(crate) fn check(
         )
         .map_err(|e| e.to_string())?;
     }
-    t.read(&file, 0, REQUEST as usize, None)?;
+    t.read(&file, 0, 2 * REQUEST as usize, None)?;
     t.close(&file, false)?;
     t.destroy(client)?;
     Ok(t.report.data)
@@ -130,6 +136,13 @@ impl Case {
         };
         let mut req = t.sequence("COMMIT input limit", ops, true)?;
         req.args.putfh(&file.handle)?;
+        // Give an unintended prefix WRITE its own extent. The corrected
+        // request cannot hide even a partial effect of the rejected one.
+        let offset = if matches!(self, Self::Bytes(true)) {
+            REQUEST
+        } else {
+            0
+        };
         let payload = match self {
             Self::Operations(_) => {
                 for _ in 3..ops {
@@ -140,7 +153,7 @@ impl Case {
             _ => {
                 req.args.words(&[38]);
                 req.args.0.extend_from_slice(&file.state);
-                req.args.words(&[0, 0, 0]); // offset zero, UNSTABLE4
+                req.args.words(&[0, offset, 0]); // UNSTABLE4
                 let data = if let Self::Bytes(over) = self {
                     // Unframed RPC, including XID and AUTH_SYS. Allow four
                     // bytes for the opaque length and sixteen for COMMIT.
@@ -227,7 +240,7 @@ impl Case {
                         *t.verifier.get_or_insert(verifier) == verifier,
                         "WRITE verifier",
                     )?;
-                    t.update(0, &payload)?;
+                    t.update(offset as usize, &payload)?;
                 }
                 10 => ensure(res.opaque(128)? == file.handle, "GETFH changed")?,
                 5 => ensure(Some(res.quad()?) == t.verifier, "COMMIT verifier")?,

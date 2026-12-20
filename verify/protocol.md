@@ -5,8 +5,8 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#commit-errors-by-peer-and-session-grants) has 1,225 extracted
-rows, 1,189 without both links and 36 with both links. These
+The [COMMIT audit](results.md#commit-channel-boundaries) has 1,227 extracted
+rows, 1,187 without both links and 40 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [72b6c4b recording](results.md#partial-commit-recording-at-72b6c4b)
@@ -18,8 +18,8 @@ are now separate for each peer.
 The [two-client writeback trial](results.md#concurrent-writeback-on-two-clients)
 observed IO during a pending sync on both servers. Linux still returned
 success with the original verifier when the independent descriptor
-encountered the error first. Check early request rejection and reply
-accounting together, then test failures reaching the backing GlideFS path.
+encountered the error first. Record the [channel boundary changes](results.md#commit-channel-boundaries)
+together, then test failures reaching the backing GlideFS path.
 Keep the Linux difference and in-place verifier change open.
 The nine remaining server behaviors cover cascading failure, verifier
 uniqueness, loss without restart, delayed errors, request error placement,

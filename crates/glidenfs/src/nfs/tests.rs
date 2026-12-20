@@ -95,7 +95,8 @@ impl Fixture {
         let session = grant.fixed()?;
         grant.take(12)?; // sequence, flags and forechannel header padding
         assert_eq!(grant.word()?, 8192); // ca_maxrequestsize
-        grant.take(8)?; // response and cache limits
+        assert_eq!(grant.word()?, 256); // ca_maxresponsesize
+        assert_eq!(grant.word()?, cached); // ca_maxresponsesize_cached
         assert_eq!(grant.word()?, 16); // ca_maxoperations
         sessions.find(session)?.reclaim(false)?;
         Ok(session)
@@ -316,6 +317,100 @@ fn sequence_error(f: &Fixture, request: &Output, status: u32) -> Result<()> {
         f.dispatch(request)?.0.get(28..),
         Some(expected.0.as_slice())
     );
+    Ok(())
+}
+
+#[test]
+fn commit_reply_counts_rpc_verifier_and_trailer_on_execution_and_replay() -> Result<()> {
+    // RFC 8881 §§18.36.3 and 2.10.6.4. RPC 24, wrapper 8, trailer
+    // length 4, COMPOUND 12, SEQUENCE 44, PUTROOTFH and two LOOKUPs 24,
+    // READ 24 and COMMIT 16 total 156 before the two padded token bodies.
+    for (cache, header, trailer, limit, overflow) in
+        [(true, 28, 28, 212, 10067), (false, 48, 52, 256, 10066)]
+    {
+        for (extra_header, extra_trailer) in [(0, 0), (1, 0), (0, 1)] {
+            let f = Fixture::new()?;
+            let file = dirty_file(&f)?;
+            let mut request = f.request(212, 3)?;
+            request.patch(44, u32::from(cache))?;
+            request.word(15);
+            request.opaque(b"file")?;
+            request.words(&[25, 0, 0, 0, 0, 0, 0, 8, 5, 0, 0, 0]);
+            let fits = extra_header + extra_trailer == 0;
+            let status = if fits { 0 } else { overflow };
+            let mut expected = Output::default();
+            expected.words(&[24, 0, 15, 0, 15, 0, 25, 0, 1]);
+            expected.opaque(b"written!")?;
+            expected.words(&[5, status]);
+            if fits {
+                // dirty_file saved the verifier from the UNSTABLE WRITE.
+                expected
+                    .0
+                    .extend_from_slice(file.success.get(16..24).ok_or(BAD_XDR)?);
+            }
+
+            // Synthetic accepted reply. Supply independent token widths to
+            // the dispatcher without invoking a security mechanism.
+            let dispatch = |v: usize, t: usize, replay_too_large: bool| -> Result<()> {
+                let mut out = Output::default();
+                out.words(&[0, 1, 1, 0, 6]);
+                out.opaque(&vec![1; v])?;
+                out.words(&[0, 0, 1]);
+                let start = out.0.len();
+                let mut bindings = Bindings::default();
+                let mut call = Call::new(request.0.len() + 64, &mut bindings);
+                call.trailer = 4 + t.next_multiple_of(4);
+                compound(&mut Input(&request.0), &mut out, &f.export, &mut call)?;
+                let mut x = Input(out.0.get(start..).ok_or(BAD_XDR)?);
+                if replay_too_large {
+                    for word in [10067, 0, 1, 53, 10067] {
+                        assert_eq!(x.word()?, word);
+                    }
+                    x.end()?;
+                } else {
+                    for word in [status, 0, 6, 53, 0] {
+                        assert_eq!(x.word()?, word);
+                    }
+                    assert_eq!(x.take(24)?, request.0.get(16..40).ok_or(BAD_XDR)?);
+                    x.take(12)?; // highest, target, callback flags
+                    assert_eq!(x.0, expected.0);
+                }
+                let wrapped = u32::try_from(out.0.len() - start + 4).map_err(|_| BAD_XDR)?;
+                out.patch(start - 8, wrapped)?;
+                out.opaque(&vec![2; t])?;
+                let bytes = out.0.len() - 4; // exclude the TCP marker
+                assert!(bytes <= limit);
+                // A SEQUENCE error replaces the 108 bytes of operations
+                // after the COMPOUND header with 8. A COMMIT error omits
+                // only the 8-byte write verifier.
+                let saved = if replay_too_large {
+                    100
+                } else if fits {
+                    0
+                } else {
+                    8
+                };
+                let excess = if v > header || t > trailer { 4 } else { 0 };
+                assert_eq!(bytes + saved, limit + excess);
+                Ok(())
+            };
+            let pending = || f.export.volume.pending_for_test(b"file");
+            assert!(pending()?);
+            dispatch(header + extra_header, trailer + extra_trailer, false)?;
+            assert_eq!(pending()?, !fits);
+            if cache {
+                // A wider envelope must not evict the original success.
+                // A smaller one must not re-execute a cached COMMIT error.
+                fs::write(f.root.join("file"), b"changed!")?;
+                if fits {
+                    dispatch(header + 1, trailer, true)?;
+                    dispatch(header, trailer + 1, true)?;
+                }
+                dispatch(header, trailer, false)?;
+                assert_eq!(pending()?, !fits);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -996,5 +1091,61 @@ fn commit_compound_status_follows_the_last_executed_operation() -> Result<()> {
     for _ in 0..2 {
         assert_eq!(f.run(&file.first, 20, 5)?, result.0);
     }
+    Ok(())
+}
+
+#[test]
+fn oversized_commit_preserves_remove_and_write_prefix() -> Result<()> {
+    let f = Fixture::new()?;
+    let victim = f.root.join("name");
+    let file = f.root.join("data");
+    fs::write(&victim, b"first")?;
+    fs::write(&file, [])?;
+
+    // Re-executing serial 1 would remove the replacement.
+    let mut prior = f.request(256, 1)?;
+    prior.word(28);
+    prior.opaque(b"name")?;
+    let saved = f.run(&prior, 0, 4)?;
+    assert!(!victim.try_exists()?);
+    fs::write(&victim, b"second")?;
+
+    // At the exact grant the same prefix must remove the name and write
+    // the other file. RPC 64, COMPOUND 12, SEQUENCE 36, PUTROOTFH 4,
+    // LOOKUP, REMOVE and LOOKUP 36, WRITE 36 plus data, COMMIT 16.
+    const DATA: usize = 8192 - (64 + 12 + 36 + 4 + 36 + 36 + 16);
+    let request = |excess: usize, cache| -> Result<Output> {
+        let mut x = Output(prior.0.clone());
+        x.patch(8, 7)?;
+        x.patch(32, 2)?;
+        x.patch(44, cache)?;
+        x.word(15);
+        x.opaque(b"data")?;
+        x.words(&[38, 0, 0, 0, 0, 0, 0, 0]);
+        x.opaque(&vec![b'x'; DATA + excess])?;
+        x.words(&[5, 0, 0, 0]);
+        assert_eq!(64 + x.0.len(), 8192 + excess);
+        Ok(x)
+    };
+    for cache in [0, 1] {
+        // Cross at each word of COMMIT, then in the preceding WRITE.
+        for excess in [4, 8, 12, 16, 20] {
+            let reply = f.dispatch(&request(excess, cache)?)?;
+            let mut expected = Output::default();
+            expected.words(&[10065, 0, 1, 53, 10065]);
+            assert_eq!(reply.0.get(28..), Some(expected.0.as_slice()));
+            assert_eq!(fs::read(&victim)?, b"second");
+            assert!(fs::read(&file)?.is_empty());
+            assert_eq!(f.run(&prior, 0, 4)?, saved);
+            assert_eq!(fs::read(&victim)?, b"second");
+        }
+    }
+    let exact = request(0, 1)?;
+    let success = f.run(&exact, 0, 7)?;
+    assert!(!victim.try_exists()?);
+    assert_eq!(fs::read(&file)?, vec![b'x'; DATA]);
+    fs::write(&victim, b"third")?;
+    assert_eq!(f.run(&exact, 0, 7)?, success);
+    assert_eq!(fs::read(victim)?, b"third");
     Ok(())
 }
