@@ -873,7 +873,10 @@ mod tests {
         let mut input = Vec::new();
         // A reply to a callback, then an AUTH_NONE NULL call.
         put(&mut input, &[0x8000_0010, 9, 1, 0, 0]);
-        put(&mut input, &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]);
+        put(
+            &mut input,
+            &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0],
+        );
         let mut written = Vec::new();
         let stop = std::sync::atomic::AtomicBool::new(false);
         let ended = crate::rpc::connection(input.as_slice(), &mut written, &export, &stop);

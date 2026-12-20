@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use support::{
-    BOTH, STOP, Reply, Signed, connect_from, eventually, free_port, record, send, serial, start,
+    BOTH, Reply, STOP, Signed, connect_from, eventually, free_port, record, send, serial, start,
     start_granting, words,
 };
 
@@ -109,7 +109,10 @@ fn a_silent_source_cannot_fill_the_pre_auth_pool() -> Result<()> {
 /// One reply-less RPC NULL under AUTH_NONE, repeated to fill a buffer.
 fn null_calls() -> Vec<u8> {
     let mut record = Vec::new();
-    words(&mut record, &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]);
+    words(
+        &mut record,
+        &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0],
+    );
     record.repeat(20_000)
 }
 
@@ -154,7 +157,9 @@ fn a_peer_that_never_reads_loses_its_pre_auth_slot() -> Result<()> {
     let victim = Signed::connect(port);
     let mut filled = true;
     for flooder in stalled {
-        filled &= flooder.join().map_err(|_| Error::other("flooder panicked"))??;
+        filled &= flooder
+            .join()
+            .map_err(|_| Error::other("flooder panicked"))??;
     }
     finish(server)?;
     assert!(filled, "a flooder never filled the server's send buffer");
