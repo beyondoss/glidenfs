@@ -340,6 +340,7 @@ impl Files<'_> {
                 }),
                 21..=23 | 42..=44 => {
                     if stats.is_none() {
+                        durable::fault::hit(durable::fault::Point::StatVfs)?;
                         stats = Some(fs::fstatvfs(&self.volume.root.file)?)
                     }
                     let st = stats.as_ref().ok_or(BAD_XDR)?;
@@ -398,7 +399,10 @@ impl Files<'_> {
             return Ok(None);
         };
         // Leave unknown children unpinned until their entry fits.
-        let entry = Volume::child_descriptor(dir, name).and_then(|file| {
+        let entry = durable::fault::hit(durable::fault::Point::ReaddirEntry)
+            .map_err(Status::from)
+            .and_then(|()| Volume::child_descriptor(dir, name))
+            .and_then(|file| {
             let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
             Ok((file, snapshot))
         });

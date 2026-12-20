@@ -38,6 +38,8 @@ mod snapshot;
 use creation::Creation;
 #[cfg(test)]
 mod gaps;
+#[cfg(all(test, feature = "fixture"))]
+mod fault_rows;
 mod locks;
 mod namespace;
 #[cfg(test)]

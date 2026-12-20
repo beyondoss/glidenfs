@@ -472,6 +472,7 @@ impl Files<'_> {
                 };
                 fs::unlinkat(&dir.file, name, flags)
             })?;
+            durable::fault::hit(durable::fault::Point::Unlinked)?;
             lock(&self.volume.handles)?
                 .catalog
                 .unlink(&child, &dir, name)
@@ -539,6 +540,7 @@ impl Files<'_> {
                     Some(victim) => victim.remove_link(|_| rename())?,
                     None => rename()?,
                 }
+                durable::fault::hit(durable::fault::Point::Renamed)?;
                 let mut handles = lock(&self.volume.handles)?;
                 if let Some(victim) = &replaced {
                     handles.catalog.unlink(victim, &dest, new)?;
@@ -591,6 +593,7 @@ impl Files<'_> {
                         }
                     },
                 )?;
+                durable::fault::hit(durable::fault::Point::Linked)?;
                 self.volume.remember(&file, &dir, name)
             })
         })?;

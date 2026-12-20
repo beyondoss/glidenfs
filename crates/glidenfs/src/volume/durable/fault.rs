@@ -5,7 +5,15 @@
 //! function, so production builds carry no plan, no environment read and no
 //! way to arm a point. With it, `GLIDENFS_FAULT=<point>=<action>` selects one:
 //! `kill` ends the process with SIGKILL, `stall:<path>` creates `<path>` and
-//! blocks until killed, `error` returns an I/O error.
+//! blocks until killed, `error` returns an I/O error and `errno:<n>` returns
+//! the I/O error for that errno.
+//!
+//! Five more points sit at syscall sites of namespace, attribute and READDIR
+//! operations: `statvfs` (before the file system statistics are read),
+//! `readdir-entry` (before an entry's child descriptor is opened), and
+//! `renamed`, `linked` and `unlinked` (immediately after the rename, link or
+//! unlink took effect, where a later fallible step would fail). In-process
+//! tests arm a plan for their own thread with `arm`.
 use std::io;
 
 /// Where a fault can land.
@@ -15,6 +23,16 @@ pub(in crate::volume) enum Point {
     Attach,
     /// The next epoch is durable under its temporary name, not yet published.
     EpochStaged,
+    /// Before the file system statistics behind space and file counts are read.
+    StatVfs,
+    /// Before a READDIR entry's child descriptor is opened.
+    ReaddirEntry,
+    /// A rename took effect; the steps after it have not run.
+    Renamed,
+    /// A link took effect; the steps after it have not run.
+    Linked,
+    /// An unlink took effect; the steps after it have not run.
+    Unlinked,
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -25,17 +43,20 @@ pub(in crate::volume) fn hit(_: Point) -> io::Result<()> {
 
 #[cfg(feature = "fixture")]
 pub(in crate::volume) use armed::hit;
+#[cfg(all(test, feature = "fixture"))]
+pub(in crate::volume) use armed::arm;
 
 #[cfg(feature = "fixture")]
 mod armed {
     use super::{Point, io};
-    use std::{path::PathBuf, sync::OnceLock};
+    use std::{cell::RefCell, path::PathBuf, sync::OnceLock};
 
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum Action {
         Kill,
         Stall(PathBuf),
         Error,
+        Errno(i32),
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -48,12 +69,18 @@ mod armed {
             let point = match point {
                 "attach" => Point::Attach,
                 "epoch-staged" => Point::EpochStaged,
+                "statvfs" => Point::StatVfs,
+                "readdir-entry" => Point::ReaddirEntry,
+                "renamed" => Point::Renamed,
+                "linked" => Point::Linked,
+                "unlinked" => Point::Unlinked,
                 _ => return None,
             };
             let action = match action.split_once(':') {
                 None if action == "kill" => Action::Kill,
                 None if action == "error" => Action::Error,
                 Some(("stall", path)) if !path.is_empty() => Action::Stall(path.into()),
+                Some(("errno", n)) => Action::Errno(n.parse().ok().filter(|n| *n > 0)?),
                 _ => return None,
             };
             Some(Self(point, action))
@@ -79,14 +106,45 @@ mod armed {
                     }
                 }
                 Action::Error => Err(io::Error::other("injected fault")),
+                Action::Errno(n) => Err(io::Error::from_raw_os_error(*n)),
             }
         }
+    }
+
+    thread_local! {
+        /// A plan armed by a test for the calling thread only; it wins over
+        /// the environment so parallel tests cannot see each other's faults.
+        static LOCAL: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    }
+
+    /// Disarms the calling thread's plan when dropped.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::volume) struct Armed;
+
+    #[cfg(test)]
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            LOCAL.with(|local| *local.borrow_mut() = None);
+        }
+    }
+
+    /// Arm `<point>=<action>` for this thread until the guard drops. A text
+    /// that is not a plan is a bug in the test, so it panics.
+    #[cfg(test)]
+    pub(in crate::volume) fn arm(text: &str) -> Armed {
+        let plan = Plan::parse(text).unwrap_or_else(|| panic!("not a fault plan: {text}"));
+        LOCAL.with(|local| *local.borrow_mut() = Some(plan));
+        Armed
     }
 
     static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
 
     /// Fire the armed plan if it names this point.
     pub(in crate::volume) fn hit(point: Point) -> io::Result<()> {
+        if let Some(result) = LOCAL.with(|local| local.borrow().as_ref().map(|p| p.run(point))) {
+            return result;
+        }
         let plan = PLAN.get_or_init(|| {
             std::env::var("GLIDENFS_FAULT")
                 .ok()
@@ -122,9 +180,16 @@ mod tests {
             "wal=kill",
             "attach=kill:1",
             "=kill",
+            "statvfs=errno",
+            "statvfs=errno:0",
+            "statvfs=errno:x",
         ] {
             assert_eq!(Plan::parse(bad), None, "{bad}");
         }
+        assert_eq!(
+            Plan::parse("readdir-entry=errno:2"),
+            Some(Plan(Point::ReaddirEntry, Action::Errno(2)))
+        );
         let plan = Plan(Point::EpochStaged, Action::Error);
         assert!(plan.run(Point::Attach).is_ok());
         assert!(plan.run(Point::EpochStaged).is_err());
@@ -138,6 +203,15 @@ mod inert {
         // Even with a plan in the environment, no point fires.
         assert!(super::hit(super::Point::Attach).is_ok());
         assert!(super::hit(super::Point::EpochStaged).is_ok());
+        for point in [
+            super::Point::StatVfs,
+            super::Point::ReaddirEntry,
+            super::Point::Renamed,
+            super::Point::Linked,
+            super::Point::Unlinked,
+        ] {
+            assert!(super::hit(point).is_ok());
+        }
     }
 }
 
