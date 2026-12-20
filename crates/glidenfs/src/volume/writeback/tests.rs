@@ -1213,6 +1213,14 @@ fn a_successful_write_leaves_the_current_filehandle_unchanged() -> Result<()> {
     })
 }
 
+// The status an operation was refused with; anything else is a failure.
+fn refusal(files: &mut Files<'_>, op: u32, args: &Output) -> Result<u32> {
+    match io_status(files, op, args) {
+        Err(status) => Ok(status.0),
+        Ok(_) => Err(BAD_XDR),
+    }
+}
+
 const STATEID_MISMATCH: u32 = BAD_STATE.0;
 
 fn open_grant(files: &mut Files<'_>, node: &Node) -> Result<StateId> {
@@ -1262,7 +1270,7 @@ fn read_and_write_on_a_directory_or_symlink_name_the_type_whatever_the_stateid()
                 };
                 let read = id(&[0, 0, 4096]);
                 assert!(
-                    allowed.contains(&io_status(&mut files, 25, &read).unwrap_err().0),
+                    allowed.contains(&refusal(&mut files, 25, &read)?),
                     "{name:?} granted {}",
                     state.is_some()
                 );
@@ -1270,7 +1278,7 @@ fn read_and_write_on_a_directory_or_symlink_name_the_type_whatever_the_stateid()
                     let mut write = id(&[0, 0, stable]);
                     write.opaque(b"data")?;
                     assert!(
-                        allowed.contains(&io_status(&mut files, 38, &write).unwrap_err().0),
+                        allowed.contains(&refusal(&mut files, 38, &write)?),
                         "{name:?} granted {}",
                         state.is_some()
                     );
