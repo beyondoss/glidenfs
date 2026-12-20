@@ -89,7 +89,10 @@ with their sibling `.log` and `.log.stderr` files and the build index.
   requires a new connection and a guest retransmission. The recorded ports
   belong to the host relay. Check guest TCP events separately.
 * Match the kernel trace to the BADSESSION reply by RPC XID and operation
-  53 (SEQUENCE). On this kernel the decimal fileid suffix matches the inode
+  53 (SEQUENCE). Match the original transmit and any retransmission to
+  the same guest RPC task. A separate stale SEQUENCE can precede or
+  follow the retry on reconnect. The held request must be released first.
+  On this kernel the decimal fileid suffix matches the inode
   and the trace prints the CRC32 of the filehandle. Compare the full opaque
   handle on the wire. Check OPEN and LOCK reclaim, the changed verifier,
   both WRITE payloads and the final successful COMMIT before LOCKU.
@@ -99,6 +102,12 @@ with their sibling `.log` and `.log.stderr` files and the build index.
   restores the seed while it is stopped. Dirty and rollback share a relay
   byte boundary. Their order and process death depend on the driver.
   The synced readback follows fsync and precedes unlock.
+* After unlock the guest reopens read-only. Each wire READ must occur
+  between this OPEN and CLOSE and use the reopened state and filehandle.
+  Compare every byte and EOF with the expected image. Match offset,
+  requested count and result length against the guest READ completions
+  in any order. The guest can check the contents without any wire READ.
+  Retain exactly the ranges observed in `resend.json` for each mode.
 
 This describes one kernel, mount and AUTH_SYS traffic pattern. Different
 setup or callback traffic can make the check inconclusive. The wire capture shows

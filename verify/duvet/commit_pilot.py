@@ -9,14 +9,23 @@ from commit_wire import require
 SERVER = {
     "args": ((1123092,), "Consume offset4 and count4 on the current file",
              "Check every partial field and distinguish failure at RPC decode."),
-    "success": ((1123244, 1124102, 1126457), "Return exactly one verifier on success",
+    "success": ((1123244, 1123314, 1124102, 1126457), "Return exactly one verifier on success",
                 "Exercise the response boundaries with the paired client."),
     "error": ((1123314, 1126457), "Return status alone on error",
               "Check each reachable error arm against the tables below."),
-    "stop": ((1123314,), "Stop the compound at a failed COMMIT (§16.2.3)",
-             "Account for operations rejected before reaching COMMIT."),
+    "continue": ((1080503,), "Execute the next operation after a successful COMMIT",
+                 "Check a following operation with an independently observable effect."),
+    "stop": ((1080660,), "Stop the compound at a failed COMMIT",
+             "Verify a trailing mutation had no effect even when no result was returned."),
+    "status": ((1082079,), "Return the last executed operation's status for a nonempty result array",
+               "Check COMMIT failure and a later failure after COMMIT success."),
+    "stateid": ((1086830,), "Leave the current stateid unchanged across COMMIT",
+                "Use CLOSE with the current stateid after OPEN and COMMIT in one compound."),
+    "storage": ((26898,), "Recover committed data after cascading power losses, OS failures "
+                "and hardware failures outside the storage medium",
+                "Test repeated failures including during recovery. One VM cut covers only one loss point."),
     "unstable": ((1123474,), "Cover outstanding writes returned as UNSTABLE4 on the current file",
-                 "Check the selected inode with two dirty files and distinct clients."),
+                 "Trace sync on the selected inode with two dirty files and distinct clients."),
     "start": ((1123785,), "Start at byte zero when offset is zero",
               "Check a shorter prefix with concurrent writes to the same file."),
     "range": ((1123785, 1125539, 1125762, 1126457), "Flush the requested nonzero extent",
@@ -25,20 +34,24 @@ SERVER = {
             "Cover an extension concurrent with COMMIT."),
     "whole": ((1125762, 1126457), "Flush the whole file for (0, 0)",
               "Cut after a sync covering several disjoint dirty extents."),
-    "continuous": ((1124102,), "Keep one verifier within a server instance absent possible loss",
+    "continuous": ((1270984,), "Keep one verifier throughout a server instance",
                    "Check verifier scope across files and exports for one server identity."),
+    "unique": ((1270984,), "Use a unique verifier for each server instance",
+               "Check reuse beyond three starts, including restarts without loss."),
     "restart": ((1124102,), "Change verifier on a restart that can lose data",
-                "Check uniqueness across server instances beyond three observed starts."),
+                "Verify turnover after actual storage loss in addition to simulated rollback."),
     "loss": ((1124102,), "Change verifier on every non-restart event that may lose uncommitted data",
              "Check verifier rotation on return to service. Refusal alone cannot show rotation."),
     "handle": ((1124770,), "Preserve the current handle on success",
-               "Confirm storage target selection independently of GETFH."),
+               "Independently review the implementation path and the saved and current handle witnesses."),
     "dirty": ((1124853,), "Synchronize modified data before success",
               "Bound the interval from reply to cut and cover other loss points."),
     "metadata": ((1124853, 1125762, 1126457), "Synchronize associated metadata before success",
                  "Check link count and other metadata changes at recovery."),
     "clean": ((1124853, 1125762), "Succeed when nothing is dirty and no error occurred",
               "Observe a completed background sync before COMMIT independently."),
+    "clean_loss": ((1125762,), "Do not treat an empty flush after server failure as an error",
+                   "Check the empty flush and changed verifier after loss, before any retransmitted WRITE."),
     "delayed": ((1124853,), "Report an unexpected delayed writeback error",
                 "Exercise GlideFS device failure separately from guest ext4 failure."),
 }
@@ -50,18 +63,40 @@ CLIENT = {
     1127384: "Retain buffers until COMMIT succeeds with the expected verifier or WRITE returns DATA_SYNC4 or FILE_SYNC4.",
     1127898: "Resend all uncommitted buffers on WRITE or COMMIT mismatch. Use FILE_SYNC4 for a single buffer or repeated mismatches.",
     1128863: "Apply retention and resend to both buffer and page caches. These reside in the client.",
+    1271128: "On verifier change, assume all old-verifier UNSTABLE4 data was lost and recover it.",
 }
+
+
+# Corrected byte ranges [start, end) outside §18.3. Only the two WRITE
+# requirements are Duvet extractions. The other entries are prose.
+RELATED = {
+    26898: ("1.7", 27330),
+    1080503: ("16.2.3", 1080658),
+    1080660: ("16.2.3", 1080819),
+    1082079: ("16.2.3", 1082244),
+    1086830: ("16.2.3.1.2", 1086947),
+    1270984: ("18.32.3", 1271126),
+    1271128: ("18.32.3", 1271326),
+}
+
+
+def check_related(locate, extracted):
+    require({1270984, 1271128} <= extracted
+            and all(locate("rfc8881.txt", start, end) == "section-" + section
+                    for start, (section, end) in RELATED.items()), "changed related COMMIT sources")
 
 
 def check_sources(offsets):
     # Reviewed number of independent dispositions at each source block.
     # The source inventory also pins the full ranges, level and RFC text.
     expected = {1123092: 1, 1123244: 1, 1123314: 2, 1123474: 1, 1123785: 3,
-                1124102: 5, 1124770: 1, 1124853: 4, 1125539: 2, 1125762: 5,
+                1124102: 4, 1124770: 1, 1124853: 4, 1125539: 2, 1125762: 6,
                 1126457: 6, 1127384: 1, 1127898: 1, 1128863: 1}
     actual = Counter(offset for sources, _, _ in SERVER.values() for offset in sources)
     actual.update(CLIENT.keys())
-    require(sorted(offsets) == sorted(expected) and actual == expected, "changed COMMIT dispositions")
+    related = dict.fromkeys(RELATED, 1)
+    related[1270984] = 2
+    require(sorted(offsets) == sorted(expected) and actual == (expected | related), "changed COMMIT dispositions")
 
 
 def counts(statuses, access, candidate):
@@ -149,9 +184,12 @@ def wire_observations(report):
         "args": "Both peers consumed offset and count before GETFH, including (37, 601).",
         "success": f"{ok[0]} GlideNFS and {ok[1]} Linux success pairs decoded with an eight-byte verifier.",
         "error": "No error payload on the decoded COMMIT failures.",
+        "continue": "GETFH succeeded after COMMIT, including after a restored filehandle.",
         "stop": "No trailing GETFH result on handle, type and access failures.",
+        "status": "Compound status matched the terminal operation on the decoded COMMIT requests.",
         "continuous": "WRITE verifier matched on the same file, another file and retries.",
-        "handle": "GETFH matched for four successful handle pairs per pass. The other two returned ISDIR.",
+        "handle": "Both peers in both profiles matched 21 GETFH originals and 21 duplicates each, "
+                  "including eight successes with saved handles. Four also checked the saved value after restore.",
         "clean": "Both peers succeeded on item. The decoded COMMIT windows contain no WRITE to it.",
     }
     require(report["first"] == {f"{profile}/{peer}": 10071
@@ -231,7 +269,7 @@ def observations(data, trials):
     facts["loss"] = link("writeback.json", "GlideNFS refused the subsequent stable WRITE. " + ref)
     facts["neighbor"] = link("writeback.json",
         "Same PID, two devices. The other export committed and read back 4096 bytes.")
-    facts["restart"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
+    facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
     for code in (10066, 10067):
         facts[code] = link("tests.xml", "commit::reply_budget passed in loopback. No storage trace.")
     return facts
@@ -243,18 +281,25 @@ def render(facts=None):
     def observed(key):
         return facts.get(key, "Open · no observation")
 
+    def source(offset):
+        return f"§{RELATED[offset][0]} · {offset}" if offset in RELATED else str(offset)
+
     lines = [
         "### COMMIT pilot · open", "",
-        "RFC 8881 §18.3 uses corrected byte offsets. Each observation covers the stated case only. "
-        "Every server row still needs the listed check and independent review. "
+        "Corrected RFC 8881 byte offsets refer to §18.3 unless another section is named. "
+        "Each observation covers the stated case only. "
+        "Open rows need the listed check and independent review. "
         "The [server path](../../crates/glidenfs/src/volume/writeback.rs) delegates batch selection "
         "and storage status mapping to [the kernel functions](../../crates/kernels/src/commit.rs). "
         "The [compound encoder](../../crates/glidenfs/src/nfs.rs) handles operation errors.", "",
-        "| RFC byte | Server behavior | Rechecked observation | Remaining check |",
+        "| RFC byte | Server behavior | Rechecked observation | Decision or remaining check |",
         "| --- | --- | --- | --- |",
     ]
     for key, (sources, behavior, remaining) in SERVER.items():
-        offsets = ", ".join(map(str, sources))
+        offsets = ", ".join(map(source, sources))
+        if key == "handle" and key in facts and "handle_review" in facts:
+            decision, report = facts["handle_review"]
+            remaining = ("Reviewed pass · " if decision == "pass" else "Open · ") + report
         lines.append(f"| {offsets} | {behavior} | {observed(key)} | {remaining} |")
     lines += ["", "**Neighboring export** · " + observed("neighbor") +
               " This isolation check is separate from §18.3.", "",
@@ -262,9 +307,9 @@ def render(facts=None):
               "These decisions belong to the client. Server observations cannot establish them.", ""]
     for offset, reason in CLIENT.items():
         detail = " " + facts["mounted"] if offset == 1126457 and "mounted" in facts else ""
-        lines.append(f"- Byte {offset} · {reason}{detail}")
+        lines.append(f"- {source(offset)} · {reason}{detail}")
     if "resend" in facts:
-        lines += ["", "**Client observations · 1124102, 1127384, 1127898**", "",
+        lines += ["", "**Client observations · 1124102, 1127384, 1127898, §18.32.3 · 1271128**", "",
                   facts["resend"], "",
                   "The resends show the bytes were available. Buffer eviction, cache internals, "
                   "single-buffer recovery and repeated mismatches remain unobserved."]

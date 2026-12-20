@@ -14,7 +14,10 @@ are source rows. Several can describe one rule, and one can describe many.
 Require `commit::observe`, exact counter checks, both stable drain paths,
 the seeded wrap, the cross-inode failure, both mounted cache profiles and
 both [Linux resends](restart.md#linux-resend-recording). Independently
-review the results. Connect each COMMIT behavior to the exact cases,
+review the results, beginning with [CURRENT_FH preservation](duvet/README.md#reviewing-current-filehandle-preservation).
+The [reopen READs](results.md#incomplete-commit-profile-at-53cc958)
+need a fresh recording after the reader correction.
+Connect each COMMIT behavior to the exact cases,
 production path, proof where applicable and review for this build in the
 automatic worklist. Keep every outstanding check visible.
 

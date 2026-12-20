@@ -23,6 +23,38 @@ class Pilot(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "COMMIT dispositions"):
                 pilot.check_sources(offsets)
 
+    def test_related_dispositions(self):
+        self.assertIn(1123314, pilot.SERVER["success"][0])
+        self.assertIn(1123314, pilot.SERVER["error"][0])
+        self.assertIn(1125762, pilot.SERVER["clean_loss"][0])
+        self.assertIn(1124102, pilot.SERVER["restart"][0])
+        self.assertIn(1271128, pilot.CLIENT)
+        for key, offset in (("continue", 1080503), ("stop", 1080660), ("status", 1082079),
+                            ("stateid", 1086830), ("storage", 26898), ("continuous", 1270984),
+                            ("unique", 1270984)):
+            self.assertEqual(pilot.SERVER[key][0], (offset,))
+        text = pilot.render()
+        for ref in ("§1.7", "§16.2.3", "§16.2.3.1.2", "§18.32.3"):
+            self.assertIn(ref, text)
+        self.assertIn("COMMIT pilot · open", text)
+
+    def test_related_sources_require_their_own_sections_and_extractions(self):
+        sections = {26898: "1.7", 1080503: "16.2.3", 1080660: "16.2.3", 1082079: "16.2.3",
+                    1086830: "16.2.3.1.2", 1270984: "18.32.3", 1271128: "18.32.3"}
+
+        def locate(name, start, end):
+            self.assertEqual(name, "rfc8881.txt")
+            self.assertGreater(end, start)
+            return "section-" + sections[start]
+
+        extracted = {1270984, 1271128}
+        pilot.check_related(locate, extracted)
+        for offset in extracted:
+            with self.assertRaisesRegex(ValueError, "COMMIT sources"):
+                pilot.check_related(locate, extracted - {offset})
+        with patch.dict(sections, {1086830: "16.2.3"}), self.assertRaisesRegex(ValueError, "COMMIT sources"):
+            pilot.check_related(locate, extracted)
+
     def test_commit_decisions_need_named_results(self):
         functions = ["commit::observe", "commit::select", "commit::storage_error"] + [
             "session_replay::" + name for name in ("needs_identity", "next", "decide", "started",

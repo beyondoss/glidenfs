@@ -437,7 +437,7 @@ def invalid_writes(probes, sid, seq, candidate, file, state):
         require(snapshot(index+2, seq) == before, "invalid WRITE metadata")
 
 
-def saved_commits(call, file, item, directory, verifier):
+def saved_commits(call, file, item, directory, verifier, names, witnesses):
     # §§16.2.3.1.1 and 18.3.3. A directory distinguishes target selection
     # by status. GETFH witnesses the current and restored handles on success.
     for restore in (False, True):
@@ -462,14 +462,17 @@ def saved_commits(call, file, item, directory, verifier):
                     require(res[index].opcommit.resok4.writeverf == verifier, "saved verifier")
                     require(res[index+1].opgetfh.resok4.object == target,
                             "restored GETFH" if restore else "current GETFH")
+                    witnesses["restored" if restore else "current"].append(names[res[index+1].opgetfh.resok4.object])
                     if not restore:
                         require(res[-1].opgetfh.resok4.object == saved, "saved GETFH")
+                        witnesses["saved"].append(names[res[-1].opgetfh.resok4.object])
 
 
 def check(streams, candidate):
     # Writer and observer have independent transports. Only per-stream
     # ordering is observable. Tie the two together by filehandle and verifier.
     clients, sessions, flags, outcomes = set(), set(), [], []
+    witnesses = {k: [] for k in ("writer", "observer", "current", "restored", "saved")}
     verifier = None
     for writer, stream in zip((True, False), streams, strict=True):
         typed, script, start = window(stream, writer)
@@ -485,6 +488,7 @@ def check(streams, candidate):
         clients.add(client)
         if writer:
             file, item, directory = (handles[n] for n in (b"data", b"item", b"d000"))
+            names = {handle: name.decode() for name, handle in handles.items()}
             invalid_writes(stream[start-10:start], sid, seq, candidate, file, state)
             verifier, levels = valid_writes(stream[setup_end:start-10], sid, seq-21, candidate, file, state)
 
@@ -517,7 +521,9 @@ def check(streams, candidate):
                     require(res[1].opputrootfh.status == 0, "root")
                 if not status:
                     require(reply.resok4.writeverf == verifier, "verifier")
-                    require(res[-1].opgetfh.resok4.object == handle, "GETFH")
+                    found = res[-1].opgetfh.resok4.object
+                    require(found == handle, "GETFH")
+                    witnesses["writer" if writer else "observer"].append([names[found], arg.offset, arg.count])
 
         if writer:
             fifo = None
@@ -567,10 +573,28 @@ def check(streams, candidate):
             commit(None, (0, 0), 10020)
             commit(directory, (0, 0), 21)
             commit(b"", (0, 0), 21)
-            saved_commits(call, file, item, directory, verifier)
+            saved_commits(call, file, item, directory, verifier, names, witnesses)
         require(next(pending, None) is None, "extra calls")
     require(len(clients) == len(sessions) == 2, "not two clients")
-    return flags, levels, outcomes
+    return flags, levels, outcomes, witnesses
+
+
+def duplicate_control(streams, candidate):
+    # Change only the duplicate's GETFH after a valid (37, 601) COMMIT.
+    writer, observer = streams
+    _, _, start = window(writer, True)
+    bad = writer.copy()
+    call, reply = bad[start+2]
+    handle = decode((call, reply))[1].resarray[-1].opgetfh.resok4.object
+    altered = bytearray(reply)
+    altered[-((len(handle) + 3) & ~3)] ^= 1
+    bad[start+2] = call, bytes(altered)
+    try:
+        check([bad, observer], candidate)
+    except ValueError as error:
+        require(str(error) == "different retry", "wrong duplicate GETFH rejection")
+        return True
+    raise ValueError("accepted changed duplicate GETFH")
 
 
 def controls(streams):
@@ -864,7 +888,7 @@ def main(run):
     sys.path.insert(0, str(run))
     generated = {str(p.relative_to(run)): sha256(p.read_bytes()).hexdigest()
                  for p in (run / "xdrdef").glob("*.py")}
-    captures, checks, levels, reconnects, statuses, first = {}, {}, {}, {}, {}, {}
+    captures, checks, levels, reconnects, statuses, first, handles = {}, {}, {}, {}, {}, {}, {}
     for profile in ("conformance", "live_ext4_operations-capture"):
         for peer in ("linux", "candidate"):
             directory = f"{profile}/{peer}"
@@ -874,7 +898,10 @@ def main(run):
                 raw = (run / path).read_bytes()
                 captures[path] = sha256(raw).hexdigest()
                 streams.append(list(pairs(raw)))
-            checks[directory], levels[directory], statuses[directory] = check(streams, peer == "candidate")
+            flags, stability, outcomes, observations = check(streams, peer == "candidate")
+            checks[directory], levels[directory], statuses[directory] = flags, stability, outcomes
+            observations["duplicate_rejected"] = duplicate_control(streams, peer == "candidate")
+            handles[directory] = observations
             path = f"{directory}/manifest"
             raw = (run / path).read_bytes()
             captures[path] = sha256(raw).hexdigest()
@@ -898,7 +925,7 @@ def main(run):
                       "verifier": sha256((run / "verifier").read_bytes()).hexdigest(),
                       "bindings": generated, "captures": captures,
                       "checks": checks, "statuses": statuses, "controls": rejected, "levels": levels,
-                      "reconnect": reconnects, "first": first}, sort_keys=True))
+                      "reconnect": reconnects, "first": first, "handles": handles}, sort_keys=True))
 
 
 if __name__ == "__main__":

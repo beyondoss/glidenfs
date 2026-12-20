@@ -137,6 +137,10 @@ class Evidence(unittest.TestCase):
                     tests[case] = status
                 with self.subTest(case=case, status=status), self.assertRaisesRegex(ValueError, "COMMIT"):
                     ev.commit_links(report, {**data, "tests": tests}, files)
+        from test_handle_review import witnesses
+        with self.assertRaisesRegex(ValueError, "COMMIT handle witnesses"):
+            ev.commit_links(report, data, files)
+        result["handles"] = witnesses()
         self.assertEqual(ev.commit_links(report, data, files), [1123092, 1123244, 1123314, 1124770])
         for name in result["levels"]:
             with self.assertRaisesRegex(ValueError, "reconnect"):
@@ -225,7 +229,7 @@ class Evidence(unittest.TestCase):
             ev.current(self.root, self.out)
 
     def test_require_fresh_decode(self):
-        for kind, report in [("range", "ranges.json"), ("restart", "restart.json"), ("wire", "commit.json")]:
+        for kind, report in [("resend", "resend.json"), ("range", "ranges.json"), ("restart", "restart.json"), ("wire", "commit.json")]:
             (self.run / report).write_bytes(b"{}")
             with self.subTest(kind=kind), patch.object(ev.subprocess, "run") as run:
                 run.return_value.stdout = b"{}"

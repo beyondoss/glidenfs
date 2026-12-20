@@ -1,10 +1,36 @@
-# GlideNFS local results · 2026-12-19 UTC
+# GlideNFS local results · 2026-12-20 UTC
 
 For historical profiles use a clean checkout of the revision in the
 heading. Apply the [current setup instructions](duvet/README.md#recording-a-build)
 before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
+
+## Incomplete COMMIT profile at 53cc958
+
+**No profile verdict.** The [storage-enabled recording](duvet/README.md#recording-a-build)
+`evidence-agco11bt` passed the previously timed-out setup. Both peers
+completed the 15 mounted steps under both cache policies. Before the
+storage cuts, the [resend reader](restart.md#linux-resend-recording)
+rejected four unexpected READs after the read-only reopen in hold mode.
+The recorder retained 290 passing tests, 21 ignored tests, the Linux
+delayed writeback failure and 29 verified contracts.
+
+Independent decoding and the corrected reader agreed on READs of 16,
+32, 64 and 16 KiB at offsets 0, 16, 48 and 112 KiB, respectively. The
+filehandle and reopened state matched. Every returned byte matched and
+only the last reply set EOF. The Linux trace confirmed each extent.
+There were no wire READs in disconnect mode. Both trials passed the
+revised offline reader, including 41 altered inputs between them. The
+failed profile remains ineligible. A fresh full run is required.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `1990e06f9a652cfc8ad63768c93a800f9146ceedadbb418d347d14122035b293` |
+| Server | `6d2eb4b046f9d2ad104ef472572780eee30dcca65360675301232c94a61b4d59` |
+| Verifier | `eedc898e1d569d18759206d6b952a79ee9d8967f46b855acd5b16748ccb77c1f` |
+| Mount probe | `1cb14e50337a41650aac6223890d2f4e8d65ecd5e181d00d158373030759d4ba` |
+| Private results.json | `0d5095765ba5f0e5ab307977489b4c28fd852d4b0bbc78df9fb16d13c9f715bc` |
 
 ## Incomplete COMMIT profile at 840e740
 

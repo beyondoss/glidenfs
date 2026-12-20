@@ -1,11 +1,28 @@
 """Negative checks for Linux fsync readbacks and the relay boundary."""
 import copy
 import unittest
+import unittest.mock
 
 import commit_resend as reader
+import resend_session
 
 
 class Readback(unittest.TestCase):
+    def test_stale_request_order(self):
+        from types import SimpleNamespace
+        retry = SimpleNamespace(ops=(53, 22, 5))
+        probe = SimpleNamespace(ops=(53,))
+        destroy = SimpleNamespace(ops=(44,))
+        for mode in ("hold", "disconnect"):
+            self.assertEqual(resend_session.retry_order([retry, destroy], mode), (0, None))
+            self.assertEqual(resend_session.retry_order([retry, probe], mode), (0, 1))
+            for invalid in ([probe, probe], [retry, retry], [probe, destroy], [destroy, retry]):
+                with self.assertRaisesRegex(ValueError, "retry order"):
+                    resend_session.retry_order(invalid, mode)
+        self.assertEqual(resend_session.retry_order([probe, retry], "disconnect"), (1, 0))
+        with self.assertRaisesRegex(ValueError, "retry order"):
+            resend_session.retry_order([probe, retry], "hold")
+
     def test_granted_stateids(self):
         from types import SimpleNamespace
         a = SimpleNamespace(seqid=1, other=b"a"*12)
@@ -87,3 +104,29 @@ class Attachment(unittest.TestCase):
                                  ("verifiers", ["01"*8]*2), ("connections", 0)]:
                     with patch.dict(trial, {key: bad}), self.assertRaises(ValueError):
                         report()
+
+
+class ReopenRead(unittest.TestCase):
+    def test_cached_or_checked_wire_bytes(self):
+        from types import SimpleNamespace as Obj
+        opened = Obj(seqid=1, other=b"a" * 12)
+        arg = Obj(stateid=Obj(seqid=0, other=opened.other), offset=49152, count=65536)
+        result = Obj(eof=False, data=reader.FULL[49152:114688])
+        fh = Obj(object=b"file")
+        read = Obj(ops=(53, 22, 25), start=12, end=22,
+                   args=[None, Obj(opputfh=fh), Obj(opread=arg)],
+                   res=[None, None, Obj(opread=Obj(resok4=result))])
+        self.assertEqual(reader.reads([], b"file", opened, 12, 22), [])
+        self.assertEqual(reader.reads([read], b"file", opened, 12, 22), [[49152, 65536, 65536, False]])
+        for obj, field, value in ((arg, "offset", 49153), (arg, "count", 65535),
+                                  (arg.stateid, "other", b"b" * 12), (arg.stateid, "seqid", 2),
+                                  (fh, "object", b"other"), (result, "eof", True),
+                                  (result, "data", bytes(65536)), (read, "start", 11),
+                                  (read, "end", 23), (read, "ops", (53, 25))):
+            with self.subTest(field=field), unittest.mock.patch.object(obj, field, value):
+                with self.assertRaises(ValueError):
+                    reader.reads([read], b"file", opened, 12, 22)
+        arg.offset = 114688
+        result.data = reader.FULL[arg.offset:]
+        result.eof = True
+        self.assertEqual(reader.reads([read], b"file", opened, 12, 22), [[114688, 65536, 16384, True]])

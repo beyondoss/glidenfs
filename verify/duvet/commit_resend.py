@@ -142,10 +142,24 @@ def writes(group, fh, state, verifier):
                 "Linux WRITE stability or verifier")
 
 
+def reads(group, fh, opened, start, end):
+    # Linux may serve all or part of the probe from its page cache.
+    results = []
+    for rpc in group:
+        require(rpc.ops == (53, 22, 25) and start <= rpc.start < rpc.end <= end, "reopen READ order")
+        req, reply = rpc.args[2].opread, rpc.res[2].opread.resok4
+        require(rpc.args[1].opputfh.object == fh and req.stateid.other == opened.other
+                and req.stateid.seqid in (0, opened.seqid), "reopen READ state")
+        expected = FULL[req.offset:req.offset + req.count]
+        eof = req.offset + len(expected) == len(FULL)
+        require(expected and reply.data == expected and reply.eof == eof, "reopen READ bytes")
+        results.append([req.offset, req.count, len(expected), eof])
+    return results
+
 
 def recovery(before, after, old_client, new_client, cutoff):
     # Project only the state, data and durability operations of this mounting program.
-    allowed = {3, 4, 5, 6, 9, 10, 12, 14, 15, 18, 22, 24, 38, 41, 42, 43, 44, 45, 53, 57, 58}
+    allowed = {3, 4, 5, 6, 9, 10, 12, 14, 15, 18, 22, 24, 25, 38, 41, 42, 43, 44, 45, 53, 57, 58}
     require(all(set(e.ops) <= allowed for e in before + after), "unexpected Linux operation")
     expected = {5: (53, 22, 5), 12: (53, 22, 12), 14: (53, 22, 14),
                 38: (53, 22, 38, 9), 58: (53, 58)}
@@ -153,10 +167,10 @@ def recovery(before, after, old_client, new_client, cutoff):
         require(all(e.ops == shape for e in operations(before + after, op)), "Linux call shape")
     held, = operations(before, 5)
     retry, changed, final = operations(after, 5)
-    require(before[-1] is held and held.end is None and after[0] is retry
+    require(before[-1] is held and held.end is None
             and retry.status == 10052 and len(retry.res) == 1, "old COMMIT reached server")
-    require(all(e.status == 0 for e in before[:-1] + after[1:] if e.ops[0] == 53 and len(e.ops) > 1),
-            "Linux file operation failed")
+    require(all(e.status == 0 for e in before[:-1] + after
+                if e is not retry and e.ops[0] == 53 and len(e.ops) > 1), "Linux file operation failed")
     created, opened = operations(before, 18)
     reclaimed, reopened = operations(after, 18)
     require(created.ops == (53, 22, 18, 10, 3, 9) and created.args[2].opopen.claim.file == b"first"
@@ -201,8 +215,14 @@ def recovery(before, after, old_client, new_client, cutoff):
             [unlock], [close], [reopened], [last])
     marks = {"baseline": [locked.end, 0], "dirty": [cutoff, 0],
              "rollback": [cutoff, 0], "synced": [cutoff, final.end]}
-    return [old.hex(), new.hex()], marks
-
+    require(not operations(before, 25), "READ before reopen")
+    req, grant = reopened.args[2].opopen, reopened.res[2].opopen.resok4
+    require(req.owner.clientid == new_client and req.claim.claim == 4 and req.openhow.opentype == 0
+            and req.share_access == 1 and req.share_deny == grant.delegation.delegation_type == 0
+            and grant.stateid.seqid == 1 and grant.stateid.other not in (bytes(12), b"\xff" * 12),
+            "read-only reopen")
+    readback = reads(operations(after, 25), handle, grant.stateid, reopened.end, last.start)
+    return [old.hex(), new.hex()], marks, readback
 
 
 def controls(raw, obs, before, after, old, new, data, marks):
@@ -276,16 +296,16 @@ def trial(root, mode, kernel, server, probe):
     after, cb2 = exchanges(raw["after"], obs["after"], "after", mode)
     old, new, first, second, session = resend_session.check(before, after, mode)
     require(cb1 == [first] and cb2 == [second], "callback program")
-    verifiers, marks = recovery(before, after, old, new, len(raw["before"]))
+    verifiers, marks, readback = recovery(before, after, old, new, len(raw["before"]))
     data = {step: read(f"{name}/{step}") for step in EXPECTED}
     readbacks(obs, data, mode, marks)
     handle = operations(before, 18)[0].res[3].opgetfh.resok4.object
     guest = resend_guest.check(read(name + ".log.stderr").decode(), mode, kernel, probe, obs["port"],
                                obs["snapshots"]["baseline"]["inode"], crc32(handle),
-                               int.from_bytes(after[0].call[:4], "big"))
+                               int(session["held_xid"], 16), int(session["retry_xid"], 16), readback)
     rejected = controls(raw, obs, before, after, old, new, data, marks)
     rejected += resend_session.controls(before, after, mode)
-    return {"session": session, "guest": guest, "verifiers": verifiers, "boundaries": marks,
+    return {"reads": readback, "session": session, "guest": guest, "verifiers": verifiers, "boundaries": marks,
             "connections": len(obs["connections"]), "controls": rejected, "files": paths}
 
 
@@ -302,4 +322,3 @@ if __name__ == "__main__":
     directory, release, image = sys.argv[1:]
     print(json.dumps(check(Path(directory).resolve(strict=True), dict(release=release, image=image)),
                      sort_keys=True))
-

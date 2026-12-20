@@ -4,18 +4,30 @@ from copy import copy
 from commit_wire import require
 
 
+def retry_order(after, mode):
+    """Indices of COMMIT and the optional stale SEQUENCE in relay order."""
+    first, second = (row.ops for row in after[:2])
+    if first == (53, 22, 5):
+        require(second in ((53,), (44,)), "retry order")
+        return 0, 1 if second == (53,) else None
+    # Only a new connection can carry a lease probe before the COMMIT.
+    require(mode == "disconnect" and first == (53,) and second == (53, 22, 5), "retry order")
+    return 1, 0
+
+
 def controls(before, after, mode):
     """Re-decode changed records without mutating generated pynfs objects."""
     from xdrdef.nfs4_pack import NFS4Unpacker
 
+    retry, _ = retry_order(after, mode)
     grant = next(i for i, row in enumerate(after) if row.args[0].argop == 43 and row.status == 0)
     rejected = []
     changes = [
-        ("retry principal", 0, False, 48, 1),
-        ("retry identity", 0, False, 100, 1),
-        ("retry handle", 0, False, 124, 1),
-        ("retry range", 0, False, -4, 1),
-        ("highest slot", 0, False, 108, 128),
+        ("retry principal", retry, False, 48, 1),
+        ("retry identity", retry, False, 100, 1),
+        ("retry handle", retry, False, 124, 1),
+        ("retry range", retry, False, -4, 1),
+        ("highest slot", retry, False, 108, 128),
         ("CREATE_SESSION identity", grant, False, 84, 1),
         ("fore grant", grant, True, 84, 128),
         ("session identity", grant + 1, False, 84, 1),
@@ -23,7 +35,7 @@ def controls(before, after, mode):
         ("SEQUENCE echo", grant + 1, True, 64, 1)]
     if mode == "hold":
         # Even a different AUTH_SYS timestamp would disprove verbatim forwarding.
-        changes.append(("held release", 0, False, 32, 1))
+        changes.append(("held release", retry, False, 32, 1))
     for reason, index, reply, offset, mask in changes:
         bad = list(after)
         row = bad[index]
@@ -132,8 +144,9 @@ def traffic(rows, sid, fore):
 
 def check(before, after, mode):
     require(mode in ("hold", "disconnect") and len(before) >= 5 and len(after) >= 8, "boot roster")
-    held, retry = before[-1], after[0]
-    optional = int(after[1].ops == (53,))
+    retry_index, probe_index = retry_order(after, mode)
+    held, retry = before[-1], after[retry_index]
+    optional = int(probe_index is not None)
     cut = 1 + optional
     require(len(after) >= cut + 8, "replacement roster")
     setup = after[cut:cut+4]
@@ -143,7 +156,7 @@ def check(before, after, mode):
             and [r.ops for r in setup] == [(44,), (43,), (42,), (43,)]
             and [destroy.ops, release.ops] == [(44,), (57,)]
             and held.ops == retry.ops == (53, 22, 5)
-            and retry.start == 0 and held.end is held.reply is held.res is None, "boot operations")
+            and after[0].start == 0 and held.end is held.reply is held.res is None, "boot operations")
     require([r.status for r in before] == [0] * (len(before) - 1) + [None]
             and [r.status for r in after] == [10052] * (cut + 1) + [10022] + [0] * (len(after) - cut - 2),
             "boot statuses")
@@ -167,8 +180,8 @@ def check(before, after, mode):
     current = traffic(after[cut+4:-2], fresh, limits)
     a = held.args[0].opsequence
     b = sequence(retry, sid, fore)
-    if optional:
-        probe = sequence(after[1], sid, fore)
+    if probe_index is not None:
+        probe = sequence(after[probe_index], sid, fore)
         require(probe.sa_sequenceid == slots.get(probe.sa_slotid, 0) + 1
                 and probe.sa_slotid != b.sa_slotid, "stale slot progression")
     # An AUTH_SYS timestamp is not a principal. The held case checks all bytes below.

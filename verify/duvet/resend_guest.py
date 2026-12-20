@@ -7,8 +7,9 @@ from commit_wire import require
 from mounted import mount_options
 
 
-def check(text, mode, kernel, probe, port, inode, fhandle, xid):
+def check(text, mode, kernel, probe, port, inode, fhandle, held_xid, retry_xid, wire_reads=()):
     require(mode in ("hold", "disconnect") and 1024 <= port <= 65535, "resend mode or port")
+    require(mode == "disconnect" or held_xid == retry_xid, "resend held XID")
     lines = text.splitlines()
     mount_options(lines, "client-a", "normal")
     host, = [i for i, line in enumerate(lines) if line.startswith("Linux ")]
@@ -26,14 +27,23 @@ def check(text, mode, kernel, probe, port, inode, fhandle, xid):
     rows = re.findall(r" \d+\.\d{6}: (\w+): (.*)", trace)
     require(kept == written == str(len(rows)), "incomplete guest trace")
     order, writes, errors, tcp, files = [], [], [], [], set()
+    reads = []
+    task = None
     for event, body in rows:
-        if event in ("xprt_retransmit", "nfs4_xdr_status"):
+        if event in ("xprt_transmit", "xprt_retransmit", "nfs4_xdr_status"):
             # The replacement may also reject an unrelated stale SEQUENCE.
-            rpc = re.search(r"\bxid=0x([0-9a-f]{1,8}) ", body)
-            if not rpc or int(rpc[1], 16) != xid:
+            rpc = re.match(r"task:([0-9a-f]+@[0-9a-f]+) xid=0x([0-9a-f]{1,8}) ", body)
+            if not rpc or int(rpc[2], 16) not in (held_xid, retry_xid):
                 continue
+            # A single Linux RPC task spans the initial transmit and BADSESSION.
+            expected = held_xid if task is None else retry_xid
+            if task is None:
+                task = rpc[1]
+            require(rpc[1] == task and int(rpc[2], 16) == expected, "resend RPC identity")
             details = body[rpc.end():]
-            if event == "xprt_retransmit":
+            if event == "xprt_transmit":
+                require(details == "seqno=0 status=0", "resend transmit")
+            elif event == "xprt_retransmit":
                 require(re.fullmatch(r"nfsv4 COMMIT ntrans=2 timeout=\d+", details), "resend retransmit")
             else:
                 require(details == "error=-10052 (BADSESSION) operation=53", "resend SEQUENCE status")
@@ -49,7 +59,7 @@ def check(text, mode, kernel, probe, port, inode, fhandle, xid):
                 order.append(state[2])
             continue
         op = event.removeprefix("nfs4_")
-        if event != "nfs4_" + op or op not in ("write", "set_lock", "commit", "open_reclaim",
+        if event != "nfs4_" + op or op not in ("write", "read", "set_lock", "commit", "open_reclaim",
                                              "state_lock_reclaim", "reclaim_complete", "unlock"):
             continue
         order.append(op)
@@ -61,8 +71,11 @@ def check(text, mode, kernel, probe, port, inode, fhandle, xid):
             continue
         bad = op == "commit" and body.startswith("error=-10052 (BADSESSION) ")
         require(bad or body.startswith("error=0 (OK) "), "resend kernel status")
-        if op == "write":
+        if op in ("write", "read"):
             (offset, count, result), = re.findall(r"\boffset=(\d+) count=(\d+) res=(\d+)\b", body)
+            if op == "read":
+                reads.append([int(offset), int(count), int(result)])
+                continue
             require(count == result == ("65536" if writes else "18"), "resend WRITE count")
             writes.append(int(offset))
         elif op == "commit":
@@ -77,11 +90,13 @@ def check(text, mode, kernel, probe, port, inode, fhandle, xid):
             require("dstaddr=10.0.2.100" in body.split(), "resend reclaim complete")
 
     transitions = ["TCP_CLOSE_WAIT", "TCP_ESTABLISHED"] if mode == "disconnect" else []
-    require(order == ["write", "set_lock", "write", "write", *transitions,
-                      *(["xprt_retransmit"] if mode == "disconnect" else []),
+    require(order == ["write", "set_lock", "write", "write", "xprt_transmit", *transitions,
+                      *(["xprt_retransmit", "xprt_transmit"] if mode == "disconnect" else []),
                       "nfs4_xdr_status", "commit", "open_reclaim",
                       "set_lock", "state_lock_reclaim", "reclaim_complete", "commit", "write",
-                      "write", "commit", "unlock"], "resend guest order")
+                      "write", "commit", "unlock",
+                      *(["read"] * len(wire_reads))], "resend guest order")
+    require(sorted(reads) == sorted(row[:3] for row in wire_reads), "reopen READ trace")
     # This kernel prints the backing inode and a CRC32 of the opaque filehandle.
     (fileid, handle), = files
     require(int(fileid.rsplit(":", 1)[1]) == inode and int(handle, 16) == fhandle, "resend file identity")
