@@ -366,6 +366,65 @@ impl Files<'_> {
         )?;
         Ok(deferred)
     }
+    // One READDIR entry's attributes. A child with a handle to report comes
+    // back with the span to patch once the entry is known to fit.
+    fn entry_attrs(
+        &self,
+        dir: Option<&Arc<Node>>,
+        name: &[u8],
+        attrs: u128,
+        out: &mut Output,
+    ) -> Result<Option<(File, std::ops::Range<usize>)>> {
+        if attrs == 0 {
+            out.words(&[0, 0]);
+            return Ok(None);
+        }
+        let Some(dir) = dir else {
+            self.encode(&Handle::Real(self.volume.root.clone()), attrs, out)?;
+            return Ok(None);
+        };
+        // Leave unknown children unpinned until their entry fits.
+        let entry = Volume::child_descriptor(dir, name).and_then(|file| {
+            let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
+            Ok((file, snapshot))
+        });
+        match entry {
+            Ok((file, snapshot)) => Ok(self
+                .encode_metadata(snapshot, false, None, attrs, out)?
+                .map(|range| (file, range))),
+            // RFC 8881 §18.23.3: a per-entry failure is reported in
+            // rdattr_error when the client asked for it; otherwise the
+            // whole READDIR fails.
+            Err(Status(code)) if attrs & RDATTR_ERROR != 0 => {
+                bitmap(out, RDATTR_ERROR)?;
+                out.word(4);
+                out.word(code);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    // Pin the child of an entry that fit and write its handle into the span.
+    fn pin_entry(
+        &self,
+        file: File,
+        range: std::ops::Range<usize>,
+        dir: Option<&Arc<Node>>,
+        name: &[u8],
+        out: &mut Output,
+    ) -> Result<()> {
+        let node = self
+            .volume
+            .pin(file, cache::Source::Child(dir.ok_or(STALE)?, name))?;
+        let bytes = out.0.get_mut(range).ok_or(BAD_XDR)?;
+        if node.id.len() != bytes.len() {
+            return Err(BAD_XDR);
+        }
+        bytes.copy_from_slice(&node.id);
+        Ok(())
+    }
+
     pub(super) fn list(&self, x: &mut Input<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         let cookie = x.quad()?;
         let verifier = x.quad()?;
@@ -410,36 +469,7 @@ impl Files<'_> {
             out.word(1);
             out.quad(index);
             out.opaque(name)?;
-            let mut issue = None;
-            if attrs == 0 {
-                out.words(&[0, 0]);
-            } else if let Some(dir) = dir {
-                // Leave unknown children unpinned until their entry fits.
-                let entry = Volume::child_descriptor(dir, name).and_then(|file| {
-                    let snapshot = self.volume.entry_snapshot(&file, attrs & (1 << 3) != 0)?;
-                    Ok((file, snapshot))
-                });
-                match entry {
-                    Ok((file, snapshot)) => {
-                        if let Some(range) =
-                            self.encode_metadata(snapshot, false, None, attrs, out)?
-                        {
-                            issue = Some((file, range));
-                        }
-                    }
-                    // RFC 8881 §18.23.3: a per-entry failure is reported in
-                    // rdattr_error when the client asked for it; otherwise the
-                    // whole READDIR fails.
-                    Err(Status(code)) if attrs & RDATTR_ERROR != 0 => {
-                        bitmap(out, RDATTR_ERROR)?;
-                        out.word(4);
-                        out.word(code);
-                    }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                self.encode(&Handle::Real(self.volume.root.clone()), attrs, out)?;
-            }
+            let issue = self.entry_attrs(dir, name, attrs, out)?;
             let size = out.0.len() + 8 - start;
             if size > max || size > channel {
                 out.0.truncate(offset);
@@ -452,14 +482,7 @@ impl Files<'_> {
                 return Ok(false);
             }
             if let Some((file, range)) = issue {
-                let node = self
-                    .volume
-                    .pin(file, cache::Source::Child(dir.ok_or(STALE)?, name))?;
-                let bytes = out.0.get_mut(range).ok_or(BAD_XDR)?;
-                if node.id.len() != bytes.len() {
-                    return Err(BAD_XDR);
-                }
-                bytes.copy_from_slice(&node.id);
+                self.pin_entry(file, range, dir, name, out)?;
             }
             used += 1;
             Ok(true)
