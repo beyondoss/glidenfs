@@ -9,15 +9,12 @@ The [COMMIT audit](results.md#compound-dispatch-controls) has 1,212 extracted
 rows, 1,201 without both links and eleven with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [983dfe1 recording](results.md#partial-recording-at-983dfe1)
-stopped on a reference guest fault. Keep that comparison blocked and
-its captures offline. Record the [remaining profile](duvet/README.md#recording-a-build)
-including all twelve storage trials. Expect a partial result with separate
-verdicts for arguments, success payload, current filehandle, error body,
-continuation, stopping and terminal status. Repeat the offline readback,
-then remove each new prerequisite on private copies. No affected verdict
-may survive. Next check current stateid and the channel admission rules.
-Keep the Linux comparison failures and blocked-sync timeout open.
+**Resume here.** The [631eb69 partial recording](results.md#partial-commit-recording-at-631eb69)
+verified seven of 39 behaviors. Next check current and saved stateids,
+RPC record length and negotiated request limits. Check fresh WRITE and
+COMMIT verifiers after reconnect independently of the cached result.
+Keep the failed Linux writeback comparison, blocked reference comparison
+and earlier blocked-sync timeout open.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The

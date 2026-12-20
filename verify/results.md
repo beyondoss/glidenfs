@@ -6,6 +6,54 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at 631eb69
+
+**7 of 39 verified, 38 observed.** The second offline audit regenerated
+the same worklist byte for byte. The decisions cover arguments, success
+and error payloads, filehandle preservation, continuation, stopping and
+terminal status. Eleven of 19 errors reached COMMIT. Two more occurred
+at an earlier operation. The pilot stays open.
+
+Use the [recording setup](duvet/README.md#recording-a-build) on revision
+`631eb69`. With cached inputs, run the following commands separately.
+
+```sh
+GLIDENFS_RANGE_CUTS=1 TMPDIR=/dev/shm python3 -B verify/duvet/audit.py --offline --record
+python3 -B verify/duvet/audit.py --offline
+```
+
+Recording exited nonzero with `partial recording saved`. The paused
+[reference comparison](#partial-recording-at-983dfe1) accounts for
+both BLOCKED entries. The [Linux delayed writeback](#returning-to-service-after-ext4-writeback-loss)
+comparison failed again. The roster has 310 passes and 21 ignored.
+Verus verified 36 functions with zero errors. Stateright passed replay,
+two restarts and 174 terminal batch histories. Both peers passed both
+mounted profiles and 114 selected pynfs cases out of 266 available.
+
+Private run `evidence-cf_7th2b` used Linux `6.12.74+deb13+1-amd64`.
+All twelve persistent trials passed in `955a23a9ec3c76b9`.
+Each held sync had one outstanding guest block I/O in both observations
+and none in the final sync snapshot. After resume Linux validated in
+21.045 ms after two DELAY replies and GlideNFS in 31.412 ms after three.
+The deadline remained three seconds. The earlier timeout remains open.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `7a3a5c7bd20c576b5215c0a300a2601ffc3bb73be79cc49f69cab54cd6bfbcf5` |
+| Server | `39b49eec3a156aca36d3857f78faffa83aa3fd531145dba629f32bdb82cd4726` |
+| Verifier | `1a9c5a8da96da77895d4700f22eae587cf5649258a640b2927b57a302468bb21` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `fb3dec2e955d46ecc478dc30fd9f9bf83f45f497969f40b91ebe850917016b32` |
+
+On private copies, repeat the [argument controls](#commit-recording-at-c5fa7ff)
+with the c5fa7ff server as the wrong build. Remove each of
+`commit::after_args`, `commit::append_verifier` and
+`reply::finish_operation` separately from the proof report. The reader
+rejected all eight changes including stale source, skipped caller,
+missing report and truncated capture. Starting from the validated data,
+remove each of ten required caller results, five live results and seven
+source pairs separately. The decision functions rejected all 22 omissions.
+
 ## COMPOUND dispatch controls
 
 [COMMIT completion](methodology.md#commit-completion-inside-compound)
