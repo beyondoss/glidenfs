@@ -6,6 +6,42 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Tagged COMMIT over TCP
+
+**Focused comparison. Linux failed. Pilot open.** Repeat the
+[paired case](methodology.md#tagged-commit-over-tcp). Private run
+`2f65400209a15d06` used the release server and Linux kernel from
+[40f8d3d](#commit-recording-at-40f8d3d) with a new test harness.
+The harness SHA-256 was
+`54418a688bba5439bf9c94e315dde14f0fd5af2a9608bceab2bc9b4714b8d3be`.
+The decoded report SHA-256 was
+`7942a559714ede4d09d7881a431ad1cd546a3cb2c5203ab11500050261375a66`.
+
+| Peer | Reply grant | Tag bytes | Observation |
+| --- | ---: | ---: | --- |
+| GlideNFS | 512 | 468, 469 | Complete 512- and 516-byte REP_TOO_BIG replies at SEQUENCE. Both cached READs returned the original zeros. COMMIT succeeded at serial 6. |
+| Linux | 512 | 468, 469 | Both rejected at RPC with GARBAGE_ARGS. Both earlier replies remained available. COMMIT succeeded at serial 6. |
+| Linux | 128 | 84 | Complete REP_TOO_BIG at SEQUENCE. A previously successful replay returned SEQ_MISORDERED. The corrected serial 2 returned SEQ_FALSE_RETRY. Serial 3 succeeded. |
+| Linux | 128 | 85 | The reply declared three results and ended immediately after the SEQUENCE opcode, before its status. |
+
+[§2.10.6.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.4)
+allows the SEQUENCE error itself to exceed the grant. The Linux 84-byte
+case conflicts with [slot preservation](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.2).
+The 85-byte case lacked a complete result. These describe the observed
+RPC records. Neither establishes the kernel's internal cause. Both
+backing files matched. Keep the Linux failures separate from the passing
+capture process.
+
+The first attempts stopped at RPC rejection (`caa2e191d77060b8`), the
+previous replay (`970ce253c1172c6d`), corrected serial
+(`f4fa27b8f13a65ab`) and incomplete reply (`a89bc1523b214f4a`). The final
+reader checked 16 GlideNFS and 29 Linux exchanges. All 12 changed-input
+controls were rejected. Changing the recorded verdict, diagnostics,
+capture hash or kernel identity blocked attachment. The prior input
+limit report reproduced byte for byte. The 114 Python tests and 98
+ordinary verifier tests passed. The full profile has yet to run with
+this change.
+
 ## COMMIT recording at 40f8d3d
 
 **Collected with one failure. Pilot open.** Repeat the

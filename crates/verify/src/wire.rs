@@ -13,6 +13,8 @@ pub(crate) mod commit_args;
 pub(crate) mod commit_budget;
 #[cfg(test)]
 pub(crate) mod commit_limits;
+#[cfg(test)]
+pub(crate) mod commit_tags;
 mod conformance;
 #[cfg(test)]
 pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
@@ -171,11 +173,16 @@ struct Open {
 // One owner, one session and forechannel slot 0. Leave space for XID so
 // retransmission changes only that word, never the NFS SEQUENCE.
 fn compound(count: u32) -> Result<Call> {
+    compound_with_tag(count, b"")
+}
+
+fn compound_with_tag(count: u32, tag: &[u8]) -> Result<Call> {
     let mut call = Call::default();
     call.words(&[0, 0, 2, 100003, 4, 1, 1, 28, 0]);
     call.opaque(b"bench")?;
     call.words(&[1000, 1000, 0, 0, 0]);
-    call.words(&[0, 1, count]);
+    call.opaque(tag)?;
+    call.words(&[1, count]);
     Ok(call)
 }
 
@@ -190,10 +197,14 @@ struct Request {
 
 impl Request {
     fn new(label: &str, count: u32) -> Result<Self> {
+        Self::with_tag(label, count, b"")
+    }
+
+    fn with_tag(label: &str, count: u32, tag: &[u8]) -> Result<Self> {
         Ok(Self {
             label: label.into(),
             count,
-            args: compound(count)?,
+            args: compound_with_tag(count, tag)?,
             cached: None,
             miss: false,
             replay: false,

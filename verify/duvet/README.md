@@ -85,7 +85,11 @@ The paired request exceeds the grant within the final COMMIT. Section
 The worklist preserves both statements and the observed choice.
 It separates cached successes from cached later errors. The
 [oversized SEQUENCE error](../methodology.md#a-sequence-error-larger-than-the-grant)
-requires a named passing dispatcher test on the recorded build.
+requires a named passing dispatcher test and the
+[paired TCP captures](../methodology.md#tagged-commit-over-tcp).
+The tag reader rechecks 12 controls and records the Linux comparison
+separately. A successful fixture exit alone cannot clear a failed
+Linux result. Read `tags.json` and the reference discrepancies together.
 
 The [mounted reader](mounted.py) compares all 15 controller steps with
 the ordered results from each Linux guest on both servers under both

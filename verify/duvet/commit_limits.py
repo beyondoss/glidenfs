@@ -204,14 +204,14 @@ def controls(stream, nonce, log, stdout):
             raise ValueError(f"accepted limits mutation {name}")
 
 
-def main(run, kernel):
+def paired_capture(run, kernel, profile, reader, negatives):
     sys.path.insert(0, str(run))
     server = sha256((run / "server").read_bytes()).hexdigest()
     captures, trials = {}, {}
     nonce = None
     for peer in ("linux", "candidate"):
         def read(name):
-            path = f"live_ext4_commit_limits-capture/{peer}/{name}"
+            path = f"live_ext4_commit_{profile}-capture/{peer}/{name}"
             data = (run / path).read_bytes()
             captures[path] = sha256(data).hexdigest()
             return data
@@ -220,17 +220,17 @@ def main(run, kernel):
         images(read("stderr").decode(), kernel, server if candidate else None)
         header, *log = read("manifest").decode().splitlines()
         m = re.fullmatch(rf"owner=(\d+) candidate_sha256={server}", header)
-        require(m and int(m[1]) < 2**64 and nonce in (None, int(m[1])), "limits trial")
+        require(m and int(m[1]) < 2**64 and nonce in (None, int(m[1])), f"{profile} trial")
         nonce = int(m[1])
         stream = list(pairs(read("client.wire")))
-        trials[peer], image = check(stream, candidate, nonce, log)
+        trials[peer], image = reader(stream, candidate, nonce, log)
         stdout = read("stdout").decode()
         backing(log, stdout, image)
         if candidate:
-            rejected = list(controls(stream, nonce, log, stdout))
+            rejected = list(negatives(stream, nonce, log, stdout))
     print(json.dumps(dict(server=server, kernel=kernel, captures=captures,
                           controls=rejected, trials=trials), sort_keys=True))
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2])
+    paired_capture(Path(sys.argv[1]), sys.argv[2], "limits", check, controls)

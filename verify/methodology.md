@@ -223,8 +223,43 @@ permits REP_TOO_BIG at SEQUENCE even in the latter case. Check the echoed
 tag, result count, opcode, both statuses and end of reply. Replay the
 previous REMOVE and verify its replacement file survived. Retry the
 rejected serial with an empty tag and expect NOFILEHANDLE at COMMIT.
-This drives the Rust dispatcher with a simulated RPC envelope. The Linux
-comparison and network framing need separate evidence.
+This drives the Rust dispatcher with a simulated RPC envelope. The TCP
+comparison below checks transport behavior separately.
+
+#### Tagged COMMIT over TCP
+
+With the [local guest prerequisites](duvet/README.md#recording-a-build),
+run the [paired case](../crates/verify/src/wire/commit_tags.rs).
+
+```sh
+cargo build --locked -p glidenfs --features krb5i --release
+CANDIDATE="$(realpath "${CARGO_TARGET_DIR:-target}/release/glidenfs")" cargo test --locked -p glidenfs-verify --features krb5i --bin glidenfs-verify fixture::paired::live_ext4_commit_tags -- --exact --ignored --nocapture --test-threads=1
+```
+
+Both peers first grant 512 reply bytes. Prime the slot with a cached
+READ of zeros followed by a WRITE of 32 different bytes at offset zero.
+Offer tags of 468 and 469 bytes with caching disabled. Check the original
+reply after each rejection. A repeated READ would now see the new bytes.
+Correct the request on serial 6 and verify COMMIT's verifier. Check the
+first 64 bytes over NFS and the entire 1 MiB backing file independently.
+The second 32 bytes detect execution of the tagged request's WRITE.
+
+Linux can reject these tags at RPC. On Linux only, use two additional
+128-byte sessions with the original OPEN. Verify a cached PUTROOTFH
+before each probe. The error for an 84-byte tag would fit exactly. An
+85-byte tag would need another XDR word. A SEQUENCE failure must preserve
+the serial and prior reply (§2.10.6.1.2). For a complete reply, replay
+serial 1 and attempt COMMIT at serial 2. If Linux returns SEQ_FALSE_RETRY,
+check serial 3 separately. Retire the session after an incomplete result.
+This is a comparison at different negotiated sizes. GlideNFS requires at
+least 256 response bytes.
+
+The [reader](duvet/commit_tags.py) checks the grants and request bytes
+and distinguishes RPC rejection, complete errors and the observed
+incomplete reference result. It requires the subsequent session cleanup,
+final file observations and matching diagnostics. An incomplete NFS
+result can only contribute a failed reference verdict. A broken capture
+or unexpected reply blocks attachment. No storage durability follows.
 
 ### COMMIT reply limits
 

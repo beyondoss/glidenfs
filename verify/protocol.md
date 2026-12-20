@@ -11,14 +11,13 @@ are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [40f8d3d recording](results.md#commit-recording-at-40f8d3d)
 attached both input profiles, the admission proof and all twelve storage
-cuts. The subsequent [tagged SEQUENCE test](methodology.md#a-sequence-error-larger-than-the-grant)
-reached the oversized error exception at byte 149044 via the dispatcher.
-Next, send that case over TCP to both peers. Use the returned response
-grant to size each tag. Check the prior cached reply, the replacement
-file and the corrected serial. Preserve differences in what each peer
-negotiates or returns. Record transport observations separately from
-dispatcher and storage results. Keep RPC rejection separate from BADXDR
-and SEQUENCE errors separate from COMMIT results.
+cuts. The [TCP tag comparison](results.md#tagged-commit-over-tcp)
+covers the oversized SEQUENCE error after the dispatcher test. Its
+Linux discrepancy stays failed. Next, isolate the corrected serial in
+another fresh session without any intervening replay. Keep the first
+error, cached reply and corrected serial as separate observations.
+Check an immediately preceding successful request at the same grant.
+Do not infer a COMMIT result from RPC or SEQUENCE rejection.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each

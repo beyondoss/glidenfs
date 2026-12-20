@@ -52,7 +52,10 @@ WRITEBACK_ARGS = ("--exact", "--ignored", "--nocapture", "--test-threads=1")
 WRITEBACK_FAILURE = ("FAILED · Four COMMITs and their retries returned success with the original "
                      "verifier after observed writeback loss in both CLOSE variants.")
 ISOLATION = "glidenfs volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest"
+TAG_REFERENCE = "Linux nfsd tagged SEQUENCE comparison"
 BOUNDARY_CONTROLS = {
+    "tags": ["grant", "tag", "echo", "status", "replayed read", "missing status",
+             "prior serial", "correction", "readback", "cleanup", "manifest", "backing"],
     "args": ["roster", "prefix", "length", "cachethis", "terminal", "payload", "candidate RPC",
              "aligned RPC", "RPC duplicate", "range", "GETFH", "verifier", "manifest", "backing"],
     "limits": ["grant", "operation count", "operations error", "saved slot", "exact operation verifier",
@@ -489,6 +492,8 @@ def collect(root, out, run, src, data):
     for profile in BOUNDARY_CONTROLS:
         data[profile] = json.loads(execute(f"{profile}.json", "python3", "-I", "-B",
                                            f"verify/duvet/commit_{profile}.py", run, data["linux"]["image"]))
+        if profile == "tags":
+            tests[TAG_REFERENCE] = data[profile]["trials"]["linux"]["verdict"]
         boundary_checks(profile, run, data, data[profile])
     for name in WRITEBACK.values():
         key = WRITEBACK_SUITE + " fixture::writeback::" + name
@@ -740,12 +745,39 @@ def recheck(root, run, name, *args):
     return json.loads(check.stdout)
 
 
+def tag_verdict(trials, messages):
+    # A successful capture process can carry an unsuccessful comparison.
+    # Bind the independently decoded reference findings to its diagnostics.
+    candidate = trials["candidate"]
+    expected = [dict(tag=n, grant=512, result="REP_TOO_BIG", size=size, replay="OK")
+                for n, size in ((468, 512), (469, 516))]
+    require(candidate == dict(rows=expected, errors=[], verdict="PASS"), "tags candidate replies")
+    linux = trials["linux"]
+    rows = linux["rows"]
+    require([(r["tag"], r["grant"]) for r in rows] == [(468, 512), (469, 512), (84, 128), (85, 128)]
+            and all(r["result"] in ("REP_TOO_BIG", "GARBAGE_ARGS") for r in rows[:2])
+            and rows[2]["result"] == "REP_TOO_BIG"
+            and rows[3]["result"] in ("REP_TOO_BIG", "INCOMPLETE"), "tags Linux roster")
+    failed = bool(linux["errors"])
+    require(messages == ["REFERENCE FAILURE: " + error for error in linux["errors"]]
+            and linux["verdict"] == ("FAILED" if failed else "PASS")
+            and (failed or all(r["result"] != "INCOMPLETE" and r["replay"] == "OK" for r in rows)),
+            "tags Linux outcome")
+    return linux["verdict"]
+
+
 def boundary_checks(profile, run, data, decoded):
     name = f"live_ext4_commit_{profile}"
     key = LIVE + "commit_" + profile
     test = key.split()[1]
     harness = data["harnesses"][WRITEBACK_SUITE]
     paths = (run / (name + ".stderr")).read_text().splitlines()
+    if profile == "tags":
+        messages = data["references"][name]
+        verdict = tag_verdict(decoded["trials"], messages)
+        require(data["tests"].get(TAG_REFERENCE) == verdict and paths[1:] == messages,
+                "tags comparison changed")
+        paths = paths[:1]
     require(len(paths) == 1 and re.fullmatch(r"Private artifacts: /.+/target/verification/[0-9a-f]{16}",
                                              paths[0]), f"{profile} artifact directory")
     binary = Path(paths[0].removeprefix("Private artifacts: ")).parents[1] / "debug/deps" / harness
@@ -776,7 +808,7 @@ def boundary_checks(profile, run, data, decoded):
                     and all(r["result"] == "BADXDR" or
                             (peer == "linux" and r["bytes"] % 4 and r["result"] == "GARBAGE_ARGS")
                             for r in rows[:-1]), "incomplete args evidence")
-    else:
+    elif profile == "limits":
         for peer, trial in decoded["trials"].items():
             for kind, grant, excess, error in (("operations", "ops", 1, 10070), ("request", "request", 4, 10065)):
                 row = trial[kind]
@@ -1042,6 +1074,7 @@ def build_summary(root, out, report):
     restart_summary(root, directory, data)
     for profile in ("args", "limits"):
         boundary_result(profile, root, directory, data)
+    tags = boundary_result("tags", root, directory, data)
     budget = budget_summary(root, directory, data)
     writeback = writeback_summary(root, directory, data)
     ranges, trials = range_summary(root, directory, data)
@@ -1052,6 +1085,12 @@ def build_summary(root, out, report):
     observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
     observations["resend"] = resend_summary(root, directory, data)
     observations["sequence_exception"] = tagged_sequence_observation(run, passed)
+    linux = tags["trials"]["linux"]
+    outcomes = ", ".join(f"{r['tag']} bytes {r['result']}" for r in linux["rows"])
+    for key in ("slot_id", "slot_cache", "sequence_exception"):
+        observations[key] += (f" [TCP tags]({run}/tags.json) · GlideNFS returned 512 and 516 bytes, "
+                              "replayed the original READ and accepted serial 6. "
+                              f"Linux {linux['verdict']} ({outcomes}).")
     observations["handle_pairs"] = handle_witnesses(data["commit"]["handles"])
     pilot = commit_pilot.render(observations)
     files, tests, proof = data["files"], data["tests"], data["verus"]
