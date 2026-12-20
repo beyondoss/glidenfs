@@ -78,7 +78,13 @@ fn enumerate(
         && let Some((dir, next)) = point.resume(parent)
     {
         resumed = true;
-        (dir, Some(Ok(next)), cookie, point.position, point.last.to_vec())
+        (
+            dir,
+            Some(Ok(next)),
+            cookie,
+            point.position,
+            point.last.to_vec(),
+        )
     } else {
         resumed = false;
         (fs::Dir::new(parent.directory()?)?, None, 2, 0, Vec::new())
@@ -441,7 +447,9 @@ impl Files<'_> {
             Ok(true)
         };
         let eof = match (dir, guard.as_deref_mut()) {
-            (Some(parent), Some(saved)) => enumerate(parent, saved, change, cookie, anchor.as_deref(), visit)?,
+            (Some(parent), Some(saved)) => {
+                enumerate(parent, saved, change, cookie, anchor.as_deref(), visit)?
+            }
             (None, None) if cookie == 0 => visit(3, b"v000")?,
             (None, None) if cookie == 3 => true,
             _ => return Err(Status(10003)),
@@ -819,10 +827,17 @@ fn readdir_checks_the_name_at_a_saved_offset_before_using_it() -> Result<()> {
         let mut point = None;
         let change = root.change()?;
         let mut names = Vec::new();
-        assert!(enumerate(root, &mut point, change, 0, None, |cookie, name| {
-            names.push((cookie, name.to_vec()));
-            Ok(true)
-        })?);
+        assert!(enumerate(
+            root,
+            &mut point,
+            change,
+            0,
+            None,
+            |cookie, name| {
+                names.push((cookie, name.to_vec()));
+                Ok(true)
+            }
+        )?);
         assert_eq!(names.len(), 3);
         // A directory position can resolve to an earlier name after seek.
         let [(cookie, _), (_, second), ..] = names.as_slice() else {

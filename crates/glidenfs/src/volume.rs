@@ -1560,9 +1560,14 @@ mod tests {
     #[test]
     fn readdir_continuation_survives_an_unrelated_mutation() -> Result<()> {
         let e = Escape::new()?;
-        let names: Vec<Vec<u8>> = (0..40).map(|i| format!("entry-{i:03}").into_bytes()).collect();
+        let names: Vec<Vec<u8>> = (0..40)
+            .map(|i| format!("entry-{i:03}").into_bytes())
+            .collect();
         for n in &names {
-            std::fs::write(e.export.join(std::str::from_utf8(n).map_err(|_| BAD_XDR)?), b"")?;
+            std::fs::write(
+                e.export.join(std::str::from_utf8(n).map_err(|_| BAD_XDR)?),
+                b"",
+            )?;
         }
         let volume = Volume::new(&e.export)?;
         let mut ops = volume.compound(ClientId(1));
@@ -1603,7 +1608,10 @@ mod tests {
         op(&mut ops, 28, &name(&last)?)?;
         assert_eq!(page(&mut ops, cookie, verifier).err(), Some(Status(10027)));
         // A cookie the server never issued stays NOT_SAME once the verifier is stale.
-        assert_eq!(page(&mut ops, cookie + 1, verifier).err(), Some(Status(10027)));
+        assert_eq!(
+            page(&mut ops, cookie + 1, verifier).err(),
+            Some(Status(10027))
+        );
         Ok(())
     }
 

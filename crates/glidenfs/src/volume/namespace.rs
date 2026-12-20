@@ -516,10 +516,8 @@ mod tests {
     // succeed even when the server does not own the file; a change is PERM.
     #[test]
     fn setting_the_current_owner_on_a_foreign_file_is_a_no_op() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!(
-            "glidenfs-own-{:x}",
-            u64::from_be_bytes(random()?)
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("glidenfs-own-{:x}", u64::from_be_bytes(random()?)));
         std::fs::create_dir(&dir)?;
         let run = || -> Result<()> {
             let path = dir.join("f");
