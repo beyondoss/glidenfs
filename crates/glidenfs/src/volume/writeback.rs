@@ -13,6 +13,8 @@ static AVAILABLE: AtomicUsize = AtomicUsize::new(PROCESS);
 pub(super) struct Writeback {
     available: Arc<AtomicUsize>,
     failed: AtomicBool,
+    #[cfg(test)]
+    reopen_error: Mutex<Option<rustix::io::Errno>>,
 }
 
 impl Default for Writeback {
@@ -20,6 +22,8 @@ impl Default for Writeback {
         Self {
             available: Arc::new(AtomicUsize::new(PER_EXPORT)),
             failed: AtomicBool::new(false),
+            #[cfg(test)]
+            reopen_error: Mutex::new(None),
         }
     }
 }
@@ -159,6 +163,10 @@ impl Node {
         // COMMIT has no open stateid. A retained error cursor or a
         // completed flush cannot authorize a fresh request. Check before
         // detaching anything so a denial leaves pending errors observable.
+        #[cfg(test)]
+        if let Some(errno) = lock(&export.reopen_error)?.take() {
+            return Err(io::Error::from(errno).into());
+        }
         let access = reopen(self, 2)?;
         let batch = match select(target, pending.taken, !pending.is_empty()) {
             Batch::Covered => Commit::Covered,

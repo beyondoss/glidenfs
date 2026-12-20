@@ -576,6 +576,8 @@ def render(facts=None):
               "| --- | --- | --- | --- | --- |"]
     for (name, code), (condition, remaining) in sorted(ERRORS.items()):
         lines.append(f"| {name} | {code} | {condition} | {observed(code)} | {remaining} |")
+    if "reopen" in facts:
+        lines += ["", "**Local storage errors · excluded from wire counts** · " + facts["reopen"]]
     lines += ["", "**File layouts (§§12.5.7 and 13.7)** · " + observed("pnfs") +
               " Layout routing and coordinated verifier changes remain conditional.", "",
               "Related WRITE, replay, negotiated features, client observations, proof boundaries "

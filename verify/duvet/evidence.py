@@ -73,7 +73,9 @@ BOUNDARY_CONTROLS = {
 }
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
               "operations", "orders", "owners", "shares"} | {"commit_" + k for k in BOUNDARY_CONTROLS}
+REOPEN = "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write"
 STORAGE_TESTS = (
+    REOPEN,
     "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
     "glidenfs volume::writeback::tests::unrelated_linux_errno_cannot_become_stale_by_number",
     "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
@@ -1056,6 +1058,14 @@ def mount_observation(directory, files, kernel):
             "policies. COMMIT on the wire remains unverified by this observation.")
 
 
+def reopen_observation(run, passed):
+    require(passed.get(REOPEN) == "PASS", "missing COMMIT reopen test")
+    return (f"[Dispatcher test]({run}/tests.xml) · One-shot reopen errors after an UNSTABLE WRITE. "
+            "ESTALE → STALE, ECOMM → IO, EMFILE → DELAY, EROFS → SERVERFAULT. "
+            "Each failed at COMMIT, omitted GETFH, preserved the pending write and replayed its error. "
+            "The next serial succeeded with the original verifier and filehandle.")
+
+
 def tagged_sequence_observation(run, passed):
     require(passed.get(TAGGED_SEQUENCE) == "PASS", "missing tagged SEQUENCE test")
     return (f"[GlideNFS dispatcher]({run}/tests.xml) returned 256-byte and 260-byte REP_TOO_BIG "
@@ -1145,6 +1155,7 @@ def build_summary(root, out, report):
     observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
     observations["resend"] = resend_summary(root, directory, data)
     observations["sequence_exception"] = tagged_sequence_observation(run, passed)
+    observations["reopen"] = reopen_observation(run, passed)
     linux = tags["trials"]["linux"]
     outcomes = ", ".join(f"{r['tag']} bytes {r['result']}" for r in linux["rows"])
     serials = ", ".join(f"{mode} {linux['serials'][mode] or 'incomplete'}"

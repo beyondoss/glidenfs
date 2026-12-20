@@ -255,6 +255,16 @@ fn first_commit_barrier_failure_reports_io() {
 }
 
 impl Volume {
+    pub(crate) fn fail_next_commit_reopen(&self, errno: rustix::io::Errno) -> Result<()> {
+        assert!(lock(&self.writeback.reopen_error)?.replace(errno).is_none());
+        Ok(())
+    }
+
+    pub(crate) fn pending_for_test(&self, name: &[u8]) -> Result<bool> {
+        let node = self.open_child(&self.root, name)?;
+        Ok(!lock(&node.pending)?.is_empty())
+    }
+
     // The dispatcher fixture uses the same O_PATH fault as the local
     // writeback tests. Exercise the actual barrier and fence publication.
     pub(crate) fn fail_commit_for_test(&self, name: &[u8]) -> Result<()> {

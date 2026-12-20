@@ -970,6 +970,15 @@ default IO even on hosts where its errno equals NFS STALE. The named
 cover both rustix and std errors before COMMIT filters the result.
 These are local decisions. Neither a STALE result on a fresh PUTFH nor
 a constructed ESTALE error counts as STALE on the wire at COMMIT.
+The [dispatcher test](../crates/glidenfs/src/nfs/tests.rs) supplies a
+single reopen failure after a real UNSTABLE WRITE. ESTALE, ECOMM, EMFILE
+and EROFS must produce STALE, IO, DELAY and SERVERFAULT respectively at
+COMMIT. Require a status-only arm with no trailing GETFH. The cached
+error survives restoration. A new attempt with the next serial must
+return the WRITE verifier and original handle and clear the pending
+write. This test supplies the errno before reopen in a test-only build.
+The worklist reports it separately from live observations.
+
 Decoding, budget and missing handle errors bypass the storage mapping.
 The [ordered caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
 admits a COMMIT, forces another inode on the export to fail a sync

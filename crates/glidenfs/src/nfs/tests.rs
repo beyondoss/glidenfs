@@ -250,13 +250,14 @@ fn cached_successful_prefix_survives_failed_tail() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn cached_commit_survives_export_fence_but_fresh_commit_reports_io() -> Result<()> {
-    let f = Fixture::new()?;
-    let path = f.root.join("file");
-    fs::write(&path, b"original")?;
-    fs::write(f.root.join("other"), b"other")?;
+struct CommitRequests {
+    first: Output,
+    next: Output,
+    success: Vec<u8>,
+}
 
+fn dirty_file(f: &Fixture) -> Result<CommitRequests> {
+    fs::write(f.root.join("file"), b"original")?;
     // Get the filehandle and verifier from a real anonymous UNSTABLE WRITE.
     let mut write = f.request(256, 3)?;
     write.word(15);
@@ -286,23 +287,61 @@ fn cached_commit_survives_export_fence_but_fresh_commit_reports_io() -> Result<(
         request.words(&[5, 0, 0, 0, 10]);
         Ok(request)
     };
-    let original = commit(1)?;
-    let success = f.run(&original, 0, 4)?;
     let mut expected = Output::default();
     expected.words(&[22, 0, 5, 0]);
     expected.0.extend_from_slice(&verifier);
     expected.words(&[10, 0]);
     expected.opaque(handle)?;
-    assert_eq!(success, expected.0);
+    Ok(CommitRequests {
+        first: commit(1)?,
+        next: commit(2)?,
+        success: expected.0,
+    })
+}
+
+#[test]
+fn commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write() -> Result<()> {
+    use rustix::io::Errno;
+    for (errno, status) in [
+        (Errno::STALE, 70),
+        (Errno::COMM, 5),
+        (Errno::MFILE, 10008),
+        (Errno::ROFS, 10006),
+    ] {
+        let f = Fixture::new()?;
+        let file = dirty_file(&f)?;
+        let volume = &f.export.volume;
+        volume.fail_next_commit_reopen(errno)?;
+        let mut expected = Output::default();
+        expected.words(&[22, 0, 5, status]);
+        assert_eq!(f.run(&file.first, status, 3)?, expected.0);
+        assert!(volume.pending_for_test(b"file")?);
+        // A duplicate sees the cached error after the fault has cleared.
+        // A new attempt advances the serial.
+        assert_eq!(f.run(&file.first, status, 3)?, expected.0);
+        assert!(volume.pending_for_test(b"file")?);
+        assert_eq!(f.run(&file.next, 0, 4)?, file.success);
+        assert!(!volume.pending_for_test(b"file")?);
+        assert_eq!(fs::read(f.root.join("file"))?, b"written!");
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_commit_survives_export_fence_but_fresh_commit_reports_io() -> Result<()> {
+    let f = Fixture::new()?;
+    let file = dirty_file(&f)?;
+    fs::write(f.root.join("other"), b"other")?;
+    assert_eq!(f.run(&file.first, 0, 4)?, file.success);
 
     // Re-execution would now hit the fence. Only the next sequence may
     // report IO, with no verifier or trailing GETFH.
     f.export.volume.fail_commit_for_test(b"other")?;
-    assert_eq!(f.run(&original, 0, 4)?, success);
+    assert_eq!(f.run(&file.first, 0, 4)?, file.success);
     let mut failure = Output::default();
     failure.words(&[22, 0, 5, 5]);
-    assert_eq!(f.run(&commit(2)?, 5, 3)?, failure.0);
-    assert_eq!(fs::read(path)?, b"written!");
+    assert_eq!(f.run(&file.next, 5, 3)?, failure.0);
+    assert_eq!(fs::read(f.root.join("file"))?, b"written!");
     Ok(())
 }
 

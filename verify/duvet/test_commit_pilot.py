@@ -156,6 +156,16 @@ class Pilot(unittest.TestCase):
         self.assertIn("149044", line)
         self.assertIn("run/tests.xml", line)
 
+    def test_reopen_results_require_the_specific_test_and_stay_out_of_wire_counts(self):
+        for status in ("TIMEOUT", "IGNORED", "FAILED", None):
+            with self.assertRaisesRegex(ValueError, "COMMIT reopen"):
+                ev.reopen_observation("run", {ev.REOPEN: status})
+        text = pilot.render({"reopen": ev.reopen_observation("run", {ev.REOPEN: "PASS"})})
+        self.assertIn("run/tests.xml", text)
+        self.assertIn("ESTALE → STALE", text)
+        self.assertIn("Error conditions with evidence · 0/19", text)
+        self.assertIn("Direct COMMIT errors · 0/19", text)
+
     def test_commit_decisions_need_named_results(self):
         functions = ["commit::observe", "commit::select", "commit::storage_error",
                      "reply::limit", "reply::error_size", "reply::fits", "session_replay::admit_request"] + [
@@ -167,6 +177,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
                  ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
                  ev.REVOKED, ev.REPLAY,
+                 "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write",
                  "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
                  "glidenfs volume::writeback::tests::unrelated_linux_errno_cannot_become_stale_by_number",
                  "glidenfs volume::writeback::tests::stable_write_reports_an_older_witness_failure_before_commit",
