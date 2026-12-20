@@ -19,10 +19,10 @@ const UPDATE: u32 = 0x4000_0000;
 const OK: u32 = 0;
 
 /// One RPC connection, authenticated as one principal.
-struct Who(Bindings);
+pub(super) struct Who(Bindings);
 
 #[allow(clippy::field_reassign_with_default)] // `fore` is private to session
-fn who(name: &str) -> Who {
+pub(super) fn who(name: &str) -> Who {
     let mut bindings = Bindings::default();
     bindings.principal = Some(std::sync::Arc::new(Principal::Gss(
         format!("{name}@GLIDENFS.TEST").into_bytes(),
@@ -60,7 +60,7 @@ impl Fixture {
     }
 
     /// EXCHANGE_ID: (status, client id).
-    fn exchange_as(
+    pub(super) fn exchange_as(
         &self,
         by: &mut Who,
         owner: &[u8],
@@ -80,13 +80,24 @@ impl Fixture {
         Ok((status, client))
     }
 
-    /// CREATE_SESSION: (status, session id).
-    fn create_as(&self, by: &mut Who, client: u64, seq: u32) -> Result<(u32, [u8; 16])> {
+    /// CREATE_SESSION with one slot: (status, session id).
+    pub(super) fn create_as(&self, by: &mut Who, client: u64, seq: u32) -> Result<(u32, [u8; 16])> {
+        self.create_slots_as(by, client, seq, 1)
+    }
+
+    /// CREATE_SESSION asking for `slots` slots on both channels.
+    pub(super) fn create_slots_as(
+        &self,
+        by: &mut Who,
+        client: u64,
+        seq: u32,
+        slots: u32,
+    ) -> Result<(u32, [u8; 16])> {
         let mut arg = Output::default();
         arg.quad(client);
         arg.words(&[seq, 0]);
         for _ in 0..2 {
-            arg.words(&[0, 8192, 256, 256, 16, 1, 0]);
+            arg.words(&[0, 8192, 256, 256, 16, slots, 0]);
         }
         arg.words(&[0, 0]);
         let (status, body) = self.solo(by, OP_CREATE_SESSION, &arg)?;
@@ -98,21 +109,21 @@ impl Fixture {
         Ok((status, session))
     }
 
-    fn destroy_client_as(&self, by: &mut Who, client: u64) -> Result<u32> {
+    pub(super) fn destroy_client_as(&self, by: &mut Who, client: u64) -> Result<u32> {
         let mut arg = Output::default();
         arg.quad(client);
         Ok(self.solo(by, OP_DESTROY_CLIENTID, &arg)?.0)
     }
 
     /// DESTROY_SESSION on the connection that created the session.
-    fn destroy_session_as(&self, by: &mut Who, session: [u8; 16]) -> Result<u32> {
+    pub(super) fn destroy_session_as(&self, by: &mut Who, session: [u8; 16]) -> Result<u32> {
         let mut arg = Output::default();
         arg.0.extend_from_slice(&session);
         Ok(self.solo(by, OP_DESTROY_SESSION, &arg)?.0)
     }
 
     /// A confirmed client of `by` with one live session.
-    fn confirmed_as(&self, by: &mut Who, owner: &[u8]) -> Result<(u64, [u8; 16])> {
+    pub(super) fn confirmed_as(&self, by: &mut Who, owner: &[u8]) -> Result<(u64, [u8; 16])> {
         let (status, client) = self.exchange_as(by, owner, 1, 0)?;
         assert_eq!(status, OK);
         let (status, session) = self.create_as(by, client, 1)?;
@@ -121,7 +132,7 @@ impl Fixture {
     }
 
     /// Whether `session` still answers SEQUENCE.
-    fn answers(&self, session: [u8; 16], serial: u32) -> Result<u32> {
+    pub(super) fn answers(&self, session: [u8; 16], serial: u32) -> Result<u32> {
         let mut x = Output::default();
         x.words(&[0, 1, 1, 53]);
         x.0.extend_from_slice(&session);
