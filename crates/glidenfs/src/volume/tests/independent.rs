@@ -342,7 +342,7 @@ fn dg_04_06_08_delegation_operations_answer_only_what_the_rfc_licenses() -> Resu
 }
 
 fn attr_bits(words: &[u32]) -> Vec<u32> {
-    (0..words.len() as u32 * 32)
+    (0..u32::try_from(words.len()).unwrap_or(0) * 32)
         .filter(|n| {
             words
                 .get((n / 32) as usize)
@@ -397,7 +397,7 @@ fn na_07_required_attributes_are_supported_and_every_other_id_is_attrnotsupp() -
     for id in (0..=127u32).filter(|n| !supported.contains(n) && !WRITE_ONLY.contains(n)) {
         let mut a = Output::default();
         let map = bitmap_of(id);
-        a.word(map.len() as u32);
+        a.word(u32::try_from(map.len()).map_err(|_| INVAL)?);
         a.words(&map);
         a.opaque(&[0; 8])?;
         at(&mut ops, &f);
