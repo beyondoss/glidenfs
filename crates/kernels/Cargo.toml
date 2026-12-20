@@ -21,6 +21,8 @@ mut_reclaim_after_complete = []
 # Negative controls: a foreign name or another path is admitted. Verus and the tests must go red.
 mut_admit_any_name = []
 mut_admit_any_path = []
+# Negative control: pre-authentication negotiation is unbounded.
+mut_negotiate_unbounded = []
 
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"

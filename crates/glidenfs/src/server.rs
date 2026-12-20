@@ -1,5 +1,6 @@
 //! Trusted loopback test fixture with bounded connection admission.
 mod admission;
+pub(crate) use admission::PreAuthSlot;
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
 mod revocation;
@@ -350,6 +351,8 @@ fn accept(
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use std::time::Instant;
     listener.set_nonblocking(true)?;
+    let unauthenticated = admission::PreAuth::default();
+    let unauthenticated = &unauthenticated;
     thread::scope(|scope| {
         let mut readers = Readers {
             sockets: Vec::new(),
@@ -412,6 +415,16 @@ fn accept(
                     continue;
                 }
             }
+            // A Kerberos listener cannot know a peer before its first signed
+            // RPC. Such connections draw on a small pool of their own.
+            let preauth = if matches!(access, Access::Principals) {
+                let Some(slot) = unauthenticated.acquire() else {
+                    continue;
+                };
+                Some(slot)
+            } else {
+                None
+            };
             let Some(permit) = pool.acquire(index) else {
                 continue;
             };
@@ -420,7 +433,7 @@ fn accept(
             let result = thread::Builder::new().spawn_scoped(scope, move || {
                 let _permit = permit;
                 let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&stream, export, stop)
+                if let Err(e) = handle(&stream, export, stop, preauth)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     report(format_args!("connection: {e}"));
@@ -448,12 +461,17 @@ impl Drop for StopOnPanic<'_> {
     }
 }
 
-fn handle(stream: &TcpStream, export: &Export, stop: &AtomicBool) -> io::Result<()> {
+fn handle(
+    stream: &TcpStream,
+    export: &Export,
+    stop: &AtomicBool,
+    preauth: Option<PreAuthSlot<'_>>,
+) -> io::Result<()> {
     let timeout = Some(rpc::IDLE);
     stream.set_nodelay(true)?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    rpc::tcp_connection(stream, export, stop)
+    rpc::tcp_connection(stream, export, stop, preauth)
 }
 
 #[cfg(feature = "fixture")]

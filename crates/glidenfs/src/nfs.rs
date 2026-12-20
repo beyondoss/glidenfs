@@ -12,6 +12,12 @@ pub(crate) struct Call<'a> {
     bindings: &'a mut Bindings,
     len: usize,
     pub(crate) trailer: usize,
+    /// The transport peer, for per-source caps before authentication.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    pub(crate) source: Option<std::net::IpAddr>,
+    /// Set when this RPC passed integrity verification as a granted principal.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    pub(crate) authenticated: bool,
     pin: Option<crate::session::Pin>,
 }
 impl<'a> Call<'a> {
@@ -19,6 +25,8 @@ impl<'a> Call<'a> {
         Self {
             len,
             trailer: 0,
+            source: None,
+            authenticated: false,
             bindings,
             pin: None,
         }

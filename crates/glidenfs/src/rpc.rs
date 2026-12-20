@@ -31,14 +31,68 @@ fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 
 pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// A connection with no authenticated RPC yet gets this long to make one
+/// (RFC 2203 negotiation included), then the normal idle timeout applies.
+pub(crate) const PRE_AUTH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the transport tells the RPC layer about its peer.
+pub(crate) struct Link<'a> {
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    pub(crate) source: Option<std::net::IpAddr>,
+    /// Called once, after the first authenticated RPC.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    pub(crate) on_auth: &'a mut dyn FnMut(),
+}
+
+/// Reads fail with `TimedOut` once the total pre-authentication deadline
+/// has passed, however slowly the peer sends. A drip of bytes cannot keep a
+/// connection (and its thread) alive.
+struct Deadline<'a> {
+    stream: &'a std::net::TcpStream,
+    until: &'a std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(until) = self.until.get() {
+            let left = until
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        let mut stream = self.stream;
+        stream.read(buf)
+    }
+}
+
 pub(crate) fn tcp_connection(
     stream: &std::net::TcpStream,
     sessions: &crate::server::Export,
     stop: &AtomicBool,
+    preauth: Option<crate::server::PreAuthSlot<'_>>,
 ) -> io::Result<()> {
     let mut bindings = crate::session::Bindings::default();
+    let until = std::cell::Cell::new(
+        preauth
+            .as_ref()
+            .map(|_| std::time::Instant::now() + PRE_AUTH),
+    );
+    let mut slot = preauth;
+    let mut authenticated = || {
+        if slot.take().is_some() {
+            until.set(None);
+            let _ = stream.set_read_timeout(Some(IDLE));
+        }
+    };
     let result = drive(
-        io::BufReader::with_capacity(8192, stream),
+        io::BufReader::with_capacity(
+            8192,
+            Deadline {
+                stream,
+                until: &until,
+            },
+        ),
         stream,
         sessions,
         stop,
@@ -49,6 +103,10 @@ pub(crate) fn tcp_connection(
             } else {
                 Ok(true)
             }
+        },
+        &mut Link {
+            source: stream.peer_addr().ok().map(|a| a.ip()),
+            on_auth: &mut authenticated,
         },
     );
     // End the old transport before dropping its bindings can requeue
@@ -71,6 +129,10 @@ pub(crate) fn connection(
         stop,
         &mut crate::session::Bindings::default(),
         |_, _| Ok(true),
+        &mut Link {
+            source: None,
+            on_auth: &mut || {},
+        },
     )
 }
 
@@ -87,6 +149,7 @@ fn drive<R: Read>(
     stop: &AtomicBool,
     bindings: &mut crate::session::Bindings,
     mut ready: impl FnMut(&R, &crate::session::Bindings) -> io::Result<bool>,
+    link: &mut Link<'_>,
 ) -> io::Result<()> {
     let mut request = Vec::new();
     let mut out = Output::default();
@@ -122,6 +185,7 @@ fn drive<R: Read>(
         //# credentials and verifiers) but excludes any RPC transport
         //# framing headers.
         let mut call = crate::nfs::Call::new(request.len(), bindings);
+        call.source = link.source;
         #[cfg(feature = "krb5i")]
         if let Some(acceptor) = &sessions.sessions.integrity {
             // Include the entire send in the revocation barrier, even for
@@ -131,7 +195,11 @@ fn drive<R: Read>(
                 send(&mut out, &mut socket)?;
                 continue;
             };
-            if acceptor.dispatch(&request, &mut out, sessions, &mut call) {
+            let reply = acceptor.dispatch(&request, &mut out, sessions, &mut call);
+            if call.authenticated {
+                (link.on_auth)();
+            }
+            if reply {
                 send(&mut out, &mut socket)?;
             }
             continue;
@@ -234,6 +302,56 @@ mod tests {
         let mut expected = Output::default();
         expected.words(&[LAST | 24, 2, 1, 0, 0, 0, 0]);
         assert_eq!(writer.1, expected.0);
+        Ok(())
+    }
+
+    /// M4: the pre-authentication deadline is a total, not per read. A peer
+    /// that drips one byte at a time cannot keep its connection alive.
+    #[test]
+    fn pre_auth_deadline_bounds_total_time_not_each_read() -> io::Result<()> {
+        use std::{
+            cell::Cell,
+            net::{TcpListener, TcpStream},
+            time::{Duration, Instant},
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        let drip = std::thread::spawn(move || {
+            let mut client = client;
+            for _ in 0..60 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let until = Cell::new(Some(started + Duration::from_millis(400)));
+        let mut reader = Deadline {
+            stream: &server,
+            until: &until,
+        };
+        let mut byte = [0; 1];
+        let error = loop {
+            if let Err(e) = reader.read(&mut byte) {
+                break e;
+            }
+        };
+        let took = started.elapsed();
+        drop(server);
+        let _ = drip.join();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "{error:?}"
+        );
+        assert!(took >= Duration::from_millis(350), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        // Authenticating lifts the deadline.
+        until.set(None);
         Ok(())
     }
 

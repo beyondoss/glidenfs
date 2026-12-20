@@ -1,6 +1,43 @@
 //! One guaranteed admission slot per listener. Remaining slots are shared.
 //! The lock covers counter updates only, never thread creation or RPCs.
-use std::{io, sync::Mutex};
+use std::{
+    io,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+/// Connections per listener that have not yet made an authenticated RPC.
+/// They hold a thread and a descriptor, so they get their own small pool
+/// (verify/isolation-design.md 3.3, M4): a flood of silent peers on one
+/// export cannot fill the export's connection slots or any other export's.
+pub(super) const PRE_AUTH: usize = 16;
+
+/// A listener's pre-authentication count.
+#[derive(Default)]
+pub(super) struct PreAuth(AtomicUsize);
+
+/// One pre-authentication connection. Dropped when it authenticates or ends.
+pub(crate) struct PreAuthSlot<'a>(&'a AtomicUsize);
+
+impl PreAuth {
+    /// Refuse, rather than queue, once the pool is full.
+    pub(super) fn acquire(&self) -> Option<PreAuthSlot<'_>> {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < PRE_AUTH).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| PreAuthSlot(&self.0))
+    }
+}
+
+impl Drop for PreAuthSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub(super) const PER_EXPORT: usize = 256;
 const MAX_EXPORTS: usize = 256;
@@ -90,6 +127,19 @@ mod tests {
         assert_eq!(counts.free, TOTAL - MAX_EXPORTS);
         assert!(counts.connected.iter().all(|n| *n == 0));
         Ok(())
+    }
+
+    #[test]
+    fn silent_peers_fill_only_their_own_pre_auth_pool() {
+        let (a, b) = (PreAuth::default(), PreAuth::default());
+        let held: Vec<_> = (0..PRE_AUTH).filter_map(|_| a.acquire()).collect();
+        assert_eq!(held.len(), PRE_AUTH);
+        assert!(a.acquire().is_none());
+        // Another export's pool is untouched.
+        assert!(b.acquire().is_some());
+        // An authenticated (dropped) slot is reusable at once.
+        drop(held);
+        assert!(a.acquire().is_some());
     }
 
     #[test]

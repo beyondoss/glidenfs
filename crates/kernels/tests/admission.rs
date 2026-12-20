@@ -110,3 +110,25 @@ fn default_deny() {
         Decision::Deny
     );
 }
+
+/// M4: an unauthenticated peer cannot hold more than its share of the
+/// negotiation table, and one source cannot take the export's share.
+#[test]
+fn negotiation_is_bounded_per_export_and_per_source() {
+    use glidenfs_kernels::admission::{
+        NEGOTIATING_PER_EXPORT, NEGOTIATING_PER_SOURCE, may_negotiate,
+    };
+    assert!(may_negotiate(0, 0));
+    assert!(may_negotiate(
+        NEGOTIATING_PER_EXPORT - 1,
+        NEGOTIATING_PER_SOURCE - 1
+    ));
+    assert!(!may_negotiate(NEGOTIATING_PER_EXPORT, 0));
+    assert!(!may_negotiate(0, NEGOTIATING_PER_SOURCE));
+    // Another source still negotiates while one source is at its cap.
+    assert!(!may_negotiate(
+        NEGOTIATING_PER_SOURCE,
+        NEGOTIATING_PER_SOURCE
+    ));
+    assert!(may_negotiate(NEGOTIATING_PER_SOURCE, 0));
+}

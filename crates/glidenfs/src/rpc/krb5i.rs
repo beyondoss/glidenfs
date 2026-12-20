@@ -16,6 +16,7 @@ use libgssapi::{
 use std::{
     collections::HashMap,
     io,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -79,6 +80,8 @@ enum Phase {
 }
 
 struct Context {
+    /// The transport peer that began this negotiation.
+    source: Option<IpAddr>,
     gss: ServerCtx,
     phase: Phase,
     until: Instant,
@@ -167,6 +170,25 @@ fn principal(name: &str) -> io::Result<Name> {
         .map_err(io::Error::other)
 }
 
+/// Whether another context may start negotiating (before authentication).
+/// A context whose lock is held is mid-step: it counts against the export,
+/// not against any one source. Established contexts never count, so an INIT
+/// cannot displace or starve them.
+fn negotiation_room(table: &HashMap<Handle, Arc<Mutex<Context>>>, source: Option<IpAddr>) -> bool {
+    let (mut export, mut mine) = (0, 0);
+    for entry in table.values() {
+        match entry.try_lock() {
+            Ok(ctx) if matches!(ctx.phase, Phase::Negotiating) => {
+                export += 1;
+                mine += usize::from(ctx.source == source);
+            }
+            Err(_) => export += 1,
+            Ok(_) => {}
+        }
+    }
+    admission::may_negotiate(export, mine)
+}
+
 impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
         let mut table = self
@@ -219,7 +241,7 @@ impl Acceptor {
         let table = self.contexts.lock().map_err(|_| Failure::Context)?;
         table.get(handle).cloned().ok_or(Failure::Credential)
     }
-    fn create(&self) -> Result<(Handle, Arc<Mutex<Context>>)> {
+    fn create(&self, source: Option<IpAddr>) -> Result<(Handle, Arc<Mutex<Context>>)> {
         let now = Instant::now();
         let mut table = self.contexts.lock().map_err(|_| Failure::Context)?;
         table.retain(|_, entry| {
@@ -236,10 +258,11 @@ impl Acceptor {
         if table.contains_key(&id) {
             return Err(Failure::Context);
         }
-        if table.len() >= MAX_CONTEXTS {
+        if table.len() >= MAX_CONTEXTS || !negotiation_room(&table, source) {
             return Err(Failure::Rejected);
         }
         let ctx = Arc::new(Mutex::new(Context {
+            source,
             gss: ServerCtx::new(Some(self.service.clone())),
             phase: Phase::Negotiating,
             until: now + Duration::from_secs(30),
@@ -250,9 +273,16 @@ impl Acceptor {
         Ok((id, ctx))
     }
 
-    fn establish(&self, proc: u32, handle: &[u8], token: &[u8], out: &mut Output) -> Result<()> {
+    fn establish(
+        &self,
+        proc: u32,
+        handle: &[u8],
+        token: &[u8],
+        source: Option<IpAddr>,
+        out: &mut Output,
+    ) -> Result<()> {
         let (id, context) = match proc {
-            INIT if handle.is_empty() => self.create()?,
+            INIT if handle.is_empty() => self.create(source)?,
             CONTINUE => (
                 handle.try_into().map_err(|_| Failure::BadCred)?,
                 self.lookup(handle)?,
@@ -405,7 +435,7 @@ impl Acceptor {
             let token = x.opaque(MAX_TOKEN)?;
             x.end()?;
             return self
-                .establish(control, handle, token, out)
+                .establish(control, handle, token, call.source, out)
                 .map_err(|err| match err {
                     Failure::Credential | Failure::Context => Failure::Rejected,
                     other => other,
@@ -445,6 +475,7 @@ impl Acceptor {
         };
         window.record(seq)?;
         ctx.last_use = now;
+        call.authenticated = true;
         call.trailer = ctx.verifier(seq, out)?;
         let status = out.0.len() - 4;
         if program != 100003 || version != 4 {
@@ -545,7 +576,9 @@ impl Acceptor {
                 .map_err(io::Error::other)?
                 .map(|b| b.to_vec());
         }
-        let (id, context) = self.create().map_err(|_| io::Error::other("table full"))?;
+        let (id, context) = self
+            .create(None)
+            .map_err(|_| io::Error::other("table full"))?;
         let mut ctx = context
             .lock()
             .map_err(|_| io::Error::other("context unavailable"))?;
@@ -559,6 +592,61 @@ impl Acceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn negotiating(source: Option<IpAddr>) -> Arc<Mutex<Context>> {
+        let now = Instant::now();
+        Arc::new(Mutex::new(Context {
+            source,
+            gss: ServerCtx::new(None),
+            phase: Phase::Negotiating,
+            until: now + Duration::from_secs(30),
+            last_use: now,
+            back_seq: 0,
+        }))
+    }
+
+    fn established(source: Option<IpAddr>) -> Arc<Mutex<Context>> {
+        let ctx = negotiating(source);
+        if let Ok(mut c) = ctx.lock() {
+            c.phase = Phase::Active(Window::default());
+        }
+        ctx
+    }
+
+    /// M4 / T2.2: one source stops at 4 negotiating contexts, the export at
+    /// 16, and established contexts neither count nor are displaced.
+    #[test]
+    fn negotiation_is_capped_per_source_and_per_export_not_by_established() {
+        let ip = |n: u8| Some(IpAddr::from([10, 0, 0, n]));
+        let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
+        let mut next = 0u8;
+        let mut add = |table: &mut HashMap<Handle, Arc<Mutex<Context>>>, ctx| {
+            next += 1;
+            table.insert([next; 16], ctx);
+        };
+        for _ in 0..(MAX_CONTEXTS - 20) {
+            add(&mut table, established(ip(200)));
+        }
+        for _ in 0..4 {
+            assert!(negotiation_room(&table, ip(1)));
+            add(&mut table, negotiating(ip(1)));
+        }
+        assert!(
+            !negotiation_room(&table, ip(1)),
+            "fifth INIT from one source"
+        );
+        assert!(
+            negotiation_room(&table, ip(2)),
+            "another source is unaffected"
+        );
+        assert!(negotiation_room(&table, None));
+        for n in 2..=4 {
+            for _ in 0..4 {
+                add(&mut table, negotiating(ip(n)));
+            }
+        }
+        assert!(!negotiation_room(&table, ip(5)), "export cap of 16");
+    }
 
     #[test]
     fn only_explicit_realms_are_accepted() {

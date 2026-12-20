@@ -28,6 +28,17 @@ bound) turns evidence into a principal. Default deny.
   planned evidence (not built).
 
 The old fixed-peer form is the fixture build's trusted loopback fixture.
+
+Before a peer is authenticated it can hold only bounded resources. A
+`--krb5i` connection with no authenticated RPC yet takes a slot from a pool of
+16 per listener, separate from the 256-connection ceiling, and has 5 seconds in
+total (not per read) to make one before it is closed. The slot is released at
+the first signed RPC; the normal 180-second idle timeout then applies. At most
+16 GSS contexts per export, and 4 per source address, may be negotiating at
+once (`admission::may_negotiate`, Verus). An INIT never evicts or counts
+against an established context, and a refused INIT is rejected exactly like an
+unknown handle. Attested peers are admitted at accept and take no
+pre-authentication slot.
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
 exclusive directory per export. The launcher rejects overlapping canonical
 paths. It cannot detect all bind mounts, preexisting hard links or other

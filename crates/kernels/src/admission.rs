@@ -260,6 +260,27 @@ pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision
     }
 }
 
+/// Most GSS contexts one export keeps negotiating at once.
+pub const NEGOTIATING_PER_EXPORT: usize = 16;
+/// Most of those one source address may hold.
+pub const NEGOTIATING_PER_SOURCE: usize = 4;
+
+/// Whether one more context may begin negotiating (RFC 2203 section 5.2.2),
+/// given how many this export and this source address already have in
+/// flight. Negotiation happens before authentication, so these caps, not
+/// the grant, bound what an unauthenticated peer can hold. Established
+/// contexts are not an input: an INIT can never displace one.
+pub fn may_negotiate(in_export: usize, from_source: usize) -> (ok: bool)
+    ensures
+        ok <==> (in_export < NEGOTIATING_PER_EXPORT && from_source < NEGOTIATING_PER_SOURCE),
+        // Liveness: an idle export always has room for a first context.
+        (in_export == 0 && from_source == 0) ==> ok,
+{
+    #[cfg(feature = "mut_negotiate_unbounded")]
+    return true;
+    in_export < NEGOTIATING_PER_EXPORT && from_source < NEGOTIATING_PER_SOURCE
+}
+
 /// The frame: members other than the caller never change the verdict.
 /// Adding a name that is not the caller's to a Kerberos grant, or an address
 /// that is not the caller's to an attested one, leaves the decision alone.
