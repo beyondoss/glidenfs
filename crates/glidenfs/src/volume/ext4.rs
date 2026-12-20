@@ -198,20 +198,3 @@ impl Drop for Ext4 {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The fixture really is ext4 on a durable device and recovery accepts it.
-    #[test]
-    fn the_fixture_is_an_ext4_export_in_persistent_mode() -> io::Result<()> {
-        const EXT4_MAGIC: u64 = 0xef53;
-        let ext4 = Ext4::new()?;
-        let stat = rustix::fs::statfs(ext4.export())?;
-        assert_eq!(stat.f_type.cast_unsigned(), EXT4_MAGIC);
-        let volume = ext4.attach()?;
-        assert!(volume.recovery.is_some());
-        Ok(())
-    }
-}

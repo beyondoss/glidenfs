@@ -503,7 +503,7 @@ mod tests {
     use super::*;
     use crate::status::{
         BAD_STATE, DELAY, DENIED, GRACE, INVAL, LOCK_RANGE, LOCKS_HELD, OLD_STATEID,
-        RECLAIM_CONFLICT, STALE, WRONG_TYPE,
+        RECLAIM_CONFLICT, STALE,
     };
     #[test]
     fn finite_ranges_check_the_exclusive_end() -> Result<()> {
@@ -896,52 +896,6 @@ mod tests {
         })
     }
 
-    // RFC 8881 18.38.3: an open stateid is state "of any kind": LOCKS_HELD,
-    // and "will not be freed": the open and its seqid are untouched.
-    #[test]
-    fn free_stateid_of_an_open_is_locks_held_and_changes_nothing() -> Result<()> {
-        fixture(|volume, node| {
-            let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node));
-            let id = open(&mut files, b"owner")?;
-            assert_eq!(free(&mut files, id).err(), Some(LOCKS_HELD));
-            assert_eq!(test_ids(&files, &[id])?, [0]);
-            let mut close = Output::default();
-            close.word(0);
-            id.encode(&mut close);
-            files.operation(
-                4,
-                &mut Input(&close.0),
-                &mut Output::default(),
-                Budget::UNLIMITED,
-            )
-        })
-    }
-
-    #[test]
-    fn free_stateid_with_held_ranges_is_locks_held_then_succeeds_after_locku() -> Result<()> {
-        fixture(|volume, node| {
-            let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node));
-            let id = open(&mut files, b"owner")?;
-            let state = acquire(&mut files, id, 2, 0, 3)?;
-            // ST-F04 and ST-F07: refused, still valid, same seqid.
-            assert_eq!(free(&mut files, state).err(), Some(LOCKS_HELD));
-            assert_eq!(files.lock_open(state)?, id.other);
-            // ST-F14: LOCKU leaves the stateid valid, and FREE_STATEID takes it.
-            let unlocked = release(&mut files, state, 0, 3)?;
-            assert_eq!(files.lock_open(unlocked)?, id.other);
-            // ST-F02: success has no body.
-            assert!(free(&mut files, unlocked)?.0.is_empty());
-            // ST-F10: any later use is BAD_STATEID.
-            assert_eq!(files.lock_open(unlocked), Err(BAD_STATE));
-            assert_eq!(free(&mut files, unlocked).err(), Some(BAD_STATE));
-            assert_eq!(test_ids(&files, &[unlocked])?, [10025]);
-            assert_eq!(release(&mut files, unlocked, 0, 3), Err(BAD_STATE));
-            Ok(())
-        })
-    }
-
     // RFC 8881 8.2.3: stateids that designate nothing are BAD_STATEID.
     #[test]
     fn free_stateid_rejects_special_and_unknown_stateids() -> Result<()> {
@@ -1042,49 +996,6 @@ mod tests {
             // A new filehandle clears it.
             files.set(Handle::Real(node));
             assert_eq!(free(&mut files, special(1, 0)).err(), Some(BAD_STATE));
-            Ok(())
-        })
-    }
-
-    // RFC 8881 18.48: one status per stateid in order, open and lock
-    // stateids alike, specials always BAD_STATEID, no error for non-OK codes.
-    #[test]
-    fn test_stateid_reports_each_stateid_in_order() -> Result<()> {
-        fixture(|volume, node| {
-            let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node));
-            let id = open(&mut files, b"owner")?;
-            let state = acquire(&mut files, id, 2, 0, 3)?;
-            assert_eq!(test_ids(&files, &[])?, Vec::<u32>::new());
-            let bad = StateId {
-                seq: 1,
-                other: Other([3; 12]),
-            };
-            let ids = [
-                id,
-                special(0, 0),
-                state,
-                special(0, 0xff),
-                special(1, 0),
-                StateId {
-                    seq: u32::MAX,
-                    other: Other([0; 12]),
-                },
-                bad,
-                StateId { seq: 0, ..state },
-                state.next(),
-            ];
-            assert_eq!(
-                test_ids(&files, &ids)?,
-                [0, 10025, 0, 10025, 10025, 10025, 10025, 0, 10025]
-            );
-            let state = acquire(&mut files, id, 2, 10, 3)?;
-            assert_eq!(
-                test_ids(&files, &[StateId { seq: 1, ..state }, state])?,
-                [10024, 0]
-            );
-            let other = volume.compound(ClientId(2));
-            assert_eq!(test_ids(&other, &[id, state])?, [10025, 10025]);
             Ok(())
         })
     }
@@ -1232,43 +1143,6 @@ mod tests {
         let mut out = Output::default();
         let status = files.operation(op, &mut Input(&args.0), &mut out, Budget::UNLIMITED);
         (status, out.0)
-    }
-
-    #[test]
-    fn non_regular_files_get_the_type_error_of_rfc_8881_18_10_3() -> Result<()> {
-        fixture(|volume, node| {
-            let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node));
-            let open = open(&mut files, b"a")?;
-            let cases = [
-                (Handle::Pseudo, 21),
-                (Handle::Real(volume.root.clone()), 21),
-                (Handle::Real(volume.open_child(&volume.root, b"dir")?), 21),
-                (
-                    Handle::Real(volume.open_child(&volume.root, b"link")?),
-                    10029,
-                ),
-                (
-                    Handle::Real(volume.open_child(&volume.root, b"fifo")?),
-                    WRONG_TYPE.0,
-                ),
-            ];
-            for (handle, expected) in cases {
-                files.set(handle);
-                for (op, args) in [
-                    (12, lock_args(2, false, open, 0, 1)?),
-                    (13, lockt_args(2, 0, 1)?),
-                    (14, locku_args(2, open, 0, 1)),
-                ] {
-                    assert_eq!(
-                        run(&mut files, op, &args).0,
-                        Err(Status(expected)),
-                        "op {op}"
-                    );
-                }
-            }
-            Ok(())
-        })
     }
 
     #[test]

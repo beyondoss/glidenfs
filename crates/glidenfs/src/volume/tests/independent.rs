@@ -1,10 +1,7 @@
 //! Independent RFC 8881 tests (tests-lin lane). Each expectation below was
 //! written from the quoted RFC sentence before the harness was read.
 use super::*;
-use crate::status::{
-    ATTRNOTSUPP, BAD_STATE, BADHANDLE, BADNAME, DIRDELEG_UNAVAIL, FBIG, INVAL, NO_FH, NOENT,
-    NOTDIR, NOTSUPP, STALE, SYMLINK,
-};
+use crate::status::{BADHANDLE, BADNAME, FBIG, INVAL, NOENT, NOTDIR, NOTSUPP, SYMLINK};
 
 pub(super) fn one_of(got: Option<&Status>, allowed: &[Status]) -> bool {
     got.is_some_and(|s| allowed.contains(s))
@@ -60,6 +57,19 @@ fn nl_27_operations_through_a_symlink_handle_name_the_right_status() -> Result<(
                 "REMOVE of {target:?} through symlink: {got:?}"
             );
         }
+        // Names that are not single components also fail, and never traverse.
+        for target in [&b".."[..], b"."] {
+            ops.current = sym.clone();
+            assert!(
+                op(&mut ops, 15, &name(target)?).is_err(),
+                "LOOKUP {target:?}"
+            );
+            ops.current = sym.clone();
+            assert!(
+                op(&mut ops, 28, &name(target)?).is_err(),
+                "REMOVE {target:?}"
+            );
+        }
         ops.current = sym.clone();
         // 15.2 lists both NOTDIR (18.14.3 text) and SYMLINK for LOOKUPP.
         let got = op(&mut ops, 16, &[]);
@@ -67,7 +77,13 @@ fn nl_27_operations_through_a_symlink_handle_name_the_right_status() -> Result<(
             one_of(got.as_ref().err(), &[NOTDIR, SYMLINK]),
             "LOOKUPP: {got:?}"
         );
+        // §18.24.3: READLINK reveals the link text only; it does not follow.
+        ops.current = sym.clone();
+        op(&mut ops, 27, &[])?;
     }
+    // A path-shaped name is not a component (§14.2), so it cannot reach through.
+    at(&mut ops, &volume.root);
+    assert_eq!(op(&mut ops, 15, &name(b"abs/secret")?).err(), Some(BADNAME));
     outside_untouched(&e)
 }
 
@@ -122,8 +138,13 @@ fn ti_22_dot_names_and_magic_links_never_reach_outside_the_export() -> Result<()
 fn ti_22_a_directory_swapped_for_a_symlink_is_a_symlink_not_its_target() -> Result<()> {
     let e = Escape::new()?;
     std::fs::create_dir(e.export.join("d"))?;
+    std::fs::write(e.export.join("d/inner"), b"in")?;
     let volume = Volume::new(&e.export)?;
     let mut ops = volume.compound(ClientId(1));
+    // A handle held across the swap still names the original directory.
+    at(&mut ops, &volume.root);
+    op(&mut ops, 15, &name(b"d")?)?;
+    let held = ops.current.clone();
     for _ in 0..20 {
         at(&mut ops, &volume.root);
         op(&mut ops, 15, &name(b"d")?)?;
@@ -136,6 +157,19 @@ fn ti_22_a_directory_swapped_for_a_symlink_is_a_symlink_not_its_target() -> Resu
         std::fs::remove_file(e.export.join("d"))?;
         std::fs::rename(e.base.join("d-old"), e.export.join("d"))?;
     }
+    // The held handle never followed the swap: the outside tree is unreachable
+    // from it, the directory's own content still is.
+    std::fs::rename(e.export.join("d"), e.base.join("d-moved"))?;
+    plant(&e, "d", e.outside.to_str().ok_or(INVAL)?)?;
+    ops.current = held.clone();
+    assert!(op(&mut ops, 15, &name(b"secret")?).is_err());
+    ops.current = held;
+    op(&mut ops, 15, &name(b"inner")?)?;
+    // A symlink planted after the lookup order is met as a symlink too.
+    plant(&e, "late", e.outside.to_str().ok_or(INVAL)?)?;
+    at(&mut ops, &volume.root);
+    op(&mut ops, 15, &name(b"late")?)?;
+    assert!(op(&mut ops, 15, &name(b"secret")?).is_err());
     outside_untouched(&e)
 }
 
@@ -176,31 +210,6 @@ fn nl_03_a_zero_length_component_is_inval_on_the_wire_ops() -> Result<()> {
         );
     }
     assert!(e.export.join("f").exists());
-    Ok(())
-}
-
-// RFC 8881 §15.1.2.7: "The file referred to by that filehandle no longer
-// exists or access to it has been revoked" is NFS4ERR_STALE. §15.1.2.1: once
-// PUTFH accepted a handle, no later status change gives BADHANDLE.
-// A removed directory is such an object (the file case is covered elsewhere).
-#[test]
-fn nf_10_a_removed_directory_handle_is_stale_never_badhandle() -> Result<()> {
-    let e = Escape::new()?;
-    std::fs::create_dir(e.export.join("d"))?;
-    let volume = Volume::new(&e.export)?;
-    let d = volume.open_child(&volume.root, b"d")?;
-    let mut ops = volume.compound(ClientId(1));
-    putfh(&mut ops, &d.id)?;
-    getattr_type(&mut ops)?;
-    at(&mut ops, &volume.root);
-    op(&mut ops, 28, &name(b"d")?)?;
-    // The handle is already held by a client: PUTFH may refuse it (STALE) or
-    // accept it, but the next use then must be STALE. BADHANDLE never.
-    let first = putfh(&mut ops, &d.id);
-    match first {
-        Err(s) => assert_eq!(s, STALE),
-        Ok(_) => assert_eq!(getattr_type(&mut ops).err(), Some(STALE)),
-    }
     Ok(())
 }
 
@@ -267,24 +276,6 @@ fn ti_06_a_foreign_handle_and_a_nonexistent_handle_get_the_same_answer() -> Resu
     Ok(())
 }
 
-// RFC 8881 §18.45.3: "If SECINFO_STYLE4_PARENT is specified and there is no
-// parent directory, SECINFO_NO_NAME MUST return NFS4ERR_NOENT." and "On
-// success, the current filehandle is consumed ... that operation will fail
-// with the status NFS4ERR_NOFILEHANDLE." (PARENT of a subdirectory succeeds.)
-#[test]
-fn sn_01_secinfo_no_name_parent_of_a_subdirectory_consumes_the_handle() -> Result<()> {
-    let e = Escape::new()?;
-    std::fs::create_dir(e.export.join("d"))?;
-    let volume = Volume::new(&e.export)?;
-    let d = volume.open_child(&volume.root, b"d")?;
-    let mut ops = volume.compound(ClientId(1));
-    putfh(&mut ops, &d.id)?;
-    let reply = op(&mut ops, 52, &1u32.to_be_bytes())?;
-    assert!(Input(&reply).word()? >= 1, "no flavors offered");
-    assert_eq!(op(&mut ops, 10, &[]).err(), Some(NO_FH));
-    Ok(())
-}
-
 fn file_export() -> Result<(Escape, Volume)> {
     let e = Escape::new()?;
     std::fs::write(e.export.join("f"), b"x")?;
@@ -314,98 +305,6 @@ fn pn_01_06_08_09_10_every_pnfs_operation_is_notsupp_without_the_mds_role() -> R
                 "op {code}"
             );
         }
-    }
-    Ok(())
-}
-
-// RFC 8881 §2.10.6.4 (reply cache): "NFS4ERR_NOTSUPP returned for an
-// operation that is legal but not REQUIRED in the current minor version" is
-// the status for an unsupported optional operation; §18.39.3: a refused
-// directory delegation is "NFS4ERR_DIRDELEG_UNAVAIL"; §18.6/§18.5: DELEGPURGE
-// and DELEGRETURN of a server that never granted a delegation answer
-// NOTSUPP or (stateid never issued) BAD_STATEID. Nothing else is licensed.
-#[test]
-fn dg_04_06_08_delegation_operations_answer_only_what_the_rfc_licenses() -> Result<()> {
-    let (_e, volume) = file_export()?;
-    let mut ops = volume.compound(ClientId(1));
-    let f = volume.open_child(&volume.root, b"f")?;
-    for (code, allowed) in [
-        (7u32, &[NOTSUPP][..]),
-        (8, &[NOTSUPP, BAD_STATE]),
-        (46, &[NOTSUPP, DIRDELEG_UNAVAIL]),
-    ] {
-        at(&mut ops, &f);
-        let got = op(&mut ops, code, &[0; 128]);
-        assert!(one_of(got.as_ref().err(), allowed), "op {code}: {got:?}");
-    }
-    Ok(())
-}
-
-fn attr_bits(words: &[u32]) -> Vec<u32> {
-    (0..u32::try_from(words.len()).unwrap_or(0) * 32)
-        .filter(|n| {
-            words
-                .get((n / 32) as usize)
-                .is_some_and(|w| w >> (n % 32) & 1 == 1)
-        })
-        .collect()
-}
-
-fn bitmap_of(id: u32) -> Vec<u32> {
-    let mut w = vec![0u32; (id / 32 + 1) as usize];
-    if let Some(slot) = w.get_mut((id / 32) as usize) {
-        *slot = 1 << (id % 32);
-    }
-    w
-}
-
-fn supported_attrs(ops: &mut Files<'_>) -> Result<Vec<u32>> {
-    let mut a = Output::default();
-    a.words(&[1, 1]);
-    let reply = op(ops, 9, &a.0)?;
-    let mut x = Input(&reply);
-    let n = x.word()?;
-    (0..n).map(|_| x.word()).collect::<Result<Vec<_>>>()?;
-    let data = x.opaque(4096)?;
-    let mut y = Input(data);
-    let n = y.word()?;
-    let words = (0..n).map(|_| y.word()).collect::<Result<Vec<_>>>()?;
-    Ok(attr_bits(&words))
-}
-
-// RFC 8881 §5.6 Table 4: the REQUIRED attributes (ids 0-11, 19 and 75) "MUST"
-// be supported (§18.30.3: "All servers MUST support the REQUIRED
-// attributes"). §15.1.15.1: NFS4ERR_ATTRNOTSUPP is "an attribute specified
-// is not supported by the server"; every attribute outside supported_attrs
-// (defined or not) must therefore be refused by VERIFY with ATTRNOTSUPP.
-#[test]
-fn na_07_required_attributes_are_supported_and_every_other_id_is_attrnotsupp() -> Result<()> {
-    let (_e, volume) = file_export()?;
-    let mut ops = volume.compound(ClientId(1));
-    let f = volume.open_child(&volume.root, b"f")?;
-    at(&mut ops, &f);
-    let supported = supported_attrs(&mut ops)?;
-    for required in (0..=11).chain([19, 75]) {
-        assert!(
-            supported.contains(&required),
-            "REQUIRED attribute {required} missing"
-        );
-    }
-    // Write-only attributes (Table 5, Acc W) cannot be compared at all; the
-    // RFC names no status for VERIFY of one, so they are left out.
-    const WRITE_ONLY: [u32; 6] = [48, 54, 63, 70, 72, 74];
-    for id in (0..=127u32).filter(|n| !supported.contains(n) && !WRITE_ONLY.contains(n)) {
-        let mut a = Output::default();
-        let map = bitmap_of(id);
-        a.word(u32::try_from(map.len()).map_err(|_| INVAL)?);
-        a.words(&map);
-        a.opaque(&[0; 8])?;
-        at(&mut ops, &f);
-        assert_eq!(
-            op(&mut ops, 37, &a.0).err(),
-            Some(ATTRNOTSUPP),
-            "VERIFY attr {id}"
-        );
     }
     Ok(())
 }

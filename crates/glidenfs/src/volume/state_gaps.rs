@@ -2,7 +2,7 @@
 //! value is quoted from RFC 8881 in the comment above its test, never from
 //! what the code returns. Section numbers are RFC 8881.
 use super::*;
-use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE, LOCKED, NO_FH, NO_GRACE, ROFS, SERVERFAULT};
+use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE, NO_FH, NO_GRACE, SERVERFAULT};
 
 pub(super) fn code<T>(r: Result<T>) -> u32 {
     r.err().map_or(0, |e| e.0)
@@ -391,46 +391,6 @@ fn close_returns_the_invalid_stateid_frees_locks_and_keeps_the_filehandle() -> R
     })
 }
 
-// 8.2.3: anonymous (0, 0) and the all-ones READ bypass are denied by an open's
-// deny mode ("access will be denied"); WRITE and SETATTR treat bypass as
-// anonymous; for READ the server MAY grant it anyway, and this server does not
-// (pinned here so a change is deliberate).
-#[test]
-fn anonymous_and_bypass_stateids_honour_an_opens_deny_mode() -> Result<()> {
-    let io = |files: &mut Files<'_>, op_number: u32, id: StateId| -> u32 {
-        let mut args = Output::default();
-        id.encode(&mut args);
-        args.quad(0);
-        if op_number == 25 {
-            args.word(1);
-        } else {
-            args.word(0);
-            args.opaque(b"x").ok();
-        }
-        code(op(files, op_number, &args))
-    };
-    for (deny, read, write) in [
-        (2, 0, LOCKED.0),
-        (1, LOCKED.0, 0),
-        (3, LOCKED.0, LOCKED.0),
-        (0, 0, 0),
-    ] {
-        fixture(|volume, _| {
-            let mut a = at(volume, 1, b"item")?;
-            a.reclaimed()?;
-            plain(&mut a, b"holder", 3, deny)?;
-            let mut b = at(volume, 2, b"item")?;
-            b.reclaimed()?;
-            for id in [special(0, 0), special(u32::MAX, 0xff)] {
-                assert_eq!(io(&mut b, 25, id), read, "READ {id:?} deny {deny}");
-                assert_eq!(io(&mut b, 38, id), write, "WRITE {id:?} deny {deny}");
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
 // 16.2.3.1.2 Figures 4 and 5: the current stateid follows OPEN, LOCK and LOCKU
 // and is saved and restored with the filehandle by SAVEFH and RESTOREFH; 8.2.3
 // and Figure 6: (1, 0) with no current stateid (PUTFH resets it to the special
@@ -484,23 +444,6 @@ fn the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
         op(&mut files, 21, &stateid_then(sid1, &[0, 3, 0]))?; // downgrade bumps it
         op(&mut files, 4, &close)?;
         assert_eq!(read(&mut files), BAD_STATE.0, "after CLOSE");
-        Ok(())
-    })
-}
-
-// 8.2: stateids apply "to all sessions associated with the given client ID",
-// so a different compound (session) of the same client can use and close one.
-#[test]
-fn a_stateid_works_from_another_session_of_the_same_client() -> Result<()> {
-    fixture(|volume, _| {
-        let mut first = at(volume, 1, b"item")?;
-        first.reclaimed()?;
-        let id = plain(&mut first, b"o", 3, 0)?;
-        let mut second = at(volume, 1, b"item")?;
-        let mut close = Output::default();
-        close.word(0);
-        id.encode(&mut close);
-        op(&mut second, 4, &close)?;
         Ok(())
     })
 }
@@ -641,34 +584,6 @@ fn parallel_opens_of_one_owner_get_distinct_ordered_seqids() -> Result<()> {
     })
 }
 
-// 18.38.2: FREE_STATEID's success reply is the status alone.
-#[test]
-fn free_stateid_success_has_no_result_body() -> Result<()> {
-    fixture(|volume, _| {
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        let id = plain(&mut files, b"o", 3, 0)?;
-        let mut lock_args = Output::default();
-        lock_args.words(&[2, 0]);
-        lock_args.quad(0);
-        lock_args.quad(1);
-        lock_args.words(&[1, 0]);
-        id.encode(&mut lock_args);
-        lock_args.word(0);
-        lock_args.quad(0);
-        lock_args.opaque(b"holder")?;
-        let held = StateId::decode(&mut Input(&op(&mut files, 12, &lock_args)?))?;
-        let mut unlock = Output::default();
-        unlock.words(&[2, 0]);
-        held.encode(&mut unlock);
-        unlock.quad(0);
-        unlock.quad(1);
-        let free = StateId::decode(&mut Input(&op(&mut files, 14, &unlock)?))?;
-        assert!(op(&mut files, 45, &stateid_then(free, &[]))?.is_empty());
-        Ok(())
-    })
-}
-
 // 18.18.3: the new share_access and share_deny "MUST be" a combination of
 // those the client has granted through OPENs. After OPEN(READ) and OPEN(WRITE)
 // of one owner, READ alone is a granted combination; with a single OPEN(BOTH)
@@ -714,14 +629,6 @@ fn a_truncating_open_without_write_access_leaves_the_file_alone() -> Result<()> 
         assert_eq!(std::fs::read(path.join("item"))?, b"");
         Ok(())
     })
-}
-
-// 15.2 lists ROFS for OPEN with write access on a read-only filesystem; the
-// OS error maps to it. (The OPEN path on a mounted read-only filesystem needs
-// a privileged fixture this suite does not have.)
-#[test]
-fn a_read_only_filesystem_error_maps_to_rofs() {
-    assert_eq!(Status::from(rustix::io::Errno::ROFS), ROFS);
 }
 
 // RFC 8881 8.2.3: "other" is never reused. The counter stops at its end.

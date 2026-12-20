@@ -224,20 +224,16 @@ mod tests {
         assert_eq!(next.check(last), Err(BAD_STATE));
         assert_eq!(StateId { seq: 0, ..last }.check(last), Ok(()));
     }
-    // RFC 8881 8.2.3 and 8.2.4: "other" is never reserved and never reused.
+    // RFC 8881 8.2.3: the all-zero and all-ones `other` are reserved, so a
+    // stateid counter that would reach them (zero) or wrap (u64::MAX) is
+    // refused with DELAY and never mints one. Kept as a unit test: the 64-bit
+    // counter cannot be driven to its limit over the wire. The distinct and
+    // never-special rows (LK-62) run in
+    // `nfs::tests::volume::state::lk_62_other_values_are_distinct_and_never_special`.
     #[test]
-    fn stateid_others_are_distinct_and_never_special() -> Result<()> {
-        let mut seen = std::collections::HashSet::new();
-        for counter in 1..=1000 {
-            let id = StateId::new([0xff; 4], counter)?;
-            assert!(seen.insert(id.other));
-            assert_ne!(id.other.0, [0; 12]);
-            assert_ne!(id.other.0, [0xff; 12]);
-            assert_eq!(id.seq, 1);
-        }
+    fn a_stateid_counter_at_its_limits_is_refused() {
         assert_eq!(StateId::new([0; 4], 0), Err(DELAY));
         assert_eq!(StateId::new([0xff; 4], u64::MAX), Err(DELAY));
-        Ok(())
     }
     #[test]
     fn downgrade_cannot_split_or_restore_grants() -> Result<()> {

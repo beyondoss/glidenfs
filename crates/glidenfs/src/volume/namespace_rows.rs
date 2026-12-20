@@ -9,7 +9,10 @@
 )]
 use super::namespace_gaps::{fixture, getattr_one, getfh, handle, mask_args, name, op, status_of};
 use super::*;
-use crate::status::{BADHANDLE, INVAL, NO_FH, NOENT, NOT_SAME, NOTDIR, SAME, STALE, TOOSMALL};
+use crate::status::{
+    BAD_STATE, BADHANDLE, DIRDELEG_UNAVAIL, INVAL, NO_FH, NOENT, NOT_SAME, NOTDIR, NOTSUPP, SAME,
+    STALE, TOOSMALL,
+};
 
 const ATTR_TYPE: u32 = 1;
 const ATTR_UNIQUE_HANDLES: u32 = 9;
@@ -836,6 +839,25 @@ fn delegation_and_layout_operations_without_state_refuse_with_listed_statuses() 
                 "{label} answered {status:?}, which its RFC 8881 §15.2 row does not list"
             );
         }
+    }
+    // DG-04, DG-06, DG-08. §2.10.6.4: "NFS4ERR_NOTSUPP returned for an
+    // operation that is legal but not REQUIRED in the current minor version"
+    // is the status for an unsupported optional operation; §18.39.3: a
+    // refused directory delegation is NFS4ERR_DIRDELEG_UNAVAIL; §18.6 and
+    // §18.5: DELEGPURGE and DELEGRETURN of a server that never granted a
+    // delegation answer NOTSUPP or (stateid never issued) BAD_STATEID.
+    // Nothing else is licensed, narrower than the full rows above.
+    for (code, allowed) in [
+        (7_u32, &[NOTSUPP][..]),
+        (8, &[NOTSUPP, BAD_STATE]),
+        (46, &[NOTSUPP, DIRDELEG_UNAVAIL]),
+    ] {
+        ops.set(handle(&volume, b"f")?);
+        let got = op(&mut ops, code, &[0; 128]);
+        assert!(
+            got.as_ref().err().is_some_and(|s| allowed.contains(s)),
+            "op {code}: {got:?}"
+        );
     }
     Ok(())
 }

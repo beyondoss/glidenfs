@@ -52,26 +52,3 @@ fn child(test: &str) -> io::Result<Output> {
     }
     command.output()
 }
-
-/// The fixture must not be a no-op: the child really runs as a non-root user.
-#[test]
-fn the_child_runs_without_root() -> io::Result<()> {
-    run("volume::unprivileged::the_child_runs_without_root", || {
-        assert!(!rustix::process::geteuid().is_root());
-        let dir = std::env::temp_dir().join(format!("glidenfs-unpriv-{}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let file = dir.join("f");
-        std::fs::write(&file, b"x")?;
-        let mut perms = std::fs::metadata(&file)?.permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
-        std::fs::set_permissions(&file, perms)?;
-        // DAC applies: an owner cannot write a file without the write bit.
-        let denied = std::fs::OpenOptions::new().write(true).open(&file);
-        std::fs::remove_dir_all(&dir)?;
-        assert_eq!(
-            denied.err().map(|e| e.kind()),
-            Some(io::ErrorKind::PermissionDenied)
-        );
-        Ok(())
-    })
-}

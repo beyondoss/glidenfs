@@ -63,25 +63,53 @@ fn client_time(sec: i64) -> Vec<u8> {
 // RFC 8881 §18.4.3: createattrs "may include any writable attribute valid for
 // the object type"; Table 5 lists time_access_set and time_modify_set as
 // writable (W). The reply's attrset reports what was applied.
+// §18.16.3: OPEN4_CREATE UNCHECKED4/GUARDED4 take createattrs with the same
+// rule; the new file's time_modify is the client's value, and OPEN4resok's
+// attrset (§18.16.2) names time_modify_set, as CREATE's does.
 #[test]
 fn create_applies_client_set_times() -> Result<()> {
     const T: i64 = 1_000_000_000;
-    for (bit, access) in [(22, false), (16, true)] {
+    // (OPEN4_CREATE rather than CREATE, attribute bit, atime rather than mtime)
+    for (open, bit, access) in [(false, 22, false), (false, 16, true), (true, 22, false)] {
         let tree = Tree::new()?;
         let volume = Volume::new(&tree.0)?;
         let mut ops = volume.compound(ClientId(1));
         ops.set(Handle::Real(volume.root.clone()));
-        let reply = create_dir(&mut ops, b"d", &[0, 1 << bit], &client_time(T))?;
-        // change_info4 (bool + 2 quads), then attrset bitmap4.
+        let (reply, name) = if open {
+            (
+                open_create(&mut ops, b"f", &[0, 1 << bit], &client_time(T))?,
+                "f",
+            )
+        } else {
+            (
+                create_dir(&mut ops, b"d", &[0, 1 << bit], &client_time(T))?,
+                "d",
+            )
+        };
         let mut x = Input(&reply);
-        x.word()?;
-        x.quad()?;
-        x.quad()?;
-        assert_eq!(x.word()?, 2);
-        assert_eq!((x.word()?, x.word()?), (0, 1 << bit), "attrset");
-        let m = std::fs::metadata(tree.0.join("d"))?;
+        if open {
+            // OPEN4resok: the stateid, then change_info4 and rflags (§18.16.2).
+            x.take(16)?;
+            x.word()?;
+            x.quad()?;
+            x.quad()?;
+            x.word()?;
+        } else {
+            // change_info4 (bool + 2 quads).
+            x.word()?;
+            x.quad()?;
+            x.quad()?;
+        }
+        // The reply's attrset reports what was applied (§18.4.2, §18.16.2).
+        assert_eq!(x.word()?, 2, "attrset bitmap length, open {open}");
+        assert_eq!(
+            (x.word()?, x.word()?),
+            (0, 1 << bit),
+            "attrset, open {open}"
+        );
+        let m = std::fs::metadata(tree.0.join(name))?;
         let got = if access { m.atime() } else { m.mtime() };
-        assert_eq!(got, T);
+        assert_eq!(got, T, "open {open}, bit {bit}");
     }
     Ok(())
 }
@@ -102,30 +130,6 @@ fn open_create(ops: &mut Files<'_>, name: &[u8], bitmap: &[u32], attrs: &[u8]) -
     ops.reclaimed()?;
     ops.open(&mut Input(&a.0), &mut out, Budget::UNLIMITED)?;
     Ok(out.0)
-}
-
-// RFC 8881 §18.16.3: OPEN4_CREATE UNCHECKED4/GUARDED4 take createattrs with the
-// same rule; the new file's time_modify is the client's value. §18.16.2
-// (OPEN4resok): attrset "indicates which attributes were" set, so it names
-// time_modify_set, as CREATE's does.
-#[test]
-fn open_create_applies_client_set_times() -> Result<()> {
-    const T: i64 = 1_000_000_000;
-    let tree = Tree::new()?;
-    let volume = Volume::new(&tree.0)?;
-    let mut ops = volume.compound(ClientId(1));
-    ops.set(Handle::Real(volume.root.clone()));
-    let reply = open_create(&mut ops, b"f", &[0, 1 << 22], &client_time(T))?;
-    assert_eq!(std::fs::metadata(tree.0.join("f"))?.mtime(), T);
-    let mut x = Input(&reply);
-    x.take(16)?; // stateid
-    x.word()?;
-    x.quad()?;
-    x.quad()?; // change_info4
-    x.word()?; // rflags
-    assert_eq!(x.word()?, 2, "attrset bitmap length");
-    assert_eq!((x.word()?, x.word()?), (0, 1 << 22), "attrset");
-    Ok(())
 }
 
 // RFC 8881 §18.16.3: createattrs may carry owner (attribute 36). The server
@@ -372,7 +376,8 @@ fn attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()> {
             "REQUIRED attribute {n} is advertised"
         );
     }
-    for n in 0..=80_u32 {
+    // NA-07: ids beyond the defined set (up to 127) are not supported either.
+    for n in 0..=127_u32 {
         let write_only = WRITE_ONLY.contains(&n);
         let writable = write_only || READ_WRITE.contains(&n);
         let has = supported.contains(&n);
@@ -637,16 +642,6 @@ fn savefh_restorefh_carry_the_stateid_and_namespace_operations_clear_it() -> Res
     Ok(())
 }
 
-// XDR: nfs_fh4 is opaque<NFS4_FHSIZE = 128>; 129 bytes is malformed (§4.2 / XDR).
-#[test]
-fn a_filehandle_over_128_bytes_is_badxdr() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let mut ops = volume.compound(ClientId(1));
-    assert_eq!(status_of(op(&mut ops, 22, &name(&[7; 129])?)), Some(10036));
-    assert_eq!(status_of(op(&mut ops, 22, &name(&[7; 128])?)), Some(10001));
-    Ok(())
-}
-
 // The pseudo-root: LOOKUP of anything but v000 is NOENT (§18.13.3), CREATE and
 // REMOVE are ROFS (§15.2), READDIR lists v000 with a cookie above 2 (§18.23.3)
 // and an all-zero verifier is accepted for cookie 0; ACCESS answers and never
@@ -791,7 +786,7 @@ pub(super) fn getfh(ops: &mut Files<'_>) -> Result<Vec<u8>> {
     Ok(Input(&reply).opaque(usize::MAX)?.to_vec())
 }
 
-// §4.2.2 and §15.1.2.7: a filehandle for a deleted object is STALE, including
+// NF-10. §4.2.2 and §15.1.2.7: a filehandle for a deleted object is STALE, including
 // a directory removed by REMOVE and a saved handle used after its object was
 // removed later in the same COMPOUND.
 #[test]

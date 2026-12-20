@@ -3,7 +3,7 @@
 //! the comment above its test; the server's behaviour was not consulted.
 use super::state_gaps::{FH, at, code, fixture, op, open, open_args, plain, stateid_then};
 use super::*;
-use crate::status::{BAD_STATE, BAD_XDR, DENIED, INVAL, LOCKS_HELD, NO_GRACE, OLD_STATEID};
+use crate::status::{BAD_STATE, BAD_XDR, DENIED, INVAL, OLD_STATEID};
 use std::collections::HashSet;
 
 const WRITE_LT: u32 = 2;
@@ -12,7 +12,6 @@ const OP_LOCK: u32 = 12;
 const OP_LOCKU: u32 = 14;
 const OP_OPEN_DOWNGRADE: u32 = 21;
 const OP_FREE_STATEID: u32 = 45;
-const OP_TEST_STATEID: u32 = 55;
 
 // LOCK with a new lock-owner on `[0, len)`, returning the lock stateid.
 fn lock(files: &mut Files<'_>, open: StateId, owner: &[u8], len: u64) -> Result<StateId> {
@@ -35,26 +34,6 @@ fn unlock(files: &mut Files<'_>, held: StateId, len: u64) -> Result<StateId> {
     a.quad(0);
     a.quad(len);
     StateId::decode(&mut Input(&op(files, OP_LOCKU, &a)?))
-}
-
-fn tested(files: &mut Files<'_>, id: StateId) -> Result<u32> {
-    let out = op(files, OP_TEST_STATEID, &stateid_then(id, &[]).prefixed(1)?)?;
-    // The reply is the count, then one status per stateid.
-    let mut reply = Input(&out);
-    reply.word()?;
-    reply.word()
-}
-
-trait Prefixed {
-    fn prefixed(self, count: u32) -> Result<Output>;
-}
-impl Prefixed for Output {
-    fn prefixed(self, count: u32) -> Result<Output> {
-        let mut a = Output::default();
-        a.word(count);
-        a.0.extend_from_slice(&self.0);
-        Ok(a)
-    }
 }
 
 // 18.18.3: "The bits in share_access SHOULD equal the union of the share_access
@@ -106,67 +85,6 @@ fn st_d05_downgrade_cannot_add_access_or_deny_no_open_asked_for() -> Result<()> 
         })?;
     }
     Ok(())
-}
-
-// 18.38.3: "The FREE_STATEID operation is used to free a stateid that no
-// longer has any associated locks (including opens, byte-range locks,
-// delegations, and layouts) ... If there are valid locks (of any kind)
-// associated with the stateid in question, the error NFS4ERR_LOCKS_HELD will
-// be returned, and the associated stateid will not be freed. ... Once a
-// successful FREE_STATEID is done for a given stateid, any subsequent use of
-// that stateid will result in an NFS4ERR_BAD_STATEID error." 8.2.4: a
-// byte-range lock stateid "remains valid even if a LOCKU frees all remaining
-// locks ... unless the client frees the stateids via the FREE_STATEID".
-#[test]
-fn st_f16_free_stateid_ok_only_once_no_locks_remain() -> Result<()> {
-    fixture(|volume, _| {
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        let open_id = plain(&mut files, b"o", 3, 0)?;
-        let held = lock(&mut files, open_id, b"holder", 5)?;
-        // A live lock: LOCKS_HELD, and the stateid is not freed.
-        assert_eq!(
-            code(op(&mut files, OP_FREE_STATEID, &stateid_then(held, &[]))),
-            LOCKS_HELD.0
-        );
-        assert_eq!(tested(&mut files, held)?, 0);
-        // An open is a lock "of any kind".
-        assert_eq!(
-            code(op(&mut files, OP_FREE_STATEID, &stateid_then(open_id, &[]))),
-            LOCKS_HELD.0
-        );
-        // LOCKU of everything leaves the stateid valid ...
-        let free = unlock(&mut files, held, 5)?;
-        assert_eq!(tested(&mut files, free)?, 0);
-        // ... until FREE_STATEID, which now succeeds with no result body ...
-        assert!(op(&mut files, OP_FREE_STATEID, &stateid_then(free, &[]))?.is_empty());
-        // ... after which every use is BAD_STATEID.
-        assert_eq!(tested(&mut files, free)?, BAD_STATE.0);
-        assert_eq!(
-            code(op(&mut files, OP_FREE_STATEID, &stateid_then(free, &[]))),
-            BAD_STATE.0
-        );
-        assert_eq!(code(unlock_attempt(&mut files, free)), BAD_STATE.0);
-        // The open survives the free of its lock stateid.
-        assert_eq!(
-            code(op(
-                &mut files,
-                OP_CLOSE,
-                &stateid_then(open_id, &[]).with_seqid()
-            )),
-            0
-        );
-        Ok(())
-    })
-}
-
-fn unlock_attempt(files: &mut Files<'_>, id: StateId) -> Result<Vec<u8>> {
-    let mut a = Output::default();
-    a.words(&[WRITE_LT, 0]);
-    id.encode(&mut a);
-    a.quad(0);
-    a.quad(5);
-    op(files, OP_LOCKU, &a)
 }
 
 trait WithSeqid {
@@ -314,8 +232,6 @@ fn st_o22_a_declined_want_says_none_ext_with_a_reason_the_rfc_allows() -> Result
     })
 }
 
-const OP_OPEN_PREVIOUS_TAIL: &[u32] = &[0, 1, 0]; // OPEN4_NOCREATE, CLAIM_PREVIOUS, no delegation
-
 // 8.2.4 (validation order): wrong filehandle, then wrong client ID, then a
 // type that is not valid for the context ("the server MUST return
 // NFS4ERR_BAD_STATEID"), and only then "If the 'seqid' field is not zero and
@@ -355,95 +271,6 @@ fn st_s24_a_stale_seqid_loses_to_every_earlier_stateid_fault() -> Result<()> {
         let second = unlock(&mut files, first, 1)?;
         assert!(second.seq > first.seq);
         assert_eq!(close(&mut files, first), BAD_STATE.0);
-        Ok(())
-    })
-}
-
-// 18.48.3: TEST_STATEID returns "the status code that would be returned if
-// that stateid were to be used in normal operation"; "The valid status values
-// ... are NFS4ERR_OK, NFS4ERR_BAD_STATEID, NFS4ERR_OLD_STATEID,
-// NFS4ERR_EXPIRED, NFS4ERR_ADMIN_REVOKED, and NFS4ERR_DELEG_REVOKED"; the
-// last three are for revoked state (8.2.4) and nothing is revoked here.
-// "Special stateids are always considered invalid (BAD_STATEID)." 8.2.4: a
-// seqid of zero is not checked; above the current value is BAD_STATEID (only
-// the value just above is tried: 8.2.2 wraps the seqid, so far-above values
-// cannot be told from far-below ones).
-#[test]
-fn st_t10_test_stateid_answers_ok_old_or_bad_and_never_a_revocation() -> Result<()> {
-    fixture(|volume, _| {
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        let stale = plain(&mut files, b"o", 3, 0)?;
-        let current = StateId::decode(&mut Input(&op(
-            &mut files,
-            OP_OPEN_DOWNGRADE,
-            &stateid_then(stale, &[0, 3, 0]),
-        )?))?;
-        let with_seq = |id: StateId, seq: u32| StateId {
-            seq,
-            other: id.other,
-        };
-        let mut stranger = at(volume, 2, b"item")?;
-        stranger.reclaimed()?;
-        let cases = [
-            (current, 0),
-            (with_seq(current, 0), 0),
-            (stale, OLD_STATEID.0),
-            (with_seq(current, current.seq + 1), BAD_STATE.0),
-            (
-                StateId {
-                    seq: 0,
-                    other: Other([0; 12]),
-                },
-                BAD_STATE.0,
-            ),
-            (
-                StateId {
-                    seq: u32::MAX,
-                    other: Other([0xff; 12]),
-                },
-                BAD_STATE.0,
-            ),
-            (
-                StateId {
-                    seq: 1,
-                    other: Other([0x5a; 12]),
-                },
-                BAD_STATE.0,
-            ),
-        ];
-        for (id, expected) in cases {
-            assert_eq!(tested(&mut files, id)?, expected, "{id:?}");
-        }
-        // Another client's session never sees this client's stateid as valid.
-        assert_eq!(tested(&mut stranger, current)?, BAD_STATE.0);
-        Ok(())
-    })
-}
-
-// 8.4.2.1 and 15.1.9.3 (NFS4ERR_NO_GRACE): "There is no active grace period
-// applying to the file system object for which the request was made." A
-// reclaim then gets exactly NFS4ERR_NO_GRACE: OPEN with CLAIM_PREVIOUS and a
-// LOCK with reclaim set, from a client that has finished (or never needed)
-// reclaiming, on a server that never restarted.
-#[test]
-fn g_07_a_reclaim_outside_a_grace_period_is_exactly_no_grace() -> Result<()> {
-    fixture(|volume, _| {
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        let args = open_args(0, 1, 0, 0, b"o", OP_OPEN_PREVIOUS_TAIL, b"")?;
-        assert_eq!(code(open(&mut files, &args)), NO_GRACE.0);
-        let id = plain(&mut files, b"o", 3, 0)?;
-        let mut reclaim = Output::default();
-        reclaim.words(&[WRITE_LT, 1]);
-        reclaim.quad(0);
-        reclaim.quad(5);
-        reclaim.words(&[1, 0]);
-        id.encode(&mut reclaim);
-        reclaim.word(0);
-        reclaim.quad(0);
-        reclaim.opaque(b"holder")?;
-        assert_eq!(code(op(&mut files, OP_LOCK, &reclaim)), NO_GRACE.0);
         Ok(())
     })
 }

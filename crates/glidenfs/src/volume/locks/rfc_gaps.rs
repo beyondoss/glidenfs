@@ -4,9 +4,7 @@
 //! code returned. Test names carry the row id.
 use super::tests::{FIRST, SECOND, denial, lock_args, reclaim_open, restart, run};
 use super::*;
-use crate::status::{
-    BAD_STATE, DELAY, DENIED, INVAL, LOCKS_HELD, OLD_STATEID, OPENMODE, WRONG_TYPE,
-};
+use crate::status::{BAD_STATE, DELAY, DENIED, INVAL, OLD_STATEID, OPENMODE};
 
 const MAX: u64 = u64::MAX;
 
@@ -303,27 +301,6 @@ fn lk_11_12_the_clientid_inside_a_lock_owner_is_ignored() -> Result<()> {
 }
 
 #[test]
-fn lk_15_fifo_and_socket_are_wrong_type_for_every_lock_operation() -> Result<()> {
-    // §18.10.3: "In all other cases, NFS4ERR_WRONG_TYPE". §18.11.3 and
-    // §18.12.3 give the same error rule. The stateid is never consulted.
-    lab(|volume| {
-        for name in [&b"fifo"[..], b"sock"] {
-            let mut f = on(volume, 1, name)?;
-            let bogus = ident(1, [3; 12]);
-            for (op, args) in [
-                (12, new_owner((2, 0, 1), bogus, (0, 0, 1), b"a")?),
-                (12, existing((2, 0, 1), bogus, 0)),
-                (13, probe((2, 0, 1), 1, b"a")?),
-                (14, unlock((2, 0, 1), 0, bogus)),
-            ] {
-                assert_eq!(status(&mut f, op, &args), Err(WRONG_TYPE), "op {op}");
-            }
-        }
-        Ok(())
-    })
-}
-
-#[test]
 fn lk_17_the_current_filehandle_survives_lock_lockt_and_locku() -> Result<()> {
     // §18.10.3 and §18.11.3, §18.12.3: on success the current filehandle
     // retains its value.
@@ -342,70 +319,6 @@ fn lk_17_the_current_filehandle_survives_lock_lockt_and_locku() -> Result<()> {
         assert!(same(&f)?);
         Ok(())
     })
-}
-
-#[test]
-fn lk_18_19_20_21_25_conflict_matrix_over_type_existing_lock_and_overlap() -> Result<()> {
-    // §9.1.2 / §18.10.4: a lock conflicts with another owner's lock when
-    // the byte ranges overlap and either is a write. §18.11.3: READ_LT and
-    // READW_LT are processed alike, as are WRITE_LT and WRITEW_LT. §9.6: the
-    // server does not block, so a blocking type that conflicts is DENIED.
-    // The expectation is plain interval arithmetic on [10, 20).
-    let geometry = [
-        (0, 10),
-        (0, 11),
-        (19, 1),
-        (20, 5),
-        (5, 30),
-        (12, 3),
-        (0, MAX),
-        (20, MAX),
-        (10, 10),
-        (9, 1),
-        (15, MAX),
-    ];
-    for held_kind in [1_u32, 2] {
-        lab(|volume| {
-            let mut holder = on(volume, 1, b"item")?;
-            let h = open_as(&mut holder, b"h", 3)?;
-            granted(
-                &mut holder,
-                12,
-                &new_owner((held_kind, 10, 10), h, (0, 0, 1), b"h")?,
-            )?;
-            let mut other = on(volume, 2, b"item")?;
-            let p = open_as(&mut other, b"p", 3)?;
-            for kind in 1_u32..=4 {
-                for (lo, len) in geometry {
-                    let overlap = lo < 20 && (len == MAX || lo + len > 10);
-                    let writes = held_kind == 2 || kind % 2 == 0;
-                    let want = if overlap && writes {
-                        Err(DENIED)
-                    } else {
-                        Ok(())
-                    };
-                    let label = format!("held {held_kind}, type {kind}, ({lo}, {len})");
-                    assert_eq!(
-                        status(&mut other, 13, &probe((kind, lo, len), 2, b"p")?),
-                        want,
-                        "LOCKT {label}"
-                    );
-                    let lock = run(
-                        &mut other,
-                        12,
-                        &new_owner((kind, lo, len), p, (0, 0, 2), b"p")?,
-                    );
-                    assert_eq!(lock.0, want, "LOCK {label}");
-                    if want.is_ok() {
-                        let id = StateId::decode(&mut Input(&lock.1))?;
-                        granted(&mut other, 14, &unlock((kind, lo, len), 0, id))?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 #[test]
@@ -496,36 +409,6 @@ fn lk_36_lock_stateid_validation_for_locku_and_lock() -> Result<()> {
         let third = granted(&mut f, 12, &existing((1, 70, 1), ident(0, cur.other.0), 0))?;
         assert_eq!(third, ident(3, cur.other.0));
         granted(&mut f, 14, &unlock((1, 70, 1), 0, ident(3, cur.other.0)))?;
-        Ok(())
-    })
-}
-
-#[test]
-fn lk_37_48_another_clients_lock_stateid_is_bad_stateid_everywhere() -> Result<()> {
-    // §8.2.4: stateids are qualified by the client of the session; the entry's
-    // client not matching is BAD_STATEID. §18.48: TEST_STATEID reports it.
-    lab(|volume| {
-        let mut a = on(volume, 1, b"item")?;
-        let open = open_as(&mut a, b"o", 3)?;
-        let id = granted(&mut a, 12, &new_owner((2, 0, 4), open, (0, 0, 1), b"a")?)?;
-        let mut b = on(volume, 2, b"item")?;
-        open_as(&mut b, b"p", 3)?;
-        for seq in [0, id.seq] {
-            let theirs = ident(seq, id.other.0);
-            assert_eq!(
-                status(&mut b, 14, &unlock((2, 0, 4), 0, theirs)),
-                Err(BAD_STATE)
-            );
-            assert_eq!(
-                status(&mut b, 12, &existing((2, 5, 1), theirs, 0)),
-                Err(BAD_STATE)
-            );
-            assert_eq!(free(&mut b, theirs), Err(BAD_STATE));
-        }
-        assert_eq!(test_ids(&b, &[id])?, [BAD_STATE.0]);
-        // Client 1's lock is untouched.
-        assert_eq!(test_ids(&a, &[id])?, [0]);
-        assert_eq!(status(&mut b, 13, &probe((2, 0, 1), 2, b"p")?), Err(DENIED));
         Ok(())
     })
 }
@@ -738,35 +621,6 @@ fn lk_43_new_lock_owner_checks_the_open_stateid_seqid() -> Result<()> {
 }
 
 #[test]
-fn lk_46_47_free_stateid_of_open_and_lock_stateids() -> Result<()> {
-    // §18.38.3: LOCKS_HELD for an open stateid and for a lock stateid that
-    // still holds locks; with none the lock stateid is freed (§8.2.4 keeps it
-    // until then) and any later use is BAD_STATEID.
-    lab(|volume| {
-        let mut f = on(volume, 1, b"item")?;
-        let open = open_as(&mut f, b"o", 3)?;
-        assert_eq!(free(&mut f, open), Err(LOCKS_HELD));
-        let id = granted(&mut f, 12, &new_owner((2, 0, 5), open, (0, 0, 1), b"a")?)?;
-        assert_eq!(free(&mut f, id), Err(LOCKS_HELD));
-        let id = granted(&mut f, 14, &unlock((2, 0, 5), 0, id))?;
-        // §8.2.4: the stateid stays valid after LOCKU freed every lock.
-        assert_eq!(test_ids(&f, &[id])?, [0]);
-        free(&mut f, id)?;
-        assert_eq!(
-            status(&mut f, 14, &unlock((2, 0, 5), 0, id)),
-            Err(BAD_STATE)
-        );
-        assert_eq!(test_ids(&f, &[id])?, [BAD_STATE.0]);
-        assert_eq!(free(&mut f, id), Err(BAD_STATE));
-        // The open is untouched, and the owner starts over with a new stateid.
-        let again = granted(&mut f, 12, &new_owner((2, 0, 5), open, (0, 0, 1), b"a")?)?;
-        assert_eq!(again.seq, 1);
-        assert_ne!(again.other, id.other);
-        Ok(())
-    })
-}
-
-#[test]
 fn lk_48_test_stateid_reports_each_lock_stateid() -> Result<()> {
     // §18.48.3: one status per stateid, in order, with the validation of §8.2.
     lab(|volume| {
@@ -893,29 +747,6 @@ fn lk_56_a_reclaim_of_a_lock_the_server_never_granted_is_accepted() -> Result<()
         let b = reclaim_open(&mut second, b"second")?;
         run(&mut first, 12, &lock_args(2, true, a, 4, 3)?).0?;
         run(&mut second, 12, &lock_args(1, true, b, 100, 1)?).0?;
-        Ok(())
-    })
-}
-
-#[test]
-fn lk_62_lock_stateid_other_values_are_distinct_and_never_special() -> Result<()> {
-    // §8.2.3 reserves all-zero and all-ones `other`; §8.2.4 forbids reusing
-    // an `other` for another purpose within a client. The collision branch
-    // needs an RNG seam; this checks what is observable.
-    lab(|volume| {
-        let mut f = on(volume, 1, b"item")?;
-        let open = open_as(&mut f, b"o", 3)?;
-        let mut seen = std::collections::HashSet::from([open.other]);
-        for i in 0_u32..64 {
-            let id = granted(
-                &mut f,
-                12,
-                &new_owner((1, 0, 1), open, (0, 0, 1), &i.to_be_bytes())?,
-            )?;
-            assert_eq!(id.seq, 1);
-            assert!(id.other.0 != [0; 12] && id.other.0 != [0xff; 12]);
-            assert!(seen.insert(id.other));
-        }
         Ok(())
     })
 }

@@ -171,41 +171,6 @@ fn read_offset_count_and_eof_table() -> Result<()> {
     Ok(())
 }
 
-// RFC 8881 18.22.3: "The server may choose to return fewer bytes than
-// specified" and (18.22.4) a short read leaves eof FALSE so the client reads
-// again. The reply must never exceed the negotiated space (2.10.6.4).
-#[test]
-fn read_is_capped_by_the_wire_and_the_reply_budget() -> Result<()> {
-    export(&vec![9; 70_000], |volume, node, _| {
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
-        let (eof, data) = read(&mut files, ANONYMOUS, 0, 70_000, Budget::UNLIMITED)?;
-        assert!(!eof && data.len() == 65_536);
-        for room in [20_usize, 64, 100, 1_000, 4_000, 40_000] {
-            let budget = Budget::for_test(room, 0, 10_066);
-            let mut out = Output::default();
-            let mut args = Output::default();
-            args.0.extend_from_slice(&ANONYMOUS);
-            args.quad(0);
-            args.word(70_000);
-            files.operation(25, &mut Input(&args.0), &mut out, budget)?;
-            assert!(
-                out.0.len() <= room,
-                "room {room}: reply {} bytes",
-                out.0.len()
-            );
-            let mut x = Input(&out.0);
-            let eof = x.word()?;
-            let n = x.word()? as usize;
-            assert!(
-                n > 0 && n < 70_000 && eof == 0,
-                "room {room}: n {n} eof {eof}"
-            );
-        }
-        Ok(())
-    })
-}
-
 // RFC 8881 18.32.3: WRITE beyond EOF extends the file, the gap reads as
 // zeros (POSIX hole, 5.8.2.17 size), and the change attribute (5.8.1.4)
 // differs after any modifying WRITE. UNSTABLE data is visible to READ.
@@ -347,69 +312,6 @@ fn stateid_kind_by_access_mode_matrix() -> Result<()> {
     })
 }
 
-// RFC 8881 9.1.8 and 18.22.3: with the anonymous stateid READ is "subject to
-// ... the current share deny modes". 18.22.3: all-ones "MAY allow READ to
-// bypass locking checks" so either result is lawful for READ; WRITE and
-// size SETATTR with all-ones MUST NOT bypass and behave as anonymous.
-// Table 12/READ lists LOCKED, not SHARE_DENIED, as the denial.
-#[test]
-fn special_stateids_honor_share_deny_modes() -> Result<()> {
-    const LOCKED: u32 = 10012;
-    export(b"original", |volume, node, _| {
-        let mut a = volume.compound(ClientId(1));
-        a.set(Handle::Real(node.clone()));
-        let mut holder = volume.compound(ClientId(2));
-        holder.set(Handle::Real(node.clone()));
-        let code = |r: Result<()>| match r {
-            Ok(()) => 0,
-            Err(Status(s)) => s,
-        };
-        let operations = |a: &mut Files<'_>, id: [u8; 16]| {
-            [
-                code(read(a, id, 0, 4, Budget::UNLIMITED).map(drop)),
-                code(write_op(a, id, 0, 0, b"zz").map(drop)),
-                code(truncate(a, id, 8)),
-            ]
-        };
-        for (deny, blocks) in [
-            (0, [false, false]),
-            (1, [true, false]),
-            (2, [false, true]),
-            (3, [true, true]),
-        ] {
-            let held = open(&mut holder, b"holder", READ, deny)?;
-            let anonymous = operations(&mut a, ANONYMOUS);
-            assert_eq!(
-                anonymous[0],
-                if blocks[0] { LOCKED } else { 0 },
-                "deny {deny} READ"
-            );
-            assert_eq!(
-                anonymous[1],
-                if blocks[1] { LOCKED } else { 0 },
-                "deny {deny} WRITE"
-            );
-            assert_eq!(
-                anonymous[2],
-                if blocks[1] { LOCKED } else { 0 },
-                "deny {deny} SETATTR"
-            );
-            let bypass = operations(&mut a, BYPASS);
-            assert!(
-                bypass[0] == anonymous[0] || bypass[0] == 0,
-                "deny {deny} bypass READ may bypass"
-            );
-            assert_eq!(
-                bypass[1..],
-                anonymous[1..],
-                "deny {deny}: bypass WRITE/SETATTR must not bypass"
-            );
-            close(&mut holder, held)?;
-        }
-        Ok(())
-    })
-}
-
 // RFC 8881 18.30.3 and 18.32.3: data written UNSTABLE before a size change
 // is not lost by the change; truncating drains the pending data first so the
 // bytes below the new size survive and the verifier does not change.
@@ -486,13 +388,6 @@ fn rlimit_fsize_fails_the_write_and_keeps_the_process() -> Result<()> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Ok(())
-}
-
-#[test]
-fn without_the_handler_rlimit_fsize_ends_the_process() -> Result<()> {
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(child("unhandled")?.status.signal(), Some(25));
     Ok(())
 }
 

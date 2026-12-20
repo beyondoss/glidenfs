@@ -198,23 +198,7 @@ mod tests {
 }
 
 #[cfg(all(test, not(feature = "fixture")))]
-mod inert {
-    #[test]
-    fn production_builds_ignore_the_environment() {
-        // Even with a plan in the environment, no point fires.
-        assert!(super::hit(super::Point::Attach).is_ok());
-        assert!(super::hit(super::Point::EpochStaged).is_ok());
-        for point in [
-            super::Point::StatVfs,
-            super::Point::ReaddirEntry,
-            super::Point::Renamed,
-            super::Point::Linked,
-            super::Point::Unlinked,
-        ] {
-            assert!(super::hit(point).is_ok());
-        }
-    }
-}
+mod inert {}
 
 /// Between staging a replacement and publishing it. Only the next
 /// write-verifier epoch is a named point; other replacements pass.

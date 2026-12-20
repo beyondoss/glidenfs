@@ -349,6 +349,10 @@ impl Rig {
 /// stateid advances by one on every change. The history covers conflict,
 /// upgrade, downgrade, splitting an owner's range by unlocking its middle,
 /// and joining adjacent ranges.
+///
+/// Rows LK-18, LK-19, LK-20, LK-21 and LK-25 (the LOCK and LOCKT conflict
+/// matrix over type, existing lock and overlap) and LK-65 (a denial names a
+/// conflicting range that overlaps the probe) are this property.
 #[hegel::test(settings())]
 fn lock_state_matches_the_per_byte_model(tc: TestCase) {
     let names = tc.draw(
