@@ -6,6 +6,45 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at b03e7bc
+
+**26 of 39 verified, 38 observed.** The two new verdicts cover a clean
+file and an empty flush after loss. All fourteen storage cuts passed.
+After the blocked sync resumed, GlideNFS validated the first poll in
+0.361 ms and Linux the third in 21.091 ms. In the separate
+[reclaim pair](linux/persistent.md#commit-after-reclaim), both peers
+lost all 4096 UNSTABLE bytes. Both returned success, a changed verifier
+and the original handle before resend. READ and the recovered image
+agreed before and after the FILE_SYNC4 resend. This establishes two
+observed changes. Verifier uniqueness across starts remains open.
+
+Use the [recording commands](duvet/README.md#recording-a-build) on
+`b03e7bc` with `GLIDENFS_RANGE_CUTS=1`. The recorder exited nonzero
+with a partial result. Of 19 error conditions, 11 reached COMMIT and
+two stopped earlier. There were 319 passes, 21 ignored, two blocked
+entries for one reference comparison and one failed Linux delayed
+writeback comparison. Both peers passed the selected 114 of 266
+upstream cases. Verus verified 39 functions with zero errors.
+
+Offline readback produced an identical worklist. Controls rejected a
+different server, stale source, skipped caller, missing report, short
+capture and individual proof omissions. Removing any of 33 caller
+results, six live results, 28 pairs, 14 trials or 34 shared captures
+prevented the affected verdicts. Twelve truncated reclaim artifacts
+were rejected. Marking either peer's write intact withheld the loss
+verdict.
+
+Run `evidence-ee_pfkez` used Linux `6.12.74+deb13+1-amd64` and storage
+trial `6606ebc79ada047c`.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `24730bd68f913d683e21d23a0147ad3eec16eda667e6f96cc627d4b02614581f` |
+| Server | `4d0a4295f97416afb6b7ea933b2023bce3ea78815602fa74823de1e5dbb3a419` |
+| Verifier | `deb4b76adb030a315f4618f84fb91fcbcee934234bac608376924bac182902ba` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `d68e0c7be07ebbb53ac44a085c192f90f0e3de79bb72043a28017d59c11d581e` |
+
 ## Empty COMMIT controls
 
 **Focused checks only.** The [independent sync and reattachment test](methodology.md#empty-commit-after-recovery)

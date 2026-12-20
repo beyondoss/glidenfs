@@ -9,15 +9,12 @@ The [COMMIT audit](results.md#single-observer-after-sixteen-writers) has 1,220 e
 rows, 1,188 without both links and 32 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [ff78125 recording](results.md#partial-commit-recording-at-ff78125)
-verified 24 of 39 behaviors before adding [paired reclaim](results.md#first-commit-after-persistent-reclaim).
-Repeat the [full storage profile](duvet/README.md#recording-a-build)
-and offline readback. Keep the evidence for actual loss separate from a
-trial where all uncommitted bytes survived. Recheck the [empty flush](methodology.md#empty-commit-after-recovery)
-against the production clean path and batch contracts, then check
-two dirty files and only one COMMIT target. Account for
-verifier reuse across starts separately. The current generator samples
-eight random bytes on each attachment and cannot rule out a repeat.
+**Resume here.** The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
+verified 26 of 39 behaviors, including clean COMMIT and an empty flush
+after observed loss. Next check two dirty files and only one COMMIT target
+on both servers. Keep verifier reuse across starts separate. The current
+generator samples eight random bytes on each attachment and cannot rule
+out a repeat.
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
