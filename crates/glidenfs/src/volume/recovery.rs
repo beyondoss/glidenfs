@@ -92,6 +92,96 @@ struct Directory {
     children: Vec<(Id, Vec<u8>)>,
 }
 
+/// The state of one export scan: the identities seen so far, and the link
+/// counts still owed by hard links not yet found.
+struct Scan<'a> {
+    key: &'a [u8; 32],
+    file: &'a File,
+    root: &'a [u8],
+    pseudo: &'a [u8],
+    catalog: cache::Catalog,
+    missing: HashMap<Id, u64>,
+}
+
+const SCAN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+impl Scan<'_> {
+    /// Record every entry of `here`, queueing its subdirectories on `current`.
+    fn read_entries(&mut self, here: &File, current: &mut Directory) -> io::Result<()> {
+        for next in fs::Dir::read_from(here)? {
+            let next = next?;
+            let name = next.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            let child = File::from(fs::openat2(
+                here,
+                name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                RESOLVE,
+            )?);
+            let m = child.metadata()?;
+            let id = object_id(self.key, &child, &m)?;
+            if id == self.root || id == self.pseudo {
+                return Err(io::Error::other("reserved file handle collision"));
+            }
+            if m.is_dir() {
+                current.children.push((id, name.to_vec()));
+            } else if m.nlink() > 1 {
+                let count = self.missing.entry(id).or_insert(m.nlink());
+                *count = count
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("inconsistent link count"))?;
+            }
+            self.catalog
+                .remember(&id, m.ino(), cache::Route::new(&current.id, name))
+                .map_err(|e| {
+                    io::Error::other(format!("duplicate identity or export name limit: {e:?}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Return only to previously verified ancestors. Reuse the pinned root
+    /// directly. Never enumerate an unverified ".." directory.
+    fn ascend(&self, here: &File, parent: &Directory, at_root: bool) -> io::Result<File> {
+        if at_root {
+            return self.file.try_clone();
+        }
+        let up = File::from(fs::openat2(
+            here,
+            c"..",
+            SCAN_FLAGS,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )?);
+        if object_id(self.key, &up, &up.metadata()?)? != parent.id.as_slice() {
+            return Err(io::Error::other("directory moved during export scan"));
+        }
+        Ok(up)
+    }
+
+    /// Open the subdirectory `name` of `here` and check it is still `id`.
+    fn descend(&self, here: &File, name: &[u8], id: &Id) -> io::Result<File> {
+        let down = File::from(fs::openat2(here, name, SCAN_FLAGS, Mode::empty(), RESOLVE)?);
+        if object_id(self.key, &down, &down.metadata()?)? != *id {
+            return Err(io::Error::other("directory changed during export scan"));
+        }
+        Ok(down)
+    }
+
+    fn finish(self) -> io::Result<cache::Catalog> {
+        if self.missing.values().any(|n| *n != 0) {
+            return Err(io::Error::other("hard link outside export"));
+        }
+        Ok(self.catalog)
+    }
+}
+
 fn scan(
     key: &[u8; 32],
     file: &File,
@@ -99,83 +189,31 @@ fn scan(
     pseudo: &[u8],
     exports: usize,
 ) -> io::Result<cache::Catalog> {
-    let mut catalog = cache::Catalog::new(exports);
-    let mut missing = HashMap::<Id, u64>::new();
+    let mut scan = Scan {
+        key,
+        file,
+        root,
+        pseudo,
+        catalog: cache::Catalog::new(exports),
+        missing: HashMap::new(),
+    };
     let mut parents = Vec::<Directory>::new();
     let mut current = Directory {
         id: root.to_vec(),
         children: Vec::new(),
     };
     let mut here = file.try_clone()?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     loop {
-        for next in fs::Dir::read_from(&here)? {
-            let next = next?;
-            let name = next.file_name().to_bytes();
-            if matches!(name, b"." | b"..") {
-                continue;
-            }
-            let child = File::from(fs::openat2(
-                &here,
-                name,
-                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-                RESOLVE,
-            )?);
-            let m = child.metadata()?;
-            let id = object_id(key, &child, &m)?;
-            if id == root || id == pseudo {
-                return Err(io::Error::other("reserved file handle collision"));
-            }
-            if m.is_dir() {
-                current.children.push((id, name.to_vec()));
-            } else if m.nlink() > 1 {
-                let count = missing.entry(id).or_insert(m.nlink());
-                *count = count
-                    .checked_sub(1)
-                    .ok_or_else(|| io::Error::other("inconsistent link count"))?;
-            }
-            catalog
-                .remember(&id, m.ino(), cache::Route::new(&current.id, name))
-                .map_err(|_| io::Error::other("duplicate identity or export name limit"))?;
-        }
+        scan.read_entries(&here, &mut current)?;
         while current.children.is_empty() {
             let Some(parent) = parents.pop() else {
-                if missing.values().any(|n| *n != 0) {
-                    return Err(io::Error::other("hard link outside export"));
-                }
-                return Ok(catalog);
+                return scan.finish();
             };
-            // Return only to previously verified ancestors. Reuse the pinned
-            // root directly. Never enumerate an unverified ".." directory.
-            here = if parents.is_empty() {
-                file.try_clone()?
-            } else {
-                let up = File::from(fs::openat2(
-                    &here,
-                    c"..",
-                    flags,
-                    Mode::empty(),
-                    ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
-                )?);
-                if object_id(key, &up, &up.metadata()?)? != parent.id.as_slice() {
-                    return Err(io::Error::other("directory moved during export scan"));
-                }
-                up
-            };
+            here = scan.ascend(&here, &parent, parents.is_empty())?;
             current = parent;
         }
         let (id, name) = current.children.pop().ok_or(io::ErrorKind::InvalidData)?;
-        here = File::from(fs::openat2(
-            &here,
-            name.as_slice(),
-            flags,
-            Mode::empty(),
-            RESOLVE,
-        )?);
-        if object_id(key, &here, &here.metadata()?)? != id {
-            return Err(io::Error::other("directory changed during export scan"));
-        }
+        here = scan.descend(&here, &name, &id)?;
         parents.push(current);
         current = Directory {
             id: id.to_vec(),
