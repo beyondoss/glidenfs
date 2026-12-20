@@ -188,7 +188,7 @@ class Evidence(unittest.TestCase):
 
     def test_commit_requires_both_profiles_and_builds(self):
         offsets = (135621, 135724, 148048, 148144, 148720, 148815, 149196, 149379, 149538,
-                   1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1123785, 1124770,
+                   1080503, 1080660, 1082079, 1086830, 1123092, 1123244, 1123314, 1123474, 1123785, 1124770,
                    1124853, 1125539, 1125762, 1126457,
                    1270984, 1332961, 1333403, 1334208, 1335400, 1335957)
         report = self.run / "report.json"
@@ -198,7 +198,7 @@ class Evidence(unittest.TestCase):
         budget = "glidenfs::properties commit::reply_budget"
         pending = "glidenfs volume::writeback::tests::short_commit_reply_keeps_the_pending_witness"
         space = "glidenfs nfs::tests::reply_space_includes_the_next_error_without_overflow"
-        required = [ev.BATCHES, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget, pending, space,
+        required = [ev.BATCHES, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.REVOKED, ev.SELECTION, *ev.WRITE_TESTS, budget, pending, space,
                     "glidenfs nfs::tests::tagged_sequence_error_preserves_reply_and_slot"]
         data["tests"].update(dict.fromkeys(required, "PASS"))
         files = {"server": "s", "verifier": "v"}
@@ -508,14 +508,35 @@ class Evidence(unittest.TestCase):
                     "offset": 0, "count": 0, "inode": "14", "writers": 16, "captures": captures,
                     "data_attributes": {"mode": "100644", "uid": 1000, "gid": 1000, "size": 1048576},
                     "time_modify": {"fileid": "14", "before": [10, 1], "after": [10, 2], "recovered": [10, 2]}}
+            with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                ev.range_summary(self.root, self.run, {"range_trial": name})
+            old["controls"].extend([
+                "selected roster", "selected writer", "selected OPEN", "selected target", "selected data WRITE",
+                "selected item WRITE", "selected UNSTABLE WRITE", "selected WRITE verifier", "selected COMMIT target",
+                "selected recovered data", "selected data guard", "selected corrupt item", "selected short item",
+                "selected item inode", "selected sync target", "selected extra sync"])
+            old["positive_controls"].extend(["old item", "mixed item", "new item"])
+            for peer, base in (("linux", 300), ("candidate", 400)):
+                with self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                    ev.range_summary(self.root, self.run, {"range_trial": name})
+                captures = {f"writer-{i}.wire": f"{base + i:064x}" for i in range(2)}
+                captures["rpc.wire"] = f"{base + 2:064x}"
+                trials[peer + "-SelectedCommit"] = dict(trials[peer + "-SharedCommit"],
+                    writers=2, item_inode="13", captures=captures)
             for peer in ("linux", "candidate"):
+                selected = trials[peer + "-SelectedCommit"]
+                for mutation in ({"item_inode": "14"}, {"item_inode": None}, {"item_inode": "013"},
+                                 {"item_inode": 13}, {"writers": 1}, {"writers": 2.0},
+                                 {"captures": trials[peer + "-SharedCommit"]["captures"]}):
+                    with patch.dict(selected, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):
+                        ev.range_summary(self.root, self.run, {"range_trial": name})
                 shared = trials[peer + "-SharedCommit"]
                 for mutation in ({"writers": 15}, {"captures": {}},
                                  {"data_attributes": dict(shared["data_attributes"], size=1052709)}):
                     with patch.dict(shared, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):
                         ev.range_summary(self.root, self.run, {"range_trial": name})
             for name_key, row in trials.items():
-                if not name_key.endswith(("PrefixCommit", "SuffixCommit", "SharedCommit")):
+                if not name_key.endswith(("PrefixCommit", "SuffixCommit", "SharedCommit", "SelectedCommit")):
                     continue
                 for mutation in ({"count": 8155}, {"offset": 1}, {"time_modify": {}}, {"inode": "15"}):
                     with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "incomplete range evidence"):

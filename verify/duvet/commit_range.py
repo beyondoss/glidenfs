@@ -20,8 +20,9 @@ TAIL = SIZE - 2 * BLOCK
 ITEM = b"x" * 31
 CUTS = {"RangeCommit": (OFFSET, BLOCK), "EofCommit": (OFFSET, 0), "BlockedCommit": (0, 0),
         "InteriorCommit": (START, BLOCK), "PrefixCommit": (0, BLOCK + 37),
-        "SuffixCommit": (TAIL + 37, 0), "SharedCommit": (0, 0)}
+        "SuffixCommit": (TAIL + 37, 0), "SharedCommit": (0, 0), "SelectedCommit": (0, 0)}
 WRITERS = tuple(f"writer-{i}.wire" for i in range(16))
+WRITER_ROSTER = {"SharedCommit": WRITERS, "SelectedCommit": WRITERS[:2]}
 OVERWRITES = {"InteriorCommit": MIDDLE, "PrefixCommit": 0, "SuffixCommit": TAIL}
 EDGES = ("PrefixCommit", "SuffixCommit")
 PEERS = ("linux", "candidate")
@@ -100,14 +101,23 @@ def finish(pair, sid, seq, candidate, handle, extent, payload, verifier, times):
     return payload, verifier.hex(), flags[0], times
 
 
-def shared_wire(observer, writers, candidate, nonce):
-    """Reconstruct every stripe independently of the Rust image and manifest."""
-    require(len(observer) == 9 and len(writers) == 16 and all(len(w) == 7 for w in writers),
+def writer_payload(cut, nonce, index):
+    owner = (nonce + index + 1) % 2**64
+    if cut == "SelectedCommit" and index == 1:
+        return owner, b"item", 0, b"Y" * 31
+    require(owner != 0, "shared stripe")
+    return owner, b"data", index * 65536, owner.to_bytes(8, "big") * 512
+
+
+def shared_wire(observer, writers, candidate, nonce, cut="SharedCommit"):
+    """Reconstruct data from its writers only, independent of the Rust image and manifest."""
+    require(len(observer) == 9 and len(writers) == len(WRITER_ROSTER[cut])
+            and all(len(w) == 7 for w in writers),
             "shared roster")
     sessions, clients, servers = set(), set(), set()
 
-    def opened(stream, owner):
-        sid, handle, state = open_file(stream, candidate, owner)
+    def opened(stream, owner, name=b"data"):
+        sid, handle, state = open_file(stream, candidate, owner, name=name)
         exchange = decode(stream[0])[1].resarray[0].opexchange_id.eir_resok4
         servers.add(server_id(exchange))
         require(len(servers) == 1, "shared server")
@@ -120,19 +130,20 @@ def shared_wire(observer, writers, candidate, nonce):
     before = write_attrs(observer[6], sid, 5, candidate, handle, single_slot=True)
     image, verifier = bytearray(SIZE), None
     for i, stream in enumerate(writers):
-        owner = (nonce + i + 1) % 2**64
-        writer, target, state = opened(stream, owner)
+        owner, name, base, payload = writer_payload(cut, nonce, i)
+        writer, target, state = opened(stream, owner, name)
         args, res = sequenced(stream[6], [22, 38], writer, 5, candidate, [])
         write, done = args[2].opwrite, res[2].opwrite.resok4
-        require(args[1].opputfh.object == target == handle and stateid(write.stateid) == state,
-                "shared target")
-        base = i * 65536
-        require(owner and write.offset == base and write.data == owner.to_bytes(8, "big") * 512,
-                "shared stripe")
-        require(write.stable == done.committed == 0 and done.count == BLOCK, "shared UNSTABLE WRITE")
+        require((target == handle) == (name == b"data") and args[1].opputfh.object == target
+                and stateid(write.stateid) == state, "shared target")
+        require(write.offset == base and write.data == payload,
+                "selected item WRITE" if name == b"item" else "shared stripe")
+        require(write.stable == done.committed == 0 and done.count == len(payload),
+                "shared UNSTABLE WRITE")
         require(verifier is None or done.writeverf == verifier, "shared WRITE verifier")
         verifier = done.writeverf
-        image[base:base + BLOCK] = write.data
+        if name == b"data":
+            image[base:base + BLOCK] = write.data
     after = write_attrs(observer[7], sid, 6, candidate, handle, single_slot=True)
     return finish(observer[8], sid, 7, candidate, handle, (0, 0), bytes(image), verifier,
                   modifications(before, after))
@@ -150,7 +161,7 @@ def committed(cut, payload):
 def recovered(entries, data, item, payload, cut="RangeCommit"):
     base = OVERWRITES.get(cut)
     length = SIZE
-    if cut == "SharedCommit":
+    if cut in WRITER_ROSTER:
         require(len(data) == SIZE and data == payload, "shared recovered data")
     elif base is not None:
         start, _ = CUTS[cut]
@@ -165,10 +176,14 @@ def recovered(entries, data, item, payload, cut="RangeCommit"):
     else:
         length = OFFSET + BLOCK
         require(data == bytes(OFFSET) + payload, "recovered data")
-    require(item == ITEM, "recovered item")
+    if cut == "SelectedCommit":
+        # Each byte of the other file may independently have reached stable storage.
+        require(len(item) == 31 and all(byte in b"xY" for byte in item), "recovered item")
+    else:
+        require(item == ITEM, "recovered item")
     rows = re.fullmatch(
         rf"/(\d+)/040700/1000/1000/\.//\n/(\d+)/040700/1000/1000/\.\.//\n"
-        rf"/(\d+)/100644/1000/1000/item/31/\n/(\d+)/100644/1000/1000/data/{length}/\n+",
+        rf"/([1-9]\d*)/100644/1000/1000/item/31/\n/([1-9]\d*)/100644/1000/1000/data/{length}/\n+",
         entries)
     require(rows and len(set(rows.groups())) == 4, "recovered metadata")
     _, _, mode, uid, gid, _, size, _ = entries.splitlines()[3].split("/")
@@ -190,10 +205,11 @@ def disk(store, payload, cut):
         require(sha256(raw).hexdigest() == hashes[name], f"image differs from {name}")
         return raw
 
-    inode, attributes = recovered(extract("entries", "ls -p /d000").decode(),
-                                  extract("data", "cat /d000/data"),
+    entries = extract("entries", "ls -p /d000").decode()
+    inode, attributes = recovered(entries, extract("data", "cat /d000/data"),
                                   extract("item", "cat /d000/item"), payload, cut)
-    return inode, attributes, hashes
+    item_inode = entries.splitlines()[2].split("/")[1]
+    return inode, item_inode, attributes, hashes
 
 
 def reconnect(ports):
@@ -202,11 +218,20 @@ def reconnect(ports):
     return list(map(int, match.groups()))
 
 
-def sync_trace(trace, candidate, inode, held):
+def sync_trace(trace, candidate, inode, held, item_inode=None):
     actor = "glidenfs" if candidate else "nfsd"
     sync = re.findall(r"^EXT4_SYNC (dev \d+,\d+) ino (\d+) +enter 1 exit 1 failed 0 intact 1$",
                       trace, re.M)
     require(len(sync) == 1 and sync[0][1] == inode, "ext4 sync")
+    if item_inode is not None:
+        selection = [line for line in trace.splitlines() if line.startswith("EXT4_SELECTED")]
+        require(item_inode != inode and selection == [
+            f"EXT4_SELECTED {sync[0][0]} data {inode} item {item_inode}"], "selected inode pair")
+        # sync.awk prints the first entry and exit for data. The kernel's total
+        # also covers item, even if no events for that inode were printed.
+        counts = re.findall(r"^# entries-in-buffer/entries-written: (\d+/\d+) ", trace, re.M)
+        require(counts == ["2/2"] and trace.count("ext4_sync_file_") == 2
+                and trace.count("EXT4_SYNC ") == 1, "selected sync count")
     key = f"{sync[0][0]} ino {inode}"
     events = re.findall(rf"^ *({actor}-\d+) .*? (\d+\.\d{{6}}:) ext4_sync_file_(enter|exit): "
                         rf"{key} (.+)$", trace, re.M)
@@ -291,15 +316,17 @@ def trial(directory, candidate, nonce, cut, server, glide):
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     details = blocked_timing(log[3], len(stream)) if held else {}
-    writers = WRITERS if cut == "SharedCommit" else ()
+    writers = WRITER_ROSTER.get(cut, ())
     require({path.name for path in directory.glob("*.wire")} == {"rpc.wire", *writers}, "capture roster")
     if writers:
         captures = [list(pairs((directory / name).read_bytes())) for name in writers]
-        payload, verifier, flags, times = shared_wire(stream, captures, candidate, nonce)
+        payload, verifier, flags, times = shared_wire(stream, captures, candidate, nonce, cut)
         details["writers"] = len(captures)
     else:
         payload, verifier, flags, times = wire(stream, candidate, nonce, cut, original)
-    inode, attributes, hashes = disk(store, payload, cut)
+    inode, item_inode, attributes, hashes = disk(store, payload, cut)
+    if cut == "SelectedCommit":
+        details["item_inode"] = item_inode
     if times:
         stamp = recovered_mtime(store / "replay.img", inode)
         verify_mtime(times, inode, stamp)
@@ -308,11 +335,13 @@ def trial(directory, candidate, nonce, cut, server, glide):
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
     expected = (f"committed={sha256(committed(cut, payload)).hexdigest()}" if cut in OVERWRITES
                 else f"expected={hashes['data']}")
+    item = (f"seed={sha256(ITEM).hexdigest()}" if cut == "SelectedCommit"
+            else f"expected={hashes['item']}")
     recovery = log[4:] if held else log[3:]
     require(log[1] == seed and delay and recovery == [
         'expected=["data", "item"] actual=["data", "item"]',
         f"data {expected} actual={hashes['data']}",
-        f"item expected={hashes['item']} actual={hashes['item']}"],
+        f"item {item} actual={hashes['item']}"],
         "trial manifest")
     storage = (directory / "stdout").read_text().splitlines()
     storage_phases(storage, cut)
@@ -326,7 +355,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     trace = (directory / "vm/stderr").read_text()
     require(re.findall(r"^([a-f0-9]{64})  .*/root/bin/glidenfs$", trace, re.M)
             == ([server] if candidate else []), "guest server")
-    sync_trace(trace, candidate, inode, held)
+    sync_trace(trace, candidate, inode, held, details.get("item_inode"))
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + writers + (extra if held else ())
     return {"owner": nonce, "offset": start, "count": count, "writeverf": verifier, "flags": flags,
             "validated_to_cut_request_ns": int(delay[1]), **details, "store": store.name, "disk": hashes,
@@ -484,19 +513,20 @@ def edge_controls(directory, nonce, store, rejected, cut):
     return accepted
 
 
+def changed(stream, side, index):
+    record = list(stream[-1])
+    raw = bytearray(record[side])
+    raw[index] ^= 1
+    record[side] = bytes(raw)
+    return stream[:-1] + [tuple(record)]
+
+
 def shared_controls(directory, nonce, store):
     observer = list(pairs((directory / "rpc.wire").read_bytes()))
     writers = [list(pairs((directory / name).read_bytes())) for name in WRITERS]
     image, _, _, times = shared_wire(observer, writers, True, nonce)
     yield reject("shared roster", shared_wire, observer, writers[:-1], True, nonce)
     yield reject("EXCHANGE_ID", shared_wire, observer, writers[:1] * 2 + writers[2:], True, nonce)
-
-    def changed(stream, side, index):
-        record = list(stream[-1])
-        raw = bytearray(record[side])
-        raw[index] ^= 1
-        record[side] = bytes(raw)
-        return stream[:-1] + [tuple(record)]
 
     # WRITE ends in offset, stable, count, payload. The reply ends in
     # count, committed, writeverf. Alter only one field per replay.
@@ -514,6 +544,66 @@ def shared_controls(directory, nonce, store):
         bad[offset] ^= 1
         yield reject("shared recovered data", recovered, entries, bad, ITEM, image, "SharedCommit")
     yield reject("recovered time_modify", verify_mtime, times, times["fileid"], times["before"])
+
+
+def selected_controls(directory, trial, store, rejected):
+    cut = "SelectedCommit"
+    nonce = trial["owner"]
+    observer = list(pairs((directory / "rpc.wire").read_bytes()))
+    writers = [list(pairs((directory / name).read_bytes())) for name in WRITER_ROSTER[cut]]
+    data, item = writers
+    image = shared_wire(observer, writers, True, nonce, cut)[0]
+
+    def wrong(label, reason, streams, reader=observer):
+        reject(reason, shared_wire, reader, streams, True, nonce, cut)
+        rejected.append("selected " + label)
+
+    def retarget(stream, other):
+        # Substitute the other file's PUTFH, including the XDR length and padding.
+        def putfh(last):
+            handle = decode(last)[0][1].opputfh.object
+            return words(22, len(handle)) + handle + bytes(-len(handle) % 4)
+        request, reply = stream[-1]
+        old = putfh(stream[-1])
+        require(request[116:].startswith(old), "PUTFH mutation offset")
+        request = request[:116] + putfh(other[-1]) + request[116 + len(old):]
+        return stream[:-1] + [(request, reply)]
+
+    wrong("roster", "shared roster", [data])
+    wrong("writer", "EXCHANGE_ID", [data, data])
+    request, reply = item[5]
+    require(request.endswith(b"item" + words(10)), "OPEN mutation offset")
+    wrong("OPEN", "OPEN", [data, item[:5] + [(request[:-8] + b"data" + words(10), reply), item[6]]])
+    wrong("target", "shared target", [data, retarget(item, data)])
+    wrong("data WRITE", "shared stripe", [changed(data, 0, -1), item])
+    # The 31-byte opaque payload has one trailing byte of XDR padding.
+    wrong("item WRITE", "selected item WRITE", [data, changed(item, 0, -2)])
+    wrong("UNSTABLE WRITE", "shared UNSTABLE WRITE", [data, changed(item, 1, -9)])
+    wrong("WRITE verifier", "shared WRITE verifier", [data, changed(item, 1, -1)])
+    wrong("COMMIT target", "COMMIT range", writers, retarget(observer, item))
+
+    entries = (store / "entries").read_text()
+    accepted = []
+    for label, side in (("old", ITEM), ("mixed", b"xY" * 15 + b"x"), ("new", b"Y" * 31)):
+        recovered(entries, image, side, image, cut)
+        accepted.append(label + " item")
+    for label, offset in (("recovered data", 0), ("data guard", SIZE - 1)):
+        bad = bytearray(image)
+        bad[offset] ^= 1
+        reject("shared recovered data", recovered, entries, bad, ITEM, image, cut)
+        rejected.append("selected " + label)
+    for label, side in (("corrupt", b"?" + ITEM[1:]), ("short", ITEM[:-1])):
+        reject("recovered item", recovered, entries, image, side, image, cut)
+        rejected.append(f"selected {label} item")
+    trace = (directory / "vm/stderr").read_text()
+    inode, other = trial["inode"], trial["item_inode"]
+    for label, reason, old, new in (
+            ("item inode", "selected inode pair", f"item {other}", f"item {inode}"),
+            ("sync target", "ext4 sync", f"ino {inode}", f"ino {other}"),
+            ("extra sync", "selected sync count", "entries-written: 2/2", "entries-written: 4/4")):
+        reject(reason, sync_trace, trace.replace(old, new), True, inode, False, other)
+        rejected.append("selected " + label)
+    return accepted
 
 
 def check(build, root):
@@ -554,6 +644,9 @@ def check(build, root):
     shared = results["candidate-SharedCommit"]
     rejected.extend(shared_controls(root / "candidate-SharedCommit", shared["owner"],
                                     root.parents[1] / shared["store"]))
+    selected = results["candidate-SelectedCommit"]
+    accepted.extend(selected_controls(root / "candidate-SelectedCommit", selected,
+                                      root.parents[1] / selected["store"], rejected))
     return {"controls": rejected, "positive_controls": accepted, "build": files,
             "glidefs": identity[2], "verdict": digest(root / "verdict"), "trials": results}
 

@@ -13,6 +13,7 @@ pub(crate) enum Cut {
     PrefixCommit,
     SuffixCommit,
     SharedCommit,
+    SelectedCommit,
     Create,
     Fifo,
     Socket,
@@ -25,6 +26,14 @@ pub(crate) enum Cut {
 }
 
 impl Cut {
+    pub(crate) fn observer_writers(self) -> Option<usize> {
+        match self {
+            Self::SharedCommit => Some(16),
+            Self::SelectedCommit => Some(2),
+            _ => None,
+        }
+    }
+
     pub(crate) fn extension(self) -> bool {
         matches!(
             self,
@@ -160,12 +169,8 @@ pub(crate) fn acknowledge(
     ensure(
         !matches!(
             cut,
-            Cut::AfterLoad
-                | Cut::AfterMount
-                | Cut::GroupCommit
-                | Cut::FirstCommit
-                | Cut::SharedCommit
-        ),
+            Cut::AfterLoad | Cut::AfterMount | Cut::GroupCommit | Cut::FirstCommit
+        ) && cut.observer_writers().is_none(),
         "expected a single-session cut",
     )?;
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "case".into());
@@ -331,17 +336,18 @@ pub(crate) fn acknowledge(
 
 // Only the observer issues COMMIT. The caller owns all TCP connections
 // through the cut, so no writer needs a CLOSE or an implicit disconnect.
-pub(crate) fn shared_commit(
+pub(crate) fn observer_commit(
     streams: &mut [TcpStream],
     capture: &mut Vec<u8>,
     writers: &mut [Vec<u8>],
     nonce: u64,
+    cut: Cut,
 ) -> Result<Report> {
-    const WRITERS: usize = 16;
+    let count = cut.observer_writers().ok_or("expected observer cut")?;
     let (stream, streams) = streams.split_first_mut().ok_or("missing observer")?;
     ensure(
-        streams.len() == WRITERS && writers.len() == WRITERS,
-        "expected sixteen writers",
+        streams.len() == count && writers.len() == count,
+        "wrong number of writers for observer COMMIT",
     )?;
     let mut observer = Trace::new(Channel::Live { stream, capture }, nonce, "case".into());
     observer.check_replays = false;
@@ -353,38 +359,53 @@ pub(crate) fn shared_commit(
     let mut common = None;
     for (i, (stream, capture)) in streams.iter_mut().zip(writers).enumerate() {
         let id = nonce.wrapping_add(i as u64 + 1);
-        ensure(id != 0, "writer payload would match the zero seed")?;
+        let item = cut == Cut::SelectedCommit && i == 1;
+        ensure(item || id != 0, "writer payload would match the zero seed")?;
         let mut writer = Trace::new(Channel::Live { stream, capture }, id, "case".into());
         writer.check_replays = false;
         let (client, owner, dir) = writer.setup()?;
         ensure(
             clients.insert(client) && sessions.insert(writer.session),
-            "shared COMMIT reused a client or session",
+            "observer COMMIT reused a client or session",
         )?;
-        let file = writer.open(&dir, client, &owner, "data", false, Some(&target.handle))?;
-        let offset = i * (FILE / WRITERS);
-        let payload = id.to_be_bytes().repeat(BLOCK / 8);
+        //= rfc8881.txt#section-18.3.3
+        //= type=test
+        //# The COMMIT operation forces or flushes uncommitted, modified data to
+        //# stable storage for the file specified by the current filehandle.  The
+        //# flushed data is that which was previously written with one or more
+        //# WRITE operations that had the "committed" field of their results
+        //# field set to UNSTABLE4.
+        let (file, offset, payload) = if item {
+            let file = writer.open(&dir, client, &owner, "item", false, None)?;
+            ensure(file.handle != target.handle, "item aliases data")?;
+            (file, 0, vec![b'Y'; 31])
+        } else {
+            let file = writer.open(&dir, client, &owner, "data", false, Some(&target.handle))?;
+            (file, i * (FILE / count), id.to_be_bytes().repeat(BLOCK / 8))
+        };
         ensure(
             writer.write_payload(&file, offset, 1, &payload)? == 0,
-            "shared COMMIT requires UNSTABLE4",
+            "observer COMMIT requires UNSTABLE4",
         )?;
         let verifier = writer.verifier.ok_or("missing WRITE verifier")?;
         ensure(
             *common.get_or_insert(verifier) == verifier,
             "writers disagree on WRITE verifier",
         )?;
-        observer.update(offset, &payload)?;
+        if !item {
+            observer.update(offset, &payload)?;
+        }
     }
     let after = observer.size_attrs(&target.handle)?;
     ensure(
         before.ino == after.ino && before.len == after.len && after.len == u64::from(size(FILE)?),
-        "shared writes changed fileid or size",
+        "writes changed fileid or size",
     )?;
     ensure(
         before.mtime != after.mtime,
-        "shared writes did not change time_modify",
+        "writes did not change time_modify",
     )?;
-    // Only this observer requests a flush covering all sixteen writers.
+    // Only the observer requests a flush, always on data.
     //= rfc8881.txt#section-18.3.4
     //= type=test
     //# The server implementation of COMMIT is reasonably simple.  If the

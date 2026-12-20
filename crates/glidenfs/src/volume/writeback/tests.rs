@@ -110,6 +110,70 @@ fn one_write_verifier_across_clients_files_and_stability_levels() -> Result<()> 
 }
 
 #[test]
+fn commit_syncs_only_the_selected_witness() -> Result<()> {
+    fn witness_fd(node: &Node) -> Result<i32> {
+        let pending = lock(&node.pending)?;
+        let file = &pending.witness.as_ref().ok_or(IO)?.file;
+        assert!(Key::from(&file.metadata()?) == node.key);
+        Ok(file.as_raw_fd())
+    }
+
+    let (a, b) = (ClientId(1), ClientId(2));
+    for (writer, caller) in [(a, b), (b, a)] {
+        for fault in [None, Some(a), Some(b)] {
+            fixture(|volume, first, path| {
+                std::fs::write(path.with_file_name("other"), b"original")?;
+                let second = volume.open_child(&volume.root, b"other")?;
+                assert!(first.key != second.key);
+                assert_ne!(first.id, second.id);
+                for (client, node, bytes) in [(a, first, b"left"), (b, &second, b"next")] {
+                    let reply = write_reply(volume, client, node, 0, 0, bytes)?;
+                    assert_eq!(reply, (0, volume.verifier));
+                    assert_eq!(node.commit_target()?, Target::Waiting(0));
+                    // A retained O_PATH descriptor fails only if actually synced.
+                    if fault == Some(client) {
+                        lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file =
+                            node.file.try_clone()?;
+                    }
+                }
+
+                // The caller selects the other writer's file, leaving its own dirty.
+                let (selected, other) = if writer == a {
+                    (first, &second)
+                } else {
+                    (&second, first)
+                };
+                let retained = witness_fd(other)?;
+                assert_ne!(witness_fd(selected)?, retained);
+                let mut files = volume.compound(caller);
+                let mut put = Output::default();
+                put.opaque(&selected.id)?;
+                let mut out = Output::default();
+                files.operation(22, &mut Input(&put.0), &mut out, Budget::UNLIMITED)?;
+                assert!(out.0.is_empty());
+                let result = files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED);
+                if fault == Some(writer) {
+                    assert_eq!(result, Err(IO));
+                    assert!(out.0.is_empty());
+                    assert_eq!(volume.writeback.ready(), Err(IO));
+                } else {
+                    result?;
+                    volume.writeback.ready()?;
+                    assert_eq!(out.0, volume.verifier);
+                    assert_eq!(selected.commit_target()?, Target::Empty);
+                }
+                assert_eq!(lock(&selected.pending)?.taken, 1);
+                assert!(lock(&selected.pending)?.is_empty());
+                assert_eq!(other.commit_target()?, Target::Waiting(0));
+                assert_eq!(witness_fd(other)?, retained);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_volume_draws_a_new_write_verifier_without_data_loss() -> Result<()> {
     fixture(|initial, first, path| {
         let root = path.parent().ok_or(BAD_XDR)?;

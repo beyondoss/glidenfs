@@ -207,6 +207,13 @@ impl Node {
     //# of data to flush.  If the count is zero, a flush from the offset to
     //# the end of the file is done.
     fn flush_commit(&self, export: &Writeback, target: Target) -> Result<()> {
+        // Pending writes belong to the selected inode across all clients.
+        //= rfc8881.txt#section-18.3.3
+        //# The COMMIT operation forces or flushes uncommitted, modified data to
+        //# stable storage for the file specified by the current filehandle.  The
+        //# flushed data is that which was previously written with one or more
+        //# WRITE operations that had the "committed" field of their results
+        //# field set to UNSTABLE4.
         self.finish_commit(export, self.begin_commit(export, target)?)
     }
 

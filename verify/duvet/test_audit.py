@@ -24,17 +24,17 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1188)
+        self.assertEqual(audit.report(self.run_dir), 1187)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Check applicability"), 1188)
-        self.assertEqual(report.count("Check behavioral evidence"), 32)
+        self.assertEqual(report.count("Check applicability"), 1187)
+        self.assertEqual(report.count("Check behavioral evidence"), 33)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
         for start in (1080503, 1080660, 1082079):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
             self.assertIn("CITATION crates/glidenfs/src/nfs.rs:", row)
             self.assertIn("TEST crates/verify/src/wire/conformance/commit.rs:", row)
-        for start in (1123785, 1125539, 1125762, 1126457):
+        for start in (1123474, 1123785, 1125539, 1125762, 1126457):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
             self.assertIn("CITATION crates/glidenfs/src/volume/writeback.rs:", row)
             self.assertIn("TEST crates/verify/src/wire/recovery.rs:", row)

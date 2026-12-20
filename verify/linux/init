@@ -173,10 +173,16 @@ if [ -f /trace-commit ] || [ -f /trace-budget ]; then
     fi
     inode=$(stat -c %i data)
     sync_key="dev ${device%:*},${device#*:} ino $inode "
-    # Restrict both the held-entry wait and budget counts to this file.
+    # Budget counts cover data alone. COMMIT cuts also observe syncs on item.
     devno=$(( (${device%:*} << 20) | ${device#*:} ))
+    filter="dev == $devno && ino == $inode"
+    if [ -f /trace-commit ]; then
+        item_inode=$(stat -c %i item)
+        test "$inode" != "$item_inode"
+        filter="dev == $devno && (ino == $inode || ino == $item_inode)"
+    fi
     for event in /tracing/events/ext4/ext4_sync_file_enter /tracing/events/ext4/ext4_sync_file_exit; do
-        echo "dev == $devno && ino == $inode" >"$event/filter"
+        echo "$filter" >"$event/filter"
         echo 1 >"$event/enable"
     done
     if [ -f /trace-budget ]; then
@@ -331,6 +337,7 @@ commit_step=0
 while read -r command; do
     if [ "$command" = trace-commit ] && [ -f /trace-commit ]; then
         echo 0 >/tracing/tracing_on
+        echo "EXT4_SELECTED dev ${device%:*},${device#*:} data $inode item $item_inode" >&2
         commit_progress sync
         awk -v key="$sync_key" -f /trace-commit /tracing/per_cpu/cpu*/stats /tracing/trace ||
             { echo "OBSERVED INVALID"; continue; }

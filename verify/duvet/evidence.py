@@ -45,6 +45,7 @@ ADMITTED = "glidenfs volume::writeback::tests::admitted_commit_observes_a_later_
 SELECTION = "glidenfs-kernels::commit only_an_observed_flush_may_cover_an_outstanding_commit"
 BATCHES = "glidenfs volume::writeback::tests::stateright::commit_coverage_under_reordering"
 CLEAN_REOPEN = "glidenfs volume::writeback::tests::commit_after_independent_sync_and_reattach"
+SELECTED_SYNC = "glidenfs volume::writeback::tests::commit_syncs_only_the_selected_witness"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
 REVOKED = "glidenfs volume::writeback::tests::revoked_commit_keeps_the_writeback_error_for_an_authorized_flush"
 RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
@@ -152,7 +153,7 @@ COMPOUND_TESTS = (
     REOPEN,
     TAGGED_SEQUENCE,
 )
-REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
+REQUIRED_TESTS = {SHARE, ERROR_SET, BARRIER, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, CLEAN_REOPEN, REVOKED,
                   SNAPSHOT, WRAP, DRAIN, DISJOINT, ADMITTED, ISOLATION, *REPLAY_CASES, *BUDGET_TESTS, *WRITE_TESTS,
                   *STORAGE_TESTS, *INPUT_TESTS, *SUCCESS_TESTS, *INSTANCE_TESTS, HANDLE_TEST, *COMPOUND_TESTS, *FRAGMENT_TESTS}
 BINDINGS = ("__init__", "nfs4_const", "nfs4_type", "nfs4_pack")
@@ -720,7 +721,7 @@ def handle_witnesses(roster):
                for key in ("writer", "observer", "current", "restored"))
 
 
-RANGE_SOURCES = (1123785, 1125539, 1125762, 1126457)
+RANGE_SOURCES = (1123474, 1123785, 1125539, 1125762, 1126457)
 
 
 def commit_links(report, data, files):
@@ -729,7 +730,7 @@ def commit_links(report, data, files):
                       *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES,
                       1123092, 1123244, 1123314, 1124770, 1124853, 1270984])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
-    require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, CLEAN_SYNC, REVOKED)),
+    require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
     require(all(data["tests"].get(case) == "PASS" for case in WRITE_TESTS), "missing COMMIT WRITE tests")
     require(all(data["tests"].get(case) == "PASS" for case in BUDGET_TESTS),
@@ -1147,6 +1148,10 @@ RANGE_CONTROLS = [
     "COMMIT range", "COMMIT range", "COMMIT verifier", "COMMIT GETFH",
     "shared recovered data", "shared recovered data", "shared recovered data",
     "shared recovered data", "recovered time_modify",
+    "selected roster", "selected writer", "selected OPEN", "selected target", "selected data WRITE",
+    "selected item WRITE", "selected UNSTABLE WRITE", "selected WRITE verifier", "selected COMMIT target",
+    "selected recovered data", "selected data guard", "selected corrupt item", "selected short item",
+    "selected item inode", "selected sync target", "selected extra sync",
 ]
 
 
@@ -1168,17 +1173,18 @@ def range_summary(root, run, data):
     trials = value["trials"]
     peers = ("linux", "candidate")
     cuts = ("RangeCommit", "EofCommit", "BlockedCommit", "InteriorCommit", "PrefixCommit", "SuffixCommit",
-            "SharedCommit")
-    shared = (trials[f"{peer}-SharedCommit"] for peer in peers)
+            *commit_pilot.WRITER_COUNTS)
+    writers = ((trials[f"{peer}-{cut}"], cut) for cut in commit_pilot.WRITER_COUNTS for peer in peers)
     require(set(trials) == {f"{peer}-{cut}" for peer in peers for cut in cuts}
             and value["controls"] == RANGE_CONTROLS
             and value.get("positive_controls") == ["old sides", "new sides", "mixed sides",
                                                    "old suffix", "mixed suffix", "new suffix",
-                                                   "old prefix", "mixed prefix", "new prefix"]
+                                                   "old prefix", "mixed prefix", "new prefix",
+                                                   "old item", "mixed item", "new item"]
             and all(timestamped_range(trials[f"{peer}-PrefixCommit"], 0, 4133) and
                     timestamped_range(trials[f"{peer}-SuffixCommit"], 1040421, 0) for peer in peers)
             and all(commit_pilot.recovered_range(row, (0, 0), 1048576) and commit_pilot.overwrite_timestamp(row)
-                    and commit_pilot.shared_writers(row) for row in shared)
+                    and commit_pilot.writer_captures(row, cut) for row, cut in writers)
             and all(trials[f"{peer}-InteriorCommit"]["offset"] == 524325 and
                     trials[f"{peer}-InteriorCommit"]["count"] == 4096 for peer in peers)
             and all(timely_retry(trials[f"{peer}-BlockedCommit"]) for peer in peers),
@@ -1193,6 +1199,7 @@ def range_summary(root, run, data):
             "Both recovered the 4133-byte prefix and 8155-byte suffix in separate trials, "
             "including each changed modification time. Both peers also recovered 16 writers' "
             "blocks, the zero-filled gaps and the changed modification time after an observer's COMMIT. "
+            "With two files dirty, both peers synced only the selected file and recovered its changed bytes and time. "
             "Both prefix trials lost the cache VM again between journal recovery and GlideFS "
             "startup. The cache disks survived."), trials
 
@@ -1274,13 +1281,16 @@ def range_decisions(report, run, data, passed, trials):
             and all(commit_pair(report, data, n) for n in RANGE_SOURCES)
             and {ARGUMENT_PROOF, "commit::observe", "commit::select"} <= set(data["verus"]["functions"])
             and all(passed.get(case) == "PASS" for case in
-                    (ARGUMENT_TEST, SNAPSHOT, SELECTION, BATCHES, WRAP, DRAIN, DISJOINT)),
+                    (ARGUMENT_TEST, SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, WRAP, DRAIN, DISJOINT)),
             "incomplete COMMIT range evidence")
     recovered = commit_pilot.recovery_observations(trials)
     refs = (f" [Verus]({run}/proof.json) covers parsing and selection for supplied snapshots. "
             f"[Caller and Stateright tests]({run}/tests.xml) exercise overlapping generations. "
             f"[Recovered extents]({run}/ranges.json) cover writes acknowledged before COMMIT.")
-    return {key: recovered[key] + refs for key in ("start", "range", "eof", "whole")}
+    decisions = {key: recovered[key] + refs for key in ("start", "range", "eof", "whole")}
+    decisions["unstable"] = (recovered["unstable"] + refs +
+                             " The caller test exercises both file choices. The proof assumes the selected inode.")
+    return decisions
 
 
 def admission_decisions(report, run, data, passed):
@@ -1526,10 +1536,11 @@ def commit_decisions(run, functions, passed):
 
     decision("Outstanding writes and clean sync · §§18.3.3–4 · 1123474, 1124853",
              "commit", "volume/writeback", ("commit::observe", "commit::select"),
-             (SNAPSHOT, SELECTION, BATCHES, CLEAN_SYNC, WRAP, DRAIN, DISJOINT),
+             (SNAPSHOT, SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, WRAP, DRAIN, DISJOINT),
              "Target classification, selection and detach counter wrap are proved for supplied inputs. "
              "Stateright checks "
-             "174 histories on one inode. Separate tests cover a stable drain, counter wrap and "
+             "174 histories on one inode. Caller tests cover two dirty files with either witness faulted, "
+             "a stable drain, counter wrap and "
              "disjoint extensions while an older flush is outstanding. "
              "Sampling, generation reuse, scheduling and durability remain open.")
     decision("Delayed errors · §18.3.4 · 1124853", "commit", "volume/writeback",

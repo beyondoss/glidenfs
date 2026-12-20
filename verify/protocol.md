@@ -5,16 +5,24 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 ## Current milestone — account for every RFC rule
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
-The [COMMIT audit](results.md#single-observer-after-sixteen-writers) has 1,220 extracted
-rows, 1,188 without both links and 32 with both links. These
+The [COMMIT audit](results.md#two-dirty-files-and-one-commit) has 1,220 extracted
+rows, 1,187 without both links and 33 with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [b03e7bc recording](results.md#partial-commit-recording-at-b03e7bc)
 verified 26 of 39 behaviors, including clean COMMIT and an empty flush
-after observed loss. Next check two dirty files and only one COMMIT target
-on both servers. Keep verifier reuse across starts separate. The current
-generator samples eight random bytes on each attachment and cannot rule
-out a repeat.
+after observed loss. Repeat the [combined profile](duvet/README.md#recording-a-build)
+for the [two-file check](results.md#two-dirty-files-and-one-commit).
+Require both new trials and unchanged offline readback before counting
+the selected-file rule.
+
+Next address verifier reuse across starts. The [volume constructor](../crates/glidenfs/src/volume.rs)
+draws eight random bytes on each attachment. This permits repeats. Test
+repeated startup with no client records and unchanged records. Evaluate
+reserving a persistent per-export counter under the export lock before
+serving the first request. Require a new value after interruption at each
+publication boundary. Account for initial provisioning, missing state,
+overflow and the [no-rollback assumption](restart.md#server-contract).
 
 The focused [ext4 return to service](results.md#returning-to-service-after-ext4-writeback-loss)
 observed a changed verifier on the first COMMIT after remount. The
@@ -44,9 +52,9 @@ and open comparisons. Keep the pilot open until each applicable behavior
 has passing evidence, all required proofs pass and every discrepancy is
 resolved.
 
-[COMMIT](#commit-obligations) has nine paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
+[COMMIT](#commit-obligations) has ten paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[fourteen storage trials](linux/persistent.md#commit-range-recovery).
+[sixteen storage trials](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
@@ -729,8 +737,8 @@ whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wi
 and [wire observations](results.md#commit-wire-profile-at-f61f130) with the separate
 [storage cuts](linux/persistent.md). Cache readback cannot establish persistence.
 
-Of the five unpaired blocks here, two describe at least one server
-behavior. The last three apply to client memory management and recovery.
+Of the four unpaired blocks here, only 1124102 includes a server rule.
+The last three apply to client memory management and recovery.
 For example, one recovered interior range can supply the byte observations
 for 1123785, 1125539, 1125762 and 1126457. It leaves the zero-count case,
 metadata checks and client decisions separate.
@@ -740,7 +748,7 @@ metadata checks and client decisions separate.
 | 1123092 | 21517–21 | Server, paired. Consume exactly 12 bytes for offset4 and count4 on the current file. A whole-file flush need not distinguish their values. Test each field boundary, a following operation, and wrong or missing FH. |
 | 1123244 | 21525–27 | Server, paired. Check exactly one verifier4 on success. |
 | 1123314 | 21529–34 | Server, paired. Status selects the result arm. No payload on failure. Also check COMPOUND termination before GETFH. |
-| 1123474 | 21538–42 | Server. Flush previously unstable data for the selected file, including another client's writes. Check recovered bytes. |
+| 1123474 | 21538–42 | Server, paired. Flush previously unstable data for the [selected file](methodology.md#one-selected-file-with-two-dirty-files), including another client's writes. Check recovered bytes. |
 | 1123785 | 21544–48 | Server, paired for range behavior. Start at the supplied offset, including zero. Count bounds the requested bytes. Zero count extends through EOF. Extra bytes may persist. |
 | 1124102 | 21550–59 | Server. Return a verifier on success and change it on each possible loss, including non-restart loss. Client compares the two values because it owns the buffers. |
 | 1124770 | 21561 | Server, paired. Preserve the current FH on success. [Check GETFH with distinct saved handles](methodology.md#commit-with-a-saved-filehandle). |

@@ -220,14 +220,16 @@ recordings](../restart.md#linux-resend-recording) use the same filesystem
 requirement. Both a held COMMIT and a disconnected client must pass the
 wire, kernel trace and backing file checks for the recorded build.
 
-For the [fourteen storage trials](../linux/persistent.md#commit-range-recovery),
+For the [sixteen storage trials](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before
 recording. Without this option the worklist explicitly reports unrecorded
 range recovery. The [reader](commit_range.py) reopens the trial's private
-images and captures on each audit. The prefix, suffix and shared pairs need
+images and captures on each audit. The prefix, suffix, shared and two-file pairs need
 `/usr/sbin/debugfs` to compare the captured modification times with the
 recovered inodes. Controls change the file ID and timestamp, drop required
-bytes and exercise permitted values outside each range. Retain the original paths. Changing
+bytes and exercise permitted values outside each range. The two-file
+case also rejects a switched target or an extra sync on the monitored
+inodes. Retain the original paths. Changing
 or losing these artifacts invalidates the attachment.
 
 The same option runs [persistent reclaim](../linux/persistent.md#commit-after-reclaim)

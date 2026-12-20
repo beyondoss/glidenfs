@@ -292,11 +292,19 @@ def recovered_range(trial, bounds, size):
             and type(attrs["size"]) is int)
 
 
-def shared_writers(trial):
+WRITER_COUNTS = {"SharedCommit": 16, "SelectedCommit": 2}
+
+
+def writer_captures(trial, cut):
+    count = WRITER_COUNTS[cut]
+    if cut == "SelectedCommit":
+        ids = (trial.get("inode"), trial.get("item_inode"))
+        if not (all(isinstance(i, str) and re.fullmatch(r"[1-9][0-9]*", i) for i in ids) and ids[0] != ids[1]):
+            return False
     captures = trial.get("captures")
-    if type(trial.get("writers")) is not int or trial["writers"] != 16 or not isinstance(captures, dict):
+    if type(trial.get("writers")) is not int or trial["writers"] != count or not isinstance(captures, dict):
         return False
-    expected = {"rpc.wire"} | {f"writer-{i}.wire" for i in range(16)}
+    expected = {"rpc.wire"} | {f"writer-{i}.wire" for i in range(count)}
     wires = {name for name in captures if name.endswith(".wire")}
     return (wires == expected
             and all(isinstance(captures[k], str) and re.fullmatch(r"[a-f0-9]{64}", captures[k]) for k in wires)
@@ -308,7 +316,7 @@ def recovery_observations(trials):
         return {}
     cuts = {"InteriorCommit": (524325, 4096), "RangeCommit": (1048613, 4096),
             "EofCommit": (1048613, 0), "BlockedCommit": (0, 0),
-            "PrefixCommit": (0, 4133), "SuffixCommit": (1040421, 0), "SharedCommit": (0, 0)}
+            "PrefixCommit": (0, 4133), "SuffixCommit": (1040421, 0), **dict.fromkeys(WRITER_COUNTS, (0, 0))}
     require(set(trials) == {peer + "-" + cut for peer in ("linux", "candidate") for cut in cuts},
             "incomplete COMMIT recovery roster")
     for cut, bounds in cuts.items():
@@ -316,9 +324,9 @@ def recovery_observations(trials):
             trial = trials[f"{peer}-{cut}"]
             size = 1052709 if cut in ("RangeCommit", "EofCommit", "BlockedCommit") else 1048576
             require(recovered_range(trial, bounds, size), "missing recovered COMMIT attributes or wrong range")
-            if cut == "SharedCommit":
-                require(shared_writers(trial), "incomplete COMMIT writer captures")
-            if cut in ("PrefixCommit", "SuffixCommit", "SharedCommit"):
+            if cut in WRITER_COUNTS:
+                require(writer_captures(trial, cut), "incomplete COMMIT writer captures")
+            if cut in ("PrefixCommit", "SuffixCommit", *WRITER_COUNTS):
                 require(overwrite_timestamp(trial), "incomplete COMMIT time_modify evidence")
             if cut == "PrefixCommit":
                 require(trial.get("journal_interrupted") is True, "missing cache journal interruption")
@@ -326,7 +334,10 @@ def recovery_observations(trials):
         "storage": "Both peers recovered the 4133-byte prefix and time_modify after a second cache VM "
                    "loss between ext4 journal recovery and GlideFS startup. Cache disk and MinIO survived.",
         "start": "Both peers recovered 4133 bytes starting at zero across the WRITE boundary.",
-        "unstable": "Both peers recovered a slice across two UNSTABLE writes by one writer.",
+        "unstable": "Both peers acknowledged UNSTABLE writes to two files from distinct clients. "
+                    "A third client committed data. Each trace showed one sync on data and none on item. "
+                    "Both recovered the selected bytes and time_modify. The separate 16-writer cut "
+                    "covers outstanding writes from multiple clients on one file.",
         "range": "Both recovered 4096 bytes at offset 524325 and a separate extending write.",
         "eof": "With count zero both recovered the 4096-byte extension at 1048613 and, separately, "
                "the last 8155 bytes of an existing file starting at 1040421.",
@@ -334,7 +345,7 @@ def recovery_observations(trials):
                  "Both also recovered all 16 writers' blocks and the gaps after an observer's whole-file COMMIT.",
         "dirty": "File bytes checked after journal replay. Cache disk and MinIO survived.",
         "metadata": "Mode 100644, UID/GID 1000/1000. Size grew to 1052709 in three cuts per peer "
-                    "and stayed 1048576 for four cuts. For prefix, suffix and shared writes each recovered "
+                    "and stayed 1048576 for five cuts. For prefix, suffix, shared and selected writes each recovered "
                     "inode matched the changed time_modify down to nanoseconds.",
     }
 

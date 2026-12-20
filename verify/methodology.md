@@ -657,10 +657,10 @@ use one observer instead. Each of sixteen independent clients writes
 a distinct stripe on the same file and receives a full UNSTABLE4 reply.
 Keep every connection open. Only the observer sends COMMIT(0, 0) and GETFH.
 
-Require all fourteen trials, [decoded again](duvet/commit_range.py)
+Require all sixteen trials, [decoded again](duvet/commit_range.py)
 on each audit, plus the named caller tests, [batch histories](#commit-batch-histories)
 and Verus contracts for argument consumption, observation and selection.
-For §18.3.3–4 attach only the four extent rules. The writer loop establishes
+This pair contributes to the whole-file and outstanding WRITE rules. The writer loop establishes
 the order between streams. The separate captures establish the order
 within each stream. The sync trace and recovered image cannot say when
 each byte first became durable. Concurrent extensions are exercised by
@@ -669,9 +669,31 @@ covers writes acknowledged before COMMIT. Other metadata changes,
 two dirty inodes, empty flushes after loss and general storage failure
 remain separate obligations.
 
+### One selected file with two dirty files
+
+For [§18.3.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.3.3),
+isolate the current filehandle from the identity of the writer. Two
+clients dirty different files. A third commits one file. Check full
+UNSTABLE4 replies, distinct open handles, matching verifiers, the final
+GETFH and the [recovered image](linux/persistent.md#commit-range-recovery).
+Also require the sixteen-writer case on one file. Together these check
+that the scope includes other writers on this file.
+
+Trace both inodes. Require one successful sync on the target and no
+explicit sync on the other inode in this fixture. That event count is
+a check on these implementations. The RFC allows unrelated bytes to
+become durable. Accept old and new values independently for those bytes.
+A trace restricted to the target alone could hide extra work.
+
+The [caller test](../crates/glidenfs/src/volume/writeback/tests.rs)
+selects each file in turn and checks failures on each descriptor.
+[Verus](../crates/kernels/src/commit.rs) starts from a supplied snapshot.
+Stateright explores histories on one inode. File selection, OS sync
+and recovery each require separate observations.
+
 ### COMMIT during a sync
 
-Use the [fourteen storage trials](linux/persistent.md#commit-range-recovery).
+Use the [sixteen storage trials](linux/persistent.md#commit-range-recovery).
 For the blocked whole-file pair, hold only the disposable storage VM after
 UNSTABLE WRITE. Keep the NFS VM running.
 

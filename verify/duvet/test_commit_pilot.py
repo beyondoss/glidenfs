@@ -291,7 +291,7 @@ class Pilot(unittest.TestCase):
                  "glidenfs volume::writeback::tests::stateright::queued_commit_preserves_new_witness_across_counter_wrap",
                  "glidenfs volume::writeback::tests::stateright::queued_commit_rechecks_pending_after_stable_drain",
                  "glidenfs volume::writeback::tests::commit_keeps_disjoint_extensions_pending_across_an_older_flush",
-                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.CLEAN_SYNC, ev.ISOLATION,
+                 ev.SELECTION, ev.BATCHES, ev.ERROR_SET, ev.BARRIER, ev.SELECTED_SYNC, ev.CLEAN_SYNC, ev.ISOLATION,
                  ev.REVOKED, ev.REPLAY,
                  "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write",
                  "glidenfs volume::writeback::tests::linux_errno_is_translated_before_commit_filters_storage_errors",
@@ -415,7 +415,20 @@ class Pilot(unittest.TestCase):
             trials[peer + "-SharedCommit"] = dict(offset=0, count=0, inode="14", writers=16,
                 captures=captures, data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
                 time_modify=dict(fileid="14", before=[3, 1], after=[3, 2], recovered=[3, 2]))
+        for peer, base in (("linux", 300), ("candidate", 400)):
+            with self.assertRaisesRegex(ValueError, "recovery roster"):
+                pilot.recovery_observations(trials)
+            captures = {f"writer-{i}.wire": f"{base + i:064x}" for i in range(2)}
+            captures["rpc.wire"] = f"{base + 2:064x}"
+            trials[peer + "-SelectedCommit"] = dict(trials[peer + "-SharedCommit"],
+                writers=2, item_inode="13", captures=captures)
         for peer in ("linux", "candidate"):
+            selected = trials[peer + "-SelectedCommit"]
+            for mutation in ({"item_inode": "14"}, {"item_inode": None}, {"item_inode": "013"},
+                             {"item_inode": 13}, {"writers": 1}, {"writers": 2.0},
+                             {"captures": trials[peer + "-SharedCommit"]["captures"]}):
+                with patch.dict(selected, mutation), self.assertRaisesRegex(ValueError, "writer"):
+                    pilot.recovery_observations(trials)
             row = trials[peer + "-SharedCommit"]
             for mutation in ({"offset": 1}, {"count": 4096}):
                 with patch.dict(row, mutation), self.assertRaisesRegex(ValueError, "wrong range"):
@@ -448,6 +461,7 @@ class Pilot(unittest.TestCase):
         self.assertIn("4133", facts["start"])
         self.assertIn("8155", facts["eof"])
         self.assertIn("16 writers", facts["whole"])
+        self.assertIn("none on item", facts["unstable"])
         self.assertIn("time_modify", facts["metadata"])
         for trial in trials.values():
             if "time_modify" not in trial:

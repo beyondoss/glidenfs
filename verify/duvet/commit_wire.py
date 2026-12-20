@@ -216,7 +216,7 @@ def sequenced(pair, ops, sid, seq, candidate, flags, status=0, retry=None):
     return args, res
 
 
-def open_file(stream, candidate, nonce):
+def open_file(stream, candidate, nonce, *, name=b"data"):
     require(len(stream) >= 6, "RPC roster")
     for xid, (request, reply) in enumerate(stream, 1):
         require(request[:4] == reply[:4] == words(xid) and request[32:60] ==
@@ -261,7 +261,7 @@ def open_file(stream, candidate, nonce):
     handle = res[3].opgetfh.resok4.object
     require(args[1].opputfh.object == directory and op.owner.clientid == client.eir_clientid
             and op.owner.owner == owner and op.share_access == 3 and op.share_deny == 0
-            and op.seqid == op.openhow.opentype == op.claim.claim == 0 and op.claim.file == b"data"
+            and op.seqid == op.openhow.opentype == op.claim.claim == 0 and op.claim.file == name
             and opened.stateid.seqid == 1 and opened.stateid.other not in (bytes(12), b"\xff"*12)
             and not (opened.rflags & 2)
             and all((volume, directory, handle)) and len({volume, directory, handle}) == 3, "OPEN")

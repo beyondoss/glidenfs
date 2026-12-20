@@ -6,6 +6,30 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Two dirty files and one COMMIT
+
+**Focused checks only.** Run the [selected-commit case](linux/persistent.md#commit-range-recovery)
+with the b03e7bc release server and GlideFS below and the debug verifier
+built with `cargo build --locked -p glidenfs-verify --features krb5i`.
+Trial `881f6ab02d256d77` used verifier SHA-256
+`4eea0e96e5771eb3d3923fffd31aedaaa10c1a4be214837e19dea4448b1e4e79`.
+
+Both servers acknowledged full UNSTABLE4 writes to different files.
+A third client committed only `data`. Both traces contained a successful
+sync on inode 14 and none on inode 13. After recovery, each file named
+`data` held the new block, zero tail and exact post-write modification
+time. All 31 bytes of `item` retained their original values on both peers.
+The [reader](duvet/commit_range.py) accepted old, mixed and new item
+contents and rejected 16 changed inputs. It reproduced all 14 earlier
+trial results and rejected that roster for the new profile.
+
+All 176 Python checks, 176 active library tests and 99 active verifier
+tests passed. Five library and 32 verifier tests were ignored in these
+local runs. Formatting and workspace Clippy passed. Removing the new
+pair at 1123474 reproduced the previous Duvet link digest. The 1220 rows
+now include 33 exact pairs. Only a fresh combined run can attach the
+new verdict to this build.
+
 ## Partial COMMIT recording at b03e7bc
 
 **26 of 39 verified, 38 observed.** The two new verdicts cover a clean
