@@ -6,6 +6,40 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Partial COMMIT recording at ce5718e
+
+**12 of 39 verified, 38 observed.** The [request and stateid checks](#request-and-stateid-controls)
+added five verdicts to the seven verified on 631eb69. Eleven of 19 errors
+reached COMMIT. Two more stopped earlier. Use the [same commands](#partial-commit-recording-at-631eb69)
+on revision `ce5718e`. Recording exited nonzero with `partial recording saved`.
+Offline readback regenerated the same worklist byte for byte.
+
+The roster counted 313 passes and 21 ignored. The Linux delayed writeback
+comparison failed again. Both entries for the paused reference comparison
+remain blocked. Verus verified 38 functions with zero errors. Stateright
+passed replay, two restarts and 174 batch histories. Each peer passed 114
+of 266 upstream cases selected for this run and both mounted profiles.
+Both Linux resend scenarios restored both blocks during fsync.
+
+Run `evidence-y46otjga` used Linux `6.12.74+deb13+1-amd64`.
+All twelve persistent trials passed in `7511e99804941880`.
+After resume both held syncs validated on the first poll, in 0.326 ms for
+Linux and 0.345 ms for GlideNFS. The three-second deadline is unchanged.
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `daa33ac7c84fed67c556bba984c2426078cb6962cb1a80dac1fa17f52d67c874` |
+| Server | `b36b072f58b1e4d326cf47acf5fd4742c17bf8beadee9a22c82e4dd20454d328` |
+| Verifier | `1a9c5a8da96da77895d4700f22eae587cf5649258a640b2927b57a302468bb21` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `1c1e989c16b63367dd5aec528766b4f817eda426f9fc679cc91ad2996ccd570d` |
+
+Repeat the preceding controls using the 631eb69 server as the wrong
+candidate. Also remove the `session_replay::admit_request` and
+`session_replay::reserve_fragment` proofs separately. All ten changes
+were rejected. The twelve decision checks also rejected 32 individual
+omissions across 13 callers, six live results and 13 source pairs.
+
 ## Request and stateid controls
 
 The new COMMIT decisions cover the current stateid and four aspects of
