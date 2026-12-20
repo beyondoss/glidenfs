@@ -14,6 +14,8 @@ use std::{
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Each test stops only the server it started.
+static STOP_FLOOD: AtomicBool = AtomicBool::new(false);
 
 fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -89,4 +91,131 @@ fn attested_listener_admits_only_attested_peers() -> std::io::Result<()> {
     }
     assert_eq!(admitted.get(..28), Some(expected.as_slice()));
     Ok(())
+}
+
+/// A TCP connection from `source` (a loopback address) to the listener.
+fn connect_from(source: std::net::Ipv4Addr, port: u16) -> std::io::Result<TcpStream> {
+    use rustix::net::{AddressFamily, SocketType, bind, connect, socket};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+    bind(&fd, &SocketAddrV4::new(source, 0))?;
+    connect(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+    let stream = TcpStream::from(fd);
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    Ok(stream)
+}
+
+/// One NFSv4.1 COMPOUND of a single operation over AUTH_SYS (RFC 8881
+/// sections 14.2 and 18.35, RFC 5531 section 8.1). Returns the operation
+/// status and the words after it.
+fn compound_one(
+    stream: &mut TcpStream,
+    xid: u32,
+    op: u32,
+    args: &[u32],
+) -> std::io::Result<(u32, Vec<u32>)> {
+    // AUTH_SYS body: stamp, empty machine name, uid, gid, no groups.
+    let mut words = vec![xid, 0, 2, 100_003, 4, 1, 1, 20, 0, 0, 0, 0, 0, 0, 0];
+    // COMPOUND4args: empty tag, minor version 1, one operation.
+    words.extend([0, 1, 1, op]);
+    words.extend(args);
+    let mut call = Vec::new();
+    call.extend((0x8000_0000 | u32::try_from(words.len() * 4).map_err(std::io::Error::other)?).to_be_bytes());
+    call.extend(words.iter().flat_map(|w| w.to_be_bytes()));
+    stream.write_all(&call)?;
+    let mut mark = [0; 4];
+    stream.read_exact(&mut mark)?;
+    let mut body = vec![0; (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize];
+    stream.read_exact(&mut body)?;
+    let got: Vec<u32> = body
+        .chunks_exact(4)
+        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // xid, REPLY, MSG_ACCEPTED, verifier (flavor, length), SUCCESS, then
+    // COMPOUND4res: status, empty tag, one result: op, status, body.
+    let ok = got.get(..6) == Some(&[xid, 1, 0, 0, 0, 0]);
+    let results = got.get(6..).filter(|_| ok);
+    match results {
+        Some([_status, 0, 1, answered, status, rest @ ..]) if *answered == op => {
+            Ok((*status, rest.to_vec()))
+        }
+        _ => Err(std::io::Error::other(format!("unexpected reply {got:?}"))),
+    }
+}
+
+/// EXCHANGE_ID (op 42) for `owner`: the client id and sequence id it returns.
+fn exchange_id(stream: &mut TcpStream, xid: u32, owner: &[u8]) -> std::io::Result<(u64, u32)> {
+    let mut args = vec![0, 1, u32::try_from(owner.len()).map_err(std::io::Error::other)?];
+    args.extend(owner.chunks(4).map(|c| {
+        let mut word = [0; 4];
+        word[..c.len()].copy_from_slice(c);
+        u32::from_be_bytes(word)
+    }));
+    // No flags, SP4_NONE, no implementation id.
+    args.extend([0, 0, 0]);
+    let (status, rest) = compound_one(stream, xid, 42, &args)?;
+    match (status, rest.as_slice()) {
+        (0, [hi, lo, sequence, ..]) => Ok(((u64::from(*hi) << 32) | u64::from(*lo), *sequence)),
+        _ => Err(std::io::Error::other(format!("EXCHANGE_ID status {status}"))),
+    }
+}
+
+/// CREATE_SESSION (op 43) that confirms `client`: the operation status.
+fn create_session(
+    stream: &mut TcpStream,
+    xid: u32,
+    client: u64,
+    sequence: u32,
+) -> std::io::Result<u32> {
+    let mut args = vec![(client >> 32) as u32, client as u32, sequence, 0];
+    for _ in 0..2 {
+        args.extend([0, 8192, 8192, 1024, 2, 4, 0]);
+    }
+    // No callback program, one AUTH_NONE security parameter.
+    args.extend([0, 1, 0]);
+    Ok(compound_one(stream, xid, 43, &args)?.0)
+}
+
+/// T2.3 (M4, S-8): 1,100 EXCHANGE_IDs from one principal that never confirm
+/// them. Another principal's EXCHANGE_ID still succeeds (liveness) and so does
+/// the confirming CREATE_SESSION of the record it made before the flood: one
+/// principal's unconfirmed records never evict another's.
+#[test]
+fn one_principals_unconfirmed_flood_cannot_evict_anothers_record() -> std::io::Result<()> {
+    use std::net::Ipv4Addr;
+    let root = root("iso-exchange-flood")?;
+    let port = free_port()?;
+    let (attacker, victim) = (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3));
+    let args: Vec<OsString> = [
+        "--attested".as_ref(),
+        "127.0.0.1".as_ref(),
+        port.to_string().as_ref(),
+        root.as_os_str(),
+        "127.0.0.2,127.0.0.3".as_ref(),
+    ]
+    .iter()
+    .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+    .collect();
+    let server = std::thread::spawn(move || glidenfs::serve_until(&args, &STOP_FLOOD));
+    let work = || -> std::io::Result<()> {
+        // The listener must be up before the first connect_from.
+        drop(connect(port)?);
+        let mut bob = connect_from(victim, port)?;
+        let (pending, sequence) = exchange_id(&mut bob, 1, b"bob-before")?;
+        let mut mallory = connect_from(attacker, port)?;
+        for n in 0_u32..1_100 {
+            exchange_id(&mut mallory, 2 + n, format!("flood-{n}").as_bytes())?;
+        }
+        exchange_id(&mut bob, 2, b"bob-after")?;
+        let created = create_session(&mut bob, 3, pending, sequence)?;
+        assert_eq!(created, 0, "the flood evicted bob's pending record");
+        Ok(())
+    };
+    let result = work();
+    STOP_FLOOD.store(true, Ordering::Release);
+    let ended = server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))?;
+    assert!(ended.is_ok(), "{ended:?}");
+    result
 }
