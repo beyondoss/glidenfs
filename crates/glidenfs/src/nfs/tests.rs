@@ -12,6 +12,7 @@ mod courtesy;
 mod decode;
 mod independent;
 mod independent_b;
+mod independent_b_red;
 mod remainder;
 
 impl Budget {
