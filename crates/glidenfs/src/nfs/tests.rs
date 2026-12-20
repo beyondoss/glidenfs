@@ -10,6 +10,7 @@ use std::{fs, path::PathBuf};
 
 mod decode;
 mod gaps;
+mod independent;
 mod remainder;
 
 impl Budget {

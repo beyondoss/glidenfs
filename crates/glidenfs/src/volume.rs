@@ -50,6 +50,8 @@ mod state;
 #[cfg(test)]
 mod state_gaps;
 #[cfg(test)]
+mod state_independent;
+#[cfg(test)]
 mod stateid_matrix;
 mod storage;
 #[cfg(test)]
