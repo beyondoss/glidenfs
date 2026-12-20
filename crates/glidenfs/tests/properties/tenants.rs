@@ -96,7 +96,9 @@ fn tenant_a_handles_and_sessions_mean_nothing_on_tenant_b() {
         // The same OPEN by name on A's directory handle reaches nothing.
         let mut ops = Enc::default();
         ops.word(nfs::PUTFH).opaque(&a.dir);
-        ops.words(&[nfs::OPEN, 0, 1, 0]).quad(b.clientid).opaque(b"x");
+        ops.words(&[nfs::OPEN, 0, 1, 0])
+            .quad(b.clientid)
+            .opaque(b"x");
         ops.words(&[0, 0]).opaque(b"secret");
         let got = Dec(&b.run(&ops, 2)?.rest).op(nfs::PUTFH)?;
         if got != nfs::STALE {
@@ -139,7 +141,8 @@ fn an_export_at_its_open_cap_leaves_the_other_export_its_opens() {
             ops.word(nfs::PUTFH).opaque(&a.dir);
             ops.words(&[nfs::OPEN, 0, 1, 0]).quad(a.clientid);
             ops.opaque(name.as_bytes());
-            ops.words(&[1, 0, 2, 0, 2, 4, 0o600, 0]).opaque(name.as_bytes());
+            ops.words(&[1, 0, 2, 0, 2, 4, 0o600, 0])
+                .opaque(name.as_bytes());
             let done = a.run(&ops, 2)?;
             let mut d = Dec(&done.rest);
             d.ok(nfs::PUTFH)?;
@@ -157,10 +160,13 @@ fn an_export_at_its_open_cap_leaves_the_other_export_its_opens() {
         }
         let mine = b.open(1, 0, b"cap-b-owner", How::Create(b"mine"))?;
         let mut ops = Enc::default();
-        ops.word(nfs::PUTFH).opaque(&mine.fh).words(&[nfs::CLOSE, 0]).stateid(StateId {
-            seq: mine.id.seq,
-            other: mine.id.other,
-        });
+        ops.word(nfs::PUTFH)
+            .opaque(&mine.fh)
+            .words(&[nfs::CLOSE, 0])
+            .stateid(StateId {
+                seq: mine.id.seq,
+                other: mine.id.other,
+            });
         b.forget(mine.id.other);
         let closed = Dec(&b.run(&ops, 2)?.rest).op(nfs::PUTFH)?;
         if closed != nfs::OK {
@@ -208,7 +214,9 @@ fn an_export_out_of_lock_owners_leaves_the_other_export_its_locks() {
             }
         };
         if refused != nfs::DELAY {
-            return Err(format!("A's lock-owner past the cap gave {refused}, not DELAY"));
+            return Err(format!(
+                "A's lock-owner past the cap gave {refused}, not DELAY"
+            ));
         }
         let b_file = b.open(3, 0, b"lock-b-open", How::Create(b"f"))?;
         let status = lock_new_owner(&mut b, &b_file, "mine", 0)?;

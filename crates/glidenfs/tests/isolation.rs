@@ -309,11 +309,21 @@ fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::
         },
     )?;
     let stop = AtomicBool::new(false);
-    let dirs = [root("iso-conn-1")?, root("iso-conn-2")?, root("iso-conn-3")?];
+    let dirs = [
+        root("iso-conn-1")?,
+        root("iso-conn-2")?,
+        root("iso-conn-3")?,
+    ];
     let ports = [free_port()?, free_port()?, free_port()?];
     let grants = [
-        (2..10).map(|n| format!("127.0.0.{n}")).collect::<Vec<_>>().join(","),
-        (10..18).map(|n| format!("127.0.0.{n}")).collect::<Vec<_>>().join(","),
+        (2..10)
+            .map(|n| format!("127.0.0.{n}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        (10..18)
+            .map(|n| format!("127.0.0.{n}"))
+            .collect::<Vec<_>>()
+            .join(","),
         "127.0.0.40".to_string(),
     ];
     let mut args: Vec<OsString> = vec!["--attested".into()];
@@ -332,17 +342,15 @@ fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::
                 drop(connect(port)?); // every listener is up
             }
             let mut held = Vec::new();
-            for (export, first) in [(0, 2_u8), (1, 10)] {
+            let [one, two, three] = ports;
+            for (port, first) in [(one, 2_u8), (two, 10)] {
                 for source in first..first + 8 {
                     for _ in 0..32 {
-                        held.push(connect_from(
-                            Ipv4Addr::new(127, 0, 0, source),
-                            ports[export],
-                        )?);
+                        held.push(connect_from(Ipv4Addr::new(127, 0, 0, source), port)?);
                     }
                 }
             }
-            null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 40), ports[2])?)
+            null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 40), three)?)
         };
         let reply = work();
         stop.store(true, Ordering::Release);
