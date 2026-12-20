@@ -6,6 +6,34 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## Second interruption during cache recovery
+
+**Storage profile failed, 11 of 12 trials passed.** Repeat the isolated
+[range profile](linux/persistent.md#commit-range-recovery). Trial
+`c6a5fa226295292f` used the [40f8d3d release server and storage](#commit-recording-at-40f8d3d)
+with verifier SHA-256
+`d42aa86933193839b9cd52aa2b163e9be1d68303ac4cfce2aebf312104ac8e70`.
+
+For both PrefixCommit trials the VM stopped a second time after the
+cache filesystem mounted, before the daemon opened the WAL. The
+independent reader matched filesystem identity and WAL bytes across
+the two recovery boots. On both exports, the 4133 committed bytes,
+file ID, size 1048576, mode 100644, UID/GID 1000 and nanosecond
+modification time matched. The original cache disk and MinIO survived.
+This covers one point in recovery.
+
+GlideNFS BlockedCommit returned DELAY on all 291 post-resume polls
+in 3000058930 ns. The snapshot saw one sync entry and zero exits.
+The trace establishes no completion by the snapshot. The underlying
+cause remains unknown. The three-second check stayed in force and the
+reader rejected the aggregate as incomplete. Preserve this failure
+across reruns. The 125 verifier tests at this checkpoint passed.
+
+Separately, re-decoding the [40f8d3d budget captures](#commit-recording-at-40f8d3d)
+found 3 GlideNFS and 4 Linux REP_TOO_BIG results directly at COMMIT,
+and 9 and 12 REP_TOO_BIG_TO_CACHE respectively. The four Linux
+rejections at READ are excluded. Each fresh control synced once.
+
 ## Empty COMMIT before retransmission
 
 **Two focused runs passed under simulated loss.** Follow the

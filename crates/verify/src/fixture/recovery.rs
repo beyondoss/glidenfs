@@ -676,7 +676,13 @@ fn trial(
     drop(clients);
     drop(guest);
     drop(streams);
-    instruct(&mut storage, b"recover\n")?;
+    // Reboot once more after the cache filesystem has recovered, before
+    // GlideFS can open its WAL. The other ranges retain a single cut.
+    if cut == Cut::PrefixCommit {
+        instruct(&mut storage, b"recover-journal\n")?;
+    } else {
+        instruct(&mut storage, b"recover\n")?;
+    }
     for failure in &failures {
         writeln!(log, "FAIL {failure}")?;
     }

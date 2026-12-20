@@ -16,9 +16,10 @@ covers the oversized SEQUENCE error after the dispatcher test. Its
 [fresh-session controls](results.md#commit-serial-after-a-size-error)
 show that Linux rejects the correction even without an intervening replay.
 Retain the failed Linux result. The [empty COMMIT](results.md#empty-commit-before-retransmission)
-now checks the pre-resend READ after simulated loss. Next, interrupt
-recovery of a committed range a second time with the original cache
-intact. Verify the recovered bytes and metadata on both peers.
+now checks the pre-resend READ after simulated loss. Both peers recovered the prefix after a
+[second interruption](results.md#second-interruption-during-cache-recovery).
+Keep the separate blocked-sync timeout open. Next, cover an uncached retry
+at COMMIT itself and run the combined profile with unchanged deadlines.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each
@@ -33,7 +34,7 @@ resolved.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
-[twelve storage cuts](linux/persistent.md#commit-range-recovery).
+[twelve storage trials](linux/persistent.md#commit-range-recovery).
 The [first combined run](results.md#commit-range-recovery-and-write-at-bdbfa9d)
 covers two ranges ending at EOF with a surviving cache disk.
 Check the [WRITE matrix](#write-inputs-to-commit) in the profile.
@@ -898,8 +899,8 @@ an exact flag mask from the fixture to sessions with other conditions.
 
 [Table 12](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
 and [Table 14](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.4)
-allow 19 errors. Their conditions determine which can occur. Seven have
-direct observations at COMMIT. Check the successful prefix, failing opcode,
+allow 19 errors. Their conditions determine which can occur. The [40f8d3d recording](results.md#commit-recording-at-40f8d3d)
+has ten distinct errors directly at COMMIT. Check the successful prefix, failing opcode,
 empty error arm and absence of later results. A SEQUENCE or PUTFH failure
 leaves COMMIT unexecuted.
 
@@ -913,10 +914,13 @@ leaves COMMIT unexecuted.
 | ACCESS (13) | [COMMIT after PUTFH](#commit-permissions) on clean and previously written files. Check reconnect across revocation and distinct principals. |
 | IO (5) | [Delayed writeback](results.md#commit-delayed-writeback-at-706fc8b) returned IO on GlideNFS through retries and a fresh call. A second export in the same server completed WRITE, COMMIT and READ. Linux returned success with the original verifier after loss. |
 | OP_NOT_IN_SESSION (10071) | The [last two writer calls](../crates/verify/src/wire/conformance/commit.rs) start with COMMIT (37, 601), alone and then before GETFH. Require this error before any handle check (§18.46.3). |
+| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. A SEQUENCE error reporting REP_TOO_BIG may itself exceed the grant. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Check the [sync trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) on rejection. |
+| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). The [guest trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) includes equal grants. §2.10.6.4 gives no explicit tie precedence. Reconnect remains open. |
 
 The [wire decoder](duvet/commit_wire.py) checks the first six results and
 both first-position COMMITs. The [writeback reader](duvet/commit_writeback.py)
-checks the delayed IO case.
+checks the delayed IO case. The [budget reader](duvet/commit_budget.py)
+checks both reply-size errors. Only terminal opcode 5 counts here.
 The following cases remain open or depend on negotiated features.
 
 | Other permitted error | Failing operation and remaining check |
@@ -925,8 +929,6 @@ The following cases remain open or depend on negotiated features.
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks the full RPC size before the slot changes. SEQUENCE rejection preserves both the sequence ID and the cached reply. See the [crossing-operation SHOULD](methodology.md#commit-input-boundaries). A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
-| REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. A SEQUENCE error reporting REP_TOO_BIG may itself exceed the grant. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Check the [sync trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) on rejection. |
-| REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). The [guest trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) includes equal grants. §2.10.6.4 gives no explicit tie precedence. Reconnect remains open. |
 | STALE (70) | Existing [directory replacement checks](../crates/verify/src/wire/conformance/namespace/moves.rs) fail at PUTFH. Test known removal after a handle was set, recording whether COMMIT sees it. |
 | FHEXPIRED (10014) | With FH4_VOLATILE_ANY, check expiry for a surviving object after restart (§4.2.3). Distinguish rejection at PUTFH from expiry at COMMIT. |
 | MOVED (10019) | Conditional on a filesystem absent or inaccessible at this address. If COMMIT returns MOVED, check required fs_locations support (§11.3). |

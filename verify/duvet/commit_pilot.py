@@ -292,7 +292,11 @@ def recovery_observations(trials):
             }, "missing recovered COMMIT attributes or wrong range")
             if cut in ("PrefixCommit", "SuffixCommit"):
                 require(overwrite_timestamp(trial), "incomplete COMMIT time_modify evidence")
+            if cut == "PrefixCommit":
+                require(trial.get("journal_interrupted") is True, "missing cache journal interruption")
     return {
+        "storage": "Both peers recovered the 4133-byte prefix and time_modify after a second cache VM "
+                   "loss between ext4 journal recovery and GlideFS startup. Cache disk and MinIO survived.",
         "start": "Both peers recovered 4133 bytes starting at zero across the WRITE boundary.",
         "unstable": "Both peers recovered a slice across two UNSTABLE writes by one writer.",
         "range": "Both recovered 4096 bytes at offset 524325 and a separate extending write.",
@@ -390,6 +394,18 @@ def clean_loss_observation(result):
             "new verifier. READ returned the baseline and a second COMMIT repeated the verifier.")
 
 
+def budget_error(trials, code):
+    counts = {}
+    for peer in ("candidate", "linux"):
+        rows = [r for r in trials[peer] if r["status"] == code and r["op"] == 5]
+        require((rows or peer == "linux")
+                and all(r["sync"] == [0, 0 if r["cache"] else None, 1] for r in rows),
+                "missing rejected COMMIT sync observations")
+        counts[peer] = len(rows)
+    return (f"Rejections at COMMIT · GlideNFS {counts['candidate']}, Linux {counts['linux']}. "
+            "No observed sync on rejection or cached retry. Each fresh control synced once.")
+
+
 def observations(data, trials):
     """Called only after re-reading the profile, proofs, tests and captures."""
     run = data["run"]
@@ -434,32 +450,61 @@ def observations(data, trials):
         "GlideNFS returned BADXDR at COMMIT for 0–11 bytes. " +
         ("Linux rejected argument lengths " + ", ".join(rpc) + " at RPC and returned BADXDR for the rest."
          if rpc else "Linux matched at every length."))
-    for key, text in request_observations(data["limits"]["trials"]).items():
-        facts[key] = link("limits.json", text)
     for key, text in reply_observations(data["budget"]["trials"]["candidate"]).items():
         facts[key] = (facts.get(key, "") + " " + link("budget.json", text)).strip()
     for code in (10066, 10067):
-        rows = [r for r in data["budget"]["trials"]["candidate"] if r["status"] == code and r["op"] == 5]
-        require(rows and all(r["sync"] == [0, 0 if r["cache"] else None, 1] for r in rows),
-                "missing rejected COMMIT sync observations")
-        facts[code] = link("budget.json", f"{len(rows)} GlideNFS rejections at COMMIT. "
-                           "No observed sync on rejection or cached retry. Each fresh control synced once.")
+        facts[code] = link("budget.json", budget_error(data["budget"]["trials"], code))
+    direct = {code for _, code in ERRORS if code in facts and code != 10078}
+    limits = data["limits"]["trials"]
+    for key, text in request_observations(limits).items():
+        facts[key] = (facts.get(key, "") + " " + link("limits.json", text)).strip()
+    # The decoder checked the actual terminal opcode and status on each peer.
+    for peer in limits.values():
+        for kind in ("operations", "request"):
+            if peer[kind]["terminal"] == 5:
+                direct.add(peer[kind]["status"])
+    facts["direct_errors"] = direct
     return facts
 
 
 def render(facts=None):
+    attached = facts is not None
     facts = facts or {}
+    # A refused WRITE cannot show verifier rotation. The sessions lacked
+    # persistence, so the DEADSESSION replay condition was never exercised.
+    context = {"loss", 10078}
+    present = {key for key, value in facts.items() if isinstance(value, str) and value.strip()}
+    witnessed = present - context
 
     def observed(key):
-        return facts.get(key, "Open · no observation")
+        if key in witnessed:
+            return facts[key]
+        note = f". {facts[key]}" if key in present else ""
+        return "Open · no observation" + note
 
     def source(offset):
         return f"§{RELATED[offset][0]} · {offset}" if offset in RELATED else str(offset)
 
-    lines = [
-        "### COMMIT pilot · open", "",
+    lines = ["### COMMIT pilot · open", ""]
+    if attached:
+        behaviors = len(witnessed & SERVER.keys())
+        conditions = {code for _, code in ERRORS if code in witnessed}
+        errors = len(conditions)
+        direct = len(conditions.intersection(facts.get("direct_errors", set())))
+        earlier = errors - direct
+        lines += [
+            f"- Server behaviors observed · {behaviors}/{len(SERVER)} · {len(SERVER) - behaviors} unobserved",
+            f"- Error conditions with evidence · {errors}/{len(ERRORS)} · {len(ERRORS) - errors} unobserved",
+            f"- Direct COMMIT errors · {direct}/{len(ERRORS)} · {earlier} "
+            f"condition{'s' if earlier != 1 else ''} observed only before COMMIT",
+        ]
+    else:
+        lines.append(f"- Evidence unavailable · inventory only · {len(SERVER)} server behaviors, "
+                     f"{len(ERRORS)} error conditions")
+    lines += [
+        f"- {len(CLIENT)} client dispositions tracked separately", "",
         "Corrected RFC 8881 byte offsets refer to §18.3 unless another section is named. "
-        "Each observation covers the stated case only. "
+        "Each observation covers the stated case only and does not establish conformance. "
         "Open rows need the listed evidence. "
         "The [server path](../../crates/glidenfs/src/volume/writeback.rs) delegates batch selection "
         "and storage status mapping to [the kernel functions](../../crates/kernels/src/commit.rs). "
@@ -472,7 +517,7 @@ def render(facts=None):
     ]
     for key, (sources, behavior, remaining) in SERVER.items():
         offsets = ", ".join(map(source, sources))
-        if key == "handle" and key in facts and facts.get("handle_pairs") == 84:
+        if key == "handle" and key in witnessed and facts.get("handle_pairs") == 84:
             remaining = "Wire checks passed · 84 originals and 84 duplicates across both peers and profiles."
         lines.append(f"| {offsets} | {behavior} | {observed(key)} | {remaining} |")
     lines += ["", "**Neighboring export** · " + observed("neighbor") +
@@ -488,8 +533,9 @@ def render(facts=None):
                   "The resends show the bytes were available. Buffer eviction, cache internals, "
                   "single-buffer recovery and repeated mismatches remain unobserved."]
     lines += ["", "#### COMMIT errors · Tables 12 and 14", "",
-              "An allowed status needs a matching condition. An earlier failure at SEQUENCE or PUTFH "
-              "does not count as a COMMIT result. Counts exclude reconnect and storage trials.", "",
+              "The condition count includes request limits enforced at SEQUENCE. An earlier failure at "
+              "SEQUENCE or PUTFH does not count as a COMMIT result. Same-connection pair counts "
+              "exclude reconnect and storage trials.", "",
               "| Status | Code | Condition | Rechecked observation | Remaining check |",
               "| --- | --- | --- | --- | --- |"]
     for (name, code), (condition, remaining) in sorted(ERRORS.items()):

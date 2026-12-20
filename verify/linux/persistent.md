@@ -571,6 +571,19 @@ after the second. Require the same file ID and size and a changed
 COMMIT(0, 4133) followed by GETFH in one compound and request the cut
 after validating the reply.
 
+During recovery of the fifth case, start a second cache VM on the original
+disk. It checks that ext4 needs recovery, mounts the filesystem and emits
+`JOURNAL_READY` after reading the cache and WAL metadata. Interrupt that
+VM while the cache filesystem is mounted, before starting GlideFS.
+Boot a third cache VM on the same disk. Both recovery boots must report
+a dirty filesystem before mount, the same filesystem UUID, cache and WAL
+inode numbers and lengths, and identical WAL hashes after mount. Require
+two separate unplanned exits in order and no daemon startup on the middle
+boot. The [reader](../duvet/commit_range.py) checks both serial logs and
+the final recovered bytes and metadata. This covers one specific gap
+between filesystem and application recovery. Interruption within WAL
+replay, loss of the cache disk and host power loss remain open.
+
 In the sixth case move those writes to the final two blocks, at
 1040384 and 1044480. Keep both attribute checks. Send COMMIT(1040421, 0)
 and GETFH. The zero count must cover all 8155 bytes through byte 1048575.

@@ -19,7 +19,7 @@ ip addr add 10.0.2.15/24 dev eth0
 ip link set eth0 up
 mkdir /cache /run/glidefs
 phase=$(cat /phase)
-if [ "$phase" = replay ]; then
+if [ "$phase" = replay ] || [ "$phase" = journal ]; then
     dumpe2fs -h /dev/vda >/run/header
     grep -q '^Filesystem features:.* needs_recovery' /run/header
     grep -E '^Filesystem (UUID|features):' /run/header
@@ -32,7 +32,7 @@ capacity() {
         END {exit !ok}' >&2
 }
 capacity
-if [ "$phase" = replay ]; then
+if [ "$phase" = replay ] || [ "$phase" = journal ]; then
     # Opening the cache can rewrite the WAL. Capture the post-journal,
     # pre-GlideFS evidence before starting the daemon.
     test -d /cache/state
@@ -47,6 +47,13 @@ if [ "$phase" = replay ]; then
     head -c 8 /cache/state/fixture.wal >/run/observed
     cmp /run/expected /run/observed
     sha256sum /cache/state/fixture.wal
+    if [ "$phase" = journal ]; then
+        # The controller interrupts this recovery with ext4 still mounted.
+        # Nothing in this boot may launch GlideFS or change the WAL.
+        echo JOURNAL_READY
+        sleep 90
+        exit 1
+    fi
     if [ -f /stale-pid ]; then
         # Simulate PID reuse in a fresh kernel without changing WAL bytes.
         hint=/cache/state/fixture.wal.lock

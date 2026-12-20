@@ -186,6 +186,46 @@ def blocked_timing(line, rpc_count):
     return {"post_resume_polls": polls, "post_resume_delays": delays, "resumed_to_validated_ns": elapsed}
 
 
+def storage_phases(storage, cut):
+    killed = "Storage QEMU exited 137 after SIGKILL"
+    blocked = ["HELD", "RESUMED"]
+    journal = ["journal JOURNAL_READY", killed, "JOURNAL_INTERRUPTED"]
+    expected = ["ARMED"]
+    if cut == "BlockedCommit":
+        expected.extend(blocked)
+    expected.extend([killed, "DEAD"])
+    if cut == "PrefixCommit":
+        expected.extend(journal)
+    expected.extend(["replay READY", "replay STOPPED"])
+    markers = set(expected + blocked + journal) | {"journal READY", "journal DRAINED", "journal STOPPED"}
+    require([s for s in storage if s in markers] == expected, "storage cut")
+
+
+def cache_snapshot(serial):
+    # dumpe2fs precedes the mount. stat and sha256sum follow ext4 journal recovery.
+    header = re.match(
+        rb"Filesystem UUID: +([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\n"
+        rb"Filesystem features: +([a-z0-9_ ]+)\n"
+        rb"CACHE /cache/state/fixture\.cache bytes=67108864 blocks=\d+ inode=([1-9]\d*)\n"
+        rb"CACHE /cache/state/fixture\.wal bytes=([1-9]\d*) blocks=\d+ inode=([1-9]\d*)\n"
+        rb"([a-f0-9]{64})  /cache/state/fixture\.wal\n", serial)
+    require(header and {b"has_journal", b"needs_recovery"} <= set(header[2].split())
+            and header[3] != header[5] and int(header[4]) >= 8, "cache header")
+    uuid, _, cache_inode, size, wal_inode, checksum = header.groups()
+    return (uuid, cache_inode, size, wal_inode, checksum), serial[header.end():]
+
+
+def journal_recovery(store):
+    logs = {name: (store / name).read_bytes() for name in ("journal/serial.log", "replay/serial.log")}
+    first, boundary = cache_snapshot(logs["journal/serial.log"])
+    second, replay = cache_snapshot(logs["replay/serial.log"])
+    require(first == second, "cache identity")
+    require(boundary == b"JOURNAL_READY\n", "journal boundary")
+    require(b"cache opened, transitioning to Recovering" in replay
+            and replay.endswith(b"\nREADY\nDRAINED\nSTOPPED\n"), "cache replay")
+    return {name: sha256(raw).hexdigest() for name, raw in logs.items()}
+
+
 def trial(directory, candidate, nonce, cut, server, glide):
     held = cut == "BlockedCommit"
     start, count = CUTS[cut]
@@ -202,12 +242,12 @@ def trial(directory, candidate, nonce, cut, server, glide):
             "storage directory")
     stream = list(pairs((directory / "rpc.wire").read_bytes()))
     payload, verifier, flags, times = wire(stream, candidate, nonce, cut, original)
-    timing = blocked_timing(log[3], len(stream)) if held else {}
+    details = blocked_timing(log[3], len(stream)) if held else {}
     inode, attributes, hashes = disk(store, payload, cut)
     if times:
         stamp = recovered_mtime(store / "replay.img", inode)
         verify_mtime(times, inode, stamp)
-        timing["time_modify"] = {**times, "recovered": list(stamp)}
+        details["time_modify"] = {**times, "recovered": list(stamp)}
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"
     delay = re.fullmatch(r"validated_to_cut_request_ns=(\d+)", log[2])
     expected = (f"committed={sha256(committed(cut, payload)).hexdigest()}" if cut in OVERWRITES
@@ -219,11 +259,12 @@ def trial(directory, candidate, nonce, cut, server, glide):
         f"item expected={hashes['item']} actual={hashes['item']}"],
         "trial manifest")
     storage = (directory / "stdout").read_text().splitlines()
-    phases = ["ARMED", "HELD", "RESUMED", "Storage QEMU exited 137 after SIGKILL",
-              "DEAD", "replay READY", "replay STOPPED"]
+    storage_phases(storage, cut)
     require(storage[0] == f"Evidence {store} (minio nfs)" and storage[1].startswith(glide + "  ")
-            and [s for s in storage if s in phases] == (phases if held else phases[:1] + phases[3:])
             and f"{hashes['replay/read.img']}  replay/read.img" in storage, "storage cut")
+    if cut == "PrefixCommit":
+        hashes.update(journal_recovery(store))
+        details["journal_interrupted"] = True
     expected = ["READY", seed] + ["OBSERVED HELD"] * (2 if held else 0) + ["OBSERVED SYNC"]
     require((directory / "vm/stdout").read_text().splitlines() == expected, "guest observations")
     trace = (directory / "vm/stderr").read_text()
@@ -232,7 +273,7 @@ def trial(directory, candidate, nonce, cut, server, glide):
     sync_trace(trace, candidate, inode, held)
     files = ("manifest", "stdout", "rpc.wire", "vm/stdout", "vm/stderr") + (extra if held else ())
     return {"owner": nonce, "offset": start, "count": count, "writeverf": verifier, "flags": flags,
-            "validated_to_cut_request_ns": int(delay[1]), **timing, "store": store.name, "disk": hashes,
+            "validated_to_cut_request_ns": int(delay[1]), **details, "store": store.name, "disk": hashes,
             "inode": inode, "data_attributes": attributes, "delays": len(stream) - 8 if held else 0, "ports": ports,
             "captures": {name: digest(directory / name) for name in files}}
 

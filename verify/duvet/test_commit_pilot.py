@@ -252,7 +252,7 @@ class Pilot(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recovery roster"):
             pilot.recovery_observations(trials)
         for peer in ("linux", "candidate"):
-            trials[peer + "-PrefixCommit"] = dict(offset=0, count=4133, inode="14",
+            trials[peer + "-PrefixCommit"] = dict(offset=0, count=4133, inode="14", journal_interrupted=True,
                 data_attributes=dict(mode="100644", uid=1000, gid=1000, size=1048576),
                 time_modify=dict(fileid="14", before=[1, 1], after=[1, 2], recovered=[1, 2]))
         with self.assertRaisesRegex(ValueError, "recovery roster"):
@@ -265,7 +265,15 @@ class Pilot(unittest.TestCase):
             row = trials[peer + "-SuffixCommit"]
             with patch.dict(row, count=8155), self.assertRaisesRegex(ValueError, "wrong range"):
                 pilot.recovery_observations(trials)
+        for peer in ("linux", "candidate"):
+            prefix = trials[peer + "-PrefixCommit"]
+            with patch.dict(prefix), self.assertRaisesRegex(ValueError, "journal interruption"):
+                del prefix["journal_interrupted"]
+                pilot.recovery_observations(trials)
+            with patch.dict(prefix, journal_interrupted=False), self.assertRaisesRegex(ValueError, "journal interruption"):
+                pilot.recovery_observations(trials)
         facts = pilot.recovery_observations(trials)
+        self.assertIn("4133", facts["storage"])
         self.assertIn("4133", facts["start"])
         self.assertIn("8155", facts["eof"])
         self.assertIn("time_modify", facts["metadata"])

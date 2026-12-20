@@ -46,7 +46,7 @@ check_disk() {
 }
 start_storage() {
     mkdir "$phase"
-    if [[ $phase == replay ]]; then
+    if [[ $phase == replay || $phase == journal ]]; then
         [[ $disk == "$tmp/first/cache.img" && $(disk_identity) == "$original_disk" ]]
     else
         disk=$tmp/$phase/cache.img
@@ -62,7 +62,11 @@ start_storage() {
     guest_pid=$CACHE_PID
     input=${CACHE[1]}
     output=${CACHE[0]}
-    expect_guest READY
+    if [[ $phase == journal ]]; then
+        expect_guest JOURNAL_READY
+    else
+        expect_guest READY
+    fi
     if [[ $phase == replay && ${GLIDENFS_STALE_WAL_PID:-0} == 1 ]]; then
         grep -Eq '^CACHE unrelated PID [0-9]+ alive through recovery$' "$phase/serial.log"
     fi
@@ -70,6 +74,7 @@ start_storage() {
     vm=$(pgrep -P "$guest_pid" -f 'qemu-system-x86_64')
     [[ $vm =~ ^[0-9]+$ && /proc/$vm/exe -ef /usr/bin/qemu-system-x86_64 ]]
     ss -H -lntp "src 127.0.0.1 sport = :$nbd_port" | grep -q "pid=$vm,"
+    if [[ $phase == journal ]]; then return 0; fi
     # shellcheck disable=SC2034 # The controller reads this URL.
     volume=nbd://127.0.0.1:$nbd_port/fixture
     if [[ $phase == first || ( $phase == replay && $mode == remount ) ]]; then

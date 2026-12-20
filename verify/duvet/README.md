@@ -61,7 +61,14 @@ their corrected sections, the §18.3 offsets, the number of
 dispositions at each one, and the names and codes of all 19 errors
 against the RFC tables and XDR. Read each remaining check alongside
 the observation. A linked outcome applies only to the case it names.
-Client duties have their own rows. They do not create server citations.
+The summary counts server behaviors with observations and distinguishes
+conditions seen at earlier operations from status codes returned directly
+at COMMIT. A refusal to write cannot establish a verifier change. A session
+without persistence does not exercise DEADSESSION replay. Client duties
+have their own rows. They do not create server citations. With no current
+build attached, the worklist shows only the inventory. These counts
+measure the observations available for the named build. They cannot
+estimate effort or certify closure.
 
 The decisions section lists the individual Verus contracts and caller
 tests for batch selection, delayed errors, session replay and reply
@@ -164,7 +171,7 @@ recordings](../restart.md#linux-resend-recording) use the same filesystem
 requirement. Both a held COMMIT and a disconnected client must pass the
 wire, kernel trace and backing file checks for the recorded build.
 
-For the [twelve storage-VM cuts](../linux/persistent.md#commit-range-recovery),
+For the [twelve storage trials](../linux/persistent.md#commit-range-recovery),
 set `GLIDENFS_RANGE_CUTS=1` and the local GlideFS and MinIO paths before
 recording. Without this option the worklist explicitly reports unrecorded
 range recovery. The [reader](commit_range.py) reopens the trial's private

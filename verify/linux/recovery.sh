@@ -67,6 +67,7 @@ fi
 read -rt 30 command || exit 1
 case "$command" in
     recover) ;;
+    recover-journal) [[ $storage_vm == 1 && $mode == nfs ]] || exit 1 ;;
     recover-spill)
         [[ ${GLIDENFS_SQLITE_REPLAY:-0} == 1 ]] || exit 1
         export GLIDENFS_SQLITE_REPLAY=spill
@@ -75,6 +76,13 @@ case "$command" in
 esac
 if [[ $storage_vm == 1 ]]; then
     save_cache
+    if [[ $command == recover-journal ]]; then
+        phase=journal
+        start_storage
+        signal_cut
+        wait_cut
+        echo JOURNAL_INTERRUPTED
+    fi
     phase=replay
     start_storage
     readback
