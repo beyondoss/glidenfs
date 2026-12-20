@@ -960,3 +960,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | XATT7 | st_xattr.testUpdateExistingAttr | v4.2 | Standalone; both fixtures stop at EXCHANGE_ID with MINOR_VERS_MISMATCH, no case body runs | ~ remainder RC03 (minor 2 refused) | yes (inapplicable: minor 1 only, nfs.rs:54; §16.2.3) | - |
 | XATT8 | st_xattr.testRemoveNonExistingAttr | v4.2 | Standalone; both fixtures stop at EXCHANGE_ID with MINOR_VERS_MISMATCH, no case body runs | ~ remainder RC03 (minor 2 refused) | yes (inapplicable: minor 1 only, nfs.rs:54; §16.2.3) | - |
 | XATT9 | st_xattr.testRemoveExistingAttr | v4.2 | Standalone; both fixtures stop at EXCHANGE_ID with MINOR_VERS_MISMATCH, no case body runs | ~ remainder RC03 (minor 2 refused) | yes (inapplicable: minor 1 only, nfs.rs:54; §16.2.3) | - |
+
+## Lead decisions (2026-12-20)
+
+- **R-1** (krb5 and krb5p refused): RFC 8881 requires servers to *implement* RPCSEC_GSS with Kerberos V5 in all three services. It does not require every export to *accept* all three. Implement krb5 (authentication only) and krb5p (privacy) next to krb5i. Acceptance is per-export policy: by default krb5i and krb5p are accepted and krb5 gets NFS4ERR_WRONGSEC, with SECINFO and SECINFO_NO_NAME listing the accepted flavors. The decision of which flavor an export accepts goes into the isolation lane's admission kernel ([isolation design](../isolation-design.md) D1).
