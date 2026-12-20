@@ -543,7 +543,10 @@ def collect(root, out, run, src, data):
     execute("nextest.log", "cargo", "nextest", "--version")
     table = execute("share.in", sys.executable, "verify/share_table.py", out / "inputs")
     require(table == (src / "verify/fixtures/share-status.in").read_text(), "stale share table")
-    execute("build.log", "cargo", "build", *FEATURES, "--release")
+    # `--workspace --features pkg/feature` leaves the server binary without its features
+    # (the guest would refuse the trusted loopback fixture, D6): name each package.
+    execute("build.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-verify", "--features", "krb5i")
+    execute("build-server.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs", "--features", "krb5i,fixture")
     server, verifier = run / "server", run / "verifier"
     shutil.copy(target / "release/glidenfs", server)
     shutil.copy(target / "release/glidenfs-verify", verifier)
