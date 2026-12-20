@@ -81,35 +81,64 @@ pub proof fn completion_ranks(pending: Set<int>, record: int)
     broadcast use vstd::set::group_set_lemmas;
 }
 
+/// What the recovery book says about one confirmed client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Standing {
+    /// The client's durable record, if it has one.
+    pub record: Option<Kind>,
+    /// The client has sent its global RECLAIM_COMPLETE.
+    pub complete: bool,
+    /// The client's record is still pending in this grace period.
+    pub pending: bool,
+    /// Some client's record is still pending, so grace is not over.
+    pub waiting: bool,
+}
+
+/// What the request asks for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    /// A reclaim of state held before the restart (RFC 8881 18.16.3).
+    Reclaim,
+    /// Any other state-changing request.
+    New,
+}
+
 /// Decide for a confirmed client after checking the deadline and storage fence.
-pub fn admit(record: Option<Kind>, complete: bool, pending: bool, waiting: bool, reclaim: bool)
-    -> (result: Admission)
+pub fn admit(who: Standing, request: Request) -> (result: Admission)
     ensures
-        reclaim && complete ==> result is NoGrace,
-        result is Reclaim <==> (reclaim && !complete && pending && record == Some(Kind::Eligible)),
-        result is NoGrace <==> (reclaim && (complete || !pending || record != Some(Kind::Eligible))),
-        result is Wait <==> (!reclaim && (!complete || waiting)),
-        result is First <==> (!reclaim && complete && !waiting && record == Some(Kind::Participant)),
-        result is Ordinary <==> (!reclaim && complete && !waiting && record == Some(Kind::Eligible)),
-        result is Inconsistent <==> (!reclaim && complete && !waiting && record is None),
+        request is Reclaim && who.complete ==> result is NoGrace,
+        result is Reclaim <==> (request is Reclaim && !who.complete && who.pending
+            && who.record == Some(Kind::Eligible)),
+        result is NoGrace <==> (request is Reclaim && (who.complete || !who.pending
+            || who.record != Some(Kind::Eligible))),
+        result is Wait <==> (request is New && (!who.complete || who.waiting)),
+        result is First <==> (request is New && who.complete && !who.waiting
+            && who.record == Some(Kind::Participant)),
+        result is Ordinary <==> (request is New && who.complete && !who.waiting
+            && who.record == Some(Kind::Eligible)),
+        result is Inconsistent <==> (request is New && who.complete && !who.waiting
+            && who.record is None),
 {
-    let open = !complete;
+    let open = !who.complete;
     #[cfg(feature = "mut_reclaim_after_complete")]
     let open = true;
-    if reclaim {
-        if open && pending && matches!(record, Some(Kind::Eligible)) {
-            Admission::Reclaim
+    match request {
+        Request::Reclaim => {
+            if open && who.pending && matches!(who.record, Some(Kind::Eligible)) {
+                Admission::Reclaim
+            } else {
+                Admission::NoGrace
+            }
+        },
+        Request::New => if !who.complete || who.waiting {
+            Admission::Wait
         } else {
-            Admission::NoGrace
-        }
-    } else if !complete || waiting {
-        Admission::Wait
-    } else {
-        match record {
-            Some(Kind::Eligible) => Admission::Ordinary,
-            Some(Kind::Participant) => Admission::First,
-            None => Admission::Inconsistent,
-        }
+            match who.record {
+                Some(Kind::Eligible) => Admission::Ordinary,
+                Some(Kind::Participant) => Admission::First,
+                None => Admission::Inconsistent,
+            }
+        },
     }
 }
 

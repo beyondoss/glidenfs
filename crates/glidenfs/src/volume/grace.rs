@@ -3,7 +3,9 @@
 //! No new conflicting state until every eligible client has finished or
 //! remaining eligibility has been durably withdrawn at the deadline.
 use super::*;
-use glidenfs_kernels::grace::{Admission, Completion, admit, complete, completion};
+use glidenfs_kernels::grace::{
+    Admission, Completion, Request, Standing, admit, complete, completion,
+};
 use snapshot::{Kind, Records, Snapshot};
 use std::{
     collections::BTreeSet,
@@ -312,10 +314,25 @@ impl Volume {
     // Hold the guard through the reclaim mutation. Otherwise a racing
     // RECLAIM_COMPLETE or timeout could let an ordinary request run first.
     pub(super) fn grant(&self, client: ClientId, reclaim: bool) -> Result<Option<Grant<'_>>> {
+        let request = if reclaim {
+            Request::Reclaim
+        } else {
+            Request::New
+        };
         let Some(grace) = &self.grace else {
-            // Without recovery every client is an ordinary eligible one.
+            // Without recovery there is no grace period, yet RFC 8881
+            // 18.51.3 still binds: "If non-reclaim locking operations are
+            // done before the RECLAIM_COMPLETE, an NFS4ERR_GRACE error will
+            // be returned." So a new request before the client's global
+            // RECLAIM_COMPLETE waits (GRACE), and every reclaim is NO_GRACE.
             let complete = lock(&self.reclaimed)?.contains(&client);
-            return match admit(Some(Kind::Eligible), complete, false, false, reclaim) {
+            let who = Standing {
+                record: Some(Kind::Eligible),
+                complete,
+                pending: false,
+                waiting: false,
+            };
+            return match admit(who, request) {
                 Admission::NoGrace => Err(NO_GRACE),
                 Admission::Wait => Err(GRACE),
                 _ => Ok(None),
@@ -325,13 +342,13 @@ impl Volume {
         let active = book.clients.get(&client).ok_or(NO_GRACE)?;
         let record = active.record;
         let complete = lock(&self.reclaimed)?.contains(&client);
-        match admit(
-            book.records.get(&record).copied(),
+        let who = Standing {
+            record: book.records.get(&record).copied(),
             complete,
-            reclaim && book.pending.contains(&record),
-            !book.pending.is_empty(),
-            reclaim,
-        ) {
+            pending: reclaim && book.pending.contains(&record),
+            waiting: !book.pending.is_empty(),
+        };
+        match admit(who, request) {
             Admission::NoGrace => Err(NO_GRACE),
             Admission::Wait => Err(GRACE),
             Admission::Inconsistent => Err(IO),
@@ -374,6 +391,21 @@ mod tests {
         v.complete(A)?;
         Grant::install(v.grant(A, false)?, || Ok(()))?;
         Ok(())
+    }
+
+    /// RFC 8881 18.51.3: non-reclaim locking before RECLAIM_COMPLETE gets
+    /// NFS4ERR_GRACE, even when the server keeps no recovery store.
+    #[test]
+    fn without_recovery_a_new_request_waits_for_reclaim_complete() -> Result<()> {
+        fixture(|path| {
+            let v = Volume::new(&path.join("v000"))?;
+            assert!(matches!(v.grant(A, false), Err(GRACE)));
+            assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
+            v.complete(A)?;
+            assert!(v.grant(A, false)?.is_none());
+            assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
+            Ok(())
+        })
     }
 
     #[test]
