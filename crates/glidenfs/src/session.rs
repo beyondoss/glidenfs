@@ -796,17 +796,6 @@ impl Sessions {
         table.sessions.remove(&id);
         Ok(())
     }
-    /// Unit tests act as [`test_principal`].
-    #[cfg(test)]
-    pub(crate) fn destroy_client(
-        &self,
-        x: &mut Input<'_>,
-        volume: &Volume,
-        budget: Budget,
-    ) -> Result<()> {
-        self.destroy_client_for(ClientId(x.quad()?), volume, budget, &test_principal())
-    }
-
     /// RFC 8881 18.50.3 and 15.1.6.4: only the principal that established the
     /// client ID may destroy it; any other gets NFS4ERR_WRONG_CRED, whether
     /// or not the record is busy. `binding::destroy_client` decides.

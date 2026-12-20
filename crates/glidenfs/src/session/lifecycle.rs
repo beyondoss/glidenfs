@@ -1,9 +1,8 @@
 //! RFC 8881 §§18.35–37. Use the actual operation XDR and state tables.
 use super::*;
 use crate::status::{
-    BAD_SESSION, BADSLOT, CLIENTID_BUSY, COMPLETE_ALREADY, DELAY, FALSE_RETRY, INVAL, IO,
-    MISORDERED, NO_SPACE, NOENT, NOT_ONLY_OP, NOT_SAME, NOTSUPP, REP_TOO_BIG_TO_CACHE,
-    STALE_CLIENT, TOOSMALL,
+    BAD_SESSION, COMPLETE_ALREADY, DELAY, FALSE_RETRY, INVAL, IO, MISORDERED, NO_SPACE, NOENT,
+    NOT_ONLY_OP, NOT_SAME, NOTSUPP, REP_TOO_BIG_TO_CACHE, STALE_CLIENT, TOOSMALL,
 };
 
 pub(in crate::session) fn exchange(
@@ -429,58 +428,6 @@ fn a_delayed_create_session_does_not_consume_its_sequence() -> Result<()> {
     Ok(())
 }
 
-fn exchange_owner(s: &Sessions, owner: &[u8]) -> Result<ClientId> {
-    let mut arg = Output::default();
-    arg.quad(1);
-    arg.opaque(owner)?;
-    arg.words(&[0, 0, 0]);
-    let mut reply = Output::default();
-    s.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-    Ok(ClientId(Input(&reply.0).quad()?))
-}
-
-#[test]
-fn an_empty_owner_is_a_legal_client() -> Result<()> {
-    // RFC 8881 §18.35.1: co_ownerid is opaque<NFS4_OPAQUE_LIMIT>, so a
-    // zero-length string satisfies the XDR.
-    let s = Sessions::new()?;
-    let id = exchange_owner(&s, b"")?;
-    assert!(lock(&s.table)?.clients.contains_key(&id));
-    Ok(())
-}
-
-#[test]
-fn a_flood_of_unconfirmed_records_never_blocks_a_new_owner() -> Result<()> {
-    // RFC 8881 §18.35.4 item 5: an unconfirmed record that is not confirmed
-    // within a lease SHOULD be removed. A full pending table drops its oldest
-    // record rather than refusing every later owner.
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let (confirmed, ..) = exchange(&s, 1, 0)?;
-    create(&s, &vol, confirmed, 1, 123)?;
-    let first = exchange_owner(&s, &0u32.to_be_bytes())?;
-    {
-        let table = lock(&s.table)?;
-        let c = table.clients.get(&first).ok_or(STALE_CLIENT)?;
-        let aged = Instant::now().checked_sub(std::time::Duration::from_secs(5));
-        *lock(&c.last_renewal)? = aged.ok_or(STALE_CLIENT)?;
-    }
-    for n in 1..1024u32 {
-        exchange_owner(&s, &n.to_be_bytes())?;
-    }
-    // Confirmed records do not count against the pending cap.
-    let last = exchange_owner(&s, b"late")?;
-    let table = lock(&s.table)?;
-    assert!(table.clients.contains_key(&confirmed));
-    assert!(table.clients.contains_key(&last));
-    assert!(!table.clients.contains_key(&first));
-    assert_eq!(
-        table.clients.values().filter(|c| !c.confirmed).count(),
-        1024
-    );
-    Ok(())
-}
-
 fn solo_session() -> Result<Session> {
     let chan = Channel {
         request: 8192,
@@ -538,48 +485,6 @@ fn an_execution_that_never_finishes_leaves_an_uncached_retryable_slot() -> Resul
     );
     assert!(matches!(
         s.begin(&serial(2, false), b"next", 2, 80, 0, &mut Output::default())?,
-        Action::Execute(_)
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Result<()> {
-    // RFC 8881 §15.1.11.3 defines BAD_HIGH_SLOT by the highest_slot argument
-    // against the replier's enforced highest_slotid. A slot beyond the table
-    // is BADSLOT (§15.1.11.2) whatever highest_slot says.
-    let chan = Channel {
-        request: 8192,
-        response: 8192,
-        cached: 4096,
-        ops: 16,
-        slots: 4,
-    };
-    let s = Session {
-        client: ClientId(1),
-        callback: Arc::new(Backchannel::new(
-            Callback::default(),
-            Arc::default(),
-            [1; 16],
-            Channel::default(),
-            3,
-        )),
-        fore: chan,
-        slots: (0..4).map(|_| Mutex::new(Slot::New)).collect(),
-        charge: space::Space::new(1 << 20).charge(1 << 20)?,
-    };
-    let at = |slot, highest| Sequence {
-        slot,
-        highest,
-        ..serial(1, false)
-    };
-    let out = || Output::default();
-    assert_eq!(
-        s.begin(&at(9, 0), b"r", 1, 80, 0, &mut out()).err(),
-        Some(BADSLOT)
-    );
-    assert!(matches!(
-        s.begin(&at(1, 0), b"r", 1, 80, 0, &mut out())?,
         Action::Execute(_)
     ));
     Ok(())
@@ -1459,53 +1364,6 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
 }
 
 #[test]
-fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Result<()> {
-    // RFC 8881 §2.10.6.1.2: a SEQUENCE error neither advances the slot's
-    // sequence ID nor modifies its cache. §2.10.6.4 lets the reply that
-    // reports REP_TOO_BIG itself exceed the grant.
-    let s = solo_session()?;
-    let first = serial(1, true);
-    let Action::Execute(r) = s.begin(&first, b"one", 2, 80, 0, &mut Output::default())? else {
-        return Err(MISORDERED);
-    };
-    r.finish(0, 2, b"cached tail")?;
-    let next = serial(2, true);
-    let roomy = Sequence {
-        next_error: 8,
-        ..serial(2, true)
-    };
-    let uncached = serial(2, false);
-    // TOO_MANY_OPS, REQ_TOO_BIG, REP_TOO_BIG_TO_CACHE and REP_TOO_BIG at
-    // SEQUENCE, and the same when no room is left for the next error.
-    let errors = [
-        (&next, 17, 80, 0, 10070),
-        (&next, 2, 8193, 0, 10065),
-        (&next, 1, 80, 9000, 10067),
-        (&uncached, 1, 80, 9000, 10066),
-        (&roomy, 2, 80, 8156, 10067),
-    ];
-    for (seq, count, len, trailer, status) in errors {
-        let result = s.begin(seq, b"two", count, len, trailer, &mut Output::default());
-        assert_eq!(result.err(), Some(Status(status)));
-        let mut out = Output::default();
-        let replay = s.begin(&first, b"one", 2, 80, 0, &mut out)?;
-        assert!(matches!(
-            replay,
-            Action::Cached {
-                status: 0,
-                count: 2
-            }
-        ));
-        assert!(out.0.ends_with(b"cached tail"));
-    }
-    assert!(matches!(
-        s.begin(&next, b"two", 2, 80, 0, &mut Output::default())?,
-        Action::Execute(_)
-    ));
-    Ok(())
-}
-
-#[test]
 fn exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry() -> Result<()> {
     // RFC 8881 §18.35.3: bits not defined for eia_flags MUST get INVAL.
     let s = Sessions::new()?;
@@ -1530,84 +1388,6 @@ fn exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn create_session_grants_never_exceed_the_offer_or_use_rdma() -> Result<()> {
-    // RFC 8881 §18.36.3: the server MAY decrease the sizes and MUST NOT
-    // increase them; CONN_RDMA is never granted on this transport.
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    for (seq, offer) in [
-        (1, [300, 300, 100, 3, 1]),
-        (2, [8192, 8192, 8192, 128, 8]),
-        (3, [u32::MAX, u32::MAX, u32::MAX, u32::MAX, 64]),
-    ] {
-        let mut arg = Output::default();
-        arg.quad(client.0);
-        arg.words(&[seq, 4 | 2]);
-        for _ in 0..2 {
-            arg.words(&[0]);
-            arg.words(&offer);
-            arg.word(0);
-        }
-        arg.words(&[123, 1, 0]);
-        let mut reply = Output::default();
-        s.create(
-            &mut Input(&arg.0),
-            &mut reply,
-            &vol,
-            Budget::UNLIMITED,
-            &mut Bindings::default(),
-        )?;
-        let mut x = Input(&reply.0);
-        x.fixed::<16>()?;
-        assert_eq!(x.word()?, seq);
-        assert_eq!(x.word()? & 4, 0);
-        x.word()?;
-        let granted = [x.word()?, x.word()?, x.word()?, x.word()?, x.word()?];
-        for (got, asked) in granted.into_iter().zip(offer) {
-            assert!(got <= asked, "{granted:?} exceeds {offer:?}");
-        }
-    }
-    Ok(())
-}
-
-// RFC 8881 8.3: the lease_time attribute (§5.8.1.11) is the period the server
-// enforces. A client renewed one second inside it is live; one second beyond it
-// is expired.
-#[test]
-fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
-    let s = Sessions::new()?;
-    let vol = crate::volume::Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    create(&s, &vol, client, 1, 123)?;
-    let mut files = vol.compound(client);
-    let mut out = Output::default();
-    files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
-    let mut args = Output::default();
-    args.words(&[1, 1 << 10]); // GETATTR lease_time (attribute 10)
-    let mut out = Output::default();
-    files.operation(9, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
-    let mut x = Input(&out.0);
-    assert_eq!((x.word()?, x.word()?), (1, 1 << 10));
-    let lease = Input(x.opaque(4)?).word()?;
-    let period = std::time::Duration::from_secs(u64::from(lease));
-    let now = Instant::now();
-    let renew = |age: std::time::Duration| -> Result<()> {
-        let mut table = lock(&s.table)?;
-        *lock(&table.clients.get(&client).ok_or(STALE_CLIENT)?.last_renewal)? = now - age;
-        table.next_expiry = Some(now);
-        Ok(())
-    };
-    renew(period - std::time::Duration::from_secs(1))?;
-    s.expire(&vol, now)?;
-    assert_eq!(lock(&s.table)?.sessions.len(), 1);
-    renew(period + std::time::Duration::from_secs(1))?;
-    s.expire(&vol, now)?;
-    assert!(lock(&s.table)?.sessions.is_empty());
-    Ok(())
-}
-
 // ---- Independent RFC 8881 tests for the remaining sessions gap rows ----
 // Expectations come from the RFC text quoted per test, not from the code.
 
@@ -1616,154 +1396,6 @@ pub(super) fn open_export() -> Result<crate::server::Export> {
         sessions: Sessions::new()?,
         volume: Volume::new(std::path::Path::new("."))?,
     })
-}
-
-fn flags_of(s: &Sessions, owner: &[u8], verifier: u64) -> Result<(ClientId, u32)> {
-    let mut arg = Output::default();
-    arg.quad(verifier);
-    arg.opaque(owner)?;
-    arg.words(&[0, 0, 0]);
-    let mut reply = Output::default();
-    s.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-    let mut x = Input(&reply.0);
-    let granted = ClientId(x.quad()?);
-    x.word()?;
-    Ok((granted, x.word()?))
-}
-
-// RFC 8881 §18.35.3: "A server MUST NOT provide the same client ID to two
-// different incarnations of an eia_clientowner." §18.35.4 case 4: EXCHANGE_ID
-// on an unconfirmed record deletes it and generates a new client ID, and
-// case 5: a restart (new verifier) gets another ID beside the confirmed one.
-#[test]
-fn every_incarnation_of_an_owner_gets_a_different_client_id() -> Result<()> {
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let mut seen = std::collections::HashSet::new();
-    for verifier in 1..=300 {
-        let (first, ..) = exchange(&s, verifier, 0)?;
-        assert!(
-            seen.insert(first.0),
-            "client ID reused at verifier {verifier}"
-        );
-        if verifier % 3 == 0 {
-            // Retry before confirmation: case 4, a new ID, the old record gone.
-            let (retry, ..) = exchange(&s, verifier, 0)?;
-            assert!(seen.insert(retry.0), "retry reused a client ID");
-            assert_eq!(create(&s, &vol, first, 1, 1), Err(STALE_CLIENT));
-            create(&s, &vol, retry, 1, 1)?;
-        }
-    }
-    Ok(())
-}
-
-// RFC 8881 §18.35.4: an unconfirmed record that is not confirmed within a
-// lease period SHOULD be removed. The lease is 90 s here (§8.3 leaves it to
-// the server).
-#[test]
-fn an_unconfirmed_client_is_removed_after_one_lease_period() -> Result<()> {
-    use std::time::{Duration, Instant};
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let start = Instant::now();
-    let (pending, ..) = exchange(&s, 1, 0)?;
-    s.expire(&vol, start + Duration::from_secs(89))?;
-    assert!(lock(&s.table)?.clients.contains_key(&pending));
-    s.expire(&vol, Instant::now() + Duration::from_secs(91))?;
-    assert!(!lock(&s.table)?.clients.contains_key(&pending));
-    Ok(())
-}
-
-// RFC 8881 §2.4.3: after the lease expires with no state, EXCHANGE_ID for
-// the same owner MUST be allowed and the new record confirmed by CREATE_SESSION.
-#[test]
-fn an_owner_whose_lease_expired_can_exchange_and_confirm_again() -> Result<()> {
-    use std::time::{Duration, Instant};
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let (old, ..) = exchange(&s, 1, 0)?;
-    let first = create(&s, &vol, old, 1, 123)?;
-    s.expire(&vol, Instant::now() + Duration::from_secs(91))?;
-    assert_eq!(s.find(first).err(), Some(BAD_SESSION));
-    let (new, _, flags) = exchange(&s, 1, 0)?;
-    assert_ne!(new, old);
-    assert_eq!(flags & 0x8000_0000, 0, "a new record is unconfirmed");
-    let second = create(&s, &vol, new, 1, 123)?;
-    assert_eq!(s.find(second)?.client, new);
-    Ok(())
-}
-
-// RFC 8881 §18.50.3: DESTROY_CLIENTID removes the record. A second destroy
-// has nothing to remove and fails with STALE_CLIENTID without side effects.
-#[test]
-fn destroy_clientid_removes_once_and_is_stale_after() -> Result<()> {
-    let export = open_export()?;
-    let (id, ..) = exchange(&export.sessions, 1, 0)?;
-    let session = create(&export.sessions, &export.volume, id, 1, 123)?;
-    let (other, ..) = {
-        let mut arg = Output::default();
-        arg.quad(2);
-        arg.opaque(b"other")?;
-        arg.words(&[0, 0, 0]);
-        let mut reply = Output::default();
-        export
-            .sessions
-            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-        (ClientId(Input(&reply.0).quad()?), ())
-    };
-    let destroy = |client: ClientId| {
-        let mut arg = Output::default();
-        arg.quad(client.0);
-        export
-            .sessions
-            .destroy_client(&mut Input(&arg.0), &export.volume, Budget::UNLIMITED)
-    };
-    assert_eq!(destroy(id), Err(CLIENTID_BUSY), "sessions exist");
-    let mut link = Bindings::default();
-    link.attach(&export.sessions.find(session)?);
-    export.sessions.destroy_session(
-        Input(&session).fixed()?,
-        None,
-        true,
-        Budget::UNLIMITED,
-        &link,
-    )?;
-    destroy(id)?;
-    assert_eq!(destroy(id), Err(STALE_CLIENT));
-    // Only the named client was touched.
-    assert!(lock(&export.sessions.table)?.clients.contains_key(&other));
-    Ok(())
-}
-
-// RFC 8881 §2.10.1: "A single session MUST NOT serve multiple clients."
-#[test]
-fn a_session_is_bound_to_the_one_client_that_created_it() -> Result<()> {
-    let export = open_export()?;
-    let (x, ..) = exchange(&export.sessions, 1, 0)?;
-    let sx = create(&export.sessions, &export.volume, x, 1, 1)?;
-    let (y, ..) = {
-        let mut arg = Output::default();
-        arg.quad(2);
-        arg.opaque(b"other")?;
-        arg.words(&[0, 0, 0]);
-        let mut reply = Output::default();
-        export
-            .sessions
-            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-        (ClientId(Input(&reply.0).quad()?), ())
-    };
-    let sy = create(&export.sessions, &export.volume, y, 1, 1)?;
-    assert_ne!(sx, sy);
-    assert_eq!(export.sessions.find(sx)?.client, x);
-    assert_eq!(export.sessions.find(sy)?.client, y);
-    // Rebinding connections to both sessions leaves each with its own client.
-    let mut link = Bindings::default();
-    for id in [sx, sy] {
-        link.bind(&export.sessions.find(id)?, 3)?;
-    }
-    assert_eq!(export.sessions.find(sx)?.client, x);
-    assert_eq!(export.sessions.find(sy)?.client, y);
-    Ok(())
 }
 
 pub(super) struct Seq {
@@ -1776,7 +1408,6 @@ pub(super) struct Seq {
 
 pub(super) struct Answer {
     pub(super) status: u32,
-    pub(super) count: u32,
     // sr_sequenceid, sr_slotid, sr_highest_slotid, sr_target_highest_slotid, flags.
     pub(super) sequence: Option<[u32; 5]>,
     raw: Vec<u8>,
@@ -1814,7 +1445,6 @@ pub(super) fn run(
     }
     Ok(Answer {
         status,
-        count,
         sequence,
         raw: reply.0,
     })
@@ -1842,141 +1472,6 @@ pub(super) fn create_slots(
     )?;
     let id: SessionId = Input(&reply.0).fixed()?;
     Ok((client, id))
-}
-
-// RFC 8881 §2.10.6.1: sr_highest_slotid "SHOULD be no less than the
-// highest_slotid the requester indicated" (and cannot exceed the table).
-#[test]
-fn sr_highest_slotid_is_at_least_the_requested_and_within_the_table() -> Result<()> {
-    let export = open_export()?;
-    let (_, id) = create_slots(&export, 8)?;
-    let mut bindings = Bindings::default();
-    for highest in 0..8 {
-        let seq = Seq {
-            id,
-            serial: 1,
-            slot: highest,
-            highest,
-            cache: false,
-        };
-        let a = run(&export, &seq, 0, &[], &mut bindings)?;
-        assert_eq!(a.status, 0);
-        let [serial, slot, sr_highest, target, _] = a.sequence.ok_or(INVAL)?;
-        assert_eq!((serial, slot), (1, highest));
-        assert!(sr_highest >= highest, "highest {highest} -> {sr_highest}");
-        assert!(sr_highest <= 7);
-        assert!(target <= 7);
-    }
-    Ok(())
-}
-
-// RFC 8881 §2.10.6.1.1: a successful SEQUENCE reply is always cached, so a
-// retry of a SEQUENCE-only request returns it; §2.10.6.1.3: a retry of a
-// longer request whose reply was not cached returns SEQUENCE's result and
-// NFS4ERR_RETRY_UNCACHED_REP for the next operation.
-#[test]
-fn the_sequence_result_is_replayed_even_when_the_rest_was_not_cached() -> Result<()> {
-    let export = open_export()?;
-    let (_, id) = create_slots(&export, 2)?;
-    let mut bindings = Bindings::default();
-    let only = Seq {
-        id,
-        serial: 1,
-        slot: 0,
-        highest: 1,
-        cache: false,
-    };
-    let first = run(&export, &only, 0, &[], &mut bindings)?;
-    let retry = run(&export, &only, 0, &[], &mut bindings)?;
-    assert_eq!((first.status, retry.status), (0, 0));
-    assert_eq!(
-        first.sequence.map(|s| (s[0], s[1])),
-        retry.sequence.map(|s| (s[0], s[1]))
-    );
-    let longer = Seq { slot: 1, ..only };
-    let first = run(&export, &longer, 1, &24u32.to_be_bytes(), &mut bindings)?;
-    assert_eq!(first.status, 0);
-    let retry = run(&export, &longer, 1, &24u32.to_be_bytes(), &mut bindings)?;
-    assert_eq!(retry.status, 10068);
-    assert_eq!(retry.count, 2);
-    assert!(retry.sequence.is_some(), "SEQUENCE succeeded in the retry");
-    Ok(())
-}
-
-// RFC 8881 §18.46.3 gives both OP_NOT_IN_SESSION and SEQUENCE_POS for
-// PUTROOTFH, SEQUENCE and states no precedence. Either is conformant. The
-// request must leave the slot unused.
-#[test]
-fn sequence_not_first_fails_with_a_session_error_and_leaves_the_slot_unused() -> Result<()> {
-    let export = open_export()?;
-    let (_, id) = create_slots(&export, 1)?;
-    let mut call = Output::default();
-    call.words(&[0, 1, 2, 24, 53]);
-    call.0.extend_from_slice(&id);
-    call.words(&[1, 0, 0, 0]);
-    let mut reply = Output(vec![0; 28]);
-    crate::nfs::compound(
-        &mut Input(&call.0),
-        &mut reply,
-        &export,
-        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
-    )?;
-    let status = Input(reply.0.get(28..).ok_or(BAD_XDR)?).word()?;
-    assert!([10071, 10064].contains(&status), "status {status}");
-    let seq = Seq {
-        id,
-        serial: 1,
-        slot: 0,
-        highest: 0,
-        cache: false,
-    };
-    assert_eq!(
-        run(&export, &seq, 0, &[], &mut Bindings::default())?.status,
-        0
-    );
-    Ok(())
-}
-
-// RFC 8881 §18.46.3: "If SEQUENCE returns an error ... the associated lease
-// MUST NOT be renewed"; §8.3: a SEQUENCE that is processed renews the lease.
-#[test]
-fn only_a_successful_sequence_renews_the_lease() -> Result<()> {
-    let export = open_export()?;
-    let (client, id) = create_slots(&export, 2)?;
-    let renewed = || -> Result<std::time::Instant> {
-        let table = lock(&export.sessions.table)?;
-        let c = table.clients.get(&client).ok_or(STALE_CLIENT)?;
-        Ok(*lock(&c.last_renewal)?)
-    };
-    let mut bindings = Bindings::default();
-    let seq = |serial, slot| Seq {
-        id,
-        serial,
-        slot,
-        highest: 1,
-        cache: true,
-    };
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let before = renewed()?;
-    // MISORDERED, BADSLOT.
-    assert_eq!(
-        run(&export, &seq(9, 0), 0, &[], &mut bindings)?.status,
-        10063
-    );
-    assert_eq!(
-        run(&export, &seq(1, 5), 0, &[], &mut bindings)?.status,
-        10053
-    );
-    assert_eq!(renewed()?, before, "failed SEQUENCE renewed the lease");
-    assert_eq!(run(&export, &seq(1, 0), 0, &[], &mut bindings)?.status, 0);
-    let after = renewed()?;
-    assert!(after > before);
-    // FALSE_RETRY: same slot and ID, different request.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let status = run(&export, &seq(1, 0), 1, &24u32.to_be_bytes(), &mut bindings)?.status;
-    assert_eq!(status, 10076);
-    assert_eq!(renewed()?, after, "FALSE_RETRY renewed the lease");
-    Ok(())
 }
 
 // RFC 8881 §18.36.3: CREATE_SESSION after SEQUENCE has no direct relation to
@@ -2037,22 +1532,6 @@ fn create_session_inside_a_sequence_compound_is_unrelated_and_retries_replay() -
     Ok(())
 }
 
-// RFC 8881 §18.35.3: the server MAY return EXCHGID4_FLAG_BIND_PRINC_STATEID
-// and MUST set exactly one of the three pNFS role flags. Only defined bits
-// may appear.
-#[test]
-fn exchange_id_reply_flags_use_only_defined_bits_and_one_pnfs_role() -> Result<()> {
-    let s = Sessions::new()?;
-    // SUPP_MOVED_REFER, SUPP_MOVED_MIGR, BIND_PRINC_STATEID, pNFS roles, CONFIRMED_R.
-    let defined = 0x1 | 0x2 | 0x100 | 0x7_0000 | 0x8000_0000;
-    for verifier in 1..=3 {
-        let (_, flags) = flags_of(&s, format!("o{verifier}").as_bytes(), verifier)?;
-        assert_eq!(flags & !defined, 0, "flags {flags:#x}");
-        assert_eq!((flags & 0x7_0000).count_ones(), 1, "flags {flags:#x}");
-    }
-    Ok(())
-}
-
 // RFC 8881 §2.10.6.1: slot ID, sequence ID and session ID replace the XID for
 // matching, but the replier MUST return the XID of the request it answers. A
 // retry on a new XID gets a reply carrying that new XID.
@@ -2085,86 +1564,6 @@ fn replies_carry_the_xid_of_their_own_request_including_retries() -> Result<()> 
     }
     assert_eq!(xids, [0xaaaa_0001, 0xbbbb_0002, 0xcccc_0003]);
     Ok(())
-}
-
-fn restart_export(dir: &std::path::Path) -> Result<crate::server::Export> {
-    let mut volume = Volume::new(std::path::Path::new("."))?;
-    volume.test_grace(dir)?;
-    Ok(crate::server::Export {
-        sessions: Sessions::new()?,
-        volume,
-    })
-}
-
-fn enroll(export: &crate::server::Export, owner: &[u8]) -> Result<(ClientId, SessionId)> {
-    let mut arg = Output::default();
-    arg.quad(1);
-    arg.opaque(owner)?;
-    arg.words(&[0, 0, 0]);
-    let mut reply = Output::default();
-    export
-        .sessions
-        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-    let mut x = Input(&reply.0);
-    let client = ClientId(x.quad()?);
-    let seq = x.word()?;
-    let id = create(&export.sessions, &export.volume, client, seq, 123)?;
-    Ok((client, id))
-}
-
-// RFC 8881 §18.46.3: SEQ4_STATUS_RESTART_RECLAIM_NEEDED is "set ... due to
-// server restart, the client must reclaim locking state. Until the client
-// sends a global RECLAIM_COMPLETE (Section 18.51), every SEQUENCE operation
-// will return" it. A client that held no state before the restart has
-// nothing to reclaim, so it never sees the flag.
-#[test]
-fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_complete() -> Result<()> {
-    const RESTART_RECLAIM_NEEDED: u32 = 0x100;
-    let dir = std::env::temp_dir().join(format!(
-        "glidenfs-reclaim-flag-{:x}",
-        u64::from_be_bytes(random()?)
-    ));
-    std::fs::create_dir(&dir)?;
-    let result = (|| {
-        {
-            let before = restart_export(&dir)?;
-            let (holder, _) = enroll(&before, b"holder")?;
-            before.volume.complete(holder)?;
-            before.volume.publish_first_state(holder)?;
-        }
-        let after = restart_export(&dir)?;
-        let (_, held) = enroll(&after, b"holder")?;
-        let (_, stranger) = enroll(&after, b"stranger")?;
-        let flags = |id, serial, ops: &[u8], count| -> Result<u32> {
-            let seq = Seq {
-                id,
-                serial,
-                slot: 0,
-                highest: 0,
-                cache: false,
-            };
-            let answer = run(&after, &seq, count, ops, &mut Bindings::default())?;
-            assert_eq!(answer.status, 0);
-            Ok(answer.sequence.ok_or(BAD_XDR)?[4])
-        };
-        for serial in 1..=3 {
-            assert_eq!(
-                flags(held, serial, &[], 0)? & RESTART_RECLAIM_NEEDED,
-                RESTART_RECLAIM_NEEDED,
-                "SEQUENCE {serial} before RECLAIM_COMPLETE"
-            );
-        }
-        assert_eq!(flags(stranger, 1, &[], 0)? & RESTART_RECLAIM_NEEDED, 0);
-        // The RECLAIM_COMPLETE's own SEQUENCE still precedes it.
-        let mut ops = Output::default();
-        ops.words(&[58, 0]);
-        flags(held, 4, &ops.0, 1)?;
-        assert_eq!(flags(held, 5, &[], 0)? & RESTART_RECLAIM_NEEDED, 0);
-        assert_eq!(flags(stranger, 2, &[], 0)? & RESTART_RECLAIM_NEEDED, 0);
-        Ok(())
-    })();
-    std::fs::remove_dir_all(&dir)?;
-    result
 }
 
 // ST-K12. RFC 8881 18.51.3 and 2.10.6.1: RECLAIM_COMPLETE is not one of the

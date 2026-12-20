@@ -33,7 +33,7 @@ pub(super) fn who(name: &str) -> Who {
 impl Fixture {
     /// One operation as the whole COMPOUND, as `by`: the COMPOUND status and
     /// the reply body after the opcode and its status.
-    fn solo(&self, by: &mut Who, op: u32, args: &Output) -> Result<(u32, Vec<u8>)> {
+    pub(super) fn solo(&self, by: &mut Who, op: u32, args: &Output) -> Result<(u32, Vec<u8>)> {
         let mut request = Output::default();
         request.words(&[0, 1, 1, op]);
         request.0.extend_from_slice(&args.0);
@@ -67,17 +67,30 @@ impl Fixture {
         verifier: u64,
         flags: u32,
     ) -> Result<(u32, u64)> {
+        let (status, client, _) = self.exchange_flags_as(by, owner, verifier, flags)?;
+        Ok((status, client))
+    }
+
+    /// EXCHANGE_ID: (status, client id, eir_flags).
+    pub(super) fn exchange_flags_as(
+        &self,
+        by: &mut Who,
+        owner: &[u8],
+        verifier: u64,
+        flags: u32,
+    ) -> Result<(u32, u64, u32)> {
         let mut arg = Output::default();
         arg.quad(verifier);
         arg.opaque(owner)?;
         arg.words(&[flags, 0, 0]);
         let (status, body) = self.solo(by, OP_EXCHANGE_ID, &arg)?;
-        let client = if status == OK {
-            Input(&body).quad()?
-        } else {
-            0
-        };
-        Ok((status, client))
+        if status != OK {
+            return Ok((status, 0, 0));
+        }
+        let mut x = Input(&body);
+        let client = x.quad()?;
+        x.word()?; // eir_sequenceid
+        Ok((status, client, x.word()?))
     }
 
     /// CREATE_SESSION with one slot: (status, session id).

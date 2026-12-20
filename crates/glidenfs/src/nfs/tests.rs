@@ -11,6 +11,7 @@ use std::{fs, path::PathBuf};
 mod courtesy;
 mod decode;
 mod independent;
+mod lifecycle_rows;
 mod independent_b;
 mod principals;
 mod remainder;

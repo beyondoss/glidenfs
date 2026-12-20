@@ -45,24 +45,27 @@ fn ss_identifiers_of_a_previous_instance_are_stale_and_never_reused() -> Result<
     Ok(())
 }
 
-// SEQUENCE on `slot` of `session`, naming `highest`, followed by `ops`
-// PUTROOTFH operations. The reply's (status, result count, SEQUENCE results
-// [sequence id, slot, highest, target, flags] if it has them).
-type Answer = (u32, u32, Option<[u32; 5]>);
+/// SEQUENCE results [sequence id, slot, highest, target highest, flags].
+pub(super) type SequenceResults = [u32; 5];
+
+/// The reply to one request: COMPOUND status, result count, and SEQUENCE's
+/// results when it succeeded.
+pub(super) type Answer = (u32, u32, Option<SequenceResults>);
+
+/// Where a request goes: (slot, sequence id, highest slot id, cachethis).
+pub(super) type At = (u32, u32, u32, bool);
 
 impl Fixture {
-    fn on_slot(
-        &self,
-        session: [u8; 16],
-        (slot, serial, highest): (u32, u32, u32),
-        ops: u32,
-    ) -> Result<Answer> {
+    /// SEQUENCE at `at` on `session`, followed by `ops` (each one operation's
+    /// XDR words).
+    pub(super) fn on_slot(&self, session: [u8; 16], at: At, ops: &[&[u32]]) -> Result<Answer> {
+        let (slot, serial, highest, cache) = at;
         let mut x = Output::default();
-        x.words(&[0, 1, 1 + ops, 53]);
+        x.words(&[0, 1, 1 + u32::try_from(ops.len()).map_err(|_| BAD_XDR)?, 53]);
         x.0.extend_from_slice(&session);
-        x.words(&[serial, slot, highest, 1]);
-        for _ in 0..ops {
-            x.word(24);
+        x.words(&[serial, slot, highest, u32::from(cache)]);
+        for op in ops {
+            x.words(op);
         }
         let out = self.dispatch(&x)?;
         let mut r = Input(&out.0);
@@ -85,10 +88,11 @@ impl Fixture {
         Ok((status, count, Some(seq)))
     }
 
-    fn eight_slots(&self) -> Result<[u8; 16]> {
+    /// A confirmed client with a session of `slots` slots.
+    pub(super) fn slotted(&self, slots: u32) -> Result<[u8; 16]> {
         let mut by = who("alice");
         let client = self.exchange_as(&mut by, b"slots", 1, 0)?.1;
-        Ok(self.create_slots_as(&mut by, client, 1, 8)?.1)
+        Ok(self.create_slots_as(&mut by, client, 1, slots)?.1)
     }
 }
 
@@ -109,21 +113,21 @@ impl Fixture {
 #[test]
 fn sl13_a_slot_above_the_lowered_highest_is_retired_with_its_badslot_or_retained() -> Result<()> {
     let f = Fixture::new()?;
-    let id = f.eight_slots()?;
-    let first = f.on_slot(id, (ABOVE, 1, ABOVE), 1)?;
+    let id = f.slotted(8)?;
+    let first = f.on_slot(id, (ABOVE, 1, ABOVE, true), &[PUTROOTFH])?;
     assert_eq!((first.0, first.1), (OK, CACHED_RESULTS));
     f.export
         .sessions
         .lower_enforced_highest_for_test(id, LOWERED)?;
-    let retry = f.on_slot(id, (ABOVE, 1, ABOVE), 1)?;
+    let retry = f.on_slot(id, (ABOVE, 1, ABOVE, true), &[PUTROOTFH])?;
     assert_eq!(
         (retry.0, retry.1),
         (OK, CACHED_RESULTS),
         "a retry above the lowered highest is replayed"
     );
-    let next = f.on_slot(id, (ABOVE, 2, LOWERED), 1)?;
+    let next = f.on_slot(id, (ABOVE, 2, LOWERED, true), &[PUTROOTFH])?;
     let retired = next.0 == BADSLOT.0;
-    let retry = f.on_slot(id, (ABOVE, 1, ABOVE), 1)?;
+    let retry = f.on_slot(id, (ABOVE, 1, ABOVE, true), &[PUTROOTFH])?;
     let replayed = retry.0 == OK && retry.1 == CACHED_RESULTS;
     assert_eq!(
         (retired, replayed),
@@ -144,11 +148,11 @@ fn sl13_a_slot_above_the_lowered_highest_is_retired_with_its_badslot_or_retained
 #[test]
 fn sl13_a_request_within_the_lowered_highest_reports_the_new_limit() -> Result<()> {
     let f = Fixture::new()?;
-    let id = f.eight_slots()?;
+    let id = f.slotted(8)?;
     f.export
         .sessions
         .lower_enforced_highest_for_test(id, LOWERED)?;
-    let (status, _, seq) = f.on_slot(id, (LOWERED, 1, LOWERED), 0)?;
+    let (status, _, seq) = f.on_slot(id, (LOWERED, 1, LOWERED, true), &[])?;
     assert_eq!(status, OK);
     let [_, slot, highest, ..] = seq.ok_or(BADSLOT)?;
     assert_eq!((slot, highest), (LOWERED, LOWERED));
