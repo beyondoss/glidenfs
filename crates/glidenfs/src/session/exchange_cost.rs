@@ -4,6 +4,7 @@
 //! measures them; run with
 //! `cargo test --release -p glidenfs --lib exchange_cost -- --ignored --nocapture`.
 use super::*;
+use crate::status::SERVERFAULT;
 use std::time::Instant;
 
 const SAMPLES: usize = 60;
@@ -49,7 +50,8 @@ fn measure(table: usize, unconfirmed: usize) -> Result<(f64, f64)> {
         }
     }
     micros.sort_by(f64::total_cmp);
-    Ok((micros[SAMPLES / 2], micros[SAMPLES * 95 / 100]))
+    let at = |i: usize| micros.get(i).copied().ok_or(SERVERFAULT);
+    Ok((at(SAMPLES / 2)?, at(SAMPLES * 95 / 100)?))
 }
 
 #[test]
