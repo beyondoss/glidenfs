@@ -2,7 +2,7 @@
 //! value is quoted from RFC 8881 in the comment above its test, never from
 //! what the code returns. Section numbers are RFC 8881.
 use super::*;
-use crate::status::{BAD_STATE, BAD_XDR, GRACE, LOCKED, NO_FH, NO_GRACE, ROFS, SERVERFAULT};
+use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE, LOCKED, NO_FH, NO_GRACE, ROFS, SERVERFAULT};
 
 fn code<T>(r: Result<T>) -> u32 {
     r.err().map_or(0, |e| e.0)
@@ -717,4 +717,19 @@ fn a_truncating_open_without_write_access_leaves_the_file_alone() -> Result<()> 
 #[test]
 fn a_read_only_filesystem_error_maps_to_rofs() {
     assert_eq!(Status::from(rustix::io::Errno::ROFS), ROFS);
+}
+
+// RFC 8881 8.2.3: "other" is never reused. The counter stops at its end.
+#[test]
+fn the_stateid_counter_stops_at_the_end_instead_of_wrapping() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    fixture(|v, _| {
+        v.stateids.store(u64::MAX - 2, Relaxed);
+        v.fresh_stateid()?;
+        for _ in 0..4 {
+            assert_eq!(v.fresh_stateid().err(), Some(DELAY));
+        }
+        assert_eq!(v.stateids.load(Relaxed), u64::MAX);
+        Ok(())
+    })
 }

@@ -167,7 +167,7 @@ impl Node {
         Ok(observe(dirty, pending.taken, generations))
     }
 
-    // Lock order is namespace, anonymous, opens, sync, pending, generation.
+    // Lock order: the table on `Volume` (volume.rs).
     // Hold sync from detach until the flush succeeds or fences the export.
     // The next UNSTABLE write gets its own independent error cursor.
     fn begin_commit(

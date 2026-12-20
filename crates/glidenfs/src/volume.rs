@@ -240,6 +240,20 @@ impl std::ops::Deref for IoFile<'_> {
         }
     }
 }
+/// Lock order. Take a lock only while holding locks that are above it in
+/// this table, never one below it. Every site was checked against the code.
+///
+/// | rank | lock | held together with |
+/// |------|------|--------------------|
+/// | 1 | `grace.book` (volume/grace.rs) | then `opens` and `locks` (`has_state`), then `reclaimed` (`complete`, `grant`) |
+/// | 2 | the node's directory locks, in handle order for rename (volume/namespace.rs), then its `anonymous` set | before `opens` (writeback) |
+/// | 3 | `opens` | then `locks`, `handles`, `reclaimed` (`release_clients`); `handles` (`retire`) |
+/// | 4 | `locks` | then `handles`, `reclaimed` |
+/// | 5 | `handles` | then `reclaimed` |
+/// | 6 | `reclaimed` | a leaf: nothing is taken under it |
+/// | 7 | `writeback.sync`, then `pending`, then the node's `generation` | after `opens` (volume/writeback.rs) |
+///
+/// A new lock goes into this table, at the rank its acquisitions force.
 pub(crate) struct Volume {
     root: Arc<Node>,
     max_file_size: u64,

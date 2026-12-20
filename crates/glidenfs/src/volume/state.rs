@@ -94,11 +94,16 @@ impl Grants {
 }
 impl Volume {
     pub(super) fn fresh_stateid(&self) -> Result<StateId> {
+        // `fetch_update` stops at u64::MAX: a wrapped counter would reuse ids.
         let counter = self
             .stateids
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .checked_add(1)
-            .ok_or(DELAY)?;
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_add(1),
+            )
+            .or(Err(DELAY))?
+            + 1;
         StateId::new(self.boot, counter)
     }
 }

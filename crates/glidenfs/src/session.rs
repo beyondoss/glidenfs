@@ -59,6 +59,10 @@ pub(crate) fn lock_io<T>(m: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
 fn poisoned<G>(e: &std::sync::PoisonError<G>) {
     crate::server::report(format_args!("poisoned lock, failing closed: {e}"));
 }
+/// The operation count an aborted request records. Only a lone SEQUENCE is
+/// replayable without a cached reply (RFC 8881 §2.10.6.1.1), so any count other
+/// than 1 leaves the slot unreplayable, which `replay::aborted` names.
+const ABORTED_OPS: u32 = 2;
 const PENDING_CLIENTS: usize = 1024;
 const UPDATE: u32 = 0x4000_0000;
 const CONFIRMED: u32 = 0x8000_0000;
@@ -884,7 +888,8 @@ impl Drop for Reservation<'_> {
             return;
         }
         let mut bytes = std::mem::take(&mut self.buffer);
-        replay::record_reply(&mut bytes, self.request, &[], false, 2);
+        let stored = replay::record_reply(&mut bytes, self.request, &[], false, ABORTED_OPS);
+        debug_assert!(!stored);
         let Ok(mut slot) = lock(self.slot) else {
             return;
         };
