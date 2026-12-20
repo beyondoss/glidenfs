@@ -65,3 +65,8 @@ pub(crate) const NOT_ONLY_OP: Status = Status(10081);
 const WRONG_CRED_CODE: u32 = 10082;
 pub(crate) const WRONG_CRED: Status = Status(WRONG_CRED_CODE);
 pub(crate) const WRONG_TYPE: Status = Status(10083);
+/// NFS4ERR_DIRDELEG_UNAVAIL, RFC 8881 15.1.14.2.
+#[cfg(test)]
+const DIRDELEG_UNAVAIL_CODE: u32 = 10084;
+#[cfg(test)]
+pub(crate) const DIRDELEG_UNAVAIL: Status = Status(DIRDELEG_UNAVAIL_CODE);

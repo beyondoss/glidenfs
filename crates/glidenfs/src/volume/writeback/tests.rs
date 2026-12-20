@@ -1018,6 +1018,7 @@ fn clean_commit_checks_the_sync_result() -> Result<()> {
     })
 }
 
+mod independent;
 mod stateright;
 
 #[test]

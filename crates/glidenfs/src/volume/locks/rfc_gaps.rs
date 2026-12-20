@@ -11,6 +11,8 @@ use crate::status::{
 const MAX: u64 = u64::MAX;
 
 /// A disposable export with two regular files, a fifo and a socket.
+mod independent;
+
 fn lab(test: impl FnOnce(&Volume) -> Result<()>) -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "glidenfs-lock-gaps-{:x}",
