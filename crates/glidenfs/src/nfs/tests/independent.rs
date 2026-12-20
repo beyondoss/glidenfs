@@ -162,8 +162,8 @@ fn sq2_forward_operations_without_a_leading_sequence_are_op_not_in_session() -> 
         assert_eq!(
             status(&f, &mut Bindings::default(), &request)?,
             OP_NOT_IN_SESSION.0,
-            "operation {}",
-            words[0]
+            "operation {:?}",
+            words.first()
         );
     }
     Ok(())
@@ -237,7 +237,9 @@ fn st_o03_open_makes_the_opened_file_the_current_filehandle() -> Result<()> {
         &[PUTROOTFH, LOOKUP_V000, LOOKUP_ITEM, &[OP_GETFH]],
     )?;
     let looked_up = f.run(&looked_up, OK, 5)?;
-    let handle = &looked_up[be(&[24, OK, 15, OK, 15, OK]).len()..];
+    let handle = looked_up
+        .get(be(&[24, OK, 15, OK, 15, OK]).len()..)
+        .ok_or(BAD_XDR)?;
     let mut open = open_in(&f, session, 3, OPEN_NULL, b"item")?;
     open.patch(8, 5)?;
     open.word(OP_GETFH);

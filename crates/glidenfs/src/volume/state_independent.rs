@@ -39,7 +39,10 @@ fn unlock(files: &mut Files<'_>, held: StateId, len: u64) -> Result<StateId> {
 
 fn tested(files: &mut Files<'_>, id: StateId) -> Result<u32> {
     let out = op(files, OP_TEST_STATEID, &stateid_then(id, &[]).prefixed(1)?)?;
-    Ok(u32::try_from(Input(&out).quad()? & 0xffff_ffff).map_err(|_| BAD_XDR)?)
+    // The reply is the count, then one status per stateid.
+    let mut reply = Input(&out);
+    reply.word()?;
+    reply.word()
 }
 
 trait Prefixed {
