@@ -1,7 +1,7 @@
 //! One guaranteed admission slot per listener. Remaining slots are shared.
 //! The lock covers counter updates only, never thread creation or RPCs.
 use crate::pool::Shape;
-use glidenfs_kernels::admission::{may_connect, may_preauth_from, may_preauth_pool};
+use glidenfs_kernels::admission::{may_preauth_from, may_preauth_pool};
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -131,7 +131,9 @@ pub(super) const CONNECTIONS: Shape = Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidenfs_kernels::admission::{CONNECTIONS_PER_SOURCE, PRE_AUTH_PER_SOURCE, PRE_AUTH_POOL};
+    use glidenfs_kernels::admission::{
+        CONNECTIONS_PER_SOURCE, PRE_AUTH_PER_SOURCE, PRE_AUTH_POOL, may_connect,
+    };
 
     fn ip(n: usize) -> IpAddr {
         IpAddr::from([10, 0, 0, u8::try_from(n).unwrap_or(255)])
