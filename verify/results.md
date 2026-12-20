@@ -6,6 +6,69 @@ before following that revision's recording procedure. Earlier instructions
 omitted installation steps. Private evidence IDs identify the original
 runs. A fresh invocation generates new names.
 
+## COMMIT recording at 5a299eb
+
+**Collected with two failed Linux comparisons. Pilot open.** Private run
+`evidence-a29jlwsb` used Linux 6.12.74+deb13+1-amd64 and storage trial
+`d8a3750a16f2f86c`. Use the [build prerequisites](duvet/README.md#recording-a-build)
+and [storage setup](linux/persistent.md#commit-range-recovery), including
+the same conditional DELETE adapter. After preparing the Duvet cache,
+run from a clean checkout with the pinned tools on PATH.
+
+```sh
+export CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true TMPDIR=/dev/shm
+GLIDENFS_RANGE_CUTS=1 nice -n 15 ionice -c 2 -n 7 python3 -u -B verify/duvet/audit.py --offline --record
+python3 -B verify/duvet/audit.py --offline
+```
+
+| Identity | SHA-256 |
+| --- | --- |
+| Source | `46cdf5dcdb9e498c36913e6dd310cb5a21984552dee80d62250ab31fb67ae0eb` |
+| Server | `93168d0ddeff8362e38d7ec2846c45fbdf2058d4f84a60f05c82a7a1e4275b41` |
+| Verifier | `434ec06d00d79f091485045d1a274e0f1ae5e5474e9ba6bf26ddf7602778adea` |
+| GlideFS | `8d7cd6b51324bb5a2fbcd5740ee9d87f762bd41c6c441b8f6ab83b40732685af` |
+| Results | `50770025420d2f243fe81b470a456703e59c98431899e679e4e8de71a1d8b07d` |
+
+The second audit reproduced the worklist byte for byte. The final
+record had 299 passes, 21 ignored tests and two failures. Verus
+reported 33 verified and zero errors. Stateright passed the replay,
+two-restart and 174-history COMMIT batch checks. Both peers passed
+114 selected pynfs cases and both mounted client profiles. The other
+152 upstream cases were outside the run. The Linux client resent both
+unstable blocks in both recovery scenarios.
+
+All twelve storage trials passed, including the two [second
+interruptions](#second-interruption-during-cache-recovery). After resume,
+GlideNFS completed the blocked COMMIT in 10.519 ms and Linux in 21.191 ms.
+The three-second deadline was unchanged. The earlier timeout is still
+unexplained. This run used low best-effort I/O priority. The earlier
+focused test used idle I/O priority. The observations do not isolate
+the cause. Cache disk and object storage survived both interruptions.
+
+* Linux returned success with the original verifier after observed loss
+  on all four delayed-writeback calls. GlideNFS returned IO throughout.
+* The [tagged SEQUENCE failures](#commit-serial-after-a-size-error)
+  reproduced, including rejection of the corrected serial without a replay.
+  The candidate accepted serial 2 in all four short sessions.
+
+Other differences remain recorded separately, including RENAME, callback
+flags and reply stopping points. The two failure counts do not exhaust
+the open discrepancies.
+
+| COMMIT inventory | Evidence on this build |
+| --- | --- |
+| Server behaviors | 38 of 39 have at least one observation. Rotation after non-restart loss remains unobserved. |
+| Permitted errors | 11 of 19 directly at COMMIT, including [uncached retry](#uncached-commit-after-reconnect). REQ_TOO_BIG and TOO_MANY_OPS stopped at SEQUENCE. |
+| Other conditions | DEADSESSION requires persistent sessions, absent here. DELAY, FHEXPIRED, MOVED, SERVERFAULT and STALE have no direct result in this profile. |
+| Client duties | Seven separate dispositions. Server replies cannot prove client buffer retention. |
+
+The reader rejected the wrong candidate binary, a missing `commit::select`
+proof, a skipped dispatcher test, a truncated RPC capture and an absent
+uncached report in separate controls. The original evidence rechecked.
+The server behavior count includes partial observations. It is not a
+conformance verdict. The broader inventory still has 1,201 unpaired
+rows among 1,209 extracted requirements.
+
 ## Uncached COMMIT after reconnect
 
 **Focused comparison passed.** Repeat the

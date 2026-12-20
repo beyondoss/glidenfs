@@ -9,18 +9,22 @@ The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extra
 rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
-**Resume here.** The [40f8d3d recording](results.md#commit-recording-at-40f8d3d)
-attached both input profiles, the admission proof and all twelve storage
-cuts. The [TCP tag comparison](results.md#tagged-commit-over-tcp)
-covers the oversized SEQUENCE error after the dispatcher test. Its
-[fresh-session controls](results.md#commit-serial-after-a-size-error)
-show that Linux rejects the correction even without an intervening replay.
-Retain the failed Linux result. The [empty COMMIT](results.md#empty-commit-before-retransmission)
-now checks the pre-resend READ after simulated loss. Both peers recovered the prefix after a
-[second interruption](results.md#second-interruption-during-cache-recovery).
-Keep the separate blocked-sync timeout open. The [uncached retry](results.md#uncached-commit-after-reconnect)
-now reaches COMMIT itself. Next, run the combined profile with unchanged
-deadlines and investigate the unfinished sync before closing recovery.
+**Resume here.** The [5a299eb recording](results.md#commit-recording-at-5a299eb)
+attached all twelve storage trials, including a second interruption on
+both prefix trials. The worklist shows observations for 38 of 39 server
+behaviors and 13 of 19 error conditions. Eleven statuses occurred at
+COMMIT. Two occurred only at SEQUENCE. Keep both Linux comparison
+failures and the earlier blocked-sync timeout open.
+
+Next, follow a failed writeback barrier through return to service. Check
+which operations can still return a verifier before restart, distinguish
+an exact replay from a fresh call and compare the first successful
+COMMIT after reactivation with the last successful WRITE before loss.
+The current export fence prevents a fresh success. It cannot demonstrate
+a verifier change without restart. Keep the two obligations separate.
+For the blocked-sync timeout, capture guest block progress at the existing
+held and final snapshots without relaxing the deadline. In the saved-handle
+test, record which operation observes STALE after last-link removal.
 
 The current worklist tracks 39 server behaviors including channel limits,
 seven client passages and 19 possible COMMIT errors. Evidence for each
@@ -900,8 +904,8 @@ an exact flag mask from the fixture to sessions with other conditions.
 
 [Table 12](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2)
 and [Table 14](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.4)
-allow 19 errors. Their conditions determine which can occur. The [40f8d3d recording](results.md#commit-recording-at-40f8d3d)
-has ten distinct errors directly at COMMIT. Check the successful prefix, failing opcode,
+allow 19 errors. Their conditions determine which can occur. The [5a299eb recording](results.md#commit-recording-at-5a299eb)
+has eleven distinct errors directly at COMMIT. Check the successful prefix, failing opcode,
 empty error arm and absence of later results. A SEQUENCE or PUTFH failure
 leaves COMMIT unexecuted.
 
@@ -917,6 +921,7 @@ leaves COMMIT unexecuted.
 | OP_NOT_IN_SESSION (10071) | The [last two writer calls](../crates/verify/src/wire/conformance/commit.rs) start with COMMIT (37, 601), alone and then before GETFH. Require this error before any handle check (§18.46.3). |
 | REP_TOO_BIG (10066) | Response size can fail at SEQUENCE or later. A SEQUENCE error reporting REP_TOO_BIG may itself exceed the grant. The [loopback property](methodology.md#commit-reply-limits) checks fit and overflow at COMMIT (§2.10.6.4). Check the [sync trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) on rejection. |
 | REP_TOO_BIG_TO_CACHE (10067) | With cachethis true, exceed the cache limit at COMMIT while fitting the response limit. The [property](methodology.md#commit-reply-limits) checks cached replay of the successful prefix and error (§2.10.6.4). The [guest trace](methodology.md#linux-and-glidenfs-at-the-same-reply-boundaries) includes equal grants. §2.10.6.4 gives no explicit tie precedence. Reconnect remains open. |
+| RETRY_UNCACHED_REP (10068) | The [reconnect case](methodology.md#uncached-commit-after-reconnect) reached COMMIT after successful SEQUENCE on both peers. Check reuse after a second disconnect. |
 
 The [wire decoder](duvet/commit_wire.py) checks the first six results and
 both first-position COMMITs. The [writeback reader](duvet/commit_writeback.py)
@@ -926,7 +931,6 @@ The following cases remain open or depend on negotiated features.
 
 | Other permitted error | Failing operation and remaining check |
 | --- | --- |
-| RETRY_UNCACHED_REP (10068) | [Focused reconnect case](results.md#uncached-commit-after-reconnect) reached COMMIT after a successful SEQUENCE on both peers. Excluded from the older combined count. Check reuse after a second disconnect. |
 | DEADSESSION (10078) | Only for dead persistent sessions. New calls fail at SEQUENCE. On retry, COMMIT can fail if it follows the persisted prefix as the first unprocessed operation (§18.46.4). The fixture negotiates no persistence. |
 | REQ_TOO_BIG (10065) | GlideNFS checks the full RPC size before the slot changes. SEQUENCE rejection preserves both the sequence ID and the cached reply. See the [crossing-operation SHOULD](methodology.md#commit-input-boundaries). A later failure, including at COMMIT, advances the slot sequence (§2.10.6.4). |
 | TOO_MANY_OPS (10070) | GlideNFS checks the operation count at SEQUENCE. Test the negotiated maximum and one above it with COMMIT in the request (§18.36.3). |
