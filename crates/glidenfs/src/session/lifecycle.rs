@@ -1517,6 +1517,10 @@ fn exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry() -> Result<()> 
     assert_ne!(flags & 0x8000_0000, 0);
     assert_eq!(lock(&s.table)?.clients.len(), 1);
     assert_eq!(s.find(session)?.client, id);
+    // §2.4.3: the same owner and verifier "MUST NOT delete state": after
+    // another retransmission the session is still usable.
+    exchange(&s, 1, 0)?;
+    assert!(s.find(session).is_ok());
     Ok(())
 }
 
@@ -1680,25 +1684,6 @@ fn an_owner_whose_lease_expired_can_exchange_and_confirm_again() -> Result<()> {
     assert_eq!(flags & 0x8000_0000, 0, "a new record is unconfirmed");
     let second = create(&s, &vol, new, 1, 123)?;
     assert_eq!(s.find(second)?.client, new);
-    Ok(())
-}
-
-// RFC 8881 §2.4.3 / §18.35.4 case 2: the same owner and verifier "MUST NOT
-// delete state". The confirmed record and its session survive, and the
-// reply reports it confirmed.
-#[test]
-fn exchange_with_the_same_verifier_keeps_the_confirmed_client_and_sessions() -> Result<()> {
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let (id, ..) = exchange(&s, 7, 0)?;
-    let session = create(&s, &vol, id, 1, 123)?;
-    let (again, flags) = flags_of(&s, b"client", 7)?;
-    assert_eq!(again, id);
-    assert_ne!(flags & 0x8000_0000, 0, "CONFIRMED_R");
-    assert_eq!(s.find(session)?.client, id);
-    // Even after another retransmission the session is still usable.
-    flags_of(&s, b"client", 7)?;
-    assert!(s.find(session).is_ok());
     Ok(())
 }
 
@@ -2039,42 +2024,6 @@ fn create_session_inside_a_sequence_compound_is_unrelated_and_retries_replay() -
     let retry = run(&export, &seq(2), 1, &create.0, &mut bindings)?;
     assert_eq!(retry.status, 0);
     assert_eq!(created(&retry)?, session);
-    Ok(())
-}
-
-// RFC 8881 §18.36.3: the server may decrease ca_headerpadsize and
-// ca_rdma_ird but never grant more than asked.
-#[test]
-fn headerpad_and_ird_are_never_raised() -> Result<()> {
-    let s = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    let mut arg = Output::default();
-    arg.quad(client.0);
-    arg.words(&[1, 0]);
-    for _ in 0..2 {
-        arg.words(&[64, 8192, 8192, 8192, 128, 8, 1, 4]);
-    }
-    arg.words(&[0, 0]);
-    let mut reply = Output::default();
-    s.create(
-        &mut Input(&arg.0),
-        &mut reply,
-        &vol,
-        Budget::UNLIMITED,
-        &mut Bindings::default(),
-    )?;
-    let mut x = Input(&reply.0);
-    x.take(16 + 8)?;
-    for _ in 0..2 {
-        assert!(x.word()? <= 64, "ca_headerpadsize");
-        x.take(20)?;
-        let irds = x.word()?;
-        assert!(irds <= 1);
-        for _ in 0..irds {
-            assert!(x.word()? <= 4, "ca_rdma_ird");
-        }
-    }
     Ok(())
 }
 

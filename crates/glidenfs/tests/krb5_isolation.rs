@@ -13,7 +13,7 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
-use support::{STOP, Signed, eventually, free_port, fresh_root, start};
+use support::{STOP, Signed, eventually, free_port, fresh_root, record, send, start};
 
 /// What a server sends for one call on a fresh connection to `port`: the
 /// reply record, or nothing when the connection is closed unanswered.
@@ -128,6 +128,8 @@ fn revoking_one_export_cuts_off_its_open_connection_and_leaves_the_other() -> Re
     let mut server = Controlled::start(&[pa, pb])?;
     let mut on_a = eventually(pa, Duration::from_secs(10))?;
     let mut on_b = eventually(pb, Duration::from_secs(10))?;
+    // A second admitted connection, which will send an RPC REPLY record.
+    let mut replier = eventually(pa, Duration::from_secs(10))?;
     // Mid-pipeline: three calls sent back to back, replies not yet read.
     for seq in 3..6 {
         on_a.send_null(seq)?;
@@ -142,6 +144,14 @@ fn revoking_one_export_cuts_off_its_open_connection_and_leaves_the_other() -> Re
     assert!(
         Signed::connect(pa).is_err(),
         "A admitted a new context after the revoke"
+    );
+    // RFC 5531 section 9: a REPLY record (msg_type 1) carries no call, so it
+    // never meets the revocation check; the connection is still closed and
+    // nothing is written back.
+    send(&mut replier.stream, &[9, 1, 0, 0, 0].map(u32::to_be_bytes).concat())?;
+    assert!(
+        record(&mut replier.stream).is_err(),
+        "a revoked connection answered a REPLY record"
     );
     // B is untouched.
     on_b.null(3)?;

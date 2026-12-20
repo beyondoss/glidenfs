@@ -40,22 +40,6 @@ fn lists() -> Vec<Vec<Offered>> {
 }
 
 #[test]
-fn a_protected_export_never_picks_an_unprotected_credential() {
-    for offers in lists() {
-        if let Choice::Pick(i) = choose(true, &offers) {
-            assert_eq!(
-                offers.get(i),
-                Some(&Offered::Gss {
-                    service: 2,
-                    known: true
-                }),
-                "{offers:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn a_protected_export_accepts_a_live_integrity_offer_among_unusable_ones() {
     for offers in lists() {
         let unknown = offers

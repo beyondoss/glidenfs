@@ -164,11 +164,23 @@ mod tests {
     }
 
     /// T4.3 (M4): neighbours that fill their share cannot take an export's
-    /// floor, whichever order they arrive in.
+    /// floor, whichever order they arrive in. The last row is two exports,
+    /// one of them hammering: the hammerer stops at what the floors leave it
+    /// (`hammer` holds) and the other still gets its floor.
     #[test]
     fn a_full_process_leaves_every_export_its_floor() -> io::Result<()> {
-        let shape = CONNECTIONS;
-        for exports in [1, 3, 12, 200, MAX_EXPORTS] {
+        let small = Shape {
+            total: 10,
+            ceiling: 10,
+            min_floor: 1,
+        };
+        let mut cases = vec![(small, 2, Some(5))];
+        cases.extend(
+            [1, 3, 12, 200, MAX_EXPORTS]
+                .into_iter()
+                .map(|exports| (CONNECTIONS, exports, None)),
+        );
+        for (shape, exports, hammer) in cases {
             let pool = Pool::new(shape, exports)?;
             // Every export but the last takes all it can get.
             let mut held = Vec::new();
@@ -176,6 +188,9 @@ mod tests {
                 held.extend(std::iter::from_fn(|| pool.acquire(export)));
             }
             assert!(held.len() <= shape.total, "{exports} exports");
+            if let Some(hammer) = hammer {
+                assert_eq!(held.len(), hammer);
+            }
             // The last export still opens its floor (fore, back, spare).
             let last = exports - 1;
             let floor = (shape.total / exports).clamp(shape.min_floor, shape.ceiling);
@@ -201,23 +216,6 @@ mod tests {
         drop(held);
         assert!(pool.acquire(0).is_some());
         assert!(Pool::new(shape, 0).is_err() && Pool::new(shape, MAX_EXPORTS + 1).is_err());
-        Ok(())
-    }
-
-    /// Two exports, one of them hammering: the other still gets its floor and
-    /// the hammerer stops at what the floors leave it.
-    #[test]
-    fn a_hammering_export_leaves_the_other_its_floor() -> io::Result<()> {
-        let shape = Shape {
-            total: 10,
-            ceiling: 10,
-            min_floor: 1,
-        };
-        let pool = Pool::new(shape, 2)?;
-        let hammer: Vec<_> = std::iter::from_fn(|| pool.acquire(0)).collect();
-        assert_eq!(hammer.len(), 5);
-        let other: Vec<_> = std::iter::from_fn(|| pool.acquire(1)).collect();
-        assert_eq!(other.len(), 5);
         Ok(())
     }
 

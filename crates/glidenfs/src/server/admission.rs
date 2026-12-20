@@ -164,23 +164,4 @@ mod tests {
         assert_eq!(held.len(), PRE_AUTH_PER_SOURCE);
         assert!(pool.acquire(ip(2)).is_some());
     }
-
-    /// T2.4 (M4): one source address stops at the kernel's cap, another
-    /// address is unaffected, and a closed connection frees its place.
-    #[test]
-    fn one_source_cannot_hold_more_than_its_cap_on_a_kerberos_listener() {
-        let (a, b) = (ip(1), ip(2));
-        let sources = Sources::new(may_connect);
-        let mut held: Vec<_> = (0..CONNECTIONS_PER_SOURCE)
-            .filter_map(|_| sources.acquire(&a))
-            .collect();
-        assert_eq!(held.len(), CONNECTIONS_PER_SOURCE);
-        assert!(sources.acquire(&a).is_none());
-        assert!(sources.acquire(&b).is_some());
-        held.pop();
-        assert!(sources.acquire(&a).is_some());
-        drop(held);
-        let empty = sources.held.lock().map(|m| m.len());
-        assert_eq!(empty.ok(), Some(0));
-    }
 }

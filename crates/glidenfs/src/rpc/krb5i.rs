@@ -1039,38 +1039,6 @@ mod tests {
         Ok(())
     }
 
-    /// Attack: a connection admitted before its listener's grant was revoked
-    /// keeps sending, now as RPC REPLY records (RFC 5531 section 9, msg_type
-    /// 1), which carry no call and so never meet the revocation check. Guarantee:
-    /// after revocation nothing a connection sends changes state. The reply
-    /// is ignored and the connection closed, with nothing written back.
-    #[test]
-    fn a_revoked_listener_closes_a_connection_that_sends_a_reply() -> io::Result<()> {
-        let Peer2 {
-            acceptor,
-            mut export,
-            ..
-        } = peer()?;
-        acceptor.grant.revoke();
-        export.sessions.integrity = Some(acceptor);
-        let mut input = Vec::new();
-        // A reply to a callback, then an AUTH_NONE NULL call.
-        put(&mut input, &[0x8000_0010, 9, 1, 0, 0]);
-        put(
-            &mut input,
-            &[0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0],
-        );
-        let mut written = Vec::new();
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let ended = crate::rpc::connection(input.as_slice(), &mut written, &export, &stop);
-        assert!(
-            ended.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
-            "the connection was not closed by the revocation"
-        );
-        assert!(written.is_empty(), "wrote {written:?} after revocation");
-        Ok(())
-    }
-
     #[test]
     fn only_explicit_realms_are_accepted() {
         assert!(principal("alice").is_err());

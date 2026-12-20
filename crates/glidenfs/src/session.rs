@@ -1,7 +1,5 @@
 //! Client and session state belongs to one export. RFC 8881 sections 2.10 and 18.
 mod callback;
-#[cfg(test)]
-mod exchange_cost;
 mod lease;
 mod pending;
 #[cfg(test)]

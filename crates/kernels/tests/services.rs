@@ -22,10 +22,7 @@ fn a_service_is_accepted_exactly_when_enabled() {
             assert!(!s.accepts(other), "{s:?} accepted {other}");
         }
     }
-}
-
-#[test]
-fn the_standard_policy_refuses_authentication_only() {
+    // The standard policy refuses authentication only.
     let s = Services::standard();
     assert!(!s.accepts(NONE) && s.accepts(INTEGRITY) && s.accepts(PRIVACY));
 }

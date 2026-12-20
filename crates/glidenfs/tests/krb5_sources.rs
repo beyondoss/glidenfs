@@ -61,6 +61,8 @@ fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
         again = nconnect(&mut first, port, seq);
     }
+    // Another source address is unaffected by the first one's cap.
+    let other = Signed::connect_from(port, peer(2));
 
     STOP.store(true, Ordering::Release);
     let ended = server
@@ -73,6 +75,7 @@ fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
         CONNECTIONS_PER_SOURCE + 1
     );
     assert!(again.is_ok(), "{:?}", again.err());
+    assert!(other.is_ok(), "{:?}", other.err().map(|e| e.to_string()));
     Ok(())
 }
 
