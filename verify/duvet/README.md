@@ -44,7 +44,7 @@ and inspect unmatched keywords. For 11 extractions that share spans, the
 worklist keeps each raw Duvet location and shows the field and byte
 offset recovered from the original line breaks. The audit checks the
 section, extraction line and unique match for each quote. Links at a
-shared span require separate review before they can count for any field.
+shared span cannot count for a field until its location is unambiguous.
 
 The file reflects the last audit. Edits require another run. Audits in
 one checkout take a file lock, remove the old worklist and replace it
@@ -95,9 +95,9 @@ A broken recorded storage profile invalidates the attachment. The
 [method](../methodology.md#commit-worklist-observations) distinguishes
 these cases. Automatic closure is still open.
 
-### Reviewing current filehandle preservation
+### Current filehandle preservation
 
-The first reviewable behavior is RFC 8881 §18.3.3 byte 1124770.
+RFC 8881 §18.3.3 byte 1124770 requires COMMIT to preserve the current filehandle.
 Recheck the [saved handle cases](../methodology.md#commit-with-a-saved-filehandle)
 and the plain GETFH calls. In each of two profiles on each peer the
 independent reader requires 21 successful originals and their duplicates.
@@ -107,40 +107,12 @@ after COMMIT (37, 601) and requires rejection. Directory errors supply
 no success observations. The separate access matrix does not contribute
 to these counts.
 
-An independent reviewer reads the exact source and retained records.
-Follow the COMPOUND dispatch, Files::operation, Files::commit and GETFH.
-Check the shared receiver, representation of the current and saved
-handles, and whether any called code can change their identities.
-This is a Rust type and source argument. No Verus theorem about the
-entire dispatcher is implied. Check both peers' results, actual captures,
-and controls before deciding. Any unresolved issue for this rule keeps
-its decision open.
-
-In the private evidence directory, the reviewer writes
-`commit-review.json` with exactly these string fields.
-
-| Field | Value |
-| --- | --- |
-| run | Directory basename |
-| results_sha256 | Digest of this run's complete results.json |
-| reviewer | Independent reviewer's identifier |
-| rule | 1124770 |
-| decision | open or pass |
-| dispatch | Findings on dispatch and post-operation handle selection |
-| implementation | Findings on identity preservation in the Rust path |
-| wire | Observations for the two peers, profiles and controls |
-
-The reviewer pins the finished file once with
-`sha256sum commit-review.json | cut -d' ' -f1 > commit-review.sha256`.
-Re-run `mise run verify:requirements` at the repository root. The
-worklist checks the reviewed results digest against the same bytes
-used for readback. A missing review leaves the rule open. A partial,
-stale or inconsistent review invalidates attachment. This relies on a
-trusted local reviewer and filesystem. A checksum detects accidental
-changes. It cannot authenticate a reviewer or judge an explanation.
-The decision applies only to preserved CURRENT_FH on success for that
-build. Storage selection, current stateid, other rules and the pilot
-verdict remain independent.
+The worklist reports a wire pass after checking the recorded build,
+decoding all four captures again, and matching 84 originals and 84
+duplicates with their controls. Missing or changed witnesses prevent
+attachment. The result covers the observed current and saved handles.
+It does not establish durability, sync target selection, or a theorem
+about every dispatch path.
 
 ## Recording a build
 

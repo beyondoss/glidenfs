@@ -40,8 +40,7 @@ SEQUENCE observations only.
 
 Verus verified 33 functions including request admission. The two new
 caller tests and the 109 Python tests passed. These focused results
-cannot be attached to the earlier full recording. A fresh combined
-run and independent review remain outstanding.
+cannot be attached to the earlier full recording. That build still needed a combined run.
 
 ## COMMIT recording at c997555
 
@@ -165,7 +164,7 @@ with 1,201 unpaired rows.
 **Reviewed pass for byte 1124770 only.** The independent reviewer checked
 all 314 recorded artifact hashes, the production path, 84 successful
 originals and 84 duplicates across two peers and two profiles. The
-[review procedure](duvet/README.md#reviewing-current-filehandle-preservation)
+[review procedure at 26f4791](https://github.com/beyondoss/glidenfs/blob/26f4791ef7235c95d969441360ec47eaeb80dde1/verify/duvet/README.md#reviewing-current-filehandle-preservation)
 attached the decision to this build only. The offline audit displayed
 exactly one reviewed pass and rejected a stale results digest.
 Review SHA-256

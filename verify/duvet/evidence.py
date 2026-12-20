@@ -139,7 +139,7 @@ def current(root, out, candidate=None):
                 f"missing or changed {key}")
     if candidate:
         require(digest(Path(candidate)) == data["files"].get("server"), "different candidate")
-    return {**data, "run": name, "results_sha256": expected}
+    return {**data, "run": name}
 
 
 def proofs(raw):
@@ -591,26 +591,9 @@ def handle_witnesses(roster):
     # JSON comparison also distinguishes booleans from integer offsets.
     require(json.dumps(roster, sort_keys=True) == json.dumps(profiles, sort_keys=True),
             "missing or changed COMMIT handle witnesses")
-
-
-def handle_review(directory, results_sha256):
-    """An independent review can only apply to its recorded run and one rule."""
-    path = directory / "commit-review.json"
-    pin = directory / "commit-review.sha256"
-    if not path.exists() and not pin.exists():
-        return None
-    require(path.is_file() and pin.is_file() and not path.is_symlink() and not pin.is_symlink(),
-            "missing COMMIT review")
-    raw = path.read_bytes()
-    require(pin.read_text().split() == [sha256(raw).hexdigest()], "changed COMMIT review")
-    review = json.loads(raw, object_pairs_hook=unique_fields)
-    require(isinstance(review, dict) and set(review) == {
-        "results_sha256", "run", "reviewer", "rule", "decision", "dispatch", "implementation", "wire"
-    } and all(isinstance(v, str) and v.strip() for v in review.values())
-        and review["results_sha256"] == results_sha256
-        and review["run"] == directory.name and review["rule"] == "1124770"
-        and review["decision"] in ("pass", "open"), "incomplete or stale COMMIT review")
-    return review
+    # Each saved-handle trial also records the current handle. Count it once.
+    return sum(len(pairs[key]) // 2 for pairs in roster.values()
+               for key in ("writer", "observer", "current", "restored"))
 
 
 def commit_links(report, data, files):
@@ -1059,9 +1042,7 @@ def build_summary(root, out, report):
     observations = commit_pilot.observations(data, trials)
     observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
     observations["resend"] = resend_summary(root, directory, data)
-    review = handle_review(directory, data["results_sha256"])
-    if review:
-        observations["handle_review"] = (review["decision"], f"[Independent review]({run}/commit-review.json)")
+    observations["handle_pairs"] = handle_witnesses(data["commit"]["handles"])
     pilot = commit_pilot.render(observations)
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()

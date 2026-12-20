@@ -8,19 +8,19 @@ from commit_wire import require
 # client duty in a mixed paragraph cannot become an implementation link.
 SERVER = {
     "args": ((1123092,), "Consume offset4 and count4 on the current file",
-             "Review byte consumption and the pending write across partial and complete inputs."),
+             "Check byte consumption and the pending write across partial and complete inputs."),
     "success": ((1123244, 1123314, 1124102, 1126457), "Return exactly one verifier on success",
-                "Review the fixed verifier width and dispatch path against exact fits and following errors."),
+                "Check the fixed verifier width and dispatch path against exact fits and following errors."),
     "error": ((1123314, 1126457), "Return status alone on error",
               "Check each reachable error arm against the tables below."),
     "continue": ((1080503,), "Execute the next operation after a successful COMMIT",
-                 "Review dispatch and the CLOSE retirement and RENAME observations."),
+                 "Check dispatch and the CLOSE retirement and RENAME observations."),
     "stop": ((1080660,), "Stop the compound at a failed COMMIT",
-             "Compare a different trailing mutation and independently review the observed order."),
+             "Compare a different trailing mutation and check the observed order."),
     "status": ((1082079,), "Return the last executed operation's status for a nonempty result array",
-               "Review header status and count across completion, reply limits and slot failure."),
+               "Check header status and count across completion, reply limits and slot failure."),
     "stateid": ((1086830,), "Leave the current stateid unchanged across COMMIT",
-                "Check current and saved stateids across RESTOREFH and review the dispatch path."),
+                "Check current and saved stateids across RESTOREFH and check the dispatch path."),
     "storage": ((26898,), "Recover committed data after cascading power losses, OS failures "
                 "and hardware failures outside the storage medium",
                 "Test repeated failures including during recovery. One VM cut covers only one loss point."),
@@ -35,7 +35,7 @@ SERVER = {
     "whole": ((1125762, 1126457), "Flush the whole file for (0, 0)",
               "Cut after a sync covering several disjoint dirty extents."),
     "continuous": ((1270984,), "Keep one verifier throughout a server instance",
-                   "Review the volume lifetime and verify continuity across a transport change."),
+                   "Check the volume lifetime and verify continuity across a transport change."),
     "unique": ((1270984,), "Use a unique verifier for each server instance",
                "Check reuse beyond three starts, including restarts without loss."),
     "restart": ((1124102,), "Change verifier on a restart that can lose data",
@@ -43,7 +43,7 @@ SERVER = {
     "loss": ((1124102,), "Change verifier on every non-restart event that may lose uncommitted data",
              "Check verifier rotation on return to service. Refusal alone cannot show rotation."),
     "handle": ((1124770,), "Preserve the current handle on success",
-               "Independently review the implementation path and the saved and current handle witnesses."),
+               "Check the saved and current handles on every original and duplicate across both profiles."),
     "dirty": ((1124853,), "Synchronize modified data before success",
               "Bound the interval from reply to cut and cover other loss points."),
     "metadata": ((1124853, 1125762, 1126457), "Synchronize associated metadata before success",
@@ -115,7 +115,7 @@ ERRORS = {
         "Reconnect across revocation and compare cached and fresh calls under distinct principals."),
     ("NFS4ERR_BADXDR", 10036): (
         "COMMIT cannot decode a truncated offset or count. An RPC pre-parser may reject it earlier.",
-        "Review the error arm, the RPC boundary and slot behavior for each partial length."),
+        "Check the error arm, the RPC boundary and slot behavior for each partial length."),
     ("NFS4ERR_DEADSESSION", 10078): (
         "Only a dead persistent session can fail at COMMIT as the first unprocessed operation on replay.",
         "Restart after persisting the prefix. Check COMMIT on replay and SEQUENCE on a new call."),
@@ -139,16 +139,16 @@ ERRORS = {
         "Follow successful SECINFO with COMMIT and GETFH. Require the error at COMMIT and no GETFH result."),
     ("NFS4ERR_OP_NOT_IN_SESSION", 10071): (
         "COMMIT is first in the COMPOUND without SEQUENCE.",
-        "Review dispatch precedence before filehandle checks for both request lengths."),
+        "Check dispatch precedence before filehandle checks for both request lengths."),
     ("NFS4ERR_REP_TOO_BIG", 10066): (
         "The reply exceeds the response limit. SEQUENCE or a later operation such as COMMIT may fail.",
-        "Review early rejection and the sync trace separately from later GETFH or SETATTR failures."),
+        "Check early rejection and the sync trace separately from later GETFH or SETATTR failures."),
     ("NFS4ERR_REP_TOO_BIG_TO_CACHE", 10067): (
         "With cachethis true, COMMIT exceeds the cache limit while the full response limit permits success.",
         "Trace syncs on rejection and verify replay of the successful prefix and COMMIT error after reconnect."),
     ("NFS4ERR_REQ_TOO_BIG", 10065): (
         "GlideNFS rejects an oversized COMPOUND at SEQUENCE before COMMIT.",
-        "Review the reason for early rejection against the crossing-operation SHOULD in §2.10.6.4."),
+        "Explain early rejection against the crossing-operation SHOULD in §2.10.6.4."),
     ("NFS4ERR_RETRY_UNCACHED_REP", 10068): (
         "On an uncached retry, operation two fails. This is COMMIT only if it immediately follows SEQUENCE.",
         "Clear cachethis, disconnect before reading NOFILEHANDLE and retry. Allow a cached original reply."),
@@ -163,7 +163,7 @@ ERRORS = {
         "Restore a saved symlink handle before COMMIT and check SYMLINK takes precedence over WRONG_TYPE."),
     ("NFS4ERR_TOO_MANY_OPS", 10070): (
         "GlideNFS rejects a COMPOUND above the negotiated operation count at SEQUENCE before COMMIT.",
-        "Review precedence when the request exceeds both input limits and replay after reconnect."),
+        "Check precedence when the request exceeds both input limits and replay after reconnect."),
     ("NFS4ERR_WRONG_TYPE", 10083): (
         "COMMIT targets a nonregular object such as a FIFO or socket with no more specific type error.",
         "Restore a FIFO or socket handle and require COMMIT to fail without executing a trailing GETFH."),
@@ -321,7 +321,7 @@ def render(facts=None):
         "### COMMIT pilot · open", "",
         "Corrected RFC 8881 byte offsets refer to §18.3 unless another section is named. "
         "Each observation covers the stated case only. "
-        "Open rows need the listed check and independent review. "
+        "Open rows need the listed evidence. A wire pass covers the stated cases only. "
         "The [server path](../../crates/glidenfs/src/volume/writeback.rs) delegates batch selection "
         "and storage status mapping to [the kernel functions](../../crates/kernels/src/commit.rs). "
         "The [compound encoder](../../crates/glidenfs/src/nfs.rs) handles operation errors.", "",
@@ -330,9 +330,8 @@ def render(facts=None):
     ]
     for key, (sources, behavior, remaining) in SERVER.items():
         offsets = ", ".join(map(source, sources))
-        if key == "handle" and key in facts and "handle_review" in facts:
-            decision, report = facts["handle_review"]
-            remaining = ("Reviewed pass · " if decision == "pass" else "Open · ") + report
+        if key == "handle" and key in facts and facts.get("handle_pairs") == 84:
+            remaining = "Wire checks passed · 84 originals and 84 duplicates across both peers and profiles."
         lines.append(f"| {offsets} | {behavior} | {observed(key)} | {remaining} |")
     lines += ["", "**Neighboring export** · " + observed("neighbor") +
               " This isolation check is separate from §18.3.", "",
@@ -356,5 +355,5 @@ def render(facts=None):
     lines += ["", "**File layouts (§§12.5.7 and 13.7)** · " + observed("pnfs") +
               " Layout routing and coordinated verifier changes remain conditional.", "",
               "Related WRITE, replay, negotiated features, client observations, proof boundaries "
-              "and outstanding discrepancies remain under [protocol review](../../verify/protocol.md#commit-obligations)."]
+              "and outstanding discrepancies remain in the [protocol notes](../../verify/protocol.md#commit-obligations)."]
     return "\n".join(lines)

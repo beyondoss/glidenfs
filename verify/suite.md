@@ -495,7 +495,7 @@ identities even if an upstream row failed.
 The pinned [case inventory](pynfs.tsv) names each test. The 18 cases
 below require features outside the [v4.1 operation set](https://www.rfc-editor.org/rfc/rfc8881.html#section-17).
 They cannot qualify a v4.1 server by succeeding or failing. The last
-two rows need source review because they lack a minor-version filter.
+two rows lack a minor-version filter. Their operations determine applicability.
 
 | Case IDs | Pinned client behavior | Specification |
 | --- | --- | --- |

@@ -292,12 +292,12 @@ def worklist(run, sections, texts, rows, missing):
         words = " ".join(texts[name][a:b].decode() for a, b in bounds).split()
         need = [label for kind, label in (("CITATION", "implementation"), ("TEST", "test"))
                 if kind not in kinds]
-        action = ("Review applicability, missing " + " and ".join(need)
+        action = ("Check applicability, missing " + " and ".join(need)
                   if need else "Check behavioral evidence")
         if spans[name, bounds] > 1:
             # Retain the raw offset, origin and unpaired status. A link at
             # the shared location could otherwise cover unrelated fields.
-            require(name == "rfc8881.txt" and not kinds, "review links to repeated fields")
+            require(name == "rfc8881.txt" and not kinds, "ambiguous links to repeated fields")
             start, end, field = repeated_field(run, section, origin, level, words, texts[name])
             require(start not in fields and locate(name, start, end) == section, "wrong repeated field")
             fields.add(start)
@@ -315,14 +315,14 @@ def worklist(run, sections, texts, rows, missing):
     for row in unmatched:
         name, line, pos, word = row.split("\t")
         section = locate(name, int(pos), int(pos) + len(word))
-        by_section[name, section].append((int(pos), f"Review unmatched {word} on line {line}", ""))
+        by_section[name, section].append((int(pos), f"Check unmatched {word} on line {line}", ""))
 
     table, blind = [], []
     for line in (HERE.parent / "operations.tsv").read_text().splitlines():
         name, status, _, feature, refs = line.split("\t")
         count = sum(n for section, n in definitions.items()
                   if any(section == ref or section.startswith(ref + ".") for ref in refs.split(",")))
-        action = "Review prose"
+        action = "Check prose"
         if status == "MNI":
             action = "Check refusal"
         elif not count:
@@ -336,18 +336,18 @@ def worklist(run, sections, texts, rows, missing):
     with (run / "worklist.md").open("w") as out:
         print("# NFSv4.1 verification worklist\n", file=out)
         print(f"{len(rows)} extracted rows. {missing} missing one or both links. "
-              f"{len(rows)-missing} awaiting behavioral evidence review.\n", file=out)
+              f"{len(rows)-missing} with both links. See the separate behavioral evidence.\n", file=out)
         print(f"{len(unmatched)} unmatched keyword occurrences. "
               f"{sum(n > 1 for n in spans.values())} repeated spans.\n", file=out)
         if blind:
             print("**Read these required definitions with no extracted rules first.** "
                   + ", ".join(blind) + ".\n", file=out)
-        print("Counts cover definition sections only. Review cross-cutting rules separately. "
+        print("Counts cover definition sections only. Check cross-cutting rules separately. "
               "No behavior or upstream result is certified here.\n", file=out)
-        print("| Operation | Status | Sections | Rows | Review |\n|---|---|---|---:|---|", file=out)
+        print("| Operation | Status | Sections | Rows | Next check |\n|---|---|---|---:|---|", file=out)
         print(*table, sep="\n", file=out)
 
-        print("\n## Review by source\n\nOffsets refer to the corrected UTF-8 text.\n", file=out)
+        print("\n## Checks by source\n\nOffsets refer to the corrected UTF-8 text.\n", file=out)
         for (name, section), items in sorted(by_section.items(), key=lambda x: (x[0][0], min(x[1]))):
             rfc = name.removesuffix(".txt")
             print(f"### [{rfc} {section}]({EDITOR}rfc/{rfc}.html#{section})\n", file=out)
@@ -514,7 +514,7 @@ def update(args):
             attached, info = evidence.summary(ROOT, OUT, run / "report.json")
             print(info.splitlines()[0], flush=True)
             title, body = (run / "worklist.md").read_text().split("\n", 1)
-            (run / "current.tmp").write_text(f"{title}\n\n{info}\n\n## Source review\n{body}")
+            (run / "current.tmp").write_text(f"{title}\n\n{info}\n\n## Source coverage\n{body}")
             (run / "current.tmp").replace(current)
     print(f"Verification worklist in {current}", flush=True)
     if args.record:

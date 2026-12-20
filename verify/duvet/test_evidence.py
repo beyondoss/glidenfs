@@ -261,7 +261,7 @@ class Evidence(unittest.TestCase):
                     tests[case] = status
                 with self.subTest(case=case, status=status), self.assertRaisesRegex(ValueError, "COMMIT"):
                     ev.commit_links(report, {**data, "tests": tests}, files)
-        from test_handle_review import witnesses
+        from test_handle_witnesses import witnesses
         with self.assertRaisesRegex(ValueError, "COMMIT handle witnesses"):
             ev.commit_links(report, data, files)
         result["handles"] = witnesses()

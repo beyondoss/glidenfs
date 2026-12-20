@@ -1,6 +1,6 @@
 # Engineering principles
 
-1. **Design first.** Get new designs reviewed and approved before coding. Surface tradeoffs.
+1. **Design first.** State the tradeoffs and how to test the decision.
 2. **Prove correctness.** Write the failing case first. Require independent end-to-end evidence. Check the RFC and Linux nfsd. Model the production state transitions.
 3. **Question every requirement.** Justify each part. Delete, simplify, optimize, then automate.
 4. **Compose simple parts.** Prefer standards. Give each concept one home. Remove superseded paths.

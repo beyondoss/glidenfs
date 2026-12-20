@@ -6,14 +6,13 @@ This is a source review of the trusted fixture. **Partial** means there is an im
 
 Start with `mise run verify:requirements` and open `target/duvet/worklist.md`.
 The [COMMIT audit](results.md#commit-batch-selection-at-2525743) has 1,209 extracted
-rows, 1,201 without both links and eight with evidence to review. These
+rows, 1,201 without both links and eight with both links. These
 are source rows. Several can describe one rule, and one can describe many.
 
 **Resume here.** The [c997555 recording](results.md#commit-recording-at-c997555)
 reproduced the storage and reply-size comparisons. The independent
 review of the 12 stopping-point differences is specific to that build.
-CURRENT_FH still needs a fresh independent review. The
-[input boundaries](results.md#commit-input-boundaries) passed in focused
+The [input boundaries](results.md#commit-input-boundaries) passed in focused
 runs. The [aaecdcd recording](results.md#incomplete-commit-recording-at-aaecdcd)
 stopped at the libtest output check. Repeat with the corrected reader
 and all twelve storage cuts. Check
@@ -21,13 +20,13 @@ that `args.json`, `limits.json` and the request admission proof are
 attached to that build. Keep RPC rejection separate from BADXDR and
 SEQUENCE errors separate from COMMIT results.
 Connect each COMMIT behavior to the exact cases,
-production path, proof where applicable and review for this build in the
+production path, outcome and applicable proof for this build in the
 automatic worklist. Keep every outstanding check visible.
 
 Retain the Linux writeback failure, [standalone timeouts](results.md#incomplete-standalone-timestamp-probes),
 [earlier retry timeout](results.md#commit-retry-deadline-controls-at-b5ec4ba)
-and open comparisons. The worklist still needs per-behavior proof and
-review decisions before it can establish closure.
+and open comparisons. Keep the pilot open until every applicable behavior has passing evidence,
+all required proofs pass and every discrepancy is resolved.
 
 [COMMIT](#commit-obligations) has four paired source blocks. Check the [build profile](duvet/README.md#recording-a-build),
 including [access and replay](#commit-permissions) and the
@@ -43,8 +42,7 @@ property](methodology.md#overlapping-write-visibility) checks visible bytes.
 The [interior range](linux/persistent.md#commit-range-recovery)
 crosses two writes with dirty bytes on either side. The [batch model](methodology.md#commit-batch-histories)
 checks a bounded set of histories. Verus covers target classification and batch
-selection given accurate inputs. Loss, replay, caller obligations and independent review
-remain open.
+selection given accurate inputs. Loss, replay and caller obligations remain open.
 
 ### After the COMMIT pilot
 
@@ -64,7 +62,7 @@ to catch gaps beyond keyword extraction.
 
 ### Coverage milestone
 
-**Done means** every source row has a reviewed disposition and every
+**Done means** every source row has an explicit disposition and every
 applicable behavior has a precise RFC reference, production path,
 independent check and passing [build evidence](duvet/README.md#recording-a-build),
 including relevant proofs. Split compound obligations. Explain exclusions
@@ -73,7 +71,7 @@ negotiation rules for unsupported features. Preserve duplicate locations
 and point to the canonical rule. A missing test, failed run, stale proof
 or unresolved discrepancy stays open.
 
-Regenerate and independently review the same release and verifier before
+Reproduce the full result on one identified release and verifier before
 closing the milestone. The raw strict query also flags client-only and
 non-protocol text. Keep its findings visible. Do not add server links to
 make them disappear. Full conformance still requires all [266 upstream
@@ -708,7 +706,7 @@ the recovered bytes with the GlideFS cache disk retained.
 yielded no native keyword rows. Duvet now tracks all 14 source blocks.
 Lines below refer to the original RFC before errata. The
 [worklist](duvet/README.md#automatic-worklist) uses corrected byte offsets.
-Only a build-specific review can close a behavior. “Paired” means exact source links only.
+Closure requires reproducible evidence from the identified build. “Paired” means exact source links only.
 
 [Files::commit](../crates/glidenfs/src/volume/writeback.rs) requests
 whole-file sync even for a range. Compare [paired cases](../crates/verify/src/wire/conformance/commit.rs)

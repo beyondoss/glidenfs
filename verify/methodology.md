@@ -15,8 +15,8 @@ Start with the applicable paragraphs, updates, verified errata and XDR.
 Identify the inputs, prior state, allowed outcomes and effects on failure.
 When the RFC supplies a table or algorithm, derive expected results from
 pinned source and compare regenerated data byte for byte. Document every
-syntax repair and every interpretation of prose. Have a second reader
-derive the rule independently and look for missing dimensions.
+syntax repair and every interpretation of prose. Derive test expectations
+independently of the implementation and check for missing dimensions.
 
 For a finite domain, count the combinations independently. For histories,
 use Stateright to explore enabled actions and record the bounds. Determinism
@@ -470,10 +470,12 @@ it has no slot. Read size, mode and ownership from the recovered directory
 listing. An unchanged mode can confirm the observed value but cannot show
 that an update persisted. Keep the remaining check visible in either case.
 
-The [worklist](duvet/README.md#commit-worklist) can attach an independent
-[CURRENT_FH review](duvet/README.md#reviewing-current-filehandle-preservation)
-to the recorded build. Other rules still need explicit decisions on proof
-scope, outstanding differences and review. Source links count separately.
+The [worklist](duvet/README.md#commit-worklist) checks
+[CURRENT_FH](duvet/README.md#current-filehandle-preservation) directly
+from the captured GETFH replies. Iterate on failing cases, replay saved
+captures when a reader changes and run the affected tests after each fix.
+Use a fresh combined run for acceptance. Track missing proofs and
+unresolved differences separately from source links.
 
 ### Delayed writeback evidence
 

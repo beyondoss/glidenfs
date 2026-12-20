@@ -468,7 +468,7 @@ by joining. Before ending grace at the
 deadline the server persists withdrawal of incomplete clients. Another
 crash during grace can still recover the previous set if competing
 access has not resumed. The snapshot records clients, not specific
-grants. This assumption needs review before accepting untrusted clients.
+grants. The snapshot alone cannot establish which grants a client may reclaim. This limits the fixture to trusted clients.
 
 ## Limits of this implementation
 

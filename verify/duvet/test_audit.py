@@ -27,9 +27,9 @@ class Traceability(unittest.TestCase):
         self.assertEqual(audit.report(self.run_dir), 1201)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Review applicability"), 1201)
+        self.assertEqual(report.count("Check applicability"), 1201)
         self.assertEqual(report.count("Check behavioral evidence"), 8)
-        self.assertEqual(report.count("Review unmatched"), 57)
+        self.assertEqual(report.count("Check unmatched"), 57)
         self.assertEqual(report.count("Repeated source span"), 11)
         self.assertIn("| ACCESS | REQ | 18.1 | 13 |", report)
         self.assertIn("| COMMIT | REQ | 18.3 | 14 |", report)
