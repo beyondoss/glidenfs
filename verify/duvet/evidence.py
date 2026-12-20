@@ -17,7 +17,7 @@ import mounted
 from commit_range import retry_within_window
 from upstream import outcomes
 
-FEATURES = ["--locked", "--workspace", "--features", "glidenfs/krb5i,glidenfs-verify/krb5i"]
+FEATURES = ["--locked", "--workspace", "--features", "glidenfs/krb5i,glidenfs/fixture,glidenfs-verify/krb5i"]
 REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
