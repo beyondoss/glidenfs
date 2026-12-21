@@ -1,0 +1,270 @@
+//! Stateid and OPEN result rows of `verify/audit/state.md` through COMPOUND
+//! (RFC 8881 §8.2, §18.2, §18.16). Every expectation is quoted from RFC 8881
+//! at the test; the server's behaviour was not consulted.
+use super::*;
+use crate::status::{BAD_STATE, DENIED, INVAL, OLD_STATEID};
+use std::collections::HashSet;
+
+/// RFC 8881 §18.16.1: OPEN4_SHARE_ACCESS_READ and _BOTH.
+const ACCESS_READ: u32 = 1;
+const ACCESS_BOTH: u32 = 3;
+/// OPEN4_NOCREATE, CLAIM_NULL (the name follows).
+const NOCREATE_NULL: &[u32] = &[0, 0];
+/// OPEN4_CREATE, GUARDED4, no attributes, CLAIM_NULL (the name follows).
+const CREATE_NULL: &[u32] = &[1, 1, 0, 0, 0];
+/// RFC 8881 §3.1: NFS4_OPAQUE_LIMIT.
+const OPAQUE_LIMIT: usize = 1024;
+
+/// Two files, `item` and `elsewhere`.
+fn files(f: &Fixture) -> Result<()> {
+    fs::write(f.root.join("item"), b"keep")?;
+    fs::write(f.root.join("elsewhere"), b"other")?;
+    Ok(())
+}
+
+/// The "other" field of a stateid.
+fn other(id: Stateid) -> [u32; 3] {
+    [id[1], id[2], id[3]]
+}
+
+/// OPEN of `item` by `owner`, BOTH access; the stateid.
+fn open_item(f: &Fixture, p: &mut Peer, owner: &[u8]) -> Result<Stateid> {
+    let reply = f.at(p, Place::Child(b"item"), &open_fh(ACCESS_BOTH, 0, owner)?)?;
+    assert_eq!(reply.status, 0, "OPEN");
+    reply.stateid()
+}
+
+/// LOCK of `[0, len)` by a new lock-owner; the stateid.
+fn lock_item(f: &Fixture, p: &mut Peer, open: Stateid, owner: &[u8], len: u64) -> Result<Stateid> {
+    let lock = lock_new(open, owner, WRITE_LT, 0, 0, len)?;
+    let reply = f.at(p, Place::Child(b"item"), &lock)?;
+    assert_eq!(reply.status, 0, "LOCK");
+    reply.stateid()
+}
+
+// 8.2.4: "An 'other' value must never be reused for a different purpose
+// (i.e., different filehandle, owner, or type of locks) within the context of
+// a single client ID." Every OPEN by a distinct open-owner and every LOCK by a
+// distinct lock-owner is a distinct purpose; each is freed again (CLOSE,
+// LOCKU + FREE_STATEID) before the next, so a server that recycles freed
+// values would repeat one. No two stateids ever issued may share an "other".
+#[test]
+fn st_f17_a_freed_other_is_never_issued_again_for_another_purpose() -> Result<()> {
+    const ROUNDS: u32 = 1500;
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    for round in 0..ROUNDS {
+        let open = open_item(&f, &mut p, format!("owner-{round}").as_bytes())?;
+        assert!(
+            seen.insert(other(open)),
+            "open other reused in round {round}"
+        );
+        let held = lock_item(&f, &mut p, open, format!("lock-{round}").as_bytes(), 1)?;
+        assert!(
+            seen.insert(other(held)),
+            "lock other reused in round {round}"
+        );
+        let freed = f.at(&mut p, Place::Child(b"item"), &unlock(held, 1))?;
+        assert_eq!(freed.status, 0, "LOCKU");
+        let free = f.at(
+            &mut p,
+            Place::Child(b"item"),
+            &free_stateid(freed.stateid()?),
+        )?;
+        assert_eq!(free.status, 0, "FREE_STATEID");
+        let closed = f.at(&mut p, Place::Child(b"item"), &close(open))?;
+        assert_eq!(closed.status, 0, "CLOSE");
+    }
+    Ok(())
+}
+
+// 18.2.3: "The server MAY free all outstanding locks on CLOSE, but some
+// servers may not support the CLOSE of a file that still has byte-range locks
+// held. The server MUST return failure if any locks would exist after the
+// CLOSE." Both outcomes are legal; what is fixed is that a successful CLOSE
+// leaves no lock behind (another client can lock the range) and a failed
+// CLOSE leaves the lock in place (the other client is DENIED).
+#[test]
+fn st_c05_close_either_frees_the_locks_or_fails() -> Result<()> {
+    let f = Fixture::new()?;
+    files(&f)?;
+    let (mut a, mut b) = (f.caller(true)?, f.caller(true)?);
+    let open = open_item(&f, &mut a, b"o")?;
+    lock_item(&f, &mut a, open, b"holder", 5)?;
+    let closed = f.at(&mut a, Place::Child(b"item"), &close(open))?.status;
+    let theirs = open_item(&f, &mut b, b"p")?;
+    let lock = lock_new(theirs, b"theirs", WRITE_LT, 0, 0, 5)?;
+    let other = f.at(&mut b, Place::Child(b"item"), &lock)?.status;
+    if closed == 0 {
+        assert_eq!(other, 0, "CLOSE succeeded, so no lock may exist after it");
+    } else {
+        assert_eq!(
+            other, DENIED.0,
+            "CLOSE failed ({closed}): the lock must remain"
+        );
+    }
+    Ok(())
+}
+
+/// The delegation type and the reason of an OPEN reply's no-delegation arm.
+fn none_ext(body: &[u8]) -> Result<(u32, u32)> {
+    let mut x = Input(body);
+    x.take(16)?; // stateid
+    x.take(20)?; // change_info4
+    x.word()?; // rflags
+    let attrs = x.word()?; // attrset bitmap length
+    x.take(4 * usize::try_from(attrs).map_err(|_| BAD_XDR)?)?;
+    Ok((x.word()?, x.word()?))
+}
+
+// 18.16.3: "If the server supports the new _WANT_ flags and the client sends
+// one or more of the new flags, then in the event the server does not return a
+// delegation, it MUST return a delegation type of OPEN_DELEGATE_NONE_EXT."
+// ond_why: WND4_NOT_WANTED is "The client specified
+// OPEN4_SHARE_ACCESS_WANT_NO_DELEG"; WND4_CANCELED is "The client specified
+// OPEN4_SHARE_ACCESS_WANT_CANCEL". For a want of a delegation on a regular
+// file with no conflicting open, no reason named by the RFC for "not wanted",
+// "contention", "cancelled", "directory" or an upgrade or downgrade applies;
+// which of WND4_RESOURCE, WND4_NOT_SUPP_FTYPE or (for WANT_WRITE)
+// WND4_WRITE_DELEG_NOT_SUPP_FTYPE a server without delegations names is left
+// to it, and only that set is asserted here (ST-O22: not resolved further).
+#[test]
+fn st_o22_a_declined_want_says_none_ext_with_a_reason_the_rfc_allows() -> Result<()> {
+    const NONE_EXT: u32 = 3;
+    const NOT_WANTED: u32 = 0;
+    const RESOURCE: u32 = 2;
+    const NOT_SUPP_FTYPE: u32 = 3;
+    const WRITE_NOT_SUPP_FTYPE: u32 = 4;
+    const CANCELED: u32 = 7;
+    const WANT_READ: u32 = 0x100;
+    const WANT_WRITE: u32 = 0x200;
+    const WANT_ANY: u32 = 0x300;
+    const WANT_NO: u32 = 0x400;
+    const WANT_CANCEL: u32 = 0x500;
+    let table: [(u32, &[u32]); 5] = [
+        (WANT_READ, &[RESOURCE, NOT_SUPP_FTYPE]),
+        (
+            WANT_WRITE,
+            &[RESOURCE, NOT_SUPP_FTYPE, WRITE_NOT_SUPP_FTYPE],
+        ),
+        (WANT_ANY, &[RESOURCE, NOT_SUPP_FTYPE]),
+        (WANT_NO, &[NOT_WANTED]),
+        (WANT_CANCEL, &[CANCELED]),
+    ];
+    let f = Fixture::new()?;
+    files(&f)?;
+    for (want, allowed) in table {
+        let mut p = f.caller(true)?;
+        let open = open_fh(ACCESS_READ | want, 0, b"o")?;
+        let reply = f.at(&mut p, Place::Child(b"item"), &open)?;
+        assert_eq!(reply.status, 0, "want {want:#x}");
+        let (kind, why) = none_ext(&reply.body)?;
+        assert_eq!(kind, NONE_EXT, "want {want:#x}");
+        assert!(allowed.contains(&why), "want {want:#x}: ond_why {why}");
+    }
+    Ok(())
+}
+
+// 8.2.4 (validation order): wrong filehandle, then wrong client ID, then a
+// type that is not valid for the context ("the server MUST return
+// NFS4ERR_BAD_STATEID"), and only then "If the 'seqid' field is not zero and
+// it is less than the current sequence value ..., return NFS4ERR_OLD_STATEID".
+// Each fault below is combined with a stale seqid, so the answer is BAD_STATEID
+// only if the earlier check ran first; the stale seqid alone is OLD_STATEID.
+#[test]
+fn st_s24_a_stale_seqid_loses_to_every_earlier_stateid_fault() -> Result<()> {
+    let f = Fixture::new()?;
+    files(&f)?;
+    let (mut p, mut stranger) = (f.caller(true)?, f.caller(true)?);
+    let item = Place::Child(b"item");
+    let stale_open = open_item(&f, &mut p, b"o")?;
+    let advanced = f.at(&mut p, item, &downgrade(stale_open, ACCESS_BOTH, 0))?;
+    assert_eq!(advanced.status, 0, "OPEN_DOWNGRADE");
+    let current_open = advanced.stateid()?;
+    assert!(
+        current_open[0] > stale_open[0],
+        "a state change advances the seqid"
+    );
+    // The stale seqid alone.
+    let got = f.at(&mut p, item, &close(stale_open))?.status;
+    assert_eq!(got, OLD_STATEID.0);
+    // Another file's filehandle, stale seqid.
+    let got = f
+        .at(&mut p, Place::Child(b"elsewhere"), &close(stale_open))?
+        .status;
+    assert_eq!(got, BAD_STATE.0);
+    // Another client's session, stale seqid.
+    let got = f.at(&mut stranger, item, &close(stale_open))?.status;
+    assert_eq!(got, BAD_STATE.0);
+    // A byte-range lock stateid is the wrong type for CLOSE, stale seqid.
+    let first = lock_item(&f, &mut p, current_open, b"holder", 4)?;
+    let second = f.at(&mut p, item, &unlock(first, 1))?.stateid()?;
+    assert!(second[0] > first[0]);
+    let got = f.at(&mut p, item, &close(first))?.status;
+    assert_eq!(got, BAD_STATE.0);
+    Ok(())
+}
+
+// open_owner4.owner is "opaque owner<NFS4_OPAQUE_LIMIT>"
+// with NFS4_OPAQUE_LIMIT = 1024 (RFC 8881 section 3.1), and NFS4ERR_BADXDR (15.1.1.1) is
+// returned when "the arguments for this operation do not match those
+// specified in the XDR definition". An owner of exactly 1024 bytes matches,
+// 1025 does not.
+#[test]
+fn st_o01_an_open_owner_over_the_opaque_limit_is_badxdr() -> Result<()> {
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    for (len, want) in [(OPAQUE_LIMIT, 0), (OPAQUE_LIMIT + 1, BAD_XDR.0)] {
+        let open = open_fh(ACCESS_READ, 0, &vec![b'a'; len])?;
+        let got = f.at(&mut p, Place::Child(b"item"), &open)?.status;
+        assert_eq!(got, want, "owner of {len} bytes");
+    }
+    Ok(())
+}
+
+// 18.16.3: "OPEN4_RESULT_CONFIRM is deprecated and MUST NOT be returned by an
+// NFSv4.1 server." The other defined result flags are LOCKTYPE_POSIX (0x4),
+// PRESERVE_UNLINKED (0x8, "MAY return") and MAY_NOTIFY_LOCK (0x20, "a hint
+// only"); the RFC leaves their setting to the server, so a conforming reply
+// carries no bit outside those three and never CONFIRM, for a create and for
+// an open of an existing file.
+#[test]
+fn st_o15_open_result_flags_are_only_the_defined_optional_ones() -> Result<()> {
+    const ALLOWED: u32 = 0x4 | 0x8 | 0x20;
+    const CONFIRM: u32 = 0x2;
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    for (tail, name) in [(CREATE_NULL, &b"made"[..]), (NOCREATE_NULL, b"item")] {
+        let open = open_named(ACCESS_BOTH, 0, b"o", tail, name)?;
+        let reply = f.at(&mut p, Place::Root, &open)?;
+        assert_eq!(reply.status, 0, "OPEN {name:?}");
+        let flags = Input(reply.body.get(36..).ok_or(BAD_XDR)?).word()?; // after stateid, change_info4
+        assert_eq!(flags & CONFIRM, 0, "CONFIRM returned: {flags:#x}");
+        assert_eq!(flags & !ALLOWED, 0, "undefined result flag: {flags:#x}");
+    }
+    Ok(())
+}
+
+// 18.16.3: "If the component is of zero length, NFS4ERR_INVAL will be
+// returned." This holds for a plain open of an existing directory's
+// component and for a create; nothing is opened or created by either.
+#[test]
+fn st_o17_a_zero_length_component_is_inval() -> Result<()> {
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    for tail in [NOCREATE_NULL, CREATE_NULL] {
+        // The empty component: `open_named` omits an empty name, so its length
+        // word is the last word of the claim.
+        let words = [tail, &[0]].concat();
+        let open = open_named(ACCESS_BOTH, 0, b"o", &words, b"")?;
+        let got = f.at(&mut p, Place::Root, &open)?.status;
+        assert_eq!(got, INVAL.0, "{tail:?}");
+    }
+    assert_eq!(fs::read_dir(&f.root)?.count(), 2, "nothing was created");
+    Ok(())
+}

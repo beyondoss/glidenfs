@@ -15,6 +15,7 @@ mod namespace;
 mod open;
 mod persist;
 mod state;
+mod state_rows;
 
 /// Where the current filehandle points when the operation under test runs.
 #[derive(Clone, Copy)]
