@@ -23,7 +23,7 @@ pub(crate) const OP_CB_SEQUENCE: u32 = 11;
 pub(crate) const OP_CB_RECALL_SLOT: u32 = 10;
 /// The pynfs uid/gid pairs of testCBSecParms and testCBSecParmsChange.
 pub(crate) const FIRST: (u32, u32) = (17, 19);
-const SECOND: (u32, u32) = (29, 31);
+pub(crate) const SECOND: (u32, u32) = (29, 31);
 /// An accepted reply with an empty verifier and SUCCESS, past xid and
 /// message type (RFC 5531 §9): what a client answers CB_NULL with.
 const NULL_REPLY: [u32; 4] = [0, 0, 0, 0];
@@ -95,12 +95,23 @@ pub(crate) fn sys(uid_gid: (u32, u32)) -> Result<Vec<u8>> {
     Ok(alt.0)
 }
 
-fn none() -> Vec<u8> {
+/// An AUTH_SYS alternative with the given machine name and group list.
+pub(crate) fn sys_named(machine: &[u8], groups: &[u32]) -> Result<Vec<u8>> {
+    let mut alt = Output::default();
+    // authsys_parms: stamp, machine name, uid, gid, gids (RFC 5531 §8.2).
+    alt.words(&[AUTH_SYS, 13]);
+    alt.opaque(machine)?;
+    alt.words(&[1, 2, u32::try_from(groups.len()).map_err(|_| BAD_XDR)?]);
+    alt.words(groups);
+    Ok(alt.0)
+}
+
+pub(crate) fn none() -> Vec<u8> {
     AUTH_NONE.to_be_bytes().to_vec()
 }
 
 /// A callback offer: count, then the alternatives.
-fn offer(alts: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub(crate) fn offer(alts: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut out = Output::default();
     out.word(u32::try_from(alts.len()).map_err(|_| BAD_XDR)?);
     for alt in alts {
@@ -111,7 +122,7 @@ fn offer(alts: &[Vec<u8>]) -> Result<Vec<u8>> {
 
 /// SEQUENCE on slot 0 (serial 1), BACKCHANNEL_CTL (RFC 8881 §18.33) and
 /// PUTROOTFH, which must all succeed.
-fn backchannel_ctl(export: &Export, session: SessionId, offer: &[u8]) -> Result<()> {
+pub(crate) fn backchannel_ctl(export: &Export, session: SessionId, offer: &[u8]) -> Result<()> {
     const OP_SEQUENCE: u32 = 53;
     const OP_BACKCHANNEL_CTL: u32 = 40;
     const OP_PUTROOTFH: u32 = 24;
@@ -133,13 +144,38 @@ fn backchannel_ctl(export: &Export, session: SessionId, offer: &[u8]) -> Result<
     Ok(())
 }
 
+/// The back channel's `ca_maxrequestsize` of every session the helpers create.
+const BACK_REQUEST: u32 = 8192;
+
 fn create(export: &Export, client: ClientId, serial: u32, offer: &[u8]) -> Result<SessionId> {
+    create_sized(export, client, serial, offer, BACK_REQUEST)
+}
+
+/// CREATE_SESSION whose back channel offers `back_request` as
+/// `ca_maxrequestsize` (RFC 8881 §18.36.3).
+fn create_sized(
+    export: &Export,
+    client: ClientId,
+    serial: u32,
+    offer: &[u8],
+    back_request: u32,
+) -> Result<SessionId> {
+    create_with(export, client, serial, offer, back_request, 8)
+}
+
+fn create_with(
+    export: &Export,
+    client: ClientId,
+    serial: u32,
+    offer: &[u8],
+    back_request: u32,
+    slots: u32,
+) -> Result<SessionId> {
     let mut arg = Output::default();
     arg.quad(client.0);
     arg.words(&[serial, 0]);
-    for _ in 0..2 {
-        arg.words(&[0, 8192, 8192, 8192, 128, 8, 0]);
-    }
+    arg.words(&[0, 8192, 8192, 8192, 128, slots, 0]);
+    arg.words(&[0, back_request, 8192, 8192, 128, 8, 0]);
     arg.word(PROGRAM);
     arg.0.extend_from_slice(offer);
     let mut reply = Output::default();
@@ -204,6 +240,60 @@ pub(crate) fn restage(export: &Export, session: SessionId) -> Result<()> {
     Ok(())
 }
 
+/// `started` on an export whose replay space holds exactly `slots` fore-channel
+/// slots of the requests `create` makes: a second session cannot be granted
+/// any until the first gives slots back. Also the first session's client.
+pub(crate) fn started_scarce(
+    alts: &[Vec<u8>],
+    slots: u32,
+) -> Result<(Export, SessionId, Bindings)> {
+    // Request, cached reply (CREATE_SESSION caps it at 2128) and the slot.
+    let each = 8192 + 2128 + std::mem::size_of::<Mutex<crate::session::Slot>>();
+    let export = Export {
+        sessions: Sessions::with_space(each * slots as usize)?,
+        volume: Volume::new(std::path::Path::new("."))?,
+    };
+    let (client, ..) = exchange(&export.sessions, 1, 0)?;
+    let session = create_with(&export, client, 1, &offer(alts)?, BACK_REQUEST, slots)?;
+    Ok((export, session, Bindings::default()))
+}
+
+/// A new client of the export.
+pub(crate) fn new_client(export: &Export, owner: &[u8]) -> Result<ClientId> {
+    let mut arg = Output::default();
+    arg.quad(7);
+    arg.opaque(owner)?;
+    arg.words(&[0, 0, 0]);
+    let mut reply = Output::default();
+    export
+        .sessions
+        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    Ok(ClientId(Input(&reply.0).quad()?))
+}
+
+/// Another CREATE_SESSION of an existing client.
+pub(crate) fn create_again(
+    export: &Export,
+    client: ClientId,
+    serial: u32,
+    slots: u32,
+) -> Result<SessionId> {
+    create_with(
+        export,
+        client,
+        serial,
+        &offer(&[none()])?,
+        BACK_REQUEST,
+        slots,
+    )
+}
+
+/// Wake the session's workers without asking for a recall.
+pub(crate) fn wake(export: &Export, session: SessionId) -> Result<()> {
+    lock(&export.sessions.find(session)?.callback.routes)?.notify();
+    Ok(())
+}
+
 /// Make the server want to recall slots on `session` and collect the call.
 pub(crate) fn recall(export: &Export, session: SessionId, bindings: &mut Bindings) -> Result<Call> {
     restage(export, session)?;
@@ -242,9 +332,17 @@ pub(crate) fn answer(
 }
 
 pub(crate) fn started(alts: &[Vec<u8>]) -> Result<(Export, SessionId, Bindings)> {
+    started_sized(alts, BACK_REQUEST)
+}
+
+/// `started` with a back channel that accepts requests up to `back_request`.
+pub(crate) fn started_sized(
+    alts: &[Vec<u8>],
+    back_request: u32,
+) -> Result<(Export, SessionId, Bindings)> {
     let export = export()?;
     let (client, ..) = exchange(&export.sessions, 1, 0)?;
-    let session = create(&export, client, 1, &offer(alts)?)?;
+    let session = create_sized(&export, client, 1, &offer(alts)?, back_request)?;
     Ok((export, session, Bindings::default()))
 }
 

@@ -5,9 +5,11 @@
 use super::*;
 use crate::session::SessionId;
 use crate::session::callback_client::{
-    CB_COMPOUND, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, answer, bring_up, deliver,
-    next_call, recall, restage, started, sys,
+    CB_COMPOUND, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer, backchannel_ctl,
+    bring_up, create_again, deliver, flush, new_client, next_call, none, offer, recall, restage,
+    started, started_scarce, started_sized, sys, sys_named, wake,
 };
+use crate::status::{INVAL, NO_SPACE};
 
 /// The CB_SEQUENCE arguments of a CB_COMPOUND (RFC 8881 §20.9.1): the
 /// operations after the 16-byte header and opcode, as (sessionid, sequenceid,
@@ -327,9 +329,9 @@ fn a_zero_result_error_reply_fails_the_call_but_keeps_the_connection() -> Result
     Ok(())
 }
 
-/// A CREATE_SESSION whose one callback alternative is RPCSEC_GSS with a
-/// `handle_len`-byte gcbp_handle_from_server: the COMPOUND status.
-fn create_with_gss_handle(handle_len: usize) -> Result<u32> {
+/// A CREATE_SESSION whose callback offer is `cb_program`, then `tail` (the
+/// alternatives' count and bodies): the COMPOUND status.
+fn create_with_offer(tail: &Output) -> Result<u32> {
     let f = Fixture::new()?;
     let mut arg = Output::default();
     arg.quad(1);
@@ -347,12 +349,21 @@ fn create_with_gss_handle(handle_len: usize) -> Result<u32> {
     for _ in 0..2 {
         x.words(&[0, 8192, 256, 0, 16, 1, 0]);
     }
-    // cb_program, one alternative: RPCSEC_GSS, rpc_gss_svc_integrity, the
-    // server-chosen handle, the client-chosen handle.
-    x.words(&[0x4000_0000, 1, 6, 2]);
-    x.opaque(&vec![7; handle_len])?;
-    x.opaque(b"back")?;
+    x.word(0x4000_0000);
+    x.0.extend_from_slice(&tail.0);
     Ok(f.outcome(&x)?.0)
+}
+
+/// A CREATE_SESSION whose one callback alternative is RPCSEC_GSS with a
+/// `handle_len`-byte gcbp_handle_from_server: the COMPOUND status.
+fn create_with_gss_handle(handle_len: usize) -> Result<u32> {
+    // One alternative: RPCSEC_GSS, rpc_gss_svc_integrity, the server-chosen
+    // handle, the client-chosen handle.
+    let mut tail = Output::default();
+    tail.words(&[1, 6, 2]);
+    tail.opaque(&vec![7; handle_len])?;
+    tail.opaque(b"back")?;
+    create_with_offer(&tail)
 }
 
 // RFC 8881 §18.36.3 carries the GSS handles as XDR opaques; RFC 5531 §8.2 bounds
@@ -367,5 +378,334 @@ fn an_oversized_gss_callback_handle_is_badxdr() -> Result<()> {
     assert_ne!(create_with_gss_handle(FITS)?, BADXDR);
     assert_eq!(create_with_gss_handle(FITS + 1)?, BADXDR);
     assert_eq!(create_with_gss_handle(1 << 20)?, BADXDR);
+    Ok(())
+}
+
+/// The size of the RPC message (without its record mark) the server writes
+/// when it next flushes the back connection; zero when it writes nothing.
+fn limit_word(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn written(bindings: &mut Bindings) -> Result<usize> {
+    Ok(flush(bindings)?.len().saturating_sub(4))
+}
+
+// RFC 8881 §18.36.3: "ca_maxrequestsize: the maximum size of a COMPOUND or
+// CB_COMPOUND request that will be sent" on the channel. So a CB_COMPOUND the
+// server writes is never longer than the back channel's ca_maxrequestsize, and
+// a callback that fits exactly is still sent. For each credential the size of
+// the CB_COMPOUND is read from the wire on a roomy session; a session whose
+// ca_maxrequestsize equals it gets the call, and one byte less gets none.
+#[test]
+fn a_cb_compound_is_sent_exactly_when_it_fits_the_back_channel_request_size() -> Result<()> {
+    let long_host = [b'h'; 41];
+    let credentials = [
+        ("AUTH_NONE", none()),
+        ("AUTH_SYS", sys(FIRST)?),
+        ("AUTH_SYS with groups", sys_named(&long_host, &[7, 8, 9])?),
+    ];
+    for (label, alt) in credentials {
+        let (export, id, mut bindings) = started(std::slice::from_ref(&alt))?;
+        bring_up(&export, id, &mut bindings)?;
+        restage(&export, id)?;
+        let size = written(&mut bindings)?;
+        assert!(size > 96, "{label}: a CB_COMPOUND is more than the minimum");
+        for (limit, sent) in [(size, true), (size - 1, false)] {
+            let (export, id, mut bindings) =
+                started_sized(std::slice::from_ref(&alt), limit_word(limit))?;
+            bring_up(&export, id, &mut bindings)?;
+            restage(&export, id)?;
+            assert_eq!(
+                written(&mut bindings)? != 0,
+                sent,
+                "{label}: ca_maxrequestsize {limit} of a {size} byte call"
+            );
+        }
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.36.3 as above, for the CB_NULL the server sends to establish
+// the path: a probe longer than ca_maxrequestsize is never written, and one
+// that fits exactly is. A long AUTH_SYS credential makes the probe longer
+// than the 96 byte minimum back channel.
+#[test]
+fn a_cb_null_probe_is_sent_exactly_when_it_fits_the_back_channel_request_size() -> Result<()> {
+    let alt = sys_named(&[b'm'; 200], &[1, 2, 3, 4])?;
+    let (export, id, mut bindings) = started(std::slice::from_ref(&alt))?;
+    bindings.bind(&export.sessions.find(id)?, 2)?;
+    let size = written(&mut bindings)?;
+    assert!(size > 96, "the probe is more than the minimum: {size}");
+    for (limit, sent) in [(size, true), (size - 1, false)] {
+        let (export, id, mut bindings) =
+            started_sized(std::slice::from_ref(&alt), limit_word(limit))?;
+        bindings.bind(&export.sessions.find(id)?, 2)?;
+        assert_eq!(
+            written(&mut bindings)? != 0,
+            sent,
+            "ca_maxrequestsize {limit} of a {size} byte probe"
+        );
+    }
+    Ok(())
+}
+
+// RFC 8881 §19.1.3: "the server will use CB_NULL to confirm the existence of
+// a path for RPCs from the server to client." Until the client answers the
+// CB_NULL, the path is unconfirmed, so no CB_COMPOUND goes out on it even when
+// a recall is wanted; once it answers, the recall follows.
+#[test]
+fn no_cb_compound_goes_out_before_the_cb_null_is_answered() -> Result<()> {
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bindings.bind(&export.sessions.find(id)?, 2)?;
+    let probe = next_call(&mut bindings)?.ok_or(INVAL)?;
+    restage(&export, id)?;
+    assert_eq!(written(&mut bindings)?, 0, "recall on an unconfirmed path");
+    let reply: Vec<u8> = [0u32; 4].iter().flat_map(|w| w.to_be_bytes()).collect();
+    deliver(&export, &mut bindings, probe.xid, &reply)?;
+    let call = next_call(&mut bindings)?.ok_or(INVAL)?;
+    assert_eq!(call.procedure, CB_COMPOUND);
+    Ok(())
+}
+
+// RFC 8881 §20.9.3: a request whose reply has not arrived stays the slot's
+// pending request. Waking the worker again while the recall is outstanding
+// writes nothing and does not forget the call: its reply is still the answer,
+// so the next recall counts on to sequenceid 2.
+#[test]
+fn a_wakeup_while_a_recall_is_outstanding_does_not_forget_the_call() -> Result<()> {
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    let call = recall(&export, id, &mut bindings)?;
+    wake(&export, id)?;
+    assert_eq!(written(&mut bindings)?, 0, "a second call on the slot");
+    answer(&export, id, &mut bindings, &call, 1)?;
+    let next = recall(&export, id, &mut bindings)?;
+    assert_eq!(cb_sequence(&next)?.1[0], 2, "sequenceid after the answer");
+    Ok(())
+}
+
+/// SEQ4_STATUS_CB_PATH_DOWN and SEQ4_STATUS_CB_PATH_DOWN_SESSION
+/// (RFC 8881 §18.46.3).
+const CB_PATH_DOWN: u32 = 0x1;
+const CB_PATH_DOWN_SESSION: u32 = 0x200;
+
+/// What a client answers CB_NULL with: an accepted reply, empty verifier, SUCCESS.
+fn null_reply() -> Vec<u8> {
+    [0u32; 4].iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+fn path_flags(export: &Export, id: SessionId, serial: u32) -> Result<u32> {
+    Ok(fore_sequence(export, id, serial)?.1 & (CB_PATH_DOWN | CB_PATH_DOWN_SESSION))
+}
+
+// RFC 8881 §2.10.6.3: "If the requester is a server wanting to re-send a
+// callback operation over the backchannel of a session ... The server can
+// re-send the request over another connection that is bound to the same
+// session's backchannel. If there is no such connection, the server MUST
+// indicate that the session has no backchannel by setting the
+// SEQ4_STATUS_CB_PATH_DOWN_SESSION flag bit in the response to the next
+// SEQUENCE operation", and §2.10.3.1.1 reports an unavailable backchannel as
+// SEQ4_STATUS_CB_PATH_DOWN. A recall that is on the wire when the connection
+// closes is therefore reported, until a new connection is bound and answers
+// its CB_NULL; the recall is then sent again, unchanged (the same sequenceid
+// and operations, §20.9.3 "a retry").
+#[test]
+fn a_recall_in_flight_when_the_connection_closes_is_reported_then_resent() -> Result<()> {
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    assert_eq!(path_flags(&export, id, 1)?, 0, "a confirmed path");
+    let sent = recall(&export, id, &mut bindings)?;
+    drop(bindings);
+    assert_eq!(
+        path_flags(&export, id, 2)?,
+        CB_PATH_DOWN | CB_PATH_DOWN_SESSION,
+        "no connection is bound"
+    );
+    let mut rebound = Bindings::default();
+    bring_up(&export, id, &mut rebound)?;
+    let again = next_call(&mut rebound)?.ok_or(INVAL)?;
+    assert_eq!(again.procedure, CB_COMPOUND, "the recall is re-sent");
+    assert_eq!(again.args, sent.args, "unchanged");
+    assert_eq!(path_flags(&export, id, 3)?, 0, "a confirmed path again");
+    Ok(())
+}
+
+// RFC 5531 §9: a rejected call "was not executed" and its reply is no answer;
+// RFC 8881 §2.10.3.1.1: when the backchannel is not available the server
+// returns SEQ4_STATUS_CB_PATH_DOWN. A recall the client's RPC layer rejects
+// (here AUTH_ERROR, AUTH_BADCRED) leaves the connection unconfirmed.
+#[test]
+fn a_rejected_recall_makes_the_path_unconfirmed() -> Result<()> {
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    assert_eq!(path_flags(&export, id, 1)?, 0);
+    let call = recall(&export, id, &mut bindings)?;
+    let denied: Vec<u8> = [1u32, 1, 1].iter().flat_map(|w| w.to_be_bytes()).collect();
+    deliver(&export, &mut bindings, call.xid, &denied)?;
+    // §18.46.3: the session has no operational backchannel while a callback
+    // that applies to the session (CB_RECALL_SLOT) is waiting to be sent.
+    assert_eq!(
+        path_flags(&export, id, 2)?,
+        CB_PATH_DOWN | CB_PATH_DOWN_SESSION
+    );
+    Ok(())
+}
+
+// RFC 8881 §18.46.3: SEQ4_STATUS_CB_PATH_DOWN_SESSION "indicates that the
+// session has no operational backchannel", one reason being that "a callback
+// operation that applies specifically to the session (e.g., CB_RECALL_SLOT)
+// needs to be sent". A second connection that has been bound but whose CB_NULL
+// is not answered is no operational backchannel: when the confirmed one
+// closes while a recall is wanted, the bit is set, and it clears once the
+// second answers.
+#[test]
+fn a_bound_but_unconfirmed_connection_is_no_operational_backchannel() -> Result<()> {
+    let (export, id, mut first) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut first)?;
+    let mut second = Bindings::default();
+    second.bind(&export.sessions.find(id)?, 2)?;
+    let probe = next_call(&mut second)?.ok_or(INVAL)?;
+    restage(&export, id)?;
+    drop(first);
+    assert_eq!(
+        path_flags(&export, id, 1)? & CB_PATH_DOWN_SESSION,
+        CB_PATH_DOWN_SESSION
+    );
+    deliver(&export, &mut second, probe.xid, &null_reply())?;
+    assert_eq!(
+        path_flags(&export, id, 2)?,
+        0,
+        "the second connection answered"
+    );
+    Ok(())
+}
+
+// RFC 8881 §19.1.3: "the server will use CB_NULL to confirm the existence of
+// a path", so only an answer that is a successful reply to that CB_NULL
+// confirms it: a rejected call or an accept_stat other than SUCCESS does not
+// (RFC 5531 §9), and neither does a reply to a CB_NULL sent with parameters
+// BACKCHANNEL_CTL has since replaced (§18.33.3), however valid it is.
+#[test]
+fn only_a_successful_reply_to_the_current_cb_null_confirms_the_path() -> Result<()> {
+    let prog_unavail = [0u32, 0, 0, 1];
+    let rejected = [1u32, 1, 1];
+    let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_be_bytes()).collect() };
+    for bad in [words(&prog_unavail), words(&rejected)] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bindings.bind(&export.sessions.find(id)?, 2)?;
+        let probe = next_call(&mut bindings)?.ok_or(INVAL)?;
+        deliver(&export, &mut bindings, probe.xid, &bad)?;
+        assert_eq!(
+            path_flags(&export, id, 1)? & CB_PATH_DOWN,
+            CB_PATH_DOWN,
+            "{bad:?}"
+        );
+    }
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bindings.bind(&export.sessions.find(id)?, 2)?;
+    let stale = next_call(&mut bindings)?.ok_or(INVAL)?;
+    backchannel_ctl(&export, id, &offer(&[sys(SECOND)?])?)?;
+    deliver(&export, &mut bindings, stale.xid, &null_reply())?;
+    assert_eq!(
+        path_flags(&export, id, 2)? & CB_PATH_DOWN,
+        CB_PATH_DOWN,
+        "stale probe"
+    );
+    Ok(())
+}
+
+// RFC 5531 §8.2: authsys_parms carries "unsigned int gids<16>", so an AUTH_SYS
+// callback credential with 16 groups is well formed and one with 17 is
+// malformed XDR (NFS4ERR_BADXDR, RFC 8881 §15.1.1.1). The offer itself holds up
+// to 16 alternatives (the documented limit of this server); a longer one is
+// refused.
+#[test]
+fn a_callback_offer_takes_16_alternatives_and_16_groups_and_no_more() -> Result<()> {
+    const BADXDR: u32 = 10036;
+    let sys_with = |groups: u32| -> Result<Output> {
+        let mut tail = Output::default();
+        tail.words(&[1, 1, 13]);
+        tail.opaque(b"host")?;
+        tail.words(&[1, 2, groups]);
+        tail.words(&vec![5; groups as usize]);
+        Ok(tail)
+    };
+    assert_eq!(create_with_offer(&sys_with(16)?)?, 0, "16 groups");
+    assert_eq!(create_with_offer(&sys_with(17)?)?, BADXDR, "17 groups");
+    for (count, accepted) in [(16u32, true), (17, false)] {
+        let mut tail = Output::default();
+        tail.word(count);
+        tail.words(&vec![0; count as usize]);
+        let status = create_with_offer(&tail)?;
+        assert_eq!(status == 0, accepted, "{count} alternatives: {status}");
+    }
+    Ok(())
+}
+
+/// One fore-channel SEQUENCE on slot 0 (RFC 8881 §18.46) naming `highest` as
+/// `sa_highestslot`: the COMPOUND status, `sr_highest_slotid` and
+/// `sr_target_highest_slotid`.
+fn fore_slots(
+    export: &Export,
+    id: SessionId,
+    serial: u32,
+    highest: u32,
+) -> Result<(u32, u32, u32)> {
+    let mut call = Output::default();
+    call.words(&[0, 1, 1, 53]);
+    call.0.extend_from_slice(&id);
+    call.words(&[serial, 0, highest, 0]);
+    let mut reply = Output(vec![0; 28]);
+    crate::nfs::compound(
+        &mut Input(&call.0),
+        &mut reply,
+        export,
+        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
+    )?;
+    let mut x = Input(reply.0.get(28..).ok_or(BAD_XDR)?);
+    let status = x.word()?;
+    if status != 0 {
+        return Ok((status, 0, 0));
+    }
+    // tag, resarray count, opcode, op status, sessionid, seqid, slotid.
+    x.take(4 + 4 + 4 + 4 + 16 + 4 + 4)?;
+    Ok((status, x.word()?, x.word()?))
+}
+
+// RFC 8881 §20.8.3: "CB_RECALL_SLOT specifies rsa_target_highest_slotid, the
+// value of the target highest slot ID the server wants for the session. The
+// client MUST then progress toward reducing the session's highest slot ID to
+// the target value", by "a single COMPOUND consisting of a single SEQUENCE
+// operation, with the sa_highestslot field set to rsa_target_highest_slotid".
+// A server whose replay space is spent (§18.36.3: a CREATE_SESSION it cannot
+// grant fails) recalls slots of a session that has them, asks for fewer than
+// it granted, and once the client has done so the space is free: the refused
+// client's next CREATE_SESSION succeeds.
+#[test]
+fn a_refused_create_session_recalls_slots_and_the_reduced_session_frees_them() -> Result<()> {
+    const GRANTED: u32 = 8;
+    let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
+    bring_up(&export, id, &mut bindings)?;
+    let other = new_client(&export, b"other")?;
+    assert_eq!(create_again(&export, other, 1, GRANTED), Err(NO_SPACE));
+    let call = next_call(&mut bindings)?.ok_or(INVAL)?;
+    assert_eq!(call.procedure, CB_COMPOUND);
+    let (_, _, rest) = cb_sequence(&call)?;
+    assert_eq!(rest.first().copied(), Some(OP_CB_RECALL_SLOT));
+    let target = rest.get(1).copied().ok_or(INVAL)?;
+    assert!(target < GRANTED - 1, "a target of {target} reduces nothing");
+    answer(&export, id, &mut bindings, &call, 1)?;
+    // The client's reducing SEQUENCEs; the second shows the slots are given up.
+    let mut reply = (0, 0, 0);
+    for serial in 1..=2 {
+        reply = fore_slots(&export, id, serial, target)?;
+        assert_eq!(reply.0, 0, "SEQUENCE {serial}");
+    }
+    assert_eq!((reply.1, reply.2), (target, target), "the reduced window");
+    assert!(
+        create_again(&export, other, 2, GRANTED).is_ok(),
+        "freed slots"
+    );
     Ok(())
 }

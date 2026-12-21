@@ -3,8 +3,8 @@
 //! at the test; the server's behaviour was not consulted.
 use super::namespace::{named, raw};
 use super::*;
-use crate::status::{BAD_STATE, DENIED, INVAL, OLD_STATEID};
-use std::collections::HashSet;
+use crate::status::{BAD_STATE, BAD_XDR, DENIED, INVAL, OLD_STATEID};
+use std::{collections::HashSet, path::Path};
 
 /// RFC 8881 §18.16.1: OPEN4_SHARE_ACCESS_READ and _BOTH.
 pub(super) const ACCESS_READ: u32 = 1;
@@ -144,7 +144,11 @@ fn st_o22_a_declined_want_says_none_ext_with_a_reason_the_rfc_allows() -> Result
     const WANT_ANY: u32 = 0x300;
     const WANT_NO: u32 = 0x400;
     const WANT_CANCEL: u32 = 0x500;
-    let table: [(u32, &[u32]); 5] = [
+    // The two flags that only register a want (RFC 8881 §18.16.3) are "new
+    // _WANT_ flags" as well: sent alone they still earn a NONE_EXT answer.
+    const WANT_SIGNAL: u32 = 0x10000;
+    const WANT_PUSH: u32 = 0x20000;
+    let table: [(u32, &[u32]); 7] = [
         (WANT_READ, &[RESOURCE, NOT_SUPP_FTYPE]),
         (
             WANT_WRITE,
@@ -153,6 +157,8 @@ fn st_o22_a_declined_want_says_none_ext_with_a_reason_the_rfc_allows() -> Result
         (WANT_ANY, &[RESOURCE, NOT_SUPP_FTYPE]),
         (WANT_NO, &[NOT_WANTED]),
         (WANT_CANCEL, &[CANCELED]),
+        (WANT_SIGNAL, &[RESOURCE, NOT_SUPP_FTYPE]),
+        (WANT_PUSH, &[RESOURCE, NOT_SUPP_FTYPE]),
     ];
     let f = Fixture::new()?;
     files(&f)?;
@@ -450,5 +456,77 @@ fn st_parallel_opens_of_one_owner_get_distinct_ordered_seqids() -> Result<()> {
     let mut seqs: Vec<u32> = ids.iter().map(|id| id[0]).collect();
     seqs.sort_unstable();
     assert_eq!(seqs, (1..=N).collect::<Vec<_>>());
+    Ok(())
+}
+
+// 18.18.3: "Valid values for the share_deny field are OPEN4_SHARE_DENY_NONE,
+// OPEN4_SHARE_DENY_READ, OPEN4_SHARE_DENY_WRITE, or OPEN4_SHARE_DENY_BOTH. If
+// the client specifies other values, the server MUST reply with
+// NFS4ERR_INVAL", and the bits of share_access "SHOULD equal the union of the
+// share_access bits ... specified for some subset of the OPENs in effect for
+// the current open-owner on the current file". An owner that opened READ and
+// then WRITE may downgrade to the first OPEN alone; DENY_BOTH is a defined
+// value a held open may keep, and deny 4 is not.
+#[test]
+fn st_o_open_downgrade_to_one_of_two_opens_and_deny_both_are_valid_and_deny_4_is_not() -> Result<()>
+{
+    const DENY_BOTH: u32 = 3;
+    const ACCESS_WRITE: u32 = 2;
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    let item = Place::Child(b"item");
+    let first = f.at(&mut p, item, &open_fh(ACCESS_READ, 0, b"o")?)?;
+    assert_eq!(first.status, 0, "first OPEN");
+    let second = f.at(&mut p, item, &open_fh(ACCESS_WRITE, 0, b"o")?)?;
+    assert_eq!(second.status, 0, "second OPEN of the same owner");
+    let id = second.stateid()?;
+    let undefined = f.at(&mut p, item, &downgrade(id, ACCESS_READ, DENY_BOTH + 1))?;
+    assert_eq!(undefined.status, INVAL.0, "share_deny 4");
+    let one = f.at(&mut p, item, &downgrade(id, ACCESS_READ, 0))?;
+    assert_eq!(one.status, 0, "the first OPEN alone");
+    let elsewhere = Place::Child(b"elsewhere");
+    let denying = f.at(&mut p, elsewhere, &open_fh(ACCESS_BOTH, DENY_BOTH, b"d")?)?;
+    assert_eq!(denying.status, 0, "OPEN denying both");
+    let kept = f.at(
+        &mut p,
+        elsewhere,
+        &downgrade(denying.stateid()?, ACCESS_BOTH, DENY_BOTH),
+    )?;
+    assert_eq!(kept.status, 0, "DENY_BOTH kept");
+    Ok(())
+}
+
+// Isolation: nothing the export holds open may leak into a program the server
+// starts later. Every descriptor into the export's directory (its root, its
+// recovery files, the handles of objects clients have touched) is close-on-exec
+// (O_CLOEXEC, `fdinfo` flags 02000000 octal).
+#[test]
+fn every_descriptor_into_the_export_is_close_on_exec() -> Result<()> {
+    const O_CLOEXEC: u32 = 0o200_0000;
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    let open = open_item(&f, &mut p, b"o")?;
+    lock_item(&f, &mut p, open, b"holder", 4)?;
+    let mut checked = 0;
+    for entry in fs::read_dir("/proc/self/fd")? {
+        let entry = entry?;
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if !target.starts_with(&f.root) {
+            continue;
+        }
+        let info = fs::read_to_string(Path::new("/proc/self/fdinfo").join(entry.file_name()))?;
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
+            .ok_or(BAD_XDR)?;
+        assert_eq!(flags & O_CLOEXEC, O_CLOEXEC, "{target:?} is inheritable");
+        checked += 1;
+    }
+    assert!(checked > 1, "{checked} descriptors into the export");
     Ok(())
 }

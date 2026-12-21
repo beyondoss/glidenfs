@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     session::ClientId,
-    status::{BAD_SESSION, DENIED, EXPIRED, SHARE_DENIED},
+    status::{BAD_SESSION, DENIED, EXPIRED, LOCKED, SHARE_DENIED},
     volume::Shares,
 };
 use std::time::{Duration, Instant};
@@ -17,7 +17,9 @@ const READ_ACCESS: u32 = 1;
 const WRITE_ACCESS: u32 = 2;
 const BOTH_ACCESS: u32 = 3;
 const DENY_NONE: u32 = 0;
+const DENY_READ: u32 = 1;
 const DENY_WRITE: u32 = 2;
+const READ: u32 = 25;
 const TEST_STATEID: u32 = 55;
 const FREE_STATEID: u32 = 45;
 const LOCK: u32 = 12;
@@ -320,6 +322,9 @@ fn an_open_conflicting_with_a_paused_clients_share_deny_is_granted() -> Result<(
     let mut b = f.peer()?;
     let granted = open_item(&f, &mut b, b"b", WRITE_ACCESS, DENY_NONE, false)?;
     assert_eq!(granted.status, 0, "the paused client must not block B");
+    // A scan that finds A with nothing left but the news of its loss keeps the
+    // client: it must be able to learn what it lost (§18.46.3).
+    f.scan(Fixture::clock())?;
     let seen = f.sequence_only(&mut a)?;
     assert_eq!(seen.status, 0);
     assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
@@ -380,5 +385,171 @@ fn a_courtesy_client_is_expired_after_the_hold_time() -> Result<()> {
     );
     f.scan(now + Duration::from_secs(25 * 3600))?;
     assert!(!f.export.volume.has_state(a.client)?, "past the hold time");
+    // The expired client is gone from the courtesy table too, not only from
+    // the state tables, and its room is free for the next one.
+    assert!(
+        !f.export.volume.courtesy_holds(a.client)?,
+        "still a courtesy client"
+    );
+    Ok(())
+}
+
+/// §8.3 and §8.4.3: a courtesy client whose SEQUENCE succeeds has its lease
+/// again, and when that lapses too it is a courtesy client once more: a
+/// conflicting lock is granted over it and the loss is reported, as the first
+/// time.
+#[test]
+fn a_client_that_resumed_and_lapses_again_is_a_courtesy_client_again() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut a = f.peer()?;
+    first_lock(&f, &mut a, b"a-lock")?;
+    f.pause(&a, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let resumed = f.sequence_only(&mut a)?;
+    assert_eq!((resumed.status, resumed.flags & SOME_STATE_REVOKED), (0, 0));
+    f.pause(&a, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let mut b = f.peer()?;
+    let opened = open_item(&f, &mut b, b"b", BOTH_ACCESS, DENY_NONE, false)?;
+    let granted = lock_item(&f, &mut b, &open_stateid(&opened)?, b"b-lock", (5, 10))?;
+    assert_eq!(granted.status, 0, "the second lapse must not block B");
+    let seen = f.sequence_only(&mut a)?;
+    assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
+    Ok(())
+}
+
+/// §18.46.3: SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED "remains set on all
+/// SEQUENCE replies until the loss of all such locks has been acknowledged by
+/// use of FREE_STATEID". The loss is each client's own: one client freeing its
+/// revoked lock does not clear the bit of another client that has not.
+#[test]
+fn one_clients_acknowledgement_does_not_hide_another_clients_loss() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut clients = Vec::new();
+    for (i, at) in [0u64, 100].into_iter().enumerate() {
+        let mut p = f.peer()?;
+        let owner = format!("o{i}");
+        let opened = open_item(&f, &mut p, owner.as_bytes(), BOTH_ACCESS, DENY_NONE, i == 0)?;
+        let open = open_stateid(&opened)?;
+        let name = format!("l{i}");
+        let lock = lock_stateid(&lock_item(&f, &mut p, &open, name.as_bytes(), (at, 10))?)?;
+        f.pause(&p, PAUSED)?;
+        clients.push((p, lock));
+    }
+    f.scan(Fixture::clock())?;
+    let mut b = f.peer()?;
+    let opened = open_item(&f, &mut b, b"b", BOTH_ACCESS, DENY_NONE, false)?;
+    let taken = lock_item(&f, &mut b, &open_stateid(&opened)?, b"b-lock", (0, 200))?;
+    assert_eq!(taken.status, 0, "both paused clients are revoked");
+    let [(first, first_lock), (second, _)] = &mut clients[..] else {
+        return Err(BAD_XDR);
+    };
+    for p in [&mut *first, &mut *second] {
+        let seen = f.sequence_only(p)?;
+        assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
+    }
+    assert_eq!(test_and_free(&f, first, first_lock)?, (EXPIRED.0, 0));
+    assert_eq!(f.sequence_only(first)?.flags & SOME_STATE_REVOKED, 0);
+    assert_eq!(
+        f.sequence_only(second)?.flags & SOME_STATE_REVOKED,
+        SOME_STATE_REVOKED,
+        "the other client has not acknowledged"
+    );
+    Ok(())
+}
+
+/// READ of 16 bytes at 0 on "item" with the anonymous stateid.
+fn anonymous_read(f: &Fixture, peer: &mut Peer) -> Result<Reply> {
+    let op = [READ, 0, 0, 0, 0, 0, 0, 16];
+    run(f, peer, &with_item(&[op.as_slice()]))
+}
+
+/// §9.1.2: an anonymous READ is refused (NFS4ERR_LOCKED) while "a conflicting
+/// share reservation" is held, and §8.4.3: state of an expired lease does "not
+/// prevent" a conflicting request, "but MUST be revoked as necessary". So
+/// while A's lease is current its deny-READ open refuses B's anonymous READ;
+/// once A has lapsed the READ is served and only that conflicting open is
+/// revoked (A is told so); a deny-WRITE open conflicts with no READ, so a
+/// lapsed holder of one keeps it.
+#[test]
+fn an_anonymous_read_revokes_only_the_lapsed_opens_that_deny_read() -> Result<()> {
+    for (deny, revoked) in [(DENY_READ, true), (DENY_WRITE, false)] {
+        let f = Fixture::new()?;
+        let mut a = f.peer()?;
+        let held = open_item(&f, &mut a, b"owner", READ_ACCESS, deny, true)?;
+        let open = open_stateid(&held)?;
+        let mut b = f.peer()?;
+        let live = anonymous_read(&f, &mut b)?.status;
+        assert_eq!(live == LOCKED.0, revoked, "deny {deny}, A's lease current");
+        f.pause(&a, PAUSED)?;
+        f.scan(Fixture::clock())?;
+        let mut b = f.peer()?;
+        assert_eq!(
+            anonymous_read(&f, &mut b)?.status,
+            0,
+            "deny {deny}, A lapsed"
+        );
+        let seen = f.sequence_only(&mut a)?;
+        assert_eq!(
+            seen.flags & SOME_STATE_REVOKED != 0,
+            revoked,
+            "deny {deny}: A's loss"
+        );
+        let closed = close_open(&f, &mut a, &open)?.status;
+        assert_eq!(
+            closed == EXPIRED.0,
+            revoked,
+            "deny {deny}: CLOSE says {closed}"
+        );
+    }
+    Ok(())
+}
+
+/// §8.4.3: a courtesy client is kept "for a considerable period" only, and
+/// §18.46.3: a loss is reported until freed. When one courtesy client's hold
+/// runs out and it is expired, another courtesy client, lapsed later, keeps
+/// its place and still has the news of its revoked lock in every SEQUENCE.
+#[test]
+fn expiring_one_courtesy_client_leaves_another_and_its_reported_loss() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut kept = f.peer()?;
+    let (open, lock) = first_lock(&f, &mut kept, b"kept-lock")?;
+    let mut old = f.peer()?;
+    let opened = open_item(&f, &mut old, b"old", READ_ACCESS, DENY_NONE, false)?;
+    assert_eq!(opened.status, 0);
+    f.pause(&old, Duration::from_secs(3500))?;
+    f.pause(&kept, PAUSED)?;
+    let now = Fixture::clock();
+    f.scan(now)?;
+    let mut b = f.peer()?;
+    let opened = open_item(&f, &mut b, b"b", BOTH_ACCESS, DENY_NONE, false)?;
+    let granted = lock_item(&f, &mut b, &open_stateid(&opened)?, b"b-lock", (5, 10))?;
+    assert_eq!(granted.status, 0, "the paused client must not block B");
+    // Past the first client's 24 hours, inside the second's.
+    f.scan(now + Duration::from_secs(24 * 3600 - 1500))?;
+    assert!(!f.export.volume.courtesy_holds(old.client)?, "expired");
+    assert!(f.export.volume.courtesy_holds(kept.client)?, "kept");
+    let seen = f.sequence_only(&mut kept)?;
+    assert_eq!(seen.status, 0);
+    assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
+    assert_eq!(test_and_free(&f, &mut kept, &lock)?, (EXPIRED.0, 0));
+    assert_eq!(close_open(&f, &mut kept, &open)?.status, 0);
+    Ok(())
+}
+
+/// §8.4.3 and §8.3: when leases lapse, a client with no state is expired and
+/// a client that holds state is kept as a courtesy client. A lock held by
+/// another client does not make a stateless one stateful.
+#[test]
+fn a_lapsed_client_is_kept_only_for_state_it_holds_itself() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut holder = f.peer()?;
+    first_lock(&f, &mut holder, b"holder-lock")?;
+    let mut idle = f.peer()?;
+    f.pause(&holder, PAUSED)?;
+    f.pause(&idle, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    assert_eq!(f.sequence_only(&mut idle)?.status, BAD_SESSION.0);
+    assert_eq!(f.sequence_only(&mut holder)?.status, 0);
     Ok(())
 }
