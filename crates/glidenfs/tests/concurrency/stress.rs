@@ -76,7 +76,9 @@ impl Ledger {
     /// hold back.
     fn open_conflict(&self, new: &HeldOpen) -> Option<&HeldOpen> {
         self.opens.iter().find(|o| {
-            o.file == new.file && o.key != new.key && (o.deny & new.access != 0 || new.deny & o.access != 0)
+            o.file == new.file
+                && o.key != new.key
+                && (o.deny & new.access != 0 || new.deny & o.access != 0)
         })
     }
 
@@ -164,10 +166,8 @@ impl Actor {
 
     fn step(&mut self, w: &World) -> Res<()> {
         let r = self.step_inner(w);
-        if let Ok(mut l) = w.last.lock() {
-            if let Some(t) = l.get_mut(self.idx) {
-                *t = std::time::Instant::now();
-            }
+        if let Some(t) = lock(&w.last).get_mut(self.idx) {
+            *t = std::time::Instant::now();
         }
         r
     }
@@ -193,17 +193,32 @@ impl Actor {
     fn open(&mut self, w: &World) -> Res<()> {
         let file = self.rng.below(FILES as u64) as usize;
         let access = 1 + self.rng.below(3) as u32;
-        let deny = if self.rng.chance(1, 2) { 0 } else { self.rng.below(4) as u32 };
+        let deny = if self.rng.chance(1, 2) {
+            0
+        } else {
+            self.rng.below(4) as u32
+        };
         let serial = self.fresh();
         let owner = format!("c{}-o{serial}", self.idx);
-        let held = HeldOpen { key: (self.idx, serial), file, access, deny };
+        let held = HeldOpen {
+            key: (self.idx, serial),
+            file,
+            access,
+            deny,
+        };
         let expect_conflict = lock(&w.ledger).open_conflict(&held).is_some();
-        let (status, id) = open_modes(&mut self.client, &w.files[file], access, deny, owner.as_bytes())?;
+        let (status, id) = open_modes(
+            &mut self.client,
+            &w.files[file],
+            access,
+            deny,
+            owner.as_bytes(),
+        )?;
         match (status, id) {
             (nfs::OK, Some(id)) => {
                 let mut ledger = lock(&w.ledger);
                 if let Some(other) = ledger.open_conflict(&held) {
-                    let quiet = w.last.lock().ok().and_then(|l| l.get(other.key.0).map(|t| t.elapsed()));
+                    let quiet = lock(&w.last).get(other.key.0).map(|t| t.elapsed());
                     return self.why(format!(
                         "OPEN access {access} deny {deny} on file {file} was granted while owner {:?} holds access {} deny {} (that client quiet for {quiet:?})",
                         other.key, other.access, other.deny
@@ -258,7 +273,11 @@ impl Actor {
         let i = self.rng.below(self.opens.len() as u64) as usize;
         let write = self.rng.chance(1, 2);
         let lo = self.rng.below(LOCK_SPAN);
-        let len = if self.rng.chance(1, 16) { u64::MAX } else { 1 + self.rng.below(24) };
+        let len = if self.rng.chance(1, 16) {
+            u64::MAX
+        } else {
+            1 + self.rng.below(24)
+        };
         let serial = self.fresh();
         let owner = format!("c{}-l{serial}", self.idx);
         let (id, key, file, access) = {
@@ -266,10 +285,27 @@ impl Actor {
             (m.id, m.key, m.file, m.access)
         };
         let kind = if write { WRITE_LT } else { READ_LT };
-        let hi = if len == u64::MAX { u64::MAX } else { lo + len - 1 };
-        let held = HeldLock { key: (self.idx, serial), open: key, file, lo, hi, write };
+        let hi = if len == u64::MAX {
+            u64::MAX
+        } else {
+            lo + len - 1
+        };
+        let held = HeldLock {
+            key: (self.idx, serial),
+            open: key,
+            file,
+            lo,
+            hi,
+            write,
+        };
         let expect_conflict = lock(&w.ledger).lock_conflict(&held).is_some();
-        let out = ops::lock_new(&mut self.client, &w.files[file], id, (kind, lo, len), owner.as_bytes())?;
+        let out = ops::lock_new(
+            &mut self.client,
+            &w.files[file],
+            id,
+            (kind, lo, len),
+            owner.as_bytes(),
+        )?;
         let permitted = access & if write { 2 } else { 1 } != 0;
         match out {
             Out::Granted(lock_id) if permitted => {
@@ -285,7 +321,12 @@ impl Actor {
                 if w.exact && expect_conflict {
                     return self.why("LOCK granted despite a conflicting lock");
                 }
-                self.opens[i].locks.push(MyLock { id: lock_id, key: (self.idx, serial), lo, len });
+                self.opens[i].locks.push(MyLock {
+                    id: lock_id,
+                    key: (self.idx, serial),
+                    lo,
+                    len,
+                });
             }
             Out::Denied { .. } if permitted => {
                 if w.exact && !expect_conflict {
@@ -293,13 +334,19 @@ impl Actor {
                 }
             }
             Out::Status(OPENMODE) if !permitted => {}
-            other => return self.why(format!("LOCK kind {kind} on an open of access {access}: {other:?}")),
+            other => {
+                return self.why(format!(
+                    "LOCK kind {kind} on an open of access {access}: {other:?}"
+                ));
+            }
         }
         Ok(())
     }
 
     fn unlock(&mut self, w: &World) -> Res<()> {
-        let with_locks: Vec<usize> = (0..self.opens.len()).filter(|&i| !self.opens[i].locks.is_empty()).collect();
+        let with_locks: Vec<usize> = (0..self.opens.len())
+            .filter(|&i| !self.opens[i].locks.is_empty())
+            .collect();
         if with_locks.is_empty() {
             return Ok(());
         }
@@ -315,13 +362,13 @@ impl Actor {
         if self.rng.chance(1, 2) {
             let status = ops::free_stateid(&mut self.client, &w.files[file], after)?;
             if status != nfs::OK {
-                return self.why(format!("FREE_STATEID of an unlocked lock stateid: {status}"));
+                return self.why(format!(
+                    "FREE_STATEID of an unlocked lock stateid: {status}"
+                ));
             }
         }
         Ok(())
     }
-
-
 
     /// Go silent for longer than the lease, with state held. Meanwhile the
     /// others may conflict with it, and the server then revokes it (RFC 8881
@@ -356,7 +403,9 @@ impl Actor {
                 // with the CLOSE (BAD_STATEID).
                 let freed = ops::free_stateid(&mut self.client, file, l.id)?;
                 if freed != nfs::OK && freed != nfs::BAD_STATEID {
-                    return self.why(format!("FREE_STATEID of a lock stateid after a pause: {freed}"));
+                    return self.why(format!(
+                        "FREE_STATEID of a lock stateid after a pause: {freed}"
+                    ));
                 }
             }
         }
@@ -372,12 +421,21 @@ impl Actor {
         }
         let i = self.rng.below(self.opens.len() as u64) as usize;
         let access = 1 + self.rng.below(3) as u32;
-        let deny = if self.rng.chance(1, 2) { 0 } else { self.rng.below(4) as u32 };
+        let deny = if self.rng.chance(1, 2) {
+            0
+        } else {
+            self.rng.below(4) as u32
+        };
         let (key, file, owner, had) = {
             let m = &self.opens[i];
             (m.key, m.file, m.owner.clone(), m.id)
         };
-        let asked = HeldOpen { key, file, access, deny };
+        let asked = HeldOpen {
+            key,
+            file,
+            access,
+            deny,
+        };
         // RFC 8881 §9.7: "the current file_state used in the algorithm
         // includes bits that reflect all current opens, including those for
         // the open-owner making the new OPEN request": its own count too.
@@ -385,11 +443,20 @@ impl Actor {
         let expect_conflict = lock(&w.ledger).open_conflict(&asked).is_some()
             || access & own.deny != 0
             || deny & own.access != 0;
-        let (status, id) = open_modes(&mut self.client, &w.files[file], access, deny, owner.as_bytes())?;
+        let (status, id) = open_modes(
+            &mut self.client,
+            &w.files[file],
+            access,
+            deny,
+            owner.as_bytes(),
+        )?;
         match (status, id) {
             (nfs::OK, Some(id)) => {
                 if id.other != had.other || id.seq <= had.seq {
-                    return self.why(format!("the reopen returned seqid {} other {:02x?}, had {} {:02x?}", id.seq, id.other, had.seq, had.other));
+                    return self.why(format!(
+                        "the reopen returned seqid {} other {:02x?}, had {} {:02x?}",
+                        id.seq, id.other, had.seq, had.other
+                    ));
                 }
                 if w.exact && expect_conflict {
                     return self.why("reopen granted despite a conflicting share");
@@ -399,7 +466,12 @@ impl Actor {
                 m.id = id;
                 m.access = m.history.iter().fold(0, |a, h| a | h.0);
                 m.deny = m.history.iter().fold(0, |d, h| d | h.1);
-                let held = HeldOpen { key, file, access: m.access, deny: m.deny };
+                let held = HeldOpen {
+                    key,
+                    file,
+                    access: m.access,
+                    deny: m.deny,
+                };
                 let mut ledger = lock(&w.ledger);
                 if let Some(other) = ledger.open_conflict(&held) {
                     return self.why(format!("reopen to access {} deny {} is held while owner {:?} holds access {} deny {}", held.access, held.deny, other.key, other.access, other.deny));
@@ -410,7 +482,9 @@ impl Actor {
             (DELAY, _) if !w.exact && deny != 0 => {}
             (SHARE_DENIED, _) => {
                 if w.exact && !expect_conflict {
-                    return self.why(format!("reopen access {access} deny {deny} refused with no conflicting share held"));
+                    return self.why(format!(
+                        "reopen access {access} deny {deny} refused with no conflicting share held"
+                    ));
                 }
             }
             (other, _) => return self.why(format!("reopen status {other}")),
@@ -447,12 +521,18 @@ impl Actor {
         a.stateid(id).words(&[0, access, deny]);
         let (status, body) = ops::exec(&mut self.client, &w.files[file], nfs::OPEN_DOWNGRADE, &a)?;
         if status != nfs::OK {
-            return self.why(format!("OPEN_DOWNGRADE to access {access} deny {deny} from {:?}: status {status}", self.opens[i].history));
+            return self.why(format!(
+                "OPEN_DOWNGRADE to access {access} deny {deny} from {:?}: status {status}",
+                self.opens[i].history
+            ));
         }
         let now = crate::wire::Dec(&body).stateid()?;
         let m = &mut self.opens[i];
         if now.other != id.other || now.seq <= id.seq {
-            return self.why(format!("the downgrade returned seqid {} (had {})", now.seq, id.seq));
+            return self.why(format!(
+                "the downgrade returned seqid {} (had {})",
+                now.seq, id.seq
+            ));
         }
         m.id = now;
         m.access = access;
@@ -468,36 +548,65 @@ impl Actor {
     fn anonymous(&mut self, w: &World) -> Res<()> {
         let write = self.rng.chance(1, 2);
         let bit = if write { 2 } else { 1 };
-        let offset = self.idx as u64 * REGION + self.rng.below(REGION / PATTERN as u64) * PATTERN as u64;
+        let offset =
+            self.idx as u64 * REGION + self.rng.below(REGION / PATTERN as u64) * PATTERN as u64;
         let tag = self.fresh();
-        let data: Vec<u8> = (0..PATTERN).map(|i| (self.idx as u64 * 17 + tag * 5 + i as u64) as u8).collect();
-        let denied_by = |l: &Ledger| l.opens.iter().filter(|o| o.file == 0 && o.deny & bit != 0).map(|o| o.key).collect::<Vec<_>>();
+        let data: Vec<u8> = (0..PATTERN)
+            .map(|i| (self.idx as u64 * 17 + tag * 5 + i as u64) as u8)
+            .collect();
+        let denied_by = |l: &Ledger| {
+            l.opens
+                .iter()
+                .filter(|o| o.file == 0 && o.deny & bit != 0)
+                .map(|o| o.key)
+                .collect::<Vec<_>>()
+        };
         let before = denied_by(&lock(&w.ledger));
         let (status, got) = if write {
             let (s, _) = write_anon(&mut self.client, &w.files[0], offset, &data)?;
             (s, Vec::new())
         } else {
-            read(&mut self.client, &w.files[0], StateId { seq: 0, other: [0; 12] }, offset, PATTERN as u32)?
+            read(
+                &mut self.client,
+                &w.files[0],
+                StateId {
+                    seq: 0,
+                    other: [0; 12],
+                },
+                offset,
+                PATTERN as u32,
+            )?
         };
         let after = denied_by(&lock(&w.ledger));
         let held_throughout: Vec<_> = before.iter().filter(|k| after.contains(k)).collect();
         match status {
             nfs::OK => {
                 if let Some(k) = held_throughout.first() {
-                    return self.why(format!("anonymous {} served while {k:?} held a deny for it", if write { "WRITE" } else { "READ" }));
+                    return self.why(format!(
+                        "anonymous {} served while {k:?} held a deny for it",
+                        if write { "WRITE" } else { "READ" }
+                    ));
                 }
                 if write {
                     self.region.insert(offset, data);
-                } else if got.len() != PATTERN && got.len() != 0 {
+                } else if got.len() != PATTERN && !got.is_empty() {
                     // a short read of a file shorter than the offset is fine
                 }
             }
             LOCKED => {
                 if w.exact && before.is_empty() {
-                    return self.why(format!("anonymous {} refused with no deny held", if write { "WRITE" } else { "READ" }));
+                    return self.why(format!(
+                        "anonymous {} refused with no deny held",
+                        if write { "WRITE" } else { "READ" }
+                    ));
                 }
             }
-            other => return self.why(format!("anonymous {} status {other}", if write { "WRITE" } else { "READ" })),
+            other => {
+                return self.why(format!(
+                    "anonymous {} status {other}",
+                    if write { "WRITE" } else { "READ" }
+                ));
+            }
         }
         Ok(())
     }
@@ -506,21 +615,43 @@ impl Actor {
     /// it back through an open that can read.
     fn region_write(&mut self, w: &World) -> Res<()> {
         let on0 = |m: &&HeldByMe| m.file == 0;
-        let Some(writer) = self.opens.iter().filter(on0).find(|m| m.access & 2 != 0).map(|m| m.id) else {
+        let Some(writer) = self
+            .opens
+            .iter()
+            .filter(on0)
+            .find(|m| m.access & 2 != 0)
+            .map(|m| m.id)
+        else {
             return Ok(());
         };
-        let reader = self.opens.iter().filter(on0).find(|m| m.access & 1 != 0).map(|m| m.id);
-        let offset = self.idx as u64 * REGION + self.rng.below(REGION / PATTERN as u64) * PATTERN as u64;
+        let reader = self
+            .opens
+            .iter()
+            .filter(on0)
+            .find(|m| m.access & 1 != 0)
+            .map(|m| m.id);
+        let offset =
+            self.idx as u64 * REGION + self.rng.below(REGION / PATTERN as u64) * PATTERN as u64;
         let tag = self.fresh();
-        let data: Vec<u8> = (0..PATTERN).map(|i| (self.idx as u64 * 17 + tag * 5 + i as u64) as u8).collect();
+        let data: Vec<u8> = (0..PATTERN)
+            .map(|i| (self.idx as u64 * 17 + tag * 5 + i as u64) as u8)
+            .collect();
         let stable = if self.rng.chance(1, 2) { 0 } else { 2 };
         let (status, n) = write(&mut self.client, &w.files[0], writer, offset, stable, &data)?;
         if status != nfs::OK || n as usize != PATTERN {
-            return self.why(format!("WRITE of {PATTERN} bytes at {offset}: status {status}, count {n}"));
+            return self.why(format!(
+                "WRITE of {PATTERN} bytes at {offset}: status {status}, count {n}"
+            ));
         }
         self.region.insert(offset, data.clone());
         if let Some(reader) = reader {
-            let (status, got) = read(&mut self.client, &w.files[0], reader, offset, PATTERN as u32)?;
+            let (status, got) = read(
+                &mut self.client,
+                &w.files[0],
+                reader,
+                offset,
+                PATTERN as u32,
+            )?;
             if status != nfs::OK || got != data {
                 return self.why(format!(
                     "READ at {offset} after WRITE: status {status}, {} bytes, expected the written pattern",
@@ -538,10 +669,16 @@ impl Actor {
                 let before = w.completed.load(Ordering::Acquire);
                 let (change, size) = change_size(&mut self.client, &w.tfile)?;
                 if change < before || change < self.last_seen {
-                    return self.why(format!("change went backwards: {change} after {before} (own {})", self.last_seen));
+                    return self.why(format!(
+                        "change went backwards: {change} after {before} (own {})",
+                        self.last_seen
+                    ));
                 }
                 if self.bumped && change <= self.last_seen {
-                    return self.why(format!("a completed WRITE left change at {change}, already seen at {}", self.last_seen));
+                    return self.why(format!(
+                        "a completed WRITE left change at {change}, already seen at {}",
+                        self.last_seen
+                    ));
                 }
                 let mut seen = lock(&w.seen);
                 if let Some(&other) = seen.get(&change)
@@ -558,9 +695,18 @@ impl Actor {
             1 => {
                 let offset = self.rng.below(9000);
                 let len = 1 + self.rng.below(100) as usize;
-                let (status, n) = write(&mut self.client, &w.tfile, self.topen, offset, 0, &vec![self.idx as u8; len])?;
+                let (status, n) = write(
+                    &mut self.client,
+                    &w.tfile,
+                    self.topen,
+                    offset,
+                    0,
+                    &vec![self.idx as u8; len],
+                )?;
                 if status != nfs::OK || n as usize != len {
-                    return self.why(format!("WRITE to the shared file: status {status}, count {n}"));
+                    return self.why(format!(
+                        "WRITE to the shared file: status {status}, count {n}"
+                    ));
                 }
                 self.bumped = true;
             }
@@ -629,7 +775,7 @@ fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<()
     };
     let mut actors = Vec::new();
     for (idx, mut client) in clients.into_iter().enumerate() {
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             client.replay_every = REPLAY_EVERY;
         }
         let owner = format!("t{idx}");
@@ -691,7 +837,11 @@ fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<()
     for file in &world.files {
         let id = match open_modes(c, file, 3, 3, b"final")? {
             (nfs::OK, Some(id)) => id,
-            (status, _) => return fail(format!("the final deny-all OPEN: status {status}; a share leaked")),
+            (status, _) => {
+                return fail(format!(
+                    "the final deny-all OPEN: status {status}; a share leaked"
+                ));
+            }
         };
         if !ops::free_byte(c, file, 0)? || !ops::free_byte(c, file, 40)? {
             return fail("a byte-range lock leaked");
@@ -727,7 +877,10 @@ fn churn(w: &World, rounds: u64) -> Res<()> {
 fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default_steps: u64) {
     let _turn = serial();
     let _lease = pausing.then(|| crate::races::Lease::short(2));
-    let (count, steps) = (budget("GNFS_SEEDS", default_seeds), budget("GNFS_STEPS", default_steps));
+    let (count, steps) = (
+        budget("GNFS_SEEDS", default_seeds),
+        budget("GNFS_STEPS", default_steps),
+    );
     let first = budget("GNFS_SEED0", 0x5eed_0000);
     let mut ops_run = 0;
     for seed in first..first + count {

@@ -27,7 +27,12 @@ const BOTH: u32 = 3;
 const FIRST_AFTER_CHILD: u32 = 4;
 
 /// A fixture, its first peer and client, and a second peer sharing the client.
-type Pair = (Rc<Fixture>, Peer, crate::session::ClientId, Rc<RefCell<Peer>>);
+type Pair = (
+    Rc<Fixture>,
+    Peer,
+    crate::session::ClientId,
+    Rc<RefCell<Peer>>,
+);
 
 fn pair() -> Result<Pair> {
     let f = Rc::new(Fixture::new()?);
@@ -108,18 +113,31 @@ fn t1_a_write_open_between_a_deny_write_open_and_its_read_is_refused() -> Result
 fn t2_lock_and_locku_of_different_owners_between_open_and_lock() -> Result<()> {
     let (f, mut a, a_client, b) = pair()?;
     fs::write(f.root.join("g"), b"data")?;
-    let open_a = f.at(&mut a, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?.stateid()?;
+    let open_a = f
+        .at(&mut a, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?
+        .stateid()?;
     let held = f
-        .at(&mut a, Place::Child(b"f"), &lock_new(open_a, b"a-lock", WRITE_LT, 0, 0, 10)?)?
+        .at(
+            &mut a,
+            Place::Child(b"f"),
+            &lock_new(open_a, b"a-lock", WRITE_LT, 0, 0, 10)?,
+        )?
         .stateid()?;
     let try_b = |f: &Fixture, b: &mut Peer| -> Result<Reply> {
         f.at_all(
             b,
             Place::Child(b"f"),
-            &[&open_fh(BOTH, 0, b"b")?, &lock_new(CURRENT, b"b-lock", WRITE_LT, 0, 0, 10)?],
+            &[
+                &open_fh(BOTH, 0, b"b")?,
+                &lock_new(CURRENT, b"b-lock", WRITE_LT, 0, 0, 10)?,
+            ],
         )
     };
-    assert_eq!(try_b(&f, &mut b.borrow_mut())?.status, DENIED, "without the unlock");
+    assert_eq!(
+        try_b(&f, &mut b.borrow_mut())?.status,
+        DENIED,
+        "without the unlock"
+    );
     let a2 = Rc::new(RefCell::new(f.another_session(a_client)?));
     {
         let (fa, released, a2h) = (f.clone(), Rc::new(RefCell::new(None)), a2.clone());
@@ -130,11 +148,17 @@ fn t2_lock_and_locku_of_different_owners_between_open_and_lock() -> Result<()> {
                 .map(|r| r.status)
                 .ok();
         });
-        assert_eq!(try_b(&f, &mut b.borrow_mut())?.status, OK, "A released between OPEN and LOCK");
+        assert_eq!(
+            try_b(&f, &mut b.borrow_mut())?.status,
+            OK,
+            "A released between OPEN and LOCK"
+        );
         assert_eq!(*released.borrow(), Some(OK));
     }
     // Now the other way, on a file nobody locked.
-    let open_a = f.at(&mut a, Place::Child(b"g"), &open_fh(BOTH, 0, b"a")?)?.stateid()?;
+    let open_a = f
+        .at(&mut a, Place::Child(b"g"), &open_fh(BOTH, 0, b"a")?)?
+        .stateid()?;
     let fa = f.clone();
     let taken = Rc::new(RefCell::new(None));
     let out = taken.clone();
@@ -147,7 +171,10 @@ fn t2_lock_and_locku_of_different_owners_between_open_and_lock() -> Result<()> {
     let reply = f.at_all(
         &mut b.borrow_mut(),
         Place::Child(b"g"),
-        &[&open_fh(BOTH, 0, b"b")?, &lock_new(CURRENT, b"b-lock", WRITE_LT, 0, 0, 10)?],
+        &[
+            &open_fh(BOTH, 0, b"b")?,
+            &lock_new(CURRENT, b"b-lock", WRITE_LT, 0, 0, 10)?,
+        ],
     )?;
     assert_eq!(*taken.borrow(), Some(OK));
     assert_eq!(reply.status, DENIED);
@@ -176,21 +203,34 @@ fn t3_lock_after_the_open_was_closed_by_another_session() -> Result<()> {
     let (f, mut a1, client, b) = pair()?;
     let mut a2 = f.another_session(client)?;
     let fh = f.handle_of(&mut a1, b"f")?;
-    let open = f.at(&mut a1, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?.stateid()?;
+    let open = f
+        .at(&mut a1, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?
+        .stateid()?;
     let closed = Rc::new(RefCell::new(None));
     {
         let (fa, out, at) = (f.clone(), closed.clone(), fh.clone());
         let _armed = seam::arm(1, move || {
-            *out.borrow_mut() = fa.at(&mut a2, Place::Handle(&at), &close(open)).map(|r| r.status).ok();
+            *out.borrow_mut() = fa
+                .at(&mut a2, Place::Handle(&at), &close(open))
+                .map(|r| r.status)
+                .ok();
         });
-        let reply = f.at(&mut a1, Place::Handle(&fh), &lock_new(open, b"lo", WRITE_LT, 0, 0, 10)?)?;
+        let reply = f.at(
+            &mut a1,
+            Place::Handle(&fh),
+            &lock_new(open, b"lo", WRITE_LT, 0, 0, 10)?,
+        )?;
         assert_eq!(reply.status, BAD_STATEID);
     }
     assert_eq!(*closed.borrow(), Some(OK));
     let mut b = b.borrow_mut();
     let b_open = f.at(&mut b, Place::Child(b"f"), &open_fh(BOTH, BOTH, b"b")?)?;
     assert_eq!(b_open.status, OK, "no share left behind");
-    let b_lock = f.at(&mut b, Place::Child(b"f"), &lock_new(stateid_of(&b_open)?, b"bl", WRITE_LT, 0, 0, 10)?)?;
+    let b_lock = f.at(
+        &mut b,
+        Place::Child(b"f"),
+        &lock_new(stateid_of(&b_open)?, b"bl", WRITE_LT, 0, 0, 10)?,
+    )?;
     assert_eq!(b_lock.status, OK, "no lock left behind");
     Ok(())
 }
@@ -206,10 +246,16 @@ fn t4_close_and_reopen_by_one_open_owner_in_either_order() -> Result<()> {
     for close_first in [false, true] {
         let (f, mut a1, client, _) = pair()?;
         let a2 = Rc::new(RefCell::new(f.another_session(client)?));
-        let old = f.at(&mut a1, Place::Child(b"f"), &open_fh(READ, 0, b"o")?)?.stateid()?;
+        let old = f
+            .at(&mut a1, Place::Child(b"f"), &open_fh(READ, 0, b"o")?)?
+            .stateid()?;
         let closing = Rc::new(RefCell::new(None));
         let (fa, a2h, out) = (f.clone(), a2.clone(), closing.clone());
-        let after = if close_first { FIRST_AFTER_CHILD - 1 } else { FIRST_AFTER_CHILD };
+        let after = if close_first {
+            FIRST_AFTER_CHILD - 1
+        } else {
+            FIRST_AFTER_CHILD
+        };
         let _armed = seam::arm(after, move || {
             *out.borrow_mut() = fa
                 .at(&mut a2h.borrow_mut(), Place::Child(b"f"), &close(old))
@@ -218,7 +264,11 @@ fn t4_close_and_reopen_by_one_open_owner_in_either_order() -> Result<()> {
         });
         let mut getfh = Output::default();
         getfh.word(10);
-        let reopened = f.at_all(&mut a1, Place::Child(b"f"), &[&open_fh(BOTH, 0, b"o")?, &getfh])?;
+        let reopened = f.at_all(
+            &mut a1,
+            Place::Child(b"f"),
+            &[&open_fh(BOTH, 0, b"o")?, &getfh],
+        )?;
         assert_eq!(reopened.status, OK);
         let now = stateid_of(&reopened)?;
         if close_first {
@@ -231,7 +281,10 @@ fn t4_close_and_reopen_by_one_open_owner_in_either_order() -> Result<()> {
             assert_eq!(now[1..], old[1..]);
         }
         assert_eq!(f.at(&mut a1, Place::Child(b"f"), &close(now))?.status, OK);
-        assert_eq!(f.at(&mut a1, Place::Child(b"f"), &close(now))?.status, BAD_STATEID);
+        assert_eq!(
+            f.at(&mut a1, Place::Child(b"f"), &close(now))?.status,
+            BAD_STATEID
+        );
     }
     Ok(())
 }
@@ -245,8 +298,16 @@ fn t4_close_and_reopen_by_one_open_owner_in_either_order() -> Result<()> {
 #[test]
 fn t5_write_setattr_size_and_getattr_report_one_snapshot() -> Result<()> {
     let (f, mut a, _, b) = pair()?;
-    let open_a = f.at(&mut a, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?.stateid()?;
-    let open_b = f.at(&mut b.borrow_mut(), Place::Child(b"f"), &open_fh(BOTH, 0, b"b")?)?.stateid()?;
+    let open_a = f
+        .at(&mut a, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?
+        .stateid()?;
+    let open_b = f
+        .at(
+            &mut b.borrow_mut(),
+            Place::Child(b"f"),
+            &open_fh(BOTH, 0, b"b")?,
+        )?
+        .stateid()?;
     let before = f.at(&mut a, Place::Child(b"f"), &getattr_change_and_size())?;
     let (c0, s0) = change_and_size(Input(&before.results))?;
     assert_eq!(s0, 4);
@@ -271,15 +332,23 @@ fn t5_write_setattr_size_and_getattr_report_one_snapshot() -> Result<()> {
     x.take(8 + 4 + 4 + 8)?;
     let (c1, s1) = change_and_size(Input(x.0))?;
     assert_eq!(s1, 1, "the size the SETATTR left");
-    assert!(c1 >= c0 + 2, "WRITE and SETATTR each move the change: {c0} then {c1}");
+    assert!(
+        c1 >= c0 + 2,
+        "WRITE and SETATTR each move the change: {c0} then {c1}"
+    );
     assert_eq!(fs::metadata(f.root.join("f"))?.len(), 1);
     // A READ after a concurrent truncation to zero.
     let (fb, bb) = (f.clone(), b.clone());
     let _armed = seam::arm(FIRST_AFTER_CHILD - 1, move || {
-        let _ = truncate(open_b, 0).and_then(|op| fb.at(&mut bb.borrow_mut(), Place::Child(b"f"), &op));
+        let _ =
+            truncate(open_b, 0).and_then(|op| fb.at(&mut bb.borrow_mut(), Place::Child(b"f"), &op));
     });
     let read = f.at(&mut a, Place::Child(b"f"), &read(open_a, 0, 4096))?;
-    assert_eq!((read.status, read.words()), (OK, vec![1, 0]), "eof, no bytes");
+    assert_eq!(
+        (read.status, read.words()),
+        (OK, vec![1, 0]),
+        "eof, no bytes"
+    );
     Ok(())
 }
 
@@ -339,11 +408,19 @@ fn t6_a_retry_while_the_original_runs_is_delayed_and_after_it_replayed() -> Resu
         });
         f.dispatch(&request)?
     };
-    assert_eq!(*during.borrow(), Some((DELAY, 1)), "the retry while the original runs");
+    assert_eq!(
+        *during.borrow(),
+        Some((DELAY, 1)),
+        "the retry while the original runs"
+    );
     assert_eq!(status_and_count(&first)?, (OK, 4));
     assert!(!f.root.join("victim").exists());
     let again = f.dispatch(&request)?;
-    assert_eq!(after_sequence(&again)?, after_sequence(&first)?, "the replay");
+    assert_eq!(
+        after_sequence(&again)?,
+        after_sequence(&first)?,
+        "the replay"
+    );
     assert_eq!(change(&f, &mut observer)?, before + 1, "executed once");
     Ok(())
 }
@@ -384,7 +461,10 @@ fn t7_destroy_session_with_a_compound_in_flight_is_delayed_then_succeeds() -> Re
     assert_eq!(status_and_count(&first)?, (OK, 4));
     assert!(!f.root.join("victim").exists(), "the REMOVE ran once");
     assert_eq!(destroy_now(&f)?, Ok(()));
-    assert_eq!(f.outcome(&remove_request(session, 2, b"other")?)?, (BADSESSION, 1));
+    assert_eq!(
+        f.outcome(&remove_request(session, 2, b"other")?)?,
+        (BADSESSION, 1)
+    );
     Ok(())
 }
 
@@ -397,16 +477,26 @@ fn t9_locku_with_a_lock_stateid_another_session_has_advanced() -> Result<()> {
     let (f, mut a1, client, b) = pair()?;
     let mut a2 = f.another_session(client)?;
     let fh = f.handle_of(&mut a1, b"f")?;
-    let open = f.at(&mut a1, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?.stateid()?;
+    let open = f
+        .at(&mut a1, Place::Child(b"f"), &open_fh(BOTH, 0, b"a")?)?
+        .stateid()?;
     let held = f
-        .at(&mut a1, Place::Child(b"f"), &lock_new(open, b"lo", WRITE_LT, 0, 0, 10)?)?
+        .at(
+            &mut a1,
+            Place::Child(b"f"),
+            &lock_new(open, b"lo", WRITE_LT, 0, 0, 10)?,
+        )?
         .stateid()?;
     let advanced = Rc::new(RefCell::new(None));
     {
         let (fa, out, at) = (f.clone(), advanced.clone(), fh.clone());
         let _armed = seam::arm(1, move || {
             *out.borrow_mut() = fa
-                .at(&mut a2, Place::Handle(&at), &lock_existing(held, WRITE_LT, 20, 10))
+                .at(
+                    &mut a2,
+                    Place::Handle(&at),
+                    &lock_existing(held, WRITE_LT, 20, 10),
+                )
                 .and_then(|r| Ok((r.status, r.stateid()?)))
                 .ok();
         });
@@ -417,7 +507,11 @@ fn t9_locku_with_a_lock_stateid_another_session_has_advanced() -> Result<()> {
     assert_eq!((status, newer[0]), (OK, 2));
     let mut b = b.borrow_mut();
     for (offset, len) in [(0, 10), (20, 10)] {
-        let probe = f.at(&mut b, Place::Child(b"f"), &lock_test(WRITE_LT, offset, len, b"probe")?)?;
+        let probe = f.at(
+            &mut b,
+            Place::Child(b"f"),
+            &lock_test(WRITE_LT, offset, len, b"probe")?,
+        )?;
         assert_eq!(probe.status, DENIED, "[{offset}, +{len}) is still held");
     }
     Ok(())
@@ -444,7 +538,11 @@ fn t10_open_deny_write_during_an_anonymous_write_is_not_granted() -> Result<()> 
     }
     assert_eq!(*during.borrow(), Some(DELAY));
     assert_eq!(fs::read(f.root.join("f"))?, b"Xata");
-    let after = f.at(&mut b.borrow_mut(), Place::Child(b"f"), &open_fh(READ, WRITE, b"b")?)?;
+    let after = f.at(
+        &mut b.borrow_mut(),
+        Place::Child(b"f"),
+        &open_fh(READ, WRITE, b"b")?,
+    )?;
     assert_eq!(after.status, OK);
     Ok(())
 }

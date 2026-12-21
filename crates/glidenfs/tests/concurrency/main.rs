@@ -12,6 +12,8 @@
     missing_docs,
     dead_code,
     clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::panic,
     reason = "test client over the shared wire helpers"
 )]
 
@@ -87,7 +89,17 @@ pub(crate) fn write(
 
 /// WRITE with the anonymous stateid: the status and the count written.
 pub(crate) fn write_anon(c: &mut Client, fh: &[u8], offset: u64, data: &[u8]) -> Res<(u32, u32)> {
-    write(c, fh, StateId { seq: 0, other: [0; 12] }, offset, 0, data)
+    write(
+        c,
+        fh,
+        StateId {
+            seq: 0,
+            other: [0; 12],
+        },
+        offset,
+        0,
+        data,
+    )
 }
 
 /// READ: the status and the bytes returned.

@@ -865,7 +865,7 @@ impl Client {
         }
         if self.replay_every != 0 {
             self.replays += 1;
-            if self.replays % self.replay_every == 0 {
+            if self.replays.is_multiple_of(self.replay_every) {
                 let again = self.call(0, (next, 0, 0, true), ops, count)?;
                 if again.sequence != reply.sequence
                     || again.compound.status != reply.compound.status

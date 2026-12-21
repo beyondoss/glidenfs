@@ -258,18 +258,35 @@ fn a_retry_racing_its_original_executes_once() {
             let (first, again) = (first?, again.map_err(|_| "retry thread panicked")??);
             let replies = [&first, &again];
             let ran: Vec<_> = replies.iter().filter(|r| r.sequence == nfs::OK).collect();
-            if ran.is_empty() || replies.iter().any(|r| r.sequence != nfs::OK && r.sequence != nfs::DELAY) {
-                return fail(format!("round {round}: SEQUENCE statuses {} and {}", first.sequence, again.sequence));
+            if ran.is_empty()
+                || replies
+                    .iter()
+                    .any(|r| r.sequence != nfs::OK && r.sequence != nfs::DELAY)
+            {
+                return fail(format!(
+                    "round {round}: SEQUENCE statuses {} and {}",
+                    first.sequence, again.sequence
+                ));
             }
-            if ran.iter().any(|r| r.status != nfs::OK || r.rest != ran[0].rest) {
-                return fail(format!("round {round}: replies differ or failed: {:02x?}", ran.iter().map(|r| (r.status, r.rest.clone())).collect::<Vec<_>>()));
+            if ran
+                .iter()
+                .any(|r| r.status != nfs::OK || r.rest != ran[0].rest)
+            {
+                return fail(format!(
+                    "round {round}: replies differ or failed: {:02x?}",
+                    ran.iter()
+                        .map(|r| (r.status, r.rest.clone()))
+                        .collect::<Vec<_>>()
+                ));
             }
             if a.host_dir().join(&name).exists() {
                 return fail(format!("round {round}: the file is still there"));
             }
             let (after, _) = change_size(&mut a, &dir)?;
             if after != before + 1 {
-                return fail(format!("round {round}: the directory's change moved {before} to {after}, want one step"));
+                return fail(format!(
+                    "round {round}: the directory's change moved {before} to {after}, want one step"
+                ));
             }
         }
         Ok(())
@@ -318,16 +335,28 @@ fn destroy_session_racing_an_in_flight_compound_loses_nothing() {
             match (worker.sequence, worker.status) {
                 (nfs::OK, nfs::OK) if removed => {}
                 (nfs::BADSESSION, _) if !removed => destroyed += 1,
-                other => return fail(format!("round {round}: the COMPOUND answered {other:?} and the file is {}", if removed { "gone" } else { "there" })),
+                other => {
+                    return fail(format!(
+                        "round {round}: the COMPOUND answered {other:?} and the file is {}",
+                        if removed { "gone" } else { "there" }
+                    ));
+                }
             }
             match killer.sequence {
                 nfs::OK if killer.status == nfs::OK => {}
                 nfs::OK if killer.status == nfs::DELAY => delayed += 1,
                 nfs::BADSESSION => {}
-                other => return fail(format!("round {round}: DESTROY_SESSION answered SEQUENCE {other}, status {}", killer.status)),
+                other => {
+                    return fail(format!(
+                        "round {round}: DESTROY_SESSION answered SEQUENCE {other}, status {}",
+                        killer.status
+                    ));
+                }
             }
         }
-        eprintln!("destroy race: {rounds} rounds, {destroyed} COMPOUNDs lost the race, {delayed} DESTROYs were delayed");
+        eprintln!(
+            "destroy race: {rounds} rounds, {destroyed} COMPOUNDs lost the race, {delayed} DESTROYs were delayed"
+        );
         Ok(())
     };
     assert_eq!(run(), Ok(()));
@@ -356,7 +385,10 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
             let mut close = put(&fh);
             close.words(&[nfs::CLOSE, 0]).stateid(id);
             let mut reopen = put(&fh);
-            reopen.words(&[nfs::OPEN, 0, 3, 0]).quad(a.clientid).opaque(owner.as_bytes());
+            reopen
+                .words(&[nfs::OPEN, 0, 3, 0])
+                .quad(a.clientid)
+                .opaque(owner.as_bytes());
             reopen.words(&[0, 4]);
             let seqid = a.seq[0].wrapping_add(1);
             let start = Barrier::new(2);
@@ -370,7 +402,8 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
                 (closing, t.join())
             });
             a.seq[0] = seqid;
-            let (closing, reopening) = (closing?, reopening.map_err(|_| "reopen thread panicked")??);
+            let (closing, reopening) =
+                (closing?, reopening.map_err(|_| "reopen thread panicked")??);
             let mut d = Dec(&reopening.rest);
             d.ok(nfs::PUTFH)?;
             d.ok(nfs::OPEN)?;
@@ -381,17 +414,28 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
             match (close_status, now.seq) {
                 (nfs::OK, 1) => closed_first += 1,
                 (OLD_STATEID, 2) => upgraded += 1,
-                other => return fail(format!("round {round}: CLOSE {} and the OPEN returned seqid {}", other.0, other.1)),
+                other => {
+                    return fail(format!(
+                        "round {round}: CLOSE {} and the OPEN returned seqid {}",
+                        other.0, other.1
+                    ));
+                }
             }
             // The open that exists is the OPEN's: other clients see its shares
             // refuse, and CLOSE with its stateid works exactly once.
-            if (ops::close(&mut a, &fh, now)?, ops::close(&mut a, &fh, now)?) != (nfs::OK, nfs::BAD_STATEID) {
-                return fail(format!("round {round}: closing the surviving open twice did not give OK then BAD_STATEID"));
+            if (ops::close(&mut a, &fh, now)?, ops::close(&mut a, &fh, now)?)
+                != (nfs::OK, nfs::BAD_STATEID)
+            {
+                return fail(format!(
+                    "round {round}: closing the surviving open twice did not give OK then BAD_STATEID"
+                ));
             }
             // And nothing is left: another client may deny everything.
             let (status, id) = open_modes(&mut other, &fh, 3, 3, b"probe")?;
             if status != nfs::OK {
-                return fail(format!("round {round}: a share leaked, deny-all OPEN is {status}"));
+                return fail(format!(
+                    "round {round}: a share leaked, deny-all OPEN is {status}"
+                ));
             }
             ops::close(&mut other, &fh, id.ok_or("probe")?)?;
         }
@@ -407,7 +451,9 @@ const NOENT: u32 = 2;
 fn mkdir(c: &mut Client, dir: &[u8], name: &str) -> Res<u32> {
     let mut a = Enc::default();
     // createtype4 NF4DIR, the name, and a mode attribute (RFC 8881 §18.4.1).
-    a.words(&[2]).opaque(name.as_bytes()).words(&[2, 0, 2, 4, 0o755]);
+    a.words(&[2])
+        .opaque(name.as_bytes())
+        .words(&[2, 0, 2, 4, 0o755]);
     Ok(ops::exec(c, dir, nfs::CREATE, &a)?.0)
 }
 
@@ -456,7 +502,8 @@ fn concurrent_namespace_changes_apply_exactly_once() {
                 s.spawn(move || {
                     let result = (|| -> Res<()> {
                         let mut rng = crate::Rng(0xc0ffee ^ idx as u64);
-                        let ok = |n: u64| succeeded.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+                        let ok =
+                            |n: u64| succeeded.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
                         for k in 0..steps {
                             let (own, moved) = (format!("u{idx}-{k}"), format!("v{idx}-{k}"));
                             for (what, status) in [
@@ -465,7 +512,9 @@ fn concurrent_namespace_changes_apply_exactly_once() {
                                 ("REMOVE", rmdir(client, dir, &moved)?),
                             ] {
                                 if status != nfs::OK {
-                                    return fail(format!("{what} of a name of its own: status {status}"));
+                                    return fail(format!(
+                                        "{what} of a name of its own: status {status}"
+                                    ));
                                 }
                                 ok(1);
                             }
@@ -523,7 +572,9 @@ fn concurrent_namespace_changes_apply_exactly_once() {
             ));
         }
         if (made - removed == 1) != listed.iter().any(|n| n == "hot") {
-            return fail(format!("hot is {listed:?} after {made} creates and {removed} removes"));
+            return fail(format!(
+                "hot is {listed:?} after {made} creates and {removed} removes"
+            ));
         }
         Ok(())
     };
@@ -540,15 +591,15 @@ fn expected_under_race(op: u32, status: u32) -> bool {
     (op == crate::ops::FREE_STATEID && status == crate::ops::LOCKS_HELD)
         || (op == nfs::OPEN_DOWNGRADE && status == nfs::INVAL)
         || matches!(
-        status,
-        nfs::OK
-            | nfs::BAD_STATEID
-            | OLD_STATEID
-            | nfs::DENIED
-            | SHARE_DENIED
-            | crate::OPENMODE
-            | nfs::DELAY
-    )
+            status,
+            nfs::OK
+                | nfs::BAD_STATEID
+                | OLD_STATEID
+                | nfs::DENIED
+                | SHARE_DENIED
+                | crate::OPENMODE
+                | nfs::DELAY
+        )
 }
 
 /// One client, four slots on four connections, all running at once against
@@ -586,7 +637,8 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
         let known: Mutex<Vec<Held>> = Mutex::new(Vec::new());
         let failed: Mutex<Option<String>> = Mutex::new(None);
         let start = a.seq[0];
-        let seen: Mutex<std::collections::BTreeMap<(u32, u32), u64>> = Mutex::new(Default::default());
+        let seen: Mutex<std::collections::BTreeMap<(u32, u32), u64>> =
+            Mutex::new(Default::default());
         let last: Vec<std::sync::atomic::AtomicU32> = (0..threads)
             .map(|_| std::sync::atomic::AtomicU32::new(0))
             .collect();
@@ -609,11 +661,20 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                             let (op, learn): (u32, u8) = match (rng.below(100), pick) {
                                 (0..=24, _) | (_, None) => {
                                     // a new open-owner, or a reopen by an old name
-                                    let name = if rng.chance(1, 4) { format!("s{slot}-1") } else { owner.clone() };
-                                    body.words(&[nfs::OPEN, 0, 1 + rng.below(3) as u32, rng.below(2) as u32])
-                                        .quad(client_id)
-                                        .opaque(name.as_bytes())
-                                        .words(&[0, 4]);
+                                    let name = if rng.chance(1, 4) {
+                                        format!("s{slot}-1")
+                                    } else {
+                                        owner.clone()
+                                    };
+                                    body.words(&[
+                                        nfs::OPEN,
+                                        0,
+                                        1 + rng.below(3) as u32,
+                                        rng.below(2) as u32,
+                                    ])
+                                    .quad(client_id)
+                                    .opaque(name.as_bytes())
+                                    .words(&[0, 4]);
                                     (nfs::OPEN, 1)
                                 }
                                 (25..=39, Some(h)) => {
@@ -629,27 +690,40 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                                             body.word(0).stateid(id(l)).word(0);
                                         }
                                         None => {
-                                            body.word(1).word(0).stateid(id(h.open)).word(0).quad(client_id).opaque(owner.as_bytes());
+                                            body.word(1)
+                                                .word(0)
+                                                .stateid(id(h.open))
+                                                .word(0)
+                                                .quad(client_id)
+                                                .opaque(owner.as_bytes());
                                         }
                                     }
                                     (nfs::LOCK, 2)
                                 }
                                 (55..=64, Some(h)) => match h.lock {
                                     Some(l) => {
-                                        body.words(&[nfs::LOCKU, 2, 0]).stateid(id(l)).quad(0).quad(u64::MAX);
+                                        body.words(&[nfs::LOCKU, 2, 0])
+                                            .stateid(id(l))
+                                            .quad(0)
+                                            .quad(u64::MAX);
                                         (nfs::LOCKU, 0)
                                     }
                                     None => {
-                                        body.words(&[nfs::OPEN_DOWNGRADE]).stateid(id(h.open)).words(&[0, 1, 0]);
+                                        body.words(&[nfs::OPEN_DOWNGRADE])
+                                            .stateid(id(h.open))
+                                            .words(&[0, 1, 0]);
                                         (nfs::OPEN_DOWNGRADE, 0)
                                     }
                                 },
                                 (65..=79, Some(h)) => {
-                                    body.words(&[nfs::OPEN_DOWNGRADE]).stateid(id(h.open)).words(&[0, 1 + rng.below(3) as u32, rng.below(2) as u32]);
+                                    body.words(&[nfs::OPEN_DOWNGRADE])
+                                        .stateid(id(h.open))
+                                        .words(&[0, 1 + rng.below(3) as u32, rng.below(2) as u32]);
                                     (nfs::OPEN_DOWNGRADE, 0)
                                 }
                                 (_, Some(h)) => {
-                                    body.word(crate::ops::FREE_STATEID).stateid(id(h.lock.unwrap_or(h.open)));
+                                    body.word(crate::ops::FREE_STATEID)
+                                        .stateid(id(h.lock.unwrap_or(h.open)));
                                     (crate::ops::FREE_STATEID, 0)
                                 }
                             };
@@ -665,7 +739,9 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                                 *m.entry((op, status)).or_default() += 1;
                             }
                             if !expected_under_race(op, status) {
-                                return fail(format!("slot {slot}: operation {op} answered {status}"));
+                                return fail(format!(
+                                    "slot {slot}: operation {op} answered {status}"
+                                ));
                             }
                             if status != nfs::OK {
                                 continue;
@@ -675,13 +751,17 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                                 (nfs::OPEN, _) => {
                                     let got = d.stateid()?;
                                     if !known.iter().any(|h| h.open == got.other) {
-                                        known.push(Held { open: got.other, lock: None });
+                                        known.push(Held {
+                                            open: got.other,
+                                            lock: None,
+                                        });
                                     }
                                 }
                                 (nfs::LOCK, _) => {
                                     let got = d.stateid()?;
                                     if let Some(h) = pick
-                                        && let Some(entry) = known.iter_mut().find(|k| k.open == h.open)
+                                        && let Some(entry) =
+                                            known.iter_mut().find(|k| k.open == h.open)
                                     {
                                         entry.lock = Some(got.other);
                                     }
@@ -710,7 +790,10 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
         let mut seqid = last[0].load(std::sync::atomic::Ordering::Acquire) + 1;
         for h in known.into_inner().map_err(|e| e.to_string())? {
             let mut body = put(&fh);
-            body.words(&[nfs::CLOSE, 0]).stateid(StateId { seq: 0, other: h.open });
+            body.words(&[nfs::CLOSE, 0]).stateid(StateId {
+                seq: 0,
+                other: h.open,
+            });
             let r = raw(&mut conns[0], session, (0, seqid), &body, 2)?;
             seqid += 1;
             let mut d = Dec(&r.rest);
@@ -722,13 +805,18 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                 return fail(format!("CLOSE of a known open: {status}"));
             }
         }
-        eprintln!("racing slots: {:?}", seen.lock().map_err(|e| e.to_string())?);
+        eprintln!(
+            "racing slots: {:?}",
+            seen.lock().map_err(|e| e.to_string())?
+        );
         // Opens that raced into existence while their stateid was being
         // forgotten cannot be named any more: they hold until the lease ends.
         // So the check is that the probe is not refused for a reason of ours.
         let (status, id) = open_modes(&mut probe, &fh, 3, 3, b"probe")?;
         if status != nfs::OK {
-            return fail(format!("a deny-all OPEN after the race is {status}: a share was left behind"));
+            return fail(format!(
+                "a deny-all OPEN after the race is {status}: a share was left behind"
+            ));
         }
         if !ops::free_byte(&mut probe, &fh, 0)? || !ops::free_byte(&mut probe, &fh, 12)? {
             return fail("a byte-range lock was left behind");
@@ -740,16 +828,15 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
     assert_eq!(run(), Ok(()));
 }
 
-/// OPEN by name (CLAIM_NULL) in `dir`: the status and, on success, the file
-/// handle and open stateid.
-fn open_by_name(
-    c: &mut Client,
-    dir: &[u8],
-    name: &str,
-    owner: &str,
-) -> Res<(u32, Option<(Vec<u8>, StateId)>)> {
+/// The status of an OPEN by name and, on success, the file handle and stateid.
+type Opened = (u32, Option<(Vec<u8>, StateId)>);
+
+/// OPEN by name (CLAIM_NULL) in `dir`.
+fn open_by_name(c: &mut Client, dir: &[u8], name: &str, owner: &str) -> Res<Opened> {
     let mut ops = put(dir);
-    ops.words(&[nfs::OPEN, 0, 3, 0]).quad(c.clientid).opaque(owner.as_bytes());
+    ops.words(&[nfs::OPEN, 0, 3, 0])
+        .quad(c.clientid)
+        .opaque(owner.as_bytes());
     ops.words(&[0, 0]).opaque(name.as_bytes()); // NOCREATE, CLAIM_NULL
     ops.word(nfs::GETFH);
     let done = c.run(&ops, 3)?;
@@ -816,7 +903,10 @@ fn remove_racing_opens_and_reads_of_the_same_file() {
                 let anon = crate::read(
                     &mut d,
                     &fh,
-                    StateId { seq: 0, other: [0; 12] },
+                    StateId {
+                        seq: 0,
+                        other: [0; 12],
+                    },
                     0,
                     16,
                 );
@@ -834,21 +924,32 @@ fn remove_racing_opens_and_reads_of_the_same_file() {
                 return fail(format!("round {round}: READ through the open: {read:?}"));
             }
             if (anon.0, anon.1.as_slice()) != (nfs::OK, &b"hello"[..]) {
-                return fail(format!("round {round}: anonymous READ of the open-unlinked file: {anon:?}"));
+                return fail(format!(
+                    "round {round}: anonymous READ of the open-unlinked file: {anon:?}"
+                ));
             }
             match (c_status, &c_got) {
                 (nfs::OK, Some(_)) => c_first += 1,
                 (NOENT, None) => c_late += 1,
-                other => return fail(format!("round {round}: C's OPEN by name answered {:?}", other.0)),
+                other => {
+                    return fail(format!(
+                        "round {round}: C's OPEN by name answered {:?}",
+                        other.0
+                    ));
+                }
             }
-            if ops::close(&mut a, &fh, a_id)? != nfs::OK || ops::close(&mut b, &fh, b_id)? != nfs::OK {
+            if ops::close(&mut a, &fh, a_id)? != nfs::OK
+                || ops::close(&mut b, &fh, b_id)? != nfs::OK
+            {
                 return fail(format!("round {round}: CLOSE of the removed file"));
             }
             if let Some((c_fh, c_id)) = c_got {
                 // C's open keeps the handle alive after A and B left.
                 let (still, _) = crate::read(&mut c, &c_fh, c_id, 0, 16)?;
                 if still != nfs::OK {
-                    return fail(format!("round {round}: READ after the other closes: {still}"));
+                    return fail(format!(
+                        "round {round}: READ after the other closes: {still}"
+                    ));
                 }
                 if ops::close(&mut c, &c_fh, c_id)? != nfs::OK {
                     return fail(format!("round {round}: C's CLOSE"));
@@ -859,7 +960,9 @@ fn remove_racing_opens_and_reads_of_the_same_file() {
             let gone = a.run(&probe, 2)?;
             let status = Dec(&gone.rest).op(nfs::PUTFH)?;
             if status != STALE {
-                return fail(format!("round {round}: the handle of a removed, closed file answers {status}"));
+                return fail(format!(
+                    "round {round}: the handle of a removed, closed file answers {status}"
+                ));
             }
             a.forget(a_id.other);
         }
@@ -904,7 +1007,9 @@ fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
     let run = || -> Res<()> {
         let mut holder = Client::new(2)?;
         let fh = make_file(&mut holder, b"leased")?;
-        let held = open_modes(&mut holder, &fh, 3, 3, b"holder")?.1.ok_or("holder OPEN")?;
+        let held = open_modes(&mut holder, &fh, 3, 3, b"holder")?
+            .1
+            .ok_or("holder OPEN")?;
         let mut rivals = (0..3).map(|_| Client::new(2)).collect::<Res<Vec<_>>>()?;
         let stop = AtomicBool::new(false);
         let granted = AtomicU64::new(0);
@@ -956,7 +1061,10 @@ fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
         if let Some(e) = failed.lock().map_err(|e| e.to_string())?.take() {
             return Err(e);
         }
-        eprintln!("lease: {} conflicting OPENs refused while the holder renewed", attempts.load(Ordering::Acquire));
+        eprintln!(
+            "lease: {} conflicting OPENs refused while the holder renewed",
+            attempts.load(Ordering::Acquire)
+        );
         // The holder is silent now. Two rivals race for the file with
         // conflicting deny-all opens: once the lease has lapsed, exactly one
         // wins and the other is refused.
@@ -965,7 +1073,9 @@ fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
         let mut round = 0;
         while winners.is_empty() {
             if std::time::Instant::now() > deadline {
-                return fail("no OPEN was granted over a client whose lease lapsed: the state was not revoked");
+                return fail(
+                    "no OPEN was granted over a client whose lease lapsed: the state was not revoked",
+                );
             }
             round += 1;
             let start = Barrier::new(2);
@@ -990,7 +1100,10 @@ fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
             let ok = got.iter().filter(|(s, _)| *s == nfs::OK).count();
             let denied = got.iter().filter(|(s, _)| *s == SHARE_DENIED).count();
             if ok > 1 || ok + denied != got.len() || got.len() != 2 {
-                return fail(format!("racing OPENs over a lapsed holder answered {:?}", got.iter().map(|g| g.0).collect::<Vec<_>>()));
+                return fail(format!(
+                    "racing OPENs over a lapsed holder answered {:?}",
+                    got.iter().map(|g| g.0).collect::<Vec<_>>()
+                ));
             }
             winners = got.into_iter().filter_map(|(_, id)| id).collect();
             if winners.is_empty() {
