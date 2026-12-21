@@ -4,7 +4,7 @@
 //! Instance 0: client X write-locks byte 0, client Y write-locks byte 8, both complete reclaim. After
 //! the restart X reclaims its open and its lock; Y reclaims its open and then asks to reclaim a lock
 //! on byte 0 as well, which X holds.
-use super::super::io_recovery_rows::{G_11, G_12};
+use super::super::io_recovery_rows::{G_11, G_12, open_previous_both};
 use super::*;
 
 const X_SALT: u64 = 0xf1;
@@ -55,7 +55,7 @@ pub(crate) fn io_recovery_conflict(
         ),
     ] {
         let mut boot = Boot::open(&mut rec, nonce ^ salt)?;
-        let claim = open_read(boot.client, Claim::Previous)?;
+        let claim = open_previous_both(boot.client)?;
         let reclaimed = exchange(&mut rec, &mut boot, (open_step, &[], &file, claim))?;
         let held = open_stateid(&reclaimed)?;
         let lock = lock_open(WRITE_LT, true, &held, boot.client, (X_BYTE, 1))?;

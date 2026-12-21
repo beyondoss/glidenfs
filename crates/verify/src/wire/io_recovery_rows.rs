@@ -11,6 +11,7 @@ use std::path::Path;
 pub(super) mod scratch;
 
 const ACCESS_READ: u32 = 1;
+const ACCESS_BOTH: u32 = 3;
 const DENY_NONE: u32 = 0;
 /// Attribute bitmap words asking for `change` (bit 3) and `time_modify` (bit 53), RFC 8881 §5.8.
 const CHANGE_AND_MTIME: [u32; 3] = [2, 1 << 3, 1 << 21];
@@ -178,6 +179,16 @@ pub(super) fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
         Claim::Previous => call.words(&[1, 0]),
         Claim::PreviousHeld(delegation) => call.words(&[1, delegation]),
     }
+    Ok(call)
+}
+
+/// OPEN with CLAIM_PREVIOUS for read and write access (§18.16.1), so a write lock may be reclaimed on it.
+pub(super) fn open_previous_both(client: u64) -> Result<Call> {
+    let mut call = ops(&[OP_OPEN]);
+    call.words(&[0, ACCESS_BOTH, DENY_NONE]);
+    call.quad(client);
+    call.opaque(b"io-recovery-write-owner")?;
+    call.words(&[0, 1, 0]);
     Ok(call)
 }
 
