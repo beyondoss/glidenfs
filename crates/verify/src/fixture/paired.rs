@@ -556,6 +556,23 @@ fn live_ext4_sessions_lease() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_state_lease() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::restart_rows::state_lease_rows(
+            "state_lease",
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_locking_lease() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_pair(|server, dir, peer, nonce, _, _| {

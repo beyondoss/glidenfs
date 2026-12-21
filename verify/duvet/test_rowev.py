@@ -221,6 +221,137 @@ class Rows(unittest.TestCase):
         self.assertEqual(got["D1"].state, "verified")
 
 
+OWN = """
+family = "own"
+audit = ""
+[[case]]
+name = "demo"
+test = "live_ext4_demo"
+
+[[row]]
+id = "G1"
+case = "demo"
+offsets = [10]
+quote = "alpha beta"
+step = "slot"
+expect = ["SEQUENCE:BADSLOT"]
+[row.deviation.glidenfs]
+why = "GlideNFS answers INVAL for a slot beyond the table"
+ledger = "12-20 lead decision: keep the window"
+rfc = "alpha beta"
+expect = ["SEQUENCE:INVAL"]
+[row.deviation.linux]
+why = "Linux answers NOTSUPP"
+expect = ["SEQUENCE:NOTSUPP"]
+
+[[row]]
+id = "E1"
+case = "demo"
+offsets = [20]
+quote = "gamma"
+step = "zero"
+expect = ["SEQUENCE:SEQ_MISORDERED"]
+[row.error_set]
+op = "SEQUENCE"
+allowed = ["SEQ_MISORDERED", "BADSLOT", "INVAL", "NOTSUPP"]
+"""
+
+
+class OwnDeviationsAndErrorSets(unittest.TestCase):
+    """GlideNFS's declared deviations (never verified) and the error-set rows (nothing else is returned)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "own.toml"
+        self.path.write_text(OWN)
+        self.table = rowev.Table(self.path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def data(self, glide="INVAL", linux="NOTSUPP"):
+        def case(peer, slot):
+            entries = [{"capture": "client.wire", "id": "G1", "step": "slot", "xid": 2, "offsets": [10]},
+                       {"capture": "client.wire", "id": "E1", "step": "zero", "xid": 1, "offsets": [20]}]
+            return rowev.Case(json.loads(dump(manifest("demo", peer, BUILD, entries))), {"client.wire": wire(slot)})
+        return {("demo", "linux"): case("linux", linux), ("demo", "glidenfs"): case("glidenfs", glide)}
+
+    def decide(self, data=None, table=None, spec=None):
+        return rowev.decide(table or self.table, data or self.data(), BUILD, spec=spec)[0]
+
+    def test_a_declared_deviation_is_observed_never_verified_and_counted_apart(self):
+        got = self.decide()
+        self.assertEqual((got["G1"].state, got["E1"].state), ("deviation", "verified"))
+        self.assertEqual(rowev.counts(self.table, got), (1, 2, 2))
+        self.assertIn("own: 1 verified / 2 observed / 2 total (1 GlideNFS deviations)", rowev.line(self.table, got))
+        self.assertIn("GLIDENFS DEVIATION G1: slot: GlideNFS answers INVAL", rowev.report(self.table, got))
+        self.assertIn("ledger: 12-20 lead decision", got["G1"].own[0])
+
+    def test_a_deviation_that_is_not_what_glidenfs_gives_is_a_mismatch(self):
+        got = self.decide(self.data(glide="BADSLOT"))  # GlideNFS follows the RFC: the declaration is wrong
+        self.assertEqual(got["G1"].state, "mismatch")
+        self.assertIn("declares a deviation but follows the RFC", got["G1"].reasons[0])
+        got = self.decide(self.data(glide="NOTSUPP"))  # a third answer is neither the RFC's nor the declared one
+        self.assertEqual(got["G1"].state, "mismatch")
+        self.assertIn("differs from its declared deviation", got["G1"].reasons[0])
+
+    def test_linux_is_still_judged_against_the_rfc_or_its_own_declaration(self):
+        got = self.decide(self.data(linux="INVAL"))
+        self.assertEqual(got["G1"].state, "mismatch")
+        self.assertIn("linux slot", got["G1"].reasons[0])
+
+    def test_an_incomplete_or_unquoted_declaration_is_rejected(self):
+        for field in ("ledger", "why", "rfc"):
+            text = "\n".join(line for line in OWN.splitlines() if not line.startswith(field + " = ")
+                             or "glidenfs" in line)
+            lines, inside, out = OWN.splitlines(), False, []
+            for line in lines:
+                inside = line == "[row.deviation.glidenfs]" or (inside and not line.startswith("["))
+                if not (inside and line.startswith(field + " = ")):
+                    out.append(line)
+            self.path.write_text("\n".join(out))
+            got = self.decide(table=rowev.Table(self.path), spec=" " * 10 + "alpha beta" + " " * 600)
+            self.assertEqual(got["G1"].state, "rejected", field)
+        spec = " " * 10 + "alpha bet-" + " " * 600
+        self.path.write_text(OWN.replace('quote = "alpha beta"', 'quote = "alpha bet-"'))
+        got = self.decide(table=rowev.Table(self.path), spec=spec)
+        self.assertEqual(got["G1"].state, "rejected")  # rfc names text the span does not open
+        self.assertIn("rfc sentence", got["G1"].reasons[0])
+        got = self.decide(spec=" " * 10 + "alpha beta" + " " * 600)
+        self.assertEqual(got["G1"].state, "deviation")
+
+    def test_the_error_set_judges_every_recorded_exchange_in_both_peers(self):
+        # The case also sent SEQUENCE at xid 2, 3 and 4: any answer outside the set is red even off the row's step.
+        self.assertEqual(self.decide()["E1"].state, "verified")
+        got = self.decide(self.data(glide="CLID_INUSE"))
+        self.assertEqual(got["E1"].state, "unverified")
+        self.assertIn("glidenfs SEQUENCE xid 2 answered CLID_INUSE, outside the error set", got["E1"].reasons[0])
+        got = self.decide(self.data(linux="CLID_INUSE"))
+        self.assertEqual(got["E1"].state, "unverified")
+        self.assertIn("linux SEQUENCE xid 2", got["E1"].reasons[0])
+
+    def test_an_error_set_row_needs_the_operation_to_have_been_sent(self):
+        self.path.write_text(OWN.replace('op = "SEQUENCE"', 'op = "CLOSE"'))
+        got = self.decide(table=rowev.Table(self.path))
+        self.assertEqual(got["E1"].state, "unverified")
+        self.assertIn("sent CLOSE 0 times", got["E1"].reasons[0])
+
+    def test_controls_break_both_kinds_of_row(self):
+        names = list(rowev.controls(self.table, self.data(), BUILD))
+        for expected in ("flip glidenfs demo status of G1", "flip linux demo status of G1",
+                         "stray glidenfs demo status outside the error set of E1",
+                         "stray linux demo status outside the error set of E1"):
+            self.assertIn(expected, names)
+
+    def test_a_deviation_row_without_an_rfc_expectation_cannot_pass(self):
+        # With nothing the RFC requires there is nothing to deviate from: the declaration is a mismatch, so the
+        # row is not wired and no control can be fooled by it.
+        self.table.rows["G1"]["check"][0]["expect"] = []
+        got = self.decide()
+        self.assertEqual(got["G1"].state, "mismatch")
+        self.assertIn("follows the RFC", got["G1"].reasons[0])
+
+
 class CompoundRules(unittest.TestCase):
     """The expression fields behind the RFC 8881 §16.2.3 rows: tag, last result, failures, trailing bytes, RPC."""
 

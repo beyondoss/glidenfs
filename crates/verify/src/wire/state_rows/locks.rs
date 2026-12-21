@@ -6,7 +6,7 @@ use super::*;
 const WRITE_LT: u32 = 2;
 const LOCK_LENGTH: u64 = 10;
 
-fn lock_new(open_id: &Stateid, client: u64) -> Result<Call> {
+fn lock_new(open_id: &Stateid, client: u64, owner: &[u8]) -> Result<Call> {
     let mut call = ops(&[OP_LOCK, WRITE_LT, 0]);
     call.quad(0);
     call.quad(LOCK_LENGTH);
@@ -14,7 +14,7 @@ fn lock_new(open_id: &Stateid, client: u64) -> Result<Call> {
     call.0.extend_from_slice(open_id);
     call.words(&[0]); // lock_seqid
     call.quad(client);
-    call.opaque(b"xl")?;
+    call.opaque(owner)?;
     Ok(call)
 }
 
@@ -45,7 +45,7 @@ pub(super) fn run(
     handles: &Handles<'_>,
     open_a: &Stateid,
 ) -> Result<()> {
-    let call = at_file(handles, &lock_new(open_a, a.id)?)?;
+    let call = at_file(handles, &lock_new(open_a, a.id, b"xl")?)?;
     let reply = send(rec, a, "lk-lock", &[], 2, &call)?;
     let held = result_stateid(&reply, &[22], OP_LOCK)?;
 
@@ -105,6 +105,42 @@ pub(super) fn run(
             send(rec, a, name, &[F10], 1, &tail)?;
         }
     }
+    // FREE_STATEID takes a stateid and returns none: (1, 0) there is the stateid the COMPOUND last returned, and
+    // the current stateid is not changed (RFC 8881 §8.2.3, §16.2.3.1.2). LOCKU returns the lock stateid, which
+    // the same COMPOUND then frees through (1, 0); an OPEN's stateid, freed the same way, is still held.
+    let call = at_file(handles, &lock_new(open_a, a.id, b"xm")?)?;
+    let reply = send(rec, a, "lk-lock-current", &[], 2, &call)?;
+    let again = result_stateid(&reply, &[22], OP_LOCK)?;
+    let tail = then(locku(&again), &free(&super::shares::CURRENT));
+    send(
+        rec,
+        a,
+        "lk-free-current-lock",
+        &[F13],
+        3,
+        &at_file(handles, &tail)?,
+    )?;
+    let sg = Open {
+        seqid: 0,
+        access: ACCESS_READ,
+        deny: DENY_NONE,
+        clientid: a.id,
+        owner: "sg",
+        claim: Claim::Fh,
+    };
+    let tail = then(open(&sg)?, &free(&super::shares::CURRENT));
+    let reply = send(
+        rec,
+        a,
+        "lk-free-current-open",
+        &[F13],
+        3,
+        &at_file(handles, &tail)?,
+    )?;
+    let sg_open = result_stateid(&reply, &[22], OP_OPEN)?;
+    let call = at_file(handles, &close(0, &with_seqid(&sg_open, 0)))?;
+    send(rec, a, "lk-close-sg", &[], 2, &call)?;
+
     let call = at_file(handles, &close(0, open_a))?;
     send(rec, a, "lk-close-open", &[], 2, &call)?;
     Ok(())

@@ -11,6 +11,27 @@ const FATTR4_MODE_BYTES: u32 = 4;
 const EXISTING_FILE: &str = "f";
 const NEW_FILE: &str = "g";
 const HELLO: &[u8] = b"hello";
+const EXCL41_FILE: &str = "x41";
+const EXCL4_FILE: &str = "x4";
+/// Two createverf values (RFC 8881 §18.16.1): the one the file is created with and one it does not match.
+const VERIFIER: u64 = 0x0123_4567_89ab_cdef;
+const OTHER_VERIFIER: u64 = 0xfedc_ba98_7654_3210;
+
+/// Which exclusive createmode4 a loop iteration uses.
+#[derive(Clone, Copy)]
+enum ModeFor {
+    Exclusive,
+    Exclusive41,
+}
+
+impl ModeFor {
+    fn create(self, verifier: u64) -> Create {
+        match self {
+            Self::Exclusive => Create::Exclusive(verifier),
+            Self::Exclusive41 => Create::Exclusive41(verifier),
+        }
+    }
+}
 
 pub(super) fn create_dir(name: &str) -> Result<Call> {
     let mut call = ops(&[OP_CREATE, NF4DIR]);
@@ -116,10 +137,45 @@ pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, handles: &Handles<'_>)
     let call = then(putfh(&guarded_file)?, &close(0, &guarded));
     send(rec, a, "scr-close-guarded", &[], 2, &call)?;
 
+    // Exclusive creation (§18.16.3-4): the first OPEN creates and stores the verifier, the same verifier again
+    // uses the existing file, another verifier is EXIST. Both modes, one name each.
+    for (mode, file_name, [create, retry, other]) in [
+        (
+            ModeFor::Exclusive41,
+            EXCL41_FILE,
+            ["scr-excl41-create", "scr-excl41-retry", "scr-excl41-other"],
+        ),
+        (
+            ModeFor::Exclusive,
+            EXCL4_FILE,
+            ["scr-excl4-create", "scr-excl4-retry", "scr-excl4-other"],
+        ),
+    ] {
+        let with = |verifier| mode.create(verifier);
+        let named_open = |how: &Create| {
+            let tail = then(
+                open_in(a, how, Claim::Null(file_name), ACCESS_BOTH)?,
+                &getfh(),
+            );
+            in_scratch(&tail)
+        };
+        let reply = send(rec, a, create, &[O07], 3, &named_open(&with(VERIFIER))?)?;
+        let (exclusive, exclusive_file) = open_result(&reply)?;
+        send(rec, a, retry, &[O07, O40], 3, &named_open(&with(VERIFIER))?)?;
+        send(rec, a, other, &[O07], 3, &named_open(&with(OTHER_VERIFIER))?)?;
+        let call = then(
+            putfh(&exclusive_file)?,
+            &close(0, &with_seqid(&exclusive, 0)),
+        );
+        send(rec, a, "scr-excl-close", &[], 2, &call)?;
+    }
+
     // Remove what the case made, so the export is as it was.
     for (name, file) in [
         ("scr-remove-existing", EXISTING_FILE),
         ("scr-remove-guarded", NEW_FILE),
+        ("scr-remove-excl41", EXCL41_FILE),
+        ("scr-remove-excl4", EXCL4_FILE),
     ] {
         send(rec, a, name, &[], 2, &in_scratch(&named(OP_REMOVE, file)?)?)?;
     }

@@ -18,7 +18,7 @@ const DENY_WRITE: u32 = 2;
 const WANT_NO_DELEG: u32 = 0x400;
 const WANT_READ_DELEG: u32 = 0x100;
 /// The current stateid (RFC 8881 §8.2.3): seqid one, other zero.
-const CURRENT: Stateid = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+pub(super) const CURRENT: Stateid = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// OPEN of the current file (CLAIM_FH) by `owner`.
 fn on(client: &Client, owner: &str, access: u32, deny: u32) -> Result<Call> {
@@ -88,6 +88,27 @@ pub(super) fn run(
     send(rec, b, "sh-b-write-denied", &[H02], 2, &call)?;
     let call = at_file(&on(b, "sb2", ACCESS_READ | WANT_NO_DELEG, DENY_READ)?)?;
     send(rec, b, "sh-b-deny-read-denied", &[H02], 2, &call)?;
+
+    // A truncating OPEN (UNCHECKED4 with size 0) conflicts like a write (RFC 8881 §18.16.4). With A's deny WRITE
+    // it is a share conflict (§9.7). With read-only access the RFC names no error (the open could not truncate):
+    // the row records what both peers answer, and the file stays untouched.
+    let truncating = |access, owner| {
+        open_how(
+            &Open {
+                seqid: 0,
+                access,
+                deny: DENY_NONE,
+                clientid: b.id,
+                owner,
+                claim: Claim::Null(FILE),
+            },
+            &Create::Truncate,
+        )
+    };
+    let call = in_dir(&truncating(ACCESS_WRITE | WANT_NO_DELEG, "sb3")?)?;
+    send(rec, b, "sh-b-truncate-write-denied", &[O37], 2, &call)?;
+    let call = in_dir(&truncating(ACCESS_READ | WANT_NO_DELEG, "sb4")?)?;
+    send(rec, b, "sh-b-truncate-read", &[O37], 2, &call)?;
 
     // A opens as a second owner, then the first owner upgrades: same other, seqid one higher (§9.9, §9.10).
     let call = at_file(&on(a, "sc", ACCESS_READ | WANT_NO_DELEG, DENY_NONE)?)?;

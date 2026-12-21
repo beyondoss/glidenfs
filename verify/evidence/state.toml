@@ -1106,3 +1106,260 @@ offsets = [1210453]
 quote = "The OPENATTR operation is used to obtain the filehandle of the named"
 step = "sh-openattr"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPENATTR:NOTSUPP"]
+
+# ---- round 4 ----
+
+# ST-S09. RFC 8881 §8.2.2: a stateid seqid is lower or greater by numeric order, except within the client's
+# total slot count of the 2^32 wrap, where the small value counts as the greater. A seqid 2^31 + 2^28 sent
+# against a stateid at seqid 2 is neither near the wrap nor older: "NFS4ERR_BAD_STATEID if the seqid is greater
+# than the most current value". GlideNFS orders in a 2^31 half window (`state.rs` check), so it answers
+# OLD_STATEID; the lead decided to keep that (B6). Linux nfsd compares the signed 32-bit difference, the same
+# window, and answers OLD_STATEID too. The row is never verified: it records both answers.
+[[row]]
+id = "ST-S09"
+case = "state"
+offsets = [386404]
+quote = "When one seqid value is less than this total slot count"
+step = "close-wrapped"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+[row.deviation.glidenfs]
+why = "state.rs StateId::check orders seqids in a 2^31 half window, so a seqid 2^31+2^28 above the current one reads as older: OLD_STATEID where the numeric order of RFC 8881 §8.2.2 gives BAD_STATEID. Reaching the difference in a real stateid needs 2^31 changes of one stateid."
+ledger = "B6 (lead, state-gaps lane, verify/audit/state.md Lead decisions): keep the 2^31 window"
+rfc = "When one seqid value is less than this total slot count and another seqid value is greater than NFS4_UINT32_MAX minus the total slot count, the former is to be treated as lower than the latter, despite the fact that it is numerically greater."
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OLD_STATEID"]
+[row.deviation.linux]
+why = "nfsd compares generations by the signed 32-bit difference (nfsd4_stateid_generation_after), the same half window: OLD_STATEID where the numeric order gives BAD_STATEID"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OLD_STATEID"]
+
+# ST-C10 and ST-D09. RFC 8881 §15.2 lists the errors an operation returns. The recorder sends CLOSE and
+# OPEN_DOWNGRADE with an unknown stateid on a file, a directory and the pseudo-root, with a stateid of the
+# wrong seqid, a missing filehandle and short arguments; every CLOSE and OPEN_DOWNGRADE reply of the case, in
+# both peers, must be OK or in the table's list. The audit text said ROFS is absent for OPEN_DOWNGRADE: the
+# RFC's list for OPEN_DOWNGRADE includes NFS4ERR_ROFS (CLOSE's does not), so ROFS is allowed there.
+[[row]]
+id = "ST-C10"
+case = "state"
+offsets = [952749]
+quote = "CLOSE | NFS4ERR_ADMIN_REVOKED, NFS4ERR_BADXDR,"
+step = "close-unknown"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+[row.error_set]
+op = "CLOSE"
+allowed = ["ADMIN_REVOKED", "BADXDR", "BAD_STATEID", "DEADSESSION", "DELAY", "EXPIRED", "FHEXPIRED", "LOCKS_HELD", "MOVED", "NOFILEHANDLE", "OLD_STATEID", "OP_NOT_IN_SESSION", "REP_TOO_BIG", "REP_TOO_BIG_TO_CACHE", "REQ_TOO_BIG", "RETRY_UNCACHED_REP", "SERVERFAULT", "STALE", "TOO_MANY_OPS", "WRONG_CRED"]
+min = 8
+
+[[row]]
+id = "ST-D09"
+case = "state"
+offsets = [983350]
+quote = "OPEN_DOWNGRADE | NFS4ERR_ADMIN_REVOKED, NFS4ERR_BADXDR,"
+step = "downgrade-beyond"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:INVAL"]
+[row.error_set]
+op = "OPEN_DOWNGRADE"
+allowed = ["ADMIN_REVOKED", "BADXDR", "BAD_STATEID", "DEADSESSION", "DELAY", "EXPIRED", "FHEXPIRED", "INVAL", "MOVED", "NOFILEHANDLE", "OLD_STATEID", "OP_NOT_IN_SESSION", "REP_TOO_BIG", "REP_TOO_BIG_TO_CACHE", "REQ_TOO_BIG", "RETRY_UNCACHED_REP", "ROFS", "SERVERFAULT", "STALE", "TOO_MANY_OPS", "WRONG_CRED"]
+min = 5
+
+# ST-O37. RFC 8881 §18.16.4 lists "OPEN4_CREATE ... UNCHECKED4, the size attribute ... zero ... an existing file
+# is truncated" among the conflicting opens, so a truncating open with write access meets A's DENY_WRITE as a
+# share conflict (§9.7). With read access only, the RFC names no error: the open cannot truncate. Both
+# peers refuse with INVAL or ACCESS (the ledger moves GlideNFS to ACCESS only if Linux answers ACCESS).
+[[row]]
+id = "ST-O37"
+case = "state"
+offsets = [1208170]
+quote = "OPEN4_CREATE is specified together with UNCHECKED4"
+
+[[row.check]]
+step = "sh-b-truncate-write-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "sh-b-truncate-read"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:INVAL"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:ACCESS"]]
+
+# ST-F13. RFC 8881 §16.2.3.1.2: "If an operation uses a stateid as an argument but does not return a stateid,
+# the current stateid MUST NOT be changed", and §8.2.3: a stateid with other zero and seqid one "represents the
+# current stateid", the value "passed to the operation in place of the special value". Neither limits the
+# substitution to some operations, and FREE_STATEID takes a stateid, so (1, 0) there names the stateid the
+# COMPOUND last returned: LOCKU's lock stateid is freed (OK), an OPEN's stateid is a held open (LOCKS_HELD, not
+# BAD_STATEID, which is what no current stateid gives). The "MUST NOT be changed" half is not visible on the
+# wire: after a successful free every later use of the freed stateid is BAD_STATEID whether or not the current
+# stateid moved.
+[[row]]
+id = "ST-F13"
+case = "state"
+offsets = [1087224, 387959]
+quote = "If an operation uses a stateid as an argument but does not return a"
+
+[[row.check]]
+step = "lk-free-current-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK", "FREE_STATEID:OK"]
+
+[[row.check]]
+step = "lk-free-current-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "FREE_STATEID:LOCKS_HELD"]
+
+# ST-O07 and ST-O40. RFC 8881 §18.16.3: EXCLUSIVE4 and EXCLUSIVE4_1 store the verifier; "If the object does
+# exist and the stored verifier matches the client provided verifier, the server uses the existing object as
+# the newly created object. If the stored verifier does not match, then an error of NFS4ERR_EXIST is returned."
+# §18.16.4: a matching retry is "treated ... as a success". Persistent-session and suppattr_exclcreat parts
+# of the row are not wire-visible here (PERSIST is never granted).
+[[row]]
+id = "ST-O07"
+case = "state"
+offsets = [1179874]
+quote = "EXCLUSIVE4_1 and EXCLUSIVE4 specify that the server is to follow"
+
+[[row.check]]
+step = "scr-excl41-create"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "scr-excl41-other"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:EXIST"]
+
+[[row.check]]
+step = "scr-excl4-create"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "scr-excl4-other"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:EXIST"]
+
+[[row]]
+id = "ST-O40"
+case = "state"
+offsets = [1202508]
+quote = "If they match, the server treats the"
+
+[[row.check]]
+step = "scr-excl41-retry"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('scr-excl41-create').res.GETFH.object"]
+
+[[row.check]]
+step = "scr-excl4-retry"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('scr-excl4-create').res.GETFH.object"]
+
+# ---- restart ----
+
+# ST-T09. RFC 8881 §18.48.3: TEST_STATEID reads "All stateids ... as being associated with the client for the
+# current session. Any possible association with a previous instance of the client (as stale stateids) is not
+# considered", and its valid statuses are OK, BAD_STATEID, OLD_STATEID, EXPIRED, ADMIN_REVOKED, DELEG_REVOKED.
+# The open of the previous server instance is unknown to the new one: BAD_STATEID (10025), never a stale code.
+[[row]]
+id = "ST-T09"
+case = "state_restart"
+offsets = [1439225]
+quote = "Any possible association with a previous"
+step = "test-stateid-grace"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+# ST-F15. RFC 8881 §15.2 gives FREE_STATEID neither NFS4ERR_NOFILEHANDLE nor NFS4ERR_GRACE: the steps send it
+# with no PUTFH, in the grace period after a restart, with the previous instance's open (unknown:
+# BAD_STATEID) and with the open the client has just reclaimed (held: LOCKS_HELD).
+[[row]]
+id = "ST-F15"
+case = "state_restart"
+offsets = [962263]
+quote = "FREE_STATEID | NFS4ERR_BADXDR, NFS4ERR_BAD_STATEID,"
+
+[[row.check]]
+step = "free-grace"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row.check]]
+step = "free-grace-open"
+expect = ["SEQUENCE:OK", "FREE_STATEID:LOCKS_HELD"]
+
+# ST-O12. RFC 8881 §18.16.3 says CLAIM_PREVIOUS opens "are typically only valid during the grace period": the
+# word is "typically", so the sentence alone does not fix an outcome. §15.1.9.3 does: NFS4ERR_NO_GRACE is the
+# error of "a reclaim ... attempted in circumstances in which the server cannot guarantee that conflicting
+# state has not been provided to another client", which "occurs ... [when] there is no active grace period".
+# The client here waits the grace period out (renewing its lease) and then reclaims: no active grace period.
+[[row]]
+id = "ST-O12"
+case = "state_restart"
+offsets = [1189204]
+quote = "OPEN requests specifying the claim type CLAIM_PREVIOUS are devoted"
+step = "open-reclaim-after-grace"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+# ---- lease ----
+
+[[case]]
+name = "state_lease"
+test = "live_ext4_state_lease"
+
+# ST-L02. RFC 8881 §8.3: "successful execution of a SEQUENCE operation ... on an unexpired lease will result in
+# the lease being implicitly renewed, for the standard renewal period (equal to the lease_time attribute)".
+# `first` reads the lease at T=0 and renews at T=lease-4 (a SEQUENCE); at T=lease+3, more than a lease after its
+# first request, its lock is still held, while `second`'s (no renewal) is gone (ST-L08).
+[[row]]
+id = "ST-L02"
+case = "state_lease"
+offsets = [400614]
+quote = "When a request is sent for a given session, successful execution of a SEQUENCE"
+step = "lock-late-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+# ST-L08. The lease_time attribute is the renewal period: `second` keeps its lock until the lease ends (still
+# held 4 s before it) and has lost it by lease+3 (a conflicting lock is granted). Both peers each wait their
+# own lease (12 s Linux, 90 s GlideNFS). The advertised value is read at T=0.
+[[row]]
+id = "ST-L08"
+case = "state_lease"
+offsets = [400614]
+quote = "When a request is sent for a given session, successful execution of a SEQUENCE"
+
+[[row.check]]
+step = "lease-time"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs_stop'] == None and res.GETATTR.obj_attributes['attrs'][10] > 8"]
+
+[[row.check]]
+step = "lock-early-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row.check]]
+step = "lock-early-second"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row.check]]
+step = "lock-late-second"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+# ST-L04. RFC 8881 §8.3: "If the client ID's lease has expired when the server receives a SEQUENCE operation,
+# the server MAY renew the lease; this depends on whether any state was revoked as a result of the client's
+# failure to renew". `third` holds a lock nobody asked for and sends its first request a lease after its last:
+# either the server renews (SEQUENCE OK, and the lock is not revoked, so TEST_STATEID reports it OK) or it does
+# not (the session is gone).
+[[row]]
+id = "ST-L04"
+case = "state_lease"
+offsets = [401067]
+quote = "If the client ID's lease has expired when the server receives a"
+step = "renew-after-lapse"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"], ["SEQUENCE:BADSESSION"]]
+assert = ["res.status != 'OK' or res.TEST_STATEID.status_codes == [0]"]
+
+# ST-R02. RFC 8881 §8.5: after the lease expires "The server is responsible for determining the precise
+# consequences of the lease expiration, informing the client of the scope of the lock revocation". `second`
+# lapsed and `taker`'s conflicting lock is granted (ST-L08); `second`'s next request is told: BADSESSION, or the
+# lock stateid is EXPIRED, BAD_STATEID or ADMIN_REVOKED (as for LK-52).
+[[row]]
+id = "ST-R02"
+case = "state_lease"
+offsets = [435694]
+quote = "The second occasion of lock revocation is the inability to renew the"
+
+[[row.check]]
+step = "lock-late-second"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "locku-after-lapse"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:EXPIRED"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:ADMIN_REVOKED"]]

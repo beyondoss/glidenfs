@@ -7,7 +7,7 @@
 use super::commit_rows::{commit, getfh, putfh, step};
 use super::evidence::{
     Control, OP_PUTROOTFH, Recorder, Rows, compound_results, create_session, exchange_id,
-    open_session, ops, sequence, setup, then, wait_lease,
+    open_session, ops, read_lease, sequence, setup, then, wait_lease,
 };
 use super::io_recovery_rows::{
     ANONYMOUS, Claim, D_04, G_10, G_14, G_25, R_15, RV_01, SS_01, SS_02, SS_09, SS_10, UNSTABLE4,
@@ -17,7 +17,7 @@ use super::locking_rows::{
     LK_51, LK_52, LK_53, StateId, lock_new, lock_result, locku, open, open_result, open_stateid,
 };
 use super::sessions_rows::{CL24, CL26, CL29, SL35, SQ20};
-use super::state_rows::{H18, K05, K11, O11, R01, S26, T13};
+use super::state_rows::{F15, H18, K05, K11, L02, L04, L08, O11, O12, R01, R02, S26, T09, T13};
 use super::*;
 use std::path::Path;
 
@@ -79,6 +79,9 @@ fn exchange(
 
 const OP_LOCK: u32 = 12;
 const OP_TEST_STATEID: u32 = 55;
+const OP_FREE_STATEID: u32 = 45;
+/// Seconds past the lease that every grace period is certainly over (the guests' own slack, evidence.rs).
+const LEASE_MARGIN: u64 = 3;
 /// nfs_lock_type4 READ_LT (RFC 8881 §18.10.1): the case opens for read.
 const READ_LT: u32 = 1;
 const LOCK_OWNER: &[u8] = b"restart-lock-owner";
@@ -121,6 +124,10 @@ struct Marks {
     read_grace: Rows<'static>,
     write_grace: Rows<'static>,
     test_grace: Rows<'static>,
+    free_grace: Rows<'static>,
+    free_grace_open: Rows<'static>,
+    /// CLAIM_PREVIOUS once the grace period is over; the case runs the extra boot only if a family marks it.
+    late_reclaim: Rows<'static>,
     open_reclaim: Rows<'static>,
     lock_reclaim: Rows<'static>,
     lock_late: Rows<'static>,
@@ -213,6 +220,18 @@ fn boots(
         &mut boot,
         ("lock-reclaim", marks.lock_reclaim, &file, lock),
     )?;
+    // FREE_STATEID needs no current filehandle and is not refused in grace (RFC 8881 §15.2 lists neither
+    // NOFILEHANDLE nor GRACE for it): the previous instance's stateid is unknown, the reclaimed open is held.
+    let free_old = then(boot.next(false), &free_stateid(&held));
+    step(&mut rec, "free-grace", marks.free_grace, 2, &free_old)?;
+    let free_new = then(boot.next(false), &free_stateid(&reopened));
+    step(
+        &mut rec,
+        "free-grace-open",
+        marks.free_grace_open,
+        2,
+        &free_new,
+    )?;
     boot.global_reclaim_complete(&mut rec, "reclaim-complete-1")?;
     // Once the client has sent RECLAIM_COMPLETE the server refuses a reclaim (RFC 8881 §18.51.3).
     let lock = lock_open(true, &reopened, boot.client, LATE)?;
@@ -242,7 +261,43 @@ fn boots(
         &mut boot,
         ("commit-crash", marks.commit_crash, &file, commit(0, 0)),
     )?;
+    if !marks.late_reclaim.is_empty() {
+        // Boot 3: the client waits the grace period out, renewing its lease, and then reclaims.
+        rec.restart()?;
+        let mut boot = Boot::open(&mut rec, nonce)?;
+        hold_lease(&mut rec, &mut boot)?;
+        let reclaim = open_read(boot.client, Claim::Previous)?;
+        exchange(
+            &mut rec,
+            &mut boot,
+            ("open-reclaim-after-grace", marks.late_reclaim, &file, reclaim),
+        )?;
+    }
     rec.finish(dir)
+}
+
+/// Seconds between the renewals `hold_lease` sends, as a fraction of the lease.
+const RENEWALS_PER_LEASE: u64 = 3;
+
+/// Stay connected without letting the lease lapse, for a lease and a margin: every peer's grace period
+/// (Linux nfsd's is its lease, GlideNFS's `LEASE_SECONDS`) is over when this returns.
+fn hold_lease(rec: &mut Recorder<'_>, boot: &mut Boot) -> Result<()> {
+    boot.seq += 1;
+    let lease = u64::from(read_lease(rec, &boot.session, boot.seq, &[])?);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(lease + LEASE_MARGIN);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_secs(lease / RENEWALS_PER_LEASE));
+        boot.seq += 1;
+        read_lease(rec, &boot.session, boot.seq, &[])?;
+    }
+    Ok(())
+}
+
+/// FREE_STATEID of one stateid (RFC 8881 §18.38.1).
+fn free_stateid(id: &StateId) -> Call {
+    let mut call = ops(&[OP_FREE_STATEID]);
+    call.0.extend_from_slice(id);
+    call
 }
 
 /// Grace, reclaim and the write verifier: the io-recovery rows of the restart scenario.
@@ -288,8 +343,11 @@ pub(crate) fn state(
         open_grace: &[O11, K05],
         read_grace: &[K11],
         write_grace: &[K11],
-        test_grace: &[T13],
+        test_grace: &[T13, T09],
+        free_grace: &[F15],
+        free_grace_open: &[F15],
         open_reclaim: &[O11, H18],
+        late_reclaim: &[O12],
         ..Marks::default()
     };
     boots(case, streams, (nonce, peer, build, dir), control, &marks)
@@ -550,4 +608,158 @@ pub(crate) fn io_recovery_lease(
         ..LeaseMarks::default()
     };
     lease(case, streams, (nonce, peer, build, dir), &marks)
+}
+
+/// Salts that make the state lease case's clients distinct owners.
+const SECOND_HOLDER_SALT: u64 = 0xa2;
+const THIRD_HOLDER_SALT: u64 = 0xa3;
+const TAKER_SALT: u64 = 0xa4;
+/// Seconds before the lease ends at which the case checks that it still holds, and renews.
+const LEASE_LEAD: u64 = 4;
+
+/// OPEN of the directory's file and a write lock on `range`, by one client that then does nothing more.
+/// Returns the lock stateid.
+fn open_and_lock(
+    rec: &mut Recorder<'_>,
+    boot: &mut Boot,
+    (directory, file): (&[u8], &[u8]),
+    (open_step, lock_step, owner): (&'static str, &'static str, &[u8]),
+    range: (u64, u64),
+) -> Result<StateId> {
+    let call = then(
+        then(
+            then(boot.next(false), &putfh(directory)?),
+            &open(boot.client, owner)?,
+        ),
+        &getfh(),
+    );
+    let (held_open, _) = open_result(&rec.call(open_step, &[], 4, &call)?.reply)?;
+    let take = lock_new(
+        (WRITE_LT, range.0, range.1),
+        (&held_open, 0, 0),
+        (boot.client, owner),
+    )?;
+    let locked = exchange(rec, boot, (lock_step, &[], file, take))?;
+    lock_result(&locked, OP_LOCK)
+}
+
+/// The lease (RFC 8881 §8.3) timed against the server's own `lease_time`, with no restart. Four clients:
+/// `first` renews at the end of its lease and again just before it ends; `second` and `third` go quiet
+/// after their locks; `taker` asks for the byte of each. Checks at `lease - lead` (nothing has expired yet)
+/// and at `lease + margin` (only the quiet clients' state has).
+fn state_lease(
+    case: &'static str,
+    (mut stream, mut capture): (TcpStream, std::fs::File),
+    (nonce, peer, build, dir): (u64, Peer, &str, &Path),
+    marks: &StateLeaseMarks,
+) -> Result<()> {
+    let mut rec = Recorder::new((&mut stream, &mut capture), case, peer, build);
+    let mut first = Boot::open(&mut rec, nonce)?;
+    first.global_reclaim_complete(&mut rec, "reclaim-complete-first")?;
+    let (directory, file) = super::commit_rows::locate(&mut rec, &mut |cache| first.next(cache))?;
+    let places = (&directory[..], &file[..]);
+    open_and_lock(
+        &mut rec,
+        &mut first,
+        places,
+        ("open-first", "lock-first", b"lease-first"),
+        (0, 1),
+    )?;
+    let mut second = Boot::open(&mut rec, nonce ^ SECOND_HOLDER_SALT)?;
+    second.global_reclaim_complete(&mut rec, "reclaim-complete-second")?;
+    let second_lock = open_and_lock(
+        &mut rec,
+        &mut second,
+        places,
+        ("open-second", "lock-second", b"lease-second"),
+        (2, 1),
+    )?;
+    let mut third = Boot::open(&mut rec, nonce ^ THIRD_HOLDER_SALT)?;
+    third.global_reclaim_complete(&mut rec, "reclaim-complete-third")?;
+    let third_lock = open_and_lock(
+        &mut rec,
+        &mut third,
+        places,
+        ("open-third", "lock-third", b"lease-third"),
+        (4, 1),
+    )?;
+    let mut taker = Boot::open(&mut rec, nonce ^ TAKER_SALT)?;
+    taker.global_reclaim_complete(&mut rec, "reclaim-complete-taker")?;
+    let call = then(
+        then(
+            then(taker.next(false), &putfh(&directory)?),
+            &open(taker.client, b"lease-taker")?,
+        ),
+        &getfh(),
+    );
+    let (taken_open, _) = open_result(&rec.call("open-taker", &[], 4, &call)?.reply)?;
+    let mut ask = |rec: &mut Recorder<'_>,
+                   (step, rows, byte): (&'static str, Rows<'_>, u64),
+                   owner: &[u8]|
+     -> Result<()> {
+        let take = lock_new(
+            (WRITE_LT, byte, 1),
+            (&taken_open, 0, 0),
+            (taker.client, owner),
+        )?;
+        exchange(rec, &mut taker, (step, rows, &file, take)).map(|_| ())
+    };
+
+    // T = 0: the lease is read, which renews only `first`'s.
+    first.seq += 1;
+    let lease = u64::from(read_lease(&mut rec, &first.session, first.seq, marks.lease_time)?);
+    ensure(lease > 2 * LEASE_LEAD, "lease too short to time")?;
+    std::thread::sleep(std::time::Duration::from_secs(lease - LEASE_LEAD));
+    // T = lease - lead: no client's lease has ended, so both locks still hold.
+    ask(&mut rec, ("lock-early-first", marks.early, 0), b"taker-a")?;
+    ask(&mut rec, ("lock-early-second", marks.early, 2), b"taker-b")?;
+    first.seq += 1;
+    read_lease(&mut rec, &first.session, first.seq, &[])?;
+    std::thread::sleep(std::time::Duration::from_secs(LEASE_LEAD + LEASE_MARGIN));
+    // T = lease + margin: `first` renewed at lease - lead and is still held; `second` and `third` lapsed.
+    ask(&mut rec, ("lock-late-first", marks.renewed, 0), b"taker-c")?;
+    ask(&mut rec, ("lock-late-second", marks.lapsed, 2), b"taker-d")?;
+    let probe = then(
+        then(third.next(false), &putfh(&file)?),
+        &test_stateid(&third_lock),
+    );
+    step(&mut rec, "renew-after-lapse", marks.resumed, 3, &probe)?;
+    let release = locku(WRITE_LT, 0, &second_lock, 2, 1);
+    exchange(
+        &mut rec,
+        &mut second,
+        ("locku-after-lapse", marks.reported, &file, release),
+    )?;
+    rec.finish(dir)
+}
+
+/// Rows a family attaches to the steps of `state_lease`.
+#[derive(Default)]
+struct StateLeaseMarks {
+    lease_time: Rows<'static>,
+    early: Rows<'static>,
+    renewed: Rows<'static>,
+    lapsed: Rows<'static>,
+    resumed: Rows<'static>,
+    reported: Rows<'static>,
+}
+
+/// Lease timing: the state rows (renewal, the advertised period, a lapsed client's state).
+pub(crate) fn state_lease_rows(
+    case: &'static str,
+    streams: (TcpStream, std::fs::File),
+    nonce: u64,
+    peer: Peer,
+    build: &str,
+    dir: &Path,
+) -> Result<()> {
+    let marks = StateLeaseMarks {
+        lease_time: &[L08],
+        early: &[L08],
+        renewed: &[L02],
+        lapsed: &[L08, R02],
+        resumed: &[L04],
+        reported: &[R02],
+    };
+    state_lease(case, streams, (nonce, peer, build, dir), &marks)
 }

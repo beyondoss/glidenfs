@@ -73,6 +73,27 @@ code. A failing decode is a finding, not a reason to loosen the decoder.
    ```
    Never declare a deviation to hide a GlideNFS failure: a GlideNFS mismatch is a bug report for the
    family's fix lane. A row with no Linux counterpart sets `peers = ["glidenfs"]` and `solo = "why"`.
+   **GlideNFS's own deviation.** When the lead has decided that GlideNFS keeps an answer the RFC does not
+   give (a ledger decision), the check declares it. The check's `expect` stays the RFC's outcome:
+
+   ```toml
+   [row.deviation.glidenfs]
+   why = "state.rs compares seqids in a 2^31 window"          # what GlideNFS does and why
+   ledger = "B6 (lead, state-gaps lane): keep the 2^31 window" # the decision that accepted it
+   rfc = "When one seqid value is less than this total slot count"  # the RFC sentence, opens one of the row's spans
+   expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OLD_STATEID"]   # what GlideNFS actually answers
+   ```
+   GlideNFS must give exactly that answer, which must differ from the RFC's `expect` (a declaration GlideNFS
+   does not need is a mismatch), and `why`, `ledger`, `rfc`, `expect` are all required (else `rejected`). Linux
+   is judged as for any row (against the RFC, or its own `[row.deviation.linux]`). Such a row is **never
+   verified**: its state is `deviation`, it counts as observed, and the family line gains
+   `(N GlideNFS deviations)` next to `verified / observed / total`. The tamper controls run on it.
+   **Error set.** A row of the form "these are the only errors this operation returns" adds
+   `[row.error_set]` with `op` and `allowed` (statuses other than OK, from the RFC's list; optional `min`,
+   default 1, the least number of times the case must have sent the operation). The decoder checks every
+   recorded exchange of the case in both peers, not only the row's step: each result of `op` is OK or in
+   `allowed`. A status outside the set, or a case that never sent the operation, leaves the row unverified;
+   the controls rewrite one recorded `op` result to a status outside the set in each peer.
 5. **Operation layouts.** If a request or result uses an operation `wirecap.py` does not list, add one
    layout string to `ARGS` / `RESULTS` (grammar in the module docstring, taken from the RFC XDR).
    An operation without a layout stops decoding at that operation: rows may only check what precedes it.
@@ -211,7 +232,7 @@ an operation is a decode failure.
 `rowev.controls` mutates the recording in memory and requires each row to stop verifying, for each case
 and peer: dropped capture, dropped manifest, truncated capture, wrong build hash, shifted Duvet offsets, a
 row removed from the manifest, an unknown row added to the manifest, and for each row a flipped status in the
-GlideNFS capture and in the Linux capture. A control a row survives raises, so a row must carry an `expect`
+GlideNFS capture and in the Linux capture (and, for an error-set row, a status outside its set). A control a row survives raises, so a row must carry an `expect`
 or `expect_any` that its last operation's status can break. The readback re-runs every control on every audit
 and prints `N tamper controls red`.
 

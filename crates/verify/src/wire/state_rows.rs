@@ -149,6 +149,25 @@ const K01: (&str, &[u64]) = ("ST-K01", &[1_447_265]);
 const H08: (&str, &[u64]) = ("ST-H08", &[464_225]);
 const F16: (&str, &[u64]) = ("ST-F16", &[962_263]);
 const X02: (&str, &[u64]) = ("ST-X02", &[1_210_453]);
+const S09: (&str, &[u64]) = ("ST-S09", &[386_404]);
+const C10: (&str, &[u64]) = ("ST-C10", &[952_749]);
+const D09: (&str, &[u64]) = ("ST-D09", &[983_350]);
+const O37: (&str, &[u64]) = ("ST-O37", &[1_208_170]);
+const F13: (&str, &[u64]) = ("ST-F13", &[1_087_224, 387_959]);
+const O07: (&str, &[u64]) = ("ST-O07", &[1_179_874]);
+const O40: (&str, &[u64]) = ("ST-O40", &[1_202_508]);
+pub(super) const F15: (&str, &[u64]) = ("ST-F15", &[962_263]);
+pub(super) const T09: (&str, &[u64]) = ("ST-T09", &[1_439_225]);
+pub(super) const O12: (&str, &[u64]) = ("ST-O12", &[1_189_204]);
+pub(super) const L02: (&str, &[u64]) = ("ST-L02", &[400_614]);
+pub(super) const L04: (&str, &[u64]) = ("ST-L04", &[401_067]);
+pub(super) const L08: (&str, &[u64]) = ("ST-L08", &[400_614]);
+pub(super) const R02: (&str, &[u64]) = ("ST-R02", &[435_694]);
+
+/// A stateid seqid far from the stateid's own and from the 32-bit wrap: 2^31 + 2^28. RFC 8881 §8.2.2 orders
+/// seqids numerically except within the client's slot count of the wrap, so this one is greater than any
+/// small current seqid (ST-S09).
+const WRAPPED_SEQID: u32 = 0x9000_0000;
 
 /// Salt for the second client's EXCHANGE_ID, so it is a different client than the first.
 const SECOND_CLIENT_SALT: u64 = 0xb0b;
@@ -283,6 +302,10 @@ enum Create {
     /// UNCHECKED4 with createattrs `size = 0` (truncates an existing file).
     Truncate,
     Guarded,
+    /// EXCLUSIVE4 with this createverf (RFC 8881 §18.16.1).
+    Exclusive(u64),
+    /// EXCLUSIVE4_1 with this verifier and createattrs mode 0600.
+    Exclusive41(u64),
 }
 
 fn open(args: &Open<'_>) -> Result<Call> {
@@ -298,6 +321,15 @@ fn open_how(args: &Open<'_>, create: &Create) -> Result<Call> {
         // Every create sets mode 0600: nfsd would otherwise create the file with mode 0 and refuse the open.
         Create::Unchecked => call.words(&[1, 0, 2, 0, FATTR4_MODE_WORD, MODE_BYTES, MODE_RW_OWNER]),
         Create::Guarded => call.words(&[1, 1, 2, 0, FATTR4_MODE_WORD, MODE_BYTES, MODE_RW_OWNER]),
+        Create::Exclusive(verifier) => {
+            call.words(&[1, 2]);
+            call.quad(*verifier);
+        }
+        Create::Exclusive41(verifier) => {
+            call.words(&[1, 3]);
+            call.quad(*verifier);
+            call.words(&[2, 0, FATTR4_MODE_WORD, MODE_BYTES, MODE_RW_OWNER]);
+        }
         Create::Truncate => {
             let both = SIZE_BYTES + MODE_BYTES;
             call.words(&[1, 0, 2, FATTR4_SIZE_WORD, FATTR4_MODE_WORD, both]);
@@ -640,7 +672,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "downgrade-beyond",
-        &[D03],
+        &[D03, D09],
         3,
         &then(
             then(next(false), &putfh(&file)?),
@@ -665,9 +697,40 @@ pub(crate) fn check(
     step(
         &mut rec,
         "close-unknown",
-        &[C09],
+        &[C09, C10],
         3,
         &then(then(next(false), &putfh(&file)?), &close(0, &bogus(1))),
+    )?;
+    // CLOSE and OPEN_DOWNGRADE name no error for a pseudo-root or a directory handle (§15.2 lists neither ROFS
+    // nor ISDIR for CLOSE): the error-set rows judge these replies with every other CLOSE and OPEN_DOWNGRADE.
+    step(
+        &mut rec,
+        "close-pseudo-root",
+        &[],
+        3,
+        &then(then(next(false), &root), &close(0, &bogus(1))),
+    )?;
+    step(
+        &mut rec,
+        "close-dir",
+        &[],
+        3,
+        &then(then(next(false), &putfh(&directory)?), &close(0, &bogus(1))),
+    )?;
+    let lower = downgrade(&bogus(1), 0, ACCESS_READ, DENY_NONE);
+    step(
+        &mut rec,
+        "downgrade-pseudo-root",
+        &[],
+        3,
+        &then(then(next(false), &root), &lower),
+    )?;
+    step(
+        &mut rec,
+        "downgrade-dir",
+        &[],
+        3,
+        &then(then(next(false), &putfh(&directory)?), &lower),
     )?;
     // NFSv4.0 operations are not in NFSv4.1 (§15.2: OPEN_CONFIRM answers NOTSUPP).
     let mut confirm = ops(&[OP_OPEN_CONFIRM]);
@@ -707,6 +770,17 @@ pub(crate) fn check(
         &then(
             then(next(false), &putfh(&file)?),
             &close(0, &with_seqid(&s1, 99)),
+        ),
+    )?;
+    // A seqid 2^31 beyond the current one is greater, not older (§8.2.2); GlideNFS orders in a 2^31 window.
+    step(
+        &mut rec,
+        "close-wrapped",
+        &[S09],
+        3,
+        &then(
+            then(next(false), &putfh(&file)?),
+            &close(0, &with_seqid(&s1, WRAPPED_SEQID)),
         ),
     )?;
 

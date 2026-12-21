@@ -652,17 +652,21 @@ pub(super) fn setup(rec: &mut Recorder<'_>, nonce: u64, rows: Rows<'_>) -> Resul
     Ok((res.quad()?, res.word()?))
 }
 
-/// Read the server's lease from the root's `lease_time` (recorded as step `lease-time`, which
-/// renews the lease), then wait until that lease and a margin have passed with no request. Each
-/// peer waits its own configured lease. Returns the lease in seconds.
-pub(super) fn wait_lease(rec: &mut Recorder<'_>, session: &Id, seq: u32) -> Result<u32> {
+/// Read the server's lease from the root's `lease_time` (recorded as step `lease-time` with `rows`, and
+/// renewing the lease). Returns the lease in seconds.
+pub(super) fn read_lease(
+    rec: &mut Recorder<'_>,
+    session: &Id,
+    seq: u32,
+    rows: Rows<'_>,
+) -> Result<u32> {
     let mut attribute = ops(&[OP_GETATTR]);
     attribute.words(&[1, LEASE_TIME_BIT]);
     let call = then(
         then(sequence(session, seq, 0, false), &ops(&[OP_PUTROOTFH])),
         &attribute,
     );
-    let sent = rec.call("lease-time", &[], 3, &call)?;
+    let sent = rec.call("lease-time", rows, 3, &call)?;
     let mut res = compound_results(&sent.reply)?;
     res.op(53)?;
     res.take(super::commit_rows::SEQUENCE_BODY)?;
@@ -673,6 +677,13 @@ pub(super) fn wait_lease(rec: &mut Recorder<'_>, session: &Id, seq: u32) -> Resu
     let value = res.opaque(4)?;
     let lease = u32::from_be_bytes(value.try_into().map_err(|_| "lease_time is one word")?);
     ensure(lease > 0, "zero lease")?;
+    Ok(lease)
+}
+
+/// Read the lease (which renews it), then wait until that lease and a margin have passed with no
+/// request. Each peer waits its own configured lease. Returns the lease in seconds.
+pub(super) fn wait_lease(rec: &mut Recorder<'_>, session: &Id, seq: u32) -> Result<u32> {
+    let lease = read_lease(rec, session, seq, &[])?;
     std::thread::sleep(std::time::Duration::from_secs(
         u64::from(lease) + LEASE_SLACK_SECS,
     ));

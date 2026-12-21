@@ -28,7 +28,11 @@ TABLES = Path(__file__).resolve().parents[1] / "evidence"
 AUDIT = Path(__file__).resolve().parents[1] / "audit"
 PEERS = {"linux": "linux", "glidenfs": "candidate"}  # peer role -> capture directory name
 MANIFEST = "evidence.json"
-STATES = ("verified", "mismatch", "unverified", "rejected", "missing")
+STATES = ("verified", "deviation", "mismatch", "unverified", "rejected", "missing")
+# A declared GlideNFS deviation (`[row.deviation.glidenfs]`) names these: the reason, the ledger decision that
+# accepted it, the RFC sentence it departs from (it must open one of the row's Duvet spans) and the outcome
+# GlideNFS actually gives (`expect`, `assert`). Such a row is never verified.
+GLIDENFS_DEVIATION_FIELDS = ("why", "ledger", "rfc", "expect")
 
 
 class Reject(ValueError):
@@ -137,6 +141,7 @@ class Decoded:
     def __init__(self, case, role, data, build):
         self.steps = {}
         self.exchange_of = {}
+        self.all = []
         m = data.manifest
         if m is None:
             raise Reject(f"{role} {case}: no evidence.json")
@@ -157,6 +162,7 @@ class Decoded:
                 raise Reject(f"{role} {case}: capture {name} {error}") from error
             if not decoded[name]:
                 raise Reject(f"{role} {case}: capture {name} is empty")
+            self.all += [e for e in decoded[name] if not e.back]
         if set(data.captures) - set(decoded):
             raise Reject(f"{role} {case}: capture not named by its manifest")
         for entry in m.get("rows", []):
@@ -307,13 +313,14 @@ def judge(check, exchange, steps):
 # ---- rows ----------------------------------------------------------------------------------------
 
 class Result:
-    def __init__(self, row, state, reasons=(), deviations=()):
+    def __init__(self, row, state, reasons=(), deviations=(), own=()):
         self.row, self.state = row, state
         self.reasons, self.deviations = list(reasons), list(deviations)
+        self.own = list(own)  # GlideNFS's own declared deviations (state "deviation")
 
     @property
     def observed(self):
-        return self.state in ("verified", "mismatch", "unverified")
+        return self.state in ("verified", "deviation", "mismatch", "unverified")
 
 
 def pynfs_reasons(row, outcomes):
@@ -368,7 +375,45 @@ def spec_reasons(row, spec):
                 why.append(f"spec offset {offset} does not start with the row's quote")
     if not row["offsets"]:
         why.append("row has no Duvet offset")
+    for check in row["check"]:
+        rfc = check.get("deviation", {}).get("glidenfs", {}).get("rfc")
+        if rfc:
+            wanted = " ".join(rfc.split())
+            heads = (" ".join(raw[o:o + len(rfc) * 3 + 200].decode("utf-8", "replace").split()) for o in row["offsets"] if o < len(raw))
+            if not any(head.startswith(wanted) for head in heads):
+                why.append("the GlideNFS deviation's rfc sentence does not open any of the row's spans")
     return why
+
+
+def error_set_reasons(row, dec, peer):
+    """`[row.error_set]` (op, allowed): across every recorded exchange of the case, the operation answers OK or a
+    status in `allowed`, nothing else (RFC 8881 §15.2 lists the errors an operation may return). A case that
+    never sent the operation proves nothing, so it is a reason too."""
+    rule = row.get("error_set")
+    if not rule:
+        return []
+    seen, why = 0, []
+    for ex in dec.all:
+        for index, op in enumerate(ex.request.ops):
+            if op.name != rule["op"] or index >= len(ex.reply.ops) or ex.reply.ops[index].name != rule["op"]:
+                continue
+            seen += 1
+            status = ex.reply.ops[index].status
+            if status != "OK" and status not in rule["allowed"]:
+                why.append(f"{peer} {rule['op']} xid {ex.xid} answered {status}, outside the error set")
+    if seen < rule.get("min", 1):
+        why.append(f"{peer} case sent {rule['op']} {seen} times, the row needs {rule.get('min', 1)}")
+    return why
+
+
+def own_deviation(check, ex, steps):
+    """Judge GlideNFS's exchange against its declared deviation. Returns (mismatches, deviated)."""
+    dev = check["deviation"]["glidenfs"]
+    if not judge(check, ex, steps):
+        return [f"glidenfs {check['step']} declares a deviation but follows the RFC"], False
+    asserts = dev.get("assert", []) + [t for t in check["assert"] if "req.trailing" in t]
+    own = judge({"expect": dev["expect"], "assert": asserts, "rpc": dev.get("rpc")}, ex, steps)
+    return [f"glidenfs {check['step']} differs from its declared deviation: {w}" for w in own], not own
 
 
 def legacy_state(row, external):
@@ -395,18 +440,30 @@ def decide_row(table, row, decoded, broken, spec, outcomes, external=None):
         return Result(row, "missing", [f"glidenfs manifest lacks row {rid}"])
     if list(entry.get("offsets", [])) != list(row["offsets"]):
         return Result(row, "rejected", [f"manifest offsets {entry.get('offsets')} != table {row['offsets']}"])
-    mismatch, partial, deviations = [], [], []
+    mismatch, partial, deviations, own = [], [], [], []
     for check in row["check"]:
         ex = glide.steps.get((rid, check["step"]))
         if ex is None:
             partial.append(f"glidenfs has no step {check['step']}")
             continue
-        mismatch += [f"glidenfs {check['step']}: {w}" for w in judge(check, ex, glide.exchange_of)]
+        dev = check.get("deviation", {}).get("glidenfs")
+        if dev is None:
+            mismatch += [f"glidenfs {check['step']}: {w}" for w in judge(check, ex, glide.exchange_of)]
+            continue
+        lacking = [k for k in GLIDENFS_DEVIATION_FIELDS if not dev.get(k)]
+        if lacking:
+            return Result(row, "rejected", [f"{check['step']}: a GlideNFS deviation needs {', '.join(lacking)}"])
+        bad, deviated = own_deviation(check, ex, glide.exchange_of)
+        mismatch += bad
+        if deviated:
+            own.append(f"{check['step']}: {dev['why']} (ledger: {dev['ledger']})")
+    partial += error_set_reasons(row, glide, "glidenfs")
     if "linux" in row["peers"]:
         if (name, "linux") in broken:
             partial.append(broken[name, "linux"])
         else:
             linux = decoded[name, "linux"]
+            partial += error_set_reasons(row, linux, "linux")
             lrow = linux.rows.get(rid)
             if lrow is None or list(lrow.get("offsets", [])) != list(row["offsets"]):
                 partial.append(f"linux manifest lacks row {rid} with the table offsets")
@@ -423,11 +480,11 @@ def decide_row(table, row, decoded, broken, spec, outcomes, external=None):
                     # The request is the row's own; its trailing-bytes asserts bind the deviant reply's judgement too.
                     asserts = dev.get("assert", []) + [t for t in check["assert"] if "req.trailing" in t]
                     deviant = {"expect": dev.get("expect", []), "assert": asserts, "rpc": dev.get("rpc")}
-                    own = judge(deviant, ex, linux.exchange_of)
-                    mismatch += [f"linux {check['step']} differs from its declared deviation: {w}" for w in own]
-                    if not own and judge(check, ex, linux.exchange_of):
+                    lin_bad = judge(deviant, ex, linux.exchange_of)
+                    mismatch += [f"linux {check['step']} differs from its declared deviation: {w}" for w in lin_bad]
+                    if not lin_bad and judge(check, ex, linux.exchange_of):
                         deviations.append(f"{check['step']}: {dev['why']}")
-                    elif not own:
+                    elif not lin_bad:
                         mismatch.append(f"linux {check['step']} declares a deviation but follows the RFC")
     else:
         deviations.append("glidenfs-only: " + row.get("solo", "no Linux counterpart"))
@@ -436,9 +493,11 @@ def decide_row(table, row, decoded, broken, spec, outcomes, external=None):
     if row.get("legacy") and external is not None and not mismatch and not partial and old != "verified":
         partial.append("the wire evidence verifies it but the family's own reader does not")
     if mismatch:
-        return Result(row, "mismatch", mismatch + partial, deviations)
+        return Result(row, "mismatch", mismatch + partial, deviations, own)
     if partial:
-        return Result(row, "unverified", partial, deviations)
+        return Result(row, "unverified", partial, deviations, own)
+    if own:  # GlideNFS departs from the RFC by decision: observed and judged, never verified
+        return Result(row, "deviation", [], deviations, own)
     return Result(row, "verified", [], deviations)
 
 
@@ -455,7 +514,9 @@ def line(table, results):
     legacy = sum("legacy reader" in r.deviations for r in results.values())
     deviating = sum(any(not d.startswith("glidenfs-only") and d != "legacy reader" for d in r.deviations) and r.state == "verified"
                     for r in results.values())
-    return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "") + (f" ({legacy} by the family's own reader)" if legacy else "")
+    own = sum(r.state == "deviation" for r in results.values())
+    return (f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "")
+            + (f" ({own} GlideNFS deviations)" if own else "") + (f" ({legacy} by the family's own reader)" if legacy else ""))
 
 
 def run_family(root, build, family, spec=None, outcomes=None, with_controls=False, external=None):
@@ -464,7 +525,7 @@ def run_family(root, build, family, spec=None, outcomes=None, with_controls=Fals
     data = load(root, table)
     got, extra = decide(table, data, build, spec, outcomes, external)
     red = []
-    if with_controls and any(r.state == "verified" and r.row.get("case") for r in got.values()):
+    if with_controls and any(r.state in ("verified", "deviation") and r.row.get("case") for r in got.values()):
         red = list(controls(table, data, build, spec, outcomes, external))
     return table, got, extra, red
 
@@ -498,6 +559,8 @@ def report(table, results, extra=()):
     for r in results.values():
         if r.state in ("mismatch", "unverified", "rejected"):
             out.append(f"  {r.state.upper()} {r.row['id']}: " + "; ".join(r.reasons))
+        elif r.state == "deviation":
+            out.extend(f"  GLIDENFS DEVIATION {r.row['id']}: {d}" for d in r.own)
         elif r.state == "verified":
             out.extend(f"  DEVIATION {r.row['id']}: {d}" for d in r.deviations
                        if not d.startswith("glidenfs-only") and d != "legacy reader")
@@ -524,15 +587,17 @@ def _poke(capture, wanted, place):
     raise ValueError("xid not in capture")
 
 
-def _flip(capture, wanted):
-    """Rewrite the status of the reply operation `wanted` (xid, index, back) and, if last, the COMPOUND status."""
+def _flip(capture, wanted, to=None):
+    """Rewrite the status of the reply operation `wanted` (xid, index, back) and, if last, the COMPOUND status.
+
+    `to` is the status number to write; by default one that differs from the recorded status."""
     out = bytearray(capture)
     for ex in wirecap.exchanges(capture, True):
         if (ex.xid, ex.back) != (wanted[0], wanted[2]):
             continue
         op = ex.reply.ops[wanted[1]]
         old = wirecap.NAME_OF_STATUS.get(op.status, 0)
-        new = (10006 if old != 10006 else 10008).to_bytes(4, "big")
+        new = (to if to is not None else 10006 if old != 10006 else 10008).to_bytes(4, "big")
         base = ex.reply.base
         out[base + op.status_at:base + op.status_at + 4] = new
         if wanted[1] == len(ex.reply.ops) - 1:
@@ -541,13 +606,28 @@ def _flip(capture, wanted):
     raise ValueError("xid not in capture")
 
 
+def error_set_victim(dec, op):
+    """(xid, index, back) of a recorded `op` result to corrupt: one that ends its reply, else the first."""
+    first = None
+    for ex in dec.all:
+        for index, asked in enumerate(ex.request.ops):
+            if asked.name == op and index < len(ex.reply.ops) and ex.reply.ops[index].name == op:
+                spot = (ex.xid, index, ex.back)
+                if index == len(ex.reply.ops) - 1:
+                    return spot
+                first = first or spot
+    if first is None:
+        raise ValueError(f"no recorded {op} to corrupt")
+    return first
+
+
 def controls(table, case_data, build, spec=None, outcomes=None, external=None):
     """Tamper with the recording; each mutation must leave a named row not verified. Yields names.
 
     Raises ValueError for any mutation a row survives.
     """
     base, _ = decide(table, case_data, build, spec, outcomes, external)
-    wired = {rid: r for rid, r in base.items() if r.state == "verified" and r.row.get("case")}
+    wired = {rid: r for rid, r in base.items() if r.state in ("verified", "deviation") and r.row.get("case")}
     if not wired:
         raise ValueError(f"{table.family}: no verified rows to control")
     for rid, r in wired.items():
@@ -558,9 +638,9 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
         data = {k: v.copy() for k, v in case_data.items()}
         mutate(data)
         got, extra = decide(table, data, build, spec, outcomes, external)
-        alive = [rid for rid in rows if got[rid].state == "verified"]
+        alive = [rid for rid in rows if got[rid].state == base[rid].state]
         if alive and not extra:
-            raise ValueError(f"accepted {label}: rows {alive} still verified")
+            raise ValueError(f"accepted {label}: rows {alive} still {base[alive[0]].state}")
         return label
 
     for (case, role), data in sorted(case_data.items()):
@@ -609,6 +689,15 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
             yield must_break(f"flip {name} COMPOUND status of {rid}", compound, [rid])
             if not exchange.reply.ops:
                 continue
+            if wired[rid].row.get("error_set"):
+                rule = wired[rid].row["error_set"]
+                outside = next(n for name, n in sorted(wirecap.NAME_OF_STATUS.items(), key=lambda kv: kv[1])
+                               if n >= 10001 and name not in rule["allowed"] and name != "OK")
+                victim = error_set_victim(Decoded(case, role, data, build), rule["op"])
+                def stray(d, k=(case, role), x=victim, rid=rid):
+                    entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                    d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], x, outside)
+                yield must_break(f"stray {name} status outside the error set of {rid}", stray, [rid])
             index = len(exchange.reply.ops) - 1
             def flip(d, k=(case, role), x=(exchange.xid, index, exchange.back), rid=rid):
                 entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
