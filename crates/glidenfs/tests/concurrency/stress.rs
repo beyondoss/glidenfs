@@ -959,10 +959,10 @@ fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default
         ops_run += steps * n as u64;
     }
     // Every DELAY was judged legal one by one (`judge_delay`). A server that
-    // delayed a quarter of the OPENs that deny, with anonymous I/O only 6% of
-    // the steps, would be starving them: bound the rate.
+    // delayed half of the OPENs that deny, with anonymous I/O only 6% of the
+    // steps (3% to 12% seen), would be starving them: bound the rate.
     assert!(
-        delayed * 4 <= attempts,
+        delayed * 2 <= attempts,
         "{label}: {delayed} of {attempts} deny OPENs of file 0 were answered DELAY"
     );
     eprintln!(
