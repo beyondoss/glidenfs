@@ -56,6 +56,7 @@ pub open spec fn forfeited(previous: Option<Kind>) -> Option<Kind> {
 /// lock for B, A's lapsed state is gone, and "the server must reject a
 /// reclaim from client A with NFS4ERR_NO_GRACE". The record loses its
 /// authority to reclaim but stays, so grace still waits for the client.
+#[allow(clippy::manual_map)] // Verus proves the match, not `Option::map`.
 pub fn forfeit(previous: Option<Kind>) -> (record: Option<Kind>)
     ensures
         record == forfeited(previous),
