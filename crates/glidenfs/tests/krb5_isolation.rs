@@ -7,7 +7,7 @@
 mod support;
 
 use std::{
-    io::{Error, Read, Result, Write},
+    io::{Error, ErrorKind, Read, Result, Write},
     net::TcpStream,
     sync::atomic::Ordering,
     time::Duration,
@@ -80,6 +80,13 @@ fn revoking_one_export_cuts_off_its_open_connection_and_leaves_the_other() -> Re
     for seq in 3..6 {
         on_a.read_null(seq)?;
     }
+    // RFC 5531 section 8: a REPLY matches a call by xid; one that matches no
+    // call of ours is dropped and the connection keeps serving.
+    send(
+        &mut replier.stream,
+        &[8, 1, 0, 0, 0].map(u32::to_be_bytes).concat(),
+    )?;
+    replier.null(3)?;
     server.revoke(pa)?;
     // The very next call on the open connection is refused.
     on_a.send_null(6).ok();
@@ -90,14 +97,23 @@ fn revoking_one_export_cuts_off_its_open_connection_and_leaves_the_other() -> Re
     );
     // RFC 5531 section 9: a REPLY record (msg_type 1) carries no call, so it
     // never meets the revocation check; the connection is still closed and
-    // nothing is written back.
+    // nothing is written back. The close must be an end of stream or a reset,
+    // not the client's own read timeout.
     send(
         &mut replier.stream,
         &[9, 1, 0, 0, 0].map(u32::to_be_bytes).concat(),
     )?;
+    let closed = record(&mut replier.stream).err().map(|e| e.kind());
     assert!(
-        record(&mut replier.stream).is_err(),
-        "a revoked connection answered a REPLY record"
+        matches!(
+            closed,
+            Some(
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+            )
+        ),
+        "a revoked connection kept serving a REPLY record: {closed:?}"
     );
     // B is untouched.
     on_b.null(3)?;
