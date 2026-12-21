@@ -355,7 +355,7 @@ if [ "$security" = krb5i ]; then
   kernel_nfsd = yes
   euid = 0
 EOF
-    export LD_LIBRARY_PATH=/bin
+    export LD_LIBRARY_PATH=/bin:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu
     gssproxy -i -s /run/gssproxy.sock &
     proxy=$!
     for _ in $(seq 1 200); do
