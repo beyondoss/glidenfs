@@ -67,6 +67,7 @@ def normalise(row):
     for check in row["check"]:
         if row.get("case") and "step" not in check:
             raise ValueError(f"{row['id']}: a check needs a step")
+        check.setdefault("rpc", False)  # true: the check itself decides an RPC rejection (reply_stat, accept_stat)
         check.setdefault("expect", [])
         check.setdefault("assert", [])
     row.setdefault("offsets", [])
@@ -161,7 +162,7 @@ class Decoded:
             exchanges = decoded.get(entry.get("capture"))
             if exchanges is None:
                 raise Reject(f"{role} {case}: row {entry.get('id')} names an unknown capture")
-            hits = [e for e in exchanges if e.xid == entry.get("xid")]
+            hits = [e for e in exchanges if e.xid == entry.get("xid") and e.back == bool(entry.get("back"))]
             if len(hits) != 1:
                 raise Reject(f"{role} {case}: row {entry.get('id')} xid {entry.get('xid')} matches {len(hits)} exchanges")
             self.steps[entry["id"], entry["step"]] = hits[0]
@@ -172,7 +173,10 @@ class Decoded:
 # ---- expressions ---------------------------------------------------------------------------------
 
 class View:
-    """`req.OP.field` and `res.OP.field` over the first operation of that name; `res.status` is COMPOUND's."""
+    """`req.OP.field` and `res.OP.field` over the first operation of that name; `res.status` is COMPOUND's.
+
+    `rpc` is the RPC header or reply detail (`req.rpc['proc']`, `res.rpc['accept_stat']`) and `names` the
+    operation names in order (`req.names[0]`)."""
 
     def __init__(self, message):
         self.message = message
@@ -207,8 +211,16 @@ class View:
         """Bytes after the last operation of a call."""
         return self.message.trailing
 
+    @property
+    def rpc(self):
+        return self.message.rpc
+
+    @property
+    def names(self):
+        return [op.name for op in self.message.ops]
+
     def __getattr__(self, name):
-        if name.startswith("_") or name == "message":
+        if name.startswith("_") or name in ("message", "rpc", "names"):
             raise AttributeError(name)
         for op in self.message.ops:
             if op.name == name:
@@ -494,20 +506,18 @@ def _poke(capture, xid, place):
 
 
 def _flip(capture, wanted):
-    """Rewrite the status of the reply operation `wanted` (xid, index) and, if last, the COMPOUND status."""
-    parts = wirecap.frames(capture)
+    """Rewrite the status of the reply operation `wanted` (xid, index, back) and, if last, the COMPOUND status."""
     out = bytearray(capture)
-    for i in range(0, len(parts), 2):
-        reply = wirecap.decode_reply(parts[i + 1][1])
-        if reply.xid != wanted[0]:
+    for ex in wirecap.exchanges(capture):
+        if (ex.xid, ex.back) != (wanted[0], wanted[2]):
             continue
-        op = reply.ops[wanted[1]]
-        base = parts[i + 1][0]
+        op = ex.reply.ops[wanted[1]]
         old = wirecap.NAME_OF_STATUS.get(op.status, 0)
         new = (10006 if old != 10006 else 10008).to_bytes(4, "big")
+        base = ex.reply.base
         out[base + op.status_at:base + op.status_at + 4] = new
-        if wanted[1] == len(reply.ops) - 1:
-            out[base + reply.status_at:base + reply.status_at + 4] = new
+        if wanted[1] == len(ex.reply.ops) - 1:
+            out[base + ex.reply.status_at:base + ex.reply.status_at + 4] = new
         return bytes(out)
     raise ValueError("xid not in capture")
 
@@ -577,9 +587,9 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
             if not exchange.reply.ops:
                 continue
             index = len(exchange.reply.ops) - 1
-            def flip(d, k=(case, role), x=exchange.xid, i=index, rid=rid):
+            def flip(d, k=(case, role), x=(exchange.xid, index, exchange.back), rid=rid):
                 entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
-                d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], (x, i))
+                d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], x)
             yield must_break(f"flip {name} status of {rid}", flip, [rid])
     def stranger(d):
         key = next(k for k, v in d.items() if v.manifest and v.manifest.get("rows"))

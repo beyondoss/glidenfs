@@ -34,7 +34,37 @@ def reply(xid, *ops, tag=b""):
 
 
 def capture(*messages):
-    return b"".join(u32(len(m)) + m for m in messages)
+    """Frames of the capture format; a message wrapped by `back` is a server-originated exchange."""
+    return b"".join(u32(len(m) | (wirecap.BACK if isinstance(m, Back) else 0)) + bytes(m) for m in messages)
+
+
+class Back(bytes):
+    """A message of a callback exchange (bit 31 of its frame length)."""
+
+
+def rpc_call(xid, prog, vers, proc, body=b"", rpcvers=2, flavor=0, cred=b""):
+    """Any RPC CALL of RFC 5531 §9, with AUTH_NONE verifier."""
+    return u32(xid, 0, rpcvers, prog, vers, proc, flavor) + opaque(cred) + u32(0) + opaque(b"") + body
+
+
+def cb_call(xid, program, *ops, minor=1):
+    """CB_COMPOUND (RFC 8881 §20.1) to callback `program`; `ops` are (opcode, body)."""
+    body = opaque(b"") + u32(minor, 0, len(ops)) + b"".join(u32(n) + b for n, b in ops)
+    return Back(rpc_call(xid, program, 1, 1, body))
+
+
+def cb_reply(xid, status, *ops):
+    """CB_COMPOUND reply; `ops` are (opcode, status, body)."""
+    return Back(u32(xid, 1, 0, 0) + opaque(b"") + u32(0, status) + opaque(b"") + u32(len(ops)) +
+                b"".join(u32(n, st) + b for n, st, b in ops))
+
+
+def accepted(xid, accept_stat, body=b""):
+    return u32(xid, 1, 0, 0) + opaque(b"") + u32(accept_stat) + body
+
+
+def denied(xid, reject_stat, *detail):
+    return u32(xid, 1, 1, reject_stat, *detail)
 
 
 def seq_res(sid, seqid, slot, highest=0, target=0, flags=0):

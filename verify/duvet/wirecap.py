@@ -16,6 +16,13 @@ Layout grammar (RFC 4506 XDR, reduced):
     {a:T b:T}                            struct, fields in order
     switch(f){0:T 1:T *:T}               union selected by the earlier sibling field f
     void                                 nothing
+    fattr                                fattr4 (RFC 8881 §5.8): attrmask and attr_vals, plus `numbers` (the attribute
+                                         numbers in the mask) and `attrs` ({number: value}, ATTRS below)
+
+Direction. A capture frame is a big-endian u32 length followed by one RPC message. Bit 31 of the length word
+(BACK) marks a frame of a server-originated exchange: a callback CALL (RFC 8881 §20) and the client's REPLY
+to it. XIDs are independent in the two directions, so a CALL and its REPLY pair on (direction, XID) and a
+callback may sit between a forechannel CALL and its REPLY.
 """
 import re
 import struct
@@ -28,6 +35,12 @@ OPS = {n: s for n, s in enumerate((
     "FREE_STATEID GET_DIR_DELEGATION GETDEVICEINFO GETDEVICELIST LAYOUTCOMMIT LAYOUTGET LAYOUTRETURN "
     "SECINFO_NO_NAME SEQUENCE SET_SSV TEST_STATEID WANT_DELEGATION DESTROY_CLIENTID RECLAIM_COMPLETE").split(), 3)}
 OPS[10044] = "ILLEGAL"
+# Callback operations (RFC 8881 §20.1 and §20.2): CB_COMPOUND carries these numbers, not OPS.
+CB_OPS = {3: "CB_GETATTR", 4: "CB_RECALL", 5: "CB_LAYOUTRECALL", 6: "CB_NOTIFY", 7: "CB_PUSH_DELEG",
+          8: "CB_RECALL_ANY", 9: "CB_RECALLABLE_OBJ_AVAIL", 10: "CB_RECALL_SLOT", 11: "CB_SEQUENCE",
+          12: "CB_WANTS_CANCELLED", 13: "CB_NOTIFY_LOCK", 14: "CB_NOTIFY_DEVICEID", 10044: "CB_ILLEGAL"}
+NFS_PROGRAM, NFS_VERSION = 100003, 4  # RFC 7530 §3 and RFC 8881 §16
+BACK = 0x8000_0000
 STATUS = {0: "OK", 1: "PERM", 2: "NOENT", 5: "IO", 6: "NXIO", 13: "ACCESS", 17: "EXIST", 18: "XDEV",
           20: "NOTDIR", 21: "ISDIR", 22: "INVAL", 27: "FBIG", 28: "NOSPC", 30: "ROFS", 31: "MLINK",
           63: "NAMETOOLONG", 66: "NOTEMPTY", 69: "DQUOT", 70: "STALE"}
@@ -51,6 +64,7 @@ STATUS.update({10000 + n: s for n, s in enumerate((
 ACCEPT = {0: "SUCCESS", 1: "PROG_UNAVAIL", 2: "PROG_MISMATCH", 3: "PROC_UNAVAIL", 4: "GARBAGE_ARGS", 5: "SYSTEM_ERR"}
 NAME_OF_STATUS = {name: code for code, name in STATUS.items()}
 NAME_OF_OP = {name: code for code, name in OPS.items()}
+NAME_OF_CB_OP = {name: code for code, name in CB_OPS.items()}
 
 CHANNEL = ("{ca_headerpadsize:u32 ca_maxrequestsize:u32 ca_maxresponsesize:u32 ca_maxresponsesize_cached:u32 "
            "ca_maxoperations:u32 ca_maxrequests:u32 ca_rdma_ird:[u32]}")
@@ -141,7 +155,7 @@ RESULTS = {
     "LOCKU": f"{{lock_stateid:{STATEID}}}",
     "FREE_STATEID": "void",
     "TEST_STATEID": "{status_codes:[u32]}",
-    "GETATTR": f"{{obj_attributes:{FATTR}}}",
+    "GETATTR": "{obj_attributes:fattr}",
     "LOOKUP": "void", "WRITE": "{count:u32 committed:u32 writeverf:b8}", "READ": "{eof:bool data:opaque}",
     "SETATTR": "{attrsset:[u32]}",
     # RFC 8881 §18.29 secinfo4, shared by SECINFO and SECINFO_NO_NAME; 6 is RPCSEC_GSS (RFC 2203).
@@ -155,6 +169,33 @@ RESULTS = {
     # nextentry is the optional-data list.
     "READDIR": "{cookieverf:b8 entries:list({cookie:u64 name:str attrs:" + FATTR + "}) eof:bool}",
 }
+# Callback operation layouts (RFC 8881 §20.2 CB_RECALL, §20.8 CB_RECALL_SLOT, §20.9 CB_SEQUENCE,
+# §20.12 CB_NOTIFY_LOCK). A callback operation without a layout stops decoding at that operation.
+REFERRING = "[{rcl_sessionid:b16 rcl_referring_calls:[{rc_sequenceid:u32 rc_slotid:u32}]}]"
+CB_ARGS = {
+    "CB_SEQUENCE": ("{csa_sessionid:b16 csa_sequenceid:u32 csa_slotid:u32 csa_highest_slotid:u32 "
+                    f"csa_cachethis:bool csa_referring_call_lists:{REFERRING}}}"),
+    "CB_RECALL": f"{{stateid:{STATEID} truncate:bool fh:opaque}}",
+    "CB_RECALL_SLOT": "{rsa_target_highest_slotid:u32}",
+    "CB_NOTIFY_LOCK": f"{{file:opaque lock_owner:{OWNER}}}",
+    "CB_ILLEGAL": "void",
+}
+CB_RESULTS = {
+    "CB_SEQUENCE": ("{csr_sessionid:b16 csr_sequenceid:u32 csr_slotid:u32 csr_highest_slotid:u32 "
+                    "csr_target_highest_slotid:u32}"),
+    "CB_RECALL": "void", "CB_RECALL_SLOT": "void", "CB_NOTIFY_LOCK": "void", "CB_ILLEGAL": "void",
+}
+# Attribute value layouts (RFC 8881 §5.8, XDR in RFC 5662), by attribute number. `supported_attrs` is
+# decoded to the sorted list of attribute numbers its bitmap names. Attributes the server returns in
+# ascending order; decoding stops at the first number without a layout and sets `attrs_stop`.
+NFSTIME = "{seconds:i64 nseconds:u32}"
+ATTRS = {0: "bitmap", 1: "u32", 2: "u32", 3: "u64", 4: "u64", 5: "bool", 6: "bool", 7: "bool",
+         8: "{major:u64 minor:u64}", 9: "bool", 10: "u32", 11: "u32", 12: f"[{NFSACE}]", 13: "u32", 14: "bool",
+         15: "bool", 16: "bool", 17: "bool", 18: "bool", 19: "opaque", 20: "u64", 21: "u64", 22: "u64",
+         23: "u64", 25: "bool", 26: "bool", 27: "u64", 28: "u32", 29: "u32", 30: "u64", 31: "u64", 32: "str",
+         33: "u32", 34: "bool", 35: "u32", 36: "str", 37: "str", 38: "u64", 39: "u64", 40: "u64",
+         41: "{specdata1:u32 specdata2:u32}", 42: "u64", 43: "u64", 44: "u64", 45: "u64", 46: "bool",
+         47: NFSTIME, 49: NFSTIME, 50: NFSTIME, 51: NFSTIME, 52: NFSTIME, 53: NFSTIME, 55: "u64"}
 # A status other than OK carries no body unless listed here (RFC 8881 §15.2 and the operation's own XDR).
 # Keyed `OPERATION:STATUS`, or `OPERATION:*` for every status: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.
 DENIED = f"{{offset:u64 length:u64 locktype:u32 owner:{OWNER}}}"
@@ -272,7 +313,7 @@ def parse_layout(text):
                 arms[label] = kind()
             eat("}")
             return ("switch", field, arms)
-        if token in ("u32", "i32", "u64", "i64", "bool", "opaque", "str", "void"):
+        if token in ("u32", "i32", "u64", "i64", "bool", "opaque", "str", "void", "fattr", "bitmap"):
             return (token,)
         if re.fullmatch(r"b[0-9]+", token):
             return ("fixed", int(token[1:]))
@@ -290,6 +331,10 @@ def decode_layout(reader, tree, scope=None):
         return None
     if tag in ("u32", "i32", "u64", "i64", "bool", "opaque"):
         return getattr(reader, tag)()
+    if tag == "bitmap":
+        return bitmap_numbers([reader.u32() for _ in range(reader.u32())])
+    if tag == "fattr":
+        return decode_fattr(reader)
     if tag == "str":
         return reader.opaque().decode("utf-8", "backslashreplace")
     if tag == "fixed":
@@ -320,6 +365,39 @@ def decode_layout(reader, tree, scope=None):
             raise WireError(f"no union arm for {tree[1]}={selector}")
         return decode_layout(reader, arm, scope)
     raise ValueError(f"bad layout node {tag}")
+
+
+def bitmap_numbers(words):
+    """Numbers of the bits set in a bitmap4 (RFC 8881 §3.3.7: bit n is word n // 32, value 1 << (n % 32))."""
+    return [32 * i + bit for i, word in enumerate(words) for bit in range(32) if word >> bit & 1]
+
+
+_ATTR_TREES = {}
+
+
+def decode_fattr(reader):
+    """fattr4: the mask and opaque values as sent, plus the values decoded by attribute number."""
+    mask = [reader.u32() for _ in range(reader.u32())]
+    if len(mask) > 1 << 8:
+        raise WireError(f"attribute mask of {len(mask)} words")
+    vals = reader.opaque()
+    numbers = bitmap_numbers(mask)
+    out = {"attrmask": mask, "attr_vals": vals, "numbers": numbers, "attrs": {}, "attrs_stop": None}
+    inner = Reader(vals)
+    for number in numbers:
+        text = ATTRS.get(number)
+        if text is None:
+            out["attrs_stop"] = number
+            return out
+        tree = _ATTR_TREES.setdefault(number, parse_layout(text))
+        try:
+            out["attrs"][number] = decode_layout(inner, tree)
+        except WireError as error:
+            out["attrs_stop"] = f"{number}: {error}"
+            return out
+    if inner.pos != len(vals):
+        out["attrs_stop"] = f"{len(vals) - inner.pos} bytes after the last attribute"
+    return out
 
 
 _PARSED = {}
@@ -354,8 +432,8 @@ class Op:
 
 
 class Exchange:
-    def __init__(self, xid, request, reply, index):
-        self.xid, self.request, self.reply, self.index = xid, request, reply, index
+    def __init__(self, xid, request, reply, index, back=False):
+        self.xid, self.request, self.reply, self.index, self.back = xid, request, reply, index, back
 
 
 class Message:
@@ -367,37 +445,51 @@ class Message:
 
 
 def frames(capture):
-    """Split a capture into its frames. Raises WireError when any frame is cut short."""
+    """Split a capture into its frames: (offset of the message, message, server-originated).
+
+    Raises WireError when any frame is cut short."""
     out, pos = [], 0
     while pos < len(capture):
         if pos + 4 > len(capture):
             raise WireError(f"truncated frame header at byte {pos}")
-        (n,) = struct.unpack(">I", capture[pos:pos + 4])
+        (word,) = struct.unpack(">I", capture[pos:pos + 4])
+        n = word & ~BACK
         if pos + 4 + n > len(capture):
             raise WireError(f"truncated frame at byte {pos}")
-        out.append((pos + 4, capture[pos + 4:pos + 4 + n]))
+        out.append((pos + 4, capture[pos + 4:pos + 4 + n], bool(word & BACK)))
         pos += 4 + n
     return out
 
 
-def decode_call(data):
-    r = Reader(data)
+def _call_header(r):
+    """The RPC CALL header of RFC 5531 §9 up to and including the verifier."""
     xid = r.u32()
     if r.u32() != 0:
         raise WireError("not a CALL")
-    if (r.u32(), r.u32(), r.u32(), r.u32()) != (2, 100003, 4, 1):
-        raise WireError("not an NFSv4 COMPOUND call")
+    rpc = {"rpcvers": r.u32(), "prog": r.u32(), "vers": r.u32(), "proc": r.u32()}
     flavor, body = r.u32(), r.opaque()
-    r.u32(), r.opaque()  # verifier
-    tag, minor, count = r.opaque(), r.u32(), r.u32()
+    rpc["flavor"], rpc["verf_flavor"] = flavor, r.u32()
+    r.opaque()  # verifier body
+    return xid, rpc, body
+
+
+def _compound_args(r, back):
+    """tag, minor version, [callback_ident,] and the operations. Returns (tag, minor, ops, partial)."""
+    args, names = (CB_ARGS, CB_OPS) if back else (ARGS, OPS)
+    tag, minor = r.opaque(), r.u32()
+    if back:
+        r.u32()  # callback_ident
+    count = r.u32()
     if count > 1024:
         raise WireError(f"{count} operations")
     ops, partial = [], None
-    for i in range(count):
+    for _ in range(count):
         number = r.u32()
-        name = OPS.get(number, f"OP{number}")
-        tree = layout(ARGS, name)
+        name = names.get(number, f"OP{number}")
+        tree = layout(args, name)
         if tree is None:
+            # The operation is named (so its result is paired with it) and decoding stops here.
+            ops.append(Op(name))
             partial = f"no layout for {name} arguments"
             break
         try:
@@ -408,30 +500,78 @@ def decode_call(data):
             ops.append(Op(name))
             partial = f"malformed {name} arguments: {error}"
             break
-    message = Message(xid, ops, rpc={"flavor": flavor, "minor": minor}, partial=partial, tag=tag, cred=body)
-    if partial is None and r.pos != len(r.data):
-        # A case may send bytes after the final operation on purpose (RFC 8881 §16.2.3 rows). They are
-        # recorded, never ignored: a row must assert `req.trailing` to accept them.
-        message.trailing = len(r.data) - r.pos
-        message.partial = f"{message.trailing} trailing bytes after the last operation"
-    return message
+    return tag, minor, ops, partial
 
 
-def decode_reply(data):
+def _is_compound(rpc, back):
+    """A call whose body is a COMPOUND: NFS program 4 procedure 1, or any callback program version 1 procedure 1."""
+    if rpc["rpcvers"] != 2 or rpc["proc"] != 1:
+        return False
+    return rpc["vers"] == 1 if back else (rpc["prog"], rpc["vers"]) == (NFS_PROGRAM, NFS_VERSION)
+
+
+def _is_null(rpc, back):
+    if rpc["rpcvers"] != 2 or rpc["proc"] != 0:
+        return False
+    return rpc["vers"] == 1 if back else (rpc["prog"], rpc["vers"]) == (NFS_PROGRAM, NFS_VERSION)
+
+
+def decode_call(data, back=False):
+    """A CALL. A COMPOUND (or CB_COMPOUND when `back`) is decoded; NULL and any other call keep only the
+    RPC header in `rpc` (rows read it as `req.rpc['prog']`). Call bodies this decoder does not know stay unread."""
+    r = Reader(data)
+    xid, rpc, cred = _call_header(r)
+    if _is_compound(rpc, back):
+        tag, minor, ops, partial = _compound_args(r, back)
+        rpc["minor"] = minor
+        message = Message(xid, ops, rpc=rpc, partial=partial, tag=tag, cred=cred)
+        if partial is None and r.pos != len(r.data):
+            # A case may send bytes after the final operation on purpose (RFC 8881 §16.2.3 rows). They are
+            # recorded, never ignored: a row must assert `req.trailing` to accept them.
+            message.trailing = len(r.data) - r.pos
+            message.partial = f"{message.trailing} trailing bytes after the last operation"
+        return message
+    if _is_null(rpc, back):
+        r.end()  # NULL takes no arguments (RFC 8881 §16.1, RFC 5531 §10)
+        return Message(xid, [], rpc=rpc, cred=cred)
+    return Message(xid, [], rpc=rpc, partial="not a call this decoder reads", cred=cred)
+
+
+def decode_reply(data, request=None):
+    """A REPLY to `request` (a decoded call; None means a forechannel COMPOUND)."""
     r = Reader(data)
     xid = r.u32()
     if r.u32() != 1:
         raise WireError("not a REPLY")
+    back = bool(request and request.rpc.get("back"))
     stat = r.u32()
+    if stat not in (0, 1):
+        raise WireError(f"reply_stat {stat}")
     if stat != 0:
-        return Message(xid, [], rpc={"reply_stat": stat})
-    r.u32(), r.opaque()  # verifier
+        rpc = {"reply_stat": stat, "reject_stat": r.u32()}
+        if rpc["reject_stat"] == 0:  # RPC_MISMATCH
+            rpc["low"], rpc["high"] = r.u32(), r.u32()
+        else:  # AUTH_ERROR
+            rpc["auth_stat"] = r.u32()
+        r.end()
+        return Message(xid, [], rpc=rpc)
+    rpc = {"verf_flavor": r.u32()}
+    r.opaque()  # verifier body
     accept_at = r.pos
     accept = r.u32()
     if accept != 0:
-        message = Message(xid, [], rpc={"accept_stat": accept})
-        message.accept_at = accept_at
+        rpc["accept_stat"] = accept
+        if accept == 2:  # PROG_MISMATCH
+            rpc["low"], rpc["high"] = r.u32(), r.u32()
+        r.end()
+        message = Message(xid, [], rpc=rpc)
+        message.accept_at = accept_at  # for the tamper controls
         return message
+    if request is not None and not _is_compound(request.rpc, back):
+        if _is_null(request.rpc, back):
+            r.end()  # void result
+        return Message(xid, [], rpc=rpc, partial=None if _is_null(request.rpc, back) else "not a reply this decoder reads")
+    results, names = (CB_RESULTS, CB_OPS) if back else (RESULTS, OPS)
     status_at = r.pos
     status = STATUS.get(r.u32(), "UNKNOWN")
     tag, count = r.opaque(), r.u32()
@@ -440,12 +580,12 @@ def decode_reply(data):
     ops, partial = [], None
     for _ in range(count):
         number = r.u32()
-        name = OPS.get(number, f"OP{number}")
+        name = names.get(number, f"OP{number}")
         at = r.pos
         code = r.u32()
         state = STATUS.get(code, f"STATUS{code}")
         if code == 0:
-            tree = layout(RESULTS, name)
+            tree = layout(results, name)
         else:
             key = next((k for k in (f"{name}:{state}", f"{name}:*") if k in ERROR_BODIES), None)
             tree = layout(ERROR_BODIES, key) if key else parse_layout("void")
@@ -457,24 +597,38 @@ def decode_reply(data):
         ops.append(Op(name, state, body, at, r.pos - at - 4))
     if partial is None:
         r.end()
-    return Message(xid, ops, status, status_at, rpc={}, partial=partial, tag=tag)
+    return Message(xid, ops, status, status_at, rpc=rpc, partial=partial, tag=tag)
 
 
 def exchanges(capture):
-    """Pair every CALL with its REPLY. Every frame must pair and every XID must match."""
-    parts = frames(capture)
-    if len(parts) % 2:
+    """Pair every CALL with its REPLY on (direction, XID). Every frame must pair, in order, with nothing left over.
+
+    A callback may arrive while a forechannel reply is pending, so the two directions pair independently."""
+    pending, out = {}, []
+    for base, data, back in frames(capture):
+        if len(data) < 8:
+            raise WireError(f"frame of {len(data)} bytes at byte {base}")
+        xid, kind = struct.unpack(">II", data[:8])
+        if kind == 0:
+            if (back, xid) in pending:
+                raise WireError(f"XID {xid} called twice before its reply")
+            request = decode_call(data, back)
+            request.rpc["back"] = back
+            slot = Exchange(xid, request, None, len(out), back)
+            pending[back, xid] = slot
+            out.append(slot)
+        elif kind == 1:
+            slot = pending.pop((back, xid), None)
+            if slot is None:
+                raise WireError(f"reply XID {xid} answers no call")
+            slot.reply = decode_reply(data, slot.request)
+            slot.reply.base = base
+            if slot.reply.status is not None:
+                check_compound(slot.reply, slot.request, slot.index)
+        else:
+            raise WireError(f"frame at byte {base} is neither CALL nor REPLY")
+    if pending:
         raise WireError("capture ends between a call and its reply")
-    out = []
-    for i in range(0, len(parts), 2):
-        (_, call), (base, reply) = parts[i], parts[i + 1]
-        request, answer = decode_call(call), decode_reply(reply)
-        if request.xid != answer.xid:
-            raise WireError(f"exchange {i // 2}: reply XID {answer.xid} answers call XID {request.xid}")
-        if answer.status is not None:
-            check_compound(answer, request, i // 2)
-        answer.base = base
-        out.append(Exchange(request.xid, request, answer, i // 2))
     return out
 
 
@@ -488,9 +642,16 @@ def check_compound(reply, request, index):
             raise WireError(f"exchange {index}: an operation executed after a failure")
     if len(reply.ops) > len(request.ops) and request.partial is None:
         raise WireError(f"exchange {index}: more results than operations")
+    illegal = ("CB_ILLEGAL", "OP_ILLEGAL") if request.rpc.get("back") else ("ILLEGAL", "OP_ILLEGAL")
+    names = CB_OPS if request.rpc.get("back") else OPS
     for op, asked in zip(reply.ops, request.ops):
-        if op.name != asked.name:
-            raise WireError(f"exchange {index}: result {op.name} answers {asked.name}")
+        if op.name == asked.name:
+            continue
+        # RFC 8881 §15.1.3.4: an opcode the server does not know is answered as OP_ILLEGAL, whatever number was sent.
+        number = re.fullmatch(r"OP([0-9]+)", asked.name)
+        if number and int(number[1]) not in names and (op.name, op.status) == illegal:
+            continue
+        raise WireError(f"exchange {index}: result {op.name} answers {asked.name}")
 
 
 def outcome(message):

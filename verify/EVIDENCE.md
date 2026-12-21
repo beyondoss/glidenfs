@@ -147,6 +147,36 @@ RECLAIM_COMPLETE; a client with no state owes no reclaim, so the case opens a fi
 bit, declared as a deviation). Not for this mechanism: anything decided on disk (D-*, power loss) or by a multi-client
 race.
 
+## Callbacks, RPC-level calls and attributes
+
+The decoder reads three things beyond a forechannel COMPOUND.
+
+- **Callbacks.** The recorder is the client, so a server's callback CALL arrives on the connection it
+  recorded. `Recorder::callback(step, rows)` claims the next one (waiting for it if none came), answers it as a
+  client that accepts everything (`evidence.rs` `callback_reply`: CB_NULL succeeds, every CB_COMPOUND operation
+  answers OK and CB_SEQUENCE echoes) and marks the rows. Callbacks that arrive while a forechannel reply is
+  pending are answered in `send` and queued. Capture frames of a server-originated exchange (the CALL and the
+  client's REPLY) carry bit 31 of the length word (`wirecap.BACK`); XIDs are independent in the two
+  directions, so a CALL and its REPLY pair on (direction, XID). The manifest entry of a callback step has
+  `"back": true`. A case that must make a peer send a CB_COMPOUND drives that peer the way it recalls: Linux
+  recalls a read delegation when a second client opens the file for write (CB_RECALL), GlideNFS grants none and
+  recalls session slots when another client exhausts the pool (CB_RECALL_SLOT). The second client is a driver:
+  its connection is written to `driver.log`, not a `.wire` capture, and no row reads it. Callback operations
+  with a layout: CB_SEQUENCE, CB_RECALL, CB_RECALL_SLOT, CB_NOTIFY_LOCK (`CB_ARGS`, `CB_RESULTS`).
+- **RPC header.** `req.rpc` is `{rpcvers, prog, vers, proc, flavor, verf_flavor, minor}` of the CALL;
+  `res.rpc` is the reply detail (`accept_stat`, `reject_stat`, `low`, `high`, `auth_stat`). NULL (procedure 0)
+  has a void argument and result, enforced by the decoder. `req.names` lists the request's operation names. A
+  check that expects a rejection or accept error names it in `rpc`; without it a rejected exchange fails the check.
+  `Recorder::raw` sends any RPC message. Rows that quote RFC 5531 cannot be wired: Duvet offsets index RFC 8881.
+- **Attributes.** A GETATTR result's `obj_attributes` carries `numbers` (the attribute numbers in the mask),
+  `attrs` ({number: value}, layouts in `ATTRS`; supported_attrs decodes to the list of attribute numbers it
+  names) and `attrs_stop` (None, or the attribute decoding stopped at). Assert `attrs_stop == None` before
+  reading `attrs`.
+
+An unknown request opcode is answered `ILLEGAL:OP_ILLEGAL` whatever number was sent (RFC 8881 §15.1.3.4): the
+decoder names the request operation `OP<n>` and accepts exactly that result for it; any other result name for
+an operation is a decode failure.
+
 ## Tamper controls (automatic, every row)
 
 `rowev.controls` mutates the recording in memory and requires each row to stop verifying, for each case
@@ -166,4 +196,4 @@ checks and a recorder step, then delete its reader: do not keep both.
 ## Files
 
 `verify/duvet/{wirecap,rowev,capsynth}.py`, `test_wirecap.py`, `test_rowev.py`, `test_rowev_tables.py`;
-`verify/evidence/*.toml`; `crates/verify/src/wire/{evidence,sessions_rows,commit_rows}.rs`.
+`verify/evidence/*.toml`; `crates/verify/src/wire/{evidence,sessions_rows,commit_rows}.rs`, `crates/verify/src/wire/remainder_rows/callbacks.rs`.

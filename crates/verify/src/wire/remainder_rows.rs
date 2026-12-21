@@ -2,9 +2,12 @@
 //! §16.2.3, §18.45, §18.47, §12.1). Each step is one COMPOUND. The outcome each row requires lives in
 //! verify/evidence/remainder.toml and is decided by verify/duvet/rowev.py from the capture, never here.
 use super::commit_rows::lookup;
-use super::evidence::{OP_PUTROOTFH, Recorder, Rows, open_session, ops, sequence, setup, then};
+use super::evidence::{OP_PUTROOTFH, Recorder, Rows, Sent, open_session, ops, sequence, setup, then};
 use super::*;
 use std::path::Path;
+
+mod callbacks;
+pub(crate) use callbacks::check as check_callbacks;
 
 /// Opcode of the ILLEGAL operation (RFC 8881 §18.52), the one illegal opcode the decoder can name.
 const OP_ILLEGAL: u32 = 10_044;
@@ -32,8 +35,46 @@ const OP_SECINFO_NO_NAME: u32 = 52;
 /// sequence ID for a decode failure cannot desynchronise a later step.
 const SLOT_ARGS_CUT: u32 = 1;
 const SLOT_TRAILING: u32 = 2;
+const OP_GETATTR: u32 = 9;
+const OP_OPEN: u32 = 18;
+const OP_RECLAIM_COMPLETE: u32 = 58;
+/// `OPEN4_SHARE_ACCESS_READ` and `OPEN4_SHARE_ACCESS_WANT_READ_DELEG` (RFC 8881 §18.16.1).
+const SHARE_ACCESS_READ: u32 = 1;
+const WANT_READ_DELEG: u32 = 0x100;
+/// `open_claim_type4` CLAIM_DELEGATE_PREV and CLAIM_DELEG_PREV_FH (§18.16.1).
+const CLAIM_DELEGATE_PREV: u32 = 3;
+const CLAIM_DELEG_PREV_FH: u32 = 6;
+/// Attributes supported_attrs (0) and named_attr (7), as one bitmap word (§5.8.1.1, §5.8.1.8).
+const SUPPORTED_AND_NAMED: u32 = 1 | 1 << 7;
+/// Opcodes no minor version defines (§16.2.3): zero, one and the first value above RECLAIM_COMPLETE, and one
+/// far above every defined operation. Operation 2 is reserved and has its own step.
+const UNDEFINED_OPCODES: [(&str, u32); 4] = [
+    ("illegal-op-0", 0),
+    ("illegal-op-1", 1),
+    ("illegal-op-59", 59),
+    ("illegal-op-1000", 1000),
+];
+/// The ILLEGAL step whose row (IL06) allows the replier either answer.
+const PRE_PARSE_STEP: &str = "illegal-op-59";
+/// The fixture directory and file the in-session steps walk to (`v000/d000/data`).
+const FIXTURE_PATH: [&str; 2] = ["v000", "d000"];
+const FIXTURE_FILE: &str = "data";
 
+const CB01: (&str, &[u64]) = ("CB01", &[1_456_370]);
+const CB03: (&str, &[u64]) = ("CB03", &[1_460_735]);
+const CB09: (&str, &[u64]) = ("CB09", &[1_496_100]);
+const CB17: (&str, &[u64]) = ("CB17", &[1_496_701]);
+const CB21: (&str, &[u64]) = ("CB21", &[1_493_136]);
+const RC02: (&str, &[u64]) = ("RC02", &[1_069_319]);
 const RC03: (&str, &[u64]) = ("RC03", &[1_081_913]);
+const RC07: (&str, &[u64]) = ("RC07", &[1_083_114]);
+const RC08: (&str, &[u64]) = ("RC08", &[1_082_588]);
+const IL02: (&str, &[u64]) = ("IL02", &[924_619]);
+const IL06: (&str, &[u64]) = ("IL06", &[924_776]);
+const OA02: (&str, &[u64]) = ("OA02", &[280_329]);
+const PN05: (&str, &[u64]) = ("PN05", &[278_225]);
+const MS01: (&str, &[u64]) = ("MS01", &[278_225]);
+const DG02: (&str, &[u64]) = ("DG02", &[1_194_362]);
 const PN03: (&str, &[u64]) = ("PN03", &[827_264]);
 const RC10: (&str, &[u64]) = ("RC10", &[1_091_678]);
 const RC04: (&str, &[u64]) = ("RC04", &[1_083_015]);
@@ -82,17 +123,27 @@ struct Slot {
 }
 
 impl Slot {
-    /// `SEQUENCE` followed by `body`, `body_ops` operations long.
-    fn step(
+    /// `SEQUENCE` followed by `body`, `body_ops` operations long; returns what was sent and received.
+    fn call(
         &mut self,
         rec: &mut Recorder<'_>,
         name: &'static str,
         rows: Rows<'_>,
         (body, body_ops): (&Call, u32),
-    ) -> Result<()> {
+    ) -> Result<Sent> {
         let call = then(sequence(&self.session, self.next, self.slot, false), body);
         self.next += 1;
-        rec.call(name, rows, 1 + body_ops, &call).map(|_| ())
+        rec.call(name, rows, 1 + body_ops, &call)
+    }
+
+    fn step(
+        &mut self,
+        rec: &mut Recorder<'_>,
+        name: &'static str,
+        rows: Rows<'_>,
+        body: (&Call, u32),
+    ) -> Result<()> {
+        self.call(rec, name, rows, body).map(|_| ())
     }
 
     /// Like `step`, in a COMPOUND carrying `tag`.
@@ -121,6 +172,10 @@ pub(crate) fn check(
     dir: &Path,
 ) -> Result<()> {
     let mut rec = Recorder::new((&mut stream, &mut capture), "remainder", peer, build);
+    // RFC 8881 §16.1: NULL, procedure 0, takes and returns nothing. AUTH_NONE credential and verifier.
+    let mut null = Call::default();
+    null.words(&[0, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]);
+    rec.raw("null", &[RC02], null.0)?;
     // RFC 8881 §16.2.3: a minor version the server does not support is answered before anything else.
     rec.call_header(
         "minor-mismatch",
@@ -128,9 +183,10 @@ pub(crate) fn check(
         (UNSUPPORTED_MINOR, b"", 1),
         &ops(&[OP_PUTROOTFH]),
     )?;
+    rec.call_header("minor0-op2", &[RC08], (0, b"", 1), &ops(&[OP_RESERVED]))?;
     rec.call_header(
         "minor-mismatch-op2",
-        &[RC04],
+        &[RC04, RC08],
         (UNSUPPORTED_MINOR, b"", 1),
         &ops(&[OP_RESERVED]),
     )?;
@@ -315,6 +371,79 @@ pub(crate) fn check(
         (&pnfs(ops(&[51, 0, 1, 3, 3])), 3),
     )?;
 
+    // Operation codes below ACCESS and above the last operation are answered OP_ILLEGAL (§16.2.3, §15.1.3.4).
+    for (name, opcode) in UNDEFINED_OPCODES {
+        let pre_parse: Rows<'_> = if name == PRE_PARSE_STEP {
+            &[RC07, IL02, IL06]
+        } else {
+            &[RC07, IL02]
+        };
+        slot.step(&mut rec, name, pre_parse, (&ops(&[opcode]), 1))?;
+    }
+    slot.step(
+        &mut rec,
+        "illegal-op-2",
+        &[RC08, IL02],
+        (&ops(&[OP_RESERVED]), 1),
+    )?;
+
+    // Attributes of the root: supported_attrs and named_attr (§5.8.1.1, §5.8.1.8).
+    let attributes = then(root(), &ops(&[OP_GETATTR, 1, SUPPORTED_AND_NAMED]));
+    slot.step(
+        &mut rec,
+        "getattr-supported",
+        &[OA02, PN05, MS01],
+        (&attributes, 2),
+    )?;
+
+    // Delegation requests and claims (§18.16.1, §18.5.3).
+    slot.step(
+        &mut rec,
+        "reclaim-complete",
+        &[],
+        (&ops(&[OP_RECLAIM_COMPLETE, 0]), 1),
+    )?;
+    let owner = |tag: &str| format!("remainder-{tag}");
+    let want = then(
+        directory_handle()?,
+        &open_call(
+            client,
+            SHARE_ACCESS_READ | WANT_READ_DELEG,
+            owner("want").as_bytes(),
+            Claim::Null(FIXTURE_FILE),
+        )?,
+    );
+    slot.step(&mut rec, "open-want-delegation", &[DG02], (&want, 4))?;
+    let previous = then(
+        directory_handle()?,
+        &open_call(
+            client,
+            SHARE_ACCESS_READ,
+            owner("prev").as_bytes(),
+            Claim::DelegatePrev(FIXTURE_FILE),
+        )?,
+    );
+    slot.step(
+        &mut rec,
+        "open-claim-delegate-prev",
+        &[DG03],
+        (&previous, 4),
+    )?;
+    let previous_fh = then(
+        file_handle()?,
+        &open_call(
+            client,
+            SHARE_ACCESS_READ,
+            owner("prev-fh").as_bytes(),
+            Claim::DelegPrevFh,
+        )?,
+    );
+    slot.step(
+        &mut rec,
+        "open-claim-deleg-prev-fh",
+        &[DG03],
+        (&previous_fh, 5),
+    )?;
     // Decode failures last: each uses its own slot, so a peer that answers without consuming a sequence ID
     // cannot disturb the steps above. RFC 8881 §15.1.1.1: an operation whose arguments end early answers
     // BADXDR (RC12); bytes after the last operation are that operation's arguments not matching (RC13).
@@ -341,6 +470,46 @@ fn walk(names: &[&str]) -> Result<Call> {
     names.iter().try_fold(root(), |path, name| -> Result<Call> {
         Ok(then(path, &lookup(name)?))
     })
+}
+
+/// OPEN of `file` by `owner` without create (RFC 8881 §18.16.1).
+enum Claim<'a> {
+    Null(&'a str),
+    DelegatePrev(&'a str),
+    DelegPrevFh,
+}
+
+fn open_call(client: u64, access: u32, owner: &[u8], claim: Claim<'_>) -> Result<Call> {
+    let mut call = ops(&[OP_OPEN, 0, access, 0]);
+    call.quad(client);
+    call.opaque(owner)?;
+    call.words(&[0]); // OPEN4_NOCREATE
+    match claim {
+        Claim::Null(file) => {
+            call.words(&[0]);
+            call.opaque(file.as_bytes())?;
+        }
+        Claim::DelegatePrev(file) => {
+            call.words(&[CLAIM_DELEGATE_PREV]);
+            call.opaque(file.as_bytes())?;
+        }
+        Claim::DelegPrevFh => call.words(&[CLAIM_DELEG_PREV_FH]),
+    }
+    Ok(call)
+}
+
+/// PUTROOTFH and LOOKUP down to the fixture directory: the current filehandle is `v000/d000`.
+fn directory_handle() -> Result<Call> {
+    let mut call = root();
+    for name in FIXTURE_PATH {
+        call = then(call, &lookup(name)?);
+    }
+    Ok(call)
+}
+
+/// The same walk, one LOOKUP further: the current filehandle is the fixture file.
+fn file_handle() -> Result<Call> {
+    Ok(then(directory_handle()?, &lookup(FIXTURE_FILE)?))
 }
 
 /// PUTROOTFH: the current filehandle the in-session steps start from.

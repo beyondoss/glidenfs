@@ -4,6 +4,7 @@
 //! `verify/duvet/rowev.py` decides the rows from those bytes alone; this code never judges an outcome.
 //! See verify/EVIDENCE.md.
 use super::*;
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
@@ -38,6 +39,24 @@ struct Mark {
     step: &'static str,
     xid: u32,
     offsets: &'static [u64],
+    /// The exchange is a callback the server started (its XID is in the server's own XID space).
+    back: bool,
+}
+
+/// Bit 31 of a capture frame's length word marks a server-originated exchange (verify/duvet/wirecap.py `BACK`).
+const BACK: u32 = 1 << 31;
+/// The callback program number CREATE_SESSION offers (RFC 8881 §18.36.3 `csa_cb_program`).
+pub(super) const CB_PROGRAM: u32 = 0x4000_0101;
+const OP_CB_RECALL: u32 = 4;
+const OP_CB_RECALL_SLOT: u32 = 10;
+const OP_CB_SEQUENCE: u32 = 11;
+/// Longest callback credential, verifier or file handle the recorder reads.
+const CB_FIELD_LIMIT: usize = 512;
+
+/// A callback the server sent that no step has claimed yet.
+struct Pending {
+    xid: u32,
+    request: Vec<u8>,
 }
 
 /// How a case stops the server between two exchanges. The guest does it, never the client:
@@ -76,6 +95,7 @@ pub(super) struct Recorder<'a> {
     build: String,
     xid: u32,
     marks: Vec<Mark>,
+    callbacks: VecDeque<Pending>,
 }
 
 fn token(text: &str) -> Result<&str> {
@@ -110,6 +130,7 @@ impl<'a> Recorder<'a> {
             build: build.to_owned(),
             xid: 0,
             marks: Vec::new(),
+            callbacks: VecDeque::new(),
         }
     }
 
@@ -209,7 +230,15 @@ impl<'a> Recorder<'a> {
         transport::write_frame(&mut *lane.capture, &request, 0)?;
         let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
         transport::send_call(stream, &request).map_err(|e| format!("{step}: {e}"))?;
-        let reply = transport::record(stream).map_err(|e| format!("{step}: {e}"))?;
+        // A callback may arrive while this reply is pending (RFC 8881 §2.10.3.1): answer it and keep waiting.
+        let reply = loop {
+            let record = transport::record(&mut *stream).map_err(|e| format!("{step}: {e}"))?;
+            if record.get(4..8) != Some(&[0u8; 4][..]) {
+                break record;
+            }
+            Self::answer_stream(&mut *lane.capture, &mut *stream, &mut self.callbacks, record)
+                .map_err(|e| format!("{step}: {e}"))?;
+        };
         transport::write_frame(&mut *lane.capture, &reply, 0)?;
         let capture = lane.name;
         ensure(
@@ -223,9 +252,67 @@ impl<'a> Recorder<'a> {
                 step,
                 xid: self.xid,
                 offsets,
+                back: false,
             });
         }
         Ok(Sent { request, reply })
+    }
+
+    /// Send any RPC message (an RPC-level call that is not a COMPOUND) and record it under `step`.
+    pub(super) fn raw(
+        &mut self,
+        step: &'static str,
+        rows: Rows<'_>,
+        request: Vec<u8>,
+    ) -> Result<Sent> {
+        self.send(step, rows, request)
+    }
+
+    /// Answer a callback CALL as a client that accepts everything (RFC 8881 §19, §20), record both
+    /// frames in the server's direction and queue it for `callback`.
+    fn answer_stream(
+        capture: &mut File,
+        stream: &mut TcpStream,
+        callbacks: &mut VecDeque<Pending>,
+        request: Vec<u8>,
+    ) -> Result<()> {
+        let reply = callback_reply(&request)?;
+        transport::write_frame(capture, &request, BACK)?;
+        transport::send_call(stream, &reply)?;
+        transport::write_frame(capture, &reply, BACK)?;
+        let xid = Xdr(&request).word()?;
+        callbacks.push_back(Pending { xid, request });
+        Ok(())
+    }
+
+    /// Claim the next callback the server sent (waiting for it when none has arrived) for the rows
+    /// `step` answers, and return its CALL bytes.
+    pub(super) fn callback(&mut self, step: &'static str, rows: Rows<'_>) -> Result<Vec<u8>> {
+        let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
+        if self.callbacks.is_empty() {
+            let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
+            let record = transport::record(&mut *stream)
+                .map_err(|e| format!("{step}: no callback arrived: {e}"))?;
+            ensure(
+                record.get(4..8) == Some(&[0u8; 4][..]),
+                "a reply where a callback was due",
+            )?;
+            Self::answer_stream(&mut *lane.capture, &mut *stream, &mut self.callbacks, record)
+                .map_err(|e| format!("{step}: {e}"))?;
+        }
+        let capture = lane.name;
+        let Pending { xid, request } = self.callbacks.pop_front().ok_or("no callback")?;
+        for &(id, offsets) in rows {
+            self.marks.push(Mark {
+                capture,
+                id,
+                step,
+                xid,
+                offsets,
+                back: true,
+            });
+        }
+        Ok(request)
     }
 
     /// Write `evidence.json` into `dir`, once. The capture is complete only after this succeeds.
@@ -255,12 +342,13 @@ impl<'a> Recorder<'a> {
                 text.push(',');
             }
             text.push_str(&format!(
-                "{{\"id\":\"{}\",\"step\":\"{}\",\"capture\":\"{}\",\"xid\":{},\"offsets\":[{}]}}",
+                "{{\"id\":\"{}\",\"step\":\"{}\",\"capture\":\"{}\",\"xid\":{},\"offsets\":[{}]{}}}",
                 token(mark.id)?,
                 token(mark.step)?,
                 token(mark.capture)?,
                 mark.xid,
-                offsets.join(",")
+                offsets.join(","),
+                if mark.back { ",\"back\":true" } else { "" }
             ));
         }
         text.push_str("]}\n");
@@ -274,6 +362,68 @@ impl<'a> Recorder<'a> {
             .map_err(|e| e.to_string())?;
         out.write_all(text.as_bytes()).map_err(|e| e.to_string())
     }
+}
+
+/// The reply of a client that accepts a callback: CB_NULL succeeds, and every operation of a
+/// CB_COMPOUND answers NFS4_OK, echoing CB_SEQUENCE (RFC 8881 §20.9.2). An operation this recorder does
+/// not know is an error, never a guess.
+fn callback_reply(request: &[u8]) -> Result<Vec<u8>> {
+    let mut call = Xdr(request);
+    let xid = call.word()?;
+    for (field, value) in [("CALL", 0), ("RPC version", 2)] {
+        call.expect(field, value)?;
+    }
+    call.expect("callback program", CB_PROGRAM)?;
+    call.expect("callback version", 1)?;
+    let procedure = call.word()?;
+    call.word()?; // credential flavor
+    call.opaque(CB_FIELD_LIMIT)?;
+    call.word()?; // verifier flavor
+    call.opaque(CB_FIELD_LIMIT)?;
+    let mut reply = Call::default();
+    // REPLY, MSG_ACCEPTED, AUTH_NONE verifier, SUCCESS.
+    reply.words(&[xid, 1, 0, 0, 0, 0]);
+    match procedure {
+        0 => call.end()?,
+        1 => {
+            call.opaque(CB_FIELD_LIMIT)?; // tag
+            call.word()?; // minorversion
+            call.word()?; // callback_ident
+            let count = call.word()?;
+            reply.words(&[0, 0, count]);
+            for _ in 0..count {
+                let op = call.word()?;
+                reply.words(&[op, 0]);
+                match op {
+                    OP_CB_SEQUENCE => {
+                        let session: [u8; 16] = call.fixed()?;
+                        let (sequence, slot, highest) = (call.word()?, call.word()?, call.word()?);
+                        call.boolean()?; // csa_cachethis
+                        for _ in 0..call.word()? {
+                            call.take(16)?; // rcl_sessionid
+                            for _ in 0..call.word()? {
+                                call.take(8)?; // rc_sequenceid and rc_slotid
+                            }
+                        }
+                        reply.0.extend_from_slice(&session);
+                        reply.words(&[sequence, slot, highest, highest]);
+                    }
+                    OP_CB_RECALL => {
+                        call.take(16)?; // stateid
+                        call.boolean()?;
+                        call.opaque(CB_FIELD_LIMIT)?;
+                    }
+                    OP_CB_RECALL_SLOT => {
+                        call.word()?;
+                    }
+                    other => return Err(format!("unexpected callback operation {other}")),
+                }
+            }
+            call.end()?;
+        }
+        other => return Err(format!("unexpected callback procedure {other}")),
+    }
+    Ok(reply.0)
 }
 
 pub(super) fn ops(words: &[u32]) -> Call {

@@ -7,6 +7,10 @@ audit = "verify/audit/remainder.md"
 name = "remainder"
 test = "live_ext4_remainder"
 
+[[case]]
+name = "remainder_callbacks"
+test = "live_ext4_remainder_callbacks"
+
 [[row]]
 id = "RC03"
 case = "remainder"
@@ -356,6 +360,141 @@ expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "SECINFO_NO_NAME:OK"]
 assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]
 
 [[row]]
+id = "RC02"
+case = "remainder"
+offsets = [1069319]
+quote = "This is the standard NULL procedure with the standard void argument"
+step = "null"
+expect_any = [[]]
+assert = ["req.rpc['proc'] == 0 and req.rpc['prog'] == 100003 and req.rpc['vers'] == 4"]
+
+[[row]]
+id = "RC07"
+case = "remainder"
+offsets = [1083114]
+quote = "It is possible that the server receives a request that contains an"
+
+[[row.check]]
+step = "illegal-op-0"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-1"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-59"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-1000"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row]]
+id = "RC08"
+case = "remainder"
+offsets = [1082588]
+quote = "If the server receives an operation array that contains operation 2 and the minorversion field has a value of zero"
+
+# Neither peer serves minor version 0 (Linux nfsd runs with 4.0 disabled), so the same sentence's
+# "MINOR_VERS_MISMATCH takes precedence" applies there; minor version 1 gets OP_ILLEGAL for operation 2.
+[[row.check]]
+step = "minor0-op2"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row.check]]
+step = "minor-mismatch-op2"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row.check]]
+step = "illegal-op-2"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row]]
+id = "IL02"
+case = "remainder"
+offsets = [924619]
+quote = "The opcode in the result stream matched with this error is the ILLEGAL"
+
+[[row.check]]
+step = "illegal-op-0"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["req.names[1] != 'ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-2"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["req.names[1] != 'ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-59"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["req.names[1] != 'ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-1000"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["req.names[1] != 'ILLEGAL'"]
+
+[[row]]
+id = "IL06"
+case = "remainder"
+offsets = [924776]
+quote = "Where an illegal value appears and the replier pre-parses all operations"
+step = "illegal-op-59"
+expect_any = [["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row]]
+id = "OA02"
+case = "remainder"
+offsets = [280329]
+quote = "TRUE, if this object has named attributes."
+step = "getattr-supported"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK"]
+assert = [
+  "res.GETATTR.obj_attributes['attrs_stop'] == None",
+  "res.GETATTR.obj_attributes['attrs'][7] == False",
+]
+
+[[row]]
+id = "PN05"
+case = "remainder"
+offsets = [278225]
+quote = "The bit vector that would retrieve all REQUIRED and RECOMMENDED"
+peers = ["glidenfs"]
+solo = "Linux nfsd names fs_layout_type (62), layout_type (64) and layout_blksize (65) in supported_attrs; RFC 8881 lets a server support an attribute whose value is empty, so Linux is not a counterexample and the row records GlideNFS's own list"
+step = "getattr-supported"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK"]
+assert = [
+  "res.GETATTR.obj_attributes['attrs_stop'] == None",
+  "62 not in res.GETATTR.obj_attributes['attrs'][0] and 63 not in res.GETATTR.obj_attributes['attrs'][0] and 64 not in res.GETATTR.obj_attributes['attrs'][0]",
+  "65 not in res.GETATTR.obj_attributes['attrs'][0] and 66 not in res.GETATTR.obj_attributes['attrs'][0] and 68 not in res.GETATTR.obj_attributes['attrs'][0]",
+]
+
+[[row]]
+id = "MS01"
+case = "remainder"
+offsets = [278225]
+quote = "The bit vector that would retrieve all REQUIRED and RECOMMENDED"
+peers = ["glidenfs"]
+solo = "Linux nfsd names fs_locations (24) in supported_attrs; fs_locations is RECOMMENDED, so a server may support it and the row records GlideNFS's own list"
+step = "getattr-supported"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK"]
+assert = [
+  "res.GETATTR.obj_attributes['attrs_stop'] == None",
+  "24 not in res.GETATTR.obj_attributes['attrs'][0] and 60 not in res.GETATTR.obj_attributes['attrs'][0]",
+  "61 not in res.GETATTR.obj_attributes['attrs'][0] and 67 not in res.GETATTR.obj_attributes['attrs'][0]",
+]
+
+[[row]]
 id = "SN05"
 case = "remainder"
 offsets = [922312]
@@ -372,12 +511,39 @@ step = "secinfo-no-filehandle"
 expect = ["SEQUENCE:OK", "SECINFO_NO_NAME:NOFILEHANDLE"]
 
 [[row]]
+id = "DG02"
+case = "remainder"
+offsets = [1194362]
+quote = "If the server supports the new _WANT_ flags and the client sends one or more"
+step = "open-want-delegation"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:OK"]
+assert = ["res.OPEN.delegation['type'] != 0"]
+
+[[row]]
 id = "DG03"
 case = "remainder"
 offsets = [1136230]
 quote = "The server MAY support DELEGPURGE, but if it does not, it MUST NOT support"
+
+[[row.check]]
 step = "delegpurge"
 expect = ["SEQUENCE:OK", "DELEGPURGE:NOTSUPP"]
+
+[[row.check]]
+step = "open-claim-delegate-prev"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:NO_GRACE"]
+
+[row.check.deviation.linux]
+why = "Linux answers NOTSUPP; RFC 8881 §15.2 lists no NOTSUPP for OPEN, and §8.4.2 has a server that cannot support a reclaim answer NO_GRACE"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:NOTSUPP"]
+
+[[row.check]]
+step = "open-claim-deleg-prev-fh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:NO_GRACE"]
+
+[row.check.deviation.linux]
+why = "Linux answers NOTSUPP; RFC 8881 §15.2 lists no NOTSUPP for OPEN, and §8.4.2 has a server that cannot support a reclaim answer NO_GRACE"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:NOTSUPP"]
 
 [[row]]
 id = "PN02"
@@ -422,3 +588,55 @@ assert = [
   "res.CREATE_SESSION.csr_back_chan_attrs['ca_maxrequests'] == req.CREATE_SESSION.csa_back_chan_attrs['ca_maxrequests']",
   "len(res.CREATE_SESSION.csr_fore_chan_attrs['ca_rdma_ird']) <= len(req.CREATE_SESSION.csa_fore_chan_attrs['ca_rdma_ird'])",
 ]
+
+[[row]]
+id = "CB01"
+case = "remainder_callbacks"
+offsets = [1456370]
+quote = "the server will use CB_NULL to confirm the existence of a path"
+peers = ["glidenfs"]
+solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a probe to decode"
+step = "cb-null"
+expect_any = [[]]
+assert = ["req.rpc['proc'] == 0 and req.rpc['vers'] == 1 and req.rpc['prog'] == 1073742081"]
+
+[[row]]
+id = "CB03"
+case = "remainder_callbacks"
+offsets = [1460735]
+quote = "For NFSv4.1, minorversion MUST be set to 1."
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = ["req.rpc['minor'] == 1"]
+
+[[row]]
+id = "CB09"
+case = "remainder_callbacks"
+offsets = [1496100]
+quote = "In each CB_COMPOUND request, CB_SEQUENCE MUST appear once and MUST be the first"
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = [
+  "req.names[0] == 'CB_SEQUENCE' and len(req.names) == 2 and req.names[1] != 'CB_SEQUENCE'",
+  "req.CB_SEQUENCE.csa_sessionid == at('create-session-cb').res.CREATE_SESSION.csr_sessionid",
+]
+
+[[row]]
+id = "CB17"
+case = "remainder_callbacks"
+offsets = [1496701]
+quote = "The csa_referring_call_lists array is the list of COMPOUND requests,"
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = ["len(req.CB_SEQUENCE.csa_referring_call_lists) == 0"]
+
+[[row]]
+id = "CB21"
+case = "remainder_callbacks"
+offsets = [1493136]
+quote = "CB_RECALL_SLOT specifies rsa_target_highest_slotid,"
+peers = ["glidenfs"]
+solo = "Linux nfsd never sends CB_RECALL_SLOT; the row is about the slot target GlideNFS recalls"
+step = "after-recall"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["at('cb-compound').req.CB_RECALL_SLOT.rsa_target_highest_slotid == res.SEQUENCE.sr_target_highest_slotid"]

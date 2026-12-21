@@ -496,6 +496,23 @@ fn live_ext4_namespace() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_callbacks() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_callbacks(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            // The driver client only provokes the callback; its traffic is not evidence, so it is not a `.wire` capture.
+            (link(server)?, File::create_new(dir.join("driver.log"))?),
+            "remainder_callbacks",
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_commit_budget() -> Result<()> {
     with_pair(|base, name, exe, peer, nonce, hash| {
         let dir = base.join(name);

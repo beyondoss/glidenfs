@@ -1,7 +1,8 @@
 """The independent decoder reads captures with its own tables and rejects malformed ones."""
 import unittest
 
-from capsynth import call, capture, opaque, reply, seq_args, seq_res, u32
+from capsynth import (accepted, Back, call, capture, cb_call, cb_reply, denied, opaque, reply, rpc_call,
+                      seq_args, seq_res, u32)
 import wirecap as w
 
 SID = bytes(range(16))
@@ -106,6 +107,113 @@ class Decode(unittest.TestCase):
         # Trailing bytes after the eof flag.
         with self.assertRaisesRegex(w.WireError, "trailing"):
             w.exchanges(capture(*self.readdir_reply([(3, b"alpha")], u32(1) + u32(1))))
+
+
+class Illegal(unittest.TestCase):
+    """RFC 8881 §15.1.3.4: an opcode the server does not know is answered OP_ILLEGAL, never by its own number."""
+
+    def test_unknown_request_opcode_is_answered_as_illegal(self):
+        ex, = w.exchanges(capture(call(4, seq_args(SID, 1, 0, 0), u32(59)),
+                                  reply(4, ("SEQUENCE", "OK", seq_res(SID, 1, 0)), ("ILLEGAL", "OP_ILLEGAL"))))
+        self.assertEqual([op.name for op in ex.request.ops], ["SEQUENCE", "OP59"])
+        self.assertEqual(w.outcome(ex.reply), ("SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"))
+
+    def test_a_defined_operation_is_never_answered_as_illegal(self):
+        with self.assertRaisesRegex(w.WireError, "result ILLEGAL answers PUTROOTFH"):
+            w.exchanges(capture(call(4, u32(24)), reply(4, ("ILLEGAL", "OP_ILLEGAL"))))
+
+    def test_an_unknown_opcode_answered_by_another_operation_is_rejected(self):
+        with self.assertRaisesRegex(w.WireError, "result PUTROOTFH answers OP59"):
+            w.exchanges(capture(call(4, u32(59)), reply(4, ("PUTROOTFH", "OK", b""))))
+        with self.assertRaisesRegex(w.WireError, "result ILLEGAL answers OP59"):
+            w.exchanges(capture(call(4, u32(59)), reply(4, ("ILLEGAL", "NOTSUPP"))))
+
+
+class Direction(unittest.TestCase):
+    PROG = 0x40000101
+
+    def callback(self, xid=9):
+        seq = (11, SID + u32(3, 0, 0, 0, 0))  # CB_SEQUENCE, no referring calls
+        return (cb_call(xid, self.PROG, seq, (10, u32(5))),
+                cb_reply(xid, 0, (11, 0, SID + u32(3, 0, 0, 5)), (10, 0, b"")))
+
+    def test_a_callback_pairs_by_direction_and_may_nest_in_a_forechannel_call(self):
+        fore = [call(9, seq_args(SID, 3, 0, 0), u32(24)),
+                reply(9, ("SEQUENCE", "OK", seq_res(SID, 3, 0)), ("PUTROOTFH", "OK", b""))]
+        cb_call_, cb_reply_ = self.callback(xid=9)  # the same XID in the other direction
+        ex_fore, ex_cb = w.exchanges(capture(fore[0], cb_call_, cb_reply_, fore[1]))
+        self.assertEqual((ex_fore.back, ex_cb.back), (False, True))
+        self.assertEqual(ex_cb.request.rpc["minor"], 1)
+        self.assertEqual([op.name for op in ex_cb.request.ops], ["CB_SEQUENCE", "CB_RECALL_SLOT"])
+        self.assertEqual(ex_cb.request.ops[0].csa_referring_call_lists, [])
+        self.assertEqual(ex_cb.request.ops[1].rsa_target_highest_slotid, 5)
+        self.assertEqual(w.outcome(ex_cb.reply), ("CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"))
+
+    def test_a_reply_that_answers_no_call_or_a_call_with_no_reply_is_rejected(self):
+        c, r = self.callback()
+        with self.assertRaisesRegex(w.WireError, "answers no call"):
+            w.exchanges(capture(Back(bytes(r))))
+        with self.assertRaisesRegex(w.WireError, "between a call and its reply"):
+            w.exchanges(capture(c))
+        plain = bytes(r)  # the same reply without the direction bit answers a forechannel call that was never made
+        with self.assertRaisesRegex(w.WireError, "answers no call"):
+            w.exchanges(capture(c, plain))
+
+    def test_cb_null_and_cb_recall(self):
+        null = Back(rpc_call(2, self.PROG, 1, 0))
+        recall = cb_call(3, self.PROG, (11, SID + u32(1, 0, 0, 0, 0)), (4, u32(1) + bytes(12) + u32(0) + opaque(b"fh")))
+        a, b = w.exchanges(capture(null, Back(accepted(2, 0)), recall,
+                                   cb_reply(3, 0, (11, 0, SID + u32(1, 0, 0, 0)), (4, 0, b""))))
+        self.assertEqual((a.request.rpc["proc"], a.request.rpc["prog"], a.reply.rpc.get("accept_stat")), (0, self.PROG, None))
+        self.assertEqual(b.request.ops[1].fh, b"fh")
+
+
+class Rpc(unittest.TestCase):
+    """Calls below COMPOUND keep their RPC header; replies keep the rejection detail (RFC 5531 §9)."""
+
+    def test_null_has_a_void_argument_and_result(self):
+        ex, = w.exchanges(capture(rpc_call(1, 100003, 4, 0), accepted(1, 0)))
+        self.assertEqual((ex.request.rpc["proc"], ex.request.ops, ex.reply.ops), (0, [], []))
+        with self.assertRaises(w.WireError):
+            w.exchanges(capture(rpc_call(1, 100003, 4, 0), accepted(1, 0, u32(0))))
+        with self.assertRaises(w.WireError):
+            w.exchanges(capture(rpc_call(1, 100003, 4, 0, body=u32(0)), accepted(1, 0)))
+
+    def test_rejections_carry_their_detail(self):
+        for xid, raw, want in (
+                (1, rpc_call(1, 100003, 4, 1, rpcvers=3), denied(1, 0, 2, 2)),
+                (2, rpc_call(2, 100004, 4, 1), accepted(2, 1)),
+                (3, rpc_call(3, 100003, 3, 1), accepted(3, 2, u32(4, 4))),
+                (4, rpc_call(4, 100003, 4, 2), accepted(4, 3)),
+                (5, rpc_call(5, 100003, 4, 1, flavor=99, body=opaque(b"") + u32(1, 0)), denied(5, 1, 2))):
+            ex, = w.exchanges(capture(raw, want))
+            self.assertEqual(ex.reply.ops, [], xid)
+            self.assertIn(ex.reply.rpc.get("reply_stat") or ex.reply.rpc["accept_stat"], (1, 2, 3), xid)
+        ex, = w.exchanges(capture(rpc_call(1, 100003, 4, 1, rpcvers=3), denied(1, 0, 2, 2)))
+        self.assertEqual((ex.reply.rpc["reject_stat"], ex.reply.rpc["low"], ex.reply.rpc["high"]), (0, 2, 2))
+        ex, = w.exchanges(capture(rpc_call(3, 100003, 3, 1), accepted(3, 2, u32(4, 4))))
+        self.assertEqual((ex.reply.rpc["accept_stat"], ex.reply.rpc["low"]), (2, 4))
+
+
+class Attributes(unittest.TestCase):
+    def getattr_pair(self, mask, vals):
+        res = u32(len(mask), *mask) + opaque(vals)
+        return capture(call(1, seq_args(SID, 1, 0, 0), u32(9, 1, 1)),
+                       reply(1, ("SEQUENCE", "OK", seq_res(SID, 1, 0)), ("GETATTR", "OK", res)))
+
+    def test_supported_attrs_and_named_attr_decode_by_number(self):
+        # supported_attrs (0) naming attributes 0 and 33, then named_attr (7) false.
+        vals = u32(2, 1, 1 << 1) + u32(0)
+        ex, = w.exchanges(self.getattr_pair([1 << 0 | 1 << 7], vals))
+        attrs = ex.reply.ops[1].obj_attributes
+        self.assertEqual((attrs["numbers"], attrs["attrs"], attrs["attrs_stop"]), ([0, 7], {0: [0, 33], 7: False}, None))
+
+    def test_decoding_stops_at_an_attribute_without_a_layout_and_says_so(self):
+        vals = u32(0)
+        ex, = w.exchanges(self.getattr_pair([1 << 0 | 1 << 24], u32(0, 0)))
+        attrs = ex.reply.ops[1].obj_attributes
+        self.assertEqual((attrs["attrs"], attrs["attrs_stop"]), ({0: []}, 24))
+        del vals
 
 
 if __name__ == "__main__":
