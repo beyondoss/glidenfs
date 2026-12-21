@@ -60,7 +60,7 @@ use crate::status::{INVAL, NOENT, NOTDIR, NOTSUPP, ROFS, STALE};
 
 /// A file `f`, a directory `d` holding `sub`, a symlink `l` to `f` and a FIFO
 /// `p`: one object of each type a name operation meets.
-fn typed_tree(f: &Fixture) -> Result<()> {
+pub(super) fn typed_tree(f: &Fixture) -> Result<()> {
     fs::write(f.root.join("f"), b"x")?;
     fs::create_dir_all(f.root.join("d/sub"))?;
     std::os::unix::fs::symlink("f", f.root.join("l"))?;
@@ -72,7 +72,7 @@ fn typed_tree(f: &Fixture) -> Result<()> {
 }
 
 /// One operation: its opcode, then `args` already XDR-encoded.
-fn raw(code: u32, args: &[u8]) -> Output {
+pub(super) fn raw(code: u32, args: &[u8]) -> Output {
     let mut a = Output::default();
     a.word(code);
     a.0.extend_from_slice(args);
@@ -80,7 +80,7 @@ fn raw(code: u32, args: &[u8]) -> Output {
 }
 
 /// `name` as an XDR opaque.
-fn opaque_bytes(name: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn opaque_bytes(name: &[u8]) -> Result<Vec<u8>> {
     let mut a = Output::default();
     a.opaque(name)?;
     Ok(a.0)
@@ -95,7 +95,7 @@ fn access_pair(reply: &Reply) -> Result<(u32, u32)> {
     }
 }
 
-fn named(code: u32, name: &[u8]) -> Result<Output> {
+pub(super) fn named(code: u32, name: &[u8]) -> Result<Output> {
     let mut a = Output::default();
     a.word(code);
     a.opaque(name)?;
@@ -103,14 +103,14 @@ fn named(code: u32, name: &[u8]) -> Result<Output> {
 }
 
 /// GETATTR of the attributes in `bitmap` (two words).
-fn getattr_bits(bitmap: [u32; 2]) -> Output {
+pub(super) fn getattr_bits(bitmap: [u32; 2]) -> Output {
     let mut a = Output::default();
     a.words(&[OP_GETATTR, 2, bitmap[0], bitmap[1]]);
     a
 }
 
 /// READDIR from cookie 0 with no attributes requested.
-fn readdir_all(dircount: u32, maxcount: u32) -> Output {
+pub(super) fn readdir_all(dircount: u32, maxcount: u32) -> Output {
     let mut a = Output::default();
     a.word(26);
     a.quad(0);
@@ -121,7 +121,7 @@ fn readdir_all(dircount: u32, maxcount: u32) -> Output {
 
 /// The attribute values of a GETATTR result inside `Reply::results`, then
 /// the reader positioned after it.
-fn attrs_of<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
+pub(super) fn attrs_of<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
     x.word()?; // opcode
     assert_eq!(x.word()?, 0, "GETATTR status");
     let words = x.word()?;
@@ -393,7 +393,7 @@ fn ns_readdir_cookies_start_above_two_and_dircount_zero_is_no_hint() -> Result<(
 }
 
 /// PUTROOTFH, LOOKUP v000: the export root as the current filehandle.
-fn to_export_root() -> Result<[Output; 2]> {
+pub(super) fn to_export_root() -> Result<[Output; 2]> {
     Ok([raw(24, &[]), named(15, b"v000")?])
 }
 

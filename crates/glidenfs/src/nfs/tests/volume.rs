@@ -5,6 +5,7 @@
 //! test; the server's behaviour was not consulted.
 use super::*;
 
+mod attrs;
 mod io;
 mod namespace;
 mod open;

@@ -500,9 +500,6 @@ pub(super) fn fixture() -> Result<(Tree, Volume)> {
 pub(super) fn handle(volume: &Volume, n: &[u8]) -> Result<Handle> {
     Ok(Handle::Real(volume.open_child(&volume.root, n)?))
 }
-pub(super) fn status_of(r: Result<Vec<u8>>) -> Option<u32> {
-    r.err().map(|s| s.0)
-}
 
 // §18.28.3 SAVEFH saves the current filehandle and stateid, replacing any
 // previous one; §18.27.3 RESTOREFH restores both; §18.19.3, §18.20.3, §18.21.3
