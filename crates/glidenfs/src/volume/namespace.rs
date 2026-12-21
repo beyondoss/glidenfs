@@ -464,6 +464,7 @@ impl Files<'_> {
                 Ok(())
             })
         })?;
+        durable::fault::hit(durable::fault::Point::Created)?;
         let child = Volume::child_descriptor(&dir, name)?;
         a.check_ownership(&child)?;
         if let Some(times) = a.times.as_ref().filter(|_| applied != 0) {

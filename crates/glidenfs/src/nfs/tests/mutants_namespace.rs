@@ -372,3 +372,39 @@ fn an_unexpected_storage_error_is_reported_on_the_server() -> Result<()> {
     }
     Ok(())
 }
+
+// Audit F6. RFC 8881 §15.1.1.3, of NFS4ERR_DELAY: "The client should wait and
+// then try the request with a new slot and sequence value." A client told to
+// try a CREATE again must be able to, so an error reply means no object was
+// made: otherwise the retry gets §18.4.3's "If an object of the same name
+// already exists in the directory, the server will return the error
+// NFS4ERR_EXIST". The fault is a descriptor shortage (EMFILE) after the
+// object was made.
+#[test]
+fn a_create_that_fails_after_making_the_object_leaves_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut w = Wire::new(&f)?;
+    // (name, createtype4 of §3.2: NF4DIR, NF4LNK with its text, NF4FIFO)
+    for (name, kind) in [("dir", 2), ("link", 5), ("fifo", 7)] {
+        let mut req = Request::default();
+        req.at(&[V])?.op(OP_CREATE).body.word(kind);
+        if kind == 5 {
+            req.body.opaque(b"elsewhere")?;
+        }
+        req.body.opaque(name.as_bytes())?;
+        req.body.words(&[0, 0]);
+        let status = {
+            let _armed = crate::volume::fault::arm("created=errno:24")?;
+            w.send(&req)?.status
+        };
+        let path = f.root.join(name);
+        assert_ne!(status, 0, "{name}: the injected failure did not show");
+        assert!(
+            fs::symlink_metadata(&path).is_err(),
+            "{name} was left behind by a failed CREATE"
+        );
+        assert_eq!(w.send(&req)?.status, 0, "retry of {name}");
+        fs::symlink_metadata(&path)?;
+    }
+    Ok(())
+}

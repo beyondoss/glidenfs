@@ -16,7 +16,8 @@
 //! `marker-created` (a revocation marker was just created, before its final
 //! mode is set: the window of a crash that leaves a marker with the creation
 //! mode only), and `access-exec` and `access-append` (before the execute
-//! probe and the append-only attribute read of ACCESS). In-process
+//! probe and the append-only attribute read of ACCESS), and `created` (CREATE
+//! made its object: the steps that follow can still fail). In-process
 //! tests arm a plan for their own thread with `arm`.
 use std::io;
 
@@ -43,6 +44,8 @@ pub(crate) enum Point {
     AccessExec,
     /// Before ACCESS reads the attributes that make a file append-only.
     AccessAppend,
+    /// CREATE made its object; no step after the syscall has run.
+    Created,
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -87,6 +90,7 @@ mod armed {
                 "marker-created" => Point::MarkerCreated,
                 "access-exec" => Point::AccessExec,
                 "access-append" => Point::AccessAppend,
+                "created" => Point::Created,
                 _ => return None,
             };
             let action = match action.split_once(':') {
