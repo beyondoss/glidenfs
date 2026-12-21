@@ -451,11 +451,7 @@ pub(crate) fn check(
     let mut held_a = with_seqid(&held_a, 0);
     // A LOCKU that names the current stateid (seqid 1, other 0) uses the one the LOCK just returned.
     let call = then(
-        with_file(lock_new(
-            (WRITE_LT, 50, 1),
-            (&open_a, 0, 0),
-            (a.id, b"lc"),
-        )?),
+        with_file(lock_new((WRITE_LT, 50, 1), (&open_a, 0, 0), (a.id, b"lc"))?),
         &locku(WRITE_LT, 0, &CURRENT_STATEID, 50, 1),
     );
     send(&mut rec, &mut a, "lock-then-locku", &[LK_41], 3, &call)?;
