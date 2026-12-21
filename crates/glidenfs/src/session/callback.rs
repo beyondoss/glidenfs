@@ -142,11 +142,9 @@ impl Offer {
                     // long or truncated; the count is how an operator sees it.
                     let from_client = x
                         .opaque(256)
-                        .map_err(|_| {
-                            MALFORMED_HANDLES.bump(
-                                "callback_handle_malformed",
-                                &"opaque over 256 bytes or truncated",
-                            );
+                        .map_err(|status| {
+                            MALFORMED_HANDLES
+                                .bump("callback_handle_malformed", &format_args!("{status:?}"));
                             INVAL
                         })?
                         .into();

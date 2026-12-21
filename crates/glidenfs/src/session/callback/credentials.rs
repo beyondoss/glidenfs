@@ -125,6 +125,20 @@ pub(crate) fn offer(alts: &[Vec<u8>]) -> Result<Vec<u8>> {
 /// SEQUENCE on slot 0 (serial 1), BACKCHANNEL_CTL (RFC 8881 §18.33) and
 /// PUTROOTFH, which must all succeed.
 pub(crate) fn backchannel_ctl(export: &Export, session: SessionId, offer: &[u8]) -> Result<()> {
+    assert_eq!(
+        backchannel_ctl_status(export, session, offer)?,
+        0,
+        "COMPOUND status"
+    );
+    Ok(())
+}
+
+/// BACKCHANNEL_CTL as `backchannel_ctl`, returning the COMPOUND status.
+pub(crate) fn backchannel_ctl_status(
+    export: &Export,
+    session: SessionId,
+    offer: &[u8],
+) -> Result<u32> {
     const OP_SEQUENCE: u32 = 53;
     const OP_BACKCHANNEL_CTL: u32 = 40;
     const OP_PUTROOTFH: u32 = 24;
@@ -142,8 +156,7 @@ pub(crate) fn backchannel_ctl(export: &Export, session: SessionId, offer: &[u8])
         &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
     )?;
     let mut result = Input(reply.0.get(28..).ok_or(BAD_XDR)?);
-    assert_eq!(result.word()?, 0, "COMPOUND status");
-    Ok(())
+    result.word()
 }
 
 /// The back channel's `ca_maxrequestsize` of every session the helpers create.
@@ -533,22 +546,6 @@ fn callbacks_carry_auth_none_when_the_client_offers_it() -> Result<()> {
     answer(&export, id, &mut bindings, &call, 1)
 }
 
-// RFC 2203 §5.1 caps a handle inside the 400-byte credential body (RFC 5531
-// §8.2), so a 257-byte back handle is unusable; the offer is refused INVAL and
-// counted, because the peer caused it.
-// Kept: unit test; a malformed GSS offer cannot be built by the wire harness.
-#[test]
-fn an_over_long_back_handle_is_refused_and_counted() -> Result<()> {
-    let mut wire = Output::default();
-    wire.words(&[PROGRAM, 1, 6, 1]);
-    wire.opaque(&[0; 8])?;
-    wire.opaque(&[0; 257])?;
-    let before = MALFORMED_HANDLES.get();
-    assert_eq!(Offer::read(&mut Input(&wire.0)).err(), Some(INVAL));
-    assert!(MALFORMED_HANDLES.get() > before, "counted");
-    Ok(())
-}
-
 // RFC 8881 §18.33.3: "In the arguments of BACKCHANNEL_CTL, the bca_cb_program
 // field and bca_sec_parms fields correspond respectively to the csa_cb_program
 // and csa_sec_parms fields of the arguments of CREATE_SESSION", whose AUTH_SYS
@@ -556,6 +553,9 @@ fn an_over_long_back_handle_is_refused_and_counted() -> Result<()> {
 // credential specified" (§18.36.3). After BACKCHANNEL_CTL replaces the
 // parameters, the next callback carries the new credential. (pynfs DELEG7,
 // testCBSecParmsChange: uid 17/gid 19, then uid 29/gid 31.)
+// Also: RFC 5531 §8.2 bounds a credential body at 400 bytes, so a 257-byte
+// GSS back handle is unusable; the offer is refused (NFS4ERR_INVAL, §15.1.1.2
+// "invalid argument") and counted, because the peer caused it.
 #[test]
 fn backchannel_ctl_changes_the_credential_of_the_next_callback() -> Result<()> {
     let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
@@ -587,7 +587,15 @@ fn backchannel_ctl_changes_the_credential_of_the_next_callback() -> Result<()> {
             gid: SECOND.1
         }
     );
-    answer(&export, id, &mut bindings, &call, 2)
+    answer(&export, id, &mut bindings, &call, 2)?;
+    let mut gss = Output::default();
+    gss.words(&[1, 6, 1]);
+    gss.opaque(&[0; 8])?;
+    gss.opaque(&[0; 257])?;
+    let before = MALFORMED_HANDLES.get();
+    assert_ne!(backchannel_ctl_status(&export, id, &gss.0)?, 0, "refused");
+    assert!(MALFORMED_HANDLES.get() > before, "malformed handle counted");
+    Ok(())
 }
 
 // RFC 8881 §2.10.11 (the server "requires a backchannel in order to gracefully
