@@ -36,6 +36,14 @@ run = "python3 -B verify/duvet/audit.py"
 description = "Build one release, record tests, paired Linux runs and kernel proofs"
 run = "python3 -B verify/duvet/audit.py --record"
 
+[tasks."test:props:deep"]
+description = "Run the Hegel property tests with a large budget: HEGEL_TEST_CASES (default 50000) and HEGEL_SEED"
+run = """
+set -eu
+export HEGEL_TEST_CASES="${HEGEL_TEST_CASES:-50000}"
+cargo test --locked -p glidenfs --test properties --release
+"""
+
 [tasks."test:props"]
 description = "Run the Hegel property tests with a larger case budget"
 run = """

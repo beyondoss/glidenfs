@@ -72,7 +72,7 @@ a larger budget using
 HEGEL_TEST_CASES=2000 cargo test --locked -p glidenfs --features krb5i,fixture --test properties commit::overlapping_writes_preserve_bytes -- --exact
 ```
 
-The [generator](../crates/glidenfs/tests/properties/generators.rs) starts
+The [generator](../crates/glidenfs/tests/properties/generators/mod.rs) starts
 with a sparse extension across byte 4096. The other client overwrites
 a proper subset, retaining bytes on both sides. Alternate up to four
 additional writes, then issue a zero-length WRITE beyond EOF.
@@ -1074,3 +1074,25 @@ row.
 
 Cascading power-loss recordings arm the `fixture` seams in
 `crates/glidenfs/src/volume/durable/fault.rs`. Default builds compile them out.
+
+### Deep Hegel runs
+
+The properties in `crates/glidenfs/tests/properties` run 200 cases each by
+default (40 for the callback property, which waits on a peer), so CI stays
+fast. `HEGEL_TEST_CASES` raises the budget and `HEGEL_SEED` picks another seed
+(decimal, or hex with `0x`); `mise run test:props:deep` uses 50,000 cases.
+A deep run on a throwaway AWS spot host, every property in its own process
+and several seeds at a time (summary and one log per property and seed in
+`~/.cache/gnfs-evidence/<label>/pull`):
+
+```sh
+~/.cache/tmp/gnfs-hegel-aws.sh --src <worktree> --name <label> --cases 50000 --seeds 1,2,3
+```
+
+A failing property prints its shrunk case and a `reproduce_failure`
+attribute. The shrunk case becomes a fixed regression test that is red on the
+unfixed server before the fix. The areas: `malformed.rs` (damaged and
+mis-framed records, bounded memory, the next client served), `model.rs` (two
+clients against a model of files, share modes and locks), `tenants.rs`
+(two tenants with equal names and identities, and ids offered across them)
+and `callbacks.rs` (a client that answers the server's callbacks wrongly).

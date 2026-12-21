@@ -3,6 +3,10 @@
 //! The strategies favour the edges of the encodings: lengths on both sides of
 //! a padding boundary and of a limit, huge counts, bits in every bitmap word.
 
+pub(crate) mod callbacks;
+pub(crate) mod malformed;
+pub(crate) mod model;
+
 use super::wire::ReplyLimits;
 use hegel::TestCase;
 use hegel::generators as gs;

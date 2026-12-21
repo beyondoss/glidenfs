@@ -14,7 +14,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Every helper reports a failure as text so a property can fail with it.
@@ -27,6 +27,7 @@ pub(crate) fn fail<T>(why: impl Into<String>) -> Res<T> {
 /// NFS4ERR codes (RFC 8881 §15.1) and operation numbers (§16.2.1) used here.
 pub(crate) mod nfs {
     pub(crate) const OK: u32 = 0;
+    pub(crate) const NOENT: u32 = 2;
     pub(crate) const INVAL: u32 = 22;
     pub(crate) const STALE: u32 = 70;
     pub(crate) const DELAY: u32 = 10008;
@@ -34,6 +35,7 @@ pub(crate) mod nfs {
     pub(crate) const BAD_STATEID: u32 = 10025;
     pub(crate) const OLD_STATEID: u32 = 10024;
     pub(crate) const DENIED: u32 = 10010;
+    pub(crate) const SHARE_DENIED: u32 = 10015;
     pub(crate) const BADSLOT: u32 = 10053;
     pub(crate) const SEQ_MISORDERED: u32 = 10063;
     pub(crate) const REP_TOO_BIG: u32 = 10066;
@@ -59,6 +61,8 @@ pub(crate) mod nfs {
     pub(crate) const PUTFH: u32 = 22;
     pub(crate) const PUTROOTFH: u32 = 24;
     pub(crate) const REMOVE: u32 = 28;
+    pub(crate) const RENAME: u32 = 29;
+    pub(crate) const SAVEFH: u32 = 32;
     pub(crate) const SETATTR: u32 = 34;
     pub(crate) const WRITE: u32 = 38;
     pub(crate) const EXCHANGE_ID: u32 = 42;
@@ -344,6 +348,32 @@ pub(crate) fn call_record_as(uid: u32, xid: u32, header: Header, args: &[u8]) ->
     call.0
 }
 
+/// A call record with any credential and verifier (RFC 5531 §8.1, §9): each
+/// is a flavor and its opaque body.
+pub(crate) fn call_record_raw(
+    xid: u32,
+    header: Header,
+    cred: (u32, &[u8]),
+    verf: (u32, &[u8]),
+    args: &[u8],
+) -> Vec<u8> {
+    let mut call = Enc::default();
+    call.words(&[
+        xid,
+        0,
+        header.rpcvers,
+        header.prog,
+        header.vers,
+        header.proc_,
+    ])
+    .word(cred.0)
+    .opaque(cred.1)
+    .word(verf.0)
+    .opaque(verf.1);
+    call.0.extend_from_slice(args);
+    call.0
+}
+
 /// A call record for NFS version 4.
 pub(crate) fn call_record(xid: u32, proc_: u32, args: &[u8]) -> Vec<u8> {
     call_record_with(xid, Header::nfs4(proc_), args)
@@ -494,6 +524,131 @@ impl Conn {
     }
 }
 
+/// How a connection ended while a test drained it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The server closed it (FIN or reset) between records.
+    Closed,
+    /// Nothing more came and the connection stayed open until the deadline.
+    Hung,
+    /// The server closed it in the middle of a record.
+    Torn,
+}
+
+/// What a bounded wait for one record found.
+#[derive(Debug)]
+pub(crate) enum Heard {
+    Record(Vec<u8>),
+    Closed,
+    Quiet,
+}
+
+impl Conn {
+    /// One record, or what ended the wait: the server closed the connection
+    /// or `within` passed with nothing to read.
+    pub(crate) fn hear(&mut self, within: Duration) -> Res<Heard> {
+        let until = Instant::now() + within;
+        let mut record = Vec::new();
+        loop {
+            let left = until
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            self.stream
+                .set_read_timeout(Some(left))
+                .map_err(|e| e.to_string())?;
+            let mut mark = [0; 4];
+            match self.stream.read_exact(&mut mark) {
+                Ok(()) => {}
+                Err(e) if is_closed(&e) => return Ok(Heard::Closed),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(Heard::Quiet);
+                }
+                Err(e) => return fail(format!("read record mark: {e}")),
+            }
+            let mark = u32::from_be_bytes(mark);
+            let len = usize::try_from(mark & !LAST).map_err(|e| e.to_string())?;
+            let start = record.len();
+            record.resize(start + len, 0);
+            let tail = record.get_mut(start..).ok_or("fragment offset")?;
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|e| e.to_string())?;
+            self.stream
+                .read_exact(tail)
+                .map_err(|e| format!("read fragment: {e}"))?;
+            if mark & LAST != 0 {
+                return Ok(Heard::Record(record));
+            }
+        }
+    }
+
+    /// Give every later read of this connection this long to finish.
+    pub(crate) fn deadline(&mut self, within: Duration) -> Res<()> {
+        self.stream
+            .set_read_timeout(Some(within))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Write raw bytes. A server that already closed the connection is a
+    /// legal answer to a bad record, so a write that finds it closed is `false`.
+    pub(crate) fn send_raw(&mut self, bytes: &[u8]) -> bool {
+        self.stream.write_all(bytes).is_ok()
+    }
+
+    /// Tell the server nothing more will be sent, as a client that ends its
+    /// side of the connection does. A truncated record then cannot be
+    /// mistaken for one still arriving.
+    pub(crate) fn finish_sending(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
+
+    /// Read every reply record until the server closes the connection or
+    /// `within` has passed in all.
+    pub(crate) fn drain(&mut self, within: Duration) -> (Vec<Vec<u8>>, End) {
+        let until = Instant::now() + within;
+        let mut records = Vec::new();
+        let mut record = Vec::new();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stream.set_read_timeout(Some(left)).is_err() {
+                return (records, End::Hung);
+            }
+            let mut mark = [0; 4];
+            match self.stream.read_exact(&mut mark) {
+                Ok(()) => {}
+                Err(e) if is_closed(&e) => {
+                    let end = if record.is_empty() {
+                        End::Closed
+                    } else {
+                        End::Torn
+                    };
+                    return (records, end);
+                }
+                Err(_) => return (records, End::Hung),
+            }
+            let mark = u32::from_be_bytes(mark);
+            let Ok(len) = usize::try_from(mark & !LAST) else {
+                return (records, End::Torn);
+            };
+            // A reply is never near the limit of a session; a claim beyond
+            // it is a server that is not speaking record marking.
+            if len > (64 << 20) {
+                return (records, End::Torn);
+            }
+            let start = record.len();
+            record.resize(start + len, 0);
+            let tail = record.get_mut(start..).unwrap_or_default();
+            if let Err(e) = self.stream.read_exact(tail) {
+                let end = if is_closed(&e) { End::Torn } else { End::Hung };
+                return (records, end);
+            }
+            if mark & LAST != 0 {
+                records.push(std::mem::take(&mut record));
+            }
+        }
+    }
+}
+
 fn is_closed(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -550,9 +705,43 @@ const LIMITS: ReplyLimits = ReplyLimits {
     cached: 2128,
 };
 
+/// The session id, granted reply limits and slot count of a CREATE_SESSION
+/// result that asked for `limits` (RFC 8881 §18.36.2).
+fn session_result(reply: &Compound, limits: ReplyLimits) -> Res<([u8; 16], ReplyLimits, u32)> {
+    let mut d = Dec(&reply.results);
+    d.ok(nfs::CREATE_SESSION)?;
+    let session = d.fixed::<16>()?;
+    d.word()?;
+    d.word()?;
+    d.word()?; // fore channel: header pad
+    d.word()?; // request size
+    let granted_limits = ReplyLimits {
+        response: d.word()?,
+        cached: d.word()?,
+    };
+    if granted_limits.response > limits.response || granted_limits.cached > limits.cached {
+        return fail("CREATE_SESSION increased a reply limit");
+    }
+    d.word()?;
+    let granted = d.word()?;
+    Ok((session, granted_limits, granted))
+}
+
 /// CREATE_SESSION for `clientid`, answering EXCHANGE_ID's `first` sequence id
 /// (RFC 8881 §18.36).
 pub(crate) fn create_session_op(clientid: u64, first: u32, slots: u32, limits: ReplyLimits) -> Enc {
+    create_session_for(clientid, first, slots, limits, 0)
+}
+
+/// [`create_session_op`] for a client that serves callbacks as RPC program
+/// `cb_program` over AUTH_NONE (§18.36.1 `csa_cb_program`, `csa_sec_parms`).
+pub(crate) fn create_session_for(
+    clientid: u64,
+    first: u32,
+    slots: u32,
+    limits: ReplyLimits,
+    cb_program: u32,
+) -> Enc {
     let mut ops = Enc::default();
     ops.word(nfs::CREATE_SESSION).quad(clientid).words(&[
         first,
@@ -571,7 +760,7 @@ pub(crate) fn create_session_op(clientid: u64, first: u32, slots: u32, limits: R
         2,
         1,
         0,
-        0,
+        cb_program,
         1,
         0,
     ]);
@@ -598,6 +787,10 @@ pub(crate) struct Boot {
     /// CLOSE, DESTROY_SESSION or DESTROY_CLIENTID (RFC 8881 §8.4.2.1, a
     /// client that destroys its client ID owes no reclaim).
     pub(crate) abandon: bool,
+    /// Serve callbacks as this RPC program, over AUTH_NONE.
+    pub(crate) callback: Option<u32>,
+    /// The reply limits to ask for, when they are not the default.
+    pub(crate) limits: Option<ReplyLimits>,
 }
 
 /// One client with one session of `slots` slots and a private directory.
@@ -612,6 +805,8 @@ pub(crate) struct Client {
     pub(crate) dir: Vec<u8>,
     /// The verifier sent in this client's EXCHANGE_ID.
     pub(crate) exchange_verifier: u64,
+    /// The sequence id of this client's next CREATE_SESSION (RFC 8881 §18.36.3).
+    next_session: u32,
     name: String,
     abandon: bool,
     opens: Vec<(Vec<u8>, [u8; 12])>,
@@ -643,7 +838,8 @@ impl Client {
     )]
     pub(crate) fn join(slots: u32, owner: &[u8], boot: &Boot) -> Res<Self> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self::start(slots, owner, n, LIMITS, boot)
+        let limits = boot.limits.unwrap_or(LIMITS);
+        Self::start(slots, owner, n, limits, boot)
     }
 
     /// A client whose `co_ownerid` is exactly `owner` (RFC 8881 §18.35).
@@ -688,24 +884,8 @@ impl Client {
         let clientid = d.quad()?;
         let first = d.word()?;
 
-        let ops = create_session_op(clientid, first, slots, limits);
-        let reply = conn.compound(&ops, 1)?;
-        let mut d = Dec(&reply.results);
-        d.ok(nfs::CREATE_SESSION)?;
-        let session = d.fixed::<16>()?;
-        d.word()?;
-        d.word()?;
-        d.word()?; // fore channel: header pad
-        d.word()?; // request size
-        let granted_limits = ReplyLimits {
-            response: d.word()?,
-            cached: d.word()?,
-        };
-        if granted_limits.response > limits.response || granted_limits.cached > limits.cached {
-            return fail("CREATE_SESSION increased a reply limit");
-        }
-        d.word()?;
-        let granted = d.word()?;
+        let ops = create_session_for(clientid, first, slots, limits, boot.callback.unwrap_or(0));
+        let (session, granted_limits, granted) = session_result(&conn.compound(&ops, 1)?, limits)?;
 
         let name = boot.dir_name.clone().unwrap_or_else(|| format!("c{n}"));
         let mut client = Self {
@@ -714,6 +894,7 @@ impl Client {
             session,
             limits: granted_limits,
             seq: vec![0; usize::try_from(granted).map_err(|e| e.to_string())?],
+            next_session: first.wrapping_add(1),
             dir: Vec::new(),
             exchange_verifier: verifier,
             abandon: boot.abandon,
@@ -791,6 +972,46 @@ impl Client {
             self.forget(open.id.other);
         }
         Ok(status)
+    }
+
+    /// End the session and make another for the same client (RFC 8881
+    /// §18.37, §18.36): the old session id is then BADSESSION, and the
+    /// client's state outlives it (§2.10.3, a session is a connection between
+    /// a client and a server, not the client's state).
+    pub(crate) fn resession(&mut self) -> Res<()> {
+        let mut ops = Enc::default();
+        ops.word(nfs::DESTROY_SESSION).fixed(&self.session);
+        let conn = self.conns.first_mut().ok_or("no connection")?;
+        let reply = conn.compound(&ops, 1)?;
+        Dec(&reply.results).ok(nfs::DESTROY_SESSION)?;
+        let gone = self.call(0, (1, 0, 0, false), &Enc::default(), 0)?;
+        if gone.sequence != nfs::BADSESSION {
+            return fail(format!("a destroyed session answered {}", gone.sequence));
+        }
+        let wanted = ReplyLimits {
+            response: self.limits.response,
+            cached: self.limits.cached,
+        };
+        let ops = create_session_op(self.clientid, self.next_session, self.slots(), wanted);
+        let conn = self.conns.first_mut().ok_or("no connection")?;
+        let (session, limits, granted) = session_result(&conn.compound(&ops, 1)?, wanted)?;
+        self.next_session = self.next_session.wrapping_add(1);
+        self.session = session;
+        self.limits = limits;
+        self.seq = vec![0; usize::try_from(granted).map_err(|e| e.to_string())?];
+        Ok(())
+    }
+
+    /// Another session of this client, left open beside the first: its
+    /// session id and the slots granted (RFC 8881 §18.36.3: a client may
+    /// have several sessions). The first session stays the client's own.
+    pub(crate) fn add_session(&mut self, slots: u32) -> Res<([u8; 16], u32)> {
+        let wanted = self.limits;
+        let ops = create_session_op(self.clientid, self.next_session, slots, wanted);
+        let conn = self.conns.first_mut().ok_or("no connection")?;
+        let (session, _, granted) = session_result(&conn.compound(&ops, 1)?, wanted)?;
+        self.next_session = self.next_session.wrapping_add(1);
+        Ok((session, granted))
     }
 
     /// The number of slots the server granted.
@@ -884,6 +1105,20 @@ impl Client {
 
     /// OPEN a file in the client's directory (PUTFH, OPEN, GETFH).
     pub(crate) fn open(&mut self, access: u32, deny: u32, owner: &[u8], how: How<'_>) -> Res<Open> {
+        match self.try_open(access, deny, owner, how)? {
+            Ok(open) => Ok(open),
+            Err(status) => fail(format!("OPEN failed with status {status}")),
+        }
+    }
+
+    /// Like [`Self::open`], but a refusal is the inner `Err(status)`.
+    pub(crate) fn try_open(
+        &mut self,
+        access: u32,
+        deny: u32,
+        owner: &[u8],
+        how: How<'_>,
+    ) -> Res<Result<Open, u32>> {
         let mut ops = Enc::default();
         ops.word(nfs::PUTFH).opaque(&self.dir);
         ops.words(&[nfs::OPEN, 0, access, deny]).quad(self.clientid);
@@ -903,7 +1138,10 @@ impl Client {
         let done = self.run(&ops, 3)?;
         let mut d = Dec(&done.rest);
         d.ok(nfs::PUTFH)?;
-        d.ok(nfs::OPEN)?;
+        let status = d.op(nfs::OPEN)?;
+        if status != nfs::OK {
+            return Ok(Err(status));
+        }
         let id = d.stateid()?;
         d.take(20)?;
         d.word()?;
@@ -913,12 +1151,42 @@ impl Client {
         let fh = d.opaque(128)?.to_vec();
         self.opens.retain(|(_, other)| *other != id.other);
         self.opens.push((fh.clone(), id.other));
-        Ok(Open { fh, id })
+        Ok(Ok(Open { fh, id }))
     }
 
     /// Stop tracking an open the property closed itself.
     pub(crate) fn forget(&mut self, other: [u8; 12]) {
         self.opens.retain(|(_, o)| *o != other);
+    }
+}
+
+impl Client {
+    /// Remove the client's directory through the server, as a client does,
+    /// so the server releases the names it holds for the files (the catalog
+    /// of a volume is bounded, `volume/cache.rs`). Best effort: whatever this
+    /// cannot remove (a directory that is not empty) is left to the host
+    /// removal in `drop`, which the server cannot see.
+    fn remove_directory(&mut self) {
+        for _ in 0..64 {
+            let Ok((names, complete)) = self.list() else {
+                return;
+            };
+            for name in &names {
+                let mut ops = Enc::default();
+                ops.word(nfs::PUTFH)
+                    .opaque(&self.dir)
+                    .word(nfs::REMOVE)
+                    .opaque(name);
+                let _ = self.run(&ops, 2);
+            }
+            if complete || names.is_empty() {
+                break;
+            }
+        }
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTROOTFH).word(nfs::LOOKUP).opaque(b"v000");
+        ops.word(nfs::REMOVE).opaque(self.name.as_bytes());
+        let _ = self.run(&ops, 3);
     }
 }
 
@@ -936,6 +1204,7 @@ impl Drop for Client {
                 .stateid(StateId { seq: 0, other });
             let _ = self.run(&ops, 2);
         }
+        self.remove_directory();
         let mut ops = Enc::default();
         ops.word(nfs::DESTROY_SESSION).fixed(&self.session);
         if let Some(conn) = self.conns.first_mut() {
@@ -945,5 +1214,94 @@ impl Drop for Client {
             let _ = conn.compound(&ops, 1);
         }
         let _ = std::fs::remove_dir_all(self.host_dir());
+    }
+}
+
+// ---------------------------------------------------------------- farm
+
+/// A server of its own: `exports` exports on `exports` loopback listeners,
+/// each its own tenant. Dropping it stops the server and returns the replay
+/// budget it reserved (64 MiB per export of the process's 512 MiB, see
+/// `session/space.rs`), so a farm that lives for a whole run counts against
+/// every other server in the process.
+pub(crate) struct Farm {
+    pub(crate) exports: Vec<(u16, PathBuf)>,
+    stop: &'static AtomicBool,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Farm {
+    pub(crate) fn start(test: &str, exports: usize) -> Res<Self> {
+        // Every probe stays open until all ports are chosen, so no two
+        // exports can be handed the same port.
+        let probes = (0..exports)
+            .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string()))
+            .collect::<Res<Vec<_>>>()?;
+        let mut served = Vec::new();
+        for (side, probe) in probes.iter().enumerate() {
+            let port = probe.local_addr().map_err(|e| e.to_string())?.port();
+            let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
+            served.push((port, root));
+        }
+        drop(probes);
+        let mut args: Vec<OsString> = Vec::new();
+        for (port, root) in &served {
+            args.extend([
+                "127.0.0.1".into(),
+                port.to_string().into(),
+                root.clone().into(),
+                "127.0.0.1".into(),
+            ]);
+        }
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let thread = std::thread::spawn(move || glidenfs::serve_until(&args, stop));
+        let mut farm = Self {
+            exports: served,
+            stop,
+            thread: Some(thread),
+        };
+        for (port, _) in &farm.exports {
+            let up = (0..400).any(|_| {
+                TcpStream::connect(("127.0.0.1", *port)).is_ok() || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    false
+                }
+            });
+            if !up {
+                // Say why: the server's own error, not a bare timeout.
+                let why = match farm.thread.take().filter(|t| t.is_finished()) {
+                    Some(t) => format!("serve_until returned {:?}", t.join()),
+                    None => "no error from serve_until".to_string(),
+                };
+                return fail(format!("an export never accepted a connection: {why}"));
+            }
+        }
+        Ok(farm)
+    }
+
+    /// A client of `export`.
+    pub(crate) fn client(&self, export: usize, owner: &str) -> Res<Client> {
+        let (port, root) = self.exports.get(export).ok_or("no such export")?;
+        Client::on(*port, root.clone(), 4, owner.as_bytes())
+    }
+
+    /// The server thread is still serving: a worker that panicked ends it.
+    pub(crate) fn alive(&self) -> Res<()> {
+        match &self.thread {
+            Some(t) if t.is_finished() => fail("serve_until returned while serving"),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for Farm {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }

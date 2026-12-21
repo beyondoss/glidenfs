@@ -3,17 +3,14 @@
 //! tenant A trying to see or change what tenant B sees, as a client of B's
 //! listener or by exhausting a per-export budget, and names the audit rows it
 //! closes. Tenant B is the victim and must behave as if A did not exist.
-use super::wire::{Client, Dec, Enc, How, StateId, nfs};
-use super::{Res, check};
-use std::{
-    ffi::OsString,
-    path::PathBuf,
-    sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use super::generators::model::{Probe, Turn};
+use super::generators::{self as g};
+use super::model::World;
+use super::wire::{Client, Dec, Enc, Farm, How, StateId, nfs};
+use super::{Res, check, settings};
+use hegel::TestCase;
+use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Two exports served by one process, owned by one test: the listener port
 /// and root of each. A test that exhausts a per-export budget (the two cap
@@ -29,9 +26,7 @@ use std::{
 /// joining the server on drop so its reservation is returned before the next
 /// pair starts, keeps the process at three exports however many tests there are.
 struct Pair {
-    exports: [(u16, PathBuf); 2],
-    stop: &'static AtomicBool,
-    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    farm: Farm,
     _turn: MutexGuard<'static, ()>,
 }
 
@@ -40,70 +35,17 @@ static ONE_PAIR: Mutex<()> = Mutex::new(());
 impl Pair {
     fn start(test: &str) -> Res<Self> {
         let turn = ONE_PAIR.lock().unwrap_or_else(PoisonError::into_inner);
-        // Both probes stay open until both ports are chosen, so the two
-        // exports cannot be handed the same port.
-        let probe = || std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string());
-        let (first, second) = (probe()?, probe()?);
-        let port_of =
-            |l: &std::net::TcpListener| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string());
-        let (port_a, port_b) = (port_of(&first)?, port_of(&second)?);
-        let one = |side: &str, port: u16| -> Res<(u16, PathBuf)> {
-            let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-                .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
-            Ok((port, root))
-        };
-        let exports = [one("a", port_a)?, one("b", port_b)?];
-        drop((first, second));
-        let mut args: Vec<OsString> = Vec::new();
-        for (port, root) in &exports {
-            args.extend([
-                "127.0.0.1".into(),
-                port.to_string().into(),
-                root.clone().into(),
-                "127.0.0.1".into(),
-            ]);
-        }
-        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-        let thread = std::thread::spawn(move || glidenfs::serve_until(&args, stop));
-        let mut pair = Self {
-            exports,
-            stop,
-            thread: Some(thread),
+        Ok(Self {
+            farm: Farm::start(test, 2)?,
             _turn: turn,
-        };
-        for (port, _) in &pair.exports {
-            let up = (0..400).any(|_| {
-                std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok() || {
-                    std::thread::sleep(Duration::from_millis(25));
-                    false
-                }
-            });
-            if !up {
-                // Say why: the server's own error, not a bare timeout.
-                let why = match pair.thread.take().filter(|t| t.is_finished()) {
-                    Some(t) => format!("serve_until returned {:?}", t.join()),
-                    None => "no error from serve_until".to_string(),
-                };
-                return Err(format!("an export never accepted a connection: {why}"));
-            }
-        }
-        Ok(pair)
-    }
-
-    fn client(&self, export: usize, owner: &str) -> Res<Client> {
-        let (port, root) = self.exports.get(export).ok_or("no such export")?;
-        Client::on(*port, root.clone(), 4, owner.as_bytes())
+        })
     }
 }
 
-impl Drop for Pair {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+impl std::ops::Deref for Pair {
+    type Target = Farm;
+    fn deref(&self) -> &Farm {
+        &self.farm
     }
 }
 
@@ -345,5 +287,133 @@ fn an_export_out_of_lock_owners_leaves_the_other_export_its_locks() {
             return Err(format!("B's lock after A's exhaustion gave {status}"));
         }
         Ok(())
+    });
+}
+
+// ----------------------------------------------------- generated histories
+
+/// The two exports of the generated property, started once and never
+/// stopped (the process exit ends them): a server per case would cost a
+/// second a case. Their 128 MiB of the replay budget is held for the run, as
+/// `Pair` holds it for a test.
+fn duo() -> Res<&'static Farm> {
+    static DUO: OnceLock<Res<Farm>> = OnceLock::new();
+    DUO.get_or_init(|| Farm::start("duo", 2))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// The operations a probe runs behind a PUTFH, and their arguments.
+const HANDLE_PROBES: [(u32, &[u32]); 3] = [
+    (nfs::ACCESS, &[0x3f]),
+    (nfs::GETATTR, &[1, 1, 1 << 1]),
+    (nfs::READ, &[0, 0, 0, 0, 0, 0, 16]),
+];
+
+const BIND_CONN_TO_SESSION: u32 = 41;
+
+/// Tenant `from` presents what it was given to the other tenant's listener,
+/// as a client of that tenant: every one of them is refused, as in
+/// `tenant_a_handles_and_sessions_mean_nothing_on_tenant_b`.
+fn probe(worlds: &mut [World; 2], from: usize, probe: Probe) -> Res<()> {
+    let to = 1 - from;
+    match probe {
+        Probe::Handle { file, op } => {
+            let fh = worlds.get(from).ok_or("tenant")?.handle(file);
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&fh);
+            let label = if let Some((code, args)) = HANDLE_PROBES.get(op) {
+                ops.word(*code).words(args);
+                *code
+            } else {
+                // OPEN by name through the other tenant's directory handle.
+                let id = worlds.get_mut(to).ok_or("tenant")?.client(0)?.clientid;
+                ops.words(&[nfs::OPEN, 0, 1, 0]).quad(id).opaque(b"x");
+                ops.words(&[0, 0]).opaque(b"n0");
+                nfs::OPEN
+            };
+            let victim = worlds.get_mut(to).ok_or("tenant")?.client(0)?;
+            let got = Dec(&victim.run(&ops, 2)?.rest).op(nfs::PUTFH)?;
+            if got != nfs::STALE {
+                return Err(format!(
+                    "operation {label} on tenant {from}'s handle gave {got} on {to}"
+                ));
+            }
+        }
+        Probe::Session { op } => {
+            let id = worlds.get_mut(from).ok_or("tenant")?.client(0)?.session;
+            let victim = worlds.get_mut(to).ok_or("tenant")?.client(0)?;
+            let status = if op == 0 {
+                // The id in SEQUENCE: no reply, and nothing cached.
+                let own = victim.session;
+                let next = victim.seq.first().copied().unwrap_or(0);
+                victim.session = id;
+                let reply = victim.call(0, (next, 0, 0, true), &Enc::default(), 0);
+                victim.session = own;
+                let reply = reply?;
+                if !reply.rest.is_empty() {
+                    return Err("a foreign session id returned results".to_string());
+                }
+                reply.sequence
+            } else {
+                let mut ops = Enc::default();
+                if op == 1 {
+                    ops.word(nfs::DESTROY_SESSION).fixed(&id);
+                } else {
+                    ops.word(BIND_CONN_TO_SESSION).fixed(&id).words(&[3, 0]);
+                }
+                let conn = victim.conns.first_mut().ok_or("connection")?;
+                let code = if op == 1 {
+                    nfs::DESTROY_SESSION
+                } else {
+                    BIND_CONN_TO_SESSION
+                };
+                Dec(&conn.compound(&ops, 1)?.results).op(code)?
+            };
+            if status != nfs::BADSESSION {
+                return Err(format!("tenant {from}'s session id gave {status} on {to}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tenant isolation (RFC 8881 §2.10.6.1 for sessions, §4.1 and §15.1.2.1 for
+/// handles; design rows M1-M4 of verify/isolation-design.md): two tenants
+/// with the same client identities, the same names and the same sequence of
+/// operations each behave as the model of its own state says, whatever the
+/// other does between their steps, and every id one tenant presents on the
+/// other's listener is refused. A mismatch in tenant B after a step of tenant
+/// A is the leak: B's directory, sizes, bytes, share modes and lock conflicts
+/// are audited after every turn.
+#[hegel::test(settings())]
+fn tenants_never_see_each_other(tc: TestCase) {
+    let history = tc.draw(g::model::tenant_history());
+    check(|| {
+        let duo = duo()?;
+        let make = |t: usize| move |c: usize| duo.client(t, &format!("tenant-client-{c}"));
+        let mut worlds = [World::new(make(0))?, World::new(make(1))?];
+        for (i, turn) in history.iter().enumerate() {
+            let at = |e: String| format!("turn {i} {turn:?}: {e}");
+            match turn {
+                Turn::Act { tenant, step } => {
+                    worlds
+                        .get_mut(*tenant)
+                        .ok_or("tenant")?
+                        .step(step)
+                        .map_err(at)?;
+                }
+                Turn::Probe { from, probe: p } => probe(&mut worlds, *from, *p).map_err(at)?,
+            }
+            for world in &mut worlds {
+                world
+                    .audit()
+                    .map_err(|e| format!("turn {i} {turn:?}: audit: {e}"))?;
+            }
+        }
+        for world in &mut worlds {
+            world.finish()?;
+        }
+        duo.alive()
     });
 }

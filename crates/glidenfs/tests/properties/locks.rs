@@ -13,11 +13,11 @@ use hegel::generators as gs;
 
 /// What each owner holds at each cell.
 #[derive(Default)]
-struct Model {
+pub(crate) struct Model {
     held: [[Option<Kind>; CELLS + 1]; OWNERS],
 }
 
-fn cells(span: Span) -> std::ops::RangeInclusive<usize> {
+pub(crate) fn cells(span: Span) -> std::ops::RangeInclusive<usize> {
     let lo = usize::try_from(span.lo).unwrap_or(CELLS).min(CELLS);
     if span.len == EOF {
         lo..=CELLS
@@ -27,7 +27,7 @@ fn cells(span: Span) -> std::ops::RangeInclusive<usize> {
 }
 
 impl Model {
-    fn at(&self, owner: usize, cell: usize) -> Option<Kind> {
+    pub(crate) fn at(&self, owner: usize, cell: usize) -> Option<Kind> {
         self.held
             .get(owner)
             .and_then(|h| h.get(cell))
@@ -37,7 +37,7 @@ impl Model {
 
     /// RFC 8881 §9.1.2 and §18.10.3: a lock conflicts with a lock of another owner that
     /// overlaps it, unless both are read locks. Returns that owner.
-    fn conflict(&self, owner: usize, kind: Kind, span: Span) -> Option<usize> {
+    pub(crate) fn conflict(&self, owner: usize, kind: Kind, span: Span) -> Option<usize> {
         cells(span).find_map(|cell| {
             (0..OWNERS).filter(|&p| p != owner).find(|&p| {
                 self.at(p, cell)
@@ -48,7 +48,7 @@ impl Model {
 
     /// RFC 8881 §18.10.4: a lock over bytes the owner already holds replaces
     /// the kind there, so a request can upgrade or downgrade.
-    fn set(&mut self, owner: usize, kind: Option<Kind>, span: Span) {
+    pub(crate) fn set(&mut self, owner: usize, kind: Option<Kind>, span: Span) {
         if let Some(held) = self.held.get_mut(owner) {
             for cell in cells(span) {
                 if let Some(slot) = held.get_mut(cell) {
