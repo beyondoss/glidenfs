@@ -53,7 +53,8 @@ impl Catalog {
 
     fn reserve(&mut self, route: Route) -> Result<()> {
         if self.free == 0 {
-            self.refused.bump("handle_catalog_refused", &"no route slots free");
+            self.refused
+                .bump("handle_catalog_refused", &"no route slots free");
             return Err(NO_SPACE);
         }
         if !self.reserved.insert(route) {
