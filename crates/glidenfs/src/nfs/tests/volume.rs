@@ -11,6 +11,7 @@ mod faults;
 mod free;
 mod handles;
 mod io;
+mod lockwire;
 mod locks;
 mod matrix;
 mod names;

@@ -30,6 +30,11 @@ pub(super) fn who(name: &str) -> Who {
     Who(bindings)
 }
 
+/// A connection with no authenticated principal, like the unit-test default.
+pub(super) fn anonymous() -> Who {
+    Who(Bindings::default())
+}
+
 impl Fixture {
     /// One operation as the whole COMPOUND, as `by`: the COMPOUND status and
     /// the reply body after the opcode and its status.

@@ -3,9 +3,12 @@
 //! recovery book; a second server over the same book is the restart, and the
 //! clients return with the same EXCHANGE_ID owners.
 use super::*;
-use crate::status::{GRACE, ISDIR, NO_FH, NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED};
+use crate::status::{
+    DENIED, GRACE, ISDIR, NO_FH, NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED,
+};
 
 const OP_RECLAIM_COMPLETE: u32 = 58;
+const READ_LT: u32 = 1;
 const ITEM: &[u8] = b"item";
 const READ_ACCESS: u32 = 1;
 const BOTH_ACCESS: u32 = 3;
@@ -222,5 +225,51 @@ fn prior_completion_holds_grace_without_granting_reclaim() -> Result<()> {
     );
     r.complete(&mut next)?;
     assert_eq!(r.item(&mut first, &ordinary)?, 0, "grace over");
+    Ok(())
+}
+
+// RFC 8881 §15.1.9.2 and §8.4.2.1: while a reclaim is pending the lock table
+// may be missing locks, so a test for a conflict cannot be answered: LOCKT
+// "may" be refused with NFS4ERR_GRACE exactly as LOCK is, and is answered once
+// every pending client completed.
+#[test]
+fn lockt_waits_for_the_grace_period_like_lock() -> Result<()> {
+    let r = recovery(&BOTH_OWNERS)?;
+    let (mut first, mut second) = (r.client(b"first")?, r.client(b"second")?);
+    let mut stranger = r.client(b"stranger")?;
+    let probe = lock_test(WRITE_LT, 0, 1, b"stranger")?;
+    assert_eq!(r.item(&mut stranger, &probe)?, GRACE.0, "LOCKT in grace");
+    r.complete(&mut first)?;
+    r.complete(&mut second)?;
+    assert_eq!(r.item(&mut stranger, &probe)?, 0, "LOCKT after grace");
+    Ok(())
+}
+
+// RFC 8881 §15.1.9.5: a reclaim that "has encountered a conflict" is
+// NFS4ERR_RECLAIM_CONFLICT, and LOCK lists it. Outside grace the same overlap
+// is an ordinary denial (§18.10.4) that names the holder's range.
+#[test]
+fn a_lock_reclaim_that_conflicts_with_a_reclaimed_lock_is_reclaim_conflict() -> Result<()> {
+    let r = recovery(&BOTH_OWNERS)?;
+    let (mut first, mut second) = (r.client(b"first")?, r.client(b"second")?);
+    let reclaim = |p: &mut Peer, owner: &[u8]| -> Result<Stateid> {
+        let open = open_claim(BOTH_ACCESS, 0, owner, CLAIM_PREVIOUS)?;
+        let reply = r.after.at(p, Place::Child(ITEM), &open)?;
+        assert_eq!(reply.status, 0, "reclaim OPEN");
+        reply.stateid()
+    };
+    let (a, b) = (reclaim(&mut first, b"first")?, reclaim(&mut second, b"second")?);
+    let held = lock_new(a, b"shared", WRITE_LT, 1, 0, 10)?;
+    assert_eq!(r.item(&mut first, &held)?, 0, "first reclaims its lock");
+    let clash = lock_new(b, b"shared", READ_LT, 1, 5, 1)?;
+    assert_eq!(r.item(&mut second, &clash)?, RECLAIM_CONFLICT.0, "reclaim");
+    r.complete(&mut first)?;
+    r.complete(&mut second)?;
+    let ordinary = lock_new(b, b"shared", READ_LT, 0, 5, 1)?;
+    let denied = r.after.at(&mut second, Place::Child(ITEM), &ordinary)?;
+    assert_eq!(denied.status, DENIED.0, "ordinary LOCK");
+    let mut x = Input(&denied.results);
+    x.take(8)?;
+    assert_eq!((x.quad()?, x.quad()?), (0, 10), "the holder's range");
     Ok(())
 }
