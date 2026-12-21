@@ -690,11 +690,9 @@ fn nr_35_access_on_an_append_only_file_offers_neither_modify_nor_delete() -> Res
     req.at(&[V])?.named(28, b"f")?;
     assert_ne!(w.send(&req)?.status, 0, "removed an append-only file");
     assert_eq!(fs::read(f.root.join("f"))?, b"abc");
-    if supported & MODIFY != 0 {
-        assert_eq!(access & MODIFY, 0, "MODIFY offered");
-    }
-    if supported & DELETE != 0 {
-        assert_eq!(access & DELETE, 0, "DELETE offered");
-    }
+    // What still works on an append-only file is offered: reading it and
+    // appending to it. MODIFY (rewrite) and DELETE are the two it refuses.
+    assert_eq!(supported & (READ | MODIFY | EXTEND), READ | MODIFY | EXTEND);
+    assert_eq!(access & (READ | MODIFY | EXTEND | DELETE), READ | EXTEND);
     Ok(())
 }

@@ -23,13 +23,25 @@ const NOBODY: u32 = 65534;
 /// test (`module::path::name`); the parent starts the child and passes only if
 /// the child's run of the same test passes. The child checks that it is not root.
 pub(crate) fn run(test: &str, body: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    run_in_groups(test, &[], body)
+}
+
+/// As [`run`], with the child a member of the supplementary `groups` (its
+/// primary group stays `nobody`), so a test can make a directory whose group
+/// is not the caller's effective group. A non-empty list needs `setpriv`,
+/// because a supplementary group list cannot be set without `unsafe`.
+pub(crate) fn run_in_groups(
+    test: &str,
+    groups: &[u32],
+    body: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     if std::env::var_os(CHILD).is_some() {
         if rustix::process::geteuid().is_root() {
             return Err(io::Error::other("the unprivileged child is root"));
         }
         return body();
     }
-    let out = child(test)?;
+    let out = child(test, groups)?;
     // A name that matches no test also exits 0, so require that it ran one.
     if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("running 1 test") {
         return Ok(());
@@ -42,13 +54,48 @@ pub(crate) fn run(test: &str, body: impl FnOnce() -> io::Result<()>) -> io::Resu
     )))
 }
 
-fn child(test: &str) -> io::Result<Output> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1");
-    if rustix::process::geteuid().is_root() {
-        command.gid(NOBODY).uid(NOBODY);
-    }
+fn child(test: &str, groups: &[u32]) -> io::Result<Output> {
+    let exe = std::env::current_exe()?;
+    let args = ["--exact", test, "--nocapture", "--test-threads=1"];
+    let root = rustix::process::geteuid().is_root();
+    let mut command = if groups.is_empty() {
+        let mut direct = Command::new(exe);
+        direct.args(args).env(CHILD, "1");
+        if root {
+            direct.gid(NOBODY).uid(NOBODY);
+        }
+        direct
+    } else {
+        // `setpriv` sets the supplementary groups; `sudo` lets a user who is
+        // not root run it, as that same user.
+        let (uid, gid) = if root {
+            (NOBODY, NOBODY)
+        } else {
+            (
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+            )
+        };
+        let list = groups
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut setpriv = if root {
+            Command::new("setpriv")
+        } else {
+            let mut sudo = Command::new("sudo");
+            sudo.args(["-n", "setpriv"]);
+            sudo
+        };
+        setpriv
+            .args(["--reuid", &uid.to_string(), "--regid", &gid.to_string()])
+            .args(["--groups", &list])
+            .arg("env")
+            .arg(format!("{CHILD}=1"))
+            .arg(exe)
+            .args(args);
+        setpriv
+    };
     command.output()
 }

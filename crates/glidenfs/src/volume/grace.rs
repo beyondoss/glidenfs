@@ -165,6 +165,8 @@ impl Grant<'_> {
     }
 
     pub(super) fn install<T>(grant: Option<Self>, apply: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        crate::nfs::seam::mid_grant();
         match grant {
             None => apply(),
             Some(Self::First(grace, mut book, record)) => {

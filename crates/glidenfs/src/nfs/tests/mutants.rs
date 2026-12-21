@@ -1,0 +1,290 @@
+//! Tests written to kill mutants that an earlier sweep wrongly called
+//! equivalent. Each one forces, with a test-only seam (`nfs::seam`), the
+//! interleaving the mutant changes. Expectations come from the quoted text,
+//! not from the code under test.
+use super::independent_b::{Request, Wire};
+use super::volume::{Place, open_fh};
+use super::*;
+use std::{io, os::unix::fs::MetadataExt, process::Command};
+use std::{
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+const OP_CREATE: u32 = 6;
+const OP_RENAME: u32 = 29;
+const OP_SETATTR: u32 = 34;
+const OP_SAVEFH: u32 = 32;
+const V: &[u8] = b"v000";
+/// RFC 8881 §5.6 Table 4 and §6.2.5: the attributes below.
+const ATTR_OWNER_GROUP: u32 = 37;
+const ATTR_TIME_MODIFY_SET: u32 = 54;
+const ATTR_MODE_SET_MASKED: u32 = 74;
+/// RFC 8881 §3.2: createtype4 NF4DIR.
+const NF4DIR: u32 = 2;
+/// RFC 8881 §15.1: statuses these tests expect.
+const STATUS_PERM: u32 = 1;
+const STATUS_INVAL: u32 = 22;
+const STATUS_ATTRNOTSUPP: u32 = 10032;
+/// Generous bound for something that must finish at once.
+const SETTLED: Duration = Duration::from_secs(10);
+/// Long enough for a request that is not blocked to finish, short enough to
+/// keep the failing run quick.
+const NOT_BLOCKED: Duration = Duration::from_secs(2);
+
+// grace.rs `Grant::Ordinary` doc: "An ordinary request made while a courtesy
+// client holds state. It may take that state from the client, which must first
+// be recorded (`forfeit`), and the book ranks above every lock the request
+// takes." With no courtesy client there is nothing to take, so an ordinary
+// request must not keep the recovery book (the one lock every client's
+// recovery decision takes) through its work: a new client's CREATE_SESSION
+// (RFC 8881 §18.36, whose confirmation takes the book and nothing else)
+// finishes while the first client's OPEN is mid-request. Guard `occupied()` -> true holds the
+// book through every ordinary request.
+#[test]
+fn an_ordinary_request_without_a_courtesy_client_does_not_hold_the_recovery_book() -> Result<()> {
+    let mut volume = Fixture::new()?;
+    let scratch = volume.root.clone();
+    volume.export.volume.test_grace(&scratch)?;
+    let f = Arc::new(volume);
+    fs::write(f.root.join("a"), b"a")?;
+    fs::write(f.root.join("b"), b"b")?;
+    let mut first = f.caller(true)?;
+    // The first state a client publishes promotes its record; its next
+    // request is the ordinary one.
+    f.at(&mut first, Place::Child(b"a"), &open_fh(1, 0, b"o1")?)?;
+    let (done, outcome) = mpsc::channel();
+    let server = Arc::clone(&f);
+    let _armed = crate::nfs::seam::arm_mid_grant(move || {
+        let (finished, wait) = mpsc::channel();
+        thread::spawn(move || {
+            // A new client's CREATE_SESSION confirms it in the book.
+            let _ = finished.send(server.caller(false).map(|_| 0));
+        });
+        let _ = done.send(wait.recv_timeout(NOT_BLOCKED));
+    });
+    let reply = f.at(&mut first, Place::Child(b"b"), &open_fh(1, 0, b"o2")?)?;
+    assert_eq!(reply.status, 0, "ordinary OPEN");
+    let waited = outcome.recv_timeout(SETTLED).map_err(|_| BAD_XDR)?;
+    let finished = waited.ok();
+    assert!(
+        finished.is_some(),
+        "CREATE_SESSION waited on the book held by an ordinary OPEN"
+    );
+    assert_eq!(finished.transpose()?, Some(0), "CREATE_SESSION");
+    Ok(())
+}
+
+// No RFC sentence orders a server's locks; the oracle is that every RENAME is
+// answered (RFC 8881 §18.26.3 gives it a reply of its own), here for two
+// clients at once renaming in opposite directions between the same two
+// directories. Each RENAME takes both directories' locks, so they must be
+// taken in one order whatever the direction (never call order). The seam holds
+// each rename after its first lock until the other rename has its first lock
+// too, or 500 ms pass: a fixed order times out (the second rename cannot get
+// that lock) and both finish, a call-order rename leaves each holding one lock
+// and neither is ever answered.
+#[test]
+fn renames_in_opposite_directions_take_the_directory_locks_in_one_order() -> Result<()> {
+    let f = Arc::new(Fixture::new()?);
+    fs::create_dir_all(f.root.join("d1"))?;
+    fs::create_dir_all(f.root.join("d2"))?;
+    fs::write(f.root.join("d1/x"), b"x")?;
+    fs::write(f.root.join("d2/y"), b"y")?;
+    let rendezvous = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let (done, finished) = mpsc::channel();
+    for (from, to, old, new) in [("d1", "d2", "x", "x2"), ("d2", "d1", "y", "y2")] {
+        let (f, rendezvous, done) = (Arc::clone(&f), Arc::clone(&rendezvous), done.clone());
+        thread::spawn(move || {
+            let run = || -> Result<u32> {
+                let mut w = Wire::new(&f)?;
+                let mut req = Request::default();
+                req.at(&[V, from.as_bytes()])?.op(OP_SAVEFH);
+                req.at(&[V, to.as_bytes()])?.op(OP_RENAME);
+                req.body.opaque(old.as_bytes())?;
+                req.body.opaque(new.as_bytes())?;
+                let _armed = crate::nfs::seam::arm_between_rename_locks(move || {
+                    let (held, changed) = &*rendezvous;
+                    let Ok(mut held) = held.lock() else { return };
+                    *held += 1;
+                    changed.notify_all();
+                    let _ =
+                        changed.wait_timeout_while(held, Duration::from_millis(500), |n| *n < 2);
+                });
+                Ok(w.send(&req)?.status)
+            };
+            let _ = done.send(run());
+        });
+    }
+    for _ in 0..2 {
+        let status = finished.recv_timeout(SETTLED);
+        assert!(status.is_ok(), "opposite renames deadlocked");
+        assert_eq!(
+            status.map_err(|_| BAD_XDR)?.map_err(|_| BAD_XDR)?,
+            0,
+            "RENAME"
+        );
+    }
+    assert!(f.root.join("d2/x2").exists() && f.root.join("d1/y2").exists());
+    Ok(())
+}
+
+// RFC 8881 §6.2.4: "A server MUST NOT return bits other than those defined
+// above in a GETATTR or READDIR operation, and it MUST return NFS4ERR_INVAL
+// if bits other than those defined above are set in a SETATTR, CREATE, OPEN,
+// VERIFY, or NVERIFY operation." The defined bits are the twelve of 0xfff,
+// and mode_set_masked (§6.2.5) is a pair of mode4 values, so an undefined bit
+// in either the value or the mask is INVAL, even when both words carry the
+// same bit. A pair of defined bits is well formed: the server does not
+// advertise the attribute (§5.8.2.46 lets it), so ATTRNOTSUPP.
+#[test]
+fn mode_set_masked_with_undefined_bits_in_either_word_is_inval() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("f"), b"x")?;
+    let mut w = Wire::new(&f)?;
+    for ((value, mask), want) in [
+        ((0x1000u32, 0x1000u32), STATUS_INVAL),
+        ((0x1000, 0), STATUS_INVAL),
+        ((0, 0x1000), STATUS_INVAL),
+        ((0x8000_0000, 0x8000_0000), STATUS_INVAL),
+        ((0o644, 0o644), STATUS_ATTRNOTSUPP),
+        ((0xfff, 0xfff), STATUS_ATTRNOTSUPP),
+    ] {
+        let mut req = Request::default();
+        req.at(&[V, b"f"])?.op(OP_SETATTR);
+        req.body.words(&[0; 4]);
+        req.fattr(
+            ATTR_MODE_SET_MASKED,
+            &[value.to_be_bytes(), mask.to_be_bytes()].concat(),
+        )?;
+        assert_eq!(
+            w.send(&req)?.status,
+            want,
+            "value {value:#x} mask {mask:#x}"
+        );
+    }
+    Ok(())
+}
+
+/// CREATE of a directory `name` whose owner_group is the string `group`.
+fn create_in_group(w: &mut Wire<'_>, name: &[u8], group: u32) -> Result<u32> {
+    let mut req = Request::default();
+    req.at(&[V])?.op(OP_CREATE).body.word(NF4DIR);
+    req.body.opaque(name)?;
+    let mut value = Output::default();
+    value.opaque(group.to_string().as_bytes())?;
+    req.fattr(ATTR_OWNER_GROUP, &value.0)?;
+    Ok(w.send(&req)?.status)
+}
+
+// RFC 8881 §5.8.2.34 owner_group: the group of the object; a server that
+// cannot give a created object the requested group refuses (§15.1.6.1
+// NFS4ERR_PERM). The host decides the group of a new directory entry: the
+// effective group of the caller, or the parent's group when the parent has the
+// setgid bit. The caller is a member of a second group that owns the export
+// root. Without the setgid bit the new directory is the caller's own group, so
+// asking for the parent's group is PERM and asking for one's own succeeds; with
+// the bit set it is the other way round, and the directory really has that group.
+#[test]
+fn create_group_follows_the_setgid_bit_of_a_parent_in_another_group() -> io::Result<()> {
+    const MEMBER_OF: u32 = 4242;
+    crate::volume::unprivileged::run_in_groups(
+        "nfs::tests::mutants::create_group_follows_the_setgid_bit_of_a_parent_in_another_group",
+        &[MEMBER_OF],
+        || {
+            let body = || -> Result<()> {
+                use std::os::unix::fs::{PermissionsExt, chown};
+                let f = Fixture::new()?;
+                let own = rustix::process::getegid().as_raw();
+                assert_ne!(own, MEMBER_OF);
+                chown(&f.root, None, Some(MEMBER_OF))?;
+                let mut w = Wire::new(&f)?;
+                for (mode, parent_group, name) in
+                    [(0o775, own, &b"plain"[..]), (0o2775, MEMBER_OF, b"setgid")]
+                {
+                    fs::set_permissions(&f.root, fs::Permissions::from_mode(mode))?;
+                    let other = if parent_group == own { MEMBER_OF } else { own };
+                    let refused = create_in_group(&mut w, &[name, b"-no"].concat(), other)?;
+                    assert_eq!(
+                        refused, STATUS_PERM,
+                        "{mode:o}: group {other} cannot be given"
+                    );
+                    let made = [name, b"-yes"].concat();
+                    assert_eq!(create_in_group(&mut w, &made, parent_group)?, 0, "{mode:o}");
+                    let name = std::str::from_utf8(&made).map_err(|_| BAD_XDR)?;
+                    assert_eq!(
+                        fs::metadata(f.root.join(name))?.gid(),
+                        parent_group,
+                        "{mode:o}"
+                    );
+                }
+                Ok(())
+            };
+            body().map_err(|e| io::Error::other(format!("{e:?}")))
+        },
+    )
+}
+
+/// A character or block special file at `path`, owned by the caller (the
+/// device numbers of /dev/null; a node is never opened), made with `sudo`.
+fn mknod(path: &std::path::Path, kind: &str) -> io::Result<()> {
+    let owner = format!(
+        "{}:{}",
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw()
+    );
+    for (program, args) in [
+        (
+            "mknod",
+            vec![path.as_os_str(), kind.as_ref(), "1".as_ref(), "3".as_ref()],
+        ),
+        ("chown", vec![owner.as_ref(), path.as_os_str()]),
+    ] {
+        let status = Command::new("sudo")
+            .args(["-n", program])
+            .args(args)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("sudo {program} {path:?}")));
+        }
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.30.3: "The SETATTR operation changes one or more of the
+// attributes of a file system object." time_modify_set (§5.8.2.34, Table 5)
+// is writable on any object, and mode (§6.2.4) likewise: the RFC names no
+// object type for which the times or the mode cannot be set, so a character or
+// block special file takes both, and GETATTR (here: the host's own stat)
+// shows the values.
+#[test]
+fn setattr_times_and_mode_on_a_device_node_are_applied() -> Result<()> {
+    const SET_TO_CLIENT_TIME: u32 = 1;
+    const WHEN: i64 = 1_000_000_000;
+    let f = Fixture::new()?;
+    let mut w = Wire::new(&f)?;
+    for (name, kind) in [("chr", "c"), ("blk", "b")] {
+        mknod(&f.root.join(name), kind)?;
+        let mut req = Request::default();
+        req.at(&[V, name.as_bytes()])?.op(OP_SETATTR);
+        req.body.words(&[0; 4]);
+        let mut time = Output::default();
+        time.word(SET_TO_CLIENT_TIME);
+        time.quad(WHEN as u64);
+        time.word(0);
+        req.fattr(ATTR_TIME_MODIFY_SET, &time.0)?;
+        assert_eq!(w.send(&req)?.status, 0, "SETATTR time_modify_set on {name}");
+        assert_eq!(
+            fs::symlink_metadata(f.root.join(name))?.mtime(),
+            WHEN,
+            "{name}"
+        );
+        let mut req = Request::default();
+        req.at(&[V, name.as_bytes()])?.setattr_mode(0o640)?;
+        assert_eq!(w.send(&req)?.status, 0, "SETATTR mode on {name}");
+        let mode = fs::symlink_metadata(f.root.join(name))?.mode();
+        assert_eq!(mode & 0o7777, 0o640, "{name}");
+    }
+    Ok(())
+}

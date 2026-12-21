@@ -17,6 +17,7 @@ mod independent_b_red;
 mod independent_c;
 mod lifecycle_rows;
 mod lifecycle_wire;
+mod mutants;
 mod principals;
 mod remainder;
 mod session_rows;

@@ -237,10 +237,13 @@ impl Files<'_> {
                     Err(e) => return Err(e),
                 },
                 fs::FileType::Symlink if a.mode.is_some() => return Err(ATTRNOTSUPP),
-                fs::FileType::Fifo | fs::FileType::Socket | fs::FileType::Symlink => None,
-                fs::FileType::BlockDevice | fs::FileType::CharacterDevice if a.mode.is_none() => {
-                    None
-                }
+                // Never opened: a device or FIFO open can block or act on
+                // the device. Mode and times go through the pinned handle.
+                fs::FileType::Fifo
+                | fs::FileType::Socket
+                | fs::FileType::Symlink
+                | fs::FileType::BlockDevice
+                | fs::FileType::CharacterDevice => None,
                 _ => return Err(WRONG_TYPE),
             }
         } else {
@@ -536,6 +539,8 @@ impl Files<'_> {
             (&dest, &source)
         };
         let _first = lock(&first.namespace)?;
+        #[cfg(test)]
+        crate::nfs::seam::between_rename_locks();
         let _second = if Arc::ptr_eq(first, second) {
             None
         } else {

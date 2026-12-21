@@ -355,6 +355,11 @@ fn stateid_kind_by_access_mode_matrix() -> Result<()> {
             );
             let newer = [id[0] + 1, id[1], id[2], id[3]];
             assert_eq!(status(&mut a, newer)?, BAD_STATE.0, "newer seqid, {name}");
+            // 2^31 above the current seqid is a larger value, not a wrapped
+            // smaller one: nothing is near the wrap point (8.2.2), so it is
+            // newer and BAD_STATEID, never OLD_STATEID.
+            let far = [id[0].wrapping_add(1 << 31), id[1], id[2], id[3]];
+            assert_eq!(status(&mut a, far)?, BAD_STATE.0, "seqid +2^31, {name}");
             let unknown = [id[0], 0x5a5a_5a5a, 0x5a5a_5a5a, 0x5a5a_5a5a];
             assert_eq!(
                 status(&mut a, unknown)?,
