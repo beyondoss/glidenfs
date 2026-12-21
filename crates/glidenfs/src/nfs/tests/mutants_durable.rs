@@ -454,10 +454,10 @@ fn scan_with_change(
     let done = Rc::new(RefCell::new(None));
     let sink = Rc::clone(&done);
     let _armed = seam::arm_site(move |site| {
-        if matches!(site, Site::Scanned) {
-            if let Some(change) = change.take() {
-                *sink.borrow_mut() = Some(change(&path));
-            }
+        if matches!(site, Site::Scanned)
+            && let Some(change) = change.take()
+        {
+            *sink.borrow_mut() = Some(change(&path));
         }
     });
     let root = File::open(&export)?;
