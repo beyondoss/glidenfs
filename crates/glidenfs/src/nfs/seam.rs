@@ -14,6 +14,7 @@ thread_local! {
     static ARMED: RefCell<Option<(u32, Hook)>> = const { RefCell::new(None) };
     static MID_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BETWEEN_RENAME_LOCKS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static BEFORE_SETTLE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_ENTRY_STAT: RefCell<Option<VolumeHook>> = const { RefCell::new(None) };
     static MID_ANONYMOUS_IO: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -27,6 +28,7 @@ enum Slot {
     BetweenOperations,
     MidGrant,
     BetweenRenameLocks,
+    BeforeSettle,
     AfterWindowSnapshot,
     AfterEntryStat,
     MidAnonymousIo,
@@ -44,6 +46,7 @@ impl Drop for Armed {
             Slot::BetweenRenameLocks => {
                 BETWEEN_RENAME_LOCKS.with(|armed| *armed.borrow_mut() = None);
             }
+            Slot::BeforeSettle => BEFORE_SETTLE.with(|armed| *armed.borrow_mut() = None),
             Slot::AfterWindowSnapshot => {
                 AFTER_WINDOW_SNAPSHOT.with(|armed| *armed.borrow_mut() = None);
             }
@@ -72,6 +75,21 @@ pub(crate) fn mid_grant() {
 pub(crate) fn arm_between_rename_locks(hook: impl FnOnce() + 'static) -> Armed {
     BETWEEN_RENAME_LOCKS.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
     Armed(Slot::BetweenRenameLocks)
+}
+
+/// Run `hook` once, in the next CREATE on this thread, after the new object
+/// is published and pinned and before the server settles its mode: the window
+/// in which another process of the host can replace the name.
+pub(crate) fn arm_before_settle(hook: impl FnOnce() + 'static) -> Armed {
+    BEFORE_SETTLE.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::BeforeSettle)
+}
+
+/// Called by CREATE before it settles the new object.
+pub(crate) fn before_settle() {
+    if let Some(hook) = BEFORE_SETTLE.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Called by RENAME between its two directory locks.

@@ -384,6 +384,8 @@ impl Files<'_> {
         parent: &File,
         mode: Mode,
     ) -> Result<()> {
+        #[cfg(test)]
+        crate::nfs::seam::before_settle();
         if matches!(target, Create::Directory) {
             let fd = fs::openat2(
                 &dir.file,

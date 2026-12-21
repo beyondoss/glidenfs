@@ -1,0 +1,165 @@
+//! Tests written to kill mutants of `volume/namespace.rs` that the wire tests
+//! missed. Each drives COMPOUNDs against a real export; the expectation of each
+//! comes from the quoted text, not from the code under test.
+use super::independent_b::{Request, Wire};
+use super::*;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+const OP_CREATE: u32 = 6;
+const OP_SETATTR: u32 = 34;
+const V: &[u8] = b"v000";
+/// RFC 8881 §5.6 Table 4: attribute numbers, as bits of the second bitmap word.
+const TIME_ACCESS_SET: u32 = 1 << (48 - 32);
+const TIME_MODIFY_SET: u32 = 1 << (54 - 32);
+/// RFC 8881 §3.3.1 settime4: set_it is SET_TO_CLIENT_TIME4.
+const SET_TO_CLIENT_TIME: u32 = 1;
+
+/// A SETATTR of the current handle of `req`, with the anonymous stateid.
+fn setattr(req: &mut Request, bitmap: [u32; 2], value: &[u8]) -> Result<()> {
+    req.op(OP_SETATTR);
+    req.body.words(&[0; 4]);
+    req.body.words(&[2, bitmap[0], bitmap[1]]);
+    req.body.opaque(value)
+}
+
+/// The attrlist of time_access_set and/or time_modify_set: a settime4 each.
+fn client_times(atime: bool, mtime: bool) -> Output {
+    let mut out = Output::default();
+    for _ in 0..u32::from(atime) + u32::from(mtime) {
+        out.word(SET_TO_CLIENT_TIME);
+        out.quad(1_000_000_000);
+        out.word(0);
+    }
+    out
+}
+
+fn barriers(f: &Fixture) -> (usize, usize) {
+    f.export.volume.barriers_for_test()
+}
+
+// RFC 8881 §18.30.3: "The SETATTR operation changes one or more of the
+// attributes of a file system object" and §18.30.4's reply names in attrsset
+// what "was successfully set"; the server's own stable-storage contract
+// (§18.32.4, the same one as COMMIT's) is that a change a client was told
+// succeeded survives a crash. So every successful SETATTR, whichever
+// attribute it changed (size, mode, access time, modify time, both times),
+// ends in a durability barrier, and one that changed nothing needs none.
+#[test]
+fn every_attribute_a_setattr_changes_is_made_durable_before_the_reply() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("f"), b"contents")?;
+    let mut w = Wire::new(&f)?;
+    type Build = dyn Fn(&mut Request) -> Result<()>;
+    let cases: [(&str, &Build); 5] = [
+        ("size", &|r| setattr(r, [1 << 4, 0], &1u64.to_be_bytes())),
+        ("mode", &|r| setattr(r, [0, 1 << 1], &0o640u32.to_be_bytes())),
+        ("time_access_set", &|r| {
+            setattr(r, [0, TIME_ACCESS_SET], &client_times(true, false).0)
+        }),
+        ("time_modify_set", &|r| {
+            setattr(r, [0, TIME_MODIFY_SET], &client_times(false, true).0)
+        }),
+        ("both times", &|r| {
+            setattr(
+                r,
+                [0, TIME_ACCESS_SET | TIME_MODIFY_SET],
+                &client_times(true, true).0,
+            )
+        }),
+    ];
+    for (what, build) in cases {
+        let before = barriers(&f);
+        let mut req = Request::default();
+        req.at(&[V, b"f"])?;
+        build(&mut req)?;
+        assert_eq!(w.send(&req)?.status, 0, "SETATTR {what}");
+        let after = barriers(&f);
+        assert!(
+            after.0 + after.1 > before.0 + before.1,
+            "SETATTR {what} returned with no durability barrier"
+        );
+    }
+    Ok(())
+}
+
+// The barrier of a SETATTR that restores access to a file the caller can no
+// longer open ("an owner can restore permissions even after chmod 000") is a
+// file-local fsync through the descriptor the new mode allows: read when the
+// mode grants the owner read (RFC 8881 §6.2.4 MODE4_RUSR), write otherwise;
+// §18.32.4's flush is of "the file", and a SETATTR must not pay a whole
+// filesystem sync when the file itself can be synced. A FIFO is never opened
+// (opening one for I/O blocks), so its barrier is the filesystem's.
+#[test]
+fn a_setattr_from_mode_000_syncs_the_file_and_a_fifo_syncs_the_filesystem() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("g"), b"contents")?;
+    let status = std::process::Command::new("mkfifo")
+        .arg(f.root.join("p"))
+        .status()?;
+    assert!(status.success(), "mkfifo");
+    let mut w = Wire::new(&f)?;
+    // (object, mode before, mode asked, expected delta (file, filesystem))
+    let cases: [(&str, u32, u32, (usize, usize)); 3] = [
+        ("g", 0o000, 0o200, (1, 0)),
+        ("g", 0o000, 0o400, (1, 0)),
+        ("p", 0o600, 0o640, (0, 1)),
+    ];
+    for (name, was, asked, delta) in cases {
+        let path = f.root.join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(was))?;
+        let before = barriers(&f);
+        let mut req = Request::default();
+        req.at(&[V, name.as_bytes()])?.setattr_mode(asked)?;
+        assert_eq!(w.send(&req)?.status, 0, "SETATTR mode {asked:o} on {name:?}");
+        let after = barriers(&f);
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1),
+            delta,
+            "barriers of SETATTR mode {asked:o} on {name:?} (was {was:o})"
+        );
+        assert_eq!(fs::symlink_metadata(&path)?.mode() & 0o7777, asked);
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.4.3: CREATE makes "a new object"; it has no business with any
+// other. If the new name is replaced on the host between the server's publish
+// of the directory and its fix-up of that directory's mode (a local process
+// racing the server), the fix-up must fail rather than change the mode of
+// whatever now has the name: a regular file of mode 0644 in one case, and in
+// the other a symbolic link to a directory of mode 0755 (which CREATE, asking
+// for 0700, must not follow). Both objects keep their mode, and CREATE does not
+// report success for the object it did not create.
+#[test]
+fn create_never_changes_the_mode_of_what_took_the_new_name() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut w = Wire::new(&f)?;
+    let target = f.root.join("target");
+    fs::create_dir(&target)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    for kind in ["file", "link"] {
+        let name = f.root.join(format!("d-{kind}"));
+        let swap = name.clone();
+        let _armed = crate::nfs::seam::arm_before_settle(move || {
+            fs::remove_dir(&swap).expect("the new directory is there");
+            if kind == "file" {
+                fs::write(&swap, b"not a directory").expect("replace it");
+                fs::set_permissions(&swap, fs::Permissions::from_mode(0o644)).expect("mode");
+            } else {
+                std::os::unix::fs::symlink("target", &swap).expect("replace it");
+            }
+        });
+        let mut req = Request::default();
+        req.at(&[V])?.op(OP_CREATE);
+        req.body.word(2); // NF4DIR
+        req.body.opaque(format!("d-{kind}").as_bytes())?;
+        req.fattr(33, &0o700u32.to_be_bytes())?;
+        assert_ne!(w.send(&req)?.status, 0, "CREATE of a replaced name ({kind})");
+        assert!(!fs::symlink_metadata(&name)?.is_dir(), "{kind}");
+        if kind == "file" {
+            assert_eq!(fs::metadata(&name)?.mode() & 0o7777, 0o644);
+        }
+        assert_eq!(fs::metadata(&target)?.mode() & 0o7777, 0o755, "{kind}");
+    }
+    Ok(())
+}

@@ -29,6 +29,18 @@ pub(super) struct Writeback {
     failed: AtomicBool,
     #[cfg(test)]
     reopen_error: Mutex<Option<rustix::io::Errno>>,
+    /// Barriers taken so far, per kind (a test reads how a change was made durable).
+    #[cfg(test)]
+    barriers: Barriers,
+}
+
+/// Durability barriers a test counts: `file` is an fsync of one descriptor,
+/// `filesystem` a syncfs of the whole export.
+#[cfg(test)]
+#[derive(Default)]
+struct Barriers {
+    file: std::sync::atomic::AtomicUsize,
+    filesystem: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -51,6 +63,8 @@ impl Writeback {
             failed: AtomicBool::new(false),
             #[cfg(test)]
             reopen_error: Mutex::new(None),
+            #[cfg(test)]
+            barriers: Barriers::default(),
         }
     }
 }
@@ -86,10 +100,18 @@ impl Writeback {
         //# is not an error for there to be nothing to flush on the server.  This
         //# means that the data and metadata that needed to be flushed have
         //# already been flushed or lost during the last server failure.
+        #[cfg(test)]
+        self.barriers
+            .file
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.finish_sync(file.sync_all())
     }
 
     pub(super) fn sync_filesystem(&self, parent: &File) -> Result<()> {
+        #[cfg(test)]
+        self.barriers
+            .filesystem
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.finish_sync(fs::syncfs(parent).map_err(Into::into))
     }
 
@@ -402,6 +424,18 @@ impl Files<'_> {
         out.words(&[count, committed]);
         glidenfs_kernels::commit::append_verifier(&mut out.0, &self.volume.verifier);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Volume {
+    /// (fsyncs of one file, syncfs of the export) taken so far.
+    pub(crate) fn barriers_for_test(&self) -> (usize, usize) {
+        let load = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
+        (
+            load(&self.writeback.barriers.file),
+            load(&self.writeback.barriers.filesystem),
+        )
     }
 }
 
