@@ -149,6 +149,10 @@ pub(crate) fn sessions(
     let mut rec = Recorder::new((&mut stream, &mut capture), case, peer, build).controlled(control);
     let mut boot = Boot::open(&mut rec, nonce)?;
     boot.global_reclaim_complete(&mut rec, "reclaim-complete-0")?;
+    // State the server owes a reclaim for after the crash (RFC 8881 §8.4.2.1).
+    let (directory, _) = super::commit_rows::locate(&mut rec, &mut |cache| boot.next(cache))?;
+    let open_null = open_read(boot.client, Claim::Null("data"))?;
+    exchange(&mut rec, &mut boot, ("open-before", &[], &directory, open_null))?;
     let lost = boot.session;
     let live = then(boot.next(false), &ops(&[OP_PUTROOTFH]));
     step(&mut rec, "seq-live", &[], 2, &live)?;
