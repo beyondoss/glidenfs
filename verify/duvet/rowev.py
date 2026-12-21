@@ -384,7 +384,7 @@ def counts(table, results):
 def line(table, results):
     v, o, t = counts(table, results)
     legacy = sum("legacy reader" in r.deviations for r in results.values())
-    deviating = sum(any(not d.startswith("glidenfs-only") for d in r.deviations) and r.state == "verified"
+    deviating = sum(any(not d.startswith("glidenfs-only") and d != "legacy reader" for d in r.deviations) and r.state == "verified"
                     for r in results.values())
     return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "") + (f" ({legacy} by the family's own reader)" if legacy else "")
 

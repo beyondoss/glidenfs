@@ -130,6 +130,25 @@ class Rows(unittest.TestCase):
         self.assertEqual(got["D2"].state, "mismatch")
         self.assertIn("declared deviation", got["D2"].reasons[0])
 
+    def test_legacy_rows_and_the_cross_check(self):
+        text = TABLE.replace('id = "D5"', 'id = "D5"\nlegacy = "old5"').replace(
+            'id = "D1"', 'id = "D1"\nlegacy = "old1"')
+        (self.root / "legacy.toml").write_text(text)
+        table = rowev.Table(self.root / "legacy.toml")
+        both = {"old1": "verified", "old5": "verified"}
+        got, _ = rowev.decide(table, self.data(), BUILD, outcomes=self.outcomes, external=both)
+        self.assertEqual(got["D5"].state, "verified")  # no case: the family's own reader decides
+        self.assertEqual(got["D1"].state, "verified")
+        self.assertEqual(rowev.counts(table, got), (5, 5, 5))
+        self.assertIn("(1 by the family's own reader)", rowev.line(table, got))
+        # The reader disagrees with the wire: the row is not verified, and a reader that saw it only observed it.
+        got, _ = rowev.decide(table, self.data(), BUILD, outcomes=self.outcomes,
+                              external={"old1": "observed", "old5": "observed"})
+        self.assertEqual((got["D1"].state, got["D5"].state), ("unverified", "unverified"))
+        self.assertIn("family's own reader", got["D1"].reasons[0])
+        got, _ = rowev.decide(table, self.data(), BUILD, outcomes=self.outcomes, external={})
+        self.assertEqual(got["D5"].state, "missing")
+
     def test_pynfs_must_agree_on_both_peers(self):
         got, _ = self.decide(outcomes={"linux": {"SEQ9": "PASS"}, "glidenfs": {"SEQ9": "FAIL"}})
         self.assertEqual(got["D3"].state, "unverified")
