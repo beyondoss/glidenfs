@@ -231,6 +231,10 @@ struct Open<'a> {
 /// Attribute bit 4 (size) in the first bitmap word, and the width of its value (RFC 8881 §5.8.1.5).
 const FATTR4_SIZE_WORD: u32 = 1 << 4;
 const SIZE_BYTES: u32 = 8;
+/// Attribute bit 33 (mode) in the second bitmap word, its width, and mode 0600.
+const FATTR4_MODE_WORD: u32 = 1 << 1;
+const MODE_BYTES: u32 = 4;
+const MODE_RW_OWNER: u32 = 0o600;
 
 /// How an OPEN creates the file (RFC 8881 §18.16.1 openflag4, createhow4).
 enum Create {
@@ -251,11 +255,14 @@ fn open_how(args: &Open<'_>, create: &Create) -> Result<Call> {
     call.opaque(args.owner.as_bytes())?;
     match create {
         Create::No => call.words(&[0]), // OPEN4_NOCREATE
-        Create::Unchecked => call.words(&[1, 0, 0, 0]),
-        Create::Guarded => call.words(&[1, 1, 0, 0]),
+        // Every create sets mode 0600: nfsd would otherwise create the file with mode 0 and refuse the open.
+        Create::Unchecked => call.words(&[1, 0, 2, 0, FATTR4_MODE_WORD, MODE_BYTES, MODE_RW_OWNER]),
+        Create::Guarded => call.words(&[1, 1, 2, 0, FATTR4_MODE_WORD, MODE_BYTES, MODE_RW_OWNER]),
         Create::Truncate => {
-            call.words(&[1, 0, 1, FATTR4_SIZE_WORD, SIZE_BYTES]);
+            let both = SIZE_BYTES + MODE_BYTES;
+            call.words(&[1, 0, 2, FATTR4_SIZE_WORD, FATTR4_MODE_WORD, both]);
             call.quad(0);
+            call.words(&[MODE_RW_OWNER]);
         }
     }
     match args.claim {
