@@ -558,8 +558,11 @@ fn readdir_maxcount_is_exact_to_the_byte() -> Res<()> {
     assert_eq!(status, nfs::OK);
     let exact = u32::try_from(body.len()).map_err(|e| e.to_string())?;
     assert_eq!(readdir_raw(&mut c, &dir, exact, &[])?.1, body);
-    assert_eq!(readdir_raw(&mut c, &dir, exact - 4, &[])?.0, TOOSMALL);
-    assert_eq!(readdir_raw(&mut c, &dir, exact - 1, &[])?.0, TOOSMALL);
+    // A failed READDIR (§15.2) answers with its status alone: no verifier or
+    // half-written list follows it.
+    for short in [exact - 4, exact - 1] {
+        assert_eq!(readdir_raw(&mut c, &dir, short, &[])?, (TOOSMALL, vec![]));
+    }
     let empty = Client::new(2)?;
     let mut e = empty;
     let dir = e.dir.clone();
