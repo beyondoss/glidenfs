@@ -50,11 +50,33 @@ impl Drop for Turn {
     }
 }
 
+/// Filesystem types that keep nothing across a power cut (statfs `f_type`):
+/// tmpfs and ramfs. The server refuses to export one with recovery on.
+const MEMORY_BACKED: [u64; 2] = [0x0102_1994, 0x8584_58f6];
+
+/// Where export roots go: the target directory's scratch space, unless that
+/// is memory-backed (a recorder builds in a `/dev/shm` scratch tree), then
+/// `/var/tmp`. The server's durability check is not loosened.
+fn durable_base() -> Res<PathBuf> {
+    let on_disk = |dir: &PathBuf| {
+        std::fs::create_dir_all(dir).is_ok()
+            && rustix::fs::statfs(dir)
+                .is_ok_and(|fs| !MEMORY_BACKED.contains(&fs.f_type.cast_unsigned()))
+    };
+    [
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        PathBuf::from("/var/tmp"),
+    ]
+    .into_iter()
+    .find(on_disk)
+    .ok_or_else(|| "no durable directory for the export roots".to_string())
+}
+
 /// An empty export root with its `v000` directory, wiped first. A recovery
 /// root also has the identity key and epoch file a new volume starts from.
 pub(crate) fn fresh_root(name: &str, recovery: bool) -> Res<PathBuf> {
     use std::{io::Read, io::Write, os::unix::fs::OpenOptionsExt};
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let root = durable_base()?.join(name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
     if recovery {
