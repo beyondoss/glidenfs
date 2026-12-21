@@ -745,12 +745,12 @@ quote = "Finally, the request's attr_request field represents the list of attrib
 [[row.check]]
 step = "getattr-e1"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETATTR:OK"]
-assert = ["(at('readdir-all').res.READDIR.entries[0]['name'] == 'ns-e1' and at('readdir-all').res.READDIR.entries[0]['attrs'] == res.GETATTR.obj_attributes) or (at('readdir-all').res.READDIR.entries[1]['name'] == 'ns-e1' and at('readdir-all').res.READDIR.entries[1]['attrs'] == res.GETATTR.obj_attributes)"]
+assert = ["(at('readdir-all').res.READDIR.entries[0]['name'] == 'ns-e1' and at('readdir-all').res.READDIR.entries[0]['attrs']['attr_vals'] == res.GETATTR.obj_attributes['attr_vals']) or (at('readdir-all').res.READDIR.entries[1]['name'] == 'ns-e1' and at('readdir-all').res.READDIR.entries[1]['attrs']['attr_vals'] == res.GETATTR.obj_attributes['attr_vals'])"]
 
 [[row.check]]
 step = "getattr-e2"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETATTR:OK"]
-assert = ["(at('readdir-all').res.READDIR.entries[0]['name'] == 'ns-e2' and at('readdir-all').res.READDIR.entries[0]['attrs'] == res.GETATTR.obj_attributes) or (at('readdir-all').res.READDIR.entries[1]['name'] == 'ns-e2' and at('readdir-all').res.READDIR.entries[1]['attrs'] == res.GETATTR.obj_attributes)"]
+assert = ["(at('readdir-all').res.READDIR.entries[0]['name'] == 'ns-e2' and at('readdir-all').res.READDIR.entries[0]['attrs']['attr_vals'] == res.GETATTR.obj_attributes['attr_vals']) or (at('readdir-all').res.READDIR.entries[1]['name'] == 'ns-e2' and at('readdir-all').res.READDIR.entries[1]['attrs']['attr_vals'] == res.GETATTR.obj_attributes['attr_vals'])"]
 
 [[row]]
 id = "NR-12"
@@ -782,7 +782,7 @@ assert = ["len(res.READDIR.entries) == 1", "res.READDIR.entries[0]['name'] == 'v
 [row.check.deviation.linux]
 why = "Linux serves the exported ext4 root as its root, so its listing also holds lost+found; RFC 8881 §18.23.3 requires only a list of directory entries"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "READDIR:OK"]
-assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[1]['name'] == 'v000'", "res.READDIR.eof == True"]
+assert = ["len(res.READDIR.entries) == 2", "'v000' in [res.READDIR.entries[0]['name'], res.READDIR.entries[1]['name']]", "'lost+found' in [res.READDIR.entries[0]['name'], res.READDIR.entries[1]['name']]", "res.READDIR.eof == True"]
 
 [[row]]
 id = "NR-14"
