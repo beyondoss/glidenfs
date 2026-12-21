@@ -1,7 +1,9 @@
 //! Session-layer errors the pynfs tests of EXCHANGE_ID, CREATE_SESSION, DESTROY_CLIENTID, DESTROY_SESSION
 //! and SEQUENCE look for (RFC 8881 §18.35, §18.36, §18.50, §18.37, §18.46). Every step is refused before it
 //! changes state, so the case keeps one client and one session.
-use super::super::evidence::{OP_PUTROOTFH, Recorder, create_session, exchange_id_as, ops, then};
+use super::super::evidence::{
+    OP_PUTROOTFH, Recorder, create_session, exchange_id_as, ops, sequence, then,
+};
 use super::super::*;
 use super::{CSESS3, CSESS23, CSESS25, DESCID3, DESCID7, DSESS9004, EID4, EID7, SEQ2, Slot};
 
@@ -98,4 +100,46 @@ pub(super) fn in_session(rec: &mut Recorder<'_>, slot: &mut Slot) -> Result<()> 
     // RFC 8881 §18.46.3: SEQUENCE must be the first operation; a second one is SEQUENCE_POS.
     let second = super::super::evidence::sequence(&slot.session, slot.next + 1, slot.slot, false);
     slot.step(rec, "seq-not-first", &[SEQ2], (&second, 1))
+}
+
+/// The slot no other step uses: a replayed request, a skipped sequence ID, a slot beyond the table, more
+/// operations than the session allows, and a session ID the server never issued.
+const REPLAY_SLOT: u32 = 3;
+/// A slot ID far above any table size the fixtures grant.
+const SLOT_BEYOND: u32 = 200;
+/// PUTROOTFH operations after SEQUENCE, more than any `ca_maxoperations` a server grants (16 offered).
+const TOO_MANY_OPS_COUNT: u32 = 40;
+const BOGUS_SESSION: [u8; 16] = [0xaa; 16];
+
+pub(super) fn slots(rec: &mut Recorder<'_>, session: &[u8; 16]) -> Result<()> {
+    let root = ops(&[OP_PUTROOTFH]);
+    let first = then(sequence(session, 1, REPLAY_SLOT, true), &root);
+    let original = rec.call("r3-seq-cached", &[SEQ1, SEQ9A], 2, &first)?;
+    // RFC 8881 §2.10.6.1.3: a retransmission gets the cached reply.
+    rec.resend("r3-replay", &[SEQ9A], &original.request)?;
+    // A new request that skips a sequence ID is misordered.
+    rec.call(
+        "r3-seq-skip",
+        &[SEQ13],
+        1,
+        &sequence(session, 3, REPLAY_SLOT, false),
+    )?;
+    let mut many = sequence(session, 2, REPLAY_SLOT, false);
+    for _ in 0..TOO_MANY_OPS_COUNT {
+        many = then(many, &root);
+    }
+    rec.call("r3-too-many-ops", &[SEQ7], 1 + TOO_MANY_OPS_COUNT, &many)?;
+    rec.call(
+        "r3-slot-beyond",
+        &[SEQ8],
+        1,
+        &sequence(session, 2, SLOT_BEYOND, false),
+    )?;
+    rec.call(
+        "r3-seq-bad-session",
+        &[SEQ5],
+        1,
+        &sequence(&BOGUS_SESSION, 1, 0, false),
+    )?;
+    Ok(())
 }

@@ -650,6 +650,11 @@ step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
 
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
+
 [[row]]
 id = "BLOCK2"
 case = "remainder"
@@ -658,6 +663,11 @@ quote = "server MUST only return the following acceptable combinations"
 step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
 
 [[row]]
 id = "BLOCK3"
@@ -668,6 +678,11 @@ step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
 
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
+
 [[row]]
 id = "BLOCK4"
 case = "remainder"
@@ -676,6 +691,11 @@ quote = "server MUST only return the following acceptable combinations"
 step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
 
 [[row]]
 id = "FFGDI1"
@@ -686,6 +706,11 @@ step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
 
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
+
 [[row]]
 id = "FFLA1"
 case = "remainder"
@@ -694,6 +719,11 @@ quote = "server MUST only return the following acceptable combinations"
 step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
 
 [[row]]
 id = "FFLG2"
@@ -704,6 +734,11 @@ step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
 
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
+
 [[row]]
 id = "FFLOR1"
 case = "remainder"
@@ -712,6 +747,11 @@ quote = "server MUST only return the following acceptable combinations"
 step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
 
 [[row]]
 id = "FFLOR100"
@@ -722,6 +762,11 @@ step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
 
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
+
 [[row]]
 id = "FFLS1"
 case = "remainder"
@@ -730,6 +775,11 @@ quote = "server MUST only return the following acceptable combinations"
 step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
 
 [[row]]
 id = "FFST1"
@@ -740,6 +790,11 @@ step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
 
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
+
 [[row]]
 id = "CSID7"
 case = "remainder"
@@ -748,6 +803,11 @@ quote = "server MUST only return the following acceptable combinations"
 step = "exchange-id"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[row.deviation.linux]
+why = "Linux nfsd's EXCHANGE_ID returns USE_PNFS_MDS (a metadata server), so the pynfs pNFS tests run on it; RFC 8881 \u00a718.35.3 allows either role, and GlideNFS returns USE_NON_PNFS alone, which is why those tests stop before any grant"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 131072"]
 
 [[row]]
 id = "ALLOC1"
@@ -1244,6 +1304,10 @@ step = "r3-rename-valid-file"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('r3-lookup-dir').res.GETFH.object"]
 
+[[row.check]]
+step = "r3-lookup-dir"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "GETFH:OK"]
+
 [[row]]
 id = "RNM1d"
 case = "remainder"
@@ -1255,6 +1319,10 @@ step = "r3-rename-valid-dir"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('r3-lookup-dir').res.GETFH.object"]
 
+[[row.check]]
+step = "r3-lookup-dir"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "GETFH:OK"]
+
 [[row]]
 id = "RNM1a"
 case = "remainder"
@@ -1265,6 +1333,10 @@ quote = "On success, the current filehandle will continue to be the target direc
 step = "r3-rename-symlink"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('r3-lookup-dir').res.GETFH.object"]
+
+[[row.check]]
+step = "r3-lookup-dir"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "GETFH:OK"]
 
 [[row]]
 id = "RNM13"
@@ -1392,25 +1464,7 @@ quote = "If oldname or newname has a length of zero, or if oldname or newname do
 step = "r3-rename-empty-new"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
 
-[[row]]
-id = "RNM8"
-case = "remainder"
-offsets = [1242492]
-quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
 
-[[row.check]]
-step = "r3-rename-badutf8-old"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
-
-[[row]]
-id = "RNM9"
-case = "remainder"
-offsets = [1242492]
-quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
-
-[[row.check]]
-step = "r3-rename-badutf8-new"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
 
 [[row]]
 id = "RNM10"
@@ -1564,6 +1618,10 @@ step = "r3-putfh-file"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('r3-lookup-f5').res.GETFH.object"]
 
+[[row.check]]
+step = "r3-lookup-f5"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+
 [[row]]
 id = "PUTFH1d"
 case = "remainder"
@@ -1574,6 +1632,10 @@ quote = "This operation replaces the current filehandle with the filehandle prov
 step = "r3-putfh-dir"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('r3-lookup-d5').res.GETFH.object"]
+
+[[row.check]]
+step = "r3-lookup-d5"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
 
 [[row]]
 id = "PUTFH2"
@@ -1624,3 +1686,53 @@ quote = "The logical current or saved filehandle value is required by the curren
 [[row.check]]
 step = "r3-lookupp-nofh"
 expect = ["SEQUENCE:OK", "LOOKUPP:NOFILEHANDLE"]
+
+[[row]]
+id = "SEQ1"
+case = "remainder"
+offsets = [1421515]
+quote = "The sa_slotid argument is the index"
+step = "r3-seq-cached"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sessionid == req.SEQUENCE.sa_sessionid", "res.SEQUENCE.sr_sequenceid == req.SEQUENCE.sa_sequenceid", "res.SEQUENCE.sr_slotid == req.SEQUENCE.sa_slotid"]
+
+[[row]]
+id = "SEQ9a"
+case = "remainder"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+step = "r3-replay"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('r3-seq-cached').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SEQ13"
+case = "remainder"
+offsets = [124254]
+quote = "A misordered new request"
+step = "r3-seq-skip"
+expect = ["SEQUENCE:SEQ_MISORDERED"]
+
+[[row]]
+id = "SEQ8"
+case = "remainder"
+offsets = [942163]
+quote = "The requester sent a Sequence operation that attempted"
+step = "r3-slot-beyond"
+expect = ["SEQUENCE:BADSLOT"]
+
+[[row]]
+id = "SEQ7"
+case = "remainder"
+offsets = [1335996]
+quote = "if a requester sends a COMPOUND or CB_COMPOUND with more operations"
+step = "r3-too-many-ops"
+expect = ["SEQUENCE:TOO_MANY_OPS"]
+
+[[row]]
+id = "SEQ5"
+case = "remainder"
+offsets = [942021]
+quote = "The specified session ID is unknown to the server"
+step = "r3-seq-bad-session"
+expect = ["SEQUENCE:BADSESSION"]

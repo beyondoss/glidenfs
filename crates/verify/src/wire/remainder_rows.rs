@@ -201,8 +201,6 @@ const RNM12: (&str, &[u64]) = ("RNM12", &[1_241_582]);
 const RNM5: (&str, &[u64]) = ("RNM5", &[928_231]);
 const RNM6: (&str, &[u64]) = ("RNM6", &[1_242_492]);
 const RNM7: (&str, &[u64]) = ("RNM7", &[1_242_492]);
-const RNM8: (&str, &[u64]) = ("RNM8", &[1_242_492]);
-const RNM9: (&str, &[u64]) = ("RNM9", &[1_242_492]);
 const RNM10: (&str, &[u64]) = ("RNM10", &[932_800]);
 const RNM11: (&str, &[u64]) = ("RNM11", &[932_800]);
 const RNM2R: (&str, &[u64]) = ("RNM2r", &[922_312]);
@@ -222,6 +220,12 @@ const LKPP1D: (&str, &[u64]) = ("LKPP1d", &[1_164_186]);
 const LKPP2: (&str, &[u64]) = ("LKPP2", &[1_164_378]);
 const LKPP1R: (&str, &[u64]) = ("LKPP1r", &[1_164_668]);
 const LKPP3: (&str, &[u64]) = ("LKPP3", &[922_006]);
+const SEQ1: (&str, &[u64]) = ("SEQ1", &[1_421_515]);
+const SEQ9A: (&str, &[u64]) = ("SEQ9a", &[123_671]);
+const SEQ13: (&str, &[u64]) = ("SEQ13", &[124_254]);
+const SEQ8: (&str, &[u64]) = ("SEQ8", &[942_163]);
+const SEQ7: (&str, &[u64]) = ("SEQ7", &[1_335_996]);
+const SEQ5: (&str, &[u64]) = ("SEQ5", &[942_021]);
 
 /// One session slot and its next sequence ID; every in-session step advances it.
 struct Slot {
@@ -608,6 +612,7 @@ pub(crate) fn check(
     bad.putfh(b"abc")?;
     slot.step(&mut rec, "r3-putfh-bad", &[PUTFH2], (&bad, 1))?;
     sessions::in_session(&mut rec, &mut slot)?;
+    sessions::slots(&mut rec, &session)?;
     scratch::run(&mut rec, &mut slot, client)?;
     // Decode failures last: each uses its own slot, so a peer that answers without consuming a sequence ID
     // cannot disturb the steps above. RFC 8881 §15.1.1.1: an operation whose arguments end early answers

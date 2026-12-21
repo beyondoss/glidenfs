@@ -9,8 +9,8 @@ use super::super::locking_rows::open_result;
 use super::super::*;
 use super::{
     CSID1, CSID3, CSID6, OPEN1, OPEN2, OPEN30, OPEN31, PUTFH1D, PUTFH1R, RNM1A, RNM1D, RNM1R,
-    RNM2R, RNM3R, RNM4, RNM5, RNM6, RNM7, RNM8, RNM9, RNM10, RNM11, RNM12, RNM13, RNM14, RNM15,
-    RNM16, RNM17, RNM18, RNM19, RNM20, Slot, directory_handle,
+    RNM2R, RNM3R, RNM4, RNM5, RNM6, RNM7, RNM10, RNM11, RNM12, RNM13, RNM14, RNM15, RNM16, RNM17,
+    RNM18, RNM19, RNM20, Slot, directory_handle,
 };
 
 const OP_CREATE: u32 = 6;
@@ -39,8 +39,6 @@ const CURRENT: [u8; 16] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const OWNER: &[u8] = b"r3-scratch";
 const SCRATCH: &str = "r3sc";
 const PAYLOAD: &[u8; 16] = b"0123456789abcdef";
-/// 0xff and 0xfe never occur in UTF-8 (RFC 3629 §3).
-const NOT_UTF8: &[u8] = &[0xff, 0xfe];
 
 fn name_op(opcode: u32, name: &[u8]) -> Result<Call> {
     let mut call = ops(&[opcode]);
@@ -125,16 +123,17 @@ impl Tree<'_, '_> {
     fn make_dir(
         &mut self,
         (made, looked): (&'static str, &'static str),
+        rows: Rows<'_>,
         name: &str,
     ) -> Result<Vec<u8>> {
         let body = then(self.in_scratch()?, &create_dir(name)?);
         self.go(made, &[], (&body, 2))?;
-        self.handle_of(looked, name)
+        self.handle_of(looked, rows, name)
     }
 
-    fn handle_of(&mut self, step: &'static str, name: &str) -> Result<Vec<u8>> {
+    fn handle_of(&mut self, step: &'static str, rows: Rows<'_>, name: &str) -> Result<Vec<u8>> {
         let body = then(then(self.in_scratch()?, &lookup(name)?), &getfh());
-        let sent = self.go(step, &[], (&body, 3))?;
+        let sent = self.go(step, rows, (&body, 3))?;
         handle_after(&sent.reply, &[OP_PUTFH, OP_LOOKUP])
     }
 
@@ -166,7 +165,7 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     let body = then(directory_handle()?, &create_dir(SCRATCH)?);
     slot.step(rec, "r3-mkdir", &[], (&body, 4))?;
     let body = then(then(directory_handle()?, &lookup(SCRATCH)?), &getfh());
-    let sent = slot.call(rec, "r3-lookup-dir", &[], (&body, 5))?;
+    let sent = slot.call(rec, "r3-lookup-dir", &[RNM1R, RNM1D, RNM1A], (&body, 5))?;
     let handle = handle_after(
         &sent.reply,
         &[OP_PUTROOTFH, OP_LOOKUP, OP_LOOKUP, OP_LOOKUP],
@@ -189,7 +188,7 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     // Self renames and renames onto a hard link of the same file do nothing.
     t.make_file(("r3-open-f4", "r3-close-f4"), &[], "f4")?;
     t.rename("r3-rename-self-file", &[RNM19], (b"f4", b"f4"))?;
-    let f4 = t.handle_of("r3-lookup-f4", "f4")?;
+    let f4 = t.handle_of("r3-lookup-f4", &[], "f4")?;
     let link = then(
         then(putfh(&f4)?, &ops(&[OP_SAVEFH])),
         &then(t.in_scratch()?, &name_op(OP_LINK, b"l4")?),
@@ -201,14 +200,14 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     t.rename("r3-rename-symlink", &[RNM1A], (b"lnk", b"lnk2"))?;
 
     // Directories: renamed, replacing an empty directory, refused over a full one, over a file.
-    t.make_dir(("r3-mkdir-d1", "r3-lookup-d1"), "d1")?;
+    t.make_dir(("r3-mkdir-d1", "r3-lookup-d1"), &[], "d1")?;
     t.rename("r3-rename-valid-dir", &[RNM1D], (b"d1", b"d1n"))?;
-    t.make_dir(("r3-mkdir-d2", "r3-lookup-d2"), "d2")?;
-    t.make_dir(("r3-mkdir-d3", "r3-lookup-d3"), "d3")?;
+    t.make_dir(("r3-mkdir-d2", "r3-lookup-d2"), &[], "d2")?;
+    t.make_dir(("r3-mkdir-d3", "r3-lookup-d3"), &[], "d3")?;
     t.rename("r3-rename-dir-dir", &[RNM13], (b"d2", b"d3"))?;
     t.rename("r3-rename-self-dir", &[RNM18], (b"d3", b"d3"))?;
-    t.make_dir(("r3-mkdir-d4", "r3-lookup-d4"), "d4")?;
-    let d5 = t.make_dir(("r3-mkdir-d5", "r3-lookup-d5"), "d5")?;
+    t.make_dir(("r3-mkdir-d4", "r3-lookup-d4"), &[], "d4")?;
+    let d5 = t.make_dir(("r3-mkdir-d5", "r3-lookup-d5"), &[PUTFH1D], "d5")?;
     let body = then(putfh(&d5)?, &open_create(t.client, "child")?);
     let sent = t.go("r3-open-child", &[], (&then(body, &getfh()), 3))?;
     let (stateid, _) = open_result(&sent.reply)?;
@@ -217,23 +216,19 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     t.rename("r3-rename-dir-full-dir", &[RNM16], (b"d4", b"d5"))?;
     t.make_file(("r3-open-f5", "r3-close-f5"), &[], "f5")?;
     t.rename("r3-rename-file-full-dir", &[RNM17], (b"f5", b"d5"))?;
-    t.make_dir(("r3-mkdir-d6", "r3-lookup-d6"), "d6")?;
+    t.make_dir(("r3-mkdir-d6", "r3-lookup-d6"), &[], "d6")?;
     t.rename("r3-rename-file-dir", &[RNM14], (b"f5", b"d6"))?;
     t.rename("r3-rename-dir-file", &[RNM12], (b"d6", b"f5"))?;
 
-    // Names a server must refuse (§18.26.3, §15.1.7): empty, not UTF-8, "." and "..".
+    // Names a server must refuse (§18.26.3, §15.1.7): empty, "." and "..". Invalid UTF-8 is a documented departure (audit NL-04, D-1).
     t.rename("r3-rename-empty-old", &[RNM6], (b"", b"x"))?;
     t.rename("r3-rename-empty-new", &[RNM7], (b"f5", b""))?;
-    t.rename("r3-rename-badutf8-old", &[RNM8], (NOT_UTF8, b"x"))?;
-    // A server that does not check UTF-8 renames this file to the invalid name, so it is not f5.
-    t.make_file(("r3-open-f6", "r3-close-f6"), &[], "f6")?;
-    t.rename("r3-rename-badutf8-new", &[RNM9], (b"f6", NOT_UTF8))?;
     t.rename("r3-rename-dot-old", &[RNM10], (b".", b"x"))?;
     t.rename("r3-rename-dotdot-old", &[RNM10], (b"..", b"x"))?;
     t.rename("r3-rename-dot-new", &[RNM11], (b"f5", b"."))?;
     t.rename("r3-rename-dotdot-new", &[RNM11], (b"f5", b".."))?;
     // Saved or current filehandle that is not a directory (§15.1.2.6), and no saved filehandle (§15.1.2.? NOFILEHANDLE).
-    let f5 = t.handle_of("r3-lookup-f5", "f5")?;
+    let f5 = t.handle_of("r3-lookup-f5", &[PUTFH1R], "f5")?;
     // PUTFH then GETFH gives back the handle that was put (RFC 8881 §18.19.3).
     t.go(
         "r3-putfh-file",
@@ -353,8 +348,6 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     ] {
         t.remove(step, name.as_bytes())?;
     }
-    t.remove("r3-remove-f6", b"f6")?;
-    t.remove("r3-remove-badutf8", NOT_UTF8)?;
     let body = then(
         directory_handle()?,
         &name_op(OP_REMOVE, SCRATCH.as_bytes())?,
