@@ -174,12 +174,6 @@ fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
     })
 }
 
-/// Run one or more local fixture listeners. Only for trusted test environments.
-/// Each group of four arguments supplies loopback, port, export root and peer.
-pub fn serve(args: &[OsString]) -> io::Result<()> {
-    serve_until(args, &AtomicBool::new(false))
-}
-
 /// Run local listeners until cancellation. Each admitted RPC gets a reply
 /// attempt. A slow write or filesystem call can delay termination.
 pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
