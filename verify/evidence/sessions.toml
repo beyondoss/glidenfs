@@ -864,10 +864,13 @@ case = "machine"
 offsets = [932210]
 quote = "An operation that manipulates state was attempted by a principal that was not allowed"
 
+# Alice's session is gone first: nfsd4_destroy_clientid answers CLIENTID_BUSY (RFC 8881 §18.50.3) before it
+# looks at the principal while the client has a session, so only a client without one reaches the check.
 [[row.check]]
 step = "bob-destroy-clientid"
 expect = ["DESTROY_CLIENTID:WRONG_CRED"]
 
+# The refused request left the client in place: alice still destroys it.
 [[row.check]]
-step = "alice-still-serving"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+step = "alice-destroy-clientid"
+expect = ["DESTROY_CLIENTID:OK"]

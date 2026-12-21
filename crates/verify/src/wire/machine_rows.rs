@@ -83,9 +83,14 @@ pub(crate) fn check(
         &destroy_session(&session),
     )?;
     rec.call("bob-bind-connection", &[SS18], 1, &bind_to(&session))?;
+    rec.as_principal(ALICE_CONTEXT);
+    let rows: Rows<'_> = &[DS10, SS18];
+    rec.call("alice-still-serving", rows, 2, &still_serving(&session, 1))?;
+    // Linux answers CLIENTID_BUSY while the client has a session, before it checks the principal.
+    rec.call("alice-destroy-session", &[], 1, &destroy_session(&session))?;
+    rec.as_principal(BOB_CONTEXT);
     rec.call("bob-destroy-clientid", &[SP2], 1, &destroy_clientid(client))?;
     rec.as_principal(ALICE_CONTEXT);
-    let rows: Rows<'_> = &[DS10, SS18, SP2];
-    rec.call("alice-still-serving", rows, 2, &still_serving(&session, 1))?;
+    rec.call("alice-destroy-clientid", &[SP2], 1, &destroy_clientid(client))?;
     rec.finish(dir)
 }
