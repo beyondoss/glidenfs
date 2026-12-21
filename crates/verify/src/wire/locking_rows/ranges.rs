@@ -31,7 +31,6 @@ pub(super) fn run(
     (a, b): (&mut Client, &mut Client),
     shared: &Shared<'_>,
 ) -> Result<()> {
-    let file = shared.file;
     conflicts(rec, (a, b), shared)?;
     split(rec, (a, b), shared)?;
     two_opens(rec, (a, b), shared)
@@ -61,11 +60,7 @@ fn conflicts(
     let after = OFFSET_CONFLICT + LEN;
     let call = on_file(
         file,
-        lock_new(
-            (WRITE_LT, after, LEN),
-            (shared.open_b, 0, 0),
-            (b.id, b"rb"),
-        )?,
+        lock_new((WRITE_LT, after, LEN), (shared.open_b, 0, 0), (b.id, b"rb"))?,
     )?;
     let reply = send(rec, b, "rg-b-adjacent", &[LK_18], 2, &call)?;
     let held_b = lock_result(&reply, OP_LOCK)?;
@@ -146,10 +141,7 @@ fn split(
         ("rg-split-middle", middle),
         ("rg-split-high", OFFSET_SPLIT + 2 * (SPLIT_LEN / 3)),
     ] {
-        let call = on_file(
-            file,
-            lockt(WRITE_LT, offset, SPLIT_LEN / 3, b.id, b"rb")?,
-        )?;
+        let call = on_file(file, lockt(WRITE_LT, offset, SPLIT_LEN / 3, b.id, b"rb")?)?;
         send(rec, b, name, &[LK_25], 2, &call)?;
     }
     Ok(())
@@ -202,13 +194,7 @@ fn two_opens(
     send(rec, b, "rg-b-second-range", &[LK_33], 2, &call)?;
     let call = on_file(
         file,
-        locku(
-            WRITE_LT,
-            0,
-            &current(&held),
-            OFFSET_TWO_OPENS + LEN,
-            LEN,
-        ),
+        locku(WRITE_LT, 0, &current(&held), OFFSET_TWO_OPENS + LEN, LEN),
     )?;
     send(rec, a, "rg-unlock-second-range", &[], 2, &call)?;
     let call = on_file(file, with_stateid(OP_CLOSE, &open_two))?;
