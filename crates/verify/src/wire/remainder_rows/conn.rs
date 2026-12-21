@@ -21,7 +21,7 @@ pub(crate) fn check(
     // SEQ4: a SEQUENCE on a connection the session has not seen binds that connection (§2.10.3.1).
     let client = new_client(&mut rec, ("q4-exchange", &[]), (nonce, "q4"))?;
     let mut session = confirm(&mut rec, ("q4-session", &[]), client)?;
-    session.call(&mut rec, ("q4-first", &[]), (&Call::default(), 0))?;
+    session.call(&mut rec, ("q4-first", &[SEQ4]), (&Call::default(), 0))?;
     rec.second_connection()?;
     session.call(&mut rec, ("q4-unbound-connection", &[SEQ4]), (&Call::default(), 0))?;
     rec.to(Export::A)?;

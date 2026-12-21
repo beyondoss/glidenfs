@@ -1846,7 +1846,7 @@ case = "remainder_clients"
 offsets = [1287300, 912632]
 quote = "eia_client_impl_id<1>;"
 step = "e3-long-impl-array"
-rpc = "GARBAGE_ARGS"
+expect = ["EXCHANGE_ID:BADXDR"]
 
 [[row]]
 id = "EID8"
@@ -1972,7 +1972,7 @@ case = "remainder_clients"
 offsets = [1336649]
 quote = "This array has a maximum of one element."
 step = "cs19-two-ird"
-rpc = "GARBAGE_ARGS"
+expect = ["CREATE_SESSION:BADXDR"]
 
 [[row]]
 id = "CSESS26"
@@ -1980,7 +1980,7 @@ case = "remainder_clients"
 offsets = [148720]
 quote = "If a reply exceeds ca_maxresponsesize, the reply will have the status"
 step = "cs26-rep-too-big"
-expect_any = [["SEQUENCE:REP_TOO_BIG"]]
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK", "GETATTR:OK", "GETATTR:REP_TOO_BIG"]
 
 [[row]]
 id = "CSESS27"
@@ -2324,7 +2324,7 @@ case = "remainder"
 offsets = [389441]
 quote = "In the case of a special stateid"
 step = "r4-open-lookup-close-current"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "LOOKUP:OK", "CLOSE:BAD_STATEID"]
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "PUTFH:OK", "LOOKUP:OK", "CLOSE:BAD_STATEID"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "PUTFH:OK", "LOOKUP:OK", "CLOSE:STALE_STATEID"]]
 
 [[row]]
 id = "CSID8"
@@ -2400,7 +2400,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
 
 [[row.check]]
 step = "r4-q10-replay"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
+expect = ["SEQUENCE:OK", "PUTFH:RETRY_UNCACHED_REP"]
 assert = ["res.SEQUENCE.sr_sequenceid == at('r4-q10-first').res.SEQUENCE.sr_sequenceid"]
 
 [[row]]

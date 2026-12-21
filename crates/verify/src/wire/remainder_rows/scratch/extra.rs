@@ -300,14 +300,14 @@ pub(super) fn stale_rename(t: &mut Tree<'_, '_>) -> Result<()> {
 pub(super) fn replayed_renames(t: &mut Tree<'_, '_>) -> Result<()> {
     t.make_file(("r4-open-q9b", "r4-close-q9b"), &[], "q9b")?;
     let body = t.rename_body(b"q9b", b"q9bn")?;
-    let first = t.slot.call_caching(t.rec, "r4-q9b-first", &[], ((&body, 4), true))?;
+    let first = t.slot.call_caching(t.rec, "r4-q9b-first", &[SEQ9B], ((&body, 4), true))?;
     t.rec.resend("r4-q9b-replay", &[SEQ9B], &first.request)?;
     let body = t.rename_body(b"", b"q9dn")?;
-    let first = t.slot.call_caching(t.rec, "r4-q9d-first", &[], ((&body, 4), true))?;
+    let first = t.slot.call_caching(t.rec, "r4-q9d-first", &[SEQ9D], ((&body, 4), true))?;
     t.rec.resend("r4-q9d-replay", &[SEQ9D], &first.request)?;
     t.make_file(("r4-open-q10", "r4-close-q10"), &[], "q10")?;
     let body = t.rename_body(b"q10", b"q10n")?;
-    let first = t.slot.call_caching(t.rec, "r4-q10-first", &[], ((&body, 4), false))?;
+    let first = t.slot.call_caching(t.rec, "r4-q10-first", &[SEQ10B], ((&body, 4), false))?;
     t.rec.resend("r4-q10-replay", &[SEQ10B], &first.request)?;
     Ok(())
 }

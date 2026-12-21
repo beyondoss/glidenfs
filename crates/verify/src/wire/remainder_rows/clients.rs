@@ -203,12 +203,12 @@ fn exchange_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         ("e5b-first", "e5b-second", "e5b", EID5B, NEW_INCARNATION),
         ("e5d-first", "e5d-second", "e5d", EID5D, FIRST_INCARNATION),
     ] {
-        new_client(rec, (first, &[]), (nonce, tag))?;
+        new_client(rec, (first, &[rows]), (nonce, tag))?;
         let again = exchange(nonce, tag, (verifier, 0))?;
         rec.call(second, &[rows], 1, &again)?;
     }
     // Case 5: a confirmed client that restarts keeps its sessions until the new client ID is confirmed.
-    let old = new_client(rec, ("e5f-first", &[]), (nonce, "e5f"))?;
+    let old = new_client(rec, ("e5f-first", &[EID5F]), (nonce, "e5f"))?;
     let mut session = confirm(rec, ("e5f-session", &[]), old)?;
     let restart = exchange(nonce, "e5f", (NEW_INCARNATION, 0))?;
     let new = client_of(&rec.call("e5f-restart", &[EID5F], 1, &restart)?)?;
@@ -217,7 +217,7 @@ fn exchange_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let stale = sequence(&session.id, session.next, 0, false);
     rec.call("e5f-seq-after-confirm", &[EID5F], 1, &stale)?;
     // Case 2: the same owner and verifier on a confirmed record returns that record.
-    let old = new_client(rec, ("e5h-first", &[]), (nonce, "e5h"))?;
+    let old = new_client(rec, ("e5h-first", &[EID5H]), (nonce, "e5h"))?;
     confirm(rec, ("e5h-session", &[]), old)?;
     rec.call(
         "e5h-again",
@@ -233,7 +233,7 @@ fn exchange_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         ("e6b-first", "e6b-update", "e6b", EID6B, NEW_INCARNATION),
         ("e6d-first", "e6d-update", "e6d", EID6D, FIRST_INCARNATION),
     ] {
-        new_client(rec, (first, &[]), (nonce, tag))?;
+        new_client(rec, (first, &[rows]), (nonce, tag))?;
         let call = exchange(nonce, tag, (verifier, UPD_CONFIRMED_REC_A))?;
         rec.call(second, &[rows], 1, &call)?;
     }
@@ -243,7 +243,7 @@ fn exchange_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     confirm(rec, ("e6f-session", &[]), old)?;
     let call = exchange(nonce, "e6f", (NEW_INCARNATION, UPD_CONFIRMED_REC_A))?;
     rec.call("e6f-update", &[EID6F], 1, &call)?;
-    let old = new_client(rec, ("e6h-first", &[]), (nonce, "e6h"))?;
+    let old = new_client(rec, ("e6h-first", &[EID6H]), (nonce, "e6h"))?;
     confirm(rec, ("e6h-session", &[]), old)?;
     let call = exchange(nonce, "e6h", (FIRST_INCARNATION, UPD_CONFIRMED_REC_A))?;
     rec.call("e6h-update", &[EID6H], 1, &call)?;
@@ -303,7 +303,7 @@ fn create_session_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let c = new_client(rec, ("cs5a-exchange", &[]), (nonce, "cs5a"))?;
     let session = confirm(rec, ("cs5a-first", &[]), c)?;
     let next = c.first.wrapping_add(1);
-    create_at(rec, ("cs5a-second", &[]), (c.id, next))?;
+    create_at(rec, ("cs5a-second", &[CSESS5A]), (c.id, next))?;
     let replay = then(
         sequence(&session.id, session.next, 0, false),
         &create_session(c.id, next),
@@ -313,7 +313,7 @@ fn create_session_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let session = confirm(rec, ("cs5b-first", &[]), c)?;
     let next = c.first.wrapping_add(1);
     let second = then(sequence(&session.id, 1, 0, false), &create_session(c.id, next));
-    rec.call("cs5b-second", &[], 2, &second)?;
+    rec.call("cs5b-second", &[CSESS5B], 2, &second)?;
     create_at(rec, ("cs5b-replay", &[CSESS5B]), (c.id, next))?;
     // A sequence ID two ahead, and one behind, of the slot is SEQ_MISORDERED.
     let c = new_client(rec, ("cs7-exchange", &[]), (nonce, "cs7"))?;
@@ -389,7 +389,7 @@ fn destroy_clientid_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         call
     };
     let lone = new_client(rec, ("d1-exchange", &[]), (nonce, "d1"))?;
-    rec.call("d1-destroy", &[DESCID1], 1, &destroy(lone.id))?;
+    rec.call("d1-destroy", &[DESCID1, DESCID8], 1, &destroy(lone.id))?;
     rec.call("d8-destroy-again", &[DESCID8], 1, &destroy(lone.id))?;
     let holder = new_client(rec, ("d2-exchange-holder", &[]), (nonce, "d2h"))?;
     let mut session = confirm(rec, ("d2-session", &[]), holder)?;
@@ -437,7 +437,7 @@ fn reclaim_complete_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     session.call(rec, ("r3-open-before-complete", &[RECC3]), (&open, 4))?;
     let c = new_client(rec, ("r4-exchange", &[]), (nonce, "r4"))?;
     let mut session = confirm(rec, ("r4-session", &[]), c)?;
-    session.call(rec, ("r4-first", &[]), (&reclaim_complete(false), 1))?;
+    session.call(rec, ("r4-first", &[RECC4]), (&reclaim_complete(false), 1))?;
     session.call(rec, ("r4-second", &[RECC4]), (&reclaim_complete(false), 1))?;
     Ok(())
 }
