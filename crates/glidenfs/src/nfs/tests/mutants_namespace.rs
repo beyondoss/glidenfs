@@ -283,41 +283,46 @@ fn fsid_tells_the_pseudo_root_from_the_export_and_mode_has_no_type_bits() -> Res
 // RFC 8881 §2.10.6.4: a reply is refused only when it "exceeds" the session's
 // ca_maxresponsesize, so a READDIR whose reply is exactly as large as the
 // limit is carried whole and one a byte over is refused with
-// NFS4ERR_REP_TOO_BIG (§15.1.1.5). The size of the one-entry reply is read
-// off the wire from a session with room, then used as the limit.
+// NFS4ERR_REP_TOO_BIG (§15.1.1.5). §18.23.3: "maxcount ... the maximum size
+// of the READDIR4resok structure", so a result of exactly maxcount is carried
+// and a first entry that needs one byte more is NFS4ERR_TOOSMALL. The sizes
+// are read off the wire from a session and a maxcount with room to spare.
 #[test]
-fn a_readdir_reply_exactly_the_response_limit_is_carried_and_one_byte_over_is_refused() -> Result<()> {
+fn a_readdir_reply_exactly_the_limit_is_carried_and_one_byte_over_is_refused() -> Result<()> {
     const READDIR: u32 = 26;
     const ATTR_TYPE: u32 = 1 << 1;
     const REP_TOO_BIG: u32 = 10_066;
+    const TOOSMALL: u32 = 10_005;
     let f = Fixture::new()?;
     // A long name keeps the reply above the smallest response limit a session may have.
     fs::write(f.root.join("n".repeat(200)), b"")?;
-    let readdir = || {
+    // (COMPOUND status, whole reply, READDIR4resok, whether an entry is listed)
+    let listed = |limit: usize, maxcount: usize| -> Result<(u32, usize, usize, bool)> {
+        let mut p = f.caller_sized(true, 8192, u32::try_from(limit).unwrap_or(u32::MAX))?;
         let mut a = Output::default();
         a.word(READDIR);
         a.quad(0);
         a.quad(0);
-        a.words(&[4096, 65_536, 1, ATTR_TYPE]);
-        a
-    };
-    let listed = |limit: usize| -> Result<(u32, usize, bool)> {
-        let limit = u32::try_from(limit).unwrap_or(u32::MAX);
-        let mut p = f.caller_sized(true, 8192, limit)?;
-        let reply = f.at(&mut p, Place::Root, &readdir())?;
+        let maxcount = u32::try_from(maxcount).unwrap_or(u32::MAX);
+        a.words(&[4096, maxcount, 1, ATTR_TYPE]);
+        let reply = f.at(&mut p, Place::Root, &a)?;
         let mut x = Input(&reply.body);
         let entry = reply.status == 0 && x.quad().is_ok() && x.word()? == 1;
-        Ok((reply.status, reply.bytes, entry))
+        Ok((reply.status, reply.bytes, reply.body.len(), entry))
     };
-    let (status, size, entry) = listed(8192)?;
+    let (status, whole, resok, entry) = listed(8192, 65_536)?;
     assert_eq!((status, entry), (0, true), "room to spare");
-    let (status, bytes, entry) = listed(size)?;
+    let exact = listed(whole, resok)?;
     assert_eq!(
-        (status, entry, bytes),
-        (0, true, size),
-        "exactly the limit"
+        (exact.0, exact.1, exact.2, exact.3),
+        (0, whole, resok, true),
+        "exactly the response limit and maxcount"
     );
-    let (status, ..) = listed(size - 1)?;
-    assert_eq!(status, REP_TOO_BIG, "one byte over the limit");
+    assert_eq!(
+        listed(whole - 1, resok)?.0,
+        REP_TOO_BIG,
+        "one byte over the response limit"
+    );
+    assert_eq!(listed(8192, resok - 1)?.0, TOOSMALL, "one byte over maxcount");
     Ok(())
 }
