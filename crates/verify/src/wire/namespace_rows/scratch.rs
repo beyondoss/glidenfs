@@ -54,6 +54,7 @@ fn make_file(
     client: u64,
     in_scratch: &Call,
     (open_step, close_step): (&'static str, &'static str),
+    rows: Rows<'_>,
     name: &str,
 ) -> Result<()> {
     let getfh = ops(&[OP_GETFH]);
@@ -97,8 +98,8 @@ pub(super) fn run(w: &mut Walk<'_, '_>, client: u64, in_dir: &Call) -> Result<()
 
     // A server that refuses the mode (as the RFC requires) made nothing; one that took it made a directory.
     w.go("sc-remove-bad", &[], &[&in_sc, &remove("sc-bad")?])?;
-    make_file(w, client, &in_sc, ("sc-open-f1", "sc-close-f1"), "f1")?;
-    make_file(w, client, &in_sc, ("sc-open-f2", "sc-close-f2"), "f2")?;
+    make_file(w, client, &in_sc, ("sc-open-f1", "sc-close-f1"), &[NC32], "f1")?;
+    make_file(w, client, &in_sc, ("sc-open-f2", "sc-close-f2"), &[], "f2")?;
     let sent = w.go("sc-lookup-f2", &[], &[&in_sc, &lookup("f2")?, &getfh])?;
     let in_second = putfh(&handle_after(&sent, &[22, OP_LOOKUP])?)?;
     let mode = [0, ATTR_MODE_WORD1];
@@ -125,7 +126,7 @@ pub(super) fn run(w: &mut Walk<'_, '_>, client: u64, in_dir: &Call) -> Result<()
     w.go("sc-lookup-new", &[NC32], &[&in_sc, &lookup("f2")?, &getfh])?;
 
     // A saved filehandle whose object is removed later in the compound is STALE at its next use (§15.1.2.7).
-    make_file(w, client, &in_sc, ("sc-open-f3", "sc-close-f3"), "f3")?;
+    make_file(w, client, &in_sc, ("sc-open-f3", "sc-close-f3"), &[], "f3")?;
     w.go(
         "sc-saved-removed",
         &[NF27],

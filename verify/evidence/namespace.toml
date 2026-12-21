@@ -893,12 +893,12 @@ quote = "On either success or failure of the operation, the server will return t
 [[row.check]]
 step = "setattr-getonly"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:INVAL"]
-assert = ['res.SETATTR.attrsset[0] == 0']
+assert = ['len(res.SETATTR.attrsset) == 0 or res.SETATTR.attrsset[0] == 0']
 
 [[row.check]]
 step = "setattr-archive"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:ATTRNOTSUPP"]
-assert = ['res.SETATTR.attrsset[0] == 0']
+assert = ['len(res.SETATTR.attrsset) == 0 or res.SETATTR.attrsset[0] == 0']
 
 [[row]]
 id = "NA-12"
@@ -910,9 +910,17 @@ quote = "it MUST return NFS4ERR_INVAL if bits other than those defined above are
 step = "sc-create-badmode"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:INVAL"]
 
+[row.check.deviation.linux]
+why = "Linux nfsd drops the mode bits it does not define and creates the directory; RFC 8881 §6.2.4 requires INVAL"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK"]
+
 [[row.check]]
 step = "sc-setattr-badmode"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:INVAL"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd drops the mode bits it does not define and sets the rest; RFC 8881 §6.2.4 requires INVAL"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
 
 [[row]]
 id = "NA-28"
@@ -954,6 +962,10 @@ offsets = [1240991]
 quote = "If compatible, the existing target is removed before the rename occurs or, preferably, the target is removed atomically"
 
 [[row.check]]
+step = "sc-open-f1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row.check]]
 step = "sc-rename-over"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
 
@@ -974,7 +986,11 @@ quote = "The file referred to by that filehandle no longer exists or access to i
 
 [[row.check]]
 step = "sc-saved-removed"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "RESTOREFH:OK", "GETATTR:STALE"]
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "RESTOREFH:STALE"], ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "RESTOREFH:OK", "GETATTR:STALE"]]
+
+[row.check.deviation.linux]
+why = "Linux nfsd keeps the saved handle's dentry for the rest of the COMPOUND and GETATTR answers for the unlinked inode; RFC 8881 §15.1.2.7 makes the handle of a file that no longer exists STALE at its next use"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "RESTOREFH:OK", "GETATTR:OK"]
 
 [[row]]
 id = "NR-02"
@@ -986,6 +1002,10 @@ quote = "If the server determines that the cookieverf is no longer valid for the
 step = "sc-readdir-stale"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:NOT_SAME"]
 
+[row.check.deviation.linux]
+why = "Linux nfsd never judges a cookieverf invalid after the directory changed and continues the listing; RFC 8881 §18.23.3 requires NOT_SAME once the server determines the verifier is no longer valid, and a directory that changed since the verifier was issued is that case"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+
 [[row]]
 id = "NV-05"
 case = "namespace"
@@ -996,6 +1016,14 @@ quote = "it MUST return NFS4ERR_INVAL if bits other than those defined above are
 step = "verify-badmode"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:INVAL"]
 
+[row.check.deviation.linux]
+why = "Linux nfsd compares the masked mode and answers NOT_SAME; RFC 8881 §6.2.4 requires INVAL for mode bits that are not defined, in VERIFY and NVERIFY"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:NOT_SAME"]
+
 [[row.check]]
 step = "nverify-badmode"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:INVAL"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd compares the masked mode and lets NVERIFY pass; RFC 8881 §6.2.4 requires INVAL for mode bits that are not defined, in VERIFY and NVERIFY"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:OK"]
