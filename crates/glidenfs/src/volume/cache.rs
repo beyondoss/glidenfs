@@ -164,7 +164,9 @@ impl Source<'_> {
             return Ok(None);
         }
         if catalog.free == 0 && !catalog.reserved.contains(&route) {
-            catalog.refused.bump("handle_catalog_refused", &"no route slots free");
+            catalog
+                .refused
+                .bump("handle_catalog_refused", &"no route slots free");
             return Err(DELAY);
         }
         Ok(Some(route))
