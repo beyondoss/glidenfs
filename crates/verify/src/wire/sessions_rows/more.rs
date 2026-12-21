@@ -263,7 +263,10 @@ fn bad_tag(rec: &mut Recorder<'_>, session: &Id) -> Result<()> {
 fn callback_path(rec: &mut Recorder<'_>, peer: Peer, owner: u64) -> Result<()> {
     let (client, first) = exchange(rec, "exchange-id-cb", owner)?;
     let mut call = create_session_with(client, first, &Parm::AuthSys)?;
-    call.0[CREATE_FLAGS_AT..CREATE_FLAGS_AT + 4].copy_from_slice(&CONN_BACK_CHAN.to_be_bytes());
+    call.0
+        .get_mut(CREATE_FLAGS_AT..CREATE_FLAGS_AT + 4)
+        .ok_or("short CREATE_SESSION")?
+        .copy_from_slice(&CONN_BACK_CHAN.to_be_bytes());
     let sent = rec.call("create-session-cb", &[], 1, &call)?;
     let (session, _) = granted(&sent.reply)?;
     step(
