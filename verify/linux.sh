@@ -62,6 +62,21 @@ if [[ $crash != 0 ]]; then
     add_tool "$(command -v dumpe2fs)" dumpe2fs
 fi
 network=(-netdev "user,id=net,restrict=on,hostfwd=tcp:127.0.0.1:$port-:2049")
+# A second export on its own port and its own disk: GlideNFS serves it as a second listener, Linux nfsd as a
+# second export of the one server (verify/EVIDENCE.md "Two exports").
+second=${GLIDENFS_SECOND_EXPORT_PORT:-}
+drives=()
+if [[ -n $second ]]; then
+    if [[ ! $second =~ ^[1-9][0-9]{3,4}$ ]] || ((second < 1024 || second > 65535 || second == port)) ||
+       [[ -n $neighbor || $fault != 0 || $restart != 0 || $budget != 0 || $crash != 0 || -n ${SUITE_DIR:-} ||
+          ${GLIDENFS_GUEST_SIGNED_LOAD:-0} != 0 || ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_COMMIT:-0} != 0 ]]; then
+        echo 'A second export needs a distinct port and a plain guest.' >&2
+        exit 2
+    fi
+    network[1]+=",hostfwd=tcp:127.0.0.1:$second-:2050"
+    touch "$root/second"
+    drives=(-drive "file=$tmp/second.img,format=raw,if=virtio")
+fi
 if [[ -n $neighbor ]]; then
     network[1]+=",hostfwd=tcp:127.0.0.1:$neighbor-:2050"
     install -m644 "$(dirname "$0")/linux/fault-neighbor" "$root/fault-neighbor"
@@ -163,7 +178,7 @@ if [[ $fault == 1 ]]; then
     echo "$GLIDENFS_FAULT_TRIAL" >"$root/fault-trial"
 fi
 build_image "${modules[@]}"
-for disk in root volume; do
+for disk in root volume ${second:+second}; do
     truncate -s 64M "$tmp/$disk.img"
     mkfs.ext4 -q "${format[@]}" "$tmp/$disk.img"
 done
@@ -211,7 +226,7 @@ with open("nbd.trace", "x", buffering=1 if os.getenv("GLIDENFS_CACHE_WRITEBACK")
             -no-reboot -accel kvm -cpu host -m 512 -smp 2 -serial stdio \
             -kernel "$kernel" -initrd "$tmp/initrd" -append "console=ttyS0 panic=1 quiet${1:-}" \
             -drive "file=$tmp/root.img,format=raw,if=virtio" \
-            -drive "file=$volume,format=raw,if=virtio" \
+            -drive "file=$volume,format=raw,if=virtio" "${drives[@]}" \
             "${trace[@]}" "${network[@]}" \
             -device virtio-net-pci,netdev=net
     }

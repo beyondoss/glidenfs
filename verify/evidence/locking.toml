@@ -309,6 +309,100 @@ step = "release-lockowner"
 expect = ["SEQUENCE:OK", "RELEASE_LOCKOWNER:NOTSUPP"]
 
 [[row]]
+id = "TI-01"
+case = "locking"
+offsets = [922491]
+quote = "The current or saved filehandle value designating an argument to the current operation is invalid."
+
+# Export A's identifiers on export B, and B's on A. GlideNFS makes each export a server of its own.
+# Linux serves both exports from one nfsd, so one session, client id and file handle space covers both:
+# every check where Linux accepts the other export's identifier says so as a declared deviation.
+[[row.check]]
+step = "xexport-session"
+expect = ["SEQUENCE:BADSESSION"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's session is a session of the same server"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "xexport-fh"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's file handle names a file of the same server"
+expect = ["SEQUENCE:OK", "PUTFH:OK"]
+
+[[row.check]]
+step = "xexport-fh-reverse"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: B's file handle names a file of the same server"
+expect = ["SEQUENCE:OK", "PUTFH:OK"]
+
+[[row.check]]
+step = "xexport-state"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+[[row.check]]
+step = "xexport-state-reverse"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+[[row]]
+id = "TI-06"
+case = "locking"
+offsets = [922491]
+quote = "The current or saved filehandle value designating an argument to the current operation is invalid."
+
+# The answer for a handle that names a file of another export is the answer for a handle that names nothing.
+[[row.check]]
+step = "xexport-fh"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+assert = ["res.status == at('xexport-fh-unknown').res.status"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's file handle names a file of the same server"
+expect = ["SEQUENCE:OK", "PUTFH:OK"]
+
+[[row.check]]
+step = "xexport-fh-unknown"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+
+[[row]]
+id = "TI-18"
+case = "locking"
+offsets = [1291782]
+quote = "The client ID returned by EXCHANGE_ID is only unique relative to the combination of"
+
+[[row.check]]
+step = "exchange-id-export-b"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_server_owner['so_major_id'] != at('exchange-id').res.EXCHANGE_ID.eir_server_owner['so_major_id']"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: both are the same server owner"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_server_owner['so_major_id'] == at('exchange-id').res.EXCHANGE_ID.eir_server_owner['so_major_id']"]
+
+[[row]]
+id = "TI-19"
+case = "locking"
+offsets = [236243]
+quote = "The filehandle in the NFS protocol is a per-server unique identifier"
+
+[[row.check]]
+step = "root-fh-export-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "root-fh-export-b"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object != at('root-fh-export-a').res.GETFH.object"]
+
+[[row]]
 id = "TI-05"
 case = "locking"
 offsets = [920192]
@@ -356,6 +450,14 @@ quote = "The specified session ID is unknown to the server"
 step = "ti-seq-unknown"
 expect = ["SEQUENCE:BADSESSION"]
 
+[[row.check]]
+step = "xexport-session"
+expect = ["SEQUENCE:BADSESSION"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's session is a session of the same server"
+expect = ["SEQUENCE:OK"]
+
 [[row]]
 id = "TI-17"
 case = "locking"
@@ -369,6 +471,22 @@ expect = ["CREATE_SESSION:STALE_CLIENTID"]
 [[row.check]]
 step = "ti-destroyclient-stale"
 expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row.check]]
+step = "xexport-create-session"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's client id is a client of the same server, and the sequence id is out of order"
+expect = ["CREATE_SESSION:SEQ_MISORDERED"]
+
+[[row.check]]
+step = "xexport-destroy-clientid"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's client id is a client of the same server and still has a session"
+expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
 
 [[row]]
 id = "LK-16"

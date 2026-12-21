@@ -13,6 +13,16 @@ pub(super) const OP_PUTROOTFH: u32 = 24;
 
 /// The capture file a recorder writes next to `evidence.json`.
 pub(super) const CAPTURE: &str = "client.wire";
+/// The capture of the second export's connection.
+pub(super) const CAPTURE_B: &str = "client-b.wire";
+
+/// The export a COMPOUND goes to. Export B has its own listener on GlideNFS and its own fsid on Linux
+/// (verify/EVIDENCE.md "Two exports"); each has a connection and a capture of its own.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Export {
+    A,
+    B,
+}
 
 /// Audit rows an exchange answers: `(row id, Duvet offsets)`.
 pub(super) type Rows<'r> = &'r [(&'static str, &'static [u64])];
@@ -23,15 +33,22 @@ pub(super) struct Sent {
 }
 
 struct Mark {
+    capture: &'static str,
     id: &'static str,
     step: &'static str,
     xid: u32,
     offsets: &'static [u64],
 }
 
-pub(super) struct Recorder<'a> {
+struct Lane<'a> {
     stream: &'a mut TcpStream,
     capture: &'a mut File,
+    name: &'static str,
+}
+
+pub(super) struct Recorder<'a> {
+    lanes: Vec<Lane<'a>>,
+    on: usize,
     case: &'static str,
     peer: Peer,
     build: String,
@@ -58,14 +75,40 @@ impl<'a> Recorder<'a> {
         build: &str,
     ) -> Self {
         Self {
-            stream,
-            capture,
+            lanes: vec![Lane {
+                stream,
+                capture,
+                name: CAPTURE,
+            }],
+            on: 0,
             case,
             peer,
             build: build.to_owned(),
             xid: 0,
             marks: Vec::new(),
         }
+    }
+
+    /// Add the connection to export B. Every later call goes to the export last chosen with `to`.
+    pub(super) fn with_export_b(
+        mut self,
+        (stream, capture): (&'a mut TcpStream, &'a mut File),
+    ) -> Self {
+        self.lanes.push(Lane {
+            stream,
+            capture,
+            name: CAPTURE_B,
+        });
+        self
+    }
+
+    /// Send the next calls to `export` (the first export until this is called).
+    pub(super) fn to(&mut self, export: Export) -> Result<()> {
+        self.on = match export {
+            Export::A => 0,
+            Export::B => 1,
+        };
+        ensure(self.on < self.lanes.len(), "export B has no connection")
     }
 
     /// Send `COMPOUND(minorversion 1, ops)`, record both frames and the rows `step` answers.
@@ -110,16 +153,19 @@ impl<'a> Recorder<'a> {
             .get_mut(..4)
             .ok_or("missing XID")?
             .copy_from_slice(&self.xid.to_be_bytes());
-        transport::write_frame(&mut *self.capture, &request, 0)?;
-        transport::send_call(self.stream, &request).map_err(|e| format!("{step}: {e}"))?;
-        let reply = transport::record(&mut *self.stream).map_err(|e| format!("{step}: {e}"))?;
-        transport::write_frame(&mut *self.capture, &reply, 0)?;
+        let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
+        transport::write_frame(&mut *lane.capture, &request, 0)?;
+        transport::send_call(lane.stream, &request).map_err(|e| format!("{step}: {e}"))?;
+        let reply = transport::record(&mut *lane.stream).map_err(|e| format!("{step}: {e}"))?;
+        transport::write_frame(&mut *lane.capture, &reply, 0)?;
+        let capture = lane.name;
         ensure(
             reply.get(..4) == Some(&self.xid.to_be_bytes()[..]),
             "reply XID differs from the call",
         )?;
         for &(id, offsets) in rows {
             self.marks.push(Mark {
+                capture,
                 id,
                 step,
                 xid: self.xid,
@@ -139,10 +185,16 @@ impl<'a> Recorder<'a> {
             self.build.len() == 64 && self.build.bytes().all(|c| c.is_ascii_hexdigit()),
             "build hash",
         )?;
+        let names: Vec<String> = self
+            .lanes
+            .iter()
+            .map(|lane| format!("\"{}\"", lane.name))
+            .collect();
         let mut text = format!(
-            "{{\"case\":\"{}\",\"peer\":\"{peer}\",\"build_sha256\":\"{}\",\"captures\":[\"{CAPTURE}\"],\"rows\":[",
+            "{{\"case\":\"{}\",\"peer\":\"{peer}\",\"build_sha256\":\"{}\",\"captures\":[{}],\"rows\":[",
             token(self.case)?,
-            self.build
+            self.build,
+            names.join(",")
         );
         for (i, mark) in self.marks.iter().enumerate() {
             let offsets: Vec<String> = mark.offsets.iter().map(u64::to_string).collect();
@@ -150,15 +202,18 @@ impl<'a> Recorder<'a> {
                 text.push(',');
             }
             text.push_str(&format!(
-                "{{\"id\":\"{}\",\"step\":\"{}\",\"capture\":\"{CAPTURE}\",\"xid\":{},\"offsets\":[{}]}}",
+                "{{\"id\":\"{}\",\"step\":\"{}\",\"capture\":\"{}\",\"xid\":{},\"offsets\":[{}]}}",
                 token(mark.id)?,
                 token(mark.step)?,
+                token(mark.capture)?,
                 mark.xid,
                 offsets.join(",")
             ));
         }
         text.push_str("]}\n");
-        self.capture.flush().map_err(|e| e.to_string())?;
+        for lane in self.lanes {
+            lane.capture.flush().map_err(|e| e.to_string())?;
+        }
         let mut out = OpenOptions::new()
             .write(true)
             .create_new(true)

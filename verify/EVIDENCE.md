@@ -84,6 +84,23 @@ code. A failing decode is a finding, not a reason to loosen the decoder.
    (cfg(test)) in `wire.rs` and a `live_ext4_<case>` test in `fixture/paired.rs` shaped like
    `live_ext4_sessions`. The test needs `#[ignore]` and the same `ext4_pair` harness. The decoder cannot see
    other sessions: use one TCP connection per capture, or add more named captures.
+   **Two exports and a second principal.** A case that needs export B uses
+   `ext4_pair_two_exports` instead of `ext4_pair` (it hands the case the address of B) and builds its recorder with
+   `Recorder::new(A, ..).with_export_b(B)`; B has its own connection and capture (`client-b.wire`, listed in the
+   manifest). `rec.to(Export::B)` sends every later `call` to B until `rec.to(Export::A)`. Create B's client,
+   session and file on B (`client_on_b`, `walk_b` in `wire/locking_rows.rs`), then use A's session id, client id,
+   file handle or stateid there; a step's `at('step')` assertions reach across both captures.
+   The guest (`GLIDENFS_SECOND_EXPORT_PORT`, `verify/linux.sh`, `verify/linux/init`) gives both peers a second
+   ext4 disk with the same tree: GlideNFS serves it as a second listener (`/export/b`, port 2050), Linux nfsd as
+   a second export of its one server (`/export/b/v000`, `fsid=2`; reach it with `LOOKUP b`). Linux has ONE
+   session, client id, file handle and stateid space for both exports, GlideNFS one per export, so a check where
+   GlideNFS must refuse A's identifier on B declares the Linux answer as a deviation whose `why` says so; a
+   stateid of another client is refused by both. Principal 2 is not available: the decoder
+   (`wirecap.py`) does not unwrap RPCSEC_GSS, so a krb5i capture decodes to nothing; GlideNFS grants exactly one
+   principal per export (`--krb5i SERVICE ADDR PORT ROOT PRINCIPAL`), so a second principal cannot share an
+   export with the first; and AUTH_SYS gives no distinct principal. Rows the RFC ties to principals (TI-11,
+   TI-12, TI-14, TI-15 by another principal, SB-T2) stay on their unit tests until `wirecap.py` reads
+   integrity-protected frames.
 7. **Run it.**
    - `cd verify/duvet && python3 -B -m unittest test_rowev test_wirecap test_rowev_tables` (needs `target/duvet/inputs`).
    - `~/.cache/tmp/gnfs-e2b.sh ... cargo clippy -p glidenfs-verify --all-targets -- -D warnings` and `cargo fmt --check`.

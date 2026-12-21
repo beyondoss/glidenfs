@@ -158,6 +158,20 @@ if [ -s /suite-dir ]; then
         fi
     fi
 fi
+if [ -f /second ]; then
+    # Export B: its own disk, mounted under a directory of the first export's root, same shape as v000.
+    mkdir -m 755 /export/b /export/b/v000
+    mount -t ext4 /dev/vdc /export/b/v000
+    rmdir /export/b/v000/lost+found
+    mkdir /export/b/v000/d000
+    (
+        cd /export/b/v000/d000
+        printf '%031d' 0 | tr 0 x >item
+        dd if=/dev/zero of=data bs=1M count=1 2>/dev/null
+        chown 1000:1000 . .. item data
+        chmod 700 . ..
+    )
+fi
 cd /export/v000/d000
 if [ "$resume" = 0 ]; then
     printf '%031d' 0 | tr 0 x >item
@@ -255,6 +269,7 @@ if [ -x /bin/glidenfs ]; then
             chown 1000:1000 /run/test /run/test/service
             set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST 10.0.2.15 2049 /export alice@GLIDENFS.TEST
         fi
+        if [ -f /second ]; then set -- "$@" 10.0.2.15 2050 /export/b 10.0.2.2; fi
         set -- /bin/glidenfs "$@"
         if [ -x /bin/strace ]; then
             ulimit -Sn 64
@@ -285,6 +300,7 @@ else
 opts=sync,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,sec=$security
 echo "/export 10.0.2.2(ro,fsid=0,$opts)" >/etc/exports
 echo "/export/v000 10.0.2.2(rw,fsid=1,$opts)" >>/etc/exports
+if [ -f /second ]; then echo "/export/b/v000 10.0.2.2(rw,fsid=2,$opts)" >>/etc/exports; fi
 mount -t nfsd nfsd /proc/fs/nfsd
 mount -t rpc_pipefs sunrpc /run/rpc_pipefs
 exportfs -ra
@@ -320,6 +336,7 @@ start_nfsd() {
     grep -qx "$lease" /proc/fs/nfsd/nfsv4gracetime
     grep -qx "$lease" /proc/fs/nfsd/nfsv4leasetime
     echo 'tcp 2049' >/proc/fs/nfsd/portlist
+    if [ -f /second ]; then echo 'tcp 2050' >/proc/fs/nfsd/portlist; fi
     echo 4 >/proc/fs/nfsd/threads
 }
 start_nfsd

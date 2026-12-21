@@ -165,20 +165,67 @@ fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `ext4_pair` with a second export on both peers: its own disk, fsid and port (GlideNFS: a second
+/// listener; Linux: a second export of the one nfsd). `run` gets the address of export B.
+#[cfg(test)]
+fn ext4_pair_two_exports(
+    run: impl Fn(&mut Service, SocketAddr, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
+) -> Result<()> {
+    ext4_pair_on(true, |server, second, dir, peer, nonce, log, expected| {
+        run(
+            server,
+            second.ok_or("no second export")?,
+            dir,
+            peer,
+            nonce,
+            log,
+            expected,
+        )
+    })
+}
+
 #[cfg(test)]
 fn ext4_pair(
     run: impl Fn(&mut Service, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
 ) -> Result<()> {
+    ext4_pair_on(false, |server, _, dir, peer, nonce, log, expected| {
+        run(server, dir, peer, nonce, log, expected)
+    })
+}
+
+#[cfg(test)]
+fn ext4_pair_on(
+    two_exports: bool,
+    run: impl Fn(
+        &mut Service,
+        Option<SocketAddr>,
+        &Path,
+        wire::Peer,
+        u64,
+        &mut File,
+        &str,
+    ) -> Result<()>,
+) -> Result<()> {
     with_pair(|base, name, exe, peer, nonce, hash| {
-        let mut server = guest(base, name, exe, None)?;
         let dir = base.join(name);
+        let (mut server, second) = if two_exports {
+            fs::create_dir(&dir)?;
+            let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+            let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+            let mut cmd = guest_command(addr, exe, None, None, wire::Auth::Sys)?;
+            cmd.env("GLIDENFS_SECOND_EXPORT_PORT", second.port().to_string());
+            println!("Starting {name} with two exports");
+            (Service::start(&dir, cmd, addr, "READY")?, Some(second))
+        } else {
+            (guest(base, name, exe, None)?, None)
+        };
         let model = dir.join("model");
         seed(&model)?;
         let expected = local_observation(&model, None)?;
         let mut log = File::create_new(dir.join("manifest"))?;
         writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
         witness(&mut server, None, &model, &mut log, None)?;
-        run(&mut server, &dir, peer, nonce, &mut log, &expected)?;
+        run(&mut server, second, &dir, peer, nonce, &mut log, &expected)?;
         witness(&mut server, None, &model, &mut log, None)
     })
 }
@@ -323,9 +370,15 @@ fn live_ext4_io_recovery() -> Result<()> {
 #[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_locking() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
-    ext4_pair(|server, dir, peer, nonce, _, _| {
+    ext4_pair_two_exports(|server, second, dir, peer, nonce, _, _| {
         wire::locking_rows::check(
-            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            [
+                (link(server)?, File::create_new(dir.join("client.wire"))?),
+                (
+                    connect(&second)?,
+                    File::create_new(dir.join("client-b.wire"))?,
+                ),
+            ],
             nonce,
             peer,
             &build,
