@@ -71,6 +71,25 @@ const UPDATE: u32 = 0x4000_0000;
 const CONFIRMED: u32 = 0x8000_0000;
 const CB_PATH_DOWN: u32 = 1;
 const NON_PNFS: u32 = 0x0001_0000;
+/// SEQ4_STATUS_CB_PATH_DOWN_SESSION and SEQ4_STATUS_BACKCHANNEL_FAULT (RFC
+/// 8881 §18.46.3), the other two bits of `Backchannel::status`.
+const CB_PATH_DOWN_SESSION: u32 = 0x200;
+const BACKCHANNEL_FAULT: u32 = 0x400;
+/// The EXCHANGE_ID flag bits a client may set besides UPDATE (RFC 8881 §18.35.3:
+/// SUPP_MOVED_REFER, SUPP_MOVED_MIGR, BIND_PRINC_STATEID, USE_*_PNFS_*).
+const EXCHANGE_FLAGS: u32 = 0x0007_0103;
+// Each word below is built with `|` from flag bits that never overlap, so `|`,
+// `^` and `+` give one value: the status word of a SEQUENCE reply (the three
+// callback bits, reclaim needed, state revoked), the EXCHANGE_ID reply flags
+// (confirmed, non-pNFS) and the EXCHANGE_ID flags a request may carry.
+const _: () = {
+    let callback = CB_PATH_DOWN | CB_PATH_DOWN_SESSION | BACKCHANNEL_FAULT;
+    assert!(callback & RESTART_RECLAIM_NEEDED == 0);
+    assert!(callback & EXPIRED_SOME_STATE_REVOKED == 0);
+    assert!(RESTART_RECLAIM_NEEDED & EXPIRED_SOME_STATE_REVOKED == 0);
+    assert!(CONFIRMED & NON_PNFS == 0);
+    assert!(UPDATE & EXCHANGE_FLAGS == 0);
+};
 
 #[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
 pub(crate) struct ClientId(pub u64);
@@ -617,7 +636,7 @@ impl Sessions {
         volume: Option<&Volume>,
     ) -> Result<()> {
         let flags = args.flags;
-        if flags & !(UPDATE | 0x0007_0103) != 0 || !args.valid_impl {
+        if flags & !(UPDATE | EXCHANGE_FLAGS) != 0 || !args.valid_impl {
             return Err(INVAL);
         }
         let machine = args.protection.machine();
@@ -1181,6 +1200,8 @@ impl Session {
         //# on the slot processing.
         let decision = state.decide(seq.serial, request, &seq.caller)?;
         let mut window = self.callback.window();
+        #[cfg(test)]
+        crate::nfs::seam::after_window_snapshot();
         if seq.slot > window.highest && decision == Decision::Run {
             // A new serial proves receipt of the old reply (§2.10.6.1).
             *state = Slot::Retired;
@@ -1285,6 +1306,25 @@ impl Session {
                     too_big,
                 }))
             }
+        }
+    }
+}
+#[cfg(test)]
+impl Sessions {
+    /// The replay buffer of `slot` after its request ran: (capacity,
+    /// identity length). A test reads what the slot really holds.
+    pub(crate) fn replay_buffer_for_test(
+        &self,
+        id: SessionId,
+        slot: usize,
+    ) -> Result<(usize, usize)> {
+        let session = self.find(id)?;
+        let state = lock(session.slots.get(slot).ok_or(BADSLOT)?)?;
+        match &*state {
+            Slot::Done {
+                bytes, request_len, ..
+            } => Ok((bytes.capacity(), *request_len)),
+            _ => Err(MISORDERED),
         }
     }
 }

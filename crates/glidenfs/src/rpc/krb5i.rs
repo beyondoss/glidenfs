@@ -37,6 +37,42 @@ const IDLE_CONTEXT: Duration = Duration::from_secs(180);
 const MAX_TOKEN: usize = 65536;
 type Handle = [u8; 16];
 
+/// Test seam: change a token the mechanism produced before the code that
+/// guards its shape sees it. The real mechanism never produces a token that
+/// trips these guards, so a test cannot reach them any other way.
+#[cfg(test)]
+mod seam {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum Token {
+        /// The privacy wrap of a reply's results.
+        Wrap,
+        /// The MIC that verifies a reply.
+        Verifier,
+    }
+
+    thread_local! {
+        static ARMED: Cell<Option<(Token, fn(&mut Vec<u8>))>> = const { Cell::new(None) };
+    }
+
+    /// Change the next `which` token this thread's server produces, then disarm.
+    pub(super) fn arm(which: Token, change: fn(&mut Vec<u8>)) {
+        ARMED.with(|armed| armed.set(Some((which, change))));
+    }
+
+    pub(super) fn apply(which: Token, token: &[u8]) -> Vec<u8> {
+        let mut token = token.to_vec();
+        if let Some((armed, change)) = ARMED.with(Cell::get) {
+            if armed == which {
+                ARMED.with(|armed| armed.set(None));
+                change(&mut token);
+            }
+        }
+        token
+    }
+}
+
 enum Failure {
     BadCred,
     Rejected,
@@ -127,12 +163,17 @@ impl Context {
 #[derive(Clone)]
 pub(crate) struct Peer(Arc<Mutex<Context>>);
 
+// Nothing in a server build compares or prints a Peer: only the tests that
+// assert on a session's callback security do, so the impls exist for them.
+#[cfg(test)]
 impl PartialEq for Peer {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
+#[cfg(test)]
 impl Eq for Peer {}
+#[cfg(test)]
 impl std::fmt::Debug for Peer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Peer")
@@ -319,7 +360,15 @@ impl Acceptor {
         table.get(handle).cloned().ok_or(Failure::Credential)
     }
     fn create(&self, source: Option<IpAddr>) -> Result<(Handle, Arc<Mutex<Context>>)> {
-        let now = Instant::now();
+        self.create_at(source, Instant::now())
+    }
+    /// `create` at the instant `now`: the contexts that are no longer usable
+    /// then are recycled first.
+    fn create_at(
+        &self,
+        source: Option<IpAddr>,
+        now: Instant,
+    ) -> Result<(Handle, Arc<Mutex<Context>>)> {
         let mut table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
         table.retain(|_, entry| {
             // Only recycle unused handles. A request can release the GSS
@@ -830,6 +879,8 @@ impl Context {
                 .gss
                 .wrap(true, bytes)
                 .map_err(fault("wrap", Failure::Silent))?;
+            #[cfg(test)]
+            let wrapped = seam::apply(seam::Token::Wrap, &wrapped);
             if !sealed(&wrapped) || wrapped.len().next_multiple_of(4) - bytes.len() != trailer {
                 return Err(Failure::Silent);
             }
@@ -856,6 +907,8 @@ impl Context {
             .gss
             .get_mic(&value.to_be_bytes())
             .map_err(fault("verifier", Failure::Context))?;
+        #[cfg(test)]
+        let tag = seam::apply(seam::Token::Verifier, &tag);
         if tag.len() > 400 {
             return Err(Failure::Context);
         }
@@ -923,24 +976,10 @@ impl Acceptor {
             .map_err(|_| io::Error::other("table full"))?;
         let mut ctx = crate::session::lock_io(&context)?;
         ctx.gss = server;
-        ctx.conf = ctx
-            .gss
-            .info()
-            .is_ok_and(|info| info.flags.contains(CtxFlags::GSS_C_CONF_FLAG));
-        // The same admission the handshake applies: only a granted principal.
-        let source = ctx
-            .gss
-            .info()
-            .and_then(|info| info.source_name.export())
-            .map_err(io::Error::other)?;
-        let Decision::Admit(who) =
-            admission::admit(&self.admission, Evidence::Name(&source), Flavor::Gss)
-        else {
-            return Err(io::Error::other("principal outside the grant"));
-        };
-        ctx.principal = Some(Arc::new(who));
-        ctx.until = Instant::now() + Duration::from_secs(3600);
-        ctx.phase = Phase::Active(Window::default());
+        // The same requirements and admission the handshake's last step
+        // applies: the flags, the target, the lifetime and a granted principal.
+        self.complete(&mut ctx, &mut Output::default())
+            .map_err(|_| io::Error::other("context refused by the grant"))?;
         Ok(id)
     }
 }
@@ -1054,6 +1093,23 @@ mod tests {
             "a closed context in use was recycled"
         );
         assert!(table.contains_key(&live) && table.contains_key(&fresh));
+        drop(table);
+
+        // The table never holds more than MAX_CONTEXTS: established contexts
+        // do not count toward negotiation room, but they fill the table, so
+        // a context is refused at the cap whoever holds the places.
+        let full = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
+        {
+            let mut table = crate::session::lock_io(&full.contexts)?;
+            for n in 0..MAX_CONTEXTS - 1 {
+                table.insert([n as u8 + 1; 16], established(None));
+            }
+        }
+        assert!(full.create(None).is_ok(), "the last place");
+        assert!(
+            matches!(full.create(None), Err(Failure::Rejected)),
+            "past the cap"
+        );
         Ok(())
     }
 
@@ -1146,9 +1202,14 @@ mod tests {
         out.extend(std::iter::repeat_n(0, bytes.len().wrapping_neg() & 3));
     }
 
-    /// One RPCSEC_GSS DATA call. Returns the decoded results (after the
-    /// service's own protection is removed and checked) or the raw reply.
-    fn call(p: &mut Peer2, seq: u32, service: u32, proc: u32, args: &[u8]) -> io::Result<Vec<u8>> {
+    /// The record of one RPCSEC_GSS DATA call.
+    fn data_call(
+        p: &mut Peer2,
+        seq: u32,
+        service: u32,
+        proc: u32,
+        args: &[u8],
+    ) -> io::Result<Vec<u8>> {
         let mut request = Vec::new();
         put(&mut request, &[7, 0, 2, 100003, 4, proc, GSS]);
         let mut cred = Vec::new();
@@ -1172,6 +1233,13 @@ mod tests {
                 put_opaque(&mut request, &wrapped);
             }
         }
+        Ok(request)
+    }
+
+    /// One RPCSEC_GSS DATA call. Returns the decoded results (after the
+    /// service's own protection is removed and checked) or the raw reply.
+    fn call(p: &mut Peer2, seq: u32, service: u32, proc: u32, args: &[u8]) -> io::Result<Vec<u8>> {
+        let request = data_call(p, seq, service, proc, args)?;
         let mut out = Output::default();
         out.words(&[0, 7, 1]);
         let mut bindings = Bindings::default();
@@ -1255,6 +1323,7 @@ mod tests {
     /// RPCSEC_GSS_CTXPROBLEM (14). The auth_stat follows MSG_DENIED and
     /// AUTH_ERROR (RFC 5531 §9).
     fn dead_contexts_are_refused() -> io::Result<()> {
+        contexts_are_recycled_at_the_instant_they_end()?;
         let idle = IDLE_CONTEXT + Duration::from_secs(1);
         type Age = fn(&mut Context, Duration);
         let cases: [(Age, u32); 3] = [
@@ -1536,6 +1605,8 @@ mod tests {
     // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
     fn reply_sizes_match_the_reserved_trailer_for_every_tag_length() -> io::Result<()> {
+        privacy_replies_of_the_wrong_shape_are_not_sent()?;
+        verifiers_are_sent_up_to_400_bytes()?;
         let mut p = peer()?;
         for (i, len) in (0..=41_usize).enumerate() {
             let tag = vec![b't'; len];
@@ -1682,5 +1753,114 @@ mod tests {
         assert!(close_all(&mut table, |c| *c = true).is_err());
         assert!(table.is_empty());
         assert!(healthy.iter().all(|h| *h.lock().unwrap()));
+    }
+
+    /// Serve `request` and say whether a reply was sent, with the reply.
+    fn serve(p: &mut Peer2, request: &[u8]) -> (bool, Output) {
+        let mut out = Output::default();
+        out.words(&[0, 7, 1]);
+        let mut bindings = Bindings::default();
+        let mut call = Call::new(request.len(), &mut bindings);
+        let replied = p.acceptor.dispatch(request, &mut out, &p.export, &mut call);
+        (replied, out)
+    }
+
+    // RFC 2203 §5.3.3.4.3: "databody_priv" is the wrapped sequence number and
+    // results, and (RFC 4121 §4.2.2) only a token with the Sealed flag is
+    // privacy. A reply that cannot be protected exactly as the size
+    // accounting reserved (§5.3.2.3 overhead from the call's own token) is not
+    // sent: never in clear, never over the record limit. The mechanism never
+    // produces such a token, so the seam changes the one it produced.
+    fn privacy_replies_of_the_wrong_shape_are_not_sent() -> io::Result<()> {
+        type Change = fn(&mut Vec<u8>);
+        let cases: [(&str, Change); 3] = [
+            ("unsealed", |t| t[2] &= !2),
+            ("four bytes too long", |t| t.extend_from_slice(&[0; 4])),
+            ("four bytes too short", |t| t.truncate(t.len() - 4)),
+        ];
+        let mut p = peer()?;
+        let request = data_call(&mut p, 0, PRIVACY, 0, &[])?;
+        assert!(serve(&mut p, &request).0, "untouched token is sent");
+        for (seq, (name, change)) in (1..).zip(cases) {
+            let request = data_call(&mut p, seq, PRIVACY, 0, &[])?;
+            seam::arm(seam::Token::Wrap, change);
+            assert!(!serve(&mut p, &request).0, "{name}");
+        }
+        Ok(())
+    }
+
+    // RFC 5531 §8.2: an opaque_auth body is at most 400 bytes, so a reply
+    // verifier of 400 bytes is the largest that can be sent and one of 401
+    // is refused (RPCSEC_GSS_CTXPROBLEM, 14). The mechanism's own MIC is 28
+    // bytes, so the seam resizes the one it produced.
+    fn verifiers_are_sent_up_to_400_bytes() -> io::Result<()> {
+        type Change = fn(&mut Vec<u8>);
+        let cases: [(u32, Change, u32); 2] =
+            [(0, |t| t.resize(400, 0), 0), (1, |t| t.resize(401, 0), 14)];
+        for (seq, change, reason) in cases {
+            let mut p = peer()?;
+            let request = data_call(&mut p, seq, NONE, 0, &[])?;
+            seam::arm(seam::Token::Verifier, change);
+            let (replied, out) = serve(&mut p, &request);
+            assert!(replied);
+            let mut x = Input(&out.0);
+            x.take(12).map_err(|_| io::Error::other("short"))?;
+            let words: Vec<u32> = std::iter::from_fn(|| x.word().ok()).collect();
+            if reason == 0 {
+                assert_eq!(words.first(), Some(&0), "accepted");
+            } else {
+                assert_eq!(words, vec![1, 1, reason], "denied");
+            }
+        }
+        Ok(())
+    }
+
+    // A context is usable while `now < until` and idle for less than
+    // IDLE_CONTEXT (`check_usable` closes it at `now >= until` and at an idle
+    // time `>= IDLE_CONTEXT`); creating a context recycles exactly the ones
+    // that are no longer usable, so a context is recycled at the instant it
+    // stops being usable, not one instant later. Instants cannot be made to
+    // meet over the wire, so `create_at` takes the instant.
+    fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
+        let base = Instant::now();
+        let epsilon = Duration::from_nanos(1);
+        type Age = fn(&mut Context, Instant);
+        let cases: [(&str, Age, Instant); 2] = [
+            (
+                "lifetime",
+                |c, at| (c.until, c.last_use) = (at, at),
+                base + Duration::from_secs(5),
+            ),
+            (
+                "idle",
+                |c, at| (c.until, c.last_use) = (at + IDLE_CONTEXT * 2, at),
+                base + IDLE_CONTEXT,
+            ),
+        ];
+        for (name, age, end) in cases {
+            for (now, kept) in [(end - epsilon, true), (end, false)] {
+                let p = peer()?;
+                let handle = p.handle;
+                {
+                    let table = crate::session::lock_io(&p.acceptor.contexts)?;
+                    let context = table
+                        .get(&handle)
+                        .ok_or_else(|| io::Error::other("no context"))?;
+                    let start = if name == "idle" { base } else { end };
+                    age(&mut *crate::session::lock_io(context)?, start);
+                }
+                p.acceptor
+                    .create_at(None, now)
+                    .map_err(|_| io::Error::other("create"))?;
+                let present = crate::session::lock_io(&p.acceptor.contexts)?.contains_key(&handle);
+                assert_eq!(
+                    present,
+                    kept,
+                    "{name}, {} ns before the end",
+                    (end - now).as_nanos()
+                );
+            }
+        }
+        Ok(())
     }
 }

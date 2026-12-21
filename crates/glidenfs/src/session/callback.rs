@@ -17,7 +17,8 @@ pub(crate) use transport::Links;
 pub(super) use crate::rpc::krb5i::Peer;
 // Without the feature no RPCSEC_GSS context can exist.
 #[cfg(not(feature = "krb5i"))]
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) enum Peer {}
 #[cfg(not(feature = "krb5i"))]
 impl Peer {
@@ -38,15 +39,14 @@ impl Peer {
 /// RFC 8881 §18.36.3 `gss_cb_handles4` after resolution: the back handle
 /// the client maps to the context, and the context itself. The service is
 /// always integrity.
-#[derive(PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) struct Gss {
     handle: Box<[u8]>,
     peer: Peer,
 }
 
-#[derive(Default, PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
+#[derive(Default)]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) enum Security {
     #[default]
     Unavailable,
@@ -61,8 +61,8 @@ pub(super) enum Security {
     },
 }
 
-#[derive(Default, PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
+#[derive(Default)]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) struct Callback {
     pub(super) program: u32,
     pub(super) security: Security,
@@ -321,12 +321,12 @@ impl Backchannel {
             0
         };
         let session = if self.lost.load(Ordering::Acquire) {
-            0x200
+            CB_PATH_DOWN_SESSION
         } else {
             0
         };
         let fault = if self.fault.load(Ordering::Acquire) {
-            0x400
+            BACKCHANNEL_FAULT
         } else {
             0
         };
@@ -351,8 +351,7 @@ impl Drop for Session {
 
 /// How a callback's reply is verified. Retained per call: BACKCHANNEL_CTL
 /// can change a session's credentials while an earlier callback is on the wire.
-#[derive(PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) enum Reply {
     Plain,
     Sys,
@@ -523,7 +522,7 @@ impl Callback {
             }
         }
         out.words(&[0, 0]);
-        Ok(if self.security == Security::AuthNone {
+        Ok(if matches!(self.security, Security::AuthNone) {
             Reply::Plain
         } else {
             Reply::Sys

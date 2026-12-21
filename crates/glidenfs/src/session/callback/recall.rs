@@ -389,7 +389,16 @@ impl Sessions {
     ) -> Result<()> {
         let table = lock(&self.table)?;
         let session = table.sessions.get(&id).ok_or(crate::status::BAD_SESSION)?;
-        let channel = &session.callback;
+        session.lower_enforced_highest_for_test(highest)
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    /// `Sessions::lower_enforced_highest_for_test` on a session already in
+    /// hand, so a seam hook can move the window without the registry.
+    pub(crate) fn lower_enforced_highest_for_test(&self, highest: u32) -> Result<()> {
+        let channel = &self.callback;
         let _routes = lock(&channel.routes)?;
         let mut window = channel.window();
         window.highest = highest;

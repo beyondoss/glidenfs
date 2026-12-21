@@ -13,6 +13,7 @@ thread_local! {
     static ARMED: RefCell<Option<(u32, Hook)>> = const { RefCell::new(None) };
     static MID_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BETWEEN_RENAME_LOCKS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
 /// Which hook an [`Armed`] guard disarms.
@@ -21,6 +22,7 @@ enum Slot {
     BetweenOperations,
     MidGrant,
     BetweenRenameLocks,
+    AfterWindowSnapshot,
 }
 
 /// Disarms the calling thread's hook when dropped.
@@ -34,6 +36,9 @@ impl Drop for Armed {
             Slot::MidGrant => MID_GRANT.with(|armed| *armed.borrow_mut() = None),
             Slot::BetweenRenameLocks => {
                 BETWEEN_RENAME_LOCKS.with(|armed| *armed.borrow_mut() = None);
+            }
+            Slot::AfterWindowSnapshot => {
+                AFTER_WINDOW_SNAPSHOT.with(|armed| *armed.borrow_mut() = None);
             }
         }
     }
@@ -63,6 +68,21 @@ pub(crate) fn arm_between_rename_locks(hook: impl FnOnce() + 'static) -> Armed {
 /// Called by RENAME between its two directory locks.
 pub(crate) fn between_rename_locks() {
     if let Some(hook) = BETWEEN_RENAME_LOCKS.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` once, in the next SEQUENCE on this thread, right after it read
+/// the session's slot window and before it uses it: a concurrent request or
+/// recall that moves the window lands exactly there.
+pub(crate) fn arm_after_window_snapshot(hook: impl FnOnce() + 'static) -> Armed {
+    AFTER_WINDOW_SNAPSHOT.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::AfterWindowSnapshot)
+}
+
+/// Called by `Session::begin` after it reads the slot window.
+pub(crate) fn after_window_snapshot() {
+    if let Some(hook) = AFTER_WINDOW_SNAPSHOT.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }

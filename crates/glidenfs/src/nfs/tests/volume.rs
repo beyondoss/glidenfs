@@ -108,10 +108,26 @@ impl Fixture {
 
     /// As `peer`, with the session's request and response size limits.
     pub(super) fn caller_sized(&self, complete: bool, request: u32, response: u32) -> Result<Peer> {
+        Ok(self.caller_client(complete, request, response)?.0)
+    }
+
+    /// As `caller_sized`, with the client id behind the session.
+    pub(super) fn caller_client(
+        &self,
+        complete: bool,
+        request: u32,
+        response: u32,
+    ) -> Result<(Peer, crate::session::ClientId)> {
         let (session, client) = self.sized_session(256, request, response)?;
         if complete {
             self.export.volume.complete(client)?;
         }
+        Ok((Peer { session, serial: 0 }, client))
+    }
+
+    /// A second session of `client`, as a caller of its own.
+    pub(super) fn another_session(&self, client: crate::session::ClientId) -> Result<Peer> {
+        let session = self.create_session(client, 2, 256)?;
         Ok(Peer { session, serial: 0 })
     }
 

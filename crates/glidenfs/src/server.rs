@@ -28,7 +28,21 @@ pub(crate) struct Export {
 
 // A failed diagnostic must not unwind a worker or poison filesystem locks.
 pub(crate) fn report(message: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    REPORTED.with(|n| n.set(n.get() + 1));
     let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many diagnostics this thread has reported: a test reads what a fault
+/// said, since stderr is not capturable in process.
+#[cfg(test)]
+pub(crate) fn reported() -> usize {
+    REPORTED.with(std::cell::Cell::get)
 }
 
 fn invalid() -> io::Error {

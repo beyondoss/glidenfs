@@ -3,8 +3,10 @@
 //! interleaving the mutant changes. Expectations come from the quoted text,
 //! not from the code under test.
 use super::independent_b::{Request, Wire};
-use super::volume::{Place, open_fh};
+use super::principals::who;
+use super::volume::{ANONYMOUS, Place, open_fh, read};
 use super::*;
+use crate::status::STALE_CLIENT;
 use std::{io, os::unix::fs::MetadataExt, process::Command};
 use std::{
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -287,4 +289,103 @@ fn setattr_times_and_mode_on_a_device_node_are_applied() -> Result<()> {
         assert_eq!(mode & 0o7777, 0o640, "{name}");
     }
     Ok(())
+}
+
+// RFC 8881 §18.35.4 case 3: "the server MUST NOT allow a different principal
+// to replace a client ID that has state"; without state it replaces it, and
+// the old client ID, its sessions and its recovery-book entry go with it
+// ("the server MUST [then] remove the old client ID and all state"). It
+// must not take anything from any other client: a second client with a
+// session, an open stateid and an entry in the recovery book is untouched
+// when another principal replaces the stateless record of a third.
+#[test]
+fn replacing_a_stateless_record_takes_nothing_from_another_client() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let scratch = f.root.clone();
+    f.export.volume.test_grace(&scratch)?;
+    fs::write(f.root.join("a"), b"a")?;
+    let (mut alice, mut bob) = (who("alice"), who("bob"));
+    let (stateless, session) = f.confirmed_as(&mut alice, b"owner")?;
+    assert_eq!(f.destroy_session_as(&mut alice, session)?, 0);
+    let (mut other, client) = f.caller_client(true, 8192, 256)?;
+    assert_eq!(
+        f.at(&mut other, Place::Child(b"a"), &open_fh(1, 0, b"o1")?)?
+            .status,
+        0
+    );
+    assert!(f.export.volume.has_state(client)?, "the open is state");
+
+    let (status, fresh) = f.exchange_as(&mut bob, b"owner", 2, 0)?;
+    assert_eq!(status, 0, "replaced at once");
+    assert_ne!(fresh, stateless);
+    assert_eq!(f.create_as(&mut alice, stateless, 2)?.0, STALE_CLIENT.0);
+
+    assert_eq!(
+        f.at(&mut other, Place::Child(b"a"), &read(ANONYMOUS, 0, 1))?
+            .status,
+        0,
+        "its session"
+    );
+    assert!(f.export.volume.has_state(client)?, "its open");
+    assert_eq!(
+        f.export.volume.complete(client),
+        Err(crate::status::COMPLETE_ALREADY),
+        "its recovery entry"
+    );
+    Ok(())
+}
+
+// RFC 8881 §8.2.3: the current stateid (seqid 1, other zero) "is whatever
+// value is the last stateid returned by an operation within the COMPOUND ...
+// The stateid passed to the operation in place of the special value has its
+// seqid value set to zero, except when the current stateid is used by the
+// operation CLOSE or OPEN_DOWNGRADE", and a seqid of zero is not checked
+// against the open's (§8.2.2: "If the seqid field is not zero and it is less
+// than the current sequence value ... NFS4ERR_OLD_STATEID"). Between the OPEN
+// and the READ of one COMPOUND, a second session of the same client opens the
+// file again (the seam): the open's seqid is now 2, and the READ with the
+// current stateid must still be served, not refused as OLD_STATEID.
+#[test]
+fn a_read_with_the_current_stateid_does_not_check_the_seqid_the_open_returned() -> Result<()> {
+    let f = Arc::new(Fixture::new()?);
+    fs::write(f.root.join("a"), b"a")?;
+    let (mut first, client) = f.caller_client(true, 8192, 256)?;
+    let mut second = f.another_session(client)?;
+    let open = open_fh(1, 0, b"o1")?;
+    let again = Arc::clone(&f);
+    let seam_open = open_fh(1, 0, b"o1")?;
+    let _armed = crate::nfs::seam::arm(4, move || {
+        let reopened = again.at(&mut second, Place::Child(b"a"), &seam_open);
+        assert_eq!(reopened.map(|r| r.status).ok(), Some(0), "the second OPEN");
+    });
+    // SEQUENCE, PUTROOTFH, LOOKUP v000, LOOKUP a, OPEN, [seam], READ (1, 0).
+    let current = [1, 0, 0, 0];
+    let reply = f.at_all(
+        &mut first,
+        Place::Child(b"a"),
+        &[&open, &read(current, 0, 1)],
+    )?;
+    assert_eq!(reply.status, 0, "READ with the current stateid");
+    Ok(())
+}
+
+// The lock policy of `lock`: a mutex a holder panicked in is never used
+// again (SERVERFAULT, RFC 8881 §15.1.1.4) and the fault is reported, once
+// per refusal, so a failed-closed export does not fail silently. A
+// poisoned lock cannot be made over the wire: a handler panic is not
+// reachable by any request.
+#[test]
+fn a_poisoned_lock_is_refused_and_reported_each_time() {
+    let poisoned = Arc::new(Mutex::new(0));
+    let holder = Arc::clone(&poisoned);
+    let _ = std::thread::spawn(move || {
+        let _guard = holder.lock();
+        std::panic::resume_unwind(Box::new("poison"));
+    })
+    .join();
+    let before = crate::server::reported();
+    assert_eq!(crate::session::lock(&poisoned).err(), Some(SERVERFAULT));
+    assert_eq!(crate::server::reported(), before + 1);
+    assert!(crate::session::lock_io(&poisoned).is_err());
+    assert_eq!(crate::server::reported(), before + 2);
 }

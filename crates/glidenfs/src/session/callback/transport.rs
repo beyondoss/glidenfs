@@ -91,7 +91,7 @@ struct Link {
     recall: Option<recall::Outstanding>,
 }
 
-#[derive(PartialEq)]
+#[cfg_attr(test, derive(PartialEq))]
 enum Probe {
     Down,
     Pending(u32, Reply),
@@ -116,7 +116,7 @@ impl Drop for Link {
         if routes.peers.is_empty() {
             channel.lost.store(true, Ordering::Release);
         }
-        if self.state == Probe::Up && self.epoch == Some(routes.epoch) {
+        if matches!(self.state, Probe::Up) && self.epoch == Some(routes.epoch) {
             routes.confirmed -= 1;
             channel.paths.fetch_sub(1, Ordering::AcqRel);
         }
@@ -212,7 +212,7 @@ impl Links {
             let outcome = routes.receive_recall(&channel, call, payload)?;
             if outcome == recall::Outcome::Rejected
                 && call.epoch == routes.epoch
-                && link.state == Probe::Up
+                && matches!(link.state, Probe::Up)
             {
                 link.state = Probe::Down;
                 routes.confirmed -= 1;
@@ -267,7 +267,7 @@ impl Link {
             return Ok(false);
         }
         if self.epoch == Some(routes.epoch) {
-            if self.state == Probe::Up && self.recall.is_none() {
+            if matches!(self.state, Probe::Up) && self.recall.is_none() {
                 self.recall = routes.send_recall(&channel, out, xid)?;
                 return Ok(self.recall.is_some());
             }

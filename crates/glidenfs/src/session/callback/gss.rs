@@ -17,6 +17,11 @@ const SERVICE: &str = "nfs/localhost@GLIDENFS.TEST";
 const BACK: &[u8] = b"back-handle";
 const CB_PROGRAM: u32 = 0x4000_0000;
 
+// The client asks for integrity and mutual authentication (RFC 2744 §5.1:
+// GSS_C_INTEG_FLAG 32, GSS_C_MUTUAL_FLAG 2): two different bits, so the union
+// below is the same set whether it is built with `|` or `^`.
+const _: () = assert!(CtxFlags::GSS_C_INTEG_FLAG.bits() & CtxFlags::GSS_C_MUTUAL_FLAG.bits() == 0);
+
 struct Fixture {
     export: crate::server::Export,
     client: ClientCtx,

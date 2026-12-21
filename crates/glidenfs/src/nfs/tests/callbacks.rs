@@ -664,6 +664,12 @@ fn fore_slots(
         export,
         &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
     )?;
+    // SEQUENCE writes its own result words and nothing before them: the RPC
+    // header ahead of the COMPOUND reply is the caller's.
+    assert!(
+        reply.0.get(..28).is_some_and(|h| h.iter().all(|b| *b == 0)),
+        "RPC header written"
+    );
     let mut x = Input(reply.0.get(28..).ok_or(BAD_XDR)?);
     let status = x.word()?;
     if status != 0 {
@@ -777,5 +783,31 @@ fn a_slot_recall_goes_to_a_session_that_can_carry_it_and_to_the_one_with_the_mos
         cb_sequence(&call)?.2.first().copied(),
         Some(OP_CB_RECALL_SLOT)
     );
+    Ok(())
+}
+
+// RFC 8881 §18.36.3: "For the fore channel, the server MAY change the
+// requested value" of ca_maxrequests. The policy of the replay space (space.rs:
+// parallelism is preserved on a lightly shared export; under pressure the
+// remaining capacity is divided over the remaining session positions, and a
+// grant always has one whole slot) is the oracle, not the RFC. Export of 100
+// slots of space, and one session position per 8192 bytes (about 127):
+// session 64 (63 live) still gets the 16 slots it asks for; the 65th session
+// (64 live) finds 21 slots free for 63 positions left, so it gets the one
+// slot every grant is guaranteed, not the 16 it asks for.
+#[test]
+fn the_sixty_fifth_session_gets_its_share_of_the_space_not_the_window_it_asks_for() -> Result<()> {
+    let export = scarce_export(100)?;
+    for i in 0..64_u32 {
+        let client = new_client(&export, format!("client{i}").as_bytes())?;
+        let want = if i == 63 { 16 } else { 1 };
+        let id = create_again(&export, client, 1, want)?;
+        let (status, highest, _) = fore_slots(&export, id, 1, 0)?;
+        assert_eq!((status, highest + 1), (0, want), "session {}", i + 1);
+    }
+    let client = new_client(&export, b"sixty-fifth")?;
+    let id = create_again(&export, client, 1, 16)?;
+    let (status, highest, _) = fore_slots(&export, id, 1, 0)?;
+    assert_eq!((status, highest + 1), (0, 1), "the 65th session");
     Ok(())
 }
