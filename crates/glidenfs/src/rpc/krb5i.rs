@@ -53,6 +53,8 @@ mod seam {
         Wrap,
         /// The MIC that verifies a reply.
         Verifier,
+        /// The token a context negotiation answers with.
+        Negotiation,
     }
 
     thread_local! {
@@ -373,6 +375,8 @@ impl Acceptor {
             }
         };
         let reply = reply.as_deref().unwrap_or_default();
+        #[cfg(test)]
+        let reply = &seam::apply(seam::Token::Negotiation, reply)[..];
         if reply.len() > MAX_TOKEN {
             return Err(Failure::Context);
         }
