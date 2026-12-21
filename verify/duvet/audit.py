@@ -448,7 +448,6 @@ def audit(run):
     with (run / "links.tsv").open("w") as out:
         for name, bounds, level, _, _, evidence in sorted(rows):
             print(name, bounds[0][0], level, evidence or "UNPAIRED", sep="\t", file=out)
-    check_commit_pairs(run / "report.json")
     require(fingerprint(inventory) == INVENTORY, f"review changed inventory {fingerprint(inventory)}")
     require(fingerprint(links) == LINKS, f"review changed links {fingerprint(links)}")
     require(credited == set(ann["cite"]), "uncredited Duvet annotations")
@@ -526,6 +525,7 @@ def update(args):
         prepare(run, args.refresh, args.offline)
         check_operations(run)
         missing = report(run)
+        check_commit_pairs(run / "report.json")
         # Publish only a complete audit. Strict mode can still report open work.
         require(source == evidence.source_id(ROOT), "source changed while auditing")
         try:
