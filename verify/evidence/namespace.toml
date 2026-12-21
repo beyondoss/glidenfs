@@ -883,3 +883,119 @@ quote = "In the case that a RECOMMENDED attribute is specified in the NVERIFY op
 [[row.check]]
 step = "nverify-archive"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:ATTRNOTSUPP"]
+
+[[row]]
+id = "NA-09"
+case = "namespace"
+offsets = [1259499]
+quote = "On either success or failure of the operation, the server will return the attrsset bitmask"
+
+[[row.check]]
+step = "setattr-getonly"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:INVAL"]
+assert = ['res.SETATTR.attrsset[0] == 0']
+
+[[row.check]]
+step = "setattr-archive"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:ATTRNOTSUPP"]
+assert = ['res.SETATTR.attrsset[0] == 0']
+
+[[row]]
+id = "NA-12"
+case = "namespace"
+offsets = [344980]
+quote = "it MUST return NFS4ERR_INVAL if bits other than those defined above are set in a SETATTR, CREATE, OPEN"
+
+[[row.check]]
+step = "sc-create-badmode"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:INVAL"]
+
+[[row.check]]
+step = "sc-setattr-badmode"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:INVAL"]
+
+[[row]]
+id = "NA-28"
+case = "namespace"
+offsets = [1259420]
+quote = "the special stateid consisting of all bits equal to zero MAY be passed."
+
+[[row.check]]
+step = "sc-setattr-anon"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
+assert = ['res.SETATTR.attrsset[1] & 2 == 2']
+
+[[row]]
+id = "NC-06"
+case = "namespace"
+offsets = [1131606]
+quote = "When the operation is successful, the server will return to the client an attribute mask"
+
+[[row.check]]
+step = "sc-mkdir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK", "GETFH:OK"]
+assert = ['res.CREATE.attrset[1] & 2 == 2']
+
+[[row]]
+id = "NC-09"
+case = "namespace"
+offsets = [1131518]
+quote = "The set of attributes may include any writable attribute valid for the object type."
+
+[[row.check]]
+step = "sc-create-times"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK", "GETATTR:OK"]
+assert = ['res.CREATE.attrset[1] & 4194304 == 4194304']
+
+[[row]]
+id = "NC-32"
+case = "namespace"
+offsets = [1240991]
+quote = "If compatible, the existing target is removed before the rename occurs or, preferably, the target is removed atomically"
+
+[[row.check]]
+step = "sc-rename-over"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "sc-lookup-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:NOENT"]
+
+[[row.check]]
+step = "sc-lookup-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+assert = ['res.GETFH.object == at("sc-open-f1").res.GETFH.object']
+
+[[row]]
+id = "NF-27"
+case = "namespace"
+offsets = [922594]
+quote = "The file referred to by that filehandle no longer exists or access to it has been revoked."
+
+[[row.check]]
+step = "sc-saved-removed"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "RESTOREFH:OK", "GETATTR:STALE"]
+
+[[row]]
+id = "NR-02"
+case = "namespace"
+offsets = [1226769]
+quote = "If the server determines that the cookieverf is no longer valid for the directory, the error NFS4ERR_NOT_SAME must be returned."
+
+[[row.check]]
+step = "sc-readdir-stale"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:NOT_SAME"]
+
+[[row]]
+id = "NV-05"
+case = "namespace"
+offsets = [344980]
+quote = "it MUST return NFS4ERR_INVAL if bits other than those defined above are set in a SETATTR, CREATE, OPEN"
+
+[[row.check]]
+step = "verify-badmode"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:INVAL"]
+
+[[row.check]]
+step = "nverify-badmode"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:INVAL"]

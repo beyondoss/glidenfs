@@ -10,6 +10,8 @@ use super::evidence::{
 use super::*;
 use std::path::Path;
 
+mod scratch;
+
 const OP_ACCESS: u32 = 3;
 const OP_CREATE: u32 = 6;
 const OP_GETATTR: u32 = 9;
@@ -85,12 +87,18 @@ const NA06: (&str, &[u64]) = ("NA-06", &[260_794]);
 const NA07: (&str, &[u64]) = ("NA-07", &[1_264_422]);
 const NA08: (&str, &[u64]) = ("NA-08", &[1_264_547]);
 const NA16: (&str, &[u64]) = ("NA-16", &[280_475]);
+const NA09: (&str, &[u64]) = ("NA-09", &[1_259_499]);
+const NA12: (&str, &[u64]) = ("NA-12", &[344_980]);
+const NA28: (&str, &[u64]) = ("NA-28", &[1_259_420]);
 const NA19: (&str, &[u64]) = ("NA-19", &[281_042]);
 const NC01: (&str, &[u64]) = ("NC-01", &[1_130_216]);
 const NC02: (&str, &[u64]) = ("NC-02", &[1_130_653]);
 const NC03: (&str, &[u64]) = ("NC-03", &[1_130_807]);
 const NC04: (&str, &[u64]) = ("NC-04", &[1_130_925]);
 const NC05: (&str, &[u64]) = ("NC-05", &[1_131_376]);
+const NC06: (&str, &[u64]) = ("NC-06", &[1_131_606]);
+const NC09: (&str, &[u64]) = ("NC-09", &[1_131_518]);
+const NC32: (&str, &[u64]) = ("NC-32", &[1_240_991]);
 const NC13: (&str, &[u64]) = ("NC-13", &[928_659]);
 const NC20: (&str, &[u64]) = ("NC-20", &[1_141_951]);
 const NC21: (&str, &[u64]) = ("NC-21", &[1_142_331]);
@@ -114,6 +122,7 @@ const NF08: (&str, &[u64]) = ("NF-08", &[920_192]);
 const NF10: (&str, &[u64]) = ("NF-10", &[242_706]);
 const NF15: (&str, &[u64]) = ("NF-15", &[1_141_951]);
 const NF16: (&str, &[u64]) = ("NF-16", &[922_006]);
+const NF27: (&str, &[u64]) = ("NF-27", &[922_594]);
 const NF20: (&str, &[u64]) = ("NF-20", &[1_249_817]);
 const NF22: (&str, &[u64]) = ("NF-22", &[1_249_881]);
 const NF23: (&str, &[u64]) = ("NF-23", &[922_006]);
@@ -136,6 +145,7 @@ const NL26: (&str, &[u64]) = ("NL-26", &[1_164_456]);
 const NL27: (&str, &[u64]) = ("NL-27", &[1_163_474]);
 const NR01: (&str, &[u64]) = ("NR-01", &[1_226_267]);
 const NR03: (&str, &[u64]) = ("NR-03", &[1_226_502]);
+const NR02: (&str, &[u64]) = ("NR-02", &[1_226_769]);
 const NR05: (&str, &[u64]) = ("NR-05", &[1_229_840]);
 const NR07: (&str, &[u64]) = ("NR-07", &[1_227_506, 1_227_297]);
 const NR09: (&str, &[u64]) = ("NR-09", &[1_230_593]);
@@ -150,6 +160,7 @@ const NR22: (&str, &[u64]) = ("NR-22", &[1_232_676]);
 const NR30: (&str, &[u64]) = ("NR-30", &[1_108_938]);
 const NV01: (&str, &[u64]) = ("NV-01", &[1_166_669]);
 const NV03: (&str, &[u64]) = ("NV-03", &[1_167_669]);
+const NV05: (&str, &[u64]) = ("NV-05", &[344_980]);
 const NV04: (&str, &[u64]) = ("NV-04", &[1_167_445]);
 
 fn named(op: u32, name: &[u8]) -> Result<Call> {
@@ -499,12 +510,12 @@ pub(crate) fn check(
     )?;
     w.go(
         "setattr-getonly",
-        &[NA06],
+        &[NA06, NA09],
         &[&in_file, &setattr(&[ATTR_FILEID], &[0, 1])?],
     )?;
     w.go(
         "setattr-archive",
-        &[NA07],
+        &[NA07, NA09],
         &[&in_file, &setattr(&[ATTR_ARCHIVE], &[1])?],
     )?;
     let set_only = [0, ATTR_TIME_ACCESS_SET_WORD1];
@@ -519,6 +530,11 @@ pub(crate) fn check(
         &[NV04],
         &[&in_dir, &verify(OP_NVERIFY, &[ATTR_ARCHIVE], &[1])?],
     )?;
+    let undefined_mode = [0o70000];
+    for (step, op) in [("verify-badmode", OP_VERIFY), ("nverify-badmode", OP_NVERIFY)] {
+        let call = verify(op, &[0, ATTR_MODE_WORD1], &undefined_mode)?;
+        w.go(step, &[NV05], &[&in_dir, &call])?;
+    }
     w.go("create-pseudo", &[NC13], &[&root, &create_dir("ns-x")?])?;
     w.go("rename-nosaved", &[NC39], &[&in_dir, &rename_of("a", "b")?])?;
     w.go("remove-in-file", &[NC53], &[&in_file, &remove("ns-x")?])?;
@@ -647,6 +663,7 @@ pub(crate) fn check(
     )?;
 
     list_directory(&mut w, &root, &in_dir)?;
+    scratch::run(&mut w, client, &in_dir)?;
 
     // Remove all that was created; a removed directory's handle is stale.
     w.go("remove-hard", &[NC50], &[&in_dir, &remove("ns-hard")?])?;

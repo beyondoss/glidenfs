@@ -12,6 +12,7 @@ use super::*;
 use std::path::Path;
 
 mod ranges;
+mod scratch;
 
 pub(super) type StateId = [u8; 16];
 
@@ -97,6 +98,10 @@ const LK_18: (&str, &[u64]) = ("LK-18", &[446_958]);
 const LK_23: (&str, &[u64]) = ("LK-23", &[454_698, 455_225]);
 const LK_25: (&str, &[u64]) = ("LK-25", &[453_675]);
 const LK_33: (&str, &[u64]) = ("LK-33", &[457_115]);
+const LK_13: (&str, &[u64]) = ("LK-13", &[1_151_942]);
+const LK_14: (&str, &[u64]) = ("LK-14", &[1_152_050]);
+const LK_15: (&str, &[u64]) = ("LK-15", &[1_152_140]);
+const LK_38: (&str, &[u64]) = ("LK-38", &[395_055]);
 const LK_16: (&str, &[u64]) = ("LK-16", &[1_156_671]);
 const LK_19: (&str, &[u64]) = ("LK-19", &[1_157_746]);
 const LK_20: (&str, &[u64]) = ("LK-20", &[1_156_025]);
@@ -688,6 +693,7 @@ pub(crate) fn check(
         directory: &directory,
     };
     ranges::run(&mut rec, (&mut a, &mut b), &shared)?;
+    scratch::run(&mut rec, &mut a, &shared)?;
 
     // CLOSE while B still holds a lock: the server frees the lock or refuses (§18.2.3).
     let call = with_file(with_stateid(OP_CLOSE, &open_b));
