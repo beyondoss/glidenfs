@@ -183,3 +183,41 @@ fn rc_22_auth_sys_takes_sixteen_gids_and_refuses_seventeen() -> Res<()> {
     }
     Ok(())
 }
+
+// RFC 5531 §10.1 / Appendix A: the verifier accompanying an AUTH_NONE or
+// AUTH_SYS credential "should have AUTH_NONE flavor value"; a verifier of any
+// other flavor cannot be checked by a server that implements no such flavor,
+// and §9 names the refusal: "AUTH_BADVERF = 3, /* bad verifier (seal broken) */"
+// (or AUTH_TOOWEAK "rejected for security reasons"), answered MSG_DENIED with
+// AUTH_ERROR. A NULL call whose verifier is AUTH_DH (3) with an empty body is
+// denied; the same call with an AUTH_NONE verifier is accepted.
+#[test]
+fn rc_23_a_verifier_that_is_not_auth_none_is_denied() -> Res<()> {
+    const AUTH_DH: u32 = 3;
+    const AUTH_BADVERF: u32 = 3;
+    let mut conn = Conn::open()?;
+    for (verifier, accepted) in [(0, true), (AUTH_DH, false)] {
+        let xid = conn.next_xid();
+        let mut call = Enc::default();
+        call.words(&[xid, 0, 2, 100_003, 4, 0, 0])
+            .opaque(b"")
+            .words(&[verifier, 0]);
+        conn.send(&call.0)?;
+        let reply = conn.recv()?.ok_or("closed instead of a reply")?;
+        let mut d = Dec(&reply);
+        assert_eq!((d.word()?, d.word()?), (xid, 1), "xid and REPLY");
+        let stat = d.word()?;
+        if accepted {
+            assert_eq!(stat, 0, "verifier AUTH_NONE");
+        } else {
+            assert_eq!(stat, MSG_DENIED, "verifier {verifier}");
+            assert_eq!(d.word()?, AUTH_ERROR);
+            let why = d.word()?;
+            assert!(
+                [AUTH_BADVERF, AUTH_TOOWEAK].contains(&why),
+                "auth_stat {why}"
+            );
+        }
+    }
+    Ok(())
+}

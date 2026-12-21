@@ -1,3 +1,0 @@
-crates/glidenfs/src/server.rs:50:9: replace Counter::bump with ()
-crates/glidenfs/src/server.rs:50:60: replace + with - in Counter::bump
-crates/glidenfs/src/server.rs:50:60: replace + with * in Counter::bump

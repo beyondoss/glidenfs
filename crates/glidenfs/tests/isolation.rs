@@ -117,6 +117,39 @@ fn attested_listener_admits_only_attested_peers() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The trusted loopback fixture (no `--attested`) admits one peer, 127.0.0.1
+/// (`Peers::fixture`): a peer on another loopback address gets no reply bytes
+/// (M1), and the admitted one gets the NULL reply.
+#[test]
+fn the_fixture_listener_admits_only_the_loopback_peer() -> std::io::Result<()> {
+    static STOP_FIXTURE: AtomicBool = AtomicBool::new(false);
+    let dir = root("iso-fixture-peer")?;
+    let port = free_port()?;
+    let args: Vec<OsString> = [
+        "127.0.0.1".as_ref(),
+        port.to_string().as_ref(),
+        dir.as_os_str(),
+        "127.0.0.1".as_ref(),
+    ]
+    .iter()
+    .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+    .collect();
+    let server = std::thread::spawn(move || glidenfs::serve_until(&args, &STOP_FIXTURE));
+    drop(connect(port)?); // the listener is up
+    let mut other = connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), port)?;
+    let refused = null_call(&mut other);
+    let admitted = null_call(&mut connect(port)?);
+    STOP_FIXTURE.store(true, Ordering::Release);
+    let ended = server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))?;
+    assert!(ended.is_ok(), "{ended:?}");
+    let refused = refused?;
+    assert!(refused.is_empty(), "refused peer got {refused:?}");
+    assert_eq!(admitted?.len(), 28, "the admitted peer is answered");
+    Ok(())
+}
+
 /// A TCP connection from `source` (a loopback address) to the listener.
 fn connect_from(source: std::net::Ipv4Addr, port: u16) -> std::io::Result<TcpStream> {
     use rustix::net::{AddressFamily, SocketType, bind, connect, socket};
