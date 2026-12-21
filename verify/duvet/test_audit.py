@@ -28,7 +28,7 @@ class Traceability(unittest.TestCase):
 
         report = (self.run_dir / "worklist.md").read_text()
         self.assertEqual(report.count("Check applicability"), 1184)
-        self.assertEqual(report.count("Check behavioral evidence"), 40)
+        self.assertEqual(report.count("Check behavioral evidence"), 43)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
         for start, level in [(147679, "AUTO"), (1333677, "AUTO"), (1334446, "MUST")]:
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\t{level}\t"))

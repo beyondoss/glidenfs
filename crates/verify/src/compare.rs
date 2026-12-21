@@ -162,10 +162,12 @@ fn compare_lines(
         }
         // Only the candidate run lacks the sender. The Linux repeat control
         // legitimately sets MAY_NOTIFY_LOCK on both sides, so it compares ordinarily.
-        match local
-            .then(|| open_flags(left, right))
-            .unwrap_or(OpenFlags::Ordinary)
-        {
+        let flags = if local {
+            open_flags(left, right)
+        } else {
+            OpenFlags::Ordinary
+        };
+        match flags {
             OpenFlags::OptionalFeatureAbsent => {
                 let _ = writeln!(
                     out,
