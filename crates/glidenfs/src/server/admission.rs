@@ -185,4 +185,40 @@ mod tests {
         drop(slot);
         assert_eq!(crate::server::reported(), before + 2, "lost slot reported");
     }
+
+    // Unit: the poisoned table and the pool counter meet only in `PreAuth`,
+    // and no wire client can poison a lock.
+    //
+    // Fail loud (no RFC text: an operational property): a pre-authentication
+    // attempt refused for a poisoned source table is reported and holds no
+    // pool place, so refusals cannot drain the pool; the place held before the
+    // poison is returned when its connection ends.
+    #[test]
+    fn a_poisoned_source_table_refuses_visibly_and_leaks_no_pool_place() {
+        let pool = PreAuth::default();
+        let held = pool.acquire(ip(1));
+        assert!(held.is_some());
+        assert_eq!(pool.in_pool.load(Ordering::Acquire), 1);
+        let table = Arc::clone(&pool.sources.held);
+        assert!(
+            std::thread::spawn(move || {
+                let _held = table.lock();
+                std::panic::resume_unwind(Box::new("poison the source table"));
+            })
+            .join()
+            .is_err()
+        );
+        let before = crate::server::reported();
+        for n in 1..=PRE_AUTH_POOL + 1 {
+            assert!(pool.acquire(ip(2)).is_none(), "refusal {n}");
+        }
+        assert_eq!(
+            crate::server::reported(),
+            before + PRE_AUTH_POOL + 1,
+            "every refusal is reported"
+        );
+        assert_eq!(pool.in_pool.load(Ordering::Acquire), 1, "no place leaked");
+        drop(held);
+        assert_eq!(pool.in_pool.load(Ordering::Acquire), 0, "place returned");
+    }
 }

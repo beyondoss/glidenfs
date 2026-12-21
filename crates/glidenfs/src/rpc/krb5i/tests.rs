@@ -876,3 +876,47 @@ fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
     }
     Ok(())
 }
+
+// Unit: no wire client can make `set_read_timeout` fail, so the seam is the
+// `on_auth` hook `tcp_connection` installs.
+//
+// RFC 2203 §5.3.3.1: an authenticated call is one whose context is valid; the
+// server then moves the connection off its pre-authentication limits. Fail
+// loud: if that move fails the connection ends, with the hook's error, before
+// that call is answered or the next record is read, so it never stays on
+// the pre-authentication limits.
+#[test]
+fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result<()> {
+    let mut p = peer()?;
+    let request = data_call(&mut p, 0, 1, 0, &[])?;
+    let mut input = Vec::new();
+    for _ in 0..2 {
+        put(&mut input, &[crate::rpc::LAST | request.len() as u32]);
+        input.extend_from_slice(&request);
+    }
+    p.export.sessions.integrity = Some(p.acceptor);
+    let mut sent = Vec::new();
+    let mut hooks = 0;
+    let mut on_auth = || -> io::Result<()> {
+        hooks += 1;
+        Err(io::Error::other("cannot set the idle timeout"))
+    };
+    let result = crate::rpc::drive(
+        input.as_slice(),
+        &mut sent,
+        &p.export,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut Bindings::default(),
+        |_, _| Ok(true),
+        &mut crate::rpc::Link {
+            source: None,
+            principal: None,
+            on_auth: &mut on_auth,
+        },
+    );
+    let error = result.err().map(|e| e.to_string());
+    assert_eq!(error.as_deref(), Some("cannot set the idle timeout"));
+    assert_eq!(hooks, 1, "the second record was read after the failure");
+    assert!(sent.is_empty(), "a call answered on a connection that ends");
+    Ok(())
+}
