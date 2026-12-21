@@ -11,6 +11,8 @@ Layout grammar (RFC 4506 XDR, reduced):
     bN                                   fixed opaque of N bytes
     [T]                                  counted array
     ?T                                   XDR optional (bool, then T)
+    list(T)                              XDR optional-data list (RFC 4506 §4.19 `T *next`): each T is
+                                         preceded by TRUE, and the list ends at the first FALSE
     {a:T b:T}                            struct, fields in order
     switch(f){0:T 1:T *:T}               union selected by the earlier sibling field f
     void                                 nothing
@@ -149,6 +151,9 @@ RESULTS = {
     "RENAME": "{source_cinfo:" + CHANGE_INFO + " target_cinfo:" + CHANGE_INFO + "}",
     "READLINK": "{link:str}",
     "ACCESS": "{supported:u32 access:u32}", "NVERIFY": "void", "VERIFY": "void",
+    # §18.23.2: READDIR4resok is the verifier, then dirlist4 (entry4 *entries, bool eof); entry4's
+    # nextentry is the optional-data list.
+    "READDIR": "{cookieverf:b8 entries:list({cookie:u64 name:str attrs:" + FATTR + "}) eof:bool}",
 }
 # A status other than OK carries no body unless listed here (RFC 8881 §15.2 and the operation's own XDR).
 # Keyed `OPERATION:STATUS`, or `OPERATION:*` for every status: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.
@@ -204,7 +209,7 @@ class Reader:
 
 # ---- layout interpreter -------------------------------------------------------------------------
 
-_TOKEN = re.compile(r"\s*(switch\(|[{}\[\]?():*,]|[A-Za-z_][A-Za-z0-9_]*|[0-9]+)")
+_TOKEN = re.compile(r"\s*(switch\(|list\(|[{}\[\]?():*,]|[A-Za-z_][A-Za-z0-9_]*|[0-9]+)")
 
 
 def _tokens(text):
@@ -244,6 +249,10 @@ def parse_layout(text):
             return ("array", inner)
         if token == "?":
             return ("optional", kind())
+        if token == "list(":
+            inner = kind()
+            eat(")")
+            return ("list", inner)
         if token == "{":
             fields = []
             while peek() != "}":
@@ -290,6 +299,13 @@ def decode_layout(reader, tree, scope=None):
         if count > 1 << 16:
             raise WireError(f"array of {count}")
         return [decode_layout(reader, tree[1]) for _ in range(count)]
+    if tag == "list":
+        out = []
+        while reader.bool():
+            if len(out) >= 1 << 16:
+                raise WireError(f"list of more than {1 << 16}")
+            out.append(decode_layout(reader, tree[1]))
+        return out
     if tag == "optional":
         return decode_layout(reader, tree[1]) if reader.bool() else None
     if tag == "struct":
@@ -321,8 +337,11 @@ def layout(table, name):
 class Op:
     """One operation of a request or reply. `body` is None when the layout is unknown or void."""
 
-    def __init__(self, name, status=None, body=None, status_at=None):
+    size = None  # bytes of a result body on the wire (RFC 8881 §18.23.3 maxcount bounds READDIR4resok)
+
+    def __init__(self, name, status=None, body=None, status_at=None, size=None):
         self.name, self.status, self.body, self.status_at = name, status, body, status_at
+        self.size = size
 
     def __getattr__(self, field):
         body = self.__dict__.get("body")
@@ -434,7 +453,8 @@ def decode_reply(data):
             ops.append(Op(name, state, None, at))
             partial = f"no layout for {name} results"
             break
-        ops.append(Op(name, state, decode_layout(r, tree), at))
+        body = decode_layout(r, tree)
+        ops.append(Op(name, state, body, at, r.pos - at - 4))
     if partial is None:
         r.end()
     return Message(xid, ops, status, status_at, rpc={}, partial=partial, tag=tag)

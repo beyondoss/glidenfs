@@ -69,6 +69,11 @@ const FTYPE_REG: u32 = 1;
 const FTYPE_DIR: u32 = 2;
 /// A READDIR maxcount that no reply fits in (the reply alone has a verifier and an EOF flag).
 const TINY_COUNT: u32 = 8;
+/// READDIR4args.cookieverf the client was never given (RFC 8881 §18.23.3: sent as zero with cookie zero).
+const NO_VERIFIER: [u8; 8] = [0; 8];
+const BOGUS_VERIFIER: [u8; 8] = [0xff; 8];
+/// Longest component and attribute value a READDIR entry in this case can carry.
+const ENTRY_LIMIT: usize = 4096;
 /// A symlink target that names a file outside any export, and one that climbs out of the tree.
 const ABSOLUTE_TARGET: &str = "/etc/passwd";
 const CLIMBING_TARGET: &str = "../../../..";
@@ -129,7 +134,15 @@ const NL23: (&str, &[u64]) = ("NL-23", &[1_164_599]);
 const NL24: (&str, &[u64]) = ("NL-24", &[1_164_186]);
 const NL26: (&str, &[u64]) = ("NL-26", &[1_164_456]);
 const NL27: (&str, &[u64]) = ("NL-27", &[1_163_474]);
-const NR07: (&str, &[u64]) = ("NR-07", &[1_227_506]);
+const NR01: (&str, &[u64]) = ("NR-01", &[1_226_267]);
+const NR03: (&str, &[u64]) = ("NR-03", &[1_226_502]);
+const NR05: (&str, &[u64]) = ("NR-05", &[1_229_840]);
+const NR07: (&str, &[u64]) = ("NR-07", &[1_227_506, 1_227_297]);
+const NR09: (&str, &[u64]) = ("NR-09", &[1_230_593]);
+const NR10: (&str, &[u64]) = ("NR-10", &[1_229_386]);
+const NR11: (&str, &[u64]) = ("NR-11", &[1_227_664]);
+const NR12: (&str, &[u64]) = ("NR-12", &[1_230_007, 1_228_023]);
+const NR13: (&str, &[u64]) = ("NR-13", &[1_227_814]);
 const NR14: (&str, &[u64]) = ("NR-14", &[922_312]);
 const NR20: (&str, &[u64]) = ("NR-20", &[1_232_292]);
 const NR21: (&str, &[u64]) = ("NR-21", &[1_233_278]);
@@ -203,6 +216,87 @@ fn readdir(max: u32) -> Call {
     call.0.extend_from_slice(&[0; 8]);
     call.words(&[DIR_COUNT, max, 1, 0]);
     call
+}
+
+/// READDIR asking for `type` and `fileid` of each entry (RFC 8881 §18.23.1).
+fn readdir_from(cookie: u64, verifier: [u8; 8], dircount: u32, maxcount: u32) -> Call {
+    let mut call = ops(&[OP_READDIR]);
+    call.quad(cookie);
+    call.0.extend_from_slice(&verifier);
+    call.words(&[dircount, maxcount, 1, ATTR_TYPE | ATTR_FILEID]);
+    call
+}
+
+/// READDIR successes (RFC 8881 §18.23.3) in a directory made to hold exactly two entries, then the pseudo-root.
+fn list_directory(w: &mut Walk<'_, '_>, root: &Call, in_dir: &Call) -> Result<()> {
+    let getfh = ops(&[OP_GETFH]);
+    let sent = w.go(
+        "create-ls",
+        &[],
+        &[in_dir, &create_dir("ns-ls")?, &getfh],
+    )?;
+    let ls = putfh(&handle_after(&sent, &[22, OP_CREATE])?)?;
+    w.go("create-e1", &[], &[&ls, &create_dir("ns-e1")?])?;
+    w.go("create-e2", &[], &[&ls, &create_dir("ns-e2")?])?;
+    let wanted = [ATTR_TYPE | ATTR_FILEID];
+    for (step, name) in [("getattr-e1", "ns-e1"), ("getattr-e2", "ns-e2")] {
+        w.go(step, &[NR11], &[&ls, &lookup(name)?, &getattr(&wanted)])?;
+    }
+    let first = readdir_from(0, NO_VERIFIER, DIR_COUNT, MAX_COUNT);
+    let sent = w.go("readdir-all", &[NR01, NR05, NR10], &[&ls, &first])?;
+    let page = page_after(&sent, &[22])?;
+    let next = readdir_from(page.first_cookie, page.verifier, DIR_COUNT, MAX_COUNT);
+    w.go("readdir-cont", &[NR01], &[&ls, &next])?;
+    let bogus = readdir_from(0, BOGUS_VERIFIER, DIR_COUNT, MAX_COUNT);
+    w.go("readdir-badverf", &[NR03], &[&ls, &bogus])?;
+    let no_hint = readdir_from(0, NO_VERIFIER, 0, MAX_COUNT);
+    w.go("readdir-dircount0", &[NR09], &[&ls, &no_hint])?;
+    // One byte under the whole reply: the last entry no longer fits and EOF is false.
+    let tight = readdir_from(0, NO_VERIFIER, DIR_COUNT, page.size - 1);
+    w.go("readdir-small", &[NR07, NR12], &[&ls, &tight])?;
+    w.go("readdir-retains", &[NR12], &[&ls, &first, &getfh])?;
+    w.go("readdir-root", &[NR13, NR05], &[root, &first])?;
+    w.go("remove-e1", &[], &[&ls, &remove("ns-e1")?])?;
+    w.go("remove-e2", &[], &[&ls, &remove("ns-e2")?])?;
+    w.go("remove-ls", &[], &[in_dir, &remove("ns-ls")?])
+}
+
+/// What a READDIR reply gives the next request (RFC 8881 §18.23.2): the verifier, the first entry's
+/// cookie and the encoded size of READDIR4resok, the quantity maxcount bounds.
+struct Page {
+    verifier: [u8; 8],
+    first_cookie: u64,
+    size: u32,
+}
+
+/// Walk a READDIR reply that follows SEQUENCE and the operations `middle` (none with a result body).
+fn page_after(sent: &Sent, middle: &[u32]) -> Result<Page> {
+    let mut res = super::evidence::compound_results(&sent.reply)?;
+    res.op(53)?;
+    res.take(SEQUENCE_BODY)?;
+    for op in middle {
+        res.op(*op)?;
+    }
+    res.op(OP_READDIR)?;
+    let start = res.0.len();
+    let verifier = res.fixed()?;
+    let mut first_cookie = None;
+    while res.boolean()? {
+        let cookie = res.quad()?;
+        first_cookie.get_or_insert(cookie);
+        res.opaque(ENTRY_LIMIT)?;
+        let words = usize::try_from(res.word()?).map_err(|e| e.to_string())?;
+        res.take(words * 4)?;
+        res.opaque(ENTRY_LIMIT)?;
+    }
+    res.boolean()?;
+    let size = u32::try_from(start - res.0.len()).map_err(|e| e.to_string())?;
+    let first_cookie = first_cookie.ok_or("READDIR returned no entry")?;
+    Ok(Page {
+        verifier,
+        first_cookie,
+        size,
+    })
 }
 
 /// An fattr4 with attribute bitmap `mask` (one word per entry) and the value as XDR words.
@@ -554,6 +648,8 @@ pub(crate) fn check(
         &[NR07],
         &[&in_dir, &readdir(TINY_COUNT)],
     )?;
+
+    list_directory(&mut w, &root, &in_dir)?;
 
     // Remove all that was created; a removed directory's handle is stale.
     w.go("remove-hard", &[NC50], &[&in_dir, &remove("ns-hard")?])?;

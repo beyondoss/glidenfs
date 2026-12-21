@@ -655,12 +655,125 @@ assert = ["res.READLINK.link == '../../../..'"]
 [[row]]
 id = "NR-07"
 case = "namespace"
-offsets = [1227506]
+offsets = [1227506, 1227297]
 quote = "If the server is unable to return a single directory entry within the maxcount limit, the error NFS4"
 
 [[row.check]]
 step = "readdir-toosmall"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:TOOSMALL"]
+
+[[row.check]]
+step = "readdir-small"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 1", "res.READDIR.eof == False", "res.READDIR.size <= req.READDIR.maxcount"]
+
+[[row]]
+id = "NR-01"
+case = "namespace"
+offsets = [1226267]
+quote = "A value of zero for the cookie is used to start reading at the beginning of the directory."
+
+[[row.check]]
+step = "readdir-all"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[0]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[1]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[0]['name'] != res.READDIR.entries[1]['name']", "res.READDIR.eof == True", "req.READDIR.cookie == 0"]
+
+[[row.check]]
+step = "readdir-cont"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["req.READDIR.cookie == at('readdir-all').res.READDIR.entries[0]['cookie']", "req.READDIR.cookieverf == at('readdir-all').res.READDIR.cookieverf", "len(res.READDIR.entries) == 1", "res.READDIR.entries[0]['name'] == at('readdir-all').res.READDIR.entries[1]['name']", "res.READDIR.entries[0]['cookie'] == at('readdir-all').res.READDIR.entries[1]['cookie']", "res.READDIR.eof == True"]
+
+[[row]]
+id = "NR-03"
+case = "namespace"
+offsets = [1226502]
+quote = "The request's cookieverf field should be set to 0 zero) when the request's cookie field is zero"
+
+[[row.check]]
+step = "readdir-badverf"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[0]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[1]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[0]['name'] != res.READDIR.entries[1]['name']", "res.READDIR.eof == True", "req.READDIR.cookie == 0", "req.READDIR.cookieverf != at('readdir-all').req.READDIR.cookieverf"]
+
+[[row]]
+id = "NR-05"
+case = "namespace"
+offsets = [1229840]
+quote = "For READDIR arguments, cookie values of one and two SHOULD NOT be used, and for READDIR results"
+
+[[row.check]]
+step = "readdir-all"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["res.READDIR.entries[0]['cookie'] > 2", "res.READDIR.entries[1]['cookie'] > 2", "res.READDIR.entries[0]['cookie'] != res.READDIR.entries[1]['cookie']"]
+
+[[row.check]]
+step = "readdir-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "READDIR:OK"]
+assert = ["res.READDIR.entries[0]['cookie'] > 2"]
+
+[[row]]
+id = "NR-09"
+case = "namespace"
+offsets = [1230593]
+quote = "If dircount is zero, the server bounds the reply's size based on the request's maxcount field."
+
+[[row.check]]
+step = "readdir-dircount0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[0]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[1]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[0]['name'] != res.READDIR.entries[1]['name']", "res.READDIR.eof == True", "req.READDIR.dircount == 0"]
+
+[[row]]
+id = "NR-10"
+case = "namespace"
+offsets = [1229386]
+quote = "If the server supports these special entries within a directory, they SHOULD NOT be returned"
+
+[[row.check]]
+step = "readdir-all"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[0]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[1]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[0]['name'] != res.READDIR.entries[1]['name']", "res.READDIR.eof == True"]
+
+[[row]]
+id = "NR-11"
+case = "namespace"
+offsets = [1227664]
+quote = "Finally, the request's attr_request field represents the list of attributes to be returned for each"
+
+[[row.check]]
+step = "getattr-e1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETATTR:OK"]
+assert = ["(at('readdir-all').res.READDIR.entries[0]['name'] == 'ns-e1' and at('readdir-all').res.READDIR.entries[0]['attrs'] == res.GETATTR.obj_attributes) or (at('readdir-all').res.READDIR.entries[1]['name'] == 'ns-e1' and at('readdir-all').res.READDIR.entries[1]['attrs'] == res.GETATTR.obj_attributes)"]
+
+[[row.check]]
+step = "getattr-e2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETATTR:OK"]
+assert = ["(at('readdir-all').res.READDIR.entries[0]['name'] == 'ns-e2' and at('readdir-all').res.READDIR.entries[0]['attrs'] == res.GETATTR.obj_attributes) or (at('readdir-all').res.READDIR.entries[1]['name'] == 'ns-e2' and at('readdir-all').res.READDIR.entries[1]['attrs'] == res.GETATTR.obj_attributes)"]
+
+[[row]]
+id = "NR-12"
+case = "namespace"
+offsets = [1230007, 1228023]
+quote = "On success, the current filehandle retains its value."
+
+[[row.check]]
+step = "readdir-retains"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == req.PUTFH.object", "res.READDIR.eof == True"]
+
+[[row.check]]
+step = "readdir-small"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 1", "res.READDIR.eof == False"]
+
+[[row]]
+id = "NR-13"
+case = "namespace"
+offsets = [1227814]
+quote = "A successful reply consists of a list of directory entries."
+
+[[row.check]]
+step = "readdir-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 1", "res.READDIR.entries[0]['name'] == 'v000'", "res.READDIR.eof == True"]
 
 [[row]]
 id = "NR-14"

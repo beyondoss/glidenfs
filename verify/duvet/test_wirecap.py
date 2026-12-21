@@ -75,6 +75,38 @@ class Decode(unittest.TestCase):
         self.assertEqual(ex.request.ops[0].eia_clientowner["co_ownerid"], b"owner")
         self.assertEqual(ex.request.ops[0].spa_how, 0)
 
+    def readdir_reply(self, entries, tail=u32(1)):
+        """READDIR4resok bytes (RFC 8881 §18.23.2): verifier, entries each preceded by TRUE, FALSE, eof."""
+        body = bytes(8)
+        for cookie, name in entries:
+            body += u32(1) + u32(0, cookie) + opaque(name) + u32(0) + opaque(b"")
+        return (call(3, seq_args(SID, 1, 0, 0), u32(26) + bytes(8) * 2 + u32(0, 4096, 1, 0)),
+                reply(3, ("SEQUENCE", "OK", seq_res(SID, 1, 0)), ("READDIR", "OK", body + u32(0) + tail)))
+
+    def test_an_optional_data_list_decodes_in_order_and_ends_at_false(self):
+        ex, = w.exchanges(capture(*self.readdir_reply([(3, b"alpha"), (4, b"b")])))
+        res = ex.reply.ops[1]
+        self.assertEqual([(e["cookie"], e["name"]) for e in res.entries], [(3, "alpha"), (4, "b")])
+        self.assertTrue(res.eof)
+        empty, = w.exchanges(capture(*self.readdir_reply([], u32(0))))
+        self.assertEqual((empty.reply.ops[1].entries, empty.reply.ops[1].eof), ([], False))
+
+    def test_a_malformed_or_truncated_list_is_rejected(self):
+        asked, answered = self.readdir_reply([(3, b"alpha"), (4, b"b")])
+        # Tamper control: the reply cut anywhere inside the list or its eof flag (the frame length
+        # follows the cut, so only the list grammar can reject it). The final 4 bytes are the flag.
+        for cut in range(1, len(answered) - answered.index(b"alpha") + 8):
+            with self.assertRaises(w.WireError, msg=f"cut {cut}"):
+                w.exchanges(capture(asked, answered[:-cut]))
+        # A discriminant that is neither TRUE nor FALSE.
+        lie = answered.replace(u32(1) + u32(0, 3), u32(2) + u32(0, 3), 1)
+        self.assertNotEqual(lie, answered)
+        with self.assertRaisesRegex(w.WireError, "boolean 2"):
+            w.exchanges(capture(asked, lie))
+        # Trailing bytes after the eof flag.
+        with self.assertRaisesRegex(w.WireError, "trailing"):
+            w.exchanges(capture(*self.readdir_reply([(3, b"alpha")], u32(1) + u32(1))))
+
 
 if __name__ == "__main__":
     unittest.main()
