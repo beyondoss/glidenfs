@@ -982,7 +982,7 @@ mod tests {
     /// 16, and established contexts neither count nor are displaced.
     // Kept: drives the RPCSEC_GSS record layer in process with a real GSS client (records in, records out); the realm-backed TCP tests cover only the paths a Linux client reaches.
     #[test]
-    fn negotiation_is_capped_per_source_and_per_export_not_by_established() {
+    fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::Result<()> {
         let ip = |n: u8| Some(IpAddr::from([10, 0, 0, n]));
         let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
         let mut next = 0u8;
@@ -1012,35 +1012,30 @@ mod tests {
             }
         }
         assert!(!negotiation_room(&table, ip(5)), "export cap of 16");
-    }
 
-    /// A context whose lock is held is mid-step: it counts against the export
-    /// and against no source, so sixteen of them close the export to everyone.
-    #[test]
-    fn contexts_mid_step_count_against_the_export() {
-        let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
-        let contexts: Vec<_> = (0..16u8)
-            .map(|n| negotiating(Some(IpAddr::from([10, 0, 1, n]))))
-            .collect();
-        let mut held = Vec::new();
-        for (n, ctx) in (0u8..).zip(&contexts) {
-            assert!(negotiation_room(&table, None), "{n} mid-step contexts");
-            table.insert([n; 16], Arc::clone(ctx));
-            held.extend(ctx.lock());
+        // A context whose lock is held is mid-step: it counts against the
+        // export and against no source, so sixteen close the export to all.
+        {
+            let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
+            let contexts: Vec<_> = (0..16u8)
+                .map(|n| negotiating(Some(IpAddr::from([10, 0, 1, n]))))
+                .collect();
+            let mut held = Vec::new();
+            for (n, ctx) in (0u8..).zip(&contexts) {
+                assert!(negotiation_room(&table, None), "{n} mid-step contexts");
+                table.insert([n; 16], Arc::clone(ctx));
+                held.extend(ctx.lock());
+            }
+            assert!(!negotiation_room(&table, None), "the export cap of 16");
         }
-        assert!(!negotiation_room(&table, None), "the export cap of 16");
-    }
 
-    /// A new context recycles dead handles nobody holds, and keeps a closed
-    /// one a request still owns (the Arc a request retains through reply
-    /// signing), and a live negotiation.
-    #[test]
-    fn creating_a_context_recycles_only_unused_dead_handles() -> io::Result<()> {
+        // A new context recycles dead handles nobody holds, and keeps a
+        // closed one a request still owns (the Arc a request retains through
+        // reply signing) and a live negotiation.
         let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
-        let make = || {
-            acceptor
-                .create(None)
-                .map_err(|_| io::Error::other("create"))
+        let make = || match acceptor.create(None) {
+            Ok(created) => Ok(created),
+            Err(_) => Err(io::Error::other("create")),
         };
         let (unused, context) = make()?;
         crate::session::lock_io(&context)?.close();
