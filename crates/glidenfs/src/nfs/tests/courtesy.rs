@@ -562,7 +562,7 @@ fn an_anonymous_read_revokes_only_the_lapsed_opens_that_deny_read() -> Result<()
 /// client's reclaim authority (§8.4.3), and is then served, not told to retry.
 #[test]
 fn an_anonymous_read_on_a_recovering_export_revokes_the_lapsed_deny_read_open() -> Result<()> {
-    let f = Fixture::new()?;
+    let mut f = Fixture::new()?;
     let book = f.root.clone();
     f.export.volume.test_grace(&book)?;
     let mut a = f.peer()?;
