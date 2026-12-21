@@ -622,6 +622,7 @@ quote = "Whenever a client establishes a new client ID and before it does the"
 step = "sc-replacement-reclaim-complete"
 expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
 
+[[row]]
 id = "SS-01"
 case = "io_recovery_restart"
 offsets = [406788]
