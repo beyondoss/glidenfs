@@ -341,6 +341,20 @@ fn page(
 // remaining entry exactly once, not NFS4ERR_NOT_SAME.
 #[test]
 fn readdir_continuation_survives_an_unrelated_mutation() -> Result<()> {
+    continuation_survives_a_removal()
+}
+
+// The same, on a directory whose entries all report offset 0 (a hashed
+// directory can issue it): 0 is an offset, not "unknown", so the last issued
+// cookie still continues after the removal. Nothing in §18.23.3 lets an offset
+// value decide whether a "SHOULD NOT" invalidation happens.
+#[test]
+fn readdir_continuation_survives_a_mutation_when_offsets_are_zero() -> Result<()> {
+    let _zero = crate::volume::zero_offsets::arm();
+    continuation_survives_a_removal()
+}
+
+fn continuation_survives_a_removal() -> Result<()> {
     let e = Escape::new()?;
     let names: Vec<Vec<u8>> = (0..40)
         .map(|i| format!("entry-{i:03}").into_bytes())

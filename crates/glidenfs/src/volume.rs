@@ -29,6 +29,8 @@ use std::{
 mod access;
 pub(crate) mod args;
 mod attrs;
+#[cfg(test)]
+pub(crate) use attrs::zero_offsets;
 pub(crate) use attrs::Bitmap;
 mod cache;
 mod courtesy;

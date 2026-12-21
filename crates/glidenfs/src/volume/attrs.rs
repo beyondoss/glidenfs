@@ -83,6 +83,39 @@ fn resume_anchor(
     Ok(Some(anchor.to_vec()))
 }
 
+/// Where the kernel resumes after `entry`, when it says so.
+fn entry_position(entry: &fs::DirEntry) -> Option<u64> {
+    #[cfg(test)]
+    if zero_offsets::armed() {
+        return Some(0);
+    }
+    u64::try_from(entry.offset()).ok()
+}
+
+/// Test seam: every entry's offset reads as 0, as a hashed directory may issue.
+#[cfg(test)]
+pub(crate) mod zero_offsets {
+    use std::cell::Cell;
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(super) fn armed() -> bool {
+        ARMED.with(Cell::get)
+    }
+    /// Disarms the calling thread's seam when dropped.
+    #[must_use]
+    pub(crate) struct Armed;
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|a| a.set(false));
+        }
+    }
+    pub(crate) fn arm() -> Armed {
+        ARMED.with(|a| a.set(true));
+        Armed
+    }
+}
+
 fn enumerate(
     parent: &Node,
     saved: &mut Option<Box<Checkpoint>>,
@@ -102,12 +135,12 @@ fn enumerate(
             dir,
             Some(Ok(next)),
             cookie,
-            point.position,
+            Some(point.position),
             point.last.to_vec(),
         )
     } else {
         resumed = false;
-        (fs::Dir::new(parent.directory()?)?, None, 2, 0, Vec::new())
+        (fs::Dir::new(parent.directory()?)?, None, 2, None, Vec::new())
     };
     // Anchored: skip every entry up to and including the last returned name.
     let mut found = resumed || anchor.is_none();
@@ -121,7 +154,10 @@ fn enumerate(
                 cookie = ordinal + 1;
             }
             if found && !at_anchor && ordinal >= cookie && !visit(ordinal + 1, name)? {
-                if position > 0 {
+                // Zero is an offset like any other (a hashed directory can
+                // issue it); only an offset never read or unrepresentable
+                // keeps no checkpoint. `resume` checks the name either way.
+                if let Some(position) = position {
                     *saved = Some(Box::new(Checkpoint {
                         change,
                         cookie: ordinal,
@@ -136,7 +172,7 @@ fn enumerate(
             prev.clear();
             prev.extend_from_slice(name);
         }
-        position = u64::try_from(entry.offset()).unwrap_or_default();
+        position = entry_position(&entry);
     }
     if !found {
         return Err(NOT_SAME);

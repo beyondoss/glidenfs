@@ -8,6 +8,13 @@ use crate::session::lock;
 use glidenfs_kernels::budget;
 use std::{io, sync::Arc, sync::Mutex};
 
+// Test seam: runs on this thread when a permit has just returned to the pool.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RELEASED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Most exports one process serves.
 const MAX_EXPORTS: usize = 256;
 
@@ -161,6 +168,12 @@ impl Drop for Permit {
             *shared = budget::shared_after_release(*n, self.pool.floor, *shared);
             *n -= 1;
         }
+        #[cfg(test)]
+        RELEASED.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
     }
 }
 

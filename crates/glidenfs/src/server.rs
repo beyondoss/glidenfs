@@ -763,11 +763,16 @@ fn accept(
                 let Admission {
                     principal,
                     preauth,
-                    permit: _permit,
-                    source: _source,
+                    permit,
+                    source,
                 } = admitted;
+                let held = Held {
+                    stream,
+                    _source: source,
+                    _permit: permit,
+                };
                 let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&stream, export, stop, preauth, principal)
+                if let Err(e) = handle(&held.stream, export, stop, preauth, principal)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     report(format_args!("connection: {e}"));
@@ -784,6 +789,16 @@ fn accept(
         drop(listener);
         Ok(())
     })
+}
+
+/// What one connection thread holds. Fields drop in declaration order: the
+/// socket goes first, so its registry entry ([`Readers`]) is dead before the
+/// permit frees the slot. The other order leaves a window with a free permit
+/// and a live entry, in which [`Gate::admit`] refuses a client it has room for.
+struct Held {
+    stream: Arc<TcpStream>,
+    _source: admission::Slot<IpAddr>,
+    _permit: crate::pool::Permit,
 }
 
 struct StopOnPanic<'a>(&'a AtomicBool);
@@ -917,6 +932,85 @@ mod production {
             crate::volume::Shares::solo(),
         );
         assert!(attached.is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod admit_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::net::TcpListener;
+    use std::rc::Rc;
+
+    fn one_stream() -> io::Result<Arc<TcpStream>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let stream = TcpStream::connect(listener.local_addr()?)?;
+        Ok(Arc::new(stream))
+    }
+
+    /// The registry is a hard bound on a listener's connection records, apart
+    /// from the permit pool: 256 live records refuse the next connection even
+    /// where the pool has a free permit, and one dead record is forgotten to
+    /// make room. Kept as a unit test: the state (256 records, free permit) is
+    /// one no wire client can hold open, since `Held` frees records first.
+    #[test]
+    fn a_full_registry_refuses_and_a_dead_record_makes_room() -> io::Result<()> {
+        let live = one_stream()?;
+        let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
+        let (unauthenticated, sources) = (
+            admission::PreAuth::default(),
+            admission::Sources::new(glidenfs_kernels::admission::may_connect),
+        );
+        let gate = Gate {
+            access: &Access::Principals,
+            unauthenticated: &unauthenticated,
+            sources: &sources,
+            pool: &pool,
+            index: 0,
+        };
+        let stop = AtomicBool::new(false);
+        let mut readers = Readers {
+            sockets: vec![Arc::downgrade(&live); admission::PER_EXPORT],
+            stop: &stop,
+        };
+        let peer: SocketAddr = ([10, 9, 9, 9], 4000).into();
+        assert!(gate.admit(&live, peer, &mut readers).is_none());
+        assert_eq!(readers.sockets.len(), admission::PER_EXPORT);
+        let gone = one_stream()?;
+        readers.sockets[0] = Arc::downgrade(&gone);
+        drop(gone);
+        assert!(gate.admit(&live, peer, &mut readers).is_some());
+        assert_eq!(readers.sockets.len(), admission::PER_EXPORT - 1);
+        drop(readers.sockets.drain(..));
+        Ok(())
+    }
+
+    /// A connection's socket is gone before its permit returns, so a new client
+    /// never meets a free permit and a live record of a finished connection.
+    /// Kept as a unit test: the window is a few instructions wide, so only a
+    /// hook at the permit's release can observe it.
+    #[test]
+    fn a_connections_socket_is_dropped_before_its_permit_returns() -> io::Result<()> {
+        let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
+        let sources = admission::Sources::new(glidenfs_kernels::admission::may_connect);
+        let stream = one_stream()?;
+        let record = Arc::downgrade(&stream);
+        let seen = Rc::new(RefCell::new(None));
+        let seen_in = Rc::clone(&seen);
+        crate::pool::RELEASED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                *seen_in.borrow_mut() = Some(record.strong_count());
+            }));
+        });
+        let held = Held {
+            stream,
+            _source: sources.acquire(&IpAddr::from([10, 9, 9, 9])).ok_or(io::ErrorKind::Other)?,
+            _permit: pool.acquire(0).ok_or(io::ErrorKind::Other)?,
+        };
+        drop(held);
+        crate::pool::RELEASED.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(*seen.borrow(), Some(0));
         Ok(())
     }
 }
