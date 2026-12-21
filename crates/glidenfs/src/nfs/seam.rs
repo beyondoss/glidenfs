@@ -18,6 +18,8 @@ thread_local! {
     static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_ENTRY_STAT: RefCell<Option<VolumeHook>> = const { RefCell::new(None) };
     static MID_ANONYMOUS_IO: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static AFTER_OPEN_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static UNDER_SETATTR_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
 
@@ -50,6 +52,8 @@ enum Slot {
     AfterWindowSnapshot,
     AfterEntryStat,
     MidAnonymousIo,
+    AfterOpenGrant,
+    UnderSetattrLock,
     Site,
 }
 
@@ -71,6 +75,8 @@ impl Drop for Armed {
             }
             Slot::AfterEntryStat => AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = None),
             Slot::MidAnonymousIo => MID_ANONYMOUS_IO.with(|armed| *armed.borrow_mut() = None),
+            Slot::AfterOpenGrant => AFTER_OPEN_GRANT.with(|armed| *armed.borrow_mut() = None),
+            Slot::UnderSetattrLock => UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = None),
             Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
     }
@@ -161,6 +167,34 @@ pub(crate) fn arm_mid_anonymous_io(hook: impl FnOnce() + 'static) -> Armed {
 /// Called by `Files::fd` once the anonymous gate is held.
 pub(crate) fn mid_anonymous_io() {
     if let Some(hook) = MID_ANONYMOUS_IO.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` once, in the next OPEN on this thread, after it took its
+/// recovery grant and before it locks the parent's `namespace`.
+pub(crate) fn arm_after_open_grant(hook: impl FnOnce() + 'static) -> Armed {
+    AFTER_OPEN_GRANT.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::AfterOpenGrant)
+}
+
+/// Called by OPEN once it holds its grant.
+pub(crate) fn after_open_grant() {
+    if let Some(hook) = AFTER_OPEN_GRANT.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` once, in the next SETATTR on this thread, while it holds the
+/// object's `namespace` lock and before it changes anything.
+pub(crate) fn arm_under_setattr_lock(hook: impl FnOnce() + 'static) -> Armed {
+    UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::UnderSetattrLock)
+}
+
+/// Called by SETATTR once it holds `namespace`.
+pub(crate) fn under_setattr_lock() {
+    if let Some(hook) = UNDER_SETATTR_LOCK.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }

@@ -840,3 +840,87 @@ fn revoking_a_courtesy_open_of_a_removed_file_leaves_its_other_openers_the_handl
     assert_eq!(kept.status, 0, "C still has the file open");
     Ok(())
 }
+
+/// Longer than any step of the two requests takes when nothing blocks them.
+const STEP: Duration = Duration::from_secs(2);
+/// How long both requests may take before they count as deadlocked.
+const DEADLINE: Duration = Duration::from_secs(20);
+const SETATTR: u32 = 34;
+const OPEN_OP: u32 = 18;
+const CLAIM_FH: u32 = 4;
+const FATTR_SIZE: u32 = 1 << 4;
+
+/// Audit F1. A recovery server, one courtesy client. RFC 8881 §18.30.3: a
+/// size SETATTR may use the anonymous stateid; §18.16.3: CLAIM_FH opens the
+/// current filehandle. Both are ordinary requests on one file, so both MUST
+/// be answered. Each is held where it holds its first lock until the other
+/// holds its own; a server that takes the two locks in opposite orders then
+/// never answers either.
+#[test]
+fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let root = fixture.root.clone();
+    fixture.export.volume.test_grace(&root)?;
+    let f = std::sync::Arc::new(fixture);
+    fs::write(root.join("item"), b"contents")?;
+    let mut paused = f.peer()?;
+    let held = open_file(
+        &f,
+        &mut paused,
+        b"other",
+        b"held",
+        (READ_ACCESS, DENY_NONE),
+        true,
+    )?;
+    assert_eq!(held.status, 0);
+    f.pause(&paused, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let mut truncator = f.peer()?;
+    let mut opener = f.peer()?;
+
+    let (at_lock, lock_taken) = std::sync::mpsc::channel();
+    let (at_grant, grant_taken) = std::sync::mpsc::channel();
+    let (done, outcome) = std::sync::mpsc::channel();
+    let (server, finished) = (f.clone(), done.clone());
+    std::thread::spawn(move || {
+        let _armed = crate::nfs::seam::arm_under_setattr_lock(move || {
+            let _ = at_lock.send(());
+            let _ = grant_taken.recv_timeout(STEP);
+        });
+        let setattr = [SETATTR, 0, 0, 0, 0, 1, FATTR_SIZE, 8, 0, 3];
+        let ops = at_file(b"item").map(|mut ops| {
+            ops.push(setattr.to_vec());
+            ops
+        });
+        let status = ops.and_then(|ops| run(&server, &mut truncator, &ops));
+        let _ = finished.send(("SETATTR", status.map(|reply| reply.status)));
+    });
+    let server = f.clone();
+    std::thread::spawn(move || {
+        let _armed = crate::nfs::seam::arm_after_open_grant(move || {
+            let _ = at_grant.send(());
+            let _ = lock_taken.recv_timeout(STEP);
+        });
+        let mut open = Output::default();
+        open.words(&[OPEN_OP, 0, BOTH_ACCESS, DENY_NONE]);
+        open.quad(opener.client.0);
+        let status = open.opaque(b"by-handle").and_then(|()| {
+            open.words(&[0, CLAIM_FH]);
+            let at = at_file(b"item")?;
+            let refs: Vec<&[u32]> = at.iter().map(Vec::as_slice).collect();
+            server.call(&mut opener, &refs, &[&open.0])
+        });
+        let _ = done.send(("OPEN", status.map(|reply| reply.status)));
+    });
+    for _ in 0..2 {
+        let received = outcome.recv_timeout(DEADLINE);
+        assert!(
+            received.is_ok(),
+            "SETATTR and OPEN deadlocked: {received:?}"
+        );
+        let (request, status) = received.map_err(|_| BAD_XDR)?;
+        assert_eq!(status?, 0, "{request}");
+    }
+    assert_eq!(fs::read(root.join("item"))?, b"con");
+    Ok(())
+}

@@ -71,6 +71,8 @@ impl Files<'_> {
         let grant = self
             .volume
             .grant(self.client, matches!(claim, Claim::Previous(_)))?;
+        #[cfg(test)]
+        crate::nfs::seam::after_open_grant();
         // RFC 8881 18.16.3 lets a server decline CLAIM_DELEGATE_PREV and
         // CLAIM_DELEG_PREV_FH, and 15.2 omits NOTSUPP from OPEN. This server
         // never grants a delegation and CREATE_SESSION purges the previous

@@ -692,7 +692,10 @@ retries. Normal stateful reads and writes skip this guard. Downgrade,
 close and lease expiry only remove rights or relax denials.
 
 Acquire the inode guard before the export's open table. An anonymous
-request releases the table before reopening the inode. See the
+request releases the table before reopening the inode. A size SETATTR takes
+its descriptor, and with it the recovery book and this guard, before the
+inode's `namespace` lock: OPEN holds the book through its `namespace` lock, so
+the other order deadlocks the export. See the
 [blocked write test](verify/README.md#anonymous-io) and
 [RFC 8881 §9.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.1).
 

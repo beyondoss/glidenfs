@@ -336,11 +336,15 @@ impl Files<'_> {
             return Err(WRONG_TYPE);
         }
         a.check_size(self.volume.max_file_size)?;
+        // Before `namespace`: an anonymous stateid makes `fd` take the grace
+        // book and the `anonymous` gate, which rank above it (volume.rs).
+        let data_fd = a.size.map(|_| self.fd(args.stateid, 2)).transpose()?;
         let _guard = lock(&node.namespace)?;
+        #[cfg(test)]
+        crate::nfs::seam::under_setattr_lock();
         a.check_ownership(&node.file)?;
         let mut applied = 0;
         let metadata_fd = Self::metadata_fd(&node, a)?;
-        let data_fd = a.size.map(|_| self.fd(args.stateid, 2)).transpose()?;
         let _barrier = node.barrier(&self.volume.writeback)?;
         let mutation = Self::apply_setattrs(
             &node,
