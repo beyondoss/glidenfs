@@ -8,6 +8,9 @@ use super::evidence::{
 use super::*;
 use std::path::Path;
 
+pub(crate) mod conn;
+pub(crate) mod sizes;
+
 const BOGUS_SESSION: Id = [0xee; 16];
 const FORE_CHANNEL: u32 = 1;
 /// A bctsa_dir value outside channel_dir_from_client4 (1, 2, 3 and 7 are defined; 4 is not).
@@ -26,6 +29,8 @@ const UNDERSIZED_REPLY: u32 = 16;
 const TOO_MANY_OPS_COUNT: u32 = 40;
 const DIR_FORE: u32 = 1;
 const DIR_BACK: u32 = 2;
+/// SETCLIENTID: legal in NFSv4.0, an operation NFSv4.1 MUST NOT support (RFC 8881 §2.10.6.1.3).
+const OP_SETCLIENTID: u32 = 35;
 const DIR_FORE_OR_BOTH: u32 = 3;
 
 const CL3: (&str, &[u64]) = ("CL3", &[1_297_514]);
@@ -55,6 +60,17 @@ const CS10: (&str, &[u64]) = ("CS10", &[1_335_795, 1_336_459]);
 const CS11: (&str, &[u64]) = ("CS11", &[1_333_985]);
 const CS26: (&str, &[u64]) = ("CS26", &[1_332_793]);
 const SL5: (&str, &[u64]) = ("SL5", &[123_601]);
+const CS22: (&str, &[u64]) = ("CS22", &[1_340_486]);
+const SL16: (&str, &[u64]) = ("SL16", &[135_621]);
+const SL19: (&str, &[u64]) = ("SL19", &[137_065]);
+const SL21: (&str, &[u64]) = ("SL21", &[139_704]);
+const SQ4: (&str, &[u64]) = ("SQ4", &[1_420_697]);
+const SQ6: (&str, &[u64]) = ("SQ6", &[1_422_606]);
+const CL19: (&str, &[u64]) = ("CL19", &[1_323_602, 1_323_912]);
+const SS10: (&str, &[u64]) = ("SS10", &[96_807]);
+const CL28: (&str, &[u64]) = ("CL28", &[61_130]);
+const CL31: (&str, &[u64]) = ("CL31", &[1_445_740]);
+const DS1: (&str, &[u64]) = ("DS1", &[1_351_021]);
 const SL10: (&str, &[u64]) = ("SL10", &[1_422_033]);
 const SQ13: (&str, &[u64]) = ("SQ13", &[942_389]);
 const SQ24: (&str, &[u64]) = ("SQ24", &[1_335_996]);
@@ -80,6 +96,15 @@ const SQ12: (&str, &[u64]) = ("SQ12", &[942_163]);
 const SS11: (&str, &[u64]) = ("SS11", &[1_280_336]);
 const SS16: (&str, &[u64]) = ("SS16", &[912_632]);
 const SS15: (&str, &[u64]) = ("SS15", &[942_021]);
+const SL1: (&str, &[u64]) = ("SL1", &[116_660]);
+const SL2: (&str, &[u64]) = ("SL2", &[119_080]);
+const SS5: (&str, &[u64]) = ("SS5", &[99_287]);
+const SS6: (&str, &[u64]) = ("SS6", &[99_473]);
+const DS3: (&str, &[u64]) = ("DS3", &[1_351_153]);
+const CS4: (&str, &[u64]) = ("CS4", &[1_332_288]);
+const SL28: (&str, &[u64]) = ("SL28", &[148_048]);
+const SL29: (&str, &[u64]) = ("SL29", &[148_815]);
+const SL30: (&str, &[u64]) = ("SL30", &[149_379]);
 pub(super) const SL35: (&str, &[u64]) = ("SL35", &[199_130]);
 pub(super) const SQ20: (&str, &[u64]) = ("SQ20", &[1_428_589]);
 pub(super) const CL24: (&str, &[u64]) = ("CL24", &[1_316_379]);
@@ -305,14 +330,23 @@ pub(crate) fn check(
     step(
         &mut rec,
         "first-seq-zero",
-        &[SL3],
+        &[SL3, CS22],
         1,
         &sequence(&session, 0, 0, false),
     )?;
     let root = ops(&[OP_PUTROOTFH]);
     let seq1 = then(sequence(&session, 1, 0, true), &root);
-    let original = rec.call("seq-first", &[SQ5, SL10], 2, &seq1)?;
-    rec.resend("replay", &[SL6], &original.request)?;
+    let original = rec.call("seq-first", &[SQ5, SL10, CS22], 2, &seq1)?;
+    rec.resend("replay", &[SL6, SQ6], &original.request)?;
+    // RFC 8881 §2.10.6.1.3.1: the same slot and sequence id with another argument (sa_cachethis) is a false
+    // retry; the server may say so or answer from the cache.
+    step(
+        &mut rec,
+        "false-retry",
+        &[SL21],
+        2,
+        &then(sequence(&session, 1, 0, false), &root),
+    )?;
     step(
         &mut rec,
         "seq-skip",
@@ -325,11 +359,23 @@ pub(crate) fn check(
     rec.call("seq-second", &[SL15, SL5], 2, &seq2)?;
     // RFC 8881 §2.10.6.1.3: a retried request whose reply was not cached (slots 1 and 2 are unused above).
     let uncached = then(sequence(&session, 1, 1, false), &root);
-    let first_try = rec.call("uncached-first", &[], 2, &uncached)?;
-    rec.resend("uncached-retry", &[SL17], &first_try.request)?;
+    let first_try = rec.call("uncached-first", &[SL16], 2, &uncached)?;
+    rec.resend("uncached-retry", &[SL17, SQ6], &first_try.request)?;
+    // §2.10.6.1.3: whether the reply was cached has no effect on slot processing; the next id is accepted.
+    step(
+        &mut rec,
+        "uncached-next",
+        &[SL16],
+        1,
+        &sequence(&session, 2, 1, false),
+    )?;
     let solo = sequence(&session, 1, 2, false);
     let solo_try = rec.call("uncached-solo", &[], 1, &solo)?;
     rec.resend("uncached-solo-retry", &[SL18], &solo_try.request)?;
+    // §2.10.6.1.3: a retry whose second operation NFSv4.1 must not support is never RETRY_UNCACHED_REP.
+    let prohibited = then(sequence(&session, 2, 2, false), &ops(&[OP_SETCLIENTID]));
+    let prohibited_try = rec.call("prohibited-first", &[], 2, &prohibited)?;
+    rec.resend("prohibited-retry", &[SL19], &prohibited_try.request)?;
     // RFC 8881 §15.1.11.3: sa_highest_slotid below the slot is not above an enforced highest (none is set).
     let mut below = ops(&[53]);
     below.0.extend_from_slice(&session);
@@ -422,6 +468,15 @@ pub(crate) fn check(
         1,
         &bind_to(&session, DIR_BACK),
     )?;
+    // §18.46.3: a COMPOUND that starts with an operation that is not a session operation and holds SEQUENCE
+    // later has two errors it may take (OP_NOT_IN_SESSION for the first, SEQUENCE_POS for the second).
+    step(
+        &mut rec,
+        "putrootfh-then-sequence",
+        &[SQ4],
+        2,
+        &then(ops(&[OP_PUTROOTFH]), &sequence(&session, 7, 0, false)),
+    )?;
     step(&mut rec, "destroy-session", &[], 1, &destroy)?;
     step(
         &mut rec,
@@ -429,6 +484,33 @@ pub(crate) fn check(
         &[DS9],
         1,
         &sequence(&session, 7, 0, false),
+    )?;
+    // §18.37.3: destroying the session leaves the client ID; a new session for it is created.
+    let sent = rec.call(
+        "create-session-3",
+        &[DS1],
+        1,
+        &create_session(client, first.wrapping_add(2)),
+    )?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(43)?;
+    let third: Id = res.fixed()?;
+    // §18.50.3: a client ID with a session is busy.
+    let mut busy_alone = ops(&[57]);
+    busy_alone.quad(client);
+    step(
+        &mut rec,
+        "destroyclient-with-session",
+        &[CL31, CL28],
+        1,
+        &busy_alone,
+    )?;
+    step(
+        &mut rec,
+        "destroy-session-3",
+        &[],
+        1,
+        &destroy_session(&third),
     )?;
     let mut last = ops(&[57]);
     last.quad(client);

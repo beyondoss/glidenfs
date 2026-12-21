@@ -12,6 +12,19 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
+/// Whether `error` (from `record` or `send_call`) says the peer closed the connection: the end of the
+/// stream before a whole record, or a reset or broken pipe.
+#[cfg(test)]
+pub(super) fn peer_closed(error: &str) -> bool {
+    [
+        "failed to fill whole buffer",
+        "Connection reset",
+        "Broken pipe",
+    ]
+    .iter()
+    .any(|text| error.contains(text))
+}
+
 fn read_word(reader: &mut dyn Read) -> Result<u32> {
     let mut data = [0; 4];
     reader.read_exact(&mut data).map_err(io)?;

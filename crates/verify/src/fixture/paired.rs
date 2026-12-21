@@ -352,6 +352,43 @@ fn live_ext4_sessions() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_sessions_conn() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::sessions_rows::conn::check(
+            "sessions_conn",
+            [
+                (link(server)?, File::create_new(dir.join("client.wire"))?),
+                (link(server)?, File::create_new(dir.join("client-c.wire"))?),
+            ],
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_sessions_sizes() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::sessions_rows::sizes::check(
+            "sessions_sizes",
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_io_recovery() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_pair(|server, dir, peer, nonce, _, _| {

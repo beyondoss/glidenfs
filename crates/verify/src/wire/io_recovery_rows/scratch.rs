@@ -5,7 +5,10 @@
 //! created with mode 0600: nfsd would otherwise create it with mode 0.
 use super::*;
 use crate::wire::commit_rows::{OP_LOOKUP, handle_after, lookup};
-use crate::wire::evidence::{compound_results, create_session, exchange_id, exchange_id_as};
+use crate::wire::evidence::{
+    Granted, READ_REPLY_FIXED, compound_results, create_session, data_fitting, exchange_id,
+    exchange_id_as,
+};
 use crate::wire::locking_rows::open_result;
 
 const OP_CREATE: u32 = 6;
@@ -24,21 +27,23 @@ const SCRATCH: &str = "scratch";
 /// Salts that make the second client and the replacement incarnation differ from the first.
 const SECOND_CLIENT_SALT: u64 = 0xb0b;
 const REPLACEMENT_SALT: u64 = 0xc0de;
-/// A write the paired Linux guest accepts: its nfsd payload limit is below GlideNFS's 65,536 `maxwrite`.
-const BIG: usize = 16_000;
-const BIG_READ: u32 = 200_000;
+/// The large WRITE of W-01 carries this fraction of what a request may hold (RFC 8881 §18.36.3
+/// `ca_maxrequestsize`); W-24 fills the request. Both are sized from the CREATE_SESSION grant.
+const LARGE_WRITE_DIVISOR: usize = 4;
+/// Where the large WRITEs and the large READ start in the scratch file.
+const LARGE_OFFSET: u64 = 8192;
 const HEAD: &[u8; 16] = b"0123456789abcdef";
 /// `size` (bit 4) alone, so the reply's attribute bytes are one 8-byte size (§5.8.1.5).
 const SIZE_ONLY: [u32; 2] = [1, 1 << 4];
 
-fn create_dir(name: &str) -> Result<Call> {
+pub(in crate::wire) fn create_dir(name: &str) -> Result<Call> {
     let mut call = ops(&[OP_CREATE, NF4DIR]);
     call.opaque(name.as_bytes())?;
     call.words(&[2, 0, MODE_WORD, MODE_BYTES, MODE_RWX_OWNER]);
     Ok(call)
 }
 
-fn remove(name: &str) -> Result<Call> {
+pub(in crate::wire) fn remove(name: &str) -> Result<Call> {
     let mut call = ops(&[OP_REMOVE]);
     call.opaque(name.as_bytes())?;
     Ok(call)
@@ -157,6 +162,7 @@ pub(super) fn run(
     rec: &mut Recorder<'_>,
     next: &mut dyn FnMut(bool) -> Call,
     (client, directory, nonce): (u64, &[u8], u64),
+    sizes: Granted,
 ) -> Result<()> {
     let mut a = First { rec, next };
     a.send(
@@ -201,14 +207,35 @@ pub(super) fn run(
     a.on(&file, "sc-size-after-extend", &[W_30], &getattr_size())?;
     a.on(&file, "sc-attr-after-extend", &[W_30], &getattr())?;
 
-    // The server may write fewer bytes (§18.32.3); a READ may return fewer (§18.22.3).
+    // The server may write fewer bytes (§18.32.3); a READ may return fewer (§18.22.3). Every size comes from
+    // what CREATE_SESSION granted (§18.36.3): a request that fills ca_maxrequestsize is accepted (W-24), and
+    // the READ asks for the most a reply of ca_maxresponsesize can carry.
+    let probe = then(
+        then(sequence(&[0; 16], 0, 0, false), &putfh(&file)?),
+        &write(&open, LARGE_OFFSET, UNSTABLE4, &[])?,
+    );
+    let fit = data_fitting(sizes.max_request, &probe)?;
+    let large = vec![b'z'; (fit / LARGE_WRITE_DIVISOR) & !3];
+    let data = vec![b'z'; fit];
     a.on(
         &file,
         "sc-write-big",
         &[W_01],
-        &write(&open, 8192, UNSTABLE4, &[b'z'; BIG])?,
+        &write(&open, LARGE_OFFSET, UNSTABLE4, &large)?,
     )?;
-    a.on(&file, "sc-read-big", &[R_04], &read(&open, 8192, BIG_READ))?;
+    a.on(
+        &file,
+        "sc-write-max",
+        &[W_24],
+        &write(&open, LARGE_OFFSET, UNSTABLE4, &data)?,
+    )?;
+    let count = sizes.max_response.saturating_sub(READ_REPLY_FIXED) & !3;
+    a.on(
+        &file,
+        "sc-read-big",
+        &[R_04],
+        &read(&open, LARGE_OFFSET, count),
+    )?;
 
     // SETATTR(size) discards the tail and changes change and time_modify (§18.30.4).
     a.on(&file, "sc-attr-before-shrink", &[S_04], &getattr())?;

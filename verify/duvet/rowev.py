@@ -150,8 +150,9 @@ class Decoded:
         for name in m.get("captures", []):
             if name not in data.captures:
                 raise Reject(f"{role} {case}: capture {name} was dropped")
+            closed = {e.get("xid") for e in m.get("rows", []) if e.get("capture") == name and e.get("closed")}
             try:
-                decoded[name] = wirecap.exchanges(data.captures[name])
+                decoded[name] = wirecap.exchanges(data.captures[name], closed)
             except wirecap.WireError as error:
                 raise Reject(f"{role} {case}: capture {name} {error}") from error
             if not decoded[name]:
@@ -165,6 +166,9 @@ class Decoded:
             hits = [e for e in exchanges if e.xid == entry.get("xid") and e.back == bool(entry.get("back"))]
             if len(hits) != 1:
                 raise Reject(f"{role} {case}: row {entry.get('id')} xid {entry.get('xid')} matches {len(hits)} exchanges")
+            if bool(entry.get("closed")) != (hits[0].reply is None):
+                raise Reject(f"{role} {case}: row {entry.get('id')} xid {entry.get('xid')} "
+                             f"{'claims a closed connection but has a reply' if hits[0].reply else 'has no reply'}")
             self.steps[entry["id"], entry["step"]] = hits[0]
             self.exchange_of[entry["step"]] = hits[0]
         self.rows = {e["id"]: e for e in m.get("rows", [])}
@@ -256,24 +260,36 @@ def evaluate(text, here, steps):
     return eval(compile(tree, "<assert>", "eval"), {"__builtins__": {}}, scope)  # noqa: S307 - whitelisted AST
 
 
+def expect_reasons(check, got):
+    """Why the outcome list `got` is not what the check's expect or expect_any allows."""
+    why = []
+    if check["expect"] and got != list(check["expect"]):
+        why.append(f"outcome {got} != {list(check['expect'])}")
+    if check.get("expect_any") and got not in map(list, check["expect_any"]):
+        why.append(f"outcome {got} is none of {check['expect_any']}")
+    return why
+
+
 def judge(check, exchange, steps):
     """Reasons the exchange fails a check's expect and assert lists. Empty means it holds."""
     why = []
-    rpc = exchange.reply.rpc
-    if check.get("rpc"):
-        # RFC 5531 §9: the call was accepted but its arguments could not be decoded.
-        accepted = rpc.get("accept_stat")
-        got = ("DENIED" if rpc.get("reply_stat") else "SUCCESS") if accepted is None else wirecap.ACCEPT.get(accepted, str(accepted))
-        if got != check["rpc"]:
-            why.append(f"RPC {got} != {check['rpc']}")
+    if exchange.reply is None:
+        # The server closed the connection instead of answering (the manifest's `closed`): the outcome is CLOSED.
+        if check.get("rpc"):
+            return ["the connection was closed, no RPC reply"]
+        why += expect_reasons(check, ["CLOSED"])
     else:
-        if rpc.get("reply_stat") or rpc.get("accept_stat"):
-            return [f"RPC {rpc}"]
-        got = list(wirecap.outcome(exchange.reply))
-        if check["expect"] and got != list(check["expect"]):
-            why.append(f"outcome {got} != {list(check['expect'])}")
-        if check.get("expect_any") and got not in map(list, check["expect_any"]):
-            why.append(f"outcome {got} is none of {check['expect_any']}")
+        rpc = exchange.reply.rpc
+        if check.get("rpc"):
+            # RFC 5531 §9: the call was accepted but its arguments could not be decoded.
+            accepted = rpc.get("accept_stat")
+            got = ("DENIED" if rpc.get("reply_stat") else "SUCCESS") if accepted is None else wirecap.ACCEPT.get(accepted, str(accepted))
+            if got != check["rpc"]:
+                why.append(f"RPC {got} != {check['rpc']}")
+        else:
+            if rpc.get("reply_stat") or rpc.get("accept_stat"):
+                return [f"RPC {rpc}"]
+            why += expect_reasons(check, list(wirecap.outcome(exchange.reply)))
     trailing = getattr(exchange.request, "trailing", 0)
     if trailing and not any("req.trailing" in text for text in check["assert"]):
         # wirecap records bytes after the last operation instead of rejecting the call; only a row that
@@ -498,7 +514,7 @@ def _poke(capture, wanted, place):
     server's callback calls with the fore channel, so frames do not alternate call, reply.
     """
     out = bytearray(capture)
-    for ex in wirecap.exchanges(capture):
+    for ex in wirecap.exchanges(capture, True):
         if (ex.xid, ex.back) != wanted:
             continue
         at = ex.reply.base + place(ex.reply)
@@ -511,7 +527,7 @@ def _poke(capture, wanted, place):
 def _flip(capture, wanted):
     """Rewrite the status of the reply operation `wanted` (xid, index, back) and, if last, the COMPOUND status."""
     out = bytearray(capture)
-    for ex in wirecap.exchanges(capture):
+    for ex in wirecap.exchanges(capture, True):
         if (ex.xid, ex.back) != (wanted[0], wanted[2]):
             continue
         op = ex.reply.ops[wanted[1]]
@@ -573,15 +589,17 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
             if not (check["expect"] or check.get("expect_any") or check.get("rpc")):
                 raise ValueError(f"{rid}: accepted flip, the row's first check has no expected outcome")
             exchange = Decoded(case, role, data, build).steps[rid, check["step"]]
+            if exchange.reply is None:
+                continue  # a closed connection has no status to flip; the reopen control below covers it
             if check.get("rpc"):
                 def accept(d, k=(case, role), x=(exchange.xid, exchange.back), rid=rid):
-                    entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                    entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
                     d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
                                                             lambda reply: reply.accept_at)
                 yield must_break(f"flip {name} accept status of {rid}", accept, [rid])
                 continue
             def compound(d, k=(case, role), x=(exchange.xid, exchange.back), rid=rid):
-                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
                 # A NULL reply has no COMPOUND status: its whole outcome is accept_stat SUCCESS (RFC 5531 §9).
                 d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
                                                         lambda reply: reply.accept_at if reply.status_at is None
@@ -593,9 +611,15 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
                 continue
             index = len(exchange.reply.ops) - 1
             def flip(d, k=(case, role), x=(exchange.xid, index, exchange.back), rid=rid):
-                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
                 d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], x)
             yield must_break(f"flip {name} status of {rid}", flip, [rid])
+        for rid in sorted({e["id"] for e in data.manifest.get("rows", []) if e.get("closed")} & set(rows)):
+            def reopen(d, k=(case, role), rid=rid):
+                for entry in d[k].manifest["rows"]:
+                    if entry["id"] == rid:
+                        entry.pop("closed", None)
+            yield must_break(f"claim {name} answered, not closed, for {rid}", reopen, [rid])
     def stranger(d):
         key = next(k for k, v in d.items() if v.manifest and v.manifest.get("rows"))
         d[key].manifest["rows"].append({**d[key].manifest["rows"][0], "id": "ZZ-STRANGER"})

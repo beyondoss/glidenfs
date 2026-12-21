@@ -192,6 +192,20 @@ An unknown request opcode is answered `ILLEGAL:OP_ILLEGAL` whatever number was s
 decoder names the request operation `OP<n>` and accepts exactly that result for it; any other result name for
 an operation is a decode failure.
 
+## Closed connections and sizes from the grant
+
+- **Sizes.** A case sizes every large request and reply from what CREATE_SESSION granted
+  (`open_session_sized` returns `Granted`; `data_fitting` fills a call to exactly `ca_maxrequestsize`,
+  which counts the whole RPC call, RFC 8881 §18.36.3), never from a constant. `create_session_offering`
+  offers less when a case needs a limit the server enforces itself.
+- **Closed.** A server may answer a call it cannot take by closing the connection (Linux nfsd does at one
+  word over the `ca_maxrequestsize` it granted, which equals its RPC layer's limit). `Recorder::call_or_closed`
+  records the call and marks the row `"closed": true` in `evidence.json`; the capture then ends with that
+  CALL and no REPLY, which `wirecap.exchanges` accepts only for an XID the manifest names. The outcome of
+  such an exchange is `CLOSED`: a row expects `["CLOSED"]` only in a `[row.deviation.linux]` (RFC 8881
+  requires an answer). It must be the last step on its connection. A closed claim whose capture holds a reply,
+  and a missing reply the manifest does not claim, are rejected; the controls reopen every closed row.
+
 ## Tamper controls (automatic, every row)
 
 `rowev.controls` mutates the recording in memory and requires each row to stop verifying, for each case

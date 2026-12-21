@@ -181,6 +181,35 @@ class Rows(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accepted flip"):
             list(rowev.controls(self.table, self.data(), BUILD, outcomes=self.outcomes))
 
+    def test_a_closed_connection_is_a_recorded_outcome(self):
+        # Linux closes the connection at D2's call; the table declares that and GlideNFS answers BADSLOT.
+        data = self.data()
+        linux = data["demo", "linux"]
+        cut = capture(*pair(1, 0, 0, "SEQ_MISORDERED"), call(2, seq_args(SID, 1, 9, 9)))
+        linux.captures["client.wire"] = cut
+        for entry in linux.manifest["rows"]:
+            if entry["xid"] in (3, 4):
+                entry["xid"] = 1
+        for entry in linux.manifest["rows"]:
+            if entry["id"] == "D2":
+                entry["closed"] = True
+        text = TABLE.replace('expect = ["SEQUENCE:INVAL"]', 'expect = ["CLOSED"]')
+        (self.root / "closed.toml").write_text(text)
+        table = rowev.Table(self.root / "closed.toml")
+        got, _ = rowev.decide(table, data, BUILD, outcomes=self.outcomes)
+        self.assertEqual(got["D2"].state, "verified", got["D2"].reasons)
+        self.assertEqual(got["D2"].deviations, ["slot: Linux answers INVAL for a slot beyond the table"])
+        names = list(rowev.controls(table, data, BUILD, outcomes=self.outcomes))
+        self.assertIn("claim linux demo answered, not closed, for D2", names)
+        # The recorder's claim is checked both ways: no reply without `closed`, and `closed` with a reply.
+        del linux.manifest["rows"][1]["closed"]
+        got, _ = rowev.decide(table, data, BUILD, outcomes=self.outcomes)
+        self.assertEqual(got["D2"].state, "unverified")
+        linux.manifest["rows"][1]["closed"] = True
+        data["demo", "glidenfs"].manifest["rows"][1]["closed"] = True
+        got, _ = rowev.decide(table, data, BUILD, outcomes=self.outcomes)
+        self.assertEqual(got["D2"].state, "rejected")
+
     def test_load_reads_the_peer_directories(self):
         for role, directory in rowev.PEERS.items():
             base = self.root / "live_ext4_demo-capture" / directory

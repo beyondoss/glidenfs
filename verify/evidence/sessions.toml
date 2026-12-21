@@ -7,6 +7,14 @@ audit = "verify/audit/sessions.md"
 name = "sessions"
 test = "live_ext4_sessions"
 
+[[case]]
+name = "sessions_conn"
+test = "live_ext4_sessions_conn"
+
+[[case]]
+name = "sessions_sizes"
+test = "live_ext4_sessions_sizes"
+
 [[row]]
 id = "CL8"
 case = "sessions"
@@ -504,6 +512,226 @@ step = "seq-after-reclaim"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
 assert = ["res.SEQUENCE.sr_status_flags & 256 == 0"]
 
+# Round 3, main case: replay cache, slot ids, DESTROY_SESSION and DESTROY_CLIENTID order.
+
+[[row]]
+id = "CS22"
+case = "sessions"
+offsets = [1340486]
+quote = "Once the session is created, the first SEQUENCE or CB_SEQUENCE"
+
+[[row.check]]
+step = "first-seq-zero"
+expect = ["SEQUENCE:SEQ_MISORDERED"]
+
+[[row.check]]
+step = "seq-first"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["req.SEQUENCE.sa_sequenceid == 1"]
+
+[[row]]
+id = "SL21"
+case = "sessions"
+offsets = [139704]
+quote = "it is permitted (but not always obligated) to return"
+step = "false-retry"
+expect_any = [["SEQUENCE:SEQ_FALSE_RETRY"], ["SEQUENCE:OK", "PUTROOTFH:OK"]]
+
+[[row]]
+id = "SQ6"
+case = "sessions"
+offsets = [1422606]
+quote = "If the server does not cache the entire reply, it MUST still record that it executed"
+
+[[row.check]]
+step = "replay"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row.check]]
+step = "uncached-retry"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK"], ["SEQUENCE:OK", "PUTROOTFH:RETRY_UNCACHED_REP"]]
+
+[[row]]
+id = "SL16"
+case = "sessions"
+offsets = [135621]
+quote = "Whether or not the requester requests the reply to be cached has no"
+step = "uncached-next"
+expect = ["SEQUENCE:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('uncached-first').res.SEQUENCE.sr_sequenceid + 1"]
+
+[[row]]
+id = "SL19"
+case = "sessions"
+offsets = [137065]
+quote = "If the second operation is an illegal operation, or an operation"
+step = "prohibited-retry"
+expect_any = [["SEQUENCE:SEQ_FALSE_RETRY"], ["SEQUENCE:OK", "SETCLIENTID:OP_ILLEGAL"], ["SEQUENCE:OK", "SETCLIENTID:BADXDR"], ["SEQUENCE:OK", "SETCLIENTID:NOTSUPP"]]
+
+[row.deviation.linux]
+why = "Linux nfsd answers the retry of an uncached request whose second operation is SETCLIENTID with RETRY_UNCACHED_REP; RFC 8881 §2.10.6.1.3 says the replier MUST NOT ever return it there"
+expect = ["SEQUENCE:OK", "SETCLIENTID:RETRY_UNCACHED_REP"]
+
+[[row]]
+id = "SQ4"
+case = "sessions"
+offsets = [1420697]
+quote = "The error NFS4ERR_SEQUENCE_POS will be returned when it"
+step = "putrootfh-then-sequence"
+expect_any = [["PUTROOTFH:OP_NOT_IN_SESSION"], ["PUTROOTFH:OK", "SEQUENCE:SEQUENCE_POS"]]
+
+[[row]]
+id = "DS1"
+case = "sessions"
+offsets = [1351021]
+quote = "Locks, delegations, layouts, wants, and the lease, which"
+step = "create-session-3"
+expect = ["CREATE_SESSION:OK"]
+
+[[row]]
+id = "CL31"
+case = "sessions"
+offsets = [1445740]
+quote = "If there are sessions (both idle and non-idle), opens, locks, delegations,"
+step = "destroyclient-with-session"
+expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "CL28"
+case = "sessions"
+offsets = [61130]
+quote = "As long as there are sessions, opens"
+step = "destroyclient-with-session"
+expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "SL1"
+case = "sessions_conn"
+offsets = [116660]
+quote = "Each COMPOUND or CB_COMPOUND request that is sent with a leading"
+step = "eos-replay-other-conn"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK"]
+assert = ["res.CREATE.cinfo == at('eos-create').res.CREATE.cinfo"]
+
+[[row]]
+id = "SL2"
+case = "sessions_conn"
+offsets = [119080]
+quote = "the replier MUST enforce EOS for all requests, whether or not"
+step = "eos-replay-other-conn"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('eos-create').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SS5"
+case = "sessions_conn"
+offsets = [99287]
+quote = "when SEQUENCE is transmitted on a different connection, the connection is"
+step = "conn2-sequence"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "SS6"
+case = "sessions_conn"
+offsets = [99473]
+quote = "A connection's association with a session is not exclusive."
+
+[[row.check]]
+step = "seq-a-on-conn2"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "seq-b-on-conn2"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "DS3"
+case = "sessions_conn"
+offsets = [1351153]
+quote = "DESTROY_SESSION MUST be invoked on a connection that is"
+
+[[row.check]]
+step = "destroy-unbound"
+expect = ["DESTROY_SESSION:CONN_NOT_BOUND_TO_SESSION"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd destroys a session from a connection that was never associated with it; RFC 8881 §18.37.3 says DESTROY_SESSION MUST be invoked on an associated connection"
+expect = ["DESTROY_SESSION:OK"]
+
+[[row.check]]
+step = "destroy-bound"
+expect = ["DESTROY_SESSION:OK"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd already destroyed the session at destroy-unbound, so the associated connection finds it gone"
+expect = ["DESTROY_SESSION:BADSESSION"]
+
+# Round 3, channel sizes: every large request and reply is sized from the CREATE_SESSION grant.
+
+[[row]]
+id = "CS4"
+case = "sessions_sizes"
+offsets = [1332288]
+quote = "establish attributes for each channel"
+
+[[row.check]]
+step = "request-at-max"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count > 0 and res.WRITE.count <= len(req.WRITE.data)"]
+
+[[row.check]]
+step = "request-at-max-small"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count > 0 and res.WRITE.count <= len(req.WRITE.data)"]
+
+[[row.check]]
+step = "request-over-max-small"
+expect_any = [["SEQUENCE:REQ_TOO_BIG"], ["SEQUENCE:OK", "PUTFH:OK", "WRITE:REQ_TOO_BIG"]]
+
+[[row]]
+id = "SL28"
+case = "sessions_sizes"
+offsets = [148048]
+quote = "If a request exceeds ca_maxrequestsize, the reply will have the"
+
+[[row.check]]
+step = "request-over-max-small"
+expect_any = [["SEQUENCE:REQ_TOO_BIG"], ["SEQUENCE:OK", "PUTFH:OK", "WRITE:REQ_TOO_BIG"]]
+
+[[row.check]]
+step = "request-over-max"
+expect_any = [["SEQUENCE:REQ_TOO_BIG"], ["SEQUENCE:OK", "PUTFH:OK", "WRITE:REQ_TOO_BIG"]]
+
+[row.check.deviation.linux]
+why = "Linux nfsd advertises ca_maxrequestsize equal to the largest record its RPC layer takes (69,632 bytes), so a call one word over it is closed at the transport and never reaches SEQUENCE; RFC 8881 §2.10.6.4 requires REQ_TOO_BIG"
+expect = ["CLOSED"]
+
+[[row]]
+id = "SL29"
+case = "sessions_sizes"
+offsets = [148815]
+quote = "A replier MAY return NFS4ERR_REP_TOO_BIG as the"
+step = "read-exceeds-response"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:REP_TOO_BIG"], ["SEQUENCE:REP_TOO_BIG"], ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]]
+assert = ["res.failed > 0 or len(res.READ.data) + 104 <= at('create-session-small').res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxresponsesize']"]
+
+[[row]]
+id = "SL30"
+case = "sessions_sizes"
+offsets = [149379]
+quote = "If the reply exceeds ca_maxresponsesize_cached (and sa_cachethis or csa_cachethis is"
+
+[[row.check]]
+step = "read-exceeds-cache"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:REP_TOO_BIG_TO_CACHE"], ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]]
+assert = ["res.failed > 0 or len(res.READ.data) + 104 <= at('create-session-small').res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxresponsesize_cached']"]
+
+[[row.check]]
+step = "read-exceeds-cache-replay"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:REP_TOO_BIG_TO_CACHE"], ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]]
+assert = ["res.failed == at('read-exceeds-cache').res.failed"]
+
 [[case]]
 name = "sessions_lease"
 test = "live_ext4_sessions_lease"
@@ -546,3 +774,36 @@ expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK"], ["SEQUENCE:BADSESSION"]]
 step = "create-session-dormant"
 expect_any = [["CREATE_SESSION:STALE_CLIENTID"], ["CREATE_SESSION:OK"]]
 assert = ["(at('seq-after-lease-dormant').res.status == 'BADSESSION') == (res.status == 'STALE_CLIENTID')"]
+
+[[row]]
+id = "SS10"
+case = "sessions_conn"
+offsets = [96807]
+quote = "Successive state changing operations from a given state owner"
+
+[[row.check]]
+step = "open-on-session-1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "close-on-session-2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"]
+
+[[row]]
+id = "CL19"
+case = "sessions_conn"
+offsets = [1323602, 1323912]
+quote = "The previously described confirmed record continues to exist"
+
+[[row.check]]
+step = "exchange-restart"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('exchange-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row.check]]
+step = "seq-old-unconfirmed"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "seq-old-confirmed"
+expect = ["SEQUENCE:BADSESSION"]

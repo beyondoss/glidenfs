@@ -8,7 +8,7 @@ use super::evidence::{Recorder, Rows, ops, sequence, setup, then};
 use super::*;
 use std::path::Path;
 
-mod scratch;
+pub(super) mod scratch;
 
 const ACCESS_READ: u32 = 1;
 const DENY_NONE: u32 = 0;
@@ -68,6 +68,7 @@ const R_06: (&str, &[u64]) = ("R-06", &[1_222_536]);
 const R_12: (&str, &[u64]) = ("R-12", &[930_106]);
 const R_13: (&str, &[u64]) = ("R-13", &[388_457]);
 const W_01: (&str, &[u64]) = ("W-01", &[1_267_742]);
+const W_24: (&str, &[u64]) = ("W-24", &[1_332_878, 1_267_742]);
 const W_10: (&str, &[u64]) = ("W-10", &[1_269_006]);
 const W_11: (&str, &[u64]) = ("W-11", &[1_269_211]);
 const W_12: (&str, &[u64]) = ("W-12", &[1_271_808]);
@@ -195,7 +196,7 @@ pub(crate) fn check(
 ) -> Result<()> {
     let mut rec = Recorder::new((&mut stream, &mut capture), "io_recovery", peer, build);
     let (client, first) = setup(&mut rec, nonce, &[])?;
-    let session = super::evidence::open_session(&mut rec, client, first, &[])?;
+    let (session, sizes) = super::evidence::open_session_sized(&mut rec, client, first, &[])?;
     let mut seq = 0;
     let mut next = |cache: bool| {
         seq += 1;
@@ -364,7 +365,7 @@ pub(crate) fn check(
 
     let call = then(then(next(false), &putfh(&file)?), &reclaim_complete(true));
     step(&mut rec, "reclaim-one-fs", &[G_17], 3, &call)?;
-    scratch::run(&mut rec, &mut next, (client, &directory, nonce))?;
+    scratch::run(&mut rec, &mut next, (client, &directory, nonce), sizes)?;
     rec.finish(dir)
 }
 

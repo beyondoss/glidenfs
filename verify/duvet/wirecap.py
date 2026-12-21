@@ -605,8 +605,12 @@ def decode_reply(data, request=None):
     return Message(xid, ops, status, status_at, rpc=rpc, partial=partial, tag=tag)
 
 
-def exchanges(capture):
+def exchanges(capture, closed=frozenset()):
     """Pair every CALL with its REPLY on (direction, XID). Every frame must pair, in order, with nothing left over.
+
+    `closed` names forechannel XIDs the recorder saw the server answer by closing the connection: such a CALL
+    may end the capture with no REPLY, and its exchange keeps `reply = None`; `closed=True` allows any (a
+    tamper control rewriting a capture it has not matched to a manifest).
 
     A callback may arrive while a forechannel reply is pending, so the two directions pair independently."""
     pending, out = {}, []
@@ -632,7 +636,7 @@ def exchanges(capture):
                 check_compound(slot.reply, slot.request, slot.index)
         else:
             raise WireError(f"frame at byte {base} is neither CALL nor REPLY")
-    if pending:
+    if any(back or not (closed is True or xid in closed) for back, xid in pending):
         raise WireError("capture ends between a call and its reply")
     return out
 

@@ -16,6 +16,8 @@ pub(super) const OP_PUTROOTFH: u32 = 24;
 pub(super) const CAPTURE: &str = "client.wire";
 /// The capture of the second export's connection.
 pub(super) const CAPTURE_B: &str = "client-b.wire";
+/// The capture of a second connection to the same export (RFC 8881 §2.10.3.1).
+pub(super) const CAPTURE_C: &str = "client-c.wire";
 
 /// The export a COMPOUND goes to. Export B has its own listener on GlideNFS and its own fsid on Linux
 /// (verify/EVIDENCE.md "Two exports"); each has a connection and a capture of its own.
@@ -41,6 +43,8 @@ struct Mark {
     offsets: &'static [u64],
     /// The exchange is a callback the server started (its XID is in the server's own XID space).
     back: bool,
+    /// The server closed the connection instead of answering (verify/EVIDENCE.md "Closed connections").
+    closed: bool,
 }
 
 /// Bit 31 of a capture frame's length word marks a server-originated exchange (verify/duvet/wirecap.py `BACK`).
@@ -148,6 +152,26 @@ impl<'a> Recorder<'a> {
         self
     }
 
+    /// Add a second connection to the same export. `second_connection` sends the next calls on it.
+    pub(super) fn with_second_connection(
+        mut self,
+        (stream, capture): (&'a mut TcpStream, &'a mut File),
+    ) -> Self {
+        self.lanes.push(Lane {
+            stream,
+            fresh: None,
+            capture,
+            name: CAPTURE_C,
+        });
+        self
+    }
+
+    /// Send the next calls on the connection `with_second_connection` added; `to` goes back.
+    pub(super) fn second_connection(&mut self) -> Result<()> {
+        self.on = self.lanes.len().checked_sub(1).ok_or("no connection")?;
+        ensure(self.on > 0, "no second connection")
+    }
+
     /// Send the next calls to `export` (the first export until this is called).
     pub(super) fn to(&mut self, export: Export) -> Result<()> {
         self.on = match export {
@@ -220,7 +244,33 @@ impl<'a> Recorder<'a> {
         self.send(step, rows, request.to_vec())
     }
 
-    fn send(&mut self, step: &'static str, rows: Rows<'_>, mut request: Vec<u8>) -> Result<Sent> {
+    fn send(&mut self, step: &'static str, rows: Rows<'_>, request: Vec<u8>) -> Result<Sent> {
+        self.exchange(step, rows, request, false)?
+            .ok_or_else(|| format!("{step}: the server closed the connection"))
+    }
+
+    /// `call`, for a request a server may answer by closing the connection (RFC 8881 §2.10.6.4 asks for
+    /// REQ_TOO_BIG; a server whose transport rejects the record first closes it). `None` is recorded as a
+    /// closed exchange; the connection is unusable afterwards, so this is the last step on it.
+    pub(super) fn call_or_closed(
+        &mut self,
+        step: &'static str,
+        rows: Rows<'_>,
+        count: u32,
+        ops: &Call,
+    ) -> Result<Option<Sent>> {
+        let mut request = compound(count)?;
+        request.0.extend_from_slice(&ops.0);
+        self.exchange(step, rows, request.0, true)
+    }
+
+    fn exchange(
+        &mut self,
+        step: &'static str,
+        rows: Rows<'_>,
+        mut request: Vec<u8>,
+        may_close: bool,
+    ) -> Result<Option<Sent>> {
         self.xid = self.xid.checked_add(1).ok_or("XID exhausted")?;
         request
             .get_mut(..4)
@@ -229,27 +279,43 @@ impl<'a> Recorder<'a> {
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
         transport::write_frame(&mut *lane.capture, &request, 0)?;
         let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
-        transport::send_call(stream, &request).map_err(|e| format!("{step}: {e}"))?;
-        // A callback may arrive while this reply is pending (RFC 8881 §2.10.3.1): answer it and keep waiting.
-        let reply = loop {
-            let record = transport::record(&mut *stream).map_err(|e| format!("{step}: {e}"))?;
-            if record.get(4..8) != Some(&[0u8; 4][..]) {
-                break record;
+        let mut closed = false;
+        let mut reply = Vec::new();
+        match transport::send_call(stream, &request) {
+            Ok(()) => {
+                // A callback may arrive while this reply is pending (RFC 8881 §2.10.3.1): answer it and keep waiting.
+                loop {
+                    match transport::record(&mut *stream) {
+                        Ok(record) if record.get(4..8) != Some(&[0u8; 4][..]) => {
+                            reply = record;
+                            break;
+                        }
+                        Ok(record) => Self::answer_stream(
+                            &mut *lane.capture,
+                            &mut *stream,
+                            &mut self.callbacks,
+                            record,
+                        )
+                        .map_err(|e| format!("{step}: {e}"))?,
+                        Err(e) if may_close && transport::peer_closed(&e) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(e) => return Err(format!("{step}: {e}")),
+                    }
+                }
             }
-            Self::answer_stream(
-                &mut *lane.capture,
-                &mut *stream,
-                &mut self.callbacks,
-                record,
-            )
-            .map_err(|e| format!("{step}: {e}"))?;
-        };
-        transport::write_frame(&mut *lane.capture, &reply, 0)?;
+            Err(e) if may_close && transport::peer_closed(&e) => closed = true,
+            Err(e) => return Err(format!("{step}: {e}")),
+        }
+        if !closed {
+            transport::write_frame(&mut *lane.capture, &reply, 0)?;
+            ensure(
+                reply.get(..4) == Some(&self.xid.to_be_bytes()[..]),
+                "reply XID differs from the call",
+            )?;
+        }
         let capture = lane.name;
-        ensure(
-            reply.get(..4) == Some(&self.xid.to_be_bytes()[..]),
-            "reply XID differs from the call",
-        )?;
         for &(id, offsets) in rows {
             self.marks.push(Mark {
                 capture,
@@ -258,9 +324,10 @@ impl<'a> Recorder<'a> {
                 xid: self.xid,
                 offsets,
                 back: false,
+                closed,
             });
         }
-        Ok(Sent { request, reply })
+        Ok((!closed).then_some(Sent { request, reply }))
     }
 
     /// Send any RPC message (an RPC-level call that is not a COMPOUND) and record it under `step`.
@@ -320,6 +387,7 @@ impl<'a> Recorder<'a> {
                 xid,
                 offsets,
                 back: true,
+                closed: false,
             });
         }
         Ok(request)
@@ -352,13 +420,14 @@ impl<'a> Recorder<'a> {
                 text.push(',');
             }
             text.push_str(&format!(
-                "{{\"id\":\"{}\",\"step\":\"{}\",\"capture\":\"{}\",\"xid\":{},\"offsets\":[{}]{}}}",
+                "{{\"id\":\"{}\",\"step\":\"{}\",\"capture\":\"{}\",\"xid\":{},\"offsets\":[{}]{}{}}}",
                 token(mark.id)?,
                 token(mark.step)?,
                 token(mark.capture)?,
                 mark.xid,
                 offsets.join(","),
-                if mark.back { ",\"back\":true" } else { "" }
+                if mark.back { ",\"back\":true" } else { "" },
+                if mark.closed { ",\"closed\":true" } else { "" }
             ));
         }
         text.push_str("]}\n");
@@ -468,16 +537,93 @@ pub(super) fn exchange_id_as(owner: u64, verifier: u64) -> Result<Call> {
     Ok(call)
 }
 
+/// The fore channel sizes a recorded CREATE_SESSION offers (RFC 8881 §18.36.3): 1 MiB request and
+/// response, 4 KiB cached reply.
+const OFFERED_REQUEST: u32 = 1_048_576;
+const OFFERED_CACHED: u32 = 4096;
+
 pub(super) fn create_session(client: u64, seq: u32) -> Call {
+    create_session_offering(
+        client,
+        seq,
+        Offer {
+            max_request: OFFERED_REQUEST,
+            max_response: OFFERED_REQUEST,
+            cached: OFFERED_CACHED,
+        },
+    )
+}
+
+/// The fore channel sizes a CREATE_SESSION offers (RFC 8881 §18.36.3); the server may lower each.
+#[derive(Clone, Copy)]
+pub(super) struct Offer {
+    pub(super) max_request: u32,
+    pub(super) max_response: u32,
+    pub(super) cached: u32,
+}
+
+/// CREATE_SESSION offering `offer` as the fore channel's `ca_maxrequestsize`, `ca_maxresponsesize` and
+/// `ca_maxresponsesize_cached`; a case that needs a limit its server would not choose offers it.
+pub(super) fn create_session_offering(client: u64, seq: u32, offer: Offer) -> Call {
     let mut call = ops(&[43]);
     call.quad(client);
-    // Fore channel: no pad, 1 MiB request and response, 4 KiB cached reply, 16 ops, SLOTS slots, no
-    // RDMA IRD; back channel 4 KiB, 2 ops, 1 request; no callback program; one AUTH_NONE parm.
+    // Fore channel: no pad, 16 ops, SLOTS slots, no RDMA IRD; back channel 4 KiB, 2 ops, 1 request;
+    // no callback program; one AUTH_NONE parm.
     call.words(&[
-        seq, 0, 0, 1_048_576, 1_048_576, 4096, 16, SLOTS, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
+        seq,
+        0,
+        0,
+        offer.max_request,
+        offer.max_response,
+        offer.cached,
+        16,
+        SLOTS,
+        0,
+        0,
+        4096,
+        4096,
+        0,
+        2,
+        1,
+        0,
+        0,
+        1,
+        0,
     ]);
     call
 }
+
+/// What CREATE_SESSION granted the fore channel (RFC 8881 §18.36.3). The server MAY lower each value
+/// it was offered, so every large request or reply of a case is sized from these, never a constant.
+#[derive(Clone, Copy)]
+pub(super) struct Granted {
+    /// `ca_maxrequestsize`: the whole RPC call, headers included, without record marking (§18.36.3).
+    pub(super) max_request: u32,
+    /// `ca_maxresponsesize`: the whole RPC reply, headers included.
+    pub(super) max_response: u32,
+}
+
+/// Bytes of the RPC call header and COMPOUND header the recorder puts before the operations.
+pub(super) fn call_header_len() -> Result<usize> {
+    Ok(compound(1)?.0.len())
+}
+
+/// The bytes of data (a multiple of four, so XDR adds no padding) a request made of `others` can carry
+/// before the whole call is `limit` bytes. `others` holds the operations with the data field empty.
+pub(super) fn data_fitting(limit: u32, others: &Call) -> Result<usize> {
+    let used = call_header_len()? + others.0.len();
+    let limit = usize::try_from(limit).map_err(|e| e.to_string())?;
+    Ok(limit
+        .checked_sub(used)
+        .ok_or("limit below the empty call")?
+        & !3)
+}
+
+/// Bytes of an accepted RPC reply and COMPOUND result header (AUTH_NONE verifier, empty tag), then
+/// SEQUENCE (op, status and the 36-byte body), PUTFH (op, status) and READ's op, status, eof and
+/// data length: what precedes the data of `SEQUENCE, PUTFH, READ` (RFC 5531 §9, RFC 8881 §18.46.2,
+/// §18.22.2).
+pub(super) const READ_REPLY_FIXED: u32 = 24 + 12 + 44 + 8 + 16;
 
 /// Skip the RPC accepted-reply header, check the COMPOUND status word and return what follows the
 /// operation count. The decoder in rowev.py judges every status; this only feeds later requests.
@@ -539,8 +685,31 @@ pub(super) fn open_session(
     first: u32,
     rows: Rows<'_>,
 ) -> Result<Id> {
+    open_session_sized(rec, client, first, rows).map(|(id, _)| id)
+}
+
+/// `open_session`, also returning what the server granted the fore channel.
+pub(super) fn open_session_sized(
+    rec: &mut Recorder<'_>,
+    client: u64,
+    first: u32,
+    rows: Rows<'_>,
+) -> Result<(Id, Granted)> {
     let sent = rec.call("create-session", rows, 1, &create_session(client, first))?;
-    let mut res = compound_results(&sent.reply)?;
+    granted(&sent.reply)
+}
+
+/// The session id and fore channel sizes of a successful CREATE_SESSION reply.
+pub(super) fn granted(reply: &[u8]) -> Result<(Id, Granted)> {
+    let mut res = compound_results(reply)?;
     res.op(43)?;
-    res.fixed()
+    let session = res.fixed()?;
+    res.word()?; // csr_sequence
+    res.word()?; // csr_flags
+    res.word()?; // ca_headerpadsize
+    let sizes = Granted {
+        max_request: res.word()?,
+        max_response: res.word()?,
+    };
+    Ok((session, sizes))
 }

@@ -428,7 +428,18 @@ quote = "The server MAY write fewer bytes than requested by the client."
 [[row.check]]
 step = "sc-write-big"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
-assert = ["res.WRITE.count > 0 and res.WRITE.count <= 16000"]
+assert = ["res.WRITE.count > 0 and res.WRITE.count <= len(req.WRITE.data)"]
+
+[[row]]
+id = "W-24"
+case = "io_recovery"
+offsets = [1332878, 1267742]
+quote = "The maximum size of a COMPOUND or CB_COMPOUND request that will"
+
+[[row.check]]
+step = "sc-write-max"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count > 0 and res.WRITE.count <= len(req.WRITE.data)"]
 
 [[row]]
 id = "W-12"
@@ -488,7 +499,7 @@ quote = "The server may choose to return fewer bytes than specified"
 [[row.check]]
 step = "sc-read-big"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
-assert = ["len(res.READ.data) > 0 and len(res.READ.data) <= 200000"]
+assert = ["len(res.READ.data) > 0 and len(res.READ.data) <= req.READ.count"]
 
 [[row]]
 id = "R-07"
