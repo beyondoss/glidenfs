@@ -101,6 +101,10 @@ pub(super) fn handle(volume: &Volume, n: &[u8]) -> Result<Handle> {
     Ok(Handle::Real(volume.open_child(&volume.root, n)?))
 }
 
+// Kept: the wire covers SAVEFH/RESTOREFH carrying the stateid and PUTFH and
+// LOOKUP clearing it (nfs/tests/volume/state_rows.rs); PUTROOTFH, PUTPUBFH,
+// LOOKUPP and CREATE leave a directory current, on which no stateid can be
+// observed through a COMPOUND.
 // §18.28.3 SAVEFH saves the current filehandle and stateid, replacing any
 // previous one; §18.27.3 RESTOREFH restores both; §18.19.3, §18.20.3, §18.21.3
 // say PUTFH, PUTPUBFH and PUTROOTFH clear the current stateid, and LOOKUP,

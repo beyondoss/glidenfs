@@ -7,12 +7,12 @@ use crate::status::{BAD_STATE, DENIED, INVAL, OLD_STATEID};
 use std::collections::HashSet;
 
 /// RFC 8881 §18.16.1: OPEN4_SHARE_ACCESS_READ and _BOTH.
-const ACCESS_READ: u32 = 1;
-const ACCESS_BOTH: u32 = 3;
+pub(super) const ACCESS_READ: u32 = 1;
+pub(super) const ACCESS_BOTH: u32 = 3;
 /// OPEN4_NOCREATE, CLAIM_NULL (the name follows).
-const NOCREATE_NULL: &[u32] = &[0, 0];
+pub(super) const NOCREATE_NULL: &[u32] = &[0, 0];
 /// OPEN4_CREATE, GUARDED4, no attributes, CLAIM_NULL (the name follows).
-const CREATE_NULL: &[u32] = &[1, 1, 0, 0, 0];
+pub(super) const CREATE_NULL: &[u32] = &[1, 1, 0, 0, 0];
 /// RFC 8881 §3.1: NFS4_OPAQUE_LIMIT.
 const OPAQUE_LIMIT: usize = 1024;
 

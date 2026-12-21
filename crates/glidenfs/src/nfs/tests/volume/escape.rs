@@ -21,14 +21,14 @@ const ONE_WORD: u32 = 1;
 
 /// A tree `base/{export,outside}`, the fixture serving `export` and a
 /// `secret` in `outside` no operation may reach.
-struct Escape {
-    base: std::path::PathBuf,
-    outside: std::path::PathBuf,
-    f: Fixture,
+pub(super) struct Escape {
+    pub(super) base: std::path::PathBuf,
+    pub(super) outside: std::path::PathBuf,
+    pub(super) f: Fixture,
 }
 
 impl Escape {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let base = std::env::temp_dir().join(format!(
             "glidenfs-escape-{:x}",
             u64::from_be_bytes(random()?)
@@ -49,12 +49,12 @@ impl Escape {
         })
     }
 
-    fn plant(&self, name: &str, target: &Path) -> Result<()> {
+    pub(super) fn plant(&self, name: &str, target: &Path) -> Result<()> {
         symlink(target, self.f.root.join(name))?;
         Ok(())
     }
 
-    fn untouched(&self) -> Result<()> {
+    pub(super) fn untouched(&self) -> Result<()> {
         assert_eq!(fs::read(self.outside.join("secret"))?, b"secret");
         assert_eq!(fs::read_dir(&self.outside)?.count(), 1);
         Ok(())
