@@ -7,13 +7,12 @@
 mod support;
 
 use std::{
-    io::{BufRead, BufReader, Error, Read, Result, Write},
+    io::{Error, Read, Result, Write},
     net::TcpStream,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::atomic::Ordering,
     time::Duration,
 };
-use support::{STOP, Signed, eventually, free_port, fresh_root, record, send, start};
+use support::{Controlled, STOP, Signed, eventually, free_port, record, send, start};
 
 /// What a server sends for one call on a fresh connection to `port`: the
 /// reply record, or nothing when the connection is closed unanswered.
@@ -60,62 +59,6 @@ fn a_context_handle_minted_on_one_export_is_rejected_on_another() -> Result<()> 
         .join()
         .map_err(|_| Error::other("server thread panicked"))??;
     result
-}
-
-/// A server process whose controller pipe the test holds.
-struct Controlled {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Controlled {
-    fn start(ports: &[u16]) -> Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
-        command.args(["--krb5i", "nfs/localhost@GLIDENFS.TEST", "--control-stdin"]);
-        for (n, port) in ports.iter().enumerate() {
-            let root = fresh_root(&format!("krb5-revoke-{n}"))?;
-            command.arg("127.0.0.1").arg(port.to_string());
-            command.arg(root).arg("alice@GLIDENFS.TEST");
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| Error::other("stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| Error::other("stdout"))?;
-        let mut server = Self {
-            child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        };
-        server.expect("READY")?;
-        Ok(server)
-    }
-
-    fn expect(&mut self, line: &str) -> Result<()> {
-        let mut got = String::new();
-        self.stdout.read_line(&mut got)?;
-        if got.trim_end() == line {
-            Ok(())
-        } else {
-            Err(Error::other(format!("expected {line:?}, got {got:?}")))
-        }
-    }
-
-    fn revoke(&mut self, port: u16) -> Result<()> {
-        writeln!(self.stdin, "REVOKE {port}")?;
-        self.stdin.flush()?;
-        self.expect(&format!("REVOKED {port}"))
-    }
-}
-
-impl Drop for Controlled {
-    fn drop(&mut self) {
-        // Only the process this test started.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// T1.4 (M5): export A is revoked while an authenticated connection is

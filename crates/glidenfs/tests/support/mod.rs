@@ -10,9 +10,10 @@ use libgssapi::{
 };
 use std::{
     ffi::OsString,
-    io::{Error, Read, Result, Write},
+    io::{BufRead, BufReader, Error, Read, Result, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -357,5 +358,105 @@ pub fn eventually(port: u16, deadline: Duration) -> Result<Signed> {
             Err(e) if Instant::now() >= end => return Err(e),
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
+    }
+}
+
+/// A server process whose controller pipe the test holds.
+pub struct Controlled {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Controlled {
+    /// One export per port, each on its own fresh root, all granting alice.
+    pub fn start(ports: &[u16]) -> Result<Self> {
+        let mut roots = Vec::new();
+        for (n, port) in ports.iter().enumerate() {
+            roots.push((*port, fresh_root(&format!("krb5-revoke-{n}"))?));
+        }
+        Self::start_on(&roots)
+    }
+
+    /// The server on existing roots. An `Err` means it never said READY.
+    pub fn start_on(roots: &[(u16, PathBuf)]) -> Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+        command.args(["--krb5i", SERVICE, "--control-stdin"]);
+        for (port, root) in roots {
+            command.arg("127.0.0.1").arg(port.to_string());
+            command.arg(root).arg(PRINCIPAL);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| Error::other("stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::other("stdout"))?;
+        let mut server = Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+        };
+        // On failure `server` drops here, which kills and reaps the child.
+        server.expect("READY")?;
+        Ok(server)
+    }
+
+    pub fn expect(&mut self, line: &str) -> Result<()> {
+        let got = self.line()?;
+        if got == line {
+            Ok(())
+        } else {
+            Err(Error::other(format!("expected {line:?}, got {got:?}")))
+        }
+    }
+
+    /// The next line the server printed, without its newline; empty at EOF.
+    pub fn line(&mut self) -> Result<String> {
+        let mut got = String::new();
+        self.stdout.read_line(&mut got)?;
+        Ok(got.trim_end().to_owned())
+    }
+
+    /// Send one raw controller line.
+    pub fn send_line(&mut self, line: &str) -> Result<()> {
+        self.send_raw(&format!("{line}\n"))
+    }
+
+    /// Send bytes exactly as given, with no newline added.
+    pub fn send_raw(&mut self, bytes: &str) -> Result<()> {
+        let pipe = self.stdin.as_mut().ok_or_else(|| Error::other("pipe closed"))?;
+        pipe.write_all(bytes.as_bytes())?;
+        pipe.flush()
+    }
+
+    /// End the controller's side of the pipe.
+    pub fn close_pipe(&mut self) {
+        self.stdin = None;
+    }
+
+    pub fn revoke(&mut self, port: u16) -> Result<()> {
+        self.send_line(&format!("REVOKE {port}"))?;
+        self.expect(&format!("REVOKED {port}"))
+    }
+
+    /// Whether the process has ended, within `wait`.
+    pub fn exited_within(&mut self, wait: Duration) -> Result<bool> {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            if self.child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for Controlled {
+    fn drop(&mut self) {
+        // Only the process this test started.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }

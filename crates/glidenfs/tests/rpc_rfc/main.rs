@@ -96,3 +96,90 @@ fn cb_22_open_does_not_promise_cb_notify_lock_to_a_client_without_a_callback_pat
     );
     Ok(())
 }
+
+/// A call record with a hand-built credential of `flavor` carrying `body`,
+/// an AUTH_NONE verifier, and `args` after the header.
+fn call_with_cred(xid: u32, proc_: u32, flavor: u32, body: &[u8], args: &[u8]) -> Vec<u8> {
+    let mut call = Enc::default();
+    call.words(&[xid, 0, 2, 100003, 4, proc_, flavor])
+        .opaque(body)
+        .words(&[0, 0]);
+    call.0.extend_from_slice(args);
+    call.0
+}
+
+/// One call, the reply record and its (reply_stat, then accept_stat or
+/// reject details) words after the xid.
+fn answer(conn: &mut Conn, proc_: u32, flavor: u32, body: &[u8], args: &[u8]) -> Res<Vec<u32>> {
+    let xid = conn.next_xid();
+    conn.send(&call_with_cred(xid, proc_, flavor, body, args))?;
+    let reply = conn.recv()?.ok_or("closed instead of a reply")?;
+    let mut d = Dec(&reply);
+    assert_eq!(d.word()?, xid, "xid");
+    assert_eq!(d.word()?, 1, "REPLY");
+    let mut words = vec![d.word()?];
+    while let Ok(w) = d.word() {
+        words.push(w);
+    }
+    Ok(words)
+}
+
+// verify/protocol.md ("Full identity and authorization"): the fixture
+// "allows AUTH_NONE only for NULL"; RFC 5531 §9: a credential the server
+// cannot accept is "AUTH_BADCRED = 1, // bogus credentials" or
+// "AUTH_TOOWEAK = 5, // rejected for security reasons", answered MSG_DENIED
+// with AUTH_ERROR. So AUTH_NONE with an empty body on procedure 0 is accepted
+// (reply_stat MSG_ACCEPTED 0, verifier AUTH_NONE of length 0, accept_stat
+// SUCCESS 0), while AUTH_NONE on COMPOUND (procedure 1), or on NULL with a
+// body, is denied.
+#[test]
+fn rc_21_auth_none_is_accepted_for_an_empty_null_only() -> Res<()> {
+    let mut conn = Conn::open()?;
+    assert_eq!(
+        answer(&mut conn, 0, 0, b"", b"")?,
+        [0, 0, 0, 0],
+        "NULL on AUTH_NONE"
+    );
+    let compound = {
+        let mut a = Enc::default();
+        a.opaque(b"").words(&[1, 0]);
+        a.0
+    };
+    for (what, proc_, body, args) in [
+        ("COMPOUND on AUTH_NONE", 1, &b""[..], &compound[..]),
+        ("NULL on AUTH_NONE with a body", 0, &[0u8; 4][..], &[][..]),
+    ] {
+        let words = answer(&mut conn, proc_, 0, body, args)?;
+        assert_eq!(&words[..2], [MSG_DENIED, AUTH_ERROR], "{what}");
+        assert!(
+            [AUTH_BADCRED, AUTH_REJECTEDCRED, AUTH_TOOWEAK].contains(&words[2]),
+            "{what}: auth_stat {}",
+            words[2]
+        );
+    }
+    Ok(())
+}
+
+// RFC 5531 Appendix A (authsys_parms): "unsigned int gids<16>;", at most
+// sixteen supplemental groups, and §8.2 repeats that bound. A credential with
+// sixteen is valid and its NULL call succeeds; one with seventeen cannot be
+// decoded, so the call is not accepted as SUCCESS.
+#[test]
+fn rc_22_auth_sys_takes_sixteen_gids_and_refuses_seventeen() -> Res<()> {
+    let mut conn = Conn::open()?;
+    for (count, ok) in [(16u32, true), (17, false)] {
+        let mut cred = Enc::default();
+        cred.word(0).opaque(b"m").words(&[1000, 1000, count]);
+        for gid in 0..count {
+            cred.word(gid);
+        }
+        let xid = conn.next_xid();
+        conn.send(&call_with_cred(xid, 0, 1, &cred.0, b""))?;
+        // reply: xid, REPLY, MSG_ACCEPTED, verifier flavor, length, accept_stat.
+        let success = conn
+            .recv()?
+            .is_some_and(|r| r.get(..24) == Some(&[xid, 1, 0, 0, 0, 0].map(u32::to_be_bytes).concat()[..]));
+        assert_eq!(success, ok, "AUTH_SYS with {count} gids");
+    }
+    Ok(())
+}
