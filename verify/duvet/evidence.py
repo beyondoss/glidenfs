@@ -37,7 +37,7 @@ BUDGET_TESTS = (*REPLY_TESTS, TAGGED_SEQUENCE)
 WRITE_TESTS = (
     "glidenfs::properties commit::overlapping_writes_preserve_bytes",
     "glidenfs-verify::bin/glidenfs-verify wire::tests::write_reply_matches_rfc_table_20",
-    "glidenfs volume::writeback::tests::write_stability_and_zero_length_metadata",
+    "glidenfs nfs::tests::volume::io::a_zero_length_write_changes_neither_data_nor_metadata",
     "glidenfs volume::writeback::tests::budget_exhaustion_requires_stable_writes_until_permits_return",
 )
 SNAPSHOT = "glidenfs-kernels::commit observed_target_tracks_the_dirty_counter_and_flush_generation"
