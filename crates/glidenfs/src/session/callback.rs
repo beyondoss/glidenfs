@@ -2,7 +2,7 @@
 #[cfg(test)]
 pub(crate) mod credentials;
 #[cfg(all(test, feature = "krb5i"))]
-mod gss;
+pub(crate) mod gss;
 mod recall;
 mod transport;
 use super::*;
@@ -270,7 +270,6 @@ pub(super) struct Backchannel {
     back: Channel,
     window: AtomicU32,
     fault: AtomicBool,
-    advancing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -309,7 +308,6 @@ impl Backchannel {
             back,
             window: AtomicU32::new(Window::initial(highest)),
             fault: AtomicBool::new(false),
-            advancing: AtomicBool::new(false),
             lost: AtomicBool::new(false),
         }
     }

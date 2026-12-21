@@ -63,10 +63,6 @@ impl Default for Recall {
 }
 
 impl Backchannel {
-    pub(in crate::session) fn can_advance(&self) -> bool {
-        self.advancing.load(Ordering::Acquire)
-    }
-
     pub(super) fn update_loss(&self, routes: &Routes) {
         let needs_route = matches!(
             routes.recall.stage,
@@ -124,22 +120,25 @@ impl Registry {
     pub(in crate::session) fn request_slots(&self) {
         // Only on a failed reservation and at most one recall per new
         // CREATE_SESSION. A repeated cached error cannot generate callbacks.
-        let mut best = None;
-        let mut largest = 0;
-        for s in self.sessions.values() {
-            let window = s.callback.window();
-            let bytes = (window.highest - window.highest / 2) as usize
-                * (s.fore.request as usize + s.fore.cached as usize);
-            if bytes > largest
-                && s.callback
+        // The session whose reduction frees the most bytes; equal ones go to
+        // the lowest session ID, so that the choice never depends on the
+        // order of the registry's map.
+        let best = self
+            .sessions
+            .values()
+            .filter(|s| {
+                s.callback
                     .routes
                     .lock()
                     .is_ok_and(|r| s.callback.eligible(&r))
-            {
-                best = Some(&s.callback);
-                largest = bytes;
-            }
-        }
+            })
+            .max_by_key(|s| {
+                let window = s.callback.window();
+                let freed = (window.highest - window.highest / 2) as usize
+                    * (s.fore.request as usize + s.fore.cached as usize);
+                (freed, std::cmp::Reverse(s.callback.id))
+            })
+            .map(|s| &s.callback);
         if let Some(channel) = best {
             channel.request();
         }
@@ -209,7 +208,6 @@ impl Session {
             );
             next.retained = next.highest;
             routes.recall.stage = Stage::Idle;
-            channel.advancing.store(false, Ordering::Release);
         }
         channel.window.store(next.packed(), Ordering::Release);
         next
@@ -360,10 +358,7 @@ impl Routes {
         x.end()?;
         self.recall.serial = self.recall.serial.wrapping_add(1);
         self.recall.stage = match status {
-            0 => {
-                channel.advancing.store(true, Ordering::Release);
-                Stage::Accepted
-            }
+            0 => Stage::Accepted,
             10068 if self.recall.retransmitted => {
                 self.notify();
                 Stage::Ready

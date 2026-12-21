@@ -137,6 +137,31 @@ impl Links {
             .any(|link| link.channel.as_ptr() == Arc::as_ptr(&session.callback))
     }
 
+    /// A transport whose wakeup descriptor could not be made, as under
+    /// descriptor pressure.
+    #[cfg(test)]
+    pub(crate) fn without_eventfd() -> Self {
+        Self {
+            wake: Some(Arc::new(Wake {
+                fd: None,
+                dirty: AtomicBool::new(false),
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// The wakeup descriptor of this transport, if it has one.
+    #[cfg(test)]
+    pub(crate) fn wake_descriptor(&self) -> Option<&OwnedFd> {
+        self.wake.as_ref()?.fd.as_ref()
+    }
+
+    /// How many sessions this transport carries callbacks for.
+    #[cfg(test)]
+    pub(crate) fn carried(&self) -> usize {
+        self.peers.len()
+    }
+
     pub(in crate::session) fn attach(&mut self, session: &Arc<Session>) -> Result<()> {
         if self.contains(session) {
             return Ok(());

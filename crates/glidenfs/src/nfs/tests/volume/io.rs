@@ -460,3 +460,72 @@ fn a_zero_length_write_changes_neither_data_nor_metadata() -> Result<()> {
     }
     Ok(())
 }
+
+/// How a READ of `count` bytes at `offset` ends when `fill` operations that
+/// have a result before it leave a reply (of at most `response` bytes) little
+/// room: the COMPOUND's status and the bytes of data returned. None when the
+/// operations alone do not fit (then the READ says nothing about its room).
+fn read_with_room(
+    f: &Fixture,
+    response: u32,
+    fill: &[&Output],
+    (offset, count): (u64, u32),
+) -> Result<Option<(u32, usize)>> {
+    let mut peer = f.caller_sized(true, 8192, response)?;
+    let before = f.at_all(&mut peer, Place::Child(b"file"), fill)?;
+    if before.status != 0 {
+        return Ok(None);
+    }
+    let read = read(ANONYMOUS, offset, count);
+    let mut all = fill.to_vec();
+    all.push(&read);
+    let reply = f.at_all(&mut peer, Place::Child(b"file"), &all)?;
+    if reply.status != 0 {
+        return Ok(Some((reply.status, 0)));
+    }
+    // opcode, status, eof, length, then the data padded to a word.
+    let result = reply.bytes - before.bytes;
+    Ok(Some((0, result.saturating_sub(16))))
+}
+
+// RFC 8881 §2.10.6.4: a reply never exceeds the negotiated response size;
+// NFS4ERR_REP_TOO_BIG is the answer when it would. §18.22.3: "The server may
+// choose to return fewer bytes than specified", but a READ that returns OK
+// below the end of the file with no data makes no progress, so it must not
+// happen: a request that cannot be given data fails with REP_TOO_BIG
+// instead. A read that asks for no data, or starts at the end of the file
+// ("eof is returned as TRUE"), needs no room for any, so both are answered in
+// exactly the sizes their empty result fits, and there are sizes where
+// they are and a read that has data to give is not.
+#[test]
+fn a_read_without_data_to_give_needs_no_room_for_data() -> Result<()> {
+    const REP_TOO_BIG: u32 = 10_066;
+    const OP_SAVEFH: u32 = 32;
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), vec![9; 100])?;
+    let (mut save, change) = (Output::default(), getattr_change());
+    save.word(OP_SAVEFH);
+    let mut window = 0;
+    for response in 256..260 {
+        for (gets, saves) in (0..9).flat_map(|g| (0..5).map(move |s| (g, s))) {
+            let mut fill: Vec<&Output> = vec![&change; gets];
+            fill.extend(std::iter::repeat_n(&save, saves));
+            let at = |offset, count| read_with_room(&f, response, &fill, (offset, count));
+            let (Some(data), Some(zero), Some(at_eof)) = (at(0, 100)?, at(0, 0)?, at(100, 100)?)
+            else {
+                continue;
+            };
+            let case = format!("response {response}, {gets} GETATTR {saves} SAVEFH");
+            assert!(
+                data.0 == 0 && data.1 > 0 || data.0 == REP_TOO_BIG,
+                "{case}: no progress or another error {data:?}"
+            );
+            assert_eq!(zero.1, 0, "{case}");
+            assert_eq!(zero.0 == 0, at_eof.0 == 0, "{case}: {zero:?} {at_eof:?}");
+            assert!([0, REP_TOO_BIG].contains(&zero.0), "{case}: {zero:?}");
+            window += usize::from(zero.0 == 0 && data.0 == REP_TOO_BIG);
+        }
+    }
+    assert!(window > 0, "a size with room for an empty read and no data");
+    Ok(())
+}

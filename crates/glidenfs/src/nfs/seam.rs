@@ -5,6 +5,7 @@
 //! `volume::durable::fault`. The same file holds the hooks a test needs
 //! inside one operation, where a concurrent request can be made to interleave
 //! deterministically ([`arm_mid_grant`], [`arm_between_rename_locks`]).
+use crate::volume::Volume;
 use std::cell::RefCell;
 
 type Hook = Box<dyn FnOnce()>;
@@ -14,7 +15,10 @@ thread_local! {
     static MID_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BETWEEN_RENAME_LOCKS: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static AFTER_ENTRY_STAT: RefCell<Option<VolumeHook>> = const { RefCell::new(None) };
 }
+
+type VolumeHook = Box<dyn FnOnce(&Volume)>;
 
 /// Which hook an [`Armed`] guard disarms.
 #[derive(Clone, Copy)]
@@ -23,6 +27,7 @@ enum Slot {
     MidGrant,
     BetweenRenameLocks,
     AfterWindowSnapshot,
+    AfterEntryStat,
 }
 
 /// Disarms the calling thread's hook when dropped.
@@ -40,6 +45,7 @@ impl Drop for Armed {
             Slot::AfterWindowSnapshot => {
                 AFTER_WINDOW_SNAPSHOT.with(|armed| *armed.borrow_mut() = None);
             }
+            Slot::AfterEntryStat => AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = None),
         }
     }
 }
@@ -84,6 +90,21 @@ pub(crate) fn arm_after_window_snapshot(hook: impl FnOnce() + 'static) -> Armed 
 pub(crate) fn after_window_snapshot() {
     if let Some(hook) = AFTER_WINDOW_SNAPSHOT.with(|armed| armed.borrow_mut().take()) {
         hook();
+    }
+}
+
+/// Run `hook` once, in the next cold read of an object's change attribute on
+/// this thread, after the object was statted and before the table is read
+/// again: a concurrent request that changes the object lands exactly there.
+pub(crate) fn arm_after_entry_stat(hook: impl FnOnce(&Volume) + 'static) -> Armed {
+    AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::AfterEntryStat)
+}
+
+/// Called by `Volume::entry_snapshot` between its stat and its second look.
+pub(crate) fn after_entry_stat(volume: &Volume) {
+    if let Some(hook) = AFTER_ENTRY_STAT.with(|armed| armed.borrow_mut().take()) {
+        hook(volume);
     }
 }
 

@@ -18,6 +18,9 @@ mod independent_c;
 mod lifecycle_rows;
 mod lifecycle_wire;
 mod mutants;
+mod mutants_volume;
+#[cfg(feature = "krb5i")]
+mod gss_callbacks;
 mod principals;
 mod remainder;
 mod session_rows;

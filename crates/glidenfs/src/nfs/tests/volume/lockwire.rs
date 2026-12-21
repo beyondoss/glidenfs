@@ -305,3 +305,160 @@ fn st_an_unlink_racing_the_last_close_retires_the_handle() -> Result<()> {
     }
     Ok(())
 }
+
+/// The (offset, length) of the lock a denied LOCKT of one byte names.
+fn denied_range(f: &Fixture, q: &mut Peer, byte: u64) -> Result<(u64, u64)> {
+    let reply = f.at(q, Place::Child(ITEM), &lock_test(WRITE_LT, byte, 1, b"other")?)?;
+    assert_eq!(reply.status, DENIED.0, "byte {byte}");
+    // The results after the setup: LOCKT's opcode and status, then LOCK4denied.
+    let mut x = Input(reply.results.get(8..).ok_or(BAD_XDR)?);
+    Ok((x.quad()?, x.quad()?))
+}
+
+// RFC 8881 §18.11.3: NFS4ERR_DENIED returns "the offset, length of the
+// conflicting lock", and §18.11.4 lets the server name a range "it cannot
+// name exactly": a length of 2^64-1 means "to end of file", so a finite range
+// of 2^64-1 bytes cannot be named. The range of a lock that conflicts is
+// named as it is held; to the end of the file as such; and for a lock of every
+// byte but the last, the part of it that conflicts: from its start up to its
+// last byte, or its last byte alone when that is where the request is.
+#[test]
+fn lk_a_denied_lock_names_the_range_that_conflicts() -> Result<()> {
+    const EOF: u64 = u64::MAX;
+    let f = lab()?;
+    let (mut p, mut q) = (f.caller(true)?, f.caller(true)?);
+    let a = open(&f, &mut p, b"a")?;
+    lock_under(&f, &mut p, a, WRITE_LT, 10, 10)?;
+    assert_eq!(denied_range(&f, &mut q, 12)?, (10, 10), "a finite range");
+    let whole = lock_under(&f, &mut p, a, WRITE_LT, 40, EOF)?;
+    assert_eq!(whole.status, 0, "to the end of the file");
+    assert_eq!(denied_range(&f, &mut q, 45)?, (40, EOF), "to the end");
+
+    // Every byte but the last: a range that can be held and not named.
+    let f = lab()?;
+    let (mut p, mut q) = (f.caller(true)?, f.caller(true)?);
+    let a = open(&f, &mut p, b"a")?;
+    let held = lock_under(&f, &mut p, a, WRITE_LT, 0, EOF)?;
+    assert_eq!(held.status, 0, "every byte");
+    let last = f.at(&mut p, Place::Child(ITEM), &locku(held.stateid()?, EOF, EOF))?;
+    assert_eq!(last.status, 0, "unlock of the last byte");
+    assert_eq!(denied_range(&f, &mut q, 0)?, (0, EOF - 1), "from the start");
+    assert_eq!(denied_range(&f, &mut q, EOF - 2)?, (0, EOF - 1), "before the end");
+    assert_eq!(denied_range(&f, &mut q, EOF - 1)?, (EOF - 1, 1), "at the end");
+    Ok(())
+}
+
+/// LOCK of `[lo, lo + len)` by the lock-owner `name` under `open`.
+fn lock_as(
+    f: &Fixture,
+    p: &mut Peer,
+    open: Stateid,
+    name: &[u8],
+    kind: u32,
+    (lo, len): (u64, u64),
+) -> Result<Reply> {
+    f.at(p, Place::Child(ITEM), &lock_new(open, name, kind, 0, lo, len)?)
+}
+
+// RFC 8881 §9.5 and §8.1: a lock-owner is the pair of a client and an
+// owner name, and only the locks of the same lock-owner on the same file are
+// "one set whichever open acquired them"; another lock-owner's locks are its
+// own. A READ lock taken over bytes another lock-owner also holds READ (the
+// same client under another name, or another client under the same name)
+// leaves that owner's range alone, so when the first owner unlocks, the
+// bytes stay locked by the other.
+#[test]
+fn lk_a_lock_changes_only_the_bytes_of_its_own_lock_owner() -> Result<()> {
+    let f = lab()?;
+    let (mut p, mut q, mut r) = (f.caller(true)?, f.caller(true)?, f.caller(true)?);
+    let (a, other) = (open(&f, &mut p, b"a")?, open(&f, &mut q, b"q")?);
+    // The same client, another lock-owner name.
+    lock_as(&f, &mut p, a, b"stranger", READ_LT, (0, 10))?.stateid()?;
+    let mine = lock_as(&f, &mut p, a, b"shared", READ_LT, (2, 2))?.stateid()?;
+    let cut = f.at(&mut p, Place::Child(ITEM), &locku(mine, 2, 2))?;
+    assert_eq!(cut.status, 0, "LOCKU");
+    assert_eq!(probe(&f, &mut r, WRITE_LT, 3, b"probe")?, DENIED.0, "same client");
+    // Another client, the same lock-owner name.
+    lock_as(&f, &mut q, other, b"shared", READ_LT, (100, 10))?.stateid()?;
+    let mine = lock_as(&f, &mut p, a, b"shared", READ_LT, (102, 2))?.stateid()?;
+    let cut = f.at(&mut p, Place::Child(ITEM), &locku(mine, 102, 2))?;
+    assert_eq!(cut.status, 0, "LOCKU");
+    assert_eq!(probe(&f, &mut r, WRITE_LT, 103, b"probe")?, DENIED.0, "same name");
+    Ok(())
+}
+
+// RFC 8881 §9.5: "the lock-owner is the pair of clientid and owner": locks of
+// different lock-owners of one client on the same bytes conflict, and so do
+// those of one name held by two clients.
+#[test]
+fn lk_lock_owners_of_one_client_and_names_of_two_clients_conflict() -> Result<()> {
+    let f = lab()?;
+    let (mut p, mut q) = (f.caller(true)?, f.caller(true)?);
+    let (a, other) = (open(&f, &mut p, b"a")?, open(&f, &mut q, b"q")?);
+    let held = lock_as(&f, &mut p, a, b"x", WRITE_LT, (0, 10))?;
+    assert_eq!(held.status, 0, "LOCK x");
+    let same_client = lock_as(&f, &mut p, a, b"y", WRITE_LT, (5, 10))?;
+    assert_eq!(same_client.status, DENIED.0, "another lock-owner of the client");
+    let same_name = lock_as(&f, &mut q, other, b"x", WRITE_LT, (5, 10))?;
+    assert_eq!(same_name.status, DENIED.0, "the same name of another client");
+    Ok(())
+}
+
+// RFC 8881 §18.10.4: a LOCK that "would exceed a server-defined limit" is
+// NFS4ERR_DELAY here; one that stays within it is granted. A lock-owner whose
+// bytes are held under two opens keeps up to 4096 ranges under either: the
+// lock that leaves 4096 ranges under the other open is granted, one more is
+// refused.
+#[test]
+fn lk_a_sibling_may_hold_exactly_the_range_limit() -> Result<()> {
+    let f = lab()?;
+    let mut p = f.caller(true)?;
+    let (a, b) = (open(&f, &mut p, b"a")?, open(&f, &mut p, b"b")?);
+    let mut state = lock_under(&f, &mut p, a, WRITE_LT, 0, 3)?.stateid()?;
+    for i in 1..RANGES_PER_STATE - 1 {
+        let reply = f.at(&mut p, Place::Child(ITEM), &lock_existing(state, WRITE_LT, 4 * i, 3))?;
+        assert_eq!(reply.status, 0, "range {i}");
+        state = reply.stateid()?;
+    }
+    let split = lock_under(&f, &mut p, b, WRITE_LT, 1, 1)?;
+    assert_eq!(split.status, 0, "4096 ranges are allowed");
+    let more = lock_under(&f, &mut p, b, WRITE_LT, 5, 1)?;
+    assert_eq!(more.status, DELAY.0, "4097 are not");
+    Ok(())
+}
+
+// RFC 8881 §18.10.4: the ranges of all lock-owners together are bounded
+// (NFS4ERR_DELAY: "retry later"): 65,536 are held, one more is not. Fifteen
+// lock-owners hold 4096 ranges each; one more holds some under one open and
+// has them split by a lock under another until the total is exactly the
+// limit, which is granted, and then one over it, which is not.
+#[test]
+fn lk_all_ranges_together_stop_at_the_limit() -> Result<()> {
+    let f = lab()?;
+    let mut p = f.caller(true)?;
+    let (a, b) = (open(&f, &mut p, b"a")?, open(&f, &mut p, b"b")?);
+    for owner in 1..16u64 {
+        let name = format!("owner{owner}");
+        let base = owner << 20;
+        let mut state =
+            lock_as(&f, &mut p, a, name.as_bytes(), WRITE_LT, (base, 3))?.stateid()?;
+        for i in 1..RANGES_PER_STATE {
+            let at = f.at(&mut p, Place::Child(ITEM), &lock_existing(state, WRITE_LT, base + 4 * i, 3))?;
+            assert_eq!(at.status, 0, "owner {owner} range {i}");
+            state = at.stateid()?;
+        }
+    }
+    let mut state = lock_under(&f, &mut p, a, WRITE_LT, 0, 3)?.stateid()?;
+    for i in 1..RANGES_PER_STATE - 2 {
+        let at = f.at(&mut p, Place::Child(ITEM), &lock_existing(state, WRITE_LT, 4 * i, 3))?;
+        assert_eq!(at.status, 0, "range {i}");
+        state = at.stateid()?;
+    }
+    // 61,440 + 4094 held; the split leaves 4095 here and 1 there: 65,536.
+    let exactly = lock_under(&f, &mut p, b, WRITE_LT, 1, 1)?;
+    assert_eq!(exactly.status, 0, "exactly the limit");
+    // One more split: 4096 here and 2 there: 65,538.
+    let over = lock_under(&f, &mut p, b, WRITE_LT, 5, 1)?;
+    assert_eq!(over.status, DELAY.0, "over the limit");
+    Ok(())
+}

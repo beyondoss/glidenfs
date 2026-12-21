@@ -7,8 +7,9 @@ use crate::session::SessionId;
 use crate::session::callback_client::{
     CB_COMPOUND, CB_NULL, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer,
     backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
-    lease_renewed, new_client, next_call, none, offer, recall, restage, scarce_export, slot_bytes,
-    space_export, started, started_scarce, started_sized, sys, sys_named, wake,
+    lease_renewed, new_client, next_call, none, offer, recall, restage, run_while_routes_held,
+    scarce_export, slot_bytes, space_export, started, started_scarce,
+    started_sized, sys, sys_named, wake,
 };
 use crate::status::{INVAL, NO_SPACE};
 
@@ -923,5 +924,172 @@ fn only_an_executed_callback_reply_renews_the_clients_lease() -> Result<()> {
     let call = recall(&export, id, &mut bindings)?;
     answer(&export, id, &mut bindings, &call, 1)?;
     assert!(lease_renewed(&export, id, None)? > aged, "an executed one");
+    Ok(())
+}
+
+// RFC 8881 §20.8.3: a slot recall asks a client to "progress toward reducing
+// the session's highest slot ID", and a session of one slot (highest slot ID
+// 0) has none to give up: a refused CREATE_SESSION never recalls from it,
+// however much it holds. A session of two slots can be asked.
+#[test]
+fn a_session_with_a_single_slot_is_never_asked_to_give_one_up() -> Result<()> {
+    for (slots, asked) in [(1, false), (2, true)] {
+        let export = space_export(3 * 8192)?;
+        let held = create_fore(&export, new_client(&export, b"held")?, slots, 8192, 2128)?;
+        let mut wire = Bindings::default();
+        bring_up(&export, held, &mut wire)?;
+        let other = new_client(&export, b"other")?;
+        assert_eq!(create_fore(&export, other, 1, 69632, 2128), Err(NO_SPACE));
+        assert_eq!(next_call(&mut wire)?.is_some(), asked, "{slots} slots");
+    }
+    Ok(())
+}
+
+// RFC 8881 §20.8.3: of sessions that each free the same replay space by a
+// reduction, the server recalls from one of them, and which one is decided,
+// not left to chance: the lowest session ID.
+#[test]
+fn of_two_sessions_that_give_back_the_same_the_lower_session_id_is_asked() -> Result<()> {
+    let export = space_export(3 * 8192)?;
+    let first = create_fore(&export, new_client(&export, b"first")?, 2, 2048, 1024)?;
+    let second = create_fore(&export, new_client(&export, b"second")?, 2, 2048, 1024)?;
+    let (mut first_wire, mut second_wire) = (Bindings::default(), Bindings::default());
+    bring_up(&export, first, &mut first_wire)?;
+    bring_up(&export, second, &mut second_wire)?;
+    let third = new_client(&export, b"third")?;
+    assert_eq!(create_fore(&export, third, 1, 69632, 2128), Err(NO_SPACE));
+    let (asked, skipped) = if first < second {
+        (&mut first_wire, &mut second_wire)
+    } else {
+        (&mut second_wire, &mut first_wire)
+    };
+    assert!(next_call(skipped)?.is_none(), "the higher session ID");
+    assert!(next_call(asked)?.is_some(), "the lower session ID");
+    Ok(())
+}
+
+// Hot path of SEQUENCE (RFC 8881 §18.46): a request on a session with no slot
+// recall under way is answered from the atomic window alone; it must not wait
+// on the mutex that the callback path holds while it sends and receives.
+#[test]
+fn a_sequence_without_a_recall_under_way_does_not_wait_on_the_callback_path() -> Result<()> {
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    let (answered, reply) = run_while_routes_held(&export, id, || fore_slots(&export, id, 1, 0))?;
+    assert!(answered, "SEQUENCE waited on the callback routes");
+    assert_eq!(reply?.0, 0);
+    Ok(())
+}
+
+/// A connected pair of loopback streams: the server's end of a back
+/// connection and the client's.
+fn stream_pair() -> Result<(std::net::TcpStream, std::net::TcpStream)> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (server, _) = listener.accept()?;
+    Ok((server, client))
+}
+
+// RFC 8881 §20.8.3 and §2.10.3.1: a recall for a session must go out on its
+// back connection when the server wants it, not when the client next speaks.
+// The thread that owns the connection sleeps in poll on its socket and its
+// wakeup, with an eventfd or, under descriptor pressure, without one; a wakeup
+// from another thread ends that sleep long before the idle limit, and with
+// "not the socket", so the owner flushes instead of reading. Data from the
+// client ends the same sleep with "the socket". Only a real socket and a real
+// poll sleep show it: no COMPOUND from a client can wake the owner of an idle
+// back connection.
+#[test]
+fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> {
+    for with_fd in [true, false] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        if !with_fd {
+            bindings = crate::session::callback_client::without_eventfd();
+        }
+        bindings.bind(&export.sessions.find(id)?, 2)?;
+        flush(&mut bindings)?;
+        let (server, mut client) = stream_pair()?;
+        let began = std::time::Instant::now();
+        let woken = std::thread::scope(|scope| -> Result<bool> {
+            let notifier = scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                wake(&export, id)
+            });
+            let socket = bindings.back.wait(&server)?;
+            notifier.join().map_err(|_| INVAL)??;
+            Ok(socket)
+        })?;
+        assert!(!woken, "a wakeup is not the socket (eventfd {with_fd})");
+        assert!(began.elapsed() < std::time::Duration::from_secs(30), "{with_fd}");
+        // The owner flushes what the wakeup was for, then sleeps again.
+        flush(&mut bindings)?;
+        std::io::Write::write_all(&mut client, &[1])?;
+        assert!(bindings.back.wait(&server)?, "data is the socket ({with_fd})");
+    }
+    Ok(())
+}
+
+// The wakeup descriptor never reaches a child process and never blocks the
+// thread that notifies (open(2) O_CLOEXEC, O_NONBLOCK); a session carried once
+// is carried once, and a session whose last reference was dropped does not stay
+// on the connection's list.
+#[test]
+fn a_back_connection_keeps_one_close_on_exec_wakeup_and_forgets_dead_sessions() -> Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    use rustix::io::{FdFlags, fcntl_getfd};
+    let (export, id, mut bindings) = started(&[none()])?;
+    let first = export.sessions.find(id)?;
+    bindings.bind(&first, 2)?;
+    {
+        let fd = bindings.back.wake_descriptor().ok_or(INVAL)?;
+        assert!(fcntl_getfd(fd)?.contains(FdFlags::CLOEXEC));
+        assert!(fcntl_getfl(fd)?.contains(OFlags::NONBLOCK));
+    }
+    bindings.bind(&first, 2)?;
+    assert_eq!(bindings.back.carried(), 1, "one link for one session");
+    drop(first);
+    drop(export);
+    let (export, id, _) = started(&[none()])?;
+    bindings.bind(&export.sessions.find(id)?, 2)?;
+    assert_eq!(bindings.back.carried(), 1, "the dead session's link is gone");
+    Ok(())
+}
+
+// RFC 8881 §20.9.3 and §20.1: a CB_COMPOUND that fails stops at the failed
+// operation, and its status is that operation's. A CB_SEQUENCE that fails is
+// therefore the only result and carries the status of the COMPOUND; a reply
+// with two results after it, or with another COMPOUND status, is not a reply
+// to this call. It must not make the server believe its sequence ID is lost
+// (SEQ4_STATUS_BACKCHANNEL_FAULT, §18.46.3), which a well-formed
+// NFS4ERR_SEQ_MISORDERED reply does.
+#[test]
+fn a_failed_cb_sequence_result_is_the_only_one_and_names_the_compounds_status() -> Result<()> {
+    const BACKCHANNEL_FAULT: u32 = 0x400;
+    const SEQ_MISORDERED: u32 = 10063;
+    for (name, fields) in [
+        (
+            "two results",
+            [0, 0, 0, 0, SEQ_MISORDERED, 0, 2, OP_CB_SEQUENCE, SEQ_MISORDERED],
+        ),
+        (
+            "another COMPOUND status",
+            [0, 0, 0, 0, 10069, 0, 1, OP_CB_SEQUENCE, SEQ_MISORDERED],
+        ),
+        (
+            "well formed",
+            [0, 0, 0, 0, SEQ_MISORDERED, 0, 1, OP_CB_SEQUENCE, SEQ_MISORDERED],
+        ),
+    ] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bring_up(&export, id, &mut bindings)?;
+        let call = recall(&export, id, &mut bindings)?;
+        let mut out = Output::default();
+        out.words(&fields);
+        let _ = deliver(&export, &mut bindings, call.xid, &out.0);
+        let (status, flags) = fore_sequence(&export, id, 1)?;
+        assert_eq!(status, 0, "{name}");
+        let faulted = flags & BACKCHANNEL_FAULT != 0;
+        assert_eq!(faulted, name == "well formed", "{name}");
+    }
     Ok(())
 }

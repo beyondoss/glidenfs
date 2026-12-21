@@ -193,6 +193,18 @@ fn at_suppattr_exclcreat_is_a_subset_of_the_supported_attributes() -> Result<()>
     Ok(())
 }
 
+// RFC 8881 §5.6 Table 4, §18.16.3: suppattr_exclcreat names the attributes an
+// EXCLUSIVE4_1 create may carry besides the verifier. This server accepts
+// size (4), mode (33), owner (36) and owner_group (37), and no others: the
+// verifier travels in the time attributes (§18.16.3), so they are absent.
+#[test]
+fn at_suppattr_exclcreat_names_size_mode_owner_and_group() -> Result<()> {
+    let (f, mut p) = tree()?;
+    let exclusive = bits_of(&must_attr(&f, &mut p, Place::Root, 75)?)?;
+    assert_eq!(exclusive, [4, 33, 36, 37]);
+    Ok(())
+}
+
 // RFC 8881 §5.8.2: files_total and space_total are totals of the file system;
 // "avail" (what this user may use) never exceeds "free", which never exceeds
 // "total". The totals are the backing file system's, read independently by

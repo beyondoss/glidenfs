@@ -757,3 +757,65 @@ fn revoking_a_lapsed_clients_open_revokes_the_lock_stateids_under_it() -> Result
     assert_eq!(f.sequence_only(&mut a)?.flags & SOME_STATE_REVOKED, 0);
     Ok(())
 }
+
+/// PUTFH of `fh`, as the words of an operation.
+fn put_handle(fh: &[u8]) -> Result<Vec<u32>> {
+    let mut put = Output::default();
+    put.word(22);
+    put.opaque(fh)?;
+    Ok(put
+        .0
+        .chunks_exact(4)
+        .filter_map(|c| c.try_into().ok().map(u32::from_be_bytes))
+        .collect())
+}
+
+/// OPEN of the current file (CLAIM_FH) by the handle `fh`, as `owner`.
+fn open_by_handle(
+    f: &Fixture,
+    peer: &mut Peer,
+    fh: &[u8],
+    owner: &[u8],
+    (access, deny): (u32, u32),
+) -> Result<Reply> {
+    let mut tail = Output::default();
+    tail.words(&[18, 0, access, deny]);
+    tail.quad(peer.client.0);
+    tail.opaque(owner)?;
+    // OPEN4_NOCREATE, CLAIM_FH.
+    tail.words(&[0, 4]);
+    f.call(peer, &[&put_handle(fh)?], &[&tail.0])
+}
+
+// RFC 8881 §18.25.3: removing a file that is open leaves the file in place
+// for the openers, and §4.2.2: a filehandle stays valid while the object it
+// names exists. §8.4.3: "locks associated with an expired lease do not
+// prevent such a conflicting lock from being granted but MUST be revoked as
+// necessary". A paused client's deny-write open of a removed file yields to
+// a conflicting open by handle, which is granted; the file is still open by a
+// third client, whose handle stays valid.
+#[test]
+fn revoking_a_courtesy_open_of_a_removed_file_leaves_its_other_openers_the_handle() -> Result<()> {
+    let f = Fixture::new()?;
+    let (mut a, mut c) = (f.peer()?, f.peer()?);
+    let opened = open_item(&f, &mut a, b"a", READ_ACCESS, DENY_WRITE, true)?;
+    assert_eq!(opened.status, 0, "A's open");
+    let shared = open_item(&f, &mut c, b"c", READ_ACCESS, DENY_NONE, false)?;
+    assert_eq!(shared.status, 0, "C's open");
+    let got = run(&f, &mut c, &with_item(&[&[10]]))?;
+    // PUTROOTFH, LOOKUP and LOOKUP results, then GETFH's.
+    let fh = Input(got.rest.get(32..).ok_or(BAD_XDR)?).opaque(128)?.to_vec();
+    let mut remove = Output::default();
+    remove.word(28);
+    remove.opaque(b"item")?;
+    let removed = f.call(&mut c, &[PUTROOTFH, LOOKUP_V000], &[&remove.0])?;
+    assert_eq!(removed.status, 0, "REMOVE of an open file");
+    f.pause(&a, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let mut b = f.peer()?;
+    let by_handle = open_by_handle(&f, &mut b, &fh, b"b", (WRITE_ACCESS, DENY_NONE))?;
+    assert_eq!(by_handle.status, 0, "the paused client must not block B");
+    let kept = f.call(&mut c, &[&put_handle(&fh)?, &[10]], &[])?;
+    assert_eq!(kept.status, 0, "C still has the file open");
+    Ok(())
+}

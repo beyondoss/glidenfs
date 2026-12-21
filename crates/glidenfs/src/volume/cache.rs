@@ -260,6 +260,46 @@ impl Handles {
     }
 }
 
+#[cfg(test)]
+impl Volume {
+    /// Bound the resident table to `limit` objects.
+    pub(crate) fn set_handle_limit(&self, limit: usize) -> Result<()> {
+        lock(&self.handles)?.limit = limit;
+        Ok(())
+    }
+
+    /// Leave room for `names` more names in the catalog of routes.
+    pub(crate) fn set_name_budget(&self, names: usize) -> Result<()> {
+        lock(&self.handles)?.catalog.free = names;
+        Ok(())
+    }
+
+    /// Open the export root as a directory descriptor the way the namespace
+    /// operations do, and report its open file status flags and descriptor
+    /// flags: (is a directory, close-on-exec).
+    pub(crate) fn root_directory_descriptor(&self) -> Result<(bool, bool)> {
+        let dir = self.root.directory()?;
+        let is_directory = dir.metadata()?.is_dir();
+        let flags = rustix::io::fcntl_getfd(&dir)?;
+        Ok((is_directory, flags.contains(rustix::io::FdFlags::CLOEXEC)))
+    }
+
+    /// Raise the change attribute of every cold object by `by`, as a
+    /// concurrent writer that came and went leaves it.
+    pub(crate) fn raise_cold_changes(&self, by: u64) {
+        if let Ok(mut handles) = lock(&self.handles) {
+            for entry in handles.catalog.entries.values_mut() {
+                entry.change = entry.change.map(|change| change + by);
+            }
+        }
+    }
+
+    /// Hold a resident place as a CREATE in flight does, until dropped.
+    pub(crate) fn hold_a_place(&self) -> Result<impl Drop + '_> {
+        self.reserve_slot()
+    }
+}
+
 impl Volume {
     // CREATE needs a descriptor after mkdirat or symlinkat. Reserve before
     // touching the namespace, including when other requests are in flight.
@@ -328,6 +368,8 @@ impl Volume {
             let before = handles.catalog.change(&id);
             drop(handles);
             let fresh = Self::metadata(file)?;
+            #[cfg(test)]
+            crate::nfs::seam::after_entry_stat(self);
             let handles = lock(&self.handles)?;
             if !handles.objects.contains_key(&key) && handles.catalog.change(&id) == before {
                 let change = before.unwrap_or(self.change_seed);

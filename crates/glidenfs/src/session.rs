@@ -2,6 +2,8 @@
 mod callback;
 #[cfg(test)]
 pub(crate) use callback::credentials as callback_client;
+#[cfg(all(test, feature = "krb5i"))]
+pub(crate) use callback::gss as callback_gss;
 mod lease;
 mod pending;
 mod space;
@@ -1281,10 +1283,7 @@ impl Session {
                     0
                 };
                 let buffer = state.prepare(request.len() + suffix)?;
-                if window.pending()
-                    && seq.highest <= window.target
-                    && (count == 1 || self.callback.can_advance())
-                {
+                if window.pending() && seq.highest <= window.target {
                     let previous = match &*state {
                         Slot::Done { granted, .. } => Some(*granted),
                         _ => None,

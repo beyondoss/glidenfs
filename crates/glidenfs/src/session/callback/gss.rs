@@ -22,13 +22,13 @@ const CB_PROGRAM: u32 = 0x4000_0000;
 // below is the same set whether it is built with `|` or `^`.
 const _: () = assert!(CtxFlags::GSS_C_INTEG_FLAG.bits() & CtxFlags::GSS_C_MUTUAL_FLAG.bits() == 0);
 
-struct Fixture {
-    export: crate::server::Export,
-    client: ClientCtx,
-    handle: [u8; 16],
+pub(crate) struct Fixture {
+    pub(crate) export: crate::server::Export,
+    pub(crate) client: ClientCtx,
+    pub(crate) handle: [u8; 16],
 }
 
-fn fixture() -> Result<Fixture> {
+pub(crate) fn fixture() -> Result<Fixture> {
     let acceptor = Acceptor::new(SERVICE, "alice@GLIDENFS.TEST")?;
     let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
     let mut client = ClientCtx::new(
@@ -51,11 +51,16 @@ fn fixture() -> Result<Fixture> {
     })
 }
 
-fn gss(service: u32, from_server: &[u8]) -> Result<Output> {
+pub(crate) fn gss(service: u32, from_server: &[u8]) -> Result<Output> {
+    gss_back(service, from_server, BACK)
+}
+
+/// An RPCSEC_GSS alternative whose gcbp_handle_from_client is `back`.
+pub(crate) fn gss_back(service: u32, from_server: &[u8], back: &[u8]) -> Result<Output> {
     let mut alt = Output::default();
     alt.words(&[6, service]);
     alt.opaque(from_server)?;
-    alt.opaque(BACK)?;
+    alt.opaque(back)?;
     Ok(alt)
 }
 
@@ -83,11 +88,28 @@ fn offer(alts: &[Output]) -> Output {
     out
 }
 
-fn create(f: &Fixture, bindings: &mut Bindings, alts: &[Output]) -> Result<(SessionId, u32)> {
+pub(crate) fn create(
+    f: &Fixture,
+    bindings: &mut Bindings,
+    alts: &[Output],
+) -> Result<(SessionId, u32)> {
+    create_sized(f, bindings, alts, 8192)
+}
+
+/// `create` with a back channel whose ca_maxrequestsize is `request`.
+pub(crate) fn create_sized(
+    f: &Fixture,
+    bindings: &mut Bindings,
+    alts: &[Output],
+    request: u32,
+) -> Result<(SessionId, u32)> {
     let mut arg = Output::default();
     let mut x = Output::default();
+    // Each call is a new client: the same owner would replay the first session.
+    static CLIENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = CLIENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     x.quad(1);
-    x.opaque(b"client")?;
+    x.opaque(format!("client{n}").as_bytes())?;
     x.words(&[0, 0, 0]);
     let mut reply = Output::default();
     f.export
@@ -96,8 +118,8 @@ fn create(f: &Fixture, bindings: &mut Bindings, alts: &[Output]) -> Result<(Sess
     let client = ClientId(Input(&reply.0).quad()?);
     arg.quad(client.0);
     arg.words(&[1, 2]); // CREATE_SESSION4_FLAG_CONN_BACK_CHAN
-    for _ in 0..2 {
-        arg.words(&[0, 8192, 8192, 8192, 128, 8, 0]);
+    for max_request in [8192, request] {
+        arg.words(&[0, max_request, 8192, 8192, 128, 8, 0]);
     }
     arg.0.extend_from_slice(&offer(alts).0);
     let mut reply = Output::default();
@@ -137,11 +159,11 @@ fn security(session: &Session) -> Result<Callback> {
 }
 
 // What a client sees on the wire: one RPC record.
-struct Call<'a> {
-    xid: u32,
-    seq: u32,
+pub(crate) struct Call<'a> {
+    pub(crate) xid: u32,
+    pub(crate) seq: u32,
     // The arguments, unwrapped and verified.
-    args: &'a [u8],
+    pub(crate) args: &'a [u8],
 }
 
 fn record(bytes: &[u8]) -> Result<&[u8]> {
@@ -156,7 +178,17 @@ fn record(bytes: &[u8]) -> Result<&[u8]> {
 }
 
 // RFC 2203 §5.3.1 from the receiver's side.
-fn receive<'a>(f: &mut Fixture, wire: &'a [u8], procedure: u32) -> Result<Call<'a>> {
+pub(crate) fn receive<'a>(f: &mut Fixture, wire: &'a [u8], procedure: u32) -> Result<Call<'a>> {
+    receive_for(f, wire, procedure, BACK)
+}
+
+/// `receive` for a call made under the client's gcbp_handle `back`.
+pub(crate) fn receive_for<'a>(
+    f: &mut Fixture,
+    wire: &'a [u8],
+    procedure: u32,
+    back: &[u8],
+) -> Result<Call<'a>> {
     let body = record(wire)?;
     let mut x = Input(body);
     let xid = x.word()?;
@@ -175,7 +207,7 @@ fn receive<'a>(f: &mut Fixture, wire: &'a [u8], procedure: u32) -> Result<Call<'
     assert_eq!(cred.word()?, 0, "RPCSEC_GSS_DATA");
     let seq = cred.word()?;
     assert_eq!(cred.word()?, 2, "rpc_gss_svc_integrity");
-    assert_eq!(cred.opaque(400)?, BACK, "gcbp_handle_from_client");
+    assert_eq!(cred.opaque(400)?, back, "gcbp_handle_from_client");
     cred.end()?;
     let data = x.opaque(usize::MAX)?;
     let tag = x.opaque(usize::MAX)?;
@@ -191,7 +223,7 @@ fn receive<'a>(f: &mut Fixture, wire: &'a [u8], procedure: u32) -> Result<Call<'
 }
 
 // RFC 2203 §5.3.3.2 and §5.3.3.4.2: the reply to an integrity call.
-fn answer(f: &mut Fixture, call: &Call<'_>, results: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn answer(f: &mut Fixture, call: &Call<'_>, results: &[u8]) -> Result<Vec<u8>> {
     let verifier = f
         .client
         .get_mic(&call.seq.to_be_bytes())
@@ -208,7 +240,7 @@ fn answer(f: &mut Fixture, call: &Call<'_>, results: &[u8]) -> Result<Vec<u8>> {
     Ok(out.0)
 }
 
-fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
+pub(crate) fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
     let mut wire = Vec::new();
     bindings
         .back

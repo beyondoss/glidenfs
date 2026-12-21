@@ -229,8 +229,11 @@ fn a_truncating_open_without_write_access_leaves_the_file_alone() -> Result<()> 
     f.expect(&mut p, b"", &read_only, INVAL.0, "OPEN READ with size 0")?;
     assert_eq!(fs::read(f.root.join("item"))?, b"keep");
     let both = open_named(3, 0, b"o", &truncate, b"item")?;
-    f.expect(&mut p, b"", &both, 0, "OPEN BOTH with size 0")?;
+    let opened = f.expect(&mut p, b"", &both, 0, "OPEN BOTH with size 0")?;
     assert_eq!(fs::read(f.root.join("item"))?, b"");
+    // 18.16.2: the reply's attrset names the attribute the server applied:
+    // stateid (4 words), change_info (5), rflags, then the bitmap4 [size].
+    assert_eq!(opened.words().get(10..12), Some(&[1, 1 << 4][..]), "attrset");
     Ok(())
 }
 
