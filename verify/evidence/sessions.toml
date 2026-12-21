@@ -828,17 +828,11 @@ expect = ["EXCHANGE_ID:OK"]
 # BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION and DESTROY_CLIENTID (word 1, bits 9 to 12 and 25).
 assert = ["res.EXCHANGE_ID.eir_state_protect['spo_must_enforce'][1] & 33562112 == 33562112"]
 
-[row.deviation.linux]
-why = "rpc.svcgssd hands nfsd no client principal, and nfsd4_exchange_id refuses SP4_MACH_CRED with SERVERFAULT when the credential has none (nfs4state.c), so Linux cannot hold a machine-credential client in this guest"
-expect = ["EXCHANGE_ID:SERVERFAULT"]
-
 [[row]]
 id = "DS10"
 case = "machine"
 offsets = [1351354]
 quote = "the RPCSEC_GSS principal that created the session MUST be the one that destroys the session"
-peers = ["glidenfs"]
-solo = "Linux has no machine-credential client in this guest (CL10): rpc.svcgssd gives nfsd no principal to enforce"
 
 [[row.check]]
 step = "bob-destroy-session"
@@ -853,8 +847,6 @@ id = "SS18"
 case = "machine"
 offsets = [1306829]
 quote = "If spo_must_enforce in the results has BIND_CONN_TO_SESSION set, then connection binding enforcement is enabled"
-peers = ["glidenfs"]
-solo = "Linux has no machine-credential client in this guest (CL10): rpc.svcgssd gives nfsd no principal to enforce"
 
 [[row.check]]
 step = "bob-bind-connection"
@@ -871,8 +863,6 @@ id = "SP2"
 case = "machine"
 offsets = [932210]
 quote = "An operation that manipulates state was attempted by a principal that was not allowed"
-peers = ["glidenfs"]
-solo = "Linux has no machine-credential client in this guest (CL10): rpc.svcgssd gives nfsd no principal to enforce"
 
 [[row.check]]
 step = "bob-destroy-clientid"

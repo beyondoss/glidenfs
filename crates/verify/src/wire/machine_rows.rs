@@ -67,11 +67,7 @@ pub(crate) fn check(
         1,
         &machine_exchange_id(nonce)?,
     )?;
-    let Ok((client, first)) = client_of("alice-machine-exchange-id", &sent.reply) else {
-        // Linux holds no machine-credential client here (CL10's declared deviation); GlideNFS must.
-        ensure(peer == Peer::Linux, "GlideNFS refused SP4_MACH_CRED")?;
-        return rec.finish(dir);
-    };
+    let (client, first) = client_of("alice-machine-exchange-id", &sent.reply)?;
     let sent = rec.call(
         "alice-create-session",
         &[],

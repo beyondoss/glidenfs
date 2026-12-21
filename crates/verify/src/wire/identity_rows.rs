@@ -78,6 +78,14 @@ fn unconfirmed_client(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         1,
         &create_session(pending, pending_first),
     )?;
+    // Linux counts bob's refused request in the client ID slot (phase 2 precedes phase 3) and caches the
+    // refusal there, so only the next csa_sequence reaches phase 3 for alice; GlideNFS never counted it.
+    rec.call(
+        "alice-create-session-next-sequence",
+        &[TI_12],
+        1,
+        &create_session(pending, pending_first.wrapping_add(1)),
+    )?;
     Ok(())
 }
 

@@ -167,7 +167,15 @@ if [[ ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 1 ]]; then
     install -m600 "${KRB5_KTNAME#FILE:}" "$root/load.keytab"
     modules+=(cts rpcsec_gss_krb5)
     if [[ -z $2 ]]; then
-        add_tool "$(command -v rpc.svcgssd)" rpc.svcgssd
+        # gssproxy hands nfsd the client principal rpc.svcgssd does not (nfs4state.c refuses SP4_MACH_CRED
+        # with SERVERFAULT when the credential has none).
+        prefix=${GLIDENFS_GSS_PREFIX:-}
+        libs=$prefix/usr/lib/x86_64-linux-gnu
+        LD_LIBRARY_PATH=$libs add_tool "$prefix/usr/sbin/gssproxy" gssproxy
+        LD_LIBRARY_PATH=$libs add_tool "$libs/libverto-libev.so.1" libverto-libev.so.1
+        if [[ -n $prefix ]]; then
+            cp -a "$root$libs/." "$root/bin/"
+        fi
         lib=/usr/lib/x86_64-linux-gnu/libnfsidmap/nsswitch.so
         install -Dm755 "$lib" "$root$lib"
     fi

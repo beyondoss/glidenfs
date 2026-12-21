@@ -342,8 +342,29 @@ wait_for_fd() {
 # Wait for nfsdcld to watch rpc_pipefs before nfsd creates its upcall pipe.
 wait_for_fd "$cld" anon_inode:inotify
 if [ "$security" = krb5i ]; then
-    rpc.svcgssd -f -v -p nfs/localhost@GLIDENFS.TEST </dev/null &
-    wait_for_fd "$!" /auth.rpcsec.init/channel
+    # gssproxy (kernel_nfsd) gives nfsd the client principal, so SP4_MACH_CRED works; rpc.svcgssd gives none.
+    mkdir -p /etc/gssproxy /var/lib/gssproxy/clients
+    [ -e /var/run ] || ln -s /run /var/run
+    cat >/etc/gssproxy/gssproxy.conf <<'EOF'
+[gssproxy]
+[service/nfs-server]
+  mechs = krb5
+  socket = /run/gssproxy.sock
+  cred_store = keytab:/run/test/service
+  trusted = yes
+  kernel_nfsd = yes
+  euid = 0
+EOF
+    export LD_LIBRARY_PATH=/bin
+    gssproxy -i -s /run/gssproxy.sock &
+    proxy=$!
+    for _ in $(seq 1 200); do
+        if [ -S /run/gssproxy.sock ] && [ "$(cat /proc/net/rpc/use-gss-proxy 2>/dev/null)" = 1 ]; then break; fi
+        usleep 50000
+    done
+    test -S /run/gssproxy.sock
+    kill -0 "$proxy"
+    grep -qx 1 /proc/net/rpc/use-gss-proxy
 fi
 # In the first second after boot Linux 6.12 can report NFS4ERR_EXPIRED
 # immediately after CREATE_SESSION. Keep this separate from the grace check.

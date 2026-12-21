@@ -1023,14 +1023,21 @@ quote = "Neither of these cases is permissible."
 step = "bob-confirms-alices-client"
 expect = ["CREATE_SESSION:CLID_INUSE"]
 
-# RFC 8881 §18.36.4: "No changes are made to any client records", so alice still confirms her own client.
+# RFC 8881 §18.36.4 "No changes are made to any client records", so alice still confirms her own client: the
+# refused request left the client ID slot as it was and csa_sequence 1 is still the next one.
 [[row.check]]
 step = "alice-create-session-after"
 expect = ["CREATE_SESSION:OK"]
 
 [row.check.deviation.linux]
-why = "recorded: after another principal's refused CREATE_SESSION on her unconfirmed client, nfsd refuses alice's own with CLID_INUSE too (cause not isolated); §18.36.4 makes no change to any client record, so this is a Linux departure"
+why = "nfsd4_create_session (nfs4state.c) runs phase 2 before phase 3: bob's csa_sequence 1 equals the slot plus one, so the slot becomes 1, and his CLID_INUSE is then cached in it (out_cache_error). Alice's csa_sequence 1 equals the slot, so by RFC 8881 §18.36.4 phase 2 it is a replay and gets the cached CLID_INUSE; the slot is a reply cache, not one of the client records phase 3 leaves unchanged"
 expect = ["CREATE_SESSION:CLID_INUSE"]
+
+# The slot counted bob's request on Linux, so alice's next sequence id is the one phase 3 judges: it confirms.
+# GlideNFS never counted it: alice's first request confirmed, and sequence 2 opens a second session.
+[[row.check]]
+step = "alice-create-session-next-sequence"
+expect = ["CREATE_SESSION:OK"]
 
 [[row]]
 id = "TI-11"
