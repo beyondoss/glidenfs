@@ -246,8 +246,8 @@ fn pair<T: Sync>(
                     }
                     done.wait();
                     if who == 0 {
-                        let enough_now = round + 1 >= min
-                            && results.lock().is_ok_and(|r| enough(&r[..=round]));
+                        let enough_now =
+                            round + 1 >= min && results.lock().is_ok_and(|r| enough(&r[..=round]));
                         let broke = failed.lock().is_ok_and(|f| f.is_some());
                         if enough_now || broke {
                             ran.store(round + 1, Ordering::Release);
@@ -415,10 +415,8 @@ fn a_retry_racing_its_original_executes_once() {
                 (first.map(|f| (f, spans)), t.join())
             });
             a.seq[0] = seqid;
-            let ((first, span0), (again, began1, ended1)) = (
-                first?,
-                again.map_err(|_| "retry thread panicked")?,
-            );
+            let ((first, span0), (again, began1, ended1)) =
+                (first?, again.map_err(|_| "retry thread panicked")?);
             let again = again?;
             let overlapped = span0.0.max(began1) < span0.1.min(ended1);
             let replies = [&first, &again];
@@ -525,10 +523,8 @@ fn destroy_session_racing_an_in_flight_compound_loses_nothing() {
                 let spans = (began, std::time::Instant::now());
                 (worker.map(|w| (w, spans)), t.join())
             });
-            let ((worker, span0), (killer, began1, ended1)) = (
-                worker?,
-                killer.map_err(|_| "destroy thread panicked")?,
-            );
+            let ((worker, span0), (killer, began1, ended1)) =
+                (worker?, killer.map_err(|_| "destroy thread panicked")?);
             let killer = killer?;
             let removed = !a.host_dir().join(&name).exists();
             let worker_ran = match (worker.sequence, worker.status) {
@@ -625,10 +621,8 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
                 (closing.map(|c| (c, spans)), t.join())
             });
             a.seq[0] = seqid;
-            let ((closing, span0), (reopening, began1, ended1)) = (
-                closing?,
-                reopening.map_err(|_| "reopen thread panicked")?,
-            );
+            let ((closing, span0), (reopening, began1, ended1)) =
+                (closing?, reopening.map_err(|_| "reopen thread panicked")?);
             let reopening = reopening?;
             if span0.0.max(began1) < span0.1.min(ended1) {
                 branches.hit("overlapped");
@@ -703,8 +697,7 @@ fn race_two(
     });
     a.seq[0] = seq0;
     a.seq[1] = seq1;
-    let ((r0, span0), (r1, began1, ended1)) =
-        (r0?, r1.map_err(|_| "racing thread panicked")?);
+    let ((r0, span0), (r1, began1, ended1)) = (r0?, r1.map_err(|_| "racing thread panicked")?);
     Ok((r0, r1?, span0.0.max(began1) < span0.1.min(ended1)))
 }
 
@@ -886,7 +879,11 @@ fn lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes() {
                 } else {
                     return fail(ctx(format!(
                         "LOCK and {} answered {got:?}; the legal pairs are {:?} (LOCK first) and {:?}",
-                        if race.frees_lock_stateid { "FREE_STATEID" } else { "CLOSE" },
+                        if race.frees_lock_stateid {
+                            "FREE_STATEID"
+                        } else {
+                            "CLOSE"
+                        },
                         race.lock_first,
                         race.other_first
                     )));
@@ -896,7 +893,7 @@ fn lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes() {
                 }
                 // The end state, seen from another client.
                 let lock_held = got == race.lock_first && race.frees_lock_stateid;
-                if lock_held != !ops::free_byte(&mut probe, &fh, 20)? {
+                if lock_held == ops::free_byte(&mut probe, &fh, 20)? {
                     return fail(ctx(format!(
                         "byte 20 is {} after {got:?}",
                         if lock_held { "free" } else { "locked" }
@@ -1081,6 +1078,7 @@ fn concurrent_namespace_changes_apply_exactly_once() {
 ///   union of OPENs in effect", §18.18.3);
 /// - FREE_STATEID: OK, BAD_STATEID, or NFS4ERR_LOCKS_HELD (§18.38.3: "If there
 ///   are valid locks ... associated with the stateid in question").
+///
 /// Seqid 0 names the current stateid (§8.2.2), so never OLD_STATEID, and no
 /// anonymous I/O runs, so never DELAY.
 const LEGAL_UNDER_RACE: [(u32, u32); 16] = [
