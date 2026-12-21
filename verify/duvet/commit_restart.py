@@ -82,7 +82,8 @@ def check(stream, backing):
         sessions.add(sid)
 
         def call(sequence, *ops):
-            args, res = checked(stream[start + 1 + sequence], [53, *ops], sid, sequence, True, [])
+            args, res = checked(stream[start + 1 + sequence], [53, *ops], sid, sequence, True, [],
+                                reclaim=boot > 0 and sequence <= 3)
             seq = res[0].opsequence.sr_resok4
             require(args[0].opsequence.sa_cachethis and args[0].opsequence.sa_highest_slotid
                     == seq.sr_highest_slotid == seq.sr_target_highest_slotid == 1, "slot grant")

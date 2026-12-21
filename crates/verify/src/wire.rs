@@ -165,7 +165,15 @@ struct Trace<'a> {
     verifier: Option<u64>,
     check_replays: bool,
     measuring: bool,
+    /// The client reattaches after a server restart and has not yet completed
+    /// RECLAIM_COMPLETE: every SEQUENCE reply must carry SEQ4_STATUS_RESTART_RECLAIM_NEEDED.
+    reclaim_needed: bool,
 }
+
+/// SEQ4_STATUS_CB_PATH_DOWN (0x1) and SEQ4_STATUS_CB_PATH_DOWN_SESSION (0x200), RFC 8881 §18.46.3.
+const CB_PATH_DOWN_FLAGS: u32 = 0x201;
+/// SEQ4_STATUS_RESTART_RECLAIM_NEEDED, RFC 8881 §18.46.3.
+const RESTART_RECLAIM_NEEDED: u32 = 0x100;
 
 struct Open {
     state: Id,
@@ -287,6 +295,7 @@ impl<'a> Trace<'a> {
             verifier: None,
             check_replays: true,
             measuring: false,
+            reclaim_needed: false,
         }
     }
 
@@ -404,8 +413,14 @@ impl<'a> Trace<'a> {
             let flags = res.word()?;
             self.observe("sequence.flags", format_args!("{flags:#x}"));
             ensure(
-                flags & !0x201 == 0,
-                "SEQUENCE flags beyond callback unavailability",
+                flags & !(CB_PATH_DOWN_FLAGS | RESTART_RECLAIM_NEEDED) == 0,
+                "SEQUENCE flags beyond callback unavailability and reclaim",
+            )?;
+            // RFC 8881 §18.46.3: "Until the client sends a global RECLAIM_COMPLETE, every
+            // SEQUENCE operation will return" the flag, and never afterwards.
+            ensure(
+                (flags & RESTART_RECLAIM_NEEDED != 0) == self.reclaim_needed,
+                "SEQUENCE RESTART_RECLAIM_NEEDED does not match RECLAIM_COMPLETE state",
             )?;
             let len = size(reply_len)?;
             // REQ_TOO_BIG can follow a successful SEQUENCE (§2.10.6.4).
@@ -537,6 +552,8 @@ impl<'a> Trace<'a> {
         let mut req = self.sequence("RECLAIM_COMPLETE", 2, true)?;
         req.args.words(&[58, 0]);
         let reply = self.rpc(req)?;
+        // The SEQUENCE of this call was flagged; later ones are not.
+        self.reclaim_needed = false;
         let mut res = Xdr(&reply);
         res.op(58)?;
         res.end()?;

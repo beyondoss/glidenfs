@@ -89,9 +89,11 @@ fn open_named<'a>(
     capture: &'a mut dyn Write,
     nonce: u64,
     name: &str,
+    reclaiming: bool,
 ) -> Result<(Trace<'a>, Open)> {
     let mut trace = Trace::new(Channel::Live { stream, capture }, nonce, "writeback".into());
     trace.check_replays = false;
+    trace.reclaim_needed = reclaiming;
     let (client, owner, dir) = trace.setup()?;
     let file = trace.open(&dir, client, &owner, name, false, None)?;
     Ok((trace, file))
@@ -106,7 +108,7 @@ pub(crate) struct Original {
 
 impl Original {
     pub(crate) fn reattached(self, stream: &mut TcpStream, capture: &mut impl Write) -> Result<()> {
-        let (mut trace, file) = open_named(stream, capture, self.nonce, "data")?;
+        let (mut trace, file) = open_named(stream, capture, self.nonce, "data", true)?;
         ensure(trace.session != self.session, "reattachment reused session")?;
         ensure(
             file.handle == self.handle,
@@ -134,10 +136,10 @@ pub(crate) fn exercise(
 ) -> Result<([Commit; 2], Original)> {
     // Append both streams to one file in issue order.
     let (mut primary, mut other) = (capture, capture);
-    let (mut trace, file) = open_named(stream, &mut primary, nonce, "data")?;
+    let (mut trace, file) = open_named(stream, &mut primary, nonce, "data", false)?;
     // Keep the second session and open alive across the writeback failure.
     let neighbor = healthy
-        .map(|socket| open_named(socket, &mut other, !nonce, "data"))
+        .map(|socket| open_named(socket, &mut other, !nonce, "data", false))
         .transpose()?;
     let payload = [0x4d; BLOCK];
     ensure(
@@ -203,13 +205,13 @@ pub(crate) fn overlap(
     mut step: impl FnMut(Overlap) -> Result<()>,
 ) -> Result<[Commit; 3]> {
     let (mut a, mut b) = (capture, capture);
-    let (mut primary, file) = open_named(first, &mut a, nonce, "data")?;
+    let (mut primary, file) = open_named(first, &mut a, nonce, "data", false)?;
     let (name, offset, length) = if same {
         ("data", BLOCK, BLOCK)
     } else {
         ("item", 0, 31)
     };
-    let (mut writer, other) = open_named(second, &mut b, !nonce, name)?;
+    let (mut writer, other) = open_named(second, &mut b, !nonce, name, false)?;
     ensure(
         primary.session != writer.session && (file.handle == other.handle) == same,
         "overlap identities",
@@ -268,7 +270,7 @@ pub(crate) fn cache_writeback(
     nonce: u64,
     mut step: impl FnMut(CacheStep) -> Result<()>,
 ) -> Result<[Commit; 2]> {
-    let (mut t, file) = open_named(stream, capture, nonce, "data")?;
+    let (mut t, file) = open_named(stream, capture, nonce, "data", false)?;
     let mut bytes = [b'M'; BLOCK];
     bytes[..8].copy_from_slice(&nonce.to_be_bytes());
     ensure(

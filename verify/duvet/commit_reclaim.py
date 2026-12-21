@@ -68,7 +68,8 @@ def wire(first, second, candidate, owner):
             previous, previous_sid = identity, sid
 
         def call(seq, *ops):
-            args, res = checked(stream[seq + 1], [53, *ops], sid, seq, candidate, [])
+            args, res = checked(stream[seq + 1], [53, *ops], sid, seq, candidate, [],
+                                reclaim=bool(reboot) and seq <= 2 + returned)
             req, done = args[0].opsequence, res[0].opsequence.sr_resok4
             require(req.sa_highest_slotid == done.sr_highest_slotid == done.sr_target_highest_slotid == 1
                     and req.sa_cachethis == (25 not in ops), "slot grant")

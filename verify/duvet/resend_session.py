@@ -101,7 +101,26 @@ def session(row, client):
     return grant.csr_sessionid, arg.csa_cb_program, fore
 
 
-def sequence(row, sid, fore):
+# SEQ4_STATUS_CB_PATH_DOWN and SEQ4_STATUS_RESTART_RECLAIM_NEEDED (RFC 8881 18.46.3).
+CB_PATH_DOWN, RECLAIM_NEEDED = 0x1, 0x100
+
+
+def reclaim_flag(row, complete):
+    """Whether `row`'s SEQUENCE must (True), must not (False) or may (None) carry RESTART_RECLAIM_NEEDED.
+
+    RFC 8881 18.46.3: "Until the client sends a global RECLAIM_COMPLETE, every SEQUENCE operation
+    will return" the flag, so it is set on every SEQUENCE of a reclaiming client up to and including
+    the one carrying RECLAIM_COMPLETE (the flag is computed before that operation runs). A call that
+    overlaps the RECLAIM_COMPLETE call may see either state.
+    """
+    if complete is None:
+        return False
+    if row.end is not None and row.end <= complete.start or row is complete:
+        return True
+    return False if row.start >= complete.end else None
+
+
+def sequence(row, sid, fore, reclaim=False):
     request, response, cached, operations, slots = fore
     seq = row.args[0].opsequence
     require(seq.sa_sessionid == sid, "session identity")
@@ -117,15 +136,20 @@ def sequence(row, sid, fore):
         require(row.status == row.res[0].opsequence.sr_status == 0, "SEQUENCE status")
         ok = row.res[0].opsequence.sr_resok4
         require(ok.sr_sessionid == sid and ok.sr_slotid == seq.sa_slotid
-                and ok.sr_sequenceid == seq.sa_sequenceid and ok.sr_status_flags in (0, 1)
+                and ok.sr_sequenceid == seq.sa_sequenceid
+                and (ok.sr_status_flags & ~RECLAIM_NEEDED) in (0, CB_PATH_DOWN)
+                and (reclaim is None or bool(ok.sr_status_flags & RECLAIM_NEEDED) == reclaim)
                 and ok.sr_highest_slotid == ok.sr_target_highest_slotid == slots - 1,
                 "SEQUENCE echo")
     return seq
 
 
-def traffic(rows, sid, fore):
+def traffic(rows, sid, fore, reclaiming=False):
     # Track only completed calls. The withheld request has no server response.
     slots, ends, binds = {}, {}, 0
+    # Only the restarted server reclaims; the first boot has no state to reclaim.
+    complete = next((r for r in rows if r.ops[0] == 53 and 58 in r.ops and r.status == 0), None)
+    complete = complete if reclaiming else None
     for row in rows:
         if row.ops == (41,):
             arg = row.args[0].opbind_conn_to_session
@@ -140,7 +164,7 @@ def traffic(rows, sid, fore):
         slot = seq.sa_slotid
         require(seq.sa_sequenceid == slots.get(slot, 0) + 1 and row.start >= ends.get(slot, 0),
                 "slot progression")
-        sequence(row, sid, fore)
+        sequence(row, sid, fore, reclaim_flag(row, complete))
         if row.end is not None:
             slots[slot], ends[slot] = seq.sa_sequenceid, row.end
     # §18.34.3 permits redundant successful binds. Count every one.
@@ -182,7 +206,7 @@ def check(before, after, mode):
             and destroy.args[0].opdestroy_session.dsa_sessionid == fresh
             and release.args[0].opdestroy_clientid.dca_clientid == new.eir_clientid, "restart binding")
     slots, old_binds = traffic(before[3:], sid, fore)
-    current, new_binds = traffic(after[cut+4:-2], fresh, limits)
+    current, new_binds = traffic(after[cut+4:-2], fresh, limits, reclaiming=True)
     a = held.args[0].opsequence
     b = sequence(retry, sid, fore)
     if probe_index is not None:

@@ -25,6 +25,34 @@ class Readback(unittest.TestCase):
             with unittest.mock.patch.object(obj, key, value), self.assertRaisesRegex(ValueError, "session binding"):
                 resend_session.traffic([row], sid, [])
 
+    def test_reclaim_needed_flag_until_reclaim_complete(self):
+        """RFC 8881 18.46.3: until the global RECLAIM_COMPLETE every SEQUENCE sets RESTART_RECLAIM_NEEDED (0x100)."""
+        from types import SimpleNamespace as Obj
+        sid, fore = b"a" * 16, (64, 64, 64, 8, 16)
+
+        def row(flags, start=0, end=1):
+            seq = Obj(sa_sessionid=sid, sa_slotid=0, sa_sequenceid=1, sa_highest_slotid=0, sa_cachethis=True)
+            ok = Obj(sr_sessionid=sid, sr_slotid=0, sr_sequenceid=1, sr_status_flags=flags,
+                     sr_highest_slotid=15, sr_target_highest_slotid=15)
+            return Obj(args=[Obj(opsequence=seq), 0], res=[Obj(opsequence=Obj(sr_status=0, sr_resok4=ok))],
+                       call=b"", reply=b"", status=0, start=start, end=end)
+
+        for flags, reclaim, valid in [(0x100, True, True), (0x101, True, True), (0x0, True, False),
+                                      (0x1, True, False), (0x0, False, True), (0x1, False, True),
+                                      (0x100, False, False), (0x101, False, False), (0x10, False, False),
+                                      (0x100, None, True), (0x0, None, True), (0x2, None, False)]:
+            with self.subTest(flags=flags, reclaim=reclaim):
+                if valid:
+                    resend_session.sequence(row(flags), sid, fore, reclaim)
+                else:
+                    with self.assertRaisesRegex(ValueError, "SEQUENCE echo"):
+                        resend_session.sequence(row(flags), sid, fore, reclaim)
+        done = Obj(start=10, end=20)
+        for call, expected in [(Obj(start=0, end=5), True), (done, True), (Obj(start=12, end=15), None),
+                               (Obj(start=20, end=30), False), (Obj(start=5, end=None), None)]:
+            self.assertIs(resend_session.reclaim_flag(call, done), expected)
+        self.assertFalse(resend_session.reclaim_flag(Obj(start=0, end=5), None))
+
     def test_stale_request_order(self):
         from types import SimpleNamespace
         retry = SimpleNamespace(ops=(53, 22, 5))

@@ -177,7 +177,8 @@ def setup(stream, session, writer, candidate, *, min_ops=0):
     return client, handles, state, identity, negotiation
 
 
-def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None, stop=None):
+def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=None, file=None, stop=None,
+            reclaim=False):
     if short is None:
         args, result = decode(pair, invalid_write=status == 10036 and 38 in ops)
     else:
@@ -198,7 +199,9 @@ def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=N
     a, r = args[0].opsequence, res[0].opsequence.sr_resok4
     require(a.sa_sessionid == r.sr_sessionid == sid and a.sa_slotid == r.sr_slotid == 0
             and a.sa_sequenceid == r.sr_sequenceid == seq, "SEQUENCE identity")
-    require(r.sr_status_flags in ((1,) if candidate else (0, 1)), "callback flags")
+    # SEQ4_STATUS_CB_PATH_DOWN is always set on the candidate (no callback path). Until the client's
+    # global RECLAIM_COMPLETE, SEQ4_STATUS_RESTART_RECLAIM_NEEDED is also set (RFC 8881 18.46.3).
+    require(r.sr_status_flags in ((1 | 0x100 * reclaim,) if candidate else (0, 1)), "callback flags")
     if 5 in ops:
         require(a.sa_cachethis, "cachethis")
         flags.append(r.sr_status_flags)
