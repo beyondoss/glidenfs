@@ -335,6 +335,13 @@ fn read_and_write_on_the_pseudo_root_are_directory_errors() -> Result<()> {
             .status;
         assert_eq!(got, ISDIR.0, "WRITE stable {stable}");
     }
+    // COMMIT's error list (15.2) has ISDIR for the same case, and it does not
+    // consume the current filehandle's type check.
+    assert_eq!(
+        f.at(&mut p, Place::Pseudo, &commit())?.status,
+        ISDIR.0,
+        "COMMIT"
+    );
     Ok(())
 }
 
@@ -389,6 +396,50 @@ fn w_25_a_successful_write_leaves_the_current_filehandle_unchanged() -> Result<(
             reply.results.ends_with(&named.0),
             "stable {stable}: GETFH names the file"
         );
+    }
+    Ok(())
+}
+
+// W-23. RFC 8881 18.32.1 defines stable_how4 as UNSTABLE4 (0), DATA_SYNC4 (1)
+// or FILE_SYNC4 (2). 15.1.1.1: a value outside an XDR enum is NFS4ERR_BADXDR,
+// and the write must not take effect.
+#[test]
+fn w_23_a_write_with_an_undefined_stable_how_is_badxdr_and_changes_nothing() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    let mut p = f.caller(true)?;
+    for stable in [3, 4, 0x8000_0000, u32::MAX] {
+        let reply = f.on(&mut p, b"file", &write(ANONYMOUS, 0, stable, b"zzz")?)?;
+        assert_eq!(reply.status, BAD_XDR.0, "stable {stable:#x}");
+    }
+    assert_eq!(fs::read(f.root.join("file"))?, b"original");
+    Ok(())
+}
+
+// RFC 8881 18.32.3: "If the count is zero, the WRITE will succeed and return
+// a count of zero subject to permissions checking", so no data moved; 5.8.1.4:
+// change differs only when the object's data or metadata did. A zero-length
+// WRITE at any stability level therefore leaves change, modification time,
+// size and contents as they were.
+#[test]
+fn a_zero_length_write_changes_neither_data_nor_metadata() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), b"original")?;
+    let mut p = f.caller(true)?;
+    for (stable, byte) in [(0, b'a'), (1, b'b'), (2, b'c')] {
+        let payload = [byte; 8];
+        f.expect(&mut p, b"file", &write(ANONYMOUS, 0, stable, &payload)?, 0, "WRITE")?;
+        let change = change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
+        let before = fs::metadata(f.root.join("file"))?;
+        let empty = f.expect(&mut p, b"file", &write(ANONYMOUS, 0, stable, &[])?, 0, "WRITE empty")?;
+        assert_eq!(empty.words().first(), Some(&0), "stable {stable}: count");
+        let after_change = change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
+        assert_eq!(change, after_change, "stable {stable}: change");
+        let after = fs::metadata(f.root.join("file"))?;
+        assert_eq!(before.modified()?, after.modified()?, "stable {stable}: mtime");
+        assert_eq!(before.len(), after.len(), "stable {stable}: size");
+        assert_eq!(fs::read(f.root.join("file"))?, payload);
+        f.expect(&mut p, b"file", &commit(), 0, "COMMIT")?;
     }
     Ok(())
 }

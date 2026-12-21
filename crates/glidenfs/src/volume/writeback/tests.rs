@@ -339,19 +339,6 @@ fn short_commit_reply_keeps_the_pending_witness() -> Result<()> {
     })
 }
 
-#[test]
-fn commit_on_pseudo_root_is_a_directory_error() -> Result<()> {
-    fixture(|volume, _, _| {
-        let mut files = volume.compound(ClientId(1));
-        let mut out = Output::default();
-        files.operation(24, &mut Input(&[]), &mut out, Budget::UNLIMITED)?;
-        let result = files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED);
-        assert_eq!(result, Err(ISDIR));
-        assert!(out.0.is_empty());
-        Ok(())
-    })
-}
-
 fn descriptors(path: &Path) -> Result<usize> {
     let path = path.canonicalize()?;
     Ok(std::fs::read_dir("/proc/self/fd")?
@@ -399,25 +386,6 @@ fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
         }
         volume.release_clients(|client| client == ClientId(2))?;
         files.fd_wire(&mut Input(&[0; 16]), 2)?;
-        Ok(())
-    })
-}
-
-#[test]
-fn write_stability_and_zero_length_metadata() -> Result<()> {
-    fixture(|volume, node, path| {
-        for (level, byte) in [(0, b'a'), (1, b'b'), (2, b'c')] {
-            let payload = [byte; 8];
-            write(volume, node, level, &payload)?;
-            let (before, change) = node.snapshot()?;
-            write(volume, node, level, &[])?;
-            let (after, revision) = node.snapshot()?;
-            assert_eq!(change, revision);
-            assert_eq!(before.modified()?, after.modified()?);
-            assert_eq!(before.len(), after.len());
-            assert_eq!(std::fs::read(path)?, payload);
-            commit(volume, node)?;
-        }
         Ok(())
     })
 }
@@ -1109,19 +1077,3 @@ fn write_args(offset: u64, stable: u32, data: &[u8]) -> Result<Output> {
     Ok(arg)
 }
 
-// W-23. RFC 8881 18.32.1 defines stable_how4 as UNSTABLE4 (0), DATA_SYNC4 (1)
-// or FILE_SYNC4 (2). 15.1.1.1: a value outside an XDR enum is NFS4ERR_BADXDR,
-// and the write must not take effect.
-#[test]
-fn write_with_an_undefined_stable_how_is_badxdr_and_changes_nothing() -> Result<()> {
-    fixture(|volume, node, path| {
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
-        for stable in [3, 4, 0x8000_0000, u32::MAX] {
-            let args = write_args(0, stable, b"zzz")?;
-            assert_eq!(io_status(&mut files, 38, &args), Err(BAD_XDR), "{stable}");
-        }
-        assert_eq!(std::fs::read(path)?, b"original");
-        Ok(())
-    })
-}

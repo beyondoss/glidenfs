@@ -99,9 +99,21 @@ impl Fixture {
         request: u32,
         response: u32,
     ) -> Result<([u8; 16], crate::session::ClientId)> {
+        self.owned_session(&random::<8>()?, cached, request, response)
+    }
+
+    // As `sized_session`, for the client whose EXCHANGE_ID owner is `owner`:
+    // a restarted server sees the same owner again.
+    fn owned_session(
+        &self,
+        owner: &[u8],
+        cached: u32,
+        request: u32,
+        response: u32,
+    ) -> Result<([u8; 16], crate::session::ClientId)> {
         let mut arg = Output::default();
         arg.quad(1);
-        arg.opaque(&random::<8>()?)?;
+        arg.opaque(owner)?;
         arg.words(&[0, 0, 0]);
         let mut reply = Output::default();
         self.export

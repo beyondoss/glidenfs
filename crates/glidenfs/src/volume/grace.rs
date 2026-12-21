@@ -532,29 +532,6 @@ mod tests {
     mod stateright;
 
     #[test]
-    fn prior_completion_holds_grace_without_granting_reclaim() -> Result<()> {
-        fixture(|path| {
-            let v = server(path)?;
-            v.confirm(A, b"first", 1, None)?;
-            v.complete(A)?;
-            v.confirm(B, b"next", 2, None)?;
-            v.complete(B)?;
-            Grant::install(v.grant(A, false)?, || Ok(()))?;
-            drop(v);
-            let v = server(path)?;
-            v.confirm(A, b"first", 1, None)?;
-            assert!(v.grant(A, true)?.is_some());
-            v.complete(A)?;
-            assert!(matches!(v.grant(A, false), Err(GRACE)));
-            v.confirm(B, b"next", 2, None)?;
-            assert!(matches!(v.grant(B, true), Err(NO_GRACE)));
-            v.complete(B)?;
-            assert!(v.grant(A, false)?.is_none());
-            Ok(())
-        })
-    }
-
-    #[test]
     fn failed_enrollment_leaves_existing_bytes_and_new_names_untouched() -> Result<()> {
         for create in [false, true] {
             fixture(|path| {
