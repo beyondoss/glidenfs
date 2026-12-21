@@ -12,6 +12,7 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
+#[cfg(test)]
 /// What a read at a record boundary found.
 pub(super) enum Next {
     Record(Vec<u8>),
@@ -19,6 +20,7 @@ pub(super) enum Next {
     Closed,
 }
 
+#[cfg(test)]
 /// Whether `error` is the peer ending or resetting the connection (a write that meets one means the
 /// server already closed it).
 pub(super) fn peer_closed(error: &std::io::Error) -> bool {
@@ -26,6 +28,7 @@ pub(super) fn peer_closed(error: &std::io::Error) -> bool {
     matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
 }
 
+#[cfg(test)]
 /// Read exactly `n` more bytes, appending every byte actually read to `raw` even when the read fails.
 fn take(reader: &mut dyn Read, n: usize, raw: &mut Vec<u8>) -> std::io::Result<()> {
     let end = raw.len() + n;
@@ -41,6 +44,7 @@ fn take(reader: &mut dyn Read, n: usize, raw: &mut Vec<u8>) -> std::io::Result<(
     Ok(())
 }
 
+#[cfg(test)]
 /// The outcome of a read that failed with `e` after `raw` bytes of a record: a close only when nothing of
 /// the record had arrived.
 fn cut(raw: &[u8], e: &std::io::Error, capture: &mut dyn Write) -> Result<Next> {
@@ -52,6 +56,7 @@ fn cut(raw: &[u8], e: &std::io::Error, capture: &mut dyn Write) -> Result<Next> 
     Err(format!("a record was cut after {} bytes: {e}", raw.len()))
 }
 
+#[cfg(test)]
 /// `record`, but a connection the peer closed before the first byte of the record is `Closed`, not an
 /// error. Anything that ends a record part-way (a cut marker, fragment or reply) is a failure, never a
 /// close: the bytes read so far go to `capture` as one frame so the cut stays in the evidence, and the
@@ -124,6 +129,7 @@ pub(super) fn send_call(stream: &mut TcpStream, req: &[u8]) -> Result<()> {
     write_frame(stream, req, LAST)
 }
 
+#[cfg(test)]
 /// `send_call` with the typed error, for a caller that must tell a closed connection from a failure.
 pub(super) fn send_call_io(stream: &mut TcpStream, req: &[u8]) -> std::io::Result<()> {
     let len = u32::try_from(req.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
