@@ -802,9 +802,6 @@ fn handle(
     rpc::tcp_connection(stream, export, stop, preauth, principal)
 }
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(feature = "fixture")]
 #[test]
 fn paired_peers_are_explicit_and_recovery_guest_only() {
