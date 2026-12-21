@@ -11,6 +11,7 @@ use super::malformed::well_formed;
 use super::wire::{Boot, Client, Conn, Dec, Enc, Farm, Heard, ReplyLimits, nfs};
 use super::{Res, check, slow_settings};
 use hegel::TestCase;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -28,9 +29,11 @@ const NEXT_WAIT: Duration = Duration::from_millis(60);
 /// A fore-channel request must be answered within this, whatever the
 /// callback connection is doing.
 const FORE_DEADLINE: Duration = Duration::from_secs(10);
-/// CREATE_SESSION asks for 16 slots (the most a session can have); the export
-/// has room for about 57 of them before it answers NOSPC.
-const FILLER_SESSIONS: usize = 120;
+/// The slots each session that fills the export asks for.
+const FILLER_SLOTS: u32 = 16;
+/// Far more sessions than one export's replay space can hold: a server still
+/// granting them has no limit.
+const UNBOUNDED: usize = 4096;
 
 fn farm() -> Res<&'static Farm> {
     static FARM: OnceLock<Res<Farm>> = OnceLock::new();
@@ -176,6 +179,30 @@ fn reply_bytes(answer: &Answer, call: &Call, good: &[u8]) -> Option<Vec<u8>> {
     Some(e.0)
 }
 
+/// A client whose sessions take as much reply cache as the server grants.
+fn filler(at: (u16, PathBuf)) -> Res<Client> {
+    let boot = Boot {
+        at: Some(at),
+        limits: Some(ReplyLimits {
+            response: 1 << 20,
+            cached: 2128,
+        }),
+        ..Boot::default()
+    };
+    Client::join(FILLER_SLOTS, b"cb-filler", &boot)
+}
+
+/// Sessions until the export refuses one for want of room: the server's
+/// budget sets how many. Returns that number.
+fn fill(client: &mut Client) -> Res<usize> {
+    for made in 0..UNBOUNDED {
+        if client.add_session(FILLER_SLOTS)?.is_none() {
+            return Ok(made);
+        }
+    }
+    Err(format!("{UNBOUNDED} sessions and no NFS4ERR_NOSPC"))
+}
+
 /// The client under test: a session with a callback program, and a second
 /// connection bound as its back channel.
 struct Rig {
@@ -239,26 +266,19 @@ impl Rig {
             Trigger::Pressure => {
                 if self.fillers.is_empty() {
                     let at = farm()?.exports.first().cloned().ok_or("export")?;
-                    let boot = Boot {
-                        at: Some(at),
-                        limits: Some(ReplyLimits {
-                            response: 1 << 20,
-                            cached: 2128,
-                        }),
-                        ..Boot::default()
-                    };
-                    self.fillers.push(Client::join(16, b"cb-filler", &boot)?);
+                    self.fillers.push(filler(at)?);
                 }
-                let filler = self.fillers.first_mut().ok_or("filler")?;
-                for _ in 0..FILLER_SESSIONS {
-                    // NOSPC (RFC 8881 §15.1.2.4) is the end of the room.
-                    if filler.add_session(16).is_err() {
-                        break;
-                    }
-                }
-                Ok(())
+                fill(self.fillers.first_mut().ok_or("filler")?).map(drop)
             }
         }
+    }
+
+    /// Every client of the rig leaves, and the server lets go of all of them.
+    fn leave(self) -> Res<()> {
+        for filler in self.fillers {
+            filler.leave()?;
+        }
+        self.client.leave()
     }
 
     /// The server's side of one round: hear the calls it makes and answer
@@ -365,11 +385,33 @@ fn a_misbehaving_callback_client_cannot_stop_the_server(tc: TestCase) {
                 .map_err(|e| format!("after round {i} {round:?}: the fore channel: {e}"))?;
             farm.alive()?;
         }
-        drop(rig);
+        rig.leave()?;
         let mut next = farm.client(0, "cb-after")?;
         let (names, _) = next.list()?;
         if !names.is_empty() {
             return Err(format!("a fresh directory lists {names:?}"));
+        }
+        Ok(())
+    });
+}
+
+/// RFC 8881 §18.37.3: DESTROY_SESSION "closes the session and discards the
+/// session's reply cache". All the room a client's sessions held is back as
+/// soon as it has destroyed them: the next client fits exactly as many.
+#[test]
+fn destroyed_sessions_give_all_their_room_back() {
+    check(|| {
+        let farm = Farm::start("room", 1)?;
+        let at = farm.exports.first().cloned().ok_or("export")?;
+        let round = || -> Res<usize> {
+            let mut client = filler(at.clone())?;
+            let made = fill(&mut client)?;
+            client.leave()?;
+            Ok(made)
+        };
+        let (first, second) = (round()?, round()?);
+        if first == 0 || first != second {
+            return Err(format!("{first} sessions fitted, then {second}"));
         }
         Ok(())
     });

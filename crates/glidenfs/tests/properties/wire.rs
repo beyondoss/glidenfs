@@ -29,6 +29,7 @@ pub(crate) mod nfs {
     pub(crate) const OK: u32 = 0;
     pub(crate) const NOENT: u32 = 2;
     pub(crate) const INVAL: u32 = 22;
+    pub(crate) const NOSPC: u32 = 28;
     pub(crate) const STALE: u32 = 70;
     pub(crate) const DELAY: u32 = 10008;
     pub(crate) const BADSESSION: u32 = 10052;
@@ -842,6 +843,8 @@ pub(crate) struct Client {
     pub(crate) exchange_verifier: u64,
     /// The sequence id of this client's next CREATE_SESSION (RFC 8881 §18.36.3).
     next_session: u32,
+    /// The sessions [`Self::add_session`] made, which leave with the client.
+    extra: Vec<[u8; 16]>,
     name: String,
     abandon: bool,
     opens: Vec<(Vec<u8>, [u8; 12])>,
@@ -930,6 +933,7 @@ impl Client {
             limits: granted_limits,
             seq: vec![0; usize::try_from(granted).map_err(|e| e.to_string())?],
             next_session: first.wrapping_add(1),
+            extra: Vec::new(),
             dir: Vec::new(),
             exchange_verifier: verifier,
             abandon: boot.abandon,
@@ -1037,16 +1041,61 @@ impl Client {
         Ok(())
     }
 
-    /// Another session of this client, left open beside the first: its
-    /// session id and the slots granted (RFC 8881 §18.36.3: a client may
-    /// have several sessions). The first session stays the client's own.
-    pub(crate) fn add_session(&mut self, slots: u32) -> Res<([u8; 16], u32)> {
+    /// Another session of this client, left open beside the first: the slots
+    /// granted (RFC 8881 §18.36.3: a client may have several sessions), or
+    /// `None` when the server has no room for it (§15.1.2.4 NFS4ERR_NOSPC).
+    /// The first session stays the client's own.
+    pub(crate) fn add_session(&mut self, slots: u32) -> Res<Option<u32>> {
         let wanted = self.limits;
         let ops = create_session_op(self.clientid, self.next_session, slots, wanted);
         let conn = self.conns.first_mut().ok_or("no connection")?;
-        let (session, _, granted) = session_result(&conn.compound(&ops, 1)?, wanted)?;
+        let reply = conn.compound(&ops, 1)?;
+        // §18.36.4: a refusal uses up the sequence id as a success does.
         self.next_session = self.next_session.wrapping_add(1);
-        Ok((session, granted))
+        if Dec(&reply.results).op(nfs::CREATE_SESSION)? == nfs::NOSPC {
+            return Ok(None);
+        }
+        let (session, _, granted) = session_result(&reply, wanted)?;
+        self.extra.push(session);
+        Ok(Some(granted))
+    }
+
+    /// Close the opens, destroy every session and then the client ID (RFC
+    /// 8881 §18.37, §18.50). Every step is tried; the first destruction the
+    /// server refuses is the error.
+    fn depart(&mut self) -> Res<()> {
+        for (fh, other) in std::mem::take(&mut self.opens) {
+            let mut ops = Enc::default();
+            ops.word(nfs::PUTFH).opaque(&fh);
+            ops.words(&[nfs::CLOSE, 0])
+                .stateid(StateId { seq: 0, other });
+            let _ = self.run(&ops, 2);
+        }
+        self.remove_directory();
+        let _ = std::fs::remove_dir_all(self.host_dir());
+        let conn = self.conns.first_mut().ok_or("no connection")?;
+        let mut refused = Ok(());
+        for session in std::mem::take(&mut self.extra)
+            .into_iter()
+            .chain([self.session])
+        {
+            let mut ops = Enc::default();
+            ops.word(nfs::DESTROY_SESSION).fixed(&session);
+            let reply = conn.compound(&ops, 1)?;
+            refused = refused.and(Dec(&reply.results).ok(nfs::DESTROY_SESSION));
+        }
+        let mut ops = Enc::default();
+        ops.word(nfs::DESTROY_CLIENT).quad(self.clientid);
+        let reply = conn.compound(&ops, 1)?;
+        refused.and(Dec(&reply.results).ok(nfs::DESTROY_CLIENT))
+    }
+
+    /// End this client and require the server to let go of all of it: a
+    /// session or client ID left behind holds its room until the lease ends.
+    pub(crate) fn leave(mut self) -> Res<()> {
+        let left = self.depart();
+        self.abandon = true;
+        left
     }
 
     /// The number of slots the server granted.
@@ -1229,26 +1278,9 @@ impl Drop for Client {
     // Best effort: a failing property may leave state the server refuses to
     // drop. The server is shared, so close what we can.
     fn drop(&mut self) {
-        if self.abandon {
-            return;
+        if !self.abandon {
+            let _ = self.depart();
         }
-        for (fh, other) in std::mem::take(&mut self.opens) {
-            let mut ops = Enc::default();
-            ops.word(nfs::PUTFH).opaque(&fh);
-            ops.words(&[nfs::CLOSE, 0])
-                .stateid(StateId { seq: 0, other });
-            let _ = self.run(&ops, 2);
-        }
-        self.remove_directory();
-        let mut ops = Enc::default();
-        ops.word(nfs::DESTROY_SESSION).fixed(&self.session);
-        if let Some(conn) = self.conns.first_mut() {
-            let _ = conn.compound(&ops, 1);
-            let mut ops = Enc::default();
-            ops.word(nfs::DESTROY_CLIENT).quad(self.clientid);
-            let _ = conn.compound(&ops, 1);
-        }
-        let _ = std::fs::remove_dir_all(self.host_dir());
     }
 }
 
