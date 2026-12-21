@@ -477,14 +477,12 @@ impl Files<'_> {
             index
         } else {
             if owners.len() >= MAX_OWNERS {
-                self.volume
-                    .refused
-                    .bump("lock_limit_refused", &"lock owners per export");
+                let refused = &self.volume.refused;
+                refused.bump("lock_limit_refused", &"lock owners per export");
                 return Err(DELAY);
             }
             // Refuse, never queue, once the process pool leaves this export
             // only its floor: another export's records are never evicted.
-            // The pool counts the refusal (`lock_owners_refused`).
             let charge = self.volume.lock_share.acquire().ok_or(DELAY)?;
             let mut state = self.volume.fresh_stateid()?;
             state.seq = 0;
