@@ -123,7 +123,7 @@ code. A failing decode is a finding, not a reason to loosen the decoder.
    credential, control calls, `rpc_gss_svc_none` and `rpc_gss_svc_integrity` bodies (a differing inner seq_num
    is a decode error, the tamper control; checksums are recorded, not verified; krb5p is opaque, never guessed).
    In the guest both principals are granted on GlideNFS (`--krb5i SERVICE ADDR PORT ROOT "alice@R,bob@R"`).
-   TI-11, TI-12, TI-14, TI-03 (`identity`) and CL10, DS10, SS18, SP2 (`machine`) are wired this way. Linux nfsd
+   TI-11, TI-12, TI-14, TI-03 (`identity`) and CL10, DS10, SS18, SP2 (`machine`) are wired this way, and CL16, CL17, CL23, CS20, SL22, SL23, SS12, SP1 (`sessions_principals`; each step bob has refused uses a slot, session or client ID alice does not use again, so Linux's cached refusal cannot reach the next step). Linux nfsd
    gets its GSS contexts from gssproxy (`verify/linux/init`; the recorder installs the package): rpc.svcgssd passes
    no principal, so nfsd refuses SP4_MACH_CRED with SERVERFAULT.
    Not wired: a GSS context used on the other export (no RFC 8881 anchor).
