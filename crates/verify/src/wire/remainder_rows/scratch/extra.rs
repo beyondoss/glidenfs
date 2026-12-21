@@ -175,7 +175,7 @@ pub(super) fn special_nodes(t: &mut Tree<'_, '_>) -> Result<()> {
         ("r4-mksock", "r4-lookup-sock"),
         &Node { kind: NF4SOCK, name: "k1" },
     )?;
-    let link = t.handle_of("r4-lookup-lnk", &[], "lnk")?;
+    let link = t.handle_of("r4-lookup-lnk", &[], "lnk2")?;
     t.probe_object(
         &fifo,
         [
