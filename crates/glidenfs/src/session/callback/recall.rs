@@ -299,6 +299,30 @@ impl Routes {
         }
     }
 
+    /// A CB_SEQUENCE that failed, alone in its reply: a transport fault, or
+    /// a refusal that consumes no serial and waits for renewed demand.
+    fn failed_sequence(
+        &mut self,
+        channel: &Backchannel,
+        x: &mut Input<'_>,
+        (count, status): (u32, u32),
+        seq: u32,
+    ) -> Result<Outcome> {
+        if count != 1 || status != seq {
+            return Err(BAD_XDR);
+        }
+        x.end()?;
+        if (seq == 10063 && !self.recall.retransmitted) || seq == 10076 {
+            channel.fault.store(true, Ordering::Release);
+            self.recall.stage = Stage::Fault;
+        } else {
+            // A failed CB_SEQUENCE consumes no serial. Wait for
+            // renewed demand instead of looping on a busy client.
+            self.recall.stage = Stage::Retry;
+        }
+        Ok(Outcome::SequenceFailed)
+    }
+
     pub(super) fn receive_recall(
         &mut self,
         channel: &Backchannel,
@@ -338,19 +362,7 @@ impl Routes {
         }
         let seq = x.word()?;
         if seq != 0 {
-            if count != 1 || status != seq {
-                return Err(BAD_XDR);
-            }
-            x.end()?;
-            if (seq == 10063 && !self.recall.retransmitted) || seq == 10076 {
-                channel.fault.store(true, Ordering::Release);
-                self.recall.stage = Stage::Fault;
-            } else {
-                // A failed CB_SEQUENCE consumes no serial. Wait for
-                // renewed demand instead of looping on a busy client.
-                self.recall.stage = Stage::Retry;
-            }
-            return Ok(Outcome::SequenceFailed);
+            return self.failed_sequence(channel, &mut x, (count, status), seq);
         }
         if count != 2
             || x.fixed::<16>()? != channel.id

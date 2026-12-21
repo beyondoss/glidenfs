@@ -66,6 +66,23 @@ pub(super) fn rebase(saved: &Option<Box<Checkpoint>>, cookie: u64) -> Option<&[u
         .map(|point| point.last.as_ref())
 }
 
+// A stale verifier is not fatal when this cookie is the one this server last
+// issued for the directory (see `rebase`): the bytes to resume after, or
+// `NOT_SAME` when they are gone. A current verifier resumes by cookie alone.
+fn resume_anchor(
+    saved: Option<&Option<Box<Checkpoint>>>,
+    cookie: u64,
+    stale: bool,
+) -> Result<Option<Vec<u8>>> {
+    if cookie == 0 || !stale {
+        return Ok(None);
+    }
+    let anchor = saved
+        .and_then(|saved| rebase(saved, cookie))
+        .ok_or(NOT_SAME)?;
+    Ok(Some(anchor.to_vec()))
+}
+
 fn enumerate(
     parent: &Node,
     saved: &mut Option<Box<Checkpoint>>,
@@ -293,6 +310,29 @@ impl Files<'_> {
         self.encode_metadata(node.snapshot()?, pseudo, Some(id), requested, out)
             .map(drop)
     }
+    /// The file system's space and file counts (RFC 8881 §5.8.2.12-14,
+    /// §5.8.2.30-32). One `statvfs` serves every such attribute of a reply.
+    fn encode_space(
+        &self,
+        attr: u32,
+        stats: &mut Option<fs::StatVfs>,
+        out: &mut Output,
+    ) -> Result<()> {
+        if stats.is_none() {
+            durable::fault::hit(durable::fault::Point::StatVfs)?;
+            *stats = Some(fs::fstatvfs(&self.volume.root.file)?)
+        }
+        let st = stats.as_ref().ok_or(BAD_XDR)?;
+        out.quad(match attr {
+            21 => st.f_favail,
+            22 => st.f_ffree,
+            23 => st.f_files,
+            42 => st.f_bavail.saturating_mul(st.f_frsize),
+            43 => st.f_bfree.saturating_mul(st.f_frsize),
+            _ => st.f_blocks.saturating_mul(st.f_frsize),
+        });
+        Ok(())
+    }
     fn encode_metadata(
         &self,
         (m, generation): (Metadata, u64),
@@ -339,21 +379,7 @@ impl Files<'_> {
                 } else {
                     m.ino()
                 }),
-                21..=23 | 42..=44 => {
-                    if stats.is_none() {
-                        durable::fault::hit(durable::fault::Point::StatVfs)?;
-                        stats = Some(fs::fstatvfs(&self.volume.root.file)?)
-                    }
-                    let st = stats.as_ref().ok_or(BAD_XDR)?;
-                    out.quad(match attr {
-                        21 => st.f_favail,
-                        22 => st.f_ffree,
-                        23 => st.f_files,
-                        42 => st.f_bavail.saturating_mul(st.f_frsize),
-                        43 => st.f_bfree.saturating_mul(st.f_frsize),
-                        _ => st.f_blocks.saturating_mul(st.f_frsize),
-                    });
-                }
+                21..=23 | 42..=44 => self.encode_space(attr, &mut stats, out)?,
                 27 => out.quad(self.volume.max_file_size),
                 28 => out.word(65000),
                 29 => out.word(MAX_NAME),
@@ -474,19 +500,7 @@ impl Files<'_> {
         if matches!(cookie, 1 | 2) {
             return Err(BAD_COOKIE);
         }
-        // A stale verifier is not fatal when this cookie is the one this
-        // server last issued for the directory (see `rebase`).
-        let anchor = if cookie != 0 && verifier != change {
-            Some(
-                guard
-                    .as_deref()
-                    .and_then(|saved| rebase(saved, cookie))
-                    .ok_or(NOT_SAME)?
-                    .to_vec(),
-            )
-        } else {
-            None
-        };
+        let anchor = resume_anchor(guard.as_deref(), cookie, verifier != change)?;
         out.quad(change);
         let mut used = 0;
         let mut visit = |index, name: &[u8]| -> Result<bool> {

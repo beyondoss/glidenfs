@@ -523,6 +523,61 @@ impl Files<'_> {
         change_info(out, before, dir.change()?);
         Ok(())
     }
+    /// Rename `old` in `source` to `new` in `dest`, which may replace `replaced`:
+    /// the namespace change and its catalog update, then the victim's retirement.
+    fn rename_over(
+        &self,
+        source: &Arc<Node>,
+        dest: &Arc<Node>,
+        (old, new): (&[u8], &[u8]),
+        moved: &Arc<Node>,
+        replaced: Option<Arc<Node>>,
+    ) -> Result<()> {
+        let target = replaced.as_ref().unwrap_or(&moved);
+        let barrier = replaced
+            .as_ref()
+            .map(|victim| victim.barrier(&self.volume.writeback))
+            .transpose()?;
+        mutate_namespace([source, dest, moved, target], || {
+            // Both parent handles are directories and each name is a
+            // single component. These errors describe an incompatible
+            // replacement, which RFC 8881 §18.26.3 maps to EXIST.
+            let rename = || {
+                use rustix::io::Errno;
+                fs::renameat(&source.file, old, &dest.file, new).map_err(|e| match e {
+                    Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY => Errno::EXIST,
+                    other => other,
+                })
+            };
+            match &replaced {
+                Some(victim) => victim.remove_link(|_| rename())?,
+                None => rename()?,
+            }
+            self.volume.after_effect(
+                "RENAME",
+                [&**moved].into_iter().chain(replaced.as_deref()),
+                || {
+                    durable::fault::hit(durable::fault::Point::Renamed)?;
+                    let mut handles = lock(&self.volume.handles)?;
+                    if let Some(victim) = &replaced {
+                        handles.catalog.unlink(victim, &dest, new)?;
+                    }
+                    handles.catalog.unlink(&moved, &source, old)?;
+                    handles.catalog.remember(
+                        &moved.id,
+                        moved.key.1,
+                        cache::Route::new(&dest.id, new),
+                    )
+                },
+            );
+            Ok(())
+        })?;
+        drop(barrier);
+        if let Some(node) = replaced {
+            self.volume.retire(&node)?;
+        }
+        Ok(())
+    }
     pub(super) fn rename(
         &self,
         (old, new): (&[u8], &[u8]),
@@ -567,49 +622,7 @@ impl Files<'_> {
             // POSIX rename of two names for the same inode is a no-op.
             fs::renameat(&source.file, old, &dest.file, new)?;
         } else {
-            let target = replaced.as_ref().unwrap_or(&moved);
-            let barrier = replaced
-                .as_ref()
-                .map(|victim| victim.barrier(&self.volume.writeback))
-                .transpose()?;
-            mutate_namespace([&source, &dest, &moved, target], || {
-                // Both parent handles are directories and each name is a
-                // single component. These errors describe an incompatible
-                // replacement, which RFC 8881 §18.26.3 maps to EXIST.
-                let rename = || {
-                    use rustix::io::Errno;
-                    fs::renameat(&source.file, old, &dest.file, new).map_err(|e| match e {
-                        Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY => Errno::EXIST,
-                        other => other,
-                    })
-                };
-                match &replaced {
-                    Some(victim) => victim.remove_link(|_| rename())?,
-                    None => rename()?,
-                }
-                self.volume.after_effect(
-                    "RENAME",
-                    [&*moved].into_iter().chain(replaced.as_deref()),
-                    || {
-                        durable::fault::hit(durable::fault::Point::Renamed)?;
-                        let mut handles = lock(&self.volume.handles)?;
-                        if let Some(victim) = &replaced {
-                            handles.catalog.unlink(victim, &dest, new)?;
-                        }
-                        handles.catalog.unlink(&moved, &source, old)?;
-                        handles.catalog.remember(
-                            &moved.id,
-                            moved.key.1,
-                            cache::Route::new(&dest.id, new),
-                        )
-                    },
-                );
-                Ok(())
-            })?;
-            drop(barrier);
-            if let Some(node) = replaced {
-                self.volume.retire(&node)?;
-            }
+            self.rename_over(&source, &dest, (old, new), &moved, replaced)?;
         }
         self.volume.writeback.sync(&to)?;
         if let Some(from) = from {

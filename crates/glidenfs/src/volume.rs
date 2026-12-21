@@ -208,6 +208,22 @@ fn mutate_namespace<const N: usize>(
     Ok(())
 }
 
+// The epoch is durable before this export serves (epoch::reserve), so every
+// change value of this instance lies above every earlier one's. An export
+// without recovery state has no earlier instance to repeat. Returns the write
+// verifier and the epoch.
+fn instance_epoch(path: &Path, recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u64)> {
+    let Some(index) = recovery else {
+        return Ok((random()?, 1));
+    };
+    let verifier = epoch::reserve(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        &index.key,
+        &index.root,
+    )?;
+    Ok((verifier, epoch::counter(verifier, &index.key)))
+}
+
 impl Volume {
     // The steps after a namespace change took effect: fault seam and catalog
     // updates. The change is on the file system and cannot be taken back, so an
@@ -464,20 +480,7 @@ impl Volume {
         if !persistent {
             recovery::object_id(&identity_key, &file, &metadata)?;
         }
-        // The epoch is durable before this export serves (epoch::reserve), so
-        // every change value of this instance lies above every earlier one's.
-        // An export without recovery state has no earlier instance to repeat.
-        let (verifier, epoch) = match &recovery {
-            Some(index) => {
-                let verifier = epoch::reserve(
-                    path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-                    &index.key,
-                    &index.root,
-                )?;
-                (verifier, epoch::counter(verifier, &index.key))
-            }
-            None => (random()?, 1),
-        };
+        let (verifier, epoch) = instance_epoch(path, recovery.as_ref())?;
         let change_seed = glidenfs_kernels::change::seed(epoch)
             .ok_or_else(|| io::Error::other("change attribute epochs exhausted"))?;
         let root = Arc::new(Node {

@@ -392,22 +392,7 @@ impl Registry {
         callback: Callback,
         volume: &Volume,
     ) -> Result<Created> {
-        if flags & !7 != 0 {
-            return Err(INVAL);
-        }
-        // Even a solo CB_SEQUENCE with AUTH_NONE needs 40 + 16 + 40
-        // request bytes and 24 + 12 + 40 reply bytes (RPC, compound, op).
-        // Check here so an unusable offer participates in CREATE_SESSION replay.
-        if fore.request < 256
-            || fore.response < 256
-            || fore.slots == 0
-            || fore.ops == 0
-            || back.request < 96
-            || back.response < 76
-            || back.ops == 0
-        {
-            return Err(TOOSMALL);
-        }
+        check_offer(flags, &fore, &back)?;
         let c = self.clients.get(&client).ok_or(STALE_CLIENT)?;
         let old = self.by_owner(&c.owner, true).filter(|id| *id != client);
         let id = random()?;
@@ -470,6 +455,27 @@ impl Registry {
             flags: replay::grant_flags(flags),
         })
     }
+}
+/// An offer no session can run on is refused before it can take part in
+/// CREATE_SESSION replay (RFC 8881 §18.36.3).
+fn check_offer(flags: u32, fore: &Channel, back: &Channel) -> Result<()> {
+    if flags & !7 != 0 {
+        return Err(INVAL);
+    }
+    // Even a solo CB_SEQUENCE with AUTH_NONE needs 40 + 16 + 40
+    // request bytes and 24 + 12 + 40 reply bytes (RPC, compound, op).
+    // Check here so an unusable offer participates in CREATE_SESSION replay.
+    if fore.request < 256
+        || fore.response < 256
+        || fore.slots == 0
+        || fore.ops == 0
+        || back.request < 96
+        || back.response < 76
+        || back.ops == 0
+    {
+        return Err(TOOSMALL);
+    }
+    Ok(())
 }
 /// The bytes SP4_MACH_CRED adds to an EXCHANGE_ID result over SP4_NONE:
 /// spa_how's successor words, a two-word spo_must_enforce and an empty
