@@ -45,6 +45,8 @@ STATUS.update({10000 + n: s for n, s in enumerate((
     "PNFS_NO_LAYOUT", "NOT_ONLY_OP", "WRONG_CRED", "WRONG_TYPE", "DIRDELEG_UNAVAIL", "REJECT_DELEG_WANT",
     "RETURNCONFLICT", "DELEG_REVOKED", "PARTNER_NOTSUPP", "PARTNER_NO_AUTH", "UNION_NOTSUPP",
     "OFFLOAD_DENIED", "WRONG_LFS", "BADLABEL", "OFFLOAD_NO_REQS", "NOXATTR", "XATTR2BIG")) if s})
+# RFC 5531 §9 accept_stat: how an RPC server says it could not run a call it accepted.
+ACCEPT = {0: "SUCCESS", 1: "PROG_UNAVAIL", 2: "PROG_MISMATCH", 3: "PROC_UNAVAIL", 4: "GARBAGE_ARGS", 5: "SYSTEM_ERR"}
 NAME_OF_STATUS = {name: code for code, name in STATUS.items()}
 NAME_OF_OP = {name: code for code, name in OPS.items()}
 
@@ -341,6 +343,8 @@ class Message:
     def __init__(self, xid, ops, status=None, status_at=None, rpc=None, partial=None, tag=b"", cred=None):
         self.xid, self.ops, self.status, self.status_at = xid, ops, status, status_at
         self.rpc, self.partial, self.tag, self.cred = rpc, partial, tag, cred
+        self.trailing = 0  # bytes of a call after its last operation (RFC 8881 §15.1.1.1; a row asserts them)
+        self.accept_at = None  # byte offset of a reply's accept_stat word, for the tamper controls
 
 
 def frames(capture):
@@ -385,9 +389,13 @@ def decode_call(data):
             ops.append(Op(name))
             partial = f"malformed {name} arguments: {error}"
             break
-    if partial is None:
-        r.end()
-    return Message(xid, ops, rpc={"flavor": flavor, "minor": minor}, partial=partial, tag=tag, cred=body)
+    message = Message(xid, ops, rpc={"flavor": flavor, "minor": minor}, partial=partial, tag=tag, cred=body)
+    if partial is None and r.pos != len(r.data):
+        # A case may send bytes after the final operation on purpose (RFC 8881 §16.2.3 rows). They are
+        # recorded, never ignored: a row must assert `req.trailing` to accept them.
+        message.trailing = len(r.data) - r.pos
+        message.partial = f"{message.trailing} trailing bytes after the last operation"
+    return message
 
 
 def decode_reply(data):
@@ -399,9 +407,12 @@ def decode_reply(data):
     if stat != 0:
         return Message(xid, [], rpc={"reply_stat": stat})
     r.u32(), r.opaque()  # verifier
+    accept_at = r.pos
     accept = r.u32()
     if accept != 0:
-        return Message(xid, [], rpc={"accept_stat": accept})
+        message = Message(xid, [], rpc={"accept_stat": accept})
+        message.accept_at = accept_at
+        return message
     status_at = r.pos
     status = STATUS.get(r.u32(), "UNKNOWN")
     tag, count = r.opaque(), r.u32()

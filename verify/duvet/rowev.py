@@ -63,7 +63,7 @@ def normalise(row):
     """Shorthand for one check lives on the row itself."""
     row = dict(row)
     if "check" not in row:
-        row["check"] = [{k: row.pop(k) for k in ("step", "expect", "expect_any", "assert", "deviation") if k in row}]
+        row["check"] = [{k: row.pop(k) for k in ("step", "expect", "expect_any", "assert", "deviation", "rpc") if k in row}]
     for check in row["check"]:
         if row.get("case") and "step" not in check:
             raise ValueError(f"{row['id']}: a check needs a step")
@@ -181,6 +181,32 @@ class View:
     def status(self):
         return self.message.status
 
+    @property
+    def tag(self):
+        return self.message.tag
+
+    @property
+    def count(self):
+        """How many operations the message carries (a reply: how many results)."""
+        return len(self.message.ops)
+
+    @property
+    def last(self):
+        """The final operation of the message, the one whose status a reply's COMPOUND status repeats."""
+        if not self.message.ops:
+            raise LookupError("the message has no operations")
+        return self.message.ops[-1]
+
+    @property
+    def failed(self):
+        """Results whose status is not OK."""
+        return sum(op.status != "OK" for op in self.message.ops)
+
+    @property
+    def trailing(self):
+        """Bytes after the last operation of a call."""
+        return self.message.trailing
+
     def __getattr__(self, name):
         if name.startswith("_") or name == "message":
             raise AttributeError(name)
@@ -197,7 +223,7 @@ class Pair:
 
 _ALLOWED = (ast.Expression, ast.Subscript, ast.Compare, ast.BoolOp, ast.UnaryOp, ast.BinOp, ast.Attribute, ast.Name,
             ast.Constant, ast.List, ast.Tuple, ast.Call, ast.Load, ast.And, ast.Or, ast.Not, ast.Eq, ast.NotEq,
-            ast.In, ast.NotIn, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.BitAnd, ast.Add, ast.Sub)
+            ast.In, ast.NotIn, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.BitAnd, ast.Add, ast.Sub, ast.USub)
 
 
 def evaluate(text, here, steps):
@@ -221,13 +247,21 @@ def evaluate(text, here, steps):
 def judge(check, exchange, steps):
     """Reasons the exchange fails a check's expect and assert lists. Empty means it holds."""
     why = []
-    if exchange.reply.rpc.get("reply_stat") or exchange.reply.rpc.get("accept_stat"):
-        return [f"RPC {exchange.reply.rpc}"]
-    got = list(wirecap.outcome(exchange.reply))
-    if check["expect"] and got != list(check["expect"]):
-        why.append(f"outcome {got} != {list(check['expect'])}")
-    if check.get("expect_any") and got not in map(list, check["expect_any"]):
-        why.append(f"outcome {got} is none of {check['expect_any']}")
+    rpc = exchange.reply.rpc
+    if check.get("rpc"):
+        # RFC 5531 §9: the call was accepted but its arguments could not be decoded.
+        accepted = rpc.get("accept_stat")
+        got = ("DENIED" if rpc.get("reply_stat") else "SUCCESS") if accepted is None else wirecap.ACCEPT.get(accepted, str(accepted))
+        if got != check["rpc"]:
+            why.append(f"RPC {got} != {check['rpc']}")
+    else:
+        if rpc.get("reply_stat") or rpc.get("accept_stat"):
+            return [f"RPC {rpc}"]
+        got = list(wirecap.outcome(exchange.reply))
+        if check["expect"] and got != list(check["expect"]):
+            why.append(f"outcome {got} != {list(check['expect'])}")
+        if check.get("expect_any") and got not in map(list, check["expect_any"]):
+            why.append(f"outcome {got} is none of {check['expect_any']}")
     for text in check["assert"]:
         try:
             if not evaluate(text, Pair(exchange), steps):
@@ -353,7 +387,7 @@ def decide_row(table, row, decoded, broken, spec, outcomes, external=None):
                     mismatch += [f"linux {check['step']}: {w} (undeclared deviation)"
                                  for w in judge(check, ex, linux.exchange_of)]
                 else:
-                    deviant = {"expect": dev.get("expect", []), "assert": dev.get("assert", [])}
+                    deviant = {"expect": dev.get("expect", []), "assert": dev.get("assert", []), "rpc": dev.get("rpc")}
                     own = judge(deviant, ex, linux.exchange_of)
                     mismatch += [f"linux {check['step']} differs from its declared deviation: {w}" for w in own]
                     if not own and judge(check, ex, linux.exchange_of):
@@ -438,6 +472,20 @@ def report(table, results, extra=()):
 
 # ---- controls ------------------------------------------------------------------------------------
 
+def _poke(capture, xid, place):
+    """Overwrite one word of the reply to `xid`; `place(reply)` names the byte offset within the reply message."""
+    parts = wirecap.frames(capture)
+    out = bytearray(capture)
+    for i in range(0, len(parts), 2):
+        reply = wirecap.decode_reply(parts[i + 1][1])
+        if reply.xid == xid:
+            at = parts[i + 1][0] + place(reply)
+            old = int.from_bytes(out[at:at + 4], "big")
+            out[at:at + 4] = (10006 if old != 10006 else 10008).to_bytes(4, "big")
+            return bytes(out)
+    raise ValueError("xid not in capture")
+
+
 def _flip(capture, wanted):
     """Rewrite the status of the reply operation `wanted` (xid, index) and, if last, the COMPOUND status."""
     parts = wirecap.frames(capture)
@@ -502,9 +550,23 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
         yield must_break(f"drop row {rows[0]} from {name}", drop_row, [rows[0]])
         for rid in rows:
             check = wired[rid].row["check"][0]
-            if not (check["expect"] or check.get("expect_any")):
+            if not (check["expect"] or check.get("expect_any") or check.get("rpc")):
                 raise ValueError(f"{rid}: accepted flip, the row's first check has no expected outcome")
             exchange = Decoded(case, role, data, build).steps[rid, check["step"]]
+            if check.get("rpc"):
+                def accept(d, k=(case, role), x=exchange.xid, rid=rid):
+                    entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                    d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
+                                                            lambda reply: reply.accept_at)
+                yield must_break(f"flip {name} accept status of {rid}", accept, [rid])
+                continue
+            def compound(d, k=(case, role), x=exchange.xid, rid=rid):
+                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
+                                                        lambda reply: reply.status_at)
+            # The COMPOUND status alone: for a reply with results it breaks RFC 8881 §16.2.3 ("must be
+            # equivalent to the status of the last operation"), for one without it is the whole outcome.
+            yield must_break(f"flip {name} COMPOUND status of {rid}", compound, [rid])
             if not exchange.reply.ops:
                 continue
             index = len(exchange.reply.ops) - 1

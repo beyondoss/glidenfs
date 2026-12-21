@@ -26,10 +26,10 @@ def result(op, status, body=b""):
     return u32(wirecap.NAME_OF_OP[op], wirecap.NAME_OF_STATUS[status]) + body
 
 
-def reply(xid, *ops):
+def reply(xid, *ops, tag=b""):
     """`ops` are (name, status, body). The COMPOUND status is the last operation's."""
     last = ops[-1][1] if ops else "OK"
-    return (u32(xid, 1, 0, 0) + opaque(b"") + u32(0, wirecap.NAME_OF_STATUS[last]) + opaque(b"") +
+    return (u32(xid, 1, 0, 0) + opaque(b"") + u32(0, wirecap.NAME_OF_STATUS[last]) + opaque(tag) +
             u32(len(ops)) + b"".join(result(*o) for o in ops))
 
 

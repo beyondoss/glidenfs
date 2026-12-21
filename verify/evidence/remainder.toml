@@ -253,3 +253,168 @@ quote = "If SECINFO_STYLE4_CURRENT_FH is"
 step = "secinfo-consumes-fh"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
 assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]
+
+# RFC 8881 §16.2.3: the COMPOUND status equals the status of the last result, and execution stops at the first
+# failure. The decoder also refuses a capture that breaks either; these rows state the rule in the table, so the
+# controls flip the COMPOUND status alone and require the row to stop verifying.
+[[row]]
+id = "RC05"
+case = "remainder"
+offsets = [1082079]
+quote = "If the results array length is non-zero, this status must be equivalent to"
+
+[[row.check]]
+step = "stop-after-failure"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:NOENT"]
+assert = ["res.status == res.last.status and res.status == 'NOENT'"]
+
+[[row.check]]
+step = "compound-all-ok"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETFH:OK"]
+assert = ["res.status == res.last.status and res.status == 'OK'"]
+
+[[row]]
+id = "RC06"
+case = "remainder"
+offsets = [1080660]
+quote = "The server continues this process until there are no more operations to be executed"
+
+[[row.check]]
+step = "stop-after-failure"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:NOENT"]
+assert = ["req.count == 4 and res.count == 3 and res.failed == 1 and res.last.status != 'OK'"]
+
+[[row.check]]
+step = "compound-all-ok"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETFH:OK"]
+assert = ["res.count == req.count and res.failed == 0"]
+
+[[row]]
+id = "RC09"
+case = "remainder"
+offsets = [1083831]
+quote = 'However, the value of "tag" in the response SHOULD be the same value as provided in the request.'
+step = "tag-echo"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["len(req.tag) == 9 and res.tag == req.tag"]
+
+[[row]]
+id = "RC12"
+case = "remainder"
+offsets = [1081163, 912632]
+quote = "The first would be the traditional one-pass XDR decode."
+step = "args-cut-short"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "READ:BADXDR"]
+
+[[row]]
+id = "RC13"
+case = "remainder"
+offsets = [1081163, 912632]
+quote = "The first would be the traditional one-pass XDR decode."
+step = "trailing-bytes"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETFH:BADXDR"]
+assert = ["req.trailing == 4"]
+
+[[row]]
+id = "RC14"
+case = "remainder"
+offsets = [1080660]
+quote = "The server continues this process until there are no more operations to be executed"
+step = "empty-compound"
+expect_any = [[]]
+assert = ["req.count == 0 and res.count == 0 and res.status == 'OK'"]
+
+[[row]]
+id = "RC15"
+case = "remainder"
+offsets = [1080824, 1081163]
+quote = "In the processing of the COMPOUND procedure, the server may find that it does not have the available resources"
+step = "tag-too-long"
+rpc = "GARBAGE_ARGS"
+assert = ["len(req.tag) == 1025"]
+
+[[row]]
+id = "RC18"
+case = "remainder"
+offsets = [1090288]
+quote = "The server MUST return NFS4ERR_BAD_STATEID in the reply to the READ operation."
+step = "read-current-stateid-unset"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "READ:BAD_STATEID"]
+assert = ["req.READ.stateid['seqid'] == 1 and req.READ.stateid['other'] == b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'"]
+
+[[row]]
+id = "SN03"
+case = "remainder"
+offsets = [1417368]
+quote = "If SECINFO_STYLE4_PARENT is passed, then SECINFO_NO_NAME is querying for the required security"
+step = "secinfo-parent-of-export-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "SECINFO_NO_NAME:OK"]
+assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]
+
+[[row]]
+id = "SN05"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a directory"
+step = "secinfo-parent-of-file"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "SECINFO_NO_NAME:NOTDIR"]
+
+[[row]]
+id = "SN08"
+case = "remainder"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the current operation and is not set."
+step = "secinfo-no-filehandle"
+expect = ["SEQUENCE:OK", "SECINFO_NO_NAME:NOFILEHANDLE"]
+
+[[row]]
+id = "DG03"
+case = "remainder"
+offsets = [1136230]
+quote = "The server MAY support DELEGPURGE, but if it does not, it MUST NOT support"
+step = "delegpurge"
+expect = ["SEQUENCE:OK", "DELEGPURGE:NOTSUPP"]
+
+[[row]]
+id = "PN02"
+case = "remainder"
+offsets = [862025]
+quote = "Unless the server has a concurrent non-data-server personality"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 262144 == 0"]
+
+[[row]]
+id = "RS03"
+case = "remainder"
+offsets = [1333918, 1334626]
+quote = "server MAY decrease this value, but MUST NOT increase it. However, if the client selects"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = [
+  "res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxresponsesize'] <= req.CREATE_SESSION.csa_fore_chan_attrs['ca_maxresponsesize']",
+  "res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxresponsesize_cached'] <= req.CREATE_SESSION.csa_fore_chan_attrs['ca_maxresponsesize_cached']",
+  "res.CREATE_SESSION.csr_back_chan_attrs['ca_maxresponsesize'] <= req.CREATE_SESSION.csa_back_chan_attrs['ca_maxresponsesize']",
+  "res.CREATE_SESSION.csr_back_chan_attrs['ca_maxresponsesize_cached'] <= req.CREATE_SESSION.csa_back_chan_attrs['ca_maxresponsesize_cached']",
+]
+
+[[row]]
+id = "RS04"
+case = "remainder"
+offsets = [1335795]
+quote = "For the backchannel, the server MUST NOT change the value the client offers. For the fore channel, the server MAY change the requested value."
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_back_chan_attrs['ca_maxoperations'] == req.CREATE_SESSION.csa_back_chan_attrs['ca_maxoperations']"]
+
+[[row]]
+id = "RS05"
+case = "remainder"
+offsets = [1336459, 1336649]
+quote = "For the backchannel, the server MUST NOT change the value the client offers. For the fore channel, the server MAY change the requested value."
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = [
+  "res.CREATE_SESSION.csr_back_chan_attrs['ca_maxrequests'] == req.CREATE_SESSION.csa_back_chan_attrs['ca_maxrequests']",
+  "len(res.CREATE_SESSION.csr_fore_chan_attrs['ca_rdma_ird']) <= len(req.CREATE_SESSION.csa_fore_chan_attrs['ca_rdma_ird'])",
+]

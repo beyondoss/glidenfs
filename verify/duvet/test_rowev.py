@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from capsynth import call, capture, dump, manifest, reply, seq_args, seq_res
+from capsynth import call, capture, dump, manifest, opaque, reply, seq_args, seq_res, u32
 import rowev
 import wirecap
 
@@ -190,6 +190,50 @@ class Rows(unittest.TestCase):
             (base / "client.wire").write_bytes(case.captures["client.wire"])
         got, _ = rowev.decide(self.table, rowev.load(self.root, self.table), BUILD, outcomes=self.outcomes)
         self.assertEqual(got["D1"].state, "verified")
+
+
+class CompoundRules(unittest.TestCase):
+    """The expression fields behind the RFC 8881 §16.2.3 rows: tag, last result, failures, trailing bytes, RPC."""
+
+    def stopped(self):
+        lookup = u32(15) + opaque(b"absent")
+        request = call(7, seq_args(SID, 1, 0, 0), u32(24), lookup, u32(10), tag=b"nine-byte")
+        answer = reply(7, ("SEQUENCE", "OK", seq_res(SID, 1, 0)), ("PUTROOTFH", "OK", b""), ("LOOKUP", "NOENT"), tag=b"nine-byte")
+        return wirecap.exchanges(capture(request, answer))[0]
+
+    def test_a_reply_that_stops_at_the_first_failure_satisfies_the_rules(self):
+        check = {"expect": ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:NOENT"], "assert": [
+            "res.status == res.last.status", "req.count == 4 and res.count == 3 and res.failed == 1",
+            "res.tag == req.tag and len(req.tag) == 9"]}
+        self.assertEqual(rowev.judge(check, self.stopped(), {}), [])
+
+    def test_the_rules_fail_when_the_reply_breaks_them(self):
+        exchange = self.stopped()
+        for text in ("res.count == 4", "res.failed == 0", "res.tag == b'other'"):
+            self.assertTrue(rowev.judge({"expect": [], "assert": [text]}, exchange, {}), text)
+        exchange.reply.status = "OK"  # the decoder refuses this capture; the expression refuses it too
+        self.assertTrue(rowev.judge({"expect": [], "assert": ["res.status == res.last.status"]}, exchange, {}))
+        with self.assertRaises(LookupError):
+            rowev.evaluate("res.last.status", rowev.Pair(rowev.wirecap.exchanges(capture(
+                call(1), reply(1)))[0]), {})
+
+    def test_bytes_after_the_last_operation_are_recorded_not_ignored(self):
+        request = call(3, seq_args(SID, 1, 0, 0), u32(24), u32(10)) + u32(0)
+        answer = reply(3, ("SEQUENCE", "OK", seq_res(SID, 1, 0)), ("PUTROOTFH", "OK", b""), ("GETFH", "BADXDR"))
+        exchange = wirecap.exchanges(capture(request, answer))[0]
+        self.assertEqual(rowev.judge({"expect": [], "assert": ["req.trailing == 4"]}, exchange, {}), [])
+        self.assertIn("4 trailing bytes", exchange.request.partial)
+
+    def test_an_rpc_level_refusal_is_a_row_outcome_and_a_flip_breaks_it(self):
+        garbage = u32(9, 1, 0, 0) + opaque(b"") + u32(4)
+        exchange = wirecap.exchanges(capture(call(9, seq_args(SID, 1, 0, 0)), garbage))[0]
+        check = {"expect": [], "assert": [], "rpc": "GARBAGE_ARGS"}
+        self.assertEqual(rowev.judge(check, exchange, {}), [])
+        self.assertTrue(rowev.judge({**check, "rpc": "SYSTEM_ERR"}, exchange, {}))
+        flipped = rowev._poke(capture(call(9, seq_args(SID, 1, 0, 0)), garbage), 9, lambda reply: reply.accept_at)
+        self.assertTrue(rowev.judge(check, wirecap.exchanges(flipped)[0], {}))
+        # An RPC refusal where the check expects COMPOUND results is still a failure.
+        self.assertTrue(rowev.judge({"expect": ["SEQUENCE:OK"], "assert": []}, exchange, {}))
 
 
 if __name__ == "__main__":
