@@ -216,7 +216,10 @@ fn space_free_is_below_space_total_once_something_is_stored() -> Result<()> {
 // that asks for change does, which shows the setup reaches that path.
 #[test]
 fn readdir_reads_an_evicted_entrys_change_only_when_asked_for_it() -> Result<()> {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     let f = Fixture::new()?;
     fs::write(f.root.join("first"), b"")?;
     fs::write(f.root.join("second"), b"")?;
