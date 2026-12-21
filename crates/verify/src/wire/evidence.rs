@@ -282,7 +282,10 @@ impl<'a> Recorder<'a> {
             .ok_or("missing XID")?
             .copy_from_slice(&self.xid.to_be_bytes());
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
-        ensure(!lane.closed, "a step after the server closed the connection")?;
+        ensure(
+            !lane.closed,
+            "a step after the server closed the connection",
+        )?;
         transport::write_frame(&mut *lane.capture, &request, 0)?;
         let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
         let mut closed = false;
@@ -300,13 +303,21 @@ impl<'a> Recorder<'a> {
                 .map_err(|e| format!("{step}: {e}"))?
             {
                 transport::Next::Closed => {
-                    ensure(may_close, &format!("{step}: the server closed the connection"))?;
+                    ensure(
+                        may_close,
+                        &format!("{step}: the server closed the connection"),
+                    )?;
                     closed = true;
                     break;
                 }
                 transport::Next::Record(record) if record.get(4..8) == Some(&[0u8; 4][..]) => {
-                    Self::answer_stream(&mut *lane.capture, &mut *stream, &mut self.callbacks, record)
-                        .map_err(|e| format!("{step}: {e}"))?;
+                    Self::answer_stream(
+                        &mut *lane.capture,
+                        &mut *stream,
+                        &mut self.callbacks,
+                        record,
+                    )
+                    .map_err(|e| format!("{step}: {e}"))?;
                 }
                 transport::Next::Record(record) => {
                     reply = record;
@@ -369,7 +380,10 @@ impl<'a> Recorder<'a> {
     /// `step` answers, and return its CALL bytes.
     pub(super) fn callback(&mut self, step: &'static str, rows: Rows<'_>) -> Result<Vec<u8>> {
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
-        ensure(!lane.closed, "a callback wait after the server closed the connection")?;
+        ensure(
+            !lane.closed,
+            "a callback wait after the server closed the connection",
+        )?;
         if self.callbacks.is_empty() {
             let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
             let record = transport::record(&mut *stream)

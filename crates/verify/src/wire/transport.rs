@@ -69,7 +69,11 @@ pub(super) fn record_or_closed(reader: &mut dyn Read, capture: &mut dyn Write) -
         if let Err(e) = take(reader, 4, &mut raw) {
             return cut(&raw, &e, capture);
         }
-        let marker = u32::from_be_bytes(raw.get(at..at + 4).and_then(|w| w.try_into().ok()).ok_or("marker")?);
+        let marker = u32::from_be_bytes(
+            raw.get(at..at + 4)
+                .and_then(|w| w.try_into().ok())
+                .ok_or("marker")?,
+        );
         let n = usize::try_from(marker & !LAST).map_err(|_| "invalid fragment length")?;
         ensure(n <= MAX - bytes.len(), "RPC exceeds 1 MiB")?;
         if let Err(e) = take(reader, n, &mut raw) {
