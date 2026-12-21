@@ -17,7 +17,6 @@ mod wire;
 use std::os::unix::fs::PermissionsExt;
 use wire::{Client, Dec, Enc, Res, nfs};
 
-
 const READ: u32 = 1;
 const LOOKUP: u32 = 2;
 const MODIFY: u32 = 4;
@@ -335,12 +334,7 @@ fn anonymous(args: &mut Enc) {
 }
 
 /// SETATTR (op 34) with a stateid, a bitmap and an attribute list.
-fn setattr(
-    c: &mut Client,
-    fh: &[u8],
-    bits: &[u32],
-    list: &[u8],
-) -> Res<(u32, Vec<u32>)> {
+fn setattr(c: &mut Client, fh: &[u8], bits: &[u32], list: &[u8]) -> Res<(u32, Vec<u32>)> {
     let mut args = Enc::default();
     anonymous(&mut args);
     args.bitmap(bits).opaque(list);
@@ -361,9 +355,18 @@ fn getattr(c: &mut Client, fh: &[u8], bits: &[u32]) -> Res<Vec<u8>> {
 
 /// CREATE (op 6) of `kind` named `name` in the client's directory, then
 /// GETFH: the new object's handle, or the CREATE status.
-fn create(c: &mut Client, kind: u32, link: &[u8], name: &[u8], attrs: (&[u32], &[u8])) -> Res<Result<Vec<u8>, u32>> {
+fn create(
+    c: &mut Client,
+    kind: u32,
+    link: &[u8],
+    name: &[u8],
+    attrs: (&[u32], &[u8]),
+) -> Res<Result<Vec<u8>, u32>> {
     let mut ops = Enc::default();
-    ops.word(nfs::PUTFH).opaque(&c.dir).word(nfs::CREATE).word(kind);
+    ops.word(nfs::PUTFH)
+        .opaque(&c.dir)
+        .word(nfs::CREATE)
+        .word(kind);
     if kind == 5 {
         ops.opaque(link);
     }
@@ -422,10 +425,7 @@ fn setattr_owner_and_group_to_ones_own_are_set_and_reported() -> Res<()> {
     // unprivileged: the request is refused with NFS4ERR_PERM.
     let mut list = Enc::default();
     list.opaque(b"4242");
-    assert_eq!(
-        setattr(&mut c, &open.fh, &[0, OWNER], &list.0)?.0,
-        PERM
-    );
+    assert_eq!(setattr(&mut c, &open.fh, &[0, OWNER], &list.0)?.0, PERM);
     Ok(())
 }
 
@@ -440,7 +440,9 @@ fn special_files_take_times_and_report_their_type() -> Res<()> {
     let mut c = Client::new(2)?;
     let mut server_time = Enc::default();
     server_time.word(0);
-    for (kind, name, expected_type) in [(7u32, &b"fifo"[..], 7u32), (6, b"sock", 6), (5, b"link", 5)] {
+    for (kind, name, expected_type) in
+        [(7u32, &b"fifo"[..], 7u32), (6, b"sock", 6), (5, b"link", 5)]
+    {
         let fh = create(&mut c, kind, b"target", name, (&[], &[]))?
             .map_err(|s| format!("CREATE {kind}: {s}"))?;
         let ty = getattr(&mut c, &fh, &[1 << 1])?;
@@ -454,11 +456,11 @@ fn special_files_take_times_and_report_their_type() -> Res<()> {
     let link = create(&mut c, 5, b"target", b"link2", (&[], &[]))?.map_err(|s| s.to_string())?;
     let mut mode = Enc::default();
     mode.word(0o600);
+    assert_eq!(setattr(&mut c, &link, &[0, MODE], &mode.0)?.0, ATTRNOTSUPP);
     assert_eq!(
-        setattr(&mut c, &link, &[0, MODE], &mode.0)?.0,
-        ATTRNOTSUPP
+        create(&mut c, 3, b"", b"blk", (&[], &[]))?.err(),
+        Some(BADTYPE)
     );
-    assert_eq!(create(&mut c, 3, b"", b"blk", (&[], &[]))?.err(), Some(BADTYPE));
     Ok(())
 }
 
@@ -469,7 +471,9 @@ fn special_files_take_times_and_report_their_type() -> Res<()> {
 #[test]
 fn created_objects_carry_the_requested_mode_whatever_the_umask() -> Res<()> {
     static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = UMASK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = UMASK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut c = Client::new(2)?;
     let mut mode = Enc::default();
     mode.word(0o777);
@@ -488,7 +492,8 @@ fn created_objects_carry_the_requested_mode_whatever_the_umask() -> Res<()> {
     chmod(&c.host_dir(), 0o2755)?;
     let mut mode = Enc::default();
     mode.word(0o750);
-    let fh = create(&mut c, 2, b"", b"inherit", (&[0, MODE], &mode.0))?.map_err(|s| s.to_string())?;
+    let fh =
+        create(&mut c, 2, b"", b"inherit", (&[0, MODE], &mode.0))?.map_err(|s| s.to_string())?;
     assert_eq!(mode_of(&mut c, &fh)?, 0o2750);
     chmod(&c.host_dir(), 0o755)?;
     Ok(())
@@ -634,7 +639,10 @@ fn the_pseudo_root_lists_its_export_once_and_resumes_at_the_end() -> Res<()> {
     let list = |c: &mut Client, cookie: u64| -> Res<(u32, Vec<u8>)> {
         let mut ops = Enc::default();
         ops.word(nfs::PUTROOTFH);
-        ops.word(nfs::READDIR).quad(cookie).quad(0).words(&[8192, 8192, 0]);
+        ops.word(nfs::READDIR)
+            .quad(cookie)
+            .quad(0)
+            .words(&[8192, 8192, 0]);
         let done = c.run(&ops, 2)?;
         let mut d = Dec(&done.rest);
         d.ok(nfs::PUTROOTFH)?;
@@ -671,7 +679,9 @@ fn the_pseudo_root_and_the_export_have_different_fsids() -> Res<()> {
     let dir = c.dir.clone();
     let real = getattr(&mut c, &dir, &[1 << 8])?;
     let mut ops = Enc::default();
-    ops.word(nfs::PUTROOTFH).word(nfs::GETATTR).bitmap(&[1 << 8]);
+    ops.word(nfs::PUTROOTFH)
+        .word(nfs::GETATTR)
+        .bitmap(&[1 << 8]);
     let done = c.run(&ops, 2)?;
     let mut d = Dec(&done.rest);
     d.ok(nfs::PUTROOTFH)?;
@@ -698,9 +708,17 @@ fn a_denial_that_overflows_the_response_limit_is_rep_too_big() -> Res<()> {
     let deny = |c: &mut Client, open: wire::StateId| -> Res<(usize, u32)> {
         let mut args = Enc::default();
         args.words(&[WRITE_LT, 0]).quad(0).quad(10);
-        args.word(1).word(0).stateid(open).word(0).quad(c.clientid).opaque(b"rival");
+        args.word(1)
+            .word(0)
+            .stateid(open)
+            .word(0)
+            .quad(c.clientid)
+            .opaque(b"rival");
         let mut ops = Enc::default();
-        ops.word(nfs::PUTFH).opaque(&fh).word(nfs::LOCK).append(&args);
+        ops.word(nfs::PUTFH)
+            .opaque(&fh)
+            .word(nfs::LOCK)
+            .append(&args);
         // Uncached: a reply too big for the slot would be TOO_BIG_TO_CACHE.
         let next = c.seq[0] + 1;
         let done = c.call(0, (next, 0, 0, false), &ops, 2)?;
@@ -714,11 +732,20 @@ fn a_denial_that_overflows_the_response_limit_is_rep_too_big() -> Res<()> {
     assert_eq!(status, nfs::DENIED);
     for (limit, status) in [(size, nfs::DENIED), (size - 4, nfs::REP_TOO_BIG)] {
         let limit = u32::try_from(limit).map_err(|e| e.to_string())?;
-        let mut c = Client::with_limits(2, wire::ReplyLimits { response: limit, cached: limit })?;
+        let mut c = Client::with_limits(
+            2,
+            wire::ReplyLimits {
+                response: limit,
+                cached: limit,
+            },
+        )?;
         let open = open_fh(&mut c, &fh, b"rival-open")?;
         let (sent, got) = deny(&mut c, open)?;
         assert_eq!(got, status, "limit {limit} of a denial of {size}");
-        assert!(sent <= limit as usize, "{sent} bytes over a limit of {limit}");
+        assert!(
+            sent <= limit as usize,
+            "{sent} bytes over a limit of {limit}"
+        );
     }
     Ok(())
 }
@@ -772,7 +799,9 @@ fn session_operations_out_of_place_are_refused() -> Res<()> {
 fn destroying_the_sequence_session_must_be_the_final_operation() -> Res<()> {
     let mut c = Client::new(2)?;
     let mut ops = Enc::default();
-    ops.word(nfs::DESTROY_SESSION).fixed(&c.session).word(nfs::PUTROOTFH);
+    ops.word(nfs::DESTROY_SESSION)
+        .fixed(&c.session)
+        .word(nfs::PUTROOTFH);
     let done = c.run(&ops, 2)?;
     assert_eq!(Dec(&done.rest).op(nfs::DESTROY_SESSION)?, NOT_ONLY_OP);
     let mut ops = Enc::default();
@@ -780,7 +809,10 @@ fn destroying_the_sequence_session_must_be_the_final_operation() -> Res<()> {
     assert_eq!(Dec(&c.run(&ops, 1)?.rest).op(nfs::PUTROOTFH)?, nfs::OK);
     let mut ops = Enc::default();
     ops.word(nfs::DESTROY_SESSION).fixed(&c.session);
-    assert_eq!(Dec(&c.run(&ops, 1)?.rest).op(nfs::DESTROY_SESSION)?, nfs::OK);
+    assert_eq!(
+        Dec(&c.run(&ops, 1)?.rest).op(nfs::DESTROY_SESSION)?,
+        nfs::OK
+    );
     Ok(())
 }
 
@@ -823,22 +855,38 @@ fn create_with_a_foreign_owner_or_group_is_perm() -> Res<()> {
         e.opaque(s.as_bytes());
         e.0
     };
-    let mut made = 0;
-    for (bit, own, foreign, name) in [
+    for (made, (bit, own, foreign, name)) in [
         (OWNER, &own_uid, "4242", &b"o"[..]),
         (OWNER_GROUP, &own_gid, "4242", b"g"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let attrs = [0, bit];
-        let refused = create(&mut c, 2, b"", &[name, b"-no"].concat(), (&attrs, &string(foreign)))?;
+        let refused = create(
+            &mut c,
+            2,
+            b"",
+            &[name, b"-no"].concat(),
+            (&attrs, &string(foreign)),
+        )?;
         assert_eq!(refused.err(), Some(PERM), "foreign {name:?}");
         // Refused before anything is made: no half-created object is left.
-        let left = std::fs::read_dir(c.host_dir()).map_err(|e| e.to_string())?.count();
+        let left = std::fs::read_dir(c.host_dir())
+            .map_err(|e| e.to_string())?
+            .count();
         assert_eq!(left, made, "a refused CREATE left an object behind");
         assert!(
-            create(&mut c, 2, b"", &[name, b"-yes"].concat(), (&attrs, &string(own)))?.is_ok(),
+            create(
+                &mut c,
+                2,
+                b"",
+                &[name, b"-yes"].concat(),
+                (&attrs, &string(own))
+            )?
+            .is_ok(),
             "own {name:?}"
         );
-        made += 1;
     }
     Ok(())
 }
@@ -873,16 +921,24 @@ fn renames_in_opposite_directions_between_two_directories_never_deadlock() -> Re
     std::fs::write(a.host_dir().join("d1/x"), b"").map_err(|e| e.to_string())?;
     std::fs::write(a.host_dir().join("d2/y"), b"").map_err(|e| e.to_string())?;
     let (done, finished) = std::sync::mpsc::channel();
-    let spawn = |mut c: Client, from: Vec<u8>, to: Vec<u8>, name: &'static [u8], places: [std::path::PathBuf; 2], done: std::sync::mpsc::Sender<Res<()>>| {
+    let spawn = |mut c: Client,
+                 from: Vec<u8>,
+                 to: Vec<u8>,
+                 name: &'static [u8],
+                 places: [std::path::PathBuf; 2],
+                 done: std::sync::mpsc::Sender<Res<()>>| {
         std::thread::spawn(move || {
             let mut run = || -> Res<()> {
                 for round in 0..300 {
-                    for (src, dst, at, was) in
-                        [(&from, &to, &places[1], &places[0]), (&to, &from, &places[0], &places[1])]
-                    {
+                    for (src, dst, at, was) in [
+                        (&from, &to, &places[1], &places[0]),
+                        (&to, &from, &places[0], &places[1]),
+                    ] {
                         let status = rename(&mut c, src, dst, name)?;
                         if status != nfs::OK {
-                            return Err(format!("round {round}: rename of {name:?}: status {status}"));
+                            return Err(format!(
+                                "round {round}: rename of {name:?}: status {status}"
+                            ));
                         }
                         let file = String::from_utf8_lossy(name).into_owned();
                         if !at.join(&file).exists() || was.join(&file).exists() {
@@ -896,7 +952,14 @@ fn renames_in_opposite_directions_between_two_directories_never_deadlock() -> Re
         });
     };
     let (p1, p2) = (a.host_dir().join("d1"), a.host_dir().join("d2"));
-    spawn(w1, d1.clone(), d2.clone(), b"x", [p1.clone(), p2.clone()], done.clone());
+    spawn(
+        w1,
+        d1.clone(),
+        d2.clone(),
+        b"x",
+        [p1.clone(), p2.clone()],
+        done.clone(),
+    );
     spawn(w2, d2, d1, b"y", [p2, p1], done);
     for _ in 0..2 {
         finished
