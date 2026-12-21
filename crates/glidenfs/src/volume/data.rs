@@ -34,7 +34,10 @@ impl std::ops::Deref for Descriptor {
 
 impl Slots {
     pub(super) fn new(limit: usize) -> Self {
-        Self(Arc::new(AtomicUsize::new(limit)), crate::server::Counter::new())
+        Self(
+            Arc::new(AtomicUsize::new(limit)),
+            crate::server::Counter::new(),
+        )
     }
 
     // The caller holds opens through installation. Even a cache hit must
