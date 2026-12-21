@@ -965,6 +965,14 @@ fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default
         delayed * 2 <= attempts,
         "{label}: {delayed} of {attempts} deny OPENs of file 0 were answered DELAY"
     );
+    // The gate is exercised: with anonymous I/O in flight on 3% to 12% of the
+    // deny OPENs, a run of none delayed has the gate off (RFC 8881 §9.7's
+    // share reservation then lets an OPEN deny what an anonymous I/O uses).
+    let gate_must_show = threaded && !pausing && count >= 10;
+    assert!(
+        !gate_must_show || delayed > 0,
+        "{label}: no deny OPEN of file 0 met anonymous I/O in {attempts} attempts: the gate was not exercised"
+    );
     eprintln!(
         "{label}: {count} seeds, {ops_run} steps, all invariants held; {delayed} of {attempts} deny OPENs of file 0 delayed"
     );
