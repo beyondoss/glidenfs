@@ -172,7 +172,11 @@ fn a_malformed_first_operation_is_the_only_result() -> Result<()> {
     padded.extend_from_slice(&words(&[99]));
     let cases = [
         ("SEQUENCE cut", [words(&[0, 1, 1, 53]), vec![1; 6]].concat(), 53),
-        ("EXCHANGE_ID cut", exchange.get(..20).ok_or(BAD_XDR)?.to_vec(), 42),
+        (
+            "EXCHANGE_ID cut",
+            exchange.get(..20).ok_or(BAD_XDR)?.to_vec(),
+            42,
+        ),
         ("EXCHANGE_ID trailing word", padded, 42),
     ];
     for (label, bytes, code) in cases {
