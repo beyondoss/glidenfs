@@ -12,6 +12,7 @@ mod codec;
 mod commit;
 mod generators;
 mod locks;
+mod optional;
 mod sessions;
 mod stateids;
 mod tenants;

@@ -109,6 +109,34 @@ fn a_cb_compound_status_that_disagrees_with_its_last_operation_is_not_an_answer(
     Ok(())
 }
 
+// RFC 8881 §20.9.3: the replier's "csr_highest_slotid ... SHOULD NOT be less
+// than csa_highest_slotid" is the client's obligation and a SHOULD NOT, so a
+// sender that treated a reply with other slot-ID values as invalid would
+// fail a call the RFC lets stand. The server asked on slot 0, so a reply
+// that is otherwise valid is the slot's answer whatever csr_highest_slotid
+// and csr_target_highest_slotid say: the next callback counts on to 2.
+// Closes CB15.
+#[test]
+fn a_reply_is_the_slots_answer_whatever_its_highest_slot_ids_say() -> Result<()> {
+    for (highest, target) in [(0, 0), (7, 7), (u32::MAX, 0), (0, u32::MAX)] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bring_up(&export, id, &mut bindings)?;
+        let call = recall(&export, id, &mut bindings)?;
+        let mut out = Output::default();
+        out.words(&[0, 0, 0, 0, 0, 0, 2, OP_CB_SEQUENCE, 0]);
+        out.0.extend_from_slice(&id);
+        out.words(&[1, 0, highest, target, OP_CB_RECALL_SLOT, 0]);
+        deliver(&export, &mut bindings, call.xid, &out.0)?;
+        let again = recall(&export, id, &mut bindings)?;
+        assert_eq!(
+            cb_sequence(&again)?.1[0],
+            2,
+            "csr_highest {highest}, target {target}: the answer was not taken"
+        );
+    }
+    Ok(())
+}
+
 /// One fore-channel SEQUENCE (RFC 8881 §18.46) on slot 0 as a COMPOUND:
 /// the COMPOUND status and, when it executed, `sr_status_flags`.
 fn fore_sequence(export: &Export, id: SessionId, serial: u32) -> Result<(u32, u32)> {
