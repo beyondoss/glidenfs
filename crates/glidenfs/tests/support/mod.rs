@@ -152,7 +152,17 @@ impl Signed {
 
     /// As [`Self::connect`], from the loopback address `source`.
     pub fn connect_from(port: u16, source: Ipv4Addr) -> Result<Self> {
-        let mut stream = connect_from(port, source, None)?;
+        Self::connect_with(port, source, None)
+    }
+
+    /// As [`Self::connect`] with a receive buffer of `receive_buffer` bytes,
+    /// so a client that stops reading backs the server's sends up quickly.
+    pub fn connect_throttled(port: u16, receive_buffer: usize) -> Result<Self> {
+        Self::connect_with(port, Ipv4Addr::LOCALHOST, Some(receive_buffer))
+    }
+
+    fn connect_with(port: u16, source: Ipv4Addr, receive_buffer: Option<usize>) -> Result<Self> {
+        let mut stream = connect_from(port, source, receive_buffer)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let target =
             Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(Error::other)?;
@@ -386,7 +396,17 @@ impl Controlled {
     /// As [`Self::start_on`], with `flags` between the service and the
     /// controller flag.
     pub fn start_with(flags: &[&str], roots: &[(u16, PathBuf)]) -> Result<Self> {
+        Self::start_env(&[], flags, roots)
+    }
+
+    /// As [`Self::start_with`], with the environment variables `env` set.
+    pub fn start_env(
+        env: &[(&str, &str)],
+        flags: &[&str],
+        roots: &[(u16, PathBuf)],
+    ) -> Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+        command.envs(env.iter().copied());
         command.args(["--krb5i", SERVICE]).args(flags);
         command.arg("--control-stdin");
         for (port, root) in roots {
@@ -423,6 +443,23 @@ impl Controlled {
         let mut got = String::new();
         self.stdout.read_line(&mut got)?;
         Ok(got.trim_end().to_owned())
+    }
+
+    /// The next line the server printed, or `None` when it prints nothing
+    /// within `wait`.
+    pub fn line_within(&mut self, wait: Duration) -> Result<Option<String>> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        if self.stdout.buffer().is_empty() {
+            let mut fds = [PollFd::new(self.stdout.get_ref(), PollFlags::IN)];
+            let timeout = Timespec {
+                tv_sec: i64::try_from(wait.as_secs()).map_err(Error::other)?,
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            };
+            if poll(&mut fds, Some(&timeout))? == 0 {
+                return Ok(None);
+            }
+        }
+        self.line().map(Some)
     }
 
     /// Send one raw controller line.
@@ -468,5 +505,46 @@ impl Drop for Controlled {
         // Only the process this test started.
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// A mount made with `sudo -n mount`, removed on drop.
+pub struct Mounted(PathBuf);
+
+impl Mounted {
+    /// A tmpfs at `at`, owned by the caller.
+    pub fn tmpfs(at: &std::path::Path) -> Result<Self> {
+        let owner = format!(
+            "uid={},gid={},mode=755",
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw()
+        );
+        Self::mount(&["-t", "tmpfs", "-o", &owner, "tmpfs"], at)
+    }
+
+    /// `source` bind-mounted at `at`.
+    pub fn bind(source: &std::path::Path, at: &std::path::Path) -> Result<Self> {
+        Self::mount(&["--bind", &source.to_string_lossy()], at)
+    }
+
+    fn mount(args: &[&str], at: &std::path::Path) -> Result<Self> {
+        let status = Command::new("sudo")
+            .args(["-n", "mount"])
+            .args(args)
+            .arg(at)
+            .status()?;
+        if !status.success() {
+            return Err(Error::other(format!("mount {args:?} {at:?}")));
+        }
+        Ok(Self(at.to_owned()))
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = Command::new("sudo")
+            .args(["-n", "umount"])
+            .arg(&self.0)
+            .status();
     }
 }

@@ -12,13 +12,16 @@
 //! operations: `statvfs` (before the file system statistics are read),
 //! `readdir-entry` (before an entry's child descriptor is opened), and
 //! `renamed`, `linked` and `unlinked` (immediately after the rename, link or
-//! unlink took effect, where a later fallible step would fail). In-process
+//! unlink took effect, where a later fallible step would fail), and
+//! `marker-created` (a revocation marker was just created, before its final
+//! mode is set: the window of a crash that leaves a marker with the creation
+//! mode only). In-process
 //! tests arm a plan for their own thread with `arm`.
 use std::io;
 
 /// Where a fault can land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::volume) enum Point {
+pub(crate) enum Point {
     /// The export is attached and the backing store is replaying its log.
     Attach,
     /// The next epoch is durable under its temporary name, not yet published.
@@ -33,18 +36,20 @@ pub(in crate::volume) enum Point {
     Linked,
     /// An unlink took effect; the steps after it have not run.
     Unlinked,
+    /// The revocation marker exists, created but not yet given its final mode.
+    MarkerCreated,
 }
 
 #[cfg(not(feature = "fixture"))]
 #[inline(always)]
-pub(in crate::volume) fn hit(_: Point) -> io::Result<()> {
+pub(crate) fn hit(_: Point) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) use armed::arm;
 #[cfg(feature = "fixture")]
-pub(in crate::volume) use armed::hit;
+pub(crate) use armed::hit;
 
 #[cfg(feature = "fixture")]
 mod armed {
@@ -74,6 +79,7 @@ mod armed {
                 "renamed" => Point::Renamed,
                 "linked" => Point::Linked,
                 "unlinked" => Point::Unlinked,
+                "marker-created" => Point::MarkerCreated,
                 _ => return None,
             };
             let action = match action.split_once(':') {
@@ -142,7 +148,7 @@ mod armed {
     static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
 
     /// Fire the armed plan if it names this point.
-    pub(in crate::volume) fn hit(point: Point) -> io::Result<()> {
+    pub(crate) fn hit(point: Point) -> io::Result<()> {
         if let Some(result) = LOCAL.with(|local| local.borrow().as_ref().map(|p| p.run(point))) {
             return result;
         }
@@ -187,6 +193,10 @@ mod tests {
         ] {
             assert_eq!(Plan::parse(bad), None, "{bad}");
         }
+        assert_eq!(
+            Plan::parse("marker-created=kill"),
+            Some(Plan(Point::MarkerCreated, Action::Kill))
+        );
         assert_eq!(
             Plan::parse("readdir-entry=errno:2"),
             Some(Plan(Point::ReaddirEntry, Action::Errno(2)))

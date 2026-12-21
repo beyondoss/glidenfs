@@ -38,6 +38,9 @@ mod durable;
 /// A test arms a syscall fault for its thread, then drives COMPOUND.
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) use durable::fault::arm as arm_fault;
+/// The revocation marker's crash window is a fault point of its own.
+#[cfg(feature = "krb5i")]
+pub(crate) use durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]
 pub(crate) mod ext4;

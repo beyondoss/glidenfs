@@ -8,7 +8,7 @@
 mod support;
 
 use std::{
-    io::{Error, Result},
+    io::{Error, ErrorKind, Result},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
@@ -172,6 +172,112 @@ fn losing_the_controller_stops_the_server() -> Result<()> {
         "the server outlived its controller"
     );
     Ok(())
+}
+
+// server/revocation.rs `persist`: "A previous process may have died before
+// syncing" the marker, so a marker that is exactly what the server writes is
+// acknowledged after a restart. The marker the server leaves when it dies right after
+// creating it is the one it created: owner-only (0600 under the harness
+// umask), empty, one link. Setting the creation mode is what makes the marker
+// acceptable even in that window.
+#[test]
+fn a_marker_left_by_a_crash_right_after_its_creation_is_acknowledged_on_restart() -> Result<()> {
+    let port = free_port()?;
+    let root = fresh_root("rev-crash")?;
+    let roots = [(port, root.clone())];
+    let mut server =
+        Controlled::start_env(&[("GLIDENFS_FAULT", "marker-created=kill")], &[], &roots)?;
+    server.send_line(&format!("REVOKE {port}"))?;
+    assert!(server.exited_within(SECS)?, "the fault point never fired");
+    drop(server);
+    let left = std::fs::symlink_metadata(marker(&root))?;
+    assert!(left.is_file() && left.len() == 0, "marker shape");
+    assert_eq!(
+        left.mode() & 0o7777,
+        0o600,
+        "mode of the marker the crash left"
+    );
+    let mut again = Controlled::start_on(&roots)?;
+    again.send_line(&format!("REVOKE {port}"))?;
+    again.expect(&format!("REVOKED {port}"))
+}
+
+// verify/kerberos.md: "Every controlled export requires a private root on the
+// same mount as its data, including when `--recovery` is omitted." A root
+// whose `v000` is a mount of its own (so an acknowledged marker would sit on a
+// different, perhaps disposable, filesystem than the data it revokes) is
+// refused at startup: the server never says READY.
+#[test]
+fn a_controlled_root_whose_data_is_another_mount_is_refused() -> Result<()> {
+    let port = free_port()?;
+    let root = fresh_root("rev-xdev-data")?;
+    let _mount = support::Mounted::tmpfs(&root.join("v000"))?;
+    assert!(
+        Controlled::start_on(&[(port, root)]).is_err(),
+        "a controlled root on another mount than its data started"
+    );
+    Ok(())
+}
+
+// verify/kerberos.md: "Both must succeed before acknowledgment", and the
+// marker is the revocation. A file mounted over the marker's name (here a bind
+// mount of an acceptable, empty 0600 file) is not the private root's own file:
+// the server does not follow the name across the mount, so the revocation is
+// not acknowledged.
+#[test]
+fn a_marker_name_that_is_a_mount_point_is_not_acknowledged() -> Result<()> {
+    let port = free_port()?;
+    let root = fresh_root("rev-xdev-marker")?;
+    let elsewhere = root.join("elsewhere");
+    make(&elsewhere, 0o600, b"")?;
+    make(&marker(&root), 0o600, b"")?;
+    let _mount = support::Mounted::bind(&elsewhere, &marker(&root))?;
+    let mut server = Controlled::start_on(&[(port, root)])?;
+    server.send_line(&format!("REVOKE {port}"))?;
+    server.expect(&format!("REVOKE_FAILED {port}"))
+}
+
+// verify/kerberos.md: "Wait for the matching `REVOKED PORT` line before
+// treating revocation as drained", and the marker is written "while calls
+// drain. Both must succeed before acknowledgment." A call whose reply is still
+// being sent holds the listener's grant (rpc.rs: "Include the entire send in
+// the revocation barrier"), so REVOKED must not come while one is stalled in
+// its send, however quickly the marker itself is written, and must come once
+// the client reads and the call is over. The client pipelines signed NULLs and
+// never reads: when its own writes stop, the server is blocked sending a reply.
+#[test]
+fn a_revocation_is_not_acknowledged_while_a_reply_is_still_being_sent() -> Result<()> {
+    let port = free_port()?;
+    let mut server = Controlled::start_on(&[(port, fresh_root("rev-inflight")?)])?;
+    let mut client = Signed::connect_throttled(port, 4096)?;
+    client
+        .stream
+        .set_write_timeout(Some(Duration::from_millis(500)))?;
+    let (mut sent, mut seq) = (0u32, 3u32);
+    loop {
+        let call = Signed::null_call(&mut client.ctx, &client.handle, seq)?;
+        match support::send(&mut client.stream, &call) {
+            Ok(()) => {
+                sent += 1;
+                seq += 1;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => break,
+            Err(e) => return Err(e),
+        }
+        assert!(sent < 1_000_000, "the server never stopped reading");
+    }
+    server.send_line(&format!("REVOKE {port}"))?;
+    assert_eq!(
+        server.line_within(Duration::from_secs(2))?,
+        None,
+        "REVOKED came while a reply was still being sent"
+    );
+    // Read every reply: the call ends, and the revocation is acknowledged.
+    client.stream.set_read_timeout(Some(SECS))?;
+    for _ in 0..sent {
+        support::record(&mut client.stream)?;
+    }
+    server.expect(&format!("REVOKED {port}"))
 }
 
 // RFC 2203 section 5: the services are none (krb5), integrity (krb5i) and

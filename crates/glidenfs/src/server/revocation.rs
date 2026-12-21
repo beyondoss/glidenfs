@@ -59,6 +59,8 @@ impl Directory {
         );
         let marker = match created {
             Ok(fd) => {
+                // Test seam: a crash here leaves a marker with the creation mode.
+                crate::volume::hit_fault(crate::volume::FaultPoint::MarkerCreated)?;
                 fs::fchmod(&fd, Mode::RUSR | Mode::WUSR)?;
                 File::from(fd)
             }
