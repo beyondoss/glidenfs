@@ -26,7 +26,10 @@ const BOTH: u32 = 3;
 /// SEQUENCE, PUTROOTFH, LOOKUP v000 and LOOKUP name.
 const FIRST_AFTER_CHILD: u32 = 4;
 
-fn pair() -> Result<(Rc<Fixture>, Peer, crate::session::ClientId, Rc<RefCell<Peer>>)> {
+/// A fixture, its first peer and client, and a second peer sharing the client.
+type Pair = (Rc<Fixture>, Peer, crate::session::ClientId, Rc<RefCell<Peer>>);
+
+fn pair() -> Result<Pair> {
     let f = Rc::new(Fixture::new()?);
     fs::write(f.root.join("f"), b"data")?;
     let (a, client) = f.caller_client(true, 8192, 256)?;
