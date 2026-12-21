@@ -332,6 +332,10 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
 step = "xclient-locku"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
 
+[[row.check]]
+step = "xclient-lock-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
+
 [[row]]
 id = "TI-15"
 case = "locking"
@@ -365,3 +369,101 @@ expect = ["CREATE_SESSION:STALE_CLIENTID"]
 [[row.check]]
 step = "ti-destroyclient-stale"
 expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "LK-16"
+case = "locking"
+offsets = [1156671, 1159352]
+quote = "If the current filehandle is not an ordinary file, an error will be"
+
+[[row.check]]
+step = "lockt-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:ISDIR"]
+
+[[row.check]]
+step = "locku-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:ISDIR"]
+
+[[row]]
+id = "LK-19"
+case = "locking"
+offsets = [1157746]
+quote = "The LOCKT operation's test for conflicting locks SHOULD exclude locks"
+
+[[row.check]]
+step = "lockt-a-own"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
+
+[[row]]
+id = "LK-20"
+case = "locking"
+offsets = [1156025]
+quote = "Lock types READ_LT and READW_LT are processed in the same way"
+
+[[row.check]]
+step = "lockt-b-readw"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+assert = ["req.LOCKT.locktype == 3"]
+
+[[row.check]]
+step = "lockt-b-writew"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+assert = ["req.LOCKT.locktype == 4"]
+
+[[row]]
+id = "LK-26"
+case = "locking"
+offsets = [1160168]
+quote = "If the area to be unlocked does not correspond exactly to a lock"
+
+[[row.check]]
+step = "locku-unlocked"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:LOCK_RANGE"]]
+
+[[row]]
+id = "LK-35"
+case = "locking"
+offsets = [1353700]
+quote = "The FREE_STATEID operation is used to free a stateid that no longer"
+
+[[row.check]]
+step = "test-unlocked"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+[[row]]
+id = "LK-41"
+case = "locking"
+offsets = [1086951]
+quote = "If an operation returns a stateid, it MUST set the current stateid to"
+
+[[row.check]]
+step = "lock-then-locku"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "LOCKU:OK"]
+assert = ["req.LOCKU.lock_stateid['seqid'] == 1", "req.LOCKU.lock_stateid['other'] != res.LOCK.lock_stateid['other']"]
+
+[[row]]
+id = "LK-43"
+case = "locking"
+offsets = [395163]
+quote = "If the client ID in the table entry does not match the client ID"
+
+[[row.check]]
+step = "xclient-lock-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
+
+[[row]]
+id = "LK-62"
+case = "locking"
+offsets = [390976]
+quote = "An \"other\" value must never be reused for a different purpose"
+
+[[row.check]]
+step = "lock-a-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+assert = ["res.LOCK.lock_stateid['other'] != at('open-a').res.OPEN.stateid['other']"]
+
+[[row.check]]
+step = "lock-b-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "GETFH:OK"]
+assert = ["res.LOCK.lock_stateid['other'] != at('lock-a-first').res.LOCK.lock_stateid['other']", "res.LOCK.lock_stateid['other'] != at('open-b').res.OPEN.stateid['other']"]

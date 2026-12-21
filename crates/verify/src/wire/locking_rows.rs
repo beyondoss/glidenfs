@@ -46,6 +46,11 @@ const SECOND_CLIENT_SALT: u64 = 0xb0b;
 /// How far past the current seqid a stateid names a state the server never issued.
 const SEQID_AHEAD: u32 = 5;
 const BOGUS_SESSION: Id = [0xee; 16];
+/// nfs_lock_type4 READW_LT and WRITEW_LT: tested like READ_LT and WRITE_LT (§18.11.3).
+const READW_LT: u32 = 3;
+const WRITEW_LT: u32 = 4;
+/// The current stateid as an argument: seqid 1, other zero (§16.2.3.1.2).
+const CURRENT_STATEID: StateId = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const SHORT_HANDLE: [u8; 3] = [1, 2, 3];
 
 const LK_01: (&str, &[u64]) = ("LK-01", &[1_149_099]);
@@ -77,6 +82,14 @@ const TI_13: (&str, &[u64]) = ("TI-13", &[395_163]);
 const TI_15: (&str, &[u64]) = ("TI-15", &[1_445_740]);
 const TI_16: (&str, &[u64]) = ("TI-16", &[942_021]);
 const TI_17: (&str, &[u64]) = ("TI-17", &[945_663]);
+const LK_16: (&str, &[u64]) = ("LK-16", &[1_156_671, 1_159_352]);
+const LK_19: (&str, &[u64]) = ("LK-19", &[1_157_746]);
+const LK_20: (&str, &[u64]) = ("LK-20", &[1_156_025]);
+const LK_26: (&str, &[u64]) = ("LK-26", &[1_160_168]);
+const LK_35: (&str, &[u64]) = ("LK-35", &[1_353_700]);
+const LK_41: (&str, &[u64]) = ("LK-41", &[1_086_951]);
+const LK_43: (&str, &[u64]) = ("LK-43", &[395_163]);
+const LK_62: (&str, &[u64]) = ("LK-62", &[390_976]);
 
 /// One client of the case: its client id, its session and the next slot-0 sequence id.
 struct Client {
@@ -291,10 +304,10 @@ pub(crate) fn check(
         ))
     };
     let call = open_call(a.id, b"oa")?;
-    let reply = send(&mut rec, &mut a, "open-a", &[], 3, &call)?;
+    let reply = send(&mut rec, &mut a, "open-a", &[LK_62], 3, &call)?;
     let (open_a, file) = open_result(&reply)?;
     let call = open_call(b.id, b"ob")?;
-    let reply = send(&mut rec, &mut b, "open-b", &[], 3, &call)?;
+    let reply = send(&mut rec, &mut b, "open-b", &[LK_62], 3, &call)?;
     let (open_b, _) = open_result(&reply)?;
     let with_file = |tail: Call| -> Call {
         let mut call = Call::default();
@@ -308,7 +321,7 @@ pub(crate) fn check(
         (&open_a, IGNORED_OPEN_SEQID, IGNORED_LOCK_SEQID),
         (FOREIGN_CLIENT_ID, b"la"),
     )?);
-    let reply = send(&mut rec, &mut a, "lock-a-first", &[LK_10, LK_11], 2, &call)?;
+    let reply = send(&mut rec, &mut a, "lock-a-first", &[LK_10, LK_11, LK_62], 2, &call)?;
     let mut held_a = lock_result(&reply, OP_LOCK)?;
 
     // B meets A's lock: LOCKT and LOCK are denied and name A's client id (not B's, not the argument's).
@@ -328,6 +341,13 @@ pub(crate) fn check(
     )?);
     send(&mut rec, &mut b, "lock-b-denied", &[LK_07, LK_08], 2, &call)?;
 
+    let call = with_file(lockt(WRITE_LT, 0, 10, a.id, b"la")?);
+    send(&mut rec, &mut a, "lockt-a-own", &[LK_19], 2, &call)?;
+    for (name, kind) in [("lockt-b-readw", READW_LT), ("lockt-b-writew", WRITEW_LT)] {
+        let call = with_file(lockt(kind, 0, 10, b.id, b"lb")?);
+        send(&mut rec, &mut b, name, &[LK_20], 2, &call)?;
+    }
+
     // Two READ locks of different clients are compatible; a WRITE over them is denied.
     let call = with_file(lock_again(READ_LT, 20, 10, &held_a));
     let reply = send(&mut rec, &mut a, "lock-a-read", &[LK_30], 2, &call)?;
@@ -338,7 +358,7 @@ pub(crate) fn check(
         with_file(lock_new((READ_LT, 20, 10), (&open_b, 0, 0), (b.id, b"lb"))?),
         &getfh(),
     );
-    let reply = send(&mut rec, &mut b, "lock-b-read", &[LK_17], 3, &call)?;
+    let reply = send(&mut rec, &mut b, "lock-b-read", &[LK_17, LK_62], 3, &call)?;
     let held_b = lock_result(&reply, OP_LOCK)?;
     let call = with_file(lock_again(WRITE_LT, 25, 1, &held_b));
     send(&mut rec, &mut b, "lock-b-write-vs-read", &[LK_07], 2, &call)?;
@@ -363,6 +383,8 @@ pub(crate) fn check(
     send(&mut rec, &mut a, "xclient-lock", &[LK_37], 2, &call)?;
     let call = with_file(with_stateid(OP_CLOSE, &open_a));
     send(&mut rec, &mut b, "xclient-close", &[TI_13], 2, &call)?;
+    let call = with_file(lock_new((WRITE_LT, 600, 1), (&open_a, 0, 0), (b.id, b"lx"))?);
+    send(&mut rec, &mut b, "xclient-lock-new", &[LK_43, TI_13], 2, &call)?;
     let call = with_file(test_stateids(&[held_b, held_a, unissued(&held_a)])?);
     send(&mut rec, &mut a, "xclient-test", &[LK_48], 2, &call)?;
 
@@ -397,6 +419,24 @@ pub(crate) fn check(
     )?;
     held_a = lock_result(&reply, OP_LOCKU)?;
 
+    // A directory is not lockable (§18.11.3, §18.12.3).
+    let at_directory = putfh(&directory)?;
+    let call = then(Call(at_directory.0.clone()), &lockt(WRITE_LT, 0, 10, a.id, b"la")?);
+    send(&mut rec, &mut a, "lockt-dir", &[LK_16], 2, &call)?;
+    let call = then(at_directory, &locku(WRITE_LT, 0, &held_a, 0, 10));
+    send(&mut rec, &mut a, "locku-dir", &[LK_16], 2, &call)?;
+    // LOCKU of bytes nobody locked: success, or LOCK_RANGE (§18.12.4).
+    let call = with_file(locku(WRITE_LT, 0, &held_a, 700, 1));
+    send(&mut rec, &mut a, "locku-unlocked", &[LK_26], 2, &call)?;
+    // Whether that advanced the seqid is the server's choice (§9.4): seqid 0 names the current one (§8.2.2).
+    let mut held_a = with_seqid(&held_a, 0);
+    // A LOCKU that names the current stateid (seqid 1, other 0) uses the one the LOCK just returned.
+    let call = then(
+        with_file(lock_new((WRITE_LT, 800, 1), (&open_a, 0, 0), (a.id, b"lc"))?),
+        &locku(WRITE_LT, 0, &CURRENT_STATEID, 800, 1),
+    );
+    send(&mut rec, &mut a, "lock-then-locku", &[LK_41], 3, &call)?;
+
     let mut release = ops(&[OP_RELEASE_LOCKOWNER]);
     release.quad(a.id);
     release.opaque(b"la")?;
@@ -410,6 +450,8 @@ pub(crate) fn check(
     let call = with_file(locku(WRITE_LT, 0, &held_a, 0, EOF));
     let reply = send(&mut rec, &mut a, "locku-all", &[], 2, &call)?;
     held_a = lock_result(&reply, OP_LOCKU)?;
+    let call = with_file(test_stateids(&[held_a])?);
+    send(&mut rec, &mut a, "test-unlocked", &[LK_35], 2, &call)?;
     let call = with_file(with_stateid(OP_FREE_STATEID, &held_a));
     send(&mut rec, &mut a, "free-lock-ok", &[LK_47], 2, &call)?;
     let call = with_file(test_stateids(&[held_a])?);
