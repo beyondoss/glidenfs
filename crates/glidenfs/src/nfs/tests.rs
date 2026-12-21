@@ -524,10 +524,8 @@ fn create_session_channel_minimums_are_exact() -> Result<()> {
             .sessions
             .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
         let mut sizes = least;
-        if let Some(n) = under {
-            if let Some(size) = sizes.get_mut(n) {
-                *size -= 1;
-            }
+        if let Some(size) = under.and_then(|n| sizes.get_mut(n)) {
+            *size -= 1;
         }
         let [fore_request, fore_response, back_request, back_response] = sizes;
         let mut create = Output::default();

@@ -1256,7 +1256,8 @@ mod tests {
     /// AUTH_ERROR (RFC 5531 §9).
     fn dead_contexts_are_refused() -> io::Result<()> {
         let idle = IDLE_CONTEXT + Duration::from_secs(1);
-        let cases: [(fn(&mut Context, Duration), u32); 3] = [
+        type Age = fn(&mut Context, Duration);
+        let cases: [(Age, u32); 3] = [
             (|c, _| c.phase = Phase::Closed, 13),
             (|c, idle| c.last_use = Instant::now() - idle, 13),
             (|c, _| c.until = Instant::now() - Duration::from_secs(1), 14),
