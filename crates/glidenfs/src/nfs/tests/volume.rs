@@ -15,6 +15,7 @@ mod names;
 mod namespace;
 mod open;
 mod persist;
+mod rows;
 mod state;
 mod state_rows;
 

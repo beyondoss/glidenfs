@@ -56,14 +56,6 @@ pub(super) fn bitmap_of(n: u32) -> Vec<u32> {
     words[(n / 32) as usize] = 1 << (n % 32);
     words
 }
-pub(super) fn mask_args(n: u32, value: &[u8]) -> Result<Vec<u8>> {
-    let words = bitmap_of(n);
-    let mut a = Output::default();
-    a.word(words.len() as u32);
-    a.words(&words);
-    a.opaque(value)?;
-    Ok(a.0)
-}
 // GETATTR of one attribute: (bits in the reply bitmap, attribute data).
 pub(super) fn getattr_one(ops: &mut Files<'_>, n: u32) -> Result<(Vec<u32>, Vec<u8>)> {
     let words = bitmap_of(n);
