@@ -4,9 +4,7 @@
 use super::namespace::{named, raw};
 use super::state_rows::{ACCESS_BOTH, CURRENT};
 use super::*;
-use crate::status::{
-    BAD_STATE, DENIED, LOCK_RANGE, LOCKS_HELD, OLD_STATEID,
-};
+use crate::status::{BAD_STATE, DENIED, LOCK_RANGE, LOCKS_HELD, OLD_STATEID};
 
 const OP_PUTROOTFH: u32 = 24;
 const OP_LOOKUP: u32 = 15;
@@ -82,7 +80,10 @@ fn st_close_and_downgrade_on_the_pseudo_root_are_bad_stateid() -> Result<()> {
     let f = Fixture::new()?;
     let mut p = f.caller(true)?;
     let id = special(1, 7);
-    for (label, op) in [("CLOSE", close(id)), ("OPEN_DOWNGRADE", downgrade(id, 1, 0))] {
+    for (label, op) in [
+        ("CLOSE", close(id)),
+        ("OPEN_DOWNGRADE", downgrade(id, 1, 0)),
+    ] {
         let got = f.at(&mut p, Place::Pseudo, &op)?.status;
         assert_eq!(got, BAD_STATE.0, "{label}");
     }
@@ -238,7 +239,11 @@ fn lk_a_finite_lock_ending_below_the_maximum_is_never_reported_as_eof() -> Resul
     assert_eq!(merged[0], first[0] + 1);
     assert_eq!(other_of(merged), other_of(first));
     let probe = |p: &mut Peer, kind, offset, len| -> Result<Reply> {
-        f.at(p, Place::Child(b"item"), &lock_test(kind, offset, len, b"b")?)
+        f.at(
+            p,
+            Place::Child(b"item"),
+            &lock_test(kind, offset, len, b"b")?,
+        )
     };
     let denied = probe(&mut other, READ_LT, 0, 1)?;
     assert_eq!(denied.status, DENIED.0);
@@ -271,7 +276,11 @@ fn lk_26_unlocking_an_unheld_range_is_ok_or_lock_range_and_changes_nothing() -> 
     a.quad(5);
     let got = f.at(&mut holder, Place::Child(b"item"), &a)?.status;
     assert!([0, LOCK_RANGE.0].contains(&got), "{got}");
-    let probe = f.at(&mut other, Place::Child(b"item"), &lock_test(READ_LT, 0, 10, b"b")?)?;
+    let probe = f.at(
+        &mut other,
+        Place::Child(b"item"),
+        &lock_test(READ_LT, 0, 10, b"b")?,
+    )?;
     assert_eq!(probe.status, DENIED.0, "the held lock vanished");
     assert!(denial(&probe)?.1 > 0);
     Ok(())
