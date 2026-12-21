@@ -5,8 +5,10 @@ use crate::status::{
     NOTSUPP, ROFS, SERVERFAULT, STALE, SYMLINK, WRONG_TYPE, XDEV,
 };
 use crate::{
+    ids::ClientId,
     nfs::{Budget, Op},
-    session::{ClientId, lock, random},
+    random::random,
+    sync::lock,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use glidenfs_kernels::shares::{Modes, Scan};
@@ -227,7 +229,7 @@ impl Volume {
             .catalog_repairs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        crate::server::report(format_args!(
+        crate::report::report(format_args!(
             "catalog_repairs={count}: {op} took effect; the handle catalog was not updated \
              ({status:?}); entries dropped: {}",
             repaired.is_ok()
@@ -239,7 +241,7 @@ impl Volume {
 // operation before it takes effect (kernels::change::advance).
 fn next_change(current: u64) -> Result<u64> {
     glidenfs_kernels::change::advance(current).ok_or_else(|| {
-        crate::server::report(format_args!("change attribute sequence exhausted"));
+        crate::report::report(format_args!("change attribute sequence exhausted"));
         SERVERFAULT
     })
 }
@@ -338,7 +340,7 @@ pub(crate) struct Volume {
     lock_share: crate::pool::Share,
     courtesy: courtesy::Table,
     /// Requests refused at a lock-table cap.
-    refused: crate::server::Counter,
+    refused: crate::report::Counter,
 }
 /// The process-wide pools every export's volume draws on
 /// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
@@ -506,7 +508,7 @@ impl Volume {
             writeback: writeback::Writeback::new(shares.writeback),
             lock_share: shares.locks,
             courtesy: courtesy::Table::new(shares.courtesy),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
         })
     }
     pub(crate) fn compound(&self, client: ClientId) -> Files<'_> {

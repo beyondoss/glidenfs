@@ -3,7 +3,7 @@
 //! server ran out of descriptors or memory, NFS4ERR_DELAY (§15.1.1.3); the
 //! errno behind either is counted and reported here, by operation.
 use super::*;
-use crate::server::Counter;
+use crate::report::Counter;
 use crate::status::{
     ACCESS, DELAY, DQUOT, EXIST, FBIG, INVAL, IO, ISDIR, MLINK, NAMETOOLONG, NO_SPACE, NOENT,
     NOTDIR, NOTEMPTY, NXIO, PERM, ROFS, STALE, SYMLINK, XDEV,

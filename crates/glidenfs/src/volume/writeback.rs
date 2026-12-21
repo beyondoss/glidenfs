@@ -119,7 +119,7 @@ impl Writeback {
     fn finish_sync(&self, result: io::Result<()>) -> Result<()> {
         if let Err(err) = result {
             if !self.failed.swap(true, Ordering::AcqRel) {
-                crate::server::report(format_args!(
+                crate::report::report(format_args!(
                     "export writeback failed, recovery required: {err}"
                 ));
             }
@@ -295,7 +295,7 @@ impl Node {
 impl Volume {
     // All connection workers have joined. No mutex is held over storage I/O.
     pub(crate) fn drain(&self) -> io::Result<()> {
-        let handles = crate::session::lock_io(&self.handles)?;
+        let handles = crate::sync::lock_io(&self.handles)?;
         let nodes: Vec<_> = handles.objects.values().cloned().collect();
         drop(handles);
         let mut failed = false;

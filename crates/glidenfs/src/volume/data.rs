@@ -10,7 +10,7 @@ pub(super) fn state_limit(exports: usize) -> usize {
 }
 
 /// Free descriptor slots, and how many opens were refused for want of one.
-pub(super) struct Slots(Arc<AtomicUsize>, crate::server::Counter);
+pub(super) struct Slots(Arc<AtomicUsize>, crate::report::Counter);
 
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
@@ -36,7 +36,7 @@ impl Slots {
     pub(super) fn new(limit: usize) -> Self {
         Self(
             Arc::new(AtomicUsize::new(limit)),
-            crate::server::Counter::new(),
+            crate::report::Counter::new(),
         )
     }
 

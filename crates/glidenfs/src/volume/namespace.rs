@@ -209,7 +209,7 @@ impl Attributes {
                 }
                 _ => {
                     #[cfg(debug_assertions)]
-                    crate::server::report(format_args!("unsupported attribute {bit}"));
+                    crate::report::report(format_args!("unsupported attribute {bit}"));
                     return Err(ATTRNOTSUPP);
                 }
             }

@@ -16,7 +16,10 @@ use crate::status::{
     TOOSMALL, WRONG_CRED,
 };
 use crate::{
+    ids::ClientId,
     nfs::{Budget, error_size},
+    random::random,
+    sync::lock,
     volume::Volume,
     xdr::{BAD_XDR, Input, Output, Result, Status, refusable},
 };
@@ -43,42 +46,11 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
-    let mut id = [0; N];
-    getrandom::fill(&mut id).map_err(|e| {
-        // A local fault (the OS errno is in the message), not a peer's: reported.
-        crate::server::report(format_args!("no system entropy: {e}"));
-        io::Error::other(format!("no system entropy: {e}"))
-    })?;
-    Ok(id)
-}
-/// Lock policy, one for the whole crate: a poisoned mutex means a holder
-/// panicked with its invariants half-updated, so nothing may continue on that
-/// state. Report it on stderr and fail the request with SERVERFAULT (RFC 8881
-/// §15.1.1.4). Never recover with `into_inner`. Code that cannot return a
-/// status (a `Drop`) calls this and returns, leaving the poisoned state alone:
-/// every later `lock` of it fails the same way.
-pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    m.lock().map_err(|e| {
-        poisoned(&e);
-        SERVERFAULT
-    })
-}
-/// `lock` for code that answers with an `io::Error`, not a status.
-pub(crate) fn lock_io<T>(m: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
-    m.lock().map_err(|e| {
-        poisoned(&e);
-        io::Error::other("a lock holder panicked")
-    })
-}
-pub(crate) fn poisoned<G>(e: &std::sync::PoisonError<G>) {
-    crate::server::report(format_args!("poisoned lock, failing closed: {e}"));
-}
 /// The operation count an aborted request records. Only a lone SEQUENCE is
 /// replayable without a cached reply (RFC 8881 §2.10.6.1.1), so any count other
 /// than 1 leaves the slot unreplayable, which `replay::aborted` names.
@@ -107,8 +79,6 @@ const _: () = {
     assert!(UPDATE & EXCHANGE_FLAGS == 0);
 };
 
-#[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
-pub(crate) struct ClientId(pub u64);
 pub(crate) type SessionId = [u8; 16];
 
 /// The principal the unit tests act as unless a test says otherwise.

@@ -90,7 +90,7 @@ pub(super) struct Space {
     // session objects even when a client negotiates tiny replay buffers.
     pub(super) sessions: usize,
     /// Session creations refused for want of replay-cache bytes or positions.
-    pub(super) refused: crate::server::Counter,
+    pub(super) refused: crate::report::Counter,
 }
 
 impl Space {
@@ -98,7 +98,7 @@ impl Space {
         Self {
             free: Arc::new(AtomicUsize::new(bytes)),
             sessions: (bytes / 8192).min(2048),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
         }
     }
     // Only the registry holding this budget can spend it. Between planning

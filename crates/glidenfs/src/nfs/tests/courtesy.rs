@@ -2,7 +2,7 @@
 //! 18.46.3). Every expectation below comes from the quoted RFC text.
 use super::*;
 use crate::{
-    session::ClientId,
+    ids::ClientId,
     status::{BAD_SESSION, DENIED, EXPIRED, LOCKED, SHARE_DENIED},
     volume::Shares,
 };

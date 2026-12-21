@@ -152,7 +152,7 @@ type Result<T> = std::result::Result<T, Failure>;
 /// fail the call with `failure`.
 fn fault<E: std::fmt::Display>(what: &'static str, failure: Failure) -> impl FnOnce(E) -> Failure {
     move |error| {
-        crate::server::report(format_args!("krb5i {what}: {error}"));
+        crate::report::report(format_args!("krb5i {what}: {error}"));
         failure
     }
 }
@@ -167,7 +167,7 @@ pub(crate) struct Acceptor {
     established: Counted<Vec<u8>>,
     /// Calls refused for their credential, verifier or context, whoever sent
     /// them: the count an operator watches for a guessing or replaying peer.
-    credential_failures: crate::server::Counter,
+    credential_failures: crate::report::Counter,
 }
 
 fn principal(name: &str) -> io::Result<Name> {
@@ -201,7 +201,7 @@ fn negotiation_room(table: &HashMap<Handle, Arc<Mutex<Context>>>, source: Option
             Err(TryLockError::WouldBlock) => export += 1,
             // A poisoned context still counts, so the table fails closed.
             Err(TryLockError::Poisoned(e)) => {
-                crate::session::poisoned(&e);
+                crate::sync::poisoned(&e);
                 export += 1;
             }
             Ok(_) => {}
@@ -219,7 +219,7 @@ fn close_all<C>(
 ) -> io::Result<()> {
     let mut first = None;
     for entry in table.values() {
-        match crate::session::lock_io(entry) {
+        match crate::sync::lock_io(entry) {
             Ok(mut ctx) => close(&mut ctx),
             Err(e) => {
                 first.get_or_insert(e);
@@ -232,7 +232,7 @@ fn close_all<C>(
 
 impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
-        let mut table = crate::session::lock_io(&self.contexts)?;
+        let mut table = crate::sync::lock_io(&self.contexts)?;
         // A callback holds its context beyond this table. Close it too.
         close_all(&mut table, Context::close)
     }
@@ -290,7 +290,7 @@ impl Acceptor {
             },
             contexts: Mutex::default(),
             established: Counted::new(admission::may_establish),
-            credential_failures: crate::server::Counter::default(),
+            credential_failures: crate::report::Counter::default(),
         })
     }
     /// Whether a call by `who` under `service` gets WRONGSEC on filehandle
@@ -307,8 +307,8 @@ impl Acceptor {
         }
     }
     fn lookup(&self, handle: &[u8]) -> Result<Arc<Mutex<Context>>> {
-        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
-        let table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
+        // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
+        let table = crate::sync::lock(&self.contexts).or(Err(Failure::Context))?;
         table.get(handle).cloned().ok_or(Failure::Credential)
     }
     fn create(&self, source: Option<IpAddr>) -> Result<(Handle, Arc<Mutex<Context>>)> {
@@ -321,8 +321,8 @@ impl Acceptor {
         source: Option<IpAddr>,
         now: Instant,
     ) -> Result<(Handle, Arc<Mutex<Context>>)> {
-        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
-        let mut table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
+        // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
+        let mut table = crate::sync::lock(&self.contexts).or(Err(Failure::Context))?;
         table.retain(|_, entry| {
             // Only recycle unused handles. A request can release the GSS
             // mutex while retaining an Arc through reply signing.
@@ -333,7 +333,7 @@ impl Acceptor {
                         && now.saturating_duration_since(ctx.last_use) < IDLE_CONTEXT
                 })
         });
-        let id = crate::session::random().map_err(fault("entropy", Failure::Context))?;
+        let id = crate::random::random().map_err(fault("entropy", Failure::Context))?;
         if table.contains_key(&id) {
             return Err(Failure::Context);
         }
@@ -372,8 +372,8 @@ impl Acceptor {
             ),
             _ => return Err(Failure::BadCred),
         };
-        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
-        let mut ctx = crate::session::lock(&context).or(Err(Failure::Context))?;
+        // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
+        let mut ctx = crate::sync::lock(&context).or(Err(Failure::Context))?;
         // A negotiation belongs to the address that began it. Anyone else's
         // CONTINUE is an unknown handle and leaves the context untouched.
         if ctx.source != source
@@ -559,8 +559,8 @@ impl Acceptor {
     ) -> Result<()> {
         let (seq, service) = (cred.seq, cred.service);
         let entry = self.lookup(cred.handle)?;
-        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
-        let mut ctx = crate::session::lock(&entry).or(Err(Failure::Context))?;
+        // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
+        let mut ctx = crate::sync::lock(&entry).or(Err(Failure::Context))?;
         let now = Instant::now();
         ctx.check_usable(now)?;
         ctx.accept_call(head, seq, service)?;
@@ -617,8 +617,8 @@ impl Acceptor {
         if service == NONE {
             return Ok(());
         }
-        // discard: the poisoned lock is reported by session::lock; Silent sends no reply and is not counted
-        let mut ctx = crate::session::lock(&entry).or(Err(Failure::Silent))?;
+        // discard: the poisoned lock is reported by sync::lock; Silent sends no reply and is not counted
+        let mut ctx = crate::sync::lock(&entry).or(Err(Failure::Silent))?;
         ctx.protect_results(service, out, body, call.trailer)
     }
 }
@@ -772,7 +772,7 @@ impl Acceptor {
         let (id, context) = self
             .create(None)
             .map_err(|f| io::Error::other(format!("no context table place: {f}")))?;
-        let mut ctx = crate::session::lock_io(&context)?;
+        let mut ctx = crate::sync::lock_io(&context)?;
         ctx.gss = server;
         // The same requirements and admission the handshake's last step
         // applies: the flags, the target, the lifetime and a granted principal.

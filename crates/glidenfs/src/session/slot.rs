@@ -42,7 +42,7 @@ impl Slot {
                 .try_reserve_exact(required - bytes.len())
                 .map_err(|e| {
                     // Capacity overflow or allocation failure: DELAY alone hides which.
-                    crate::server::report(format_args!(
+                    crate::report::report(format_args!(
                         "reply cache reservation of {required} bytes: {e}"
                     ));
                     DELAY

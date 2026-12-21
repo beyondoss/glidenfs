@@ -105,7 +105,7 @@ impl Drop for Link {
         let Some(channel) = self.channel.upgrade() else {
             return;
         };
-        let Ok(mut routes) = crate::session::lock(&channel.routes) else {
+        let Ok(mut routes) = crate::sync::lock(&channel.routes) else {
             return;
         };
         if routes.retired {

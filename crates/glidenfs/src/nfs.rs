@@ -202,7 +202,7 @@ fn answer(
     };
     #[cfg(debug_assertions)]
     if status != 0 {
-        crate::server::report(format_args!(
+        crate::report::report(format_args!(
             "first={} completed={done}/{count} status={status}",
             op.code()
         ));
@@ -498,7 +498,7 @@ fn record_error(
     //# };
     let error = if let Err(e) = result {
         #[cfg(debug_assertions)]
-        crate::server::report(format_args!("operation={op} status={}", e.0));
+        crate::report::report(format_args!("operation={op} status={}", e.0));
         if op == 34 && out.0.len() == offset + 8 {
             out.word(0);
         }

@@ -354,10 +354,10 @@ fn an_unexpected_storage_error_is_reported_on_the_server() -> Result<()> {
         (24, STATUS_DELAY, Some("resource_errors=1: operation 9")),
     ];
     for (errno, status, said) in cases {
-        let before = crate::server::reported();
+        let before = crate::report::reported();
         let _armed = crate::volume::fault::arm(&format!("statvfs=errno:{errno}"))?;
         assert_eq!(w.send(&req)?.status, status, "errno {errno}");
-        let counted: Vec<String> = crate::server::reports_since(before)
+        let counted: Vec<String> = crate::report::reports_since(before)
             .into_iter()
             .filter(|line| line.contains("_errors="))
             .collect();

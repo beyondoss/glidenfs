@@ -1,6 +1,6 @@
 //! One guaranteed admission slot per listener. Remaining slots are shared.
 //! The lock covers counter updates only, never thread creation or RPCs.
-use crate::{pool::Shape, session::lock};
+use crate::{pool::Shape, sync::lock};
 use glidenfs_kernels::admission::{may_preauth_from, may_preauth_pool};
 use std::{
     collections::HashMap,
@@ -19,7 +19,7 @@ pub(crate) struct Counted<K> {
     allow: fn(usize) -> bool,
     held: Arc<Mutex<HashMap<K, usize>>>,
     /// Acquisitions refused because the key was at its cap.
-    refused: crate::server::Counter,
+    refused: crate::report::Counter,
 }
 
 /// One place held under a key. Dropped when the connection or context ends.
@@ -34,7 +34,7 @@ impl<K: Hash + Eq + Clone> Counted<K> {
         Self {
             allow,
             held: Arc::default(),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
         }
     }
 
@@ -42,18 +42,24 @@ impl<K: Hash + Eq + Clone> Counted<K> {
     /// table refuses too, and `lock` reports it: a panic already stops the
     /// server.
     pub(crate) fn acquire(&self, key: &K) -> Option<Slot<K>> {
-        let mut held = lock(&self.held).ok()?;
-        let n = held.get(key).copied().unwrap_or(0);
-        if !(self.allow)(n) {
-            self.refused
-                .bump("source_connections_refused", &format_args!("{n} held"));
-            return None;
-        }
-        held.insert(key.clone(), n + 1);
-        Some(Slot {
-            held: Arc::clone(&self.held),
-            key: key.clone(),
-        })
+        let refused = {
+            let mut held = lock(&self.held).ok()?;
+            let n = held.get(key).copied().unwrap_or(0);
+            if (self.allow)(n) {
+                held.insert(key.clone(), n + 1);
+                return Some(Slot {
+                    held: Arc::clone(&self.held),
+                    key: key.clone(),
+                });
+            }
+            n
+        };
+        // A report may block on stderr: not under the lock.
+        self.refused.bump(
+            "source_connections_refused",
+            &format_args!("{refused} held"),
+        );
+        None
     }
 }
 
@@ -85,7 +91,7 @@ pub(super) type Sources = Counted<IpAddr>;
 pub(super) struct PreAuth {
     in_pool: Arc<AtomicUsize>,
     /// Attempts refused because the whole pool was full.
-    refused: crate::server::Counter,
+    refused: crate::report::Counter,
     sources: Counted<IpAddr>,
 }
 
@@ -93,7 +99,7 @@ impl Default for PreAuth {
     fn default() -> Self {
         Self {
             in_pool: Arc::default(),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
             sources: Counted::new(may_preauth_from),
         }
     }
@@ -210,11 +216,11 @@ mod tests {
             .join()
             .is_err()
         );
-        let before = crate::server::reported();
+        let before = crate::report::reported();
         assert!(poisoned.acquire(&ip(3)).is_none());
-        assert_eq!(crate::server::reported(), before + 1, "refusal reported");
+        assert_eq!(crate::report::reported(), before + 1, "refusal reported");
         drop(slot);
-        assert_eq!(crate::server::reported(), before + 2, "lost slot reported");
+        assert_eq!(crate::report::reported(), before + 2, "lost slot reported");
 
         // Unit: the poisoned table and the pool counter meet only in
         // `PreAuth`, and no wire client can poison a lock. Fail loud (an
@@ -235,12 +241,12 @@ mod tests {
             .join()
             .is_err()
         );
-        let before = crate::server::reported();
+        let before = crate::report::reported();
         for n in 1..=PRE_AUTH_POOL + 1 {
             assert!(pool.acquire(ip(2)).is_none(), "refusal {n}");
         }
         assert_eq!(
-            crate::server::reported(),
+            crate::report::reported(),
             before + PRE_AUTH_POOL + 1,
             "every refusal is reported"
         );

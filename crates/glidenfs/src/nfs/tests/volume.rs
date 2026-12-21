@@ -117,7 +117,7 @@ impl Fixture {
         complete: bool,
         request: u32,
         response: u32,
-    ) -> Result<(Peer, crate::session::ClientId)> {
+    ) -> Result<(Peer, crate::ids::ClientId)> {
         let (session, client) = self.sized_session(256, request, response)?;
         if complete {
             self.export.volume.complete(client)?;
@@ -126,7 +126,7 @@ impl Fixture {
     }
 
     /// A second session of `client`, as a caller of its own.
-    pub(super) fn another_session(&self, client: crate::session::ClientId) -> Result<Peer> {
+    pub(super) fn another_session(&self, client: crate::ids::ClientId) -> Result<Peer> {
         let session = self.create_session(client, 2, 256)?;
         Ok(Peer { session, serial: 0 })
     }

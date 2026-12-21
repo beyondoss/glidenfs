@@ -1,5 +1,7 @@
 //! Unit tests for `server.rs` internals whose inputs no peer can choose.
 use super::*;
+#[cfg(feature = "krb5i")]
+use crate::report::reported;
 use rustix::io::Errno;
 
 /// Unit test because no client can make the kernel report these errnos.

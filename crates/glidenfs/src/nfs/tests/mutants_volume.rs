@@ -545,18 +545,18 @@ fn a_failed_operation_answers_its_status_and_only_what_its_result_type_carries()
 }
 
 // Fail loud (CLAUDE.md): a refused operation is reported, a served one is
-// not. The diagnostic count of this thread (`server::reported`) does not move
+// not. The diagnostic count of this thread (`report::reported`) does not move
 // across COMPOUNDs that succeed and moves when an operation fails.
 #[test]
 fn only_a_failed_compound_reports_a_diagnostic() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("there"), b"")?;
     let mut p = f.caller(true)?;
-    let before = crate::server::reported();
+    let before = crate::report::reported();
     f.expect(&mut p, b"there", &getfh(), 0, "GETFH")?;
-    assert_eq!(crate::server::reported(), before, "a served COMPOUND");
+    assert_eq!(crate::report::reported(), before, "a served COMPOUND");
     f.at(&mut p, Place::Root, &named(OP_LOOKUP, b"absent")?)?;
-    assert!(crate::server::reported() > before, "a failed COMPOUND");
+    assert!(crate::report::reported() > before, "a failed COMPOUND");
     Ok(())
 }
 

@@ -385,11 +385,11 @@ fn a_poisoned_lock_is_refused_and_reported_each_time() {
         std::panic::resume_unwind(Box::new("poison"));
     })
     .join();
-    let before = crate::server::reported();
-    assert_eq!(crate::session::lock(&poisoned).err(), Some(SERVERFAULT));
-    assert_eq!(crate::server::reported(), before + 1);
-    assert!(crate::session::lock_io(&poisoned).is_err());
-    assert_eq!(crate::server::reported(), before + 2);
+    let before = crate::report::reported();
+    assert_eq!(crate::sync::lock(&poisoned).err(), Some(SERVERFAULT));
+    assert_eq!(crate::report::reported(), before + 1);
+    assert!(crate::sync::lock_io(&poisoned).is_err());
+    assert_eq!(crate::report::reported(), before + 2);
 }
 
 // RFC 8881 §18.35.4: "unconfirmed record ... SHOULD be removed", so a full

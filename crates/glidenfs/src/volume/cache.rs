@@ -38,7 +38,7 @@ pub(super) struct Catalog {
     reserved: HashSet<Route>,
     free: usize,
     /// Namespace changes refused because the catalog has no room for a route.
-    refused: crate::server::Counter,
+    refused: crate::report::Counter,
 }
 
 impl Catalog {
@@ -47,7 +47,7 @@ impl Catalog {
             entries: HashMap::new(),
             reserved: HashSet::new(),
             free: (1 << 17).min((1 << 20) / exports),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
         }
     }
 

@@ -294,7 +294,7 @@ fn cl35_a_failed_withdrawal_fails_loudly_and_leaves_the_client() -> Result<()> {
     f.export.volume.test_grace(&root)?;
     let mut alice = who("alice");
     let (client, session) = f.confirmed_as(&mut alice, b"owner")?;
-    f.export.volume.complete(crate::session::ClientId(client))?;
+    f.export.volume.complete(crate::ids::ClientId(client))?;
     assert_eq!(f.destroy_session_as(&mut alice, session)?, OK);
     // The snapshot is written through this name; a directory there fails the write.
     let obstacle = root.join(".glidenfs-clients.tmp");

@@ -35,7 +35,7 @@ pub(super) struct Grace {
     waiting: AtomicBool,
     failed: AtomicBool,
     /// Reclaim records refused at the snapshot's record limit.
-    refused: crate::server::Counter,
+    refused: crate::report::Counter,
 }
 
 impl Grace {
@@ -46,7 +46,7 @@ impl Grace {
             snapshot,
             waiting: AtomicBool::new(!records.is_empty()),
             failed: AtomicBool::new(false),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
             deadline: OnceLock::new(),
             book: Mutex::new(Book {
                 clients: HashMap::new(),
@@ -84,7 +84,7 @@ impl Grace {
         self.snapshot.store(&book.records).map_err(|err| {
             // A failure after rename has an uncertain outcome. Never try
             // to recover by overwriting it with later in-memory changes.
-            crate::server::report(format_args!(
+            crate::report::report(format_args!(
                 "recovery snapshot write failed, new state refused: {err}"
             ));
             self.failed.store(true, Ordering::Release);

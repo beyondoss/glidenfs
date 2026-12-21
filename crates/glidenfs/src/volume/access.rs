@@ -68,7 +68,7 @@ impl Handle {
                 .map_err(|err| {
                     // APPEND decides whether MODIFY and DELETE are granted.
                     // An unknown answer must not grant either.
-                    crate::server::report(format_args!("statx for ACCESS failed: {err}"));
+                    crate::report::report(format_args!("statx for ACCESS failed: {err}"));
                     IO
                 })?;
                 if stat.stx_attributes.contains(fs::StatxAttributes::APPEND) {

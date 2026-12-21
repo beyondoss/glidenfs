@@ -27,12 +27,7 @@ const BOTH: u32 = 3;
 const FIRST_AFTER_CHILD: u32 = 4;
 
 /// A fixture, its first peer and client, and a second peer sharing the client.
-type Pair = (
-    Rc<Fixture>,
-    Peer,
-    crate::session::ClientId,
-    Rc<RefCell<Peer>>,
-);
+type Pair = (Rc<Fixture>, Peer, crate::ids::ClientId, Rc<RefCell<Peer>>);
 
 fn pair() -> Result<Pair> {
     let f = Rc::new(Fixture::new()?);

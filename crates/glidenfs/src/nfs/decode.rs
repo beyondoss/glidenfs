@@ -18,7 +18,8 @@
 //! nothing after it is decoded.
 use super::Op;
 use crate::{
-    session::{ClientId, CreateSessionArgs, ExchangeArgs, MAX_OPS, Offer, Sequence},
+    ids::ClientId,
+    session::{CreateSessionArgs, ExchangeArgs, MAX_OPS, Offer, Sequence},
     status::{NOT_ONLY_OP, NOTSUPP, OP_ILLEGAL, SEQUENCE_POS},
     volume::{
         Bitmap, StateId,

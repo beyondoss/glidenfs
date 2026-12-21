@@ -95,7 +95,7 @@ pub(crate) struct Offer {
 }
 
 /// Callback security offers whose back handle the peer malformed.
-pub(crate) static MALFORMED_HANDLES: crate::server::Counter = crate::server::Counter::new();
+pub(crate) static MALFORMED_HANDLES: crate::report::Counter = crate::report::Counter::new();
 
 impl Offer {
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {

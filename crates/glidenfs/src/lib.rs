@@ -12,10 +12,16 @@
 // Rustdoc compiles examples as separate crates outside Cargo's lint settings.
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 
+// Leaves: they import only each other (verify/duvet/test_layering.py).
+mod ids;
+mod random;
+mod report;
+mod status;
+mod sync;
+mod xdr;
+
 mod rpc;
 mod server;
-mod status;
-mod xdr;
 pub use server::serve_until;
 /// Shorten the lease in this process. Fixture builds only.
 #[cfg(feature = "fixture")]

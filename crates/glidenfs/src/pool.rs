@@ -4,7 +4,7 @@
 //! writeback permits and lock-owner memory all draw on a [`Pool`] of their
 //! own shape: each export keeps a floor no neighbour can take, none exceeds
 //! its ceiling, and a request beyond either is refused, never queued.
-use crate::session::lock;
+use crate::sync::lock;
 use glidenfs_kernels::budget;
 use std::{io, sync::Arc, sync::Mutex};
 
@@ -40,7 +40,7 @@ struct Counts {
 pub(crate) struct Pool {
     counts: Mutex<Counts>,
     /// Requests refused because the export or the process was at its cap.
-    refused: crate::server::Counter,
+    refused: crate::report::Counter,
     name: &'static str,
     ceiling: usize,
     /// Units each export may always take, whatever the others hold.
@@ -91,7 +91,7 @@ impl Pool {
                 held: vec![0; exports],
                 shared: shape.total.saturating_sub(exports * floor),
             }),
-            refused: crate::server::Counter::new(),
+            refused: crate::report::Counter::new(),
             name: shape.name,
             ceiling: shape.ceiling,
             floor,
@@ -110,20 +110,25 @@ impl Pool {
     /// Refuse, never queue, and never take another export's floor. A
     /// poisoned table refuses too: a panic already stops the server.
     pub(crate) fn acquire(self: &Arc<Self>, export: usize) -> Option<Permit> {
-        let mut counts = lock(&self.counts).ok()?;
-        let Counts { held, shared } = &mut *counts;
-        let n = held.get_mut(export)?;
-        if !budget::acquire(*n, self.floor, self.ceiling, *shared) {
-            self.refused
-                .bump(self.name, &format_args!("export {export} holds {n}"));
-            return None;
-        }
-        *shared = budget::shared_after_acquire(*n, self.floor, *shared);
-        *n += 1;
-        Some(Permit {
-            pool: Arc::clone(self),
-            export,
-        })
+        let refused = {
+            let mut counts = lock(&self.counts).ok()?;
+            let Counts { held, shared } = &mut *counts;
+            let n = held.get_mut(export)?;
+            if budget::acquire(*n, self.floor, self.ceiling, *shared) {
+                *shared = budget::shared_after_acquire(*n, self.floor, *shared);
+                *n += 1;
+                return Some(Permit {
+                    pool: Arc::clone(self),
+                    export,
+                });
+            }
+            *n
+        };
+        // Every export shares this lock, and a report may block on stderr: it
+        // is made after the lock is released.
+        self.refused
+            .bump(self.name, &format_args!("export {export} holds {refused}"));
+        None
     }
 }
 
@@ -230,7 +235,7 @@ mod tests {
                 .collect::<io::Result<Vec<_>>>()?;
             assert_eq!(own.len(), floor);
             drop((held, own));
-            let counts = crate::session::lock_io(&pool.counts)?;
+            let counts = crate::sync::lock_io(&pool.counts)?;
             assert_eq!(counts.shared, shape.total - exports * floor);
             assert!(counts.held.iter().all(|n| *n == 0));
         }
@@ -275,7 +280,7 @@ mod tests {
             }
         });
         assert_eq!(
-            crate::session::lock_io(&pool.counts)?.shared,
+            crate::sync::lock_io(&pool.counts)?.shared,
             CONNECTIONS.total - 8 * pool.floor
         );
         Ok(())

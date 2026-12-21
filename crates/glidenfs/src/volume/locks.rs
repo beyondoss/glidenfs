@@ -141,7 +141,7 @@ impl Owner {
         active: usize,
         range: Region,
         acquire: bool,
-        refused: &crate::server::Counter,
+        refused: &crate::report::Counter,
     ) -> Result<StateId> {
         let (before, tail) = owners.split_at_mut_checked(active).ok_or(BAD_STATE)?;
         let (current, after) = tail.split_first_mut().ok_or(BAD_STATE)?;

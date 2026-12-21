@@ -89,13 +89,13 @@ fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::R
         Err(_) => Err(io::Error::other("create")),
     };
     let (unused, context) = make()?;
-    crate::session::lock_io(&context)?.close();
+    crate::sync::lock_io(&context)?.close();
     drop(context);
     let (owned, owned_context) = make()?;
-    crate::session::lock_io(&owned_context)?.close();
+    crate::sync::lock_io(&owned_context)?.close();
     let (live, _) = make()?;
     let (fresh, _) = make()?;
-    let table = crate::session::lock_io(&acceptor.contexts)?;
+    let table = crate::sync::lock_io(&acceptor.contexts)?;
     assert!(
         !table.contains_key(&unused),
         "an unused closed context was kept"
@@ -112,7 +112,7 @@ fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::R
     // a context is refused at the cap whoever holds the places.
     let full = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
     {
-        let mut table = crate::session::lock_io(&full.contexts)?;
+        let mut table = crate::sync::lock_io(&full.contexts)?;
         for n in 0..MAX_CONTEXTS - 1 {
             table.insert([n as u8 + 1; 16], established(None));
         }
@@ -144,7 +144,7 @@ fn a_continue_from_another_source_is_an_unknown_handle() -> io::Result<()> {
     let result = acceptor.establish(CONTINUE, &id, b"token", other, &mut out);
     assert!(matches!(result, Err(Failure::Credential)));
     assert!(out.0.is_empty(), "the foreign peer got a GSS reply");
-    let ctx = crate::session::lock_io(&context)?;
+    let ctx = crate::sync::lock_io(&context)?;
     assert!(
         matches!(ctx.phase, Phase::Negotiating),
         "the foreign CONTINUE ended the owner's negotiation"
@@ -340,11 +340,11 @@ fn dead_contexts_are_refused() -> io::Result<()> {
     ];
     for (n, (age, reason)) in cases.into_iter().enumerate() {
         let mut p = peer()?;
-        let context = crate::session::lock_io(&p.acceptor.contexts)?
+        let context = crate::sync::lock_io(&p.acceptor.contexts)?
             .get(&p.handle)
             .cloned()
             .ok_or_else(|| io::Error::other("no context"))?;
-        age(&mut *crate::session::lock_io(&context)?, idle);
+        age(&mut *crate::sync::lock_io(&context)?, idle);
         let mut cred = Vec::new();
         put(&mut cred, &[1, DATA, 5, INTEGRITY]);
         put_opaque(&mut cred, &p.handle);
@@ -998,17 +998,17 @@ fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
             let p = peer()?;
             let handle = p.handle;
             {
-                let table = crate::session::lock_io(&p.acceptor.contexts)?;
+                let table = crate::sync::lock_io(&p.acceptor.contexts)?;
                 let context = table
                     .get(&handle)
                     .ok_or_else(|| io::Error::other("no context"))?;
                 let start = if name == "idle" { base } else { end };
-                age(&mut *crate::session::lock_io(context)?, start);
+                age(&mut *crate::sync::lock_io(context)?, start);
             }
             p.acceptor
                 .create_at(None, now)
                 .map_err(|_| io::Error::other("create"))?;
-            let present = crate::session::lock_io(&p.acceptor.contexts)?.contains_key(&handle);
+            let present = crate::sync::lock_io(&p.acceptor.contexts)?.contains_key(&handle);
             assert_eq!(
                 present,
                 kept,

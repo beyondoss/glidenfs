@@ -539,20 +539,20 @@ fn concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed() -> Re
 fn first_commit_barrier_failure_reports_io() {
     for errno in [5, 13, 24, 28, 30, 122] {
         let export = Writeback::default();
-        let first = crate::server::reported();
+        let first = crate::report::reported();
         let failure = export.finish_sync(Err(io::Error::from_raw_os_error(errno)));
         assert_eq!(
-            crate::server::reported(),
+            crate::report::reported(),
             first + 1,
             "first failure reported"
         );
         assert_eq!(failure.map_err(|e| export.commit_error(e)), Err(IO));
         assert_eq!(export.ready(), Err(IO));
         // Only the first failure is reported: the export is already fenced.
-        let before = crate::server::reported();
+        let before = crate::report::reported();
         let again = export.finish_sync(Err(io::Error::from_raw_os_error(errno)));
         assert!(again.is_err());
-        assert_eq!(crate::server::reported(), before);
+        assert_eq!(crate::report::reported(), before);
     }
 }
 

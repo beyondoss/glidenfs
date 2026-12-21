@@ -25,7 +25,7 @@ use crate::{
     nfs::Parked,
     pool::{Permit, Share},
     server::Export,
-    session::lock_io,
+    sync::lock_io,
     xdr::Output,
 };
 use std::{
@@ -210,7 +210,7 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
         let spawned =
             thread::Builder::new().spawn_scoped(self.scope, move || work(export, wire, stop, lane));
         if let Err(e) = spawned {
-            crate::server::report(format_args!("connection worker: {e}"));
+            crate::report::report(format_args!("connection worker: {e}"));
             if let Ok(mut state) = lock_io(&self.lane.state) {
                 state.workers -= 1;
                 // Ours is the newest job, unless a parked worker took it.

@@ -4,7 +4,7 @@
 //! expectation comes from the RFC 8881 text quoted at the test, never from
 //! what the code returns.
 use super::*;
-use crate::session::ClientId;
+use crate::ids::ClientId;
 use crate::status::IO;
 use crate::volume::ext4::Ext4;
 
@@ -164,8 +164,8 @@ fn a_failed_file_system_flush_is_an_error_and_is_reported() -> Result<()> {
     let ext4 = Ext4::on_small_backing()?;
     let volume = ext4.attach()?;
     ext4.exhaust_backing()?;
-    let before = crate::server::reported();
+    let before = crate::report::reported();
     assert!(volume.dirty_and_sync_export_for_test().is_err());
-    assert_eq!(crate::server::reported(), before + 1);
+    assert_eq!(crate::report::reported(), before + 1);
     Ok(())
 }

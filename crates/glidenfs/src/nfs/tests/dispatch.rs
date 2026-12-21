@@ -11,9 +11,10 @@
 )]
 use super::*;
 use crate::{
+    ids::ClientId,
     nfs::seam::Gate,
     pool::{Shape, Share},
-    session::{ClientId, SessionId, test_principal},
+    session::{SessionId, test_principal},
 };
 use std::{
     io::{Read, Write},

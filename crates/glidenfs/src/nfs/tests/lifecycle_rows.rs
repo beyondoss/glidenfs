@@ -423,7 +423,7 @@ fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_comple
     let book = before.root.clone();
     before.export.volume.test_grace(&book)?;
     let (holder, _) = before.confirmed_as(&mut by, b"holder")?;
-    let holder = crate::session::ClientId(holder);
+    let holder = crate::ids::ClientId(holder);
     before.export.volume.complete(holder)?;
     before.export.volume.publish_first_state(holder)?;
 

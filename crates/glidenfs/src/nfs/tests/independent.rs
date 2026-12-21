@@ -2,7 +2,7 @@
 //! `state.md` (independence pass, 12-20). Every expectation is quoted from
 //! RFC 8881 in the comment above its test; the server was not consulted.
 use super::*;
-use crate::session::ClientId;
+use crate::ids::ClientId;
 use crate::status::{BAD_SESSION, OP_NOT_IN_SESSION, TOOSMALL};
 
 const OP_FREE_STATEID: u32 = 45;

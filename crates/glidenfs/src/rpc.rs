@@ -178,7 +178,7 @@ impl<'a, W: Write> Wire<'a, W> {
     }
 
     fn write_with<T>(&self, write: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
-        let mut socket = crate::session::lock_io(&self.socket)?;
+        let mut socket = crate::sync::lock_io(&self.socket)?;
         self.failure()?;
         write(&mut socket).inspect_err(|e| {
             if e.kind() == io::ErrorKind::Interrupted {

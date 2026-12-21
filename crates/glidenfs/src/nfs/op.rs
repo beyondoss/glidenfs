@@ -3,7 +3,8 @@
 //! every semantic check, and every effect, belongs to the operation's
 //! execution, in the order the RFC gives its errors.
 use crate::{
-    session::{ClientId, CreateSessionArgs, ExchangeArgs, Offer, Sequence, SessionId},
+    ids::ClientId,
+    session::{CreateSessionArgs, ExchangeArgs, Offer, Sequence, SessionId},
     volume::{
         Bitmap, StateId,
         args::{

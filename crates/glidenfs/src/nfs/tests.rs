@@ -1,11 +1,7 @@
 //! Drive COMPOUND against a real disposable export. Check the backing path
 //! independently of both the reply decoder and the slot cache.
 use super::*;
-use crate::{
-    server::Export,
-    session::{Sessions, random},
-    volume::Volume,
-};
+use crate::{random::random, server::Export, session::Sessions, volume::Volume};
 use std::{fs, path::PathBuf};
 
 mod callbacks;
@@ -98,7 +94,7 @@ impl Fixture {
         Ok(session)
     }
 
-    fn fresh_session(&self, cached: u32) -> Result<([u8; 16], crate::session::ClientId)> {
+    fn fresh_session(&self, cached: u32) -> Result<([u8; 16], crate::ids::ClientId)> {
         self.sized_session(cached, 8192, 256)
     }
 
@@ -108,7 +104,7 @@ impl Fixture {
         cached: u32,
         request: u32,
         response: u32,
-    ) -> Result<([u8; 16], crate::session::ClientId)> {
+    ) -> Result<([u8; 16], crate::ids::ClientId)> {
         self.owned_session(&random::<8>()?, cached, request, response)
     }
 
@@ -120,7 +116,7 @@ impl Fixture {
         cached: u32,
         request: u32,
         response: u32,
-    ) -> Result<([u8; 16], crate::session::ClientId)> {
+    ) -> Result<([u8; 16], crate::ids::ClientId)> {
         let mut arg = Output::default();
         arg.quad(1);
         arg.opaque(owner)?;
@@ -129,7 +125,7 @@ impl Fixture {
         self.export
             .sessions
             .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-        let client = crate::session::ClientId(Input(&reply.0).quad()?);
+        let client = crate::ids::ClientId(Input(&reply.0).quad()?);
         Ok((
             self.create_session_sized(client, 1, cached, (request, response))?,
             client,
@@ -140,7 +136,7 @@ impl Fixture {
     // 1 confirms a fresh client, 2 adds a second session to it.
     fn create_session(
         &self,
-        client: crate::session::ClientId,
+        client: crate::ids::ClientId,
         sequence: u32,
         cached: u32,
     ) -> Result<[u8; 16]> {
@@ -150,7 +146,7 @@ impl Fixture {
     // As `create_session`, with the channels' (request, response) byte limits.
     fn create_session_sized(
         &self,
-        client: crate::session::ClientId,
+        client: crate::ids::ClientId,
         sequence: u32,
         cached: u32,
         (request, response): (u32, u32),

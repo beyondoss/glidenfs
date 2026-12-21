@@ -475,7 +475,7 @@ impl Files<'_> {
             // Taken first: the recovery book ranks above `anonymous`.
             let mut hold = self.volume.recovery_hold()?;
             let shares = node.anonymous.read().map_err(|e| {
-                crate::session::poisoned(&e);
+                crate::sync::poisoned(&e);
                 SERVERFAULT
             })?;
             let mut opens = lock(&self.volume.opens)?;

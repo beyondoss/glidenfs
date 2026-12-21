@@ -86,7 +86,7 @@ impl std::fmt::Debug for Peer {
 
 impl Peer {
     fn live<T>(&self, f: impl FnOnce(&mut Context) -> Option<T>) -> Option<T> {
-        let mut ctx = crate::session::lock(&self.0).ok()?;
+        let mut ctx = crate::sync::lock(&self.0).ok()?;
         if !matches!(ctx.phase, Phase::Active(_)) || Instant::now() >= ctx.until {
             return None;
         }
