@@ -18,9 +18,23 @@ thread_local! {
     static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_ENTRY_STAT: RefCell<Option<VolumeHook>> = const { RefCell::new(None) };
     static MID_ANONYMOUS_IO: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
 
 type VolumeHook = Box<dyn FnOnce(&Volume)>;
+type SiteHook = Box<dyn FnMut(Site<'_>)>;
+
+/// A point inside a durable-state operation where a test looks at the
+/// descriptors the operation holds, or does what a concurrent process can do
+/// there.
+pub(crate) enum Site<'a> {
+    /// `Directory::stage` checked the temporary name and has not created it.
+    StageBefore,
+    /// `Directory::stage` created the temporary file and holds it open.
+    Staged(std::os::fd::BorrowedFd<'a>),
+    /// The revocation marker was created and is held open.
+    Marker(std::os::fd::BorrowedFd<'a>),
+}
 
 /// Which hook an [`Armed`] guard disarms.
 #[derive(Clone, Copy)]
@@ -32,6 +46,7 @@ enum Slot {
     AfterWindowSnapshot,
     AfterEntryStat,
     MidAnonymousIo,
+    Site,
 }
 
 /// Disarms the calling thread's hook when dropped.
@@ -52,6 +67,7 @@ impl Drop for Armed {
             }
             Slot::AfterEntryStat => AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = None),
             Slot::MidAnonymousIo => MID_ANONYMOUS_IO.with(|armed| *armed.borrow_mut() = None),
+            Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
     }
 }
@@ -142,6 +158,21 @@ pub(crate) fn arm_mid_anonymous_io(hook: impl FnOnce() + 'static) -> Armed {
 pub(crate) fn mid_anonymous_io() {
     if let Some(hook) = MID_ANONYMOUS_IO.with(|armed| armed.borrow_mut().take()) {
         hook();
+    }
+}
+
+/// Run `hook` at every [`Site`] this thread reaches until the guard drops.
+pub(crate) fn arm_site(hook: impl FnMut(Site<'_>) + 'static) -> Armed {
+    SITE.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::Site)
+}
+
+/// Called by durable-state operations at each [`Site`].
+pub(crate) fn site(at: Site<'_>) {
+    // The hook may reach another site: run it with the slot empty.
+    if let Some(mut hook) = SITE.with(|armed| armed.borrow_mut().take()) {
+        hook(at);
+        SITE.with(|armed| *armed.borrow_mut() = Some(hook));
     }
 }
 

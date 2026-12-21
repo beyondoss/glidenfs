@@ -5,10 +5,10 @@ use std::{fs::File, io, path::Path};
 
 const MARKER: &str = ".glidenfs-revoked";
 
-pub(super) struct Directory(File);
+pub(crate) struct Directory(File);
 
 impl Directory {
-    pub(super) fn open(root: &Path) -> io::Result<Self> {
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
         Ok(Self(File::from(fs::openat2(
             fs::CWD,
             root,
@@ -18,7 +18,7 @@ impl Directory {
         )?)))
     }
 
-    pub(super) fn revoked(&self) -> io::Result<bool> {
+    pub(crate) fn revoked(&self) -> io::Result<bool> {
         match fs::statat(&self.0, MARKER, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => Ok(true),
             Err(rustix::io::Errno::NOENT) => Ok(false),
@@ -29,7 +29,7 @@ impl Directory {
 
 #[cfg(feature = "krb5i")]
 impl Directory {
-    pub(super) fn require_local_volume(&self) -> io::Result<()> {
+    pub(crate) fn require_local_volume(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let metadata = self.0.metadata()?;
         if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
@@ -46,7 +46,7 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn persist(&self) -> io::Result<()> {
+    pub(crate) fn persist(&self) -> io::Result<()> {
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
         let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
@@ -59,6 +59,10 @@ impl Directory {
         );
         let marker = match created {
             Ok(fd) => {
+                #[cfg(test)]
+                crate::nfs::seam::site(crate::nfs::seam::Site::Marker(
+                    std::os::fd::AsFd::as_fd(&fd),
+                ));
                 // Test seam: a crash here leaves a marker with the creation mode.
                 crate::volume::hit_fault(crate::volume::FaultPoint::MarkerCreated)?;
                 fs::fchmod(&fd, Mode::RUSR | Mode::WUSR)?;

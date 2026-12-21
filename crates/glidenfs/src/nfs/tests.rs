@@ -21,6 +21,7 @@ mod independent_c;
 mod lifecycle_rows;
 mod lifecycle_wire;
 mod mutants;
+mod mutants_durable;
 mod mutants_namespace;
 mod mutants_volume;
 mod principals;

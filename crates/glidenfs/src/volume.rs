@@ -35,6 +35,8 @@ mod courtesy;
 mod creation;
 mod data;
 mod durable;
+#[cfg(test)]
+pub(crate) use durable::Directory as DurableDirectory;
 /// A test arms a syscall fault for its thread, then drives COMPOUND.
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) use durable::fault::arm as arm_fault;

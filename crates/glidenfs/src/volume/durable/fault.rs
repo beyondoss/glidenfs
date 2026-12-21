@@ -15,7 +15,8 @@
 //! unlink took effect, where a later fallible step would fail), and
 //! `marker-created` (a revocation marker was just created, before its final
 //! mode is set: the window of a crash that leaves a marker with the creation
-//! mode only). In-process
+//! mode only), and `access-exec` and `access-append` (before the execute
+//! probe and the append-only attribute read of ACCESS). In-process
 //! tests arm a plan for their own thread with `arm`.
 use std::io;
 
@@ -38,6 +39,10 @@ pub(crate) enum Point {
     Unlinked,
     /// The revocation marker exists, created but not yet given its final mode.
     MarkerCreated,
+    /// Before ACCESS probes execute permission for a directory or executable.
+    AccessExec,
+    /// Before ACCESS reads the attributes that make a file append-only.
+    AccessAppend,
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -80,6 +85,8 @@ mod armed {
                 "linked" => Point::Linked,
                 "unlinked" => Point::Unlinked,
                 "marker-created" => Point::MarkerCreated,
+                "access-exec" => Point::AccessExec,
+                "access-append" => Point::AccessAppend,
                 _ => return None,
             };
             let action = match action.split_once(':') {

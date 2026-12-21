@@ -48,6 +48,9 @@ impl Handle {
         // Directory updates also need search permission. A file's execute
         // bit is independent of both read and write (RFC 8881 §18.1.3).
         let search = supported & (LOOKUP | EXECUTE) != 0 || (directory && writes != 0);
+        if search {
+            durable::fault::hit(durable::fault::Point::AccessExec)?;
+        }
         let executable = search && allowed(Access::EXEC_OK)?;
         if executable {
             granted |= supported & (LOOKUP | EXECUTE);
@@ -55,6 +58,7 @@ impl Handle {
         if writes != 0 && (!directory || executable) && allowed(Access::WRITE_OK)? {
             granted |= writes;
             if writes & (MODIFY | DELETE) != 0 {
+                durable::fault::hit(durable::fault::Point::AccessAppend)?;
                 let stat = fs::statx(
                     &node.file,
                     c"",

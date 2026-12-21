@@ -5,7 +5,7 @@ pub(crate) use admission::PreAuthSlot;
 pub(crate) use admission::{Counted, Slot};
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
-mod revocation;
+pub(crate) mod revocation;
 #[cfg(test)]
 mod tests;
 use crate::{rpc, session::Sessions};
