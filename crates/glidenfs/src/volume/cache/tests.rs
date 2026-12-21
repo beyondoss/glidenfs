@@ -189,12 +189,19 @@ fn create_reserves_before_publication_and_refunds_failed_syscalls() -> Result<()
         let create = mkdir(b"dir")?;
         let held = volume.open_child(&volume.root, b"first")?;
         let before = volume.root.change()?;
+        let refused = lock(&volume.handles)?.catalog.refused.get();
         assert_eq!(call(&mut files, 6, &create), Err(DELAY));
+        assert!(
+            lock(&volume.handles)?.catalog.refused.get() > refused,
+            "a full handle table is counted"
+        );
         assert!(!root.join("dir").try_exists()?);
         drop(held);
 
         lock(&volume.handles)?.catalog.free = 0;
+        let refused = lock(&volume.handles)?.catalog.refused.get();
         assert_eq!(call(&mut files, 6, &create), Err(NO_SPACE));
+        assert!(lock(&volume.handles)?.catalog.refused.get() > refused);
         assert!(!root.join("dir").try_exists()?);
         lock(&volume.handles)?.catalog.free = 1;
         assert_eq!(call(&mut files, 6, &mkdir(b"second")?), Err(EXIST));

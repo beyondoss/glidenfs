@@ -34,6 +34,8 @@ pub(super) struct Grace {
     deadline: OnceLock<Instant>,
     waiting: AtomicBool,
     failed: AtomicBool,
+    /// Reclaim records refused at the snapshot's record limit.
+    refused: crate::server::Counter,
 }
 
 impl Grace {
@@ -44,6 +46,7 @@ impl Grace {
             snapshot,
             waiting: AtomicBool::new(!records.is_empty()),
             failed: AtomicBool::new(false),
+            refused: crate::server::Counter::new(),
             deadline: OnceLock::new(),
             book: Mutex::new(Book {
                 clients: HashMap::new(),
@@ -119,7 +122,11 @@ impl Grace {
         match book.records.get(&id) {
             Some(Kind::Eligible) => return Ok(()),
             Some(Kind::Participant) if kind == Kind::Participant => return Ok(()),
-            None if book.records.len() >= snapshot::LIMIT => return Err(DELAY),
+            None if book.records.len() >= snapshot::LIMIT => {
+                self.refused
+                    .bump("grace_records_refused", &"reclaim records at the book limit");
+                return Err(DELAY);
+            }
             _ => {}
         }
         book.records.insert(id, kind);
@@ -650,7 +657,9 @@ mod tests {
             grace.snapshot.store(&records)?;
             let v = server(path)?;
             v.confirm(B, b"next", 2, None)?;
+            let refused = v.grace.as_ref().ok_or(BAD_STATE)?.refused.get();
             assert_eq!(v.complete(B), Err(DELAY));
+            assert!(v.grace.as_ref().ok_or(BAD_STATE)?.refused.get() > refused);
             assert_eq!(Snapshot::load(path, &KEY)?.1, records);
             v.confirm(A, &0_usize.to_be_bytes(), 1, None)?;
             assert!(v.grant(A, true)?.is_some());

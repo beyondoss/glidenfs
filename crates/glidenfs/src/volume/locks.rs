@@ -13,6 +13,7 @@ const MAX_OWNERS: usize = 4096;
 const PROCESS_OWNERS: usize = 16_384;
 /// How the process pool is divided (floor per export, `MAX_OWNERS` ceiling).
 pub(super) const SHAPE: crate::pool::Shape = crate::pool::Shape {
+    name: "lock_owners_refused",
     total: PROCESS_OWNERS,
     ceiling: MAX_OWNERS,
     min_floor: 1,
@@ -135,7 +136,13 @@ impl Owner {
     // RFC 8881 §9.5. A lock-owner can span several opens. Transactions
     // change the covered bytes across all of them but only advance the
     // stateid used for the operation. No partial changes on a quota error.
-    fn modify(owners: &mut [Self], active: usize, range: Region, acquire: bool) -> Result<StateId> {
+    fn modify(
+        owners: &mut [Self],
+        active: usize,
+        range: Region,
+        acquire: bool,
+        refused: &crate::server::Counter,
+    ) -> Result<StateId> {
         let (before, tail) = owners.split_at_mut_checked(active).ok_or(BAD_STATE)?;
         let (current, after) = tail.split_first_mut().ok_or(BAD_STATE)?;
         // Only a strict subrange unlock can grow the interval set.
@@ -144,6 +151,7 @@ impl Owner {
         let full = if acquire { DELAY } else { LOCK_RANGE };
         let held = current.changed_ranges(range, acquire);
         if held.len() > MAX_RANGES_PER_STATE {
+            refused.bump("lock_limit_refused", &"ranges per lock state");
             return Err(full);
         }
         let mut total = held.len();
@@ -156,6 +164,7 @@ impl Owner {
             {
                 let remaining = sibling.changed_ranges(range, false);
                 if remaining.len() > MAX_RANGES_PER_STATE {
+                    refused.bump("lock_limit_refused", &"ranges per lock state");
                     return Err(full);
                 }
                 total += remaining.len();
@@ -165,6 +174,7 @@ impl Owner {
             }
         }
         if total > MAX_RANGES {
+            refused.bump("lock_limit_refused", &"ranges per export");
             return Err(full);
         }
         for (sibling, remaining) in changes {
@@ -296,7 +306,7 @@ impl Files<'_> {
             .ok_or(BAD_STATE)?;
         state.check(owners.get(index).ok_or(BAD_STATE)?.state)?;
         budget.check(16)?;
-        let updated = Owner::modify(&mut owners, index, region, false)?;
+        let updated = Owner::modify(&mut owners, index, region, false, &self.volume.refused)?;
         updated.encode(out);
         self.state = Some(updated);
         Ok(())
@@ -467,10 +477,14 @@ impl Files<'_> {
             index
         } else {
             if owners.len() >= MAX_OWNERS {
+                self.volume
+                    .refused
+                    .bump("lock_limit_refused", &"lock owners per export");
                 return Err(DELAY);
             }
             // Refuse, never queue, once the process pool leaves this export
             // only its floor: another export's records are never evicted.
+            // The pool counts the refusal (`lock_owners_refused`).
             let charge = self.volume.lock_share.acquire().ok_or(DELAY)?;
             let mut state = self.volume.fresh_stateid()?;
             state.seq = 0;
@@ -487,7 +501,7 @@ impl Files<'_> {
             index
         };
         let change =
-            grace::Grant::install(grant, || Owner::modify(&mut owners, active, region, true));
+            grace::Grant::install(grant, || Owner::modify(&mut owners, active, region, true, &self.volume.refused));
         if change.is_err() && prior.is_none() {
             owners.pop();
         }

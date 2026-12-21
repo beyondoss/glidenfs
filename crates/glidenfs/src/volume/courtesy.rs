@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 /// state a live client of the export could have held anyway; the cap bounds
 /// how long a dead one keeps the export's room, never the live clients.
 pub(super) const SHAPE: Shape = Shape {
+    name: "courtesy_refused",
     total: 4096,
     ceiling: 1024,
     min_floor: 16,

@@ -18,6 +18,8 @@ use std::{
 pub(crate) struct Counted<K> {
     allow: fn(usize) -> bool,
     held: Arc<Mutex<HashMap<K, usize>>>,
+    /// Acquisitions refused because the key was at its cap.
+    refused: crate::server::Counter,
 }
 
 /// One place held under a key. Dropped when the connection or context ends.
@@ -32,6 +34,7 @@ impl<K: Hash + Eq + Clone> Counted<K> {
         Self {
             allow,
             held: Arc::default(),
+            refused: crate::server::Counter::new(),
         }
     }
 
@@ -42,6 +45,8 @@ impl<K: Hash + Eq + Clone> Counted<K> {
         let mut held = lock(&self.held).ok()?;
         let n = held.get(key).copied().unwrap_or(0);
         if !(self.allow)(n) {
+            self.refused
+                .bump("source_connections_refused", &format_args!("{n} held"));
             return None;
         }
         held.insert(key.clone(), n + 1);
@@ -79,6 +84,8 @@ pub(super) type Sources = Counted<IpAddr>;
 /// first, so it can never fill the pool for everyone else.
 pub(super) struct PreAuth {
     in_pool: Arc<AtomicUsize>,
+    /// Attempts refused because the whole pool was full.
+    refused: crate::server::Counter,
     sources: Counted<IpAddr>,
 }
 
@@ -86,6 +93,7 @@ impl Default for PreAuth {
     fn default() -> Self {
         Self {
             in_pool: Arc::default(),
+            refused: crate::server::Counter::new(),
             sources: Counted::new(may_preauth_from),
         }
     }
@@ -105,6 +113,10 @@ impl PreAuth {
         self.in_pool
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 may_preauth_pool(n).then_some(n + 1)
+            })
+            .map_err(|n| {
+                self.refused
+                    .bump("pre_auth_pool_refused", &format_args!("{n} held"));
             })
             .ok()?;
         Some(PreAuthSlot {
@@ -126,6 +138,7 @@ pub(super) const PER_EXPORT: usize = 256;
 /// The shape of the connection pool: each export may always open its fore
 /// channel, back channel and one spare, however full the process is.
 pub(super) const CONNECTIONS: Shape = Shape {
+    name: "connections_refused",
     total: 512,
     ceiling: PER_EXPORT,
     min_floor: 2,
@@ -149,6 +162,8 @@ mod tests {
             .collect();
         assert_eq!(held.len(), PRE_AUTH_POOL);
         assert!(a.acquire(ip(200)).is_none());
+        assert_eq!(a.refused.get(), 1, "the full pool is counted");
+        assert_eq!(b.refused.get(), 0);
         // Another export's pool is untouched.
         assert!(b.acquire(ip(200)).is_some());
         // An authenticated (dropped) slot is reusable at once.
@@ -163,6 +178,11 @@ mod tests {
             .filter_map(|_| pool.acquire(ip(1)))
             .collect();
         assert_eq!(held.len(), PRE_AUTH_PER_SOURCE);
+        assert_eq!(
+            pool.sources.refused.get(),
+            (PRE_AUTH_POOL - PRE_AUTH_PER_SOURCE) as u64,
+            "every source-cap refusal is counted"
+        );
         assert!(pool.acquire(ip(2)).is_some());
 
         // Fail loud: a table whose holder panicked refuses every new

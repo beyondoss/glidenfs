@@ -585,6 +585,8 @@ struct Gate<'a> {
     sources: &'a admission::Sources,
     pool: &'a Arc<crate::pool::Pool>,
     index: usize,
+    /// Connections refused because the export's socket table was full.
+    refused: Counter,
 }
 
 /// What an admitted connection holds until its handler ends.
@@ -610,6 +612,10 @@ impl Gate<'_> {
         if readers.sockets.len() == admission::PER_EXPORT {
             readers.sockets.retain(|s| s.strong_count() != 0);
             if readers.sockets.len() == admission::PER_EXPORT {
+                self.refused.bump(
+                    "export_sockets_refused",
+                    &format_args!("{} live", admission::PER_EXPORT),
+                );
                 return None;
             }
         }
@@ -728,6 +734,7 @@ fn accept(
         sources: &sources,
         pool,
         index,
+        refused: Counter::new(),
     };
     thread::scope(|scope| {
         let mut readers = Readers {

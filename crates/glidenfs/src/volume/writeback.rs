@@ -19,6 +19,7 @@ const PER_EXPORT: usize = 128;
 const PROCESS: usize = 1024;
 /// How the process pool is divided (floor per export, `PER_EXPORT` ceiling).
 pub(super) const SHAPE: Shape = Shape {
+    name: "writeback_permits_refused",
     total: PROCESS,
     ceiling: PER_EXPORT,
     min_floor: 1,

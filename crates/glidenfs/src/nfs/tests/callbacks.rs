@@ -714,7 +714,11 @@ fn a_refused_create_session_recalls_slots_and_the_reduced_session_frees_them() -
     let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
     bring_up(&export, id, &mut bindings)?;
     let other = new_client(&export, b"other")?;
+    // An operator sees the exhaustion: the refusal is counted
+    // (`session_space_refused`) while the wire reply stays NO_SPACE.
+    let refused = export.sessions.space_refused()?;
     assert_eq!(create_again(&export, other, 1, GRANTED), Err(NO_SPACE));
+    assert_eq!(export.sessions.space_refused()?, refused + 1);
     let call = next_call(&mut bindings)?.ok_or(INVAL)?;
     assert_eq!(call.procedure, CB_COMPOUND);
     let (_, _, rest) = cb_sequence(&call)?;

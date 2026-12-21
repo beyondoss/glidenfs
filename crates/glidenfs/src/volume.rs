@@ -364,6 +364,8 @@ pub(crate) struct Volume {
     /// This export's share of the process lock-owner pool (rank 4, with `locks`).
     lock_share: crate::pool::Share,
     courtesy: courtesy::Table,
+    /// Requests refused at a lock-table cap.
+    refused: crate::server::Counter,
 }
 /// The process-wide pools every export's volume draws on
 /// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
@@ -413,6 +415,7 @@ impl Shares {
     #[cfg(test)]
     pub(crate) fn with_courtesy_cap(self, cap: usize) -> Self {
         let shape = crate::pool::Shape {
+            name: "courtesy_refused",
             total: cap,
             ceiling: cap,
             min_floor: cap,
@@ -529,6 +532,7 @@ impl Volume {
             writeback: writeback::Writeback::new(shares.writeback),
             lock_share: shares.locks,
             courtesy: courtesy::Table::new(shares.courtesy),
+            refused: crate::server::Counter::new(),
         })
     }
     pub(crate) fn compound(&self, client: ClientId) -> Files<'_> {

@@ -9,7 +9,8 @@ pub(super) fn state_limit(exports: usize) -> usize {
     (65_536 / exports).min(1024)
 }
 
-pub(super) struct Slots(Arc<AtomicUsize>);
+/// Free descriptor slots, and how many opens were refused for want of one.
+pub(super) struct Slots(Arc<AtomicUsize>, crate::server::Counter);
 
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
@@ -33,7 +34,7 @@ impl std::ops::Deref for Descriptor {
 
 impl Slots {
     pub(super) fn new(limit: usize) -> Self {
-        Self(Arc::new(AtomicUsize::new(limit)))
+        Self(Arc::new(AtomicUsize::new(limit)), crate::server::Counter::new())
     }
 
     // The caller holds opens through installation. Even a cache hit must
@@ -57,8 +58,11 @@ impl Slots {
         } else {
             self.0
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                // discard: an exhausted counter: the caller's status is the whole cause
-                .map_err(|_| DELAY)?;
+                .map_err(|left| {
+                    self.1
+                        .bump("fd_budget_refused", &format_args!("{left} slots free"));
+                    DELAY
+                })?;
             Arc::new(Permit(self.0.clone()))
         };
         Ok(Arc::new(Descriptor { file, permit }))
@@ -164,7 +168,10 @@ mod tests {
             assert_eq!(reader.as_raw_fd(), io(&right, b, 1)?.as_raw_fd());
             volume.release_clients(|c| c == ClientId(2))?;
             assert!(matches!(io(&right, b, 1), Err(BAD_STATE)));
+            // The refusal is counted (`fd_budget_refused`); the reply is unchanged.
+            let refused = volume.data_slots.1.get();
             assert_eq!(open(&mut left, 1, 2), Err(DELAY));
+            assert_eq!(volume.data_slots.1.get(), refused + 1);
             let mut content = [0; 3];
             reader.read_exact_at(&mut content, 0)?;
             assert_eq!(&content, b"abc");

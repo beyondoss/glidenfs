@@ -603,6 +603,12 @@ impl Sessions {
         self.owner = owner;
     }
 
+    /// Session creations refused for want of replay space, as counted.
+    #[cfg(test)]
+    pub(crate) fn space_refused(&self) -> Result<u64> {
+        Ok(lock(&self.table)?.space.refused.get())
+    }
+
     fn with_space(bytes: usize) -> io::Result<Self> {
         Ok(Self {
             owner: random()?,

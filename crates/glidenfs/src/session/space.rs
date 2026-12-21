@@ -82,6 +82,8 @@ pub(super) struct Space {
     // Thread and transport limits are separate. Bound the number of
     // session objects even when a client negotiates tiny replay buffers.
     pub(super) sessions: usize,
+    /// Session creations refused for want of replay-cache bytes or positions.
+    pub(super) refused: crate::server::Counter,
 }
 
 impl Space {
@@ -89,6 +91,7 @@ impl Space {
         Self {
             free: Arc::new(AtomicUsize::new(bytes)),
             sessions: (bytes / 8192).min(2048),
+            refused: crate::server::Counter::new(),
         }
     }
     // Only the registry holding this budget can spend it. Between planning
@@ -102,6 +105,7 @@ impl Space {
         // A grant always needs enough space for one entire slot.
         let remaining = self.sessions.saturating_sub(live);
         if remaining == 0 {
+            self.refuse(&format_args!("{live} sessions of {}", self.sessions));
             return Err(NO_SPACE);
         }
         let limit = if live < 64 {
@@ -111,6 +115,7 @@ impl Space {
         };
         let slots = (fore.slots as usize).min(limit).min(capacity);
         if slots == 0 {
+            self.refuse(&format_args!("{available} bytes free, {each} per slot"));
             return Err(NO_SPACE);
         }
         // discard: TryFromIntError carries no information; the size is the caller's
@@ -118,13 +123,19 @@ impl Space {
         Ok(each * slots)
     }
 
+    fn refuse(&self, cause: &dyn std::fmt::Display) {
+        self.refused.bump("session_space_refused", cause);
+    }
+
     pub(super) fn charge(&self, bytes: usize) -> Result<Charge> {
         self.free
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(bytes)
             })
-            // discard: an exhausted counter: the caller's status is the whole cause
-            .map_err(|_| NO_SPACE)?;
+            .map_err(|left| {
+                self.refuse(&format_args!("{left} bytes free, {bytes} wanted"));
+                NO_SPACE
+            })?;
         Ok(Charge {
             free: Arc::clone(&self.free),
             bytes: AtomicUsize::new(bytes),

@@ -14,6 +14,8 @@ const MAX_EXPORTS: usize = 256;
 /// How much a pool holds and how it is divided.
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {
+    /// Names the pool in its refusal count.
+    pub(crate) name: &'static str,
     /// Units in the whole process.
     pub(crate) total: usize,
     /// Most one export may hold.
@@ -30,6 +32,9 @@ struct Counts {
 
 pub(crate) struct Pool {
     counts: Mutex<Counts>,
+    /// Requests refused because the export or the process was at its cap.
+    refused: crate::server::Counter,
+    name: &'static str,
     ceiling: usize,
     /// Units each export may always take, whatever the others hold.
     floor: usize,
@@ -79,6 +84,8 @@ impl Pool {
                 held: vec![0; exports],
                 shared: shape.total.saturating_sub(exports * floor),
             }),
+            refused: crate::server::Counter::new(),
+            name: shape.name,
             ceiling: shape.ceiling,
             floor,
         })
@@ -100,6 +107,8 @@ impl Pool {
         let Counts { held, shared } = &mut *counts;
         let n = held.get_mut(export)?;
         if !budget::acquire(*n, self.floor, self.ceiling, *shared) {
+            self.refused
+                .bump(self.name, &format_args!("export {export} holds {n}"));
             return None;
         }
         *shared = budget::shared_after_acquire(*n, self.floor, *shared);
@@ -112,6 +121,12 @@ impl Pool {
 }
 
 impl Share {
+    /// Refusals this pool has counted.
+    #[cfg(test)]
+    pub(crate) fn refused(&self) -> u64 {
+        self.pool.refused.get()
+    }
+
     pub(crate) fn acquire(&self) -> Option<Permit> {
         self.pool.acquire(self.export)
     }
@@ -153,6 +168,7 @@ impl Drop for Permit {
 mod tests {
     use super::*;
     const CONNECTIONS: Shape = Shape {
+        name: "connections_refused",
         total: 512,
         ceiling: 256,
         min_floor: 2,
@@ -171,6 +187,7 @@ mod tests {
     #[test]
     fn a_full_process_leaves_every_export_its_floor() -> io::Result<()> {
         let small = Shape {
+            name: "small_refused",
             total: 10,
             ceiling: 10,
             min_floor: 1,
@@ -214,7 +231,9 @@ mod tests {
         let pool = Pool::new(shape, 1)?;
         let held: Vec<_> = (0..shape.ceiling).filter_map(|_| pool.acquire(0)).collect();
         assert_eq!(held.len(), shape.ceiling);
+        let before = pool.refused.get();
         assert!(pool.acquire(0).is_none());
+        assert_eq!(pool.refused.get(), before + 1, "a cap refusal is counted");
         drop(held);
         assert!(pool.acquire(0).is_some());
         assert!(Pool::new(shape, 0).is_err() && Pool::new(shape, MAX_EXPORTS + 1).is_err());

@@ -37,6 +37,8 @@ pub(super) struct Catalog {
     entries: HashMap<Vec<u8>, Entry>,
     reserved: HashSet<Route>,
     free: usize,
+    /// Namespace changes refused because the catalog has no room for a route.
+    refused: crate::server::Counter,
 }
 
 impl Catalog {
@@ -45,11 +47,13 @@ impl Catalog {
             entries: HashMap::new(),
             reserved: HashSet::new(),
             free: (1 << 17).min((1 << 20) / exports),
+            refused: crate::server::Counter::new(),
         }
     }
 
     fn reserve(&mut self, route: Route) -> Result<()> {
         if self.free == 0 {
+            self.refused.bump("handle_catalog_refused", &"no route slots free");
             return Err(NO_SPACE);
         }
         if !self.reserved.insert(route) {
@@ -160,6 +164,7 @@ impl Source<'_> {
             return Ok(None);
         }
         if catalog.free == 0 && !catalog.reserved.contains(&route) {
+            catalog.refused.bump("handle_catalog_refused", &"no route slots free");
             return Err(DELAY);
         }
         Ok(Some(route))
@@ -203,6 +208,9 @@ impl Handles {
             }
             self.order.push_back(key);
         }
+        self.catalog
+            .refused
+            .bump("handle_table_refused", &"every resident handle is in use");
         Err(DELAY)
     }
 
