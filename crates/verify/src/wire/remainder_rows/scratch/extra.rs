@@ -265,8 +265,11 @@ pub(super) fn current_stateid(t: &mut Tree<'_, '_>) -> Result<()> {
     t.go("r4-lock-write-locku-current", &[CSID4], (&body, 5))?;
 
     // OPEN then LOOKUP: the current stateid is (0, 0) after any operation that sets the filehandle.
-    let body = then(then(t.create("c5")?, &lookup("c5")?), &close(&CURRENT));
-    let sent = t.go("r4-open-lookup-close-current", &[CSID5], (&body, 4))?;
+    let body = then(
+        then(then(t.create("c5")?, &t.in_scratch()?), &lookup("c5")?),
+        &close(&CURRENT),
+    );
+    let sent = t.go("r4-open-lookup-close-current", &[CSID5], (&body, 5))?;
     t.close_by_name(("r4-lookup-c5", "r4-close-c5"), &sent, "c5")?;
     let body = then(
         then(t.create("c8")?, &getfh()),

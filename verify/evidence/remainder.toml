@@ -19,6 +19,10 @@ test = "live_ext4_remainder_clients"
 name = "remainder_conn"
 test = "live_ext4_remainder_conn"
 
+[[case]]
+name = "remainder_programs"
+test = "live_ext4_remainder_programs"
+
 [[row]]
 id = "RC03"
 case = "remainder"
@@ -2495,4 +2499,26 @@ quote = "If the server supports the new _WANT_ flags and the client sends one"
 step = "d9-read-want-deleg"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:OK"]
 assert = ["res.OPEN.delegation['type'] != 1"]
+
+[[row]]
+id = "CSESS20"
+case = "remainder_programs"
+offsets = [1336917]
+quote = "This is the ONC RPC program number the server MUST"
+step = "csp-null-a"
+expect_any = [[]]
+assert = ["req.rpc['proc'] == 0 and req.rpc['prog'] == 1073741828"]
+peers = ["glidenfs"]
+solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a probe to decode"
+
+[[row]]
+id = "CSESS21"
+case = "remainder_programs"
+offsets = [1336917]
+quote = "This is the ONC RPC program number the server MUST"
+step = "csp-null-b"
+expect_any = [[]]
+assert = ["req.rpc['proc'] == 0 and req.rpc['vers'] == 1 and req.rpc['prog'] == 1073741824"]
+peers = ["glidenfs"]
+solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a probe to decode"
 # r4 end

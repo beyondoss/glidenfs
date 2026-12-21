@@ -14,6 +14,7 @@ mod conn;
 mod scratch;
 mod sessions;
 pub(crate) use callbacks::check as check_callbacks;
+pub(crate) use callbacks::check_programs;
 pub(crate) use clients::check as check_clients;
 pub(crate) use conn::check as check_conn;
 
@@ -311,6 +312,8 @@ const TRUNK1: (&str, &[u64]) = ("TRUNK1", &[93_523]);
 const TRUNK2: (&str, &[u64]) = ("TRUNK2", &[93_523, 1_351_021]);
 const DELEG4: (&str, &[u64]) = ("DELEG4", &[1_194_362]);
 const DELEG9: (&str, &[u64]) = ("DELEG9", &[1_194_362]);
+const CSESS20: (&str, &[u64]) = ("CSESS20", &[1_336_917]);
+const CSESS21: (&str, &[u64]) = ("CSESS21", &[1_336_917]);
 // r4 consts end
 
 /// One session slot and its next sequence ID; every in-session step advances it.

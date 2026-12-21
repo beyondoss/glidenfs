@@ -110,6 +110,8 @@ pub(super) struct Recorder<'a> {
     xid: u32,
     marks: Vec<Mark>,
     callbacks: VecDeque<Pending>,
+    /// The program number the server must use in callbacks: the one CREATE_SESSION offered.
+    program: u32,
 }
 
 #[cfg(feature = "krb5i")]
@@ -169,6 +171,7 @@ impl<'a> Recorder<'a> {
             xid: 0,
             marks: Vec::new(),
             callbacks: VecDeque::new(),
+            program: CB_PROGRAM,
         }
     }
 
@@ -187,6 +190,11 @@ impl<'a> Recorder<'a> {
         #[cfg(feature = "krb5i")]
         self.contexts.push(Vec::new());
         self
+    }
+
+    /// The callback program number the session offers (RFC 8881 §18.36.3 `csa_cb_program`).
+    pub(super) fn set_callback_program(&mut self, program: u32) {
+        self.program = program;
     }
 
     /// Add a second connection to the same export. `second_connection` sends the next calls on it.
@@ -401,10 +409,9 @@ impl<'a> Recorder<'a> {
                 }
                 transport::Next::Record(record) if record.get(4..8) == Some(&[0u8; 4][..]) => {
                     Self::answer_stream(
-                        &mut *lane.capture,
-                        &mut *stream,
+                        (&mut *lane.capture, &mut *stream),
                         &mut self.callbacks,
-                        record,
+                        (self.program, record),
                     )
                     .map_err(|e| format!("{step}: {e}"))?;
                 }
@@ -451,12 +458,11 @@ impl<'a> Recorder<'a> {
     /// Answer a callback CALL as a client that accepts everything (RFC 8881 §19, §20), record both
     /// frames in the server's direction and queue it for `callback`.
     fn answer_stream(
-        capture: &mut File,
-        stream: &mut TcpStream,
+        (capture, stream): (&mut File, &mut TcpStream),
         callbacks: &mut VecDeque<Pending>,
-        request: Vec<u8>,
+        (program, request): (u32, Vec<u8>),
     ) -> Result<()> {
-        let reply = callback_reply(&request)?;
+        let reply = callback_reply(program, &request)?;
         transport::write_frame(capture, &request, BACK)?;
         transport::send_call(stream, &reply)?;
         transport::write_frame(capture, &reply, BACK)?;
@@ -482,10 +488,9 @@ impl<'a> Recorder<'a> {
                 "a reply where a callback was due",
             )?;
             Self::answer_stream(
-                &mut *lane.capture,
-                &mut *stream,
+                (&mut *lane.capture, &mut *stream),
                 &mut self.callbacks,
-                record,
+                (self.program, record),
             )
             .map_err(|e| format!("{step}: {e}"))?;
         }
@@ -571,13 +576,13 @@ impl<'a> Recorder<'a> {
 /// The reply of a client that accepts a callback: CB_NULL succeeds, and every operation of a
 /// CB_COMPOUND answers NFS4_OK, echoing CB_SEQUENCE (RFC 8881 §20.9.2). An operation this recorder does
 /// not know is an error, never a guess.
-fn callback_reply(request: &[u8]) -> Result<Vec<u8>> {
+fn callback_reply(program: u32, request: &[u8]) -> Result<Vec<u8>> {
     let mut call = Xdr(request);
     let xid = call.word()?;
     for (field, value) in [("CALL", 0), ("RPC version", 2)] {
         call.expect(field, value)?;
     }
-    call.expect("callback program", CB_PROGRAM)?;
+    call.expect("callback program", program)?;
     call.expect("callback version", 1)?;
     let procedure = call.word()?;
     call.word()?; // credential flavor

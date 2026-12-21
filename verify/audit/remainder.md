@@ -721,7 +721,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | COUR7 | st_courtesy.testExpiringManyClients | stress | `--courtesy COUR7`; PASS on both | ~ state ST-L04, ST-R02; io-recovery SS-10; locking LK-51, LK-52 | yes | - |
 | CSESS1 | st_create_session.testSupported1 | smoke | smoke (default); required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
 | CSESS10 | st_create_session.testPrincipalCollision2 | cross-principal | Identity profile; PASS on both (single AUTH_SYS identity) | ~ sessions CS1-CS28 | yes (cannot prove caller separation; krb5i grant tests cover it) | - |
-| CSESS15 | st_create_session.testBadFlag | session-errors | `--session-errors`; required PASS on both fixtures | = CS8 | yes | - |
+| CSESS15 | st_create_session.testBadFlag | session-errors | `--session-errors`; required PASS on both fixtures | = CS8 | yes | Evidence: n/a, no sentence of RFC 8881 requires NFS4ERR_INVAL for undefined csa_flags bits, so there is nothing to decide. |
 | CSESS16 | st_create_session.testCbSecParms | GSS | `--callback-parameters`; GlideNFS NOENT (upstream 0/2, RFC check 2/2), Linux OK (upstream 2/2, RFC check 0/2) | ~ sessions CS (callback_sec_parms); remainder CB01 | yes (the unchanged driver asserts NFS4_OK where §18.36.3 requires NOENT) | - |
 | CSESS16a | st_create_session.testCbSecParmsDec | GSS | `--callback-parameters`; GlideNFS NOENT (upstream 0/2, RFC check 2/2), Linux OK (upstream 2/2, RFC check 0/2) | ~ sessions CS (callback_sec_parms); remainder CB01 | yes (the unchanged driver asserts NFS4_OK where §18.36.3 requires NOENT) | - |
 | CSESS17 | st_create_session.testRdmaArray0 | normal | `--baseline`; required PASS on both fixtures | = CS26 | yes | - |
@@ -737,7 +737,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | CSESS25 | st_create_session.testTooSmallMaxRS | normal | `--baseline`; required PASS on both fixtures | = CS11 | yes | - |
 | CSESS26 | st_create_session.testRepTooBig | normal | `--baseline`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
 | CSESS27 | st_create_session.testRepTooBigToCache | normal | `--baseline`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
-| CSESS28 | st_create_session.testTooSmallMaxReq | normal | `--baseline`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
+| CSESS28 | st_create_session.testTooSmallMaxReq | normal | `--baseline`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | Evidence: n/a, the RFC 8881 §18.36.3 sentence that asks for NFS4ERR_TOOSMALL names ca_maxresponsesize, not ca_maxrequestsize, which this test sets. |
 | CSESS29 | st_create_session.testDRCMemLeak | stress | `--session-limits`; PASS on both | = CS17 | yes | - |
 | CSESS2b | st_create_session.testSupported2b | normal | `--baseline`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
 | CSESS3 | st_create_session.testNoExchange | session-errors | `--session-errors`; required PASS on both fixtures | = CS14 | yes | - |
@@ -813,7 +813,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | EID6h | st_exchange_id.testUpdate111 | normal | `--baseline`; required PASS on both fixtures | ~ sessions CL1-CL35 | yes | - |
 | EID7 | st_exchange_id.testSupported1a | session-errors | `--session-errors`; required PASS on both fixtures | = CL3 | yes | - |
 | EID8 | st_exchange_id.testNotOnlyOp | normal | `--baseline`; required PASS on both fixtures | ~ sessions SQ (NOT_ONLY_OP), CL1-CL35 | yes | - |
-| EID9 | st_exchange_id.testLeasePeriod | lease | `--lease` (780 s cap per side); PASS on both | = ST-L08 | yes | - |
+| EID9 | st_exchange_id.testLeasePeriod | lease | `--lease` (780 s cap per side); PASS on both | = ST-L08 | yes | Evidence: n/a, the SHOULD concerns lease expiry, which needs a wait of a whole lease on both peers and is not recorded in this round. |
 | FFGDI1 | st_flex.testFlexGetDevInfo | pNFS | Standalone; stops before any grant (layouts.md, NON_PNFS) | ~ remainder PN01, PA (layout-type rules, §13) | yes (inapplicable: §13.1 / L15698; EXCHANGE_ID answers NON_PNFS, session.rs:42,439) | - |
 | FFLA1 | st_flex.testFlexLayoutTestAccess | pNFS | Standalone; stops before any grant (layouts.md, NON_PNFS) | ~ remainder PN01, PA (layout-type rules, §13) | yes (inapplicable: §13.1 / L15698; EXCHANGE_ID answers NON_PNFS, session.rs:42,439) | - |
 | FFLG2 | st_flex.testFlexLayoutStress | stress | Standalone; stops before any grant (layouts.md, NON_PNFS) | ~ remainder PN01, PA (layout-type rules, §13) | yes (inapplicable: §13.1 / L15698; EXCHANGE_ID answers NON_PNFS, session.rs:42,439) | - |
@@ -850,15 +850,15 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | LAYOUTRET2 | st_getdevicelist.testLayoutReturnFsid | pNFS | Standalone; stops before any grant (layouts.md, NON_PNFS) | ~ remainder PN10 | yes (inapplicable: §13.1 / L15698; EXCHANGE_ID answers NON_PNFS, session.rs:42,439) | - |
 | LAYOUTRET3 | st_getdevicelist.testLayoutReturnAll | pNFS | Standalone; stops before any grant (layouts.md, NON_PNFS) | ~ remainder PN10 | yes (inapplicable: §13.1 / L15698; EXCHANGE_ID answers NON_PNFS, session.rs:42,439) | - |
 | LKPP1a | st_lookupp.testLink | extended | `--extended`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | - |
-| LKPP1b | st_lookupp.testBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | - |
-| LKPP1c | st_lookupp.testChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | - |
+| LKPP1b | st_lookupp.testBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
+| LKPP1c | st_lookupp.testChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
 | LKPP1d | st_lookupp.testLookupp | normal | `--baseline`; required PASS on both fixtures | = NL-20 | yes | - |
 | LKPP1f | st_lookupp.testFifo | tree | `--tree`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | - |
 | LKPP1r | st_lookupp.testFile | seeded | `--expanded`; required PASS on both fixtures | = NL-22 | yes | - |
 | LKPP1s | st_lookupp.testSock | tree | `--tree`; required PASS on both fixtures | ~ namespace NL-11..NL-22 (LOOKUPP) | yes | - |
 | LKPP2 | st_lookupp.testLookuppRoot | normal | `--baseline`; required PASS on both fixtures | = NL-21 | yes | - |
 | LKPP3 | st_lookupp.testNoFH | normal | `--baseline`; required PASS on both fixtures | = NF-16 | yes | - |
-| LKPP4 | st_lookupp.testXdev | cross-fs | `--cross-fs`; required PASS on both fixtures | = NF-01, NL-11 | yes | - |
+| LKPP4 | st_lookupp.testXdev | cross-fs | `--cross-fs`; required PASS on both fixtures | = NF-01, NL-11 | yes | Evidence: n/a, the test needs a second file system below the export; the fixture exports one. |
 | OPEN1 | st_open.testSupported | smoke | smoke (default); required PASS on both fixtures | ~ state ST-O01..ST-O40 | yes | - |
 | OPEN2 | st_open.testServerStateSeqid | smoke | smoke (default); required PASS on both fixtures | = ST-O09 | yes | - |
 | OPEN30 | st_open.testReadWrite | smoke | smoke (default); required PASS on both fixtures | = W-10 | yes | - |
@@ -867,8 +867,8 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | OPEN7 | st_open.testOPENClaimFH | normal | `--baseline`; required PASS on both fixtures | ~ state ST-O01..ST-O40 | yes | - |
 | OPEN8 | st_open.testCloseWithZeroSeqid | normal | `--baseline`; required PASS on both fixtures | = ST-H10 | yes | - |
 | PUTFH1a | st_putfh.testLink | extended | `--extended`; required PASS on both fixtures | = NF-05 | yes | - |
-| PUTFH1b | st_putfh.testBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | - |
-| PUTFH1c | st_putfh.testChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | - |
+| PUTFH1b | st_putfh.testBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
+| PUTFH1c | st_putfh.testChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
 | PUTFH1d | st_putfh.testDir | seeded | `--expanded`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | - |
 | PUTFH1f | st_putfh.testFifo | tree | `--tree`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | - |
 | PUTFH1r | st_putfh.testFile | seeded | `--expanded`; required PASS on both fixtures | ~ namespace NF-01..NF-30 | yes | - |
@@ -900,8 +900,8 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | RNM18 | st_rename.testSelfRenameDir | normal | `--baseline`; required PASS on both fixtures | = NC-33 | yes | - |
 | RNM19 | st_rename.testSelfRenameFile | normal | `--baseline`; required PASS on both fixtures | = NC-33 | yes | - |
 | RNM1a | st_rename.testValidLink | special | `--special`; required PASS on both fixtures | = NC-30 | yes | - |
-| RNM1b | st_rename.testValidBlock | special-node | `--special-nodes`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
-| RNM1c | st_rename.testValidChar | special-node | `--special-nodes`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
+| RNM1b | st_rename.testValidBlock | special-node | `--special-nodes`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
+| RNM1c | st_rename.testValidChar | special-node | `--special-nodes`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
 | RNM1d | st_rename.testValidDir | normal | `--baseline`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM1f | st_rename.testValidFifo | special | `--special`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM1r | st_rename.testValidFile | smoke | smoke (default); required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
@@ -909,14 +909,14 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | RNM20 | st_rename.testLinkRename | normal | `--baseline`; required PASS on both fixtures | = NC-33 | yes | - |
 | RNM21 | st_rename.testStaleRename | normal | `--baseline`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM2a | st_rename.testSfhLink | extended | `--extended`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
-| RNM2b | st_rename.testSfhBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
-| RNM2c | st_rename.testSfhChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
+| RNM2b | st_rename.testSfhBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
+| RNM2c | st_rename.testSfhChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
 | RNM2f | st_rename.testSfhFifo | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM2r | st_rename.testSfhFile | seeded | `--expanded`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM2s | st_rename.testSfhSocket | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM3a | st_rename.testCfhLink | extended | `--extended`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
-| RNM3b | st_rename.testCfhBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
-| RNM3c | st_rename.testCfhChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
+| RNM3b | st_rename.testCfhBlock | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
+| RNM3c | st_rename.testCfhChar | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | Evidence: n/a, the CREATE of NF4BLK and NF4CHR is recorded (steps r4-mkblk and r4-mkchr of the remainder case) and Linux nfsd answers PERM and GlideNFS answers BADTYPE, so no device node exists on either peer to act on. |
 | RNM3f | st_rename.testCfhFifo | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM3r | st_rename.testCfhFile | seeded | `--expanded`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM3s | st_rename.testCfhSocket | tree | `--tree`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
@@ -924,8 +924,8 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | RNM5 | st_rename.testNonExistent | normal | `--baseline`; required PASS on both fixtures | ~ namespace NC-30..NC-39 (RENAME) | yes | - |
 | RNM6 | st_rename.testZeroLengthOldname | errors | `--errors`; required PASS on both fixtures | = NL-03, NC-35 | yes | - |
 | RNM7 | st_rename.testZeroLengthNewname | errors | `--errors`; required PASS on both fixtures | = NL-03, NC-35 | yes | - |
-| RNM8 | st_rename.testBadutf8Oldname | negative | `--utf8`; required PASS on both fixtures | = NL-04 | yes | - |
-| RNM9 | st_rename.testBadutf8Newname | negative | `--utf8`; required PASS on both fixtures | = NL-04 | yes | - |
+| RNM8 | st_rename.testBadutf8Oldname | negative | `--utf8`; required PASS on both fixtures | = NL-04 | yes | Evidence: n/a, documented departure D-1 (non-UTF-8 names). |
+| RNM9 | st_rename.testBadutf8Newname | negative | `--utf8`; required PASS on both fixtures | = NL-04 | yes | Evidence: n/a, documented departure D-1 (non-UTF-8 names). |
 | SEC1 | st_secinfo.testSupported | normal | `--baseline`; required PASS on both fixtures | = TI-09 | yes | - |
 | SEC2 | st_secinfo.testSupported2 | normal | `--baseline`; required PASS on both fixtures | = TI-09 | yes | - |
 | SECNN1 | st_secinfo_no_name.testSupported | normal | `--baseline`; required PASS on both fixtures | = TI-09 | yes | - |
@@ -940,7 +940,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | SEQ2 | st_sequence.testNotFirst | smoke | smoke (default); required PASS on both fixtures | = SQ1 | yes | - |
 | SEQ4 | st_sequence.testImplicitBind | extended | `--extended`; required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | - |
 | SEQ5 | st_sequence.testBadSession | session-errors | `--session-errors`; required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | - |
-| SEQ6 | st_sequence.testRequestTooBig | session-errors | `--session-errors`; required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | - |
+| SEQ6 | st_sequence.testRequestTooBig | session-errors | `--session-errors`; required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | Evidence: n/a, the outcome is a closed connection (Recorder::call_or_closed), which is under review and not built on yet. |
 | SEQ7 | st_sequence.testTooManyOps | normal | `--baseline`; required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | - |
 | SEQ8 | st_sequence.testBadSlot | normal | `--baseline`; required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | S-5 (BAD_HIGH_SLOT versus BADSLOT order): a fix must keep this PASS |
 | SEQ9a | st_sequence.testReplayCache001 | smoke | smoke (default); required PASS on both fixtures | ~ sessions SQ1-SQ26, SL1-SL37 | yes | - |

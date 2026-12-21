@@ -13,7 +13,7 @@ use super::super::evidence::{
 };
 use super::super::*;
 use super::{
-    CB01, CB03, CB09, CB17, CB21, FIXTURE_FILE, FIXTURE_PATH, OP_OPEN, OP_RECLAIM_COMPLETE, Slot,
+    CB01, CB03, CB09, CB17, CB21, CSESS20, CSESS21, FIXTURE_FILE, FIXTURE_PATH, OP_OPEN, OP_RECLAIM_COMPLETE, Slot,
 };
 use std::fs::File;
 use std::path::Path;
@@ -116,13 +116,18 @@ pub(crate) fn check(
 
 /// CREATE_SESSION that offers the recorder's callback program on the connection it arrives on.
 fn callback_session(client: u64, serial: u32) -> Result<Call> {
+    callback_session_for((client, serial), CB_PROGRAM)
+}
+
+/// `callback_session` for another callback program number.
+fn callback_session_for((client, serial): (u64, u32), program: u32) -> Result<Call> {
     let mut call = ops(&[43]);
     call.quad(client);
     call.words(&[serial, CONN_BACK_CHAN]);
     call.words(&FORE_CHANNEL);
     call.words(&BACK_CHANNEL);
     // Callback program, one AUTH_SYS security parameter (RFC 8881 §18.36.3 callback_sec_parms4).
-    call.words(&[CB_PROGRAM, 1, AUTH_SYS, CB_STAMP]);
+    call.words(&[program, 1, AUTH_SYS, CB_STAMP]);
     call.opaque(CB_MACHINE.as_bytes())?;
     call.words(&[CB_UID, CB_GID, 0]);
     Ok(call)
@@ -250,4 +255,36 @@ fn exhaust_slots(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         }
     }
     Err("the slot pool never ran out".into())
+}
+
+/// The transient callback program numbers pynfs `testCallbackProgram` and `testCallbackVersion` offer.
+const TRANSIENT_PROGRAM: u32 = 0x4000_0004;
+const TRANSIENT_VERSION_PROGRAM: u32 = 0x4000_0000;
+
+/// RFC 8881 §18.36.3: CREATE_SESSION offers a callback program number and the server uses it. GlideNFS
+/// probes the path with CB_NULL; Linux nfsd 6.12 sends none (see `check`), so only GlideNFS is waited for.
+pub(crate) fn check_programs(
+    (mut stream, mut capture): (TcpStream, File),
+    case: &'static str,
+    nonce: u64,
+    (peer, build, dir): (Peer, &str, &Path),
+) -> Result<()> {
+    let mut rec = Recorder::new((&mut stream, &mut capture), case, peer, build);
+    for (tag, program, rows) in [
+        ("a", TRANSIENT_PROGRAM, CSESS20),
+        ("b", TRANSIENT_VERSION_PROGRAM, CSESS21),
+    ] {
+        rec.set_callback_program(program);
+        let (client, first) = setup(&mut rec, nonce ^ u64::from(program), &[])?;
+        rec.call(
+            if tag == "a" { "csp-session-a" } else { "csp-session-b" },
+            &[],
+            1,
+            &callback_session_for((client, first), program)?,
+        )?;
+        if peer == Peer::GlideNfs {
+            rec.callback(if tag == "a" { "csp-null-a" } else { "csp-null-b" }, &[rows])?;
+        }
+    }
+    rec.finish(dir)
 }
