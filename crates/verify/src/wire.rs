@@ -36,6 +36,8 @@ pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shar
 pub(crate) mod integrity;
 mod load;
 #[cfg(test)]
+pub(crate) mod namespace_rows;
+#[cfg(test)]
 pub(crate) mod pagination;
 mod recovery;
 mod rename;

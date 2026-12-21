@@ -78,7 +78,7 @@ def normalise(row):
 def audit_ids(path):
     if not path:
         return set()
-    return set(re.findall(r"(?m)^\| ([A-Z]+(?:-[A-Z]+)?-?[0-9]+) \|", (Path(path) if Path(path).is_absolute()
+    return set(re.findall(r"(?m)^\| ([A-Z]+(?:-[A-Z]+)?-?[0-9]+[a-z]?) \|", (Path(path) if Path(path).is_absolute()
                                                           else TABLES.parents[1] / path).read_text()))
 
 

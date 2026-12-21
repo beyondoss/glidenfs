@@ -1,0 +1,763 @@
+family = "namespace"
+audit = "verify/audit/namespace.md"
+
+# Paired case: crates/verify/src/wire/namespace_rows.rs, run by fixture::paired::live_ext4_namespace.
+# Offsets index the errata-corrected RFC 8881 text (Duvet). Find one with `rowev.py locate`.
+[[case]]
+name = "namespace"
+test = "live_ext4_namespace"
+
+[[row]]
+id = "NA-01"
+case = "namespace"
+offsets = [1139193]
+quote = "All servers MUST support the REQUIRED attributes"
+
+[[row.check]]
+step = "getattr-required"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrmask'][0] & 528383 == 528383", "res.GETATTR.obj_attributes['attrmask'][2] & 2048 == 2048"]
+
+[[row]]
+id = "NA-02"
+case = "namespace"
+offsets = [1138450]
+quote = "The server MUST return a value for each attribute that the client requests if the attribute is suppo"
+
+[[row.check]]
+step = "getattr-unsupported"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrmask'][0] & 16410 == 26", "res.GETATTR.obj_attributes['attrmask'][0] & 16384 == 0"]
+
+[[row]]
+id = "NA-04"
+case = "namespace"
+offsets = [1139346]
+quote = "On success, the current filehandle retains its value."
+
+[[row.check]]
+step = "getattr-retains"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NA-05"
+case = "namespace"
+offsets = [260794]
+quote = "If a client attempts to set a get-only attribute or get a set-only attributes, the server MUST retur"
+
+[[row.check]]
+step = "getattr-setonly"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:INVAL"]
+
+[[row]]
+id = "NA-06"
+case = "namespace"
+offsets = [260794]
+quote = "If a client attempts to set a get-only attribute or get a set-only attributes, the server MUST retur"
+
+[[row.check]]
+step = "setattr-getonly"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:INVAL"]
+
+[[row]]
+id = "NA-07"
+case = "namespace"
+offsets = [1264422]
+quote = "If the server does not support an attribute as requested by the client, the server SHOULD return NFS"
+
+[[row.check]]
+step = "setattr-archive"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:ATTRNOTSUPP"]
+
+[[row]]
+id = "NA-08"
+case = "namespace"
+offsets = [1264547]
+quote = "A mask of the attributes actually set is returned by SETATTR in all cases."
+
+[[row.check]]
+step = "setattr-mode"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
+assert = ["res.SETATTR.attrsset[1] & 2 == 2", "res.SETATTR.attrsset[0] == 0"]
+
+[[row]]
+id = "NA-16"
+case = "namespace"
+offsets = [280475]
+quote = "Unique file system identifier for the file system holding this object."
+
+[[row.check]]
+step = "getattr-fsid-export"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] != at('getattr-fsid-root').res.GETATTR.obj_attributes['attr_vals']"]
+
+[[row.check]]
+step = "getattr-fsid-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK"]
+
+[[row]]
+id = "NA-19"
+case = "namespace"
+offsets = [281042]
+quote = "The filehandle of this object (primarily for READDIR requests)."
+
+[[row.check]]
+step = "getattr-fh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK", "GETFH:OK"]
+assert = ["res.GETFH.object in res.GETATTR.obj_attributes['attr_vals']"]
+
+[[row]]
+id = "NC-01"
+case = "namespace"
+offsets = [1130216]
+quote = "The current filehandle must be a directory: an object of type NF4DIR."
+
+[[row.check]]
+step = "create-in-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:NOTDIR"]
+
+[[row]]
+id = "NC-02"
+case = "namespace"
+offsets = [1130653]
+quote = "If the object type specified is that of an ordinary file, a named attribute, or a named attribute di"
+
+[[row.check]]
+step = "create-reg"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:BADTYPE"]
+
+[[row]]
+id = "NC-03"
+case = "namespace"
+offsets = [1130807]
+quote = "If an object of the same name already exists in the directory, the server will return the error NFS4"
+
+[[row.check]]
+step = "create-exist"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:EXIST"]
+
+[[row]]
+id = "NC-04"
+case = "namespace"
+offsets = [1130925]
+quote = "For the directory where the new file object was created, the server returns change_info4 information"
+
+[[row.check]]
+step = "create-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK", "GETFH:OK"]
+assert = ["res.CREATE.cinfo['before'] != res.CREATE.cinfo['after']"]
+
+[[row]]
+id = "NC-05"
+case = "namespace"
+offsets = [1131376]
+quote = "The current filehandle is replaced by that of the new object."
+
+[[row.check]]
+step = "create-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK", "GETFH:OK"]
+assert = ["res.GETFH.object != at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NC-13"
+case = "namespace"
+offsets = [928659]
+quote = "Indicates a read-only file system. A modifying operation was attempted on a read-only file system."
+
+[[row.check]]
+step = "create-pseudo"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "CREATE:ROFS"]
+
+[[row]]
+id = "NC-20"
+case = "namespace"
+offsets = [1141951]
+quote = "The LINK operation creates an additional newname for the file represented by the saved filehandle"
+
+[[row.check]]
+step = "link-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:OK"]
+
+[[row]]
+id = "NC-21"
+case = "namespace"
+offsets = [1142331]
+quote = "If an object exists in the target directory with the same name as newname, the server must return NF"
+
+[[row.check]]
+step = "link-exist"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:EXIST"]
+
+[[row]]
+id = "NC-22"
+case = "namespace"
+offsets = [1142451]
+quote = "For the target directory, the server returns change_info4 information in cinfo."
+
+[[row.check]]
+step = "link-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:OK"]
+assert = ["res.LINK.cinfo['before'] != res.LINK.cinfo['after']"]
+
+[[row]]
+id = "NC-23"
+case = "namespace"
+offsets = [920641]
+quote = "The current or saved filehandle designates a directory when the current operation does not allow a d"
+
+[[row.check]]
+step = "link-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:ISDIR"]
+
+[[row]]
+id = "NC-30"
+case = "namespace"
+offsets = [1240684]
+quote = "On success, the current filehandle will continue to be the target directory."
+
+[[row.check]]
+step = "rename-move"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('create-par').res.GETFH.object"]
+
+[[row]]
+id = "NC-31"
+case = "namespace"
+offsets = [1241582]
+quote = "If the source object and the target are not compatible or if the target is a directory but not empty"
+
+[[row.check]]
+step = "rename-onto-full-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:EXIST"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_NOTEMPTY (the ext4 errno); RFC 8881 \u00a718.26.3 says an incompatible or non-empty directory target returns NFS4ERR_EXIST"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTEMPTY"]
+
+[[row]]
+id = "NC-33"
+case = "namespace"
+offsets = [1241742]
+quote = "If oldname and newname both refer to the same file (e.g., they might be hard links of each other), t"
+
+[[row.check]]
+step = "rename-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
+
+[[row]]
+id = "NC-34"
+case = "namespace"
+offsets = [1241953]
+quote = "For both directories involved in the RENAME, the server returns change_info4 information."
+
+[[row.check]]
+step = "rename-move"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+assert = ["res.RENAME.source_cinfo['before'] != res.RENAME.source_cinfo['after']", "res.RENAME.target_cinfo['before'] != res.RENAME.target_cinfo['after']"]
+
+[[row]]
+id = "NC-35"
+case = "namespace"
+offsets = [1242492]
+quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
+
+[[row.check]]
+step = "rename-empty"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "RENAME:INVAL"]
+
+[[row]]
+id = "NC-39"
+case = "namespace"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the current operation and is not set."
+
+[[row.check]]
+step = "rename-nosaved"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "RENAME:NOFILEHANDLE"]
+
+[[row]]
+id = "NC-50"
+case = "namespace"
+offsets = [1233875]
+quote = "The REMOVE operation removes (deletes) a directory entry named by filename from the directory corres"
+
+[[row.check]]
+step = "remove-hard"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "REMOVE:OK"]
+
+[[row]]
+id = "NC-51"
+case = "namespace"
+offsets = [1234208]
+quote = "For the directory where the filename was removed, the server returns change_info4 information in cin"
+
+[[row.check]]
+step = "remove-inner"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "REMOVE:OK"]
+assert = ["res.REMOVE.cinfo['before'] != res.REMOVE.cinfo['after']"]
+
+[[row]]
+id = "NC-52"
+case = "namespace"
+offsets = [928551]
+quote = "An attempt was made to remove a directory that was not empty."
+
+[[row.check]]
+step = "remove-nonempty"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "REMOVE:NOTEMPTY"]
+
+[[row]]
+id = "NC-53"
+case = "namespace"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a directory for an operation in w"
+
+[[row.check]]
+step = "remove-in-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "REMOVE:NOTDIR"]
+
+[[row.check]]
+step = "remove-absent"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "REMOVE:NOENT"]
+
+[[row]]
+id = "NF-01"
+case = "namespace"
+offsets = [1219626]
+quote = "This operation replaces the current filehandle with the filehandle that represents the root of the s"
+
+[[row.check]]
+step = "walk-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETFH:OK"]
+
+[[row]]
+id = "NF-03"
+case = "namespace"
+offsets = [1216505]
+quote = "This operation replaces the current filehandle with the filehandle that represents the public fileha"
+
+[[row.check]]
+step = "public"
+expect = ["SEQUENCE:OK", "PUTPUBFH:OK", "GETFH:OK"]
+
+[[row]]
+id = "NF-05"
+case = "namespace"
+offsets = [1215593]
+quote = "This operation replaces the current filehandle with the filehandle provided as an argument."
+
+[[row.check]]
+step = "walk-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+
+[[row]]
+id = "NF-07"
+case = "namespace"
+offsets = [213743]
+quote = "typedef opaque nfs_fh4<NFS4_FHSIZE>;"
+
+[[row.check]]
+step = "put-oversize"
+expect = ["SEQUENCE:OK", "PUTFH:BADXDR"]
+
+[[row]]
+id = "NF-08"
+case = "namespace"
+offsets = [920192]
+quote = "Illegal NFS filehandle for the current server."
+
+[[row.check]]
+step = "put-short"
+expect_any = [["SEQUENCE:OK", "PUTFH:BADHANDLE"], ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:BADHANDLE"]]
+
+[[row]]
+id = "NF-10"
+case = "namespace"
+offsets = [242706]
+quote = "persistent filehandle that refers to a deleted object, it MUST return"
+
+[[row.check]]
+step = "stale-removed"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "GETATTR:STALE"], ["SEQUENCE:OK", "PUTFH:STALE"]]
+
+[[row]]
+id = "NF-15"
+case = "namespace"
+offsets = [1141951]
+quote = "The LINK operation creates an additional newname for the file represented by the saved filehandle"
+
+[[row.check]]
+step = "lookup-hard"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-file').res.GETFH.object"]
+
+[[row]]
+id = "NF-16"
+case = "namespace"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the current operation and is not set."
+
+[[row.check]]
+step = "nofh-getfh"
+expect = ["SEQUENCE:OK", "GETFH:NOFILEHANDLE"]
+
+[[row.check]]
+step = "nofh-lookup"
+expect = ["SEQUENCE:OK", "LOOKUP:NOFILEHANDLE"]
+
+[[row.check]]
+step = "nofh-lookupp"
+expect = ["SEQUENCE:OK", "LOOKUPP:NOFILEHANDLE"]
+
+[[row.check]]
+step = "nofh-getattr"
+expect = ["SEQUENCE:OK", "GETATTR:NOFILEHANDLE"]
+
+[[row.check]]
+step = "nofh-readlink"
+expect = ["SEQUENCE:OK", "READLINK:NOFILEHANDLE"]
+
+[[row.check]]
+step = "nofh-remove"
+expect = ["SEQUENCE:OK", "REMOVE:NOFILEHANDLE"]
+
+[[row]]
+id = "NF-20"
+case = "namespace"
+offsets = [1249817]
+quote = "The SAVEFH operation saves the current filehandle and stateid."
+
+[[row.check]]
+step = "save-restore"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTROOTFH:OK", "RESTOREFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NF-22"
+case = "namespace"
+offsets = [1249881]
+quote = "If a previous filehandle was saved, then it is no longer accessible."
+
+[[row.check]]
+step = "save-twice"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RESTOREFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-export').res.GETFH.object"]
+
+[[row]]
+id = "NF-23"
+case = "namespace"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the current operation and is not set."
+
+[[row.check]]
+step = "nofh-savefh"
+expect = ["SEQUENCE:OK", "SAVEFH:NOFILEHANDLE"]
+
+[[row]]
+id = "NF-24"
+case = "namespace"
+offsets = [1248477]
+quote = "The RESTOREFH operation sets the current filehandle and stateid to the values in the saved filehandl"
+
+[[row.check]]
+step = "save-restore"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTROOTFH:OK", "RESTOREFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NF-26"
+case = "namespace"
+offsets = [1248596]
+quote = "If there is no saved filehandle, then the server will return the error"
+
+[[row.check]]
+step = "nofh-restorefh"
+expect = ["SEQUENCE:OK", "RESTOREFH:NOFILEHANDLE"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_RESTOREFH (10030); RFC 8881 \u00a715.1.16.4 says NFSv4.1 superseded it with NFS4ERR_NOFILEHANDLE and \u00a718.27.3 requires NOFILEHANDLE"
+expect = ["SEQUENCE:OK", "RESTOREFH:RESTOREFH"]
+
+[[row]]
+id = "NL-01"
+case = "namespace"
+offsets = [1161544]
+quote = "LOOKUP evaluates the component and if the object exists, the current filehandle is replaced with the"
+
+[[row.check]]
+step = "walk-export"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object != at('walk-root').res.GETFH.object"]
+
+[[row]]
+id = "NL-03"
+case = "namespace"
+offsets = [1161913]
+quote = "If the component is a zero-length string or if any component does not obey the UTF-8 definition, the"
+
+[[row.check]]
+step = "lookup-empty"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:INVAL"]
+
+[[row]]
+id = "NL-05"
+case = "namespace"
+offsets = [1163247]
+quote = "Note: previous versions of the protocol assigned special semantics to the names \".\" and \"..\"."
+
+[[row.check]]
+step = "lookup-dot"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:BADNAME"], ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:NOENT"]]
+
+[[row.check]]
+step = "lookup-dotdot"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:BADNAME"], ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:NOENT"]]
+
+[[row]]
+id = "NL-07"
+case = "namespace"
+offsets = [933178]
+quote = "Returned when the filename in an operation exceeds the server's implementation limit."
+
+[[row.check]]
+step = "lookup-long"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:NAMETOOLONG"]
+
+[[row]]
+id = "NL-08"
+case = "namespace"
+offsets = [1163474]
+quote = "Note that this operation does not follow symbolic links."
+
+[[row.check]]
+step = "lookup-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "READLINK:OK"]
+assert = ["res.READLINK.link == '/etc/passwd'"]
+
+[[row]]
+id = "NL-09"
+case = "namespace"
+offsets = [1163696]
+quote = "If the current filehandle supplied is not a directory but a symbolic link, the error NFS4ERR_SYMLINK"
+
+[[row.check]]
+step = "lookup-in-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:SYMLINK"]
+
+[[row.check]]
+step = "lookup-in-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:NOTDIR"]
+
+[[row]]
+id = "NL-10"
+case = "namespace"
+offsets = [1161679]
+quote = "If the component cannot be evaluated either because it does not exist or because the client does not"
+
+[[row.check]]
+step = "lookup-missing"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:NOENT"]
+
+[[row]]
+id = "NL-13"
+case = "namespace"
+offsets = [1163138]
+quote = "The clients view of a pseudo file system will be limited to paths that lead to exported file systems"
+
+[[row.check]]
+step = "lookup-pseudo-missing"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:NOENT"]
+
+[[row]]
+id = "NL-20"
+case = "namespace"
+offsets = [1164186]
+quote = "The current filehandle is assumed to refer to a regular directory or a named attribute directory."
+
+[[row.check]]
+step = "lookupp-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-export').res.GETFH.object"]
+
+[[row]]
+id = "NL-21"
+case = "namespace"
+offsets = [1164378]
+quote = "If there is no parent directory, an NFS4ERR_NOENT error must be returned."
+
+[[row.check]]
+step = "lookupp-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUPP:NOENT"]
+
+[[row]]
+id = "NL-22"
+case = "namespace"
+offsets = [1164668]
+quote = "If the current filehandle is not a directory or named attribute directory, the error NFS4ERR_NOTDIR "
+
+[[row.check]]
+step = "lookupp-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:NOTDIR"]
+
+[[row]]
+id = "NL-23"
+case = "namespace"
+offsets = [1164599]
+quote = "As is the case with LOOKUP, LOOKUPP will also cross mountpoints."
+
+[[row.check]]
+step = "lookupp-export"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-root').res.GETFH.object"]
+
+[[row]]
+id = "NL-24"
+case = "namespace"
+offsets = [1164186]
+quote = "The current filehandle is assumed to refer to a regular directory or a named attribute directory."
+
+[[row.check]]
+step = "lookupp-moved"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('create-par').res.GETFH.object"]
+
+[[row]]
+id = "NL-26"
+case = "namespace"
+offsets = [1164456]
+quote = "Therefore, NFS4ERR_NOENT will be returned by the server when the current filehandle is at the root o"
+
+[[row.check]]
+step = "lookupp-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUPP:NOENT"]
+
+[[row]]
+id = "NL-27"
+case = "namespace"
+offsets = [1163474]
+quote = "Note that this operation does not follow symbolic links."
+
+[[row.check]]
+step = "lookup-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "READLINK:OK"]
+assert = ["res.READLINK.link == '/etc/passwd'"]
+
+[[row.check]]
+step = "lookup-in-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:SYMLINK"]
+
+[[row.check]]
+step = "lookup-up-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "READLINK:OK"]
+assert = ["res.READLINK.link == '../../../..'"]
+
+[[row]]
+id = "NR-07"
+case = "namespace"
+offsets = [1227506]
+quote = "If the server is unable to return a single directory entry within the maxcount limit, the error NFS4"
+
+[[row.check]]
+step = "readdir-toosmall"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:TOOSMALL"]
+
+[[row]]
+id = "NR-14"
+case = "namespace"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a directory for an operation in w"
+
+[[row.check]]
+step = "readdir-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:NOTDIR"]
+
+[[row]]
+id = "NR-20"
+case = "namespace"
+offsets = [1232292]
+quote = "READLINK reads the data associated with a symbolic link."
+
+[[row.check]]
+step = "create-abs"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK", "GETFH:OK", "READLINK:OK"]
+assert = ["res.READLINK.link == '/etc/passwd'"]
+
+[[row.check]]
+step = "create-up"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CREATE:OK", "GETFH:OK", "READLINK:OK"]
+assert = ["res.READLINK.link == '../../../..'"]
+
+[[row]]
+id = "NR-21"
+case = "namespace"
+offsets = [1233278]
+quote = "The READLINK operation is only allowed on objects of type NF4LNK."
+
+[[row.check]]
+step = "readlink-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READLINK:WRONG_TYPE"]
+
+[[row]]
+id = "NR-22"
+case = "namespace"
+offsets = [1232676]
+quote = "On success, the current filehandle retains its value."
+
+[[row.check]]
+step = "readlink-retains"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READLINK:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('create-abs').res.GETFH.object"]
+
+[[row]]
+id = "NR-30"
+case = "namespace"
+offsets = [1108938]
+quote = "Note that the reply's supported and access fields MUST NOT contain more values than originally set i"
+
+[[row.check]]
+step = "access-all"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "ACCESS:OK"]
+assert = ["res.ACCESS.supported & 63 == res.ACCESS.supported", "res.ACCESS.access & res.ACCESS.supported == res.ACCESS.access"]
+
+[[row]]
+id = "NV-01"
+case = "namespace"
+offsets = [1166669]
+quote = "If all the attributes match, then the error NFS4ERR_SAME MUST be returned."
+
+[[row.check]]
+step = "nverify-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:SAME"]
+
+[[row.check]]
+step = "nverify-differs"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:OK"]
+
+[[row.check]]
+step = "verify-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:OK"]
+
+[[row.check]]
+step = "verify-differs"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:NOT_SAME"]
+
+[[row]]
+id = "NV-03"
+case = "namespace"
+offsets = [1167669]
+quote = "When the attribute rdattr_error or any set-only attribute (e.g., time_modify_set) is specified, the "
+
+[[row.check]]
+step = "nverify-setonly"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:INVAL"]
+
+[[row]]
+id = "NV-04"
+case = "namespace"
+offsets = [1167445]
+quote = "In the case that a RECOMMENDED attribute is specified in the NVERIFY operation and the server does n"
+
+[[row.check]]
+step = "nverify-archive"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:ATTRNOTSUPP"]

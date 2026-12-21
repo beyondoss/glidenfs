@@ -70,6 +70,8 @@ OPEN_RESULT = ("{stateid:STATEID cinfo:{atomic:bool before:u64 after:u64} rflags
                "2:{num_blocks:u32 bytes_per_block:u32}}} permissions:ACE} "
                "3:{why:u32 push:switch(why){1:{will_push:bool} 2:{will_signal:bool} *:void}}}}}"
                ).replace("ACE", NFSACE).replace("STATEID", STATEID)
+CHANGE_INFO = "{atomic:bool before:u64 after:u64}"
+SPECDATA = "{specdata1:u32 specdata2:u32}"
 # Operation layouts (RFC 8881 §18, XDR in RFC 5662). Extend, never restate in code.
 ARGS = {
     "SEQUENCE": "{sa_sessionid:b16 sa_sequenceid:u32 sa_slotid:u32 sa_highest_slotid:u32 sa_cachethis:bool}",
@@ -103,6 +105,14 @@ ARGS = {
     "WRITE": f"{{stateid:{STATEID} offset:u64 stable:u32 data:opaque}}",
     "READ": f"{{stateid:{STATEID} offset:u64 count:u32}}",
     "SETATTR": f"{{stateid:{STATEID} obj_attributes:{FATTR}}}",
+    # §18.13, §18.4 (createtype4: NF4LNK 5, NF4BLK 3, NF4CHR 4; other types carry nothing), §18.25, §18.9,
+    # §18.26, §18.24, §18.7, §18.1, §18.23.
+    "CREATE": ("{objtype:{type:u32 body:switch(type){5:{linkdata:str} 3:" + SPECDATA + " 4:" + SPECDATA
+               + " *:void}} objname:str createattrs:" + FATTR + "}"),
+    "REMOVE": "{target:str}", "LINK": "{newname:str}", "RENAME": "{oldname:str newname:str}",
+    "NVERIFY": "{obj_attributes:" + FATTR + "}", "VERIFY": "{obj_attributes:" + FATTR + "}",
+    "READLINK": "void", "GETATTR": "{attr_request:[u32]}", "ACCESS": "{access:u32}",
+    "READDIR": "{cookie:u64 cookieverf:b8 dircount:u32 maxcount:u32 attr_request:[u32]}",
 }
 RESULTS = {
     "SEQUENCE": ("{sr_sessionid:b16 sr_sequenceid:u32 sr_slotid:u32 sr_highest_slotid:u32 "
@@ -130,6 +140,11 @@ RESULTS = {
     "SETATTR": "{attrsset:[u32]}",
     # RFC 8881 §18.29 secinfo4, shared by SECINFO and SECINFO_NO_NAME; 6 is RPCSEC_GSS (RFC 2203).
     "SECINFO_NO_NAME": "[{flavor:u32 flavor_info:switch(flavor){6:{oid:opaque qop:u32 service:u32} *:void}}]",
+    "CREATE": "{cinfo:" + CHANGE_INFO + " attrset:[u32]}", "REMOVE": "{cinfo:" + CHANGE_INFO + "}",
+    "LINK": "{cinfo:" + CHANGE_INFO + "}",
+    "RENAME": "{source_cinfo:" + CHANGE_INFO + " target_cinfo:" + CHANGE_INFO + "}",
+    "READLINK": "{link:str}",
+    "ACCESS": "{supported:u32 access:u32}", "NVERIFY": "void", "VERIFY": "void",
 }
 # A status other than OK carries no body unless listed here (RFC 8881 §15.2 and the operation's own XDR).
 # Keyed `OPERATION:STATUS`, or `OPERATION:*` for every status: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.
