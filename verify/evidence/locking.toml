@@ -346,10 +346,20 @@ step = "xexport-state"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
 assert = ["res.TEST_STATEID.status_codes == [10025]"]
 
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's open stateid is a stateid of the same server and client, so it tests valid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
 [[row.check]]
 step = "xexport-state-reverse"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
 assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: B's open stateid is a stateid of the same server and client, so it tests valid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
 
 [[row]]
 id = "TI-06"
