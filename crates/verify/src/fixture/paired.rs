@@ -420,6 +420,41 @@ fn live_ext4_sessions_sizes() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_sessions_more() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::sessions_rows::more::check(
+            "sessions_more",
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "krb5i")]
+#[test]
+#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
+fn live_ext4_sessions_principals() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair_krb5(|server, _, dir, peer, nonce, _, _| {
+        wire::sessions_rows::principals::check(
+            "sessions_principals",
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_io_recovery() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_pair(|server, dir, peer, nonce, _, _| {

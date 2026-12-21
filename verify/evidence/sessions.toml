@@ -12,6 +12,15 @@ name = "sessions_conn"
 test = "live_ext4_sessions_conn"
 
 [[case]]
+name = "sessions_more"
+test = "live_ext4_sessions_more"
+
+[[case]]
+name = "sessions_principals"
+test = "live_ext4_sessions_principals"
+realm = true
+
+[[case]]
 name = "sessions_sizes"
 test = "live_ext4_sessions_sizes"
 
@@ -878,3 +887,225 @@ expect = ["DESTROY_CLIENTID:OK"]
 [row.check.deviation.linux]
 why = "nfsd4_destroy_clientid (nfs4state.c) calls mark_client_expired_locked, which unhashes the client, before nfsd4_mach_creds_match; bob's request is refused with WRONG_CRED but the unhash is not undone, so the client no longer exists and alice's DESTROY_CLIENTID gets STALE_CLIENTID. RFC 8881 §18.35.4 and §18.50.3 give the refused principal no effect on the client, so this is a Linux bug"
 expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+
+# Round 4: rows on steps the first case already records, each with its own RFC sentence.
+[[row]]
+id = "CL2"
+case = "sessions"
+offsets = [1343199]
+quote = "The server expects value of csa_sequenceid in the arguments to that"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["req.CREATE_SESSION.csa_sequence == at('exchange-id').res.EXCHANGE_ID.eir_sequenceid"]
+
+[[row]]
+id = "SL8"
+case = "sessions"
+offsets = [126032]
+quote = "but the replier MUST return the same XID"
+# The decoder pairs a reply with its call by (direction, XID): a reply under another XID leaves the call
+# unanswered and the case rejected, so an answered retransmission under a new XID returned that XID.
+step = "replay"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "SL14"
+case = "sessions"
+offsets = [133070]
+quote = "its reply MUST always be cached"
+step = "uncached-retry"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK"], ["SEQUENCE:OK", "PUTROOTFH:RETRY_UNCACHED_REP"]]
+assert = [
+  "res.SEQUENCE.sr_sessionid == req.SEQUENCE.sa_sessionid",
+  "res.SEQUENCE.sr_sequenceid == req.SEQUENCE.sa_sequenceid",
+  "res.SEQUENCE.sr_slotid == req.SEQUENCE.sa_slotid",
+]
+
+[[row]]
+id = "SQ14"
+case = "sessions"
+offsets = [1422033]
+quote = "The former is the highest slot ID the server will accept"
+step = "seq-first"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_highest_slotid >= req.SEQUENCE.sa_highest_slotid"]
+
+[[row]]
+id = "CL1"
+case = "sessions_conn"
+offsets = [1291221]
+quote = "A server MUST NOT provide the same client ID to two different"
+# A new verifier for the owner is another incarnation of that client (RFC 8881 §18.35.3).
+step = "exchange-restart"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('exchange-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "CL27"
+case = "sessions_more"
+offsets = [63963]
+quote = "the server MUST NOT delete state"
+step = "e-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "CL35"
+case = "sessions_more"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+step = "destroyclient-e-again"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "BC2"
+case = "sessions_more"
+offsets = [1278230]
+quote = "The BACKCHANNEL_CTL operation replaces the backchannel"
+step = "bc-ctl"
+expect = ["SEQUENCE:OK", "BACKCHANNEL_CTL:OK"]
+
+[[row]]
+id = "BC3"
+case = "sessions_more"
+offsets = [1278781]
+quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server does"
+step = "bc-ctl-unknown-handle"
+expect = ["SEQUENCE:OK", "BACKCHANNEL_CTL:NOENT"]
+
+[[row]]
+id = "BC5"
+case = "sessions_more"
+offsets = [119080]
+quote = "the replier MUST enforce EOS for all requests, whether or not"
+step = "bc-ctl-replay"
+expect = ["SEQUENCE:OK", "BACKCHANNEL_CTL:OK"]
+
+[[row]]
+id = "CS2"
+case = "sessions_more"
+offsets = [1327912]
+quote = "any session created by"
+# The session created inside another session's COMPOUND belongs to the client the CREATE_SESSION names (the
+# new client has a session, so its client ID is busy); a session attributed to the first client would leave it free.
+[[row.check]]
+step = "create-in-sequence"
+expect = ["SEQUENCE:OK", "CREATE_SESSION:OK"]
+
+[[row.check]]
+step = "destroyclient-d-busy"
+expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "CS18"
+case = "sessions_more"
+offsets = [1342855]
+quote = "any retry of CREATE_SESSION, with or without a preceding"
+step = "create-in-sequence-retry"
+expect = ["SEQUENCE:OK", "CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid == at('create-in-sequence').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "CS23"
+case = "sessions_more"
+offsets = [1328963]
+quote = "Each client ID serializes CREATE_SESSION via a per-"
+# The retry's SEQUENCE advanced its own slot to sequence id 2 while CREATE_SESSION kept the client ID's own.
+step = "create-in-sequence-retry"
+expect = ["SEQUENCE:OK", "CREATE_SESSION:OK"]
+assert = [
+  "res.SEQUENCE.sr_sequenceid != req.CREATE_SESSION.csa_sequence",
+  "res.CREATE_SESSION.csr_sequence == req.CREATE_SESSION.csa_sequence",
+]
+
+[[row]]
+id = "CS13"
+case = "sessions_more"
+offsets = [1339658]
+quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server"
+step = "create-unknown-gss"
+expect = ["CREATE_SESSION:NOENT"]
+
+[[row]]
+id = "CS17"
+case = "sessions_more"
+offsets = [1344750]
+quote = "If csa_sequenceid is equal to the slot's"
+
+# A request that failed after phase 2 left the slot at its csa_sequenceid: its retry gets the cached failure.
+[[row.check]]
+step = "create-unknown-gss-replay"
+expect = ["CREATE_SESSION:NOENT"]
+
+# ... and the next csa_sequenceid is the one after it.
+[[row.check]]
+step = "create-after-failed"
+expect = ["CREATE_SESSION:OK"]
+
+# Two principals (alice and bob over one connection, krb5i): crates/verify/src/wire/sessions_rows/principals.rs.
+# Each step that bob refuses runs on a slot, session or client ID alice does not use again, so a refusal that a
+# server caches in one of them (verify/audit TI-12) cannot reach the next step.
+[[row]]
+id = "SL22"
+case = "sessions_principals"
+offsets = [140102]
+quote = "If the replier determines the users are"
+step = "bob-retry-alices-request"
+expect = ["SEQUENCE:SEQ_FALSE_RETRY"]
+
+[[row]]
+id = "SL23"
+case = "sessions_principals"
+offsets = [140462]
+quote = "the replier MAY return NFS4ERR_SEQ_FALSE_RETRY (and MUST do so if the"
+step = "bob-retry-prohibited"
+expect = ["SEQUENCE:SEQ_FALSE_RETRY"]
+
+[[row]]
+id = "SS12"
+case = "sessions_principals"
+offsets = [1280448]
+quote = "any principal, security flavor, or RPCSEC_GSS context MAY be used"
+step = "bob-bind-connection"
+expect = ["BIND_CONN_TO_SESSION:OK"]
+
+[[row]]
+id = "SP1"
+case = "sessions_principals"
+offsets = [1303351]
+quote = "server MUST NOT enforce state protection"
+step = "bob-destroy-session"
+expect = ["DESTROY_SESSION:OK"]
+
+[[row]]
+id = "CL16"
+case = "sessions_principals"
+offsets = [1321020]
+quote = "If old_clientid_ret has an unexpired lease with state"
+step = "bob-exchange-id-collision"
+expect = ["EXCHANGE_ID:CLID_INUSE"]
+
+[[row]]
+id = "CL17"
+case = "sessions_principals"
+offsets = [1320412]
+quote = "If there is currently no state associated with old_clientid_ret"
+step = "bob-exchange-id-stateless"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "CL23"
+case = "sessions_principals"
+offsets = [1325767]
+quote = "this request is an illegal attempt at an update by an unauthorized principal"
+step = "bob-exchange-id-update"
+expect = ["EXCHANGE_ID:PERM"]
+
+[[row]]
+id = "CS20"
+case = "sessions_principals"
+offsets = [1346950]
+quote = "Neither of these cases is permissible."
+step = "bob-confirms-alices-client"
+expect = ["CREATE_SESSION:CLID_INUSE"]

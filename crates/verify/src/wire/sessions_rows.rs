@@ -9,6 +9,9 @@ use super::*;
 use std::path::Path;
 
 pub(crate) mod conn;
+pub(crate) mod more;
+#[cfg(feature = "krb5i")]
+pub(crate) mod principals;
 pub(crate) mod sizes;
 
 const BOGUS_SESSION: Id = [0xee; 16];
@@ -105,6 +108,37 @@ const CS4: (&str, &[u64]) = ("CS4", &[1_332_288]);
 const SL28: (&str, &[u64]) = ("SL28", &[148_048]);
 const SL29: (&str, &[u64]) = ("SL29", &[148_815]);
 const SL30: (&str, &[u64]) = ("SL30", &[149_379]);
+const CL2: (&str, &[u64]) = ("CL2", &[1_343_199]);
+const SL8: (&str, &[u64]) = ("SL8", &[126_032]);
+const SL14: (&str, &[u64]) = ("SL14", &[133_070]);
+const SQ14: (&str, &[u64]) = ("SQ14", &[1_422_033]);
+const CL1: (&str, &[u64]) = ("CL1", &[1_291_221]);
+const CL27: (&str, &[u64]) = ("CL27", &[63_963]);
+const CL35: (&str, &[u64]) = ("CL35", &[945_663]);
+const BC2: (&str, &[u64]) = ("BC2", &[1_278_230]);
+const BC3: (&str, &[u64]) = ("BC3", &[1_278_781]);
+const BC5: (&str, &[u64]) = ("BC5", &[119_080]);
+const CS2: (&str, &[u64]) = ("CS2", &[1_327_912]);
+const CS18: (&str, &[u64]) = ("CS18", &[1_342_855]);
+const CS23: (&str, &[u64]) = ("CS23", &[1_328_963]);
+const CS13: (&str, &[u64]) = ("CS13", &[1_339_658]);
+const CS17: (&str, &[u64]) = ("CS17", &[1_344_750]);
+#[cfg(feature = "krb5i")]
+const SL22: (&str, &[u64]) = ("SL22", &[140_102]);
+#[cfg(feature = "krb5i")]
+const SL23: (&str, &[u64]) = ("SL23", &[140_462]);
+#[cfg(feature = "krb5i")]
+const SS12: (&str, &[u64]) = ("SS12", &[1_280_448]);
+#[cfg(feature = "krb5i")]
+const SP1: (&str, &[u64]) = ("SP1", &[1_303_351]);
+#[cfg(feature = "krb5i")]
+const CL16: (&str, &[u64]) = ("CL16", &[1_321_020]);
+#[cfg(feature = "krb5i")]
+const CL17: (&str, &[u64]) = ("CL17", &[1_320_412]);
+#[cfg(feature = "krb5i")]
+const CL23: (&str, &[u64]) = ("CL23", &[1_325_767]);
+#[cfg(feature = "krb5i")]
+const CS20: (&str, &[u64]) = ("CS20", &[1_346_950]);
 #[cfg(feature = "krb5i")]
 pub(super) const CL10: (&str, &[u64]) = ("CL10", &[1_303_791, 1_306_725]);
 #[cfg(feature = "krb5i")]
@@ -185,7 +219,7 @@ pub(crate) fn check(
         &mut rec,
         client,
         first,
-        &[CS3, CS5, CS6, CS7, CS9, CS10, CS26],
+        &[CL2, CS3, CS5, CS6, CS7, CS9, CS10, CS26],
     )?;
     // RFC 8881 §18.36.4 phase 2: the client ID's slot repeats a cached result and refuses a skipped id.
     step(
@@ -344,8 +378,8 @@ pub(crate) fn check(
     )?;
     let root = ops(&[OP_PUTROOTFH]);
     let seq1 = then(sequence(&session, 1, 0, true), &root);
-    let original = rec.call("seq-first", &[SQ5, SL10, CS22], 2, &seq1)?;
-    rec.resend("replay", &[SL6, SQ6], &original.request)?;
+    let original = rec.call("seq-first", &[SQ5, SL10, SQ14, CS22], 2, &seq1)?;
+    rec.resend("replay", &[SL6, SL8, SQ6], &original.request)?;
     // RFC 8881 §2.10.6.1.3.1: the same slot and sequence id with another argument (sa_cachethis) is a false
     // retry; the server may say so or answer from the cache.
     step(
@@ -368,7 +402,7 @@ pub(crate) fn check(
     // RFC 8881 §2.10.6.1.3: a retried request whose reply was not cached (slots 1 and 2 are unused above).
     let uncached = then(sequence(&session, 1, 1, false), &root);
     let first_try = rec.call("uncached-first", &[SL16], 2, &uncached)?;
-    rec.resend("uncached-retry", &[SL17, SQ6], &first_try.request)?;
+    rec.resend("uncached-retry", &[SL14, SL17, SQ6], &first_try.request)?;
     // §2.10.6.1.3: whether the reply was cached has no effect on slot processing; the next id is accepted.
     step(
         &mut rec,

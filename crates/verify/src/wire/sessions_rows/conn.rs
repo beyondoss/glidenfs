@@ -163,7 +163,7 @@ fn restart_client(rec: &mut Recorder<'_>, owner: u64) -> Result<()> {
     let old_session = open_second(rec, "create-session-old", old, first_old)?;
     let sent = rec.call(
         "exchange-restart",
-        &[CL19],
+        &[CL1, CL19],
         1,
         &exchange_id_as(owner, owner ^ 1)?,
     )?;
