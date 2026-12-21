@@ -3,12 +3,14 @@
 //! verify/evidence/remainder.toml and is decided by verify/duvet/rowev.py from the capture, never here.
 use super::commit_rows::lookup;
 use super::evidence::{
-    OP_PUTROOTFH, Recorder, Rows, Sent, open_session, ops, sequence, setup, then,
+    OP_PUTROOTFH, Recorder, Rows, Sent, exchange_id, open_session, ops, sequence, setup, then,
 };
 use super::*;
 use std::path::Path;
 
 mod callbacks;
+mod scratch;
+mod sessions;
 pub(crate) use callbacks::check as check_callbacks;
 
 /// Opcode of the ILLEGAL operation (RFC 8881 §18.52), the one illegal opcode the decoder can name.
@@ -20,6 +22,7 @@ const UNSUPPORTED_MINOR: u32 = 2;
 const SECINFO_STYLE_CURRENT_FH: u32 = 0;
 const SECINFO_STYLE_PARENT: u32 = 1;
 const OP_GETFH: u32 = 10;
+const OP_LOOKUPP: u32 = 16;
 /// A value outside `secinfo_style4` (0 and 1 are defined).
 const UNDEFINED_SECINFO_STYLE: u32 = 7;
 /// 0xff and 0xfe never occur in UTF-8 (RFC 3629 §3).
@@ -116,6 +119,109 @@ const PN02: (&str, &[u64]) = ("PN02", &[862_025]);
 const RS03: (&str, &[u64]) = ("RS03", &[1_333_918, 1_334_626]);
 const RS04: (&str, &[u64]) = ("RS04", &[1_335_795]);
 const RS05: (&str, &[u64]) = ("RS05", &[1_336_459, 1_336_649]);
+const BLOCK1: (&str, &[u64]) = ("BLOCK1", &[827_264]);
+const BLOCK2: (&str, &[u64]) = ("BLOCK2", &[827_264]);
+const BLOCK3: (&str, &[u64]) = ("BLOCK3", &[827_264]);
+const BLOCK4: (&str, &[u64]) = ("BLOCK4", &[827_264]);
+const FFGDI1: (&str, &[u64]) = ("FFGDI1", &[827_264]);
+const FFLA1: (&str, &[u64]) = ("FFLA1", &[827_264]);
+const FFLG2: (&str, &[u64]) = ("FFLG2", &[827_264]);
+const FFLOR1: (&str, &[u64]) = ("FFLOR1", &[827_264]);
+const FFLOR100: (&str, &[u64]) = ("FFLOR100", &[827_264]);
+const FFLS1: (&str, &[u64]) = ("FFLS1", &[827_264]);
+const FFST1: (&str, &[u64]) = ("FFST1", &[827_264]);
+const CSID7: (&str, &[u64]) = ("CSID7", &[827_264]);
+const ALLOC1: (&str, &[u64]) = ("ALLOC1", &[1_081_913]);
+const ALLOC2: (&str, &[u64]) = ("ALLOC2", &[1_081_913]);
+const ALLOC3: (&str, &[u64]) = ("ALLOC3", &[1_081_913]);
+const COPY5: (&str, &[u64]) = ("COPY5", &[1_081_913]);
+const FFLS2: (&str, &[u64]) = ("FFLS2", &[1_081_913]);
+const FFLS3: (&str, &[u64]) = ("FFLS3", &[1_081_913]);
+const FFLS4: (&str, &[u64]) = ("FFLS4", &[1_081_913]);
+const XATT1: (&str, &[u64]) = ("XATT1", &[1_081_913]);
+const XATT2: (&str, &[u64]) = ("XATT2", &[1_081_913]);
+const XATT3: (&str, &[u64]) = ("XATT3", &[1_081_913]);
+const XATT4: (&str, &[u64]) = ("XATT4", &[1_081_913]);
+const XATT5: (&str, &[u64]) = ("XATT5", &[1_081_913]);
+const XATT6: (&str, &[u64]) = ("XATT6", &[1_081_913]);
+const XATT7: (&str, &[u64]) = ("XATT7", &[1_081_913]);
+const XATT8: (&str, &[u64]) = ("XATT8", &[1_081_913]);
+const XATT9: (&str, &[u64]) = ("XATT9", &[1_081_913]);
+const XATT10: (&str, &[u64]) = ("XATT10", &[1_081_913]);
+const XATT11: (&str, &[u64]) = ("XATT11", &[1_081_913]);
+const COMP1: (&str, &[u64]) = ("COMP1", &[1_080_660]);
+const COMP2: (&str, &[u64]) = ("COMP2", &[1_083_831]);
+const COMP3: (&str, &[u64]) = ("COMP3", &[1_091_678]);
+const COMP4A: (&str, &[u64]) = ("COMP4a", &[1_081_913]);
+const COMP4B: (&str, &[u64]) = ("COMP4b", &[1_083_015]);
+const COMP5: (&str, &[u64]) = ("COMP5", &[1_083_114]);
+const SECNN1: (&str, &[u64]) = ("SECNN1", &[1_417_234]);
+const SECNN2: (&str, &[u64]) = ("SECNN2", &[1_418_389]);
+const SECNN3: (&str, &[u64]) = ("SECNN3", &[1_418_267]);
+const SECNN4: (&str, &[u64]) = ("SECNN4", &[1_417_368]);
+const GETDINFO1: (&str, &[u64]) = ("GETDINFO1", &[805_146]);
+const GETDLIST1: (&str, &[u64]) = ("GETDLIST1", &[805_146]);
+const GETLAYOUT1: (&str, &[u64]) = ("GETLAYOUT1", &[805_146]);
+const GETLAYOUT100: (&str, &[u64]) = ("GETLAYOUT100", &[805_146]);
+const LAYOUTCOMMIT1: (&str, &[u64]) = ("LAYOUTCOMMIT1", &[805_146]);
+const LAYOUTRET1: (&str, &[u64]) = ("LAYOUTRET1", &[805_146]);
+const LAYOUTRET2: (&str, &[u64]) = ("LAYOUTRET2", &[805_146]);
+const LAYOUTRET3: (&str, &[u64]) = ("LAYOUTRET3", &[805_146]);
+
+/// Rows of the pynfs tests that need minor version 2 (RFC 8881 §16.2.3): each stops at its EXCHANGE_ID.
+const MINOR2_ROWS: [(&str, &[u64]); 18] = [
+    ALLOC1, ALLOC2, ALLOC3, COPY5, FFLS2, FFLS3, FFLS4, XATT1, XATT2, XATT3, XATT4, XATT5, XATT6,
+    XATT7, XATT8, XATT9, XATT10, XATT11,
+];
+const EID1: (&str, &[u64]) = ("EID1", &[827_264]);
+const EID1B: (&str, &[u64]) = ("EID1b", &[827_264]);
+const EID2: (&str, &[u64]) = ("EID2", &[1_314_094]);
+const CSESS17: (&str, &[u64]) = ("CSESS17", &[1_332_793]);
+const EID4: (&str, &[u64]) = ("EID4", &[1_297_514]);
+const EID7: (&str, &[u64]) = ("EID7", &[1_297_514]);
+const CSESS23: (&str, &[u64]) = ("CSESS23", &[1_328_173]);
+const CSESS3: (&str, &[u64]) = ("CSESS3", &[945_663]);
+const CSESS25: (&str, &[u64]) = ("CSESS25", &[1_333_985]);
+const DESCID7: (&str, &[u64]) = ("DESCID7", &[1_446_236]);
+const DESCID3: (&str, &[u64]) = ("DESCID3", &[945_663]);
+const DSESS9004: (&str, &[u64]) = ("DSESS9004", &[1_352_581]);
+const SEQ2: (&str, &[u64]) = ("SEQ2", &[1_420_612]);
+const RNM15: (&str, &[u64]) = ("RNM15", &[1_240_991]);
+const RNM1R: (&str, &[u64]) = ("RNM1r", &[1_240_684]);
+const RNM1D: (&str, &[u64]) = ("RNM1d", &[1_240_684]);
+const RNM1A: (&str, &[u64]) = ("RNM1a", &[1_240_684]);
+const RNM13: (&str, &[u64]) = ("RNM13", &[1_240_991]);
+const RNM18: (&str, &[u64]) = ("RNM18", &[1_241_742]);
+const RNM19: (&str, &[u64]) = ("RNM19", &[1_241_742]);
+const RNM20: (&str, &[u64]) = ("RNM20", &[1_241_742]);
+const RNM16: (&str, &[u64]) = ("RNM16", &[1_241_582]);
+const RNM17: (&str, &[u64]) = ("RNM17", &[1_241_582]);
+const RNM14: (&str, &[u64]) = ("RNM14", &[1_241_582]);
+const RNM12: (&str, &[u64]) = ("RNM12", &[1_241_582]);
+const RNM5: (&str, &[u64]) = ("RNM5", &[928_231]);
+const RNM6: (&str, &[u64]) = ("RNM6", &[1_242_492]);
+const RNM7: (&str, &[u64]) = ("RNM7", &[1_242_492]);
+const RNM8: (&str, &[u64]) = ("RNM8", &[1_242_492]);
+const RNM9: (&str, &[u64]) = ("RNM9", &[1_242_492]);
+const RNM10: (&str, &[u64]) = ("RNM10", &[932_800]);
+const RNM11: (&str, &[u64]) = ("RNM11", &[932_800]);
+const RNM2R: (&str, &[u64]) = ("RNM2r", &[922_312]);
+const RNM3R: (&str, &[u64]) = ("RNM3r", &[922_312]);
+const RNM4: (&str, &[u64]) = ("RNM4", &[922_006]);
+const OPEN1: (&str, &[u64]) = ("OPEN1", &[1_185_345]);
+const OPEN2: (&str, &[u64]) = ("OPEN2", &[1_185_345]);
+const OPEN30: (&str, &[u64]) = ("OPEN30", &[1_269_006]);
+const OPEN31: (&str, &[u64]) = ("OPEN31", &[387_332]);
+const CSID1: (&str, &[u64]) = ("CSID1", &[387_959]);
+const CSID3: (&str, &[u64]) = ("CSID3", &[387_959]);
+const CSID6: (&str, &[u64]) = ("CSID6", &[388_457]);
+const PUTFH1R: (&str, &[u64]) = ("PUTFH1r", &[1_215_593]);
+const PUTFH1D: (&str, &[u64]) = ("PUTFH1d", &[1_215_593]);
+const PUTFH2: (&str, &[u64]) = ("PUTFH2", &[920_192]);
+const LKPP1D: (&str, &[u64]) = ("LKPP1d", &[1_164_186]);
+const LKPP2: (&str, &[u64]) = ("LKPP2", &[1_164_378]);
+const LKPP1R: (&str, &[u64]) = ("LKPP1r", &[1_164_668]);
+const LKPP3: (&str, &[u64]) = ("LKPP3", &[922_006]);
 
 /// One session slot and its next sequence ID; every in-session step advances it.
 struct Slot {
@@ -181,27 +287,34 @@ pub(crate) fn check(
     // RFC 8881 §16.2.3: a minor version the server does not support is answered before anything else.
     rec.call_header(
         "minor-mismatch",
-        &[RC03],
+        &[RC03, COMP4A],
         (UNSUPPORTED_MINOR, b"", 1),
         &ops(&[OP_PUTROOTFH]),
+    )?;
+    // The same refusal for the EXCHANGE_ID of a minor version 2 test (rows of the v4.2 pynfs tests).
+    rec.call_header(
+        "minor2-exchange-id",
+        &MINOR2_ROWS,
+        (UNSUPPORTED_MINOR, b"", 1),
+        &exchange_id(nonce)?,
     )?;
     rec.call_header("minor0-op2", &[RC08], (0, b"", 1), &ops(&[OP_RESERVED]))?;
     rec.call_header(
         "minor-mismatch-op2",
-        &[RC04, RC08],
+        &[RC04, RC08, COMP4B],
         (UNSUPPORTED_MINOR, b"", 1),
         &ops(&[OP_RESERVED]),
     )?;
     // RFC 8881 §16.2.3 Table 15: a tag that is not UTF-8 is answered INVAL.
     rec.call_header(
         "tag-not-utf8",
-        &[RC10],
+        &[RC10, COMP3],
         (1, NOT_UTF8, 1),
         &ops(&[OP_PUTROOTFH]),
     )?;
     // RFC 8881 §16.2.3: an empty argarray executes nothing (RC14); a tag beyond what the server accepts
     // is refused as an RPC XDR decode error (RC15).
-    rec.call_header("empty-compound", &[RC14], (1, b"", 0), &ops(&[]))?;
+    rec.call_header("empty-compound", &[RC14, COMP1], (1, b"", 0), &ops(&[]))?;
     rec.call_header(
         "tag-too-long",
         &[RC15],
@@ -216,8 +329,16 @@ pub(crate) fn check(
     ssv.opaque(&[0; 8])?;
     rec.call("set-ssv-no-sequence", &[SS01], 1, &ssv)?;
 
-    let (client, first) = setup(&mut rec, nonce, &[PN03, PN02])?;
-    let session = open_session(&mut rec, client, first, &[RS03, RS04, RS05])?;
+    let (client, first) = setup(
+        &mut rec,
+        nonce,
+        &[
+            PN03, PN02, BLOCK1, BLOCK2, BLOCK3, BLOCK4, FFGDI1, FFLA1, FFLG2, FFLOR1, FFLOR100,
+            FFLS1, FFST1, CSID7, EID1, EID1B, EID2,
+        ],
+    )?;
+    sessions::before_session(&mut rec, (nonce, client, first))?;
+    let session = open_session(&mut rec, client, first, &[RS03, RS04, RS05, CSESS17])?;
     let mut slot = Slot {
         session,
         slot: 0,
@@ -251,7 +372,11 @@ pub(crate) fn check(
 
     // RFC 8881 §16.2.3: the reply tag repeats the request tag (RC09), the COMPOUND status is the last
     // result's (RC05) and nothing runs after the first failure (RC06).
-    slot.tagged(&mut rec, ("tag-echo", &[RC09], ECHO_TAG), (&root(), 1))?;
+    slot.tagged(
+        &mut rec,
+        ("tag-echo", &[RC09, COMP2], ECHO_TAG),
+        (&root(), 1),
+    )?;
     let absent = then(walk(&["rc06-absent"])?, &ops(&[OP_GETFH]));
     slot.step(&mut rec, "stop-after-failure", &[RC05, RC06], (&absent, 3))?;
     let present = then(root(), &ops(&[OP_GETFH]));
@@ -262,7 +387,7 @@ pub(crate) fn check(
     slot.step(
         &mut rec,
         "secinfo-parent-of-root",
-        &[SN02],
+        &[SN02, SECNN3],
         (&secinfo(SECINFO_STYLE_PARENT), 2),
     )?;
     // RFC 8881 §18.45.3: on success the current filehandle is consumed.
@@ -270,7 +395,7 @@ pub(crate) fn check(
     slot.step(
         &mut rec,
         "secinfo-consumes-fh",
-        &[SN01, SN04],
+        &[SN01, SN04, SECNN1, SECNN2],
         (&consumed, 3),
     )?;
     // PARENT of the export root `v000` is the pseudo-root (SN03); of a regular file it is NOTDIR (SN05);
@@ -279,7 +404,7 @@ pub(crate) fn check(
     slot.step(
         &mut rec,
         "secinfo-parent-of-export-root",
-        &[SN03],
+        &[SN03, SECNN4],
         (&then(walk(&["v000"])?, &parent), 3),
     )?;
     let file = ["v000", "d000", "data"];
@@ -349,36 +474,46 @@ pub(crate) fn check(
     slot.step(
         &mut rec,
         "getdeviceinfo",
-        &[PN06],
+        &[PN06, GETDINFO1],
         (&pnfs(ops(&[47, 0, 0, 0, 0, 1, 4096, 0])), 3),
     )?;
     slot.step(
         &mut rec,
         "getdevicelist",
-        &[PN07],
+        &[PN07, GETDLIST1],
         (&pnfs(ops(&[48, 1, 1, 0, 0, 0, 0])), 3),
     )?;
     let mut commit = ops(&[49, 0, 0, 0, 4096, 0]);
     commit.0.extend_from_slice(&stateid_zero());
     commit.words(&[0, 0, 1, 0]);
-    slot.step(&mut rec, "layoutcommit", &[PN08], (&pnfs(commit), 3))?;
+    slot.step(
+        &mut rec,
+        "layoutcommit",
+        &[PN08, LAYOUTCOMMIT1],
+        (&pnfs(commit), 3),
+    )?;
     let mut get = ops(&[50, 0, 1, 1, 0, 0, 0, 4096, 0, 4096]);
     get.0.extend_from_slice(&stateid_zero());
     get.words(&[4096]);
-    slot.step(&mut rec, "layoutget", &[PN09], (&pnfs(get), 3))?;
+    slot.step(
+        &mut rec,
+        "layoutget",
+        &[PN09, GETLAYOUT1, GETLAYOUT100],
+        (&pnfs(get), 3),
+    )?;
     slot.step(
         &mut rec,
         "layoutreturn",
-        &[PN10],
+        &[PN10, LAYOUTRET1, LAYOUTRET2, LAYOUTRET3],
         (&pnfs(ops(&[51, 0, 1, 3, 3])), 3),
     )?;
 
     // Operation codes below ACCESS and above the last operation are answered OP_ILLEGAL (§16.2.3, §15.1.3.4).
     for (name, opcode) in UNDEFINED_OPCODES {
         let pre_parse: Rows<'_> = if name == PRE_PARSE_STEP {
-            &[RC07, IL02, IL06]
+            &[RC07, IL02, IL06, COMP5]
         } else {
-            &[RC07, IL02]
+            &[RC07, IL02, COMP5]
         };
         slot.step(&mut rec, name, pre_parse, (&ops(&[opcode]), 1))?;
     }
@@ -446,6 +581,34 @@ pub(crate) fn check(
         &[DG03],
         (&previous_fh, 5),
     )?;
+    // LOOKUPP (RFC 8881 §18.14.3): the parent of a directory, of the root, of a file, and with no handle.
+    let lookupp = ops(&[OP_LOOKUPP]);
+    let parent_of = |path: Call| then(then(path, &lookupp), &ops(&[OP_GETFH]));
+    slot.step(
+        &mut rec,
+        "r3-lookupp-dir",
+        &[LKPP1D],
+        (&parent_of(directory_handle()?), 5),
+    )?;
+    slot.step(
+        &mut rec,
+        "r3-lookupp-root",
+        &[LKPP2],
+        (&then(root(), &lookupp), 2),
+    )?;
+    slot.step(
+        &mut rec,
+        "r3-lookupp-file",
+        &[LKPP1R],
+        (&then(file_handle()?, &lookupp), 5),
+    )?;
+    slot.step(&mut rec, "r3-lookupp-nofh", &[LKPP3], (&lookupp, 1))?;
+    // PUTFH of three bytes is not a filehandle (RFC 8881 §15.1.2.1).
+    let mut bad = Call::default();
+    bad.putfh(b"abc")?;
+    slot.step(&mut rec, "r3-putfh-bad", &[PUTFH2], (&bad, 1))?;
+    sessions::in_session(&mut rec, &mut slot)?;
+    scratch::run(&mut rec, &mut slot, client)?;
     // Decode failures last: each uses its own slot, so a peer that answers without consuming a sequence ID
     // cannot disturb the steps above. RFC 8881 §15.1.1.1: an operation whose arguments end early answers
     // BADXDR (RC12); bytes after the last operation are that operation's arguments not matching (RC13).

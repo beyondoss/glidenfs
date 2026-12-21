@@ -640,3 +640,987 @@ solo = "Linux nfsd never sends CB_RECALL_SLOT; the row is about the slot target 
 step = "after-recall"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
 assert = ["at('cb-compound').req.CB_RECALL_SLOT.rsa_target_highest_slotid == res.SEQUENCE.sr_target_highest_slotid"]
+
+[[row]]
+id = "BLOCK1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "BLOCK2"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "BLOCK3"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "BLOCK4"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFGDI1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFLA1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFLG2"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFLOR1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFLOR100"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFLS1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "FFST1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "CSID7"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 == 65536"]
+
+[[row]]
+id = "ALLOC1"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "ALLOC2"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "ALLOC3"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "COPY5"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "FFLS2"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "FFLS3"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "FFLS4"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT1"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT2"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT3"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT4"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT5"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT6"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT7"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT8"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT9"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT10"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "XATT11"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor2-exchange-id"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "COMP1"
+case = "remainder"
+offsets = [1080660]
+quote = "The server continues this process until there are no more operations to be executed"
+step = "empty-compound"
+expect_any = [[]]
+assert = ["req.count == 0 and res.count == 0 and res.status == 'OK'"]
+
+[[row]]
+id = "COMP2"
+case = "remainder"
+offsets = [1083831]
+quote = 'However, the value of "tag" in the response SHOULD be the same value as provided in the request.'
+step = "tag-echo"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["len(req.tag) == 9 and res.tag == req.tag"]
+
+[[row]]
+id = "COMP3"
+case = "remainder"
+offsets = [1091678]
+quote = "The tag argument is not in UTF-8"
+step = "tag-not-utf8"
+expect_any = [[]]
+assert = ["res.status == 'INVAL'"]
+
+[row.deviation.linux]
+why = "Linux nfsd does not check that the tag is UTF-8 and runs the COMPOUND (here PUTROOTFH without SEQUENCE: OP_NOT_IN_SESSION); RFC 8881 §16.2.3 Table 15 lists NFS4ERR_INVAL for a tag that is not UTF-8"
+expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "COMP4a"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor-mismatch"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "COMP4b"
+case = "remainder"
+offsets = [1083015]
+quote = "Therefore, the NFS4ERR_MINOR_VERS_MISMATCH error takes precedence over all other errors."
+step = "minor-mismatch-op2"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "COMP5"
+case = "remainder"
+offsets = [1083114]
+quote = "It is possible that the server receives a request that contains an"
+
+[[row.check]]
+step = "illegal-op-0"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-1"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-59"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row.check]]
+step = "illegal-op-1000"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.status == 'OP_ILLEGAL'"]
+
+[[row]]
+id = "SECNN1"
+case = "remainder"
+offsets = [1417234]
+quote = "If SECINFO_STYLE4_CURRENT_FH is"
+step = "secinfo-consumes-fh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
+assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]
+
+# RFC 8881 §16.2.3: the COMPOUND status equals the status of the last result, and execution stops at the first
+# failure. The decoder also refuses a capture that breaks either; these rows state the rule in the table, so the
+# controls flip the COMPOUND status alone and require the row to stop verifying.
+
+[[row]]
+id = "SECNN2"
+case = "remainder"
+offsets = [1418389]
+quote = "On success, the current filehandle is consumed"
+step = "secinfo-consumes-fh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
+
+[[row]]
+id = "SECNN3"
+case = "remainder"
+offsets = [1418267]
+quote = "If SECINFO_STYLE4_PARENT is specified and there is no parent"
+step = "secinfo-parent-of-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:NOENT"]
+
+[[row]]
+id = "SECNN4"
+case = "remainder"
+offsets = [1417368]
+quote = "If SECINFO_STYLE4_PARENT is passed, then SECINFO_NO_NAME is querying for the required security"
+step = "secinfo-parent-of-export-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "SECINFO_NO_NAME:OK"]
+assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]
+
+[[row]]
+id = "GETDINFO1"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "getdeviceinfo"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICEINFO:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers NOENT although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICEINFO:NOENT"]
+
+[[row]]
+id = "GETDLIST1"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "getdevicelist"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICELIST:NOTSUPP"]
+
+[[row]]
+id = "GETLAYOUT1"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutget"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "GETLAYOUT100"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutget"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "LAYOUTCOMMIT1"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutcommit"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTCOMMIT:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers ROFS although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTCOMMIT:ROFS"]
+
+[[row]]
+id = "LAYOUTRET1"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutreturn"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "LAYOUTRET2"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutreturn"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "LAYOUTRET3"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutreturn"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "EID1"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 in [65536, 131072, 262144, 393216]"]
+
+[[row]]
+id = "EID1b"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 in [65536, 131072, 262144, 393216]"]
+
+[[row]]
+id = "EID2"
+case = "remainder"
+offsets = [1314094]
+quote = "Servers MUST accept a zero-length"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+
+[[row]]
+id = "CSESS17"
+case = "remainder"
+offsets = [1332793]
+quote = "MAY decrease this value but MUST NOT increase it. ca_maxrequestsize"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_fore_chan_attrs['ca_headerpadsize'] == 0", "len(res.CREATE_SESSION.csr_fore_chan_attrs['ca_rdma_ird']) == 0"]
+
+[[row]]
+id = "EID4"
+case = "remainder"
+offsets = [1297514]
+quote = "Bits not defined above cannot be set in the eia_flags field."
+step = "exchange-bad-flags"
+expect = ["EXCHANGE_ID:INVAL"]
+
+[[row]]
+id = "EID7"
+case = "remainder"
+offsets = [1297514]
+quote = "Bits not defined above cannot be set in the eia_flags field."
+step = "exchange-bad-flags"
+expect = ["EXCHANGE_ID:INVAL"]
+
+[[row]]
+id = "CSESS23"
+case = "remainder"
+offsets = [1328173]
+quote = "MUST be the only operation in the COMPOUND procedure's request. If it is not, the server MUST return NFS4ERR_NOT_ONLY_OP. In addition"
+step = "create-not-only"
+expect = ["CREATE_SESSION:NOT_ONLY_OP"]
+
+[[row]]
+id = "CSESS3"
+case = "remainder"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+step = "create-session-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "CSESS25"
+case = "remainder"
+offsets = [1333985]
+quote = "However, if the client selects a value for ca_maxresponsesize"
+step = "create-session-undersized"
+expect = ["CREATE_SESSION:TOOSMALL"]
+
+[[row]]
+id = "DESCID7"
+case = "remainder"
+offsets = [1446236]
+quote = "If DESTROY_CLIENTID is not prefixed by SEQUENCE"
+step = "destroyclient-not-only"
+expect = ["DESTROY_CLIENTID:NOT_ONLY_OP"]
+
+[[row]]
+id = "DESCID3"
+case = "remainder"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+step = "destroyclient-unknown"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "DSESS9004"
+case = "remainder"
+offsets = [1352581]
+quote = "If the COMPOUND request does not start with SEQUENCE, and if DESTROY_SESSION is not the sole"
+step = "destroy-session-not-only"
+expect = ["DESTROY_SESSION:NOT_ONLY_OP"]
+
+[[row]]
+id = "SEQ2"
+case = "remainder"
+offsets = [1420612]
+quote = "SEQUENCE MUST appear as the first operation"
+step = "seq-not-first"
+expect = ["SEQUENCE:OK", "SEQUENCE:SEQUENCE_POS"]
+
+[[row]]
+id = "RNM15"
+case = "remainder"
+offsets = [1240991]
+quote = "If compatible, the existing target is removed before the rename occurs or, preferably, the target is removed atomically"
+
+[[row.check]]
+step = "r3-rename-file-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "RNM1r"
+case = "remainder"
+offsets = [1240684]
+quote = "On success, the current filehandle will continue to be the target directory."
+
+[[row.check]]
+step = "r3-rename-valid-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('r3-lookup-dir').res.GETFH.object"]
+
+[[row]]
+id = "RNM1d"
+case = "remainder"
+offsets = [1240684]
+quote = "On success, the current filehandle will continue to be the target directory."
+
+[[row.check]]
+step = "r3-rename-valid-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('r3-lookup-dir').res.GETFH.object"]
+
+[[row]]
+id = "RNM1a"
+case = "remainder"
+offsets = [1240684]
+quote = "On success, the current filehandle will continue to be the target directory."
+
+[[row.check]]
+step = "r3-rename-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('r3-lookup-dir').res.GETFH.object"]
+
+[[row]]
+id = "RNM13"
+case = "remainder"
+offsets = [1240991]
+quote = "If compatible, the existing target is removed before the rename occurs or, preferably, the target is removed atomically"
+
+[[row.check]]
+step = "r3-rename-dir-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "RNM18"
+case = "remainder"
+offsets = [1241742]
+quote = "If oldname and newname both refer to the same file (e.g., they might be hard links of each other), t"
+
+[[row.check]]
+step = "r3-rename-self-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "RNM19"
+case = "remainder"
+offsets = [1241742]
+quote = "If oldname and newname both refer to the same file (e.g., they might be hard links of each other), t"
+
+[[row.check]]
+step = "r3-rename-self-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "RNM20"
+case = "remainder"
+offsets = [1241742]
+quote = "If oldname and newname both refer to the same file (e.g., they might be hard links of each other), t"
+
+[[row.check]]
+step = "r3-rename-onto-link"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "RNM16"
+case = "remainder"
+offsets = [1241582]
+quote = "If the source object and the target are not compatible or if the target is a directory but not empty"
+
+[[row.check]]
+step = "r3-rename-dir-full-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:EXIST"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_NOTEMPTY (the ext4 errno); RFC 8881 §18.26.3 says an incompatible or non-empty directory target returns NFS4ERR_EXIST"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTEMPTY"]
+
+[[row]]
+id = "RNM17"
+case = "remainder"
+offsets = [1241582]
+quote = "If the source object and the target are not compatible or if the target is a directory but not empty"
+
+[[row.check]]
+step = "r3-rename-file-full-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:EXIST"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_ISDIR (the ext4 errno); RFC 8881 §18.26.3 says a source and target that are not compatible return NFS4ERR_EXIST"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:ISDIR"]
+
+[[row]]
+id = "RNM14"
+case = "remainder"
+offsets = [1241582]
+quote = "If the source object and the target are not compatible or if the target is a directory but not empty"
+
+[[row.check]]
+step = "r3-rename-file-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:EXIST"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_ISDIR (the ext4 errno); RFC 8881 §18.26.3 says a source and target that are not compatible return NFS4ERR_EXIST"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:ISDIR"]
+
+[[row]]
+id = "RNM12"
+case = "remainder"
+offsets = [1241582]
+quote = "If the source object and the target are not compatible or if the target is a directory but not empty"
+
+[[row.check]]
+step = "r3-rename-dir-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:EXIST"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_NOTDIR (the ext4 errno); RFC 8881 §18.26.3 says a source and target that are not compatible return NFS4ERR_EXIST"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"]
+
+[[row]]
+id = "RNM5"
+case = "remainder"
+offsets = [928231]
+quote = "Indicates no such file or directory. The file or directory name"
+
+[[row.check]]
+step = "r3-rename-missing"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOENT"]
+
+[[row]]
+id = "RNM6"
+case = "remainder"
+offsets = [1242492]
+quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
+
+[[row.check]]
+step = "r3-rename-empty-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+
+[[row]]
+id = "RNM7"
+case = "remainder"
+offsets = [1242492]
+quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
+
+[[row.check]]
+step = "r3-rename-empty-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+
+[[row]]
+id = "RNM8"
+case = "remainder"
+offsets = [1242492]
+quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
+
+[[row.check]]
+step = "r3-rename-badutf8-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+
+[[row]]
+id = "RNM9"
+case = "remainder"
+offsets = [1242492]
+quote = "If oldname or newname has a length of zero, or if oldname or newname does not obey the UTF-8 definit"
+
+[[row.check]]
+step = "r3-rename-badutf8-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+
+[[row]]
+id = "RNM10"
+case = "remainder"
+offsets = [932800]
+quote = "A name string in a request consisted of valid UTF-8 characters"
+
+[[row.check]]
+step = "r3-rename-dot-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:BADNAME"]
+
+[[row.check]]
+step = "r3-rename-dotdot-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:BADNAME"]
+
+[[row]]
+id = "RNM11"
+case = "remainder"
+offsets = [932800]
+quote = "A name string in a request consisted of valid UTF-8 characters"
+
+[[row.check]]
+step = "r3-rename-dot-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:BADNAME"]
+
+[[row.check]]
+step = "r3-rename-dotdot-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:BADNAME"]
+
+[[row]]
+id = "RNM2r"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+
+[[row.check]]
+step = "r3-rename-saved-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"]
+
+[[row]]
+id = "RNM3r"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+
+[[row.check]]
+step = "r3-rename-current-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"]
+
+[[row]]
+id = "RNM4"
+case = "remainder"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the current operation and is not set."
+
+[[row.check]]
+step = "r3-rename-no-saved"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "RENAME:NOFILEHANDLE"]
+
+[[row]]
+id = "OPEN1"
+case = "remainder"
+offsets = [1185345]
+quote = "The \"seqid\" field of the request is not used"
+
+[[row.check]]
+step = "r3-open-f1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "OPEN2"
+case = "remainder"
+offsets = [1185345]
+quote = "The \"seqid\" field of the request is not used"
+
+[[row.check]]
+step = "r3-open-f1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "OPEN30"
+case = "remainder"
+offsets = [1269006]
+quote = "Except when special stateids are used, the stateid value for a WRITE"
+
+[[row.check]]
+step = "r3-write-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 16"]
+
+[[row.check]]
+step = "r3-read-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.data == b'0123456789abcdef'"]
+
+[[row]]
+id = "OPEN31"
+case = "remainder"
+offsets = [387332]
+quote = "When an anonymous stateid value is"
+
+[[row.check]]
+step = "r3-write-anon"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 16"]
+
+[[row.check]]
+step = "r3-read-anon"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.data == b'0123456789abcdef'"]
+
+[[row]]
+id = "CSID1"
+case = "remainder"
+offsets = [387959]
+quote = "When \"other\" is zero and \"seqid\" is one, the stateid represents the current"
+
+[[row.check]]
+step = "r3-open-close-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "CLOSE:OK"]
+
+[[row]]
+id = "CSID3"
+case = "remainder"
+offsets = [387959]
+quote = "When \"other\" is zero and \"seqid\" is one, the stateid represents the current"
+
+[[row.check]]
+step = "r3-open-write-close-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "WRITE:OK", "CLOSE:OK"]
+assert = ["res.WRITE.count == 16"]
+
+[[row]]
+id = "CSID6"
+case = "remainder"
+offsets = [388457]
+quote = "If there is no operation in the COMPOUND that has returned a stateid value, the server MUST return the error"
+
+[[row.check]]
+step = "r3-close-current-unset"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "PUTFH1r"
+case = "remainder"
+offsets = [1215593]
+quote = "This operation replaces the current filehandle with the filehandle provided as an argument."
+
+[[row.check]]
+step = "r3-putfh-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('r3-lookup-f5').res.GETFH.object"]
+
+[[row]]
+id = "PUTFH1d"
+case = "remainder"
+offsets = [1215593]
+quote = "This operation replaces the current filehandle with the filehandle provided as an argument."
+
+[[row.check]]
+step = "r3-putfh-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('r3-lookup-d5').res.GETFH.object"]
+
+[[row]]
+id = "PUTFH2"
+case = "remainder"
+offsets = [920192]
+quote = "Illegal NFS filehandle for the current server."
+
+[[row.check]]
+step = "r3-putfh-bad"
+expect_any = [["SEQUENCE:OK", "PUTFH:BADHANDLE"]]
+
+[[row]]
+id = "LKPP1d"
+case = "remainder"
+offsets = [1164186]
+quote = "The current filehandle is assumed to refer to a regular directory or a named attribute directory."
+
+[[row.check]]
+step = "r3-lookupp-dir"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUPP:OK", "GETFH:OK"]
+
+[[row]]
+id = "LKPP2"
+case = "remainder"
+offsets = [1164378]
+quote = "If there is no parent directory, an NFS4ERR_NOENT error must be returned."
+
+[[row.check]]
+step = "r3-lookupp-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUPP:NOENT"]
+
+[[row]]
+id = "LKPP1r"
+case = "remainder"
+offsets = [1164668]
+quote = "If the current filehandle is not a directory or named attribute directory, the error NFS4ERR_NOTDIR "
+
+[[row.check]]
+step = "r3-lookupp-file"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUPP:NOTDIR"]
+
+[[row]]
+id = "LKPP3"
+case = "remainder"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the current operation and is not set."
+
+[[row.check]]
+step = "r3-lookupp-nofh"
+expect = ["SEQUENCE:OK", "LOOKUPP:NOFILEHANDLE"]
