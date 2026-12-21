@@ -277,3 +277,32 @@ quote = "In the case of WRITE-type operations (i.e., WRITEs and SETATTRs that"
 [[row.check]]
 step = "write-read-open"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OPENMODE"]
+
+[[row]]
+id = "W-17"
+case = "io_recovery"
+offsets = [1272791]
+quote = "However, these attributes SHOULD NOT be changed unless the contents"
+
+[[row.check]]
+step = "getattr-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "write-zero-count"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 0"]
+
+[[row.check]]
+step = "getattr-after-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes.attr_vals == at('getattr-before').res.GETATTR.obj_attributes.attr_vals"]
+
+[[row.check]]
+step = "write-changes"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+
+[[row.check]]
+step = "getattr-after-write"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes.attr_vals != at('getattr-after-zero').res.GETATTR.obj_attributes.attr_vals"]

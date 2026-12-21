@@ -10,7 +10,10 @@ use std::path::Path;
 
 const ACCESS_READ: u32 = 1;
 const DENY_NONE: u32 = 0;
+/// Attribute bitmap words asking for `change` (bit 3) and `time_modify` (bit 53), RFC 8881 §5.8.
+const CHANGE_AND_MTIME: [u32; 3] = [2, 1 << 3, 1 << 21];
 const OP_CLOSE: u32 = 4;
+const OP_GETATTR: u32 = 9;
 const OP_OPEN: u32 = 18;
 const OP_PUTFH: u32 = 22;
 const OP_READ: u32 = 25;
@@ -55,6 +58,7 @@ const W_23: (&str, &[u64]) = ("W-23", &[912_632]);
 const W_25: (&str, &[u64]) = ("W-25", &[1_272_227]);
 const W_28: (&str, &[u64]) = ("W-28", &[449_868]);
 const G_15: (&str, &[u64]) = ("G-15", &[1_448_679]);
+const W_17: (&str, &[u64]) = ("W-17", &[1_272_791]);
 const R_01: (&str, &[u64]) = ("R-01", &[1_221_127]);
 const R_03: (&str, &[u64]) = ("R-03", &[1_221_339]);
 const R_05: (&str, &[u64]) = ("R-05", &[1_222_049]);
@@ -136,6 +140,12 @@ fn opened(reply: &[u8]) -> Result<[u8; 16]> {
     res.op(OP_PUTFH)?;
     res.op(OP_OPEN)?;
     res.fixed()
+}
+
+fn getattr() -> Call {
+    let mut call = ops(&[OP_GETATTR]);
+    call.words(&CHANGE_AND_MTIME);
+    call
 }
 
 fn reclaim_complete(one_fs: bool) -> Call {
@@ -273,6 +283,26 @@ pub(crate) fn check(
     step(&mut rec, "read-dir", &[R_06], 3, &call)?;
     let call = then(then(next(false), &putfh(&file)?), &read(&UNISSUED, 0, 1));
     step(&mut rec, "read-unissued", &[R_12], 3, &call)?;
+
+    // A zero-count WRITE leaves change and time_modify alone, a WRITE of data moves them (§18.32.4).
+    let observe =
+        |rec: &mut Recorder<'_>, next: &mut dyn FnMut(bool) -> Call, name| -> Result<()> {
+            let call = then(then(next(false), &putfh(&file)?), &getattr());
+            step(rec, name, &[W_17], 3, &call)
+        };
+    observe(&mut rec, &mut next, "getattr-before")?;
+    let call = then(
+        then(next(false), &putfh(&file)?),
+        &write(&ANONYMOUS, 0, UNSTABLE4, b"")?,
+    );
+    step(&mut rec, "write-zero-count", &[W_17], 3, &call)?;
+    observe(&mut rec, &mut next, "getattr-after-zero")?;
+    let call = then(
+        then(next(false), &putfh(&file)?),
+        &write(&ANONYMOUS, 0, UNSTABLE4, &ZEROS)?,
+    );
+    step(&mut rec, "write-changes", &[W_17], 3, &call)?;
+    observe(&mut rec, &mut next, "getattr-after-write")?;
 
     // A read-only open: WRITE-type operations on its stateid are refused (§9.1.2).
     let call = then(

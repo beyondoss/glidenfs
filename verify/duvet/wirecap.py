@@ -99,6 +99,7 @@ ARGS = {
     "FREE_STATEID": f"{{stateid:{STATEID}}}",
     "TEST_STATEID": f"{{stateids:[{STATEID}]}}",
     "LOOKUP": "{objname:str}",
+    "GETATTR": "{attr_request:[u32]}",
     "WRITE": f"{{stateid:{STATEID} offset:u64 stable:u32 data:opaque}}",
     "READ": f"{{stateid:{STATEID} offset:u64 count:u32}}",
     "SETATTR": f"{{stateid:{STATEID} obj_attributes:{FATTR}}}",
@@ -124,6 +125,7 @@ RESULTS = {
     "LOCKU": f"{{lock_stateid:{STATEID}}}",
     "FREE_STATEID": "void",
     "TEST_STATEID": "{status_codes:[u32]}",
+    "GETATTR": f"{{obj_attributes:{FATTR}}}",
     "LOOKUP": "void", "WRITE": "{count:u32 committed:u32 writeverf:b8}", "READ": "{eof:bool data:opaque}",
     "SETATTR": "{attrsset:[u32]}",
 }
