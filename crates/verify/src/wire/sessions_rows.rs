@@ -1,7 +1,9 @@
 //! Audit rows of verify/audit/sessions.md, recorded against Linux nfsd and GlideNFS (RFC 8881 §2.10.6,
 //! §18.34-18.37, §18.46, §18.50). Each step is one COMPOUND. The outcome each row requires lives in
 //! verify/evidence/sessions.toml and is decided by verify/duvet/rowev.py from the capture, never here.
-use super::evidence::{Recorder, Rows, create_session, ops, open_session, sequence, setup, then, OP_PUTROOTFH, SLOTS};
+use super::evidence::{
+    OP_PUTROOTFH, Recorder, Rows, create_session, open_session, ops, sequence, setup, then,
+};
 use super::*;
 use std::path::Path;
 

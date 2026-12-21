@@ -212,11 +212,7 @@ pub(super) fn compound_results(reply: &[u8]) -> Result<Xdr<'_>> {
     Ok(res)
 }
 
-pub(super) fn setup(
-    rec: &mut Recorder<'_>,
-    nonce: u64,
-    rows: Rows<'_>,
-) -> Result<(u64, u32)> {
+pub(super) fn setup(rec: &mut Recorder<'_>, nonce: u64, rows: Rows<'_>) -> Result<(u64, u32)> {
     let sent = rec.call("exchange-id", rows, 1, &exchange_id(nonce)?)?;
     let mut res = compound_results(&sent.reply)?;
     res.op(42)?;

@@ -64,7 +64,13 @@ fn getfh() -> Call {
     ops(&[OP_GETFH])
 }
 
-fn step(rec: &mut Recorder<'_>, name: &'static str, rows: Rows<'_>, count: u32, call: &Call) -> Result<()> {
+fn step(
+    rec: &mut Recorder<'_>,
+    name: &'static str,
+    rows: Rows<'_>,
+    count: u32,
+    call: &Call,
+) -> Result<()> {
     rec.call(name, rows, count, call).map(|_| ())
 }
 
@@ -85,18 +91,35 @@ pub(crate) fn check(
     };
     let mut reclaim = ops(&[OP_RECLAIM_COMPLETE]);
     reclaim.words(&[0]);
-    step(&mut rec, "reclaim-complete", &[], 2, &then(next(false), &reclaim))?;
+    step(
+        &mut rec,
+        "reclaim-complete",
+        &[],
+        2,
+        &then(next(false), &reclaim),
+    )?;
     let walk = [OP_PUTROOTFH, OP_LOOKUP, OP_LOOKUP];
     let mut path = ops(&[OP_PUTROOTFH]);
     path = then(path, &lookup("v000")?);
     path = then(path, &lookup("d000")?);
-    let sent = rec.call("lookup-dir", &[], 5, &then(then(next(false), &path), &getfh()))?;
+    let sent = rec.call(
+        "lookup-dir",
+        &[],
+        5,
+        &then(then(next(false), &path), &getfh()),
+    )?;
     let directory = handle_after(&sent.reply, &walk)?;
-    let call = then(then(next(false), &putfh(&directory)?), &then(lookup("data")?, &getfh()));
+    let call = then(
+        then(next(false), &putfh(&directory)?),
+        &then(lookup("data")?, &getfh()),
+    );
     let sent = rec.call("lookup-file", &[], 4, &call)?;
     let file = handle_after(&sent.reply, &[22, OP_LOOKUP])?;
 
-    let call = then(then(next(true), &putfh(&file)?), &then(commit(0, 0), &getfh()));
+    let call = then(
+        then(next(true), &putfh(&file)?),
+        &then(commit(0, 0), &getfh()),
+    );
     let original = rec.call(
         "commit-ok",
         &[SUCCESS, CONTINUE, HANDLE, STATUS, ARGS_ROW],
@@ -106,7 +129,10 @@ pub(crate) fn check(
     rec.resend("commit-replay", &[CACHE_SUCCESS], &original.request)?;
     let call = then(then(next(false), &putfh(&file)?), &commit(0, 0));
     step(&mut rec, "commit-ok2", &[CONTINUOUS, ADVANCE], 3, &call)?;
-    let call = then(then(next(true), &putfh(&directory)?), &then(commit(0, 0), &getfh()));
+    let call = then(
+        then(next(true), &putfh(&directory)?),
+        &then(commit(0, 0), &getfh()),
+    );
     let refused = rec.call("commit-dir", &[ERROR, STOP, STATUS], 4, &call)?;
     rec.resend("commit-dir-replay", &[CACHE_ERROR], &refused.request)?;
     for (name, words) in [("args-0", 0), ("args-4", 1), ("args-8", 2)] {
@@ -119,6 +145,12 @@ pub(crate) fn check(
     for _ in 0..EXCESS_OPS {
         excess = then(excess, &ops(&[OP_PUTROOTFH]));
     }
-    step(&mut rec, "operations-over", &[OPERATIONS], 1 + EXCESS_OPS, &excess)?;
+    step(
+        &mut rec,
+        "operations-over",
+        &[OPERATIONS],
+        1 + EXCESS_OPS,
+        &excess,
+    )?;
     rec.finish(dir)
 }
