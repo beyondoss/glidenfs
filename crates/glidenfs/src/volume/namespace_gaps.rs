@@ -7,7 +7,7 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
-use crate::status::{ACCESS, ATTRNOTSUPP, INVAL, NOTSUPP, PERM, SAME};
+use crate::status::{ACCESS, ATTRNOTSUPP, INVAL, PERM, SAME};
 
 pub(super) struct Tree(pub(super) std::path::PathBuf);
 impl Tree {
@@ -481,23 +481,6 @@ fn a_directory_mode_without_owner_read_and_search_is_refused_with_access() -> Re
     Ok(())
 }
 
-// NB-3 (documented limit): LINK of a symlink is NFS4ERR_NOTSUPP. linkat through
-// the pinned descriptor would follow the link and AT_EMPTY_PATH needs
-// CAP_DAC_READ_SEARCH, which the server does not hold and will not be given.
-#[test]
-fn link_of_a_symlink_is_not_supported_and_makes_no_name() -> Result<()> {
-    let tree = Tree::new()?;
-    std::os::unix::fs::symlink("target", tree.0.join("s"))?;
-    let volume = Volume::new(&tree.0)?;
-    let mut ops = volume.compound(ClientId(1));
-    ops.set(Handle::Real(volume.open_child(&volume.root, b"s")?));
-    op(&mut ops, 32, &[])?;
-    ops.set(Handle::Real(volume.root.clone()));
-    assert_eq!(op(&mut ops, 11, &name(b"s2")?).err(), Some(NOTSUPP));
-    assert!(!tree.0.join("s2").exists() && std::fs::symlink_metadata(tree.0.join("s2")).is_err());
-    Ok(())
-}
-
 pub(super) fn fixture() -> Result<(Tree, Volume)> {
     let tree = Tree::new()?;
     std::fs::write(tree.0.join("f"), b"x")?;
@@ -519,71 +502,6 @@ pub(super) fn handle(volume: &Volume, n: &[u8]) -> Result<Handle> {
 }
 pub(super) fn status_of(r: Result<Vec<u8>>) -> Option<u32> {
     r.err().map(|s| s.0)
-}
-
-// RFC 8881 §15.1.2.5: NFS4ERR_NOFILEHANDLE when the operation needs a current
-// (or saved) filehandle and none is set. One request per operation, each with
-// well-formed arguments, so the error cannot come from decoding.
-#[test]
-fn every_operation_needing_a_current_filehandle_reports_nofilehandle() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let attrs = {
-        let mut a = Output::default();
-        a.words(&[1, 1 << 1]);
-        a
-    };
-    let verify = mask_args(1, &1_u32.to_be_bytes())?;
-    let mut create = Output::default();
-    create.word(2);
-    create.opaque(b"n")?;
-    create.words(&[0, 0]);
-    let mut readdir = Output::default();
-    readdir.quad(0);
-    readdir.quad(0);
-    readdir.words(&[4096, 4096, 0]);
-    let mut setattr = Output::default();
-    setattr.0.extend_from_slice(&[0; 16]);
-    setattr
-        .0
-        .extend_from_slice(&mask_args(33, &0o600_u32.to_be_bytes())?);
-    let mut rename = Output::default();
-    rename.opaque(b"a")?;
-    rename.opaque(b"b")?;
-    let table: [(&str, u32, Vec<u8>); 15] = [
-        ("GETFH", 10, vec![]),
-        ("LOOKUP", 15, name(b"f")?),
-        ("LOOKUPP", 16, vec![]),
-        ("GETATTR", 9, attrs.0.clone()),
-        ("VERIFY", 37, verify.clone()),
-        ("NVERIFY", 17, verify),
-        ("READDIR", 26, readdir.0),
-        ("READLINK", 27, vec![]),
-        ("ACCESS", 3, 1_u32.to_be_bytes().to_vec()),
-        ("CREATE", 6, create.0),
-        ("REMOVE", 28, name(b"f")?),
-        ("SETATTR", 34, setattr.0),
-        ("SAVEFH", 32, vec![]),
-        ("RESTOREFH", 31, vec![]),
-        ("RENAME", 29, rename.0),
-    ];
-    for (label, code, args) in table {
-        let mut ops = volume.compound(ClientId(1));
-        assert_eq!(status_of(op(&mut ops, code, &args)), Some(10020), "{label}");
-    }
-    // LINK needs both: neither set, then only the saved one.
-    let mut ops = volume.compound(ClientId(1));
-    assert_eq!(
-        status_of(op(&mut ops, 11, &name(b"x")?)),
-        Some(10020),
-        "LINK"
-    );
-    ops.saved = Some((handle(&volume, b"f")?, None));
-    assert_eq!(
-        status_of(op(&mut ops, 11, &name(b"x")?)),
-        Some(10020),
-        "LINK saved only"
-    );
-    Ok(())
 }
 
 // §18.28.3 SAVEFH saves the current filehandle and stateid, replacing any
@@ -638,65 +556,6 @@ fn savefh_restorefh_carry_the_stateid_and_namespace_operations_clear_it() -> Res
         ops.state = Some(first);
         op(&mut ops, code, &args)?;
         assert!(ops.state.is_none(), "{label} clears the current stateid");
-    }
-    Ok(())
-}
-
-// The pseudo-root: LOOKUP of anything but v000 is NOENT (§18.13.3), CREATE and
-// REMOVE are ROFS (§15.2), READDIR lists v000 with a cookie above 2 (§18.23.3)
-// and an all-zero verifier is accepted for cookie 0; ACCESS answers and never
-// grants more than requested (§18.1.3).
-#[test]
-fn the_pseudo_root_is_read_only_and_lists_only_v000() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let mut ops = volume.compound(ClientId(1));
-    ops.set(Handle::Pseudo);
-    assert_eq!(status_of(op(&mut ops, 15, &name(b"f")?)), Some(2));
-    assert_eq!(status_of(op(&mut ops, 15, &name(b"d")?)), Some(2));
-    let mut create = Output::default();
-    create.word(2);
-    create.opaque(b"n")?;
-    create.words(&[0, 0]);
-    assert_eq!(status_of(op(&mut ops, 6, &create.0)), Some(30));
-    assert_eq!(status_of(op(&mut ops, 28, &name(b"v000")?)), Some(30));
-    let reply = readdir(&mut ops, &[])?;
-    let mut x = Input(&reply);
-    assert_eq!(x.quad()?, 0, "verifier of the pseudo-root");
-    assert_eq!(x.word()?, 1);
-    let cookie = x.quad()?;
-    assert!(cookie >= 3, "cookie {cookie}");
-    assert_eq!(x.opaque(usize::MAX)?, b"v000");
-    assert_eq!((x.word()?, x.word()?), (0, 0), "no attributes requested");
-    assert_eq!((x.word()?, x.word()?), (0, 1), "end of list, eof");
-    for mask in 0..64_u32 {
-        let reply = op(&mut ops, 3, &mask.to_be_bytes())?;
-        let mut x = Input(&reply);
-        let (supported, access) = (x.word()?, x.word()?);
-        assert_eq!(supported & !mask, 0, "pseudo supported {mask:#x}");
-        assert_eq!(access & !supported, 0, "pseudo access {mask:#x}");
-    }
-    Ok(())
-}
-
-// §18.1.3: "supported" and "access" never carry bits outside the request, and
-// access is a subset of supported; §18.1.4: DELETE is not supported on a
-// non-directory. Every object type, every 6-bit request.
-#[test]
-fn access_replies_are_subsets_of_the_request_for_every_object_type() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let mut ops = volume.compound(ClientId(1));
-    for object in [&b"f"[..], b"d", b"l", b"p"] {
-        for mask in 0..64_u32 {
-            ops.set(handle(&volume, object)?);
-            let reply = op(&mut ops, 3, &mask.to_be_bytes())?;
-            let mut x = Input(&reply);
-            let (supported, access) = (x.word()?, x.word()?);
-            assert_eq!(supported & !mask, 0, "{object:?} supported {mask:#x}");
-            assert_eq!(access & !supported, 0, "{object:?} access {mask:#x}");
-            if object != b"d" {
-                assert_eq!(supported & 0x10, 0, "{object:?} DELETE is for directories");
-            }
-        }
     }
     Ok(())
 }
@@ -835,98 +694,6 @@ fn link_of_an_unlinked_object_is_stale() -> Result<()> {
     ops.set(Handle::Real(volume.root.clone()));
     assert_eq!(status_of(op(&mut ops, 11, &name(b"again")?)), Some(70));
     assert!(!t.0.join("again").exists());
-    Ok(())
-}
-
-// §5.8.2.23: mounted_on_fileid of a file system root is the fileid of the
-// directory it is mounted on, and the export root is mounted on the
-// pseudo-fs; the reply of the pseudo-fs directory's own fileid (§5.8.2.7)
-// is the expected value. Everywhere else it equals fileid.
-#[test]
-fn mounted_on_fileid_of_the_export_root_is_the_pseudo_fs_directory_fileid() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let mut ops = volume.compound(ClientId(1));
-    ops.set(Handle::Pseudo);
-    let (_, pseudo_fileid) = getattr_one(&mut ops, 20)?;
-    ops.set(Handle::Real(volume.root.clone()));
-    let (_, mounted_on) = getattr_one(&mut ops, 55)?;
-    assert_eq!(mounted_on, pseudo_fileid, "export root");
-    for object in [&b"f"[..], b"d", b"l", b"p"] {
-        ops.set(handle(&volume, object)?);
-        assert_eq!(
-            getattr_one(&mut ops, 55)?.1,
-            getattr_one(&mut ops, 20)?.1,
-            "{object:?}"
-        );
-    }
-    Ok(())
-}
-
-// §5.8.1.13: the filehandle attribute equals GETFH for the same object.
-#[test]
-fn the_filehandle_attribute_equals_getfh_for_every_object_type() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let mut ops = volume.compound(ClientId(1));
-    for object in [&b"f"[..], b"d", b"l", b"p"] {
-        ops.set(handle(&volume, object)?);
-        let (bits, data) = getattr_one(&mut ops, 19)?;
-        assert_eq!(bits, [19]);
-        assert_eq!(
-            Input(&data).opaque(usize::MAX)?,
-            getfh(&mut ops)?,
-            "{object:?}"
-        );
-    }
-    ops.set(Handle::Pseudo);
-    let (_, data) = getattr_one(&mut ops, 19)?;
-    assert_eq!(
-        Input(&data).opaque(usize::MAX)?,
-        getfh(&mut ops)?,
-        "pseudo-root"
-    );
-    Ok(())
-}
-
-// §18.13.4: LOOKUP does not follow symlinks; the handle is the link itself
-// (type NF4LNK = 5), and READLINK returns its text.
-#[test]
-fn lookup_of_a_symlink_names_the_link_not_its_target() -> Result<()> {
-    let (_t, volume) = fixture()?;
-    let mut ops = volume.compound(ClientId(1));
-    ops.set(Handle::Real(volume.root.clone()));
-    op(&mut ops, 15, &name(b"l")?)?;
-    let (_, kind) = getattr_one(&mut ops, 1)?;
-    assert_eq!(kind, 5_u32.to_be_bytes());
-    assert_eq!(Input(&op(&mut ops, 27, &[])?).opaque(usize::MAX)?, b"f");
-    Ok(())
-}
-
-// §18.23.3: "cookie values of zero, 1, and 2 SHOULD NOT be returned", and a
-// dircount of zero is "no hint": the page is bounded by maxcount alone.
-#[test]
-fn readdir_cookies_start_above_two_and_dircount_zero_is_no_hint() -> Result<()> {
-    let tree = Tree::new()?;
-    for i in 0..20 {
-        std::fs::write(tree.0.join(format!("n{i}")), b"")?;
-    }
-    let volume = Volume::new(&tree.0)?;
-    let mut ops = volume.compound(ClientId(1));
-    ops.set(Handle::Real(volume.root.clone()));
-    let mut a = Output::default();
-    a.quad(0);
-    a.quad(0);
-    a.words(&[0, 1 << 20, 0]);
-    let reply = op(&mut ops, 26, &a.0)?;
-    let mut x = Input(&reply);
-    x.quad()?;
-    let mut seen = 0;
-    while x.word()? == 1 {
-        assert!(x.quad()? >= 3);
-        x.opaque(usize::MAX)?;
-        assert_eq!((x.word()?, x.word()?), (0, 0));
-        seen += 1;
-    }
-    assert_eq!((seen, x.word()?), (20, 1), "all entries in one page, eof");
     Ok(())
 }
 

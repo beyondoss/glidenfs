@@ -55,3 +55,339 @@ fn putfh_rejects_impossible_handle_lengths() -> Result<()> {
     }
     Ok(())
 }
+
+use crate::status::{NOENT, NOTSUPP, ROFS};
+
+/// A file `f`, a directory `d` holding `sub`, a symlink `l` to `f` and a FIFO
+/// `p`: one object of each type a name operation meets.
+fn typed_tree(f: &Fixture) -> Result<()> {
+    fs::write(f.root.join("f"), b"x")?;
+    fs::create_dir_all(f.root.join("d/sub"))?;
+    std::os::unix::fs::symlink("f", f.root.join("l"))?;
+    let status = std::process::Command::new("mkfifo")
+        .arg(f.root.join("p"))
+        .status()?;
+    assert!(status.success(), "mkfifo");
+    Ok(())
+}
+
+/// One operation: its opcode, then `args` already XDR-encoded.
+fn raw(code: u32, args: &[u8]) -> Output {
+    let mut a = Output::default();
+    a.word(code);
+    a.0.extend_from_slice(args);
+    a
+}
+
+/// `name` as an XDR opaque.
+fn opaque_bytes(name: &[u8]) -> Result<Vec<u8>> {
+    let mut a = Output::default();
+    a.opaque(name)?;
+    Ok(a.0)
+}
+
+/// The (supported, access) words of an ACCESS reply.
+fn access_pair(reply: &Reply) -> Result<(u32, u32)> {
+    assert_eq!(reply.status, 0, "ACCESS");
+    match reply.words()[..] {
+        [supported, access] => Ok((supported, access)),
+        _ => Err(BADXDR),
+    }
+}
+
+fn named(code: u32, name: &[u8]) -> Result<Output> {
+    let mut a = Output::default();
+    a.word(code);
+    a.opaque(name)?;
+    Ok(a)
+}
+
+/// GETATTR of the attributes in `bitmap` (two words).
+fn getattr_bits(bitmap: [u32; 2]) -> Output {
+    let mut a = Output::default();
+    a.words(&[OP_GETATTR, 2, bitmap[0], bitmap[1]]);
+    a
+}
+
+/// READDIR from cookie 0 with no attributes requested.
+fn readdir_all(dircount: u32, maxcount: u32) -> Output {
+    let mut a = Output::default();
+    a.word(26);
+    a.quad(0);
+    a.quad(0);
+    a.words(&[dircount, maxcount, 0]);
+    a
+}
+
+/// The attribute values of a GETATTR result inside `Reply::results`, then
+/// the reader positioned after it.
+fn attrs_of<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
+    x.word()?; // opcode
+    assert_eq!(x.word()?, 0, "GETATTR status");
+    let words = x.word()?;
+    for _ in 0..words {
+        x.word()?;
+    }
+    x.opaque(1 << 16)
+}
+
+// RFC 8881 §15.1.2.5: "NFS4ERR_NOFILEHANDLE: The logical current or saved
+// filehandle value is required by the current operation and is not set." One
+// COMPOUND per operation with no filehandle set and well-formed arguments, so
+// the error cannot come from decoding; LINK needs both handles, so it also
+// runs with only the saved one (SECINFO_NO_NAME consumes the current handle,
+// RFC 8881 §18.45.3).
+#[test]
+fn ns_every_operation_needing_a_current_filehandle_reports_nofilehandle() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let mask = |attr: u32| -> Vec<u8> {
+        let mut m = Output::default();
+        m.words(&[1, 1 << attr, 4, 1]);
+        m.0
+    };
+    let mut create = Output::default();
+    create.word(2);
+    create.opaque(b"n")?;
+    create.words(&[0, 0]);
+    let mut setattr = vec![0; 16];
+    let mut mode = Output::default();
+    mode.words(&[2, 0, 1 << 1, 4, 0o600]);
+    setattr.extend_from_slice(&mode.0);
+    let mut rename = Output::default();
+    rename.opaque(b"a")?;
+    rename.opaque(b"b")?;
+    let mut readdir = Output::default();
+    readdir.quad(0);
+    readdir.quad(0);
+    readdir.words(&[4096, 4096, 0]);
+    let table: [(&str, u32, Vec<u8>); 15] = [
+        ("GETFH", 10, vec![]),
+        ("LOOKUP", 15, opaque_bytes(b"f")?),
+        ("LOOKUPP", 16, vec![]),
+        ("GETATTR", 9, vec![0, 0, 0, 1, 0, 0, 0, 2]),
+        ("VERIFY", 37, mask(1)),
+        ("NVERIFY", 17, mask(1)),
+        ("READDIR", 26, readdir.0),
+        ("READLINK", 27, vec![]),
+        ("ACCESS", 3, 1_u32.to_be_bytes().to_vec()),
+        ("CREATE", 6, create.0),
+        ("REMOVE", 28, opaque_bytes(b"f")?),
+        ("SETATTR", 34, setattr),
+        ("SAVEFH", 32, vec![]),
+        ("RESTOREFH", 31, vec![]),
+        ("RENAME", 29, rename.0),
+    ];
+    for (label, code, args) in table {
+        let reply = f.at(&mut p, Place::Nothing, &raw(code, &args))?;
+        assert_eq!(reply.status, NO_FH.0, "{label}");
+    }
+    let link = named(11, b"x")?;
+    let reply = f.at(&mut p, Place::Nothing, &link)?;
+    assert_eq!(reply.status, NO_FH.0, "LINK, no handle");
+    let mut secinfo = Output::default();
+    secinfo.words(&[52, 0]); // SECINFO_STYLE4_CURRENT_FH
+    let savefh = raw(32, &[]);
+    let reply = f.at_all(&mut p, Place::Child(b"f"), &[&savefh, &secinfo, &link])?;
+    assert_eq!(reply.status, NO_FH.0, "LINK, saved handle only");
+    Ok(())
+}
+
+// RFC 8881 §18.13.3 (LOOKUP of a name the directory does not hold is
+// NFS4ERR_NOENT), §15.2 (CREATE and REMOVE answer NFS4ERR_ROFS on a read-only
+// file system), §18.23.3 (READDIR: "cookie values of zero, 1, and 2 SHOULD NOT
+// be returned"; an all-zero verifier is accepted for cookie 0) and §18.1.3
+// (ACCESS "supported" and "access" never carry bits outside the request): the
+// pseudo-root lists only v000.
+#[test]
+fn ns_the_pseudo_root_is_read_only_and_lists_only_v000() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    for name in [&b"f"[..], b"d"] {
+        let got = f.at(&mut p, Place::Pseudo, &named(15, name)?)?.status;
+        assert_eq!(got, NOENT.0, "LOOKUP {name:?}");
+    }
+    let mut create = Output::default();
+    create.words(&[6, 2]);
+    create.opaque(b"n")?;
+    create.words(&[0, 0]);
+    assert_eq!(
+        f.at(&mut p, Place::Pseudo, &create)?.status,
+        ROFS.0,
+        "CREATE"
+    );
+    let got = f.at(&mut p, Place::Pseudo, &named(28, b"v000")?)?.status;
+    assert_eq!(got, ROFS.0, "REMOVE");
+    let reply = f.at(&mut p, Place::Pseudo, &readdir_all(0, 4096))?;
+    assert_eq!(reply.status, 0, "READDIR");
+    let mut x = Input(&reply.body);
+    assert_eq!(x.quad()?, 0, "verifier of the pseudo-root");
+    assert_eq!(x.word()?, 1);
+    let cookie = x.quad()?;
+    assert!(cookie >= 3, "cookie {cookie}");
+    assert_eq!(x.opaque(usize::MAX)?, b"v000");
+    assert_eq!((x.word()?, x.word()?), (0, 0), "no attributes requested");
+    assert_eq!((x.word()?, x.word()?), (0, 1), "end of list, eof");
+    for mask in 0..64_u32 {
+        let reply = f.at(&mut p, Place::Pseudo, &raw(3, &mask.to_be_bytes()))?;
+        let (supported, access) = access_pair(&reply)?;
+        assert_eq!(supported & !mask, 0, "pseudo supported {mask:#x}");
+        assert_eq!(access & !supported, 0, "pseudo access {mask:#x}");
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.1.3: "supported" and "access" never carry bits outside the
+// request, and access is a subset of supported; §18.1.4: ACCESS4_DELETE is
+// meaningful for a directory only, so no other type supports it. Every object
+// type, every 6-bit request.
+#[test]
+fn ns_access_replies_are_subsets_of_the_request_for_every_object_type() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    for object in [&b"f"[..], b"d", b"l", b"p"] {
+        for mask in 0..64_u32 {
+            let reply = f.on(&mut p, object, &raw(3, &mask.to_be_bytes()))?;
+            let (supported, access) = access_pair(&reply)?;
+            assert_eq!(supported & !mask, 0, "{object:?} supported {mask:#x}");
+            assert_eq!(access & !supported, 0, "{object:?} access {mask:#x}");
+            if object != b"d" {
+                assert_eq!(supported & 0x10, 0, "{object:?} DELETE is for directories");
+            }
+        }
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.13.4: LOOKUP does not follow a symbolic link; the filehandle
+// is the link itself (type NF4LNK = 5, §5.8.1.2), and READLINK returns its
+// text (§18.24.3).
+#[test]
+fn ns_lookup_of_a_symlink_names_the_link_not_its_target() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let reply = f.at_all(
+        &mut p,
+        Place::Child(b"l"),
+        &[&getattr_bits([1 << 1, 0]), &raw(27, &[])],
+    )?;
+    assert_eq!(reply.status, 0);
+    let mut x = Input(&reply.results);
+    assert_eq!(attrs_of(&mut x)?, 5_u32.to_be_bytes(), "type");
+    assert_eq!((x.word()?, x.word()?), (27, 0), "READLINK");
+    assert_eq!(x.opaque(usize::MAX)?, b"f");
+    Ok(())
+}
+
+// RFC 8881 §5.8.1.13: "The filehandle attribute ... the filehandle of the
+// object"; it is the value GETFH returns for the same object. Every object
+// type and the pseudo-root.
+#[test]
+fn ns_the_filehandle_attribute_equals_getfh_for_every_object_type() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let places = [
+        (Place::Child(b"f"), "f"),
+        (Place::Child(b"d"), "d"),
+        (Place::Child(b"l"), "l"),
+        (Place::Child(b"p"), "p"),
+        (Place::Pseudo, "pseudo-root"),
+    ];
+    for (place, label) in places {
+        let reply = f.at_all(&mut p, place, &[&getattr_bits([1 << 19, 0]), &raw(10, &[])])?;
+        assert_eq!(reply.status, 0, "{label}");
+        let mut x = Input(&reply.results);
+        let attr = attrs_of(&mut x)?.to_vec();
+        assert_eq!((x.word()?, x.word()?), (10, 0), "GETFH");
+        assert_eq!(
+            Input(&attr).opaque(usize::MAX)?,
+            x.opaque(usize::MAX)?,
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+// RFC 8881 §5.8.2.23: mounted_on_fileid of a file system root is "the fileid
+// of the directory on which the file system is mounted", and the export is
+// mounted on the pseudo-fs, whose directory has its own fileid (§5.8.1.7);
+// everywhere else it equals fileid.
+#[test]
+fn ns_mounted_on_fileid_of_the_export_root_is_the_pseudo_fs_directory_fileid() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let fileid = getattr_bits([1 << 20, 0]);
+    let mounted_on = getattr_bits([0, 1 << 23]);
+    let one = |f: &Fixture, p: &mut Peer, at: Place<'_>, op: &Output| -> Result<Vec<u8>> {
+        let reply = f.at(p, at, op)?;
+        assert_eq!(reply.status, 0);
+        let mut x = Input(&reply.results);
+        Ok(attrs_of(&mut x)?.to_vec())
+    };
+    let pseudo = one(&f, &mut p, Place::Pseudo, &fileid)?;
+    assert_eq!(
+        one(&f, &mut p, Place::Root, &mounted_on)?,
+        pseudo,
+        "export root"
+    );
+    for object in [&b"f"[..], b"d", b"l", b"p"] {
+        assert_eq!(
+            one(&f, &mut p, Place::Child(object), &mounted_on)?,
+            one(&f, &mut p, Place::Child(object), &fileid)?,
+            "{object:?}"
+        );
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.9.4: LINK "NFS4ERR_NOTSUPP: Direct linking of a symbolic link
+// is not supported" is a status a server may answer (§15.2); the refused LINK
+// makes no name. Linking a symlink is not offered here: linkat through the
+// pinned descriptor would follow the link (NB-3).
+#[test]
+fn ns_link_of_a_symlink_is_not_supported_and_makes_no_name() -> Result<()> {
+    let f = Fixture::new()?;
+    std::os::unix::fs::symlink("target", f.root.join("s"))?;
+    let mut p = f.caller(true)?;
+    let ops = [
+        raw(32, &[]),
+        raw(24, &[]),
+        raw(15, &[0, 0, 0, 4, 0x76, 0x30, 0x30, 0x30]),
+        named(11, b"s2")?,
+    ];
+    let reply = f.at_all(&mut p, Place::Child(b"s"), &ops.iter().collect::<Vec<_>>())?;
+    assert_eq!(reply.status, NOTSUPP.0);
+    assert!(std::fs::symlink_metadata(f.root.join("s2")).is_err());
+    Ok(())
+}
+
+// RFC 8881 §18.23.3: "cookie values of zero, 1, and 2 SHOULD NOT be returned"
+// and "a dircount of zero is no hint": the page is bounded by maxcount alone,
+// so 20 entries arrive in one page with eof.
+#[test]
+fn ns_readdir_cookies_start_above_two_and_dircount_zero_is_no_hint() -> Result<()> {
+    let f = Fixture::new()?;
+    for i in 0..20 {
+        fs::write(f.root.join(format!("n{i}")), b"")?;
+    }
+    let mut p = f.caller_sized(true, 8192, 60_000)?;
+    let reply = f.at(&mut p, Place::Root, &readdir_all(0, 50_000))?;
+    assert_eq!(reply.status, 0);
+    let mut x = Input(&reply.body);
+    x.quad()?;
+    let mut seen = 0;
+    while x.word()? == 1 {
+        assert!(x.quad()? >= 3);
+        x.opaque(usize::MAX)?;
+        assert_eq!((x.word()?, x.word()?), (0, 0));
+        seen += 1;
+    }
+    assert_eq!((seen, x.word()?), (20, 1), "all entries in one page, eof");
+    Ok(())
+}
