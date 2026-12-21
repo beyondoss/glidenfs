@@ -660,48 +660,7 @@ impl Files<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{ATTRNOTSUPP, BADOWNER, FBIG, INVAL, NO_FH, PERM, ROFS};
-
-    // Linux ext4 and tmpfs validate SEEK_SET against the regular file
-    // offset limit without growing the inode or allocating any data.
-    // RFC 8881 §18.30.4: SETATTR owner equal to the current owner SHOULD
-    // succeed even when the server does not own the file; a change is PERM.
-    #[test]
-    fn setting_the_current_owner_on_a_foreign_file_is_a_no_op() -> Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("glidenfs-own-{:x}", u64::from_be_bytes(random()?)));
-        std::fs::create_dir(&dir)?;
-        let run = || -> Result<()> {
-            let path = dir.join("f");
-            let file = File::create_new(&path)?;
-            let foreign = if rustix::process::geteuid().is_root() {
-                fs::fchown(
-                    &file,
-                    Some(rustix::process::Uid::from_raw(1111)),
-                    Some(rustix::process::Gid::from_raw(37)),
-                )?;
-                file
-            } else {
-                File::open("/")? // owned by root, never by this process
-            };
-            let m = foreign.metadata()?;
-            let same = Attributes {
-                owner: Some(m.uid()),
-                group: Some(m.gid()),
-                ..Attributes::default()
-            };
-            same.check_ownership(&foreign)?;
-            let other = Attributes {
-                owner: Some(m.uid().wrapping_add(1)),
-                ..Attributes::default()
-            };
-            assert_eq!(other.check_ownership(&foreign), Err(PERM));
-            Ok(())
-        };
-        let result = run();
-        std::fs::remove_dir_all(dir)?;
-        result
-    }
+    use crate::status::{ATTRNOTSUPP, BADOWNER, FBIG, INVAL, NO_FH, ROFS};
 
     #[test]
     fn maximum_matches_backing_offset_limit() -> Result<()> {

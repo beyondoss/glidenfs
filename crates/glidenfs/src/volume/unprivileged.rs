@@ -22,7 +22,7 @@ const NOBODY: u32 = 65534;
 /// Run `body` as a non-root user. `test` is the exact name of the calling
 /// test (`module::path::name`); the parent starts the child and passes only if
 /// the child's run of the same test passes. The child checks that it is not root.
-pub(super) fn run(test: &str, body: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn run(test: &str, body: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if std::env::var_os(CHILD).is_some() {
         if rustix::process::geteuid().is_root() {
             return Err(io::Error::other("the unprivileged child is root"));

@@ -5,7 +5,9 @@ use super::escape::Escape;
 use super::namespace::{named, raw, readdir_all};
 use super::state_rows::{ACCESS_READ, NOCREATE_NULL};
 use super::*;
+use crate::status::PERM;
 use crate::status::{ACCESS, EXIST, NO_FH, NOENT, NOT_SAME, NOTDIR, STALE, SYMLINK, WRONG_TYPE};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 
 const OP_GETFH: u32 = 10;
@@ -626,5 +628,92 @@ fn exclusive_retry_after_reopening_volume() -> Result<()> {
         assert_eq!(trial(&e, BOTH, UNCHECKED, 0, 0)?, 0);
         assert_eq!(fs::metadata(e.f.root.join("item"))?.len(), 0);
     }
+    Ok(())
+}
+
+/// FILE_SYNC4 (RFC 8881 §18.32.1).
+const FILE_SYNC: u32 = 2;
+
+// RFC 8881 §18.32.3, row W-02: "If the count is zero, the WRITE will succeed
+// and return a count of zero subject to permissions checking." And §15.2 lists
+// NFS4ERR_ACCESS for WRITE. A zero-length WRITE of a file the server's own user
+// may not write fails with ACCESS, the same file made writable then succeeds
+// with count zero.
+#[test]
+fn a_zero_length_write_is_subject_to_permissions_checking() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    crate::volume::unprivileged::run(
+        "nfs::tests::volume::handles::a_zero_length_write_is_subject_to_permissions_checking",
+        || {
+            let body = || -> Result<()> {
+                let f = Fixture::new()?;
+                fs::write(f.root.join("f"), b"")?;
+                let mut p = f.caller(true)?;
+                for (mode, want) in [(0o444, ACCESS.0), (0o644, 0)] {
+                    fs::set_permissions(f.root.join("f"), fs::Permissions::from_mode(mode))?;
+                    let op = write(ANONYMOUS, 0, FILE_SYNC, b"")?;
+                    let reply = f.at(&mut p, Place::Child(b"f"), &op)?;
+                    assert_eq!(reply.status, want, "mode {mode:o}");
+                    if want == 0 {
+                        assert_eq!(Input(&reply.body).word()?, 0, "count");
+                    }
+                }
+                Ok(())
+            };
+            body().map_err(|e| io::Error::other(format!("{e:?}")))
+        },
+    )
+}
+
+/// A file `f` in the export owned by uid 1111 and gid 37 (never this process).
+fn foreign_file(f: &Fixture) -> Result<(u32, u32)> {
+    const UID: u32 = 1111;
+    const GID: u32 = 37;
+    fs::write(f.root.join("f"), b"")?;
+    let owner = format!("{UID}:{GID}");
+    let path = f.root.join("f");
+    let mut chown = if rustix::process::geteuid().is_root() {
+        std::process::Command::new("chown")
+    } else {
+        let mut sudo = std::process::Command::new("sudo");
+        sudo.args(["-n", "chown"]);
+        sudo
+    };
+    let done = chown.arg(&owner).arg(&path).status()?;
+    assert!(done.success(), "chown {owner}");
+    Ok((UID, GID))
+}
+
+/// SETATTR of the owner (attribute 36) alone, to `owner`.
+fn set_owner(owner: &str) -> Result<Output> {
+    let mut a = Output::default();
+    a.words(&[OP_SETATTR, 0, 0, 0, 0, 2, 0, 1 << 4]);
+    a.opaque(&opaque_value(owner.as_bytes())?)?;
+    Ok(a)
+}
+
+fn opaque_value(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut v = Output::default();
+    v.opaque(bytes)?;
+    Ok(v.0)
+}
+
+// Linux ext4 and tmpfs validate SEEK_SET against the regular file
+// offset limit without growing the inode or allocating any data.
+// RFC 8881 §18.30.4: SETATTR owner equal to the current owner SHOULD
+// succeed even when the server does not own the file; a change is PERM.
+#[test]
+fn setting_the_current_owner_on_a_foreign_file_is_a_no_op() -> Result<()> {
+    let f = Fixture::new()?;
+    let (uid, _) = foreign_file(&f)?;
+    let mut p = f.caller(true)?;
+    let same = f.at(&mut p, Place::Child(b"f"), &set_owner(&uid.to_string())?)?;
+    assert_eq!(same.status, 0, "owner set to the current owner");
+    let other = f.at(
+        &mut p,
+        Place::Child(b"f"),
+        &set_owner(&(uid + 1).to_string())?,
+    )?;
+    assert_eq!(other.status, PERM.0, "owner changed");
     Ok(())
 }

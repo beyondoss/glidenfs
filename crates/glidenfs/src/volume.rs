@@ -56,8 +56,6 @@ mod namespace_gaps;
 mod namespace_rows;
 mod open;
 #[cfg(test)]
-mod permission_rows;
-#[cfg(test)]
 mod persistent_rows;
 mod recovery;
 mod state;
@@ -69,7 +67,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod unprivileged;
+pub(crate) mod unprivileged;
 #[cfg(test)]
 mod wire;
 mod writeback;
