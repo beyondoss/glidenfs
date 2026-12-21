@@ -54,6 +54,8 @@ CB_SEC = ("[{cb_secflavor:u32 body:switch(cb_secflavor){0:void 1:{stamp:u32 mach
           "6:{gcbp_service:u32 gcbp_handle_from_server:opaque gcbp_handle_from_client:opaque}}}]")
 IMPL_ID = "[{nii_domain:str nii_name:str nii_date_seconds:i64 nii_date_nseconds:u32}]"
 BITMAPS = "{spo_must_enforce:[u32] spo_must_allow:[u32]}"
+STATEID = "{seqid:u32 other:b12}"
+OWNER = "{clientid:u64 owner:opaque}"
 # Operation layouts (RFC 8881 §18, XDR in RFC 5662). Extend, never restate in code.
 ARGS = {
     "SEQUENCE": "{sa_sessionid:b16 sa_sequenceid:u32 sa_slotid:u32 sa_highest_slotid:u32 sa_cachethis:bool}",
@@ -72,6 +74,17 @@ ARGS = {
     "PUTFH": "{object:opaque}", "PUTROOTFH": "void", "PUTPUBFH": "void", "GETFH": "void",
     "SAVEFH": "void", "RESTOREFH": "void", "LOOKUPP": "void",
     "COMMIT": "{offset:u64 count:u32}",
+    "OPEN": (f"{{seqid:u32 share_access:u32 share_deny:u32 owner:{OWNER} openhow:{{opentype:u32 how:switch(opentype){{*:void}}}} "
+             "claim:{claim_type:u32 file:switch(claim_type){0:str}}}"),
+    "CLOSE": f"{{seqid:u32 open_stateid:{STATEID}}}",
+    "LOCK": (f"{{locktype:u32 reclaim:bool offset:u64 length:u64 locker:{{new_lock_owner:bool "
+             f"body:switch(new_lock_owner){{True:{{open_seqid:u32 open_stateid:{STATEID} lock_seqid:u32 lock_owner:{OWNER}}} "
+             f"False:{{lock_stateid:{STATEID} lock_seqid:u32}}}}}}}}"),
+    "LOCKT": f"{{locktype:u32 offset:u64 length:u64 owner:{OWNER}}}",
+    "LOCKU": f"{{locktype:u32 seqid:u32 lock_stateid:{STATEID} offset:u64 length:u64}}",
+    "RELEASE_LOCKOWNER": f"{{lock_owner:{OWNER}}}",
+    "FREE_STATEID": f"{{stateid:{STATEID}}}",
+    "TEST_STATEID": f"{{stateids:[{STATEID}]}}",
 }
 RESULTS = {
     "SEQUENCE": ("{sr_sessionid:b16 sr_sequenceid:u32 sr_slotid:u32 sr_highest_slotid:u32 "
@@ -87,9 +100,19 @@ RESULTS = {
     "DESTROY_SESSION": "void", "DESTROY_CLIENTID": "void", "RECLAIM_COMPLETE": "void", "BACKCHANNEL_CTL": "void",
     "PUTFH": "void", "PUTROOTFH": "void", "PUTPUBFH": "void", "SAVEFH": "void", "RESTOREFH": "void",
     "LOOKUPP": "void", "GETFH": "{object:opaque}", "COMMIT": "{writeverf:b8}",
+    "OPEN": (f"{{stateid:{STATEID} cinfo:{{atomic:bool before:u64 after:u64}} rflags:u32 attrset:[u32] "
+             "delegation:{type:u32 body:switch(type){0:void}}}"),
+    "CLOSE": f"{{open_stateid:{STATEID}}}",
+    "LOCK": f"{{lock_stateid:{STATEID}}}",
+    "LOCKT": "void",
+    "LOCKU": f"{{lock_stateid:{STATEID}}}",
+    "FREE_STATEID": "void",
+    "TEST_STATEID": "{status_codes:[u32]}",
 }
 # A status other than OK carries no body unless listed here (RFC 8881 §15.2 and the operation's own XDR).
-ERROR_BODIES = {}
+# Keyed `OPERATION:STATUS`: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.
+DENIED = f"{{offset:u64 length:u64 locktype:u32 owner:{OWNER}}}"
+ERROR_BODIES = {"LOCK:DENIED": DENIED, "LOCKT:DENIED": DENIED}
 
 
 class WireError(ValueError):
@@ -354,7 +377,8 @@ def decode_reply(data):
         if code == 0:
             tree = layout(RESULTS, name)
         else:
-            tree = layout(ERROR_BODIES, name) if name in ERROR_BODIES else parse_layout("void")
+            key = f"{name}:{state}"
+            tree = layout(ERROR_BODIES, key) if key in ERROR_BODIES else parse_layout("void")
         if tree is None:
             ops.append(Op(name, state, None, at))
             partial = f"no layout for {name} results"

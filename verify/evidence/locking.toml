@@ -1,0 +1,367 @@
+family = "locking"
+audit = "verify/audit/locking-isolation.md"
+
+# Locking and isolation rows. Recorder: crates/verify/src/wire/locking_rows.rs, run by fixture::paired::live_ext4_locking.
+# Two clients share one connection, so every cross-client row runs on both peers.
+[[case]]
+name = "locking"
+test = "live_ext4_locking"
+
+[[row]]
+id = "LK-01"
+case = "locking"
+offsets = [1149099]
+quote = "The server MUST return NFS4ERR_INVAL under the following combinations of length and offset"
+
+[[row.check]]
+step = "lock-len0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:INVAL"]
+
+[[row]]
+id = "LK-02"
+case = "locking"
+offsets = [1149099]
+quote = "The server MUST return NFS4ERR_INVAL under the following combinations of length and offset"
+
+[[row.check]]
+step = "lock-overflow"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:INVAL"]
+
+[[row]]
+id = "LK-03"
+case = "locking"
+offsets = [1148941]
+quote = "To lock the file from a specific offset through the end-of-file"
+
+[[row.check]]
+step = "lock-eof"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+assert = ["req.LOCK.length == 18446744073709551615"]
+
+[[row]]
+id = "LK-04"
+case = "locking"
+offsets = [1156269]
+quote = "The NFS4ERR_INVAL and NFS4ERR_BAD_RANGE errors are returned under the same circumstances as for LOCK."
+
+[[row.check]]
+step = "lockt-len0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:INVAL"]
+
+[[row]]
+id = "LK-05"
+case = "locking"
+offsets = [1159168]
+quote = "The NFS4ERR_INVAL and NFS4ERR_BAD_RANGE errors are returned under the same circumstances as for LOCK."
+
+[[row.check]]
+step = "locku-len0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:INVAL"]
+
+[[row]]
+id = "LK-07"
+case = "locking"
+offsets = [1149699]
+quote = "If the server returns NFS4ERR_DENIED, the owner, offset, and length"
+
+[[row.check]]
+step = "lockt-b-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+assert = ["res.LOCKT.owner['clientid'] == at('exchange-id').res.EXCHANGE_ID.eir_clientid", "res.LOCKT.offset == 0", "res.LOCKT.length == 10", "res.LOCKT.locktype == 2"]
+
+[[row.check]]
+step = "lock-b-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+assert = ["res.LOCK.owner['clientid'] == at('exchange-id').res.EXCHANGE_ID.eir_clientid", "res.LOCK.offset == 0", "res.LOCK.length == 10", "res.LOCK.locktype == 2"]
+
+[[row.check]]
+step = "lock-b-write-vs-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+assert = ["res.LOCK.owner['clientid'] == at('exchange-id').res.EXCHANGE_ID.eir_clientid", "res.LOCK.offset == 20", "res.LOCK.length == 10", "res.LOCK.locktype == 1"]
+
+[[row]]
+id = "LK-08"
+case = "locking"
+offsets = [1151724]
+quote = "Thus, if the server returns NFS4ERR_DENIED, it MUST set the clientid"
+
+[[row.check]]
+step = "lockt-b-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+assert = ["res.LOCKT.owner['clientid'] == at('exchange-id').res.EXCHANGE_ID.eir_clientid", "res.LOCKT.owner['clientid'] != at('exchange-id-b').res.EXCHANGE_ID.eir_clientid"]
+
+[[row.check]]
+step = "lock-b-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+assert = ["res.LOCK.owner['clientid'] == at('exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "LK-10"
+case = "locking"
+offsets = [1150844]
+quote = "The following fields of the locker parameter MAY be set to any value"
+
+[[row.check]]
+step = "lock-a-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+assert = ["req.LOCK.locker['body']['open_seqid'] == 3735928559", "req.LOCK.locker['body']['lock_seqid'] == 48879"]
+
+[[row]]
+id = "LK-11"
+case = "locking"
+offsets = [1150844]
+quote = "The following fields of the locker parameter MAY be set to any value"
+
+[[row.check]]
+step = "lock-a-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+assert = ["req.LOCK.locker['body']['lock_owner']['clientid'] != at('exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "LK-12"
+case = "locking"
+offsets = [1156381]
+quote = "The clientid field of the owner MAY be set to any value by the client"
+
+[[row.check]]
+step = "lockt-b-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+assert = ["req.LOCKT.owner['clientid'] != at('exchange-id-b').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "LK-17"
+case = "locking"
+offsets = [1108880]
+quote = "On success, the current filehandle retains its value."
+
+[[row.check]]
+step = "lock-b-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == req.PUTFH.object"]
+
+[[row]]
+id = "LK-27"
+case = "locking"
+offsets = [1158860]
+quote = "The client may set the locktype field to any value that is legal"
+
+[[row.check]]
+step = "locku-sub"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"]
+assert = ["req.LOCKU.locktype == 1"]
+
+[[row]]
+id = "LK-28"
+case = "locking"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+
+[[row.check]]
+step = "lock-badtype"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BADXDR"]
+assert = ["req.LOCK.locktype == 5"]
+
+[[row]]
+id = "LK-29"
+case = "locking"
+offsets = [1159280]
+quote = "The seqid parameter MAY be any value and the server MUST ignore it."
+
+[[row.check]]
+step = "locku-sub"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"]
+assert = ["req.LOCKU.seqid == 57005"]
+
+[[row]]
+id = "LK-30"
+case = "locking"
+offsets = [455736]
+quote = "When a LOCK or LOCKU operation is performed, the stateid returned has"
+
+[[row.check]]
+step = "lock-a-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+assert = ["res.LOCK.lock_stateid['other'] == req.LOCK.locker['body']['lock_stateid']['other']", "res.LOCK.lock_stateid['seqid'] == req.LOCK.locker['body']['lock_stateid']['seqid'] + 1"]
+
+[[row.check]]
+step = "locku-sub"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"]
+assert = ["res.LOCKU.lock_stateid['other'] == req.LOCKU.lock_stateid['other']", "res.LOCKU.lock_stateid['seqid'] == req.LOCKU.lock_stateid['seqid'] + 1"]
+
+[[row]]
+id = "LK-36"
+case = "locking"
+offsets = [394800, 396040, 396214]
+quote = "If the table index field is outside the range of the associated table"
+
+[[row.check]]
+step = "locku-bad-other"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "locku-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "locku-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OLD_STATEID"]
+
+[[row]]
+id = "LK-37"
+case = "locking"
+offsets = [395163]
+quote = "If the client ID in the table entry does not match the client ID"
+
+[[row.check]]
+step = "xclient-locku"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "xclient-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
+
+[[row]]
+id = "LK-39"
+case = "locking"
+offsets = [395460]
+quote = "If the stateid type is not valid for the context in which the stateid appears"
+
+[[row.check]]
+step = "type-locku-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "type-close-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "LK-40"
+case = "locking"
+offsets = [394121]
+quote = "If the combination is valid in general but is not appropriate to the context"
+
+[[row.check]]
+step = "locku-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "locku-ones"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row]]
+id = "LK-44"
+case = "locking"
+offsets = [463870]
+quote = "The server MAY free all outstanding locks on CLOSE"
+
+[[row.check]]
+step = "close-with-lock"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"], ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:LOCKS_HELD"]]
+
+[[row]]
+id = "LK-46"
+case = "locking"
+offsets = [1353947]
+quote = "If there are valid locks (of any kind) associated with the stateid in question"
+
+[[row.check]]
+step = "free-open-held"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:LOCKS_HELD"]
+
+[[row]]
+id = "LK-47"
+case = "locking"
+offsets = [1353947, 1354490]
+quote = "If there are valid locks (of any kind) associated with the stateid in question"
+
+[[row.check]]
+step = "free-lock-held"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:LOCKS_HELD"]
+
+[[row.check]]
+step = "free-lock-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:OK"]
+
+[[row.check]]
+step = "test-freed"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+[[row]]
+id = "LK-48"
+case = "locking"
+offsets = [1438484]
+quote = "For each stateid, the server returns the status code that would be"
+
+[[row.check]]
+step = "xclient-test"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025, 0, 10025]"]
+
+[[row]]
+id = "LK-49"
+case = "locking"
+offsets = [992154]
+quote = "RELEASE_LOCKOWNER | NFS4ERR_NOTSUPP"
+
+[[row.check]]
+step = "release-lockowner"
+expect = ["SEQUENCE:OK", "RELEASE_LOCKOWNER:NOTSUPP"]
+
+[[row]]
+id = "TI-05"
+case = "locking"
+offsets = [920192]
+quote = "Illegal NFS filehandle for the current server."
+
+[[row.check]]
+step = "ti-putfh-short"
+expect = ["SEQUENCE:OK", "PUTFH:BADHANDLE"]
+
+[[row]]
+id = "TI-13"
+case = "locking"
+offsets = [395163]
+quote = "If the client ID in the table entry does not match the client ID"
+
+[[row.check]]
+step = "xclient-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row.check]]
+step = "xclient-locku"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row]]
+id = "TI-15"
+case = "locking"
+offsets = [1445740]
+quote = "If there are sessions (both idle and non-idle), opens, locks, delegations,"
+
+[[row.check]]
+step = "ti-destroy-busy"
+expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "TI-16"
+case = "locking"
+offsets = [942021]
+quote = "The specified session ID is unknown to the server"
+
+[[row.check]]
+step = "ti-seq-unknown"
+expect = ["SEQUENCE:BADSESSION"]
+
+[[row]]
+id = "TI-17"
+case = "locking"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+
+[[row.check]]
+step = "ti-create-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "ti-destroyclient-stale"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
