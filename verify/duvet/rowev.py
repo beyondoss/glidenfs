@@ -1,0 +1,505 @@
+"""Table-driven independent evidence: audit rows against recorded Linux and GlideNFS wire captures.
+
+A row (verify/evidence/<family>.toml) names its audit id, its RFC 8881 span as Duvet byte offsets, one or
+more checks and the paired capture case that exercises it. A case is a `live_ext4_*` test that ran the
+same COMPOUND sequence against Linux nfsd and GlideNFS and wrote, per peer, a capture plus evidence.json
+(crates/verify/src/wire/evidence.rs). This module decodes those bytes with wirecap.py alone and decides
+each row. See verify/EVIDENCE.md for how a family adds rows.
+
+A row is VERIFIED when, on a capture whose build and framing check out:
+  - GlideNFS gives the outcome the RFC requires (the row's `expect` and `assert`);
+  - Linux gives the same outcome, or the row declares `[row.deviation.linux]` (a reason and the outcome
+    Linux gives) and Linux gives exactly that: "reference deviates; RFC decides";
+  - every listed pynfs code has the same result on both peers.
+Anything else leaves it unverified, and a wrong outcome is a MISMATCH, never silently dropped.
+"""
+import ast
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wirecap  # noqa: E402
+
+TABLES = Path(__file__).resolve().parents[1] / "evidence"
+AUDIT = Path(__file__).resolve().parents[1] / "audit"
+PEERS = {"linux": "linux", "glidenfs": "candidate"}  # peer role -> capture directory name
+MANIFEST = "evidence.json"
+STATES = ("verified", "mismatch", "unverified", "rejected", "missing")
+
+
+class Reject(ValueError):
+    """The recorded bytes cannot be trusted (framing, build, manifest)."""
+
+
+class Table:
+    def __init__(self, path):
+        raw = tomllib.loads(Path(path).read_text())
+        self.family = raw["family"]
+        self.audit = raw.get("audit")
+        self.cases = {c["name"]: c for c in raw.get("case", [])}
+        self.rows = {}
+        for row in raw.get("row", []):
+            row = normalise(row)
+            if row["id"] in self.rows:
+                raise ValueError(f"{self.family}: duplicate row {row['id']}")
+            if row.get("case") and row["case"] not in self.cases:
+                raise ValueError(f"{self.family} {row['id']}: unknown case {row['case']}")
+            self.rows[row["id"]] = row
+        self.total_ids = audit_ids(self.audit) | set(self.rows)
+
+
+def normalise(row):
+    """Shorthand for one check lives on the row itself."""
+    row = dict(row)
+    if "check" not in row:
+        row["check"] = [{k: row.pop(k) for k in ("step", "expect", "expect_any", "assert", "deviation") if k in row}]
+    for check in row["check"]:
+        if row.get("case") and "step" not in check:
+            raise ValueError(f"{row['id']}: a check needs a step")
+        check.setdefault("expect", [])
+        check.setdefault("assert", [])
+    row.setdefault("offsets", [])
+    row.setdefault("pynfs", [])
+    row.setdefault("peers", ["linux", "glidenfs"])
+    return row
+
+
+def audit_ids(path):
+    if not path:
+        return set()
+    return set(re.findall(r"(?m)^\| ([A-Z]+[0-9]+) \|", (Path(path) if Path(path).is_absolute()
+                                                          else TABLES.parents[1] / path).read_text()))
+
+
+def tables(directory=TABLES):
+    return {t.family: t for t in (Table(p) for p in sorted(Path(directory).glob("*.toml")))}
+
+
+# ---- recorded evidence ---------------------------------------------------------------------------
+
+class Case:
+    """One peer's recorded output for one case: its manifest and capture bytes (either may be absent)."""
+
+    def __init__(self, manifest=None, captures=None):
+        self.manifest, self.captures = manifest, captures or {}
+
+    def copy(self):
+        return Case(json.loads(json.dumps(self.manifest)) if self.manifest is not None else None,
+                    dict(self.captures))
+
+
+def load(root, table):
+    """Read every case of a table from <root>/<case>/<peer dir>/. Absent files stay absent."""
+    out = {}
+    for name in table.cases:
+        for role, directory in PEERS.items():
+            base = Path(root) / name / directory
+            manifest = None
+            if (base / MANIFEST).is_file():
+                try:
+                    manifest = json.loads((base / MANIFEST).read_text())
+                except ValueError as error:
+                    manifest = {"unreadable": str(error)}
+            captures = {p.name: p.read_bytes() for p in base.glob("*.wire")} if base.is_dir() else {}
+            out[name, role] = Case(manifest, captures)
+    return out
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class Decoded:
+    """A peer's case after integrity checks: row steps located in decoded exchanges."""
+
+    def __init__(self, case, role, data, build):
+        self.steps = {}
+        self.exchange_of = {}
+        m = data.manifest
+        if m is None:
+            raise Reject(f"{role} {case}: no evidence.json")
+        if "unreadable" in m:
+            raise Reject(f"{role} {case}: unreadable evidence.json")
+        if m.get("case") != case or m.get("peer") != role:
+            raise Reject(f"{role} {case}: manifest names case {m.get('case')} peer {m.get('peer')}")
+        if m.get("build_sha256") != build:
+            raise Reject(f"{role} {case}: wrong build {m.get('build_sha256')}")
+        decoded = {}
+        for name in m.get("captures", []):
+            if name not in data.captures:
+                raise Reject(f"{role} {case}: capture {name} was dropped")
+            try:
+                decoded[name] = wirecap.exchanges(data.captures[name])
+            except wirecap.WireError as error:
+                raise Reject(f"{role} {case}: capture {name} {error}") from error
+            if not decoded[name]:
+                raise Reject(f"{role} {case}: capture {name} is empty")
+        if set(data.captures) - set(decoded):
+            raise Reject(f"{role} {case}: capture not named by its manifest")
+        for entry in m.get("rows", []):
+            exchanges = decoded.get(entry.get("capture"))
+            if exchanges is None:
+                raise Reject(f"{role} {case}: row {entry.get('id')} names an unknown capture")
+            hits = [e for e in exchanges if e.xid == entry.get("xid")]
+            if len(hits) != 1:
+                raise Reject(f"{role} {case}: row {entry.get('id')} xid {entry.get('xid')} matches {len(hits)} exchanges")
+            self.steps[entry["id"], entry["step"]] = hits[0]
+            self.exchange_of[entry["step"]] = hits[0]
+        self.rows = {e["id"]: e for e in m.get("rows", [])}
+
+
+# ---- expressions ---------------------------------------------------------------------------------
+
+class View:
+    """`req.OP.field` and `res.OP.field` over the first operation of that name."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __getattr__(self, name):
+        if name.startswith("_") or name == "message":
+            raise AttributeError(name)
+        for op in self.message.ops:
+            if op.name == name:
+                return op
+        raise AttributeError(f"no {name} operation")
+
+
+class Pair:
+    def __init__(self, exchange):
+        self.req, self.res = View(exchange.request), View(exchange.reply)
+
+
+_ALLOWED = (ast.Expression, ast.Subscript, ast.Compare, ast.BoolOp, ast.UnaryOp, ast.BinOp, ast.Attribute, ast.Name,
+            ast.Constant, ast.List, ast.Tuple, ast.Call, ast.Load, ast.And, ast.Or, ast.Not, ast.Eq, ast.NotEq,
+            ast.In, ast.NotIn, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.BitAnd, ast.Add, ast.Sub)
+
+
+def evaluate(text, here, steps):
+    """A restricted expression over `req`, `res`, `at(step)` and `len`. Never Python's eval."""
+    tree = ast.parse(text, mode="eval")
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED):
+            raise ValueError(f"unsupported syntax {type(node).__name__} in {text!r}")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError(f"private attribute in {text!r}")
+        if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id in ("at", "len")):
+            raise ValueError(f"unsupported call in {text!r}")
+    def at(step):
+        if step not in steps:
+            raise LookupError(f"step {step} not recorded")
+        return Pair(steps[step])
+    scope = {"req": here.req, "res": here.res, "at": at, "len": len}
+    return eval(compile(tree, "<assert>", "eval"), {"__builtins__": {}}, scope)  # noqa: S307 - whitelisted AST
+
+
+def judge(check, exchange, steps):
+    """Reasons the exchange fails a check's expect and assert lists. Empty means it holds."""
+    why = []
+    if exchange.reply.rpc.get("reply_stat") or exchange.reply.rpc.get("accept_stat"):
+        return [f"RPC {exchange.reply.rpc}"]
+    got = list(wirecap.outcome(exchange.reply))
+    if check["expect"] and got != list(check["expect"]):
+        why.append(f"outcome {got} != {list(check['expect'])}")
+    if check.get("expect_any") and got not in map(list, check["expect_any"]):
+        why.append(f"outcome {got} is none of {check['expect_any']}")
+    for text in check["assert"]:
+        try:
+            if not evaluate(text, Pair(exchange), steps):
+                why.append(f"assert failed: {text}")
+        except (AttributeError, LookupError, TypeError, ValueError) as error:
+            why.append(f"assert {text!r}: {error}")
+    return why
+
+
+# ---- rows ----------------------------------------------------------------------------------------
+
+class Result:
+    def __init__(self, row, state, reasons=(), deviations=()):
+        self.row, self.state = row, state
+        self.reasons, self.deviations = list(reasons), list(deviations)
+
+    @property
+    def observed(self):
+        return self.state in ("verified", "mismatch", "unverified")
+
+
+def pynfs_reasons(row, outcomes):
+    if not row["pynfs"]:
+        return []
+    if outcomes is None:
+        return ["pynfs not recorded"]
+    why = []
+    for code in row["pynfs"]:
+        a, b = outcomes.get("linux", {}).get(code), outcomes.get("glidenfs", {}).get(code)
+        if a is None or b is None:
+            why.append(f"pynfs {code} has no result on {'linux' if a is None else 'glidenfs'}")
+        elif a != b:
+            why.append(f"pynfs {code}: linux {a}, glidenfs {b}")
+        elif b != "PASS" and not row.get("pynfs_waiver"):
+            why.append(f"pynfs {code}: both {b} and no waiver")
+    return why
+
+
+def decide(table, case_data, build, spec=None, outcomes=None):
+    """Decide every row of a table. `case_data` is {(case, role): Case} from load()."""
+    results, decoded, broken = {}, {}, {}
+    for (name, role), data in case_data.items():
+        try:
+            decoded[name, role] = Decoded(name, role, data, build)
+        except Reject as error:
+            broken[name, role] = str(error)
+    for row in table.rows.values():
+        results[row["id"]] = decide_row(table, row, decoded, broken, spec, outcomes)
+    extra = set()
+    for key, dec in decoded.items():
+        for rid in dec.rows:
+            if rid not in table.rows:
+                extra.add((key, rid))
+    return results, sorted(extra)
+
+
+def spec_reasons(row, spec):
+    if spec is None:
+        return []
+    why = []
+    for offset in row["offsets"]:
+        head = " ".join(spec[offset:offset + 600].split())
+        if not row.get("quote") or not head.startswith(" ".join(row["quote"].split())):
+            why.append(f"spec offset {offset} does not start with the row's quote")
+    if not row["offsets"]:
+        why.append("row has no Duvet offset")
+    return why
+
+
+def decide_row(table, row, decoded, broken, spec, outcomes):
+    rid, name = row["id"], row.get("case")
+    bad = spec_reasons(row, spec)
+    if bad:
+        return Result(row, "rejected", bad)
+    if not name:
+        return Result(row, "missing", ["no paired case wired"])
+    if (name, "glidenfs") in broken:
+        state = "missing" if broken[name, "glidenfs"].endswith("no evidence.json") else "rejected"
+        return Result(row, state, [broken[name, "glidenfs"]])
+    glide = decoded[name, "glidenfs"]
+    entry = glide.rows.get(rid)
+    if entry is None:
+        return Result(row, "missing", [f"glidenfs manifest lacks row {rid}"])
+    if list(entry.get("offsets", [])) != list(row["offsets"]):
+        return Result(row, "rejected", [f"manifest offsets {entry.get('offsets')} != table {row['offsets']}"])
+    mismatch, partial, deviations = [], [], []
+    for check in row["check"]:
+        ex = glide.steps.get((rid, check["step"]))
+        if ex is None:
+            partial.append(f"glidenfs has no step {check['step']}")
+            continue
+        mismatch += [f"glidenfs {check['step']}: {w}" for w in judge(check, ex, glide.exchange_of)]
+    if "linux" in row["peers"]:
+        if (name, "linux") in broken:
+            partial.append(broken[name, "linux"])
+        else:
+            linux = decoded[name, "linux"]
+            lrow = linux.rows.get(rid)
+            if lrow is None or list(lrow.get("offsets", [])) != list(row["offsets"]):
+                partial.append(f"linux manifest lacks row {rid} with the table offsets")
+            for check in row["check"]:
+                ex = linux.steps.get((rid, check["step"]))
+                if ex is None:
+                    partial.append(f"linux has no step {check['step']}")
+                    continue
+                dev = check.get("deviation", {}).get("linux")
+                if dev is None:
+                    mismatch += [f"linux {check['step']}: {w} (undeclared deviation)"
+                                 for w in judge(check, ex, linux.exchange_of)]
+                else:
+                    deviant = {"expect": dev.get("expect", []), "assert": dev.get("assert", [])}
+                    own = judge(deviant, ex, linux.exchange_of)
+                    mismatch += [f"linux {check['step']} differs from its declared deviation: {w}" for w in own]
+                    if not own and judge(check, ex, linux.exchange_of):
+                        deviations.append(f"{check['step']}: {dev['why']}")
+                    elif not own:
+                        mismatch.append(f"linux {check['step']} declares a deviation but follows the RFC")
+    else:
+        deviations.append("glidenfs-only: " + row.get("solo", "no Linux counterpart"))
+    partial += pynfs_reasons(row, outcomes)
+    if mismatch:
+        return Result(row, "mismatch", mismatch + partial, deviations)
+    if partial:
+        return Result(row, "unverified", partial, deviations)
+    return Result(row, "verified", [], deviations)
+
+
+# ---- summary -------------------------------------------------------------------------------------
+
+def counts(table, results):
+    verified = sum(r.state == "verified" for r in results.values())
+    observed = sum(r.observed for r in results.values())
+    return verified, observed, len(table.total_ids)
+
+
+def line(table, results):
+    v, o, t = counts(table, results)
+    deviating = sum(any(not d.startswith("glidenfs-only") for d in r.deviations) and r.state == "verified"
+                    for r in results.values())
+    return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "")
+
+
+def report(table, results, extra=()):
+    out = [line(table, results)]
+    for r in results.values():
+        if r.state in ("mismatch", "unverified", "rejected"):
+            out.append(f"  {r.state.upper()} {r.row['id']}: " + "; ".join(r.reasons))
+        elif r.state == "verified":
+            out.extend(f"  DEVIATION {r.row['id']}: {d}" for d in r.deviations if not d.startswith("glidenfs-only"))
+    out.extend(f"  UNKNOWN ROW {rid} in {key[0]} {key[1]} manifest" for key, rid in extra)
+    return "\n".join(out)
+
+
+# ---- controls ------------------------------------------------------------------------------------
+
+def _flip(capture, wanted):
+    """Rewrite the status of the reply operation `wanted` (xid, index) and, if last, the COMPOUND status."""
+    parts = wirecap.frames(capture)
+    out = bytearray(capture)
+    for i in range(0, len(parts), 2):
+        reply = wirecap.decode_reply(parts[i + 1][1])
+        if reply.xid != wanted[0]:
+            continue
+        op = reply.ops[wanted[1]]
+        base = parts[i + 1][0]
+        old = wirecap.NAME_OF_STATUS.get(op.status, 0)
+        new = (10006 if old != 10006 else 10008).to_bytes(4, "big")
+        out[base + op.status_at:base + op.status_at + 4] = new
+        if wanted[1] == len(reply.ops) - 1:
+            out[base + reply.status_at:base + reply.status_at + 4] = new
+        return bytes(out)
+    raise ValueError("xid not in capture")
+
+
+def controls(table, case_data, build, spec=None, outcomes=None):
+    """Tamper with the recording; each mutation must leave a named row not verified. Yields names.
+
+    Raises ValueError for any mutation a row survives.
+    """
+    base, _ = decide(table, case_data, build, spec, outcomes)
+    wired = {rid: r for rid, r in base.items() if r.state == "verified"}
+    if not wired:
+        raise ValueError(f"{table.family}: no verified rows to control")
+    for rid, r in wired.items():
+        if r.row.get("pynfs") and outcomes is None:
+            raise ValueError(f"{rid}: controls need the pynfs outcomes")
+
+    def must_break(label, mutate, rows):
+        data = {k: v.copy() for k, v in case_data.items()}
+        mutate(data)
+        got, extra = decide(table, data, build, spec, outcomes)
+        alive = [rid for rid in rows if got[rid].state == "verified"]
+        if alive and not extra:
+            raise ValueError(f"accepted {label}: rows {alive} still verified")
+        return label
+
+    for (case, role), data in sorted(case_data.items()):
+        rows = [rid for rid, r in wired.items() if r.row.get("case") == case and (role == "glidenfs" or role in r.row["peers"])]
+        if not rows or data.manifest is None:
+            continue
+        name = f"{role} {case}"
+        yield must_break(f"drop {name} capture", lambda d, k=(case, role): d[k].captures.clear(), rows)
+        yield must_break(f"drop {name} manifest", lambda d, k=(case, role): setattr(d[k], "manifest", None), rows)
+        def truncate(d, k=(case, role)):
+            n, blob = next(iter(d[k].captures.items()))
+            d[k].captures[n] = blob[:-3]
+        yield must_break(f"truncate {name} capture", truncate, rows)
+        def wrong_build(d, k=(case, role)):
+            d[k].manifest["build_sha256"] = "0" * 64
+        yield must_break(f"wrong build {name}", wrong_build, rows)
+        def swap_offsets(d, k=(case, role)):
+            for entry in d[k].manifest["rows"]:
+                entry["offsets"] = [o + 1 for o in entry["offsets"]]
+        yield must_break(f"wrong offsets {name}", swap_offsets, rows)
+        def drop_row(d, k=(case, role), victim=rows[0]):
+            d[k].manifest["rows"] = [e for e in d[k].manifest["rows"] if e["id"] != victim]
+        yield must_break(f"drop row {rows[0]} from {name}", drop_row, [rows[0]])
+        for rid in rows:
+            check = wired[rid].row["check"][0]
+            if not (check["expect"] or check.get("expect_any")):
+                raise ValueError(f"{rid}: accepted flip, the row's first check has no expected outcome")
+            exchange = Decoded(case, role, data, build).steps[rid, check["step"]]
+            if not exchange.reply.ops:
+                continue
+            index = len(exchange.reply.ops) - 1
+            def flip(d, k=(case, role), x=exchange.xid, i=index, rid=rid):
+                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], (x, i))
+            yield must_break(f"flip {name} status of {rid}", flip, [rid])
+    def stranger(d):
+        key = next(k for k, v in d.items() if v.manifest and v.manifest.get("rows"))
+        d[key].manifest["rows"].append({**d[key].manifest["rows"][0], "id": "ZZ-STRANGER"})
+    data = {k: v.copy() for k, v in case_data.items()}
+    stranger(data)
+    _, extra = decide(table, data, build, spec, outcomes)
+    if not extra:
+        raise ValueError("accepted a manifest row the table does not know")
+    yield "unknown row in manifest"
+
+
+def corrected_spec(inputs):
+    """RFC 8881 with its verified errata applied, the text Duvet offsets index (audit.py prepare)."""
+    inputs = Path(inputs)
+    text = (inputs / "rfc8881.txt").read_text()
+    for row in json.loads((inputs / "errata.json").read_text()):
+        if row["doc-id"] == "RFC8881" and row["errata_status_code"] == "Verified":
+            old, new = (str(row[k]).strip().replace("\r", "") for k in ("orig_text", "correct_text"))
+            if text.count(old) != 1:
+                raise ValueError(f"ambiguous erratum {row['errata_id']}")
+            text = text.replace(old, new)
+    return text
+
+
+def locate(spec, quote):
+    """Byte offsets in the corrected spec where `quote` begins, ignoring line breaks and page furniture."""
+    raw = spec.encode()
+    words = quote.split()
+    out = []
+    for match in re.finditer(re.escape(words[0]).encode(), raw):
+        head = " ".join(raw[match.start():match.start() + len(quote) * 3 + 200].decode("utf-8", "replace").split())
+        if head.startswith(" ".join(words)):
+            out.append(match.start())
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    a = sub.add_parser("locate", help="print Duvet offsets of a quote")
+    a.add_argument("quote")
+    a.add_argument("--inputs", default="target/duvet/inputs")
+    b = sub.add_parser("summary", help="print verified/observed/total per family and exit 1 on any mismatch")
+    b.add_argument("evidence", type=Path)
+    b.add_argument("--build", required=True)
+    b.add_argument("--family")
+    b.add_argument("--inputs")
+    b.add_argument("--controls", action="store_true")
+    args = parser.parse_args()
+    if args.command == "locate":
+        for offset in locate(corrected_spec(args.inputs), args.quote):
+            print(offset)
+        raise SystemExit(0)
+    spec = corrected_spec(args.inputs) if args.inputs else None
+    failed = False
+    for name, table in tables().items():
+        if args.family and name != args.family:
+            continue
+        data = load(args.evidence, table)
+        got, extra = decide(table, data, args.build, spec)
+        print(report(table, got, extra))
+        failed |= bool(extra) or any(r.state in ("mismatch", "rejected") for r in got.values())
+        if args.controls:
+            for control in controls(table, data, args.build, spec):
+                print(f"  RED {control}")
+    raise SystemExit(1 if failed else 0)

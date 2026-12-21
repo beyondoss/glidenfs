@@ -1,0 +1,171 @@
+family = "sessions"
+audit = "verify/audit/sessions.md"
+
+# Paired case: crates/verify/src/wire/sessions_rows.rs, run by fixture::paired::live_ext4_sessions.
+# Offsets index the errata-corrected RFC 8881 text (Duvet). Find one with `rowev.py locate`.
+[[case]]
+name = "sessions"
+test = "live_ext4_sessions"
+
+[[row]]
+id = "CL8"
+case = "sessions"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 in [65536, 131072, 262144, 393216]"]
+
+[[row]]
+id = "CS1"
+case = "sessions"
+offsets = [1328173]
+quote = "MUST be the only operation in the COMPOUND procedure's request. If it is not, the server MUST return NFS4ERR_NOT_ONLY_OP. In addition"
+step = "create-not-only"
+expect = ["CREATE_SESSION:NOT_ONLY_OP"]
+
+[[row]]
+id = "CS14"
+case = "sessions"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+step = "create-session-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "CS3"
+case = "sessions"
+offsets = [1329105]
+quote = "csr_sequence, which MUST be equal to csa_sequence"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sequence == req.CREATE_SESSION.csa_sequence"]
+
+[[row]]
+id = "SQ2"
+case = "sessions"
+offsets = [1420814]
+quote = "Operations other than SEQUENCE, BIND_CONN_TO_SESSION, EXCHANGE_ID"
+step = "no-seq-putrootfh"
+expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "SS15"
+case = "sessions"
+offsets = [942021]
+quote = "The specified session ID is unknown to the server"
+step = "bind-unknown"
+expect = ["BIND_CONN_TO_SESSION:BADSESSION"]
+
+[[row]]
+id = "SS11"
+case = "sessions"
+offsets = [1280336]
+quote = "MUST be the only operation in the COMPOUND procedure. If SP4_NONE"
+step = "bind-not-only"
+expect = ["BIND_CONN_TO_SESSION:NOT_ONLY_OP"]
+
+[[row]]
+id = "CL33"
+case = "sessions"
+offsets = [1446236]
+quote = "If DESTROY_CLIENTID is not prefixed by SEQUENCE"
+step = "destroyclient-not-only"
+expect = ["DESTROY_CLIENTID:NOT_ONLY_OP"]
+
+[[row]]
+id = "CL34"
+case = "sessions"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+step = "destroyclient-unknown"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "SL3"
+case = "sessions"
+offsets = [122289]
+quote = "first time a slot is used"
+step = "first-seq-zero"
+expect = ["SEQUENCE:SEQ_MISORDERED"]
+
+[[row]]
+id = "SQ5"
+case = "sessions"
+offsets = [1421515]
+quote = "The sa_slotid argument is the index"
+step = "seq-first"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sessionid == req.SEQUENCE.sa_sessionid", "res.SEQUENCE.sr_sequenceid == req.SEQUENCE.sa_sequenceid", "res.SEQUENCE.sr_slotid == req.SEQUENCE.sa_slotid"]
+
+[[row]]
+id = "SL6"
+case = "sessions"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+step = "replay"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SL7"
+case = "sessions"
+offsets = [124254]
+quote = "A misordered new request"
+step = "seq-skip"
+expect = ["SEQUENCE:SEQ_MISORDERED"]
+
+[[row]]
+id = "SQ12"
+case = "sessions"
+offsets = [942163]
+quote = "The requester sent a Sequence operation that attempted"
+step = "seq-slot-beyond"
+expect = ["SEQUENCE:BADSLOT"]
+
+[[row]]
+id = "SQ1"
+case = "sessions"
+offsets = [1420612]
+quote = "SEQUENCE MUST appear as the first operation"
+step = "seq-not-first"
+expect = ["SEQUENCE:OK", "SEQUENCE:SEQUENCE_POS"]
+
+[[row]]
+id = "DS4"
+case = "sessions"
+offsets = [1351812]
+quote = "DESTROY_SESSION MUST be the final operation"
+step = "destroy-session-not-last"
+expect = ["SEQUENCE:OK", "DESTROY_SESSION:NOT_ONLY_OP"]
+
+[[row]]
+id = "CL32"
+case = "sessions"
+offsets = [1446146]
+quote = "If the client IDs are the same, then the server MUST"
+step = "destroyclient-busy"
+expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "DS9"
+case = "sessions"
+offsets = [942021]
+quote = "The specified session ID is unknown to the server"
+step = "seq-destroyed"
+expect = ["SEQUENCE:BADSESSION"]
+
+[[row]]
+id = "SL15"
+case = "sessions"
+offsets = [134656]
+quote = "Any time SEQUENCE or CB_SEQUENCE returns an error"
+
+[[row.check]]
+step = "replay-after-error"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row.check]]
+step = "seq-second"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
