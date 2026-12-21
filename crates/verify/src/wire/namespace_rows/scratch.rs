@@ -28,7 +28,16 @@ fn open_create(client: u64, name: &str) -> Result<Call> {
     let mut call = ops(&[OP_OPEN, 0, SHARE_BOTH, 0]);
     call.quad(client);
     call.opaque(OWNER)?;
-    call.words(&[OPEN4_CREATE, UNCHECKED4, 2, 0, MODE_WORD, 4, MODE_RW_OWNER, 0]);
+    call.words(&[
+        OPEN4_CREATE,
+        UNCHECKED4,
+        2,
+        0,
+        MODE_WORD,
+        4,
+        MODE_RW_OWNER,
+        0,
+    ]);
     call.opaque(name.as_bytes())?;
     Ok(call)
 }
@@ -48,7 +57,11 @@ fn make_file(
     name: &str,
 ) -> Result<()> {
     let getfh = ops(&[OP_GETFH]);
-    let sent = w.go(open_step, &[], &[in_scratch, &open_create(client, name)?, &getfh])?;
+    let sent = w.go(
+        open_step,
+        &[],
+        &[in_scratch, &open_create(client, name)?, &getfh],
+    )?;
     let (stateid, handle) = open_result(&sent.reply)?;
     w.go(close_step, &[], &[&putfh(&handle)?, &close(&stateid)])?;
     Ok(())
@@ -69,13 +82,7 @@ pub(super) fn run(w: &mut Walk<'_, '_>, client: u64, in_dir: &Call) -> Result<()
     // createattrs may carry time_modify_set; GETATTR then shows the client's time (§18.4.3, §18.30.3).
     let mode_and_time = fattr(
         &[0, ATTR_MODE_WORD1 | TIME_MODIFY_SET_WORD1],
-        &[
-            MODE_RWX_OWNER,
-            SET_TO_CLIENT_TIME,
-            0,
-            CLIENT_SECONDS,
-            0,
-        ],
+        &[MODE_RWX_OWNER, SET_TO_CLIENT_TIME, 0, CLIENT_SECONDS, 0],
     )?;
     let timed = create_of(NF4DIR, None, "sc-t", &mode_and_time)?;
     w.go(
@@ -113,11 +120,7 @@ pub(super) fn run(w: &mut Walk<'_, '_>, client: u64, in_dir: &Call) -> Result<()
         &[&in_sc, &savefh, &in_sc, &over, &getfh],
     )?;
     w.go("sc-lookup-old", &[NC32], &[&in_sc, &lookup("f1")?])?;
-    w.go(
-        "sc-lookup-new",
-        &[NC32],
-        &[&in_sc, &lookup("f2")?, &getfh],
-    )?;
+    w.go("sc-lookup-new", &[NC32], &[&in_sc, &lookup("f2")?, &getfh])?;
 
     // A saved filehandle whose object is removed later in the compound is STALE at its next use (§15.1.2.7).
     make_file(w, client, &in_sc, ("sc-open-f3", "sc-close-f3"), "f3")?;
@@ -139,11 +142,7 @@ pub(super) fn run(w: &mut Walk<'_, '_>, client: u64, in_dir: &Call) -> Result<()
     let all = readdir_from(0, NO_VERIFIER, DIR_COUNT, MAX_COUNT);
     let sent = w.go("sc-readdir", &[], &[&in_sc, &all])?;
     let page = page_after(&sent, &[22])?;
-    w.go(
-        "sc-mkdir-extra",
-        &[],
-        &[&in_sc, &create_dir("sc-extra")?],
-    )?;
+    w.go("sc-mkdir-extra", &[], &[&in_sc, &create_dir("sc-extra")?])?;
     let stale = readdir_from(page.first_cookie, page.verifier, DIR_COUNT, MAX_COUNT);
     w.go("sc-readdir-stale", &[NR02], &[&in_sc, &stale])?;
 

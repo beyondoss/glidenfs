@@ -531,7 +531,10 @@ pub(crate) fn check(
         &[&in_dir, &verify(OP_NVERIFY, &[ATTR_ARCHIVE], &[1])?],
     )?;
     let undefined_mode = [0o70000];
-    for (step, op) in [("verify-badmode", OP_VERIFY), ("nverify-badmode", OP_NVERIFY)] {
+    for (step, op) in [
+        ("verify-badmode", OP_VERIFY),
+        ("nverify-badmode", OP_NVERIFY),
+    ] {
         let call = verify(op, &[0, ATTR_MODE_WORD1], &undefined_mode)?;
         w.go(step, &[NV05], &[&in_dir, &call])?;
     }

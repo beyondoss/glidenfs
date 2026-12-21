@@ -71,7 +71,11 @@ fn open_create(client: u64, name: &str) -> Result<Call> {
     Ok(call)
 }
 
-pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, shared: &ranges::Shared<'_>) -> Result<()> {
+pub(super) fn run(
+    rec: &mut Recorder<'_>,
+    a: &mut Client,
+    shared: &ranges::Shared<'_>,
+) -> Result<()> {
     let client = a.id;
     let at = |handle: &[u8], tail: Call| -> Result<Call> { Ok(then(putfh(handle)?, &tail)) };
     let new_lock = |handle: &[u8], owner: &'static [u8]| -> Result<Call> {
@@ -102,14 +106,7 @@ pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, shared: &ranges::Share
 
     // A directory, a symlink, a FIFO, a socket and a device are not ordinary files (§18.10.3). The open
     // stateid is a valid one of this client, so only the object's type can decide the status.
-    send(
-        rec,
-        a,
-        "lock-dir",
-        &[LK_13],
-        2,
-        &new_lock(&scratch, b"ld")?,
-    )?;
+    send(rec, a, "lock-dir", &[LK_13], 2, &new_lock(&scratch, b"ld")?)?;
     let kinds: [(&str, &str, &[u32], Option<&str>); 4] = [
         ("sl", "sc-mk-symlink", &[], Some("data")),
         ("ff", "sc-mk-fifo", &[], None),
@@ -145,10 +142,7 @@ pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, shared: &ranges::Share
 
     // A lock stateid of the case file used on another regular file: the table entry does not match the
     // current filehandle (§8.2.4).
-    let call = then(
-        then(putfh(&scratch)?, &open_create(a.id, "f2")?),
-        &getfh(),
-    );
+    let call = then(then(putfh(&scratch)?, &open_create(a.id, "f2")?), &getfh());
     let reply = send(rec, a, "sc-open-f2", &[], 3, &call)?;
     let (open_f2, second) = open_result(&reply)?;
     let on_file = then(
