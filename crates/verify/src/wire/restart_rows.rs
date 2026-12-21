@@ -91,7 +91,11 @@ pub(crate) fn io_recovery(
         ("open-before", &[], &directory, open_null),
     )?;
     let verifier = commit(0, 0);
-    exchange(&mut rec, &mut boot, ("commit-before", &[W_08], &file, verifier))?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        ("commit-before", &[W_08], &file, verifier),
+    )?;
 
     // Boot 1: the same client after an orderly restart, inside the grace period.
     rec.restart()?;
@@ -152,7 +156,11 @@ pub(crate) fn sessions(
     // State the server owes a reclaim for after the crash (RFC 8881 §8.4.2.1).
     let (directory, _) = super::commit_rows::locate(&mut rec, &mut |cache| boot.next(cache))?;
     let open_null = open_read(boot.client, Claim::Null("data"))?;
-    exchange(&mut rec, &mut boot, ("open-before", &[], &directory, open_null))?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        ("open-before", &[], &directory, open_null),
+    )?;
     let lost = boot.session;
     let live = then(boot.next(false), &ops(&[OP_PUTROOTFH]));
     step(&mut rec, "seq-live", &[], 2, &live)?;
