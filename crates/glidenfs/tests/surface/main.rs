@@ -865,7 +865,9 @@ fn rename(c: &mut Client, from: &[u8], to: &[u8], name: &[u8]) -> Res<u32> {
 #[test]
 fn renames_in_opposite_directions_between_two_directories_never_deadlock() -> Res<()> {
     let mut a = Client::new(2)?;
-    let b = Client::new(2)?;
+    // `a` owns the directories and outlives both workers (dropping a client
+    // removes its directory).
+    let (w1, w2) = (Client::new(2)?, Client::new(2)?);
     let d1 = create(&mut a, 2, b"", b"d1", (&[], &[]))?.map_err(|s| s.to_string())?;
     let d2 = create(&mut a, 2, b"", b"d2", (&[], &[]))?.map_err(|s| s.to_string())?;
     std::fs::write(a.host_dir().join("d1/x"), b"").map_err(|e| e.to_string())?;
@@ -874,21 +876,26 @@ fn renames_in_opposite_directions_between_two_directories_never_deadlock() -> Re
     let spawn = |mut c: Client, from: Vec<u8>, to: Vec<u8>, name: &'static [u8], done: std::sync::mpsc::Sender<Res<()>>| {
         std::thread::spawn(move || {
             let mut run = || -> Res<()> {
-                for _ in 0..300 {
-                    assert_eq!(rename(&mut c, &from, &to, name)?, nfs::OK);
-                    assert_eq!(rename(&mut c, &to, &from, name)?, nfs::OK);
+                for round in 0..300 {
+                    for (src, dst) in [(&from, &to), (&to, &from)] {
+                        let status = rename(&mut c, src, dst, name)?;
+                        if status != nfs::OK {
+                            return Err(format!("round {round}: rename of {name:?}: status {status}"));
+                        }
+                    }
                 }
                 Ok(())
             };
             let _ = done.send(run());
         });
     };
-    spawn(a, d1.clone(), d2.clone(), b"x", done.clone());
-    spawn(b, d2, d1, b"y", done);
+    spawn(w1, d1.clone(), d2.clone(), b"x", done.clone());
+    spawn(w2, d2, d1, b"y", done);
     for _ in 0..2 {
         finished
             .recv_timeout(std::time::Duration::from_secs(60))
             .map_err(|_| "renames did not finish: deadlock".to_string())??;
     }
+    drop(a);
     Ok(())
 }
