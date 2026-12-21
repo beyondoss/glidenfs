@@ -385,8 +385,17 @@ fn a_refused_last_operation_answers_its_own_status_not_badxdr() -> Result<()> {
             &opaque(b"made")?,
         ],
     );
+    // CREATE_SESSION: client, sequence, flags, the fore and back channel
+    // attributes, cb_program, then 17 alternatives, none read.
+    let channel = [0, 8192, 8192, 8192, 16, 1, 0];
+    let create_session = op(
+        43,
+        &[0, 1, 1, 0],
+        &[&words(&channel), &words(&channel), &words(&[0x4000_0000, 17, 0, 0])],
+    );
     for (label, refused) in [
         ("CREATE", create),
+        ("CREATE_SESSION", create_session),
         ("BACKCHANNEL_CTL", backchannel),
         ("SETATTR", setattr),
         ("OPEN", open),
