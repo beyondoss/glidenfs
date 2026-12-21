@@ -873,14 +873,20 @@ fn renames_in_opposite_directions_between_two_directories_never_deadlock() -> Re
     std::fs::write(a.host_dir().join("d1/x"), b"").map_err(|e| e.to_string())?;
     std::fs::write(a.host_dir().join("d2/y"), b"").map_err(|e| e.to_string())?;
     let (done, finished) = std::sync::mpsc::channel();
-    let spawn = |mut c: Client, from: Vec<u8>, to: Vec<u8>, name: &'static [u8], done: std::sync::mpsc::Sender<Res<()>>| {
+    let spawn = |mut c: Client, from: Vec<u8>, to: Vec<u8>, name: &'static [u8], places: [std::path::PathBuf; 2], done: std::sync::mpsc::Sender<Res<()>>| {
         std::thread::spawn(move || {
             let mut run = || -> Res<()> {
                 for round in 0..300 {
-                    for (src, dst) in [(&from, &to), (&to, &from)] {
+                    for (src, dst, at, was) in
+                        [(&from, &to, &places[1], &places[0]), (&to, &from, &places[0], &places[1])]
+                    {
                         let status = rename(&mut c, src, dst, name)?;
                         if status != nfs::OK {
                             return Err(format!("round {round}: rename of {name:?}: status {status}"));
+                        }
+                        let file = String::from_utf8_lossy(name).into_owned();
+                        if !at.join(&file).exists() || was.join(&file).exists() {
+                            return Err(format!("round {round}: {name:?} did not move"));
                         }
                     }
                 }
@@ -889,8 +895,9 @@ fn renames_in_opposite_directions_between_two_directories_never_deadlock() -> Re
             let _ = done.send(run());
         });
     };
-    spawn(w1, d1.clone(), d2.clone(), b"x", done.clone());
-    spawn(w2, d2, d1, b"y", done);
+    let (p1, p2) = (a.host_dir().join("d1"), a.host_dir().join("d2"));
+    spawn(w1, d1.clone(), d2.clone(), b"x", [p1.clone(), p2.clone()], done.clone());
+    spawn(w2, d2, d1, b"y", [p2, p1], done);
     for _ in 0..2 {
         finished
             .recv_timeout(std::time::Duration::from_secs(60))
