@@ -49,7 +49,10 @@ impl<'a> ReadOnly<'a> {
 
 impl Drop for ReadOnly<'_> {
     fn drop(&mut self) {
-        let _ = Command::new("sudo").args(["-n", "umount"]).arg(self.0).status();
+        let _ = Command::new("sudo")
+            .args(["-n", "umount"])
+            .arg(self.0)
+            .status();
     }
 }
 
