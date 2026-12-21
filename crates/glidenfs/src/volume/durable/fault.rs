@@ -42,7 +42,7 @@ pub(in crate::volume) fn hit(_: Point) -> io::Result<()> {
 }
 
 #[cfg(all(test, feature = "fixture"))]
-pub(in crate::volume) use armed::arm;
+pub(crate) use armed::arm;
 #[cfg(feature = "fixture")]
 pub(in crate::volume) use armed::hit;
 
@@ -120,7 +120,7 @@ mod armed {
     /// Disarms the calling thread's plan when dropped.
     #[cfg(test)]
     #[must_use]
-    pub(in crate::volume) struct Armed;
+    pub(crate) struct Armed;
 
     #[cfg(test)]
     impl Drop for Armed {
@@ -133,7 +133,7 @@ mod armed {
     /// that is not a plan is an error, so a typo in a test cannot pass as an
     /// unarmed run.
     #[cfg(test)]
-    pub(in crate::volume) fn arm(text: &str) -> io::Result<Armed> {
+    pub(crate) fn arm(text: &str) -> io::Result<Armed> {
         let plan = Plan::parse(text).ok_or(io::ErrorKind::InvalidInput)?;
         LOCAL.with(|local| *local.borrow_mut() = Some(plan));
         Ok(Armed)

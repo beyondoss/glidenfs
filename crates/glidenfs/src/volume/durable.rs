@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-pub(super) mod fault;
+pub(crate) mod fault;
 
 pub(super) struct Directory(File);
 

@@ -51,15 +51,6 @@ pub(super) fn create_dir(
     a.opaque(attrs)?;
     op(ops, 6, &a.0)
 }
-pub(super) fn readdir(ops: &mut Files<'_>, words: &[u32]) -> Result<Vec<u8>> {
-    let mut a = Output::default();
-    a.quad(0);
-    a.quad(0);
-    a.words(&[1 << 20, 1 << 20, words.len() as u32]);
-    a.words(words);
-    op(ops, 26, &a.0)
-}
-
 pub(super) fn bitmap_of(n: u32) -> Vec<u32> {
     let mut words = vec![0; (n / 32 + 1) as usize];
     words[(n / 32) as usize] = 1 << (n % 32);

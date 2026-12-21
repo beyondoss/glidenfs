@@ -35,6 +35,9 @@ mod courtesy;
 mod creation;
 mod data;
 mod durable;
+/// A test arms a syscall fault for its thread, then drives COMPOUND.
+#[cfg(all(test, feature = "fixture"))]
+pub(crate) use durable::fault::arm as arm_fault;
 mod epoch;
 #[cfg(test)]
 pub(crate) mod ext4;
