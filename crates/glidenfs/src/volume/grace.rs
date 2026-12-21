@@ -5,7 +5,7 @@
 use super::*;
 use crate::status::{COMPLETE_ALREADY, DELAY, GRACE, IO, NO_GRACE, SERVERFAULT};
 use glidenfs_kernels::grace::{
-    Admission, Completion, Request, Standing, admit, complete, completion, reclaim_needed,
+    Admission, Completion, Request, Standing, admit, complete, completion, forfeit, reclaim_needed,
 };
 use snapshot::{Kind, Records, Snapshot};
 use std::{
@@ -131,10 +131,38 @@ impl Grace {
 // operations drop this guard without recording any recovery progress.
 pub(super) enum Grant<'a> {
     First(&'a Grace, MutexGuard<'a, Book>, Record),
-    Reclaim(MutexGuard<'a, Book>, Instant),
+    Reclaim(&'a Grace, MutexGuard<'a, Book>, Instant),
+    /// An ordinary request made while a courtesy client holds state. It may
+    /// take that state from the client, which must first be recorded
+    /// (`forfeit`), and the book ranks above every lock the request takes.
+    Ordinary(&'a Grace, MutexGuard<'a, Book>),
 }
 
 impl Grant<'_> {
+    /// RFC 8881 §8.4.3 edge condition 1: a conflicting grant took state from
+    /// `client`, so it may not reclaim after a restart. The record is stable
+    /// before this returns; the caller revokes only after it succeeds.
+    /// Idempotent: a client already forfeited, or with no record, changes
+    /// nothing.
+    pub(super) fn forfeit(&mut self, client: ClientId) -> Result<()> {
+        let (Self::First(grace, book, _) | Self::Reclaim(grace, book, _) | Self::Ordinary(grace, book)) =
+            self;
+        let Some(record) = book.clients.get(&client).map(|c| c.record) else {
+            return Ok(());
+        };
+        let previous = book.records.get(&record).copied();
+        let Some(next) = forfeit(previous) else {
+            return Ok(());
+        };
+        if previous == Some(next) {
+            return Ok(());
+        }
+        book.records.insert(record, next);
+        // A failed write stops every grant (`persist`), so the unrecorded
+        // memory image is never used to decide a reclaim.
+        grace.persist(book)
+    }
+
     pub(super) fn install<T>(grant: Option<Self>, apply: impl FnOnce() -> Result<T>) -> Result<T> {
         match grant {
             None => apply(),
@@ -153,7 +181,8 @@ impl Grant<'_> {
                     }
                 }
             }
-            Some(Self::Reclaim(mut book, initial)) => {
+            Some(Self::Ordinary(..)) => apply(),
+            Some(Self::Reclaim(_, mut book, initial)) => {
                 let value = apply()?;
                 book.progress(initial, Instant::now());
                 Ok(value)
@@ -324,6 +353,28 @@ impl Volume {
         Grant::install(self.grant(client, false)?, || Ok(()))
     }
 
+    /// Hold the recovery book for a request that has no grant of its own
+    /// (an anonymous I/O check) while a courtesy client holds state, so it can
+    /// forfeit what it revokes. None when there is nothing to forfeit.
+    pub(super) fn recovery_hold(&self) -> Result<Option<Grant<'_>>> {
+        let Some(grace) = self.grace.as_ref().filter(|_| self.courtesy.occupied()) else {
+            return Ok(None);
+        };
+        Ok(Some(Grant::Ordinary(grace, grace.enter(Instant::now)?)))
+    }
+
+    /// Forfeit `client`'s reclaim authority before its state is revoked for
+    /// another client. Without recovery there is no authority to lose. With
+    /// it, a request that holds no book (the courtesy client lapsed after
+    /// the request was admitted) is told to retry: the retry holds the book.
+    pub(super) fn forfeit(&self, grant: Option<&mut Grant<'_>>, client: ClientId) -> Result<()> {
+        match (grant, &self.grace) {
+            (Some(grant), _) => grant.forfeit(client),
+            (None, Some(_)) => Err(DELAY),
+            (None, None) => Ok(()),
+        }
+    }
+
     pub(super) fn ordinary_io(&self) -> Result<()> {
         let Some(grace) = &self.grace else {
             return Ok(());
@@ -386,8 +437,13 @@ impl Volume {
             Admission::NoGrace => Err(NO_GRACE),
             Admission::Wait => Err(GRACE),
             Admission::Inconsistent => Err(IO),
-            Admission::Reclaim => Ok(Some(Grant::Reclaim(book, *grace.deadline.get().ok_or(IO)?))),
+            Admission::Reclaim => Ok(Some(Grant::Reclaim(
+                grace,
+                book,
+                *grace.deadline.get().ok_or(IO)?,
+            ))),
             Admission::First => Ok(Some(Grant::First(grace, book, record))),
+            Admission::Ordinary if self.courtesy.occupied() => Ok(Some(Grant::Ordinary(grace, book))),
             Admission::Ordinary => Ok(None),
         }
     }

@@ -213,6 +213,7 @@ impl Files<'_> {
     // yields, with the lock states under it, and remember them as revoked.
     pub(super) fn revoke_yielding_opens(
         &self,
+        mut grant: Option<&mut grace::Grant<'_>>,
         opens: &mut HashMap<Other, Open>,
         node: &Arc<Node>,
         conflicts: impl Fn(&Open) -> bool,
@@ -228,6 +229,11 @@ impl Files<'_> {
         }
         if gone.is_empty() {
             return Ok(());
+        }
+        // Edge condition 1 of §8.4.3: record each loser's reclaim authority
+        // as gone before anything of it is taken.
+        for &(client, _) in &gone {
+            self.volume.forfeit(grant.as_deref_mut(), client)?;
         }
         // Take every fallible guard before changing state.
         let mut locks = lock(&self.volume.locks)?;
@@ -281,7 +287,7 @@ impl Files<'_> {
         budget: Budget,
     ) -> Result<()> {
         self.volume.writeback.ready()?;
-        let (mut args, grant) = self.open_args(req)?;
+        let (mut args, mut grant) = self.open_args(req)?;
         let parent = self.node()?;
         let _guard = lock(&parent.namespace)?;
         let before = parent.change()?;
@@ -314,7 +320,7 @@ impl Files<'_> {
                 deny: args.deny,
             };
             // The share check of §9.7, as `scan_opens` makes it.
-            self.revoke_yielding_opens(&mut opens, node, |o| {
+            self.revoke_yielding_opens(grant.as_mut(), &mut opens, node, |o| {
                 let held = Modes {
                     access: o.access,
                     deny: o.deny,
@@ -408,17 +414,19 @@ impl Files<'_> {
         {
             // No bypass for all-ones READ. Keep the share check valid until
             // this anonymous operation finishes, including size SETATTR.
+            // Taken first: the recovery book ranks above `anonymous`.
+            let mut hold = self.volume.recovery_hold()?;
             let shares = node.anonymous.read().map_err(|_| SERVERFAULT)?;
             let mut opens = lock(&self.volume.opens)?;
             // A deny mode held under an expired lease does not refuse this.
-            self.revoke_yielding_opens(&mut opens, node, |o| o.deny & access != 0)?;
+            self.revoke_yielding_opens(hold.as_mut(), &mut opens, node, |o| o.deny & access != 0)?;
             if opens
                 .values()
                 .any(|o| Arc::ptr_eq(&o.node, node) && o.deny & access != 0)
             {
                 return Err(LOCKED);
             }
-            drop(opens);
+            drop((opens, hold));
             return Ok(IoFile::Anonymous {
                 file: reopen(node, access)?,
                 _shares: shares,

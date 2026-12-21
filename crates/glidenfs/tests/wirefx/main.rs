@@ -20,6 +20,7 @@ mod wire;
 
 mod grace;
 mod session;
+mod tenants;
 
 /// Status codes (RFC 8881 §15.1) and operation numbers (§16.2.1) the shared
 /// wire client has no use for.
@@ -34,6 +35,7 @@ pub(crate) mod rfc {
     pub(crate) const BADNAME: u32 = 10041;
     pub(crate) const BADSESSION: u32 = 10052;
     pub(crate) const COMPLETE_ALREADY: u32 = 10054;
+    pub(crate) const NOFILEHANDLE: u32 = 10020;
     pub(crate) const SECINFO: u32 = 33;
     pub(crate) const SECINFO_NO_NAME: u32 = 52;
 }

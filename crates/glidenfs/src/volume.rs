@@ -306,7 +306,7 @@ impl std::ops::Deref for IoFile<'_> {
 ///
 /// | rank | lock | held together with |
 /// |------|------|--------------------|
-/// | 1 | `grace.book` (volume/grace.rs) | then `opens` and `locks` (`has_state`), then `reclaimed` (`complete`, `grant`) |
+/// | 1 | `grace.book` (volume/grace.rs) | then `opens` and `locks` (`has_state`), then `reclaimed` (`complete`, `grant`); a `Grant` holds it through the request, `Ordinary` only while a courtesy client exists |
 /// | 2 | the node's directory locks, in handle order for rename (volume/namespace.rs), then its `anonymous` set | before `opens` (writeback) |
 /// | 3 | `opens` | then `locks`, `handles`, `reclaimed` (`release_clients`); `handles` (`retire`) |
 /// | 4 | `locks` | then `handles`, `reclaimed` |

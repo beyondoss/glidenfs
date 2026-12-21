@@ -377,6 +377,21 @@ The transitions are `glidenfs_kernels::courtesy` (Verus), called by
   acknowledges the loss, which clears the bit once none is left.
   ALL_STATE_REVOKED is never sent: a conflict revokes part of a client's state
   and the lease is renewed (§18.46.3 forbids renewing under that bit).
+* **Reclaim authority is forfeited first.** A conflicting grant that takes a
+  courtesy client's state ends that client's right to reclaim it
+  (§8.4.3 edge condition 1: "the server must reject a reclaim from client A
+  with NFS4ERR_NO_GRACE"). Before the revocation, `Grant::forfeit` demotes the
+  client's recovery record from `Eligible` to `Participant` and writes the
+  snapshot (`glidenfs_kernels::grace::forfeit`, Verus). The record stays, so
+  grace still waits for the client, but `admit` answers its reclaim NO_GRACE
+  after a restart. While any courtesy client exists, an ordinary OPEN, LOCK
+  or anonymous-stateid I/O holds the recovery book through the request
+  (`Grant::Ordinary`, rank 1) so the write precedes the grant. A request that
+  finds a courtesy client it did not hold the book for (the lease lapsed
+  after admission) answers DELAY and the retry holds it. A forfeited client
+  that later publishes new state is promoted again; the book records
+  clients, not ranges, so a client that reclaims state it was told it lost
+  is outside what the server can check.
 * **Bounds.** Each export draws courtesy slots from a `pool::Pool` ruled by
   `glidenfs_kernels::budget`: a floor of 16 per export, 1,024 at most, 4,096 per
   process, so no export's courtesy clients take another's slots and a client
@@ -386,7 +401,7 @@ The transitions are `glidenfs_kernels::courtesy` (Verus), called by
   and the client sees BADSESSION.
 * **Restart.** The table is in memory. A restart goes through grace and reclaim
   as for any client, and the recovery records of courtesy clients are kept
-  while they hold state.
+  while they hold state, except those forfeited above.
 
 ### Callback probes
 

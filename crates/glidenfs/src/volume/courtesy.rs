@@ -10,7 +10,9 @@
 //! NFS4ERR_EXPIRED until FREE_STATEID acknowledges the loss.
 //!
 //! In memory only. A server restart discards it and recovery goes through
-//! grace and reclaim as for any other client.
+//! grace and reclaim as for any other client, except that a client whose
+//! state a conflict took has already lost its reclaim authority, durably, in
+//! the grace book (`Grant::forfeit`).
 use super::*;
 use crate::pool::{Permit, Shape, Share};
 use glidenfs_kernels::courtesy::{Action, Event, Standing, oldest, step};
@@ -48,6 +50,9 @@ pub(super) struct Table {
     /// Whether `inner.revoked` has an entry. Every stateid decode asks, so
     /// the common answer, no, costs one load and no lock.
     losses: AtomicBool,
+    /// Whether `inner.held` has an entry: some client's state may be taken
+    /// by the next conflicting request, which must then forfeit it first.
+    occupied: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -63,6 +68,7 @@ impl Table {
             base: Instant::now(),
             share,
             losses: AtomicBool::new(false),
+            occupied: AtomicBool::new(false),
             inner: Mutex::default(),
         }
     }
@@ -76,6 +82,16 @@ impl Table {
             .held
             .get(&client)
             .map_or(Standing::Active, |h| Standing::Courtesy { since: h.since })
+    }
+
+    fn publish_occupied(&self, inner: &Inner) {
+        self.occupied
+            .store(!inner.held.is_empty(), Ordering::Release);
+    }
+
+    /// Whether any client is a courtesy client now. One load, no lock.
+    pub(super) fn occupied(&self) -> bool {
+        self.occupied.load(Ordering::Acquire)
     }
 
     /// Whether `client` is a courtesy client now.
@@ -116,6 +132,7 @@ impl Table {
                 _ => discard.push(client),
             }
         }
+        self.publish_occupied(&inner);
         Ok(discard)
     }
 
@@ -148,6 +165,7 @@ impl Table {
         let resumed = out.action == Action::Resume;
         if resumed {
             inner.held.remove(&client);
+            self.publish_occupied(&inner);
         }
         Ok(resumed)
     }
@@ -211,6 +229,7 @@ impl Table {
     pub(super) fn retire(&self, retired: impl Fn(ClientId) -> bool) -> Result<()> {
         let mut inner = lock(&self.inner)?;
         inner.held.retain(|&c, _| !retired(c));
+        self.publish_occupied(&inner);
         inner.revoked.retain(|&c, _| !retired(c));
         self.losses
             .store(!inner.revoked.is_empty(), Ordering::Release);

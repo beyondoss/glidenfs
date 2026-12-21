@@ -20,6 +20,8 @@ mut_callback_downgrade = []
 # Negative controls: a second RECLAIM_COMPLETE succeeds; a reclaim is accepted after the client completed.
 mut_complete_twice = []
 mut_reclaim_after_complete = []
+# Negative control: a conflicting grant leaves the loser's reclaim authority. Verus and the kernel test must go red.
+mut_forfeit_keeps_authority = []
 # Negative controls: RESTART_RECLAIM_NEEDED is never reported; it outlives the client's RECLAIM_COMPLETE.
 mut_reclaim_flag_never = []
 mut_reclaim_flag_after_complete = []

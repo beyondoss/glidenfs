@@ -393,6 +393,7 @@ impl Files<'_> {
     // conflict is with only a subset": the whole lock state goes.
     fn revoke_yielding_locks(
         &self,
+        grant: Option<&mut grace::Grant<'_>>,
         owners: &mut Vec<Owner>,
         node: &Arc<Node>,
         region: Region,
@@ -408,6 +409,12 @@ impl Files<'_> {
             if self.volume.courtesy.yields(other.client)? {
                 gone.push((other.client, other.state.other));
             }
+        }
+        // Edge condition 1 of §8.4.3: the loser's reclaim authority is
+        // recorded before anything of it is taken.
+        let mut grant = grant;
+        for &(client, _) in &gone {
+            self.volume.forfeit(grant.as_deref_mut(), client)?;
         }
         for &(client, state) in &gone {
             self.volume.courtesy.revoke(client, [state])?;
@@ -430,7 +437,7 @@ impl Files<'_> {
             // locks (§8.4.2.1). The RFC lists NFS4ERR_GRACE for LOCKT.
             self.volume.ordinary_io()?;
         }
-        let grant = if test {
+        let mut grant = if test {
             None
         } else {
             match self.volume.grant(self.client, args.reclaim)? {
@@ -454,7 +461,7 @@ impl Files<'_> {
             }
         }
         if !test {
-            self.revoke_yielding_locks(&mut owners, &node, region)?;
+            self.revoke_yielding_locks(grant.as_mut(), &mut owners, &node, region)?;
         }
         let prior = self.scan_conflicts(&owners, &node, region, (key, &name), &grant, out)?;
         if test {
