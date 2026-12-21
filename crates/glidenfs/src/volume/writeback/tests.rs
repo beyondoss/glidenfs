@@ -494,7 +494,44 @@ fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
             Ok(())
         })?;
     }
-    Ok(())
+    concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed()
+}
+
+// Run by the test above: it swaps the pending witness for an O_PATH descriptor and races the stable writers of one inode, internal state with no wire path.
+/// RFC 8881 §18.32.3: FILE_SYNC4 and DATA_SYNC4 promise the data is on stable
+/// storage when the reply is sent. fsync reports a writeback error once, to
+/// one caller, so when several requests of one connection (or of several)
+/// write one inode at the same time, a request that follows the failed
+/// barrier must not return success: `failed` is set before `node.sync` is
+/// released. All eight writers, descriptors from `reopen` (the witness) and
+/// from the WRITE's own stateid (`Files::fd`) included, answer IO.
+fn concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed() -> Result<()> {
+    const WRITERS: u64 = 8;
+    fixture(|volume, node, _| {
+        assert_eq!(write(volume, node, 0, b"previous")?, 0);
+        lock(&node.pending)?.witness.as_mut().ok_or(IO)?.file = node.file.try_clone()?;
+        let start = std::sync::Barrier::new(usize::try_from(WRITERS).or(Err(IO))?);
+        let answers: Vec<Result<(u32, [u8; 8])>> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|i| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        write_reply(volume, ClientId(2 + i), node, 4096 * (i + 1), 2, b"next")
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|w| w.join().unwrap_or(Err(IO)))
+                .collect()
+        });
+        for answer in answers {
+            assert_eq!(answer, Err(IO));
+        }
+        assert_eq!(volume.writeback.ready(), Err(IO));
+        Ok(())
+    })
 }
 
 // Kept: feeds raw errnos to the barrier, which no client can choose.

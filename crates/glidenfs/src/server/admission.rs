@@ -144,6 +144,17 @@ pub(super) const CONNECTIONS: Shape = Shape {
     min_floor: 2,
 };
 
+/// The shape of the executor pool: requests that execute away from their
+/// connection's reader. An export always has `min_floor` of them, whatever
+/// the others hold, and never more than `ceiling`; one that has none runs a
+/// request on its reader, so this bounds concurrency, never admission.
+pub(super) const EXECUTORS: Shape = Shape {
+    name: "executors_refused",
+    total: 1024,
+    ceiling: 128,
+    min_floor: 4,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

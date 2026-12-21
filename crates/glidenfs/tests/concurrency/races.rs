@@ -1638,3 +1638,122 @@ fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
     };
     assert_eq!(run(), Ok(()));
 }
+
+/// RFC 8881 §2.10.6.1: a session's slots are independent requests in flight:
+/// "requests... can be executed by the replier in any order", and §2.10.6.1.3,
+/// a retry gets the cached reply. One connection carries a WRITE on every slot
+/// at once, stable (FILE_SYNC4), each of a block of its own, and then the same
+/// sixteen again as retries. Every WRITE is answered OK with FILE_SYNC4 and the
+/// file holds every block (nothing lost, nothing written twice into another
+/// slot's block); every retry is the original's reply byte for byte, or DELAY
+/// if its original is still running, never a second execution.
+#[test]
+fn one_connection_with_every_slot_in_flight_applies_each_write_once() {
+    use crate::wire::{Header, call_record_as};
+    const BLOCK: usize = 4096;
+    let _turn = serial();
+    let rounds = budget("GNFS_ROUNDS", 150) as usize / 5;
+    let run = || -> Res<()> {
+        let mut c = Client::new(16)?;
+        let slots = c.slots() as usize;
+        if slots < 2 {
+            return fail("the session has one slot: nothing to pipeline");
+        }
+        make_file(&mut c, b"pipelined")?;
+        let open = c.open(3, 0, b"pipe", How::Existing(b"pipelined"))?;
+        let path = c.host_dir().join("pipelined");
+        for round in 0..rounds {
+            let byte = |slot: usize| (round * 31 + slot * 7 + 1) as u8;
+            let mut records = Vec::new();
+            for slot in 0..slots {
+                let seqid = c.seq[slot].wrapping_add(1);
+                let mut ops = put(&open.fh);
+                ops.word(nfs::WRITE)
+                    .stateid(open.id)
+                    .quad((slot * BLOCK) as u64)
+                    .word(2)
+                    .opaque(&[byte(slot); BLOCK]);
+                let mut all = c.sequence_op(seqid, slot as u32, slot as u32, true);
+                all.append(&ops);
+                let xid = c.conns[0].next_xid();
+                let args = compound_args(&all, 3);
+                records.push((
+                    xid,
+                    slot,
+                    seqid,
+                    call_record_as(c.conns[0].uid, xid, Header::nfs4(1), &args.0),
+                ));
+            }
+            let mut answers = std::collections::HashMap::new();
+            for pass in 0..2 {
+                // The first pass is the WRITEs, the second the same records
+                // again with fresh XIDs: retries on the same slot and sequence ID.
+                let sent: Vec<_> = records
+                    .iter()
+                    .map(|(xid, slot, seqid, record)| {
+                        if pass == 0 {
+                            (*xid, *slot, *seqid, record.clone())
+                        } else {
+                            let again = c.conns[0].next_xid();
+                            let mut record = record.clone();
+                            // the XID is the record's first word
+                            record[0..4].copy_from_slice(&again.to_be_bytes());
+                            (again, *slot, *seqid, record)
+                        }
+                    })
+                    .collect();
+                for (_, _, _, record) in &sent {
+                    c.conns[0].send(record)?;
+                }
+                for _ in 0..sent.len() {
+                    let reply = c.conns[0]
+                        .recv()?
+                        .ok_or("the server closed the connection")?;
+                    let xid = Dec(&reply).word()?;
+                    let Some((_, slot, ..)) = sent.iter().find(|s| s.0 == xid) else {
+                        return fail(format!("round {round}: reply for unknown xid {xid}"));
+                    };
+                    let rpc = parse_reply(&reply)?;
+                    let compound = parse_compound(&rpc.body)?;
+                    let mut d = Dec(&compound.results);
+                    let sequence = d.op(nfs::SEQUENCE)?;
+                    if sequence == nfs::DELAY && pass == 1 {
+                        continue;
+                    }
+                    if sequence != nfs::OK || compound.status != nfs::OK {
+                        return fail(format!(
+                            "round {round} pass {pass} slot {slot}: SEQUENCE {sequence}, COMPOUND {}",
+                            compound.status
+                        ));
+                    }
+                    d.fixed::<16>()?;
+                    for _ in 0..5 {
+                        d.word()?;
+                    }
+                    let rest = d.0.to_vec();
+                    match (pass, answers.get(slot)) {
+                        (0, _) => {
+                            answers.insert(*slot, rest);
+                        }
+                        (_, Some(first)) if *first == rest => {}
+                        _ => {
+                            return fail(format!("round {round} slot {slot}: a retry differs"));
+                        }
+                    }
+                }
+            }
+            for (_, slot, seqid, _) in &records {
+                c.seq[*slot] = *seqid;
+            }
+            let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+            for slot in 0..slots {
+                let block = data.get(slot * BLOCK..(slot + 1) * BLOCK);
+                if block != Some(&[byte(slot); BLOCK][..]) {
+                    return fail(format!("round {round}: slot {slot}'s block is wrong"));
+                }
+            }
+        }
+        Ok(())
+    };
+    assert_eq!(run(), Ok(()));
+}

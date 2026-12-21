@@ -89,3 +89,25 @@ Lock order is documented at `volume.rs:302-318` (ranks 1-8). Entries below are g
 | 20 | Process pools (`pool.rs`): writeback permits, lock owners, courtesy clients, replay-space `AVAILABLE` | atomics | one export draining another's floor | existing pool tests |
 
 Ranked riskiest ten (tested; the R-labels used in the first version of this map are the wire tests named in the table above: R1 OPEN/OPEN deny = `two_conflicting_opens_have_exactly_one_winner`, R2 LOCK/LOCK = `two_conflicting_locks_have_exactly_one_holder`, R3 LOCK vs CLOSE/FREE_STATEID (same open) = `lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes`, R4 SEQUENCE retry vs original = `a_retry_racing_its_original_executes_once`, R5 DESTROY_SESSION vs in-flight COMPOUND = `destroy_session_racing_an_in_flight_compound_loses_nothing`, R6 CLOSE vs OPEN same owner = `close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open`), T5 WRITE/SETATTR(size)/GETATTR snapshot, T2 LOCK vs LOCKU across owners, T9 stale lock stateid after another session's LOCK, T10 anonymous I/O vs OPEN deny.
+
+## Concurrent execution on one connection (12-21)
+
+One connection now runs its SEQUENCE'd COMPOUNDs on parked workers (`rpc/exec.rs`,
+`nfs/parked.rs`); `Session::begin` stays on the reader. Tests:
+`crates/glidenfs/src/nfs/tests/dispatch.rs` (real loopback TCP),
+`tests/concurrency/races.rs::one_connection_with_every_slot_in_flight_applies_each_write_once`,
+`volume/writeback/tests.rs::concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed`.
+
+| # | State | Guard | Status |
+|---|-------|-------|--------|
+| I1 | Slot Running/Done of one session, now driven by two threads | per-slot `Mutex`; `Detached` carries the reservation to the worker, `arm` re-borrows it | `a_retry_behind_its_original_on_one_connection_is_delayed_not_run_twice` |
+| I2 | Reply order | requests complete in any order (RFC 8881 §2.10.6.2); `Wire` writes each record whole under one lock | `two_slots_of_one_connection_execute_at_once_and_answer_in_completion_order` |
+| I3 | `Bindings` | never leave the reader: connection ops (41-44, 57) run inline, workers get `Connection{bindings: None}` | `a_connection_operation_runs_on_the_reader_beside_a_held_request` |
+| I4 | Principal | snapshotted per request (`Call.principal`), not read from `Bindings` | step A, existing principal tests |
+| I5 | Executor permits | non-blocking `Share::acquire`, dropped before the reply write | `executing_requests_are_bounded_by_the_permits_plus_the_reader` |
+| I6 | A client that never reads | permit released before the write, so a stuck socket pins no permit | `a_client_that_never_reads_pins_no_executor_permit` |
+| I7 | Queue | bounded by parked workers (`queue.len() < parked`); else spawn (<=32) else run inline | in-flight bound test (I5) |
+| I8 | Write failure on a worker | `Lane.failed`, checked by the reader each loop; the slot is aborted by `Parked::drop` | `Closing` guard, scope join |
+| I9 | fsync errseq | `failed` set inside `sync()` under `node.sync`, before release | `concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed` |
+| I10 | One connection, every slot in flight | stable WRITEs, then retries with fresh XIDs: each applied once | `one_connection_with_every_slot_in_flight_applies_each_write_once` |
+| I14 | krb5i integrity records | serial in v1: the branch returns before `defer`, never submits | `krb5i/tests.rs` asserts `submitted() == 0`; concurrent krb5i OPEN follow-up |

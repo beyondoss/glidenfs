@@ -908,19 +908,37 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
         hooks += 1;
         Err(io::Error::other("cannot set the idle timeout"))
     };
-    let result = crate::rpc::drive(
-        input.as_slice(),
-        &mut sent,
-        &p.export,
-        &std::sync::atomic::AtomicBool::new(false),
-        &mut Bindings::default(),
-        |_, _| Ok(true),
-        &mut crate::rpc::Link {
-            source: None,
-            principal: None,
-            on_auth: &mut on_auth,
-        },
-    );
+    // The executors are on: the integrity branch must still never offer a
+    // call to them, whatever it is (RFC 2203 §5.3.3.1: the sequence window
+    // and the MIC are per context and ordered, so verification and sealing
+    // stay on the reader).
+    let wire = crate::rpc::Wire::new(&mut sent);
+    let workers = crate::rpc::exec::Workers::new();
+    let share = crate::pool::Share::solo(crate::pool::Shape {
+        name: "executors_refused",
+        total: 4,
+        ceiling: 4,
+        min_floor: 1,
+    });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let (result, submitted) = std::thread::scope(|scope| {
+        let exec =
+            crate::rpc::exec::Exec::new(scope, &workers, &p.export, &wire, &stop, Some(&share));
+        let result = crate::rpc::drive(
+            input.as_slice(),
+            &exec,
+            &mut Bindings::default(),
+            |_, _| Ok(true),
+            &mut crate::rpc::Link {
+                source: None,
+                principal: None,
+                on_auth: &mut on_auth,
+            },
+        );
+        (result, exec.submitted())
+    });
+    assert_eq!(submitted, 0, "an integrity call was handed to an executor");
+    drop(wire);
     let error = result.err().map(|e| e.to_string());
     assert_eq!(error.as_deref(), Some("cannot set the idle timeout"));
     assert_eq!(hooks, 1, "the second record was read after the failure");

@@ -12,6 +12,7 @@ mod callbacks;
 mod concurrency;
 mod courtesy;
 mod decode;
+mod dispatch;
 #[cfg(feature = "krb5i")]
 mod gss_callbacks;
 mod independent;
@@ -830,7 +831,11 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
         count,
         &active,
         &f.export,
-        &mut Call::new(0, &mut Bindings::default()),
+        Connection {
+            bindings: Some(&mut Bindings::default()),
+            principal: Some(std::sync::Arc::new(session::test_principal())),
+            wrongsec: false,
+        },
     )?;
     assert_eq!(result, (0, 4));
     let tail = out.0.get(start..).ok_or(BAD_XDR)?;

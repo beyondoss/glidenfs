@@ -3,6 +3,7 @@
 mod budget;
 mod decode;
 mod op;
+mod parked;
 #[cfg(test)]
 pub(crate) mod seam;
 use crate::status::{BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SERVERFAULT, WRONGSEC};
@@ -17,6 +18,7 @@ pub(crate) use decode::rest as decode_operation;
 use decode::{Ops, Slot};
 use glidenfs_kernels::admission::Principal;
 pub(crate) use op::Op;
+pub(crate) use parked::Parked;
 
 // Keep the lease pinned until the RPC layer has sent the complete reply.
 pub(crate) struct Call<'a> {
@@ -40,6 +42,15 @@ pub(crate) struct Call<'a> {
     /// principals, and a request that runs elsewhere must not read another's.
     pub(crate) principal: Option<std::sync::Arc<Principal>>,
     pin: Option<crate::session::Pin>,
+    /// The transport lets the operations after SEQUENCE run on another
+    /// thread. Off for a request whose reply the RPC layer still has to seal
+    /// (RPCSEC_GSS) and wherever there is no such thread.
+    pub(crate) defer: bool,
+    /// The COMPOUND SEQUENCE admitted, left for the caller to run, when
+    /// `defer` allowed it.
+    pub(crate) parked: Option<Parked>,
+    /// Bytes of the RPC record after the COMPOUND's operation count.
+    ops_tail: usize,
 }
 impl<'a> Call<'a> {
     /// A call from the test principal.
@@ -52,6 +63,10 @@ impl<'a> Call<'a> {
     pub(crate) fn admit(&mut self, who: Option<std::sync::Arc<Principal>>) {
         self.principal = who;
     }
+    /// The lease pin this call holds: it must outlive the reply's send.
+    pub(crate) fn take_pin(&mut self) -> Option<crate::session::Pin> {
+        self.pin.take()
+    }
     pub(crate) fn unauthenticated(len: usize, bindings: &'a mut Bindings) -> Self {
         Self {
             len,
@@ -63,6 +78,9 @@ impl<'a> Call<'a> {
             principal: bindings.principal.clone(),
             bindings,
             pin: None,
+            defer: false,
+            parked: None,
+            ops_tail: 0,
         }
     }
 }
@@ -99,6 +117,7 @@ pub(crate) fn compound(
     if count == 0 {
         return x.end();
     }
+    call.ops_tail = x.0.len();
     // RFC 8881 §16.2.3, the second pass: an operation whose arguments do not
     // decode answers NFS4ERR_BADXDR in its own slot after the operations
     // before it, the first operation included. Bytes after the last operation
@@ -124,7 +143,12 @@ pub(crate) fn compound(
     //# the status of the last operation that was executed within the
     //# COMPOUND procedure.
     out.patch(status_pos, status)?;
-    out.patch(count_pos, done)
+    out.patch(count_pos, done)?;
+    if let Some(parked) = call.parked.as_mut() {
+        parked.status_pos = status_pos;
+        parked.count_pos = count_pos;
+    }
+    Ok(())
 }
 
 enum Decoded {
@@ -291,8 +315,48 @@ fn sequenced(
         export.sessions.rearm(std::time::Instant::now())?;
     }
     call.pin = Some(pin);
+    let start = out.0.len();
+    match after_sequence(action, ops, count, out, export, call, &session)? {
+        Outcome::Done(status, done) => Ok((status, done)),
+        // The slot is Running. The caller runs the rest, wherever it chooses;
+        // the reply header is patched when it does.
+        Outcome::Parked(slot) => {
+            let admitted = parked::Admitted {
+                slot,
+                pin: call.pin.take(),
+                identity_tail: identity.len(),
+                ops_tail: call.ops_tail,
+                reply_start: start,
+                count,
+                wrongsec: call.wrongsec,
+                session,
+                seq,
+            };
+            call.parked = Some(Parked::new(admitted));
+            Ok((0, 0))
+        }
+    }
+}
+
+/// What SEQUENCE left of a COMPOUND.
+enum Outcome {
+    Done(u32, u32),
+    Parked(crate::session::Detached),
+}
+
+// Replay the cached reply, or run the operations after SEQUENCE, unless the
+// transport takes them elsewhere.
+fn after_sequence(
+    action: Action<'_>,
+    ops: &Ops<'_, '_>,
+    count: u32,
+    out: &mut Output,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+    session: &Session,
+) -> Result<Outcome> {
     match action {
-        Action::Cached { status, count } => Ok((status, count)),
+        Action::Cached { status, count } => Ok(Outcome::Done(status, count)),
         Action::Uncached => {
             let (op, status) = ops.get(1).map_or((decode::ILLEGAL, BAD_XDR.0), |op| {
                 (op.code(), decode::opcode_status(op.code()))
@@ -301,13 +365,21 @@ fn sequenced(
             if op == 34 {
                 out.word(0);
             }
-            Ok((status, 2))
+            Ok(Outcome::Done(status, 2))
         }
         Action::Execute(reservation) => {
+            if call.defer && !(1..count).any(|i| parked::is_connection_op(ops.code(i))) {
+                return Ok(Outcome::Parked(reservation.detach()));
+            }
             let start = out.0.len();
-            let (status, done) = execute(ops, out, &session, count, &reservation, export, call)?;
+            let conn = Connection {
+                bindings: Some(&mut *call.bindings),
+                principal: call.principal.clone(),
+                wrongsec: call.wrongsec,
+            };
+            let (status, done) = execute(ops, out, session, count, &reservation, export, conn)?;
             reservation.finish(status, done, out.0.get(start..).ok_or(BAD_XDR)?)?;
-            Ok((status, done))
+            Ok(Outcome::Done(status, done))
         }
     }
 }
@@ -317,16 +389,24 @@ struct Execution<'a> {
     export: &'a crate::server::Export,
     session: &'a Session,
     files: Files<'a>,
-    bindings: &'a mut Bindings,
-    principal: Option<std::sync::Arc<Principal>>,
+    conn: Connection<'a>,
+}
+
+/// What the operations after SEQUENCE may read of the connection they came on.
+/// A COMPOUND that runs away from its reader has neither bindings nor a
+/// principal: no operation that needs them parks (`parked::is_connection_op`).
+pub(crate) struct Connection<'a> {
+    pub(crate) bindings: Option<&'a mut Bindings>,
+    pub(crate) principal: Option<std::sync::Arc<Principal>>,
+    pub(crate) wrongsec: bool,
 }
 
 impl Execution<'_> {
     // One operation, after SEQUENCE.
     fn run(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget, following: u32) -> Result<()> {
         let (export, session) = (self.export, self.session);
-        let (files, bindings) = (&mut self.files, &mut *self.bindings);
-        let principal = &self.principal;
+        let files = &mut self.files;
+        let principal = &self.conn.principal;
         match op {
             Op::Refused { status, .. } => Err(*status),
             Op::Open(request) => files.open_request(request, out, budget),
@@ -336,19 +416,24 @@ impl Execution<'_> {
                     .sessions
                     .exchange_for(args, out, budget, &who, Some(&export.volume))
             }),
-            Op::CreateSession(args) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
+            Op::CreateSession(args) => {
+                let who = principal.clone().ok_or(SERVERFAULT)?;
+                let bindings = self.conn.bindings.as_deref_mut().ok_or(SERVERFAULT)?;
                 export
                     .sessions
                     .create_for(args, out, &export.volume, budget, bindings, &who)
-            }),
-            Op::DestroySession(id) => export.sessions.destroy_session(
-                *id,
-                Some(session),
-                following == 0,
-                budget,
-                bindings,
-                principal.as_deref(),
-            ),
+            }
+            Op::DestroySession(id) => {
+                let bindings = self.conn.bindings.as_deref_mut().ok_or(SERVERFAULT)?;
+                export.sessions.destroy_session(
+                    *id,
+                    Some(session),
+                    following == 0,
+                    budget,
+                    bindings,
+                    principal.as_deref(),
+                )
+            }
             Op::DestroyClientid(id) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
                 export
                     .sessions
@@ -418,9 +503,9 @@ fn execute(
     count: u32,
     reservation: &crate::session::Reservation<'_>,
     export: &crate::server::Export,
-    call: &mut Call<'_>,
+    conn: Connection<'_>,
 ) -> Result<(u32, u32)> {
-    let wrongsec = call.wrongsec;
+    let wrongsec = conn.wrongsec;
     let limit = reservation.limit;
     let mut files = export.volume.compound(session.client);
     files.services = export.sessions.services();
@@ -428,8 +513,7 @@ fn execute(
         export,
         session,
         files,
-        bindings: &mut *call.bindings,
-        principal: call.principal.clone(),
+        conn,
     };
     //= rfc8881.txt#section-16.2.3
     //# If an operation is executed by the server

@@ -226,6 +226,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     }
     let exports = args.len() / 4;
     let pool = crate::pool::Pool::new(admission::CONNECTIONS, exports)?;
+    let executors = crate::pool::Pool::new(admission::EXECUTORS, exports)?;
     let mut setup = Setup {
         flags: &flags,
         exports,
@@ -262,6 +263,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         flags.controlled,
         stop,
         &pool,
+        &executors,
     );
     drop(retired);
     result
@@ -477,6 +479,7 @@ fn run_listeners(
     #[cfg(feature = "krb5i")] controlled: bool,
     stop: &AtomicBool,
     pool: &Arc<crate::pool::Pool>,
+    executors: &Arc<crate::pool::Pool>,
 ) -> io::Result<()> {
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
@@ -488,7 +491,15 @@ fn run_listeners(
             }
             workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let _stop = StopOnExit(stop);
-                let result = accept(listener, export.as_deref(), &access, stop, pool, index);
+                let share = executors.share(index);
+                let result = accept(
+                    listener,
+                    export.as_deref(),
+                    &access,
+                    stop,
+                    (pool, share.as_ref()),
+                    index,
+                );
                 stop.store(true, Ordering::Release);
                 let drained = export.map_or(Ok(()), |export| export.volume.drain());
                 result.and(drained)
@@ -721,7 +732,7 @@ fn accept(
     export: Option<&Export>,
     access: &Access,
     stop: &AtomicBool,
-    pool: &Arc<crate::pool::Pool>,
+    (pool, executors): (&Arc<crate::pool::Pool>, Option<&crate::pool::Share>),
     index: usize,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags};
@@ -772,7 +783,7 @@ fn accept(
                     _permit: permit,
                 };
                 let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&held.stream, export, stop, preauth, principal)
+                if let Err(e) = handle(&held.stream, export, stop, preauth, principal, executors)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     report(format_args!("connection: {e}"));
@@ -801,7 +812,7 @@ struct Held {
     _permit: crate::pool::Permit,
 }
 
-struct StopOnPanic<'a>(&'a AtomicBool);
+pub(crate) struct StopOnPanic<'a>(pub(crate) &'a AtomicBool);
 impl Drop for StopOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
@@ -816,6 +827,7 @@ fn handle(
     stop: &AtomicBool,
     preauth: Option<PreAuthSlot>,
     principal: Option<Arc<Principal>>,
+    executors: Option<&crate::pool::Share>,
 ) -> io::Result<()> {
     // Until the first signed RPC the connection runs on the pre-authentication
     // deadline, for writes as for reads; `rpc::tcp_connection` enforces it.
@@ -823,7 +835,7 @@ fn handle(
     stream.set_nodelay(true)?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    rpc::tcp_connection(stream, export, stop, preauth, principal)
+    rpc::tcp_connection(stream, export, stop, preauth, principal, executors)
 }
 
 #[cfg(feature = "fixture")]

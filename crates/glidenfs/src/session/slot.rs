@@ -110,6 +110,56 @@ pub(crate) struct Reservation<'a> {
     pub limit: usize,
     pub too_big: Status,
 }
+/// A [`Reservation`] without its borrows, so the request can finish on
+/// another thread than the one that took the slot. The slot stays
+/// [`Slot::Running`] for as long as this exists; [`Reservation::detach`] makes
+/// it and [`Detached::arm`] turns it back, once the owner of the session,
+/// the sequence and the request bytes has them in place.
+pub(crate) struct Detached {
+    index: usize,
+    buffer: Vec<u8>,
+    granted: u32,
+    limit: usize,
+    too_big: Status,
+}
+impl Detached {
+    /// The reservation, over the slot of `session` that `seq` names.
+    pub(crate) fn arm<'a>(
+        self,
+        session: &'a Session,
+        seq: &'a Sequence,
+        request: &'a [u8],
+    ) -> Result<Reservation<'a>> {
+        let slot = session.slots.get(self.index).ok_or(BADSLOT)?;
+        Ok(Reservation {
+            slot,
+            seq,
+            request,
+            buffer: self.buffer,
+            granted: self.granted,
+            finished: false,
+            limit: self.limit,
+            too_big: self.too_big,
+        })
+    }
+}
+impl<'a> Reservation<'a> {
+    /// Give up the borrows. The slot stays Running: the caller must arm the
+    /// result, or the slot is never released.
+    pub(crate) fn detach(mut self) -> Detached {
+        // The slot is not finished and not aborted: ownership moves, so the
+        // drop of this value must not record an abort.
+        self.finished = true;
+        let index = self.seq.slot as usize;
+        Detached {
+            index,
+            buffer: std::mem::take(&mut self.buffer),
+            granted: self.granted,
+            limit: self.limit,
+            too_big: self.too_big,
+        }
+    }
+}
 impl Reservation<'_> {
     pub(crate) fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
         let request_len = self.request.len();

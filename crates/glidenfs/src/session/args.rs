@@ -135,6 +135,18 @@ pub(crate) struct Sequence {
     pub(crate) revoked: bool,
 }
 impl Sequence {
+    /// The sequence ID of the request, for tests.
+    #[cfg(test)]
+    pub(crate) fn serial(&self) -> u32 {
+        self.serial
+    }
+
+    /// The slot of the request, for tests.
+    #[cfg(test)]
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
         Ok(Self {
             caller: Caller::default(),

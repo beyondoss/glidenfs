@@ -236,7 +236,10 @@ through a third-party library.
 
 ## Requests and replay
 
-A blocking thread per admitted connection processes one COMPOUND at a time.
+A blocking reader thread per admitted connection reads each record and admits it: SEQUENCE
+takes the slot there, so a retry that follows is answered DELAY or from the cache. The
+operations after SEQUENCE may then run on a worker of the same connection (below), so one
+connection executes many COMPOUNDs at once.
 Each server invocation accepts at most 256 exports and 512 simultaneous connections,
 with at most 256 per export. Each configured export reserves a floor of
 `max(2, 512 / exports)` slots (at most 256): a fore channel, a back channel and
@@ -249,6 +252,42 @@ pause that listener for 100 ms. Fatal listener failures and worker panics
 still stop the process. A slot reserves neither a descriptor nor OS memory.
 256 listeners, their roots, 512 sockets and standard streams alone use
 1,027 descriptors. Raise the soft descriptor limit for local scale tests.
+
+### Concurrent execution on one connection
+
+`rpc/exec.rs`. The reader offers each admitted COMPOUND to the connection's
+workers: a worker that is parked waiting takes it, else a new worker is
+spawned (at most `PER_CONNECTION` = 32, the largest slot grant), else the
+reader runs it itself, as it always did. There is no queue: a job is handed
+over only when a worker is already parked for it, so the records held in
+flight beyond the executing ones are at most the parked workers. Workers are
+scoped to the connection, leave after one idle second and are joined before
+the connection's bindings drop (DESTROY_SESSION answers DELAY while any
+request of its session runs).
+
+Each handoff needs a permit from the export's share of the process executor
+pool (`pool::Pool`, `server::admission::EXECUTORS`: 1,024 in the process, 128
+per export, floor 4). Without a permit the reader executes. A permit is held
+while the operations run and is returned before the reply is written, so a
+client that stops reading holds up its own connection's threads, never
+another export's executors. The bound: requests executing at once per export
+are at most its connections (each reader runs one itself) plus 128; threads per
+connection are at most 33 whether they execute or write. The write side is
+one `Wire` mutex, taken for one whole record (replies and callbacks).
+
+What stays on the reader: record framing and the admission point; SEQUENCE
+(slot Running before the handoff); everything that reads or changes the
+connection's `Bindings` (BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION,
+DESTROY_SESSION, DESTROY_CLIENTID); callbacks (flush and replies); the
+pre-authentication deadline and `on_auth`; and the whole RPCSEC_GSS
+integrity path, which verifies and seals in order per context and never
+submits. The caller is a field of the request (`Call::principal`), not of the
+connection. A parked COMPOUND (`nfs/parked.rs`) decodes its operations again
+from the record, runs them against the reservation the reader took (a
+`session::Detached`, rearmed on the worker), records the reply in the slot,
+then sends. fsync of one inode stays serialized under `node.sync`, and a
+failed barrier sets `failed` before that lock is released, so no later stable
+WRITE of the inode answers success.
 
 The record reader caps bytes and
 fragment count, reuses buffers, borrows XDR fields and reads file data into
@@ -291,7 +330,8 @@ remain visible. State and replies are in memory only.
 
 A request is decoded before any operation runs (RFC 8881 §16.2.3, the
 second pass), up to the first operation whose arguments do not decode, and
-decoded once. After the header, `nfs/decode.rs` reads each
+decoded once on the thread that executes it (a COMPOUND that moves to a worker
+is decoded again there, from the same bytes). After the header, `nfs/decode.rs` reads each
 operation into an `Op` (`nfs/op.rs`): a typed enum whose variants borrow the
 request buffer. The decoded operations live in a fixed array on the stack, one
 slot per `MAX_OPS`, so decoding allocates nothing per operation. Decoding then

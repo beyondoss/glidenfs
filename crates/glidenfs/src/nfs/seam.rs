@@ -197,3 +197,92 @@ pub(super) fn before(next: u32) {
         hook();
     }
 }
+
+/// What a worker hook returns: held until the operations of its COMPOUND end.
+type During = Box<dyn Send>;
+type Worker = std::sync::Arc<dyn Fn(u32, u32) -> During + Send + Sync>;
+
+static WORKER: std::sync::Mutex<Vec<(crate::session::SessionId, Worker)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Disarms the hook of one session when dropped.
+#[must_use]
+pub(crate) struct WorkerArmed(crate::session::SessionId);
+
+impl Drop for WorkerArmed {
+    fn drop(&mut self) {
+        if let Ok(mut hooks) = WORKER.lock() {
+            hooks.retain(|(id, _)| *id != self.0);
+        }
+    }
+}
+
+/// Run `hook(slot, serial)` at the start of every COMPOUND of `session` that
+/// SEQUENCE admitted and whose operations then run (on a worker thread or
+/// inline on the reader), until the guard drops. What the hook returns is
+/// held until those operations end. Process-wide, keyed by session: a test
+/// blocks one request there to hold it in flight while it sends others on
+/// the same connection, and counts how many run at once.
+pub(crate) fn arm_before_operations(
+    session: crate::session::SessionId,
+    hook: impl Fn(u32, u32) -> During + Send + Sync + 'static,
+) -> WorkerArmed {
+    if let Ok(mut hooks) = WORKER.lock() {
+        hooks.push((session, std::sync::Arc::new(hook)));
+    }
+    WorkerArmed(session)
+}
+
+/// Called by `Parked::run` before the operations after SEQUENCE.
+pub(super) fn before_operations(
+    session: &crate::session::SessionId,
+    slot: u32,
+    serial: u32,
+) -> Option<During> {
+    let hook = WORKER.lock().ok().and_then(|hooks| {
+        hooks
+            .iter()
+            .find(|(id, _)| id == session)
+            .map(|(_, hook)| std::sync::Arc::clone(hook))
+    })?;
+    Some(hook(slot, serial))
+}
+
+/// A latch a test holds a request on: `wait` returns when it opens or the
+/// time is up (so a request that is never released ends the test with a
+/// failure, not a hang).
+#[derive(Default)]
+pub(crate) struct Gate {
+    opened: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    pub(crate) fn open(&self) {
+        if let Ok(mut opened) = self.opened.lock() {
+            *opened = true;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Whether the gate opened before `limit` passed.
+    pub(crate) fn wait(&self, limit: std::time::Duration) -> bool {
+        let Ok(opened) = self.opened.lock() else {
+            return false;
+        };
+        self.changed
+            .wait_timeout_while(opened, limit, |opened| !*opened)
+            .is_ok_and(|(opened, _)| *opened)
+    }
+
+    /// Opens the gate when dropped, so a failing test releases what it held.
+    pub(crate) fn opens_on_drop(self: &std::sync::Arc<Self>) -> impl Drop {
+        struct Open(std::sync::Arc<Gate>);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+        Open(std::sync::Arc::clone(self))
+    }
+}
