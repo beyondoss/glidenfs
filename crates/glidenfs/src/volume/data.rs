@@ -57,6 +57,7 @@ impl Slots {
         } else {
             self.0
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                // discard: an exhausted counter: the caller's status is the whole cause
                 .map_err(|_| DELAY)?;
             Arc::new(Permit(self.0.clone()))
         };

@@ -23,6 +23,7 @@ impl<'a> Input<'a> {
         Ok(first)
     }
     pub(crate) fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        // discard: a slice of the wrong length: the length is the whole cause
         self.take(N)?.try_into().map_err(|_| BAD_XDR)
     }
     pub(crate) fn quad(&mut self) -> Result<u64> {
@@ -37,10 +38,12 @@ impl<'a> Input<'a> {
     }
     pub(crate) fn word(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(
+            // discard: a slice of the wrong length: the length is the whole cause
             self.take(4)?.try_into().map_err(|_| BAD_XDR)?,
         ))
     }
     pub(crate) fn opaque(&mut self, max: usize) -> Result<&'a [u8]> {
+        // discard: TryFromIntError carries no information; the size is the caller's
         let size = usize::try_from(self.word()?).map_err(|_| BAD_XDR)?;
         if size > max {
             return Err(BAD_XDR);
@@ -74,6 +77,7 @@ impl Output {
         }
     }
     pub(crate) fn opaque(&mut self, bytes: &[u8]) -> Result<()> {
+        // discard: TryFromIntError carries no information; the size is the caller's
         self.word(u32::try_from(bytes.len()).map_err(|_| BAD_XDR)?);
         self.0.extend_from_slice(bytes);
         self.0

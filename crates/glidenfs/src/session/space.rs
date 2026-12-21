@@ -27,7 +27,11 @@ impl Partition {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(total)
             })
-            .map_err(|_| io::Error::other("insufficient process replay budget"))?;
+            .map_err(|left| {
+                io::Error::other(format!(
+                    "insufficient process replay budget: {left} bytes left, {total} wanted"
+                ))
+            })?;
         Ok(Self {
             remaining: exports,
             per_export,
@@ -109,6 +113,7 @@ impl Space {
         if slots == 0 {
             return Err(NO_SPACE);
         }
+        // discard: TryFromIntError carries no information; the size is the caller's
         fore.slots = u32::try_from(slots).map_err(|_| NO_SPACE)?;
         Ok(each * slots)
     }
@@ -118,6 +123,7 @@ impl Space {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(bytes)
             })
+            // discard: an exhausted counter: the caller's status is the whole cause
             .map_err(|_| NO_SPACE)?;
         Ok(Charge {
             free: Arc::clone(&self.free),

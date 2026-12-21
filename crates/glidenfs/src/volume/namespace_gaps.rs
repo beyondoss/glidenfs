@@ -46,6 +46,7 @@ pub(super) fn create_dir(
     let mut a = Output::default();
     a.word(2);
     a.opaque(n)?;
+    // discard: TryFromIntError carries no information; the size is the caller's
     a.word(u32::try_from(bitmap.len()).map_err(|_| INVAL)?);
     a.words(bitmap);
     a.opaque(attrs)?;

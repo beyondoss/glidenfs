@@ -184,6 +184,7 @@ fn fixture_principal(peer: Ipv4Addr) -> Admitted {
 /// broadcast, and, outside the fixture, never loopback (every local
 /// process reaches loopback).
 fn tenant_path(addr: &str) -> io::Result<Ipv4Addr> {
+    // discard: the usage error names the grammar, not the parse failure
     let addr: Ipv4Addr = addr.parse().map_err(|_| usage())?;
     if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
         return Err(usage());
@@ -201,6 +202,7 @@ fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
         .split(',')
         .map(|p| p.parse::<Ipv4Addr>().map(u32::from))
         .collect::<Result<Vec<_>, _>>()
+        // discard: the usage error names the grammar, not the parse failure
         .map_err(|_| usage())?;
     if !(1..=64).contains(&peers.len()) {
         return Err(usage());

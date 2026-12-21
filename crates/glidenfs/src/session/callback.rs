@@ -135,6 +135,7 @@ impl Offer {
                     let from_server = x.opaque(MAX_HANDLE)?.into();
                     // The back handle is sent in a credential: same limit,
                     // held lower here to leave room.
+                    // discard: an over-long or short opaque: the status says which
                     let from_client = x.opaque(256).map_err(|_| INVAL)?.into();
                     Alt::Gss {
                         service,
@@ -498,9 +499,11 @@ impl Callback {
                 out.words(&[
                     *uid,
                     *gid,
+                    // discard: TryFromIntError carries no information; the size is the caller's
                     u32::try_from(groups.len()).map_err(|_| BAD_XDR)?,
                 ]);
                 out.words(groups);
+                // discard: TryFromIntError carries no information; the size is the caller's
                 let size = u32::try_from(out.0.len() - offset - 4).map_err(|_| BAD_XDR)?;
                 out.patch(offset, size)?;
             }
@@ -509,6 +512,7 @@ impl Callback {
                 // integrity service the client chose; the verifier is a MIC of
                 // the header through the credential.
                 let seq = peer.seq().ok_or(INVAL)?;
+                // discard: TryFromIntError carries no information
                 let size = u32::try_from(16 + 4 + handle.len().next_multiple_of(4))
                     .map_err(|_| BAD_XDR)?;
                 out.words(&[6, size, 1, 0, seq, 2]);

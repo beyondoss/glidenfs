@@ -365,6 +365,7 @@ impl Files<'_> {
                 return Err(IO);
             }
             *generation = next;
+            // discard: TryFromIntError carries no information; the size is the caller's
             u32::try_from(n).map_err(|_| BAD_XDR)
         };
         let unstable = if requested == 0 {

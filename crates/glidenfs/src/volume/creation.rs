@@ -80,10 +80,14 @@ impl Record {
         {
             return Err(IO);
         }
+        // discard: hex digits were validated above, so no error is reachable
         let id = std::str::from_utf8(id).map_err(|_| IO)?;
+        // discard: hex digits were validated above, so no error is reachable
         let mask = std::str::from_utf8(mask).map_err(|_| IO)?;
         Ok(Self {
+            // discard: hex digits were validated above, so no error is reachable
             verifier: u64::from_str_radix(id, 16).map_err(|_| IO)?.to_be_bytes(),
+            // discard: hex digits were validated above, so no error is reachable
             bits: u128::from_str_radix(mask, 16).map_err(|_| IO)?,
         })
     }

@@ -166,6 +166,7 @@ impl<'a> Bitmap<'a> {
         for i in 0..n.min(4) {
             bits |= u128::from(x.word()?) << (32 * i);
         }
+        // discard: TryFromIntError carries no information; the size is the caller's
         let words = usize::try_from(n.saturating_sub(4)).map_err(|_| BAD_XDR)?;
         let extra = x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
         Ok(Self { bits, extra })
@@ -199,6 +200,7 @@ pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
     let n = (128 - bits.leading_zeros()).div_ceil(32).max(1);
     out.word(n);
     for _ in 0..n {
+        // discard: TryFromIntError carries no information; the size is the caller's
         out.word(u32::try_from(bits & 0xffff_ffff).map_err(|_| BAD_XDR)?);
         bits >>= 32;
     }
@@ -228,6 +230,7 @@ fn supported() -> u128 {
 }
 fn time(out: &mut Output, secs: i64, nanos: i64) -> Result<()> {
     out.0.extend_from_slice(&secs.to_be_bytes());
+    // discard: TryFromIntError carries no information; the size is the caller's
     out.word(u32::try_from(nanos).map_err(|_| BAD_XDR)?);
     Ok(())
 }
@@ -404,6 +407,7 @@ impl Files<'_> {
         }
         out.patch(
             size,
+            // discard: TryFromIntError carries no information; the size is the caller's
             u32::try_from(out.0.len() - size - 4).map_err(|_| BAD_XDR)?,
         )?;
         Ok(deferred)

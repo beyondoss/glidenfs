@@ -59,10 +59,12 @@ fn previous(bytes: &[u8], binding: &[u8; 32]) -> io::Result<(u64, u64)> {
                 .ok_or_else(|| crate::invalid(BAD_EPOCH))?;
             (
                 *epoch,
+                // discard: a slice of the wrong length: the length is the whole cause
                 u64::from_be_bytes(floor.try_into().map_err(|_| crate::invalid(BAD_EPOCH))?),
             )
         }
         (_, Some(value)) if bytes.len() == OLD_WIDTH => {
+            // discard: a slice of the wrong length: the length is the whole cause
             (value.try_into().map_err(|_| crate::invalid(BAD_EPOCH))?, 0)
         }
         _ => return Err(crate::invalid(BAD_EPOCH)),

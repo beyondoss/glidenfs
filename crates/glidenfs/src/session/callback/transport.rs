@@ -23,6 +23,7 @@ impl Wake {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let slice = remaining.min(std::time::Duration::from_millis(100));
+            // discard: TryFromIntError carries no information; the size is the caller's
             let timeout = Timespec::try_from(slice).map_err(|_| io::ErrorKind::InvalidInput)?;
             match poll(&mut fds, Some(&timeout)) {
                 Ok(0) | Err(Errno::INTR) => continue,
@@ -54,6 +55,7 @@ impl Wake {
             PollFd::new(fd, PollFlags::IN),
         ];
         let timeout =
+            // discard: TryFromIntError carries no information; the size is the caller's
             Timespec::try_from(crate::rpc::BACK_WAIT).map_err(|_| io::ErrorKind::InvalidInput)?;
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) => Err(io::ErrorKind::TimedOut.into()),
@@ -202,7 +204,12 @@ impl Links {
         for link in &mut self.peers {
             if link
                 .prepare(out, &mut self.xid)
-                .map_err(|_| io::ErrorKind::InvalidData)?
+                .map_err(|status| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("callback prepare refused: {status:?}"),
+                    )
+                })?
             {
                 // No session reference or lock survives across socket I/O.
                 crate::rpc::send(out, socket)?;

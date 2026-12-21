@@ -175,6 +175,7 @@ impl Context {
     ) -> Result<()> {
         self.gss
             .verify_mic(head.signed, head.mic)
+            // discard: a refused credential is counted by Acceptor::dispatch, which names the Failure
             .or(Err(Failure::Credential))?;
         let Phase::Active(window) = &mut self.phase else {
             return Err(Failure::Credential);
@@ -274,6 +275,7 @@ impl Context {
         x.end()?;
         self.gss
             .verify_mic(body, tag)
+            // discard: a refused credential is counted by Acceptor::dispatch, which names the Failure
             .or(Err(Failure::Credential))?;
         let mut args = Input(body);
         if args.word()? != seq {
@@ -290,6 +292,7 @@ impl Context {
         if !sealed(wrapped) {
             return Err(Failure::Credential);
         }
+        // discard: a refused credential is counted by Acceptor::dispatch, which names the Failure
         let plain = self.gss.unwrap(wrapped).or(Err(Failure::Credential))?;
         let overhead = wrapped
             .len()

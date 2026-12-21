@@ -321,7 +321,8 @@ fn krb5_krb5i_and_krb5p_calls_are_answered_under_their_own_service() -> io::Resu
         );
     }
     refusals_follow_rfc_5531(&mut p)?;
-    dead_contexts_are_refused()
+    dead_contexts_are_refused()?;
+    a_connection_that_cannot_leave_pre_authentication_limits_ends()
 }
 
 /// RFC 2203 §5.3.3.3: a call on a context that is closed or idle finds no
@@ -885,7 +886,6 @@ fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
 // loud: if that move fails the connection ends, with the hook's error, before
 // that call is answered or the next record is read, so it never stays on
 // the pre-authentication limits.
-#[test]
 fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result<()> {
     let mut p = peer()?;
     let request = data_call(&mut p, 0, 1, 0, &[])?;

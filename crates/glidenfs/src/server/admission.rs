@@ -184,17 +184,13 @@ mod tests {
         assert_eq!(crate::server::reported(), before + 1, "refusal reported");
         drop(slot);
         assert_eq!(crate::server::reported(), before + 2, "lost slot reported");
-    }
 
-    // Unit: the poisoned table and the pool counter meet only in `PreAuth`,
-    // and no wire client can poison a lock.
-    //
-    // Fail loud (no RFC text: an operational property): a pre-authentication
-    // attempt refused for a poisoned source table is reported and holds no
-    // pool place, so refusals cannot drain the pool; the place held before the
-    // poison is returned when its connection ends.
-    #[test]
-    fn a_poisoned_source_table_refuses_visibly_and_leaks_no_pool_place() {
+        // Unit: the poisoned table and the pool counter meet only in
+        // `PreAuth`, and no wire client can poison a lock. Fail loud (an
+        // operational property, no RFC text): a pre-authentication attempt
+        // refused for a poisoned source table is reported and holds no pool
+        // place, so refusals cannot drain the pool; the place held before the
+        // poison is returned when its connection ends.
         let pool = PreAuth::default();
         let held = pool.acquire(ip(1));
         assert!(held.is_some());

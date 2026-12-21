@@ -140,6 +140,7 @@ fn fill_owners(volume: &Volume, client: u64) -> Result<usize> {
     let mut granted_owners = 0_usize;
     loop {
         let name = u32::try_from(granted_owners)
+            // discard: TryFromIntError carries no information; test helper
             .map_err(|_| BAD_STATE)?
             .to_be_bytes();
         match status(

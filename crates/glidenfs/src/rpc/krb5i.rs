@@ -285,6 +285,7 @@ impl Acceptor {
         }
     }
     fn lookup(&self, handle: &[u8]) -> Result<Arc<Mutex<Context>>> {
+        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
         let table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
         table.get(handle).cloned().ok_or(Failure::Credential)
     }
@@ -298,6 +299,7 @@ impl Acceptor {
         source: Option<IpAddr>,
         now: Instant,
     ) -> Result<(Handle, Arc<Mutex<Context>>)> {
+        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
         let mut table = crate::session::lock(&self.contexts).or(Err(Failure::Context))?;
         table.retain(|_, entry| {
             // Only recycle unused handles. A request can release the GSS
@@ -342,11 +344,13 @@ impl Acceptor {
         let (id, context) = match proc {
             INIT if handle.is_empty() => self.create(source)?,
             CONTINUE => (
+                // discard: a refused credential is counted by Acceptor::dispatch, which names the Failure
                 handle.try_into().or(Err(Failure::BadCred))?,
                 self.lookup(handle)?,
             ),
             _ => return Err(Failure::BadCred),
         };
+        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
         let mut ctx = crate::session::lock(&context).or(Err(Failure::Context))?;
         // A negotiation belongs to the address that began it. Anyone else's
         // CONTINUE is an unknown handle and leaves the context untouched.
@@ -529,6 +533,7 @@ impl Acceptor {
     ) -> Result<()> {
         let (seq, service) = (cred.seq, cred.service);
         let entry = self.lookup(cred.handle)?;
+        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
         let mut ctx = crate::session::lock(&entry).or(Err(Failure::Context))?;
         let now = Instant::now();
         ctx.check_usable(now)?;
@@ -580,6 +585,7 @@ impl Acceptor {
         if service == NONE {
             return Ok(());
         }
+        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
         let mut ctx = crate::session::lock(&entry).or(Err(Failure::Silent))?;
         ctx.protect_results(service, out, body, call.trailer)
     }
@@ -726,13 +732,13 @@ impl Acceptor {
         }
         let (id, context) = self
             .create(None)
-            .map_err(|_| io::Error::other("table full"))?;
+            .map_err(|f| io::Error::other(format!("no context table place: {f}")))?;
         let mut ctx = crate::session::lock_io(&context)?;
         ctx.gss = server;
         // The same requirements and admission the handshake's last step
         // applies: the flags, the target, the lifetime and a granted principal.
         self.complete(&mut ctx, &mut Output::default())
-            .map_err(|_| io::Error::other("context refused by the grant"))?;
+            .map_err(|f| io::Error::other(format!("context refused by the grant: {f}")))?;
         Ok(id)
     }
 }

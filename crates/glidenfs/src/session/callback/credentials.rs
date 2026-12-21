@@ -101,6 +101,7 @@ pub(crate) fn sys_named(machine: &[u8], groups: &[u32]) -> Result<Vec<u8>> {
     // authsys_parms: stamp, machine name, uid, gid, gids (RFC 5531 §8.2).
     alt.words(&[AUTH_SYS, 13]);
     alt.opaque(machine)?;
+    // discard: TryFromIntError carries no information; the size is the caller's
     alt.words(&[1, 2, u32::try_from(groups.len()).map_err(|_| BAD_XDR)?]);
     alt.words(groups);
     Ok(alt.0)
@@ -113,6 +114,7 @@ pub(crate) fn none() -> Vec<u8> {
 /// A callback offer: count, then the alternatives.
 pub(crate) fn offer(alts: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut out = Output::default();
+    // discard: TryFromIntError carries no information; the size is the caller's
     out.word(u32::try_from(alts.len()).map_err(|_| BAD_XDR)?);
     for alt in alts {
         out.0.extend_from_slice(alt);
@@ -227,6 +229,7 @@ pub(crate) fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
     bindings
         .back
         .flush(&mut Output::default(), &mut wire)
+        // discard: test fixture
         .map_err(|_| INVAL)?;
     Ok(wire)
 }

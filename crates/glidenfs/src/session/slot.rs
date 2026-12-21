@@ -40,6 +40,7 @@ impl Slot {
         if required > bytes.capacity() {
             bytes
                 .try_reserve_exact(required - bytes.len())
+                // discard: allocation failure carries no detail; the caller answers DELAY
                 .map_err(|_| DELAY)?;
         }
         Ok(std::mem::take(bytes))

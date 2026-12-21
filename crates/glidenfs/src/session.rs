@@ -50,6 +50,7 @@ use std::{
 
 pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut id = [0; N];
+    // discard: getrandom's error carries no detail beyond the message here
     getrandom::fill(&mut id).map_err(|_| io::Error::other("no system entropy"))?;
     Ok(id)
 }
@@ -508,6 +509,7 @@ impl StateProtection {
         for list in 0..2 {
             // spo_must_enforce and spo_must_allow are unbounded bitmap4s. An
             // operation at or above 64 is none this server enforces.
+            // discard: TryFromIntError carries no information; the size is the caller's
             let words = usize::try_from(x.word()?).map_err(|_| BAD_XDR)?;
             let bitmap = x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
             if list == 0 {

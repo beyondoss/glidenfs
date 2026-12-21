@@ -30,6 +30,7 @@ pub(crate) struct Fixture {
 
 pub(crate) fn fixture() -> Result<Fixture> {
     let acceptor = Acceptor::new(SERVICE, "alice@GLIDENFS.TEST")?;
+    // discard: test fixture; the target name is a constant
     let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
     let mut client = ClientCtx::new(
         None,
@@ -202,6 +203,7 @@ pub(crate) fn receive_for<'a>(
     let header = body.get(..body.len() - x.0.len()).ok_or(BAD_XDR)?;
     assert_eq!(x.word()?, 6, "RPCSEC_GSS verifier");
     let mic = x.opaque(400)?;
+    // discard: test fixture; a failed MIC is the assertion
     f.client.verify_mic(header, mic).map_err(|_| BAD_XDR)?;
     assert_eq!(cred.word()?, 1, "rpc_gss_vers_1");
     assert_eq!(cred.word()?, 0, "RPCSEC_GSS_DATA");
@@ -212,6 +214,7 @@ pub(crate) fn receive_for<'a>(
     let data = x.opaque(usize::MAX)?;
     let tag = x.opaque(usize::MAX)?;
     x.end()?;
+    // discard: test fixture; a failed MIC is the assertion
     f.client.verify_mic(data, tag).map_err(|_| BAD_XDR)?;
     let mut data = Input(data);
     assert_eq!(data.word()?, seq, "databody_integ.seq_num");
@@ -227,9 +230,11 @@ pub(crate) fn answer(f: &mut Fixture, call: &Call<'_>, results: &[u8]) -> Result
     let verifier = f
         .client
         .get_mic(&call.seq.to_be_bytes())
+        // discard: test fixture; a failed MIC is the assertion
         .map_err(|_| INVAL)?;
     let mut data = call.seq.to_be_bytes().to_vec();
     data.extend_from_slice(results);
+    // discard: test fixture; a failed MIC is the assertion
     let tag = f.client.get_mic(&data).map_err(|_| INVAL)?;
     let mut out = Output::default();
     out.words(&[0, 6]);
@@ -245,6 +250,7 @@ pub(crate) fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {
     bindings
         .back
         .flush(&mut Output::default(), &mut wire)
+        // discard: test fixture
         .map_err(|_| INVAL)?;
     Ok(wire)
 }

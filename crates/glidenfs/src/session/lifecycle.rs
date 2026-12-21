@@ -355,7 +355,9 @@ fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Re
         while let Some(first) = jobs.next() {
             let second = jobs.next().ok_or(MISORDERED)?;
             assert_ne!(
+                // discard: a panicked job's payload is not an error value
                 first.join().map_err(|_| MISORDERED)??,
+                // discard: a panicked job's payload is not an error value
                 second.join().map_err(|_| MISORDERED)??
             );
         }
@@ -536,6 +538,7 @@ fn callback_retirement_rejects_a_late_acknowledgement() -> Result<()> {
         link.bind(&session, 2)?;
         link.back
             .flush(&mut Output::default(), &mut io::sink())
+            // discard: test fixture
             .map_err(|_| BAD_XDR)?;
     }
     let in_flight = Arc::clone(&session.callback);
@@ -563,6 +566,7 @@ fn auth_short_only_confirms_a_well_formed_sys_reply() -> Result<()> {
     let mut probe = |xid, payload: &[u8]| -> Result<_> {
         link.back
             .flush(&mut Output::default(), &mut io::sink())
+            // discard: test fixture
             .map_err(|_| BAD_XDR)?;
         link.back.reply(xid, payload, &export)?;
         Ok(session.callback.status())
@@ -728,6 +732,7 @@ fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<(
     req.words(&[1, 0, 7, 1, 16]);
     req.patch(
         0,
+        // discard: TryFromIntError carries no information; the size is the caller's
         0x8000_0000 | u32::try_from(req.0.len() - 4).map_err(|_| BAD_XDR)?,
     )?;
     for _ in 0..2 {
@@ -1162,6 +1167,7 @@ fn losing_the_only_back_connection_sets_cb_path_down_session_until_one_is_bound(
     first
         .back
         .flush(&mut Output::default(), &mut io::sink())
+        // discard: test fixture
         .map_err(|_| BAD_XDR)?;
     drop(first);
     for serial in 2..5 {

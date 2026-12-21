@@ -102,6 +102,7 @@ impl Volume {
                 std::sync::atomic::Ordering::Relaxed,
                 |n| n.checked_add(1),
             )
+            // discard: an exhausted counter: DELAY is the whole cause
             .or(Err(DELAY))?
             + 1;
         StateId::new(self.boot, counter)

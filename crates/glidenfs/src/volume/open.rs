@@ -470,7 +470,10 @@ impl Files<'_> {
             // this anonymous operation finishes, including size SETATTR.
             // Taken first: the recovery book ranks above `anonymous`.
             let mut hold = self.volume.recovery_hold()?;
-            let shares = node.anonymous.read().map_err(|_| SERVERFAULT)?;
+            let shares = node.anonymous.read().map_err(|e| {
+                crate::session::poisoned(&e);
+                SERVERFAULT
+            })?;
             let mut opens = lock(&self.volume.opens)?;
             // A deny mode held under an expired lease does not refuse this.
             self.revoke_yielding_opens(hold.as_mut(), &mut opens, node, |o| o.deny & access != 0)?;
@@ -566,6 +569,7 @@ impl Files<'_> {
         out.0.resize(start + n.next_multiple_of(4), 0);
         let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
         out.patch(pos, u32::from(eof))?;
+        // discard: TryFromIntError carries no information; the size is the caller's
         out.patch(pos + 4, u32::try_from(n).map_err(|_| BAD_XDR)?)?;
         Ok(())
     }

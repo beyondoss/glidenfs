@@ -843,6 +843,7 @@ impl Files<'_> {
                 .filter(|service| services.accepts(*service))
                 .collect();
             budget.check(4 + 28 * accepted.len())?;
+            // discard: TryFromIntError carries no information; the size is the caller's
             out.word(u32::try_from(accepted.len()).map_err(|_| BAD_XDR)?);
             for service in accepted {
                 out.word(6);
