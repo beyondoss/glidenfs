@@ -109,7 +109,7 @@ Ranked riskiest ten (tested; the R-labels used in the first version of this map 
 ## Concurrent execution on one connection (12-21)
 
 One connection now runs its SEQUENCE'd COMPOUNDs on parked workers (`rpc/exec.rs`,
-`nfs/parked.rs`); `Session::begin` stays on the reader. Tests:
+`nfs/request.rs`); `Session::begin` stays on the reader. Tests:
 `crates/glidenfs/src/nfs/tests/dispatch.rs` (real loopback TCP),
 `tests/concurrency/races.rs::one_connection_with_every_slot_in_flight_applies_each_write_once`,
 `volume/writeback/tests.rs::concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed`.

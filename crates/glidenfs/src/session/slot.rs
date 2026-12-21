@@ -100,113 +100,120 @@ impl Slot {
         }
     }
 }
-pub(crate) struct Reservation<'a> {
-    pub(super) slot: &'a Mutex<Slot>,
-    pub(super) seq: &'a Sequence,
-    pub(super) request: &'a [u8],
-    pub(super) buffer: Vec<u8>,
-    pub(super) granted: u32,
-    pub(super) finished: bool,
-    pub limit: usize,
-    pub too_big: Status,
-}
-/// A [`Reservation`] without its borrows, so the request can finish on
-/// another thread than the one that took the slot. The slot stays
-/// [`Slot::Running`] for as long as this exists; [`Reservation::detach`] makes
-/// it and [`Detached::arm`] turns it back, once the owner of the session,
-/// the sequence and the request bytes has them in place.
-pub(crate) struct Detached {
+/// A slot held Running for one admitted request, until [`Reservation::finish`]
+/// records its reply. It owns all it needs, so it can end on any thread.
+/// Dropped unfinished (an encoding error, a failed slot lock, a panic, a
+/// request nothing ran), the request still spent its sequence ID: it is
+/// recorded as finished with no cached reply, so a retry gets
+/// RETRY_UNCACHED_REP and the next ID runs, never DELAY or MISORDERED forever.
+pub(crate) struct Reservation {
+    session: Arc<Session>,
+    #[cfg(test)]
+    id: SessionId,
     index: usize,
-    buffer: Vec<u8>,
+    serial: u32,
+    cache: bool,
+    caller: Caller,
+    /// The request identity a retry is compared to; the reply follows it.
+    bytes: Vec<u8>,
+    request_len: usize,
     granted: u32,
+    finished: bool,
     limit: usize,
     too_big: Status,
 }
-impl Detached {
-    /// The reservation, over the slot of `session` that `seq` names.
-    pub(crate) fn arm<'a>(
-        self,
-        session: &'a Session,
-        seq: &'a Sequence,
-        request: &'a [u8],
-    ) -> Result<Reservation<'a>> {
-        let slot = session.slots.get(self.index).ok_or(BADSLOT)?;
-        Ok(Reservation {
-            slot,
-            seq,
-            request,
-            buffer: self.buffer,
-            granted: self.granted,
+
+impl Reservation {
+    /// `buffer` is the slot's replay buffer, already large enough.
+    pub(super) fn new(
+        session: &Arc<Session>,
+        seq: &Sequence,
+        request: &[u8],
+        mut buffer: Vec<u8>,
+        granted: u32,
+        (limit, too_big): (usize, Status),
+    ) -> Self {
+        buffer.clear();
+        buffer.extend_from_slice(request);
+        Self {
+            session: Arc::clone(session),
+            #[cfg(test)]
+            id: seq.id,
+            index: seq.slot as usize,
+            serial: seq.serial,
+            cache: seq.cache,
+            caller: seq.caller.clone(),
+            bytes: buffer,
+            request_len: request.len(),
+            granted,
             finished: false,
-            limit: self.limit,
-            too_big: self.too_big,
-        })
-    }
-}
-impl<'a> Reservation<'a> {
-    /// Give up the borrows. The slot stays Running: the caller must arm the
-    /// result, or the slot is never released.
-    pub(crate) fn detach(mut self) -> Detached {
-        // The slot is not finished and not aborted: ownership moves, so the
-        // drop of this value must not record an abort.
-        self.finished = true;
-        let index = self.seq.slot as usize;
-        Detached {
-            index,
-            buffer: std::mem::take(&mut self.buffer),
-            granted: self.granted,
-            limit: self.limit,
-            too_big: self.too_big,
+            limit,
+            too_big,
         }
     }
-}
-impl Reservation<'_> {
+
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The largest reply this request may build, and the status that says it
+    /// would not fit (RFC 8881 §2.10.6.4).
+    pub(crate) fn reply_limit(&self) -> (usize, Status) {
+        (self.limit, self.too_big)
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffer_for_test(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The session, slot and serial a test seam selects a request by.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> (SessionId, u32, u32) {
+        // discard: a test seam; a slot index always fits its own wire word
+        let slot = u32::try_from(self.index).unwrap_or(u32::MAX);
+        (self.id, slot, self.serial)
+    }
+
+    /// Record the reply and release the slot. The session reference goes with
+    /// `self`, before the reply is sent: a DESTROY_SESSION that follows the
+    /// reply is not told DELAY.
     pub(crate) fn finish(mut self, status: u32, count: u32, tail: &[u8]) -> Result<()> {
-        let request_len = self.request.len();
-        debug_assert!(!self.seq.cache || tail.len() <= self.buffer.capacity() - request_len);
-        let mut bytes = std::mem::take(&mut self.buffer);
-        let replayable =
-            replay::record_reply(&mut bytes, self.request, tail, self.seq.cache, count);
-        *lock(self.slot)? = Slot::Done {
-            serial: self.seq.serial,
-            bytes,
-            request_len,
-            caller: self.seq.caller.clone(),
-            granted: self.granted,
-            //= rfc8881.txt#section-2.10.6.4
-            //# Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that
-            //# matter) is returned on an operation other than the first operation
-            //# (SEQUENCE or CB_SEQUENCE), then the reply MUST be cached if sa_cachethis
-            //# or csa_cachethis is TRUE.
-            reply: replayable.then_some(Reply { status, count }),
-        };
+        debug_assert!(!self.cache || tail.len() <= self.bytes.capacity() - self.request_len);
+        let replayable = replay::record_reply(&mut self.bytes, tail, self.cache, count);
+        //= rfc8881.txt#section-2.10.6.4
+        //# Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that
+        //# matter) is returned on an operation other than the first operation
+        //# (SEQUENCE or CB_SEQUENCE), then the reply MUST be cached if sa_cachethis
+        //# or csa_cachethis is TRUE.
+        self.record(replayable.then_some(Reply { status, count }))?;
         self.finished = true;
         Ok(())
     }
+
+    fn record(&mut self, reply: Option<Reply>) -> Result<()> {
+        let slot = self.session.slots.get(self.index).ok_or(BADSLOT)?;
+        let mut slot = lock(slot)?;
+        *slot = Slot::Done {
+            serial: self.serial,
+            bytes: std::mem::take(&mut self.bytes),
+            request_len: self.request_len,
+            caller: std::mem::take(&mut self.caller),
+            granted: self.granted,
+            reply,
+        };
+        Ok(())
+    }
 }
-// An execution that ends without `finish` (an encoding error, a failed
-// slot lock, an unwinding panic) still ran, so its sequence ID is spent.
-// Record it as finished with no cached reply: a retry gets
-// RETRY_UNCACHED_REP and the next ID runs, never DELAY or MISORDERED forever.
-impl Drop for Reservation<'_> {
+
+impl Drop for Reservation {
     fn drop(&mut self) {
         if self.finished {
             return;
         }
-        let mut bytes = std::mem::take(&mut self.buffer);
-        let stored = replay::record_reply(&mut bytes, self.request, &[], false, ABORTED_OPS);
+        let stored = replay::record_reply(&mut self.bytes, &[], false, ABORTED_OPS);
         debug_assert!(!stored);
-        let Ok(mut slot) = lock(self.slot) else {
-            return;
-        };
-        *slot = Slot::Done {
-            serial: self.seq.serial,
-            bytes,
-            request_len: self.request.len(),
-            caller: self.seq.caller.clone(),
-            granted: self.granted,
-            reply: None,
-        };
-        debug_assert_eq!(slot.phase(), replay::aborted(self.seq.serial));
+        // `lock` has reported a poisoned slot, which refuses every later request.
+        self.record(None).unwrap_or_default();
     }
 }

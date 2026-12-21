@@ -287,7 +287,7 @@ pub(crate) fn arm_before_operations(
     WorkerArmed(session)
 }
 
-/// Called by `Parked::run` before the operations after SEQUENCE.
+/// Called by `Admitted::run` before the operations after SEQUENCE.
 pub(super) fn before_operations(
     session: &crate::session::SessionId,
     slot: u32,

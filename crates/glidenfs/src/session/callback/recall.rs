@@ -560,7 +560,7 @@ mod tests {
         }
     }
 
-    fn accept(s: &Session, seq: &Sequence, count: u32) -> Result<u32> {
+    fn accept(s: &Arc<Session>, seq: &Sequence, count: u32) -> Result<u32> {
         let mut out = Output::default();
         let Action::Execute(r) = s.begin(seq, b"low", count, 128, 0, &mut out)? else {
             return Err(MISORDERED);
@@ -580,7 +580,7 @@ mod tests {
     fn race_report(disconnect: bool) -> Result<()> {
         let channel = Arc::new(channel());
         let space = space::Space::new(16 * 8192);
-        let session = Session {
+        let session = Arc::new(Session {
             client: ClientId(1),
             callback: Arc::clone(&channel),
             fore: Channel {
@@ -592,7 +592,7 @@ mod tests {
             },
             slots: (0..16).map(|_| Mutex::new(Slot::New)).collect(),
             charge: space.charge(16 * 8192)?,
-        };
+        });
         let high = seq(15, 1);
         let Action::Execute(pending) =
             session.begin(&high, b"busy", 2, 128, 0, &mut Output::default())?

@@ -313,23 +313,16 @@ impl Model for Replay {
                     .iter()
                     .rev()
                     .find(|r| r.serial == execution.serial && r.content == execution.content)?;
-                // Exercise the production reuse of a nonempty buffer. The
-                // model uses a one-byte request and an execution number for
+                // The model uses a one-byte request and an execution number for
                 // the suffix. A lone SEQUENCE has no suffix.
-                let mut bytes = vec![0xff; 5];
+                let mut bytes = vec![request.content];
                 let result = execution.result.to_be_bytes();
                 let tail = if request.ops == 1 {
                     &[][..]
                 } else {
                     &result[..]
                 };
-                let replayable = record_reply(
-                    &mut bytes,
-                    &[request.content],
-                    tail,
-                    request.cache,
-                    request.ops,
-                );
+                let replayable = record_reply(&mut bytes, tail, request.cache, request.ops);
                 n.slot = Phase::Done {
                     serial: request.serial,
                     replayable,

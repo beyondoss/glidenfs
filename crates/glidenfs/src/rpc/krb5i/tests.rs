@@ -246,13 +246,14 @@ fn data_call(p: &mut Peer2, seq: u32, service: u32, proc: u32, args: &[u8]) -> i
 /// service's own protection is removed and checked) or the raw reply.
 fn call(p: &mut Peer2, seq: u32, service: u32, proc: u32, args: &[u8]) -> io::Result<Vec<u8>> {
     let request = data_call(p, seq, service, proc, args)?;
-    let mut out = Output::default();
+    let mut out = crate::rpc::ReplyFrame::default();
     out.words(&[0, 7, 1]);
     let mut bindings = Bindings::default();
     let mut call = Call::new(request.len(), &mut bindings);
     assert!(
-        p.acceptor
+        (p.acceptor
             .dispatch(&request, &mut out, &p.export, &mut call)
+            && out.seal())
     );
     let mut x = Input(&out.0);
     x.take(12).map_err(|_| io::Error::other("short"))?;
@@ -383,13 +384,14 @@ fn answer(p: &mut Peer2, f: &Fields<'_>) -> io::Result<Vec<u32>> {
     put(&mut request, &[f.verifier]);
     put_opaque(&mut request, &mic);
     request.extend_from_slice(f.body);
-    let mut out = Output::default();
+    let mut out = crate::rpc::ReplyFrame::default();
     out.words(&[0, 7, 1]);
     let mut bindings = Bindings::default();
     let mut call = Call::new(request.len(), &mut bindings);
-    if !p
+    if !(p
         .acceptor
         .dispatch(&request, &mut out, &p.export, &mut call)
+        && out.seal())
     {
         return Ok(vec![u32::MAX]);
     }
@@ -800,14 +802,15 @@ fn privacy_arguments_that_are_not_encrypted_are_refused() -> io::Result<()> {
             .wrap(confidential, &body)
             .map_err(io::Error::other)?;
         put_opaque(&mut request, &wrapped);
-        let mut out = Output::default();
+        let mut out = crate::rpc::ReplyFrame::default();
         out.words(&[0, 7, 1]);
         let mut bindings = Bindings::default();
         let mut call = Call::new(request.len(), &mut bindings);
         let counted = p.acceptor.credential_failures.get();
         assert!(
-            p.acceptor
+            (p.acceptor
                 .dispatch(&request, &mut out, &p.export, &mut call)
+                && out.seal())
         );
         // A refused argument body is the peer's doing: counted, not silent.
         assert_eq!(
@@ -912,12 +915,12 @@ fn clear_closes_every_context_even_past_a_poisoned_one() {
 }
 
 /// Serve `request` and say whether a reply was sent, with the reply.
-fn serve(p: &mut Peer2, request: &[u8]) -> (bool, Output) {
-    let mut out = Output::default();
+fn serve(p: &mut Peer2, request: &[u8]) -> (bool, crate::rpc::ReplyFrame) {
+    let mut out = crate::rpc::ReplyFrame::default();
     out.words(&[0, 7, 1]);
     let mut bindings = Bindings::default();
     let mut call = Call::new(request.len(), &mut bindings);
-    let replied = p.acceptor.dispatch(request, &mut out, &p.export, &mut call);
+    let replied = (p.acceptor.dispatch(request, &mut out, &p.export, &mut call) && out.seal());
     (replied, out)
 }
 

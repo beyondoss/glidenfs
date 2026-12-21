@@ -250,7 +250,8 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
         let (gate, slots) = (Arc::clone(&gate), Arc::clone(&slots));
         seam::arm_before_operations(session, move |slot, _| {
             if let Ok(mut seen) = slots.lock() {
-                seen.push(slot);
+                let worker = std::thread::current().name() == Some(crate::rpc::WORKER_NAME);
+                seen.push((slot, worker));
             }
             if slot == 0 {
                 gate.wait(WAIT);
@@ -274,10 +275,12 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
         assert_eq!((xid, destroyed[REPLY_STATUS]), (2, DELAY));
         gate.open();
         assert_eq!(read_reply(client)?.0, 1);
+        let mut ran = slots.lock().map(|seen| seen.clone()).unwrap_or_default();
+        ran.sort_unstable();
         assert_eq!(
-            slots.lock().ok().as_deref(),
-            Some(&vec![0]),
-            "only slot 0 parked"
+            ran,
+            [(0, true), (1, false)],
+            "the held request ran on a worker, DESTROY_SESSION on the reader"
         );
         Ok(())
     })

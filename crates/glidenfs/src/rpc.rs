@@ -1,8 +1,12 @@
 //! RFC 5531 record marking and the two RFC 8881 procedures.
 mod exec;
+#[cfg(test)]
+pub(crate) use exec::WORKER_NAME;
+mod frame;
 #[cfg(feature = "krb5i")]
 pub(crate) mod krb5i;
 use crate::xdr::{BAD_XDR, Input, Output, Result};
+pub(crate) use frame::ReplyFrame;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,9 +17,8 @@ const NFS_PROGRAM: u32 = 100003;
 const NFS_VERSION: u32 = 4;
 /// RFC 5531 §8.2: an `opaque_auth` body is at most 400 bytes.
 const AUTH_BODY_MAX: usize = 400;
-/// RFC 5531 §9: `accept_stat` PROC_UNAVAIL and GARBAGE_ARGS.
+/// RFC 5531 §9: `accept_stat` PROC_UNAVAIL.
 const PROC_UNAVAIL: u32 = 3;
-const GARBAGE_ARGS: u32 = 4;
 const MAX_RECORD: usize = 1024 * 1024;
 const BAD_RECORD: &str = "malformed RPC record";
 
@@ -324,14 +327,13 @@ pub(crate) fn send(out: &mut Output, socket: &mut impl Write) -> io::Result<()> 
 
 /// What became of one call record.
 enum Step {
-    /// The reply is in `out`, for the reader to send. The lease stays pinned
-    /// until it has been (RFC 8881 §8.3).
-    Reply(Option<crate::session::Pin>),
+    /// The reply is in the frame, for the reader to send.
+    Reply,
     /// Sent, or not owed (an RPCSEC_GSS call that gets no reply).
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     Sent,
     /// SEQUENCE admitted it and the rest is left to run.
-    Parked(Box<crate::nfs::Parked>),
+    Admitted(crate::nfs::Admitted),
 }
 
 fn drive<R: Read, W: Write + Send>(
@@ -341,7 +343,7 @@ fn drive<R: Read, W: Write + Send>(
     mut ready: impl FnMut(&R, &crate::session::Bindings) -> io::Result<bool>,
     link: &mut Link<'_>,
 ) -> io::Result<()> {
-    let (mut request, mut out) = (Vec::new(), Output::default());
+    let (mut request, mut out) = (Vec::new(), ReplyFrame::default());
     while !exec.stop().load(Ordering::Acquire) {
         exec.failure()?;
         bindings.back.flush(&mut out, &mut exec.wire())?;
@@ -366,17 +368,30 @@ fn drive<R: Read, W: Write + Send>(
         }
         match call_record(&request, xid, &mut out, exec, bindings, link)? {
             Step::Sent => {}
-            Step::Reply(pin) => {
-                exec.wire().send(&mut out)?;
-                drop(pin);
+            Step::Reply => exec.send(&mut out)?,
+            Step::Admitted(admitted) if admitted.needs_connection() => {
+                let conn = crate::nfs::Connection {
+                    bindings,
+                    principal: link.principal.clone(),
+                };
+                if admitted
+                    .run(&request, &mut out, exec.export(), Some(conn))
+                    .is_err()
+                {
+                    out.garbage_args();
+                }
+                exec.send(&mut out)?;
             }
-            Step::Parked(mut parked) => {
-                parked.attach(std::mem::take(&mut request));
-                let job = exec::Job::new(parked, std::mem::take(&mut out));
+            Step::Admitted(admitted) => {
+                let job = Box::new(exec::Job::new(
+                    admitted,
+                    std::mem::take(&mut request),
+                    std::mem::take(&mut out),
+                ));
                 (request, out) = match exec.submit(job) {
                     Ok(()) => exec.spare(),
-                    // No worker to take it: this thread runs it, as it always did.
-                    Err(job) => exec.run(job),
+                    // No worker to take it: this thread runs it.
+                    Err(job) => exec.run(*job),
                 };
             }
         }
@@ -389,7 +404,7 @@ fn drive<R: Read, W: Write + Send>(
 fn call_record<W: Write + Send>(
     request: &[u8],
     xid: u32,
-    out: &mut Output,
+    out: &mut ReplyFrame,
     exec: &exec::Exec<'_, '_, W>,
     bindings: &mut crate::session::Bindings,
     link: &mut Link<'_>,
@@ -398,8 +413,7 @@ fn call_record<W: Write + Send>(
     let mut x = Input(request);
     // The call header words, read once for the xid and the message type.
     x.take(8).map_err(malformed)?;
-    out.0.clear();
-    out.words(&[0, xid, 1]);
+    out.begin(xid);
     bindings.principal.clone_from(&link.principal);
     //= rfc8881.txt#section-18.36.3
     //# This size represents the XDR encoded size of the
@@ -417,35 +431,31 @@ fn call_record<W: Write + Send>(
         // a replay. Idle readers and partial records never hold it.
         let Some(_permit) = acceptor.grant.enter() else {
             out.words(&[1, 1, 1]);
-            exec.wire().send(out)?;
+            exec.send(out)?;
             return Ok(Step::Sent);
         };
         let reply = acceptor.dispatch(request, out, sessions, &mut call);
         if call.authenticated {
             (link.on_auth)()?;
         }
-        if reply {
-            exec.wire().send(out)?;
+        out.hold(call.take_pin());
+        if reply && out.seal() {
+            exec.send(out)?;
         }
         return Ok(Step::Sent);
     }
-    call.defer = exec.enabled();
+    call.defer = true;
     let failed = dispatch(&mut x, out, sessions, &mut call).is_err();
-    let parked = call.parked.take();
-    if !failed {
-        return Ok(match parked {
-            Some(parked) => Step::Parked(Box::new(parked)),
-            None => Step::Reply(call.take_pin()),
-        });
+    let admitted = call.deferred.take();
+    out.hold(call.take_pin());
+    // Dropping an admitted request with a failed reply records that its
+    // sequence ID was spent.
+    if failed {
+        out.garbage_args();
+    } else if let Some(admitted) = admitted {
+        return Ok(Step::Admitted(admitted));
     }
-    // The slot SEQUENCE took, if any, records the abort as the parked call
-    // drops with the record that identifies it.
-    if let Some(mut parked) = parked {
-        parked.attach(request.to_vec());
-    }
-    out.0.truncate(12);
-    out.words(&[0, 0, 0, GARBAGE_ARGS]);
-    Ok(Step::Reply(call.take_pin()))
+    Ok(Step::Reply)
 }
 
 /// A reply carries no call, so it never meets the revocation barrier in
@@ -477,7 +487,7 @@ fn backchannel_reply(
 
 fn dispatch(
     input: &mut Input<'_>,
-    out: &mut Output,
+    out: &mut ReplyFrame,
     sessions: &crate::server::Export,
     call: &mut crate::nfs::Call<'_>,
 ) -> Result<()> {
@@ -529,7 +539,7 @@ fn dispatch(
             return Ok(());
         }
     }
-    out.words(&[0, 0, 0]);
+    out.accept();
     match (prog, vers, proc) {
         (NFS_PROGRAM, NFS_VERSION, 0) => {
             input.end()?;

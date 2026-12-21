@@ -1590,7 +1590,7 @@ def commit_pair(report, data, offset):
         level, test = "AUTO", "conformance/commit"
         # The COMMIT4args annotation sits on the decoder, which consumes the arguments (3cf4cb6).
         module = ("nfs/decode" if offset == 1123092 else
-                  "nfs" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback")
+                  "nfs/request" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback")
         source = f"glidenfs/src/{module}"
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]
@@ -1783,7 +1783,7 @@ def compound_decisions(report, run, data, passed):
             and all(data["tests"].get(LIVE + name) == "PASS" for name in
                     ("operations", "commit_access", "commit_args", "commit_budget", "commit_uncached")),
             "incomplete COMMIT compound evidence")
-    references = (f" [Decision]({run}/proof.json) · [dispatcher](../../crates/glidenfs/src/nfs.rs) · "
+    references = (f" [Decision]({run}/proof.json) · [dispatcher](../../crates/glidenfs/src/nfs/request.rs) · "
                   f"[tests]({run}/tests.xml) · [wire]({run}/commit.json)")
     return {
         "error": "The executed error retains only the prefix through the COMMIT status. "

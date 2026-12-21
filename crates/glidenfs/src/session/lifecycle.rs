@@ -237,7 +237,7 @@ fn a_delayed_create_session_does_not_consume_its_sequence() -> Result<()> {
     Ok(())
 }
 
-fn solo_session() -> Result<Session> {
+fn solo_session() -> Result<Arc<Session>> {
     let chan = Channel {
         request: 8192,
         response: 8192,
@@ -245,13 +245,13 @@ fn solo_session() -> Result<Session> {
         ops: 16,
         slots: 1,
     };
-    Ok(Session {
+    Ok(Arc::new(Session {
         client: ClientId(1),
         callback: Arc::default(),
         fore: chan,
         slots: vec![Mutex::new(Slot::New)].into(),
         charge: space::Space::new(8192).charge(8192)?,
-    })
+    }))
 }
 
 fn serial(serial: u32, cache: bool) -> Sequence {
@@ -970,7 +970,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         let Action::Execute(r) = session.begin(&seq, &request, 2, 80, 0, &mut out)? else {
             return Err(MISORDERED);
         };
-        let ptr = r.buffer.as_ptr();
+        let ptr = r.buffer_for_test().as_ptr();
         assert_eq!(*address.get_or_insert(ptr), ptr);
         r.finish(2, 2, b"previous error")?;
         let slot = session.slots.first().ok_or(BAD_SESSION)?;

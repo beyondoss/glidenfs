@@ -6,7 +6,7 @@
 //! Which of them an export accepts is the grant's `Services`, judged per call by
 //! `admission::judge` (glidenfs_kernels::admission).
 mod context;
-use super::{AUTH_BODY_MAX, GARBAGE_ARGS, NFS_PROGRAM, NFS_VERSION, PROC_UNAVAIL};
+use super::{AUTH_BODY_MAX, NFS_PROGRAM, NFS_VERSION, PROC_UNAVAIL, ReplyFrame};
 use crate::{
     nfs::Call,
     server::{Counted, Export, Slot},
@@ -468,7 +468,7 @@ impl Acceptor {
     pub(super) fn dispatch(
         &self,
         request: &[u8],
-        out: &mut Output,
+        out: &mut ReplyFrame,
         export: &Export,
         call: &mut Call<'_>,
     ) -> bool {
@@ -489,7 +489,7 @@ impl Acceptor {
     fn authenticate(
         &self,
         request: &[u8],
-        out: &mut Output,
+        out: &mut ReplyFrame,
         export: &Export,
         call: &mut Call<'_>,
     ) -> Result<()> {
@@ -555,7 +555,7 @@ impl Acceptor {
         cred: &Credential<'_>,
         export: &Export,
         call: &mut Call<'_>,
-        out: &mut Output,
+        out: &mut ReplyFrame,
     ) -> Result<()> {
         let (seq, service) = (cred.seq, cred.service);
         let entry = self.lookup(cred.handle)?;
@@ -579,6 +579,7 @@ impl Acceptor {
             0
         };
         let status = out.0.len() - 4;
+        out.accepted_at(status);
         if head.program != NFS_PROGRAM || head.version != NFS_VERSION {
             out.0.truncate(status);
             if head.program != NFS_PROGRAM {
@@ -599,7 +600,7 @@ impl Acceptor {
                 // The peer caused this: counted like any refused credential.
                 self.credential_failures
                     .bump("credential_failures", &failure);
-                out.patch(status, GARBAGE_ARGS)?;
+                out.garbage_args();
                 return Ok(());
             }
         };
@@ -614,21 +615,44 @@ impl Acceptor {
         if !run_procedure(head.procedure, arguments.input(), out, export, call, status) {
             return Ok(());
         }
-        if service == NONE {
-            return Ok(());
+        if service != NONE {
+            out.seal_with(Seal {
+                context: entry,
+                service,
+                body,
+                trailer: call.trailer,
+            });
         }
-        // discard: the poisoned lock is reported by sync::lock; Silent sends no reply and is not counted
-        let mut ctx = crate::sync::lock(&entry).or(Err(Failure::Silent))?;
-        ctx.protect_results(service, out, body, call.trailer)
+        Ok(())
     }
 }
 
-/// Run the NFS procedure. False when the reply was already replaced by a
-/// PROC_UNAVAIL or GARBAGE_ARGS status.
+/// RFC 2203 §5.3.2: what the Kerberos services add to a reply, applied to the
+/// finished results just before the send.
+pub(crate) struct Seal {
+    context: Arc<Mutex<Context>>,
+    service: u32,
+    /// Where the protected results start, and the bytes protection adds.
+    body: usize,
+    trailer: usize,
+}
+
+impl Seal {
+    /// `false`: a reply that cannot be protected exactly as negotiated is
+    /// dropped. `sync::lock` and `protect_results` have reported why.
+    pub(super) fn apply(self, out: &mut Output) -> bool {
+        let Ok(mut ctx) = crate::sync::lock(&self.context) else {
+            return false;
+        };
+        ctx.protect_results(self.service, out, self.body, self.trailer)
+            .is_ok()
+    }
+}
+
 fn run_procedure(
     procedure: u32,
     mut args: Input<'_>,
-    out: &mut Output,
+    out: &mut ReplyFrame,
     export: &Export,
     call: &mut Call<'_>,
     status: usize,
@@ -643,14 +667,12 @@ fn run_procedure(
         }
     };
     if result.is_err() {
-        out.0.truncate(status);
-        out.word(GARBAGE_ARGS);
+        out.garbage_args();
         return false;
     }
     true
 }
 
-/// RFC 5531 §9: the call header, with the cred, verifier and body split out.
 struct CallHeader<'a> {
     program: u32,
     version: u32,

@@ -38,8 +38,8 @@ pub use lease::set_fixture_lease_seconds;
 pub(crate) use lease::{LEASE_SECONDS, Pin, lease};
 pub(crate) use sequence::Action;
 use sequence::{EXPIRED_SOME_STATE_REVOKED, RESTART_RECLAIM_NEEDED};
+pub(crate) use slot::Reservation;
 use slot::{Decision, Slot};
-pub(crate) use slot::{Detached, Reservation};
 pub(crate) use space::Partition;
 use std::time::Instant;
 use std::{

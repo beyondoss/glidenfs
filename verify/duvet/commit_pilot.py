@@ -713,7 +713,7 @@ def render(facts=None, *, verified=None, persistence=None):
         "Open rows need the listed evidence. "
         "The [server path](../../crates/glidenfs/src/volume/writeback.rs) delegates batch selection "
         "and storage status mapping to [the kernel functions](../../crates/kernels/src/commit.rs). "
-        "The [compound encoder](../../crates/glidenfs/src/nfs.rs) handles operation errors. "
+        "The [compound encoder](../../crates/glidenfs/src/nfs/request.rs) handles operation errors. "
         "See [session admission](../../crates/glidenfs/src/session.rs), "
         "[reply space](../../crates/glidenfs/src/nfs/budget.rs) and "
         "[reply tests](../../verify/methodology.md#commit-reply-limits) for the channel rules.", "",

@@ -251,26 +251,22 @@ pub fn replayable(cache: bool, ops: u32) -> (result: bool)
     cache || ops == 1
 }
 
-/// Replace the old slot contents. Keep the request even for an uncached
-/// reply. A solo SEQUENCE is replayable without storing a result suffix.
+/// The slot's new contents. `bytes` holds the request identity on entry, which
+/// is kept even for an uncached reply; a solo SEQUENCE is replayable without
+/// a result suffix.
 #[inline]
-pub fn record_reply(bytes: &mut Vec<u8>, request: &[u8], tail: &[u8], cache: bool, count: u32)
-    -> (stored: bool)
+pub fn record_reply(bytes: &mut Vec<u8>, tail: &[u8], cache: bool, count: u32) -> (stored: bool)
     ensures
         stored == (cache || count == 1),
-        cache ==> final(bytes)@ == request@ + tail@,
-        !cache ==> final(bytes)@ == request@,
+        cache ==> final(bytes)@ == old(bytes)@ + tail@,
+        !cache ==> final(bytes)@ == old(bytes)@,
 {
-    bytes.clear();
-    bytes.extend_from_slice(request);
-    assert(bytes@ =~= request@);
     if cache {
         //= rfc8881.txt#section-2.10.6.4
         //# If sa_cachethis or csa_cachethis is TRUE, then the replier MUST cache a
         //# reply except if an error is returned by the SEQUENCE or CB_SEQUENCE
         //# operation (see Section 2.10.6.1.2).
         bytes.extend_from_slice(tail);
-        assert(bytes@ =~= request@ + tail@);
     }
     replayable(cache, count)
 }

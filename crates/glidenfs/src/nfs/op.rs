@@ -119,6 +119,20 @@ impl Op<'_> {
         }
     }
 
+    /// Whether the operation reads or changes the state of the connection it
+    /// came on (RFC 8881 §18.34 to §18.37 and §18.50), so only that
+    /// connection's reader may run it.
+    pub(crate) fn needs_connection(&self) -> bool {
+        matches!(
+            self,
+            Self::BindConn { .. }
+                | Self::ExchangeId(_)
+                | Self::CreateSession(_)
+                | Self::DestroySession(_)
+                | Self::DestroyClientid(_)
+        )
+    }
+
     /// Whether the operations after this one are left undecoded: its own
     /// answer is a refusal, which ends the COMPOUND here.
     pub(super) fn ends_decode(&self) -> bool {

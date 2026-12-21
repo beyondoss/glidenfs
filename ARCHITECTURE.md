@@ -290,12 +290,21 @@ DESTROY_SESSION, DESTROY_CLIENTID); callbacks (flush and replies); the
 pre-authentication deadline and `on_auth`; and the whole RPCSEC_GSS
 integrity path, which verifies and seals in order per context and never
 submits. The caller is a field of the request (`Call::principal`), not of the
-connection. A parked COMPOUND (`nfs/parked.rs`) decodes its operations again
-from the record, runs them against the reservation the reader took (a
-`session::Detached`, rearmed on the worker), records the reply in the slot,
-then sends. fsync of one inode stays serialized under `node.sync`, and a
-failed barrier sets `failed` before that lock is released, so no later stable
-WRITE of the inode answers success.
+connection.
+
+SEQUENCE's admission leaves one value, `nfs::Admitted` (`nfs/request.rs`), and
+running it is the only way the operations after SEQUENCE execute, on the reader
+or on a worker. It owns its slot reservation (`session::Reservation`, which
+holds the session and a copy of the request identity), so dropping it unrun
+records that the sequence ID was spent. Recording the reply releases the
+session reference before the reply is sent, so a DESTROY_SESSION that follows
+the reply is not told DELAY. The reply is one `rpc::ReplyFrame`
+(`rpc/frame.rs`): the record, where GARBAGE_ARGS goes, the lease pin, which
+drops when the send is over, and under Kerberos the protection applied last.
+
+fsync of one inode stays serialized under `node.sync`, and a failed barrier
+sets `failed` before that lock is released, so no later stable WRITE of the
+inode answers success.
 
 The record reader caps bytes and
 fragment count, reuses buffers, borrows XDR fields and reads file data into

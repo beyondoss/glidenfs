@@ -799,9 +799,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     input.take(8)?;
     let identity = input.0;
     let count = input.word()?;
-    let mut slots: [super::decode::Slot<'_>; 4] = [const { None }; 4];
-    let mut ops = super::decode::Ops::new(&mut slots);
-    super::decode::request(&mut ops, &mut Input(input.0), count)?;
+    let ops_tail = input.0.len();
     assert_eq!(input.word()?, 53);
     let mut seq = Sequence::read(&mut input)?;
     // The later retries come from the test principal, the caller of record.
@@ -809,7 +807,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     let session = f.export.sessions.find(seq.id)?;
     // Pause the actual slot reservation before executing its suffix.
     let mut out = Output(vec![0; 48]);
-    let Action::Execute(active) =
+    let Action::Execute(reservation) =
         session.begin(&seq, identity, count, file.first.0.len() + 64, 0, &mut out)?
     else {
         return Err(BAD_XDR);
@@ -819,24 +817,23 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     sequence_error(&f, &file.first, 10008)?;
     assert!(f.export.volume.pending_for_test(b"file")?);
 
-    let start = out.0.len();
-    let result = execute(
-        &ops,
-        &mut out,
-        &session,
-        count,
-        &active,
-        &f.export,
-        Connection {
-            bindings: Some(&mut Bindings::default()),
-            principal: Some(std::sync::Arc::new(session::test_principal())),
-            wrongsec: false,
+    let admitted = Admitted {
+        reservation,
+        header: super::request::Header {
+            status_at: 0,
+            count_at: 4,
         },
-    )?;
-    assert_eq!(result, (0, 4));
-    let tail = out.0.get(start..).ok_or(BAD_XDR)?;
-    assert_eq!(tail, file.success);
-    active.finish(result.0, result.1, tail)?;
+        ops_tail,
+        reply_start: out.0.len(),
+        count,
+        wrongsec: false,
+        needs_connection: false,
+    };
+    let start = admitted.reply_start;
+    drop(session);
+    admitted.run(identity, &mut out, &f.export, None)?;
+    assert_eq!(out.0.get(..8), Some([0, 0, 0, 0, 0, 0, 0, 4].as_slice()));
+    assert_eq!(out.0.get(start..).ok_or(BAD_XDR)?, file.success);
     assert!(!f.export.volume.pending_for_test(b"file")?);
     assert_eq!(f.run(&file.first, 0, 4)?, file.success);
     assert_eq!(f.run(&file.next, 0, 4)?, file.success);

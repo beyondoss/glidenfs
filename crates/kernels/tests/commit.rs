@@ -139,8 +139,8 @@ fn slot_keeps_request_and_only_the_requested_reply() {
         (true, 5, b"success then error"),
     ] {
         let mut buffer = Vec::with_capacity(50);
-        buffer.extend_from_slice(b"old request and reply");
-        let replay = record_reply(&mut buffer, b"request", tail, cache, count);
+        buffer.extend_from_slice(b"request");
+        let replay = record_reply(&mut buffer, tail, cache, count);
         assert_eq!(replay, cache || count == 1);
         let expected = if cache { tail } else { b"" };
         assert_eq!(buffer, [b"request".as_slice(), expected].concat());

@@ -213,7 +213,7 @@ class Pilot(unittest.TestCase):
     def test_success_requires_payload_and_union_links_and_exact_proof(self):
         pairs = ("rfc8881.txt\t1123244\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:264, "
                  "TEST crates/verify/src/wire/conformance/commit.rs:25\n"
-                 "rfc8881.txt\t1123314\tAUTO\tCITATION crates/glidenfs/src/nfs.rs:234, "
+                 "rfc8881.txt\t1123314\tAUTO\tCITATION crates/glidenfs/src/nfs/request.rs:234, "
                  "TEST crates/verify/src/wire/conformance/commit.rs:121\n")
         cases = ("glidenfs-kernels::commit success_preserves_the_prefix_and_appends_one_opaque_verifier",
                  ev.ARGUMENT_TEST, ev.SHORT_REPLY)
@@ -238,14 +238,14 @@ class Pilot(unittest.TestCase):
                             decide()
             with patch.dict(data, verus={"functions": ["commit::after_args"]}), self.assertRaises(ValueError):
                 decide()
-            for bad in (*pairs.splitlines(), pairs.replace("nfs.rs", "volume/writeback.rs"), pairs + pairs):
+            for bad in (*pairs.splitlines(), pairs.replace("nfs/request.rs", "volume/writeback.rs"), pairs + pairs):
                 links.write_text(bad)
                 with self.assertRaises(ValueError):
                     decide()
 
     def test_compound_decisions_require_exact_callers_and_source_positions(self):
         offsets = [1080503, 1080660, 1082079, 1123314]
-        pairs = [f"rfc8881.txt\t{n}\tAUTO\tCITATION crates/glidenfs/src/nfs.rs:10, "
+        pairs = [f"rfc8881.txt\t{n}\tAUTO\tCITATION crates/glidenfs/src/nfs/request.rs:10, "
                  "TEST crates/verify/src/wire/conformance/commit.rs:24\n" for n in offsets]
         passed = dict.fromkeys([
             "glidenfs-kernels::commit commit_finishes_on_each_error_without_an_error_payload",
@@ -267,7 +267,7 @@ class Pilot(unittest.TestCase):
             decisions = decide()
             self.assertEqual(set(decisions), {"error", "stop", "continue", "status"})
             for verdict in decisions.values():
-                for path in ("proof.json", "tests.xml", "commit.json", "nfs.rs"):
+                for path in ("proof.json", "tests.xml", "commit.json", "nfs/request.rs"):
                     self.assertIn(path, verdict)
             for roster in (passed, live):
                 for key in roster:
@@ -277,7 +277,7 @@ class Pilot(unittest.TestCase):
             with patch.dict(data, verus=dict(functions=["reply::fits"])), self.assertRaises(ValueError):
                 decide()
             for row in pairs:
-                for replacement in ("", row * 2, row.replace("nfs.rs", "volume/writeback.rs")):
+                for replacement in ("", row * 2, row.replace("nfs/request.rs", "volume/writeback.rs")):
                     links.write_text("".join(pairs).replace(row, replacement))
                     with self.assertRaises(ValueError):
                         decide()

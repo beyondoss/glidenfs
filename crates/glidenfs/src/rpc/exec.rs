@@ -20,13 +20,12 @@
 //! the connections (each reader runs one inline) plus the executor ceiling
 //! (`server::admission::WORKERS`); per connection at most
 //! `1 + PER_CONNECTION` threads exist, whether they execute or write.
-use super::Wire;
+use super::{ReplyFrame, Wire};
 use crate::{
-    nfs::Parked,
+    nfs::Admitted,
     pool::{Permit, Share},
     server::Export,
     sync::lock_io,
-    xdr::Output,
 };
 use std::{
     collections::VecDeque,
@@ -40,38 +39,40 @@ use std::{
 /// grant (`session::space`), since a client has no more requests in flight.
 pub(crate) const PER_CONNECTION: usize = 32;
 
+/// What a worker thread is called.
+pub(crate) const WORKER_NAME: &str = "nfs-worker";
+
 /// A worker with no job leaves after this long. The next request spawns one.
 const PARK: Duration = Duration::from_secs(1);
 
-/// RPC accept_stat GARBAGE_ARGS (RFC 5531 §9).
-const GARBAGE_ARGS: u32 = 4;
-
-/// A request the reader has admitted: what is left to execute, its reply so
-/// far, and the executor permit it holds while it runs.
+/// A request the reader has admitted, with the record it came in and the
+/// reply so far, and the executor permit it holds while it runs.
 pub(super) struct Job {
-    pub(super) parked: Box<Parked>,
-    pub(super) out: Output,
+    admitted: Admitted,
+    record: Vec<u8>,
+    frame: ReplyFrame,
     permit: Option<Permit>,
 }
 
 impl Job {
-    pub(super) fn new(parked: Box<Parked>, out: Output) -> Self {
+    pub(super) fn new(admitted: Admitted, record: Vec<u8>, frame: ReplyFrame) -> Self {
         Self {
-            parked,
-            out,
+            admitted,
+            record,
+            frame,
             permit: None,
         }
     }
 }
 
 /// The buffers one request used, ready for the next.
-pub(super) type Buffers = (Vec<u8>, Output);
+pub(super) type Buffers = (Vec<u8>, ReplyFrame);
 
 #[derive(Default)]
 struct State {
     /// Jobs handed to a worker that is parked and has not woken yet. Never
     /// longer than `parked`, except for the one job a spawn is about to take.
-    queue: VecDeque<Job>,
+    queue: VecDeque<Box<Job>>,
     parked: usize,
     workers: usize,
     closed: bool,
@@ -155,9 +156,9 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
         self.wire
     }
 
-    /// Whether requests may leave the reader at all.
-    pub(super) fn enabled(&self) -> bool {
-        self.share.is_some()
+    /// Write one reply now, on this thread.
+    pub(super) fn send(&self, frame: &mut ReplyFrame) -> io::Result<()> {
+        send(self.wire, frame)
     }
 
     /// The error that ended this connection's writes, if any.
@@ -175,7 +176,7 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
 
     /// Hand `job` to a parked worker or a new one; the job back when neither
     /// exists, for the reader to run.
-    pub(super) fn submit(&self, mut job: Job) -> Result<(), Job> {
+    pub(super) fn submit(&self, mut job: Box<Job>) -> Result<(), Box<Job>> {
         #[cfg(test)]
         self.lane
             .submitted
@@ -207,8 +208,9 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
         state.workers += 1;
         drop(state);
         let (export, wire, stop, lane) = (self.export, self.wire, self.stop, self.lane);
-        let spawned =
-            thread::Builder::new().spawn_scoped(self.scope, move || work(export, wire, stop, lane));
+        let spawned = thread::Builder::new()
+            .name(WORKER_NAME.into())
+            .spawn_scoped(self.scope, move || work(export, wire, stop, lane));
         if let Err(e) = spawned {
             crate::report::report(format_args!("connection worker: {e}"));
             if let Ok(mut state) = lock_io(&self.lane.state) {
@@ -242,7 +244,7 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
 fn work<W: Write>(export: &Export, wire: &Wire<'_, W>, stop: &AtomicBool, lane: &Lane) {
     let _panic = crate::server::StopOnPanic(stop);
     while let Some(job) = next(lane) {
-        let buffers = serve(job, export, wire);
+        let buffers = serve(*job, export, wire);
         if let Ok(mut state) = lock_io(&lane.state)
             && state.spare.len() < PER_CONNECTION
         {
@@ -252,7 +254,7 @@ fn work<W: Write>(export: &Export, wire: &Wire<'_, W>, stop: &AtomicBool, lane: 
 }
 
 /// The next job, waiting up to [`PARK`]; `None` when the worker should go.
-fn next(lane: &Lane) -> Option<Job> {
+fn next(lane: &Lane) -> Option<Box<Job>> {
     let mut state = lock_io(&lane.state).ok()?;
     loop {
         if let Some(job) = state.queue.pop_front() {
@@ -273,17 +275,28 @@ fn next(lane: &Lane) -> Option<Job> {
     }
 }
 
+/// Write one reply. Its lease pin drops once the write is over, and not
+/// before (RFC 8881 §8.3: renewal is by completed requests).
+fn send<W: Write>(wire: &Wire<'_, W>, frame: &mut ReplyFrame) -> io::Result<()> {
+    let sent = wire.send(frame);
+    frame.hold(None);
+    sent
+}
+
 /// Execute the rest of an admitted COMPOUND, give its permit back, send the
-/// reply. The lease pin and the session reference drop after the reply is
-/// written (RFC 8881 §8.3: renewal is by completed requests).
-fn serve<W: Write>(mut job: Job, export: &Export, wire: &Wire<'_, W>) -> Buffers {
-    if job.parked.run(&mut job.out, export).is_err() {
-        job.out.0.truncate(12);
-        job.out.words(&[0, 0, 0, GARBAGE_ARGS]);
+/// reply.
+fn serve<W: Write>(job: Job, export: &Export, wire: &Wire<'_, W>) -> Buffers {
+    let Job {
+        admitted,
+        record,
+        mut frame,
+        permit,
+    } = job;
+    if admitted.run(&record, &mut frame, export, None).is_err() {
+        frame.garbage_args();
     }
-    job.permit = None;
+    drop(permit);
     // A failure has ended the connection; `Wire` keeps it for the reader.
-    drop(wire.send(&mut job.out));
-    let record = job.parked.take_record();
-    (record, job.out)
+    drop(send(wire, &mut frame));
+    (record, frame)
 }

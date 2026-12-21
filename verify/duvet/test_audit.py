@@ -48,7 +48,7 @@ class Traceability(unittest.TestCase):
             self.assertIn(f"Byte {start} · Check applicability, missing implementation and test. AUTO", report)
         for start in (1080503, 1080660, 1082079):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
-            self.assertIn("CITATION crates/glidenfs/src/nfs.rs:", row)
+            self.assertIn("CITATION crates/glidenfs/src/nfs/request.rs:", row)
             self.assertIn("TEST crates/verify/src/wire/conformance/commit.rs:", row)
         for start in (1124102, 1268772):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))

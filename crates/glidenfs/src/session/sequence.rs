@@ -8,21 +8,21 @@ pub(super) const RESTART_RECLAIM_NEEDED: u32 = 0x100;
 /// SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (RFC 8881 18.46.3): set until the
 /// client frees every stateid it lost.
 pub(super) const EXPIRED_SOME_STATE_REVOKED: u32 = 0x10;
-pub(crate) enum Action<'a> {
-    Execute(Reservation<'a>),
+pub(crate) enum Action {
+    Execute(Box<Reservation>),
     Cached { status: u32, count: u32 },
     Uncached,
 }
 impl Session {
-    pub(crate) fn begin<'a>(
-        &'a self,
-        seq: &'a Sequence,
-        request: &'a [u8],
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        seq: &Sequence,
+        request: &[u8],
         count: u32,
         len: usize,
         trailer: usize,
         out: &mut Output,
-    ) -> Result<Action<'a>> {
+    ) -> Result<Action> {
         //= rfc8881.txt#section-18.36.3
         //# If a requester sends a
         //# request that exceeds ca_maxrequestsize, the error
@@ -71,16 +71,14 @@ impl Session {
                 }
                 *state = Slot::Running(seq.serial);
                 debug_assert_eq!(state.phase(), replay::started(seq.serial));
-                Ok(Action::Execute(Reservation {
-                    buffer,
-                    granted: window.highest,
-                    finished: false,
-                    slot,
+                Ok(Action::Execute(Box::new(Reservation::new(
+                    self,
                     seq,
                     request,
-                    limit,
-                    too_big,
-                }))
+                    buffer,
+                    window.highest,
+                    (limit, too_big),
+                ))))
             }
         }
     }
@@ -149,12 +147,7 @@ impl Session {
 
     /// The cached reply of a retry: the stored operation results, if they
     /// fit this transport's room.
-    fn replay(
-        state: &Slot,
-        room: usize,
-        too_big: Status,
-        out: &mut Output,
-    ) -> Result<Action<'static>> {
+    fn replay(state: &Slot, room: usize, too_big: Status, out: &mut Output) -> Result<Action> {
         match state {
             Slot::Done {
                 bytes,
