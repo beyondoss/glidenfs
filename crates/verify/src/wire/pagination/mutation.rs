@@ -135,17 +135,24 @@ impl Trace<'_> {
                 .map_err(|e| format!("cookie {cookie}: {e}"))?;
             writeln!(log, "cookie={cookie} status={status}").map_err(|e| e.to_string())?;
         }
-        let req = self.list_request(
-            dir,
-            Cursor {
-                cookie: 0,
-                verifier: 1,
-            },
-            ALL,
-            FILEID,
-        )?;
-        self.rejected_page(req, BAD_COOKIE)
-            .map_err(|e| format!("nonzero initial verifier: {e}"))?;
+        let fresh = Cursor {
+            cookie: 0,
+            verifier: 1,
+        };
+        if peer == Peer::Linux {
+            let req = self.list_request(dir, fresh, ALL, FILEID)?;
+            self.rejected_page(req, BAD_COOKIE)
+                .map_err(|e| format!("nonzero initial verifier: {e}"))?;
+        } else {
+            // RFC 8881 §18.23.3: the verifier "should be" zero with cookie zero,
+            // and BAD_COOKIE is for an invalid cookie; cookie zero is always
+            // valid, so GlideNFS starts a fresh listing (NR-03).
+            let page = self.page(dir, fresh, ALL)?;
+            ensure(
+                page.eof && page.entries == scan.entries,
+                "nonzero initial verifier did not start a fresh listing",
+            )?;
+        }
         let altered = Cursor {
             verifier: !saved.verifier,
             ..saved
@@ -207,13 +214,21 @@ impl Trace<'_> {
         dir: &[u8],
         prefix: &Page,
         names: &HashMap<String, u64>,
+        listed_since: bool,
     ) -> Result<()> {
         let cursor = prefix.cursor()?;
+        // GlideNFS keeps one checkpoint per directory (NB-4): a stale verifier
+        // continues from the last cookie it issued by re-finding that
+        // entry's name (RFC 8881 §18.23.3 "SHOULD NOT" invalidate a cookie).
+        // The anchor gone, or another listing since, is NOT_SAME.
         if peer == Peer::GlideNfs {
-            let req = self.list_request(dir, cursor, ALL, FILEID)?;
-            return self.rejected_page(req, NOT_SAME);
+            let (anchor, _, _) = prefix.entries.last().ok_or("empty prefix")?;
+            if listed_since || !names.contains_key(anchor) {
+                let req = self.list_request(dir, cursor, ALL, FILEID)?;
+                return self.rejected_page(req, NOT_SAME);
+            }
         }
-        // Linux ext4 can continue by position. The moved entry may have
+        // The moved entry may have
         // crossed the cursor, but both untouched names should survive once.
         let continued = self.page(dir, cursor, ALL)?;
         continued.validate(names, false)?;
@@ -259,7 +274,7 @@ pub(crate) fn check(
     writer.close(&file, true)?;
     let id = reader.file_id(&file.handle)?;
     names.insert(FIRST.into(), id);
-    reader.after_mutation(peer, &dir, &start, &names)?;
+    reader.after_mutation(peer, &dir, &start, &names, false)?;
     witness(FIRST)?;
     reader.bounds(&dir, peer, &names, log)?;
     ensure(
@@ -301,7 +316,8 @@ pub(crate) fn check(
                 "torn directory snapshot",
             )?;
         }
-        reader.after_mutation(peer, &dir, &prefix, &names)?;
+        // The RENAME overlapped a full listing: it replaced the directory's checkpoint.
+        reader.after_mutation(peer, &dir, &prefix, &names, true)?;
         reader.entry(&dir, old, None)?;
         reader.entry(&dir, new, Some(&file.handle))?;
         let fresh = reader.page(&dir, Cursor::default(), ALL)?;
@@ -326,7 +342,7 @@ pub(crate) fn check(
     let prefix = reader.page(&dir, Cursor::default(), ONE)?;
     writer.remove(&other, old)?;
     names.remove(old);
-    reader.after_mutation(peer, &dir, &prefix, &names)?;
+    reader.after_mutation(peer, &dir, &prefix, &names, false)?;
     reader
         .page(&dir, Cursor::default(), ALL)?
         .validate(&names, true)?;
