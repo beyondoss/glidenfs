@@ -2,7 +2,7 @@
 //! §18.35.3, §18.36.4, §18.37.3, §18.50.3; RFC 2203). Alice and bob each have a context on the same
 //! connection, so a session or client ID of one is presented by the other over the same transport and
 //! only the principal differs. Both peers run krb5i: GlideNFS grants the two principals on each
-//! export, Linux nfsd authenticates them with rpc.svcgssd. The outcome each row requires lives in
+//! export, Linux nfsd authenticates them through gssproxy (which gives it each principal). The outcome each row requires lives in
 //! verify/evidence/locking.toml and sessions.toml and is decided by verify/duvet/rowev.py from the
 //! capture, never here. See verify/EVIDENCE.md "Two principals".
 use super::commit_rows::{getfh, handle_after, lookup, putfh};

@@ -200,7 +200,7 @@ fn ext4_pair(
 }
 
 /// `ext4_pair_two_exports` with both peers on RPCSEC_GSS krb5i: GlideNFS grants alice and bob on each
-/// export, Linux nfsd authenticates them with rpc.svcgssd. Run under verify/kerberos.sh with
+/// export, Linux nfsd authenticates them through gssproxy (which gives it each principal). Run under verify/kerberos.sh with
 /// `KRB5CCNAME=$GLIDENFS_CCACHE_COLLECTION` (verify/EVIDENCE.md "Two principals").
 #[cfg(all(test, feature = "krb5i"))]
 fn ext4_pair_krb5(
