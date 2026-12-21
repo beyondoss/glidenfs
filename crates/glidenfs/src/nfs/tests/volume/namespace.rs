@@ -56,7 +56,7 @@ fn putfh_rejects_impossible_handle_lengths() -> Result<()> {
     Ok(())
 }
 
-use crate::status::{NOENT, NOTSUPP, ROFS};
+use crate::status::{INVAL, NOENT, NOTDIR, NOTSUPP, ROFS, STALE};
 
 /// A file `f`, a directory `d` holding `sub`, a symlink `l` to `f` and a FIFO
 /// `p`: one object of each type a name operation meets.
@@ -389,5 +389,168 @@ fn ns_readdir_cookies_start_above_two_and_dircount_zero_is_no_hint() -> Result<(
         seen += 1;
     }
     assert_eq!((seen, x.word()?), (20, 1), "all entries in one page, eof");
+    Ok(())
+}
+
+/// PUTROOTFH, LOOKUP v000: the export root as the current filehandle.
+fn to_export_root() -> Result<[Output; 2]> {
+    Ok([raw(24, &[]), named(15, b"v000")?])
+}
+
+/// A COMPOUND of GETFH, an operation, GETFH: the second GETFH is the
+/// first's result byte for byte, so the operation kept the current filehandle.
+fn assert_keeps_the_handle(
+    f: &Fixture,
+    p: &mut Peer,
+    at: &[u8],
+    op: &Output,
+    label: &str,
+) -> Result<()> {
+    let getfh = raw(10, &[]);
+    let reply = f.at_all(p, Place::Child(at), &[&getfh, op, &getfh])?;
+    assert_eq!(reply.status, 0, "{label}");
+    let mut x = Input(&reply.results);
+    assert_eq!((x.word()?, x.word()?), (10, 0), "{label}: first GETFH");
+    let fh = x.opaque(128)?;
+    let tail = reply
+        .results
+        .len()
+        .checked_sub(8 + 4 + fh.len())
+        .ok_or(BADXDR)?;
+    let mut last = Input(reply.results.get(tail..).ok_or(BADXDR)?);
+    assert_eq!(
+        (last.word()?, last.word()?),
+        (10, 0),
+        "{label}: second GETFH"
+    );
+    assert_eq!(
+        last.opaque(128)?,
+        fh,
+        "{label} keeps the current filehandle"
+    );
+    Ok(())
+}
+
+// RFC 8881 §18.4.3 (CREATE: "NFS4ERR_NOTDIR: The current filehandle is not a
+// directory"), §18.25.3 (REMOVE) and §18.23.3 (READDIR) the same; §18.25.3:
+// removing an absent name is NFS4ERR_NOENT; §18.25.3 and §18.23.3 and
+// §18.24.3: on success "the current filehandle retains its value" (REMOVE,
+// READDIR, READLINK); §18.4.3: an attribute that is invalid for the type
+// ("size" of a directory) is NFS4ERR_INVAL and makes nothing; §18.26.3:
+// RENAME of a directory into its own subtree is NFS4ERR_INVAL.
+#[test]
+fn ns_namespace_errors_and_retained_filehandles() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let mut create = Output::default();
+    create.words(&[6, 2]);
+    create.opaque(b"n")?;
+    create.words(&[0, 0]);
+    let in_a_file = [
+        ("CREATE", create),
+        ("REMOVE", named(28, b"x")?),
+        ("READDIR", readdir_all(0, 4096)),
+    ];
+    for (label, op) in &in_a_file {
+        let got = f.on(&mut p, b"f", op)?.status;
+        assert_eq!(got, NOTDIR.0, "{label} in a file");
+    }
+    assert_eq!(f.on(&mut p, b"d", &named(28, b"absent")?)?.status, NOENT.0);
+    fs::write(f.root.join("d/gone"), b"")?;
+    for (label, op, place) in [
+        ("REMOVE", named(28, b"gone")?, b"d"),
+        ("READDIR", readdir_all(0, 4096), b"d"),
+        ("READLINK", raw(27, &[]), b"l"),
+    ] {
+        assert_keeps_the_handle(&f, &mut p, place, &op, label)?;
+    }
+    assert!(!f.root.join("d/gone").exists());
+    let mut sized = Output::default();
+    sized.words(&[6, 2]);
+    sized.opaque(b"sized")?;
+    sized.words(&[1, 1 << 4]);
+    sized.opaque(&0_u64.to_be_bytes())?;
+    assert_eq!(
+        f.on(&mut p, b"", &sized)?.status,
+        INVAL.0,
+        "size on a directory"
+    );
+    assert!(!f.root.join("sized").exists());
+    let mut rename = Output::default();
+    rename.word(29);
+    rename.opaque(b"d")?;
+    rename.opaque(b"inside")?;
+    let lookup_d = named(15, b"d")?;
+    let reply = f.at_all(&mut p, Place::Root, &[&raw(32, &[]), &lookup_d, &rename])?;
+    assert_eq!(reply.status, INVAL.0, "RENAME into itself");
+    // §18.39: GET_DIR_DELEGATION is optional, and a server that offers none
+    // says so with NFS4ERR_NOTSUPP (§15.2).
+    let got = f.on(&mut p, b"", &raw(46, &[0; 24]))?.status;
+    assert_eq!(got, NOTSUPP.0, "GET_DIR_DELEGATION");
+    Ok(())
+}
+
+// RFC 8881 §4.2.2 and §15.1.2.7: a filehandle for a deleted object is
+// NFS4ERR_STALE, including a directory removed by REMOVE, and a saved handle
+// used after its object was removed later in the same COMPOUND (STALE is in
+// RESTOREFH's error list, §15.2). NF-10.
+#[test]
+fn ns_a_removed_object_is_stale_for_a_fresh_and_a_saved_filehandle() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    fs::remove_dir(f.root.join("d/sub"))?;
+    let dir = f.handle_of(&mut p, b"d")?;
+    f.expect(&mut p, b"", &named(28, b"d")?, 0, "REMOVE d")?;
+    let got = f.at(&mut p, Place::Handle(&dir), &raw(10, &[]))?.status;
+    assert_eq!(got, STALE.0, "PUTFH of a removed directory");
+    let [to_root, v000] = to_export_root()?;
+    let ops = [raw(32, &[]), to_root, v000, named(28, b"f")?, raw(31, &[])];
+    let reply = f.at_all(&mut p, Place::Child(b"f"), &ops.iter().collect::<Vec<_>>())?;
+    assert_eq!(reply.status, STALE.0, "RESTOREFH of a removed file");
+    Ok(())
+}
+
+// RFC 8881 §18.9.3: LINK adds a name for "the object identified by the saved
+// filehandle"; an object with no remaining names is gone, so the saved handle
+// is NFS4ERR_STALE (§15.1.2.7) and no name appears.
+#[test]
+fn ns_link_of_an_unlinked_object_is_stale() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let [to_root, v000] = to_export_root()?;
+    let ops = [
+        raw(32, &[]),
+        to_root,
+        v000,
+        named(28, b"f")?,
+        named(11, b"again")?,
+    ];
+    let reply = f.at_all(&mut p, Place::Child(b"f"), &ops.iter().collect::<Vec<_>>())?;
+    assert_eq!(reply.status, STALE.0);
+    assert!(!f.root.join("again").exists());
+    Ok(())
+}
+
+// RFC 8881 §6.2.4 defines MODE4_SUID and MODE4_SGID: a SETATTR for them is
+// honoured, the reply's attrset names mode as set and the file shows both
+// bits. §18.30.3: the stateid "MAY be zero" when size is not set, so a bogus
+// one is ignored for a mode-only SETATTR.
+#[test]
+fn ns_setattr_mode_grants_set_id_and_ignores_the_stateid_without_size() -> Result<()> {
+    let f = Fixture::new()?;
+    typed_tree(&f)?;
+    let mut p = f.caller(true)?;
+    let mut set = Output::default();
+    set.word(34);
+    set.words(&[0xeeee_eeee; 4]);
+    set.words(&[2, 0, 1 << 1, 4, 0o6755]);
+    let reply = f.on(&mut p, b"f", &set)?;
+    assert_eq!(reply.status, 0);
+    assert_eq!(reply.words(), [2, 0, 1 << 1], "attrset names mode");
+    let mode = std::os::unix::fs::MetadataExt::mode(&fs::metadata(f.root.join("f"))?);
+    assert_eq!(mode & 0o7000, 0o6000);
     Ok(())
 }
