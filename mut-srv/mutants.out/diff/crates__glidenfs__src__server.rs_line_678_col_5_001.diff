@@ -1,0 +1,29 @@
+--- crates/glidenfs/src/server.rs
++++ replace polled -> io::Result<bool> with Ok(false)
+@@ -670,25 +670,17 @@
+     }
+     settled(listener.accept())
+ }
+ 
+ /// What the accept loop does with poll(2)'s result: serve (`true`), look
+ /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end
+ /// the listener with the error.
+ fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {
+-    match result {
+-        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),
+-        Err(e) if resource_pressure(&e.into()) => {
+-            thread::sleep(RETRY);
+-            Ok(false)
+-        }
+-        Err(e) => Err(e.into()),
+-        Ok(_) => Ok(true),
+-    }
++    Ok(false) /* ~ changed by cargo-mutants ~ */
+ }
+ 
+ /// What the accept loop does with accept(2)'s result: serve, look again (the
+ /// connection went away, a signal, or resource pressure after [`RETRY`]), or
+ /// end the listener with the error.
+ fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+     match result {
+         Ok(pair) => Ok(Some(pair)),

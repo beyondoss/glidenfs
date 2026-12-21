@@ -1,0 +1,21 @@
+--- crates/glidenfs/src/server.rs
++++ delete match arm "krb5" in parse_services
+@@ -528,17 +528,17 @@
+ fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Services> {
+     let mut services = glidenfs_kernels::admission::Services {
+         none: false,
+         integrity: false,
+         privacy: false,
+     };
+     for name in list.split(',') {
+         let slot = match name {
+-            "krb5" => &mut services.none,
++             /* ~ changed by cargo-mutants ~ */
+             "krb5i" => &mut services.integrity,
+             "krb5p" => &mut services.privacy,
+             _ => return Err(usage()),
+         };
+         if std::mem::replace(slot, true) {
+             return Err(usage());
+         }
+     }

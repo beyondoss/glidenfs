@@ -279,3 +279,45 @@ fn fsid_tells_the_pseudo_root_from_the_export_and_mode_has_no_type_bits() -> Res
     assert_eq!(Input(&mode).word()?, 0o644);
     Ok(())
 }
+
+// RFC 8881 §2.10.6.4: a reply is refused only when it "exceeds" the session's
+// ca_maxresponsesize, so a READDIR whose reply is exactly as large as the
+// limit is carried whole and one a byte over is refused with
+// NFS4ERR_REP_TOO_BIG (§15.1.1.5). The size of the one-entry reply is read
+// off the wire from a session with room, then used as the limit.
+#[test]
+fn a_readdir_reply_exactly_the_response_limit_is_carried_and_one_byte_over_is_refused() -> Result<()> {
+    const READDIR: u32 = 26;
+    const ATTR_TYPE: u32 = 1 << 1;
+    const REP_TOO_BIG: u32 = 10_066;
+    let f = Fixture::new()?;
+    // A long name keeps the reply above the smallest response limit a session may have.
+    fs::write(f.root.join("n".repeat(200)), b"")?;
+    let readdir = || {
+        let mut a = Output::default();
+        a.word(READDIR);
+        a.quad(0);
+        a.quad(0);
+        a.words(&[4096, 65_536, 1, ATTR_TYPE]);
+        a
+    };
+    let listed = |limit: usize| -> Result<(u32, usize, bool)> {
+        let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+        let mut p = f.caller_sized(true, 8192, limit)?;
+        let reply = f.at(&mut p, Place::Root, &readdir())?;
+        let mut x = Input(&reply.body);
+        let entry = reply.status == 0 && x.quad().is_ok() && x.word()? == 1;
+        Ok((reply.status, reply.bytes, entry))
+    };
+    let (status, size, entry) = listed(8192)?;
+    assert_eq!((status, entry), (0, true), "room to spare");
+    let (status, bytes, entry) = listed(size)?;
+    assert_eq!(
+        (status, entry, bytes),
+        (0, true, size),
+        "exactly the limit"
+    );
+    let (status, ..) = listed(size - 1)?;
+    assert_eq!(status, REP_TOO_BIG, "one byte over the limit");
+    Ok(())
+}

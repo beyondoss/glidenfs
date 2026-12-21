@@ -1,0 +1,4 @@
+crates/glidenfs/src/server.rs:515:5: replace joined -> io::Result<T> with Ok(Default::default())
+crates/glidenfs/src/server.rs:650:9: replace && with || in expire_leases
+crates/glidenfs/src/server.rs:663:5: replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(Some((Default::default(), Default::default())))
+crates/glidenfs/src/server.rs:693:5: replace settled -> io::Result<Option<T>> with Ok(Some(Default::default()))

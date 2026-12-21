@@ -1,0 +1,38 @@
+--- crates/glidenfs/src/server.rs
++++ replace settled -> io::Result<Option<T>> with Ok(None)
+@@ -685,34 +685,17 @@
+         Ok(_) => Ok(true),
+     }
+ }
+ 
+ /// What the accept loop does with accept(2)'s result: serve, look again (the
+ /// connection went away, a signal, or resource pressure after [`RETRY`]), or
+ /// end the listener with the error.
+ fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+-    match result {
+-        Ok(pair) => Ok(Some(pair)),
+-        Err(e)
+-            if matches!(
+-                e.kind(),
+-                io::ErrorKind::WouldBlock
+-                    | io::ErrorKind::Interrupted
+-                    | io::ErrorKind::ConnectionAborted
+-            ) =>
+-        {
+-            Ok(None)
+-        }
+-        Err(e) if resource_pressure(&e) => {
+-            thread::sleep(RETRY);
+-            Ok(None)
+-        }
+-        Err(e) => Err(e),
+-    }
++    Ok(None) /* ~ changed by cargo-mutants ~ */
+ }
+ 
+ fn accept(
+     listener: TcpListener,
+     export: Option<&Export>,
+     access: &Access,
+     stop: &AtomicBool,
+     pool: &Arc<crate::pool::Pool>,

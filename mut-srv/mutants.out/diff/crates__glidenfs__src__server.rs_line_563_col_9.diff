@@ -1,0 +1,24 @@
+--- crates/glidenfs/src/server.rs
++++ replace <impl Drop for Readers<'_>>::drop with ()
+@@ -555,20 +555,17 @@
+ // Retain neither a second descriptor nor a live socket after disconnect.
+ // Dropping the registry wakes all readers before the thread scope joins.
+ struct Readers<'a> {
+     sockets: Vec<Weak<TcpStream>>,
+     stop: &'a AtomicBool,
+ }
+ impl Drop for Readers<'_> {
+     fn drop(&mut self) {
+-        self.stop.store(true, Ordering::Release);
+-        for socket in self.sockets.iter().filter_map(Weak::upgrade) {
+-            let _ = socket.shutdown(Shutdown::Read);
+-        }
++        () /* ~ changed by cargo-mutants ~ */
+     }
+ }
+ 
+ fn resource_pressure(error: &io::Error) -> bool {
+     use rustix::io::Errno;
+     matches!(
+         Errno::from_io_error(error),
+         Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::AGAIN)

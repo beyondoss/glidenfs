@@ -1,0 +1,8 @@
+crates/glidenfs/src/server.rs:529:5: replace parse_services -> io::Result<glidenfs_kernels::admission::Services> with Ok(Default::default())
+crates/glidenfs/src/server.rs:536:13: delete match arm "krb5" in parse_services
+crates/glidenfs/src/server.rs:537:13: delete match arm "krb5i" in parse_services
+crates/glidenfs/src/server.rs:538:13: delete match arm "krb5p" in parse_services
+crates/glidenfs/src/server.rs:551:9: replace <impl Drop for StopOnExit<'_>>::drop with ()
+crates/glidenfs/src/server.rs:563:9: replace <impl Drop for Readers<'_>>::drop with ()
+crates/glidenfs/src/server.rs:663:5: replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(None)
+crates/glidenfs/src/server.rs:668:8: delete ! in next_connection

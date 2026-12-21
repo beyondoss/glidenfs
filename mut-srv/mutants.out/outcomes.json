@@ -1,0 +1,1373 @@
+{
+  "outcomes": [
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:515:5: replace joined -> io::Result<T> with Ok(Default::default())",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "joined",
+            "return_type": "-> io::Result<T>",
+            "span": {
+              "start": {
+                "line": 513,
+                "column": 1
+              },
+              "end": {
+                "line": 524,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 515,
+              "column": 5
+            },
+            "end": {
+              "line": 523,
+              "column": 7
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_515_col_5.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_515_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 5.919729949,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:529:5: replace parse_services -> io::Result<glidenfs_kernels::admission::Services> with Ok(Default::default())",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "parse_services",
+            "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+            "span": {
+              "start": {
+                "line": 526,
+                "column": 1
+              },
+              "end": {
+                "line": 546,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 529,
+              "column": 5
+            },
+            "end": {
+              "line": 545,
+              "column": 17
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_529_col_5.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_529_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 13.692725203,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.054828706,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:536:13: delete match arm \"krb5\" in parse_services",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "parse_services",
+            "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+            "span": {
+              "start": {
+                "line": 526,
+                "column": 1
+              },
+              "end": {
+                "line": 546,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 536,
+              "column": 13
+            },
+            "end": {
+              "line": 536,
+              "column": 42
+            }
+          },
+          "replacement": "",
+          "genre": "MatchArm"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_536_col_13.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_536_col_13.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.9079260209999997,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.053948093,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:537:13: delete match arm \"krb5i\" in parse_services",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "parse_services",
+            "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+            "span": {
+              "start": {
+                "line": 526,
+                "column": 1
+              },
+              "end": {
+                "line": 546,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 537,
+              "column": 13
+            },
+            "end": {
+              "line": 537,
+              "column": 48
+            }
+          },
+          "replacement": "",
+          "genre": "MatchArm"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_537_col_13.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_537_col_13.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.657736291,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.053698677,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:538:13: delete match arm \"krb5p\" in parse_services",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "parse_services",
+            "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+            "span": {
+              "start": {
+                "line": 526,
+                "column": 1
+              },
+              "end": {
+                "line": 546,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 538,
+              "column": 13
+            },
+            "end": {
+              "line": 538,
+              "column": 46
+            }
+          },
+          "replacement": "",
+          "genre": "MatchArm"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_538_col_13.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_538_col_13.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.509193172,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.053979939,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:551:9: replace <impl Drop for StopOnExit<'_>>::drop with ()",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "<impl Drop for StopOnExit<'_>>::drop",
+            "return_type": "",
+            "span": {
+              "start": {
+                "line": 550,
+                "column": 5
+              },
+              "end": {
+                "line": 552,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 551,
+              "column": 9
+            },
+            "end": {
+              "line": 551,
+              "column": 47
+            }
+          },
+          "replacement": "()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_551_col_9.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_551_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 2.858076693,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.053994033,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:563:9: replace <impl Drop for Readers<'_>>::drop with ()",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "<impl Drop for Readers<'_>>::drop",
+            "return_type": "",
+            "span": {
+              "start": {
+                "line": 562,
+                "column": 5
+              },
+              "end": {
+                "line": 567,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 563,
+              "column": 9
+            },
+            "end": {
+              "line": 566,
+              "column": 10
+            }
+          },
+          "replacement": "()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_563_col_9.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_563_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.214908109,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.104654539,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:571:5: replace resource_pressure -> bool with true",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "resource_pressure",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 570,
+                "column": 1
+              },
+              "end": {
+                "line": 576,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 571,
+              "column": 5
+            },
+            "end": {
+              "line": 575,
+              "column": 6
+            }
+          },
+          "replacement": "true",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_571_col_5.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_571_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.463757787,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.154864393,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:571:5: replace resource_pressure -> bool with false",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "resource_pressure",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 570,
+                "column": 1
+              },
+              "end": {
+                "line": 576,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 571,
+              "column": 5
+            },
+            "end": {
+              "line": 575,
+              "column": 6
+            }
+          },
+          "replacement": "false",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_571_col_5_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_571_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.017512243,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.151329788,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:650:9: replace && with || in expire_leases",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "expire_leases",
+            "return_type": "",
+            "span": {
+              "start": {
+                "line": 638,
+                "column": 1
+              },
+              "end": {
+                "line": 654,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 650,
+              "column": 9
+            },
+            "end": {
+              "line": 650,
+              "column": 11
+            }
+          },
+          "replacement": "||",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_650_col_9.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_650_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.402139412,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:663:5: replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(None)",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "next_connection",
+            "return_type": "-> io::Result<Option<(TcpStream, SocketAddr)>>",
+            "span": {
+              "start": {
+                "line": 656,
+                "column": 1
+              },
+              "end": {
+                "line": 672,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 663,
+              "column": 5
+            },
+            "end": {
+              "line": 671,
+              "column": 31
+            }
+          },
+          "replacement": "Ok(None)",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_663_col_5.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_663_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.56177295,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.104296532,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:663:5: replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(Some((Default::default(), Default::default())))",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "next_connection",
+            "return_type": "-> io::Result<Option<(TcpStream, SocketAddr)>>",
+            "span": {
+              "start": {
+                "line": 656,
+                "column": 1
+              },
+              "end": {
+                "line": 672,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 663,
+              "column": 5
+            },
+            "end": {
+              "line": 671,
+              "column": 31
+            }
+          },
+          "replacement": "Ok(Some((Default::default(), Default::default())))",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_663_col_5_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_663_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.351952158,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:668:8: delete ! in next_connection",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "next_connection",
+            "return_type": "-> io::Result<Option<(TcpStream, SocketAddr)>>",
+            "span": {
+              "start": {
+                "line": 656,
+                "column": 1
+              },
+              "end": {
+                "line": 672,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 668,
+              "column": 8
+            },
+            "end": {
+              "line": 668,
+              "column": 9
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_668_col_8.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_668_col_8.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.162997126,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.104643441,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:678:5: replace polled -> io::Result<bool> with Ok(true)",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "polled",
+            "return_type": "-> io::Result<bool>",
+            "span": {
+              "start": {
+                "line": 674,
+                "column": 1
+              },
+              "end": {
+                "line": 687,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 678,
+              "column": 5
+            },
+            "end": {
+              "line": 686,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(true)",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_678_col_5.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_678_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.6176107809999998,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.151509856,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:678:5: replace polled -> io::Result<bool> with Ok(false)",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "polled",
+            "return_type": "-> io::Result<bool>",
+            "span": {
+              "start": {
+                "line": 674,
+                "column": 1
+              },
+              "end": {
+                "line": 687,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 678,
+              "column": 5
+            },
+            "end": {
+              "line": 686,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(false)",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_678_col_5_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_678_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.213515867,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.552955776,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:680:19: replace match guard resource_pressure(&e.into()) with true in polled",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "polled",
+            "return_type": "-> io::Result<bool>",
+            "span": {
+              "start": {
+                "line": 674,
+                "column": 1
+              },
+              "end": {
+                "line": 687,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 680,
+              "column": 19
+            },
+            "end": {
+              "line": 680,
+              "column": 47
+            }
+          },
+          "replacement": "true",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_680_col_19.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_680_col_19.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.811637803,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.154948152,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:680:19: replace match guard resource_pressure(&e.into()) with false in polled",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "polled",
+            "return_type": "-> io::Result<bool>",
+            "span": {
+              "start": {
+                "line": 674,
+                "column": 1
+              },
+              "end": {
+                "line": 687,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 680,
+              "column": 19
+            },
+            "end": {
+              "line": 680,
+              "column": 47
+            }
+          },
+          "replacement": "false",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_680_col_19_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_680_col_19_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.314155587,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.151350709,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:693:5: replace settled -> io::Result<Option<T>> with Ok(None)",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "settled",
+            "return_type": "-> io::Result<Option<T>>",
+            "span": {
+              "start": {
+                "line": 689,
+                "column": 1
+              },
+              "end": {
+                "line": 711,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 693,
+              "column": 5
+            },
+            "end": {
+              "line": 710,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(None)",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_693_col_5.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_693_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.9656388700000003,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.602792389,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:693:5: replace settled -> io::Result<Option<T>> with Ok(Some(Default::default()))",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "settled",
+            "return_type": "-> io::Result<Option<T>>",
+            "span": {
+              "start": {
+                "line": 689,
+                "column": 1
+              },
+              "end": {
+                "line": 711,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 693,
+              "column": 5
+            },
+            "end": {
+              "line": 710,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(Some(Default::default()))",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_693_col_5_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_693_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.351703853,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:696:16: replace match guard matches!( e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted ) with true in settled",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "settled",
+            "return_type": "-> io::Result<Option<T>>",
+            "span": {
+              "start": {
+                "line": 689,
+                "column": 1
+              },
+              "end": {
+                "line": 711,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 696,
+              "column": 16
+            },
+            "end": {
+              "line": 701,
+              "column": 14
+            }
+          },
+          "replacement": "true",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_696_col_16.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_696_col_16.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.610032827,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.652981613,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:696:16: replace match guard matches!( e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted ) with false in settled",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "settled",
+            "return_type": "-> io::Result<Option<T>>",
+            "span": {
+              "start": {
+                "line": 689,
+                "column": 1
+              },
+              "end": {
+                "line": 711,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 696,
+              "column": 16
+            },
+            "end": {
+              "line": 701,
+              "column": 14
+            }
+          },
+          "replacement": "false",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_696_col_16_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_696_col_16_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.059030457,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.101256232,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=fixture",
+            "server::tests"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_mutants": 21,
+  "missed": 8,
+  "caught": 9,
+  "timeout": 0,
+  "unviable": 4,
+  "success": 0,
+  "start_time": "2026-12-21T18:38:57.616855288Z",
+  "end_time": "2026-12-21T18:40:23.646855033Z",
+  "cargo_mutants_version": "27.1.0"
+}

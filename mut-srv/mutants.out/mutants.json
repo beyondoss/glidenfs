@@ -1,0 +1,674 @@
+[
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace joined -> io::Result<T> with Ok(Default::default())\n@@ -507,25 +507,17 @@\n             joined(\"listener\", worker.join())??;\n         }\n         Ok(())\n     })\n }\n \n /// A worker thread's result, or its panic reported and mapped to an error.\n pub(crate) fn joined<T>(what: &str, result: thread::Result<T>) -> io::Result<T> {\n-    result.map_err(|panic| {\n-        let detail = panic\n-            .downcast_ref::<&str>()\n-            .copied()\n-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))\n-            .unwrap_or(\"non-string panic\");\n-        report(format_args!(\"{what} thread panicked: {detail}\"));\n-        io::Error::other(format!(\"{what} stopped\"))\n-    })\n+    Ok(Default::default()) /* ~ changed by cargo-mutants ~ */\n }\n \n /// `krb5`, `krb5i` and `krb5p`, comma separated, each at most once.\n #[cfg(feature = \"krb5i\")]\n fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Services> {\n     let mut services = glidenfs_kernels::admission::Services {\n         none: false,\n         integrity: false,\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "joined",
+      "return_type": "-> io::Result<T>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 524
+        },
+        "start": {
+          "column": 1,
+          "line": 513
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:515:5: replace joined -> io::Result<T> with Ok(Default::default())",
+    "package": "glidenfs",
+    "replacement": "Ok(Default::default())",
+    "span": {
+      "end": {
+        "column": 7,
+        "line": 523
+      },
+      "start": {
+        "column": 5,
+        "line": 515
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace parse_services -> io::Result<glidenfs_kernels::admission::Services> with Ok(Default::default())\n@@ -521,33 +521,17 @@\n         report(format_args!(\"{what} thread panicked: {detail}\"));\n         io::Error::other(format!(\"{what} stopped\"))\n     })\n }\n \n /// `krb5`, `krb5i` and `krb5p`, comma separated, each at most once.\n #[cfg(feature = \"krb5i\")]\n fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Services> {\n-    let mut services = glidenfs_kernels::admission::Services {\n-        none: false,\n-        integrity: false,\n-        privacy: false,\n-    };\n-    for name in list.split(',') {\n-        let slot = match name {\n-            \"krb5\" => &mut services.none,\n-            \"krb5i\" => &mut services.integrity,\n-            \"krb5p\" => &mut services.privacy,\n-            _ => return Err(usage()),\n-        };\n-        if std::mem::replace(slot, true) {\n-            return Err(usage());\n-        }\n-    }\n-    Ok(services)\n+    Ok(Default::default()) /* ~ changed by cargo-mutants ~ */\n }\n \n struct StopOnExit<'a>(&'a AtomicBool);\n impl Drop for StopOnExit<'_> {\n     fn drop(&mut self) {\n         self.0.store(true, Ordering::Release);\n     }\n }\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "parse_services",
+      "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 546
+        },
+        "start": {
+          "column": 1,
+          "line": 526
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:529:5: replace parse_services -> io::Result<glidenfs_kernels::admission::Services> with Ok(Default::default())",
+    "package": "glidenfs",
+    "replacement": "Ok(Default::default())",
+    "span": {
+      "end": {
+        "column": 17,
+        "line": 545
+      },
+      "start": {
+        "column": 5,
+        "line": 529
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ delete match arm \"krb5\" in parse_services\n@@ -528,17 +528,17 @@\n fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Services> {\n     let mut services = glidenfs_kernels::admission::Services {\n         none: false,\n         integrity: false,\n         privacy: false,\n     };\n     for name in list.split(',') {\n         let slot = match name {\n-            \"krb5\" => &mut services.none,\n+             /* ~ changed by cargo-mutants ~ */\n             \"krb5i\" => &mut services.integrity,\n             \"krb5p\" => &mut services.privacy,\n             _ => return Err(usage()),\n         };\n         if std::mem::replace(slot, true) {\n             return Err(usage());\n         }\n     }\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "parse_services",
+      "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 546
+        },
+        "start": {
+          "column": 1,
+          "line": 526
+        }
+      }
+    },
+    "genre": "MatchArm",
+    "name": "crates/glidenfs/src/server.rs:536:13: delete match arm \"krb5\" in parse_services",
+    "package": "glidenfs",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 42,
+        "line": 536
+      },
+      "start": {
+        "column": 13,
+        "line": 536
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ delete match arm \"krb5i\" in parse_services\n@@ -529,17 +529,17 @@\n     let mut services = glidenfs_kernels::admission::Services {\n         none: false,\n         integrity: false,\n         privacy: false,\n     };\n     for name in list.split(',') {\n         let slot = match name {\n             \"krb5\" => &mut services.none,\n-            \"krb5i\" => &mut services.integrity,\n+             /* ~ changed by cargo-mutants ~ */\n             \"krb5p\" => &mut services.privacy,\n             _ => return Err(usage()),\n         };\n         if std::mem::replace(slot, true) {\n             return Err(usage());\n         }\n     }\n     Ok(services)\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "parse_services",
+      "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 546
+        },
+        "start": {
+          "column": 1,
+          "line": 526
+        }
+      }
+    },
+    "genre": "MatchArm",
+    "name": "crates/glidenfs/src/server.rs:537:13: delete match arm \"krb5i\" in parse_services",
+    "package": "glidenfs",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 48,
+        "line": 537
+      },
+      "start": {
+        "column": 13,
+        "line": 537
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ delete match arm \"krb5p\" in parse_services\n@@ -530,17 +530,17 @@\n         none: false,\n         integrity: false,\n         privacy: false,\n     };\n     for name in list.split(',') {\n         let slot = match name {\n             \"krb5\" => &mut services.none,\n             \"krb5i\" => &mut services.integrity,\n-            \"krb5p\" => &mut services.privacy,\n+             /* ~ changed by cargo-mutants ~ */\n             _ => return Err(usage()),\n         };\n         if std::mem::replace(slot, true) {\n             return Err(usage());\n         }\n     }\n     Ok(services)\n }\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "parse_services",
+      "return_type": "-> io::Result<glidenfs_kernels::admission::Services>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 546
+        },
+        "start": {
+          "column": 1,
+          "line": 526
+        }
+      }
+    },
+    "genre": "MatchArm",
+    "name": "crates/glidenfs/src/server.rs:538:13: delete match arm \"krb5p\" in parse_services",
+    "package": "glidenfs",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 46,
+        "line": 538
+      },
+      "start": {
+        "column": 13,
+        "line": 538
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace <impl Drop for StopOnExit<'_>>::drop with ()\n@@ -543,17 +543,17 @@\n         }\n     }\n     Ok(services)\n }\n \n struct StopOnExit<'a>(&'a AtomicBool);\n impl Drop for StopOnExit<'_> {\n     fn drop(&mut self) {\n-        self.0.store(true, Ordering::Release);\n+        () /* ~ changed by cargo-mutants ~ */\n     }\n }\n \n // Retain neither a second descriptor nor a live socket after disconnect.\n // Dropping the registry wakes all readers before the thread scope joins.\n struct Readers<'a> {\n     sockets: Vec<Weak<TcpStream>>,\n     stop: &'a AtomicBool,\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "<impl Drop for StopOnExit<'_>>::drop",
+      "return_type": "",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 552
+        },
+        "start": {
+          "column": 5,
+          "line": 550
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:551:9: replace <impl Drop for StopOnExit<'_>>::drop with ()",
+    "package": "glidenfs",
+    "replacement": "()",
+    "span": {
+      "end": {
+        "column": 47,
+        "line": 551
+      },
+      "start": {
+        "column": 9,
+        "line": 551
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace <impl Drop for Readers<'_>>::drop with ()\n@@ -555,20 +555,17 @@\n // Retain neither a second descriptor nor a live socket after disconnect.\n // Dropping the registry wakes all readers before the thread scope joins.\n struct Readers<'a> {\n     sockets: Vec<Weak<TcpStream>>,\n     stop: &'a AtomicBool,\n }\n impl Drop for Readers<'_> {\n     fn drop(&mut self) {\n-        self.stop.store(true, Ordering::Release);\n-        for socket in self.sockets.iter().filter_map(Weak::upgrade) {\n-            let _ = socket.shutdown(Shutdown::Read);\n-        }\n+        () /* ~ changed by cargo-mutants ~ */\n     }\n }\n \n fn resource_pressure(error: &io::Error) -> bool {\n     use rustix::io::Errno;\n     matches!(\n         Errno::from_io_error(error),\n         Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::AGAIN)\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "<impl Drop for Readers<'_>>::drop",
+      "return_type": "",
+      "span": {
+        "end": {
+          "column": 6,
+          "line": 567
+        },
+        "start": {
+          "column": 5,
+          "line": 562
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:563:9: replace <impl Drop for Readers<'_>>::drop with ()",
+    "package": "glidenfs",
+    "replacement": "()",
+    "span": {
+      "end": {
+        "column": 10,
+        "line": 566
+      },
+      "start": {
+        "column": 9,
+        "line": 563
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace resource_pressure -> bool with true\n@@ -563,21 +563,17 @@\n         self.stop.store(true, Ordering::Release);\n         for socket in self.sockets.iter().filter_map(Weak::upgrade) {\n             let _ = socket.shutdown(Shutdown::Read);\n         }\n     }\n }\n \n fn resource_pressure(error: &io::Error) -> bool {\n-    use rustix::io::Errno;\n-    matches!(\n-        Errno::from_io_error(error),\n-        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::AGAIN)\n-    )\n+    true /* ~ changed by cargo-mutants ~ */\n }\n \n const RETRY: Duration = Duration::from_millis(100);\n \n /// The admission state of one listener. The checks run in a fixed order;\n /// each refusal closes the connection without a reply.\n struct Gate<'a> {\n     access: &'a Access,\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "resource_pressure",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 576
+        },
+        "start": {
+          "column": 1,
+          "line": 570
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:571:5: replace resource_pressure -> bool with true",
+    "package": "glidenfs",
+    "replacement": "true",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 575
+      },
+      "start": {
+        "column": 5,
+        "line": 571
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace resource_pressure -> bool with false\n@@ -563,21 +563,17 @@\n         self.stop.store(true, Ordering::Release);\n         for socket in self.sockets.iter().filter_map(Weak::upgrade) {\n             let _ = socket.shutdown(Shutdown::Read);\n         }\n     }\n }\n \n fn resource_pressure(error: &io::Error) -> bool {\n-    use rustix::io::Errno;\n-    matches!(\n-        Errno::from_io_error(error),\n-        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM | Errno::AGAIN)\n-    )\n+    false /* ~ changed by cargo-mutants ~ */\n }\n \n const RETRY: Duration = Duration::from_millis(100);\n \n /// The admission state of one listener. The checks run in a fixed order;\n /// each refusal closes the connection without a reply.\n struct Gate<'a> {\n     access: &'a Access,\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "resource_pressure",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 576
+        },
+        "start": {
+          "column": 1,
+          "line": 570
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:571:5: replace resource_pressure -> bool with false",
+    "package": "glidenfs",
+    "replacement": "false",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 575
+      },
+      "start": {
+        "column": 5,
+        "line": 571
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace && with || in expire_leases\n@@ -642,17 +642,17 @@\n     last: &mut std::time::Instant,\n     now: std::time::Instant,\n ) {\n     if now.saturating_duration_since(*last) < Duration::from_secs(1) {\n         return;\n     }\n     *last = now;\n     if let Some(export) = export\n-        && let Err(e) = export.sessions.expire(&export.volume, now)\n+        || /* ~ changed by cargo-mutants ~ */ let Err(e) = export.sessions.expire(&export.volume, now)\n     {\n         report(format_args!(\"lease cleanup failed with status {}\", e.0));\n     }\n }\n \n /// Wait up to a second for one connection. `None` means nothing to serve yet:\n /// a timeout, a signal, a transient error or resource pressure (retried\n /// after [`RETRY`]).\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "expire_leases",
+      "return_type": "",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 654
+        },
+        "start": {
+          "column": 1,
+          "line": 638
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "crates/glidenfs/src/server.rs:650:9: replace && with || in expire_leases",
+    "package": "glidenfs",
+    "replacement": "||",
+    "span": {
+      "end": {
+        "column": 11,
+        "line": 650
+      },
+      "start": {
+        "column": 9,
+        "line": 650
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(None)\n@@ -655,25 +655,17 @@\n \n /// Wait up to a second for one connection. `None` means nothing to serve yet:\n /// a timeout, a signal, a transient error or resource pressure (retried\n /// after [`RETRY`]).\n fn next_connection(\n     listener: &TcpListener,\n     fds: &mut [rustix::event::PollFd<'_>],\n ) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n-    use rustix::event::{Timespec, poll};\n-    let timeout = Timespec {\n-        tv_sec: 1,\n-        tv_nsec: 0,\n-    };\n-    if !polled(poll(fds, Some(&timeout)))? {\n-        return Ok(None);\n-    }\n-    settled(listener.accept())\n+    Ok(None) /* ~ changed by cargo-mutants ~ */\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {\n     match result {\n         Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "next_connection",
+      "return_type": "-> io::Result<Option<(TcpStream, SocketAddr)>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 672
+        },
+        "start": {
+          "column": 1,
+          "line": 656
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:663:5: replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(None)",
+    "package": "glidenfs",
+    "replacement": "Ok(None)",
+    "span": {
+      "end": {
+        "column": 31,
+        "line": 671
+      },
+      "start": {
+        "column": 5,
+        "line": 663
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(Some((Default::default(), Default::default())))\n@@ -655,25 +655,17 @@\n \n /// Wait up to a second for one connection. `None` means nothing to serve yet:\n /// a timeout, a signal, a transient error or resource pressure (retried\n /// after [`RETRY`]).\n fn next_connection(\n     listener: &TcpListener,\n     fds: &mut [rustix::event::PollFd<'_>],\n ) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n-    use rustix::event::{Timespec, poll};\n-    let timeout = Timespec {\n-        tv_sec: 1,\n-        tv_nsec: 0,\n-    };\n-    if !polled(poll(fds, Some(&timeout)))? {\n-        return Ok(None);\n-    }\n-    settled(listener.accept())\n+    Ok(Some((Default::default(), Default::default()))) /* ~ changed by cargo-mutants ~ */\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {\n     match result {\n         Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "next_connection",
+      "return_type": "-> io::Result<Option<(TcpStream, SocketAddr)>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 672
+        },
+        "start": {
+          "column": 1,
+          "line": 656
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:663:5: replace next_connection -> io::Result<Option<(TcpStream, SocketAddr)>> with Ok(Some((Default::default(), Default::default())))",
+    "package": "glidenfs",
+    "replacement": "Ok(Some((Default::default(), Default::default())))",
+    "span": {
+      "end": {
+        "column": 31,
+        "line": 671
+      },
+      "start": {
+        "column": 5,
+        "line": 663
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ delete ! in next_connection\n@@ -660,17 +660,17 @@\n     listener: &TcpListener,\n     fds: &mut [rustix::event::PollFd<'_>],\n ) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n     use rustix::event::{Timespec, poll};\n     let timeout = Timespec {\n         tv_sec: 1,\n         tv_nsec: 0,\n     };\n-    if !polled(poll(fds, Some(&timeout)))? {\n+    if  /* ~ changed by cargo-mutants ~ */polled(poll(fds, Some(&timeout)))? {\n         return Ok(None);\n     }\n     settled(listener.accept())\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "next_connection",
+      "return_type": "-> io::Result<Option<(TcpStream, SocketAddr)>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 672
+        },
+        "start": {
+          "column": 1,
+          "line": 656
+        }
+      }
+    },
+    "genre": "UnaryOperator",
+    "name": "crates/glidenfs/src/server.rs:668:8: delete ! in next_connection",
+    "package": "glidenfs",
+    "replacement": "",
+    "span": {
+      "end": {
+        "column": 9,
+        "line": 668
+      },
+      "start": {
+        "column": 8,
+        "line": 668
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace polled -> io::Result<bool> with Ok(true)\n@@ -670,25 +670,17 @@\n     }\n     settled(listener.accept())\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {\n-    match result {\n-        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),\n-        Err(e) if resource_pressure(&e.into()) => {\n-            thread::sleep(RETRY);\n-            Ok(false)\n-        }\n-        Err(e) => Err(e.into()),\n-        Ok(_) => Ok(true),\n-    }\n+    Ok(true) /* ~ changed by cargo-mutants ~ */\n }\n \n /// What the accept loop does with accept(2)'s result: serve, look again (the\n /// connection went away, a signal, or resource pressure after [`RETRY`]), or\n /// end the listener with the error.\n fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {\n     match result {\n         Ok(pair) => Ok(Some(pair)),\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "polled",
+      "return_type": "-> io::Result<bool>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 687
+        },
+        "start": {
+          "column": 1,
+          "line": 674
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:678:5: replace polled -> io::Result<bool> with Ok(true)",
+    "package": "glidenfs",
+    "replacement": "Ok(true)",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 686
+      },
+      "start": {
+        "column": 5,
+        "line": 678
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace polled -> io::Result<bool> with Ok(false)\n@@ -670,25 +670,17 @@\n     }\n     settled(listener.accept())\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {\n-    match result {\n-        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),\n-        Err(e) if resource_pressure(&e.into()) => {\n-            thread::sleep(RETRY);\n-            Ok(false)\n-        }\n-        Err(e) => Err(e.into()),\n-        Ok(_) => Ok(true),\n-    }\n+    Ok(false) /* ~ changed by cargo-mutants ~ */\n }\n \n /// What the accept loop does with accept(2)'s result: serve, look again (the\n /// connection went away, a signal, or resource pressure after [`RETRY`]), or\n /// end the listener with the error.\n fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {\n     match result {\n         Ok(pair) => Ok(Some(pair)),\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "polled",
+      "return_type": "-> io::Result<bool>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 687
+        },
+        "start": {
+          "column": 1,
+          "line": 674
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:678:5: replace polled -> io::Result<bool> with Ok(false)",
+    "package": "glidenfs",
+    "replacement": "Ok(false)",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 686
+      },
+      "start": {
+        "column": 5,
+        "line": 678
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace match guard resource_pressure(&e.into()) with true in polled\n@@ -672,17 +672,17 @@\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {\n     match result {\n         Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),\n-        Err(e) if resource_pressure(&e.into()) => {\n+        Err(e) if true /* ~ changed by cargo-mutants ~ */ => {\n             thread::sleep(RETRY);\n             Ok(false)\n         }\n         Err(e) => Err(e.into()),\n         Ok(_) => Ok(true),\n     }\n }\n \n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "polled",
+      "return_type": "-> io::Result<bool>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 687
+        },
+        "start": {
+          "column": 1,
+          "line": 674
+        }
+      }
+    },
+    "genre": "MatchArmGuard",
+    "name": "crates/glidenfs/src/server.rs:680:19: replace match guard resource_pressure(&e.into()) with true in polled",
+    "package": "glidenfs",
+    "replacement": "true",
+    "span": {
+      "end": {
+        "column": 47,
+        "line": 680
+      },
+      "start": {
+        "column": 19,
+        "line": 680
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace match guard resource_pressure(&e.into()) with false in polled\n@@ -672,17 +672,17 @@\n }\n \n /// What the accept loop does with poll(2)'s result: serve (`true`), look\n /// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end\n /// the listener with the error.\n fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {\n     match result {\n         Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),\n-        Err(e) if resource_pressure(&e.into()) => {\n+        Err(e) if false /* ~ changed by cargo-mutants ~ */ => {\n             thread::sleep(RETRY);\n             Ok(false)\n         }\n         Err(e) => Err(e.into()),\n         Ok(_) => Ok(true),\n     }\n }\n \n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "polled",
+      "return_type": "-> io::Result<bool>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 687
+        },
+        "start": {
+          "column": 1,
+          "line": 674
+        }
+      }
+    },
+    "genre": "MatchArmGuard",
+    "name": "crates/glidenfs/src/server.rs:680:19: replace match guard resource_pressure(&e.into()) with false in polled",
+    "package": "glidenfs",
+    "replacement": "false",
+    "span": {
+      "end": {
+        "column": 47,
+        "line": 680
+      },
+      "start": {
+        "column": 19,
+        "line": 680
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace settled -> io::Result<Option<T>> with Ok(None)\n@@ -685,34 +685,17 @@\n         Ok(_) => Ok(true),\n     }\n }\n \n /// What the accept loop does with accept(2)'s result: serve, look again (the\n /// connection went away, a signal, or resource pressure after [`RETRY`]), or\n /// end the listener with the error.\n fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {\n-    match result {\n-        Ok(pair) => Ok(Some(pair)),\n-        Err(e)\n-            if matches!(\n-                e.kind(),\n-                io::ErrorKind::WouldBlock\n-                    | io::ErrorKind::Interrupted\n-                    | io::ErrorKind::ConnectionAborted\n-            ) =>\n-        {\n-            Ok(None)\n-        }\n-        Err(e) if resource_pressure(&e) => {\n-            thread::sleep(RETRY);\n-            Ok(None)\n-        }\n-        Err(e) => Err(e),\n-    }\n+    Ok(None) /* ~ changed by cargo-mutants ~ */\n }\n \n fn accept(\n     listener: TcpListener,\n     export: Option<&Export>,\n     access: &Access,\n     stop: &AtomicBool,\n     pool: &Arc<crate::pool::Pool>,\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "settled",
+      "return_type": "-> io::Result<Option<T>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 711
+        },
+        "start": {
+          "column": 1,
+          "line": 689
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:693:5: replace settled -> io::Result<Option<T>> with Ok(None)",
+    "package": "glidenfs",
+    "replacement": "Ok(None)",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 710
+      },
+      "start": {
+        "column": 5,
+        "line": 693
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace settled -> io::Result<Option<T>> with Ok(Some(Default::default()))\n@@ -685,34 +685,17 @@\n         Ok(_) => Ok(true),\n     }\n }\n \n /// What the accept loop does with accept(2)'s result: serve, look again (the\n /// connection went away, a signal, or resource pressure after [`RETRY`]), or\n /// end the listener with the error.\n fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {\n-    match result {\n-        Ok(pair) => Ok(Some(pair)),\n-        Err(e)\n-            if matches!(\n-                e.kind(),\n-                io::ErrorKind::WouldBlock\n-                    | io::ErrorKind::Interrupted\n-                    | io::ErrorKind::ConnectionAborted\n-            ) =>\n-        {\n-            Ok(None)\n-        }\n-        Err(e) if resource_pressure(&e) => {\n-            thread::sleep(RETRY);\n-            Ok(None)\n-        }\n-        Err(e) => Err(e),\n-    }\n+    Ok(Some(Default::default())) /* ~ changed by cargo-mutants ~ */\n }\n \n fn accept(\n     listener: TcpListener,\n     export: Option<&Export>,\n     access: &Access,\n     stop: &AtomicBool,\n     pool: &Arc<crate::pool::Pool>,\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "settled",
+      "return_type": "-> io::Result<Option<T>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 711
+        },
+        "start": {
+          "column": 1,
+          "line": 689
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "crates/glidenfs/src/server.rs:693:5: replace settled -> io::Result<Option<T>> with Ok(Some(Default::default()))",
+    "package": "glidenfs",
+    "replacement": "Ok(Some(Default::default()))",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 710
+      },
+      "start": {
+        "column": 5,
+        "line": 693
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace match guard matches!( e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted ) with true in settled\n@@ -688,22 +688,17 @@\n \n /// What the accept loop does with accept(2)'s result: serve, look again (the\n /// connection went away, a signal, or resource pressure after [`RETRY`]), or\n /// end the listener with the error.\n fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {\n     match result {\n         Ok(pair) => Ok(Some(pair)),\n         Err(e)\n-            if matches!(\n-                e.kind(),\n-                io::ErrorKind::WouldBlock\n-                    | io::ErrorKind::Interrupted\n-                    | io::ErrorKind::ConnectionAborted\n-            ) =>\n+            if true /* ~ changed by cargo-mutants ~ */ =>\n         {\n             Ok(None)\n         }\n         Err(e) if resource_pressure(&e) => {\n             thread::sleep(RETRY);\n             Ok(None)\n         }\n         Err(e) => Err(e),\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "settled",
+      "return_type": "-> io::Result<Option<T>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 711
+        },
+        "start": {
+          "column": 1,
+          "line": 689
+        }
+      }
+    },
+    "genre": "MatchArmGuard",
+    "name": "crates/glidenfs/src/server.rs:696:16: replace match guard matches!( e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted ) with true in settled",
+    "package": "glidenfs",
+    "replacement": "true",
+    "span": {
+      "end": {
+        "column": 14,
+        "line": 701
+      },
+      "start": {
+        "column": 16,
+        "line": 696
+      }
+    }
+  },
+  {
+    "diff": "--- crates/glidenfs/src/server.rs\n+++ replace match guard matches!( e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted ) with false in settled\n@@ -688,22 +688,17 @@\n \n /// What the accept loop does with accept(2)'s result: serve, look again (the\n /// connection went away, a signal, or resource pressure after [`RETRY`]), or\n /// end the listener with the error.\n fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {\n     match result {\n         Ok(pair) => Ok(Some(pair)),\n         Err(e)\n-            if matches!(\n-                e.kind(),\n-                io::ErrorKind::WouldBlock\n-                    | io::ErrorKind::Interrupted\n-                    | io::ErrorKind::ConnectionAborted\n-            ) =>\n+            if false /* ~ changed by cargo-mutants ~ */ =>\n         {\n             Ok(None)\n         }\n         Err(e) if resource_pressure(&e) => {\n             thread::sleep(RETRY);\n             Ok(None)\n         }\n         Err(e) => Err(e),\n",
+    "file": "crates/glidenfs/src/server.rs",
+    "function": {
+      "function_name": "settled",
+      "return_type": "-> io::Result<Option<T>>",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 711
+        },
+        "start": {
+          "column": 1,
+          "line": 689
+        }
+      }
+    },
+    "genre": "MatchArmGuard",
+    "name": "crates/glidenfs/src/server.rs:696:16: replace match guard matches!( e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted ) with false in settled",
+    "package": "glidenfs",
+    "replacement": "false",
+    "span": {
+      "end": {
+        "column": 14,
+        "line": 701
+      },
+      "start": {
+        "column": 16,
+        "line": 696
+      }
+    }
+  }
+]

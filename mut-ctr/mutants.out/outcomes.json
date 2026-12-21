@@ -1,0 +1,217 @@
+{
+  "outcomes": [
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:50:9: replace Counter::bump with ()",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "Counter::bump",
+            "return_type": "",
+            "span": {
+              "start": {
+                "line": 49,
+                "column": 5
+              },
+              "end": {
+                "line": 54,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 50,
+              "column": 9
+            },
+            "end": {
+              "line": 53,
+              "column": 10
+            }
+          },
+          "replacement": "()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_50_col_9.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_50_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 21.169030928,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=krb5i"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.055373475,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=krb5i",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:50:60: replace + with - in Counter::bump",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "Counter::bump",
+            "return_type": "",
+            "span": {
+              "start": {
+                "line": 49,
+                "column": 5
+              },
+              "end": {
+                "line": 54,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 50,
+              "column": 60
+            },
+            "end": {
+              "line": 50,
+              "column": 61
+            }
+          },
+          "replacement": "-",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_50_col_60.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_50_col_60.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 4.326513824,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=krb5i"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.054729521,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=krb5i",
+            "server::tests"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/glidenfs/src/server.rs:50:60: replace + with * in Counter::bump",
+          "package": "glidenfs",
+          "file": "crates/glidenfs/src/server.rs",
+          "function": {
+            "function_name": "Counter::bump",
+            "return_type": "",
+            "span": {
+              "start": {
+                "line": 49,
+                "column": 5
+              },
+              "end": {
+                "line": 54,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 50,
+              "column": 60
+            },
+            "end": {
+              "line": 50,
+              "column": 61
+            }
+          },
+          "replacement": "*",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__glidenfs__src__server.rs_line_50_col_60_001.log",
+      "diff_path": "diff/crates__glidenfs__src__server.rs_line_50_col_60_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 3.30997643,
+          "process_status": "Success",
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=krb5i"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.054237933,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/usr/local/rustup/toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--verbose",
+            "--package=glidenfs@0.1.0",
+            "--features=krb5i",
+            "server::tests"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_mutants": 3,
+  "missed": 0,
+  "caught": 3,
+  "timeout": 0,
+  "unviable": 0,
+  "success": 0,
+  "start_time": "2026-12-21T18:44:01.422749178Z",
+  "end_time": "2026-12-21T18:44:33.482677986Z",
+  "cargo_mutants_version": "27.1.0"
+}
