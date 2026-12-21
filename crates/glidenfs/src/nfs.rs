@@ -96,8 +96,10 @@ pub(crate) fn compound(
     if count == 0 {
         return x.end();
     }
-    // RFC 8881 §16.2.3, the second pass: an XDR decode error is
-    // NFS4ERR_BADXDR for the whole request.
+    // RFC 8881 §16.2.3, the second pass: an operation whose arguments do not
+    // decode answers NFS4ERR_BADXDR in its own slot after the operations
+    // before it. Only a malformed first operation, or bytes after the last,
+    // fail the whole request.
     let decoded = match decode::tier(count) {
         1 => decoded::<1>(x, count, out, export, call, identity)?,
         4 => decoded::<4>(x, count, out, export, call, identity)?,
@@ -121,7 +123,8 @@ pub(crate) fn compound(
 }
 
 enum Decoded {
-    /// The request is not well-formed XDR: no operation ran.
+    /// The request has no decodable first operation, or bytes after the last:
+    /// no operation ran.
     Malformed(Status),
     Answered {
         status: u32,

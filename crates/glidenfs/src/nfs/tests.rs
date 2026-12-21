@@ -192,9 +192,11 @@ impl Fixture {
         Ok((status, x.word()?))
     }
 
-    /// The COMPOUND does not decode (RFC 8881 §16.2.3): BADXDR, no results.
+    /// The last operation does not decode: it answers BADXDR as the fourth
+    /// result, after SEQUENCE, PUTROOTFH and LOOKUP (RFC 8881 §15.1.1.1,
+    /// §16.2.3).
     fn assert_undecodable(&self, request: &Output) -> Result<()> {
-        assert_eq!(self.outcome(request)?, (10036, 0));
+        assert_eq!(self.outcome(request)?, (10036, 4));
         Ok(())
     }
 

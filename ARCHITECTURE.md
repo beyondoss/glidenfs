@@ -289,13 +289,21 @@ releases the slot mutex during execution, then records the result before
 writing the reply. A COMPOUND stops at the first error. Earlier effects can
 remain visible. State and replies are in memory only.
 
-A request is decoded in full before any operation runs (RFC 8881 §16.2.3, the
-second pass), and decoded once. After the header, `nfs/decode.rs` reads each
+A request is decoded before any operation runs (RFC 8881 §16.2.3, the
+second pass), up to the first operation whose arguments do not decode, and
+decoded once. After the header, `nfs/decode.rs` reads each
 operation into an `Op` (`nfs/op.rs`): a typed enum whose variants borrow the
 request buffer. The decoded operations live in a fixed array on the stack, one
 slot per `MAX_OPS`, so decoding allocates nothing per operation. Decoding then
-requires the input to be exhausted. A COMPOUND that does not decode has no
-effect, does not touch the slot, and answers NFS4ERR_BADXDR with no results.
+requires the input to be exhausted. An operation after the first whose
+arguments do not decode (the request ends inside them, or they do not match
+the XDR) is never interpreted: its slot is `Op::Refused` with NFS4ERR_BADXDR
+(§15.1.1.1, an operation status), decoding stops there, the operations before
+it run, and BADXDR is the last result and the COMPOUND status, cached in the
+slot like any executed reply (§2.10.6.1.3) so a retry replays it. A COMPOUND
+whose first operation or header does not decode, or that has bytes after its
+last operation, runs nothing, does not touch the slot, and answers
+NFS4ERR_BADXDR with no results.
 An operation refused whatever its arguments (unknown opcode, SEQUENCE or a
 session operation out of place) is decoded as `Op::Refused` and ends decoding,
 as does a reader whose own refusal is the operation's answer (attributes, an

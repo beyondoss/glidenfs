@@ -1,6 +1,11 @@
-//! RFC 8881 §16.2.3 second pass: decode the whole COMPOUND, once, before
-//! executing any of it. A request that is not well-formed XDR has no side
-//! effect, not even a SEQUENCE slot, and fails as NFS4ERR_BADXDR.
+//! RFC 8881 §16.2.3 second pass: decode the COMPOUND, once, before executing
+//! any of it, up to the first operation whose arguments are not well-formed
+//! XDR. That operation is never interpreted: its slot answers NFS4ERR_BADXDR
+//! (§15.1.1.1 is an operation status, and "the request ends before all the
+//! arguments have been seen" is one of its causes), so the operations before
+//! it, all fully decoded, run and the COMPOUND ends there. A malformed first
+//! operation or header, or bytes after the last operation, have no operation
+//! to answer: the whole request fails as BADXDR and runs nothing.
 //!
 //! Each operation is read exactly once into an [`Op`] that borrows the
 //! request, and execution never reads the request again. Only BADXDR from a
@@ -74,6 +79,15 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
     for (index, slot) in (0..count).zip(ops.slots.iter_mut()) {
         let code = match x.word() {
             Ok(code) => code,
+            // The request ends before the operation's opcode: no operation to
+            // name, so the reply names the illegal one.
+            Err(BAD_XDR) if index > 0 && !wide => {
+                *slot = Some(Op::Refused {
+                    code: ILLEGAL,
+                    status: BAD_XDR,
+                });
+                return Ok(());
+            }
             // The first operation of an oversized request answers itself.
             Err(e) if wide => {
                 *slot = Some(Op::Refused {
@@ -92,6 +106,14 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
         match read {
             Err(e) if wide => {
                 *slot = Some(Op::Refused { code, status: e });
+            }
+            // Op `index` is malformed; its arguments are never interpreted.
+            Err(BAD_XDR) if index > 0 => {
+                *slot = Some(Op::Refused {
+                    code,
+                    status: BAD_XDR,
+                });
+                return Ok(());
             }
             read => read?,
         }

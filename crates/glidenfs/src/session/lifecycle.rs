@@ -602,11 +602,8 @@ pub(in crate::session) fn control(
     result.take(28)?;
     assert_eq!(result.word()?, status);
     result.opaque(0)?;
-    // A request that does not decode runs nothing (RFC 8881 §16.2.3).
-    if status == 10036 {
-        assert_eq!(result.word()?, 0);
-        return result.end();
-    }
+    // An offer that does not decode is BACKCHANNEL_CTL's own BADXDR result,
+    // after SEQUENCE and before the sentinel (RFC 8881 §15.1.1.1, §16.2.3).
     assert_eq!(result.word()?, if status == 0 { 3 } else { 2 });
     assert_eq!(result.word()?, 53);
     assert_eq!(result.word()?, 0);

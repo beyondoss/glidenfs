@@ -1,9 +1,13 @@
-//! RFC 8881 §16.2.3: the whole COMPOUND is decoded before any operation runs.
-//! A request that does not decode has no effect and no SEQUENCE slot use, and
-//! answers NFS4ERR_BADXDR with an empty result array (R-4, RC12, RC13).
+//! RFC 8881 §16.2.3: the COMPOUND is decoded, up to the first operation whose
+//! arguments do not, before any operation runs. Operations before it run and
+//! the operation itself answers NFS4ERR_BADXDR, an operation status
+//! (§15.1.1.1), as the last result (R-4 revised). Bytes after the last
+//! operation, which belong to no operation, fail the whole request with an
+//! empty result array (RC13).
 use super::*;
 
 const BADXDR: u32 = 10036;
+const ILLEGAL: u32 = 10044;
 
 fn rebuilt(request: &Output, tail: &[u8], ops: u32) -> Result<Output> {
     let mut copy = Output(request.0.clone());
@@ -124,47 +128,105 @@ fn bytes_after_the_last_operation_have_no_effect() -> Result<()> {
     Ok(())
 }
 
-// A valid operation followed by a malformed later one: the first has no
-// side effect (§16.2.3 second pass). WRITE is the later op too, cut inside
-// its data.
+// A valid operation followed by a malformed later one. RFC 8881 §16.2.3: "If
+// an operation is executed by the server and the status of that operation is
+// NFS4_OK, then the next operation in the COMPOUND procedure is executed. The
+// server continues this process until there are no more operations to be
+// executed or until one of the operations has a status value other than
+// NFS4_OK." §15.1.1.1: BADXDR "includes situations in which the request ends
+// before all the arguments have been seen." BADXDR is an operation's status,
+// so the REMOVE before the malformed operation runs and the malformed one is
+// the last result. The reply is cached with its slot: the same SEQUENCE
+// replays it byte for byte (§2.10.6.1.3) and removes nothing a second time.
 #[test]
-fn a_malformed_later_operation_stops_every_earlier_one() -> Result<()> {
+fn a_malformed_later_operation_follows_the_operations_before_it() -> Result<()> {
     let f = Fixture::new()?;
-    let path = f.root.join("file");
-    fs::write(&path, b"untouched")?;
-    let request = f.request(256, 0)?;
     let remove = named(28, b"file")?;
     let write = op(38, &[1, 0, 0, 0, 0, 0, 2, 64], &[&[1, 2, 3]]);
-    for later in [
-        word(9, &[3, 1]),
-        word(38, &[1, 0, 0, 0, 0, 0, 7, 0]),
-        write,
-        word(52, &[2]),
-    ] {
+    for (n, (code, later)) in [
+        (9, word(9, &[3, 1])),
+        (38, word(38, &[1, 0, 0, 0, 0, 0, 7, 0])),
+        (38, write),
+        (52, word(52, &[2])),
+        // A length word beyond the request, then an operation that must not run.
+        (15, [word(15, &[u32::MAX]), word(10, &[])].concat()),
+        // The request ends inside the opcode word.
+        (ILLEGAL, vec![0, 0, 0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = f.root.join("file");
+        fs::write(&path, b"untouched")?;
+        let request = f.request(256, 0)?;
         let bad = rebuilt(&request, &[remove.clone(), later].concat(), 2)?;
-        assert_eq!(f.outcome(&bad)?, (BADXDR, 0));
-        assert!(path.exists());
+        // SEQUENCE, PUTROOTFH, LOOKUP and REMOVE succeeded; the fifth is BADXDR.
+        assert_eq!(f.outcome(&bad)?, (BADXDR, 5), "case {n}");
+        let first = f.run(&bad, BADXDR, 5)?;
+        let tail = first.get(first.len() - 8..).ok_or(BAD_XDR)?;
+        assert_eq!(tail, words(&[code, BADXDR]), "case {n}");
+        assert!(!path.exists(), "case {n}: the operations before it ran");
+        fs::write(&path, b"again")?;
+        assert_eq!(f.run(&bad, BADXDR, 5)?, first, "case {n}: replay");
+        assert!(path.exists(), "case {n}: a replay executes nothing");
+        let _ = fs::remove_file(&path);
     }
-    let good = rebuilt(&request, &remove, 1)?;
-    assert_eq!(f.outcome(&good)?, (0, 4));
-    assert!(!path.exists());
     Ok(())
 }
 
-// Every operation: any prefix of its arguments, and any extra bytes after
-// them, fail the whole COMPOUND with BADXDR and no results.
+// The count is declared as 3 but the request ends in the second operation, and
+// in the third: the operations before the cut run (RFC 8881 §16.2.3) and the
+// cut one answers BADXDR (§15.1.1.1), whichever position it is.
 #[test]
-fn every_operation_decodes_completely_or_not_at_all() -> Result<()> {
+fn a_request_cut_at_the_second_or_third_operation_answers_there() -> Result<()> {
+    // After SEQUENCE and PUTROOTFH, GETATTR with two bitmap words and one
+    // present: 3 of 3. After SEQUENCE alone, LOOKUP with a name cut short:
+    // 2 of 3.
+    let third = [word(24, &[]), word(9, &[2, 1])].concat();
+    let second = [word(15, &[4]), vec![b'a', b'b']].concat();
+    for (label, tail, code, results) in [("3 of 3", third, 9, 3), ("2 of 3", second, 15, 2)] {
+        // A fresh session each: both use sequence 1 of slot 0.
+        let f = Fixture::new()?;
+        let request = f.request(256, 0)?;
+        let mut bad = Output(request.0.get(..48).ok_or(BAD_XDR)?.to_vec());
+        bad.0.extend_from_slice(&tail);
+        bad.patch(8, 3)?;
+        assert_eq!(f.outcome(&bad)?, (BADXDR, results), "{label}");
+        let first = f.run(&bad, BADXDR, results)?;
+        assert_eq!(
+            first.get(first.len() - 8..),
+            Some(words(&[code, BADXDR]).as_slice()),
+            "{label}"
+        );
+        assert_eq!(f.run(&bad, BADXDR, results)?, first, "{label}: replay");
+    }
+    Ok(())
+}
+
+// Every operation: any prefix of its arguments answers BADXDR as that
+// operation's result (RFC 8881 §15.1.1.1); any extra bytes after the last
+// operation fail the whole COMPOUND with BADXDR and no results (RC13).
+#[test]
+fn every_operation_decodes_completely_or_answers_badxdr() -> Result<()> {
     let f = Fixture::new()?;
     let request = f.request(256, 0)?;
+    // A BADXDR answer used its slot (RFC 8881 §2.10.6.1.3): each request that
+    // reaches SEQUENCE carries the next sequence id.
+    let mut next = 0;
+    let mut sequenced = |mut x: Output| -> Result<Output> {
+        next += 1;
+        x.patch(32, next)?;
+        Ok(x)
+    };
     for (label, op) in grammar()? {
         for cut in 1..op.len() {
-            let bad = rebuilt(&request, op.get(..cut).ok_or(BAD_XDR)?, 1)?;
-            assert_eq!(f.outcome(&bad)?, (BADXDR, 0), "{label} cut at {cut}");
+            let bad = sequenced(rebuilt(&request, op.get(..cut).ok_or(BAD_XDR)?, 1)?)?;
+            assert_eq!(f.outcome(&bad)?, (BADXDR, 4), "{label} cut at {cut}");
         }
+        // Not decoded as a whole, so SEQUENCE never ran: no slot used.
         let tail = rebuilt(&request, &[op.clone(), vec![0, 0, 0, 0]].concat(), 1)?;
         assert_eq!(f.outcome(&tail)?, (BADXDR, 0), "{label} with a tail");
-        let whole = rebuilt(&request, &op, 1)?;
+        let whole = sequenced(rebuilt(&request, &op, 1)?)?;
         assert_ne!(f.outcome(&whole)?.1, 0, "{label} decodes whole");
     }
     Ok(())
