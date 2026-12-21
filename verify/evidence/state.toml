@@ -1,0 +1,390 @@
+family = "state"
+audit = "verify/audit/state.md"
+
+# Paired case: crates/verify/src/wire/state_rows.rs, run by fixture::paired::live_ext4_state.
+# Offsets index the errata-corrected RFC 8881 text (Duvet). Find one with `rowev.py locate`.
+# Each row's expectation is the RFC sentence quoted; no value comes from reading the server path.
+[[case]]
+name = "state"
+test = "live_ext4_state"
+
+[[row]]
+id = "ST-K02"
+case = "state"
+offsets = [1447753]
+quote = "rca_one_fs is FALSE, a global RECLAIM_COMPLETE"
+step = "reclaim-global"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row]]
+id = "ST-K03"
+case = "state"
+offsets = [1448359]
+quote = "When the current filehandle designates a filehandle"
+step = "reclaim-one-fs"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row]]
+id = "ST-K06"
+case = "state"
+offsets = [936110]
+quote = "The client previously sent a successful RECLAIM_COMPLETE"
+step = "reclaim-again"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row]]
+id = "ST-H01"
+case = "state"
+offsets = [1204351]
+quote = "share_access & ~OPEN4_SHARE_ACCESS_WANT_DELEG_MASK) MUST be one"
+step = "open-access-0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:INVAL"]
+[row.deviation.linux]
+why = "Linux decodes share_access and share_deny in the XDR layer and answers BADXDR; RFC 8881 §18.16.3 and §18.18.3 require NFS4ERR_INVAL for a value outside READ, WRITE, BOTH (access) or 0-3 (deny)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:BADXDR"]
+
+[[row]]
+id = "ST-O26"
+case = "state"
+offsets = [1204351]
+quote = "share_access & ~OPEN4_SHARE_ACCESS_WANT_DELEG_MASK) MUST be one"
+step = "open-access-4"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:INVAL"]
+[row.deviation.linux]
+why = "Linux decodes share_access and share_deny in the XDR layer and answers BADXDR; RFC 8881 §18.16.3 and §18.18.3 require NFS4ERR_INVAL for a value outside READ, WRITE, BOTH (access) or 0-3 (deny)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:BADXDR"]
+
+[[row]]
+id = "ST-H04"
+case = "state"
+offsets = [1204351]
+quote = "share_access & ~OPEN4_SHARE_ACCESS_WANT_DELEG_MASK) MUST be one"
+step = "open-deny-4"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:INVAL"]
+[row.deviation.linux]
+why = "Linux decodes share_access and share_deny in the XDR layer and answers BADXDR; RFC 8881 §18.16.3 and §18.18.3 require NFS4ERR_INVAL for a value outside READ, WRITE, BOTH (access) or 0-3 (deny)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:BADXDR"]
+
+[[row]]
+id = "ST-O29"
+case = "state"
+offsets = [1206613]
+quote = "NFS4ERR_ISDIR will be returned"
+
+[[row.check]]
+step = "open-isdir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:ISDIR"]
+
+[[row.check]]
+step = "open-notdir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NOTDIR"]
+
+[[row]]
+id = "ST-O08"
+case = "state"
+offsets = [1185246]
+quote = "derive the client ID from the session ID of the SEQUENCE"
+step = "open-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "ST-O09"
+case = "state"
+offsets = [1185345]
+quote = "The \"seqid\" field of the request is not used"
+step = "open-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "ST-S05"
+case = "state"
+offsets = [383279]
+quote = "first created, the server returns a stateid"
+step = "open-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["res.OPEN.stateid['seqid'] == 1"]
+
+[[row]]
+id = "ST-O14"
+case = "state"
+offsets = [1190552]
+quote = "OPEN4_RESULT_CONFIRM is deprecated"
+step = "open-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["res.OPEN.rflags & 2 == 0"]
+
+[[row]]
+id = "ST-H09"
+case = "state"
+offsets = [465297]
+quote = "\"other\" value matches that of the original open"
+step = "open-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.stateid['other'] == at('open-first').res.OPEN.stateid['other']",
+  "res.OPEN.stateid['seqid'] == at('open-first').res.OPEN.stateid['seqid'] + 1",
+]
+
+[[row]]
+id = "ST-H17"
+case = "state"
+offsets = [456620]
+quote = "multiple open-owners, a client will have multiple OPEN stateids"
+step = "open-second-owner"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = ["res.OPEN.stateid['other'] != at('open-first').res.OPEN.stateid['other']"]
+
+[[row]]
+id = "ST-T03"
+case = "state"
+offsets = [1438513]
+quote = "returns the status code that would be returned"
+
+[[row.check]]
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0, 10024, 10025, 10025, 10025, 10025, 10025, 0]"]
+
+[[row]]
+id = "ST-T07"
+case = "state"
+offsets = [1439021]
+quote = "Special stateids are always considered invalid"
+
+[[row.check]]
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes[4] == 10025 and res.TEST_STATEID.status_codes[5] == 10025"]
+
+[[row]]
+id = "ST-T10"
+case = "state"
+offsets = [1439335]
+quote = "The valid status values in the returned"
+
+[[row.check]]
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["len(res.TEST_STATEID.status_codes) == 8 and res.TEST_STATEID.status_codes[3] == 10025"]
+
+[[row]]
+id = "ST-S07"
+case = "state"
+offsets = [384841]
+quote = "is required to return NFS4ERR_OLD_STATEID"
+
+[[row.check]]
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes[1] == 10024 and res.TEST_STATEID.status_codes[2] == 10025"]
+
+[[row.check]]
+step = "close-old"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OLD_STATEID"]
+
+[[row.check]]
+step = "close-future"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "ST-S17"
+case = "state"
+offsets = [388895]
+quote = "NFS4_UINT32_MAX, the stateid represents a reserved"
+
+[[row.check]]
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes[6] == 10025"]
+
+[[row]]
+id = "ST-S18"
+case = "state"
+offsets = [389087]
+quote = "If a stateid value is used that has"
+
+[[row.check]]
+step = "free-ones"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row]]
+id = "ST-F05"
+case = "state"
+offsets = [1353947]
+quote = "If there are valid locks"
+
+[[row.check]]
+step = "free-open"
+expect = ["SEQUENCE:OK", "FREE_STATEID:LOCKS_HELD"]
+
+[[row]]
+id = "ST-F07"
+case = "state"
+offsets = [1353947]
+quote = "If there are valid locks"
+
+[[row.check]]
+step = "test-after-free"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+[[row]]
+id = "ST-S03"
+case = "state"
+offsets = [395083]
+quote = "does not match the current filehandle, return"
+
+[[row.check]]
+step = "close-wrong-fh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "ST-D02"
+case = "state"
+offsets = [1213330]
+quote = "share_access & ~OPEN4_SHARE_ACCESS_WANT_DELEG_MASK) are"
+
+[[row.check]]
+step = "downgrade-access-0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:INVAL"]
+[row.check.deviation.linux]
+why = "Linux decodes share_access and share_deny in the XDR layer and answers BADXDR; RFC 8881 §18.16.3 and §18.18.3 require NFS4ERR_INVAL for a value outside READ, WRITE, BOTH (access) or 0-3 (deny)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:BADXDR"]
+
+[[row]]
+id = "ST-H12"
+case = "state"
+offsets = [467250]
+quote = "The \"seqid\" value in the returned stateid MUST be incremented"
+
+[[row.check]]
+step = "downgrade-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK"]
+assert = ["res.OPEN_DOWNGRADE.open_stateid['other'] == at('open-upgrade').res.OPEN.stateid['other']", "res.OPEN_DOWNGRADE.open_stateid['seqid'] == at('open-upgrade').res.OPEN.stateid['seqid'] + 1"]
+
+[[row]]
+id = "ST-C03"
+case = "state"
+offsets = [1121654]
+quote = "The argument seqid MAY have any value"
+
+[[row.check]]
+step = "close-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK", "GETFH:OK"]
+
+[[row]]
+id = "ST-C04"
+case = "state"
+offsets = [1121654]
+quote = "The argument seqid MAY have any value"
+
+[[row.check]]
+step = "close-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('open-first').res.GETFH.object"]
+
+[[row]]
+id = "ST-C07"
+case = "state"
+offsets = [1122639]
+quote = "the server SHOULD return the invalid special stateid"
+
+[[row.check]]
+step = "close-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK", "GETFH:OK"]
+assert = ["res.CLOSE.open_stateid['seqid'] == 4294967295"]
+
+[[row]]
+id = "ST-S15"
+case = "state"
+offsets = [387959]
+quote = "When \"other\" is zero and \"seqid\" is one, the stateid represents the current"
+step = "open-close-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "CLOSE:OK"]
+
+[[row]]
+id = "ST-S20"
+case = "state"
+offsets = [389876]
+quote = "Stateids must remain valid until either a client restart"
+
+[[row.check]]
+step = "test-after-close"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+[[row.check]]
+step = "close-closed"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "ST-C09"
+case = "state"
+offsets = [394800]
+quote = "If the table index field is outside the range of the associated table"
+step = "close-unknown"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "ST-F11"
+case = "state"
+offsets = [394800]
+quote = "If the table index field is outside the range of the associated table"
+step = "free-unknown"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row]]
+id = "ST-X01"
+case = "state"
+offsets = [983208]
+quote = "OPEN_CONFIRM | NFS4ERR_NOTSUPP"
+step = "open-confirm"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_CONFIRM:NOTSUPP"]
+
+[[row]]
+id = "ST-F01"
+case = "state"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+step = "free-short"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BADXDR"]
+
+[[row]]
+id = "ST-T01"
+case = "state"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+step = "test-short"
+expect = ["SEQUENCE:OK", "TEST_STATEID:BADXDR"]
+
+[[row]]
+id = "ST-O01"
+case = "state"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+step = "open-short"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:BADXDR"]
+
+[[row]]
+id = "ST-C01"
+case = "state"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+step = "close-short"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BADXDR"]
+
+[[row]]
+id = "ST-K04"
+case = "state"
+offsets = [1448533]
+quote = "Once a RECLAIM_COMPLETE is done, there can be no further reclaim"
+step = "open-reclaim-late"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row]]
+id = "ST-D03"
+case = "state"
+offsets = [1214422]
+quote = "If the above constraints are not respected, the server SHOULD return"
+step = "downgrade-beyond"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:INVAL"]

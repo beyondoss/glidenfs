@@ -460,6 +460,22 @@ fn budget_syncs(server: &mut Service) -> Result<u64> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_state() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::state_rows::check(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_shares() -> Result<()> {
     ext4_pair(|server, dir, peer, nonce, log, _| {
         wire::shares::check(

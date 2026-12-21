@@ -31,6 +31,8 @@ pub(crate) mod remainder_rows;
 #[cfg(test)]
 pub(crate) mod sessions_rows;
 #[cfg(test)]
+pub(crate) mod state_rows;
+#[cfg(test)]
 pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;

@@ -91,6 +91,7 @@ ARGS = {
     "SAVEFH": "void", "RESTOREFH": "void", "LOOKUPP": "void",
     "COMMIT": "{offset:u64 count:u32}",
     "OPEN": OPEN_ARGS,
+    "OPEN_DOWNGRADE": f"{{open_stateid:{STATEID} seqid:u32 share_access:u32 share_deny:u32}}",
     "CLOSE": f"{{seqid:u32 open_stateid:{STATEID}}}",
     "LOCK": (f"{{locktype:u32 reclaim:bool offset:u64 length:u64 locker:{{new_lock_owner:bool "
              f"body:switch(new_lock_owner){{True:{{open_seqid:u32 open_stateid:{STATEID} lock_seqid:u32 lock_owner:{OWNER}}} "
@@ -129,6 +130,7 @@ RESULTS = {
     "PUTFH": "void", "PUTROOTFH": "void", "PUTPUBFH": "void", "SAVEFH": "void", "RESTOREFH": "void",
     "LOOKUPP": "void", "GETFH": "{object:opaque}", "COMMIT": "{writeverf:b8}",
     "OPEN": OPEN_RESULT,
+    "OPEN_DOWNGRADE": f"{{open_stateid:{STATEID}}}",
     "CLOSE": f"{{open_stateid:{STATEID}}}",
     "LOCK": f"{{lock_stateid:{STATEID}}}",
     "LOCKT": "void",
