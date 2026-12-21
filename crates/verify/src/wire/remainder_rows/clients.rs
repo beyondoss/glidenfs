@@ -14,7 +14,7 @@ use super::{
     EID5B, EID5D, EID5F, EID5H, EID6, EID6B, EID6D, EID6F, EID6H, EID8, RECC1, RECC2, RECC3, RECC4,
     DELEG4, DELEG9, SEQ9C, SEQ9E, SEQ9F, SEQ11, SEQ12, directory_handle, file_handle, open_call,
 };
-use super::super::io_recovery_rows::{close, opened};
+use super::super::io_recovery_rows::close;
 use std::path::Path;
 
 const OP_EXCHANGE_ID: u32 = 42;
@@ -23,6 +23,7 @@ const OP_DESTROY_CLIENTID: u32 = 57;
 const OP_RECLAIM_COMPLETE: u32 = 58;
 const OP_GETATTR: u32 = 9;
 const OP_LOOKUP: u32 = 15;
+const OP_OPEN: u32 = 18;
 const OP_ILLEGAL: u32 = 10_044;
 /// `OPEN4_SHARE_ACCESS_WANT_NO_DELEG` and `_WANT_READ_DELEG` (RFC 8881 §18.16.1).
 const WANT_NO_DELEG: u32 = 0x0400;
@@ -503,10 +504,22 @@ fn delegation_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let (a, mut session_a) = settled_client(rec, (nonce, "d9a"), ["d9a-exchange", "d9a-session", "d9a-reclaim"])?;
     let open = open_data(a.id, ACCESS_BOTH, b"remainder-d9a")?;
     let sent = session_a.call(rec, ("d9-write-open", &[]), (&open, 4))?;
-    let stateid = opened(&sent.reply)?;
+    let stateid = opened_in_fixture(&sent.reply)?;
     let (b, mut session_b) = settled_client(rec, (nonce, "d9b"), ["d9b-exchange", "d9b-session", "d9b-reclaim"])?;
     let open = open_data(b.id, ACCESS_READ | WANT_READ_DELEG, b"remainder-d9b")?;
     session_b.call(rec, ("d9-read-want-deleg", &[DELEG9]), (&open, 4))?;
     let close = then(file_handle()?, &close(&stateid));
     session_a.call(rec, ("d9-write-close", &[]), (&close, 5)).map(|_| ())
+}
+
+/// The stateid of the OPEN that follows SEQUENCE, PUTROOTFH and the two LOOKUPs of `directory_handle`.
+fn opened_in_fixture(reply: &[u8]) -> Result<[u8; 16]> {
+    let mut res = compound_results(reply)?;
+    res.op(53)?;
+    res.take(SEQUENCE_BODY)?;
+    res.op(OP_PUTROOTFH)?;
+    res.op(OP_LOOKUP)?;
+    res.op(OP_LOOKUP)?;
+    res.op(OP_OPEN)?;
+    res.fixed()
 }
