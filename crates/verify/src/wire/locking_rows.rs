@@ -170,7 +170,10 @@ fn with_stateid(op: u32, id: &StateId) -> Call {
 }
 
 fn test_stateids(ids: &[StateId]) -> Result<Call> {
-    let mut call = ops(&[OP_TEST_STATEID, u32::try_from(ids.len()).map_err(|_| "stateids")?]);
+    let mut call = ops(&[
+        OP_TEST_STATEID,
+        u32::try_from(ids.len()).map_err(|_| "stateids")?,
+    ]);
     for id in ids {
         stateid(&mut call, id);
     }
@@ -224,7 +227,12 @@ fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
 
 /// EXCHANGE_ID, CREATE_SESSION and RECLAIM_COMPLETE for a second client.
 fn second_client(rec: &mut Recorder<'_>, nonce: u64) -> Result<Client> {
-    let sent = rec.call("exchange-id-b", &[LK_08], 1, &exchange_id(nonce ^ SECOND_CLIENT_SALT)?)?;
+    let sent = rec.call(
+        "exchange-id-b",
+        &[LK_08],
+        1,
+        &exchange_id(nonce ^ SECOND_CLIENT_SALT)?,
+    )?;
     let mut res = compound_results(&sent.reply)?;
     res.op(42)?;
     let (id, first) = (res.quad()?, res.word()?);
@@ -267,7 +275,14 @@ pub(crate) fn check(
     let mut walk = ops(&[OP_PUTROOTFH]);
     walk = then(walk, &lookup("v000")?);
     walk = then(walk, &lookup("d000")?);
-    let reply = send(&mut rec, &mut a, "lookup-dir", &[], 4, &then(walk, &getfh()))?;
+    let reply = send(
+        &mut rec,
+        &mut a,
+        "lookup-dir",
+        &[],
+        4,
+        &then(walk, &getfh()),
+    )?;
     let directory = handle_after(&reply, &[OP_PUTROOTFH, OP_LOOKUP, OP_LOOKUP])?;
     let open_call = |client: u64, owner: &[u8]| -> Result<Call> {
         Ok(then(
@@ -275,9 +290,11 @@ pub(crate) fn check(
             &getfh(),
         ))
     };
-    let reply = send(&mut rec, &mut a, "open-a", &[], 3, &open_call(a.id, b"oa")?)?;
+    let call = open_call(a.id, b"oa")?;
+    let reply = send(&mut rec, &mut a, "open-a", &[], 3, &call)?;
     let (open_a, file) = open_result(&reply)?;
-    let reply = send(&mut rec, &mut b, "open-b", &[], 3, &open_call(b.id, b"ob")?)?;
+    let call = open_call(b.id, b"ob")?;
+    let reply = send(&mut rec, &mut b, "open-b", &[], 3, &call)?;
     let (open_b, _) = open_result(&reply)?;
     let with_file = |tail: Call| -> Call {
         let mut call = Call::default();
@@ -296,7 +313,14 @@ pub(crate) fn check(
 
     // B meets A's lock: LOCKT and LOCK are denied and name A's client id (not B's, not the argument's).
     let call = with_file(lockt(WRITE_LT, 5, 10, FOREIGN_CLIENT_ID, b"lb")?);
-    send(&mut rec, &mut b, "lockt-b-denied", &[LK_07, LK_08, LK_12], 2, &call)?;
+    send(
+        &mut rec,
+        &mut b,
+        "lockt-b-denied",
+        &[LK_07, LK_08, LK_12],
+        2,
+        &call,
+    )?;
     let call = with_file(lock_new(
         (WRITE_LT, 5, 10),
         (&open_b, 0, 0),
@@ -311,11 +335,7 @@ pub(crate) fn check(
     held_a = lock_result(&reply, OP_LOCK)?;
     ensure(held_a[4..] == before[4..], "lock stateid other changed")?;
     let call = then(
-        with_file(lock_new(
-            (READ_LT, 20, 10),
-            (&open_b, 0, 0),
-            (b.id, b"lb"),
-        )?),
+        with_file(lock_new((READ_LT, 20, 10), (&open_b, 0, 0), (b.id, b"lb"))?),
         &getfh(),
     );
     let reply = send(&mut rec, &mut b, "lock-b-read", &[LK_17], 3, &call)?;
@@ -367,7 +387,14 @@ pub(crate) fn check(
 
     // LOCKU ignores seqid and accepts any legal locktype; the stateid advances by one.
     let call = with_file(locku(READ_LT, IGNORED_UNLOCK_SEQID, &held_a, 0, 5));
-    let reply = send(&mut rec, &mut a, "locku-sub", &[LK_27, LK_29, LK_30], 2, &call)?;
+    let reply = send(
+        &mut rec,
+        &mut a,
+        "locku-sub",
+        &[LK_27, LK_29, LK_30],
+        2,
+        &call,
+    )?;
     held_a = lock_result(&reply, OP_LOCKU)?;
 
     let mut release = ops(&[OP_RELEASE_LOCKOWNER]);
@@ -392,9 +419,19 @@ pub(crate) fn check(
     let mut busy = ops(&[OP_DESTROY_CLIENTID]);
     busy.quad(b.id);
     send(&mut rec, &mut a, "ti-destroy-busy", &[TI_15], 1, &busy)?;
-    rec.call("ti-seq-unknown", &[TI_16], 1, &sequence(&BOGUS_SESSION, 1, 0, false))?;
+    rec.call(
+        "ti-seq-unknown",
+        &[TI_16],
+        1,
+        &sequence(&BOGUS_SESSION, 1, 0, false),
+    )?;
     let stale = a.id ^ (0x5555 << 48);
-    rec.call("ti-create-stale", &[TI_17], 1, &create_session(stale, first))?;
+    rec.call(
+        "ti-create-stale",
+        &[TI_17],
+        1,
+        &create_session(stale, first),
+    )?;
     let mut unknown = ops(&[OP_DESTROY_CLIENTID]);
     unknown.quad(stale);
     rec.call("ti-destroyclient-stale", &[TI_17], 1, &unknown)?;
