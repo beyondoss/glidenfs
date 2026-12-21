@@ -863,7 +863,7 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 - Each export allows one session per 8 KiB of replay budget up to 2,048
   sessions. The 256-export case allows 256 sessions per export. Grants
   still require enough bytes to reserve complete slots. The first 64
-  sessions can obtain up to 16 slots each. Subsequent grants divide
+  sessions can obtain up to 32 slots each (so one connection can run 32 requests at once; a full grant reserves about 2.25 MiB of replay budget, so a 64 MiB export fully grants about 28 sessions before later ones get fewer). Subsequent grants divide
   remaining slots over available session positions with a minimum of
   one if it fits. Existing grants are unchanged. The replay
   reservation covers retained payloads and slot state only. Allocator

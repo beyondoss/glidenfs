@@ -387,6 +387,32 @@ fn cs_backchannel_slot_counts_match_the_clients_offer() -> Result<()> {
     Ok(())
 }
 
+// RFC 8881 §18.36.3: "For the fore channel, the server MAY change the
+// requested value" of ca_maxrequests. A client that offers 64 slots gets 32:
+// that is how many requests one connection executes at once (ARCHITECTURE.md,
+// "Concurrent execution on one connection").
+#[test]
+fn cs_a_fore_channel_offer_of_64_slots_is_granted_32() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut by = who("alice");
+    let client = pending(&f, &mut by, b"client", 1)?;
+    let offer = |slots| [0, 69632, 69632, 2128, 35, slots];
+    let (status, body) = create(
+        &f,
+        &mut by,
+        client,
+        (1, 0),
+        (offer(64), offer(8)),
+        &[123, 1, 0],
+    )?;
+    assert_eq!(status, OK);
+    let mut r = Input(&body);
+    r.take(16 + 8 + 16)?;
+    assert_eq!(r.word()?, 16, "forechannel operations");
+    assert_eq!(r.word()?, 32, "forechannel slots");
+    Ok(())
+}
+
 // RFC 8881 §18.33.3 and §2.10.6.1: BACKCHANNEL_CTL is not allowed outside a
 // session, so as the first operation it is NFS4ERR_OP_NOT_IN_SESSION and the
 // COMPOUND stops there.

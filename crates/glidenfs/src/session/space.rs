@@ -76,6 +76,13 @@ impl Drop for Charge {
     }
 }
 
+/// Most slots one session is granted: the requests of one connection that can
+/// execute at once (RFC 8881 §2.10.6.1: the server picks `ca_maxrequests`).
+/// Each slot reserves its request and cached reply bytes from the export's
+/// replay budget, so doubling this halves how many sessions a 64 MiB export
+/// can fully grant (about 28 at 2.3 MiB each).
+pub(in crate::session) const SLOTS: usize = 32;
+
 #[derive(Default)]
 pub(super) struct Space {
     free: Arc<AtomicUsize>,
@@ -109,9 +116,9 @@ impl Space {
             return Err(NO_SPACE);
         }
         let limit = if live < 64 {
-            16
+            SLOTS
         } else {
-            (capacity / remaining).clamp(1, 16)
+            (capacity / remaining).clamp(1, SLOTS)
         };
         let slots = (fore.slots as usize).min(limit).min(capacity);
         if slots == 0 {

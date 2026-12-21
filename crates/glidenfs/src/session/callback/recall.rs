@@ -4,7 +4,7 @@ use super::*;
 use crate::status::DELAY;
 
 // One snapshot for the hot SEQUENCE path. All values are slot IDs,
-// bounded by the server's 16-slot ceiling. Writes hold the routes mutex.
+// bounded by the server's 32-slot ceiling (space::SLOTS). Writes hold the routes mutex.
 #[derive(Clone, Copy)]
 pub(in crate::session) struct Window {
     pub(in crate::session) highest: u32,
@@ -23,7 +23,9 @@ impl Window {
     }
     fn packed(self) -> u32 {
         debug_assert!(
-            self.target <= self.highest && self.highest <= self.retained && self.retained < 16
+            self.target <= self.highest
+                && self.highest <= self.retained
+                && (self.retained as usize) < crate::session::space::SLOTS
         );
         self.highest | self.target << 8 | self.retained << 16
     }
