@@ -10,6 +10,9 @@ use super::evidence::{
 use super::*;
 use std::path::Path;
 
+mod exports;
+mod more;
+mod restart;
 mod scratch;
 
 const OP_ACCESS: u32 = 3;
@@ -161,7 +164,45 @@ const NR30: (&str, &[u64]) = ("NR-30", &[1_108_938]);
 const NV01: (&str, &[u64]) = ("NV-01", &[1_166_669]);
 const NV03: (&str, &[u64]) = ("NV-03", &[1_167_669]);
 const NV05: (&str, &[u64]) = ("NV-05", &[344_980]);
+const NF30: (&str, &[u64]) = ("NF-30", &[920_192]);
+const NL28: (&str, &[u64]) = ("NL-28", &[1_142_145]);
+const NF11: (&str, &[u64]) = ("NF-11", &[242_309]);
+const NA14A: (&str, &[u64]) = ("NA-14a", &[279_669]);
+const NA14B: (&str, &[u64]) = ("NA-14b", &[279_669]);
+const NF09: (&str, &[u64]) = ("NF-09", &[920_303]);
+const NR32: (&str, &[u64]) = ("NR-32", &[918_590]);
 const NV04: (&str, &[u64]) = ("NV-04", &[1_167_445]);
+const NF02: (&str, &[u64]) = ("NF-02", &[1_215_663]);
+const NF21: (&str, &[u64]) = ("NF-21", &[1_249_817]);
+const NF25: (&str, &[u64]) = ("NF-25", &[1_248_477]);
+const NF04: (&str, &[u64]) = ("NF-04", &[1_217_197]);
+const NF12: (&str, &[u64]) = ("NF-12", &[240_822]);
+const NF17: (&str, &[u64]) = ("NF-17", &[1_140_672]);
+const NF19: (&str, &[u64]) = ("NF-19", &[1_140_672]);
+const NF28: (&str, &[u64]) = ("NF-28", &[922_006]);
+const NF29: (&str, &[u64]) = ("NF-29", &[1_252_884]);
+const NL06: (&str, &[u64]) = ("NL-06", &[932_800]);
+const NA17: (&str, &[u64]) = ("NA-17", &[280_689]);
+const NA20: (&str, &[u64]) = ("NA-20", &[278_225]);
+const NA23: (&str, &[u64]) = ("NA-23", &[285_596]);
+const NA24: (&str, &[u64]) = ("NA-24", &[281_791]);
+const NA25: (&str, &[u64]) = ("NA-25", &[1_264_422]);
+const NA26: (&str, &[u64]) = ("NA-26", &[222_768]);
+const NV06: (&str, &[u64]) = ("NV-06", &[1_264_422]);
+const NA13: (&str, &[u64]) = ("NA-13", &[1_258_369]);
+const NA10: (&str, &[u64]) = ("NA-10", &[296_174]);
+const NA11: (&str, &[u64]) = ("NA-11", &[296_174]);
+const NC24: (&str, &[u64]) = ("NC-24", &[1_141_951]);
+const NA32: (&str, &[u64]) = ("NA-32", &[1_258_369]);
+const NC25: (&str, &[u64]) = ("NC-25", &[1_142_145]);
+const NC26: (&str, &[u64]) = ("NC-26", &[1_141_951]);
+const NC37: (&str, &[u64]) = ("NC-37", &[1_240_541]);
+const NR04: (&str, &[u64]) = ("NR-04", &[1_229_840]);
+const NR31: (&str, &[u64]) = ("NR-31", &[1_116_250]);
+const NR33: (&str, &[u64]) = ("NR-33", &[1_120_272]);
+const NV02: (&str, &[u64]) = ("NV-02", &[1_166_751]);
+const NV07: (&str, &[u64]) = ("NV-07", &[1_265_289]);
+const NV08: (&str, &[u64]) = ("NV-08", &[1_265_289]);
 
 fn named(op: u32, name: &[u8]) -> Result<Call> {
     let mut call = ops(&[op]);
@@ -250,7 +291,7 @@ fn list_directory(w: &mut Walk<'_, '_>, root: &Call, in_dir: &Call) -> Result<()
         w.go(step, &[NR11], &[&ls, &lookup(name)?, &getattr(&wanted)])?;
     }
     let first = readdir_from(0, NO_VERIFIER, DIR_COUNT, MAX_COUNT);
-    let sent = w.go("readdir-all", &[NR01, NR05, NR10], &[&ls, &first])?;
+    let sent = w.go("readdir-all", &[NR01, NR04, NR05, NR10], &[&ls, &first])?;
     let page = page_after(&sent, &[22])?;
     let next = readdir_from(page.first_cookie, page.verifier, DIR_COUNT, MAX_COUNT);
     w.go("readdir-cont", &[NR01], &[&ls, &next])?;
@@ -386,10 +427,11 @@ pub(crate) fn check(
     let (savefh, restorefh) = (ops(&[OP_SAVEFH]), ops(&[OP_RESTOREFH]));
 
     // Handles of the seeded tree: pseudo-root, export, directory, file.
-    w.go("walk-root", &[NF01], &[&root, &getfh])?;
+    let sent = w.go("walk-root", &[NF01], &[&root, &getfh])?;
+    let root_fh = handle_after(&sent, &[OP_PUTROOTFH])?;
     let sent = w.go("walk-export", &[NL01], &[&root, &lookup("v000")?, &getfh])?;
     let export = handle_after(&sent, &[OP_PUTROOTFH, OP_LOOKUP])?;
-    w.go("public", &[NF03], &[&ops(&[OP_PUTPUBFH]), &getfh])?;
+    w.go("public", &[NF03, NF04], &[&ops(&[OP_PUTPUBFH]), &getfh])?;
     let sent = w.go(
         "walk-dir",
         &[NF05],
@@ -398,7 +440,7 @@ pub(crate) fn check(
     let dir_fh = handle_after(&sent, &[22, OP_LOOKUP])?;
     let sent = w.go(
         "walk-file",
-        &[NF15],
+        &[NF15, NF12],
         &[&putfh(&dir_fh)?, &lookup("item")?, &getfh],
     )?;
     let file = handle_after(&sent, &[22, OP_LOOKUP])?;
@@ -667,6 +709,17 @@ pub(crate) fn check(
 
     list_directory(&mut w, &root, &in_dir)?;
     scratch::run(&mut w, client, &in_dir)?;
+    let in_link = putfh(&link)?;
+    let known = more::Known {
+        client,
+        root_fh: &root_fh,
+        root: &root,
+        in_export: &in_export,
+        in_dir: &in_dir,
+        in_file: &in_file,
+        in_link: &in_link,
+    };
+    more::run(&mut w, &known)?;
 
     // Remove all that was created; a removed directory's handle is stale.
     w.go("remove-hard", &[NC50], &[&in_dir, &remove("ns-hard")?])?;
@@ -676,6 +729,31 @@ pub(crate) fn check(
     w.go("remove-dir", &[], &[&in_par, &remove("ns-dir")?])?;
     w.go("remove-par", &[], &[&in_dir, &remove("ns-par")?])?;
     w.go("remove-dir2", &[], &[&in_dir, &remove("ns-dir2")?])?;
-    w.go("stale-removed", &[NF10], &[&in_made, &getattr(&[1])])?;
+    w.go("stale-removed", &[NF10, NF09], &[&in_made, &getattr(&[1])])?;
     rec.finish(dir)
+}
+
+/// Rows that need a second export (the same tree on a second ext4 disk).
+pub(crate) fn check_exports(
+    streams: [(TcpStream, std::fs::File); 2],
+    case: &'static str,
+    nonce: u64,
+    peer: Peer,
+    build: &str,
+    dir: &Path,
+) -> Result<()> {
+    exports::run(streams, case, nonce, peer, build, dir)
+}
+
+/// Rows decided across a restart of the server.
+pub(crate) fn check_restart(
+    streams: (TcpStream, std::fs::File),
+    case: &'static str,
+    nonce: u64,
+    peer: Peer,
+    build: &str,
+    dir: &Path,
+    control: super::evidence::Control<'_>,
+) -> Result<()> {
+    restart::run(case, streams, nonce, peer, build, dir, control)
 }

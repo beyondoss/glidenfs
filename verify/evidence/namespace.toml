@@ -7,6 +7,16 @@ audit = "verify/audit/namespace.md"
 name = "namespace"
 test = "live_ext4_namespace"
 
+# A server restart (crates/verify/src/wire/namespace_rows/restart.rs).
+[[case]]
+name = "namespace_restart"
+test = "live_ext4_namespace_restart"
+
+# Two exports: export A's handles on export B (crates/verify/src/wire/namespace_rows/exports.rs).
+[[case]]
+name = "namespace_exports"
+test = "live_ext4_namespace_exports"
+
 [[row]]
 id = "NA-01"
 case = "namespace"
@@ -370,6 +380,30 @@ quote = "Illegal NFS filehandle for the current server."
 [[row.check]]
 step = "put-short"
 expect_any = [["SEQUENCE:OK", "PUTFH:BADHANDLE"], ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:BADHANDLE"]]
+
+[[row]]
+id = "NF-09"
+case = "namespace"
+offsets = [920303]
+quote = "Once accepted as valid (by PUTFH), no subsequent status change can cause the filehandle"
+
+[[row.check]]
+step = "stale-removed"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "GETATTR:STALE"], ["SEQUENCE:OK", "PUTFH:STALE"]]
+
+[[row]]
+id = "NR-32"
+case = "namespace"
+offsets = [918590]
+quote = "The arguments for this operation are not valid for some reason, even though they do match those spec"
+
+[[row.check]]
+step = "access-undefined"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "ACCESS:INVAL"]
+
+[[row.check]]
+step = "access-high-bit"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "ACCESS:INVAL"]
 
 [[row]]
 id = "NF-10"
@@ -1027,3 +1061,523 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:INVAL"]
 [row.check.deviation.linux]
 why = "Linux nfsd compares the masked mode and lets NVERIFY pass; RFC 8881 §6.2.4 requires INVAL for mode bits that are not defined, in VERIFY and NVERIFY"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:OK"]
+[[row]]
+id = "NF-02"
+case = "namespace"
+offsets = [1215663]
+quote = "provided as an argument. It clears the current stateid."
+
+[[row.check]]
+step = "cs-cleared"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row]]
+id = "NF-21"
+case = "namespace"
+offsets = [1249817]
+quote = "The SAVEFH operation saves the current filehandle and stateid."
+
+[[row.check]]
+step = "cs-saved"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "SAVEFH:OK", "PUTFH:OK", "OPEN:OK", "CLOSE:OK", "RESTOREFH:OK", "READ:OK", "CLOSE:OK"]
+
+[[row]]
+id = "NF-25"
+case = "namespace"
+offsets = [1248477]
+quote = "The RESTOREFH operation sets the current filehandle and stateid"
+
+[[row.check]]
+step = "cs-saved"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "SAVEFH:OK", "PUTFH:OK", "OPEN:OK", "CLOSE:OK", "RESTOREFH:OK", "READ:OK", "CLOSE:OK"]
+
+[[row]]
+id = "NF-04"
+case = "namespace"
+offsets = [1217197]
+quote = "SHOULD be equivalent."
+
+[[row.check]]
+step = "public"
+expect = ["SEQUENCE:OK", "PUTPUBFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-root').res.GETFH.object"]
+
+[[row]]
+id = "NF-12"
+case = "namespace"
+offsets = [240822]
+quote = "If two filehandles from the same server are equal, they MUST refer to the same file."
+
+[[row.check]]
+step = "walk-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object != at('walk-dir').res.GETFH.object and res.GETFH.object != at('walk-export').res.GETFH.object and at('walk-dir').res.GETFH.object != at('walk-export').res.GETFH.object"]
+
+[[row]]
+id = "NF-17"
+case = "namespace"
+offsets = [1140672]
+quote = "This operation returns the current filehandle value."
+
+[[row.check]]
+step = "getfh-twice"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NF-19"
+case = "namespace"
+offsets = [1140672]
+quote = "This operation returns the current filehandle value."
+
+[[row.check]]
+step = "putfh-pseudo"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-root').res.GETFH.object"]
+
+[[row]]
+id = "NF-28"
+case = "namespace"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required"
+
+[[row.check]]
+step = "leak-getfh"
+expect = ["SEQUENCE:OK", "GETFH:NOFILEHANDLE"]
+
+[[row.check]]
+step = "leak-restore"
+expect = ["SEQUENCE:OK", "RESTOREFH:NOFILEHANDLE"]
+
+[row.check.deviation.linux]
+why = "Linux answers NFS4ERR_RESTOREFH (10030); RFC 8881 \u00a715.1.16.4 says NFSv4.1 superseded it with NFS4ERR_NOFILEHANDLE and \u00a718.27.3 requires NOFILEHANDLE"
+expect = ["SEQUENCE:OK", "RESTOREFH:RESTOREFH"]
+
+[[row]]
+id = "NF-29"
+case = "namespace"
+offsets = [1252884]
+quote = "On success, the current filehandle is consumed (see"
+
+[[row.check]]
+step = "secinfo-consumes"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SECINFO:OK", "GETFH:NOFILEHANDLE"]
+
+[[row.check]]
+step = "secinfo-keeps-saved"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "SECINFO:OK", "RESTOREFH:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NL-06"
+case = "namespace"
+offsets = [932800]
+quote = "A name string in a request consisted of valid UTF-8 characters"
+
+[[row.check]]
+step = "lookup-slash"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:BADNAME"]
+
+[[row]]
+id = "NA-17"
+case = "namespace"
+offsets = [280689]
+quote = "TRUE, if two distinct filehandles are guaranteed to refer to two"
+
+[[row.check]]
+step = "getattr-unique"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs_stop'] == None and res.GETATTR.obj_attributes['attrs'][9] == True"]
+
+[[row]]
+id = "NA-20"
+case = "namespace"
+offsets = [278225]
+quote = "The bit vector that would retrieve all REQUIRED and RECOMMENDED"
+
+[[row.check]]
+step = "getattr-honored"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrmask'] == req.GETATTR.attr_request"]
+
+[[row]]
+id = "NA-26"
+case = "namespace"
+offsets = [222768]
+quote = "The fattr4 data type is used to represent file and directory attributes."
+
+[[row.check]]
+step = "getattr-known"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs_stop'] == None and res.GETATTR.obj_attributes['attrs'][1] == 2"]
+
+[[row]]
+id = "NA-23"
+case = "namespace"
+offsets = [285596]
+quote = "Like fileid, but if the target filehandle is the root of a file system, this attribute represents the fileid of the underlying directory."
+
+[[row.check]]
+step = "mounted-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][20] > 0"]
+
+[[row.check]]
+step = "mounted-export"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs_stop'] == None and res.GETATTR.obj_attributes['attrs'][55] != res.GETATTR.obj_attributes['attrs'][20]"]
+
+[[row]]
+id = "NA-24"
+case = "namespace"
+offsets = [281791]
+quote = "TRUE, if the server is able to change the times for a file system"
+
+[[row.check]]
+step = "getattr-cansettime"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][15] == True"]
+
+[[row.check]]
+step = "settime-client"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][53]['seconds'] == 1000000000"]
+
+[[row.check]]
+step = "settime-server"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][53]['seconds'] > 1700000000"]
+
+[[row]]
+id = "NA-25"
+case = "namespace"
+offsets = [1264422]
+quote = "If the server does not support an attribute as requested by the client"
+
+[[row.check]]
+step = "getattr-high"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['numbers'] == [1]"]
+
+[[row.check]]
+step = "setattr-high"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:ATTRNOTSUPP"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd answers OK with an empty attrsset and ignores the attribute number it does not know (bit 192, beyond its three bitmap words); RFC 8881 \u00a718.30.4 says the server SHOULD return NFS4ERR_ATTRNOTSUPP for an attribute it does not support"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
+
+[[row.check]]
+step = "nverify-high"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:ATTRNOTSUPP"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd ignores the attribute number it does not know (bit 192, beyond its three bitmap words) and compares nothing, so VERIFY passes and NVERIFY answers SAME; RFC 8881 \u00a718.30.4 says the server SHOULD return NFS4ERR_ATTRNOTSUPP for an attribute it does not support"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:SAME"]
+
+[[row]]
+id = "NV-06"
+case = "namespace"
+offsets = [1264422]
+quote = "If the server does not support an attribute as requested by the client"
+
+[[row.check]]
+step = "nverify-high"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:ATTRNOTSUPP"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd ignores the attribute number it does not know (bit 192, beyond its three bitmap words) and compares nothing, so VERIFY passes and NVERIFY answers SAME; RFC 8881 \u00a718.30.4 says the server SHOULD return NFS4ERR_ATTRNOTSUPP for an attribute it does not support"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:SAME"]
+
+[[row.check]]
+step = "verify-high"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:ATTRNOTSUPP"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd ignores the attribute number it does not know (bit 192, beyond its three bitmap words) and compares nothing, so VERIFY passes and NVERIFY answers SAME; RFC 8881 \u00a718.30.4 says the server SHOULD return NFS4ERR_ATTRNOTSUPP for an attribute it does not support"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:OK"]
+
+[[row]]
+id = "NA-13"
+case = "namespace"
+offsets = [1258369]
+quote = "The SETATTR operation changes one or more of the attributes of a file"
+
+[[row.check]]
+step = "setattr-suid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK", "GETATTR:OK"]
+assert = ["res.SETATTR.attrsset[1] & 2 == 2 and res.GETATTR.obj_attributes['attrs'][33] == 2541"]
+
+[[row]]
+id = "NA-10"
+case = "namespace"
+offsets = [296174]
+quote = "owner_group attributes SHOULD return an error"
+
+[[row.check]]
+step = "setattr-owner-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
+
+[[row]]
+id = "NA-11"
+case = "namespace"
+offsets = [296174]
+quote = "owner_group attributes SHOULD return an error"
+
+[[row.check]]
+step = "setattr-owner-bad"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:BADOWNER"]
+
+[[row]]
+id = "NC-24"
+case = "namespace"
+offsets = [1141951]
+quote = "The LINK operation creates an additional newname for the file"
+
+[[row.check]]
+step = "link-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:OK"]
+
+[row.check.deviation.glidenfs]
+why = "ns.rs answers NFS4ERR_NOTSUPP for the LINK of any object that is not a regular file (ARCHITECTURE.md, Files and locks); RFC 8881 \u00a718.9.3 lets LINK name any saved object that is not a directory"
+ledger = "NC-24 CLOSE (lead, ledger-decisions 12-20): documented limit, LINK of a symlink is NOTSUPP"
+rfc = "The LINK operation creates an additional newname for the file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:NOTSUPP"]
+
+[[row]]
+id = "NA-32"
+case = "namespace"
+offsets = [1258369]
+quote = "The SETATTR operation changes one or more of the attributes of a file"
+
+[[row.check]]
+step = "chmod-dir-none"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
+
+[row.check.deviation.glidenfs]
+why = "the server needs the owner's read and search bits to operate on a directory, so a directory mode without them is refused (ARCHITECTURE.md); RFC 8881 \u00a718.30.3 sets no such precondition on SETATTR of mode"
+ledger = "NA-32 CLOSE (lead, ledger-decisions 12-20): documented policy, the server needs owner r-x to operate on a directory"
+rfc = "The SETATTR operation changes one or more of the attributes of a file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:ACCESS"]
+
+[[row]]
+id = "NC-25"
+case = "namespace"
+offsets = [1142145]
+quote = "The existing file and the target directory must reside within the same file system"
+
+[[row.check]]
+step = "link-pseudo"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTROOTFH:OK", "LINK:XDEV"]
+
+[row.check.deviation.linux]
+why = "Linux's pseudo-root is the exported ext4 root, the same file system as the saved file, so XDEV does not apply there; it refuses the LINK because that export is read-only (ROFS, which RFC 8881 \u00a715.2 lists for LINK)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTROOTFH:OK", "LINK:ROFS"]
+
+[[row]]
+id = "NC-26"
+case = "namespace"
+offsets = [1141951]
+quote = "The LINK operation creates an additional newname for the file"
+
+[[row.check]]
+step = "link-removed"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "LINK:STALE"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd keeps the saved handle's dentry for the rest of the COMPOUND and ext4's link(2) of an inode with no names left answers ENOENT, which nfsd sends as NFS4ERR_NOENT; RFC 8881 \u00a715.1.2.7 makes the handle of an object that no longer exists STALE"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "SAVEFH:OK", "PUTFH:OK", "REMOVE:OK", "LINK:NOENT"]
+
+[[row]]
+id = "NC-37"
+case = "namespace"
+offsets = [1240541]
+quote = "The operation is required to be atomic to the client."
+
+[[row.check]]
+step = "rename-subtree"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+
+[[row.check]]
+step = "rename-subtree-intact"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK"]
+
+[[row]]
+id = "NR-04"
+case = "namespace"
+offsets = [1229840]
+quote = "For READDIR arguments, cookie values of one and two SHOULD NOT be"
+
+[[row.check]]
+step = "readdir-all"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
+assert = ["res.READDIR.entries[0]['cookie'] > 2 and res.READDIR.entries[1]['cookie'] > 2"]
+
+[[row]]
+id = "NR-31"
+case = "namespace"
+offsets = [1116250]
+quote = "the server MUST NOT reply with ACCESS4_EXECUTE set in reply's"
+
+[[row.check]]
+step = "access-exec"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "ACCESS:OK"]
+assert = ["res.ACCESS.access & 62 == 0"]
+
+[[row]]
+id = "NR-33"
+case = "namespace"
+offsets = [1120272]
+quote = "Therefore, the mask returned enumerating which access rights can be"
+
+[[row.check]]
+step = "access-delete"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "ACCESS:OK"]
+assert = ["res.ACCESS.supported & 16 == 0 and res.ACCESS.access & 16 == 0"]
+
+[[row]]
+id = "NV-02"
+case = "namespace"
+offsets = [1166751]
+quote = "On success, the current filehandle retains its value."
+
+[[row.check]]
+step = "nverify-keeps-fh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('walk-dir').res.GETFH.object"]
+
+[[row]]
+id = "NV-07"
+case = "namespace"
+offsets = [1265289]
+quote = "If any of the attributes do not match, then the error NFS4ERR_NOT_SAME must be returned."
+
+[[row.check]]
+step = "verify-mode-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:OK"]
+
+[[row.check]]
+step = "verify-mode-differs"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:NOT_SAME"]
+
+[[row.check]]
+step = "nverify-mode-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:SAME"]
+
+[[row.check]]
+step = "nverify-mode-differs"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:OK"]
+
+[[row.check]]
+step = "verify-size-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:OK"]
+
+[[row]]
+id = "NV-08"
+case = "namespace"
+offsets = [1265289]
+quote = "If any of the attributes do not match, then the error NFS4ERR_NOT_SAME must be returned."
+
+[[row.check]]
+step = "verify-owner-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:OK"]
+
+[[row.check]]
+step = "nverify-owner-same"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "NVERIFY:SAME"]
+
+[[row.check]]
+step = "verify-owner-other"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "VERIFY:NOT_SAME"]
+
+
+[[row]]
+id = "NF-30"
+case = "namespace_exports"
+offsets = [920192]
+quote = "Illegal NFS filehandle for the current server."
+
+[[row.check]]
+step = "foreign-handle-b"
+expect_any = [["SEQUENCE:OK", "PUTFH:STALE"], ["SEQUENCE:OK", "PUTFH:BADHANDLE"]]
+
+[row.check.deviation.linux]
+why = "Linux serves both exports from one nfsd with one filehandle space, so export A's handle names a real file there; GlideNFS serves each export as its own server, and RFC 8881 \u00a715.1.2.1 calls a handle that is not the server's BADHANDLE"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "foreign-handle-a"
+expect_any = [["SEQUENCE:OK", "PUTFH:STALE"], ["SEQUENCE:OK", "PUTFH:BADHANDLE"]]
+
+[row.check.deviation.linux]
+why = "Linux serves both exports from one nfsd with one filehandle space, so export B's handle names a real file there; GlideNFS serves each export as its own server, and RFC 8881 \u00a715.1.2.1 calls a handle that is not the server's BADHANDLE"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row]]
+id = "NL-28"
+case = "namespace_exports"
+offsets = [1142145]
+quote = "The existing file and the target directory must reside within the same file system on the server."
+
+[[row.check]]
+step = "link-across"
+expect_any = [["SEQUENCE:OK", "PUTFH:STALE"], ["SEQUENCE:OK", "PUTFH:BADHANDLE"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "LINK:XDEV"]]
+
+[[row]]
+id = "NF-11"
+case = "namespace_restart"
+offsets = [242309]
+quote = "If the server restarts, the NFS server MUST honor the same filehandle value as it did in the server's previous instantiation."
+
+[[row.check]]
+step = "lookup-f"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "change-1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "persist-getattr"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][20] == at('change-1').res.GETATTR.obj_attributes['attrs'][20]"]
+
+[[row.check]]
+step = "persist-lookup"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOOKUP:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('lookup-f').res.GETFH.object"]
+
+[[row]]
+id = "NA-14b"
+case = "namespace_restart"
+offsets = [279669]
+quote = "A value created by the server that the client can use to determine if file data, directory contents, or attributes of the object have been modified."
+
+[[row.check]]
+step = "change-1"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "change-2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "change-3"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][3] != at('change-1').res.GETATTR.obj_attributes['attrs'][3] and res.GETATTR.obj_attributes['attrs'][3] != at('change-2').res.GETATTR.obj_attributes['attrs'][3]"]
+
+[[row]]
+id = "NA-14a"
+case = "namespace"
+offsets = [279669]
+quote = "A value created by the server that the client can use to determine if file data, directory contents, or attributes of the object have been modified."
+
+[[row.check]]
+step = "change-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][3] != at('change-before').res.GETATTR.obj_attributes['attrs'][3]"]
+
+[[row.check]]
+step = "change-dir-2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attrs'][3] != at('change-dir-1').res.GETATTR.obj_attributes['attrs'][3]"]

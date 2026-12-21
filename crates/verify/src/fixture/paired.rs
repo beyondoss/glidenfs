@@ -591,6 +591,25 @@ fn live_ext4_io_recovery_conflict() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_namespace_restart() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::namespace_rows::check_restart(
+            (first, File::create_new(dir.join("client.wire"))?),
+            "namespace_restart",
+            nonce,
+            peer,
+            &build,
+            dir,
+            &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_sessions_restart() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_restart_pair(|server, dir, peer, nonce| {
@@ -789,6 +808,29 @@ fn live_ext4_namespace() -> Result<()> {
     ext4_pair(|server, dir, peer, nonce, _, _| {
         wire::namespace_rows::check(
             (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_namespace_exports() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair_two_exports(|server, second, dir, peer, nonce, _, _| {
+        wire::namespace_rows::check_exports(
+            [
+                (link(server)?, File::create_new(dir.join("client.wire"))?),
+                (
+                    connect(&second)?,
+                    File::create_new(dir.join("client-b.wire"))?,
+                ),
+            ],
+            "namespace_exports",
             nonce,
             peer,
             &build,

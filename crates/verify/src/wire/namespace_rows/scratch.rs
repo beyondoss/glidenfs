@@ -4,7 +4,7 @@
 use super::*;
 use crate::wire::locking_rows::open_result;
 
-const OP_CLOSE: u32 = 4;
+pub(super) const OP_CLOSE: u32 = 4;
 const OP_OPEN: u32 = 18;
 /// OPEN4_SHARE_ACCESS_BOTH, share_deny NONE (RFC 8881 §18.16.1).
 const SHARE_BOTH: u32 = 3;
@@ -15,16 +15,16 @@ const MODE_RW_OWNER: u32 = 0o600;
 /// Bits above the twelve a mode defines (RFC 8881 §6.2.4).
 const UNDEFINED_MODE_BITS: u32 = 0o70000;
 /// time_modify (53) and time_modify_set (54) in the second bitmap word (RFC 8881 §5.8.2.35, §5.8.2.36).
-const TIME_MODIFY_WORD1: u32 = 1 << (53 - 32);
-const TIME_MODIFY_SET_WORD1: u32 = 1 << (54 - 32);
+pub(super) const TIME_MODIFY_WORD1: u32 = 1 << (53 - 32);
+pub(super) const TIME_MODIFY_SET_WORD1: u32 = 1 << (54 - 32);
 /// settime4 SET_TO_CLIENT_TIME4 (RFC 8881 §3.3.5) and the time it carries: 1_000_000_000 s, 0 ns.
-const SET_TO_CLIENT_TIME: u32 = 1;
-const CLIENT_SECONDS: u32 = 1_000_000_000;
+pub(super) const SET_TO_CLIENT_TIME: u32 = 1;
+pub(super) const CLIENT_SECONDS: u32 = 1_000_000_000;
 const OWNER: &[u8] = b"ns-scratch";
 const SCRATCH: &str = "scratch";
 
 /// OPEN of `name` for creation with mode 0600, then GETFH: the stateid and handle come from the reply.
-fn open_create(client: u64, name: &str) -> Result<Call> {
+pub(super) fn open_create(client: u64, name: &str) -> Result<Call> {
     let mut call = ops(&[OP_OPEN, 0, SHARE_BOTH, 0]);
     call.quad(client);
     call.opaque(OWNER)?;
@@ -42,14 +42,14 @@ fn open_create(client: u64, name: &str) -> Result<Call> {
     Ok(call)
 }
 
-fn close(stateid: &[u8; 16]) -> Call {
+pub(super) fn close(stateid: &[u8; 16]) -> Call {
     let mut call = ops(&[OP_CLOSE, 0]);
     call.0.extend_from_slice(stateid);
     call
 }
 
 /// Create `name` (mode 0600) and close it; `rows` are the rows the OPEN answers.
-fn make_file(
+pub(super) fn make_file(
     w: &mut Walk<'_, '_>,
     client: u64,
     in_scratch: &Call,
