@@ -13,6 +13,7 @@ mod locks;
 mod names;
 mod namespace;
 mod open;
+mod persist;
 mod state;
 
 /// Where the current filehandle points when the operation under test runs.

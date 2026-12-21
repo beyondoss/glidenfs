@@ -156,8 +156,3 @@ fn savefh_restorefh_carry_the_stateid_and_namespace_operations_clear_it() -> Res
     }
     Ok(())
 }
-
-pub(super) fn getfh(ops: &mut Files<'_>) -> Result<Vec<u8>> {
-    let reply = op(ops, 10, &[])?;
-    Ok(Input(&reply).opaque(usize::MAX)?.to_vec())
-}

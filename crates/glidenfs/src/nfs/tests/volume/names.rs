@@ -25,7 +25,7 @@ const SET_TO_CLIENT_TIME: u32 = 1;
 const MILLENNIUM: u64 = 1_000_000_000;
 
 /// CREATE of a directory `name` with createattrs `bitmap` and `values`.
-fn create_dir(name: &[u8], bitmap: &[u32], values: &[u8]) -> Result<Output> {
+pub(super) fn create_dir(name: &[u8], bitmap: &[u32], values: &[u8]) -> Result<Output> {
     let mut a = Output::default();
     a.words(&[OP_CREATE, NF4DIR]);
     a.opaque(name)?;
