@@ -207,6 +207,10 @@ quote = "For a WRITE with a stateid value of all bits equal to 1, the server MUS
 step = "write-ones"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
 
+[[row.check]]
+step = "sc-write-ones-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:LOCKED"]
+
 [[row]]
 id = "W-16"
 case = "io_recovery"
@@ -374,3 +378,256 @@ quote = "determine whether a server has changed instance state"
 step = "commit-crash"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK"]
 assert = ["res.COMMIT.writeverf != at('write-unstable').res.WRITE.writeverf"]
+
+[[row]]
+id = "W-10"
+case = "io_recovery"
+offsets = [1269006]
+quote = "Except when special stateids are used, the stateid value for a WRITE"
+
+[[row.check]]
+step = "sc-write-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 16"]
+
+[[row.check]]
+step = "sc-read-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ['''res.READ.data == b"0123456789abcdef"''']
+
+[[row.check]]
+step = "sc-overwrite"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 2"]
+
+[[row.check]]
+step = "sc-read-overwritten"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ['''res.READ.data == b"01234567XYabcdef"''']
+
+[[row]]
+id = "W-11"
+case = "io_recovery"
+offsets = [1269211]
+quote = "The stateid identifies the associated owners if any and is used by the"
+
+[[row.check]]
+step = "sc-write-closed"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:BAD_STATEID"]
+
+[[row.check]]
+step = "sc-read-closed"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row]]
+id = "W-01"
+case = "io_recovery"
+offsets = [1267742]
+quote = "The server MAY write fewer bytes than requested by the client."
+
+[[row.check]]
+step = "sc-write-big"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count > 0 and res.WRITE.count <= 16000"]
+
+[[row]]
+id = "W-12"
+case = "io_recovery"
+offsets = [1271808]
+quote = "For a WRITE with a stateid value of all bits equal to zero, the server MAY allow"
+
+[[row.check]]
+step = "sc-write-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:LOCKED"]
+
+[[row]]
+id = "W-29"
+case = "io_recovery"
+offsets = [934548]
+quote = "There is a share reservation inconsistent with the I/O being done."
+
+[[row.check]]
+step = "sc-write-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:LOCKED"]
+
+[[row.check]]
+step = "sc-write-ones-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:LOCKED"]
+
+[[row]]
+id = "W-30"
+case = "io_recovery"
+offsets = [1272654]
+quote = "It is assumed that the act of writing data to a file will cause the"
+
+[[row.check]]
+step = "sc-attr-before-extend"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "sc-write-extend"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 16"]
+
+[[row.check]]
+step = "sc-size-after-extend"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ['''res.GETATTR.obj_attributes['attr_vals'] == b"\x00\x00\x00\x00\x00\x00\x10\x10"''']
+
+[[row.check]]
+step = "sc-attr-after-extend"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] != at('sc-attr-before-extend').res.GETATTR.obj_attributes['attr_vals']"]
+
+[[row]]
+id = "R-04"
+case = "io_recovery"
+offsets = [1221488]
+quote = "The server may choose to return fewer bytes than specified"
+
+[[row.check]]
+step = "sc-read-big"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["len(res.READ.data) > 0 and len(res.READ.data) <= 200000"]
+
+[[row]]
+id = "R-07"
+case = "io_recovery"
+offsets = [1222790]
+quote = "For a READ with a stateid value of all bits equal to zero, the server"
+
+[[row.check]]
+step = "sc-read-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:LOCKED"]
+
+[[row]]
+id = "R-08"
+case = "io_recovery"
+offsets = [1222985]
+quote = "For a READ with a stateid value of all bits equal to one, the server MAY allow READ"
+
+[[row.check]]
+step = "sc-read-ones-deny"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:OK"], ["SEQUENCE:OK", "PUTFH:OK", "READ:LOCKED"]]
+
+[[row]]
+id = "R-10"
+case = "io_recovery"
+offsets = [450166]
+quote = "or it may choose to allow READ on OPENs for"
+
+[[row.check]]
+step = "sc-read-write-only"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:OK"], ["SEQUENCE:OK", "PUTFH:OK", "READ:OPENMODE"]]
+
+[[row]]
+id = "R-14"
+case = "io_recovery"
+offsets = [930106]
+quote = "A stateid does not properly designate any valid state."
+
+[[row.check]]
+step = "sc-read-foreign-stateid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row]]
+id = "S-03"
+case = "io_recovery"
+offsets = [922919]
+quote = "The current (or saved) filehandle designates an object that is of an"
+
+[[row.check]]
+step = "sc-setattr-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:WRONG_TYPE"]
+
+[row.check.deviation.linux]
+why = "Linux answers ISDIR; the RFC 8881 §15.2 error table for SETATTR has WRONG_TYPE and no ISDIR (ISDIR is not an error SETATTR may return)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:ISDIR"]
+
+[[row]]
+id = "S-04"
+case = "io_recovery"
+offsets = [1262905]
+quote = "Changing the size of a file with SETATTR indirectly changes the"
+
+[[row.check]]
+step = "sc-attr-before-shrink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+
+[[row.check]]
+step = "sc-shrink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]
+
+[[row.check]]
+step = "sc-attr-after-shrink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] != at('sc-attr-before-shrink').res.GETATTR.obj_attributes['attr_vals']"]
+
+[[row.check]]
+step = "sc-read-shrunk"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.eof", '''res.READ.data == b"01234"''']
+
+[[row]]
+id = "S-05"
+case = "io_recovery"
+offsets = [1258850]
+quote = "Any SETATTR that sets the size attribute is incompatible with a share"
+
+[[row.check]]
+step = "sc-setattr-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:LOCKED"]
+
+[[row.check]]
+step = "sc-setattr-ones-deny"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:LOCKED"]
+
+[[row]]
+id = "G-09"
+case = "io_recovery"
+offsets = [1449112]
+quote = "If non-reclaim locking operations are done before"
+
+[[row.check]]
+step = "sc-open-before-reclaim-complete"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
+
+[[row]]
+id = "G-10"
+case = "io_recovery"
+offsets = [1449112]
+quote = "If non-reclaim locking operations are done before"
+
+[[row.check]]
+step = "sc-open-before-reclaim-complete"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
+
+[[row]]
+id = "G-02"
+case = "io_recovery"
+offsets = [432713]
+quote = "Reject all reclaims with NFS4ERR_NO_GRACE."
+
+[[row.check]]
+step = "sc-reclaim-by-new-client"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row]]
+id = "G-23"
+case = "io_recovery"
+offsets = [937440]
+quote = "A reclaim of client state was attempted in circumstances in which the"
+
+[[row.check]]
+step = "sc-reclaim-by-new-client"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row]]
+id = "G-21"
+case = "io_recovery"
+offsets = [1448883]
+quote = "Whenever a client establishes a new client ID and before it does the"
+
+[[row.check]]
+step = "sc-replacement-reclaim-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]

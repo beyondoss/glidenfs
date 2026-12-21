@@ -8,6 +8,8 @@ use super::evidence::{Recorder, Rows, ops, sequence, setup, then};
 use super::*;
 use std::path::Path;
 
+mod scratch;
+
 const ACCESS_READ: u32 = 1;
 const DENY_NONE: u32 = 0;
 /// Attribute bitmap words asking for `change` (bit 3) and `time_modify` (bit 53), RFC 8881 §5.8.
@@ -65,6 +67,25 @@ const R_05: (&str, &[u64]) = ("R-05", &[1_222_049]);
 const R_06: (&str, &[u64]) = ("R-06", &[1_222_536]);
 const R_12: (&str, &[u64]) = ("R-12", &[930_106]);
 const R_13: (&str, &[u64]) = ("R-13", &[388_457]);
+const W_01: (&str, &[u64]) = ("W-01", &[1_267_742]);
+const W_10: (&str, &[u64]) = ("W-10", &[1_269_006]);
+const W_11: (&str, &[u64]) = ("W-11", &[1_269_211]);
+const W_12: (&str, &[u64]) = ("W-12", &[1_271_808]);
+const W_29: (&str, &[u64]) = ("W-29", &[934_548]);
+const W_30: (&str, &[u64]) = ("W-30", &[1_272_654]);
+const R_04: (&str, &[u64]) = ("R-04", &[1_221_488]);
+const R_07: (&str, &[u64]) = ("R-07", &[1_222_790]);
+const R_08: (&str, &[u64]) = ("R-08", &[1_222_985]);
+const R_10: (&str, &[u64]) = ("R-10", &[450_166]);
+const R_14: (&str, &[u64]) = ("R-14", &[930_106]);
+const S_03: (&str, &[u64]) = ("S-03", &[922_919]);
+const S_04: (&str, &[u64]) = ("S-04", &[1_262_905]);
+const S_05: (&str, &[u64]) = ("S-05", &[1_258_850]);
+const G_02: (&str, &[u64]) = ("G-02", &[432_713]);
+const G_09: (&str, &[u64]) = ("G-09", &[1_449_112]);
+const G_10: (&str, &[u64]) = ("G-10", &[1_449_112]);
+const G_21: (&str, &[u64]) = ("G-21", &[1_448_883]);
+const G_23: (&str, &[u64]) = ("G-23", &[937_440]);
 const S_01: (&str, &[u64]) = ("S-01", &[449_868]);
 const S_02: (&str, &[u64]) = ("S-02", &[927_542]);
 pub(super) const G_10: (&str, &[u64]) = ("G-10", &[415_871]);
@@ -338,6 +359,7 @@ pub(crate) fn check(
 
     let call = then(then(next(false), &putfh(&file)?), &reclaim_complete(true));
     step(&mut rec, "reclaim-one-fs", &[G_17], 3, &call)?;
+    scratch::run(&mut rec, &mut next, (client, &directory, nonce))?;
     rec.finish(dir)
 }
 

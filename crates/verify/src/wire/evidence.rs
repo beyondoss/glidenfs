@@ -455,9 +455,15 @@ pub(super) fn then(mut first: Call, second: &Call) -> Call {
 }
 
 pub(super) fn exchange_id(nonce: u64) -> Result<Call> {
+    exchange_id_as(nonce, nonce)
+}
+
+/// EXCHANGE_ID for the client owned by `owner` that presents `verifier`: the same owner with another
+/// verifier is a new incarnation of that client (RFC 8881 §18.35.3).
+pub(super) fn exchange_id_as(owner: u64, verifier: u64) -> Result<Call> {
     let mut call = ops(&[42]);
-    call.quad(nonce);
-    call.opaque(format!("rows-{nonce}").as_bytes())?;
+    call.quad(verifier);
+    call.opaque(format!("rows-{owner}").as_bytes())?;
     call.words(&[0, 0, 0]);
     Ok(call)
 }
