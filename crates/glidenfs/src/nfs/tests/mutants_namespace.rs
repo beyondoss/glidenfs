@@ -323,6 +323,10 @@ fn a_readdir_reply_exactly_the_limit_is_carried_and_one_byte_over_is_refused() -
         REP_TOO_BIG,
         "one byte over the response limit"
     );
-    assert_eq!(listed(8192, resok - 1)?.0, TOOSMALL, "one byte over maxcount");
+    assert_eq!(
+        listed(8192, resok - 1)?.0,
+        TOOSMALL,
+        "one byte over maxcount"
+    );
     Ok(())
 }
