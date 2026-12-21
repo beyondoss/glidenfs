@@ -687,3 +687,41 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
 [[row.check]]
 step = "rg-b-second-range"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[case]]
+name = "locking_restart"
+test = "live_ext4_locking_restart"
+
+[[row]]
+id = "LK-53"
+case = "locking_restart"
+offsets = [1448679]
+quote = "Once the client sends RECLAIM_COMPLETE, the server will not allow the client to do subsequent reclaims"
+
+[[row.check]]
+step = "lock-reclaim-late"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:NO_GRACE"]
+
+[[case]]
+name = "locking_lease"
+test = "live_ext4_locking_lease"
+
+[[row]]
+id = "LK-51"
+case = "locking_lease"
+offsets = [423947]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "lock-after-expiry"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row]]
+id = "LK-52"
+case = "locking_lease"
+offsets = [424811]
+quote = "The server may choose to invalidate the session and the associated client ID"
+
+[[row.check]]
+step = "locku-after-expiry"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:EXPIRED"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:ADMIN_REVOKED"]]

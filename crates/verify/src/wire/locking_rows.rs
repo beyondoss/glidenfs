@@ -13,7 +13,7 @@ use std::path::Path;
 
 mod ranges;
 
-type StateId = [u8; 16];
+pub(super) type StateId = [u8; 16];
 
 const OP_CLOSE: u32 = 4;
 const OP_LOCK: u32 = 12;
@@ -105,6 +105,9 @@ const LK_35: (&str, &[u64]) = ("LK-35", &[1_353_700]);
 const LK_41: (&str, &[u64]) = ("LK-41", &[1_086_951]);
 const LK_43: (&str, &[u64]) = ("LK-43", &[395_163]);
 const LK_62: (&str, &[u64]) = ("LK-62", &[390_976]);
+pub(super) const LK_51: (&str, &[u64]) = ("LK-51", &[423_947]);
+pub(super) const LK_52: (&str, &[u64]) = ("LK-52", &[424_811]);
+pub(super) const LK_53: (&str, &[u64]) = ("LK-53", &[1_448_679]);
 
 /// One client of the case: its client id, its session and the next slot-0 sequence id.
 struct Client {
@@ -136,7 +139,7 @@ fn stateid(call: &mut Call, id: &StateId) {
     call.0.extend_from_slice(id);
 }
 
-fn open(client: u64, owner: &[u8]) -> Result<Call> {
+pub(super) fn open(client: u64, owner: &[u8]) -> Result<Call> {
     let mut call = ops(&[OP_OPEN, 0, SHARE_BOTH, 0]);
     call.quad(client);
     call.opaque(owner)?;
@@ -145,7 +148,7 @@ fn open(client: u64, owner: &[u8]) -> Result<Call> {
     Ok(call)
 }
 
-fn lock_new(
+pub(super) fn lock_new(
     (kind, offset, length): (u32, u64, u64),
     (open_id, open_seqid, lock_seqid): (&StateId, u32, u32),
     (client, owner): (u64, &[u8]),
@@ -180,7 +183,7 @@ fn lockt(kind: u32, offset: u64, length: u64, client: u64, owner: &[u8]) -> Resu
     Ok(call)
 }
 
-fn locku(kind: u32, seqid: u32, held: &StateId, offset: u64, length: u64) -> Call {
+pub(super) fn locku(kind: u32, seqid: u32, held: &StateId, offset: u64, length: u64) -> Call {
     let mut call = ops(&[OP_LOCKU, kind, seqid]);
     stateid(&mut call, held);
     call.quad(offset);
@@ -227,7 +230,7 @@ fn seqid_of(id: &StateId) -> u32 {
 }
 
 /// The stateid a LOCK or LOCKU reply carries, after SEQUENCE, PUTFH and the operation.
-fn lock_result(reply: &[u8], op: u32) -> Result<StateId> {
+pub(super) fn lock_result(reply: &[u8], op: u32) -> Result<StateId> {
     let mut res = compound_results(reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY)?;
@@ -236,12 +239,8 @@ fn lock_result(reply: &[u8], op: u32) -> Result<StateId> {
     res.fixed()
 }
 
-/// The open stateid and the file handle of an OPEN, GETFH reply.
-pub(super) fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
-    let mut res = compound_results(reply)?;
-    res.op(53)?;
-    res.take(SEQUENCE_BODY)?;
-    res.op(OP_PUTFH)?;
+/// The stateid of an OPEN result, after SEQUENCE, PUTFH and the OPEN operation code.
+fn open_body(res: &mut Xdr<'_>) -> Result<StateId> {
     res.op(OP_OPEN)?;
     let open = res.fixed()?;
     res.take(4 + 8 + 8)?; // change_info4
@@ -249,6 +248,25 @@ pub(super) fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
     let words = usize::try_from(res.word()?).map_err(|_| "attrset")?;
     res.take(4 * words)?;
     res.expect("OPEN_DELEGATE_NONE", 0)?;
+    Ok(open)
+}
+
+/// The stateid of an OPEN reply (SEQUENCE, PUTFH, OPEN).
+pub(super) fn open_stateid(reply: &[u8]) -> Result<StateId> {
+    let mut res = compound_results(reply)?;
+    res.op(53)?;
+    res.take(SEQUENCE_BODY)?;
+    res.op(OP_PUTFH)?;
+    open_body(&mut res)
+}
+
+/// The open stateid and the file handle of an OPEN, GETFH reply.
+pub(super) fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
+    let mut res = compound_results(reply)?;
+    res.op(53)?;
+    res.take(SEQUENCE_BODY)?;
+    res.op(OP_PUTFH)?;
+    let open = open_body(&mut res)?;
     res.op(OP_GETFH)?;
     Ok((open, res.opaque(HANDLE_LIMIT)?.to_vec()))
 }

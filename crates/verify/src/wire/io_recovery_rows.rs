@@ -93,6 +93,12 @@ pub(super) const R_15: (&str, &[u64]) = ("R-15", &[413_922]);
 pub(super) const W_27: (&str, &[u64]) = ("W-27", &[413_922]);
 pub(super) const W_08: (&str, &[u64]) = ("W-08", &[1_271_068]);
 pub(super) const D_04: (&str, &[u64]) = ("D-04", &[1_270_827]);
+pub(super) const SS_01: (&str, &[u64]) = ("SS-01", &[406_788]);
+pub(super) const SS_02: (&str, &[u64]) = ("SS-02", &[406_943]);
+pub(super) const SS_09: (&str, &[u64]) = ("SS-09", &[435_217]);
+pub(super) const G_25: (&str, &[u64]) = ("G-25", &[469_388]);
+pub(super) const SS_10: (&str, &[u64]) = ("SS-10", &[424_811]);
+pub(super) const RV_01: (&str, &[u64]) = ("RV-01", &[423_947]);
 
 /// One WRITE exchange of the case.
 struct Put<'a> {
@@ -152,7 +158,7 @@ pub(super) enum Claim<'a> {
     Previous,
 }
 
-fn close(stateid: &[u8; 16]) -> Call {
+pub(super) fn close(stateid: &[u8; 16]) -> Call {
     let mut call = ops(&[OP_CLOSE, 0]);
     call.0.extend_from_slice(stateid);
     call

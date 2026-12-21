@@ -621,3 +621,71 @@ quote = "Whenever a client establishes a new client ID and before it does the"
 [[row.check]]
 step = "sc-replacement-reclaim-complete"
 expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+id = "SS-01"
+case = "io_recovery_restart"
+offsets = [406788]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "seq-lost-session"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row]]
+id = "SS-02"
+case = "io_recovery_restart"
+offsets = [406943]
+quote = "any attempt to attach a new session to that invalid client ID"
+
+[[row.check]]
+step = "create-session-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "SS-09"
+case = "io_recovery_restart"
+offsets = [435217]
+quote = "The first occasion of lock revocation is upon server restart"
+
+[[row.check]]
+step = "create-session-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "G-25"
+case = "io_recovery_restart"
+offsets = [469388]
+quote = "To reclaim byte-range locks, a LOCK operation with the reclaim parameter set to true is used"
+
+[[row.check]]
+step = "lock-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[case]]
+name = "io_recovery_lease"
+test = "live_ext4_io_recovery_lease"
+
+[[row]]
+id = "SS-10"
+case = "io_recovery_lease"
+offsets = [424811]
+quote = "The server may choose to invalidate the session and the associated client ID"
+
+[[row.check]]
+step = "seq-after-lease-dormant"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK"], ["SEQUENCE:BADSESSION"]]
+
+[[row.check]]
+step = "create-session-dormant"
+expect_any = [["CREATE_SESSION:STALE_CLIENTID"], ["CREATE_SESSION:OK"]]
+assert = ["(at('seq-after-lease-dormant').res.status == 'BADSESSION') == (res.status == 'STALE_CLIENTID')"]
+
+[[row]]
+id = "RV-01"
+case = "io_recovery_lease"
+offsets = [423947]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "lock-after-expiry"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]

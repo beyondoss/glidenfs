@@ -721,3 +721,85 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:EXIST"]
 [[row.check]]
 step = "scr-guarded-new"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[case]]
+name = "state_restart"
+test = "live_ext4_state_restart"
+
+[[row]]
+id = "ST-O11"
+case = "state_restart"
+offsets = [1189037]
+quote = "For OPEN requests that reach the server during the grace period, the server returns an error of NFS4ERR_GRACE"
+
+[[row.check]]
+step = "open-grace"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
+
+[[row.check]]
+step = "open-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "ST-K05"
+case = "state_restart"
+offsets = [1448883]
+quote = "Whenever a client establishes a new client ID and before it does the first non-reclaim operation"
+
+[[row.check]]
+step = "open-grace"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
+
+[[row]]
+id = "ST-K11"
+case = "state_restart"
+offsets = [413922]
+quote = "must reject READ and WRITE operations"
+
+[[row.check]]
+step = "read-grace"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]]
+
+[[row.check]]
+step = "write-grace"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "WRITE:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]]
+
+[[row]]
+id = "ST-H18"
+case = "state_restart"
+offsets = [469015]
+quote = "To reclaim existing opens, an OPEN operation is performed using a CLAIM_PREVIOUS"
+
+[[row.check]]
+step = "open-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "ST-S26"
+case = "state_restart"
+offsets = [392920]
+quote = "If server restart has resulted in an invalid client ID or a session ID that is invalid"
+
+[[row.check]]
+step = "seq-lost-session"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row]]
+id = "ST-R01"
+case = "state_restart"
+offsets = [435217]
+quote = "The first occasion of lock revocation is upon server restart"
+
+[[row.check]]
+step = "create-session-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "ST-T13"
+case = "state_restart"
+offsets = [1437541]
+quote = "The TEST_STATEID operation is used to check the validity of a set of stateids"
+
+[[row.check]]
+step = "test-stateid-grace"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]

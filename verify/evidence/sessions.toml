@@ -503,3 +503,46 @@ assert = ["res.SEQUENCE.sr_status_flags & 256 == 0"]
 step = "seq-after-reclaim"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
 assert = ["res.SEQUENCE.sr_status_flags & 256 == 0"]
+
+[[case]]
+name = "sessions_lease"
+test = "live_ext4_sessions_lease"
+
+[[row]]
+id = "CL24"
+case = "sessions_lease"
+offsets = [1316379]
+quote = "Any unconfirmed record that is not confirmed within a lease period SHOULD be removed"
+
+[[row.check]]
+step = "create-session-unconfirmed"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "CL26"
+case = "sessions_lease"
+offsets = [61377]
+quote = "When the server gets an EXCHANGE_ID for a client owner that currently has no state"
+
+[[row.check]]
+step = "exchange-id-dormant-again"
+expect = ["EXCHANGE_ID:OK"]
+
+[[row.check]]
+step = "create-session-dormant-again"
+expect = ["CREATE_SESSION:OK"]
+
+[[row]]
+id = "CL29"
+case = "sessions_lease"
+offsets = [60578]
+quote = "If the client contacts the server after this release, the server MUST ensure"
+
+[[row.check]]
+step = "seq-after-lease-dormant"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK"], ["SEQUENCE:BADSESSION"]]
+
+[[row.check]]
+step = "create-session-dormant"
+expect_any = [["CREATE_SESSION:STALE_CLIENTID"], ["CREATE_SESSION:OK"]]
+assert = ["(at('seq-after-lease-dormant').res.status == 'BADSESSION') == (res.status == 'STALE_CLIENTID')"]

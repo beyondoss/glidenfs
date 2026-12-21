@@ -82,6 +82,9 @@ const SS16: (&str, &[u64]) = ("SS16", &[912_632]);
 const SS15: (&str, &[u64]) = ("SS15", &[942_021]);
 pub(super) const SL35: (&str, &[u64]) = ("SL35", &[199_130]);
 pub(super) const SQ20: (&str, &[u64]) = ("SQ20", &[1_428_589]);
+pub(super) const CL24: (&str, &[u64]) = ("CL24", &[1_316_379]);
+pub(super) const CL26: (&str, &[u64]) = ("CL26", &[61_377]);
+pub(super) const CL29: (&str, &[u64]) = ("CL29", &[60_578]);
 
 /// EXCHANGE_ID with SP4_NONE, the given owner, verifier and eia_flags, and no implementation id.
 fn exchange(verifier: u64, owner: &str, flags: u32) -> Result<Call> {
