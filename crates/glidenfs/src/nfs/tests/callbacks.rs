@@ -5,7 +5,8 @@
 use super::*;
 use crate::session::SessionId;
 use crate::session::callback_client::{
-    Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, answer, bring_up, recall, started, sys,
+    CB_COMPOUND, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, answer, bring_up, deliver,
+    next_call, recall, restage, started, sys,
 };
 
 /// The CB_SEQUENCE arguments of a CB_COMPOUND (RFC 8881 §20.9.1): the
