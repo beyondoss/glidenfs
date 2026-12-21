@@ -511,3 +511,57 @@ fn releasing_one_clients_state_leaves_every_other_clients_reclaim_complete() -> 
     assert_eq!(status(&mut waiting)?, GRACE.0, "never complete");
     Ok(())
 }
+
+// RFC 8881 §15.2 and §18.12.2 (LOOKUP4res is `switch (status) { case NFS4_OK:
+// void; default: void; }`): a failed LOOKUP answers its status and nothing
+// else; §18.30.2 (SETATTR4res is `{ nfsstat4 status; bitmap4 attrsset; }`):
+// a failed SETATTR still carries the attrsset bitmap, empty when nothing was
+// set. So the results are exactly (opcode, status) and (opcode, status, 0).
+#[test]
+fn a_failed_operation_answers_its_status_and_only_what_its_result_type_carries() -> Result<()> {
+    const OP_SETATTR: u32 = 34;
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    let lookup = f.at(&mut p, Place::Root, &named(OP_LOOKUP, b"absent")?)?;
+    let words = |bytes: &[u8]| -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .filter_map(|c| c.try_into().ok().map(u32::from_be_bytes))
+            .collect()
+    };
+    assert_eq!(words(&lookup.results), [OP_LOOKUP, NOENT.0], "LOOKUP");
+    // The size of a directory cannot be set; nothing is applied.
+    let mut setattr = Output::default();
+    setattr.words(&[OP_SETATTR, 0, 0, 0, 0, 1, 1 << 4]);
+    setattr.opaque(&0u64.to_be_bytes())?;
+    let reply = f.at(&mut p, Place::Root, &setattr)?;
+    assert_ne!(reply.status, 0, "SETATTR of a directory's size");
+    assert_eq!(
+        words(&reply.results),
+        [OP_SETATTR, reply.status, 0],
+        "SETATTR"
+    );
+    Ok(())
+}
+
+// Fail loud (CLAUDE.md): a refused operation is reported, a served one is
+// not. The diagnostic count of this thread (`server::reported`) does not move
+// across COMPOUNDs that succeed and moves when an operation fails.
+#[test]
+fn only_a_failed_compound_reports_a_diagnostic() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("there"), b"")?;
+    let mut p = f.caller(true)?;
+    let before = crate::server::reported();
+    f.expect(&mut p, b"there", &getfh(), 0, "GETFH")?;
+    assert_eq!(crate::server::reported(), before, "a served COMPOUND");
+    f.at(&mut p, Place::Root, &named(OP_LOOKUP, b"absent")?)?;
+    assert!(crate::server::reported() > before, "a failed COMPOUND");
+    Ok(())
+}
+
+fn getfh() -> Output {
+    let mut a = Output::default();
+    a.word(OP_GETFH);
+    a
+}
