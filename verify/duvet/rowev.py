@@ -262,6 +262,11 @@ def judge(check, exchange, steps):
             why.append(f"outcome {got} != {list(check['expect'])}")
         if check.get("expect_any") and got not in map(list, check["expect_any"]):
             why.append(f"outcome {got} is none of {check['expect_any']}")
+    trailing = getattr(exchange.request, "trailing", 0)
+    if trailing and not any("req.trailing" in text for text in check["assert"]):
+        # wirecap records bytes after the last operation instead of rejecting the call; only a row that
+        # asserts them may accept such an exchange.
+        why.append(f"{trailing} trailing request bytes and no assert on req.trailing")
     for text in check["assert"]:
         try:
             if not evaluate(text, Pair(exchange), steps):
@@ -387,7 +392,9 @@ def decide_row(table, row, decoded, broken, spec, outcomes, external=None):
                     mismatch += [f"linux {check['step']}: {w} (undeclared deviation)"
                                  for w in judge(check, ex, linux.exchange_of)]
                 else:
-                    deviant = {"expect": dev.get("expect", []), "assert": dev.get("assert", []), "rpc": dev.get("rpc")}
+                    # The request is the row's own; its trailing-bytes asserts bind the deviant reply's judgement too.
+                    asserts = dev.get("assert", []) + [t for t in check["assert"] if "req.trailing" in t]
+                    deviant = {"expect": dev.get("expect", []), "assert": asserts, "rpc": dev.get("rpc")}
                     own = judge(deviant, ex, linux.exchange_of)
                     mismatch += [f"linux {check['step']} differs from its declared deviation: {w}" for w in own]
                     if not own and judge(check, ex, linux.exchange_of):

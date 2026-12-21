@@ -223,6 +223,9 @@ class CompoundRules(unittest.TestCase):
         exchange = wirecap.exchanges(capture(request, answer))[0]
         self.assertEqual(rowev.judge({"expect": [], "assert": ["req.trailing == 4"]}, exchange, {}), [])
         self.assertIn("4 trailing bytes", exchange.request.partial)
+        # A check that does not assert the trailing bytes may not accept the exchange.
+        self.assertTrue(rowev.judge({"expect": [], "assert": []}, exchange, {}))
+        self.assertTrue(rowev.judge({"expect": [], "assert": ["res.status == 'BADXDR'"]}, exchange, {}))
 
     def test_an_rpc_level_refusal_is_a_row_outcome_and_a_flip_breaks_it(self):
         garbage = u32(9, 1, 0, 0) + opaque(b"") + u32(4)
