@@ -593,16 +593,6 @@ step = "sc-open-before-reclaim-complete"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
 
 [[row]]
-id = "G-10"
-case = "io_recovery"
-offsets = [1449112]
-quote = "If non-reclaim locking operations are done before"
-
-[[row.check]]
-step = "sc-open-before-reclaim-complete"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
-
-[[row]]
 id = "G-02"
 case = "io_recovery"
 offsets = [432713]

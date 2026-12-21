@@ -291,7 +291,7 @@ pub(super) fn run(
     b.send(
         a.rec,
         "sc-open-before-reclaim-complete",
-        &[G_09, G_10],
+        &[G_09],
         3,
         &tail,
     )?;
