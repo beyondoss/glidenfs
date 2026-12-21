@@ -1,6 +1,4 @@
-
-//! missed. A unit test is the clearest test of each: the input is an errno or
-//! a counter no peer can choose.
+//! Unit tests for `server.rs` internals whose inputs no peer can choose.
 use super::*;
 use rustix::io::Errno;
 
