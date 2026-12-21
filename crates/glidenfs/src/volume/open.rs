@@ -427,6 +427,8 @@ impl Files<'_> {
                 return Err(LOCKED);
             }
             drop((opens, hold));
+            #[cfg(test)]
+            crate::nfs::seam::mid_anonymous_io();
             return Ok(IoFile::Anonymous {
                 file: reopen(node, access)?,
                 _shares: shares,

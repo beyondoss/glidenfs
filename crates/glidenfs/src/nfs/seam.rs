@@ -16,6 +16,7 @@ thread_local! {
     static BETWEEN_RENAME_LOCKS: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_ENTRY_STAT: RefCell<Option<VolumeHook>> = const { RefCell::new(None) };
+    static MID_ANONYMOUS_IO: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
 type VolumeHook = Box<dyn FnOnce(&Volume)>;
@@ -28,6 +29,7 @@ enum Slot {
     BetweenRenameLocks,
     AfterWindowSnapshot,
     AfterEntryStat,
+    MidAnonymousIo,
 }
 
 /// Disarms the calling thread's hook when dropped.
@@ -46,6 +48,7 @@ impl Drop for Armed {
                 AFTER_WINDOW_SNAPSHOT.with(|armed| *armed.borrow_mut() = None);
             }
             Slot::AfterEntryStat => AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = None),
+            Slot::MidAnonymousIo => MID_ANONYMOUS_IO.with(|armed| *armed.borrow_mut() = None),
         }
     }
 }
@@ -105,6 +108,22 @@ pub(crate) fn arm_after_entry_stat(hook: impl FnOnce(&Volume) + 'static) -> Arme
 pub(crate) fn after_entry_stat(volume: &Volume) {
     if let Some(hook) = AFTER_ENTRY_STAT.with(|armed| armed.borrow_mut().take()) {
         hook(volume);
+    }
+}
+
+/// Run `hook` once, in the next READ, WRITE or size SETATTR on this thread
+/// that uses a special stateid, after the share check passed and while the
+/// anonymous-I/O gate (`Node::anonymous`) is held for the whole operation:
+/// a request that arrives now meets an anonymous operation in flight.
+pub(crate) fn arm_mid_anonymous_io(hook: impl FnOnce() + 'static) -> Armed {
+    MID_ANONYMOUS_IO.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::MidAnonymousIo)
+}
+
+/// Called by `Files::fd` once the anonymous gate is held.
+pub(crate) fn mid_anonymous_io() {
+    if let Some(hook) = MID_ANONYMOUS_IO.with(|armed| armed.borrow_mut().take()) {
+        hook();
     }
 }
 

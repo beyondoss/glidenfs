@@ -9,6 +9,7 @@ use crate::{
 use std::{fs, path::PathBuf};
 
 mod callbacks;
+mod concurrency;
 mod courtesy;
 mod decode;
 #[cfg(feature = "krb5i")]

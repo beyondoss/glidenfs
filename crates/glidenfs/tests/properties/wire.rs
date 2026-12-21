@@ -618,6 +618,11 @@ pub(crate) struct Client {
     /// The listener this client talks to and the export root behind it.
     port: u16,
     root: PathBuf,
+    /// When nonzero, every `replay_every`-th [`Client::run`] sends its
+    /// request again on the same slot and sequence id and requires the
+    /// replay to carry the same status and results (RFC 8881 §2.10.6.1.3).
+    pub(crate) replay_every: u32,
+    replays: u32,
 }
 
 impl Client {
@@ -716,6 +721,8 @@ impl Client {
             opens: Vec::new(),
             port,
             root,
+            replay_every: 0,
+            replays: 0,
         };
         if boot.reclaiming {
             return Ok(client);
@@ -855,6 +862,22 @@ impl Client {
         let reply = self.call(0, (next, 0, 0, true), ops, count)?;
         if reply.sequence != nfs::OK {
             return fail(format!("SEQUENCE failed with status {}", reply.sequence));
+        }
+        if self.replay_every != 0 {
+            self.replays += 1;
+            if self.replays % self.replay_every == 0 {
+                let again = self.call(0, (next, 0, 0, true), ops, count)?;
+                if again.sequence != reply.sequence
+                    || again.compound.status != reply.compound.status
+                    || again.rest != reply.rest
+                {
+                    return fail(format!(
+                        "the replay of slot 0 sequence {next} differs: status {} then {}, \
+                         results {:02x?} then {:02x?}",
+                        reply.compound.status, again.compound.status, reply.rest, again.rest
+                    ));
+                }
+            }
         }
         Ok(reply)
     }
