@@ -400,3 +400,610 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
     };
     assert_eq!(run(), Ok(()));
 }
+
+const EXIST: u32 = 17;
+const NOENT: u32 = 2;
+
+fn mkdir(c: &mut Client, dir: &[u8], name: &str) -> Res<u32> {
+    let mut a = Enc::default();
+    // createtype4 NF4DIR, the name, and a mode attribute (RFC 8881 §18.4.1).
+    a.words(&[2]).opaque(name.as_bytes()).words(&[2, 0, 2, 4, 0o755]);
+    Ok(ops::exec(c, dir, nfs::CREATE, &a)?.0)
+}
+
+fn rmdir(c: &mut Client, dir: &[u8], name: &str) -> Res<u32> {
+    let mut a = Enc::default();
+    a.opaque(name.as_bytes());
+    Ok(ops::exec(c, dir, nfs::REMOVE, &a)?.0)
+}
+
+fn rename(c: &mut Client, dir: &[u8], from: &str, to: &str) -> Res<u32> {
+    let mut ops = put(dir);
+    ops.word(32); // SAVEFH
+    ops.word(29).opaque(from.as_bytes()).opaque(to.as_bytes()); // RENAME
+    let done = c.run(&ops, 3)?;
+    let mut d = Dec(&done.rest);
+    d.ok(nfs::PUTFH)?;
+    d.ok(32)?;
+    d.op(29)
+}
+
+/// RFC 8881 §5.8.1.4 and §18.4, §18.25, §18.29: every namespace operation
+/// that succeeds changes the directory once, and one that fails changes
+/// nothing. Four clients create, rename and remove names of one directory,
+/// all at once: some names are their own (every operation must succeed), one
+/// name, "hot", is contended (CREATE is OK or EXIST, REMOVE is OK or NOENT).
+/// Afterwards the directory's change moved by exactly the number of
+/// successes, the listing is the names that should exist, and "hot" exists
+/// exactly when creates outnumber removes.
+#[test]
+fn concurrent_namespace_changes_apply_exactly_once() {
+    let _turn = serial();
+    let steps = budget("GNFS_ROUNDS", 150);
+    let run = || -> Res<()> {
+        let mut clients = (0..4).map(|_| Client::new(2)).collect::<Res<Vec<_>>>()?;
+        let dir = clients[0].dir.clone();
+        let (before, _) = change_size(&mut clients[0], &dir)?;
+        let succeeded = std::sync::atomic::AtomicU64::new(0);
+        let hot = (
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        );
+        let failed: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for (idx, client) in clients.iter_mut().enumerate() {
+                let (dir, succeeded, hot, failed) = (&dir, &succeeded, &hot, &failed);
+                s.spawn(move || {
+                    let result = (|| -> Res<()> {
+                        let mut rng = crate::Rng(0xc0ffee ^ idx as u64);
+                        let ok = |n: u64| succeeded.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+                        for k in 0..steps {
+                            let (own, moved) = (format!("u{idx}-{k}"), format!("v{idx}-{k}"));
+                            for (what, status) in [
+                                ("CREATE", mkdir(client, dir, &own)?),
+                                ("RENAME", rename(client, dir, &own, &moved)?),
+                                ("REMOVE", rmdir(client, dir, &moved)?),
+                            ] {
+                                if status != nfs::OK {
+                                    return fail(format!("{what} of a name of its own: status {status}"));
+                                }
+                                ok(1);
+                            }
+                            if rng.chance(1, 2) {
+                                match mkdir(client, dir, "hot")? {
+                                    nfs::OK => {
+                                        ok(1);
+                                        hot.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                    }
+                                    EXIST => {}
+                                    other => return fail(format!("CREATE hot: {other}")),
+                                }
+                            } else {
+                                match rmdir(client, dir, "hot")? {
+                                    nfs::OK => {
+                                        ok(1);
+                                        hot.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                    }
+                                    NOENT => {}
+                                    other => return fail(format!("REMOVE hot: {other}")),
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        note(failed, e);
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.lock().map_err(|e| e.to_string())?.take() {
+            return Err(e);
+        }
+        let (after, _) = change_size(&mut clients[0], &dir)?;
+        let total = succeeded.load(std::sync::atomic::Ordering::Acquire);
+        if after - before != total {
+            return fail(format!(
+                "the directory's change moved {} for {total} successful operations",
+                after - before
+            ));
+        }
+        let (made, removed) = (
+            hot.0.load(std::sync::atomic::Ordering::Acquire),
+            hot.1.load(std::sync::atomic::Ordering::Acquire),
+        );
+        let (names, complete) = clients[0].list()?;
+        let listed: Vec<String> = names
+            .iter()
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .collect();
+        if !complete || made < removed || made - removed > 1 || listed.iter().any(|n| n != "hot") {
+            return fail(format!(
+                "{made} creates and {removed} removes of hot left {listed:?} (complete {complete})"
+            ));
+        }
+        if (made - removed == 1) != listed.iter().any(|n| n == "hot") {
+            return fail(format!("hot is {listed:?} after {made} creates and {removed} removes"));
+        }
+        Ok(())
+    };
+    assert_eq!(run(), Ok(()));
+}
+
+/// What a client's own parallel requests may be answered with while they
+/// race each other: success, a stateid another request just retired, a
+/// conflict, a mode refusal, or DELAY (anonymous I/O or a full table).
+fn expected_under_race(op: u32, status: u32) -> bool {
+    // RFC 8881 §18.38.3: an open or lock stateid with state under it is
+    // NFS4ERR_LOCKS_HELD; §18.18.3: a downgrade that is not a union of
+    // OPENs in effect is NFS4ERR_INVAL.
+    (op == crate::ops::FREE_STATEID && status == crate::ops::LOCKS_HELD)
+        || (op == nfs::OPEN_DOWNGRADE && status == nfs::INVAL)
+        || matches!(
+        status,
+        nfs::OK
+            | nfs::BAD_STATEID
+            | OLD_STATEID
+            | nfs::DENIED
+            | SHARE_DENIED
+            | crate::OPENMODE
+            | nfs::DELAY
+    )
+}
+
+/// One client, four slots on four connections, all running at once against
+/// the client's own state: OPEN (new owner and same owner), OPEN_DOWNGRADE,
+/// LOCK (new and existing lock-owner), LOCKU, FREE_STATEID, CLOSE, with
+/// stateids that other threads are retiring (seqid 0 names "the current one",
+/// RFC 8881 §8.2.2). Every status must be one RFC 8881 §15.2 lists for the
+/// operation under such a race (never SERVERFAULT or IO), the server must
+/// stay up, and when the dust settles nothing is left: another client can
+/// deny everything and lock every byte (RFC 8881 §18.2.3: CLOSE releases the
+/// share reservations; the locks under an open go with it).
+#[test]
+fn one_client_racing_its_own_slots_leaves_no_state_behind() {
+    let _turn = serial();
+    let steps = budget("GNFS_ROUNDS", 300);
+    let threads = 4_usize;
+    let run = || -> Res<()> {
+        let mut a = Client::new(threads as u32)?;
+        let mut probe = Client::new(2)?;
+        if (a.slots() as usize) < threads {
+            return fail(format!("the session got {} slots", a.slots()));
+        }
+        let fh = make_file(&mut a, b"race")?;
+        let (client_id, session) = (a.clientid, a.session);
+        let mut conns = vec![a.conns.remove(0)];
+        for _ in 1..threads {
+            let at = a.extra_conn()?;
+            conns.push(a.conns.remove(at));
+        }
+        #[derive(Clone, Copy)]
+        struct Held {
+            open: [u8; 12],
+            lock: Option<[u8; 12]>,
+        }
+        let known: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+        let failed: Mutex<Option<String>> = Mutex::new(None);
+        let start = a.seq[0];
+        let seen: Mutex<std::collections::BTreeMap<(u32, u32), u64>> = Mutex::new(Default::default());
+        let last: Vec<std::sync::atomic::AtomicU32> = (0..threads)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
+        std::thread::scope(|s| {
+            for (slot, conn) in conns.iter_mut().enumerate() {
+                let (known, failed, fh, last, seen) = (&known, &failed, &fh, &last, &seen);
+                s.spawn(move || {
+                    let mut rng = crate::Rng(0xfeed ^ slot as u64);
+                    let mut seqid = if slot == 0 { start } else { 0 };
+                    let mut counter = 0_u64;
+                    let result = (|| -> Res<()> {
+                        for _ in 0..steps {
+                            counter += 1;
+                            let mut body = put(fh);
+                            let snapshot = known.lock().map_err(|e| e.to_string())?.clone();
+                            let pick = (!snapshot.is_empty())
+                                .then(|| snapshot[rng.below(snapshot.len() as u64) as usize]);
+                            let id = |other: [u8; 12]| StateId { seq: 0, other };
+                            let owner = format!("s{slot}-{counter}");
+                            let (op, learn): (u32, u8) = match (rng.below(100), pick) {
+                                (0..=24, _) | (_, None) => {
+                                    // a new open-owner, or a reopen by an old name
+                                    let name = if rng.chance(1, 4) { format!("s{slot}-1") } else { owner.clone() };
+                                    body.words(&[nfs::OPEN, 0, 1 + rng.below(3) as u32, rng.below(2) as u32])
+                                        .quad(client_id)
+                                        .opaque(name.as_bytes())
+                                        .words(&[0, 4]);
+                                    (nfs::OPEN, 1)
+                                }
+                                (25..=39, Some(h)) => {
+                                    body.words(&[nfs::CLOSE, 0]).stateid(id(h.open));
+                                    (nfs::CLOSE, 3)
+                                }
+                                (40..=54, Some(h)) => {
+                                    body.words(&[nfs::LOCK, 1 + rng.below(2) as u32, 0])
+                                        .quad(rng.below(16))
+                                        .quad(1 + rng.below(8));
+                                    match h.lock.filter(|_| rng.chance(1, 2)) {
+                                        Some(l) => {
+                                            body.word(0).stateid(id(l)).word(0);
+                                        }
+                                        None => {
+                                            body.word(1).word(0).stateid(id(h.open)).word(0).quad(client_id).opaque(owner.as_bytes());
+                                        }
+                                    }
+                                    (nfs::LOCK, 2)
+                                }
+                                (55..=64, Some(h)) => match h.lock {
+                                    Some(l) => {
+                                        body.words(&[nfs::LOCKU, 2, 0]).stateid(id(l)).quad(0).quad(u64::MAX);
+                                        (nfs::LOCKU, 0)
+                                    }
+                                    None => {
+                                        body.words(&[nfs::OPEN_DOWNGRADE]).stateid(id(h.open)).words(&[0, 1, 0]);
+                                        (nfs::OPEN_DOWNGRADE, 0)
+                                    }
+                                },
+                                (65..=79, Some(h)) => {
+                                    body.words(&[nfs::OPEN_DOWNGRADE]).stateid(id(h.open)).words(&[0, 1 + rng.below(3) as u32, rng.below(2) as u32]);
+                                    (nfs::OPEN_DOWNGRADE, 0)
+                                }
+                                (_, Some(h)) => {
+                                    body.word(crate::ops::FREE_STATEID).stateid(id(h.lock.unwrap_or(h.open)));
+                                    (crate::ops::FREE_STATEID, 0)
+                                }
+                            };
+                            seqid += 1;
+                            let r = raw(conn, session, (slot as u32, seqid), &body, 2)?;
+                            if r.sequence != nfs::OK {
+                                return fail(format!("slot {slot}: SEQUENCE {}", r.sequence));
+                            }
+                            let mut d = Dec(&r.rest);
+                            d.ok(nfs::PUTFH)?;
+                            let status = d.op(op)?;
+                            if let Ok(mut m) = seen.lock() {
+                                *m.entry((op, status)).or_default() += 1;
+                            }
+                            if !expected_under_race(op, status) {
+                                return fail(format!("slot {slot}: operation {op} answered {status}"));
+                            }
+                            if status != nfs::OK {
+                                continue;
+                            }
+                            let mut known = known.lock().map_err(|e| e.to_string())?;
+                            match (op, learn) {
+                                (nfs::OPEN, _) => {
+                                    let got = d.stateid()?;
+                                    if !known.iter().any(|h| h.open == got.other) {
+                                        known.push(Held { open: got.other, lock: None });
+                                    }
+                                }
+                                (nfs::LOCK, _) => {
+                                    let got = d.stateid()?;
+                                    if let Some(h) = pick
+                                        && let Some(entry) = known.iter_mut().find(|k| k.open == h.open)
+                                    {
+                                        entry.lock = Some(got.other);
+                                    }
+                                }
+                                (nfs::CLOSE, _) => {
+                                    if let Some(h) = pick {
+                                        known.retain(|k| k.open != h.open);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(())
+                    })();
+                    last[slot].store(seqid, std::sync::atomic::Ordering::Release);
+                    if let Err(e) = result {
+                        note(failed, e);
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.lock().map_err(|e| e.to_string())?.take() {
+            return Err(e);
+        }
+        // Close what is left, through the first connection.
+        let mut seqid = last[0].load(std::sync::atomic::Ordering::Acquire) + 1;
+        for h in known.into_inner().map_err(|e| e.to_string())? {
+            let mut body = put(&fh);
+            body.words(&[nfs::CLOSE, 0]).stateid(StateId { seq: 0, other: h.open });
+            let r = raw(&mut conns[0], session, (0, seqid), &body, 2)?;
+            seqid += 1;
+            let mut d = Dec(&r.rest);
+            d.ok(nfs::PUTFH)?;
+            let status = d.op(nfs::CLOSE)?;
+            // A reopen that raced a CLOSE can be remembered after the CLOSE
+            // removed it: its stateid is already gone.
+            if status != nfs::OK && status != nfs::BAD_STATEID {
+                return fail(format!("CLOSE of a known open: {status}"));
+            }
+        }
+        eprintln!("racing slots: {:?}", seen.lock().map_err(|e| e.to_string())?);
+        // Opens that raced into existence while their stateid was being
+        // forgotten cannot be named any more: they hold until the lease ends.
+        // So the check is that the probe is not refused for a reason of ours.
+        let (status, id) = open_modes(&mut probe, &fh, 3, 3, b"probe")?;
+        if status != nfs::OK {
+            return fail(format!("a deny-all OPEN after the race is {status}: a share was left behind"));
+        }
+        if !ops::free_byte(&mut probe, &fh, 0)? || !ops::free_byte(&mut probe, &fh, 12)? {
+            return fail("a byte-range lock was left behind");
+        }
+        ops::close(&mut probe, &fh, id.ok_or("probe")?)?;
+        crate::wire::server_alive()?;
+        Ok(())
+    };
+    assert_eq!(run(), Ok(()));
+}
+
+/// OPEN by name (CLAIM_NULL) in `dir`: the status and, on success, the file
+/// handle and open stateid.
+fn open_by_name(
+    c: &mut Client,
+    dir: &[u8],
+    name: &str,
+    owner: &str,
+) -> Res<(u32, Option<(Vec<u8>, StateId)>)> {
+    let mut ops = put(dir);
+    ops.words(&[nfs::OPEN, 0, 3, 0]).quad(c.clientid).opaque(owner.as_bytes());
+    ops.words(&[0, 0]).opaque(name.as_bytes()); // NOCREATE, CLAIM_NULL
+    ops.word(nfs::GETFH);
+    let done = c.run(&ops, 3)?;
+    let mut d = Dec(&done.rest);
+    d.ok(nfs::PUTFH)?;
+    let status = d.op(nfs::OPEN)?;
+    if status != nfs::OK {
+        return Ok((status, None));
+    }
+    let id = d.stateid()?;
+    d.take(20)?;
+    d.word()?;
+    d.bitmap()?;
+    d.word()?;
+    d.ok(nfs::GETFH)?;
+    Ok((status, Some((d.opaque(128)?.to_vec(), id))))
+}
+
+const STALE: u32 = 70;
+
+/// RFC 8881 §4.2.2 and §10.7 (removed-but-open files): a file that is
+/// REMOVEd while it is open stays readable through the open's stateid and
+/// through its handle for as long as any open exists, and a name that is
+/// gone cannot be opened. Three clients at once: A removes the name, B
+/// reads through its open, C opens the name (OK if it got there first, NOENT
+/// if not). Whatever the order, every read returns what was written, every
+/// close succeeds, and once the last open is closed the handle is STALE.
+#[test]
+fn remove_racing_opens_and_reads_of_the_same_file() {
+    let _turn = serial();
+    let rounds = budget("GNFS_ROUNDS", 150) as usize;
+    let run = || -> Res<()> {
+        let mut a = Client::new(2)?;
+        let mut b = Client::new(2)?;
+        let mut c = Client::new(2)?;
+        let mut d = Client::new(2)?;
+        let dir = a.dir.clone();
+        let (mut c_first, mut c_late) = (0, 0);
+        for round in 0..rounds {
+            let name = format!("doomed{round}");
+            let owned = a.open(3, 0, b"a", How::Create(name.as_bytes()))?;
+            let (fh, a_id) = (owned.fh.clone(), owned.id);
+            let (wrote, count) = crate::write(&mut a, &fh, a_id, 0, 2, b"hello")?;
+            if (wrote, count) != (nfs::OK, 5) {
+                return fail(format!("round {round}: WRITE {wrote} {count}"));
+            }
+            let (status, opened) = open_by_name(&mut b, &dir, &name, "b")?;
+            let (_, b_id) = opened.ok_or_else(|| format!("round {round}: B's OPEN: {status}"))?;
+            let start = Barrier::new(4);
+            let (removed, read, anon, c_open) = std::thread::scope(|s| {
+                let t_remove = s.spawn(|| {
+                    start.wait();
+                    rmdir(&mut a, &dir, &name)
+                });
+                let t_read = s.spawn(|| {
+                    start.wait();
+                    crate::read(&mut b, &fh, b_id, 0, 16)
+                });
+                let t_open = s.spawn(|| {
+                    start.wait();
+                    open_by_name(&mut c, &dir, &name, "c")
+                });
+                start.wait();
+                let anon = crate::read(
+                    &mut d,
+                    &fh,
+                    StateId { seq: 0, other: [0; 12] },
+                    0,
+                    16,
+                );
+                (t_remove.join(), t_read.join(), anon, t_open.join())
+            });
+            let join = |e: Box<dyn std::any::Any + Send>| format!("thread panicked: {e:?}");
+            let removed = removed.map_err(join)??;
+            let read = read.map_err(join)??;
+            let (c_status, c_got) = c_open.map_err(join)??;
+            let anon = anon?;
+            if removed != nfs::OK {
+                return fail(format!("round {round}: REMOVE {removed}"));
+            }
+            if (read.0, read.1.as_slice()) != (nfs::OK, &b"hello"[..]) {
+                return fail(format!("round {round}: READ through the open: {read:?}"));
+            }
+            if (anon.0, anon.1.as_slice()) != (nfs::OK, &b"hello"[..]) {
+                return fail(format!("round {round}: anonymous READ of the open-unlinked file: {anon:?}"));
+            }
+            match (c_status, &c_got) {
+                (nfs::OK, Some(_)) => c_first += 1,
+                (NOENT, None) => c_late += 1,
+                other => return fail(format!("round {round}: C's OPEN by name answered {:?}", other.0)),
+            }
+            if ops::close(&mut a, &fh, a_id)? != nfs::OK || ops::close(&mut b, &fh, b_id)? != nfs::OK {
+                return fail(format!("round {round}: CLOSE of the removed file"));
+            }
+            if let Some((c_fh, c_id)) = c_got {
+                // C's open keeps the handle alive after A and B left.
+                let (still, _) = crate::read(&mut c, &c_fh, c_id, 0, 16)?;
+                if still != nfs::OK {
+                    return fail(format!("round {round}: READ after the other closes: {still}"));
+                }
+                if ops::close(&mut c, &c_fh, c_id)? != nfs::OK {
+                    return fail(format!("round {round}: C's CLOSE"));
+                }
+            }
+            let mut probe = put(&fh);
+            probe.word(nfs::GETATTR).bitmap(&[1 << 3]);
+            let gone = a.run(&probe, 2)?;
+            let status = Dec(&gone.rest).op(nfs::PUTFH)?;
+            if status != STALE {
+                return fail(format!("round {round}: the handle of a removed, closed file answers {status}"));
+            }
+            a.forget(a_id.other);
+        }
+        eprintln!("remove race: C opened first {c_first} times, late {c_late}");
+        Ok(())
+    };
+    assert_eq!(run(), Ok(()));
+}
+
+const EXPIRED: u32 = 10011;
+const STALE_STATEID: u32 = 10023;
+
+/// Puts the process lease back when the test ends, however it ends.
+pub(crate) struct Lease;
+impl Lease {
+    pub(crate) fn short(seconds: u32) -> Self {
+        glidenfs::set_fixture_lease_seconds(seconds);
+        Self
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        glidenfs::set_fixture_lease_seconds(0);
+    }
+}
+
+/// RFC 8881 §8.3 and §8.4.3: a client that renews its lease keeps its state:
+/// "the server MUST NOT revoke" state of a client whose lease is current
+/// however many conflicting requests arrive. One client renews every 100 ms
+/// while three others hammer OPENs that conflict with its deny-all open for
+/// several lease periods, racing the server's expiry scan against the
+/// renewals: not one OPEN may be granted. Then the holder goes silent: the
+/// lease lapses and the next conflicting OPEN revokes its state (§8.4.3,
+/// "revoked as necessary so as to avoid interfering with such conflicting
+/// requests"); exactly one of the racing OPENs wins, and the returning
+/// holder's stateid is refused as EXPIRED, never served.
+#[test]
+fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let _turn = serial();
+    let _lease = Lease::short(2);
+    let run = || -> Res<()> {
+        let mut holder = Client::new(2)?;
+        let fh = make_file(&mut holder, b"leased")?;
+        let held = open_modes(&mut holder, &fh, 3, 3, b"holder")?.1.ok_or("holder OPEN")?;
+        let mut rivals = (0..3).map(|_| Client::new(2)).collect::<Res<Vec<_>>>()?;
+        let stop = AtomicBool::new(false);
+        let granted = AtomicU64::new(0);
+        let attempts = AtomicU64::new(0);
+        let failed: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            let (stop, granted, attempts, failed) = (&stop, &granted, &attempts, &failed);
+            let holder = &mut holder;
+            s.spawn(move || {
+                // Renew, for four lease periods, then stop.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while std::time::Instant::now() < until {
+                    if let Err(e) = holder.run(&Enc::default(), 0) {
+                        note(failed, format!("renewal: {e}"));
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            for (who, rival) in rivals.iter_mut().enumerate() {
+                let fh = &fh;
+                s.spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(Ordering::Acquire) {
+                        n += 1;
+                        match open_modes(rival, fh, 1, 0, format!("r{who}-{n}").as_bytes()) {
+                            Ok((SHARE_DENIED, _)) => {
+                                attempts.fetch_add(1, Ordering::AcqRel);
+                            }
+                            Ok((nfs::OK, _)) => {
+                                granted.fetch_add(1, Ordering::AcqRel);
+                                note(failed, "an OPEN was granted over a deny-all open of a client that renews".into());
+                                return;
+                            }
+                            Ok((other, _)) => {
+                                note(failed, format!("rival OPEN answered {other}"));
+                                return;
+                            }
+                            Err(e) => {
+                                note(failed, e);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.lock().map_err(|e| e.to_string())?.take() {
+            return Err(e);
+        }
+        eprintln!("lease: {} conflicting OPENs refused while the holder renewed", attempts.load(Ordering::Acquire));
+        // The holder is silent now. Two rivals race for the file with
+        // conflicting deny-all opens: once the lease has lapsed, exactly one
+        // wins and the other is refused.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let mut winners = Vec::new();
+        let mut round = 0;
+        while winners.is_empty() {
+            if std::time::Instant::now() > deadline {
+                return fail("no OPEN was granted over a client whose lease lapsed: the state was not revoked");
+            }
+            round += 1;
+            let start = Barrier::new(2);
+            let results: Mutex<Vec<(u32, Option<StateId>)>> = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for (who, rival) in rivals.iter_mut().take(2).enumerate() {
+                    let (start, results, fh) = (&start, &results, &fh);
+                    s.spawn(move || {
+                        start.wait();
+                        match open_modes(rival, fh, 2, 3, format!("w{who}-{round}").as_bytes()) {
+                            Ok(r) => {
+                                if let Ok(mut v) = results.lock() {
+                                    v.push(r);
+                                }
+                            }
+                            Err(e) => eprintln!("rival: {e}"),
+                        }
+                    });
+                }
+            });
+            let got = results.into_inner().map_err(|e| e.to_string())?;
+            let ok = got.iter().filter(|(s, _)| *s == nfs::OK).count();
+            let denied = got.iter().filter(|(s, _)| *s == SHARE_DENIED).count();
+            if ok > 1 || ok + denied != got.len() || got.len() != 2 {
+                return fail(format!("racing OPENs over a lapsed holder answered {:?}", got.iter().map(|g| g.0).collect::<Vec<_>>()));
+            }
+            winners = got.into_iter().filter_map(|(_, id)| id).collect();
+            if winners.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        // The holder returns. Its SEQUENCE renews the lease, but the state it
+        // names is gone: READ with the old stateid is not served.
+        let (status, _) = crate::read(&mut holder, &fh, held, 0, 1)?;
+        if ![EXPIRED, STALE_STATEID, nfs::BAD_STATEID].contains(&status) {
+            return fail(format!("READ with a revoked stateid answered {status}"));
+        }
+        Ok(())
+    };
+    assert_eq!(run(), Ok(()));
+}

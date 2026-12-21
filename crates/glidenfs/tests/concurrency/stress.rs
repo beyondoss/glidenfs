@@ -40,6 +40,9 @@ const LOCK_SPAN: u64 = 48;
 const REPLAY_EVERY: u32 = 5;
 /// Sizes SETATTR draws from.
 const LOCKED: u32 = 10012;
+const EXPIRED: u32 = 10011;
+/// Longer than the 2 s lease of the courtesy run.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(2600);
 const DELAY: u32 = 10008;
 const SIZES: [u64; 4] = [0, 100, 5000, 20000];
 
@@ -105,6 +108,10 @@ struct World {
     /// The highest change any GETATTR has finished returning.
     completed: AtomicU64,
     exact: bool,
+    /// Clients may go silent past the lease (RFC 8881 §8.3, §8.4.3).
+    pausing: bool,
+    /// When each client last finished a step (diagnostic).
+    last: Mutex<Vec<std::time::Instant>>,
 }
 
 struct HeldByMe {
@@ -156,7 +163,20 @@ impl Actor {
     }
 
     fn step(&mut self, w: &World) -> Res<()> {
+        let r = self.step_inner(w);
+        if let Ok(mut l) = w.last.lock() {
+            if let Some(t) = l.get_mut(self.idx) {
+                *t = std::time::Instant::now();
+            }
+        }
+        r
+    }
+
+    fn step_inner(&mut self, w: &World) -> Res<()> {
         self.steps += 1;
+        if w.pausing && self.rng.chance(1, 60) {
+            return self.pause(w);
+        }
         match self.rng.below(100) {
             0..=19 => self.open(w),
             20..=29 => self.close(w),
@@ -183,8 +203,9 @@ impl Actor {
             (nfs::OK, Some(id)) => {
                 let mut ledger = lock(&w.ledger);
                 if let Some(other) = ledger.open_conflict(&held) {
+                    let quiet = w.last.lock().ok().and_then(|l| l.get(other.key.0).map(|t| t.elapsed()));
                     return self.why(format!(
-                        "OPEN access {access} deny {deny} on file {file} was granted while owner {:?} holds access {} deny {}",
+                        "OPEN access {access} deny {deny} on file {file} was granted while owner {:?} holds access {} deny {} (that client quiet for {quiet:?})",
                         other.key, other.access, other.deny
                     ));
                 }
@@ -300,6 +321,47 @@ impl Actor {
         Ok(())
     }
 
+
+
+    /// Go silent for longer than the lease, with state held. Meanwhile the
+    /// others may conflict with it, and the server then revokes it (RFC 8881
+    /// §8.4.3); if they do not, it stays. Either way the client's CLOSE is
+    /// answered OK or EXPIRED (revoked), a revoked stateid is acknowledged by
+    /// FREE_STATEID, and nothing is left. The ledger forgets the state first:
+    /// a silent client's state may stop binding others at any moment.
+    fn pause(&mut self, w: &World) -> Res<()> {
+        let held = std::mem::take(&mut self.opens);
+        {
+            let mut ledger = lock(&w.ledger);
+            for m in &held {
+                ledger.drop_open(m.key);
+            }
+        }
+        std::thread::sleep(PAUSE);
+        for m in held {
+            let file = &w.files[m.file];
+            let status = ops::close(&mut self.client, file, m.id)?;
+            match status {
+                nfs::OK => {}
+                EXPIRED => {
+                    let freed = ops::free_stateid(&mut self.client, file, m.id)?;
+                    if freed != nfs::OK {
+                        return self.why(format!("FREE_STATEID of a revoked open: {freed}"));
+                    }
+                }
+                other => return self.why(format!("CLOSE after a pause: {other}")),
+            }
+            for l in &m.locks {
+                // Revoked lock stateids are acknowledged; the others went
+                // with the CLOSE (BAD_STATEID).
+                let freed = ops::free_stateid(&mut self.client, file, l.id)?;
+                if freed != nfs::OK && freed != nfs::BAD_STATEID {
+                    return self.why(format!("FREE_STATEID of a lock stateid after a pause: {freed}"));
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// OPEN again as the same open-owner (RFC 8881 §9.7, §18.16.3): the open
     /// is upgraded to the union of the modes, and the new modes must not
@@ -514,10 +576,15 @@ impl Actor {
     }
 
     /// Close everything this client holds and check its regions on the host.
-    fn finish(&mut self, w: &World) -> Res<()> {
+    fn release(&mut self, w: &World) -> Res<()> {
         while !self.opens.is_empty() {
             self.close(w)?;
         }
+        Ok(())
+    }
+
+    fn finish(&mut self, w: &World) -> Res<()> {
+        self.release(w)?;
         let status = ops::close(&mut self.client, &w.tfile, self.topen)?;
         if status != nfs::OK {
             return self.why(format!("CLOSE of the shared file's open: {status}"));
@@ -538,7 +605,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// One seed: `n` clients, `steps` steps each.
-fn run(seed: u64, n: usize, steps: u64, threaded: bool) -> Res<()> {
+fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<()> {
     let mut clients = (0..n).map(|_| Client::new(2)).collect::<Res<Vec<_>>>()?;
     let mut names = Vec::new();
     for name in [&b"f0"[..], b"f1", b"t"] {
@@ -557,6 +624,8 @@ fn run(seed: u64, n: usize, steps: u64, threaded: bool) -> Res<()> {
         seen: Mutex::new(HashMap::new()),
         completed: AtomicU64::new(0),
         exact: !threaded,
+        pausing,
+        last: Mutex::new(vec![std::time::Instant::now(); 16]),
     };
     let mut actors = Vec::new();
     for (idx, mut client) in clients.into_iter().enumerate() {
@@ -586,7 +655,12 @@ fn run(seed: u64, n: usize, steps: u64, threaded: bool) -> Res<()> {
             for actor in &mut actors {
                 let (world, failed) = (&world, &failed);
                 s.spawn(move || {
-                    let result = (0..steps).try_for_each(|_| actor.step(world));
+                    // A client that is done releases its state before it goes
+                    // quiet: while the others still run, a lapsed lease would
+                    // let them take it (RFC 8881 §8.4.3).
+                    let result = (0..steps)
+                        .try_for_each(|_| actor.step(world))
+                        .and_then(|()| actor.release(world));
                     if let Err(e) = result {
                         lock(failed).get_or_insert(e);
                     }
@@ -650,32 +724,18 @@ fn churn(w: &World, rounds: u64) -> Res<()> {
     Ok(())
 }
 
-fn seeds(label: &str, threaded: bool, default_seeds: u64, default_steps: u64) {
+fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default_steps: u64) {
     let _turn = serial();
+    let _lease = pausing.then(|| crate::races::Lease::short(2));
     let (count, steps) = (budget("GNFS_SEEDS", default_seeds), budget("GNFS_STEPS", default_steps));
     let first = budget("GNFS_SEED0", 0x5eed_0000);
     let mut ops_run = 0;
     for seed in first..first + count {
         let n = 3 + (seed % 3) as usize;
-        if let Err(e) = run(seed, n, steps, threaded) {
+        if let Err(e) = run(seed, n, steps, threaded, pausing) {
             panic!("{label}: seed {seed:#x} with {n} clients: {e}");
         }
         ops_run += steps * n as u64;
-        if seed % 20 == 0 {
-            let fds = std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count);
-            let mut kinds: HashMap<String, usize> = HashMap::new();
-            for e in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
-                let t = std::fs::read_link(e.path()).map(|p| p.display().to_string()).unwrap_or_default();
-                let flags = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", e.file_name().to_string_lossy()))
-                    .ok()
-                    .and_then(|i| i.lines().find_map(|l| l.strip_prefix("flags:").map(|f| f.trim().to_string())))
-                    .unwrap_or_default();
-                let deleted = t.ends_with("(deleted)");
-                let t = if t.starts_with("socket:") { "socket".to_string() } else if t.contains("glidenfs-properties") { "export".to_string() } else { "other".to_string() };
-                *kinds.entry(format!("{t} flags={flags} deleted={deleted}")).or_default() += 1;
-            }
-            eprintln!("{label}: seed {seed:#x} done, {fds} open descriptors {kinds:?}");
-        }
     }
     eprintln!("{label}: {count} seeds, {ops_run} steps, all invariants held");
 }
@@ -683,11 +743,18 @@ fn seeds(label: &str, threaded: bool, default_seeds: u64, default_steps: u64) {
 /// Exact runner: every grant and refusal against the model, replayable.
 #[test]
 fn exact_model_of_shares_and_locks_over_many_seeds() {
-    seeds("exact", false, 40, 120);
+    seeds("exact", false, false, 40, 120);
 }
 
 /// Threaded runner: real races, sound invariants.
 #[test]
 fn concurrent_clients_hold_no_incompatible_state() {
-    seeds("threaded", true, 40, 150);
+    seeds("threaded", true, false, 40, 150);
+}
+
+/// Threaded runner with a 2 s lease and clients that go silent past it with
+/// state held: revocation by conflict races the others' OPEN and LOCK.
+#[test]
+fn clients_that_lapse_mid_run_are_revoked_or_kept_never_half_revoked() {
+    seeds("courtesy", true, true, 6, 200);
 }
