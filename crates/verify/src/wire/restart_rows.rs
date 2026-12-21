@@ -350,15 +350,16 @@ fn boots(
     exchange(
         &mut rec,
         &mut boot,
-        ("read-crash", marks.read_crash, &file, read(&ANONYMOUS, 16, 16)),
+        (
+            "read-crash",
+            marks.read_crash,
+            &file,
+            read(&ANONYMOUS, 16, 16),
+        ),
     )?;
     // The fixture file must end byte-identical: put the zeros back, stably.
     let put = write(&ANONYMOUS, 16, FILE_SYNC4, &ZEROS)?;
-    exchange(
-        &mut rec,
-        &mut boot,
-        ("write-restore", &[], &file, put),
-    )?;
+    exchange(&mut rec, &mut boot, ("write-restore", &[], &file, put))?;
     if !marks.late_reclaim.is_empty() {
         // Boot 3: the client waits the grace period out, renewing its lease, and then reclaims.
         rec.restart()?;
