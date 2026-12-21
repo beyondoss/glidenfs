@@ -288,13 +288,7 @@ pub(super) fn run(
     // A second client: no OPEN before its RECLAIM_COMPLETE, no reclaim, and no use of the first one's stateid.
     let mut b = Second::join(a.rec, &exchange_id(nonce ^ SECOND_CLIENT_SALT)?)?;
     let tail = then(putfh(&scratch)?, &open_existing(b.id, "w", ACCESS_READ)?);
-    b.send(
-        a.rec,
-        "sc-open-before-reclaim-complete",
-        &[G_09],
-        3,
-        &tail,
-    )?;
+    b.send(a.rec, "sc-open-before-reclaim-complete", &[G_09], 3, &tail)?;
     let tail = then(putfh(&file)?, &open_read(b.id, Claim::Previous)?);
     b.send(a.rec, "sc-reclaim-by-new-client", &[G_02, G_23], 3, &tail)?;
     b.send(
