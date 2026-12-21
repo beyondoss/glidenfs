@@ -63,6 +63,14 @@ impl Default for Recall {
 }
 
 impl Backchannel {
+    /// A recall the client has accepted is under way: a COMPOUND of several
+    /// operations may then carry the window forward. Lock-free, so that no
+    /// other COMPOUND takes `routes`, which the callback path holds while it
+    /// builds or parses a callback (never across the socket I/O).
+    pub(in crate::session) fn can_advance(&self) -> bool {
+        self.advancing.load(Ordering::Acquire)
+    }
+
     pub(super) fn update_loss(&self, routes: &Routes) {
         let needs_route = matches!(
             routes.recall.stage,
@@ -208,6 +216,7 @@ impl Session {
             );
             next.retained = next.highest;
             routes.recall.stage = Stage::Idle;
+            channel.advancing.store(false, Ordering::Release);
         }
         channel.window.store(next.packed(), Ordering::Release);
         next
@@ -358,7 +367,10 @@ impl Routes {
         x.end()?;
         self.recall.serial = self.recall.serial.wrapping_add(1);
         self.recall.stage = match status {
-            0 => Stage::Accepted,
+            0 => {
+                channel.advancing.store(true, Ordering::Release);
+                Stage::Accepted
+            }
             10068 if self.recall.retransmitted => {
                 self.notify();
                 Stage::Ready

@@ -1283,7 +1283,10 @@ impl Session {
                     0
                 };
                 let buffer = state.prepare(request.len() + suffix)?;
-                if window.pending() && seq.highest <= window.target {
+                if window.pending()
+                    && seq.highest <= window.target
+                    && (count == 1 || self.callback.can_advance())
+                {
                     let previous = match &*state {
                         Slot::Done { granted, .. } => Some(*granted),
                         _ => None,

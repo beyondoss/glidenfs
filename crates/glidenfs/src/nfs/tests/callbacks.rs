@@ -903,6 +903,33 @@ fn only_a_solo_sequence_at_the_target_lets_the_server_lower_the_grant() -> Resul
     Ok(())
 }
 
+// RFC 8881 §20.8.3: the client reports the target by a solo SEQUENCE, and
+// "the client MUST then progress toward reducing" its use; once it has, the
+// server's replay space is free (§18.36.3). A client's next requests are
+// ordinary multi-operation COMPOUNDs, and the one after the report, in the same
+// slot, is what proves it saw the reduced grant: it must free the slots without
+// waiting for a second solo SEQUENCE.
+#[test]
+fn a_multi_op_compound_after_the_solo_report_frees_the_recalled_slots() -> Result<()> {
+    const GRANTED: u32 = 8;
+    const PUTROOTFH: u32 = 24;
+    let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
+    bring_up(&export, id, &mut bindings)?;
+    let other = new_client(&export, b"other")?;
+    assert_eq!(create_again(&export, other, 1, GRANTED), Err(NO_SPACE));
+    let call = next_call(&mut bindings)?.ok_or(INVAL)?;
+    let target = cb_sequence(&call)?.2.get(1).copied().ok_or(INVAL)?;
+    answer(&export, id, &mut bindings, &call, 1)?;
+    assert_eq!(fore_slots(&export, id, 1, target)?.0, 0, "the solo report");
+    let reply = fore_slots_with(&export, id, 2, target, &[PUTROOTFH])?;
+    assert_eq!(reply.0, 0, "the multi-op COMPOUND");
+    assert!(
+        create_again(&export, other, 2, GRANTED).is_ok(),
+        "freed slots"
+    );
+    Ok(())
+}
+
 // RFC 8881 §20.9.3: "when the server receives the CB_SEQUENCE reply, renew the
 // lease of state related to the client ID" (§8.3: a callback that executed
 // proves the client is alive). A reply of a CB_COMPOUND that did not execute
@@ -977,6 +1004,34 @@ fn a_sequence_without_a_recall_under_way_does_not_wait_on_the_callback_path() ->
     bring_up(&export, id, &mut bindings)?;
     let (answered, reply) = run_while_routes_held(&export, id, || fore_slots(&export, id, 1, 0))?;
     assert!(answered, "SEQUENCE waited on the callback routes");
+    assert_eq!(reply?.0, 0);
+    Ok(())
+}
+
+// RFC 8881 §20.8.3: "The client MUST then progress toward reducing the
+// session's highest slot ID to the target value", by a solo SEQUENCE; any other
+// COMPOUND is ordinary traffic and §2.10.6.3 says nothing that lets it wait on
+// a callback. While a CB_RECALL_SLOT is in flight (sent, no reply yet) the
+// callback path takes the routes mutex to build and to parse each callback, so
+// a multi-op COMPOUND at or below the target must be answered without taking
+// it. The callback path's hold is simulated by holding the mutex itself.
+#[test]
+fn a_compound_arriving_while_a_slot_recall_is_in_flight_does_not_wait_for_its_reply() -> Result<()> {
+    const GRANTED: u32 = 8;
+    const PUTROOTFH: u32 = 24;
+    let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
+    bring_up(&export, id, &mut bindings)?;
+    let other = new_client(&export, b"other")?;
+    assert_eq!(create_again(&export, other, 1, GRANTED), Err(NO_SPACE));
+    let call = next_call(&mut bindings)?.ok_or(INVAL)?;
+    let target = cb_sequence(&call)?.2.get(1).copied().ok_or(INVAL)?;
+    let (answered, reply) = run_while_routes_held(&export, id, || {
+        fore_slots_with(&export, id, 1, target, &[PUTROOTFH])
+    })?;
+    assert!(
+        answered,
+        "a COMPOUND waited for the slot recall's callback reply"
+    );
     assert_eq!(reply?.0, 0);
     Ok(())
 }

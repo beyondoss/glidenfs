@@ -270,6 +270,7 @@ pub(super) struct Backchannel {
     back: Channel,
     window: AtomicU32,
     fault: AtomicBool,
+    advancing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -308,6 +309,7 @@ impl Backchannel {
             back,
             window: AtomicU32::new(Window::initial(highest)),
             fault: AtomicBool::new(false),
+            advancing: AtomicBool::new(false),
             lost: AtomicBool::new(false),
         }
     }
