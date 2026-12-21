@@ -6,6 +6,7 @@
 use super::*;
 
 mod attrs;
+mod escape;
 mod io;
 mod locks;
 mod names;

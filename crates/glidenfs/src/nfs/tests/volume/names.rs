@@ -227,7 +227,8 @@ fn ns_readdir_reports_a_failed_entry_in_rdattr_error_only_when_asked() -> Result
 // NAMETOOLONG (§15.1.7.3), and a valid string the file system cannot use as a
 // name is BADNAME (§15.1.7.2): "." and ".." (§18.9.4, §18.26.4) and, as the
 // path separator and terminator of the backing file system, "/" and NUL.
-// The same table applies to every operation that takes a component4.
+// The same table applies to every operation that takes a component4 (NL-03:
+// the zero-length LOOKUP and REMOVE).
 #[test]
 fn ns_component_name_validity_table_holds_for_every_name_operation() -> Result<()> {
     let long = vec![b'a'; 256];
