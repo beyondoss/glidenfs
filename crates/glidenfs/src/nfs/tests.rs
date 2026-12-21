@@ -330,6 +330,105 @@ fn include_following_getfh_in_create_and_open_budget() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8881 §2.10.6.4: "A replier MAY return NFS4ERR_REP_TOO_BIG as the
+/// status for the first operation (SEQUENCE or CB_SEQUENCE) in the request, or
+/// it MAY opt to return it on a subsequent operation". This server refuses
+/// CREATE before running it unless its result and the next operation's reply
+/// fit (the audit row is the dispatcher's no-side-effect refusal). A CREATE
+/// result is 52 bytes. With GETFH next the reserve is GETFH's 28-byte success
+/// (§18.8.2) plus the failure of the operation after it; with another
+/// operation next it is only that operation's failure (8 bytes, 12 for
+/// SETATTR).
+#[test]
+fn create_reserves_the_failure_after_the_pinned_handle() -> Result<()> {
+    // 96 (through LOOKUP v000) + 52 (CREATE) + 8 (LOOKUP "none" fails NOENT).
+    // 96 + 52 + 28 (GETFH) + 12 (SETATTR, empty attrsset bitmap).
+    let cases: [(&[u32], u32, u32, u32); 2] = [
+        (&[15, 4, 0x6e6f_6e65], 2, 140, 2),
+        (&[10, 34, 0, 0, 0, 0, 0, 0], 3, 172, 10067),
+    ];
+    for (tail, ops, exact, status) in cases {
+        let f = Fixture::new()?;
+        for (cached, created) in [(exact - 1, false), (exact, true)] {
+            let mut x = f.request(cached, ops)?;
+            x.words(&[6, 2]);
+            x.opaque(b"dir")?;
+            x.words(&[0, 0]);
+            x.words(tail);
+            let (code, count) = f.outcome(&x)?;
+            assert_eq!(f.root.join("dir").try_exists()?, created, "cache {cached}");
+            if !created {
+                assert_eq!((code, count), (10067, 4));
+            } else if ops == 2 {
+                assert_eq!((code, count), (status, 5));
+            }
+            if created {
+                fs::remove_dir(f.root.join("dir"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// RFC 8881 §18.30.2 (SETATTR returns "attrsset", a bitmap4) with §2.10.6.4
+/// (REP_TOO_BIG_TO_CACHE refuses the operation, so the attributes must not
+/// change). The reply bitmap spans as many words as the highest attribute set. time_modify_set is attribute 54, in the second bitmap
+/// word, so the reply is 8 + 4 + 2 * 4 bytes: 124 in all after the 96-byte
+/// prefix and a LOOKUP.
+#[test]
+fn setattr_budget_counts_every_word_of_the_attribute_bitmap() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("file");
+    fs::write(&path, b"original")?;
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    fs::File::options().write(true).open(&path)?.set_modified(old)?;
+    for (cached, set) in [(123, false), (124, true)] {
+        let mut x = f.request(cached, 2)?;
+        x.word(15);
+        x.opaque(b"file")?;
+        // SETATTR, anonymous stateid, bitmap {0, 1 << 22}, 4 bytes: server time.
+        x.words(&[34, 0, 0, 0, 0, 2, 0, 1 << 22, 4, 0]);
+        let (code, count) = f.outcome(&x)?;
+        assert_eq!(fs::metadata(&path)?.modified()? != old, set, "cache {cached}");
+        assert_eq!((code, count), if set { (0, 5) } else { (10067, 5) });
+    }
+    Ok(())
+}
+
+/// RFC 8881 §2.10.6.4 (a reply must carry "at least" the next operation's
+/// failure: the replier may refuse "as the status for the first operation
+/// (SEQUENCE or CB_SEQUENCE) in the request") with §18.36.3 (the reply, RPC
+/// headers included, may not exceed ca_maxresponsesize, 256 here). The RPC
+/// reply header, COMPOUND header and SEQUENCE result are 80 bytes plus the
+/// echoed tag, so the tag takes the room left for the next failure: 8 bytes
+/// (opcode and status) for PUTROOTFH, 12 for SETATTR, whose failure carries an
+/// empty attrsset bitmap (§18.30.3). A tag leaving room for that failure runs
+/// the next operation; one byte-word more is refused at SEQUENCE.
+#[test]
+fn sequence_leaves_room_for_the_next_operations_failure() -> Result<()> {
+    const PUTROOTFH: &[u32] = &[24];
+    const SETATTR: &[u32] = &[34, 0, 0, 0, 0, 0, 0];
+    // (next operation, largest tag leaving room, status when it runs)
+    for (next, tag, ran) in [(PUTROOTFH, 168, 0), (SETATTR, 164, 10020)] {
+        let f = Fixture::new()?;
+        for (len, refused) in [(tag, false), (tag + 4, true)] {
+            let mut x = Output::default();
+            x.opaque(&vec![b't'; len])?;
+            x.words(&[1, 2, 53]);
+            x.0.extend_from_slice(&f.session(256)?);
+            x.words(&[1, 0, 0, 0]);
+            x.words(next);
+            let (status, count) = f.outcome(&x)?;
+            assert_eq!(
+                (status, count),
+                if refused { (10066, 1) } else { (ran, 2) },
+                "tag {len}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn cached_successful_prefix_survives_failed_tail() -> Result<()> {
     let f = Fixture::new()?;
