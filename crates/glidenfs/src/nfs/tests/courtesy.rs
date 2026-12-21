@@ -557,6 +557,25 @@ fn an_anonymous_read_revokes_only_the_lapsed_opens_that_deny_read() -> Result<()
     Ok(())
 }
 
+/// The same revocation on an export with a recovery book: the READ that
+/// revokes a lapsed deny-READ open must hold the book to forfeit the lapsed
+/// client's reclaim authority (§8.4.3), and is then served, not told to retry.
+#[test]
+fn an_anonymous_read_on_a_recovering_export_revokes_the_lapsed_deny_read_open() -> Result<()> {
+    let f = Fixture::new()?;
+    let book = f.root.clone();
+    f.export.volume.test_grace(&book)?;
+    let mut a = f.peer()?;
+    open_item(&f, &mut a, b"owner", READ_ACCESS, DENY_READ, true)?;
+    f.pause(&a, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let mut b = f.peer()?;
+    assert_eq!(anonymous_read(&f, &mut b)?.status, 0, "A lapsed");
+    let seen = f.sequence_only(&mut a)?;
+    assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
+    Ok(())
+}
+
 /// §8.4.3: a courtesy client is kept "for a considerable period" only, and
 /// §18.46.3: a loss is reported until freed. When one courtesy client's hold
 /// runs out and it is expired, another courtesy client, lapsed later, keeps

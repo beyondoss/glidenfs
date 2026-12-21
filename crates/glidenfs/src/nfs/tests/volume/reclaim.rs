@@ -276,3 +276,15 @@ fn a_lock_reclaim_that_conflicts_with_a_reclaimed_lock_is_reclaim_conflict() -> 
     assert_eq!((x.quad()?, x.quad()?), (0, 10), "the holder's range");
     Ok(())
 }
+
+// RFC 8881 §8.4.2.1: a client already eligible to reclaim stays so; its
+// RECLAIM_COMPLETE (§18.51.3) changes nothing the book must record. The
+// book's snapshot writer cannot create its temporary file here, so a
+// completion that rewrote the record would fail.
+#[test]
+fn completing_an_already_eligible_client_rewrites_nothing() -> Result<()> {
+    let r = recovery(&[(b"first", Before::Published)])?;
+    fs::create_dir(r._before.root.join(".glidenfs-clients.tmp"))?;
+    let mut first = r.client(b"first")?;
+    r.complete(&mut first)
+}
