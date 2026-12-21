@@ -48,7 +48,7 @@ fn close(stateid: &[u8; 16]) -> Call {
     call
 }
 
-/// Create `name` (mode 0600) and close it; the handle GETFH returned.
+/// Create `name` (mode 0600) and close it; `rows` are the rows the OPEN answers.
 fn make_file(
     w: &mut Walk<'_, '_>,
     client: u64,
@@ -60,7 +60,7 @@ fn make_file(
     let getfh = ops(&[OP_GETFH]);
     let sent = w.go(
         open_step,
-        &[],
+        rows,
         &[in_scratch, &open_create(client, name)?, &getfh],
     )?;
     let (stateid, handle) = open_result(&sent.reply)?;
