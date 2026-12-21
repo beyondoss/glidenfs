@@ -202,15 +202,12 @@ impl Links {
             return Ok(());
         }
         for link in &mut self.peers {
-            if link
-                .prepare(out, &mut self.xid)
-                .map_err(|status| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("callback prepare refused: {status:?}"),
-                    )
-                })?
-            {
+            if link.prepare(out, &mut self.xid).map_err(|status| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("callback prepare refused: {status:?}"),
+                )
+            })? {
                 // No session reference or lock survives across socket I/O.
                 crate::rpc::send(out, socket)?;
             }
