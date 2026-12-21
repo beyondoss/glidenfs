@@ -223,9 +223,13 @@ fn scan(
 }
 
 impl Volume {
+    /// A scanned fixture export. It takes no flock: a lock outlives its
+    /// closed descriptor while any forked child still holds a copy, so a test
+    /// that reopens a root another thread's `Command` forked past would fail
+    /// on timing. The exclusion itself is `LockedRoot::open`'s, used by `attach`.
     #[cfg(test)]
     pub(crate) fn ephemeral(path: &Path, exports: usize) -> io::Result<Self> {
-        Self::scan_ephemeral(LockedRoot::open(path)?, path, exports, Shares::solo())
+        Self::scan_ephemeral(LockedRoot(File::open(path)?), path, exports, Shares::solo())
     }
 
     pub(crate) fn attach(

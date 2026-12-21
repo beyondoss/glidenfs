@@ -248,10 +248,16 @@ fn directory_changes_keep_export_scannable() -> Result<()> {
         args.words(&[0, 0, 0, 0, 2, 0, 2, 4, 0o300]);
         assert_eq!(call(&mut files, 34, &args.0), Err(ACCESS));
         assert_eq!(node.change()?, before);
+        // Another test's fork inherits every open descriptor until its exec,
+        // and a flock outlives the closed descriptor while any copy is open.
+        // Hold such a copy across the restart: the rescan must not depend on
+        // when other threads' children exec.
+        let forked_copy = volume.root.file.try_clone()?;
         drop(files);
         drop(node);
         drop(volume);
         Volume::ephemeral(root, 1)?;
+        drop(forked_copy);
         Ok(())
     })
 }
