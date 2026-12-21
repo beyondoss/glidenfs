@@ -874,3 +874,7 @@ expect = ["DESTROY_CLIENTID:WRONG_CRED"]
 [[row.check]]
 step = "alice-destroy-clientid"
 expect = ["DESTROY_CLIENTID:OK"]
+
+[row.check.deviation.linux]
+why = "nfsd4_destroy_clientid (nfs4state.c) calls mark_client_expired_locked, which unhashes the client, before nfsd4_mach_creds_match; bob's request is refused with WRONG_CRED but the unhash is not undone, so the client no longer exists and alice's DESTROY_CLIENTID gets STALE_CLIENTID. RFC 8881 §18.35.4 and §18.50.3 give the refused principal no effect on the client, so this is a Linux bug"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
