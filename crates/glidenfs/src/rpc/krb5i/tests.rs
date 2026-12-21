@@ -490,6 +490,10 @@ fn init_answer(
     let mut cred = Vec::new();
     put(&mut cred, &[1, INIT, 0, 0]);
     put_opaque(&mut cred, &[]);
+    // A well-formed argument, so a call let through by a missing refusal is
+    // refused for its token instead, with another auth_stat.
+    let mut body = Vec::new();
+    put_opaque(&mut body, &[0; 8]);
     answer(
         p,
         &Fields {
@@ -500,7 +504,7 @@ fn init_answer(
             cred: &cred,
             verifier,
             mic,
-            body: &[],
+            body: &body,
             signed: false,
         },
     )
