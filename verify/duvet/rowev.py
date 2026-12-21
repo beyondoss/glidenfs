@@ -290,11 +290,15 @@ def decide(table, case_data, build, spec=None, outcomes=None, external=None):
 def spec_reasons(row, spec):
     if spec is None:
         return []
+    raw = spec.encode() if isinstance(spec, str) else spec  # Duvet offsets count bytes
     why = []
-    for offset in row["offsets"]:
-        head = " ".join(spec[offset:offset + 600].split())
-        if not row.get("quote") or not head.startswith(" ".join(row["quote"].split())):
-            why.append(f"spec offset {offset} does not start with the row's quote")
+    for position, offset in enumerate(row["offsets"]):
+        if offset >= len(raw):
+            why.append(f"spec offset {offset} is past the end of the RFC text")
+        elif position == 0:  # `quote` starts the first span; the others restate the rule elsewhere
+            head = " ".join(raw[offset:offset + 600].decode("utf-8", "replace").split())
+            if not row.get("quote") or not head.startswith(" ".join(row["quote"].split())):
+                why.append(f"spec offset {offset} does not start with the row's quote")
     if not row["offsets"]:
         why.append("row has no Duvet offset")
     return why
