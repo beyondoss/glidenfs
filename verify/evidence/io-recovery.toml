@@ -908,3 +908,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
 [[row.check]]
 step = "reclaim-lock-y"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:RECLAIM_CONFLICT"]
+
+[row.check.deviation.linux]
+why = "The Linux reply to the conflicting LOCK reclaim carries status 10010 NFS4ERR_DENIED with the conflicting lock (offset 0, length 1, write type, the other client's owner); RFC 8881 §15.1.9.5 names NFS4ERR_RECLAIM_CONFLICT (10035) for a reclaim that has encountered a conflict, which GlideNFS answers"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
