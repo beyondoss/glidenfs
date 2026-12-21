@@ -1,0 +1,409 @@
+//! Byte-range locking and cross-client isolation rows of verify/audit/locking-isolation.md, recorded
+//! against Linux nfsd and GlideNFS (RFC 8881 §8.2.4, §9.4, §18.10-18.12, §18.38, §18.48, §18.50).
+//! Two clients share one connection: every row that needs "another client" runs on both peers.
+//! Each step is one COMPOUND. The outcome each row requires lives in verify/evidence/locking.toml and
+//! is decided by verify/duvet/rowev.py from the capture, never here.
+use super::commit_rows::{getfh, handle_after, lookup, putfh};
+use super::evidence::{
+    OP_PUTROOTFH, Recorder, Rows, compound_results, create_session, exchange_id, open_session, ops,
+    sequence, setup, then,
+};
+use super::*;
+use std::path::Path;
+
+type StateId = [u8; 16];
+
+const OP_CLOSE: u32 = 4;
+const OP_LOCK: u32 = 12;
+const OP_LOCKT: u32 = 13;
+const OP_LOCKU: u32 = 14;
+const OP_OPEN: u32 = 18;
+const OP_PUTFH: u32 = 22;
+const OP_RELEASE_LOCKOWNER: u32 = 39;
+const OP_FREE_STATEID: u32 = 45;
+const OP_TEST_STATEID: u32 = 55;
+const OP_DESTROY_CLIENTID: u32 = 57;
+const OP_RECLAIM_COMPLETE: u32 = 58;
+const OP_GETFH: u32 = 10;
+const OP_LOOKUP: u32 = 15;
+const SEQUENCE_BODY: usize = 16 + 5 * 4;
+const HANDLE_LIMIT: usize = 128;
+/// OPEN4args: share_access OPEN4_SHARE_ACCESS_BOTH, share_deny NONE, OPEN4_NOCREATE, CLAIM_NULL.
+const SHARE_BOTH: u32 = 3;
+/// nfs_lock_type4 (RFC 8881 §18.10.1).
+const READ_LT: u32 = 1;
+const WRITE_LT: u32 = 2;
+/// A value outside nfs_lock_type4, which defines 1 to 4.
+const UNDEFINED_LOCK_TYPE: u32 = 5;
+/// NFS4_UINT64_MAX as a length: from the offset to the end of the file (§18.10.3).
+const EOF: u64 = u64::MAX;
+/// Arguments a server MUST ignore (§18.10.3, §18.11.3, §18.12.3) set to values no client would send.
+const IGNORED_OPEN_SEQID: u32 = 0xdead_beef;
+const IGNORED_LOCK_SEQID: u32 = 0xbeef;
+const IGNORED_UNLOCK_SEQID: u32 = 0xdead;
+const FOREIGN_CLIENT_ID: u64 = 0x1111_2222_3333_4444;
+const SECOND_CLIENT_SALT: u64 = 0xb0b;
+/// How far past the current seqid a stateid names a state the server never issued.
+const SEQID_AHEAD: u32 = 5;
+const BOGUS_SESSION: Id = [0xee; 16];
+const SHORT_HANDLE: [u8; 3] = [1, 2, 3];
+
+const LK_01: (&str, &[u64]) = ("LK-01", &[1_149_099]);
+const LK_02: (&str, &[u64]) = ("LK-02", &[1_149_099]);
+const LK_03: (&str, &[u64]) = ("LK-03", &[1_148_941]);
+const LK_04: (&str, &[u64]) = ("LK-04", &[1_156_269]);
+const LK_05: (&str, &[u64]) = ("LK-05", &[1_159_168]);
+const LK_07: (&str, &[u64]) = ("LK-07", &[1_149_699]);
+const LK_08: (&str, &[u64]) = ("LK-08", &[1_151_724]);
+const LK_10: (&str, &[u64]) = ("LK-10", &[1_150_844]);
+const LK_11: (&str, &[u64]) = ("LK-11", &[1_150_844]);
+const LK_12: (&str, &[u64]) = ("LK-12", &[1_156_381]);
+const LK_17: (&str, &[u64]) = ("LK-17", &[1_108_880]);
+const LK_27: (&str, &[u64]) = ("LK-27", &[1_158_860]);
+const LK_28: (&str, &[u64]) = ("LK-28", &[912_632]);
+const LK_29: (&str, &[u64]) = ("LK-29", &[1_159_280]);
+const LK_30: (&str, &[u64]) = ("LK-30", &[455_736]);
+const LK_36: (&str, &[u64]) = ("LK-36", &[394_800, 396_040, 396_214]);
+const LK_37: (&str, &[u64]) = ("LK-37", &[395_163]);
+const LK_39: (&str, &[u64]) = ("LK-39", &[395_460]);
+const LK_40: (&str, &[u64]) = ("LK-40", &[394_121]);
+const LK_44: (&str, &[u64]) = ("LK-44", &[463_870]);
+const LK_46: (&str, &[u64]) = ("LK-46", &[1_353_947]);
+const LK_47: (&str, &[u64]) = ("LK-47", &[1_353_947, 1_354_490]);
+const LK_48: (&str, &[u64]) = ("LK-48", &[1_438_484]);
+const LK_49: (&str, &[u64]) = ("LK-49", &[992_154]);
+const TI_05: (&str, &[u64]) = ("TI-05", &[920_192]);
+const TI_13: (&str, &[u64]) = ("TI-13", &[395_163]);
+const TI_15: (&str, &[u64]) = ("TI-15", &[1_445_740]);
+const TI_16: (&str, &[u64]) = ("TI-16", &[942_021]);
+const TI_17: (&str, &[u64]) = ("TI-17", &[945_663]);
+
+/// One client of the case: its client id, its session and the next slot-0 sequence id.
+struct Client {
+    id: u64,
+    session: Id,
+    seq: u32,
+}
+
+impl Client {
+    fn next(&mut self) -> Call {
+        self.seq += 1;
+        sequence(&self.session, self.seq, 0, false)
+    }
+}
+
+fn send(
+    rec: &mut Recorder<'_>,
+    client: &mut Client,
+    name: &'static str,
+    rows: Rows<'_>,
+    tail_ops: u32,
+    tail: &Call,
+) -> Result<Vec<u8>> {
+    let call = then(client.next(), tail);
+    Ok(rec.call(name, rows, 1 + tail_ops, &call)?.reply)
+}
+
+fn stateid(call: &mut Call, id: &StateId) {
+    call.0.extend_from_slice(id);
+}
+
+fn open(client: u64, owner: &[u8]) -> Result<Call> {
+    let mut call = ops(&[OP_OPEN, 0, SHARE_BOTH, 0]);
+    call.quad(client);
+    call.opaque(owner)?;
+    call.words(&[0, 0]);
+    call.opaque(b"data")?;
+    Ok(call)
+}
+
+fn lock_new(
+    (kind, offset, length): (u32, u64, u64),
+    (open_id, open_seqid, lock_seqid): (&StateId, u32, u32),
+    (client, owner): (u64, &[u8]),
+) -> Result<Call> {
+    let mut call = ops(&[OP_LOCK, kind, 0]);
+    call.quad(offset);
+    call.quad(length);
+    call.words(&[1, open_seqid]);
+    stateid(&mut call, open_id);
+    call.words(&[lock_seqid]);
+    call.quad(client);
+    call.opaque(owner)?;
+    Ok(call)
+}
+
+fn lock_again(kind: u32, offset: u64, length: u64, held: &StateId) -> Call {
+    let mut call = ops(&[OP_LOCK, kind, 0]);
+    call.quad(offset);
+    call.quad(length);
+    call.words(&[0]);
+    stateid(&mut call, held);
+    call.words(&[0]);
+    call
+}
+
+fn lockt(kind: u32, offset: u64, length: u64, client: u64, owner: &[u8]) -> Result<Call> {
+    let mut call = ops(&[OP_LOCKT, kind]);
+    call.quad(offset);
+    call.quad(length);
+    call.quad(client);
+    call.opaque(owner)?;
+    Ok(call)
+}
+
+fn locku(kind: u32, seqid: u32, held: &StateId, offset: u64, length: u64) -> Call {
+    let mut call = ops(&[OP_LOCKU, kind, seqid]);
+    stateid(&mut call, held);
+    call.quad(offset);
+    call.quad(length);
+    call
+}
+
+fn with_stateid(op: u32, id: &StateId) -> Call {
+    let mut call = ops(&[op]);
+    if op == OP_CLOSE {
+        call.words(&[0]);
+    }
+    stateid(&mut call, id);
+    call
+}
+
+fn test_stateids(ids: &[StateId]) -> Result<Call> {
+    let mut call = ops(&[OP_TEST_STATEID, u32::try_from(ids.len()).map_err(|_| "stateids")?]);
+    for id in ids {
+        stateid(&mut call, id);
+    }
+    Ok(call)
+}
+
+/// The same stateid with a different `other`: a state this server never issued.
+fn unissued(id: &StateId) -> StateId {
+    let mut out = *id;
+    out[15] ^= 0xff;
+    out
+}
+
+/// The same `other` with a different seqid.
+fn with_seqid(id: &StateId, seqid: u32) -> StateId {
+    let mut out = *id;
+    out[..4].copy_from_slice(&seqid.to_be_bytes());
+    out
+}
+
+fn seqid_of(id: &StateId) -> u32 {
+    u32::from_be_bytes([id[0], id[1], id[2], id[3]])
+}
+
+/// The stateid a LOCK or LOCKU reply carries, after SEQUENCE, PUTFH and the operation.
+fn lock_result(reply: &[u8], op: u32) -> Result<StateId> {
+    let mut res = compound_results(reply)?;
+    res.op(53)?;
+    res.take(SEQUENCE_BODY)?;
+    res.op(OP_PUTFH)?;
+    res.op(op)?;
+    res.fixed()
+}
+
+/// The open stateid and the file handle of an OPEN, GETFH reply.
+fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
+    let mut res = compound_results(reply)?;
+    res.op(53)?;
+    res.take(SEQUENCE_BODY)?;
+    res.op(OP_PUTFH)?;
+    res.op(OP_OPEN)?;
+    let open = res.fixed()?;
+    res.take(4 + 8 + 8)?; // change_info4
+    res.word()?; // rflags
+    let words = usize::try_from(res.word()?).map_err(|_| "attrset")?;
+    res.take(4 * words)?;
+    res.expect("OPEN_DELEGATE_NONE", 0)?;
+    res.op(OP_GETFH)?;
+    Ok((open, res.opaque(HANDLE_LIMIT)?.to_vec()))
+}
+
+/// EXCHANGE_ID, CREATE_SESSION and RECLAIM_COMPLETE for a second client.
+fn second_client(rec: &mut Recorder<'_>, nonce: u64) -> Result<Client> {
+    let sent = rec.call("exchange-id-b", &[LK_08], 1, &exchange_id(nonce ^ SECOND_CLIENT_SALT)?)?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(42)?;
+    let (id, first) = (res.quad()?, res.word()?);
+    let sent = rec.call("create-session-b", &[], 1, &create_session(id, first))?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(43)?;
+    Ok(Client {
+        id,
+        session: res.fixed()?,
+        seq: 0,
+    })
+}
+
+fn reclaim_complete(rec: &mut Recorder<'_>, client: &mut Client, name: &'static str) -> Result<()> {
+    let mut reclaim = ops(&[OP_RECLAIM_COMPLETE]);
+    reclaim.words(&[0]);
+    send(rec, client, name, &[], 1, &reclaim).map(|_| ())
+}
+
+pub(crate) fn check(
+    (mut stream, mut capture): (TcpStream, std::fs::File),
+    nonce: u64,
+    peer: Peer,
+    build: &str,
+    dir: &Path,
+) -> Result<()> {
+    let mut rec = Recorder::new((&mut stream, &mut capture), "locking", peer, build);
+    let (a_id, first) = setup(&mut rec, nonce, &[LK_08])?;
+    let session = open_session(&mut rec, a_id, first, &[])?;
+    let mut a = Client {
+        id: a_id,
+        session,
+        seq: 0,
+    };
+    let mut b = second_client(&mut rec, nonce)?;
+    reclaim_complete(&mut rec, &mut a, "reclaim-a")?;
+    reclaim_complete(&mut rec, &mut b, "reclaim-b")?;
+
+    // The file both clients open: the same one the COMMIT rows use.
+    let mut walk = ops(&[OP_PUTROOTFH]);
+    walk = then(walk, &lookup("v000")?);
+    walk = then(walk, &lookup("d000")?);
+    let reply = send(&mut rec, &mut a, "lookup-dir", &[], 4, &then(walk, &getfh()))?;
+    let directory = handle_after(&reply, &[OP_PUTROOTFH, OP_LOOKUP, OP_LOOKUP])?;
+    let open_call = |client: u64, owner: &[u8]| -> Result<Call> {
+        Ok(then(
+            then(putfh(&directory)?, &open(client, owner)?),
+            &getfh(),
+        ))
+    };
+    let reply = send(&mut rec, &mut a, "open-a", &[], 3, &open_call(a.id, b"oa")?)?;
+    let (open_a, file) = open_result(&reply)?;
+    let reply = send(&mut rec, &mut b, "open-b", &[], 3, &open_call(b.id, b"ob")?)?;
+    let (open_b, _) = open_result(&reply)?;
+    let with_file = |tail: Call| -> Call {
+        let mut call = Call::default();
+        call.putfh(&file).ok();
+        then(call, &tail)
+    };
+
+    // A holds WRITE [0,10) as lock-owner "la"; every ignored field carries a value no client sends.
+    let call = with_file(lock_new(
+        (WRITE_LT, 0, 10),
+        (&open_a, IGNORED_OPEN_SEQID, IGNORED_LOCK_SEQID),
+        (FOREIGN_CLIENT_ID, b"la"),
+    )?);
+    let reply = send(&mut rec, &mut a, "lock-a-first", &[LK_10, LK_11], 2, &call)?;
+    let mut held_a = lock_result(&reply, OP_LOCK)?;
+
+    // B meets A's lock: LOCKT and LOCK are denied and name A's client id (not B's, not the argument's).
+    let call = with_file(lockt(WRITE_LT, 5, 10, FOREIGN_CLIENT_ID, b"lb")?);
+    send(&mut rec, &mut b, "lockt-b-denied", &[LK_07, LK_08, LK_12], 2, &call)?;
+    let call = with_file(lock_new(
+        (WRITE_LT, 5, 10),
+        (&open_b, 0, 0),
+        (FOREIGN_CLIENT_ID, b"lb"),
+    )?);
+    send(&mut rec, &mut b, "lock-b-denied", &[LK_07, LK_08], 2, &call)?;
+
+    // Two READ locks of different clients are compatible; a WRITE over them is denied.
+    let call = with_file(lock_again(READ_LT, 20, 10, &held_a));
+    let reply = send(&mut rec, &mut a, "lock-a-read", &[LK_30], 2, &call)?;
+    let before = held_a;
+    held_a = lock_result(&reply, OP_LOCK)?;
+    ensure(held_a[4..] == before[4..], "lock stateid other changed")?;
+    let call = then(
+        with_file(lock_new(
+            (READ_LT, 20, 10),
+            (&open_b, 0, 0),
+            (b.id, b"lb"),
+        )?),
+        &getfh(),
+    );
+    let reply = send(&mut rec, &mut b, "lock-b-read", &[LK_17], 3, &call)?;
+    let held_b = lock_result(&reply, OP_LOCK)?;
+    let call = with_file(lock_again(WRITE_LT, 25, 1, &held_b));
+    send(&mut rec, &mut b, "lock-b-write-vs-read", &[LK_07], 2, &call)?;
+
+    // Range arithmetic (§18.10.3): zero length and overflow are INVAL; length 2^64-1 reaches EOF.
+    let call = with_file(lock_again(WRITE_LT, 40, 0, &held_a));
+    send(&mut rec, &mut a, "lock-len0", &[LK_01], 2, &call)?;
+    let call = with_file(lock_again(WRITE_LT, EOF - 9, 100, &held_a));
+    send(&mut rec, &mut a, "lock-overflow", &[LK_02], 2, &call)?;
+    let call = with_file(lock_again(WRITE_LT, 100, EOF, &held_a));
+    let reply = send(&mut rec, &mut a, "lock-eof", &[LK_03], 2, &call)?;
+    held_a = lock_result(&reply, OP_LOCK)?;
+    let call = with_file(lockt(WRITE_LT, 40, 0, b.id, b"lb")?);
+    send(&mut rec, &mut b, "lockt-len0", &[LK_04], 2, &call)?;
+    let call = with_file(locku(WRITE_LT, 0, &held_a, 40, 0));
+    send(&mut rec, &mut a, "locku-len0", &[LK_05], 2, &call)?;
+
+    // Another client's stateids (§8.2.4): BAD_STATEID for LOCKU, LOCK, CLOSE and TEST_STATEID.
+    let call = with_file(locku(READ_LT, 0, &held_b, 20, 10));
+    send(&mut rec, &mut a, "xclient-locku", &[LK_37, TI_13], 2, &call)?;
+    let call = with_file(lock_again(READ_LT, 200, 1, &held_b));
+    send(&mut rec, &mut a, "xclient-lock", &[LK_37], 2, &call)?;
+    let call = with_file(with_stateid(OP_CLOSE, &open_a));
+    send(&mut rec, &mut b, "xclient-close", &[TI_13], 2, &call)?;
+    let call = with_file(test_stateids(&[held_b, held_a, unissued(&held_a)])?);
+    send(&mut rec, &mut a, "xclient-test", &[LK_48], 2, &call)?;
+
+    // A stateid of the wrong type, an unissued one, an old or future seqid, and the specials.
+    let call = with_file(locku(WRITE_LT, 0, &open_a, 0, 10));
+    send(&mut rec, &mut a, "type-locku-open", &[LK_39], 2, &call)?;
+    let call = with_file(with_stateid(OP_CLOSE, &held_a));
+    send(&mut rec, &mut a, "type-close-lock", &[LK_39], 2, &call)?;
+    let call = with_file(locku(WRITE_LT, 0, &unissued(&held_a), 200, 1));
+    send(&mut rec, &mut a, "locku-bad-other", &[LK_36], 2, &call)?;
+    let ahead = with_seqid(&held_a, seqid_of(&held_a) + SEQID_AHEAD);
+    let call = with_file(locku(WRITE_LT, 0, &ahead, 200, 1));
+    send(&mut rec, &mut a, "locku-new", &[LK_36], 2, &call)?;
+    let call = with_file(locku(WRITE_LT, 0, &with_seqid(&held_a, 1), 200, 1));
+    send(&mut rec, &mut a, "locku-old", &[LK_36], 2, &call)?;
+    let call = with_file(locku(WRITE_LT, 0, &[0; 16], 200, 1));
+    send(&mut rec, &mut a, "locku-zero", &[LK_40], 2, &call)?;
+    let call = with_file(locku(WRITE_LT, 0, &[0xff; 16], 200, 1));
+    send(&mut rec, &mut a, "locku-ones", &[LK_40], 2, &call)?;
+    let call = with_file(lock_again(UNDEFINED_LOCK_TYPE, 300, 1, &held_a));
+    send(&mut rec, &mut a, "lock-badtype", &[LK_28], 2, &call)?;
+
+    // LOCKU ignores seqid and accepts any legal locktype; the stateid advances by one.
+    let call = with_file(locku(READ_LT, IGNORED_UNLOCK_SEQID, &held_a, 0, 5));
+    let reply = send(&mut rec, &mut a, "locku-sub", &[LK_27, LK_29, LK_30], 2, &call)?;
+    held_a = lock_result(&reply, OP_LOCKU)?;
+
+    let mut release = ops(&[OP_RELEASE_LOCKOWNER]);
+    release.quad(a.id);
+    release.opaque(b"la")?;
+    send(&mut rec, &mut a, "release-lockowner", &[LK_49], 1, &release)?;
+
+    // FREE_STATEID refuses state that still holds locks, then frees it once LOCKU released them.
+    let call = with_file(with_stateid(OP_FREE_STATEID, &held_a));
+    send(&mut rec, &mut a, "free-lock-held", &[LK_47], 2, &call)?;
+    let call = with_file(with_stateid(OP_FREE_STATEID, &open_a));
+    send(&mut rec, &mut a, "free-open-held", &[LK_46], 2, &call)?;
+    let call = with_file(locku(WRITE_LT, 0, &held_a, 0, EOF));
+    let reply = send(&mut rec, &mut a, "locku-all", &[], 2, &call)?;
+    held_a = lock_result(&reply, OP_LOCKU)?;
+    let call = with_file(with_stateid(OP_FREE_STATEID, &held_a));
+    send(&mut rec, &mut a, "free-lock-ok", &[LK_47], 2, &call)?;
+    let call = with_file(test_stateids(&[held_a])?);
+    send(&mut rec, &mut a, "test-freed", &[LK_47], 2, &call)?;
+
+    // Identifiers of other clients and sessions (§2.10, §2.4, §18.50).
+    let mut busy = ops(&[OP_DESTROY_CLIENTID]);
+    busy.quad(b.id);
+    send(&mut rec, &mut a, "ti-destroy-busy", &[TI_15], 1, &busy)?;
+    rec.call("ti-seq-unknown", &[TI_16], 1, &sequence(&BOGUS_SESSION, 1, 0, false))?;
+    let stale = a.id ^ (0x5555 << 48);
+    rec.call("ti-create-stale", &[TI_17], 1, &create_session(stale, first))?;
+    let mut unknown = ops(&[OP_DESTROY_CLIENTID]);
+    unknown.quad(stale);
+    rec.call("ti-destroyclient-stale", &[TI_17], 1, &unknown)?;
+    let mut short = Call::default();
+    short.putfh(&SHORT_HANDLE)?;
+    send(&mut rec, &mut a, "ti-putfh-short", &[TI_05], 1, &short)?;
+
+    // CLOSE while B still holds a lock: the server frees the lock or refuses (§18.2.3).
+    let call = with_file(with_stateid(OP_CLOSE, &open_b));
+    send(&mut rec, &mut b, "close-with-lock", &[LK_44], 2, &call)?;
+    rec.finish(dir)
+}

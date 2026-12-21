@@ -30,7 +30,7 @@ const CACHE_SUCCESS: (&str, &[u64]) = ("cache_success", &[149_196]);
 const CACHE_ERROR: (&str, &[u64]) = ("cache_error", &[149_538]);
 const OPERATIONS: (&str, &[u64]) = ("operations", &[1_335_957]);
 
-fn handle_after(reply: &[u8], middle: &[u32]) -> Result<Vec<u8>> {
+pub(super) fn handle_after(reply: &[u8], middle: &[u32]) -> Result<Vec<u8>> {
     let mut res = super::evidence::compound_results(reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY)?;
@@ -41,7 +41,7 @@ fn handle_after(reply: &[u8], middle: &[u32]) -> Result<Vec<u8>> {
     Ok(res.opaque(HANDLE_LIMIT)?.to_vec())
 }
 
-fn lookup(name: &str) -> Result<Call> {
+pub(super) fn lookup(name: &str) -> Result<Call> {
     let mut call = ops(&[OP_LOOKUP]);
     call.opaque(name.as_bytes())?;
     Ok(call)
@@ -54,13 +54,13 @@ fn commit(offset: u64, count: u32) -> Call {
     call
 }
 
-fn putfh(handle: &[u8]) -> Result<Call> {
+pub(super) fn putfh(handle: &[u8]) -> Result<Call> {
     let mut call = Call::default();
     call.putfh(handle)?;
     Ok(call)
 }
 
-fn getfh() -> Call {
+pub(super) fn getfh() -> Call {
     ops(&[OP_GETFH])
 }
 
