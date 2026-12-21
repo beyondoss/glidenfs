@@ -140,18 +140,18 @@ expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK", "OPEN:BADXDR"], ["BADXDR"]]
 [[row]]
 id = "PN06"
 case = "remainder"
+solo = "Linux nfsd is a pNFS metadata server: its EXCHANGE_ID reply sets EXCHGID4_FLAG_USE_PNFS_MDS (eir_flags 0x20001 in recording rem3-4), so the RFC 8881 §12.1 rule for a server without the metadata role does not bind it and its answer is no counterexample; GlideNFS returns USE_NON_PNFS (0x10000)"
+peers = ["glidenfs"]
 offsets = [805146]
 quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
 step = "getdeviceinfo"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICEINFO:NOTSUPP"]
 
-[row.deviation.linux]
-why = "Linux nfsd answers NOENT although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICEINFO:NOENT"]
-
 [[row]]
 id = "PN07"
 case = "remainder"
+solo = "Linux nfsd is a pNFS metadata server: its EXCHANGE_ID reply sets EXCHGID4_FLAG_USE_PNFS_MDS (eir_flags 0x20001 in recording rem3-4), so the RFC 8881 §12.1 rule for a server without the metadata role does not bind it and its answer is no counterexample; GlideNFS returns USE_NON_PNFS (0x10000)"
+peers = ["glidenfs"]
 offsets = [805146]
 quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
 step = "getdevicelist"
@@ -160,38 +160,32 @@ expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICELIST:NOTSUPP"]
 [[row]]
 id = "PN08"
 case = "remainder"
+solo = "Linux nfsd is a pNFS metadata server: its EXCHANGE_ID reply sets EXCHGID4_FLAG_USE_PNFS_MDS (eir_flags 0x20001 in recording rem3-4), so the RFC 8881 §12.1 rule for a server without the metadata role does not bind it and its answer is no counterexample; GlideNFS returns USE_NON_PNFS (0x10000)"
+peers = ["glidenfs"]
 offsets = [805146]
 quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
 step = "layoutcommit"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTCOMMIT:NOTSUPP"]
 
-[row.deviation.linux]
-why = "Linux nfsd answers ROFS although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTCOMMIT:ROFS"]
-
 [[row]]
 id = "PN09"
 case = "remainder"
+solo = "Linux nfsd is a pNFS metadata server: its EXCHANGE_ID reply sets EXCHGID4_FLAG_USE_PNFS_MDS (eir_flags 0x20001 in recording rem3-4), so the RFC 8881 §12.1 rule for a server without the metadata role does not bind it and its answer is no counterexample; GlideNFS returns USE_NON_PNFS (0x10000)"
+peers = ["glidenfs"]
 offsets = [805146]
 quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
 step = "layoutget"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:NOTSUPP"]
 
-[row.deviation.linux]
-why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
-
 [[row]]
 id = "PN10"
 case = "remainder"
+solo = "Linux nfsd is a pNFS metadata server: its EXCHANGE_ID reply sets EXCHGID4_FLAG_USE_PNFS_MDS (eir_flags 0x20001 in recording rem3-4), so the RFC 8881 §12.1 rule for a server without the metadata role does not bind it and its answer is no counterexample; GlideNFS returns USE_NON_PNFS (0x10000)"
+peers = ["glidenfs"]
 offsets = [805146]
 quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
 step = "layoutreturn"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:NOTSUPP"]
-
-[row.deviation.linux]
-why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:LAYOUTUNAVAILABLE"]
 
 [[row]]
 id = "IL04"
