@@ -25,6 +25,15 @@ const CALLBACK_TAIL: usize = 12;
 const CREATE_INSIDE_SALT: u64 = 0xd1d1;
 const FAILED_CREATE_SALT: u64 = 0xf1f1;
 const DESTROYED_SALT: u64 = 0xe1e1;
+/// A COMPOUND tag that is not UTF-8 (RFC 8881 §16.2.3, Table 15).
+const NOT_UTF8: &[u8] = &[0xff, 0xfe];
+/// The slot of the session `backchannel` used that the tag steps leave alone.
+const TAG_SLOT: u32 = 3;
+/// `CREATE_SESSION4_FLAG_CONN_BACK_CHAN` (RFC 8881 §18.36.3) and where `create_session` writes `csa_flags`: after the
+/// operation word, the client ID and `csa_sequence`.
+const CONN_BACK_CHAN: u32 = 2;
+const CREATE_FLAGS_AT: usize = 16;
+const CALLBACK_SALT: u64 = 0xcb0cb0;
 const OWNER_SALT: u64 = 0xa0a0;
 const FOREIGN_SALT: u64 = 0xb0b0;
 
@@ -98,6 +107,8 @@ pub(crate) fn check(
     let (client, first) = setup(&mut rec, nonce, &[])?;
     let session = open_session(&mut rec, client, first, &[])?;
     backchannel(&mut rec, &session)?;
+    callback_path(&mut rec, peer, nonce ^ CALLBACK_SALT)?;
+    bad_tag(&mut rec, &session)?;
     create_inside_sequence(&mut rec, &session, nonce ^ CREATE_INSIDE_SALT)?;
     failed_create(&mut rec, nonce ^ FAILED_CREATE_SALT)?;
     destroyed_twice(&mut rec, nonce ^ DESTROYED_SALT)?;
@@ -236,4 +247,34 @@ fn foreign_stateid(rec: &mut Recorder<'_>, owner: u64, other: u64) -> Result<()>
     step(rec, "foreign-stateid-close", &[SQ22, SS1], 3, &closing)?;
     let closing = then(then(next(false), &putfh(&file)?), &close(&stateid));
     step(rec, "owner-close", &[SQ22], 3, &closing)
+}
+
+/// RFC 8881 §16.2.3 Table 15: a COMPOUND whose tag is not UTF-8 is answered INVAL, and it does not execute its
+/// SEQUENCE: the same sequence id on the same slot is then a new request that executes.
+fn bad_tag(rec: &mut Recorder<'_>, session: &Id) -> Result<()> {
+    let call = then(sequence(session, 1, TAG_SLOT, true), &ops(&[OP_PUTROOTFH]));
+    rec.call_header("tag-not-utf8-sequence", &[SQ23], (1, NOT_UTF8, 2), &call)?;
+    step(rec, "tag-utf8-same-sequence", &[SQ23], 2, &call)
+}
+
+/// RFC 8881 §18.36.3: the server uses the callback program the session offered and only the flavor it offered
+/// (AUTH_SYS). GlideNFS probes the path with CB_NULL, which the recorder answers; Linux nfsd 6.12 sends none, so
+/// only GlideNFS has a callback to decode.
+fn callback_path(rec: &mut Recorder<'_>, peer: Peer, owner: u64) -> Result<()> {
+    let (client, first) = exchange(rec, "exchange-id-cb", owner)?;
+    let mut call = create_session_with(client, first, &Parm::AuthSys)?;
+    call.0[CREATE_FLAGS_AT..CREATE_FLAGS_AT + 4].copy_from_slice(&CONN_BACK_CHAN.to_be_bytes());
+    let sent = rec.call("create-session-cb", &[], 1, &call)?;
+    let (session, _) = granted(&sent.reply)?;
+    step(
+        rec,
+        "seq-after-create-cb",
+        &[],
+        1,
+        &sequence(&session, 1, 0, false),
+    )?;
+    if peer == Peer::GlideNfs {
+        rec.callback("cb-null", &[CS12, SP3])?;
+    }
+    Ok(())
 }

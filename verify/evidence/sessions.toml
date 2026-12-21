@@ -1197,3 +1197,46 @@ offsets = [93570]
 quote = "A single session MUST NOT serve multiple clients"
 step = "foreign-stateid-close"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+# A tag that is not UTF-8 is INVAL before the SEQUENCE runs (RFC 8881 §16.2.3 Table 15), so the slot is untouched.
+[[row]]
+id = "SQ23"
+case = "sessions_more"
+offsets = [1091678]
+quote = "The tag argument is not in UTF-8"
+
+[[row.check]]
+step = "tag-not-utf8-sequence"
+expect_any = [[]]
+assert = ["res.status == 'INVAL'"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd does not check that the tag is UTF-8 and runs the COMPOUND (verify/evidence/remainder.toml RC10); RFC 8881 §16.2.3 Table 15 lists NFS4ERR_INVAL for a tag that is not UTF-8"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row.check]]
+step = "tag-utf8-same-sequence"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+# The callback path (RFC 8881 §18.36.3): the CB_NULL probe uses the program and the flavor the session offered.
+[[row]]
+id = "CS12"
+case = "sessions_more"
+offsets = [1336917]
+quote = "This is the ONC RPC program number the server MUST"
+peers = ["glidenfs"]
+solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a callback to decode"
+step = "cb-null"
+expect_any = [[]]
+assert = ["req.rpc['prog'] == 1073742081"]
+
+[[row]]
+id = "SP3"
+case = "sessions_more"
+offsets = [1337736]
+quote = "If AUTH_SYS is specified, then the client is authorizing"
+peers = ["glidenfs"]
+solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a callback to decode"
+step = "cb-null"
+expect_any = [[]]
+assert = ["req.rpc['flavor'] == 1"]
