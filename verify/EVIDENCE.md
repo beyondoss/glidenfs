@@ -143,7 +143,8 @@ there); the case function lives in `restart_rows.rs`. Wired so far: io-recovery 
 grace), R-15 and W-27 (READ and WRITE in grace; the RFC lets a server serve them when safe, so both
 outcomes are allowed), G-14 (reclaim OPEN), W-08 (write verifier after a restart), D-04 (verifier after a
 crash); sessions SL35 (old session after a crash is BADSESSION) and SQ20 (RESTART_RECLAIM_NEEDED until
-RECLAIM_COMPLETE). Not for this mechanism: anything decided on disk (D-*, power loss) or by a multi-client
+RECLAIM_COMPLETE; a client with no state owes no reclaim, so the case opens a file first; Linux never sets the
+bit, declared as a deviation). Not for this mechanism: anything decided on disk (D-*, power loss) or by a multi-client
 race.
 
 ## Tamper controls (automatic, every row)

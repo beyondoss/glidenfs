@@ -494,6 +494,10 @@ quote = "When set, indicates that due to server restart"
 step = "seq-before-reclaim"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
 assert = ["res.SEQUENCE.sr_status_flags & 256 == 256"]
+[row.check.deviation.linux]
+why = "Linux nfsd never sets SEQ4_STATUS_RESTART_RECLAIM_NEEDED; RFC 8881 §18.46.3 says every SEQUENCE returns it until the client's global RECLAIM_COMPLETE"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_status_flags & 256 == 0"]
 
 [[row.check]]
 step = "seq-after-reclaim"
