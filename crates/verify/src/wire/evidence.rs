@@ -112,6 +112,7 @@ pub(super) struct Recorder<'a> {
     callbacks: VecDeque<Pending>,
 }
 
+#[cfg(feature = "krb5i")]
 fn mark(
     marks: &mut Vec<Mark>,
     (capture, step, xid): (&'static str, &'static str, u32),
