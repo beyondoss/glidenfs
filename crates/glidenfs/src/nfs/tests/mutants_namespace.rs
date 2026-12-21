@@ -246,3 +246,33 @@ fn readdir_reads_an_evicted_entrys_change_only_when_asked_for_it() -> Result<()>
     assert!(root(&f, &mut p, 1 << 3)?, "change asked for: change read");
     Ok(())
 }
+
+// RFC 8881 §5.8.1.9 (fsid): the pseudo-fs and the export are different file
+// systems, so their fsid differs (the major is 0 for the pseudo-root, nonzero
+// for the export); §6.2.4 and §5.8.2.26 (mode): the value is the permission
+// bits alone, 0644 for a regular file, with no file-type bits.
+#[test]
+fn fsid_tells_the_pseudo_root_from_the_export_and_mode_has_no_type_bits() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("m"), b"")?;
+    fs::set_permissions(f.root.join("m"), fs::Permissions::from_mode(0o644))?;
+    let mut p = f.caller(true)?;
+    let attr = |p: &mut Peer, place: Place<'_>, bits: [u32; 2]| -> Result<Vec<u8>> {
+        let mut get = Output::default();
+        get.words(&[9, 2, bits[0], bits[1]]);
+        let reply = f.at(p, place, &get)?;
+        assert_eq!(reply.status, 0);
+        let mut x = Input(&reply.body);
+        for _ in 0..x.word()? {
+            x.word()?;
+        }
+        Ok(x.opaque(usize::MAX)?.to_vec())
+    };
+    let fsid = |p: &mut Peer, place| attr(p, place, [1 << 8, 0]);
+    let (pseudo, export) = (fsid(&mut p, Place::Pseudo)?, fsid(&mut p, Place::Root)?);
+    assert_eq!(Input(&pseudo).quad()?, 0, "pseudo-root major");
+    assert_ne!(Input(&export).quad()?, 0, "export major");
+    let mode = attr(&mut p, Place::Child(b"m"), [0, 1 << 1])?;
+    assert_eq!(Input(&mode).word()?, 0o644);
+    Ok(())
+}
