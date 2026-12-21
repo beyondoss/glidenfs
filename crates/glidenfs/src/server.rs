@@ -968,6 +968,7 @@ mod admit_tests {
             sources: &sources,
             pool: &pool,
             index: 0,
+            refused: Counter::new(),
         };
         let stop = AtomicBool::new(false);
         let mut readers = Readers {
