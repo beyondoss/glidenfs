@@ -80,7 +80,9 @@ impl Directory {
             Mode::RUSR | Mode::WUSR,
         )?);
         #[cfg(test)]
-        crate::nfs::seam::site(crate::nfs::seam::Site::Staged(std::os::fd::AsFd::as_fd(&file)));
+        crate::nfs::seam::site(crate::nfs::seam::Site::Staged(std::os::fd::AsFd::as_fd(
+            &file,
+        )));
         // A restrictive umask can remove owner access. Set the exact mode
         // only on the new exclusive descriptor, never on preexisting state.
         fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;

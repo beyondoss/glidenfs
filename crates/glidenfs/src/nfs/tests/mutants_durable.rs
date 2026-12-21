@@ -88,14 +88,20 @@ fn the_durable_directory_opens_only_a_directory_and_refuses_links_with_the_kerne
     let scratch = Scratch::new()?;
     let file = scratch.0.join("plain");
     private_file(&file, b"x")?;
-    assert!(DurableDirectory::open(&file).is_err(), "a file is no directory");
+    assert!(
+        DurableDirectory::open(&file).is_err(),
+        "a file is no directory"
+    );
     let dir = DurableDirectory::open(&scratch.0)?;
     assert!(dir.existing("missing", OFlags::PATH)?.is_none());
     // The flags the caller passes are used, and close-on-exec is added.
     let held = dir
         .existing("plain", OFlags::PATH | OFlags::CLOEXEC)?
         .ok_or(Errno::NOENT)?;
-    assert!(fcntl_getfl(&held)?.contains(OFlags::PATH), "caller flags kept");
+    assert!(
+        fcntl_getfl(&held)?.contains(OFlags::PATH),
+        "caller flags kept"
+    );
     assert!(fcntl_getfd(&held)?.contains(FdFlags::CLOEXEC));
     let held = dir.existing("plain", OFlags::RDONLY)?.ok_or(Errno::NOENT)?;
     assert!(fcntl_getfd(&held)?.contains(FdFlags::CLOEXEC));
@@ -136,7 +142,10 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     drop(armed);
     let (fd_flags, status_flags) = seen.take().ok_or(Errno::INVAL)?;
     assert!(fd_flags.contains(FdFlags::CLOEXEC), "{fd_flags:?}");
-    assert!(status_flags.contains(OFlags::WRONLY | OFlags::NOFOLLOW), "{status_flags:?}");
+    assert!(
+        status_flags.contains(OFlags::WRONLY | OFlags::NOFOLLOW),
+        "{status_flags:?}"
+    );
     // Created owner-only: never wider than the final mode, even before the
     // exact mode is set. (A umask that removes the owner's bits is not one a
     // test run has.)
@@ -200,7 +209,13 @@ fn access_asks_about_execute_only_for_the_rights_that_need_it() -> Result<()> {
     ] {
         assert_eq!(
             access(&mut w, path, mask)?.map(|a| a[1]),
-            Some(mask & if path == file { READ | MODIFY | EXTEND } else { READ }),
+            Some(
+                mask & if path == file {
+                    READ | MODIFY | EXTEND
+                } else {
+                    READ
+                }
+            ),
             "{path:?} {mask}"
         );
     }
@@ -231,7 +246,10 @@ fn access_reads_the_append_only_attribute_for_exactly_modify_and_delete() -> Res
     let dir: &[&[u8]] = &[V, b"d"];
     let _armed = arm_fault(&format!("access-append={EIO_PLAN}"))?;
     assert_eq!(access(&mut w, file, EXTEND)?, Some([EXTEND, EXTEND]));
-    assert_eq!(access(&mut w, dir, READ | EXTEND)?, Some([READ | EXTEND, READ | EXTEND]));
+    assert_eq!(
+        access(&mut w, dir, READ | EXTEND)?,
+        Some([READ | EXTEND, READ | EXTEND])
+    );
     // The read is real: it fails the rights that depend on it, closed.
     for (path, mask) in [(file, MODIFY), (dir, MODIFY | DELETE), (dir, DELETE)] {
         assert_eq!(access(&mut w, path, mask)?, None, "{path:?} {mask}");
@@ -287,8 +305,14 @@ fn an_entry_with_the_root_or_pseudo_identity_refuses_the_scan() -> Result<()> {
     let id = object_id(&key, &a, &a.metadata()?)?;
     let (other, another) = ([1; 16], [2; 16]);
     scan_reserving(&key, &root, &other, &another)?;
-    assert!(scan_reserving(&key, &root, &id, &another).is_err(), "root identity");
-    assert!(scan_reserving(&key, &root, &other, &id).is_err(), "pseudo identity");
+    assert!(
+        scan_reserving(&key, &root, &id, &another).is_err(),
+        "root identity"
+    );
+    assert!(
+        scan_reserving(&key, &root, &other, &id).is_err(),
+        "pseudo identity"
+    );
     Ok(())
 }
 
@@ -311,11 +335,18 @@ fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
         })
         .collect();
     snapshot.store(&full)?;
-    assert_eq!(Snapshot::load(&scratch.0, &KEY)?.1, full, "a full snapshot loads");
+    assert_eq!(
+        Snapshot::load(&scratch.0, &KEY)?.1,
+        full,
+        "a full snapshot loads"
+    );
     let file = scratch.0.join(".glidenfs-clients");
     let mut open = std::fs::OpenOptions::new().append(true).open(&file)?;
     std::io::Write::write_all(&mut open, b"x")?;
-    assert!(Snapshot::load(&scratch.0, &KEY).is_err(), "bytes after a full snapshot");
+    assert!(
+        Snapshot::load(&scratch.0, &KEY).is_err(),
+        "bytes after a full snapshot"
+    );
     fs::remove_file(&file)?;
     let made = std::process::Command::new("mkfifo").arg(&file).status()?;
     assert!(made.success(), "mkfifo");
@@ -368,7 +399,10 @@ mod revocation {
         let scratch = Scratch::new()?;
         let plain = scratch.0.join("plain");
         private_file(&plain, b"x")?;
-        assert!(Directory::open(&plain).is_err(), "a file is no cutoff directory");
+        assert!(
+            Directory::open(&plain).is_err(),
+            "a file is no cutoff directory"
+        );
         let dir = Directory::open(&scratch.0)?;
         private_file(&scratch.0.join("v000"), b"x")?;
         assert!(dir.require_local_volume().is_err(), "a file is no volume");
@@ -395,7 +429,10 @@ mod revocation {
         dir.persist()?;
         let (fd_flags, status_flags) = seen.take().ok_or(Errno::INVAL)?;
         assert!(fd_flags.contains(FdFlags::CLOEXEC), "{fd_flags:?}");
-        assert!(status_flags.contains(OFlags::WRONLY | OFlags::NOFOLLOW), "{status_flags:?}");
+        assert!(
+            status_flags.contains(OFlags::WRONLY | OFlags::NOFOLLOW),
+            "{status_flags:?}"
+        );
         assert!(dir.revoked()?);
         Ok(())
     }

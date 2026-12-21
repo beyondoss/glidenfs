@@ -1,9 +1,7 @@
 //! Tests written to kill mutants of `session.rs`. Expectations come from the
 //! quoted text, not from the code under test.
 use super::*;
-use crate::session::callback_client::{
-    bring_up, create_fore, new_client, next_call, space_export,
-};
+use crate::session::callback_client::{bring_up, create_fore, new_client, next_call, space_export};
 use crate::status::NO_SPACE;
 
 // RFC 8881 §18.35.3: "eir_server_owner ... so_major_id" and "eir_server_scope"
@@ -22,7 +20,11 @@ fn the_exchange_id_reply_names_the_identity_set_on_the_registry() -> Result<()> 
     arg.words(&[0, 0, 0]);
     let mut reply = Output::default();
     sessions.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-    let found = reply.0.windows(IDENTITY.len()).filter(|w| *w == IDENTITY).count();
+    let found = reply
+        .0
+        .windows(IDENTITY.len())
+        .filter(|w| *w == IDENTITY)
+        .count();
     assert_eq!(found, 2, "so_major_id and eir_server_scope");
     Ok(())
 }
@@ -45,7 +47,10 @@ fn a_session_refused_for_lack_of_positions_recalls_no_slots() -> Result<()> {
     let third = new_client(&export, b"third")?;
     assert_eq!(create_fore(&export, third, 1, 256, 256), Err(NO_SPACE));
     assert!(next_call(&mut first_wire)?.is_none(), "recall to the first");
-    assert!(next_call(&mut second_wire)?.is_none(), "recall to the second");
+    assert!(
+        next_call(&mut second_wire)?.is_none(),
+        "recall to the second"
+    );
     Ok(())
 }
 
@@ -74,7 +79,10 @@ mod machine {
             arg.words(how);
             let mut out = Output::default();
             let budget = Budget::new(room, 0, REP_TOO_BIG_STATUS);
-            if sessions.exchange(&mut Input(&arg.0), &mut out, budget).is_ok() {
+            if sessions
+                .exchange(&mut Input(&arg.0), &mut out, budget)
+                .is_ok()
+            {
                 return Ok((room, out.0.len()));
             }
         }
@@ -113,8 +121,8 @@ mod machine {
         for (change, refused) in cases {
             let f = fixture()?;
             let acceptor = f.export.sessions.integrity.as_ref().ok_or(INVAL)?;
-            let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL))
-                .map_err(|_| INVAL)?;
+            let target =
+                Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
             let mut client = ClientCtx::new(
                 None,
                 target,
