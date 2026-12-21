@@ -165,17 +165,19 @@ pub(super) fn run(
 
     // Claims and names an OPEN refuses.
     let claim = named_open(a, "sx", ACCESS_READ, DENY_NONE, Claim::DelegatePrev(FILE))?;
-    send(rec, a, "sh-claim-delegate-prev", &[O10], 2, &in_dir(&claim)?)?;
+    send(
+        rec,
+        a,
+        "sh-claim-delegate-prev",
+        &[O10],
+        2,
+        &in_dir(&claim)?,
+    )?;
     let empty = named_open(a, "sx", ACCESS_READ, DENY_NONE, Claim::Null(""))?;
     send(rec, a, "sh-open-empty-name", &[O17], 2, &in_dir(&empty)?)?;
     // Without a current filehandle CLOSE is NOFILEHANDLE; without a session RECLAIM_COMPLETE is refused.
     send(rec, a, "sh-close-no-fh", &[C11], 1, &close(0, &downgraded))?;
-    rec.call(
-        "sh-reclaim-no-session",
-        &[K12],
-        1,
-        &reclaim_complete(false),
-    )?;
+    rec.call("sh-reclaim-no-session", &[K12], 1, &reclaim_complete(false))?;
     // The reserved zero other is no stateid FREE_STATEID accepts (§8.2.3).
     send(
         rec,
@@ -191,7 +193,14 @@ pub(super) fn run(
     send(rec, a, "sh-close-sd", &[], 2, &call)?;
     let call = at_file(&close(0, &b_read))?;
     send(rec, b, "sh-b-close-read", &[], 2, &call)?;
-    send(rec, a, "sh-remove", &[], 2, &in_dir(&named(OP_REMOVE, FILE)?)?)?;
+    send(
+        rec,
+        a,
+        "sh-remove",
+        &[],
+        2,
+        &in_dir(&named(OP_REMOVE, FILE)?)?,
+    )?;
     let call = then(putfh(handles.directory)?, &named(OP_REMOVE, DIR)?);
     send(rec, a, "sh-rmdir", &[], 2, &call)?;
     Ok(())
