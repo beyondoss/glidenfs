@@ -16,6 +16,14 @@ name = "sessions_more"
 test = "live_ext4_sessions_more"
 
 [[case]]
+name = "sessions_renew"
+test = "live_ext4_sessions_renew"
+
+[[case]]
+name = "sessions_exports"
+test = "live_ext4_sessions_exports"
+
+[[case]]
 name = "sessions_principals"
 test = "live_ext4_sessions_principals"
 realm = true
@@ -973,6 +981,10 @@ quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server does"
 step = "bc-ctl-unknown-handle"
 expect = ["SEQUENCE:OK", "BACKCHANNEL_CTL:NOENT"]
 
+[row.deviation.linux]
+why = "nfsd4_check_cb_sec (nfs4state.c) refuses every RPCSEC_GSS callback parameter with ENCR_ALG_UNSUPP, so the handle is never looked up (Linux nfsd does not support GSS callbacks); RFC 8881 §18.33.3 requires NOENT for a handle that does not exist"
+expect = ["SEQUENCE:OK", "BACKCHANNEL_CTL:ENCR_ALG_UNSUPP"]
+
 [[row]]
 id = "BC5"
 case = "sessions_more"
@@ -1026,6 +1038,10 @@ quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server"
 step = "create-unknown-gss"
 expect = ["CREATE_SESSION:NOENT"]
 
+[row.deviation.linux]
+why = "nfsd4_check_cb_sec (nfs4state.c) refuses every RPCSEC_GSS callback parameter with ENCR_ALG_UNSUPP, so the handle is never looked up (Linux nfsd does not support GSS callbacks); RFC 8881 §18.36.3 returns NOENT for a handle that does not exist"
+expect = ["CREATE_SESSION:ENCR_ALG_UNSUPP"]
+
 [[row]]
 id = "CS17"
 case = "sessions_more"
@@ -1037,10 +1053,18 @@ quote = "If csa_sequenceid is equal to the slot's"
 step = "create-unknown-gss-replay"
 expect = ["CREATE_SESSION:NOENT"]
 
+[row.check.deviation.linux]
+why = "nfsd4_create_session checks the callback parameters (nfsd4_check_cb_sec) before it reaches the client ID slot, so the refused request is never recorded in the slot and its retry is refused again, not replayed; RFC 8881 §18.36.4 phase 2 sets the slot to csa_sequenceid first"
+expect = ["CREATE_SESSION:ENCR_ALG_UNSUPP"]
+
 # ... and the next csa_sequenceid is the one after it.
 [[row.check]]
 step = "create-after-failed"
 expect = ["CREATE_SESSION:OK"]
+
+[row.check.deviation.linux]
+why = "the refused request left Linux's slot at eir_sequenceid - 1 (nfsd4_check_cb_sec runs before the slot), so csa_sequenceid + 1 is two ahead of it"
+expect = ["CREATE_SESSION:SEQ_MISORDERED"]
 
 # Two principals (alice and bob over one connection, krb5i): crates/verify/src/wire/sessions_rows/principals.rs.
 # Each step that bob refuses runs on a slot, session or client ID alice does not use again, so a refusal that a
@@ -1109,3 +1133,67 @@ offsets = [1346950]
 quote = "Neither of these cases is permissible."
 step = "bob-confirms-alices-client"
 expect = ["CREATE_SESSION:CLID_INUSE"]
+
+# Cross-tenant: export B has no session of export A (verify/audit SS19). Linux has one session space for the
+# exports of its one server, so it serves A's session on B; GlideNFS refuses it as unknown.
+[[row]]
+id = "SS19"
+case = "sessions_exports"
+offsets = [942021]
+quote = "The specified session ID is unknown to the server"
+
+[[row.check]]
+step = "foreign-session-sequence"
+expect = ["SEQUENCE:BADSESSION"]
+
+[row.check.deviation.linux]
+why = "nfsd keeps one session table for every export of the server, so a session created through export A is a session of the same client on export B"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row.check]]
+step = "foreign-session-bind"
+expect = ["BIND_CONN_TO_SESSION:BADSESSION"]
+
+[row.check.deviation.linux]
+why = "nfsd keeps one session table for every export of the server, so BIND_CONN_TO_SESSION finds the session created through export A"
+expect = ["BIND_CONN_TO_SESSION:OK"]
+
+# A session used every half lease is still there after two leases; the request after them is served.
+[[row]]
+id = "SS9"
+case = "sessions_renew"
+offsets = [96396]
+quote = "Each time a session is used"
+step = "after-two-leases"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "SQ7"
+case = "sessions_renew"
+offsets = [1431315]
+quote = "If SEQUENCE returns NFS4_OK, then the associated lease MUST be"
+step = "after-two-leases"
+expect = ["SEQUENCE:OK"]
+
+# A stateid of one client is not usable on a session of another (RFC 8881 §18.46.4), and the owner's open survives.
+[[row]]
+id = "SQ22"
+case = "sessions_more"
+offsets = [1431521]
+quote = "The server MUST maintain a mapping of session ID to client ID in"
+
+[[row.check]]
+step = "foreign-stateid-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row.check]]
+step = "owner-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"]
+
+[[row]]
+id = "SS1"
+case = "sessions_more"
+offsets = [93570]
+quote = "A single session MUST NOT serve multiple clients"
+step = "foreign-stateid-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]

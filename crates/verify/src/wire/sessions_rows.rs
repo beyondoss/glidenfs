@@ -9,9 +9,11 @@ use super::*;
 use std::path::Path;
 
 pub(crate) mod conn;
+pub(crate) mod exports;
 pub(crate) mod more;
 #[cfg(feature = "krb5i")]
 pub(crate) mod principals;
+pub(crate) mod renew;
 pub(crate) mod sizes;
 
 const BOGUS_SESSION: Id = [0xee; 16];
@@ -123,6 +125,11 @@ const CS18: (&str, &[u64]) = ("CS18", &[1_342_855]);
 const CS23: (&str, &[u64]) = ("CS23", &[1_328_963]);
 const CS13: (&str, &[u64]) = ("CS13", &[1_339_658]);
 const CS17: (&str, &[u64]) = ("CS17", &[1_344_750]);
+const SS19: (&str, &[u64]) = ("SS19", &[942_021]);
+const SQ22: (&str, &[u64]) = ("SQ22", &[1_431_521]);
+const SS1: (&str, &[u64]) = ("SS1", &[93_570]);
+const SS9: (&str, &[u64]) = ("SS9", &[96_396]);
+const SQ7: (&str, &[u64]) = ("SQ7", &[1_431_315]);
 #[cfg(feature = "krb5i")]
 const SL22: (&str, &[u64]) = ("SL22", &[140_102]);
 #[cfg(feature = "krb5i")]

@@ -3,7 +3,9 @@
 //! destroyed twice. Every group has a client ID or slot of its own, so one step's sequence state cannot reach the
 //! next. `verify/evidence/sessions.toml` decides each row from the capture.
 use super::*;
+use crate::wire::commit_rows::{locate, putfh};
 use crate::wire::evidence::{CB_PROGRAM, exchange_id_as, granted};
+use crate::wire::io_recovery_rows::{Claim, close, open_read, opened, reclaim_complete};
 
 const OP_DESTROY_CLIENTID: u32 = 57;
 
@@ -23,6 +25,8 @@ const CALLBACK_TAIL: usize = 12;
 const CREATE_INSIDE_SALT: u64 = 0xd1d1;
 const FAILED_CREATE_SALT: u64 = 0xf1f1;
 const DESTROYED_SALT: u64 = 0xe1e1;
+const OWNER_SALT: u64 = 0xa0a0;
+const FOREIGN_SALT: u64 = 0xb0b0;
 
 /// The callback security parameter a BACKCHANNEL_CTL or CREATE_SESSION carries.
 enum Parm {
@@ -97,6 +101,7 @@ pub(crate) fn check(
     create_inside_sequence(&mut rec, &session, nonce ^ CREATE_INSIDE_SALT)?;
     failed_create(&mut rec, nonce ^ FAILED_CREATE_SALT)?;
     destroyed_twice(&mut rec, nonce ^ DESTROYED_SALT)?;
+    foreign_stateid(&mut rec, nonce ^ OWNER_SALT, nonce ^ FOREIGN_SALT)?;
     rec.finish(dir)
 }
 
@@ -184,4 +189,51 @@ fn destroyed_twice(rec: &mut Recorder<'_>, owner: u64) -> Result<()> {
         1,
         &destroy_clientid(client),
     )
+}
+
+/// RFC 8881 §18.46.4: a stateid names state of the client of the session it arrives on, so another client's
+/// session cannot use it (`BAD_STATEID`), and the owner's open is untouched.
+fn foreign_stateid(rec: &mut Recorder<'_>, owner: u64, other: u64) -> Result<()> {
+    let (client, first) = exchange(rec, "exchange-id-owner", owner)?;
+    let sent = rec.call(
+        "create-session-owner",
+        &[],
+        1,
+        &create_session(client, first),
+    )?;
+    let (session, _) = granted(&sent.reply)?;
+    let mut serial = 0;
+    let mut next = |cache: bool| {
+        serial += 1;
+        sequence(&session, serial, 0, cache)
+    };
+    let (directory, file) = locate(rec, &mut next)?;
+    step(
+        rec,
+        "reclaim-complete-owner",
+        &[],
+        2,
+        &then(next(false), &reclaim_complete(false)),
+    )?;
+    let open = then(
+        then(next(false), &putfh(&directory)?),
+        &open_read(client, Claim::Null("data"))?,
+    );
+    let opened_reply = rec.call("open-owner", &[], 3, &open)?;
+    let stateid = opened(&opened_reply.reply)?;
+    let (other_client, other_first) = exchange(rec, "exchange-id-foreign", other)?;
+    let sent = rec.call(
+        "create-session-foreign",
+        &[],
+        1,
+        &create_session(other_client, other_first),
+    )?;
+    let (foreign, _) = granted(&sent.reply)?;
+    let closing = then(
+        then(sequence(&foreign, 1, 0, false), &putfh(&file)?),
+        &close(&stateid),
+    );
+    step(rec, "foreign-stateid-close", &[SQ22, SS1], 3, &closing)?;
+    let closing = then(then(next(false), &putfh(&file)?), &close(&stateid));
+    step(rec, "owner-close", &[SQ22], 3, &closing)
 }

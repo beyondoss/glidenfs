@@ -435,6 +435,46 @@ fn live_ext4_sessions_more() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_sessions_renew() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::sessions_rows::renew::check(
+            "sessions_renew",
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_sessions_exports() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair_two_exports(|server, second, dir, peer, nonce, _, _| {
+        wire::sessions_rows::exports::check(
+            "sessions_exports",
+            [
+                (link(server)?, File::create_new(dir.join("client.wire"))?),
+                (
+                    connect(&second)?,
+                    File::create_new(dir.join("client-b.wire"))?,
+                ),
+            ],
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
 #[cfg(feature = "krb5i")]
 #[test]
 #[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]

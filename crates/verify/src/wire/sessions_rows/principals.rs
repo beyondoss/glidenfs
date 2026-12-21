@@ -27,7 +27,7 @@ pub(crate) fn check(
     let mut rec = Recorder::new((&mut stream, &mut capture), case, peer, build);
     rec.sign(&[ALICE, BOB])?;
     rec.as_principal(ALICE_CONTEXT);
-    let sent = rec.call("alice-exchange-id", &[], 1, &exchange_id(nonce)?)?;
+    let sent = rec.call("alice-exchange-id", &[CL17], 1, &exchange_id(nonce)?)?;
     let (client, first) = client_of("alice-exchange-id", &sent.reply)?;
     let sent = rec.call(
         "alice-create-session",
