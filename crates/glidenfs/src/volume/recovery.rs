@@ -45,7 +45,7 @@ fn derive<const N: usize>(key: &[u8; 32], domain: &[u8]) -> [u8; N] {
     bytes
 }
 
-pub(super) fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result<Id> {
+pub(crate) fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result<Id> {
     let (native, _) = name_to_handle_at(file, Path::new(""), AT_EMPTY_PATH)?;
     let created = m
         .created()?
@@ -220,6 +220,18 @@ fn scan(
             children: Vec::new(),
         };
     }
+}
+
+/// Scan `file` as an export whose root and pseudo-root identities are the
+/// given ones: a test names the identities an entry must not take.
+#[cfg(test)]
+pub(crate) fn scan_reserving(
+    key: &[u8; 32],
+    file: &File,
+    root: &[u8],
+    pseudo: &[u8],
+) -> io::Result<()> {
+    scan(key, file, root, pseudo, 1).map(|_| ())
 }
 
 impl Volume {

@@ -45,6 +45,8 @@ pub(crate) use durable::fault::arm as arm_fault;
 pub(crate) use durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]
+pub(crate) use recovery::{object_id, scan_reserving};
+#[cfg(test)]
 pub(crate) mod ext4;
 mod grace;
 mod snapshot;

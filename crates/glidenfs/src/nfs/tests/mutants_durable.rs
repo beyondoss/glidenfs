@@ -7,13 +7,14 @@
 use super::independent_b::{Reply, Request, Wire};
 use super::*;
 use crate::nfs::seam::{self, Site};
-use crate::volume::{DurableDirectory, arm_fault, ext4::Ext4};
+use crate::volume::{DurableDirectory, arm_fault, ext4::Ext4, object_id, scan_reserving};
 use rustix::{
     fs::{OFlags, fcntl_getfl},
     io::{Errno, FdFlags, fcntl_getfd},
 };
 use std::{
     cell::RefCell,
+    fs::File,
     os::{
         fd::BorrowedFd,
         unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -120,9 +121,12 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     let dir = DurableDirectory::open(&scratch.0)?;
     let seen = Held::default();
     let sink = Rc::clone(&seen);
+    let mode = Rc::new(RefCell::new(None));
+    let created = Rc::clone(&mode);
     let armed = seam::arm_site(move |site| {
         if let Site::Staged(fd) = site {
             inspect(fd, &sink);
+            *created.borrow_mut() = rustix::fs::fstat(fd).ok().map(|s| s.st_mode & 0o7777);
         }
     });
     dir.replace("state", "state.tmp", b"one")?;
@@ -130,6 +134,12 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     let (fd_flags, status_flags) = seen.take().ok_or(Errno::INVAL)?;
     assert!(fd_flags.contains(FdFlags::CLOEXEC), "{fd_flags:?}");
     assert!(status_flags.contains(OFlags::WRONLY | OFlags::NOFOLLOW), "{status_flags:?}");
+    // Created owner-only: never wider than the final mode, even before the
+    // exact mode is set. (A umask that removes the owner's bits is not one a
+    // test run has.)
+    let created = (*mode.borrow()).ok_or(Errno::INVAL)?;
+    assert_eq!(created & 0o077, 0, "group or other access at creation");
+    assert_ne!(created & 0o600, 0, "no owner access at creation");
     assert_eq!(fs::read(scratch.0.join("state"))?, b"one");
     assert_eq!(
         fs::metadata(scratch.0.join("state"))?.permissions().mode() & 0o7777,
@@ -257,6 +267,25 @@ fn the_pseudo_root_handle_depends_on_the_export_key() -> Result<()> {
         assert!(handle.iter().any(|byte| *byte != 0), "all zero");
         assert!(handle.iter().any(|byte| *byte != 1), "all one");
     }
+    Ok(())
+}
+
+// RFC 8881 §4.2.2: a filehandle names exactly one object for its lifetime.
+// An export whose scan finds an object with the identity of the export root,
+// or of the pseudo-root, is refused: two objects would share a handle. Either
+// collision alone is enough.
+#[test]
+fn an_entry_with_the_root_or_pseudo_identity_refuses_the_scan() -> Result<()> {
+    let ext4 = Ext4::new()?;
+    fs::write(ext4.export().join("a"), b"x")?;
+    let key = [7; 32];
+    let root = File::open(ext4.export())?;
+    let a = File::open(ext4.export().join("a"))?;
+    let id = object_id(&key, &a, &a.metadata()?)?;
+    let (other, another) = ([1; 16], [2; 16]);
+    scan_reserving(&key, &root, &other, &another)?;
+    assert!(scan_reserving(&key, &root, &id, &another).is_err(), "root identity");
+    assert!(scan_reserving(&key, &root, &other, &id).is_err(), "pseudo identity");
     Ok(())
 }
 
