@@ -533,6 +533,10 @@ def update(args):
             require(source == evidence.source_id(ROOT), "source changed during verification")
             attached, info = evidence.summary(ROOT, OUT, run / "report.json")
             print(info.splitlines()[0], flush=True)
+            # One line per family: how many rows have independent wire evidence (verify/EVIDENCE.md).
+            for line in info.splitlines():
+                if line.startswith("Row evidence"):
+                    print(line, flush=True)
             title, body = (run / "worklist.md").read_text().split("\n", 1)
             (run / "current.tmp").write_text(f"{title}\n\n{info}\n\n## Source coverage\n{body}")
             (run / "current.tmp").replace(current)

@@ -51,6 +51,13 @@ class Table:
             self.rows[row["id"]] = row
         self.total_ids = audit_ids(self.audit) | set(self.rows)
 
+    def live_steps(self):
+        """Recorder steps whose output this table reads."""
+        return tuple(sorted(c["test"] for c in self.cases.values()))
+
+    def needs_pynfs(self):
+        return any(r["pynfs"] for r in self.rows.values())
+
 
 def normalise(row):
     """Shorthand for one check lives on the row itself."""
@@ -359,18 +366,38 @@ def line(table, results):
     return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "")
 
 
+def run_family(root, build, family, spec=None, outcomes=None, with_controls=False):
+    """Decide one family. Returns (table, results, extra, red control names)."""
+    table = tables()[family]
+    data = load(root, table)
+    got, extra = decide(table, data, build, spec, outcomes)
+    red = []
+    if with_controls and any(r.state == "verified" for r in got.values()):
+        red = list(controls(table, data, build, spec, outcomes))
+    return table, got, extra, red
+
+
+def record(root, build, family):
+    """Record-time gate: the capture must exist, decode and name this build. Outcomes are judged at readback."""
+    table, got, extra, _ = run_family(root, build, family)
+    bad = [f"{r.row['id']}: {'; '.join(r.reasons)}" for r in got.values() if r.state == "rejected"]
+    if bad or extra:
+        raise ValueError(f"{family}: " + "; ".join(bad + [f"unknown row {rid}" for _, rid in extra]))
+    if not counts(table, got)[1]:
+        raise ValueError(f"{family}: no row was observed")
+    print(line(table, got), flush=True)
+
+
 def run_all(root, build, spec=None, outcomes=None, family=None, with_controls=False):
     """Decide every table. Returns (text, failed). Integrity failures and wrong outcomes both fail."""
     lines, failed = [], False
-    for name, table in tables().items():
+    for name in tables():
         if family and name != family:
             continue
-        data = load(root, table)
-        got, extra = decide(table, data, build, spec, outcomes)
+        table, got, extra, red = run_family(root, build, name, spec, outcomes, with_controls)
         lines.append(report(table, got, extra))
+        lines.extend(f"  RED {c}" for c in red)
         failed |= bool(extra) or any(r.state in ("mismatch", "rejected") for r in got.values())
-        if with_controls:
-            lines.extend(f"  RED {c}" for c in controls(table, data, build, spec, outcomes))
     return "\n".join(lines), failed
 
 

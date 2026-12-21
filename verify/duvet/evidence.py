@@ -14,6 +14,7 @@ from xml.etree import ElementTree
 
 import commit_pilot
 import mounted
+import rowev
 import steps as steps_module
 from commit_range import retry_within_window
 from upstream import outcomes
@@ -108,7 +109,8 @@ BOUNDARY_CONTROLS = {
                "equal outcome", "backing data"],
 }
 LIVE_CASES = {"commit_access", "device_moves", "directory_changes", "directory_moves",
-              "operations", "orders", "owners", "shares"} | {"commit_" + k for k in BOUNDARY_CONTROLS}
+              "operations", "orders", "owners", "shares"} | {"commit_" + k for k in BOUNDARY_CONTROLS} \
+    | rowev.live_cases()
 REOPEN = "glidenfs nfs::tests::commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write"
 STORAGE_TESTS = (
     REOPEN, FENCE_MODEL,
@@ -509,9 +511,11 @@ LIVE_STEPS = tuple("live_ext4_" + case for case in sorted(LIVE_CASES - {"commit_
 PROFILE_STEPS = ("rpc", "conformance", "check", "isolate", "mounted")
 BOUNDARY_STEPS = ("args", "limits", "uncached", "stale", "budget")
 WRITEBACK_RUNS = (*WRITEBACK.values(), OVERLAP)
+# One step per row-evidence family (verify/evidence/*.toml): it needs only that family's paired tests.
+ROW_STEPS = tuple("rows_" + family for family in rowev.tables())
 STEPS = ("build", "rust", "verus", "two_restarts", *LIVE_STEPS, "replay", *PROFILE_STEPS, "upstream", "commit",
          *BOUNDARY_STEPS, *WRITEBACK_RUNS, "writeback", "overlap", "restart", "resend",
-         "ranges", "reclaim", CACHE_WRITEBACK, "cache_writeback", "share_links", "links", "seal")
+         "ranges", "reclaim", CACHE_WRITEBACK, "cache_writeback", *ROW_STEPS, "share_links", "links", "seal")
 # Steps whose output another step decodes. Rows never appear here; their needs are derived.
 STEP_NEEDS = {
     "commit": ("upstream", "conformance", "live_ext4_operations", "live_ext4_commit_access"),
@@ -520,6 +524,8 @@ STEP_NEEDS = {
     "cache_writeback": (CACHE_WRITEBACK, "ranges"),
     "reclaim": ("ranges",),
     **{p: ("live_ext4_commit_" + p, "upstream") for p in BOUNDARY_STEPS},
+    **{"rows_" + name: (*table.live_steps(), *(("upstream",) if table.needs_pynfs() else ()))
+       for name, table in rowev.tables().items()},
 }
 ALWAYS = ("build", "seal")
 
@@ -684,6 +690,14 @@ def collect(root, out, run, src, data, steps):
     live_case("two_restarts", RECOVERY, paired_capture=False)
     for case in sorted(LIVE_CASES - {"commit_tags"}):
         live_case("live_ext4_" + case, LIVE + case, paired_capture=True)
+
+    def row_family(family):
+        @steps("rows_" + family)
+        def rows():
+            rowev.record(run, candidate(), family)
+
+    for family in rowev.tables():
+        row_family(family)
 
     def profile_step(profile):
         @steps(profile)
@@ -2224,11 +2238,28 @@ def build_summary(root, out, report):
     unverified = sorted(set(commit_pilot.SERVER) - set(verified), key=str)
     lines = [recording_label(data), "",
              f"COMMIT server behaviors verified · {len(verified)}/{len(commit_pilot.SERVER)}", ""]
+    spec = (report.parent / "rfc8881.txt").read_text()
+    pynfs = rowev.pynfs_outcomes(data["upstream"]) if rb.state.get("upstream") == "ok" else None
+    for family in rowev.tables():
+        text = rb.run("rows " + family, row_evidence, directory, data["files"]["server"], family, spec, pynfs,
+                      covers=("rows_" + family,), needs=("rows_" + family,))
+        if text:
+            lines += [text, ""]
     if unverified:
         lines += ["Unverified COMMIT rows · " + ", ".join(map(str, unverified)), ""]
     lines += [f"- {label} · {reason}" for label, reason in sorted(rb.failures.items())]
     lines += ["", body or pilot]
     return True, "\n".join(lines)
+
+
+def row_evidence(directory, build, family, spec, pynfs):
+    """Re-decode a family's captures against its table and re-run every tamper control."""
+    table, got, extra, red = rowev.run_family(directory, build, family, spec, pynfs, with_controls=True)
+    rejected = [r.row["id"] for r in got.values() if r.state == "rejected"]
+    require(not rejected and not extra, f"{family} rows rejected: {rejected} {[rid for _, rid in extra]}")
+    text = rowev.report(table, got, extra).splitlines()
+    text[0] = "Row evidence · " + text[0]
+    return "\n".join(text + [f"  {len(red)} tamper controls red"])
 
 
 def recording_label(data):
@@ -2344,3 +2375,5 @@ STEP_NEEDS["share_links"] = tuple(sorted(needs_of(share_links) - {"share_links"}
 STEP_NEEDS["links"] = tuple(sorted(needs_of(commit_links) - {"links"}))
 # The COMMIT family is whatever the COMMIT readback reads.
 FAMILIES = {"commit": needs_of(build_summary, commit_pilot.observations) | {"links"}}
+FAMILIES.update({name: steps_module.close({"rows_" + name}, STEP_NEEDS) | set(ALWAYS)
+                 for name in rowev.tables() if name not in FAMILIES})
