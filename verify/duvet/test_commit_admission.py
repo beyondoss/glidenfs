@@ -9,14 +9,7 @@ import evidence as ev
 
 class Admission(unittest.TestCase):
     def test_requires_framing_admission_and_ordered_evidence(self):
-        sources = {
-            148048: ("AUTO", "kernels/src/session_replay"),
-            148144: ("MAY", "glidenfs/src/nfs"),
-            148621: ("SHOULD", "glidenfs/src/session"),
-            1332961: ("AUTO", "glidenfs/src/rpc"),
-            1333403: ("AUTO", "glidenfs/src/session"),
-            1335957: ("MUST", "kernels/src/session_replay"),
-        }
+        sources = ev.REQUEST_SOURCES
         pairs = [f"rfc8881.txt\t{key}\t{level}\tCITATION crates/{path}.rs:11, "
                  "TEST crates/verify/src/wire/commit_limits.rs:12\n" for key, (level, path) in sources.items()]
         passed = dict.fromkeys([
