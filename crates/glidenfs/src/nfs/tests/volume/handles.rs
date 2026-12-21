@@ -339,17 +339,14 @@ fn page(
 // modified. Continuing with the last issued cookie after an unrelated
 // mutation (here: removing an entry already returned) must return every
 // remaining entry exactly once, not NFS4ERR_NOT_SAME.
+//
+// Also on a directory whose entries all report offset 0 (a hashed directory can
+// issue it): 0 is an offset, not "unknown", so the last issued cookie still
+// continues after the removal; nothing in §18.23.3 lets an offset value decide
+// whether a "SHOULD NOT" invalidation happens.
 #[test]
 fn readdir_continuation_survives_an_unrelated_mutation() -> Result<()> {
-    continuation_survives_a_removal()
-}
-
-// The same, on a directory whose entries all report offset 0 (a hashed
-// directory can issue it): 0 is an offset, not "unknown", so the last issued
-// cookie still continues after the removal. Nothing in §18.23.3 lets an offset
-// value decide whether a "SHOULD NOT" invalidation happens.
-#[test]
-fn readdir_continuation_survives_a_mutation_when_offsets_are_zero() -> Result<()> {
+    continuation_survives_a_removal()?;
     let _zero = crate::volume::zero_offsets::arm();
     continuation_survives_a_removal()
 }

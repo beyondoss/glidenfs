@@ -952,10 +952,10 @@ mod admit_tests {
     /// The registry is a hard bound on a listener's connection records, apart
     /// from the permit pool: 256 live records refuse the next connection even
     /// where the pool has a free permit, and one dead record is forgotten to
-    /// make room. Kept as a unit test: the state (256 records, free permit) is
-    /// one no wire client can hold open, since `Held` frees records first.
+    /// make room; and a connection's socket is gone before its permit returns.
+    /// Kept as a unit test: neither state can be held open by a wire client.
     #[test]
-    fn a_full_registry_refuses_and_a_dead_record_makes_room() -> io::Result<()> {
+    fn the_registry_bounds_a_listener_and_a_finished_connection_frees_its_record_first() -> io::Result<()> {
         let live = one_stream()?;
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
         let (unauthenticated, sources) = (
@@ -984,17 +984,11 @@ mod admit_tests {
         assert!(gate.admit(&live, peer, &mut readers).is_some());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT - 1);
         drop(readers.sockets.drain(..));
-        Ok(())
-    }
 
-    /// A connection's socket is gone before its permit returns, so a new client
-    /// never meets a free permit and a live record of a finished connection.
-    /// Kept as a unit test: the window is a few instructions wide, so only a
-    /// hook at the permit's release can observe it.
-    #[test]
-    fn a_connections_socket_is_dropped_before_its_permit_returns() -> io::Result<()> {
-        let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
-        let sources = admission::Sources::new(glidenfs_kernels::admission::may_connect);
+        // A connection's socket is gone before its permit returns, so a new
+        // client never meets a free permit and a live record of a finished
+        // connection (the window is a few instructions wide: only a hook at
+        // the permit's release can observe it).
         let stream = one_stream()?;
         let record = Arc::downgrade(&stream);
         let seen = Rc::new(RefCell::new(None));
@@ -1006,7 +1000,9 @@ mod admit_tests {
         });
         let held = Held {
             stream,
-            _source: sources.acquire(&IpAddr::from([10, 9, 9, 9])).ok_or(io::ErrorKind::Other)?,
+            _source: sources
+                .acquire(&IpAddr::from([10, 9, 9, 9]))
+                .ok_or(io::ErrorKind::Other)?,
             _permit: pool.acquire(0).ok_or(io::ErrorKind::Other)?,
         };
         drop(held);
