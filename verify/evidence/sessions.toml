@@ -188,3 +188,284 @@ offsets = [1297514]
 quote = "Bits not defined above cannot be set in the eia_flags field."
 step = "exchange-bad-flags"
 expect = ["EXCHANGE_ID:INVAL"]
+
+[[row]]
+id = "CL9"
+case = "sessions"
+offsets = [1303351]
+quote = "server MUST NOT enforce state protection"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.spa_how == 0"]
+
+[[row]]
+id = "CL12"
+case = "sessions"
+offsets = [1314094]
+quote = "Servers MUST accept a zero-length"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+
+[[row]]
+id = "CL5"
+case = "sessions"
+offsets = [1297862]
+quote = "If the server recognizes the co_ownerid and co_verifier as mapping to a confirmed client ID, it sets"
+step = "exchange-retry"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 2147483648 == 2147483648"]
+
+[[row]]
+id = "CL15"
+case = "sessions"
+offsets = [1319063]
+quote = "If the server has the following confirmed record, and the request does not have"
+step = "exchange-retry"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid == at('exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "CL4"
+case = "sessions"
+offsets = [1297862]
+quote = "If the server recognizes the co_ownerid and co_verifier as mapping to a confirmed client ID, it sets"
+step = "exchange-update"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 2147483648 == 2147483648", "res.EXCHANGE_ID.eir_flags & 1073741824 == 0"]
+
+[[row]]
+id = "CL20"
+case = "sessions"
+offsets = [1324468]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has the following confirmed record, then this request is an attempt"
+step = "exchange-update"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid == at('exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "CL22"
+case = "sessions"
+offsets = [1325224]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has the following confirmed record, then this request is an illegal"
+step = "exchange-update-verifier"
+expect = ["EXCHANGE_ID:NOT_SAME"]
+
+[[row]]
+id = "CL21"
+case = "sessions"
+offsets = [1324977]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has no confirmed"
+step = "exchange-update-unknown"
+expect = ["EXCHANGE_ID:NOENT"]
+
+[[row]]
+id = "CL11"
+case = "sessions"
+offsets = [1310740, 1309521]
+quote = "If ssp_window is zero, the server MUST return"
+step = "exchange-ssv-empty"
+expect = ["EXCHANGE_ID:INVAL"]
+[row.deviation.linux]
+why = "Linux nfsd supports no SP4_SSV and answers ENCR_ALG_UNSUPP before reading the lists; RFC 8881 §18.35.3 requires INVAL for an empty ssp_hash_algs and for ssp_window zero"
+expect = ["EXCHANGE_ID:ENCR_ALG_UNSUPP"]
+
+[[row]]
+id = "CS5"
+case = "sessions"
+offsets = [1330013]
+quote = "If the server does not or cannot provide a persistent"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_flags & 1 == 0"]
+
+[[row]]
+id = "CS6"
+case = "sessions"
+offsets = [1330827]
+quote = "If CREATE_SESSION4_FLAG_CONN_BACK_CHAN is not set in csa_flags"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_flags & 2 == 0"]
+
+[[row]]
+id = "CS7"
+case = "sessions"
+offsets = [1331476]
+quote = "If CREATE_SESSION4_FLAG_CONN_RDMA is not set in csa_flags"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_flags & 4 == 0"]
+
+[[row]]
+id = "CS15"
+case = "sessions"
+offsets = [1344322]
+quote = "If csa_sequenceid is equal to the sequence ID in the client"
+step = "create-session-replay"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid == at('create-session').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "CS16"
+case = "sessions"
+offsets = [1344519]
+quote = "If csa_sequenceid is not equal to the sequence ID in the slot"
+step = "create-session-skip"
+expect = ["CREATE_SESSION:SEQ_MISORDERED"]
+
+[[row]]
+id = "BC1"
+case = "sessions"
+offsets = [1278708]
+quote = "BACKCHANNEL_CTL MUST appear in a COMPOUND that starts"
+step = "backchannel-ctl-no-seq"
+expect = ["BACKCHANNEL_CTL:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "DS6"
+case = "sessions"
+offsets = [1352581]
+quote = "If the COMPOUND request does not start with SEQUENCE, and if DESTROY_SESSION is not the sole"
+step = "destroy-session-not-only"
+expect = ["DESTROY_SESSION:NOT_ONLY_OP"]
+
+[[row]]
+id = "DS5"
+case = "sessions"
+offsets = [1352279]
+quote = "If the COMPOUND request starts with SEQUENCE, and if the sessionids specified in SEQUENCE and DESTROY_SESSION are different"
+step = "destroy-other-session"
+expect = ["SEQUENCE:OK", "DESTROY_SESSION:OK"]
+
+[[row]]
+id = "SL17"
+case = "sessions"
+offsets = [135951]
+quote = "The replier can cache the entire original reply"
+step = "uncached-retry"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK"], ["SEQUENCE:OK", "PUTROOTFH:RETRY_UNCACHED_REP"]]
+
+[[row]]
+id = "SL18"
+case = "sessions"
+offsets = [136914]
+quote = "MUST NOT return NFS4ERR_RETRY_UNCACHED_REP in reply to a Sequence"
+step = "uncached-solo-retry"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "SS13"
+case = "sessions"
+offsets = [1281928, 1282078]
+quote = "If the client specified CDFC4_FORE, the server"
+
+[[row.check]]
+step = "bind-fore"
+expect = ["BIND_CONN_TO_SESSION:OK"]
+assert = ["res.BIND_CONN_TO_SESSION.bctsr_dir == 1"]
+
+[[row.check]]
+step = "bind-fore-or-both"
+expect = ["BIND_CONN_TO_SESSION:OK"]
+assert = ["res.BIND_CONN_TO_SESSION.bctsr_dir in [1, 3]"]
+
+[[row]]
+id = "SS14"
+case = "sessions"
+offsets = [1282538]
+quote = "Invoking BIND_CONN_TO_SESSION on a connection already"
+
+[[row.check]]
+step = "bind-fore"
+expect = ["BIND_CONN_TO_SESSION:OK"]
+
+[[row.check]]
+step = "bind-back-change"
+expect = ["BIND_CONN_TO_SESSION:INVAL"]
+
+[[row]]
+id = "CS9"
+case = "sessions"
+offsets = [1333582]
+quote = "For each channel, the server MAY decrease this value but MUST NOT increase it. ca_maxresponsesize"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxrequestsize'] <= 1048576", "res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxresponsesize'] <= 1048576", "res.CREATE_SESSION.csr_fore_chan_attrs['ca_maxresponsesize_cached'] <= 4096"]
+
+[[row]]
+id = "CS10"
+case = "sessions"
+offsets = [1335795, 1336459]
+quote = "For the backchannel, the server MUST NOT change the value the client offers"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_back_chan_attrs['ca_maxoperations'] == 2", "res.CREATE_SESSION.csr_back_chan_attrs['ca_maxrequests'] == 1"]
+
+[[row]]
+id = "CS26"
+case = "sessions"
+offsets = [1332793]
+quote = "MAY decrease this value but MUST NOT increase it. ca_maxrequestsize"
+step = "create-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_fore_chan_attrs['ca_headerpadsize'] == 0", "len(res.CREATE_SESSION.csr_fore_chan_attrs['ca_rdma_ird']) == 0"]
+
+[[row]]
+id = "CS11"
+case = "sessions"
+offsets = [1333985]
+quote = "However, if the client selects a value for ca_maxresponsesize"
+step = "create-session-undersized"
+expect = ["CREATE_SESSION:TOOSMALL"]
+
+[[row]]
+id = "SL5"
+case = "sessions"
+offsets = [123601]
+quote = "the replier MUST increase the slot's sequence ID by one"
+step = "seq-second"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenceid + 1"]
+
+[[row]]
+id = "SL10"
+case = "sessions"
+offsets = [1422033]
+quote = "The former is the highest slot ID the server will accept"
+step = "seq-first"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_highest_slotid >= req.SEQUENCE.sa_highest_slotid"]
+
+[[row]]
+id = "SQ13"
+case = "sessions"
+offsets = [942389]
+quote = "The highest_slot argument in a Sequence operation exceeds"
+step = "seq-highest-below-slot"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "SQ24"
+case = "sessions"
+offsets = [1335996]
+quote = "if a requester sends a COMPOUND or CB_COMPOUND with more operations"
+step = "too-many-ops"
+expect = ["SEQUENCE:TOO_MANY_OPS"]
+
+[[row]]
+id = "CL14"
+case = "sessions"
+offsets = [1318534]
+quote = "If the server has no client records with eia_clientowner.co_ownerid matching ownerid_arg"
+step = "exchange-id-b"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('exchange-id').res.EXCHANGE_ID.eir_clientid", "res.EXCHANGE_ID.eir_flags & 2147483648 == 0"]
+
+[[row]]
+id = "CL18"
+case = "sessions"
+offsets = [1321413]
+quote = "If the EXCHGID4_FLAG_UPD_CONFIRMED_REC_A flag is not set, and the server has the following unconfirmed"
+step = "exchange-id-b-again"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('exchange-id-b').res.EXCHANGE_ID.eir_clientid", "res.EXCHANGE_ID.eir_flags & 2147483648 == 0"]

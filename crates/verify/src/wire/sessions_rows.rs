@@ -2,7 +2,8 @@
 //! §18.34-18.37, §18.46, §18.50). Each step is one COMPOUND. The outcome each row requires lives in
 //! verify/evidence/sessions.toml and is decided by verify/duvet/rowev.py from the capture, never here.
 use super::evidence::{
-    OP_PUTROOTFH, Recorder, Rows, create_session, open_session, ops, sequence, setup, then,
+    OP_PUTROOTFH, Recorder, Rows, SLOTS, compound_results, create_session, open_session, ops,
+    sequence, setup, then,
 };
 use super::*;
 use std::path::Path;
@@ -13,8 +14,52 @@ const FORE_CHANNEL: u32 = 1;
 const UNDEFINED_CHANNEL_DIRECTION: u32 = 4;
 /// An eia_flags bit EXCHANGE_ID does not define (RFC 8881 §18.35.3 lists 0x1, 0x2, 0x100, 0x10000-0x40000, 0x40000000).
 const UNDEFINED_EXCHANGE_FLAG: u32 = 0x4;
+const UPD_CONFIRMED_REC_A: u32 = 0x4000_0000;
+const OP_EXCHANGE_ID: u32 = 42;
+const OP_BIND_CONN_TO_SESSION: u32 = 41;
+const OP_BACKCHANNEL_CTL: u32 = 40;
+const OP_DESTROY_SESSION: u32 = 44;
+const SP4_SSV: u32 = 2;
+/// ca_maxresponsesize and ca_maxresponsesize_cached too small for any COMPOUND reply (RFC 8881 §18.36.3).
+const UNDERSIZED_REPLY: u32 = 16;
+/// PUTROOTFH operations after SEQUENCE, so the COMPOUND is longer than any ca_maxoperations a server grants.
+const TOO_MANY_OPS_COUNT: u32 = 40;
+const DIR_FORE: u32 = 1;
+const DIR_BACK: u32 = 2;
+const DIR_FORE_OR_BOTH: u32 = 3;
 
 const CL3: (&str, &[u64]) = ("CL3", &[1_297_514]);
+const CL4: (&str, &[u64]) = ("CL4", &[1_297_862]);
+const CL5: (&str, &[u64]) = ("CL5", &[1_297_862]);
+const CL9: (&str, &[u64]) = ("CL9", &[1_303_351]);
+const CL11: (&str, &[u64]) = ("CL11", &[1_310_740, 1_309_521]);
+const CL12: (&str, &[u64]) = ("CL12", &[1_314_094]);
+const CL14: (&str, &[u64]) = ("CL14", &[1_318_534]);
+const CL18: (&str, &[u64]) = ("CL18", &[1_321_413]);
+const CL15: (&str, &[u64]) = ("CL15", &[1_319_063]);
+const CL20: (&str, &[u64]) = ("CL20", &[1_324_468]);
+const CL21: (&str, &[u64]) = ("CL21", &[1_324_977]);
+const CL22: (&str, &[u64]) = ("CL22", &[1_325_224]);
+const BC1: (&str, &[u64]) = ("BC1", &[1_278_708]);
+const CS5: (&str, &[u64]) = ("CS5", &[1_330_013]);
+const CS6: (&str, &[u64]) = ("CS6", &[1_330_827]);
+const CS7: (&str, &[u64]) = ("CS7", &[1_331_476]);
+const CS15: (&str, &[u64]) = ("CS15", &[1_344_322]);
+const CS16: (&str, &[u64]) = ("CS16", &[1_344_519]);
+const DS5: (&str, &[u64]) = ("DS5", &[1_352_279]);
+const DS6: (&str, &[u64]) = ("DS6", &[1_352_581]);
+const SL17: (&str, &[u64]) = ("SL17", &[135_951]);
+const SL18: (&str, &[u64]) = ("SL18", &[136_914]);
+const CS9: (&str, &[u64]) = ("CS9", &[1_333_582]);
+const CS10: (&str, &[u64]) = ("CS10", &[1_335_795, 1_336_459]);
+const CS11: (&str, &[u64]) = ("CS11", &[1_333_985]);
+const CS26: (&str, &[u64]) = ("CS26", &[1_332_793]);
+const SL5: (&str, &[u64]) = ("SL5", &[123_601]);
+const SL10: (&str, &[u64]) = ("SL10", &[1_422_033]);
+const SQ13: (&str, &[u64]) = ("SQ13", &[942_389]);
+const SQ24: (&str, &[u64]) = ("SQ24", &[1_335_996]);
+const SS13: (&str, &[u64]) = ("SS13", &[1_281_928, 1_282_078]);
+const SS14: (&str, &[u64]) = ("SS14", &[1_282_538]);
 const CL8: (&str, &[u64]) = ("CL8", &[827_264]);
 const CL32: (&str, &[u64]) = ("CL32", &[1_446_146]);
 const CL33: (&str, &[u64]) = ("CL33", &[1_446_236]);
@@ -36,6 +81,28 @@ const SS11: (&str, &[u64]) = ("SS11", &[1_280_336]);
 const SS16: (&str, &[u64]) = ("SS16", &[912_632]);
 const SS15: (&str, &[u64]) = ("SS15", &[942_021]);
 
+/// EXCHANGE_ID with SP4_NONE, the given owner, verifier and eia_flags, and no implementation id.
+fn exchange(verifier: u64, owner: &str, flags: u32) -> Result<Call> {
+    let mut call = ops(&[OP_EXCHANGE_ID]);
+    call.quad(verifier);
+    call.opaque(owner.as_bytes())?;
+    call.words(&[flags, 0, 0]);
+    Ok(call)
+}
+
+fn bind_to(session: &Id, dir: u32) -> Call {
+    let mut call = ops(&[OP_BIND_CONN_TO_SESSION]);
+    call.0.extend_from_slice(session);
+    call.words(&[dir, 0]);
+    call
+}
+
+fn destroy_session(session: &Id) -> Call {
+    let mut call = ops(&[OP_DESTROY_SESSION]);
+    call.0.extend_from_slice(session);
+    call
+}
+
 fn step(
     rec: &mut Recorder<'_>,
     name: &'static str,
@@ -54,7 +121,7 @@ pub(crate) fn check(
     dir: &Path,
 ) -> Result<()> {
     let mut rec = Recorder::new((&mut stream, &mut capture), "sessions", peer, build);
-    let (client, first) = setup(&mut rec, nonce, &[CL8])?;
+    let (client, first) = setup(&mut rec, nonce, &[CL8, CL9, CL12])?;
     // RFC 8881 §18.35.3: eia_flags bits outside the defined set are refused with INVAL.
     let mut undefined = ops(&[42]);
     undefined.quad(nonce ^ 1);
@@ -76,13 +143,127 @@ pub(crate) fn check(
         1,
         &create_session(client ^ (0x5555 << 48), first),
     )?;
-    let session = open_session(&mut rec, client, first, &[CS3])?;
+    let session = open_session(
+        &mut rec,
+        client,
+        first,
+        &[CS3, CS5, CS6, CS7, CS9, CS10, CS26],
+    )?;
+    // RFC 8881 §18.36.4 phase 2: the client ID's slot repeats a cached result and refuses a skipped id.
+    step(
+        &mut rec,
+        "create-session-replay",
+        &[CS15],
+        1,
+        &create_session(client, first),
+    )?;
+    step(
+        &mut rec,
+        "create-session-skip",
+        &[CS16],
+        1,
+        &create_session(client, first.wrapping_add(5)),
+    )?;
+    // RFC 8881 §18.36.3: a second client offers a response size no reply can fit in.
+    let sent = rec.call(
+        "exchange-id-b",
+        &[CL14],
+        1,
+        &exchange(nonce ^ 5, &format!("rows-{nonce}-b"), 0)?,
+    )?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(42)?;
+    let (client_b, first_b) = (res.quad()?, res.word()?);
+    let mut undersized = ops(&[43]);
+    undersized.quad(client_b);
+    undersized.words(&[
+        first_b,
+        0,
+        0,
+        1_048_576,
+        UNDERSIZED_REPLY,
+        UNDERSIZED_REPLY,
+        16,
+        SLOTS,
+        0,
+        0,
+        4096,
+        4096,
+        0,
+        2,
+        1,
+        0,
+        0,
+        1,
+        0,
+    ]);
+    step(
+        &mut rec,
+        "create-session-undersized",
+        &[CS11],
+        1,
+        &undersized,
+    )?;
+    step(
+        &mut rec,
+        "exchange-id-b-again",
+        &[CL18],
+        1,
+        &exchange(nonce ^ 5, &format!("rows-{nonce}-b"), 0)?,
+    )?;
+    // RFC 8881 §18.35.4 cases 2, 6, 7, 8 on the now confirmed record, and §18.35.3 SP4_SSV arguments.
+    let owner = format!("rows-{nonce}");
+    step(
+        &mut rec,
+        "exchange-retry",
+        &[CL5, CL15],
+        1,
+        &exchange(nonce, &owner, 0)?,
+    )?;
+    step(
+        &mut rec,
+        "exchange-update",
+        &[CL4, CL20],
+        1,
+        &exchange(nonce, &owner, UPD_CONFIRMED_REC_A)?,
+    )?;
+    step(
+        &mut rec,
+        "exchange-update-verifier",
+        &[CL22],
+        1,
+        &exchange(nonce ^ 2, &owner, UPD_CONFIRMED_REC_A)?,
+    )?;
+    step(
+        &mut rec,
+        "exchange-update-unknown",
+        &[CL21],
+        1,
+        &exchange(nonce ^ 3, &format!("{owner}-unknown"), UPD_CONFIRMED_REC_A)?,
+    )?;
+    let mut ssv = ops(&[OP_EXCHANGE_ID]);
+    ssv.quad(nonce ^ 4);
+    ssv.opaque(format!("{owner}-ssv").as_bytes())?;
+    // eia_flags, SP4_SSV, empty spo_must_enforce and spo_must_allow, empty hash and encryption
+    // algorithm lists, ssp_window 0, ssp_num_gss_handles 0, no implementation id.
+    ssv.words(&[0, SP4_SSV, 0, 0, 0, 0, 0, 0, 0]);
+    step(&mut rec, "exchange-ssv-empty", &[CL11], 1, &ssv)?;
     step(
         &mut rec,
         "no-seq-putrootfh",
         &[SQ2],
         1,
         &ops(&[OP_PUTROOTFH]),
+    )?;
+    let mut backchannel = ops(&[OP_BACKCHANNEL_CTL]);
+    backchannel.words(&[0, 1, 0]);
+    step(&mut rec, "backchannel-ctl-no-seq", &[BC1], 1, &backchannel)?;
+    step(
+        &mut rec,
+        "destroy-session-not-only",
+        &[DS6],
+        2,
+        &then(destroy_session(&session), &ops(&[OP_PUTROOTFH])),
     )?;
     let mut bind = ops(&[41]);
     bind.0.extend_from_slice(&BOGUS_SESSION);
@@ -125,7 +306,7 @@ pub(crate) fn check(
     )?;
     let root = ops(&[OP_PUTROOTFH]);
     let seq1 = then(sequence(&session, 1, 0, true), &root);
-    let original = rec.call("seq-first", &[SQ5], 2, &seq1)?;
+    let original = rec.call("seq-first", &[SQ5, SL10], 2, &seq1)?;
     rec.resend("replay", &[SL6], &original.request)?;
     step(
         &mut rec,
@@ -136,7 +317,32 @@ pub(crate) fn check(
     )?;
     rec.resend("replay-after-error", &[SL15], &original.request)?;
     let seq2 = then(sequence(&session, 2, 0, false), &root);
-    rec.call("seq-second", &[SL15], 2, &seq2)?;
+    rec.call("seq-second", &[SL15, SL5], 2, &seq2)?;
+    // RFC 8881 §2.10.6.1.3: a retried request whose reply was not cached (slots 1 and 2 are unused above).
+    let uncached = then(sequence(&session, 1, 1, false), &root);
+    let first_try = rec.call("uncached-first", &[], 2, &uncached)?;
+    rec.resend("uncached-retry", &[SL17], &first_try.request)?;
+    let solo = sequence(&session, 1, 2, false);
+    let solo_try = rec.call("uncached-solo", &[], 1, &solo)?;
+    rec.resend("uncached-solo-retry", &[SL18], &solo_try.request)?;
+    // RFC 8881 §15.1.11.3: sa_highest_slotid below the slot is not above an enforced highest (none is set).
+    let mut below = ops(&[53]);
+    below.0.extend_from_slice(&session);
+    below.words(&[1, 3, 0, 0]);
+    step(&mut rec, "seq-highest-below-slot", &[SQ13], 1, &below)?;
+    // RFC 8881 §18.36.3: more operations than ca_maxoperations (16 offered; the fore value may only be lowered by
+    // servers we compare, none grants more than the ops below).
+    let mut many = sequence(&session, 2, 3, false);
+    for _ in 0..TOO_MANY_OPS_COUNT {
+        many = then(many, &root);
+    }
+    step(
+        &mut rec,
+        "too-many-ops",
+        &[SQ24],
+        1 + TOO_MANY_OPS_COUNT,
+        &many,
+    )?;
     step(
         &mut rec,
         "seq-slot-beyond",
@@ -172,13 +378,52 @@ pub(crate) fn check(
         2,
         &then(sequence(&session, 5, 0, false), &busy),
     )?;
+    // RFC 8881 §18.37.3: another session may be destroyed from any position but the first.
+    let sent = rec.call(
+        "create-session-2",
+        &[],
+        1,
+        &create_session(client, first.wrapping_add(1)),
+    )?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(43)?;
+    let other: Id = res.fixed()?;
+    step(
+        &mut rec,
+        "destroy-other-session",
+        &[DS5],
+        2,
+        &then(sequence(&session, 6, 0, false), &destroy_session(&other)),
+    )?;
+    // RFC 8881 §18.34.3: the connection CREATE_SESSION associated is already bound to the fore channel.
+    step(
+        &mut rec,
+        "bind-fore",
+        &[SS13, SS14],
+        1,
+        &bind_to(&session, DIR_FORE),
+    )?;
+    step(
+        &mut rec,
+        "bind-fore-or-both",
+        &[SS13],
+        1,
+        &bind_to(&session, DIR_FORE_OR_BOTH),
+    )?;
+    step(
+        &mut rec,
+        "bind-back-change",
+        &[SS14],
+        1,
+        &bind_to(&session, DIR_BACK),
+    )?;
     step(&mut rec, "destroy-session", &[], 1, &destroy)?;
     step(
         &mut rec,
         "seq-destroyed",
         &[DS9],
         1,
-        &sequence(&session, 6, 0, false),
+        &sequence(&session, 7, 0, false),
     )?;
     let mut last = ops(&[57]);
     last.quad(client);
