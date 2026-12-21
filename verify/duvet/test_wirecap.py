@@ -60,6 +60,14 @@ class Decode(unittest.TestCase):
         with self.assertRaises(w.WireError):
             w.exchanges(capture(self.pair()[0], self.pair()[1] + b"\0\0\0\0"))
 
+    def test_a_deliberately_malformed_request_still_pairs_with_its_reply(self):
+        short = call(5, seq_args(SID, 1, 0, 0), u32(5) + u32(1, 2))  # COMMIT with half its arguments
+        ex, = w.exchanges(capture(short, reply(5, ("SEQUENCE", "OK", seq_res(SID, 1, 0)),
+                                               ("COMMIT", "BADXDR"))))
+        self.assertEqual([op.name for op in ex.request.ops], ["SEQUENCE", "COMMIT"])
+        self.assertIn("malformed COMMIT arguments", ex.request.partial)
+        self.assertEqual(w.outcome(ex.reply), ("SEQUENCE:OK", "COMMIT:BADXDR"))
+
     def test_union_and_array_layouts(self):
         owner = bytes(8) + opaque(b"owner")
         args = u32(42) + owner + u32(0, 0) + u32(0)  # flags, SP4_NONE, no impl id

@@ -9,7 +9,12 @@ use std::path::Path;
 
 const BOGUS_SESSION: Id = [0xee; 16];
 const FORE_CHANNEL: u32 = 1;
+/// A bctsa_dir value outside channel_dir_from_client4 (1, 2, 3 and 7 are defined; 4 is not).
+const UNDEFINED_CHANNEL_DIRECTION: u32 = 4;
+/// An eia_flags bit EXCHANGE_ID does not define (RFC 8881 §18.35.3 lists 0x1, 0x2, 0x100, 0x10000-0x40000, 0x40000000).
+const UNDEFINED_EXCHANGE_FLAG: u32 = 0x4;
 
+const CL3: (&str, &[u64]) = ("CL3", &[1_297_514]);
 const CL8: (&str, &[u64]) = ("CL8", &[827_264]);
 const CL32: (&str, &[u64]) = ("CL32", &[1_446_146]);
 const CL33: (&str, &[u64]) = ("CL33", &[1_446_236]);
@@ -28,6 +33,7 @@ const SQ2: (&str, &[u64]) = ("SQ2", &[1_420_814]);
 const SQ5: (&str, &[u64]) = ("SQ5", &[1_421_515]);
 const SQ12: (&str, &[u64]) = ("SQ12", &[942_163]);
 const SS11: (&str, &[u64]) = ("SS11", &[1_280_336]);
+const SS16: (&str, &[u64]) = ("SS16", &[912_632]);
 const SS15: (&str, &[u64]) = ("SS15", &[942_021]);
 
 fn step(
@@ -49,6 +55,12 @@ pub(crate) fn check(
 ) -> Result<()> {
     let mut rec = Recorder::new((&mut stream, &mut capture), "sessions", peer, build);
     let (client, first) = setup(&mut rec, nonce, &[CL8])?;
+    // RFC 8881 §18.35.3: eia_flags bits outside the defined set are refused with INVAL.
+    let mut undefined = ops(&[42]);
+    undefined.quad(nonce ^ 1);
+    undefined.opaque(format!("rows-{nonce}-flags").as_bytes())?;
+    undefined.words(&[UNDEFINED_EXCHANGE_FLAG, 0, 0]);
+    step(&mut rec, "exchange-bad-flags", &[CL3], 1, &undefined)?;
     // Before the session exists: operations that must stand alone, and unknown identifiers.
     step(
         &mut rec,
@@ -76,6 +88,10 @@ pub(crate) fn check(
     bind.0.extend_from_slice(&BOGUS_SESSION);
     bind.words(&[FORE_CHANNEL, 0]);
     step(&mut rec, "bind-unknown", &[SS15], 1, &bind)?;
+    let mut bad_dir = ops(&[41]);
+    bad_dir.0.extend_from_slice(&session);
+    bad_dir.words(&[UNDEFINED_CHANNEL_DIRECTION, 0]);
+    step(&mut rec, "bind-bad-dir", &[SS16], 1, &bad_dir)?;
     let mut bind = ops(&[41]);
     bind.0.extend_from_slice(&session);
     bind.words(&[FORE_CHANNEL, 0]);

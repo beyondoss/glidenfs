@@ -169,3 +169,19 @@ assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenc
 [[row.check]]
 step = "seq-second"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "SS16"
+case = "sessions"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+step = "bind-bad-dir"
+expect = ["BIND_CONN_TO_SESSION:BADXDR"]
+
+[[row]]
+id = "CL3"
+case = "sessions"
+offsets = [1297514]
+quote = "Bits not defined above cannot be set in the eia_flags field."
+step = "exchange-bad-flags"
+expect = ["EXCHANGE_ID:INVAL"]

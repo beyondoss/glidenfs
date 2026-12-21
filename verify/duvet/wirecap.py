@@ -314,7 +314,14 @@ def decode_call(data):
         if tree is None:
             partial = f"no layout for {name} arguments"
             break
-        ops.append(Op(name, body=decode_layout(r, tree)))
+        try:
+            ops.append(Op(name, body=decode_layout(r, tree)))
+        except WireError as error:
+            # A case may send malformed arguments on purpose (RFC 8881 §15.1.1.3 BADXDR rows).
+            # The operation is named, its fields are unavailable and decoding stops here.
+            ops.append(Op(name))
+            partial = f"malformed {name} arguments: {error}"
+            break
     if partial is None:
         r.end()
     return Message(xid, ops, rpc={"flavor": flavor, "minor": minor}, partial=partial, tag=tag, cred=body)

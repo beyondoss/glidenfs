@@ -1,0 +1,119 @@
+# Independent evidence for audit rows
+
+Brief for the family lanes (sessions, state, locking, namespace, io-recovery, remainder). A lane adds
+table rows, one paired Rust case and, rarely, an operation layout. It writes no new Python.
+
+## What counts
+
+An audit row (`verify/audit/<family>.md`, ids like `SL3`, `ST-T02`) is **verified** when a recorded
+Linux nfsd and GlideNFS ran the same COMPOUND sequence and an independent decoder shows:
+
+1. GlideNFS gives the outcome the RFC requires (the row's `expect` and `assert`), and
+2. Linux gives the same outcome, or the row declares `[row.deviation.linux]` (a reason and the outcome
+   Linux gives) and Linux gives exactly that. This is "reference deviates; RFC decides". An undeclared
+   difference is a **mismatch**, never a silent pass, and a declared deviation Linux does not show is
+   also a mismatch, and
+3. every pynfs code listed in `pynfs` has the same result on both peers (GlideNFS PASS, unless the row
+   carries a `pynfs_waiver`).
+
+A row is **observed** when its GlideNFS exchange was recorded and decodes. The audit prints one line per
+family: `Row evidence · sessions: 19 verified / 19 observed / 165 total`. `total` is every id in the
+family's audit file plus any table row. Wire evidence is not persistence or durability evidence: a row
+whose RFC outcome is only visible on disk or after a restart does not belong in this mechanism (say so
+in the audit row).
+
+## Parts
+
+| Part | Where | Job |
+|---|---|---|
+| Table | `verify/evidence/<family>.toml` | rows: audit id, RFC span (Duvet byte offsets), checks, deviations, pynfs codes |
+| Recorder | `crates/verify/src/wire/evidence.rs` | sends the COMPOUNDs, writes `client.wire` and `evidence.json` per peer |
+| Case | `crates/verify/src/wire/<family>_rows.rs`, `live_ext4_<case>` in `fixture/paired.rs` | the COMPOUND sequence; no verdicts |
+| Decoder | `verify/duvet/wirecap.py` | reads capture bytes with its own XDR tables; imports no server, verifier or pynfs code |
+| Core | `verify/duvet/rowev.py` | decides rows, runs the tamper controls, prints the family line |
+| Hooks | `verify/duvet/evidence.py` (`rows_<family>` step, `row_evidence` readback), `audit.py` (prints the line) | generic, nothing to edit per family |
+
+Independence rule: the decoder and core never import `crates/`, `glidenfs`, `commit_wire` or any server
+code. A failing decode is a finding, not a reason to loosen the decoder.
+
+## Add a family
+
+1. **Rows.** Create `verify/evidence/<family>.toml` with `family`, `audit = "verify/audit/<family>.md"`,
+   one `[[case]]` (`name`, `test = "live_ext4_<name>"`) per paired test, and one `[[row]]` per audit row.
+2. **RFC span.** Find the offset of the sentence the row quotes in the errata-corrected RFC 8881 text,
+   the text Duvet indexes:
+   `python3 verify/duvet/rowev.py locate "first words of the sentence" --inputs target/duvet/inputs`
+   Put the first offset in `offsets` and the sentence's first words in `quote`. More offsets are allowed
+   (restatements); only the first is checked against `quote`. The expected outcome comes from the RFC
+   text, written before you read the server code for that path (fix-common.md test independence).
+3. **Checks.** Each row has one or more checks (shorthand fields on the row are check one):
+
+   ```toml
+   [[row]]
+   id = "SL7"                      # the audit id
+   case = "sessions"
+   offsets = [124254]
+   quote = "A misordered new request"
+   step = "seq-skip"               # label the Rust case gives this exchange
+   expect = ["SEQUENCE:SEQ_MISORDERED"]   # (operation:STATUS) per result, in order
+   assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenceid"]
+   ```
+
+   `expect` is the exact result list; `expect_any = [[...], [...]]` lists the outcomes the RFC allows.
+   `assert` expressions see `req` and `res` (first operation of that name: `res.SEQUENCE.sr_slotid`,
+   `res.status` is the COMPOUND status) and `at('step')` for another recorded exchange. Only comparison,
+   `&`, `+`, `-`, `and`/`or`/`not`, `in`, `len` and attribute/subscript access are allowed. Use `req`/`res`
+   field names from the RFC XDR. A check with several `[[row.check]]` tables needs every one to hold.
+4. **Deviation.** If Linux gives a different result the RFC does not permit, record it on the check:
+
+   ```toml
+   [row.deviation.linux]
+   why = "Linux answers INVAL; RFC 8881 §x.y.z requires BADXDR"
+   expect = ["BIND_CONN_TO_SESSION:INVAL"]
+   ```
+   Never declare a deviation to hide a GlideNFS failure: a GlideNFS mismatch is a bug report for the
+   family's fix lane. A row with no Linux counterpart sets `peers = ["glidenfs"]` and `solo = "why"`.
+5. **Operation layouts.** If a request or result uses an operation `wirecap.py` does not list, add one
+   layout string to `ARGS` / `RESULTS` (grammar in the module docstring, taken from the RFC XDR).
+   An operation without a layout stops decoding at that operation: rows may only check what precedes it.
+6. **Case.** Copy `wire/sessions_rows.rs`. Build each COMPOUND with the helpers in `wire/evidence.rs`
+   (`ops`, `sequence`, `then`, `setup`, `open_session`) and send it with `Recorder::call(step, rows, op count, ops)`;
+   `Recorder::resend` sends the same bytes under a new XID (a retransmission). `rows` is
+   `&[(row id, &[offsets])]`: the offsets must equal the table (`test_rowev_tables.py` checks every
+   `const X: (&str, &[u64])` in `*_rows.rs`). Keep the case free of verdicts. Add `mod <family>_rows;`
+   (cfg(test)) in `wire.rs` and a `live_ext4_<case>` test in `fixture/paired.rs` shaped like
+   `live_ext4_sessions`. The test needs `#[ignore]` and the same `ext4_pair` harness. The decoder cannot see
+   other sessions: use one TCP connection per capture, or add more named captures.
+7. **Run it.**
+   - `cd verify/duvet && python3 -B -m unittest test_rowev test_wirecap test_rowev_tables` (needs `target/duvet/inputs`).
+   - `~/.cache/tmp/gnfs-e2b.sh ... cargo clippy -p glidenfs-verify --all-targets -- -D warnings` and `cargo fmt --check`.
+   - Push your branch to origin (the recorder clones from GitHub) and record on AWS:
+     `~/.cache/tmp/gnfs-record-aws.sh --commit <sha> --name <label> --only <family>` (a family is `FAMILIES` in
+     `evidence.py`; `rows_<family>` is generated from the table). Read `~/.cache/gnfs-evidence/<label>/combined.log`:
+     the `Row evidence ·` line and one `MISMATCH`/`UNVERIFIED` line per problem row with its reason.
+   - Offline decode of a pulled recording, with every control:
+     `python3 verify/duvet/rowev.py summary <run dir> --build <server sha256> --family <family> --inputs target/duvet/inputs --controls`.
+8. **Triage.** MISMATCH on GlideNFS: the RFC reading or the server is wrong; open a finding with the capture
+   path and xid (the decoder prints them), do not change the expectation to fit. MISMATCH on Linux: add a
+   deviation only after re-reading the RFC text. UNVERIFIED: a partner is missing (Linux capture, pynfs result).
+
+## Tamper controls (automatic, every row)
+
+`rowev.controls` mutates the recording in memory and requires each row to stop verifying, for each case
+and peer: dropped capture, dropped manifest, truncated capture, wrong build hash, shifted Duvet offsets, a
+row removed from the manifest, an unknown row added to the manifest, and for each row a flipped status in the
+GlideNFS capture and in the Linux capture. A control a row survives raises, so a row must carry an `expect`
+or `expect_any` that its last operation's status can break. The readback re-runs every control on every audit
+and prints `N tamper controls red`.
+
+## Legacy rows
+
+COMMIT rows decided by their own readers (`evidence.py` `*_decision`) carry `legacy = "<key>"` and no `case`;
+the table lists them so the family line counts all 39. A COMMIT row with a `case` is decided from the wire and
+must agree with its legacy reader; disagreement leaves it unverified. Migrate a legacy row by giving it a case,
+checks and a recorder step, then delete its reader: do not keep both.
+
+## Files
+
+`verify/duvet/{wirecap,rowev,capsynth}.py`, `test_wirecap.py`, `test_rowev.py`, `test_rowev_tables.py`;
+`verify/evidence/*.toml`; `crates/verify/src/wire/{evidence,sessions_rows,commit_rows}.rs`.
