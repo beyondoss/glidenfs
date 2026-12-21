@@ -1016,7 +1016,7 @@ fn a_sequence_without_a_recall_under_way_does_not_wait_on_the_callback_path() ->
 // a multi-op COMPOUND at or below the target must be answered without taking
 // it. The callback path's hold is simulated by holding the mutex itself.
 #[test]
-fn a_compound_arriving_while_a_slot_recall_is_in_flight_does_not_wait_for_its_reply() -> Result<()> {
+fn a_compound_during_a_slot_recall_does_not_wait_for_the_reply() -> Result<()> {
     const GRANTED: u32 = 8;
     const PUTROOTFH: u32 = 24;
     let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
