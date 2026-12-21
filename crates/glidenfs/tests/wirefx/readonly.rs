@@ -73,7 +73,7 @@ fn open_in_v000(c: &mut Client, access: u32, create: Option<&[u8]>, name: &[u8])
     d.op(nfs::OPEN)
 }
 
-/// RFC 8881 §15.1.2.8 NFS4ERR_ROFS "a modifying operation was attempted on a
+/// RFC 8881 §15.1 NFS4ERR_ROFS "a modifying operation was attempted on a
 /// read-only file system", and §18.16.5 lists it among OPEN's errors: an
 /// OPEN that asks for WRITE access to a file on a read-only filesystem, or
 /// that would create one, is NFS4ERR_ROFS, while an OPEN for READ of the
