@@ -321,7 +321,14 @@ pub(crate) fn check(
         (&open_a, IGNORED_OPEN_SEQID, IGNORED_LOCK_SEQID),
         (FOREIGN_CLIENT_ID, b"la"),
     )?);
-    let reply = send(&mut rec, &mut a, "lock-a-first", &[LK_10, LK_11, LK_62], 2, &call)?;
+    let reply = send(
+        &mut rec,
+        &mut a,
+        "lock-a-first",
+        &[LK_10, LK_11, LK_62],
+        2,
+        &call,
+    )?;
     let mut held_a = lock_result(&reply, OP_LOCK)?;
 
     // B meets A's lock: LOCKT and LOCK are denied and name A's client id (not B's, not the argument's).
@@ -383,8 +390,19 @@ pub(crate) fn check(
     send(&mut rec, &mut a, "xclient-lock", &[LK_37], 2, &call)?;
     let call = with_file(with_stateid(OP_CLOSE, &open_a));
     send(&mut rec, &mut b, "xclient-close", &[TI_13], 2, &call)?;
-    let call = with_file(lock_new((WRITE_LT, 600, 1), (&open_a, 0, 0), (b.id, b"lx"))?);
-    send(&mut rec, &mut b, "xclient-lock-new", &[LK_43, TI_13], 2, &call)?;
+    let call = with_file(lock_new(
+        (WRITE_LT, 600, 1),
+        (&open_a, 0, 0),
+        (b.id, b"lx"),
+    )?);
+    send(
+        &mut rec,
+        &mut b,
+        "xclient-lock-new",
+        &[LK_43, TI_13],
+        2,
+        &call,
+    )?;
     let call = with_file(test_stateids(&[held_b, held_a, unissued(&held_a)])?);
     send(&mut rec, &mut a, "xclient-test", &[LK_48], 2, &call)?;
 
@@ -421,7 +439,10 @@ pub(crate) fn check(
 
     // A directory is not lockable (§18.11.3, §18.12.3).
     let at_directory = putfh(&directory)?;
-    let call = then(Call(at_directory.0.clone()), &lockt(WRITE_LT, 0, 10, a.id, b"la")?);
+    let call = then(
+        Call(at_directory.0.clone()),
+        &lockt(WRITE_LT, 0, 10, a.id, b"la")?,
+    );
     send(&mut rec, &mut a, "lockt-dir", &[LK_16], 2, &call)?;
     let call = then(at_directory, &locku(WRITE_LT, 0, &held_a, 0, 10));
     send(&mut rec, &mut a, "locku-dir", &[LK_16], 2, &call)?;
@@ -432,7 +453,11 @@ pub(crate) fn check(
     let mut held_a = with_seqid(&held_a, 0);
     // A LOCKU that names the current stateid (seqid 1, other 0) uses the one the LOCK just returned.
     let call = then(
-        with_file(lock_new((WRITE_LT, 800, 1), (&open_a, 0, 0), (a.id, b"lc"))?),
+        with_file(lock_new(
+            (WRITE_LT, 800, 1),
+            (&open_a, 0, 0),
+            (a.id, b"lc"),
+        )?),
         &locku(WRITE_LT, 0, &CURRENT_STATEID, 800, 1),
     );
     send(&mut rec, &mut a, "lock-then-locku", &[LK_41], 3, &call)?;
