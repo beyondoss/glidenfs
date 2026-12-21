@@ -167,6 +167,12 @@ SLOT_SOURCES = {
     149196: ("MUST", "kernels/src/session_replay", "commit_budget"),
     149538: ("MUST", "glidenfs/src/session", "commit_budget"),
 }
+# SEQUENCE rules the dispatcher test tagged_sequence_error_preserves_reply_and_slot pairs with session.rs.
+NFS_TESTED = {
+    134656: "MUST",
+    134756: "MUST",
+    149044: "MAY",
+}
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "needs_identity", "next", "decide", "started", "replayable", "record_reply", "finished",
     "executes_once", "wraps", "first_use"))
@@ -923,7 +929,7 @@ RANGE_SOURCES = (1123474, 1123785, 1125539, 1125762, 1126457)
 def commit_links(report, data, files):
     # Source pairs are not verdicts. Only range_decisions attaches storage evidence.
     offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
-                      *SLOT_SOURCES, *REPLY_SOURCES, *RANGE_SOURCES, *EPOCH_SOURCES,
+                      *SLOT_SOURCES, *NFS_TESTED, *REPLY_SOURCES, *RANGE_SOURCES, *EPOCH_SOURCES,
                       1123092, 1123244, 1123314, 1124770, 1124853, 1270984, 1330013])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, REVOKED)),
@@ -1538,6 +1544,8 @@ def commit_pair(report, data, offset):
         level, source, test = "AUTO", "glidenfs/src/volume/writeback", "recovery"
     elif offset in SLOT_SOURCES:
         level, source, test = SLOT_SOURCES[offset]
+    elif offset in NFS_TESTED:
+        level, source, test = NFS_TESTED[offset], "glidenfs/src/session", "nfs/tests"
     elif offset in REPLY_SOURCES:
         level, source = REPLY_SOURCES[offset]
         test = "commit_budget"
@@ -1555,6 +1563,8 @@ def commit_pair(report, data, offset):
     expected = [source] if test is None else [f"verify/src/wire/{test}"]
     if offset == 1330013:
         expected = ["glidenfs/src/session/lifecycle"]
+    if offset in NFS_TESTED:
+        expected = ["glidenfs/src/nfs/tests"]
     if offset == 1124853:
         expected = ["glidenfs/src/volume/writeback/tests"]
     if offset == 1125762:
@@ -1681,6 +1691,14 @@ def range_decisions(report, run, data, passed, trials):
     decisions["dirty"] = (recovered["dirty"] + refs +
         " Clock intervals start in the client. The sync trace, held request and storage cut sample "
         "ordering and persistence. Verus does not model the physical device.")
+    require(data["tests"].get(RECOVERY) == "PASS"
+            and all(trials[f"{peer}-PrefixCommit"].get("journal_interrupted") is True
+                    for peer in ("linux", "candidate")),
+            "incomplete COMMIT cascading loss evidence")
+    decisions["storage"] = (recovered["storage"] + refs +
+        f" [Stateright]({run}/tests.xml) checks every interleaving of repeated restarts in the two-restart model. "
+        "The recorded cascade is two consecutive cache VM losses, the second during recovery of the first. "
+        "A longer chain, power loss inside the storage medium and hardware failure there are outside this evidence.")
     decisions["metadata"] = (recovered["metadata"] + refs +
         " The trace isolates the WRITE and COMMIT after LINK. LINK may have persisted its own effects. "
         "The proof assumes accurate generation samples and successful syncs that honor the storage contract.")
@@ -1846,6 +1864,61 @@ def slot_decisions(report, run, data, passed):
         "cache_error": "Fifteen cached later failures per peer repeated the prefix and error with no retry "
                        "sync. The local dispatcher preserved a prior READ despite changed bytes and a pending "
                        "WRITE. Paired error duplicates used the original connection." + refs,
+    }
+
+
+def delayed_decision(report, run, data, passed):
+    """A delayed writeback error reaches COMMIT as IO and fences the export, on a GlideFS device fault."""
+    result, overlap = data["writeback"], data["overlap"]["trials"]
+    candidate = [o for close in ("false", "true")
+                 for o in result["trials"].get("candidate-close-" + close, {}).get("outcomes", [])]
+    require(commit_pair(report, data, 1124853)
+            and all(passed.get(case) == "PASS" for case in (*STORAGE_TESTS, FENCE_MODEL, BARRIER, ERROR_SET))
+            and "commit::storage_error" in data["verus"]["functions"]
+            and data["tests"].get(WRITEBACK_SUITE + " fixture::writeback::" + WRITEBACK["candidate"]) == "PASS"
+            and data["tests"].get(WRITEBACK_SUITE + " fixture::writeback::" + OVERLAP) == "PASS"
+            and data["tests"].get(WRITEBACK_SUITE + " fixture::writeback::" + CACHE_WRITEBACK) == "PASS"
+            and "cache_writeback.json" in data["files"]
+            and result["verdicts"].get("candidate") == "PASS" and candidate == ["Error(5)"] * 4
+            and {"COMMIT status", "fault EIO", "fault mapping", "fenced WRITE"} <= set(result["controls"])
+            and result["server"] == data["files"].get("server")
+            and all(overlap[f"candidate-{case}"]["outcomes"] == ["Error(5)"] * 3 for case in ("same", "different")),
+            "incomplete COMMIT delayed error evidence")
+    return (f"[The writeback trial]({run}/writeback.json) mapped a GlideFS block extent and injected EIO below "
+            "an acknowledged UNSTABLE WRITE. GlideNFS returned IO on four fresh COMMITs and their retries and "
+            f"on the following WRITE. [Overlapping clients]({run}/overlap.json) with sync held across another "
+            "WRITE, on the same and on a second inode, each got IO on the first COMMIT and its retry. "
+            f"[GlideFS cache writeback]({run}/cache_writeback.json) failed in the cache path and IO reached COMMIT. "
+            f"[Verus]({run}/proof.json) proves commit::storage_error for every status and both fence states. "
+            f"[Callers and Stateright]({run}/tests.xml) cover the first barrier, older witnesses and overlapping "
+            "writes. The proof assumes the caller supplies the fence state. Errors from devices other than "
+            "the injected GlideFS extent and cache path remain separate.")
+
+
+def sequence_decisions(report, run, data, passed):
+    """SEQUENCE errors leave the slot untouched, and the dispatcher may reject at SEQUENCE past the grant."""
+    trials = data["limits"]["trials"]["candidate"]
+    require(all(commit_pair(report, data, n) for n in NFS_TESTED)
+            and set(REPLAY_PROOFS) <= set(data["verus"]["functions"])
+            and all(passed.get(case) == "PASS" for case in (*REPLAY_CASES, TAGGED_SEQUENCE))
+            and data["tests"].get(LIVE + "commit_limits") == "PASS"
+            and all(trials[kind]["terminal"] == 53 and trials[kind]["replayed"] == trials[kind]["seq"] - 1
+                    and trials[kind]["corrected"] == trials[kind]["replayed"] + 1
+                    for kind in ("operations", "request")),
+            "incomplete COMMIT SEQUENCE error evidence")
+    refs = (f" [Verus]({run}/proof.json) proves the replay decision from the slot phase and serial alone. "
+            f"[Dispatcher test]({run}/tests.xml) · [paired limits]({run}/limits.json)")
+    return {
+        "slot_id": "TOO_MANY_OPS and REQ_TOO_BIG at SEQUENCE left the slot sequence unchanged: the corrected "
+                   "request reused the rejected serial and was accepted. The proof covers every error verdict "
+                   "of the replay decision. NFS4ERR_BADSLOT above the granted highest slot retires that slot "
+                   "and is outside this row." + refs,
+        "slot_cache": "After each SEQUENCE rejection the previous reply replayed unchanged and the dispatcher "
+                      "did not execute the cached REMOVE again. Replay and error verdicts take the slot by "
+                      "shared reference." + refs,
+        "sequence_exception": "The dispatcher returned 256-byte and 260-byte REP_TOO_BIG replies at SEQUENCE "
+                              "against a 256-byte grant, with the tag echoed. The paired Linux TCP comparison "
+                              "is blocked, so only GlideNFS is observed." + refs,
     }
 
 
@@ -2135,7 +2208,10 @@ def build_summary(root, out, report):
                                row=True, default={}))
     verified.update(rb.run("range_decisions", range_decisions, report, run, data, passed, trials,
                            row=True, default={}))
-    for decision in (admission_decisions, compound_decisions, slot_decisions, reply_decisions):
+    text = rb.run("delayed", delayed_decision, report, run, data, passed, row=True)
+    if text:
+        verified["delayed"] = text
+    for decision in (admission_decisions, compound_decisions, slot_decisions, sequence_decisions, reply_decisions):
         verified.update(rb.run(decision.__name__, decision, report, run, data, passed, row=True, default={}))
     persistence = rb.run("persistence", persistence_decision, report, run, data, passed, row=True)
     witnessed = commit_pilot.witnessed(observations)

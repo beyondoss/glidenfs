@@ -56,7 +56,7 @@ extra bind, and the replacement returned BADSESSION.
 | Server behaviors observed | 38/39 |
 | Server behaviors verified | 32/39 (30 at 72b6c4b) |
 | Direct COMMIT errors, each peer | 11/19; 3 seen only at other operations; 5 unobserved |
-| Duvet rows | 1,227; 40 exact link pairs; 1,187 unpaired |
+| Duvet rows | 1,227; 43 exact link pairs; 1,184 unpaired |
 
 Seven behaviors remain open: recovery after cascading power, OS and
 hardware failures; a unique verifier for each server instance; a verifier

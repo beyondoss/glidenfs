@@ -1037,6 +1037,9 @@ impl Slot {
 
     // RFC 8881 §2.10.6.1. The kernel decides; this compares the request bytes
     // only when it matters and maps its verdict to the wire error.
+    //= rfc8881.txt#section-2.10.6.1.2
+    //# Any time SEQUENCE or CB_SEQUENCE returns an error, the sequence ID of
+    //# the slot MUST NOT change.
     fn decide(&self, serial: u32, request: &[u8], caller: &Caller) -> Result<Decision> {
         let phase = self.phase();
         let same = match self {
@@ -1054,6 +1057,10 @@ impl Slot {
                 caller: false,
             },
         };
+        //= rfc8881.txt#section-2.10.6.1.2
+        //# The replier MUST NOT modify the reply
+        //# cache entry for the slot whenever an error is returned from SEQUENCE
+        //# or CB_SEQUENCE.
         match replay::decide(phase, serial, same) {
             Verdict::Run => Ok(Decision::Run),
             Verdict::Replay => Ok(Decision::Replay),
@@ -1208,8 +1215,12 @@ impl Session {
         //# The maximum size of a COMPOUND or CB_COMPOUND reply that the
         //# requester will accept from the replier including RPC headers
         //# (see the ca_maxrequestsize definition).
-        let (limit, room) = glidenfs_kernels::reply::capacity(bound, out.0.len(), trailer)
-            .ok_or(Status(overflow))?;
+        let capacity = glidenfs_kernels::reply::capacity(bound, out.0.len(), trailer);
+        //= rfc8881.txt#section-2.10.6.4
+        //# A replier MAY return
+        //# NFS4ERR_REP_TOO_BIG in the reply to SEQUENCE or CB_SEQUENCE, even if
+        //# the response would still exceed ca_maxresponsesize.
+        let (limit, room) = capacity.ok_or(Status(overflow))?;
         if count > 1 && room < seq.next_error {
             return Err(too_big);
         }

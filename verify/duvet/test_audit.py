@@ -24,10 +24,10 @@ class Traceability(unittest.TestCase):
 
     def test_baseline(self):
         audit.check_operations(self.run_dir)
-        self.assertEqual(audit.report(self.run_dir), 1187)
+        self.assertEqual(audit.report(self.run_dir), 1184)
 
         report = (self.run_dir / "worklist.md").read_text()
-        self.assertEqual(report.count("Check applicability"), 1187)
+        self.assertEqual(report.count("Check applicability"), 1184)
         self.assertEqual(report.count("Check behavioral evidence"), 40)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
         for start, level in [(147679, "AUTO"), (1333677, "AUTO"), (1334446, "MUST")]:

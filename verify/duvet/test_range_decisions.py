@@ -22,7 +22,9 @@ class RangeDecisions(unittest.TestCase):
             functions = ["commit::storage_error", ev.SUCCESS_PROOF, "commit::after_args", "commit::observe", "commit::select"]
             tests = (ev.ARGUMENT_TEST, ev.SNAPSHOT, ev.SELECTION, ev.BATCHES, ev.SELECTED_SYNC, ev.WRAP, ev.DRAIN, ev.DISJOINT, *ev.METADATA_TESTS, *ev.DIRTY_TESTS)
             passed = dict.fromkeys(tests, "PASS")
-            data = dict(verus=dict(functions=functions), commit_offsets=offsets, range_trial="0" * 16)
+            data = dict(verus=dict(functions=functions), commit_offsets=offsets, range_trial="0" * 16,
+                        tests={ev.RECOVERY: "PASS"})
+            decoded = {f"{peer}-PrefixCommit": {"journal_interrupted": True} for peer in ("linux", "candidate")}
             def decide(trials):
                 return ev.range_decisions(report, "run", data, passed, trials)
             with self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
@@ -35,17 +37,24 @@ class RangeDecisions(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
                     decide({"linux-RangeCommit": {}})
 
-            keys = {"unstable", "start", "range", "eof", "whole", "metadata", "dirty"}
+            keys = {"unstable", "start", "range", "eof", "whole", "metadata", "dirty", "storage"}
             with patch.object(ev.commit_pilot, "recovery_observations", return_value=dict.fromkeys(keys, "ok")):
-                self.assertEqual(set(decide({"decoded": True})), keys)
+                self.assertEqual(set(decide(decoded)), keys)
+                with patch.dict(data["tests"], {ev.RECOVERY: "IGNORED"}), \
+                        self.assertRaisesRegex(ValueError, "cascading loss"):
+                    decide(decoded)
+                for peer in ("linux", "candidate"):
+                    with patch.dict(decoded[f"{peer}-PrefixCommit"], journal_interrupted=False), \
+                            self.assertRaisesRegex(ValueError, "cascading loss"):
+                        decide(decoded)
                 for name in tests:
                     with patch.dict(passed, {name: "IGNORED"}), self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
-                        decide({"decoded": True})
+                        decide(decoded)
                 for name in functions:
                     with patch.dict(data["verus"], functions=list(set(functions) - {name})), \
                             self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
-                        decide({"decoded": True})
+                        decide(decoded)
                 for row in rows:
                     links.write_text("".join(rows).replace(row, row.replace("TEST crates/", "TEST crates/other/")))
                     with self.assertRaisesRegex(ValueError, "incomplete COMMIT"):
-                        decide({"decoded": True})
+                        decide(decoded)

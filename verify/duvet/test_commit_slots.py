@@ -68,3 +68,82 @@ class SlotDecisions(unittest.TestCase):
                     links.write_text("".join(pairs).replace(row, change))
                     with self.assertRaises(ValueError):
                         decide()
+
+
+class SequenceErrors(unittest.TestCase):
+    def test_rejected_serial_must_be_reused_and_the_reply_replayed(self):
+        pairs = [f"rfc8881.txt\t{key}\t{level}\tCITATION crates/glidenfs/src/session.rs:11, "
+                 f"TEST crates/glidenfs/src/nfs/tests.rs:12\n" for key, level in ev.NFS_TESTED.items()]
+        passed = dict.fromkeys((*ev.REPLAY_CASES, ev.TAGGED_SEQUENCE), "PASS")
+        functions = list(ev.REPLAY_PROOFS)
+        row = dict(terminal=53, seq=6, replayed=5, corrected=6)
+        data = dict(commit_offsets=list(ev.NFS_TESTED), verus=dict(functions=functions),
+                    tests={ev.LIVE + "commit_limits": "PASS"},
+                    limits=dict(trials=dict(candidate=dict(operations=dict(row), request=dict(row)))))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            links = root/"links.tsv"
+            links.write_text("".join(pairs))
+
+            def decide():
+                return ev.sequence_decisions(root/"report.json", "run", data, passed)
+
+            self.assertEqual(set(decide()), {"slot_id", "slot_cache", "sequence_exception"})
+            for kind in ("operations", "request"):
+                trial = data["limits"]["trials"]["candidate"][kind]
+                for change in (dict(terminal=5), dict(corrected=7), dict(replayed=4)):
+                    with patch.dict(trial, change), self.assertRaisesRegex(ValueError, "SEQUENCE error"):
+                        decide()
+            for roster in (passed, data["tests"]):
+                for key in roster:
+                    with patch.dict(roster, {key: "FAILED"}), self.assertRaises(ValueError):
+                        decide()
+            with patch.dict(data["verus"], functions=functions[1:]), self.assertRaises(ValueError):
+                decide()
+            for row in pairs:
+                for change in ("", row.replace("TEST", "CITATION"), row.replace("nfs/tests", "other")):
+                    links.write_text("".join(pairs).replace(row, change))
+                    with self.assertRaises(ValueError):
+                        decide()
+
+
+class DelayedErrors(unittest.TestCase):
+    def test_the_injected_device_fault_must_reach_commit_on_every_path(self):
+        suite = ev.WRITEBACK_SUITE + " fixture::writeback::"
+        tests = {suite + name: "PASS" for name in (ev.WRITEBACK["candidate"], ev.OVERLAP, ev.CACHE_WRITEBACK)}
+        passed = dict.fromkeys((*ev.STORAGE_TESTS, ev.FENCE_MODEL, ev.BARRIER, ev.ERROR_SET), "PASS")
+        data = dict(commit_offsets=[1124853], verus=dict(functions=["commit::storage_error"]), tests=tests,
+                    files={"cache_writeback.json": "d", "server": "s"},
+                    writeback=dict(verdicts=dict(candidate="PASS"), server="s",
+                                   controls=["COMMIT status", "fault EIO", "fault mapping", "fenced WRITE"],
+                                   trials={f"candidate-close-{c}": dict(outcomes=["Error(5)"] * 2)
+                                           for c in ("false", "true")}),
+                    overlap=dict(trials={f"candidate-{c}": dict(outcomes=["Error(5)"] * 3)
+                                         for c in ("same", "different")}))
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp)/"report.json"
+            (Path(tmp)/"links.tsv").write_text(
+                "rfc8881.txt\t1124853\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:1, "
+                "TEST crates/glidenfs/src/volume/writeback/tests.rs:2\n")
+
+            def decide():
+                return ev.delayed_decision(report, "run", data, passed)
+
+            for path in ("writeback.json", "overlap.json", "cache_writeback.json", "proof.json", "tests.xml"):
+                self.assertIn("run/" + path, decide())
+            for roster in (passed, tests):
+                for key in roster:
+                    with patch.dict(roster, {key: "FAILED"}), self.assertRaisesRegex(ValueError, "delayed error"):
+                        decide()
+            for peer, outcomes in (("candidate-close-true", ["Error(5)", "NewVerifier"]),
+                                   ("candidate-close-false", [])):
+                with patch.dict(data["writeback"]["trials"], {peer: dict(outcomes=outcomes)}), \
+                        self.assertRaisesRegex(ValueError, "delayed error"):
+                    decide()
+            with patch.dict(data["overlap"]["trials"], {"candidate-same": dict(outcomes=["Error(5)", "NewVerifier", "NewVerifier"])}), \
+                    self.assertRaisesRegex(ValueError, "delayed error"):
+                decide()
+            with patch.dict(data["writeback"], controls=["COMMIT status"]), self.assertRaisesRegex(ValueError, "delayed error"):
+                decide()
+            with patch.dict(data["verus"], functions=[]), self.assertRaisesRegex(ValueError, "delayed error"):
+                decide()

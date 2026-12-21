@@ -782,6 +782,11 @@ fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
 
     // RFC 8881 §2.10.6.4 permits REP_TOO_BIG at SEQUENCE even if the
     // echoed tag makes that error itself exceed ca_maxresponsesize.
+    //= rfc8881.txt#section-2.10.6.4
+    //= type=test
+    //# A replier MAY return
+    //# NFS4ERR_REP_TOO_BIG in the reply to SEQUENCE or CB_SEQUENCE, even if
+    //# the response would still exceed ca_maxresponsesize.
     for (length, bytes) in [(212, 256), (213, 260)] {
         let tag = vec![b't'; length];
         let request = commit(&tag)?;
@@ -803,6 +808,11 @@ fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
         assert_eq!(reply.word()?, 10066);
         reply.end()?;
         assert_eq!(reset()?, baseline);
+        //= rfc8881.txt#section-2.10.6.1.2
+        //= type=test
+        //# The replier MUST NOT modify the reply
+        //# cache entry for the slot whenever an error is returned from SEQUENCE
+        //# or CB_SEQUENCE.
         assert_eq!(f.run(&remove, 0, 4)?, original);
         assert!(reset()? > baseline);
         assert_eq!(fs::read(&path)?, b"replacement");
@@ -810,6 +820,11 @@ fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
 
     // SEQUENCE succeeds on both the corrected request and its uncached
     // retry. NOFILEHANDLE and RETRY_UNCACHED_REP occur at COMMIT.
+    // Both rejected calls carried sequence 2; the corrected call reuses it.
+    //= rfc8881.txt#section-2.10.6.1.2
+    //= type=test
+    //# Any time SEQUENCE or CB_SEQUENCE returns an error, the sequence ID of
+    //# the slot MUST NOT change.
     let corrected = commit(b"")?;
     for status in [10020, 10068] {
         let result = f.run(&corrected, status, 2)?;

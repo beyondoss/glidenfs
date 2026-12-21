@@ -160,7 +160,12 @@ fn compare_lines(
                 continue;
             }
         }
-        match open_flags(left, right) {
+        // Only the candidate run lacks the sender. The Linux repeat control
+        // legitimately sets MAY_NOTIFY_LOCK on both sides, so it compares ordinarily.
+        match local
+            .then(|| open_flags(left, right))
+            .unwrap_or(OpenFlags::Ordinary)
+        {
             OpenFlags::OptionalFeatureAbsent => {
                 let _ = writeln!(
                     out,
@@ -388,15 +393,23 @@ mod tests {
     #[test]
     fn open_may_notify_lock_is_an_optional_feature_the_candidate_lacks() {
         let mut log = String::new();
-        let one = |flags: &str| [format!("pair.4.open.flags={flags}")];
+        // The exchange line marks the right-hand run as the candidate: Linux MDS against non-pNFS.
+        let side = |exchange: &str, flags: &str| {
+            [
+                format!("pair.1.exchange.flags={exchange}"),
+                format!("pair.4.open.flags={flags}"),
+            ]
+        };
+        let linux = |flags: &str| side("0x20001", flags);
+        let candidate = |flags: &str| side("0x10000", flags);
         // Linux 0x24 against GlideNFS 0x4: only the optional hint differs.
         assert_eq!(
-            compare_lines("field", &one("0x24"), &one("0x4"), &mut log, &[]),
+            compare_lines("field", &linux("0x24"), &candidate("0x4"), &mut log, &[]),
             0
         );
         assert!(log.contains("§20.11"));
         // Any other difference still fails.
-        for (linux, candidate) in [
+        for (reference, other) in [
             ("0x24", "0x0"),
             ("0x24", "0x14"),
             ("0x4", "0x24"),
@@ -404,17 +417,22 @@ mod tests {
             ("0x24", "0x6"),
         ] {
             assert_eq!(
-                compare_lines("field", &one(linux), &one(candidate), &mut log, &[]),
+                compare_lines("field", &linux(reference), &candidate(other), &mut log, &[]),
                 1,
-                "{linux} vs {candidate}"
+                "{reference} vs {other}"
             );
         }
         // Control: the candidate setting 0x20 with no sender is red even when it equals Linux.
         assert_eq!(
-            compare_lines("field", &one("0x24"), &one("0x24"), &mut log, &[]),
+            compare_lines("field", &linux("0x24"), &candidate("0x24"), &mut log, &[]),
             1
         );
         assert!(log.contains("no CB_NOTIFY_LOCK sender"));
+        // The Linux repeat control sets the hint on both sides, as Linux does: no difference.
+        assert_eq!(
+            compare_lines("field", &linux("0x24"), &linux("0x24"), &mut log, &[]),
+            0
+        );
         // The exemption is for the OPEN flags line only.
         let other = |v: &str| [format!("pair.4.open.attrset={v}")];
         assert_eq!(
