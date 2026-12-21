@@ -418,3 +418,199 @@ fn a_client_that_never_reads_pins_no_executor_permit() -> Result<()> {
         Ok(())
     })
 }
+
+/// The send timeout of the stalled-client tests: the socket's own write
+/// timeout, which the listener sets to `rpc::IDLE` in production.
+const SEND_TIMEOUT: Duration = Duration::from_millis(500);
+const STALLED_READS: u32 = 8;
+const READ_SIZE: usize = 65536;
+/// What every byte of the file is; no reply header word repeats it.
+const FILL: u8 = 7;
+
+/// What a stalled client saw of one connection.
+struct Stalled {
+    /// Every byte received after it resumed, up to the end of the stream.
+    stream: Vec<u8>,
+    /// The server closed the stream, rather than the client giving up.
+    ended: bool,
+    /// How long the server took to leave the connection, and what it said.
+    teardown: Duration,
+    result: std::result::Result<(), std::io::ErrorKind>,
+}
+
+/// `STALLED_READS` READs in flight from a client that reads nothing until the
+/// server has given up sending, or four timeouts have passed. `half_close`
+/// ends the request stream at once, so the reader's side ends by itself.
+fn stalled_reader(f: &Fixture, session: SessionId, half_close: bool) -> Result<Stalled> {
+    let share = executors(STALLED_READS as usize);
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let (peer, _) = listener.accept()?;
+    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096)?;
+    peer.set_write_timeout(Some(SEND_TIMEOUT))?;
+    client.set_read_timeout(Some(WAIT))?;
+    let stop = AtomicBool::new(false);
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let result = crate::rpc::tcp_connection(
+                &peer,
+                &f.export,
+                &stop,
+                None,
+                Some(Arc::new(test_principal())),
+                Some(&share),
+            );
+            (began.elapsed(), result.map_err(|e| e.kind()))
+        });
+        let _close = Close(client.try_clone()?);
+        let [root, v000, name] = file(b"big");
+        // READ with the anonymous stateid, from offset 0, the whole file.
+        let read = [25, 0, 0, 0, 0, 0, 0, 65536];
+        let ops: [&[u32]; 4] = [&root, &v000, &name, &read];
+        for n in 0..STALLED_READS {
+            client.write_all(&call(f, session, (n + 1, n, 1), &ops)?)?;
+        }
+        if half_close {
+            client.shutdown(std::net::Shutdown::Write)?;
+        }
+        let patience = if half_close {
+            WAIT * 2
+        } else {
+            SEND_TIMEOUT * 4
+        };
+        while !server.is_finished() && began.elapsed() < patience {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stream = Vec::new();
+        let ended = match client.read_to_end(&mut stream) {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        };
+        drop(_close);
+        let (teardown, result) = server
+            .join()
+            .map_err(|_| std::io::Error::other("the server panicked"))?;
+        Ok(Stalled {
+            stream,
+            ended,
+            teardown,
+            result,
+        })
+    })
+}
+
+/// Walk the stream as a client does, record mark by record mark: how many
+/// whole READ replies it holds, and whether every byte a record mark claims
+/// as file data is file data. A torn last record is allowed.
+fn whole_replies(stream: &[u8]) -> usize {
+    let mut rest = stream;
+    let mut whole = 0;
+    let mut header = None;
+    while rest.len() >= 4 {
+        let (mark, body) = rest.split_at(4);
+        let mark = u32::from_be_bytes([mark[0], mark[1], mark[2], mark[3]]);
+        let len = (mark & 0x7fff_ffff) as usize;
+        // Every reply has the same shape, so the first fixes the header size.
+        let head = *header.get_or_insert(len - READ_SIZE);
+        assert_eq!(len, head + READ_SIZE, "not a record mark: {mark:08x}");
+        let got = &body[..len.min(body.len())];
+        assert!(
+            got.iter().skip(head).all(|b| *b == FILL),
+            "reply {whole}: bytes of a later record handed over as READ data"
+        );
+        if body.len() < len {
+            break;
+        }
+        whole += 1;
+        rest = &body[len..];
+    }
+    whole
+}
+
+fn stalled_fixture() -> Result<(Fixture, SessionId)> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![FILL; READ_SIZE])?;
+    let session = session_with(&f, 16, 69632)?;
+    Ok((f, session))
+}
+
+/// RFC 5531 §11 ("a record is composed of one or more record fragments"): a
+/// record the server could not finish must be the last thing on the stream. A
+/// client that stalls past the send timeout with READs in flight, then reads
+/// on, sees the end of the stream and never another record inside a torn one.
+#[test]
+fn a_reply_that_fails_part_way_is_the_last_bytes_of_the_connection() -> Result<()> {
+    let (f, session) = stalled_fixture()?;
+    let seen = stalled_reader(&f, session, false)?;
+    let whole = whole_replies(&seen.stream);
+    assert!(whole < STALLED_READS as usize, "no send ever timed out");
+    assert!(seen.ended, "the connection stayed open after a torn record");
+    // The failure is reported as what it was, not as the client going away.
+    assert_eq!(seen.result, Err(std::io::ErrorKind::WouldBlock));
+    Ok(())
+}
+
+/// The writers behind a failed one do not each wait out their own send
+/// timeout, and the lease pins they held are released: the client, silent
+/// past its lease and holding no state, expires with its session.
+#[test]
+fn teardown_of_a_stalled_connection_waits_one_send_timeout_and_unpins() -> Result<()> {
+    let (f, session) = stalled_fixture()?;
+    let seen = stalled_reader(&f, session, true)?;
+    // One blocked `write_all` is up to two timeouts (a partial send, then
+    // none); eight writers in turn would be nine.
+    assert!(
+        seen.teardown < SEND_TIMEOUT * 4,
+        "teardown took {:?}",
+        seen.teardown
+    );
+    let later = Instant::now() + Duration::from_secs(3600);
+    f.export.sessions.expire(&f.export.volume, later)?;
+    assert_eq!(
+        f.export.sessions.replay_buffer_for_test(session, 0),
+        Err(crate::status::BAD_SESSION),
+        "a lease stayed pinned"
+    );
+    Ok(())
+}
+
+/// Takes three bytes of the first write, then fails as a send timeout does.
+struct Torn<'a>(&'a AtomicUsize, Vec<u8>);
+
+impl Write for Torn<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let prefix = data.get(..3).unwrap_or(data);
+        self.1.extend_from_slice(prefix);
+        Ok(prefix.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// RFC 5531 §11: callbacks share the replies' stream (RFC 8881 §2.10.3.1), so
+/// after a record fails part way neither a callback nor a reply writes again.
+/// Kept beside the socket tests: which writer meets the failure first is not
+/// something a client can choose.
+#[test]
+fn after_a_torn_record_neither_replies_nor_callbacks_reach_the_socket() -> Result<()> {
+    let calls = AtomicUsize::new(0);
+    let wire = crate::rpc::Wire::new(Torn(&calls, Vec::new()), None);
+    let mut record = Output::default();
+    record.words(&[0x8000_0004, 9]);
+    let kind = |r: std::io::Result<()>| r.map_err(|e| e.kind());
+    let torn = Err(std::io::ErrorKind::WouldBlock);
+    assert_eq!(kind((&wire).write_all(&record.0)), torn);
+    let written = calls.load(Ordering::SeqCst);
+    assert_eq!(kind(wire.send(&mut record)), torn);
+    assert_eq!(kind((&wire).write_all(&record.0)), torn);
+    assert_eq!(kind((&wire).write(&record.0).map(drop)), torn);
+    assert_eq!(kind(wire.failure()), torn);
+    assert_eq!(calls.load(Ordering::SeqCst), written);
+    Ok(())
+}

@@ -82,8 +82,6 @@ struct State {
 struct Lane {
     state: Mutex<State>,
     wake: Condvar,
-    /// The first write failure, so the reader ends the connection.
-    failed: Mutex<Option<io::ErrorKind>>,
     /// Requests offered to [`Exec::submit`], for tests.
     #[cfg(test)]
     submitted: std::sync::atomic::AtomicUsize,
@@ -92,7 +90,7 @@ struct Lane {
 pub(super) struct Exec<'scope, 'env, W> {
     scope: &'scope thread::Scope<'scope, 'env>,
     export: &'env Export,
-    wire: &'env Wire<W>,
+    wire: &'env Wire<'env, W>,
     stop: &'env AtomicBool,
     share: Option<&'env Share>,
     lane: &'env Lane,
@@ -130,7 +128,7 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
         scope: &'scope thread::Scope<'scope, 'env>,
         workers: &'env Workers,
         export: &'env Export,
-        wire: &'env Wire<W>,
+        wire: &'env Wire<'env, W>,
         stop: &'env AtomicBool,
         share: Option<&'env Share>,
     ) -> Self {
@@ -153,7 +151,7 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
     }
 
     /// The socket's write side.
-    pub(super) fn wire(&self) -> &'env Wire<W> {
+    pub(super) fn wire(&self) -> &'env Wire<'env, W> {
         self.wire
     }
 
@@ -164,10 +162,7 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
 
     /// The error that ended this connection's writes, if any.
     pub(super) fn failure(&self) -> io::Result<()> {
-        match lock_io(&self.lane.failed)?.take() {
-            Some(kind) => Err(kind.into()),
-            None => Ok(()),
-        }
+        self.wire.failure()
     }
 
     /// Buffers for the next record: recycled when a worker returned some.
@@ -238,16 +233,16 @@ impl<'scope, 'env, W: Write + Send> Exec<'scope, 'env, W> {
 
     /// Run `job` here, on the reader.
     pub(super) fn run(&self, job: Job) -> Buffers {
-        serve(job, self.export, self.wire, self.lane)
+        serve(job, self.export, self.wire)
     }
 }
 
 /// One worker thread: serve jobs until none comes for [`PARK`] or the
 /// connection closes.
-fn work<W: Write>(export: &Export, wire: &Wire<W>, stop: &AtomicBool, lane: &Lane) {
+fn work<W: Write>(export: &Export, wire: &Wire<'_, W>, stop: &AtomicBool, lane: &Lane) {
     let _panic = crate::server::StopOnPanic(stop);
     while let Some(job) = next(lane) {
-        let buffers = serve(job, export, wire, lane);
+        let buffers = serve(job, export, wire);
         if let Ok(mut state) = lock_io(&lane.state)
             && state.spare.len() < PER_CONNECTION
         {
@@ -281,17 +276,14 @@ fn next(lane: &Lane) -> Option<Job> {
 /// Execute the rest of an admitted COMPOUND, give its permit back, send the
 /// reply. The lease pin and the session reference drop after the reply is
 /// written (RFC 8881 §8.3: renewal is by completed requests).
-fn serve<W: Write>(mut job: Job, export: &Export, wire: &Wire<W>, lane: &Lane) -> Buffers {
+fn serve<W: Write>(mut job: Job, export: &Export, wire: &Wire<'_, W>) -> Buffers {
     if job.parked.run(&mut job.out, export).is_err() {
         job.out.0.truncate(12);
         job.out.words(&[0, 0, 0, GARBAGE_ARGS]);
     }
     job.permit = None;
-    if let Err(e) = wire.send(&mut job.out)
-        && let Ok(mut failed) = lock_io(&lane.failed)
-    {
-        failed.get_or_insert(e.kind());
-    }
+    // A failure has ended the connection; `Wire` keeps it for the reader.
+    drop(wire.send(&mut job.out));
     let record = job.parked.take_record();
     (record, job.out)
 }

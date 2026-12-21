@@ -275,6 +275,14 @@ are at most its connections (each reader runs one itself) plus 128; threads per
 connection are at most 33 whether they execute or write. The write side is
 one `Wire` mutex, taken for one whole record (replies and callbacks).
 
+The first failed write ends the connection, whether a reply or a callback met
+it: part of a record may be on the stream, and a client would read whatever
+followed as the rest of it. Still under its lock, `Wire` records the failure
+and shuts the socket down in both directions, so writers waiting behind it fail
+at once instead of each waiting out the send timeout, the reader wakes, and the
+connection is reported as ended by that write. Requests already admitted still
+execute and record their replies in their slots for a retry.
+
 What stays on the reader: record framing and the admission point; SEQUENCE
 (slot Running before the handoff); everything that reads or changes the
 connection's `Bindings` (BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION,

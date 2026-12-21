@@ -1047,7 +1047,7 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
     // call to them, whatever it is (RFC 2203 §5.3.3.1: the sequence window
     // and the MIC are per context and ordered, so verification and sealing
     // stay on the reader).
-    let wire = crate::rpc::Wire::new(&mut sent);
+    let wire = crate::rpc::Wire::new(&mut sent, None);
     let workers = crate::rpc::exec::Workers::new();
     let share = crate::pool::Share::solo(crate::pool::Shape {
         name: "executors_refused",

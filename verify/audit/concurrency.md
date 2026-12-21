@@ -53,6 +53,14 @@ and `--test concurrency`, each with the one-line change below applied, all red):
 | M6 | WRITE bumps the change attribute | `crates/glidenfs/src/volume/writeback.rs:367` | `*generation = next;` removed | `t5_write_setattr_size_and_getattr_report_one_snapshot`; the three stress tests |
 | M7 | anonymous-I/O share gate | `crates/glidenfs/src/volume/open.rs:149` | guard `false &&` (deny OPEN never takes the write lock) | `t10_open_deny_write_during_an_anonymous_write_is_not_granted`; `concurrent_clients_hold_no_incompatible_state` (no legal DELAY seen) |
 
+Reply stream (12-21, audit F2): after a failed write the connection carries
+nothing more. `nfs/tests/dispatch.rs`
+`a_reply_that_fails_part_way_is_the_last_bytes_of_the_connection` (real socket;
+red before the fix: a later reply arrived inside a torn record as READ data),
+`teardown_of_a_stalled_connection_waits_one_send_timeout_and_unpins` (red: 4.6 s
+with a 500 ms send timeout and eight writers) and
+`after_a_torn_record_neither_replies_nor_callbacks_reach_the_socket`.
+
 Open design questions: none.
 
 ## Shared-state map

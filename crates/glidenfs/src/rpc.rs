@@ -142,29 +142,65 @@ impl Write for Deadline<'_> {
     }
 }
 
-/// The socket's write side, shared by the reader and the workers. Each record
-/// is written whole under the lock (RFC 5531 §11: a record's fragments are
-/// contiguous), and no other lock is held across the write.
-pub(crate) struct Wire<W>(std::sync::Mutex<W>);
+/// The socket's write side, shared by the reader, the workers and callbacks.
+/// Each record is written whole under the lock (RFC 5531 §11: a record's
+/// fragments are contiguous), and no other lock is held across the write.
+///
+/// The first failed write ends the connection. It may have left part of a
+/// record on the stream, and a peer would read whatever followed as the rest of
+/// that record, so before the lock is released the socket is shut down in both
+/// directions and no later write reaches it. The shutdown wakes the reader.
+pub(crate) struct Wire<'a, W> {
+    socket: std::sync::Mutex<W>,
+    /// What failed. Set under `socket`; read without it, so the reader never
+    /// waits behind a write.
+    failed: std::sync::OnceLock<io::ErrorKind>,
+    /// The connection to shut down; none for an in-memory transport.
+    link: Option<&'a std::net::TcpStream>,
+}
 
-impl<W: Write> Wire<W> {
-    pub(crate) fn new(socket: W) -> Self {
-        Self(std::sync::Mutex::new(socket))
+impl<'a, W: Write> Wire<'a, W> {
+    pub(crate) fn new(socket: W, link: Option<&'a std::net::TcpStream>) -> Self {
+        Self {
+            socket: std::sync::Mutex::new(socket),
+            failed: std::sync::OnceLock::new(),
+            link,
+        }
+    }
+
+    /// The failure that ended this connection's writes, if any.
+    pub(crate) fn failure(&self) -> io::Result<()> {
+        self.failed.get().map_or(Ok(()), |&kind| Err(kind.into()))
     }
 
     pub(crate) fn send(&self, out: &mut Output) -> io::Result<()> {
-        send(out, &mut *crate::session::lock_io(&self.0)?)
+        self.write_with(|socket| send(out, socket))
+    }
+
+    fn write_with<T>(&self, write: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
+        let mut socket = crate::session::lock_io(&self.socket)?;
+        self.failure()?;
+        write(&mut socket).inspect_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted {
+                return;
+            }
+            let _first = self.failed.get_or_init(|| e.kind());
+            if let Some(link) = self.link {
+                // Fails only when the connection is already gone.
+                drop(link.shutdown(std::net::Shutdown::Both));
+            }
+        })
     }
 }
 
 /// For callbacks: `write_all` of one record is atomic with the replies.
-impl<W: Write> Write for &Wire<W> {
+impl<W: Write> Write for &Wire<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        crate::session::lock_io(&self.0)?.write(buf)
+        self.write_with(|socket| socket.write(buf))
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        crate::session::lock_io(&self.0)?.write_all(buf)
+        self.write_with(|socket| socket.write_all(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -191,10 +227,13 @@ pub(crate) fn tcp_connection(
         }
         Ok(())
     };
-    let wire = Wire::new(Deadline {
-        stream,
-        until: &until,
-    });
+    let wire = Wire::new(
+        Deadline {
+            stream,
+            until: &until,
+        },
+        Some(stream),
+    );
     let workers = exec::Workers::new();
     let result = std::thread::scope(|scope| {
         let _closing = exec::Closing(&workers);
@@ -225,7 +264,9 @@ pub(crate) fn tcp_connection(
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
     let _ = stream.shutdown(std::net::Shutdown::Both);
-    result
+    // A reply that failed to go out is why the connection ended, whatever the
+    // reader saw after the shutdown.
+    wire.failure().and(result)
 }
 
 #[cfg(test)]
@@ -262,7 +303,7 @@ pub(crate) fn drive_serial<R: Read>(
     ready: impl FnMut(&R, &crate::session::Bindings) -> io::Result<bool>,
     link: &mut Link<'_>,
 ) -> io::Result<()> {
-    let wire = Wire::new(socket);
+    let wire = Wire::new(socket, None);
     let workers = exec::Workers::new();
     std::thread::scope(|scope| {
         drive(
