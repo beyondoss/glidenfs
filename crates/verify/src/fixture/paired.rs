@@ -694,6 +694,24 @@ fn live_ext4_remainder() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_conn() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_conn(
+            "remainder_conn",
+            [
+                (link(server)?, File::create_new(dir.join("client.wire"))?),
+                (link(server)?, File::create_new(dir.join("client-c.wire"))?),
+            ],
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_remainder_clients() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_pair(|server, dir, peer, nonce, _, _| {

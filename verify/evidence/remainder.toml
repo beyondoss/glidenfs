@@ -15,6 +15,10 @@ test = "live_ext4_remainder_callbacks"
 name = "remainder_clients"
 test = "live_ext4_remainder_clients"
 
+[[case]]
+name = "remainder_conn"
+test = "live_ext4_remainder_conn"
+
 [[row]]
 id = "RC03"
 case = "remainder"
@@ -2422,4 +2426,73 @@ offsets = [1265117]
 quote = "The VERIFY operation is used to verify that attributes have the value"
 step = "r4-verify-mandatory"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "VERIFY:OK"]
+
+[[row]]
+id = "SEQ4"
+case = "remainder_conn"
+offsets = [99287]
+quote = "when SEQUENCE is transmitted on a different connection, the connection is"
+
+[[row.check]]
+step = "q4-first"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "q4-unbound-connection"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "TRUNK1"
+case = "remainder_conn"
+offsets = [93523]
+quote = "A single client may create multiple sessions."
+
+[[row.check]]
+step = "t1-session"
+expect = ["CREATE_SESSION:OK"]
+
+[[row.check]]
+step = "t1-session-2"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid != at('t1-session').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "TRUNK2"
+case = "remainder_conn"
+offsets = [93523, 1351021]
+quote = "A single client may create multiple sessions."
+
+[[row.check]]
+step = "t2-first"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "t2-second"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "t2-destroy-first"
+expect = ["DESTROY_SESSION:OK"]
+
+[[row.check]]
+step = "t2-second-after"
+expect = ["SEQUENCE:OK"]
+
+[[row]]
+id = "DELEG4"
+case = "remainder_clients"
+offsets = [1194362]
+quote = "If the server supports the new _WANT_ flags and the client sends one"
+step = "d4-no-deleg"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:OK"]
+assert = ["res.OPEN.delegation['type'] == 3"]
+
+[[row]]
+id = "DELEG9"
+case = "remainder_clients"
+offsets = [1194362]
+quote = "If the server supports the new _WANT_ flags and the client sends one"
+step = "d9-read-want-deleg"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:OK"]
+assert = ["res.OPEN.delegation['type'] != 1"]
 # r4 end

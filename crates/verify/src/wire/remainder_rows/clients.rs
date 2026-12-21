@@ -12,8 +12,9 @@ use super::{
     Claim, CSESS1, CSESS2, CSESS2B, CSESS4, CSESS5, CSESS5A, CSESS5B, CSESS7, CSESS8, CSESS18,
     CSESS19, CSESS24, CSESS26, CSESS27, DESCID1, DESCID2, DESCID4, DESCID5, DESCID6, DESCID8, EID3,
     EID5B, EID5D, EID5F, EID5H, EID6, EID6B, EID6D, EID6F, EID6H, EID8, RECC1, RECC2, RECC3, RECC4,
-    SEQ9C, SEQ9E, SEQ9F, SEQ11, SEQ12, directory_handle, file_handle, open_call,
+    DELEG4, DELEG9, SEQ9C, SEQ9E, SEQ9F, SEQ11, SEQ12, directory_handle, file_handle, open_call,
 };
+use super::super::io_recovery_rows::{close, opened};
 use std::path::Path;
 
 const OP_EXCHANGE_ID: u32 = 42;
@@ -23,6 +24,9 @@ const OP_RECLAIM_COMPLETE: u32 = 58;
 const OP_GETATTR: u32 = 9;
 const OP_LOOKUP: u32 = 15;
 const OP_ILLEGAL: u32 = 10_044;
+/// `OPEN4_SHARE_ACCESS_WANT_NO_DELEG` and `_WANT_READ_DELEG` (RFC 8881 §18.16.1).
+const WANT_NO_DELEG: u32 = 0x0400;
+const WANT_READ_DELEG: u32 = 0x0100;
 /// `EXCHGID4_FLAG_UPD_CONFIRMED_REC_A` (RFC 8881 §18.35.3).
 const UPD_CONFIRMED_REC_A: u32 = 0x4000_0000;
 /// The verifiers the cases present: a client's first incarnation and a restarted one.
@@ -51,19 +55,19 @@ const EMPTY_NAME: &str = "";
 
 /// What EXCHANGE_ID returned: the client ID and the sequence ID of its first CREATE_SESSION.
 #[derive(Clone, Copy)]
-struct Client {
-    id: u64,
-    first: u32,
+pub(super) struct Client {
+    pub(super) id: u64,
+    pub(super) first: u32,
 }
 
 /// The slot-0 sequence counter of one session.
-struct Session {
-    id: Id,
-    next: u32,
+pub(super) struct Session {
+    pub(super) id: Id,
+    pub(super) next: u32,
 }
 
 impl Session {
-    fn call(
+    pub(super) fn call(
         &mut self,
         rec: &mut Recorder<'_>,
         (step, rows): (&'static str, Rows<'_>),
@@ -98,7 +102,7 @@ fn client_of(sent: &Sent) -> Result<Client> {
 }
 
 /// A new client: EXCHANGE_ID for `tag` at the first incarnation.
-fn new_client(
+pub(super) fn new_client(
     rec: &mut Recorder<'_>,
     (step, rows): (&'static str, Rows<'_>),
     (nonce, tag): (u64, &str),
@@ -108,7 +112,7 @@ fn new_client(
 }
 
 /// CREATE_SESSION of `client`'s first sequence ID.
-fn confirm(
+pub(super) fn confirm(
     rec: &mut Recorder<'_>,
     (step, rows): (&'static str, Rows<'_>),
     client: Client,
@@ -186,6 +190,7 @@ pub(crate) fn check(
     create_session_rows(&mut rec, nonce)?;
     destroy_clientid_rows(&mut rec, nonce)?;
     reclaim_complete_rows(&mut rec, nonce)?;
+    delegation_rows(&mut rec, nonce)?;
     sequence_rows(&mut rec, nonce)?;
     rec.finish(dir)
 }
@@ -466,4 +471,42 @@ fn sequence_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let original = rec.call("q9f-first", &[SEQ9F], 1, &cached(session.next, &ops(&[])))?;
     rec.resend("q9f-replay", &[SEQ9F], &original.request)?;
     Ok(())
+}
+
+/// OPEN of the fixture file by a client that finished its reclaim phase.
+fn open_data(client: u64, access: u32, owner: &[u8]) -> Result<Call> {
+    Ok(then(
+        directory_handle()?,
+        &open_call(client, access, owner, Claim::Null("data"))?,
+    ))
+}
+
+/// A client with a session that has sent RECLAIM_COMPLETE, so its OPENs are out of grace; `steps` name
+/// its EXCHANGE_ID, CREATE_SESSION and RECLAIM_COMPLETE.
+fn settled_client(
+    rec: &mut Recorder<'_>,
+    (nonce, tag): (u64, &str),
+    steps: [&'static str; 3],
+) -> Result<(Client, Session)> {
+    let c = new_client(rec, (steps[0], &[]), (nonce, tag))?;
+    let mut session = confirm(rec, (steps[1], &[]), c)?;
+    session.call(rec, (steps[2], &[]), (&reclaim_complete(false), 1))?;
+    Ok((c, session))
+}
+
+/// RFC 8881 §18.16.3: OPEN4_SHARE_ACCESS_WANT_NO_DELEG is answered without a delegation, and a client
+/// that asks for a read delegation while another client holds the file open for write does not get one.
+fn delegation_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
+    let (c, mut session) = settled_client(rec, (nonce, "d4"), ["d4-exchange", "d4-session", "d4-reclaim"])?;
+    let open = open_data(c.id, ACCESS_READ | WANT_NO_DELEG, b"remainder-d4")?;
+    session.call(rec, ("d4-no-deleg", &[DELEG4]), (&open, 4))?;
+    let (a, mut session_a) = settled_client(rec, (nonce, "d9a"), ["d9a-exchange", "d9a-session", "d9a-reclaim"])?;
+    let open = open_data(a.id, ACCESS_BOTH, b"remainder-d9a")?;
+    let sent = session_a.call(rec, ("d9-write-open", &[]), (&open, 4))?;
+    let stateid = opened(&sent.reply)?;
+    let (b, mut session_b) = settled_client(rec, (nonce, "d9b"), ["d9b-exchange", "d9b-session", "d9b-reclaim"])?;
+    let open = open_data(b.id, ACCESS_READ | WANT_READ_DELEG, b"remainder-d9b")?;
+    session_b.call(rec, ("d9-read-want-deleg", &[DELEG9]), (&open, 4))?;
+    let close = then(file_handle()?, &close(&stateid));
+    session_a.call(rec, ("d9-write-close", &[]), (&close, 5)).map(|_| ())
 }

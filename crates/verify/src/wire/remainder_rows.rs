@@ -10,10 +10,12 @@ use std::path::Path;
 
 mod callbacks;
 mod clients;
+mod conn;
 mod scratch;
 mod sessions;
 pub(crate) use callbacks::check as check_callbacks;
 pub(crate) use clients::check as check_clients;
+pub(crate) use conn::check as check_conn;
 
 /// Opcode of the ILLEGAL operation (RFC 8881 §18.52), the one illegal opcode the decoder can name.
 const OP_ILLEGAL: u32 = 10_044;
@@ -304,6 +306,11 @@ const SEQ10B: (&str, &[u64]) = ("SEQ10b", &[123_671]);
 const SEC1: (&str, &[u64]) = ("SEC1", &[1_251_242]);
 const SEC2: (&str, &[u64]) = ("SEC2", &[1_252_884]);
 const VF1R: (&str, &[u64]) = ("VF1r", &[1_265_117]);
+const SEQ4: (&str, &[u64]) = ("SEQ4", &[99_287]);
+const TRUNK1: (&str, &[u64]) = ("TRUNK1", &[93_523]);
+const TRUNK2: (&str, &[u64]) = ("TRUNK2", &[93_523, 1_351_021]);
+const DELEG4: (&str, &[u64]) = ("DELEG4", &[1_194_362]);
+const DELEG9: (&str, &[u64]) = ("DELEG9", &[1_194_362]);
 // r4 consts end
 
 /// One session slot and its next sequence ID; every in-session step advances it.
