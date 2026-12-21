@@ -44,9 +44,8 @@ impl Pair {
         // exports cannot be handed the same port.
         let probe = || std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string());
         let (first, second) = (probe()?, probe()?);
-        let port_of = |l: &std::net::TcpListener| {
-            l.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
-        };
+        let port_of =
+            |l: &std::net::TcpListener| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string());
         let (port_a, port_b) = (port_of(&first)?, port_of(&second)?);
         let one = |side: &str, port: u16| -> Res<(u16, PathBuf)> {
             let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
