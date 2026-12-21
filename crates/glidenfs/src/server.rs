@@ -6,6 +6,8 @@ pub(crate) use admission::{Counted, Slot};
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
 mod revocation;
+#[cfg(test)]
+mod tests;
 use crate::{rpc, session::Sessions};
 use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, Principal, admit};
 use std::{
