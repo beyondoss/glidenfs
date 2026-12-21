@@ -91,7 +91,7 @@ pub(crate) fn io_recovery(
         ("open-before", &[], &directory, open_null),
     )?;
     let verifier = commit(0, 0);
-    exchange(&mut rec, &mut boot, ("commit-before", &[], &file, verifier))?;
+    exchange(&mut rec, &mut boot, ("commit-before", &[W_08], &file, verifier))?;
 
     // Boot 1: the same client after an orderly restart, inside the grace period.
     rec.restart()?;
@@ -122,7 +122,7 @@ pub(crate) fn io_recovery(
         ("commit-restart", &[W_08], &file, commit(0, 0)),
     )?;
     let put = write(&ANONYMOUS, 16, UNSTABLE4, &ZEROS)?;
-    exchange(&mut rec, &mut boot, ("write-unstable", &[], &file, put))?;
+    exchange(&mut rec, &mut boot, ("write-unstable", &[D_04], &file, put))?;
 
     // Boot 2: after a crash the verifier of the unstable write is no longer the server's.
     rec.crash()?;

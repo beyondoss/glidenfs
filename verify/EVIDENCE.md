@@ -114,6 +114,38 @@ code. A failing decode is a finding, not a reason to loosen the decoder.
    path and xid (the decoder prints them), do not change the expectation to fit. MISMATCH on Linux: add a
    deviation only after re-reading the RFC text. UNVERIFIED: a partner is missing (Linux capture, pynfs result).
 
+## Restart, crash and lease
+
+Rows decided only across a server restart (grace, reclaim, RECLAIM_COMPLETE, the write verifier, lost
+sessions and client IDs, lease expiry) use a controlled case: `check(case, (stream, capture), nonce, peer,
+build, dir, control)` in `wire/restart_rows.rs`, and a `live_ext4_<case>` test shaped like
+`live_ext4_io_recovery_restart` (it runs `ext4_restart_pair`, which boots the guest with
+`GLIDENFS_ROWS_RESTART=1` and gives the case a `control`).
+
+| Step | Does | Linux nfsd | GlideNFS |
+|---|---|---|---|
+| `rec.restart()` | orderly stop and start | `threads` 0, `nfsd` started again (nfsdcld keeps its database) | SIGTERM, relaunch with `--recovery` |
+| `rec.crash()` | unclean stop and start | as above, and nfsdcld killed with SIGKILL and restarted | SIGKILL, relaunch with `--recovery` |
+| `wait_lease(rec, session, seq)` | records step `lease-time` (GETATTR of `lease_time`, which renews), then waits that lease plus 3 s | 12 s (the guest's `lease`) | 90 s (`LEASE_SECONDS`) |
+
+Steps after `restart()` or `crash()` use a new TCP connection, in the same `client.wire` and XID sequence,
+with the same step labels; `at('step')` reaches across the restart. The case must open a new session
+afterwards (`setup` with the same nonce is the same client owner and verifier, so the restarted server sees
+the same client). A crash here is a process kill, not a host or VM loss: do not write a row that needs
+power-loss durability (D-05). Both peers keep durable state across it (ext4 `/export` with GlideNFS
+recovery files; nfsdcld's database). Linux's grace is its lease (12 s), GlideNFS's is 90 s: send the
+in-grace steps first, directly after the restart, and send RECLAIM_COMPLETE before any step that is not
+about grace.
+
+Rows that qualify: an RFC outcome that needs a prior boot's state, and a case a single connection cannot
+reach. Constants for these rows live in the family's `<family>_rows.rs` (the table test reads them
+there); the case function lives in `restart_rows.rs`. Wired so far: io-recovery G-10 (non-reclaim OPEN in
+grace), R-15 and W-27 (READ and WRITE in grace; the RFC lets a server serve them when safe, so both
+outcomes are allowed), G-14 (reclaim OPEN), W-08 (write verifier after a restart), D-04 (verifier after a
+crash); sessions SL35 (old session after a crash is BADSESSION) and SQ20 (RESTART_RECLAIM_NEEDED until
+RECLAIM_COMPLETE). Not for this mechanism: anything decided on disk (D-*, power loss) or by a multi-client
+race.
+
 ## Tamper controls (automatic, every row)
 
 `rowev.controls` mutates the recording in memory and requires each row to stop verifying, for each case
