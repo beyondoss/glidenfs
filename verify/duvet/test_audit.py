@@ -30,12 +30,16 @@ class Traceability(unittest.TestCase):
         self.assertEqual(report.count("Check applicability"), 1184)
         self.assertEqual(report.count("Check behavioral evidence"), 43)
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
-        for start, level in [(147679, "AUTO"), (1333677, "AUTO"), (1334446, "MUST")]:
+        for start, level, source in [
+            (147679, "AUTO", "session/args.rs"),
+            (1333677, "AUTO", "session/sequence.rs"),
+            (1334446, "MUST", "session.rs"),
+        ]:
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\t{level}\t"))
-            self.assertIn("CITATION crates/glidenfs/src/session.rs:", row)
+            self.assertIn(f"CITATION crates/glidenfs/src/{source}:", row)
             self.assertIn("TEST crates/verify/src/wire/commit_budget.rs:", row)
         crossing, = (s for s in linked if s.startswith("rfc8881.txt\t148621\tSHOULD\t"))
-        self.assertIn("CITATION crates/glidenfs/src/session.rs:", crossing)
+        self.assertIn("CITATION crates/glidenfs/src/session/sequence.rs:", crossing)
         self.assertIn("TEST crates/verify/src/wire/commit_limits.rs:", crossing)
         grant, = (s for s in linked if s.startswith("rfc8881.txt\t1330013\tMUST\t"))
         self.assertIn("CITATION crates/glidenfs/src/session.rs:", grant)
