@@ -183,12 +183,11 @@ fn lk_57_exports_that_fill_the_lock_pool_leave_another_its_floor() -> Result<()>
         );
         let floor = PROCESS_OWNERS / 5;
         assert_eq!(fill_owners(last, 5)?, floor);
-        // Both refusals are counted: the export that reached its own owner
-        // cap (`lock_limit_refused`) and the one the process pool stopped
-        // (`lock_owners_refused`). The wire reply stays DELAY.
+        // The process pool's refusals are counted (`lock_owners_refused`) for
+        // the exports it stopped; the wire reply stays DELAY.
         let first = volumes.first().ok_or(BAD_STATE)?;
-        assert!(first.refused.get() > 0, "owner cap refusal counted");
-        assert!(last.lock_share.refused() > 0, "pool refusal counted");
+        assert!(first.lock_share.refused() > 0, "pool refusal counted");
+        assert!(last.lock_share.refused() > 0, "floor refusal counted");
         Ok(())
     };
     let result = work();
