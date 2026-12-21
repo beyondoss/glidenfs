@@ -114,6 +114,19 @@ struct World {
     pausing: bool,
     /// When each client last finished a step (diagnostic).
     last: Mutex<Vec<std::time::Instant>>,
+    /// Anonymous I/O on file 0 in flight now, and ever started: what makes
+    /// an OPEN that denies, on file 0, legally NFS4ERR_DELAY.
+    anon_inflight: AtomicU64,
+    anon_started: AtomicU64,
+    /// OPENs (new and reopen) that deny on file 0, and how many were delayed.
+    deny_opens: AtomicU64,
+    delayed: AtomicU64,
+}
+
+/// The anonymous I/O in flight and started, read just before a request.
+struct AnonMark {
+    inflight: u64,
+    started: u64,
 }
 
 struct HeldByMe {
@@ -164,6 +177,31 @@ impl Actor {
         ))
     }
 
+    /// Read before an OPEN that may be delayed.
+    fn anon_mark(w: &World) -> AnonMark {
+        AnonMark {
+            inflight: w.anon_inflight.load(Ordering::SeqCst),
+            started: w.anon_started.load(Ordering::SeqCst),
+        }
+    }
+
+    /// RFC 8881 §15.1.1.3: NFS4ERR_DELAY means the server cannot do the
+    /// request now and will later. This server answers it to an OPEN that
+    /// denies (or truncates) while anonymous I/O holds the file, and to
+    /// nothing else here: legal only for a deny OPEN of file 0 while an
+    /// anonymous READ or WRITE of file 0 was in flight at some moment of
+    /// the OPEN (in flight when it began, or started during it).
+    fn judge_delay(&self, w: &World, file: usize, deny: u32, mark: &AnonMark) -> Res<()> {
+        let overlapped = mark.inflight > 0 || w.anon_started.load(Ordering::SeqCst) != mark.started;
+        if w.exact || file != 0 || deny == 0 || !overlapped {
+            return self.why(format!(
+                "OPEN deny {deny} on file {file} was answered DELAY with no anonymous I/O in flight on file 0"
+            ));
+        }
+        w.delayed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn step(&mut self, w: &World) -> Res<()> {
         let r = self.step_inner(w);
         if let Some(t) = lock(&w.last).get_mut(self.idx) {
@@ -207,6 +245,10 @@ impl Actor {
             deny,
         };
         let expect_conflict = lock(&w.ledger).open_conflict(&held).is_some();
+        let mark = Self::anon_mark(w);
+        if file == 0 && deny != 0 {
+            w.deny_opens.fetch_add(1, Ordering::SeqCst);
+        }
         let (status, id) = open_modes(
             &mut self.client,
             &w.files[file],
@@ -241,7 +283,7 @@ impl Actor {
                 });
             }
             // A deny mode waits for anonymous I/O in flight (RFC 8881 §15.1.1.3).
-            (DELAY, _) if !w.exact && deny != 0 => {}
+            (DELAY, _) => self.judge_delay(w, file, deny, &mark)?,
             (SHARE_DENIED, _) => {
                 if w.exact && !expect_conflict {
                     return self.why(format!("OPEN access {access} deny {deny} on file {file} refused with no conflicting share held"));
@@ -443,6 +485,10 @@ impl Actor {
         let expect_conflict = lock(&w.ledger).open_conflict(&asked).is_some()
             || access & own.deny != 0
             || deny & own.access != 0;
+        let mark = Self::anon_mark(w);
+        if file == 0 && deny != 0 {
+            w.deny_opens.fetch_add(1, Ordering::SeqCst);
+        }
         let (status, id) = open_modes(
             &mut self.client,
             &w.files[file],
@@ -479,7 +525,7 @@ impl Actor {
                 ledger.opens.retain(|o| o.key != key);
                 ledger.opens.push(held);
             }
-            (DELAY, _) if !w.exact && deny != 0 => {}
+            (DELAY, _) => self.judge_delay(w, file, deny, &mark)?,
             (SHARE_DENIED, _) => {
                 if w.exact && !expect_conflict {
                     return self.why(format!(
@@ -562,9 +608,10 @@ impl Actor {
                 .collect::<Vec<_>>()
         };
         let before = denied_by(&lock(&w.ledger));
-        let (status, got) = if write {
-            let (s, _) = write_anon(&mut self.client, &w.files[0], offset, &data)?;
-            (s, Vec::new())
+        w.anon_started.fetch_add(1, Ordering::SeqCst);
+        w.anon_inflight.fetch_add(1, Ordering::SeqCst);
+        let io = if write {
+            write_anon(&mut self.client, &w.files[0], offset, &data).map(|(s, _)| (s, Vec::new()))
         } else {
             read(
                 &mut self.client,
@@ -575,8 +622,10 @@ impl Actor {
                 },
                 offset,
                 PATTERN as u32,
-            )?
+            )
         };
+        w.anon_inflight.fetch_sub(1, Ordering::SeqCst);
+        let (status, got) = io?;
         let after = denied_by(&lock(&w.ledger));
         let held_throughout: Vec<_> = before.iter().filter(|k| after.contains(k)).collect();
         match status {
@@ -751,7 +800,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// One seed: `n` clients, `steps` steps each.
-fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<()> {
+/// Returns how many deny OPENs of file 0 were answered DELAY, of how many.
+fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<(u64, u64)> {
     let mut clients = (0..n).map(|_| Client::new(2)).collect::<Res<Vec<_>>>()?;
     let mut names = Vec::new();
     for name in [&b"f0"[..], b"f1", b"t"] {
@@ -772,6 +822,10 @@ fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<()
         exact: !threaded,
         pausing,
         last: Mutex::new(vec![std::time::Instant::now(); 16]),
+        anon_inflight: AtomicU64::new(0),
+        anon_started: AtomicU64::new(0),
+        deny_opens: AtomicU64::new(0),
+        delayed: AtomicU64::new(0),
     };
     let mut actors = Vec::new();
     for (idx, mut client) in clients.into_iter().enumerate() {
@@ -848,7 +902,10 @@ fn run(seed: u64, n: usize, steps: u64, threaded: bool, pausing: bool) -> Res<()
         }
         ops::close(c, file, id)?;
     }
-    Ok(())
+    Ok((
+        world.delayed.load(Ordering::SeqCst),
+        world.deny_opens.load(Ordering::SeqCst),
+    ))
 }
 
 /// A client that joins, takes a share and a lock, and leaves, while the
@@ -874,6 +931,12 @@ fn churn(w: &World, rounds: u64) -> Res<()> {
     Ok(())
 }
 
+/// Seeds per test by default; `GNFS_SEEDS` replaces all three. The claimed
+/// 400 seeds is `GNFS_SEEDS=400`, run on demand (verify/audit/concurrency.md).
+const EXACT_SEEDS: u64 = 40;
+const THREADED_SEEDS: u64 = 40;
+const COURTESY_SEEDS: u64 = 6;
+
 fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default_steps: u64) {
     let _turn = serial();
     let _lease = pausing.then(|| crate::races::Lease::short(2));
@@ -883,31 +946,45 @@ fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default
     );
     let first = budget("GNFS_SEED0", 0x5eed_0000);
     let mut ops_run = 0;
+    let (mut delayed, mut attempts) = (0, 0);
     for seed in first..first + count {
         let n = 3 + (seed % 3) as usize;
-        if let Err(e) = run(seed, n, steps, threaded, pausing) {
-            panic!("{label}: seed {seed:#x} with {n} clients: {e}");
+        match run(seed, n, steps, threaded, pausing) {
+            Ok((d, a)) => {
+                delayed += d;
+                attempts += a;
+            }
+            Err(e) => panic!("{label}: seed {seed:#x} with {n} clients: {e}"),
         }
         ops_run += steps * n as u64;
     }
-    eprintln!("{label}: {count} seeds, {ops_run} steps, all invariants held");
+    // Every DELAY was judged legal one by one (`judge_delay`). A server that
+    // delayed a quarter of the OPENs that deny, with anonymous I/O only 6% of
+    // the steps, would be starving them: bound the rate.
+    assert!(
+        delayed * 4 <= attempts,
+        "{label}: {delayed} of {attempts} deny OPENs of file 0 were answered DELAY"
+    );
+    eprintln!(
+        "{label}: {count} seeds, {ops_run} steps, all invariants held; {delayed} of {attempts} deny OPENs of file 0 delayed"
+    );
 }
 
 /// Exact runner: every grant and refusal against the model, replayable.
 #[test]
 fn exact_model_of_shares_and_locks_over_many_seeds() {
-    seeds("exact", false, false, 40, 120);
+    seeds("exact", false, false, EXACT_SEEDS, 120);
 }
 
 /// Threaded runner: real races, sound invariants.
 #[test]
 fn concurrent_clients_hold_no_incompatible_state() {
-    seeds("threaded", true, false, 40, 150);
+    seeds("threaded", true, false, THREADED_SEEDS, 150);
 }
 
 /// Threaded runner with a 2 s lease and clients that go silent past it with
 /// state held: revocation by conflict races the others' OPEN and LOCK.
 #[test]
 fn clients_that_lapse_mid_run_are_revoked_or_kept_never_half_revoked() {
-    seeds("courtesy", true, true, 6, 200);
+    seeds("courtesy", true, true, COURTESY_SEEDS, 200);
 }

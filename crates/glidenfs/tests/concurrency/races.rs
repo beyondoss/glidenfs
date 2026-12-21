@@ -17,6 +17,12 @@
 //! - §8.2.2: a stateid whose seqid is lower than the current one is
 //!   NFS4ERR_OLD_STATEID, so a CLOSE with the old stateid does not close an
 //!   open another OPEN has upgraded.
+//!
+//! None of these may pass vacuously. A wire race cannot be forced from the
+//! client (the seam hooks are in-crate, `src/nfs/tests/concurrency.rs`), so
+//! each one sweeps the offset between its two requests (`skew`), keeps going
+//! past its minimum rounds until every branch of the race has been seen at
+//! least once, and fails if a branch is still missing at the cap (`Branches`).
 use crate::ops::{self, Out, WRITE_LT};
 use crate::wire::{
     Boot, Client, Conn, Dec, Enc, How, Res, StateId, compound_args, fail, nfs, parse_compound,
@@ -86,33 +92,145 @@ fn make_file(c: &mut Client, name: &[u8]) -> Res<Vec<u8>> {
     Ok(open.fh)
 }
 
-/// `rounds` rounds of two clients, each with its own context `T`, doing `act`
-/// at the same instant. `act` returns the operation's status and the stateid
-/// it got; the holder releases it through `release` before the next round.
+/// Wait `round % 8` steps of 6 microseconds before the request, on one side
+/// of the pair or the other (which side alternates every 8 rounds): sweeps
+/// the offset between the two requests over the window in which they overlap.
+fn skew(round: usize, who: usize) {
+    wait_steps(round, who, |steps| 6 * steps as u64);
+}
+
+/// Like `skew`, but the wait doubles with the step (20 microseconds to
+/// 1.3 ms): for a race whose second branch needs the later request to arrive
+/// after the earlier one has been answered.
+fn skew_wide(round: usize, who: usize) {
+    wait_steps(round, who, |steps| 10 << steps);
+}
+
+fn wait_steps(round: usize, who: usize, micros: impl Fn(usize) -> u64) {
+    let steps = round % 8;
+    if steps != 0 && who == (round / 8) % 2 {
+        let until = std::time::Instant::now() + std::time::Duration::from_micros(micros(steps));
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// How many times the minimum rounds a race may take to show every branch.
+const CAP_FACTOR: usize = 20;
+
+/// The branches a race must show at least once, and how often it did.
+struct Branches {
+    names: Vec<&'static str>,
+    seen: Vec<u64>,
+}
+
+impl Branches {
+    fn new(names: &[&'static str]) -> Self {
+        Self {
+            names: names.to_vec(),
+            seen: vec![0; names.len()],
+        }
+    }
+    fn hit(&mut self, name: &str) {
+        if let Some(i) = self.names.iter().position(|n| *n == name) {
+            self.seen[i] += 1;
+        }
+    }
+    fn complete(&self) -> bool {
+        self.seen.iter().all(|&n| n > 0)
+    }
+    fn counts(&self) -> Vec<(&&'static str, &u64)> {
+        self.names.iter().zip(&self.seen).collect()
+    }
+    /// The race did not take every branch: say which.
+    fn require(&self, rounds: usize) -> Res<()> {
+        if self.complete() {
+            return Ok(());
+        }
+        fail(format!(
+            "the race was vacuous: in {rounds} rounds the branches were {:?}",
+            self.counts()
+        ))
+    }
+    fn report(&self, label: &str, rounds: usize) {
+        eprintln!("{label}: {rounds} rounds, branches {:?}", self.counts());
+    }
+}
+
+/// One round of a pair: each party's status and the span of its request.
+#[derive(Clone, Copy, Default)]
+struct Round {
+    status: [u32; 2],
+    span: [Option<(std::time::Instant, std::time::Instant)>; 2],
+}
+
+impl Round {
+    /// Both requests were in flight at the same moment.
+    fn overlapped(&self) -> bool {
+        match self.span {
+            [Some((s0, e0)), Some((s1, e1))] => s0.max(s1) < e0.min(e1),
+            _ => false,
+        }
+    }
+}
+
+/// The branches of a pair of identical racers: each side won at least once
+/// and at least one round overlapped on the wire.
+fn racers_branches(results: &[Round], winner: u32) -> Branches {
+    let mut b = Branches::new(&["party 0 won", "party 1 won", "overlapped"]);
+    for r in results {
+        for (who, name) in ["party 0 won", "party 1 won"].into_iter().enumerate() {
+            if r.status[who] == winner {
+                b.hit(name);
+            }
+        }
+        if r.overlapped() {
+            b.hit("overlapped");
+        }
+    }
+    b
+}
+
+/// At least `min` rounds, and more up to `min * CAP_FACTOR` until `enough`
+/// says the race has shown what it must, of two clients, each with its own
+/// context `T`, doing `act` at the same instant. `act` returns the
+/// operation's status and the stateid it got; the holder releases it through
+/// `release` before the next round.
 fn pair<T: Sync>(
-    rounds: usize,
+    min: usize,
     parties: [(Client, T); 2],
     act: impl Fn(&mut Client, &T, usize) -> Res<(u32, Option<StateId>)> + Sync,
     release: impl Fn(&mut Client, &T, StateId) -> Res<()> + Sync,
-) -> Res<Vec<[u32; 2]>> {
+    enough: impl Fn(&[Round]) -> bool + Sync,
+) -> Res<Vec<Round>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let cap = min * CAP_FACTOR;
     let start = Barrier::new(2);
     let done = Barrier::new(2);
-    let results: Mutex<Vec<[u32; 2]>> = Mutex::new(vec![[0; 2]; rounds]);
+    let results: Mutex<Vec<Round>> = Mutex::new(vec![Round::default(); cap]);
+    let ran = AtomicUsize::new(cap);
+    let stop = AtomicBool::new(false);
     let failed: Mutex<Option<String>> = Mutex::new(None);
     let mut parties = parties;
     std::thread::scope(|s| {
         for (who, (client, ctx)) in parties.iter_mut().enumerate() {
-            let (start, done, results, failed, act, release) =
-                (&start, &done, &results, &failed, &act, &release);
+            let (start, done, results, failed, act, release, enough, ran, stop) = (
+                &start, &done, &results, &failed, &act, &release, &enough, &ran, &stop,
+            );
             let ctx = &*ctx;
             s.spawn(move || {
-                for round in 0..rounds {
+                for round in 0..cap {
                     start.wait();
+                    skew(round, who);
+                    let began = std::time::Instant::now();
                     let mut held = None;
                     match act(client, ctx, round) {
                         Ok((status, id)) => {
+                            let ended = std::time::Instant::now();
                             if let Ok(mut r) = results.lock() {
-                                r[round][who] = status;
+                                r[round].status[who] = status;
+                                r[round].span[who] = Some((began, ended));
                             }
                             held = id;
                         }
@@ -127,6 +245,19 @@ fn pair<T: Sync>(
                         note(failed, e);
                     }
                     done.wait();
+                    if who == 0 {
+                        let enough_now = round + 1 >= min
+                            && results.lock().is_ok_and(|r| enough(&r[..=round]));
+                        let broke = failed.lock().is_ok_and(|f| f.is_some());
+                        if enough_now || broke {
+                            ran.store(round + 1, Ordering::Release);
+                            stop.store(true, Ordering::Release);
+                        }
+                    }
+                    done.wait();
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
             });
         }
@@ -134,7 +265,10 @@ fn pair<T: Sync>(
     if let Some(e) = failed.lock().map_err(|e| e.to_string())?.take() {
         return Err(e);
     }
-    results.into_inner().map_err(|e| e.to_string())
+    let ran = ran.load(Ordering::Acquire);
+    let mut results = results.into_inner().map_err(|e| e.to_string())?;
+    results.truncate(ran);
+    Ok(results)
 }
 
 fn note(failed: &Mutex<Option<String>>, e: String) {
@@ -143,8 +277,9 @@ fn note(failed: &Mutex<Option<String>>, e: String) {
     }
 }
 
-fn exactly_one(results: &[[u32; 2]], winner: u32, loser: u32) -> Res<()> {
+fn exactly_one(results: &[Round], winner: u32, loser: u32) -> Res<()> {
     for (round, r) in results.iter().enumerate() {
+        let r = r.status;
         let wins = r.iter().filter(|&&s| s == winner).count();
         let lost = r.iter().filter(|&&s| s == loser).count();
         if wins != 1 || lost != 1 {
@@ -154,6 +289,15 @@ fn exactly_one(results: &[[u32; 2]], winner: u32, loser: u32) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// The strict outcome of a pair of identical racers, and proof that they
+/// raced: exactly one winner per round, and the branches of `racers_branches`.
+fn judge_racers(label: &str, results: &[Round], winner: u32, loser: u32) -> Res<()> {
+    exactly_one(results, winner, loser)?;
+    let b = racers_branches(results, winner);
+    b.report(label, results.len());
+    b.require(results.len())
 }
 
 /// RFC 8881 §9.7: two OPENs that each deny the other's write access, at the
@@ -177,8 +321,9 @@ fn two_conflicting_opens_have_exactly_one_winner() {
                 nfs::OK => Ok(()),
                 s => fail(format!("CLOSE status {s}")),
             },
+            |rs| racers_branches(rs, nfs::OK).complete(),
         )?;
-        exactly_one(&results, nfs::OK, SHARE_DENIED)
+        judge_racers("open/open", &results, nfs::OK, SHARE_DENIED)
     };
     assert_eq!(run(), Ok(()));
 }
@@ -210,8 +355,9 @@ fn two_conflicting_locks_have_exactly_one_holder() {
                 Out::Granted(_) => Ok(()),
                 other => fail(format!("LOCKU: {other:?}")),
             },
+            |rs| racers_branches(rs, nfs::OK).complete(),
         )?;
-        exactly_one(&results, nfs::OK, nfs::DENIED)
+        judge_racers("lock/lock", &results, nfs::OK, nfs::DENIED)
     };
     assert_eq!(run(), Ok(()));
 }
@@ -227,16 +373,24 @@ fn two_connections(c: &mut Client) -> Res<Conn> {
 /// either NFS4ERR_DELAY (the original is running) or the original's reply,
 /// byte for byte; never a second execution. The request is a REMOVE, which
 /// answers NOENT if it runs twice. The directory's change attribute moves
-/// once.
+/// once. The race must take both branches: in some round one of the two
+/// requests is answered DELAY, in another both are answered with the same
+/// reply (and never both DELAY).
 #[test]
 fn a_retry_racing_its_original_executes_once() {
     let _turn = serial();
-    let rounds = budget("GNFS_ROUNDS", 150) as usize;
+    let min = budget("GNFS_ROUNDS", 150) as usize;
     let run = || -> Res<()> {
         let mut a = Client::new(2)?;
         let mut second = two_connections(&mut a)?;
         let dir = a.dir.clone();
-        for round in 0..rounds {
+        let mut branches = Branches::new(&["one request delayed", "both replied", "overlapped"]);
+        let mut rounds = 0;
+        for round in 0..min * CAP_FACTOR {
+            if round >= min && branches.complete() {
+                break;
+            }
+            rounds = round + 1;
             let name = format!("victim{round}");
             make_file(&mut a, name.as_bytes())?;
             let (before, _) = change_size(&mut a, &dir)?;
@@ -248,16 +402,30 @@ fn a_retry_racing_its_original_executes_once() {
             let (first, again) = std::thread::scope(|s| {
                 let t = s.spawn(|| {
                     start.wait();
-                    raw(&mut second, session, (0, seqid), &ops, 2)
+                    skew_wide(round, 1);
+                    let began = std::time::Instant::now();
+                    let r = raw(&mut second, session, (0, seqid), &ops, 2);
+                    (r, began, std::time::Instant::now())
                 });
                 start.wait();
+                skew_wide(round, 0);
+                let began = std::time::Instant::now();
                 let first = raw(&mut a.conns[0], session, (0, seqid), &ops, 2);
-                (first, t.join())
+                let spans = (began, std::time::Instant::now());
+                (first.map(|f| (f, spans)), t.join())
             });
             a.seq[0] = seqid;
-            let (first, again) = (first?, again.map_err(|_| "retry thread panicked")??);
+            let ((first, span0), (again, began1, ended1)) = (
+                first?,
+                again.map_err(|_| "retry thread panicked")?,
+            );
+            let again = again?;
+            let overlapped = span0.0.max(began1) < span0.1.min(ended1);
             let replies = [&first, &again];
             let ran: Vec<_> = replies.iter().filter(|r| r.sequence == nfs::OK).collect();
+            // §2.10.6.2: the only SEQUENCE statuses are OK (executed or
+            // replayed) and DELAY (the original is still running), and the
+            // original always executes, so not both are DELAY.
             if ran.is_empty()
                 || replies
                     .iter()
@@ -279,6 +447,14 @@ fn a_retry_racing_its_original_executes_once() {
                         .collect::<Vec<_>>()
                 ));
             }
+            branches.hit(if ran.len() == 1 {
+                "one request delayed"
+            } else {
+                "both replied"
+            });
+            if overlapped {
+                branches.hit("overlapped");
+            }
             if a.host_dir().join(&name).exists() {
                 return fail(format!("round {round}: the file is still there"));
             }
@@ -289,7 +465,8 @@ fn a_retry_racing_its_original_executes_once() {
                 ));
             }
         }
-        Ok(())
+        branches.report("retry/original", rounds);
+        branches.require(rounds)
     };
     assert_eq!(run(), Ok(()));
 }
@@ -297,15 +474,27 @@ fn a_retry_racing_its_original_executes_once() {
 /// RFC 8881 §18.37.3: DESTROY_SESSION while a COMPOUND of the session runs
 /// is NFS4ERR_DELAY, and a COMPOUND that arrives after it is BADSESSION. A
 /// REMOVE in the first COMPOUND happens exactly when that COMPOUND is
-/// answered OK.
+/// answered OK. The DESTROY_SESSION is answered OK or DELAY (no other
+/// request destroys the session, so never BADSESSION). The race must take
+/// both branches: the REMOVE running when the DESTROY arrives (DESTROY
+/// DELAY, REMOVE OK) and the DESTROY winning (DESTROY OK, REMOVE BADSESSION,
+/// the file untouched).
 #[test]
 fn destroy_session_racing_an_in_flight_compound_loses_nothing() {
     let _turn = serial();
-    let rounds = budget("GNFS_ROUNDS", 100) as usize;
+    let min = budget("GNFS_ROUNDS", 100) as usize;
     let run = || -> Res<()> {
-        let mut delayed = 0;
-        let mut destroyed = 0;
-        for round in 0..rounds {
+        let mut branches = Branches::new(&[
+            "destroy delayed, compound ran",
+            "destroy won, compound refused",
+            "overlapped",
+        ]);
+        let mut rounds = 0;
+        for round in 0..min * CAP_FACTOR {
+            if round >= min && branches.complete() {
+                break;
+            }
+            rounds = round + 1;
             let mut a = Client::join(2, format!("destroy{round}").as_bytes(), &Boot::default())?;
             if a.slots() < 2 {
                 return fail(format!("round {round}: the session got {} slot", a.slots()));
@@ -324,40 +513,62 @@ fn destroy_session_racing_an_in_flight_compound_loses_nothing() {
             let (worker, killer) = std::thread::scope(|s| {
                 let t = s.spawn(|| {
                     start.wait();
-                    raw(&mut second, session, (1, 1), &destroy, 1)
+                    skew(round, 1);
+                    let began = std::time::Instant::now();
+                    let r = raw(&mut second, session, (1, 1), &destroy, 1);
+                    (r, began, std::time::Instant::now())
                 });
                 start.wait();
+                skew(round, 0);
+                let began = std::time::Instant::now();
                 let worker = raw(&mut a.conns[0], session, (0, seqid), &remove, 2);
-                (worker, t.join())
+                let spans = (began, std::time::Instant::now());
+                (worker.map(|w| (w, spans)), t.join())
             });
-            let (worker, killer) = (worker?, killer.map_err(|_| "destroy thread panicked")??);
+            let ((worker, span0), (killer, began1, ended1)) = (
+                worker?,
+                killer.map_err(|_| "destroy thread panicked")?,
+            );
+            let killer = killer?;
             let removed = !a.host_dir().join(&name).exists();
-            match (worker.sequence, worker.status) {
-                (nfs::OK, nfs::OK) if removed => {}
-                (nfs::BADSESSION, _) if !removed => destroyed += 1,
+            let worker_ran = match (worker.sequence, worker.status) {
+                (nfs::OK, nfs::OK) if removed => true,
+                (nfs::BADSESSION, _) if !removed => false,
                 other => {
                     return fail(format!(
                         "round {round}: the COMPOUND answered {other:?} and the file is {}",
                         if removed { "gone" } else { "there" }
                     ));
                 }
-            }
-            match killer.sequence {
-                nfs::OK if killer.status == nfs::OK => {}
-                nfs::OK if killer.status == nfs::DELAY => delayed += 1,
-                nfs::BADSESSION => {}
+            };
+            let killer_delayed = match (killer.sequence, killer.status) {
+                (nfs::OK, nfs::OK) => false,
+                (nfs::OK, nfs::DELAY) => true,
                 other => {
                     return fail(format!(
-                        "round {round}: DESTROY_SESSION answered SEQUENCE {other}, status {}",
-                        killer.status
+                        "round {round}: DESTROY_SESSION answered {other:?}, want OK or DELAY"
+                    ));
+                }
+            };
+            // The session is gone exactly when DESTROY_SESSION was answered
+            // OK, so a COMPOUND refused as BADSESSION needs that OK, and a
+            // delayed DESTROY needs the COMPOUND to have run.
+            match (worker_ran, killer_delayed) {
+                (true, true) => branches.hit("destroy delayed, compound ran"),
+                (false, false) => branches.hit("destroy won, compound refused"),
+                (true, false) => {}
+                (false, true) => {
+                    return fail(format!(
+                        "round {round}: the COMPOUND was refused (BADSESSION) while the DESTROY_SESSION was delayed"
                     ));
                 }
             }
+            if span0.0.max(began1) < span0.1.min(ended1) {
+                branches.hit("overlapped");
+            }
         }
-        eprintln!(
-            "destroy race: {rounds} rounds, {destroyed} COMPOUNDs lost the race, {delayed} DESTROYs were delayed"
-        );
-        Ok(())
+        branches.report("destroy/compound", rounds);
+        branches.require(rounds)
     };
     assert_eq!(run(), Ok(()));
 }
@@ -366,18 +577,24 @@ fn destroy_session_racing_an_in_flight_compound_loses_nothing() {
 /// open-owner. Either the CLOSE runs first (the OPEN then makes a new open,
 /// seqid 1) or the OPEN upgrades the open (seqid 2) and the CLOSE, naming the
 /// old seqid, is NFS4ERR_OLD_STATEID and closes nothing. Never both an
-/// upgrade of a closed open and a CLOSE that succeeded.
+/// upgrade of a closed open and a CLOSE that succeeded. The race must take
+/// both branches (CLOSE first, OPEN first) and overlap on the wire.
 #[test]
 fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
     let _turn = serial();
-    let rounds = budget("GNFS_ROUNDS", 150) as usize;
+    let min = budget("GNFS_ROUNDS", 150) as usize;
     let run = || -> Res<()> {
         let mut a = Client::new(2)?;
         let mut other = Client::new(2)?;
         let mut second = two_connections(&mut a)?;
         let fh = make_file(&mut a, b"reopen")?;
-        let (mut closed_first, mut upgraded) = (0, 0);
-        for round in 0..rounds {
+        let mut branches = Branches::new(&["close first", "reopen first", "overlapped"]);
+        let mut rounds = 0;
+        for round in 0..min * CAP_FACTOR {
+            if round >= min && branches.complete() {
+                break;
+            }
+            rounds = round + 1;
             let owner = format!("owner{round}");
             let (status, id) = open_modes(&mut a, &fh, 1, 0, owner.as_bytes())?;
             let id = id.ok_or_else(|| format!("OPEN status {status}"))?;
@@ -395,15 +612,27 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
             let (closing, reopening) = std::thread::scope(|s| {
                 let t = s.spawn(|| {
                     start.wait();
-                    raw(&mut second, session, (1, 1 + round as u32), &reopen, 2)
+                    skew(round, 1);
+                    let began = std::time::Instant::now();
+                    let r = raw(&mut second, session, (1, 1 + round as u32), &reopen, 2);
+                    (r, began, std::time::Instant::now())
                 });
                 start.wait();
+                skew(round, 0);
+                let began = std::time::Instant::now();
                 let closing = raw(&mut a.conns[0], session, (0, seqid), &close, 2);
-                (closing, t.join())
+                let spans = (began, std::time::Instant::now());
+                (closing.map(|c| (c, spans)), t.join())
             });
             a.seq[0] = seqid;
-            let (closing, reopening) =
-                (closing?, reopening.map_err(|_| "reopen thread panicked")??);
+            let ((closing, span0), (reopening, began1, ended1)) = (
+                closing?,
+                reopening.map_err(|_| "reopen thread panicked")?,
+            );
+            let reopening = reopening?;
+            if span0.0.max(began1) < span0.1.min(ended1) {
+                branches.hit("overlapped");
+            }
             let mut d = Dec(&reopening.rest);
             d.ok(nfs::PUTFH)?;
             d.ok(nfs::OPEN)?;
@@ -412,8 +641,8 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
             c.ok(nfs::PUTFH)?;
             let close_status = c.op(nfs::CLOSE)?;
             match (close_status, now.seq) {
-                (nfs::OK, 1) => closed_first += 1,
-                (OLD_STATEID, 2) => upgraded += 1,
+                (nfs::OK, 1) => branches.hit("close first"),
+                (OLD_STATEID, 2) => branches.hit("reopen first"),
                 other => {
                     return fail(format!(
                         "round {round}: CLOSE {} and the OPEN returned seqid {}",
@@ -439,7 +668,265 @@ fn close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open() {
             }
             ops::close(&mut other, &fh, id.ok_or("probe")?)?;
         }
-        eprintln!("reopen race: {closed_first} closes won, {upgraded} reopens won");
+        branches.report("close/reopen", rounds);
+        branches.require(rounds)
+    };
+    assert_eq!(run(), Ok(()));
+}
+
+/// Two COMPOUNDs of one session at the same instant, on its two connections
+/// and its slots 0 and 1: `first` from this thread, `second` from another.
+/// Returns both replies and whether the requests overlapped.
+fn race_two(
+    a: &mut Client,
+    second: &mut Conn,
+    (first, other): (&Enc, &Enc),
+    round: usize,
+) -> Res<(Raw, Raw, bool)> {
+    let session = a.session;
+    let (seq0, seq1) = (a.seq[0].wrapping_add(1), a.seq[1].wrapping_add(1));
+    let start = Barrier::new(2);
+    let (r0, r1) = std::thread::scope(|s| {
+        let t = s.spawn(|| {
+            start.wait();
+            skew(round, 1);
+            let began = std::time::Instant::now();
+            let r = raw(second, session, (1, seq1), other, 2);
+            (r, began, std::time::Instant::now())
+        });
+        start.wait();
+        skew(round, 0);
+        let began = std::time::Instant::now();
+        let r = raw(&mut a.conns[0], session, (0, seq0), first, 2);
+        let span = (began, std::time::Instant::now());
+        (r.map(|r| (r, span)), t.join())
+    });
+    a.seq[0] = seq0;
+    a.seq[1] = seq1;
+    let ((r0, span0), (r1, began1, ended1)) =
+        (r0?, r1.map_err(|_| "racing thread panicked")?);
+    Ok((r0, r1?, span0.0.max(began1) < span0.1.min(ended1)))
+}
+
+/// LOCK of `[offset, offset + 5)` as a request body: a new lock-owner on the
+/// open, or the existing lock-owner through its lock stateid.
+fn lock_request(fh: &[u8], who: &LockBy, offset: u64, clientid: u64) -> Enc {
+    let mut e = put(fh);
+    e.words(&[nfs::LOCK, WRITE_LT, 0]).quad(offset).quad(5);
+    match who {
+        LockBy::NewOwner { open, owner } => {
+            e.word(1)
+                .word(0)
+                .stateid(*open)
+                .word(0)
+                .quad(clientid)
+                .opaque(owner);
+        }
+        LockBy::Existing(lock) => {
+            e.word(0).stateid(*lock).word(0);
+        }
+    }
+    e
+}
+
+enum LockBy {
+    NewOwner { open: StateId, owner: Vec<u8> },
+    Existing(StateId),
+}
+
+/// The status of operation `op` in a reply to `PUTFH, op`.
+fn status_of(r: &Raw, op: u32) -> Res<u32> {
+    if r.sequence != nfs::OK {
+        return fail(format!("SEQUENCE {}", r.sequence));
+    }
+    let mut d = Dec(&r.rest);
+    d.ok(nfs::PUTFH)?;
+    d.op(op)
+}
+
+/// What a LOCK races against, and the two outcomes the RFC allows.
+struct LockRace {
+    name: &'static str,
+    /// The lock-owner already has a lock state on the open.
+    existing_owner: bool,
+    /// The other request frees the lock stateid (FREE_STATEID) instead of
+    /// closing the open (CLOSE).
+    frees_lock_stateid: bool,
+    /// (LOCK status, other status) when the LOCK runs first, and when the
+    /// other request does.
+    lock_first: (u32, u32),
+    other_first: (u32, u32),
+}
+
+/// RFC 8881 §18.2.3, §18.10.3 and §18.38.3: LOCK racing the request that
+/// ends the state it needs. Each of the three races has exactly two legal
+/// outcomes, one per order, and each must occur.
+///
+/// - CLOSE: "The server MAY free all outstanding locks on CLOSE, but some
+///   servers may not support the CLOSE of a file that still has byte-range
+///   locks held. The server MUST return failure if any locks would exist
+///   after the CLOSE." This server frees them (verify/audit/locking), so a
+///   LOCK that ran first is followed by CLOSE OK (LOCKS_HELD would also be
+///   RFC-legal, and is treated as a failure here because it is not what the
+///   server does); a LOCK after the CLOSE names a stateid that no longer
+///   exists: NFS4ERR_BAD_STATEID (§15.2: "A stateid does not properly
+///   designate any valid state"; §18.38.3: "any subsequent use of that
+///   stateid will result in an NFS4ERR_BAD_STATEID error").
+/// - FREE_STATEID of a lock stateid with no lock under it: "If there are
+///   valid locks (of any kind) associated with the stateid in question, the
+///   error NFS4ERR_LOCKS_HELD will be returned, and the associated stateid
+///   will not be freed." So FREE_STATEID after the LOCK is LOCKS_HELD (and
+///   the lock stays), and before it is OK and the LOCK is BAD_STATEID.
+///
+/// After each round the end state is checked from another client: nothing
+/// left when the open was closed, the lock held when FREE_STATEID refused.
+#[test]
+fn lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes() {
+    let _turn = serial();
+    let min = budget("GNFS_ROUNDS", 100) as usize;
+    let races = [
+        LockRace {
+            name: "new owner / CLOSE",
+            existing_owner: false,
+            frees_lock_stateid: false,
+            lock_first: (nfs::OK, nfs::OK),
+            other_first: (nfs::BAD_STATEID, nfs::OK),
+        },
+        LockRace {
+            name: "existing owner / CLOSE",
+            existing_owner: true,
+            frees_lock_stateid: false,
+            lock_first: (nfs::OK, nfs::OK),
+            other_first: (nfs::BAD_STATEID, nfs::OK),
+        },
+        LockRace {
+            name: "existing owner / FREE_STATEID",
+            existing_owner: true,
+            frees_lock_stateid: true,
+            lock_first: (nfs::OK, crate::ops::LOCKS_HELD),
+            other_first: (nfs::BAD_STATEID, nfs::OK),
+        },
+    ];
+    let run = || -> Res<()> {
+        let mut a = Client::new(2)?;
+        let mut probe = Client::new(2)?;
+        let mut second = two_connections(&mut a)?;
+        let fh = make_file(&mut a, b"lockclose")?;
+        for (n, race) in races.iter().enumerate() {
+            let mut branches = Branches::new(&["lock first", "other first", "overlapped"]);
+            let mut rounds = 0;
+            for round in 0..min * CAP_FACTOR {
+                if round >= min && branches.complete() {
+                    break;
+                }
+                rounds = round + 1;
+                let ctx = |what: String| format!("{} round {round}: {what}", race.name);
+                let owner = format!("r{n}-{round}");
+                let (status, open) = open_modes(&mut a, &fh, 3, 0, owner.as_bytes())?;
+                let open = open.ok_or_else(|| ctx(format!("OPEN status {status}")))?;
+                // seqid 0 names the current stateid (§8.2.2).
+                let open = StateId { seq: 0, ..open };
+                let lock_owner = format!("lo{n}-{round}").into_bytes();
+                // The state the race starts from.
+                let held = if race.existing_owner {
+                    let first = ops::granted(ops::lock_new(
+                        &mut a,
+                        &fh,
+                        open,
+                        (WRITE_LT, 0, 5),
+                        &lock_owner,
+                    ))?;
+                    let lock = StateId { seq: 0, ..first };
+                    if race.frees_lock_stateid {
+                        // Release the byte range; the lock stateid stays.
+                        match ops::locku(&mut a, &fh, lock, (0, 5))? {
+                            Out::Granted(_) => {}
+                            other => return fail(ctx(format!("LOCKU: {other:?}"))),
+                        }
+                    }
+                    Some(lock)
+                } else {
+                    None
+                };
+                let who = match held {
+                    Some(lock) => LockBy::Existing(lock),
+                    None => LockBy::NewOwner {
+                        open,
+                        owner: lock_owner,
+                    },
+                };
+                let lock = lock_request(&fh, &who, 20, a.clientid);
+                let other_op = match (race.frees_lock_stateid, held) {
+                    (true, Some(lock)) => {
+                        let mut e = put(&fh);
+                        e.word(crate::ops::FREE_STATEID).stateid(lock);
+                        e
+                    }
+                    _ => {
+                        let mut e = put(&fh);
+                        e.words(&[nfs::CLOSE, 0]).stateid(open);
+                        e
+                    }
+                };
+                let other_code = if race.frees_lock_stateid {
+                    crate::ops::FREE_STATEID
+                } else {
+                    nfs::CLOSE
+                };
+                let (lock_reply, other_reply, overlapped) =
+                    race_two(&mut a, &mut second, (&lock, &other_op), round)?;
+                let got = (
+                    status_of(&lock_reply, nfs::LOCK)?,
+                    status_of(&other_reply, other_code)?,
+                );
+                if got == race.lock_first {
+                    branches.hit("lock first");
+                } else if got == race.other_first {
+                    branches.hit("other first");
+                } else {
+                    return fail(ctx(format!(
+                        "LOCK and {} answered {got:?}; the legal pairs are {:?} (LOCK first) and {:?}",
+                        if race.frees_lock_stateid { "FREE_STATEID" } else { "CLOSE" },
+                        race.lock_first,
+                        race.other_first
+                    )));
+                }
+                if overlapped {
+                    branches.hit("overlapped");
+                }
+                // The end state, seen from another client.
+                let lock_held = got == race.lock_first && race.frees_lock_stateid;
+                if lock_held != !ops::free_byte(&mut probe, &fh, 20)? {
+                    return fail(ctx(format!(
+                        "byte 20 is {} after {got:?}",
+                        if lock_held { "free" } else { "locked" }
+                    )));
+                }
+                if lock_held {
+                    let lock = held.ok_or("lock stateid")?;
+                    match ops::locku(&mut a, &fh, lock, (20, 5))? {
+                        Out::Granted(_) => {}
+                        other => return fail(ctx(format!("LOCKU of the raced lock: {other:?}"))),
+                    }
+                }
+                if race.frees_lock_stateid {
+                    // The open is still there: release it.
+                    let status = ops::close(&mut a, &fh, open)?;
+                    if status != nfs::OK {
+                        return fail(ctx(format!("CLOSE after the race: {status}")));
+                    }
+                }
+                let (status, id) = open_modes(&mut probe, &fh, 3, 3, b"probe")?;
+                if status != nfs::OK || !ops::free_byte(&mut probe, &fh, 0)? {
+                    return fail(ctx(format!(
+                        "state left behind: a deny-all OPEN is {status}"
+                    )));
+                }
+                ops::close(&mut probe, &fh, id.ok_or("probe")?)?;
+            }
+            branches.report(race.name, rounds);
+            branches.require(rounds)?;
+        }
         Ok(())
     };
     assert_eq!(run(), Ok(()));
@@ -581,25 +1068,42 @@ fn concurrent_namespace_changes_apply_exactly_once() {
     assert_eq!(run(), Ok(()));
 }
 
-/// What a client's own parallel requests may be answered with while they
-/// race each other: success, a stateid another request just retired, a
-/// conflict, a mode refusal, or DELAY (anonymous I/O or a full table).
+/// What each operation of a client's own parallel requests may be answered
+/// with while they race each other, and that every one of them must happen.
+/// The pairs are RFC 8881 §15.2's error lists for the operation, cut down to
+/// what the race can cause:
+/// - OPEN: OK, or NFS4ERR_SHARE_DENIED (§9.7) against another owner's open;
+/// - CLOSE: OK, or BAD_STATEID for an open another request has closed;
+/// - LOCK: OK, DENIED (§18.10.3), BAD_STATEID (the open or lock stateid is
+///   gone), or OPENMODE (a write lock on a read-only open, §18.10.3);
+/// - LOCKU: OK, or BAD_STATEID;
+/// - OPEN_DOWNGRADE: OK, BAD_STATEID, or INVAL ("a downgrade that is not a
+///   union of OPENs in effect", §18.18.3);
+/// - FREE_STATEID: OK, BAD_STATEID, or NFS4ERR_LOCKS_HELD (§18.38.3: "If there
+///   are valid locks ... associated with the stateid in question").
+/// Seqid 0 names the current stateid (§8.2.2), so never OLD_STATEID, and no
+/// anonymous I/O runs, so never DELAY.
+const LEGAL_UNDER_RACE: [(u32, u32); 16] = [
+    (nfs::OPEN, nfs::OK),
+    (nfs::OPEN, SHARE_DENIED),
+    (nfs::CLOSE, nfs::OK),
+    (nfs::CLOSE, nfs::BAD_STATEID),
+    (nfs::LOCK, nfs::OK),
+    (nfs::LOCK, nfs::DENIED),
+    (nfs::LOCK, nfs::BAD_STATEID),
+    (nfs::LOCK, crate::OPENMODE),
+    (nfs::LOCKU, nfs::OK),
+    (nfs::LOCKU, nfs::BAD_STATEID),
+    (nfs::OPEN_DOWNGRADE, nfs::OK),
+    (nfs::OPEN_DOWNGRADE, nfs::BAD_STATEID),
+    (nfs::OPEN_DOWNGRADE, nfs::INVAL),
+    (crate::ops::FREE_STATEID, nfs::OK),
+    (crate::ops::FREE_STATEID, nfs::BAD_STATEID),
+    (crate::ops::FREE_STATEID, crate::ops::LOCKS_HELD),
+];
+
 fn expected_under_race(op: u32, status: u32) -> bool {
-    // RFC 8881 §18.38.3: an open or lock stateid with state under it is
-    // NFS4ERR_LOCKS_HELD; §18.18.3: a downgrade that is not a union of
-    // OPENs in effect is NFS4ERR_INVAL.
-    (op == crate::ops::FREE_STATEID && status == crate::ops::LOCKS_HELD)
-        || (op == nfs::OPEN_DOWNGRADE && status == nfs::INVAL)
-        || matches!(
-            status,
-            nfs::OK
-                | nfs::BAD_STATEID
-                | OLD_STATEID
-                | nfs::DENIED
-                | SHARE_DENIED
-                | crate::OPENMODE
-                | nfs::DELAY
-        )
+    LEGAL_UNDER_RACE.contains(&(op, status))
 }
 
 /// One client, four slots on four connections, all running at once against
@@ -650,7 +1154,16 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                     let mut seqid = if slot == 0 { start } else { 0 };
                     let mut counter = 0_u64;
                     let result = (|| -> Res<()> {
-                        for _ in 0..steps {
+                        // At least `steps`; more, up to CAP_FACTOR times as
+                        // many, until every legal outcome has been seen.
+                        for _ in 0..steps * CAP_FACTOR as u64 {
+                            if counter >= steps
+                                && seen.lock().is_ok_and(|m| {
+                                    LEGAL_UNDER_RACE.iter().all(|k| m.contains_key(k))
+                                })
+                            {
+                                break;
+                            }
                             counter += 1;
                             let mut body = put(fh);
                             let snapshot = known.lock().map_err(|e| e.to_string())?.clone();
@@ -805,10 +1318,17 @@ fn one_client_racing_its_own_slots_leaves_no_state_behind() {
                 return fail(format!("CLOSE of a known open: {status}"));
             }
         }
-        eprintln!(
-            "racing slots: {:?}",
-            seen.lock().map_err(|e| e.to_string())?
-        );
+        let seen = seen.lock().map_err(|e| e.to_string())?.clone();
+        eprintln!("racing slots: {seen:?}");
+        let missing: Vec<_> = LEGAL_UNDER_RACE
+            .iter()
+            .filter(|k| !seen.contains_key(*k))
+            .collect();
+        if !missing.is_empty() {
+            return fail(format!(
+                "the race was vacuous: (operation, status) pairs never seen: {missing:?}"
+            ));
+        }
         // Opens that raced into existence while their stateid was being
         // forgotten cannot be named any more: they hold until the lease ends.
         // So the check is that the probe is not refused for a reason of ours.
