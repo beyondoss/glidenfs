@@ -45,6 +45,10 @@ duplicate that survives 2^32 operations on one slot.
 
 ## Negative controls
 
+A `mut_*` feature is a deliberate fault. A release build with any of them,
+`--all-features` included, fails in `crates/kernels/build.rs`; build a faulty
+server with the dev profile.
+
 `mut_replay_executes_twice` makes a finished request's retry run again.
 
 ```sh
