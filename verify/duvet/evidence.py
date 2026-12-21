@@ -148,32 +148,32 @@ FRAGMENT_TESTS = (
 REQUEST_SOURCES = {
     148048: ("AUTO", "kernels/src/session_replay"),
     148144: ("MAY", "glidenfs/src/nfs"),
-    148621: ("SHOULD", "glidenfs/src/session"),
+    148621: ("SHOULD", "glidenfs/src/session/sequence"),
     1332961: ("AUTO", "glidenfs/src/rpc"),
-    1333403: ("AUTO", "glidenfs/src/session"),
+    1333403: ("AUTO", "glidenfs/src/session/sequence"),
     1335957: ("MUST", "kernels/src/session_replay"),
 }
 REPLY_SOURCES = {
-    147679: ("AUTO", "glidenfs/src/session"),
-    1333677: ("AUTO", "glidenfs/src/session"),
+    147679: ("AUTO", "glidenfs/src/session/args"),
+    1333677: ("AUTO", "glidenfs/src/session/sequence"),
     1334446: ("MUST", "glidenfs/src/session"),
     148720: ("AUTO", "kernels/src/reply"),
     148815: ("MAY", "glidenfs/src/nfs/budget"),
     149379: ("MUST", "kernels/src/reply"),
-    1334208: ("AUTO", "glidenfs/src/session"),
-    1335400: ("AUTO", "glidenfs/src/session"),
+    1334208: ("AUTO", "glidenfs/src/session/sequence"),
+    1335400: ("AUTO", "glidenfs/src/session/sequence"),
 }
 SLOT_SOURCES = {
-    135621: ("AUTO", "glidenfs/src/session", "commit_uncached"),
+    135621: ("AUTO", "glidenfs/src/session/sequence", "commit_uncached"),
     135724: ("MUST", "kernels/src/session_replay", "commit_budget"),
     149196: ("MUST", "kernels/src/session_replay", "commit_budget"),
-    149538: ("MUST", "glidenfs/src/session", "commit_budget"),
+    149538: ("MUST", "glidenfs/src/session/slot", "commit_budget"),
 }
 # SEQUENCE rules the dispatcher test tagged_sequence_error_preserves_reply_and_slot pairs with session.rs.
 NFS_TESTED = {
-    134656: "MUST",
-    134756: "MUST",
-    149044: "MAY",
+    134656: ("MUST", "glidenfs/src/session/slot"),
+    134756: ("MUST", "glidenfs/src/session/slot"),
+    149044: ("MAY", "glidenfs/src/session/sequence"),
 }
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "needs_identity", "next", "decide", "started", "replayable", "record_reply", "finished",
@@ -947,11 +947,24 @@ EPOCH_SOURCES = (1124102, commit_pilot.LOSS_PROSE)
 RANGE_SOURCES = (1123474, 1123785, 1125539, 1125762, 1126457)
 
 
+def commit_pair_offsets():
+    """Every offset whose Duvet pair commit_pair judges by the table above (1270984 has continuity_decision)."""
+    return sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
+                   *SLOT_SOURCES, *NFS_TESTED, *REPLY_SOURCES, *RANGE_SOURCES, *EPOCH_SOURCES,
+                   1123092, 1123244, 1123314, 1124770, 1124853, 1330013])
+
+
+def check_commit_pairs(report):
+    """Fail when a pair the COMMIT reader anchors to moved. audit.py runs this on every real Duvet run,
+    so a refactor that moves an annotation fails the push gate instead of silently unverifying rows."""
+    offsets = commit_pair_offsets()
+    moved = [n for n in offsets if not commit_pair(report, {"commit_offsets": offsets}, n)]
+    require(not moved, f"COMMIT reader anchors moved: {moved}; update the source tables in evidence.py")
+
+
 def commit_links(report, data, files):
     # Source pairs are not verdicts. Only range_decisions attaches storage evidence.
-    offsets = sorted([*commit_pilot.COMPOUND, commit_pilot.CURRENT_STATEID, *REQUEST_SOURCES,
-                      *SLOT_SOURCES, *NFS_TESTED, *REPLY_SOURCES, *RANGE_SOURCES, *EPOCH_SOURCES,
-                      1123092, 1123244, 1123314, 1124770, 1124853, 1270984, 1330013])
+    offsets = sorted([*commit_pair_offsets(), 1270984])
     require(set(offsets) <= paired_offsets(report), "COMMIT links changed")
     require(all(data["tests"].get(case) == "PASS" for case in (SELECTION, BATCHES, SELECTED_SYNC, CLEAN_SYNC, REVOKED)),
             "missing COMMIT batch evidence")
@@ -1566,7 +1579,7 @@ def commit_pair(report, data, offset):
     elif offset in SLOT_SOURCES:
         level, source, test = SLOT_SOURCES[offset]
     elif offset in NFS_TESTED:
-        level, source, test = NFS_TESTED[offset], "glidenfs/src/session", "nfs/tests"
+        (level, source), test = NFS_TESTED[offset], "nfs/tests"
     elif offset in REPLY_SOURCES:
         level, source = REPLY_SOURCES[offset]
         test = "commit_budget"

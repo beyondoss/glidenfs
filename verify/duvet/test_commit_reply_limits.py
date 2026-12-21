@@ -11,15 +11,7 @@ class ReplyLimits(unittest.TestCase):
     def test_requires_caller_proofs_and_actual_sync_effects(self):
         pairs = [f"rfc8881.txt\t{offset}\t{level}\tCITATION crates/{source}.rs:21, "
                  "TEST crates/verify/src/wire/commit_budget.rs:6\n"
-                 for offset, (level, source) in (
-                     (147679, ("AUTO", "glidenfs/src/session")),
-                     (1333677, ("AUTO", "glidenfs/src/session")),
-                     (1334446, ("MUST", "glidenfs/src/session")),
-                     (148720, ("AUTO", "kernels/src/reply")),
-                     (148815, ("MAY", "glidenfs/src/nfs/budget")),
-                     (149379, ("MUST", "kernels/src/reply")),
-                     (1334208, ("AUTO", "glidenfs/src/session")),
-                     (1335400, ("AUTO", "glidenfs/src/session")))]
+                 for offset, (level, source) in ev.REPLY_SOURCES.items()]
         rows = []
         for response, cache in ((4096, True), (4096, False), (512, True), (515, True)):
             for op, status, sync in ((5, 0, 1), (5, 1, 0), (5, 1, 0), (5, 1, 0), (10, 1, 1), (34, 1, 1)):

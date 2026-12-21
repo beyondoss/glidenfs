@@ -447,6 +447,7 @@ def audit(run):
     with (run / "links.tsv").open("w") as out:
         for name, bounds, level, _, _, evidence in sorted(rows):
             print(name, bounds[0][0], level, evidence or "UNPAIRED", sep="\t", file=out)
+    evidence.check_commit_pairs(run / "report.json")
     require(fingerprint(inventory) == INVENTORY, f"review changed inventory {fingerprint(inventory)}")
     require(fingerprint(links) == LINKS, f"review changed links {fingerprint(links)}")
     require(credited == set(ann["cite"]), "uncredited Duvet annotations")

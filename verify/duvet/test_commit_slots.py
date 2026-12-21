@@ -9,12 +9,7 @@ import evidence as ev
 
 class SlotDecisions(unittest.TestCase):
     def test_admission_alone_does_not_establish_replay(self):
-        sources = {
-            135621: ("AUTO", "glidenfs/src/session", "commit_uncached"),
-            135724: ("MUST", "kernels/src/session_replay", "commit_budget"),
-            149196: ("MUST", "kernels/src/session_replay", "commit_budget"),
-            149538: ("MUST", "glidenfs/src/session", "commit_budget"),
-        }
+        sources = ev.SLOT_SOURCES
         pairs = [f"rfc8881.txt\t{key}\t{level}\tCITATION crates/{path}.rs:11, "
                  f"TEST crates/verify/src/wire/{test}.rs:12\n" for key, (level, path, test) in sources.items()]
         passed = dict.fromkeys(ev.REPLAY_CASES, "PASS")
@@ -72,8 +67,8 @@ class SlotDecisions(unittest.TestCase):
 
 class SequenceErrors(unittest.TestCase):
     def test_rejected_serial_must_be_reused_and_the_reply_replayed(self):
-        pairs = [f"rfc8881.txt\t{key}\t{level}\tCITATION crates/glidenfs/src/session.rs:11, "
-                 f"TEST crates/glidenfs/src/nfs/tests.rs:12\n" for key, level in ev.NFS_TESTED.items()]
+        pairs = [f"rfc8881.txt\t{key}\t{level}\tCITATION crates/{path}.rs:11, "
+                 f"TEST crates/glidenfs/src/nfs/tests.rs:12\n" for key, (level, path) in ev.NFS_TESTED.items()]
         passed = dict.fromkeys((*ev.REPLAY_CASES, ev.TAGGED_SEQUENCE), "PASS")
         functions = list(ev.REPLAY_PROOFS)
         row = dict(terminal=53, seq=6, replayed=5, corrected=6)
@@ -147,3 +142,20 @@ class DelayedErrors(unittest.TestCase):
                 decide()
             with patch.dict(data["verus"], functions=[]), self.assertRaisesRegex(ValueError, "delayed error"):
                 decide()
+
+
+class AnchorsFollowTheSource(unittest.TestCase):
+    """audit.py runs check_commit_pairs on the real links.tsv: a moved annotation must fail the gate (the
+    session.rs split of fb2bded silently unverified 16 COMMIT rows because nothing compared the tables to Duvet)."""
+
+    def test_a_moved_annotation_fails_the_audit(self):
+        reply = {k: v for k, v in ev.REPLY_SOURCES.items()}
+        rows = {k: f"rfc8881.txt\t{k}\t{lvl}\tCITATION crates/{src}.rs:11, TEST crates/verify/src/wire/commit_budget.rs:2\n"
+                for k, (lvl, src) in reply.items()}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ev, "commit_pair_offsets", lambda: sorted(reply)):
+            (Path(tmp)/"links.tsv").write_text("".join(rows.values()))
+            ev.check_commit_pairs(Path(tmp)/"report.json")
+            moved = rows[1333677].replace("session/sequence.rs", "session.rs")
+            (Path(tmp)/"links.tsv").write_text("".join(rows.values()).replace(rows[1333677], moved))
+            with self.assertRaisesRegex(ValueError, "anchors moved: .1333677"):
+                ev.check_commit_pairs(Path(tmp)/"report.json")
