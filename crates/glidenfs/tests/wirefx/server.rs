@@ -16,6 +16,21 @@ use std::{
     time::Duration,
 };
 
+/// `count` distinct loopback ports. The server binds by port number, so the
+/// ports are chosen with every probe socket still open: a port handed out
+/// while the previous probe is closed can be handed out again, and two
+/// exports then fail to bind with "Address already in use".
+pub(crate) fn free_ports(count: usize) -> Res<Vec<u16>> {
+    let probes = (0..count)
+        .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+    probes
+        .iter()
+        .map(|l| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string()))
+        .collect()
+}
+
 /// Every test of this binary changes the process-wide lease, so they take
 /// turns, and each sets the lease it needs before it starts a server.
 static TURN: Mutex<()> = Mutex::new(());
@@ -121,17 +136,12 @@ impl Server {
     /// records (RFC 8881 §8.4.2.1) in the roots, so a later [`Self::restart`]
     /// is a server restart a client can reclaim across.
     pub(crate) fn start(roots: &[PathBuf], recovery: bool) -> Res<Self> {
-        let mut ports = Vec::new();
         let mut args: Vec<OsString> = Vec::new();
         if recovery {
             args.push("--recovery".into());
         }
-        for root in roots {
-            let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .and_then(|l| l.local_addr())
-                .map_err(|e| e.to_string())?
-                .port();
-            ports.push(port);
+        let ports = free_ports(roots.len())?;
+        for (root, port) in roots.iter().zip(&ports) {
             args.extend([
                 "127.0.0.1".into(),
                 port.to_string().into(),

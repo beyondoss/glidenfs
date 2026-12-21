@@ -40,18 +40,23 @@ static ONE_PAIR: Mutex<()> = Mutex::new(());
 impl Pair {
     fn start(test: &str) -> Res<Self> {
         let turn = ONE_PAIR.lock().unwrap_or_else(PoisonError::into_inner);
-        let one = |side: &str| -> Res<(u16, PathBuf)> {
+        // Both probes stay open until both ports are chosen, so the two
+        // exports cannot be handed the same port.
+        let probe = || std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string());
+        let (first, second) = (probe()?, probe()?);
+        let port_of = |l: &std::net::TcpListener| {
+            l.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+        };
+        let (port_a, port_b) = (port_of(&first)?, port_of(&second)?);
+        let one = |side: &str, port: u16| -> Res<(u16, PathBuf)> {
             let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
                 .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
-            let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .and_then(|l| l.local_addr())
-                .map_err(|e| e.to_string())?
-                .port();
             Ok((port, root))
         };
-        let exports = [one("a")?, one("b")?];
+        let exports = [one("a", port_a)?, one("b", port_b)?];
+        drop((first, second));
         let mut args: Vec<OsString> = Vec::new();
         for (port, root) in &exports {
             args.extend([
