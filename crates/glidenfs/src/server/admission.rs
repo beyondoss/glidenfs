@@ -174,7 +174,7 @@ mod tests {
         assert!(
             std::thread::spawn(move || {
                 let _held = table.lock();
-                panic!("poison the admission table");
+                std::panic::resume_unwind(Box::new("poison the admission table"));
             })
             .join()
             .is_err()
