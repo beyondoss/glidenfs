@@ -155,7 +155,12 @@ class Decoded:
         for name in m.get("captures", []):
             if name not in data.captures:
                 raise Reject(f"{role} {case}: capture {name} was dropped")
-            closed = {e.get("xid") for e in m.get("rows", []) if e.get("capture") == name and e.get("closed")}
+            closed = set()
+            for e in m.get("rows", []):
+                if e.get("closed") is not None and e.get("closed") is not True or (e.get("closed") and e.get("back")):
+                    raise Reject(f"{role} {case}: row {e.get('id')} has a malformed closed claim")
+                if e.get("capture") == name and e.get("closed"):
+                    closed.add(e.get("xid"))
             try:
                 decoded[name] = wirecap.exchanges(data.captures[name], closed)
             except wirecap.WireError as error:
@@ -280,9 +285,12 @@ def judge(check, exchange, steps):
     """Reasons the exchange fails a check's expect and assert lists. Empty means it holds."""
     why = []
     if exchange.reply is None:
-        # The server closed the connection instead of answering (the manifest's `closed`): the outcome is CLOSED.
+        # The server closed the connection instead of answering (the manifest's `closed`): the outcome is CLOSED,
+        # and only a check that says so explicitly accepts it; a check with no expectation never passes vacuously.
         if check.get("rpc"):
             return ["the connection was closed, no RPC reply"]
+        if list(check["expect"]) != ["CLOSED"] and ["CLOSED"] not in map(list, check.get("expect_any") or []):
+            return ["the connection was closed and the check does not expect CLOSED"]
         why += expect_reasons(check, ["CLOSED"])
     else:
         rpc = exchange.reply.rpc
@@ -621,6 +629,35 @@ def error_set_victim(dec, op):
     return first
 
 
+def _key(entry):
+    """What names one manifest entry: the row, its step, the capture and direction it sits in, and its XID."""
+    return entry["id"], entry["step"], entry["capture"], bool(entry.get("back")), entry["xid"]
+
+
+def _entry(data, key):
+    """The one manifest entry `key` names; anything else is a control that would tamper with the wrong exchange."""
+    hits = [e for e in data.manifest["rows"] if _key(e) == key]
+    if len(hits) != 1:
+        raise ValueError(f"control: {len(hits)} manifest entries for {key}")
+    return hits[0]
+
+
+def _drop_reply(capture, xid, back):
+    """The capture without the reply frame of (xid, back)."""
+    for base, data, server in wirecap.frames(capture):
+        if int.from_bytes(data[:4], "big") == xid and int.from_bytes(data[4:8], "big") == 1 and server == back:
+            return capture[:base - 4] + capture[base + len(data):]
+    raise ValueError("reply not in capture")
+
+
+def _append_exchange(capture):
+    """The capture followed by a complete second frame pair, so only the closed call's position can reject it."""
+    first = wirecap.frames(capture)[:2]
+    if len(first) == 2 and int.from_bytes(first[1][1][4:8], "big") == 1:
+        return capture + capture[:first[1][0] + len(first[1][1])]
+    return capture + capture[:first[0][0] + len(first[0][1])]
+
+
 def controls(table, case_data, build, spec=None, outcomes=None, external=None):
     """Tamper with the recording; each mutation must leave a named row not verified. Yields names.
 
@@ -669,17 +706,33 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
             if not (check["expect"] or check.get("expect_any") or check.get("rpc")):
                 raise ValueError(f"{rid}: accepted flip, the row's first check has no expected outcome")
             exchange = Decoded(case, role, data, build).steps[rid, check["step"]]
+            key = _key(next(e for e in reversed(data.manifest["rows"]) if (e["id"], e["step"]) == (rid, check["step"])))
             if exchange.reply is None:
                 continue  # a closed connection has no status to flip; the reopen control below covers it
+            # A reply the manifest says was never sent is an exchange the recorder saw closed: claiming it on an
+            # answered exchange, or deleting the reply of one, must not leave the row verified.
+            def forge(d, k=(case, role), key=key):
+                _entry(d[k], key)["closed"] = True
+            yield must_break(f"claim {name} closed for the answered {rid}", forge, [rid])
+            if not exchange.back:
+                def delete(d, k=(case, role), key=key, x=exchange.xid):
+                    entry = _entry(d[k], key)
+                    d[k].captures[entry["capture"]] = _drop_reply(d[k].captures[entry["capture"]], x, False)
+                yield must_break(f"delete the reply of {rid} from {name}", delete, [rid])
+                def delete_and_claim(d, k=(case, role), key=key, x=exchange.xid):
+                    entry = _entry(d[k], key)
+                    entry["closed"] = True
+                    d[k].captures[entry["capture"]] = _drop_reply(d[k].captures[entry["capture"]], x, False)
+                yield must_break(f"delete the reply of {rid} from {name} and claim it closed", delete_and_claim, [rid])
             if check.get("rpc"):
-                def accept(d, k=(case, role), x=(exchange.xid, exchange.back), rid=rid):
-                    entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
+                def accept(d, k=(case, role), x=(exchange.xid, exchange.back), key=key):
+                    entry = _entry(d[k], key)
                     d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
                                                             lambda reply: reply.accept_at)
                 yield must_break(f"flip {name} accept status of {rid}", accept, [rid])
                 continue
-            def compound(d, k=(case, role), x=(exchange.xid, exchange.back), rid=rid):
-                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
+            def compound(d, k=(case, role), x=(exchange.xid, exchange.back), key=key):
+                entry = _entry(d[k], key)
                 # A NULL reply has no COMPOUND status: its whole outcome is accept_stat SUCCESS (RFC 5531 §9).
                 d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
                                                         lambda reply: reply.accept_at if reply.status_at is None
@@ -694,21 +747,23 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
                 outside = next(n for name, n in sorted(wirecap.NAME_OF_STATUS.items(), key=lambda kv: kv[1])
                                if n >= 10001 and name not in rule["allowed"] and name != "OK")
                 victim = error_set_victim(Decoded(case, role, data, build), rule["op"])
-                def stray(d, k=(case, role), x=victim, rid=rid):
-                    entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                def stray(d, k=(case, role), x=victim, key=key):
+                    entry = _entry(d[k], key)
                     d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], x, outside)
                 yield must_break(f"stray {name} status outside the error set of {rid}", stray, [rid])
             index = len(exchange.reply.ops) - 1
-            def flip(d, k=(case, role), x=(exchange.xid, index, exchange.back), rid=rid):
-                entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid and e["xid"] == x[0])
+            def flip(d, k=(case, role), x=(exchange.xid, index, exchange.back), key=key):
+                entry = _entry(d[k], key)
                 d[k].captures[entry["capture"]] = _flip(d[k].captures[entry["capture"]], x)
             yield must_break(f"flip {name} status of {rid}", flip, [rid])
-        for rid in sorted({e["id"] for e in data.manifest.get("rows", []) if e.get("closed")} & set(rows)):
-            def reopen(d, k=(case, role), rid=rid):
-                for entry in d[k].manifest["rows"]:
-                    if entry["id"] == rid:
-                        entry.pop("closed", None)
-            yield must_break(f"claim {name} answered, not closed, for {rid}", reopen, [rid])
+        for key in sorted({_key(e) for e in data.manifest.get("rows", []) if e.get("closed") and e["id"] in rows}):
+            def reopen(d, k=(case, role), key=key):
+                _entry(d[k], key).pop("closed")
+            yield must_break(f"claim {name} answered, not closed, for {key[0]}", reopen, [key[0]])
+            def follow(d, k=(case, role), key=key):
+                entry = _entry(d[k], key)
+                d[k].captures[entry["capture"]] = _append_exchange(d[k].captures[entry["capture"]])
+            yield must_break(f"append a frame after the closed call of {key[0]} in {name}", follow, [key[0]])
     def stranger(d):
         key = next(k for k, v in d.items() if v.manifest and v.manifest.get("rows"))
         d[key].manifest["rows"].append({**d[key].manifest["rows"][0], "id": "ZZ-STRANGER"})

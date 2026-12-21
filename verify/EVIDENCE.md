@@ -221,11 +221,17 @@ an operation is a decode failure.
   offers less when a case needs a limit the server enforces itself.
 - **Closed.** A server may answer a call it cannot take by closing the connection (Linux nfsd does at one
   word over the `ca_maxrequestsize` it granted, which equals its RPC layer's limit). `Recorder::call_or_closed`
-  records the call and marks the row `"closed": true` in `evidence.json`; the capture then ends with that
-  CALL and no REPLY, which `wirecap.exchanges` accepts only for an XID the manifest names. The outcome of
-  such an exchange is `CLOSED`: a row expects `["CLOSED"]` only in a `[row.deviation.linux]` (RFC 8881
-  requires an answer). It must be the last step on its connection. A closed claim whose capture holds a reply,
-  and a missing reply the manifest does not claim, are rejected; the controls reopen every closed row.
+  records the call and marks the row `"closed": true` in `evidence.json`, and only for a clean end of
+  stream (a read that returns 0 bytes) or a reset before the first byte of the next record
+  (`transport::record_or_closed`). A record cut part-way, a reply included, is a loud failure and its bytes
+  stay in the capture; the lane then refuses any later step. The decoder (`wirecap.exchanges`, `Decoded`)
+  accepts a reply-less call only when the manifest names its XID, it is the last frame of its capture, and no
+  reply answers it anywhere; each violation rejects the case, as does `closed` on a callback or any value
+  but `true`. The outcome of such an exchange is `CLOSED`, and only a check that expects it explicitly
+  (`expect = ["CLOSED"]` or a `["CLOSED"]` entry of `expect_any`) accepts it; RFC 8881 requires an answer, so
+  a row expects it only in a `[row.deviation.linux]`. The controls pick a manifest entry by (row, step,
+  capture, direction, XID) and, besides reopening every closed row, set `closed` on every answered one,
+  delete its reply (alone, and with the closed claim) and append a frame after every closed call.
 
 ## Tamper controls (automatic, every row)
 

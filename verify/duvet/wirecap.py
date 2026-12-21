@@ -437,6 +437,7 @@ class Op:
 class Exchange:
     def __init__(self, xid, request, reply, index, back=False):
         self.xid, self.request, self.reply, self.index, self.back = xid, request, reply, index, back
+        self.frame = None  # position of the call in the capture's frames
 
 
 class Message:
@@ -609,12 +610,15 @@ def exchanges(capture, closed=frozenset()):
     """Pair every CALL with its REPLY on (direction, XID). Every frame must pair, in order, with nothing left over.
 
     `closed` names forechannel XIDs the recorder saw the server answer by closing the connection: such a CALL
-    may end the capture with no REPLY, and its exchange keeps `reply = None`; `closed=True` allows any (a
-    tamper control rewriting a capture it has not matched to a manifest).
+    may end the capture with no REPLY, and its exchange keeps `reply = None`. Such a call must be the very last
+    frame of the capture (nothing can follow on a closed connection) and must never be answered anywhere in it.
+    `closed=True` allows any unanswered forechannel call (a tamper control rewriting a capture it has not
+    matched to a manifest).
 
     A callback may arrive while a forechannel reply is pending, so the two directions pair independently."""
     pending, out = {}, []
-    for base, data, back in frames(capture):
+    seen = frames(capture)
+    for n, (base, data, back) in enumerate(seen):
         if len(data) < 8:
             raise WireError(f"frame of {len(data)} bytes at byte {base}")
         xid, kind = struct.unpack(">II", data[:8])
@@ -624,6 +628,7 @@ def exchanges(capture, closed=frozenset()):
             request = decode_call(data, back)
             request.rpc["back"] = back
             slot = Exchange(xid, request, None, len(out), back)
+            slot.frame = n
             pending[back, xid] = slot
             out.append(slot)
         elif kind == 1:
@@ -636,8 +641,11 @@ def exchanges(capture, closed=frozenset()):
                 check_compound(slot.reply, slot.request, slot.index)
         else:
             raise WireError(f"frame at byte {base} is neither CALL nor REPLY")
-    if any(back or not (closed is True or xid in closed) for back, xid in pending):
-        raise WireError("capture ends between a call and its reply")
+    for (back, xid), slot in pending.items():
+        if back or not (closed is True or xid in closed):
+            raise WireError("capture ends between a call and its reply")
+        if closed is not True and slot.frame != len(seen) - 1:
+            raise WireError(f"XID {xid} is claimed closed but frames follow its call")
     return out
 
 

@@ -88,6 +88,8 @@ struct Lane<'a> {
     fresh: Option<TcpStream>,
     capture: &'a mut File,
     name: &'static str,
+    /// The server closed this connection: nothing may follow on it (verify/EVIDENCE.md "Closed connections").
+    closed: bool,
 }
 
 pub(super) struct Recorder<'a> {
@@ -124,6 +126,7 @@ impl<'a> Recorder<'a> {
             lanes: vec![Lane {
                 stream,
                 fresh: None,
+                closed: false,
                 capture,
                 name: CAPTURE,
             }],
@@ -146,6 +149,7 @@ impl<'a> Recorder<'a> {
         self.lanes.push(Lane {
             stream,
             fresh: None,
+            closed: false,
             capture,
             name: CAPTURE_B,
         });
@@ -160,6 +164,7 @@ impl<'a> Recorder<'a> {
         self.lanes.push(Lane {
             stream,
             fresh: None,
+            closed: false,
             capture,
             name: CAPTURE_C,
         });
@@ -277,38 +282,41 @@ impl<'a> Recorder<'a> {
             .ok_or("missing XID")?
             .copy_from_slice(&self.xid.to_be_bytes());
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
+        ensure(!lane.closed, "a step after the server closed the connection")?;
         transport::write_frame(&mut *lane.capture, &request, 0)?;
         let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
         let mut closed = false;
         let mut reply = Vec::new();
-        match transport::send_call(stream, &request) {
-            Ok(()) => {
-                // A callback may arrive while this reply is pending (RFC 8881 §2.10.3.1): answer it and keep waiting.
-                loop {
-                    match transport::record(&mut *stream) {
-                        Ok(record) if record.get(4..8) != Some(&[0u8; 4][..]) => {
-                            reply = record;
-                            break;
-                        }
-                        Ok(record) => Self::answer_stream(
-                            &mut *lane.capture,
-                            &mut *stream,
-                            &mut self.callbacks,
-                            record,
-                        )
-                        .map_err(|e| format!("{step}: {e}"))?,
-                        Err(e) if may_close && transport::peer_closed(&e) => {
-                            closed = true;
-                            break;
-                        }
-                        Err(e) => return Err(format!("{step}: {e}")),
-                    }
+        match transport::send_call_io(stream, &request) {
+            Ok(()) => {}
+            // The server may close while the call is still being written; the read below decides whether
+            // that was a close (end of stream or reset before any reply byte) or something else.
+            Err(e) if may_close && transport::peer_closed(&e) => {}
+            Err(e) => return Err(format!("{step}: sending the call: {e}")),
+        }
+        // A callback may arrive while this reply is pending (RFC 8881 §2.10.3.1): answer it and keep waiting.
+        loop {
+            match transport::record_or_closed(&mut *stream, &mut *lane.capture)
+                .map_err(|e| format!("{step}: {e}"))?
+            {
+                transport::Next::Closed => {
+                    ensure(may_close, &format!("{step}: the server closed the connection"))?;
+                    closed = true;
+                    break;
+                }
+                transport::Next::Record(record) if record.get(4..8) == Some(&[0u8; 4][..]) => {
+                    Self::answer_stream(&mut *lane.capture, &mut *stream, &mut self.callbacks, record)
+                        .map_err(|e| format!("{step}: {e}"))?;
+                }
+                transport::Next::Record(record) => {
+                    reply = record;
+                    break;
                 }
             }
-            Err(e) if may_close && transport::peer_closed(&e) => closed = true,
-            Err(e) => return Err(format!("{step}: {e}")),
         }
-        if !closed {
+        if closed {
+            lane.closed = true;
+        } else {
             transport::write_frame(&mut *lane.capture, &reply, 0)?;
             ensure(
                 reply.get(..4) == Some(&self.xid.to_be_bytes()[..]),
@@ -361,6 +369,7 @@ impl<'a> Recorder<'a> {
     /// `step` answers, and return its CALL bytes.
     pub(super) fn callback(&mut self, step: &'static str, rows: Rows<'_>) -> Result<Vec<u8>> {
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
+        ensure(!lane.closed, "a callback wait after the server closed the connection")?;
         if self.callbacks.is_empty() {
             let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
             let record = transport::record(&mut *stream)

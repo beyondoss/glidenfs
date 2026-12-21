@@ -12,17 +12,70 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
-/// Whether `error` (from `record` or `send_call`) says the peer closed the connection: the end of the
-/// stream before a whole record, or a reset or broken pipe.
-#[cfg(test)]
-pub(super) fn peer_closed(error: &str) -> bool {
-    [
-        "failed to fill whole buffer",
-        "Connection reset",
-        "Broken pipe",
-    ]
-    .iter()
-    .any(|text| error.contains(text))
+/// What a read at a record boundary found.
+pub(super) enum Next {
+    Record(Vec<u8>),
+    /// The peer closed the connection before the first byte of a record: a clean end of stream or a reset.
+    Closed,
+}
+
+/// Whether `error` is the peer ending or resetting the connection (a write that meets one means the
+/// server already closed it).
+pub(super) fn peer_closed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
+}
+
+/// Read exactly `n` more bytes, appending every byte actually read to `raw` even when the read fails.
+fn take(reader: &mut dyn Read, n: usize, raw: &mut Vec<u8>) -> std::io::Result<()> {
+    let end = raw.len() + n;
+    while raw.len() < end {
+        let mut chunk = vec![0; (end - raw.len()).min(1 << 16)];
+        match reader.read(&mut chunk) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(got) => raw.extend_from_slice(chunk.get(..got).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The outcome of a read that failed with `e` after `raw` bytes of a record: a close only when nothing of
+/// the record had arrived.
+fn cut(raw: &[u8], e: &std::io::Error, capture: &mut dyn Write) -> Result<Next> {
+    use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
+    if raw.is_empty() && matches!(e.kind(), UnexpectedEof | ConnectionReset) {
+        return Ok(Next::Closed);
+    }
+    write_frame(capture, raw, 0)?;
+    Err(format!("a record was cut after {} bytes: {e}", raw.len()))
+}
+
+/// `record`, but a connection the peer closed before the first byte of the record is `Closed`, not an
+/// error. Anything that ends a record part-way (a cut marker, fragment or reply) is a failure, never a
+/// close: the bytes read so far go to `capture` as one frame so the cut stays in the evidence, and the
+/// decoder rejects it.
+pub(super) fn record_or_closed(reader: &mut dyn Read, capture: &mut dyn Write) -> Result<Next> {
+    let mut raw = Vec::new();
+    let mut bytes = Vec::new();
+    for _ in 0..256 {
+        let at = raw.len();
+        if let Err(e) = take(reader, 4, &mut raw) {
+            return cut(&raw, &e, capture);
+        }
+        let marker = u32::from_be_bytes(raw.get(at..at + 4).and_then(|w| w.try_into().ok()).ok_or("marker")?);
+        let n = usize::try_from(marker & !LAST).map_err(|_| "invalid fragment length")?;
+        ensure(n <= MAX - bytes.len(), "RPC exceeds 1 MiB")?;
+        if let Err(e) = take(reader, n, &mut raw) {
+            return cut(&raw, &e, capture);
+        }
+        bytes.extend_from_slice(raw.get(at + 4..).ok_or("fragment")?);
+        if marker & LAST != 0 {
+            return Ok(Next::Record(bytes));
+        }
+    }
+    Err("exceeded 256 fragments per record".into())
 }
 
 fn read_word(reader: &mut dyn Read) -> Result<u32> {
@@ -69,6 +122,13 @@ pub(super) fn write_frame(writer: &mut dyn Write, bytes: &[u8], mask: u32) -> Re
 
 pub(super) fn send_call(stream: &mut TcpStream, req: &[u8]) -> Result<()> {
     write_frame(stream, req, LAST)
+}
+
+/// `send_call` with the typed error, for a caller that must tell a closed connection from a failure.
+pub(super) fn send_call_io(stream: &mut TcpStream, req: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(req.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    stream.write_all(&(LAST | len).to_be_bytes())?;
+    stream.write_all(req)
 }
 
 pub(super) enum Channel<'a> {
@@ -176,6 +236,30 @@ mod tests {
         assert!(record(&mut [0xff; 4].as_slice()).is_err());
         assert!(record(&mut [0; 1024].as_slice()).is_err());
         assert!(record(&mut [0x80, 0, 0, 4, 9].as_slice()).is_err());
+        Ok(())
+    }
+
+    /// verify/EVIDENCE.md "Closed connections": only a stream that ends before the first byte of a record is
+    /// a close; a cut marker, fragment or payload fails and keeps its bytes in the capture.
+    #[test]
+    fn only_an_end_before_a_record_is_a_close() -> Result<()> {
+        let mut capture = Vec::new();
+        assert!(matches!(
+            record_or_closed(&mut [].as_slice(), &mut capture)?,
+            Next::Closed
+        ));
+        assert!(capture.is_empty());
+        let whole = [0x80, 0, 0, 3, 1, 2, 3];
+        assert!(matches!(
+            record_or_closed(&mut whole.as_slice(), &mut capture)?,
+            Next::Record(bytes) if bytes == [1, 2, 3]
+        ));
+        for cut in [&whole[..2], &whole[..5], &[0, 0, 0, 1, 7][..]] {
+            let mut capture = Vec::new();
+            assert!(record_or_closed(&mut &cut[..], &mut capture).is_err());
+            let mut kept = capture.as_slice();
+            assert_eq!(read_frame(&mut kept)?, cut);
+        }
         Ok(())
     }
 }

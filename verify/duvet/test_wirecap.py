@@ -159,6 +159,20 @@ class Direction(unittest.TestCase):
         with self.assertRaisesRegex(w.WireError, "answers no call"):
             w.exchanges(capture(c, plain))
 
+    def test_a_closed_call_is_the_last_frame_and_never_answered(self):
+        # verify/EVIDENCE.md "Closed connections": nothing follows a closed call, and no reply answers it.
+        a = [call(1, seq_args(SID, 1, 0, 0)), reply(1, ("SEQUENCE", "BADSLOT", b""))]
+        b = call(2, seq_args(SID, 2, 0, 0))
+        self.assertIsNone(w.exchanges(capture(*a, b), {2})[1].reply)
+        with self.assertRaisesRegex(w.WireError, "between a call and its reply"):
+            w.exchanges(capture(*a, b), set())
+        with self.assertRaisesRegex(w.WireError, "frames follow its call"):
+            w.exchanges(capture(*a, b, *a), {2})
+        with self.assertRaisesRegex(w.WireError, "frames follow its call"):
+            w.exchanges(capture(b, call(3, seq_args(SID, 3, 0, 0)), reply(3, ("SEQUENCE", "BADSLOT", b""))), {2})
+        answered = w.exchanges(capture(b, reply(2, ("SEQUENCE", "BADSLOT", b""))), {2})
+        self.assertIsNotNone(answered[0].reply)  # a claim over an answered call leaves the reply in place
+
     def test_cb_null_and_cb_recall(self):
         null = Back(rpc_call(2, self.PROG, 1, 0))
         recall = cb_call(3, self.PROG, (11, SID + u32(1, 0, 0, 0, 0)), (4, u32(1) + bytes(12) + u32(0) + opaque(b"fh")))

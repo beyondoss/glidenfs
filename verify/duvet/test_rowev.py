@@ -6,6 +6,7 @@ import unittest
 
 from capsynth import call, capture, dump, manifest, opaque, reply, seq_args, seq_res, u32
 import rowev
+import wirecap as w
 import wirecap
 
 SID = bytes(range(16))
@@ -209,6 +210,76 @@ class Rows(unittest.TestCase):
         data["demo", "glidenfs"].manifest["rows"][1]["closed"] = True
         got, _ = rowev.decide(table, data, BUILD, outcomes=self.outcomes)
         self.assertEqual(got["D2"].state, "rejected")
+
+    def closed_data(self):
+        """The demo case where Linux closes the connection at D2's call, the last frame of its capture."""
+        data = self.data()
+        linux = data["demo", "linux"]
+        linux.captures["client.wire"] = capture(*pair(1, 0, 0, "SEQ_MISORDERED"), call(2, seq_args(SID, 1, 9, 9)))
+        for entry in linux.manifest["rows"]:
+            if entry["xid"] in (3, 4):
+                entry["xid"] = 1
+            if entry["id"] == "D2":
+                entry["closed"] = True
+        (self.root / "closed.toml").write_text(TABLE.replace('expect = ["SEQUENCE:INVAL"]', 'expect = ["CLOSED"]'))
+        return data, rowev.Table(self.root / "closed.toml")
+
+    def test_a_closed_exchange_passes_only_a_check_that_expects_closed(self):
+        # verify/EVIDENCE.md: CLOSED satisfies only an explicit expectation; no expectation passes nothing.
+        ex = w.exchanges(capture(call(2, seq_args(SID, 1, 9, 9))), {2})[0]
+        base = {"expect": [], "assert": []}
+        self.assertTrue(rowev.judge(base, ex, {}))
+        self.assertTrue(rowev.judge({**base, "expect_any": []}, ex, {}))
+        self.assertTrue(rowev.judge({**base, "expect": ["SEQUENCE:OK"]}, ex, {}))
+        self.assertTrue(rowev.judge({**base, "expect_any": [["SEQUENCE:OK"]]}, ex, {}))
+        self.assertTrue(rowev.judge({**base, "rpc": "SUCCESS"}, ex, {}))
+        self.assertEqual(rowev.judge({**base, "expect": ["CLOSED"]}, ex, {}), [])
+        self.assertEqual(rowev.judge({**base, "expect_any": [["SEQUENCE:OK"], ["CLOSED"]]}, ex, {}), [])
+
+    def test_a_closed_claim_the_capture_does_not_back_is_rejected(self):
+        data, table = self.closed_data()
+        linux = data["demo", "linux"]
+        entry = next(e for e in linux.manifest["rows"] if e["id"] == "D2")
+        good = linux.captures["client.wire"]
+
+        def reasons():
+            got, _ = rowev.decide(table, data, BUILD, outcomes=self.outcomes)
+            self.assertNotEqual(got["D2"].state, "verified")
+            return "; ".join(got["D2"].reasons)
+
+        # A frame after the closed call: the server cannot have sent it on a closed connection.
+        linux.captures["client.wire"] = good + capture(*pair(7, 1, 0, "OK"))
+        self.assertIn("frames follow its call", reasons())
+        linux.captures["client.wire"] = good
+        for bad in ("yes", 1, 0):
+            entry["closed"] = bad
+            self.assertIn("malformed closed claim", reasons())
+        entry["closed"] = True
+        entry["back"] = True
+        self.assertIn("malformed closed claim", reasons())
+
+    def test_controls_forge_delete_and_append_around_closed_exchanges(self):
+        data, table = self.closed_data()
+        names = list(rowev.controls(table, data, BUILD, outcomes=self.outcomes))
+        for expected in ("claim linux demo closed for the answered D1",
+                         "delete the reply of D1 from linux demo",
+                         "delete the reply of D1 from linux demo and claim it closed",
+                         "claim linux demo answered, not closed, for D2",
+                         "append a frame after the closed call of D2 in linux demo"):
+            self.assertIn(expected, names)
+
+    def test_controls_pick_the_entry_by_row_step_capture_and_direction(self):
+        # Two entries share a row id and xid on different captures: the control must tamper with its own.
+        data = self.data()
+        glide = data["demo", "glidenfs"]
+        glide.manifest["captures"] = ["client.wire", "client-b.wire"]
+        glide.captures["client-b.wire"] = wire("BADSLOT")
+        glide.manifest["rows"].append({"capture": "client-b.wire", "id": "D2", "step": "slot", "xid": 2, "offsets": [20]})
+        key = rowev._key(glide.manifest["rows"][-1])
+        self.assertIs(rowev._entry(glide, key), glide.manifest["rows"][-1])
+        with self.assertRaisesRegex(ValueError, "0 manifest entries"):
+            rowev._entry(glide, ("D2", "slot", "client-b.wire", True, 2))
+        list(rowev.controls(self.table, data, BUILD, outcomes=self.outcomes))
 
     def test_load_reads_the_peer_directories(self):
         for role, directory in rowev.PEERS.items():
