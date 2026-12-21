@@ -88,10 +88,18 @@ fn ns_create_and_open_create_apply_client_set_times() -> Result<()> {
         let bitmap = [0, 1 << bit];
         let (op, name, skip) = if open {
             // OPEN4resok: stateid (16), change_info4 (20), rflags (4).
-            (open_create(b"n", &bitmap, &client_time(MILLENNIUM))?, "n", 40)
+            (
+                open_create(b"n", &bitmap, &client_time(MILLENNIUM))?,
+                "n",
+                40,
+            )
         } else {
             // CREATE4resok: change_info4.
-            (create_dir(b"n", &bitmap, &client_time(MILLENNIUM))?, "n", 20)
+            (
+                create_dir(b"n", &bitmap, &client_time(MILLENNIUM))?,
+                "n",
+                20,
+            )
         };
         let reply = f.at(&mut p, Place::Root, &op)?;
         assert_eq!(reply.status, 0, "open {open}, bit {bit}");
@@ -169,7 +177,11 @@ fn readdir_attrs(words: &[u32]) -> Result<Output> {
     a.word(OP_READDIR);
     a.quad(0);
     a.quad(0);
-    a.words(&[1 << 16, 1 << 16, u32::try_from(words.len()).map_err(|_| BAD_XDR)?]);
+    a.words(&[
+        1 << 16,
+        1 << 16,
+        u32::try_from(words.len()).map_err(|_| BAD_XDR)?,
+    ]);
     a.words(words);
     Ok(a)
 }
@@ -259,7 +271,9 @@ fn ns_component_name_validity_table_holds_for_every_name_operation() -> Result<(
         let got = f.at(&mut p, Place::Root, &rename_old)?.status;
         assert_eq!(got, want.0, "RENAME old {bad:?}");
         // RENAME newname, with a valid oldname, from the export to itself.
-        let got = f.at_all(&mut p, Place::Root, &[&savefh, &rename_new])?.status;
+        let got = f
+            .at_all(&mut p, Place::Root, &[&savefh, &rename_new])?
+            .status;
         assert_eq!(got, want.0, "RENAME new {bad:?}");
         // LINK newname: saved is the source file, current the directory.
         let link = named(OP_LINK, bad)?;

@@ -531,7 +531,10 @@ fn at_attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()>
     let file = Place::Child(b"f");
     let supported = bits_of(&must_attr(&f, &mut p, file, 0)?)?;
     for n in REQUIRED {
-        assert!(supported.contains(&n), "REQUIRED attribute {n} is advertised");
+        assert!(
+            supported.contains(&n),
+            "REQUIRED attribute {n} is advertised"
+        );
     }
     // NA-07: ids beyond the defined set (up to 127) are not supported either.
     for n in 0..=LAST_ID {

@@ -60,7 +60,6 @@ pub(super) fn readdir(ops: &mut Files<'_>, words: &[u32]) -> Result<Vec<u8>> {
     op(ops, 26, &a.0)
 }
 
-
 pub(super) fn bitmap_of(n: u32) -> Vec<u32> {
     let mut words = vec![0; (n / 32 + 1) as usize];
     words[(n / 32) as usize] = 1 << (n % 32);
