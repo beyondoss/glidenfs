@@ -725,3 +725,62 @@ quote = "The server may choose to invalidate the session and the associated clie
 [[row.check]]
 step = "locku-after-expiry"
 expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:EXPIRED"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:ADMIN_REVOKED"]]
+
+# LK-13..LK-15 (LOCK on an object that is not an ordinary file) and LK-38 (a lock stateid on another file): the
+# non-ordinary objects and the second file are made in a scratch directory (locking_rows/scratch.rs).
+# LK-13 reading: RFC 8881 §18.10.3 says, of LOCK itself, "If the current filehandle is not an ordinary file, an error
+# will be returned ... In the case that the current filehandle represents an object of type NF4DIR, NFS4ERR_ISDIR is
+# returned." The sentence has no stateid condition, and a directory cannot be opened, so no open stateid of this
+# client can name it: the competing answer is BAD_STATEID (§8.2.4: the table entry "does not match the current
+# filehandle"). The case sends a valid open stateid of this client (for another file), so the two readings give
+# different statuses. §18.10.3 states the type error as the result for the type, §8.2.4 lists what the stateid check
+# returns, and the type is a property of the current filehandle that PUTFH already fixed; ISDIR is therefore the
+# status the RFC requires. A server that checks the stateid first deviates; none does here.
+
+[[row]]
+id = "LK-13"
+case = "locking"
+offsets = [1151942]
+quote = "In the case that the current filehandle represents an object of type NF4DIR, NFS4ERR_ISDIR is returned."
+
+[[row.check]]
+step = "lock-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:ISDIR"]
+
+[[row]]
+id = "LK-14"
+case = "locking"
+offsets = [1152050]
+quote = "If the current filehandle designates a symbolic link, NFS4ERR_SYMLINK is returned."
+
+[[row.check]]
+step = "lock-symlink"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:SYMLINK"]
+
+[[row]]
+id = "LK-15"
+case = "locking"
+offsets = [1152140]
+quote = "In all other cases, NFS4ERR_WRONG_TYPE is returned."
+
+[[row.check]]
+step = "lock-fifo"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:WRONG_TYPE"]
+
+[[row.check]]
+step = "lock-socket"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:WRONG_TYPE"]
+
+[[row]]
+id = "LK-38"
+case = "locking"
+offsets = [395055]
+quote = "If the selected table entry does not match the current filehandle, return NFS4ERR_BAD_STATEID."
+
+[[row.check]]
+step = "locku-other-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "lock-other-file"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
