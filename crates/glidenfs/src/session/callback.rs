@@ -143,7 +143,10 @@ impl Offer {
                     let from_client = x
                         .opaque(256)
                         .map_err(|_| {
-                            MALFORMED_HANDLES.bump("callback_handle_malformed", &"opaque over 256 bytes or truncated");
+                            MALFORMED_HANDLES.bump(
+                                "callback_handle_malformed",
+                                &"opaque over 256 bytes or truncated",
+                            );
                             INVAL
                         })?
                         .into();
