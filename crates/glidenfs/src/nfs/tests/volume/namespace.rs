@@ -399,7 +399,7 @@ pub(super) fn to_export_root() -> Result<[Output; 2]> {
 
 /// A COMPOUND of GETFH, an operation, GETFH: the second GETFH is the
 /// first's result byte for byte, so the operation kept the current filehandle.
-fn assert_keeps_the_handle(
+pub(super) fn assert_keeps_the_handle(
     f: &Fixture,
     p: &mut Peer,
     at: &[u8],

@@ -7,6 +7,7 @@ use super::*;
 
 mod attrs;
 mod io;
+mod locks;
 mod namespace;
 mod open;
 mod state;
