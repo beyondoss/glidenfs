@@ -230,11 +230,7 @@ fn readdir_from(cookie: u64, verifier: [u8; 8], dircount: u32, maxcount: u32) ->
 /// READDIR successes (RFC 8881 §18.23.3) in a directory made to hold exactly two entries, then the pseudo-root.
 fn list_directory(w: &mut Walk<'_, '_>, root: &Call, in_dir: &Call) -> Result<()> {
     let getfh = ops(&[OP_GETFH]);
-    let sent = w.go(
-        "create-ls",
-        &[],
-        &[in_dir, &create_dir("ns-ls")?, &getfh],
-    )?;
+    let sent = w.go("create-ls", &[], &[in_dir, &create_dir("ns-ls")?, &getfh])?;
     let ls = putfh(&handle_after(&sent, &[22, OP_CREATE])?)?;
     w.go("create-e1", &[], &[&ls, &create_dir("ns-e1")?])?;
     w.go("create-e2", &[], &[&ls, &create_dir("ns-e2")?])?;
