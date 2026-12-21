@@ -315,6 +315,10 @@ step = "trailing-bytes"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETFH:BADXDR"]
 assert = ["req.trailing == 4"]
 
+[row.deviation.linux]
+why = "Linux nfsd never checks for bytes after the last operation and runs the COMPOUND; RFC 8881 §15.1.1.1 says an operation whose arguments do not match its XDR definition answers BADXDR, and the COMPOUND's count fixes the argarray (finding R-4, lead decision: the last operation answers BADXDR unexecuted)"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETFH:OK"]
+
 [[row]]
 id = "RC14"
 case = "remainder"
