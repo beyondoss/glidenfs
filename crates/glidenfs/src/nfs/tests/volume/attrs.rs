@@ -4,7 +4,7 @@
 use super::namespace::{named, opaque_bytes, raw, readdir_all, typed_tree};
 use super::*;
 use crate::status::{
-    BADHANDLE, INVAL, NO_FH, NOENT, NOT_SAME, NOTDIR, NOTSUPP, SAME, STALE, TOOSMALL,
+    ATTRNOTSUPP, BADHANDLE, INVAL, NO_FH, NOENT, NOT_SAME, NOTDIR, NOTSUPP, SAME, STALE, TOOSMALL,
 };
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -495,5 +495,97 @@ fn at_secinfo_lists_flavors_and_consumes_the_current_filehandle() -> Result<()> 
             .status,
         NO_FH.0
     );
+    Ok(())
+}
+
+/// RFC 8881 §5.6/§5.7 Tables 4 and 5, column Acc. W is write-only (SETATTR may
+/// set, GETATTR may not retrieve); RW is read/write; everything else is R.
+const WRITE_ONLY: [u32; 6] = [48, 54, 63, 70, 72, 74];
+const READ_WRITE: [u32; 14] = [4, 12, 14, 25, 32, 33, 36, 37, 46, 49, 50, 58, 59, 73];
+/// REQUIRED attributes (§5.6 Table 4, including suppattr_exclcreat 75): every
+/// server MUST support them.
+const REQUIRED: [u32; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 75];
+/// Attribute ids are 0..=127 here; the defined set ends at 76 (§5.8).
+const LAST_ID: u32 = 127;
+const LAST_DEFINED_ID: u32 = 76;
+const ATTR_MODE_SET_MASKED: u32 = 74;
+const ATTR_RDATTR_ERROR: u32 = 11;
+
+/// SETATTR with the anonymous stateid of attribute `n` and an empty value.
+fn setattr_empty(n: u32) -> Result<Output> {
+    let bitmap = bitmap_of(&[n]);
+    let mut a = Output::default();
+    a.words(&[OP_SETATTR, 0, 0, 0, 0]);
+    a.word(u32::try_from(bitmap.len()).map_err(|_| BAD_XDR)?);
+    a.words(&bitmap);
+    a.opaque(&[])?;
+    Ok(a)
+}
+
+// The attribute table: every id against GETATTR, SETATTR, VERIFY and NVERIFY,
+// with the expected status derived from the RFC's access column and the
+// server's own supported_attrs.
+#[test]
+fn at_attribute_table_against_getattr_setattr_verify_and_nverify() -> Result<()> {
+    let (f, mut p) = tree()?;
+    let file = Place::Child(b"f");
+    let supported = bits_of(&must_attr(&f, &mut p, file, 0)?)?;
+    for n in REQUIRED {
+        assert!(supported.contains(&n), "REQUIRED attribute {n} is advertised");
+    }
+    // NA-07: ids beyond the defined set (up to 127) are not supported either.
+    for n in 0..=LAST_ID {
+        let write_only = WRITE_ONLY.contains(&n);
+        let writable = write_only || READ_WRITE.contains(&n);
+        let has = supported.contains(&n);
+        // GETATTR: supported and readable -> returned; otherwise omitted, OK.
+        // A write-only id is "not retrievable" (Table 4 legend); the RFC does
+        // not say whether GETATTR fails or omits it, so either is accepted,
+        // but the value must never be returned.
+        let reply = f.at(&mut p, file, &getattr_ids(&[n])?)?;
+        let (bits, data) = if reply.status == 0 {
+            parsed(&reply)?
+        } else {
+            assert!(write_only, "GETATTR {n} failed with {}", reply.status);
+            assert_eq!(reply.status, INVAL.0, "GETATTR write-only {n}");
+            (vec![], vec![])
+        };
+        let expect = if has && !write_only { vec![n] } else { vec![] };
+        assert_eq!(bits, expect, "GETATTR {n}");
+        // SETATTR with a read-only id: INVAL; an unsupported writable id:
+        // ATTRNOTSUPP (§18.30.4).
+        let got = f.at(&mut p, file, &setattr_empty(n)?)?.status;
+        if !writable && n <= LAST_DEFINED_ID {
+            assert_eq!(got, INVAL.0, "SETATTR read-only {n}");
+        } else if !has && n != ATTR_MODE_SET_MASKED {
+            // mode_set_masked decodes a body first.
+            assert_eq!(got, ATTRNOTSUPP.0, "SETATTR unsupported {n}");
+        }
+        // VERIFY / NVERIFY (§18.15.4, §18.31.4): rdattr_error and set-only ids
+        // are INVAL; an unsupported attribute is ATTRNOTSUPP; a supported one
+        // compares by value, so its own GETATTR value is SAME / matches.
+        for (code, same) in [(OP_VERIFY, 0), (OP_NVERIFY, SAME.0)] {
+            let got = f.at(&mut p, file, &fattr(code, &[n], &data)?)?.status;
+            let want = if n == ATTR_RDATTR_ERROR || write_only {
+                INVAL.0
+            } else if !has {
+                ATTRNOTSUPP.0
+            } else {
+                same
+            };
+            // Filesystem-wide counters (files_*, space_*) move with other
+            // processes' activity on the same filesystem; only their
+            // comparison outcome may differ, never the error class.
+            let volatile = matches!(n, 21..=23 | 42..=44) && has;
+            if volatile {
+                assert!(
+                    [0, SAME.0, NOT_SAME.0].contains(&got),
+                    "op {code} attribute {n}: {got}"
+                );
+            } else {
+                assert_eq!(got, want, "op {code} attribute {n}");
+            }
+        }
+    }
     Ok(())
 }
