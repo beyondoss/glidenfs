@@ -21,6 +21,9 @@ use super::state_rows::{F15, H18, K05, K11, L02, L04, L08, O11, O12, R01, R02, S
 use super::*;
 use std::path::Path;
 
+mod grace;
+pub(crate) use grace::locking_grace;
+
 /// The clientid and session a case holds on one boot of the server.
 struct Boot {
     client: u64,

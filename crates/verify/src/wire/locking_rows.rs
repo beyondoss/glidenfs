@@ -11,6 +11,7 @@ use super::evidence::{
 use super::*;
 use std::path::Path;
 
+mod more;
 mod ranges;
 mod scratch;
 
@@ -122,6 +123,25 @@ pub(super) const TI_12: (&str, &[u64]) = ("TI-12", &[1_346_950]);
 #[cfg(feature = "krb5i")]
 pub(super) const TI_14: (&str, &[u64]) = ("TI-14", &[932_210]);
 
+const LK_31: (&str, &[u64]) = ("LK-31", &[456_376]);
+const LK_34: (&str, &[u64]) = ("LK-34", &[457_896]);
+const LK_42: (&str, &[u64]) = ("LK-42", &[935_630]);
+const LK_45: (&str, &[u64]) = ("LK-45", &[1_121_574]);
+pub(super) const LK_54: (&str, &[u64]) = ("LK-54", &[415_635]);
+pub(super) const LK_55: (&str, &[u64]) = ("LK-55", &[938_902]);
+pub(super) const LK_56: (&str, &[u64]) = ("LK-56", &[938_071]);
+const LK_57: (&str, &[u64]) = ("LK-57", &[1_191_319]);
+const LK_59: (&str, &[u64]) = ("LK-59", &[446_958]);
+const LK_60: (&str, &[u64]) = ("LK-60", &[449_329]);
+const LK_61: (&str, &[u64]) = ("LK-61", &[444_026]);
+const LK_63: (&str, &[u64]) = ("LK-63", &[243_450]);
+const LK_65: (&str, &[u64]) = ("LK-65", &[1_148_941]);
+const TI_07: (&str, &[u64]) = ("TI-07", &[243_450]);
+const TI_09: (&str, &[u64]) = ("TI-09", &[1_252_884]);
+const TI_10: (&str, &[u64]) = ("TI-10", &[1_251_399]);
+const TI_33: (&str, &[u64]) = ("TI-33", &[1_322_627]);
+const TI_35: (&str, &[u64]) = ("TI-35", &[389_273]);
+
 /// One client of the case: its client id, its session and the next slot-0 sequence id.
 struct Client {
     id: u64,
@@ -187,7 +207,13 @@ fn lock_again(kind: u32, offset: u64, length: u64, held: &StateId) -> Call {
     call
 }
 
-fn lockt(kind: u32, offset: u64, length: u64, client: u64, owner: &[u8]) -> Result<Call> {
+pub(super) fn lockt(
+    kind: u32,
+    offset: u64,
+    length: u64,
+    client: u64,
+    owner: &[u8],
+) -> Result<Call> {
     let mut call = ops(&[OP_LOCKT, kind]);
     call.quad(offset);
     call.quad(length);
@@ -400,6 +426,19 @@ fn cross_export(
     rec.to(Export::B)?;
     let at_b = then(putfh(&directory_b)?, &getfh());
     send(rec, &mut c, "root-fh-export-b", &[TI_19], 2, &at_b)?;
+    // A special stateid is no client's: it reads B's file as it reads A's.
+    let anonymous = then(
+        putfh(&file_b)?,
+        &super::io_recovery_rows::read(&[0; 16], 0, 1),
+    );
+    send(
+        rec,
+        &mut c,
+        "ti35-export-b-anonymous-read",
+        &[TI_35],
+        2,
+        &anonymous,
+    )?;
 
     // A's session, file handle, state and client id mean nothing on B.
     rec.call(
@@ -488,11 +527,13 @@ pub(crate) fn check(
         ))
     };
     let call = open_call(a.id, b"oa")?;
-    let reply = send(&mut rec, &mut a, "open-a", &[LK_62], 3, &call)?;
+    let reply = send(&mut rec, &mut a, "open-a", &[LK_62, LK_57], 3, &call)?;
     let (open_a, file) = open_result(&reply)?;
     let call = open_call(b.id, b"ob")?;
     let reply = send(&mut rec, &mut b, "open-b", &[LK_62], 3, &call)?;
     let (open_b, _) = open_result(&reply)?;
+    more::specials(&mut rec, (&mut a, &mut b), &file)?;
+    more::secinfo(&mut rec, &mut a)?;
     let with_file = |tail: Call| -> Call {
         let mut call = Call::default();
         call.putfh(&file).ok();
@@ -701,7 +742,9 @@ pub(crate) fn check(
         directory: &directory,
     };
     ranges::run(&mut rec, (&mut a, &mut b), &shared)?;
-    scratch::run(&mut rec, &mut a, &shared)?;
+    more::run(&mut rec, (&mut a, &mut b), &shared)?;
+    more::restarted_client(&mut rec, (&mut b, nonce), &shared)?;
+    scratch::run(&mut rec, (&mut a, &mut b), &shared)?;
 
     // CLOSE while B still holds a lock: the server frees the lock or refuses (§18.2.3).
     let call = with_file(with_stateid(OP_CLOSE, &open_b));

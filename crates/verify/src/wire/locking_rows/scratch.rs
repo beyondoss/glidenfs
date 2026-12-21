@@ -74,7 +74,7 @@ fn open_create(client: u64, name: &str) -> Result<Call> {
 
 pub(super) fn run(
     rec: &mut Recorder<'_>,
-    a: &mut Client,
+    (a, b): (&mut Client, &mut Client),
     shared: &ranges::Shared<'_>,
 ) -> Result<()> {
     let client = a.id;
@@ -135,6 +135,7 @@ pub(super) fn run(
     let call = then(then(putfh(&scratch)?, &open_create(a.id, "f2")?), &getfh());
     let reply = send(rec, a, "sc-open-f2", &[], 3, &call)?;
     let (open_f2, second) = open_result(&reply)?;
+    more::access_modes(rec, (a, b), (&scratch, &second, &open_f2))?;
     let on_file = then(
         putfh(shared.file)?,
         &lock_new(
@@ -170,6 +171,7 @@ pub(super) fn run(
         let call = then(Call(at_scratch.0.clone()), &remove(name)?);
         send(rec, a, step, &[], 2, &call)?;
     }
+    more::removed_file(rec, a, (&second, &open_f2))?;
     let call = then(putfh(shared.directory)?, &remove(SCRATCH)?);
     send(rec, a, "sc-rmdir", &[], 2, &call)?;
     Ok(())

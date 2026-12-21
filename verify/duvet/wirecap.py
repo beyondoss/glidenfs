@@ -132,6 +132,7 @@ ARGS = {
     "FREE_STATEID": f"{{stateid:{STATEID}}}",
     "TEST_STATEID": f"{{stateids:[{STATEID}]}}",
     "LOOKUP": "{objname:str}",
+    "SECINFO": "{name:str}",
     "GETATTR": "{attr_request:[u32]}",
     "WRITE": f"{{stateid:{STATEID} offset:u64 stable:u32 data:opaque}}",
     "READ": f"{{stateid:{STATEID} offset:u64 count:u32}}",

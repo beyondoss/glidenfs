@@ -695,6 +695,225 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
 step = "rg-b-second-range"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
 
+[[row]]
+id = "LK-31"
+case = "locking"
+offsets = [456376]
+quote = "When there is no such change, as, for example"
+
+[[row.check]]
+step = "lk31-lock-again"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+assert = ["res.LOCK.lock_stateid['other'] == req.LOCK.locker['body']['lock_stateid']['other']", "res.LOCK.lock_stateid['seqid'] >= req.LOCK.locker['body']['lock_stateid']['seqid']", "res.LOCK.lock_stateid['seqid'] <= req.LOCK.locker['body']['lock_stateid']['seqid'] + 1"]
+
+[[row]]
+id = "LK-34"
+case = "locking"
+offsets = [457896]
+quote = "When there is a change to the set of locked bytes associated with a different stateid"
+
+[[row.check]]
+step = "lk34-first-stateid-again"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OLD_STATEID"]]
+# Two stateids (different "other"): the first keeps its seqid, so the old seqid is current and LOCK succeeds.
+# One stateid: the second LOCK advanced it (RFC 8881 §9.4), so the seqid from before is old.
+assert = ["(res.status == 'OK') == (at('lk34-lock-second').res.LOCK.lock_stateid['other'] != at('lk34-lock-first').res.LOCK.lock_stateid['other'])"]
+
+[[row]]
+id = "LK-42"
+case = "locking"
+offsets = [935630]
+quote = "The client attempted a READ, WRITE, LOCK, or other operation not"
+
+[[row.check]]
+step = "lk42-write-lock-on-read-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OPENMODE"]
+
+[[row]]
+id = "LK-45"
+case = "locking"
+offsets = [1121574]
+quote = "The server MUST return failure if any locks would exist"
+
+[[row.check]]
+step = "lk45-close-first-open"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"], ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:LOCKS_HELD"]]
+
+[[row.check]]
+step = "lk45-b-first-range"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]]
+# A CLOSE that succeeded left no lock of that open: its bytes are free. One that failed left them locked.
+assert = ["(at('lk45-close-first-open').res.status == 'OK') == (res.status == 'OK')"]
+
+[[row]]
+id = "LK-57"
+case = "locking"
+offsets = [1191319]
+quote = "OPEN4_RESULT_MAY_NOTIFY_LOCK indicates that the server may attempt"
+
+[[row.check]]
+step = "open-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+# GlideNFS sends no CB_NOTIFY_LOCK, so it does not say it may.
+assert = ["(res.OPEN.rflags & 32) == 0"]
+
+[row.check.deviation.linux]
+why = "Linux's OPEN reply carries rflags 0x24, OPEN4_RESULT_MAY_NOTIFY_LOCK set (nfsd sends CB_NOTIFY_LOCK)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["(res.OPEN.rflags & 32) == 32"]
+
+[[row]]
+id = "LK-59"
+case = "locking"
+offsets = [446958]
+quote = "When byte-range locks are advisory, they only prevent"
+
+[[row.check]]
+step = "lk59-b-write-over-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+
+[[row.check]]
+step = "lk59-b-read-over-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row]]
+id = "LK-60"
+case = "locking"
+offsets = [449329]
+quote = "For stateids returned by byte-range LOCK operations"
+
+[[row.check]]
+step = "lk60-write-with-rw-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+
+[[row.check]]
+step = "lk60-write-with-read-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OPENMODE"]
+
+[[row.check]]
+step = "lk60-read-with-read-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row]]
+id = "LK-61"
+case = "locking"
+offsets = [444026]
+quote = "Owners of opens and owners of byte-range locks are separate"
+
+[[row.check]]
+step = "lk61-a-lock-owner-named-as-open-owner"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "lk61-b-same-bytes-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+assert = ["res.LOCK.owner['clientid'] == at('exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "LK-63"
+case = "locking"
+offsets = [243450]
+quote = "If the server can definitively determine that a volatile filehandle"
+
+[[row.check]]
+step = "lk63-lock-removed-handle"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+
+# LK-65: [0,10) and [10,2^64-1) lock bytes 0 through 2^64-2. Byte 2^64-1 (offset and length both 2^64-1) is free;
+# the length of the DENIED reply is not asserted because the RFC has no length that names this finite range.
+[[row]]
+id = "LK-65"
+case = "locking"
+offsets = [1148941]
+quote = "To lock the file from a specific offset through the end-of-file"
+
+[[row.check]]
+step = "lk65-b-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+assert = ["res.LOCKT.offset == 0"]
+
+[[row.check]]
+step = "lk65-b-last-byte"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
+
+[row.check.deviation.linux]
+why = "Linux answers DENIED for offset 2^64-1 and length 2^64-1 although the lock ends below it; its DENIED reply for LOCKT [0,1) names offset 0 and length 2^63"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row]]
+id = "TI-07"
+case = "locking"
+offsets = [243450]
+quote = "If the server can definitively determine that a volatile filehandle"
+
+[[row.check]]
+step = "ti07-removed-handle"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+
+[[row]]
+id = "TI-09"
+case = "locking"
+offsets = [1252884]
+quote = "On success, the current filehandle is consumed (see"
+
+[[row.check]]
+step = "ti09-secinfo-consumes-fh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO:OK", "GETFH:NOFILEHANDLE"]
+
+[[row]]
+id = "TI-10"
+case = "locking"
+offsets = [1251399]
+quote = "SECINFO should apply the same access methodology used for LOOKUP"
+
+[[row.check]]
+step = "ti10-secinfo-absent-name"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO:NOENT"]
+
+[[row]]
+id = "TI-33"
+case = "locking"
+offsets = [1322627]
+quote = "Since the previous incarnation of the same client will no longer"
+
+[[row.check]]
+step = "ti33-b-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row.check]]
+step = "ti33-old-session-before-confirm"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "ti33-b-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
+
+[[row.check]]
+step = "ti33-old-session-after-confirm"
+expect = ["SEQUENCE:BADSESSION"]
+
+[[row]]
+id = "TI-35"
+case = "locking"
+offsets = [389273]
+quote = "Special stateids, unlike other stateids, are not associated"
+
+[[row.check]]
+step = "ti35-a-anonymous-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row.check]]
+step = "ti35-b-anonymous-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row.check]]
+step = "ti35-a-bypass-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row.check]]
+step = "ti35-export-b-anonymous-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
 [[case]]
 name = "locking_restart"
 test = "live_ext4_locking_restart"
@@ -863,3 +1082,42 @@ expect = ["SEQUENCE:OK", "PUTFH:STALE"]
 [row.check.deviation.linux]
 why = "one nfsd serves both exports: A's file handle names a file of the same server"
 expect = ["SEQUENCE:OK", "PUTFH:OK"]
+
+[[case]]
+name = "locking_grace"
+test = "live_ext4_locking_grace"
+
+[[row]]
+id = "LK-54"
+case = "locking_grace"
+offsets = [415635]
+quote = "If the server can reliably determine that granting a non-reclaim"
+
+[[row.check]]
+step = "lockt-grace"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:GRACE"]
+
+[[row]]
+id = "LK-55"
+case = "locking_grace"
+offsets = [938902]
+quote = "The reclaim attempted by the client has encountered a conflict"
+
+[[row.check]]
+step = "lock-reclaim-conflict"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:RECLAIM_CONFLICT"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd answers the conflicting reclaim with plain NFS4ERR_DENIED and the holder's lock (offset 0, length 1, READ, owner restart-lock-owner), not NFS4ERR_RECLAIM_CONFLICT"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row]]
+id = "LK-56"
+case = "locking_grace"
+offsets = [938071]
+quote = "The server has determined that a reclaim attempted by the client is"
+
+[[row.check]]
+step = "lock-reclaim-never-held"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCK:RECLAIM_BAD"]]
+

@@ -179,6 +179,7 @@ family's rows attached to its steps (`Marks`, `LeaseMarks`):
   holder's lock. Wired: sessions CL24, CL26, CL29; locking LK-51, LK-52; io-recovery SS-10, RV-01. The RFC
   lets a server keep an expired client's state, so a released client is judged by "BADSESSION at
   SEQUENCE if and only if STALE_CLIENTID at CREATE_SESSION", not by one fixed outcome.
+- `grace` (`live_ext4_locking_grace`): two clients hold an open and a read lock, the server restarts, and both reclaim in the grace period: LOCKT before the client's RECLAIM_COMPLETE (LK-54), a reclaim of a lock never held (LK-56), and a write reclaim over the other client's reclaimed lock (LK-55).
 - sessions SL35 (old session after a crash is BADSESSION) and SQ20 (RESTART_RECLAIM_NEEDED until
   RECLAIM_COMPLETE; a client with no state owes no reclaim, so the case opens a file first; Linux never
   sets the bit, declared as a deviation) keep their own case, `sessions`.

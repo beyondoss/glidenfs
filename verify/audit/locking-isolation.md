@@ -425,3 +425,17 @@ Each batch shares one fixture so later lanes record once.
   conflict choice, seqid advance) would let Verus own LK-01..03, 18, 19, 23,
   25, 30, 33, 34, 65 and let the hegel model run the same code. Today
   `locks.rs` mixes decisions with mutex handling; extract first, no behaviour change.
+
+## Row evidence status (round 5)
+
+Rows with independent wire evidence are listed in `verify/evidence/locking.toml` (verify/EVIDENCE.md). Of the rows
+not in that table, these are not wire evidence by their nature, with the reason:
+
+- No reply differs on a 64-bit server that never blocks, never detects a deadlock and never sends
+  CB_NOTIFY_LOCK: LK-06, LK-09, LK-22, LK-24, LK-58. A wait queue is a MAY with no reply of its own: LK-21.
+- Only visible after 2^32 operations or in internal bookkeeping or resource budgets with no RFC outcome:
+  LK-32, LK-50, LK-64, TI-23 to TI-29, TI-36.
+- Decided by the peer address, the launcher, a failing filesystem or the control channel, not a COMPOUND:
+  TI-02, TI-08, TI-20, TI-21, TI-22 (the dot-name replies are namespace NL-05), TI-30, TI-31, TI-34.
+- Need a second principal (the decoder cannot read RPCSEC_GSS, AUTH_SYS has one principal): TI-03, TI-04,
+  TI-11, TI-12, TI-14, TI-32.
