@@ -33,6 +33,7 @@ pub(crate) enum Site<'a> {
     /// `Directory::stage` created the temporary file and holds it open.
     Staged(std::os::fd::BorrowedFd<'a>),
     /// The revocation marker was created and is held open.
+    #[cfg(feature = "krb5i")]
     Marker(std::os::fd::BorrowedFd<'a>),
 }
 

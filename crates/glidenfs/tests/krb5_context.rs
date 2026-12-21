@@ -75,12 +75,7 @@ fn a_creation_request_needs_a_null_handle_and_a_mutual_context() -> Result<()> {
             ),
             // The client forwards its ticket-granting ticket: a delegated
             // credential is a credential the server must not hold.
-            (
-                "delegation",
-                &[],
-                both | CtxFlags::GSS_C_DELEG_FLAG,
-                false,
-            ),
+            ("delegation", &[], both | CtxFlags::GSS_C_DELEG_FLAG, false),
         ];
         for (what, handle, want, expect) in cases {
             let got = accepted(port, handle, want)?;
