@@ -123,8 +123,10 @@ impl Grace {
             Some(Kind::Eligible) => return Ok(()),
             Some(Kind::Participant) if kind == Kind::Participant => return Ok(()),
             None if book.records.len() >= snapshot::LIMIT => {
-                self.refused
-                    .bump("grace_records_refused", &"reclaim records at the book limit");
+                self.refused.bump(
+                    "grace_records_refused",
+                    &"reclaim records at the book limit",
+                );
                 return Err(DELAY);
             }
             _ => {}
