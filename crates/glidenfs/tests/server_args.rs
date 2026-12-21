@@ -235,3 +235,26 @@ fn an_export_that_is_a_link_or_not_a_directory_is_refused_at_startup() -> Result
     assert!(ended.is_err(), "a regular file: {ended:?}");
     Ok(())
 }
+
+// verify/isolation-design.md section 3.1 and `Peers::fixture`: the trusted
+// loopback fixture is one fixed address (127.0.0.1) and admits one peer, the
+// same address. A listener named by any other address, or granting any other
+// peer, is not the fixture and is refused at startup, as is one whose address
+// is not loopback; it must not fall through to an attested listener (which
+// would accept "127.0.0.2" as a tenant path and a peer).
+#[test]
+fn the_fixture_listener_is_loopback_and_grants_only_loopback() -> Result<()> {
+    let export = root("args-fixture-grant")?;
+    let export = export.to_str().unwrap_or_default();
+    let port = free_port()?;
+    for (address, grant, refused) in [
+        ("127.0.0.1", "127.0.0.1", false),
+        ("127.0.0.1", "127.0.0.2", true),
+        ("127.0.0.2", "127.0.0.1", true),
+        ("127.0.0.1", "127.0.0.1,127.0.0.2", true),
+    ] {
+        let ended = run(&[address, &port, export, grant], true);
+        assert_eq!(invalid(&ended), refused, "{address} {grant}: {ended:?}");
+    }
+    Ok(())
+}

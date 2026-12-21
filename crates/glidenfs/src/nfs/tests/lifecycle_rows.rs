@@ -180,6 +180,33 @@ fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
     Ok(())
 }
 
+// RFC 8881 §8.3: "the lease period ... is the period of time ... the server
+// is willing to wait for the client to renew". The server's own sweep (it runs
+// when no client is calling) drops a client whose lease has run out, and runs
+// no more often than once a second: a sweep 999 ms after the last one does
+// nothing, one exactly a second after does, and the clock it records is the
+// one it read. Drives the sweep with its clock, as the lease-time test above
+// drives `Sessions::expire`.
+#[test]
+fn the_idle_sweep_expires_an_overdue_client_once_a_second_and_not_before() -> Result<()> {
+    use crate::server::expire_leases;
+    let f = Fixture::new()?;
+    let (session, client) = f.fresh_session(256)?;
+    f.export.volume.complete(client)?;
+    assert_eq!(f.answers(session, 1)?, OK, "a live client");
+    let base = Instant::now();
+    let overdue = base + Duration::from_secs(3600);
+    let mut last = overdue - Duration::from_millis(999);
+    expire_leases(Some(&f.export), &mut last, overdue);
+    assert_eq!(last, overdue - Duration::from_millis(999), "too soon to sweep");
+    assert_eq!(f.answers(session, 2)?, OK, "no sweep, no expiry");
+    let mut last = overdue - Duration::from_secs(1);
+    expire_leases(Some(&f.export), &mut last, overdue);
+    assert_eq!(last, overdue, "the sweep ran at the clock it read");
+    assert_eq!(f.answers(session, 3)?, BAD_SESSION.0, "swept");
+    Ok(())
+}
+
 // RFC 8881 §18.35.3: "A server MUST NOT provide the same client ID to two
 // different incarnations of an eia_clientowner." §18.35.4 case 4: EXCHANGE_ID
 // on an unconfirmed record deletes it and generates a new client ID, and

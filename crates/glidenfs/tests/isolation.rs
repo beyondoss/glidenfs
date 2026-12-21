@@ -364,3 +364,80 @@ fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::
     assert_eq!(reply.len(), 28, "export three was shut out: {reply:?}");
     Ok(())
 }
+
+/// A held connection closed by its peer is forgotten by the export, and one
+/// that is still open is never forgotten (ARCHITECTURE.md "Who can access a
+/// volume?"): with the export's 256 connections all held silent (eight attested
+/// sources, 32 each), a ninth source is refused with no reply bytes; once ten
+/// of the held connections close, the ninth source is served; and a stop ends
+/// the server while 246 silent connections are still open, because the server
+/// still holds every one of them to wake it (a connection it had dropped from
+/// its registry would block the stop for the 180 s read timeout).
+#[test]
+fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::io::Result<()> {
+    use std::net::Ipv4Addr;
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: limits.maximum,
+            maximum: limits.maximum,
+        },
+    )?;
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let dir = root("iso-full-export")?;
+    let port = free_port()?;
+    let grant = (2..=10)
+        .map(|n| format!("127.0.0.{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let args: Vec<OsString> = [
+        "--attested",
+        "127.0.0.1",
+        port.to_string().as_str(),
+        dir.to_str().unwrap_or_default(),
+        grant.as_str(),
+    ]
+    .map(OsString::from)
+    .to_vec();
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(glidenfs::serve_until(&args, stop));
+    });
+    drop(connect(port)?);
+    let mut held = Vec::new();
+    for source in 2..=9 {
+        for _ in 0..32 {
+            held.push(connect_from(Ipv4Addr::new(127, 0, 0, source), port)?);
+        }
+    }
+    let ninth = Ipv4Addr::new(127, 0, 0, 10);
+    // Admission is decided as the server accepts: wait for it to hold all 256.
+    let mut refused = None;
+    for _ in 0..100 {
+        let reply = null_call(&mut connect_from(ninth, port)?)?;
+        if reply.is_empty() {
+            refused = Some(reply);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(refused.is_some(), "a 257th connection was served");
+    held.truncate(246);
+    let mut served = Vec::new();
+    for _ in 0..100 {
+        served = null_call(&mut connect_from(ninth, port)?)?;
+        if !served.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(served.len(), 28, "closing ten connections made no room");
+    stop.store(true, Ordering::Release);
+    let result = ended
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|_| std::io::Error::other("the server did not stop with connections open"))?;
+    assert!(result.is_ok(), "{result:?}");
+    drop(held);
+    Ok(())
+}

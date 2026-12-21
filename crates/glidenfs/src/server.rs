@@ -633,14 +633,19 @@ impl Gate<'_> {
     }
 }
 
-/// Once a second, drop expired leases.
-fn expire_leases(export: Option<&Export>, last: &mut std::time::Instant) {
-    if last.elapsed() < Duration::from_secs(1) {
+/// Once a second, drop expired leases. `last` is when the sweep last ran and
+/// `now` the clock the sweep reads.
+pub(crate) fn expire_leases(
+    export: Option<&Export>,
+    last: &mut std::time::Instant,
+    now: std::time::Instant,
+) {
+    if now.saturating_duration_since(*last) < Duration::from_secs(1) {
         return;
     }
-    *last = std::time::Instant::now();
+    *last = now;
     if let Some(export) = export
-        && let Err(e) = export.sessions.expire(&export.volume, *last)
+        && let Err(e) = export.sessions.expire(&export.volume, now)
     {
         report(format_args!("lease cleanup failed with status {}", e.0));
     }
@@ -658,16 +663,32 @@ fn next_connection(
         tv_sec: 1,
         tv_nsec: 0,
     };
-    match poll(fds, Some(&timeout)) {
-        Ok(0) | Err(rustix::io::Errno::INTR) => return Ok(None),
+    if !polled(poll(fds, Some(&timeout)))? {
+        return Ok(None);
+    }
+    settled(listener.accept())
+}
+
+/// What the accept loop does with poll(2)'s result: serve (`true`), look
+/// again (a timeout, a signal, or resource pressure after [`RETRY`]), or end
+/// the listener with the error.
+fn polled(result: Result<usize, rustix::io::Errno>) -> io::Result<bool> {
+    match result {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),
         Err(e) if resource_pressure(&e.into()) => {
             thread::sleep(RETRY);
-            return Ok(None);
+            Ok(false)
         }
-        Err(e) => return Err(e.into()),
-        Ok(_) => {}
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(true),
     }
-    match listener.accept() {
+}
+
+/// What the accept loop does with accept(2)'s result: serve, look again (the
+/// connection went away, a signal, or resource pressure after [`RETRY`]), or
+/// end the listener with the error.
+fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
         Ok(pair) => Ok(Some(pair)),
         Err(e)
             if matches!(
@@ -714,7 +735,7 @@ fn accept(
         let mut fds = [PollFd::new(&listener, PollFlags::IN)];
         let mut last = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
-            expire_leases(export, &mut last);
+            expire_leases(export, &mut last, std::time::Instant::now());
             let Some((stream, peer)) = next_connection(&listener, &mut fds)? else {
                 continue;
             };
@@ -780,6 +801,9 @@ fn handle(
     stream.set_write_timeout(timeout)?;
     rpc::tcp_connection(stream, export, stop, preauth, principal)
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(feature = "fixture")]
 #[test]
