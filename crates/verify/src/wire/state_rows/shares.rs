@@ -120,7 +120,7 @@ pub(super) fn run(
     let call = at_file(&on(a, "sd", ACCESS_READ | WANT_NO_DELEG, DENY_NONE)?)?;
     send(rec, a, "sh-sd-first", &[], 2, &call)?;
     let call = at_file(&on(a, "sd", ACCESS_BOTH | WANT_NO_DELEG, DENY_WRITE)?)?;
-    let reply = send(rec, a, "sh-sd-upgrade", &[], 2, &call)?;
+    let reply = send(rec, a, "sh-sd-upgrade", &[S04], 2, &call)?;
     let held = open_stateid(&reply, &[22])?;
     let call = at_file(&on(b, "sb2", ACCESS_WRITE | WANT_NO_DELEG, DENY_NONE)?)?;
     send(rec, b, "sh-b-write-denied-2", &[], 2, &call)?;
@@ -145,7 +145,7 @@ pub(super) fn run(
     // The current stateid chains OPEN, OPEN_DOWNGRADE and CLOSE in one COMPOUND (§8.2.3).
     let chain = then(
         then(
-            on(a, "sf", ACCESS_BOTH | WANT_NO_DELEG, DENY_NONE)?,
+            on(a, "sf", ACCESS_READ | WANT_NO_DELEG, DENY_NONE)?,
             &downgrade(&CURRENT, 0, ACCESS_READ, DENY_NONE),
         ),
         &close(0, &CURRENT),

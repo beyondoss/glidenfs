@@ -910,11 +910,16 @@ id = "ST-S04"
 case = "state"
 offsets = [465244]
 quote = "The OPEN is represented by a single stateid whose \"other\" value matches"
+
+[[row.check]]
 step = "sh-a-upgrade"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
-assert = [
-  "res.OPEN.stateid['other'] == at('sh-create-a').res.OPEN.stateid['other']",
-]
+assert = ["res.OPEN.stateid['other'] == at('sh-create-a').res.OPEN.stateid['other']"]
+
+[[row.check]]
+step = "sh-sd-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = ["res.OPEN.stateid['seqid'] == 2"]
 
 [[row]]
 id = "ST-O36"
@@ -1008,6 +1013,9 @@ case = "state"
 offsets = [480271]
 quote = "A server MAY support claim types of CLAIM_DELEGATE_PREV"
 step = "sh-claim-delegate-prev"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+[row.deviation.linux]
+why = "Linux answers NOTSUPP; RFC 8881 §15.2 lists no NFS4ERR_NOTSUPP for OPEN, and a server that declines the optional CLAIM_DELEGATE_PREV refuses the reclaim with NFS4ERR_NO_GRACE"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NOTSUPP"]
 
 [[row]]
