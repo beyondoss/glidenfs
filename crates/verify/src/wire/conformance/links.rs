@@ -200,7 +200,16 @@ const MASK: [u32; 3] = [0xfcf8_8fff, 0x00b8_be3e, 0x800];
 // reference does not support it.
 const FS_CHARSET_CAP: u32 = 1 << 12;
 fn mask(peer: Peer) -> [u32; 3] {
-    [MASK[0], MASK[1], MASK[2] | if peer == Peer::GlideNfs { FS_CHARSET_CAP } else { 0 }]
+    [
+        MASK[0],
+        MASK[1],
+        MASK[2]
+            | if peer == Peer::GlideNfs {
+                FS_CHARSET_CAP
+            } else {
+                0
+            },
+    ]
 }
 type Stamp = (i64, u32);
 pub(super) fn stamp(x: &mut Xdr<'_>) -> Result<Stamp> {
