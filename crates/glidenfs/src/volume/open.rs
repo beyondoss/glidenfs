@@ -8,6 +8,7 @@ use crate::status::{
     BAD_STATE, DELAY, INVAL, ISDIR, LOCKED, NO_GRACE, NOENT, OPENMODE, RECLAIM_BAD,
     RECLAIM_CONFLICT, SERVERFAULT, SHARE_DENIED, STALE,
 };
+use std::sync::MutexGuard;
 
 /// OPEN4args past its claim gates (RFC 8881 18.16.1).
 struct OpenArgs<'x> {
@@ -280,6 +281,98 @@ impl Files<'_> {
         Ok(())
     }
 
+    /// Revoke the opens of other clients that this OPEN's share modes
+    /// conflict with and whose holders yield (RFC 8881 §8.4.3).
+    fn yield_to_open(
+        &self,
+        grant: Option<&mut grace::Grant<'_>>,
+        opens: &mut HashMap<Other, Open>,
+        current: Option<&Arc<Node>>,
+        args: &OpenArgs<'_>,
+    ) -> Result<()> {
+        // A CLAIM_FH compound can hold an Arc across final retirement.
+        if let Some(node) = current
+            && node.detached()
+            && !Arc::ptr_eq(node, &self.volume.pinned(&node.id)?.ok_or(STALE)?)
+        {
+            return Err(STALE);
+        }
+        if let Some(node) = current {
+            let request = Modes {
+                access: args.access,
+                deny: args.deny,
+            };
+            // The share check of §9.7, as `scan_opens` makes it.
+            self.revoke_yielding_opens(grant, opens, node, |o| {
+                let held = Modes {
+                    access: o.access,
+                    deny: o.deny,
+                };
+                Scan::new(request).is_some_and(|mut scan| !scan.add(held, false))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The stateid this OPEN answers with, and the open it replaces: the
+    /// upgrade's own, or a fresh one while the open table has room.
+    fn open_stateid<'d>(
+        &self,
+        upgrade: Option<(StateId, &'d Arc<data::Descriptor>)>,
+        held: usize,
+    ) -> Result<(StateId, Option<&'d Arc<data::Descriptor>>)> {
+        if let Some((next, old)) = upgrade {
+            return Ok((next, Some(old)));
+        }
+        let fresh = self.volume.fresh_stateid()?;
+        if held >= self.volume.open_limit {
+            return Err(DELAY);
+        }
+        Ok((fresh, None))
+    }
+
+    /// OPEN of an existing file with a size attribute: truncate or extend it
+    /// behind the writeback barrier.
+    fn resize_for_open(
+        &self,
+        node: &Arc<Node>,
+        size: Option<u64>,
+        fd: &data::Descriptor,
+    ) -> Result<()> {
+        if let Some(size) = size {
+            let _barrier = node.barrier(&self.volume.writeback)?;
+            node.modify(|| fd.set_len(size))?;
+            self.volume.writeback.sync(fd)?;
+        }
+        Ok(())
+    }
+
+    /// Link the staged file under `name` and register its node. A failed
+    /// publication retires the node with the open table released first, so the
+    /// guard is taken by value and handed back on success.
+    fn publish_staged<'o>(
+        &self,
+        parent: &Arc<Node>,
+        name: &[u8],
+        fd: &data::Descriptor,
+        opens: MutexGuard<'o, HashMap<Other, Open>>,
+    ) -> Result<(Arc<Node>, MutexGuard<'o, HashMap<Other, Open>>)> {
+        let node = self.volume.pin(fd.try_clone()?, cache::Source::Staged)?;
+        let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        if let Err(e) = self.volume.publish(parent, name, || {
+            mutate_namespace([parent, &node], || {
+                fs::linkat(fs::CWD, staged, &parent.file, name, AtFlags::SYMLINK_FOLLOW)?;
+                self.volume.remember(&node, parent, name)
+            })
+        }) {
+            node.detached.store(true, Ordering::Release);
+            drop(opens);
+            self.volume.retire(&node)?;
+            return Err(e);
+        }
+        Ok((node, opens))
+    }
+
     pub(crate) fn open_request(
         &mut self,
         req: &args::OpenRequest<'_>,
@@ -307,27 +400,7 @@ impl Files<'_> {
         };
         let _exclusive = Self::open_exclusive(&current, &args)?;
         let mut opens = lock(&self.volume.opens)?;
-        // A CLAIM_FH compound can hold an Arc across final retirement.
-        if let Some(node) = &current
-            && node.detached()
-            && !Arc::ptr_eq(node, &self.volume.pinned(&node.id)?.ok_or(STALE)?)
-        {
-            return Err(STALE);
-        }
-        if let Some(node) = &current {
-            let request = Modes {
-                access: args.access,
-                deny: args.deny,
-            };
-            // The share check of §9.7, as `scan_opens` makes it.
-            self.revoke_yielding_opens(grant.as_mut(), &mut opens, node, |o| {
-                let held = Modes {
-                    access: o.access,
-                    deny: o.deny,
-                };
-                Scan::new(request).is_some_and(|mut scan| !scan.add(held, false))
-            })?;
-        }
+        self.yield_to_open(grant.as_mut(), &mut opens, current.as_ref(), &args)?;
         let Scanned {
             grants,
             upgrade,
@@ -340,44 +413,22 @@ impl Files<'_> {
             fresh = reopen(current.as_ref().ok_or(BAD_STATE)?, granted.access)?;
         }
         let Modes { access, deny } = granted;
-        let (state, replacing) = if let Some((next, old)) = upgrade {
-            (next, Some(old))
-        } else {
-            let fresh = self.volume.fresh_stateid()?;
-            if opens.len() >= self.volume.open_limit {
-                return Err(DELAY);
-            }
-            (fresh, None)
-        };
+        let (state, replacing) = self.open_stateid(upgrade, opens.len())?;
         let fd = self.volume.data_slots.retain(
             fresh,
             if access == 3 { both_fd } else { requested_fd },
             replacing,
         )?;
         let (node, after) = grace::Grant::install(grant, || {
-            let node = if let Some(node) = &current {
-                if let Some(size) = args.attrs.size {
-                    let _barrier = node.barrier(&self.volume.writeback)?;
-                    node.modify(|| fd.set_len(size))?;
-                    self.volume.writeback.sync(&fd)?;
+            let (node, mut opens) = match &current {
+                Some(node) => {
+                    self.resize_for_open(node, args.attrs.size, &fd)?;
+                    (node.clone(), opens)
                 }
-                node.clone()
-            } else {
-                let name = publish.ok_or(INVAL)?;
-                let node = self.volume.pin(fd.try_clone()?, cache::Source::Staged)?;
-                let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
-                if let Err(e) = self.volume.publish(&parent, name, || {
-                    mutate_namespace([&parent, &node], || {
-                        fs::linkat(fs::CWD, staged, &parent.file, name, AtFlags::SYMLINK_FOLLOW)?;
-                        self.volume.remember(&node, &parent, name)
-                    })
-                }) {
-                    node.detached.store(true, Ordering::Release);
-                    drop(opens);
-                    self.volume.retire(&node)?;
-                    return Err(e);
+                None => {
+                    let name = publish.ok_or(INVAL)?;
+                    self.publish_staged(&parent, name, &fd, opens)?
                 }
-                node
             };
             if let Some(dir) = sync_parent {
                 self.volume.writeback.sync(&dir)?;
