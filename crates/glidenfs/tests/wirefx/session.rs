@@ -1,4 +1,5 @@
-//! Restart and lease expiry as a client sees them: SS-03, SS-10, LK-51.
+//! Restart and lease expiry as a client sees them: SS-03, SS-10, LK-51; and
+//! a client ID presented to an export that did not issue it: TI-17.
 use crate::{
     ops::{self, Out, granted, lock_new, open_fh},
     rfc,
@@ -64,6 +65,28 @@ fn ss_03_after_a_restart_the_old_session_is_badsession_and_the_old_client_id_is_
     assert_eq!(destroy_clientid(conn, clientid)?, rfc::STALE_CLIENTID);
     // The owner is not locked out: it establishes a new client ID.
     server.client(0, b"ss03")?;
+    Ok(())
+}
+
+// RFC 8881 §15.1.13.5: NFS4ERR_STALE_CLIENTID is "A client ID not recognized
+// by the server". Each export is a server of its own (its own client table),
+// so a client ID that export A issued is not recognized by export B:
+// CREATE_SESSION and DESTROY_CLIENTID (§15.2 lists STALE_CLIENTID for both)
+// naming it on B get STALE_CLIENTID, and A still knows it afterwards.
+#[test]
+fn ti_17_a_client_id_of_another_export_is_stale() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let roots = (0..2)
+        .map(|i| crate::server::fresh_root(&format!("wirefx-ti17-{i}"), false))
+        .collect::<Res<Vec<_>>>()?;
+    let server = Server::start(&roots, false)?;
+    let mut owner = server.client(0, b"ti17")?;
+    let clientid = owner.clientid;
+    let mut foreign = Conn::open_at(server.port(1)?)?;
+    assert_eq!(create_session(&mut foreign, clientid)?, rfc::STALE_CLIENTID);
+    assert_eq!(destroy_clientid(&mut foreign, clientid)?, rfc::STALE_CLIENTID);
+    // The issuing export is unharmed: its client still has a working session.
+    owner.run(&Enc::default(), 0)?;
     Ok(())
 }
 

@@ -348,3 +348,55 @@ fn ti_26_eight_exports_hammering_writeback_leave_the_ninth_its_floor() -> Res<()
     );
     Ok(())
 }
+
+/// `serve_until` over `roots`, one listener each, already told to stop: a
+/// server that starts returns `Ok` at once, one that refuses its roots `Err`.
+fn start_refused(roots: &[std::path::PathBuf]) -> Res<std::io::Result<()>> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    for root in roots {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| e.to_string())?
+            .port();
+        args.extend([
+            "127.0.0.1".into(),
+            port.to_string().into(),
+            root.clone().into_os_string(),
+            "127.0.0.1".into(),
+        ]);
+    }
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    Ok(glidenfs::serve_until(&args, &stop))
+}
+
+// TI-20 is a platform invariant, not an RFC rule (ARCHITECTURE: "A connection
+// inherits its listener's export"; each export is one tenant's storage).
+// Two exports over the same storage would share files across the tenant
+// boundary, so the server must refuse, at startup, a root equal to, inside,
+// containing, or a symlink to another served root; disjoint roots must start.
+#[test]
+fn ti_20_overlapping_or_aliased_export_roots_are_refused_at_startup() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let outer = fresh_root("wirefx-ti20-outer", false)?;
+    let inner = outer.join("v000").join("inner");
+    std::fs::create_dir_all(inner.join("v000")).map_err(|e| e.to_string())?;
+    let alias = outer.with_file_name("wirefx-ti20-alias");
+    let _ = std::fs::remove_file(&alias);
+    std::os::unix::fs::symlink(&outer, &alias).map_err(|e| e.to_string())?;
+    let other = fresh_root("wirefx-ti20-other", false)?;
+    let cases = [
+        ("duplicate", vec![outer.clone(), outer.clone()]),
+        ("nested", vec![outer.clone(), inner.clone()]),
+        ("containing", vec![inner.clone(), outer.clone()]),
+        ("symlink alias", vec![outer.clone(), alias.clone()]),
+    ];
+    for (label, roots) in cases {
+        let result = start_refused(&roots)?;
+        assert!(result.is_err(), "{label}: the server started with {roots:?}");
+    }
+    // Liveness: disjoint roots start.
+    let ok = start_refused(&[outer.clone(), other])?;
+    assert!(ok.is_ok(), "disjoint roots refused: {ok:?}");
+    let _ = std::fs::remove_file(&alias);
+    Ok(())
+}
