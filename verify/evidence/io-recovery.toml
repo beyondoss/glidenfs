@@ -232,6 +232,21 @@ step = "write-beyond-max"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:FBIG"]
 
 [[row]]
+id = "W-20"
+case = "io_recovery"
+offsets = [1005502]
+quote = "WRITE | NFS4ERR_ACCESS, NFS4ERR_ADMIN_REVOKED,"
+
+[[row.check]]
+step = "write-beyond-max"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:FBIG"]
+
+[row.error_set]
+op = "WRITE"
+allowed = ["ACCESS", "ADMIN_REVOKED", "BADXDR", "BAD_STATEID", "DEADSESSION", "DELAY", "DELEG_REVOKED", "DQUOT", "EXPIRED", "FBIG", "FHEXPIRED", "GRACE", "INVAL", "IO", "ISDIR", "LOCKED", "MOVED", "NOFILEHANDLE", "NOSPC", "OLD_STATEID", "OPENMODE", "OP_NOT_IN_SESSION", "PNFS_IO_HOLE", "PNFS_NO_LAYOUT", "REP_TOO_BIG", "REP_TOO_BIG_TO_CACHE", "REQ_TOO_BIG", "RETRY_UNCACHED_REP", "ROFS", "SERVERFAULT", "STALE", "SYMLINK", "TOO_MANY_OPS", "WRONG_TYPE"]
+min = 10
+
+[[row]]
 id = "W-23"
 case = "io_recovery"
 offsets = [912632]
@@ -708,6 +723,16 @@ step = "open-reclaim-delegation"
 expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:RECLAIM_BAD"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
 
 [[row]]
+id = "G-26"
+case = "io_recovery_restart"
+offsets = [421206]
+quote = "Unless the server maintained a complete record"
+
+[[row.check]]
+step = "lock-reclaim-unheld"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCK:RECLAIM_BAD"]]
+
+[[row]]
 id = "S-06"
 case = "io_recovery_restart"
 offsets = [444896, 413922]
@@ -826,6 +851,10 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
 step = "reclaim-after-expiry"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
 
+[row.check.deviation.linux]
+why = "The Linux reply to the CLAIM_PREVIOUS OPEN of a client with no record of its own carries status 10034 NFS4ERR_RECLAIM_BAD; RFC 8881 §8.4.3 requires NFS4ERR_NO_GRACE (10033), which GlideNFS answers"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:RECLAIM_BAD"]
+
 [[row.check]]
 step = "reclaim-completed-client"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
@@ -844,6 +873,38 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
 step = "reclaim-incomplete"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
 
+[row.check.deviation.linux]
+why = "The Linux reply to the CLAIM_PREVIOUS OPEN of a client with no record of its own carries status 10034 NFS4ERR_RECLAIM_BAD; RFC 8881 §8.4.3 requires NFS4ERR_NO_GRACE (10033), which GlideNFS answers"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:RECLAIM_BAD"]
+
 [[row.check]]
 step = "reclaim-completed-control"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[case]]
+name = "io_recovery_conflict"
+test = "live_ext4_io_recovery_conflict"
+
+[[row]]
+id = "G-11"
+case = "io_recovery_conflict"
+offsets = [421698]
+quote = "The fundamental rule for the server when processing reclaim requests"
+
+[[row.check]]
+step = "reclaim-lock-y"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"], ["SEQUENCE:OK", "PUTFH:OK", "LOCK:RECLAIM_CONFLICT"]]
+
+[[row]]
+id = "G-12"
+case = "io_recovery_conflict"
+offsets = [938902]
+quote = "The reclaim attempted by the client has encountered a conflict"
+
+[[row.check]]
+step = "reclaim-lock-x"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "reclaim-lock-y"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:RECLAIM_CONFLICT"]

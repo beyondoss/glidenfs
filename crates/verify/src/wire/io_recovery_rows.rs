@@ -55,6 +55,7 @@ const W_06: (&str, &[u64]) = ("W-06", &[1_269_872]);
 const W_07: (&str, &[u64]) = ("W-07", &[1_270_984]);
 const W_13: (&str, &[u64]) = ("W-13", &[1_272_006]);
 const W_16: (&str, &[u64]) = ("W-16", &[1_274_842]);
+const W_20: (&str, &[u64]) = ("W-20", &[1_005_502]);
 const W_21: (&str, &[u64]) = ("W-21", &[927_542]);
 const W_23: (&str, &[u64]) = ("W-23", &[912_632]);
 const W_25: (&str, &[u64]) = ("W-25", &[1_272_227]);
@@ -104,7 +105,10 @@ pub(super) const G_01: (&str, &[u64]) = ("G-01", &[414_652]);
 pub(super) const G_04: (&str, &[u64]) = ("G-04", &[408_474, 408_769]);
 pub(super) const G_05: (&str, &[u64]) = ("G-05", &[431_582]);
 pub(super) const G_06: (&str, &[u64]) = ("G-06", &[431_676]);
+pub(super) const G_11: (&str, &[u64]) = ("G-11", &[421_698]);
+pub(super) const G_12: (&str, &[u64]) = ("G-12", &[938_902]);
 pub(super) const G_13: (&str, &[u64]) = ("G-13", &[938_071]);
+pub(super) const G_26: (&str, &[u64]) = ("G-26", &[421_206]);
 pub(super) const G_20: (&str, &[u64]) = ("G-20", &[1_452_393, 1_450_385]);
 pub(super) const S_06: (&str, &[u64]) = ("S-06", &[444_896, 413_922]);
 pub(super) const SS_03: (&str, &[u64]) = ("SS-03", &[435_429]);
@@ -159,7 +163,12 @@ pub(super) fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
     let mut call = ops(&[OP_OPEN]);
     call.words(&[0, ACCESS_READ, DENY_NONE]);
     call.quad(client);
-    call.opaque(b"io-recovery-owner")?;
+    // A claim of a held delegation is another open-owner's open, so it cannot upgrade the first one.
+    let owner: &[u8] = match claim {
+        Claim::PreviousHeld(_) => b"io-recovery-delegation-owner",
+        _ => b"io-recovery-owner",
+    };
+    call.opaque(owner)?;
     call.words(&[0]);
     match claim {
         Claim::Null(file) => {
@@ -277,7 +286,7 @@ pub(crate) fn check(
         ),
         w(
             "write-beyond-max",
-            &[W_21],
+            &[W_21, W_20],
             &ANONYMOUS,
             BEYOND_MAX,
             UNSTABLE4,

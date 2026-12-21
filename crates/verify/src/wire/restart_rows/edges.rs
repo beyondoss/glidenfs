@@ -5,7 +5,7 @@
 //! Instance 0: client A locks byte 0, C byte 4, E byte 8; B holds an open. E presents a new verifier
 //! and its old lock is released (B gets byte 8). A goes quiet for a lease while B, C and E renew, so
 //! B can take byte 0 (A's lease expired). Instance 1 (after a restart): A reclaims (edge condition 1),
-//! B reclaims and completes, C stays connected without reclaiming until the grace period is over, and
+//! B reclaims (a read open) and completes, C stays connected without reclaiming until the grace period is over, and
 //! B then locks byte 4. Instance 2 (after a crash): C reclaims (edge condition 2), B reclaims as a
 //! client that did complete.
 use super::super::evidence::exchange_id_as;
@@ -24,9 +24,9 @@ const A_BYTE: u64 = 0;
 const C_BYTE: u64 = 4;
 const E_BYTE: u64 = 8;
 
-/// A new lock owner of `taker` on `byte`, through the open `held`.
-fn take(taker: &Boot, held: &StateId, (byte, owner): (u64, &[u8])) -> Result<Call> {
-    lock_new((WRITE_LT, byte, 1), (held, 0, 0), (taker.client, owner))
+/// A new lock owner of `taker` on `byte`, through the open `held`; `kind` is the lock type.
+fn take(taker: &Boot, held: &StateId, (kind, byte, owner): (u32, u64, &[u8])) -> Result<Call> {
+    lock_new((kind, byte, 1), (held, 0, 0), (taker.client, owner))
 }
 
 /// Renew every lease in `alive` for a lease and a margin, so each peer's grace period (and any lease of
@@ -132,14 +132,14 @@ pub(crate) fn io_recovery_edges(
     let b_open = open_only(&mut rec, &mut b, &directory, ("open-b", b"edges-b"))?;
 
     // E's lock holds until E's new verifier is confirmed (RFC 8881 §8.4.1).
-    let ask = take(&b, &b_open, (E_BYTE, b"edges-b-e-held"))?;
+    let ask = take(&b, &b_open, (WRITE_LT, E_BYTE, b"edges-b-e-held"))?;
     exchange(
         &mut rec,
         &mut b,
         ("lock-before-new-verifier", &[G_04], &file, ask),
     )?;
     let mut e = new_incarnation(&mut rec, nonce ^ E_SALT)?;
-    let ask = take(&b, &b_open, (E_BYTE, b"edges-b-e-free"))?;
+    let ask = take(&b, &b_open, (WRITE_LT, E_BYTE, b"edges-b-e-free"))?;
     exchange(
         &mut rec,
         &mut b,
@@ -148,7 +148,7 @@ pub(crate) fn io_recovery_edges(
 
     // A goes quiet for a lease; B takes A's byte.
     renew_for_a_lease(&mut rec, &mut [&mut b, &mut c, &mut e])?;
-    let ask = take(&b, &b_open, (A_BYTE, b"edges-b-a"))?;
+    let ask = take(&b, &b_open, (WRITE_LT, A_BYTE, b"edges-b-a"))?;
     exchange(&mut rec, &mut b, ("lock-after-expiry", &[G_05], &file, ask))?;
 
     // Instance 1: A's lease expired and B holds its byte, so A may not reclaim (edge condition 1).
@@ -172,7 +172,7 @@ pub(crate) fn io_recovery_edges(
     // C is connected and has not reclaimed; nobody else pending, so the grace period runs its course.
     let mut c = Boot::open(&mut rec, nonce ^ C_SALT)?;
     renew_for_a_lease(&mut rec, &mut [&mut b, &mut c])?;
-    let ask = take(&b, &b_open, (C_BYTE, b"edges-b-c"))?;
+    let ask = take(&b, &b_open, (READ_LT, C_BYTE, b"edges-b-c"))?;
     exchange(&mut rec, &mut b, ("lock-after-grace", &[G_06], &file, ask))?;
 
     // Instance 2: C had not completed its reclaims when grace ended (edge condition 2).

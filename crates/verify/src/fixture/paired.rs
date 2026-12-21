@@ -572,6 +572,25 @@ fn live_ext4_io_recovery_edges() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_io_recovery_conflict() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::restart_rows::io_recovery_conflict(
+            "io_recovery_conflict",
+            (first, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+            &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_sessions_restart() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_restart_pair(|server, dir, peer, nonce| {

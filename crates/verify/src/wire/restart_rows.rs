@@ -10,9 +10,9 @@ use super::evidence::{
     open_session, ops, read_lease, sequence, setup, then, wait_lease,
 };
 use super::io_recovery_rows::{
-    ANONYMOUS, Claim, D_04, FILE_SYNC4, G_01, G_10, G_13, G_14, G_20, G_25, R_15, RV_01, S_06,
-    SS_01, SS_02, SS_03, SS_04, SS_06, SS_09, SS_10, UNSTABLE4, W_05, W_08, W_27, ZEROS, close,
-    keep_size, open_read, read, reclaim_complete, write,
+    ANONYMOUS, Claim, D_04, FILE_SYNC4, G_01, G_10, G_13, G_14, G_20, G_25, G_26, R_15, RV_01,
+    S_06, SS_01, SS_02, SS_03, SS_04, SS_06, SS_09, SS_10, UNSTABLE4, W_05, W_08, W_27, ZEROS,
+    close, keep_size, open_read, read, reclaim_complete, write,
 };
 use super::locking_rows::{
     LK_51, LK_52, LK_53, StateId, lock_new, lock_result, locku, open, open_result, open_stateid,
@@ -25,6 +25,7 @@ use std::path::Path;
 mod conflict;
 mod edges;
 mod grace;
+pub(crate) use conflict::io_recovery_conflict;
 pub(crate) use edges::io_recovery_edges;
 pub(crate) use grace::locking_grace;
 
@@ -119,6 +120,8 @@ const LOCK_OWNER: &[u8] = b"restart-lock-owner";
 /// The one byte the case locks, and the byte it asks to reclaim once the client has said it is done.
 const HELD: (u64, u64) = (0, 1);
 const LATE: (u64, u64) = (2, 1);
+/// A range the client never held, which it asks to reclaim.
+const UNHELD: (u64, u64) = (5, 1);
 
 /// TEST_STATEID of one stateid (RFC 8881 §18.48.1).
 fn test_stateid(id: &StateId) -> Call {
@@ -127,21 +130,25 @@ fn test_stateid(id: &StateId) -> Call {
     call
 }
 
-/// LOCK by a new lock owner on the open `held` (RFC 8881 §18.10.1); `reclaim` asks to reclaim it.
+/// LOCK of `kind` by a new lock owner on the open `held` (RFC 8881 §18.10.1); `reclaim` asks to reclaim it.
 fn lock_open(
+    kind: u32,
     reclaim: bool,
     held: &StateId,
     client: u64,
     (offset, length): (u64, u64),
 ) -> Result<Call> {
-    let mut call = ops(&[OP_LOCK, READ_LT, u32::from(reclaim)]);
+    let mut call = ops(&[OP_LOCK, kind, u32::from(reclaim)]);
     call.quad(offset);
     call.quad(length);
     call.words(&[1, 0]);
     call.0.extend_from_slice(held);
     call.words(&[0]);
     call.quad(client);
-    call.opaque(LOCK_OWNER)?;
+    // One lock owner per range: a second range is not a second use of one owner.
+    let mut owner = LOCK_OWNER.to_vec();
+    owner.extend_from_slice(&offset.to_be_bytes());
+    call.opaque(&owner)?;
     Ok(call)
 }
 
@@ -171,6 +178,7 @@ struct Marks {
     open_reclaim: Rows<'static>,
     lock_reclaim: Rows<'static>,
     lock_late: Rows<'static>,
+    lock_unheld: Rows<'static>,
     commit_restart: Rows<'static>,
     write_unstable: Rows<'static>,
     commit_crash: Rows<'static>,
@@ -204,7 +212,7 @@ fn boots(
         ("open-before", &[], &directory, open_null),
     )?;
     let held = open_stateid(&opened)?;
-    let lock = lock_open(false, &held, boot.client, HELD)?;
+    let lock = lock_open(READ_LT, false, &held, boot.client, HELD)?;
     exchange(&mut rec, &mut boot, ("lock-before", &[], &file, lock))?;
     exchange(
         &mut rec,
@@ -286,11 +294,18 @@ fn boots(
         ("open-reclaim", marks.open_reclaim, &file, reclaim),
     )?;
     let reopened = open_stateid(&reclaimed)?;
-    let lock = lock_open(true, &reopened, boot.client, HELD)?;
+    let lock = lock_open(READ_LT, true, &reopened, boot.client, HELD)?;
     exchange(
         &mut rec,
         &mut boot,
         ("lock-reclaim", marks.lock_reclaim, &file, lock),
+    )?;
+    // A reclaim of a byte this client never locked: the server has no record of ranges to refuse it by.
+    let lock = lock_open(READ_LT, true, &reopened, boot.client, UNHELD)?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        ("lock-reclaim-unheld", marks.lock_unheld, &file, lock),
     )?;
     // A reclaim that claims a delegation no server of this boot or the last one granted.
     let claimed = open_read(boot.client, Claim::PreviousHeld(READ_DELEGATION))?;
@@ -320,7 +335,7 @@ fn boots(
     )?;
     boot.global_reclaim_complete(&mut rec, "reclaim-complete-1")?;
     // Once the client has sent RECLAIM_COMPLETE the server refuses a reclaim (RFC 8881 §18.51.3).
-    let lock = lock_open(true, &reopened, boot.client, LATE)?;
+    let lock = lock_open(READ_LT, true, &reopened, boot.client, LATE)?;
     exchange(
         &mut rec,
         &mut boot,
@@ -448,6 +463,7 @@ pub(crate) fn io_recovery(
         open_reclaim: &[G_14, G_01],
         lock_reclaim: &[G_25, G_01],
         lock_late: &[G_20],
+        lock_unheld: &[G_26],
         commit_restart: &[W_08],
         write_unstable: &[D_04],
         commit_crash: &[D_04],
