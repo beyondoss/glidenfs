@@ -254,7 +254,8 @@ fn list_directory(w: &mut Walk<'_, '_>, root: &Call, in_dir: &Call) -> Result<()
     w.go("readdir-root", &[NR13, NR05], &[root, &first])?;
     w.go("remove-e1", &[], &[&ls, &remove("ns-e1")?])?;
     w.go("remove-e2", &[], &[&ls, &remove("ns-e2")?])?;
-    w.go("remove-ls", &[], &[in_dir, &remove("ns-ls")?])
+    w.go("remove-ls", &[], &[in_dir, &remove("ns-ls")?])?;
+    Ok(())
 }
 
 /// What a READDIR reply gives the next request (RFC 8881 §18.23.2): the verifier, the first entry's
