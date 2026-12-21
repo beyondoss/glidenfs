@@ -18,10 +18,10 @@ mod wire;
 
 mod access;
 mod durable;
-mod util;
-mod namespace;
-mod readdir;
-mod share;
 mod exclusive;
 mod locks;
+mod namespace;
+mod readdir;
 mod session;
+mod share;
+mod util;

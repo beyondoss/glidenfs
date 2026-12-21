@@ -35,7 +35,6 @@ pub(crate) fn mkdir(c: &mut Client, name: &[u8]) -> Res<Vec<u8>> {
     Ok(d.opaque(128)?.to_vec())
 }
 
-
 /// The attributes of an object that the mk-state tests look at.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Attrs {
@@ -80,14 +79,21 @@ fn nfstime(d: &mut Dec<'_>) -> Res<(i64, u32)> {
 /// GETATTR of `list` on `fh` (RFC 8881 §18.7).
 pub(crate) fn getattr(c: &mut Client, fh: &[u8], list: &[u32]) -> Res<Attrs> {
     let mut ops = Enc::default();
-    ops.word(nfs::PUTFH).opaque(fh).word(nfs::GETATTR).word(2).words(&bits(list));
+    ops.word(nfs::PUTFH)
+        .opaque(fh)
+        .word(nfs::GETATTR)
+        .word(2)
+        .words(&bits(list));
     let done = c.run(&ops, 2)?;
     let mut d = Dec(&done.rest);
     d.ok(nfs::PUTFH)?;
     d.ok(nfs::GETATTR)?;
     let got = d.bitmap()?;
     let mut d = Dec(d.opaque(4096)?);
-    let has = |bit: u32| got.get((bit / 32) as usize).is_some_and(|w| w >> (bit % 32) & 1 == 1);
+    let has = |bit: u32| {
+        got.get((bit / 32) as usize)
+            .is_some_and(|w| w >> (bit % 32) & 1 == 1)
+    };
     let mut a = Attrs::default();
     for bit in list {
         if !has(*bit) {
@@ -118,7 +124,10 @@ pub(crate) fn create(
     mode: u32,
 ) -> Res<(u32, Vec<u8>)> {
     let mut ops = Enc::default();
-    ops.word(nfs::PUTFH).opaque(dir).word(nfs::CREATE).word(kind);
+    ops.word(nfs::PUTFH)
+        .opaque(dir)
+        .word(nfs::CREATE)
+        .word(kind);
     if kind == NF4LNK {
         ops.opaque(b"target");
     }
@@ -138,13 +147,21 @@ pub(crate) fn create(
 
 /// SETATTR (RFC 8881 §18.30) with the anonymous stateid: the status and the
 /// bitmap of attributes it reports as set.
-pub(crate) fn setattr(c: &mut Client, fh: &[u8], list: &[u32], values: &Enc) -> Res<(u32, Vec<u32>)> {
+pub(crate) fn setattr(
+    c: &mut Client,
+    fh: &[u8],
+    list: &[u32],
+    values: &Enc,
+) -> Res<(u32, Vec<u32>)> {
     use crate::wire::StateId;
     let mut ops = Enc::default();
     ops.word(nfs::PUTFH)
         .opaque(fh)
         .word(nfs::SETATTR)
-        .stateid(StateId { seq: 0, other: [0; 12] })
+        .stateid(StateId {
+            seq: 0,
+            other: [0; 12],
+        })
         .word(2)
         .words(&bits(list))
         .opaque(&values.0);

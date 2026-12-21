@@ -40,7 +40,10 @@ fn k1_an_export_key_that_is_not_private_is_refused() -> Res<()> {
             f.write_all(b"x")
         }),
         ("short", |key| {
-            std::fs::OpenOptions::new().write(true).open(key)?.set_len(31)
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(key)?
+                .set_len(31)
         }),
         ("link", |key| {
             std::fs::hard_link(key, key.with_extension("alias"))

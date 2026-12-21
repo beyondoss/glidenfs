@@ -1,7 +1,5 @@
 //! Share reservations against I/O with the anonymous stateid (RFC 8881 §9.1.2).
-use crate::{
-    wire::{Client, Dec, Enc, How, Res, StateId, nfs},
-};
+use crate::wire::{Client, Dec, Enc, How, Res, StateId, nfs};
 
 const LOCKED: u32 = 10012;
 
@@ -11,7 +9,10 @@ fn anonymous_read(c: &mut Client, fh: &[u8], count: u32) -> Res<(u32, Vec<u8>)> 
     ops.word(nfs::PUTFH)
         .opaque(fh)
         .word(nfs::READ)
-        .stateid(StateId { seq: 0, other: [0; 12] })
+        .stateid(StateId {
+            seq: 0,
+            other: [0; 12],
+        })
         .quad(0)
         .word(count);
     let done = c.run(&ops, 2)?;

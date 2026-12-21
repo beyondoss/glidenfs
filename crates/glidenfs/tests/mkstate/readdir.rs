@@ -88,7 +88,11 @@ fn r1_a_directory_is_listed_exactly_once_across_pages() -> Res<()> {
             return Err("READDIR refused a page".into());
         };
         pages += 1;
-        assert!(p.entries.len() <= 2, "page {pages} holds {} entries", p.entries.len());
+        assert!(
+            p.entries.len() <= 2,
+            "page {pages} holds {} entries",
+            p.entries.len()
+        );
         assert!(
             p.entries.iter().all(|(k, _)| *k > 2),
             "cookies below 3 are reserved: {:?}",

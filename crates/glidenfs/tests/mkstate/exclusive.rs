@@ -17,7 +17,9 @@ fn open_exclusive(
 ) -> Res<(u32, Vec<u8>)> {
     let mut ops = Enc::default();
     ops.word(nfs::PUTFH).opaque(&c.dir);
-    ops.words(&[nfs::OPEN, 0, 3, 0]).quad(c.clientid).opaque(owner);
+    ops.words(&[nfs::OPEN, 0, 3, 0])
+        .quad(c.clientid)
+        .opaque(owner);
     ops.words(&[1, 3]).fixed(&verifier);
     ops.words(&[2, 0, 2, 4, mode]);
     ops.word(0).opaque(name).word(nfs::GETFH);

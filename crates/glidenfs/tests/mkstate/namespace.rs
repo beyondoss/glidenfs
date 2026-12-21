@@ -60,7 +60,11 @@ fn n2_setattr_sets_mode_and_client_times_and_reports_them() -> Res<()> {
     v.word(1).fixed(&1_000_000_000_i64.to_be_bytes()).word(123);
     v.word(1).fixed(&1_100_000_000_i64.to_be_bytes()).word(456);
     let (status, set) = setattr(&mut c, &fh, &[48, 54], &v)?;
-    assert_eq!((status, set), (nfs::OK, vec![0, 1 << 16 | 1 << 22]), "times");
+    assert_eq!(
+        (status, set),
+        (nfs::OK, vec![0, 1 << 16 | 1 << 22]),
+        "times"
+    );
     let got = getattr(&mut c, &fh, &[TIME_ACCESS, TIME_MODIFY])?;
     assert_eq!(got.atime, Some((1_000_000_000, 123)));
     assert_eq!(got.mtime, Some((1_100_000_000, 456)));

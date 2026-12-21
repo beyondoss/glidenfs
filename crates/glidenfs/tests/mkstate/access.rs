@@ -92,7 +92,11 @@ fn a2_a_directory_is_evaluated_per_permission_bit() -> Res<()> {
     ] {
         chmod(&path, mode)?;
         let got = access(&mut c, &fh, ALL)?;
-        assert_eq!(got, (nfs::OK, supported, granted), "directory mode {mode:o}");
+        assert_eq!(
+            got,
+            (nfs::OK, supported, granted),
+            "directory mode {mode:o}"
+        );
     }
     chmod(&path, 0o700)?;
     Ok(())
@@ -124,7 +128,9 @@ fn a4_the_pseudo_root_allows_only_read_and_lookup() -> Res<()> {
     d.ok(nfs::ACCESS)?;
     let (supported, granted) = (d.word()?, d.word()?);
     if supported != READ | LOOKUP | MODIFY | EXTEND | DELETE || granted != READ | LOOKUP {
-        return fail(format!("pseudo root: supported {supported:#x}, access {granted:#x}"));
+        return fail(format!(
+            "pseudo root: supported {supported:#x}, access {granted:#x}"
+        ));
     }
     Ok(())
 }
