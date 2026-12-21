@@ -84,7 +84,10 @@ fn ti_17_a_client_id_of_another_export_is_stale() -> Res<()> {
     let clientid = owner.clientid;
     let mut foreign = Conn::open_at(server.port(1)?)?;
     assert_eq!(create_session(&mut foreign, clientid)?, rfc::STALE_CLIENTID);
-    assert_eq!(destroy_clientid(&mut foreign, clientid)?, rfc::STALE_CLIENTID);
+    assert_eq!(
+        destroy_clientid(&mut foreign, clientid)?,
+        rfc::STALE_CLIENTID
+    );
     // The issuing export is unharmed: its client still has a working session.
     owner.run(&Enc::default(), 0)?;
     Ok(())

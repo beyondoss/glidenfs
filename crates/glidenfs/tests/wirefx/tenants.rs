@@ -392,7 +392,10 @@ fn ti_20_overlapping_or_aliased_export_roots_are_refused_at_startup() -> Res<()>
     ];
     for (label, roots) in cases {
         let result = start_refused(&roots)?;
-        assert!(result.is_err(), "{label}: the server started with {roots:?}");
+        assert!(
+            result.is_err(),
+            "{label}: the server started with {roots:?}"
+        );
     }
     // Liveness: disjoint roots start.
     let ok = start_refused(&[outer.clone(), other])?;
