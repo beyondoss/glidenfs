@@ -258,7 +258,10 @@ fn a_lock_reclaim_that_conflicts_with_a_reclaimed_lock_is_reclaim_conflict() -> 
         assert_eq!(reply.status, 0, "reclaim OPEN");
         reply.stateid()
     };
-    let (a, b) = (reclaim(&mut first, b"first")?, reclaim(&mut second, b"second")?);
+    let (a, b) = (
+        reclaim(&mut first, b"first")?,
+        reclaim(&mut second, b"second")?,
+    );
     let held = lock_new(a, b"shared", WRITE_LT, 1, 0, 10)?;
     assert_eq!(r.item(&mut first, &held)?, 0, "first reclaims its lock");
     let clash = lock_new(b, b"shared", READ_LT, 1, 5, 1)?;

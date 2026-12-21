@@ -33,10 +33,4 @@ impl Files<'_> {
     pub(super) fn fd_wire(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
         self.fd(StateId::decode(x)?, access)
     }
-
-    pub(super) fn test_stateids_wire(&self, x: &mut Input<'_>, out: &mut Output) -> Result<()> {
-        let count = usize::try_from(x.word()?).map_err(|_| BAD_XDR)?;
-        let ids = x.take(count.checked_mul(16).ok_or(BAD_XDR)?)?;
-        self.test_stateids(ids, out)
-    }
 }

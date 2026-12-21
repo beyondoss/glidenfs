@@ -73,6 +73,7 @@ fn commit_reply(volume: &Volume, client: ClientId, node: &Arc<Node>) -> Result<[
     out.0.try_into().map_err(|_| BAD_XDR)
 }
 
+// Kept: cited by name in the Duvet COMMIT-pilot evidence (verify/duvet/evidence.py INSTANCE_TESTS, with its tests.rs link annotation); its wire twin is nfs::tests::volume::writeback_wire::wb_one_write_verifier_across_clients_files_and_stability_levels.
 #[test]
 fn one_write_verifier_across_clients_files_and_stability_levels() -> Result<()> {
     fixture(|volume, first, path| {
@@ -110,6 +111,7 @@ fn one_write_verifier_across_clients_files_and_stability_levels() -> Result<()> 
     })
 }
 
+// Kept: compares the retained witness descriptors of two inodes, internal state with no wire path.
 #[test]
 fn commit_syncs_only_the_selected_witness() -> Result<()> {
     fn witness_fd(node: &Node) -> Result<i32> {
@@ -174,6 +176,7 @@ fn commit_syncs_only_the_selected_witness() -> Result<()> {
     Ok(())
 }
 
+// Kept: cited by name in the Duvet COMMIT-pilot evidence (verify/duvet/evidence.py INSTANCE_TESTS, with its tests.rs link annotation); its wire twin is nfs::tests::volume::writeback_wire::wb_a_new_server_instance_draws_a_new_write_verifier_without_data_loss.
 #[test]
 fn fresh_volume_draws_a_new_write_verifier_without_data_loss() -> Result<()> {
     fixture(|initial, first, path| {
@@ -200,6 +203,7 @@ fn fresh_volume_draws_a_new_write_verifier_without_data_loss() -> Result<()> {
     })
 }
 
+// Kept: cited by name in the Duvet COMMIT-pilot evidence (verify/duvet/evidence.py HANDLE_TEST); its wire twin is nfs::tests::volume::writeback_wire::wb_a_successful_commit_preserves_current_and_saved_handles_and_stateids.
 #[test]
 fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
     fn call(files: &mut Files<'_>, op: u32, args: &[u8]) -> Result<Vec<u8>> {
@@ -305,6 +309,7 @@ fn successful_commit_preserves_current_and_saved_handles() -> Result<()> {
     Ok(())
 }
 
+// Kept: asserts the pending witness survives a refused reply, internal state with no wire path.
 #[test]
 fn short_commit_reply_keeps_the_pending_witness() -> Result<()> {
     fixture(|volume, node, _| {
@@ -365,6 +370,7 @@ fn deny_write(volume: &Volume, path: Option<&Arc<Node>>, deny: u32) -> Result<()
     )
 }
 
+// Kept: holds an in-flight anonymous descriptor across an OPEN, which no COMPOUND can arrange.
 #[test]
 fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
     fixture(|volume, node, path| {
@@ -390,6 +396,7 @@ fn anonymous_io_excludes_a_new_deny_on_every_alias() -> Result<()> {
     })
 }
 
+// Kept: counts this process's open descriptors, no wire view.
 #[test]
 fn anonymous_unstable_writes_share_one_descriptor_until_commit() -> Result<()> {
     fixture(|volume, node, path| {
@@ -410,6 +417,7 @@ fn anonymous_unstable_writes_share_one_descriptor_until_commit() -> Result<()> {
     })
 }
 
+// Kept: takes the export's writeback permits directly, no wire view.
 #[test]
 fn budget_exhaustion_requires_stable_writes_until_permits_return() -> Result<()> {
     fixture(|volume, node, path| {
@@ -433,6 +441,7 @@ fn budget_exhaustion_requires_stable_writes_until_permits_return() -> Result<()>
 /// T4.1 (M4): exports that hammer the pool cannot take a neighbour's floor.
 /// Nine exports share 1024 permits; the first eight take everything they can
 /// and the ninth still gets the floor the kernel reserved for it.
+// Kept: exercises the shared permit pool without a volume, no wire view.
 #[test]
 fn a_hammering_export_cannot_starve_another_of_its_floor() -> io::Result<()> {
     let pool = crate::pool::Pool::new(SHAPE, 9)?;
@@ -450,6 +459,7 @@ fn a_hammering_export_cannot_starve_another_of_its_floor() -> io::Result<()> {
     Ok(())
 }
 
+// Kept: swaps the pending witness for an O_PATH descriptor, internal state with no wire path.
 #[test]
 fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
     for stable in [1, 2] {
@@ -487,6 +497,7 @@ fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
     Ok(())
 }
 
+// Kept: feeds raw errnos to the barrier, which no client can choose.
 #[test]
 fn first_commit_barrier_failure_reports_io() {
     for errno in [5, 13, 24, 28, 30, 122] {
@@ -526,6 +537,7 @@ impl Volume {
 // WRITE or COMMIT on any inode of the fenced export returns a verifier, the
 // old one included. A client holding the old verifier therefore never sees
 // a success that hides the loss.
+// Kept: cited by name in the Duvet COMMIT-pilot evidence (verify/duvet/evidence.py FENCED_TEST); its wire twin is nfs::tests::volume::writeback_wire::wb_a_fenced_export_returns_no_verifier_from_any_write_or_commit.
 #[test]
 fn fenced_export_returns_no_verifier_from_any_write_or_commit() -> Result<()> {
     fixture(|volume, node, path| {
@@ -548,6 +560,7 @@ fn fenced_export_returns_no_verifier_from_any_write_or_commit() -> Result<()> {
     })
 }
 
+// Kept: interleaves begin_commit and finish_commit of two inodes, which COMPOUND serialises.
 #[test]
 fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
     #[derive(Clone, Copy, Debug)]
@@ -603,6 +616,7 @@ fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
     Ok(())
 }
 
+// Kept: counts open descriptors and calls drain, no wire view.
 #[test]
 fn one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest() -> Result<()> {
     fixture(|volume, node, path| {
@@ -631,29 +645,7 @@ fn one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest() -> R
     })
 }
 
-#[test]
-fn last_unlink_drains_before_retiring_and_detached_writes_are_stable() -> Result<()> {
-    fixture(|volume, node, path| {
-        assert_eq!(write(volume, node, 0, b"a")?, 0);
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(volume.root.clone()));
-        let mut args = Output::default();
-        args.opaque(b"file")?;
-        files.operation(
-            28,
-            &mut Input(&args.0),
-            &mut Output::default(),
-            Budget::UNLIMITED,
-        )?;
-        assert!(!path.try_exists()?);
-        assert!(node.detached());
-        assert!(lock(&node.pending)?.witness.is_none());
-        assert_eq!(write(volume, node, 0, b"b")?, 2);
-        assert_eq!(volume.writeback.available(), PER_EXPORT);
-        Ok(())
-    })
-}
-
+// Kept: holds one commit batch in flight between begin and flush, which no COMPOUND can arrange.
 #[test]
 fn next_unstable_write_keeps_its_own_witness_during_commit() -> Result<()> {
     fixture(|volume, node, path| {
@@ -684,6 +676,7 @@ fn next_unstable_write_keeps_its_own_witness_during_commit() -> Result<()> {
     })
 }
 
+// Kept: holds one commit batch in flight between begin and flush, which no COMPOUND can arrange.
 #[test]
 fn commit_keeps_disjoint_extensions_pending_across_an_older_flush() -> Result<()> {
     for (offset, count) in [(0, 0), (0, 3), (4097, 0), (4097, 4099)] {
@@ -728,6 +721,7 @@ fn commit_keeps_disjoint_extensions_pending_across_an_older_flush() -> Result<()
     Ok(())
 }
 
+// Kept: holds one commit batch in flight between begin and sync, which no COMPOUND can arrange.
 #[test]
 fn metadata_change_prevents_sharing_an_older_sync() -> Result<()> {
     fixture(|volume, node, path| {
@@ -747,6 +741,7 @@ fn metadata_change_prevents_sharing_an_older_sync() -> Result<()> {
     })
 }
 
+// Kept: reads the pending batch counters across a permission change, internal state with no wire path.
 #[test]
 fn revoked_commit_keeps_the_writeback_error_for_an_authorized_flush() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -777,6 +772,7 @@ fn revoked_commit_keeps_the_writeback_error_for_an_authorized_flush() -> Result<
     })
 }
 
+// Kept: holds queued commit targets across later writes, which no COMPOUND can arrange.
 #[test]
 fn queued_commit_never_consumes_a_later_batch() -> Result<()> {
     fixture(|volume, node, path| {
@@ -794,6 +790,7 @@ fn queued_commit_never_consumes_a_later_batch() -> Result<()> {
     })
 }
 
+// Kept: orders threads inside one commit batch with barriers, which COMPOUND serialises.
 #[test]
 fn followers_wait_for_the_leader_and_share_its_failure() -> Result<()> {
     use std::{sync::mpsc, time::Duration};
@@ -840,6 +837,7 @@ fn followers_wait_for_the_leader_and_share_its_failure() -> Result<()> {
     })
 }
 
+// Kept: swaps the pending witness and inspects its descriptor, internal state with no wire path.
 #[test]
 fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result<()> {
     fixture(|volume, node, path| {
@@ -892,6 +890,7 @@ fn failed_commit_fences_the_next_batch_without_losing_its_descriptor() -> Result
     })
 }
 
+// Kept: counts the barriers one inode runs under thread contention, no wire view.
 #[test]
 fn concurrent_writers_and_committers_share_one_inode_barrier() -> Result<()> {
     fixture(|volume, node, path| {
@@ -924,6 +923,7 @@ fn concurrent_writers_and_committers_share_one_inode_barrier() -> Result<()> {
     })
 }
 
+// Kept: reattaches a retained descriptor behind the server's back, internal state with no wire path.
 #[test]
 fn commit_after_independent_sync_and_reattach() -> Result<()> {
     fixture(|volume, node, path| {
@@ -971,6 +971,7 @@ fn commit_after_independent_sync_and_reattach() -> Result<()> {
     })
 }
 
+// Kept: finishes a commit with a substituted descriptor, internal state with no wire path.
 #[test]
 fn clean_commit_checks_the_sync_result() -> Result<()> {
     fixture(|volume, node, _| {
@@ -989,6 +990,7 @@ fn clean_commit_checks_the_sync_result() -> Result<()> {
 mod independent;
 mod stateright;
 
+// Kept: cited by name in the Duvet COMMIT-pilot evidence (verify/duvet/evidence.py ARGUMENT_TEST, test_commit_pilot.py); its wire twin is nfs::tests::volume::writeback_wire::wb_commit_consumes_exactly_twelve_bytes.
 #[test]
 fn commit_consumes_exactly_twelve_bytes_before_flush() -> Result<()> {
     fixture(|volume, node, _| {
@@ -1024,6 +1026,7 @@ fn commit_consumes_exactly_twelve_bytes_before_flush() -> Result<()> {
     })
 }
 
+// Kept: pure errno-to-status table; no client can inject an errno.
 #[test]
 fn linux_errno_is_translated_before_commit_filters_storage_errors() {
     use rustix::io::Errno;
@@ -1049,6 +1052,7 @@ fn linux_errno_is_translated_before_commit_filters_storage_errors() {
     assert_eq!(export.ready(), Ok(()));
 }
 
+// Kept: pure errno-to-status table; no client can inject an errno.
 #[test]
 fn unrelated_linux_errno_cannot_become_stale_by_number() {
     use rustix::io::Errno;

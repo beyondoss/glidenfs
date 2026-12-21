@@ -27,7 +27,10 @@ fn put(f: &Fixture, p: &mut Peer, name: &[u8], stable: u32, data: &[u8]) -> Resu
     let reply = f.on(p, name, &write(ANONYMOUS, 0, stable, data)?)?;
     assert_eq!(reply.status, 0, "WRITE stable_how {stable}");
     let w = reply.words();
-    assert_eq!(w.first(), Some(&u32::try_from(data.len()).map_err(|_| BAD_XDR)?));
+    assert_eq!(
+        w.first(),
+        Some(&u32::try_from(data.len()).map_err(|_| BAD_XDR)?)
+    );
     let committed = *w.get(1).ok_or(BAD_XDR)?;
     let verifier = reply.body.get(8..16).ok_or(BAD_XDR)?;
     Ok((committed, verifier.try_into().map_err(|_| BAD_XDR)?))
@@ -37,7 +40,12 @@ fn put(f: &Fixture, p: &mut Peer, name: &[u8], stable: u32, data: &[u8]) -> Resu
 fn flush(f: &Fixture, p: &mut Peer, name: &[u8]) -> Result<[u8; 8]> {
     let reply = f.on(p, name, &commit())?;
     assert_eq!(reply.status, 0, "COMMIT");
-    reply.body.get(..8).ok_or(BAD_XDR)?.try_into().map_err(|_| BAD_XDR)
+    reply
+        .body
+        .get(..8)
+        .ok_or(BAD_XDR)?
+        .try_into()
+        .map_err(|_| BAD_XDR)
 }
 
 // RFC 8881 §18.32.3 and §18.3.3: "the write verifier ... MUST be unchanged
@@ -58,7 +66,10 @@ fn wb_one_write_verifier_across_clients_files_and_stability_levels() -> Result<(
     assert!(matches!(level, DATA_SYNC | FILE_SYNC), "committed {level}");
     assert_eq!(verifier, expected);
     assert_eq!(flush(&f, &mut b, b"other")?, expected);
-    assert_eq!(put(&f, &mut b, b"item", FILE_SYNC, b"filesync")?, (2, expected));
+    assert_eq!(
+        put(&f, &mut b, b"item", FILE_SYNC, b"filesync")?,
+        (2, expected)
+    );
     assert_eq!(flush(&f, &mut a, b"item")?, expected);
     assert_eq!(fs::read(f.root.join("item"))?, b"filesync");
     assert_eq!(fs::read(f.root.join("other"))?, b"datasync");
@@ -84,8 +95,14 @@ fn wb_a_new_server_instance_draws_a_new_write_verifier_without_data_loss() -> Re
         };
         let mut q = next.caller(true)?;
         let before = flush(&next, &mut q, b"item")?;
-        assert!(seen.insert(before), "a verifier was reused across instances");
-        assert_eq!(put(&next, &mut q, b"item", FILE_SYNC, b"original")?, (2, before));
+        assert!(
+            seen.insert(before),
+            "a verifier was reused across instances"
+        );
+        assert_eq!(
+            put(&next, &mut q, b"item", FILE_SYNC, b"original")?,
+            (2, before)
+        );
         assert_eq!(flush(&next, &mut q, b"item")?, before);
     }
     assert_eq!(fs::read(f.root.join("item"))?, b"original");
@@ -141,7 +158,11 @@ fn wb_a_fenced_export_returns_no_verifier_from_any_write_or_commit() -> Result<(
     let mut p = f.caller(true)?;
     f.export.volume.fail_commit_for_test(b"item")?;
     for name in [&b"item"[..], b"other"] {
-        assert_eq!(f.on(&mut p, name, &commit())?.status, IO.0, "COMMIT {name:?}");
+        assert_eq!(
+            f.on(&mut p, name, &commit())?.status,
+            IO.0,
+            "COMMIT {name:?}"
+        );
         for stable in [UNSTABLE, DATA_SYNC, FILE_SYNC] {
             let got = f.on(&mut p, name, &write(ANONYMOUS, 0, stable, b"x")?)?;
             assert_eq!(got.status, IO.0, "WRITE {name:?} stable {stable}");
@@ -166,7 +187,11 @@ fn wb_a_write_to_an_unlinked_open_file_is_committed_stable() -> Result<()> {
     assert_eq!(opened.status, 0);
     let held = opened.stateid()?;
     let first = f.at(&mut p, Place::Handle(&fh), &write(held, 0, UNSTABLE, b"a")?)?;
-    assert_eq!(&first.words()[..2], [1, 0], "an ordinary file defers it");
+    assert_eq!(
+        first.words().get(..2),
+        Some(&[1, 0][..]),
+        "an ordinary file defers it"
+    );
     let mut remove = Output::default();
     remove.word(OP_REMOVE);
     remove.opaque(b"item")?;
@@ -174,7 +199,11 @@ fn wb_a_write_to_an_unlinked_open_file_is_committed_stable() -> Result<()> {
     assert!(!f.root.join("item").exists());
     let later = f.at(&mut p, Place::Handle(&fh), &write(held, 0, UNSTABLE, b"b")?)?;
     assert_eq!(later.status, 0);
-    assert_eq!(&later.words()[..2], [1, 2], "committed FILE_SYNC4");
+    assert_eq!(
+        later.words().get(..2),
+        Some(&[1, 2][..]),
+        "committed FILE_SYNC4"
+    );
     assert_eq!(later.body.get(8..16), Some(&expected[..]));
     Ok(())
 }

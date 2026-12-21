@@ -1,8 +1,7 @@
 //! RFC 8881 §§18.35–37. Use the actual operation XDR and state tables.
 use super::*;
 use crate::status::{
-    BAD_SESSION, COMPLETE_ALREADY, DELAY, FALSE_RETRY, INVAL, IO, MISORDERED, NO_SPACE, NOENT,
-    NOT_ONLY_OP, NOT_SAME, NOTSUPP, REP_TOO_BIG_TO_CACHE, STALE_CLIENT, TOOSMALL,
+    BAD_SESSION, DELAY, FALSE_RETRY, INVAL, IO, MISORDERED, NO_SPACE, NOTSUPP, STALE_CLIENT,
 };
 
 pub(in crate::session) fn exchange(
@@ -20,6 +19,7 @@ pub(in crate::session) fn exchange(
     Ok((ClientId(x.quad()?), x.word()?, x.word()?))
 }
 
+// Kept: its NOTSUPP arm needs an integrity-protected (krb5i) connection, which the in-process harness lacks; the INVAL arm is nfs::tests::lifecycle_wire::cl_ssv_requires_both_algorithm_lists_and_a_window.
 #[test]
 fn ssv_requires_both_algorithm_lists_and_a_window_even_with_integrity() -> Result<()> {
     for (hashes, ciphers, window) in [(0, 1, 4), (1, 0, 4), (1, 1, 0), (1, 1, 4)] {
@@ -42,94 +42,6 @@ fn ssv_requires_both_algorithm_lists_and_a_window_even_with_integrity() -> Resul
             assert_eq!(offer.validate(true), Err(NOTSUPP));
         }
     }
-    Ok(())
-}
-
-#[test]
-fn exchange_rejects_invalid_offers_before_replacing_the_pending_client() -> Result<()> {
-    let s = Sessions::new()?;
-    let (pending, first, _) = exchange(&s, 1, 0)?;
-    for (tail, error) in [
-        (&[0, 0, 99][..], BAD_XDR), // complete SP4_NONE followed by trailing data
-        (&[3, 0], BAD_XDR),         // unknown union arm
-        (&[1, 2, 1], BAD_XDR),      // short enforcement bitmap
-        (&[2, 0, 0, 1, 12, 0], BAD_XDR), // short OID
-        (&[1, 0, 0, 0], INVAL),     // machine credential over AUTH_SYS
-        (&[2, 0, 0, 0, 0, 0, 0, 0], INVAL),
-        (&[0, 1, 0, 0, 0, 0, 1_000_000_000], INVAL),
-        (&[0, 1, 0, 1, 0xff00_0000, 0, 0, 0], INVAL),
-    ] {
-        let mut arg = Output::default();
-        arg.quad(2);
-        arg.opaque(b"client")?;
-        arg.word(0);
-        arg.words(tail);
-        let mut reply = Output::default();
-        assert_eq!(
-            s.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED),
-            Err(error),
-            "{tail:?}"
-        );
-        assert!(reply.0.is_empty());
-        let table = lock(&s.table)?;
-        assert_eq!(table.clients.len(), 1);
-        assert!(table.clients.contains_key(&pending));
-    }
-    let volume = Volume::new(std::path::Path::new("."))?;
-    create(&s, &volume, pending, first, 1)?;
-    Ok(())
-}
-
-#[test]
-fn update_requires_confirmation_and_retry_supersedes_pending_id() -> Result<()> {
-    let s = Sessions::new()?;
-    assert_eq!(exchange(&s, 1, 0x4000_0000), Err(NOENT));
-    let (pending, n, flags) = exchange(&s, 1, 0)?;
-    assert_eq!((n, flags), (1, 0x1_0000));
-    assert_eq!(exchange(&s, 1, 0x4000_0000), Err(NOENT));
-    assert!(lock(&s.table)?.clients.contains_key(&pending));
-    let (new, ..) = exchange(&s, 1, 0)?;
-    assert_ne!(new, pending);
-    assert!(!lock(&s.table)?.clients.contains_key(&pending));
-    Ok(())
-}
-
-#[test]
-fn solo_sequence_exceeding_cache_does_not_advance_slot() -> Result<()> {
-    let chan = Channel {
-        request: 8192,
-        response: 8192,
-        cached: 10,
-        ops: 16,
-        slots: 1,
-    };
-    let s = Session {
-        client: ClientId(1),
-        callback: Arc::default(),
-        fore: chan,
-        slots: vec![Mutex::new(Slot::New)].into(),
-        charge: space::Space::new(8192).charge(8192)?,
-    };
-    let mut seq = Sequence {
-        caller: Caller::default(),
-        id: [1; 16],
-        serial: 1,
-        slot: 0,
-        highest: 0,
-        cache: true,
-        next_error: 0,
-        reclaim_needed: false,
-        revoked: false,
-    };
-    assert_eq!(
-        s.begin(&seq, b"x", 1, 80, 0, &mut Output::default()).err(),
-        Some(REP_TOO_BIG_TO_CACHE)
-    );
-    seq.cache = false;
-    assert!(matches!(
-        s.begin(&seq, b"y", 1, 80, 0, &mut Output::default())?,
-        Action::Execute(_)
-    ));
     Ok(())
 }
 
@@ -189,6 +101,7 @@ fn create_on(
     Input(&reply.0).fixed()
 }
 
+// Kept: its //= type=test annotation is the Duvet grant link verify/duvet/test_audit.py and evidence.py GRANT_TESTS pin by name; its wire twin is nfs::tests::lifecycle_wire::cs_a_session_declines_persistence_even_when_requested.
 #[test]
 fn create_session_declines_persistence_even_when_requested() -> Result<()> {
     let s = Sessions::new()?;
@@ -226,54 +139,7 @@ fn create_session_declines_persistence_even_when_requested() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn undersized_callback_offer_is_replayed_until_the_next_create_sequence() -> Result<()> {
-    let s = Sessions::new()?;
-    let volume = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    let original = create(&s, &volume, client, 1, 1)?;
-    // Channel offers are (max request, max response, max operations).
-    let offer_both = |seq, fore: [u32; 3], back: [u32; 3]| -> Result<SessionId> {
-        let mut arg = Output::default();
-        arg.quad(client.0);
-        arg.words(&[seq, 0, 0, fore[0], fore[1], fore[1], fore[2], 8, 0]);
-        arg.words(&[0, back[0], back[1], 0, back[2], 1, 0, 123, 0]);
-        let mut reply = Output::default();
-        s.create(
-            &mut Input(&arg.0),
-            &mut reply,
-            &volume,
-            Budget::UNLIMITED,
-            &mut Bindings::default(),
-        )?;
-        Input(&reply.0).fixed()
-    };
-    let offer =
-        |seq, request, response, ops| offer_both(seq, [8192, 8192, 128], [request, response, ops]);
-    let fore_offer =
-        |seq, request, response, ops| offer_both(seq, [request, response, ops], [96, 76, 1]);
-    let too_small = Err(TOOSMALL);
-    assert_eq!(offer(2, 10, 8192, 128), too_small);
-    assert_eq!(offer(2, 8192, 8192, 128), too_small);
-    assert_eq!(offer(3, 95, 76, 1), too_small);
-    assert_eq!(offer(4, 96, 75, 1), too_small);
-    assert_eq!(offer(5, 96, 76, 0), too_small);
-    // §18.36.3 on the fore channel: a SEQUENCE-only reply is 24 (RPC) + 12
-    // (COMPOUND) + 44 (SEQUENCE) = 80 bytes and its call is at least 88, so
-    // smaller limits can never carry a request or response; 0 operations
-    // cannot carry the SEQUENCE itself.
-    assert_eq!(fore_offer(6, 10, 8192, 128), too_small);
-    assert_eq!(fore_offer(7, 8192, 79, 128), too_small);
-    assert_eq!(fore_offer(8, 8192, 8192, 0), too_small);
-    assert_eq!(lock(&s.table)?.sessions.len(), 1);
-    assert!(lock(&s.table)?.sessions.contains_key(&original));
-    let second = offer(9, 96, 76, 1)?;
-    assert_ne!(second, original);
-    assert_eq!(offer(9, 10, 8192, 128)?, second);
-    assert_eq!(lock(&s.table)?.sessions.len(), 2);
-    Ok(())
-}
-
+// Kept: inspects the registry and the connection bindings' weak references, internal state with no wire path.
 #[test]
 fn reconnect_and_churn_do_not_retain_destroyed_sessions() -> Result<()> {
     let s = Sessions::new()?;
@@ -324,73 +190,7 @@ fn reconnect_and_churn_do_not_retain_destroyed_sessions() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn replacement_commits_only_on_confirmation() -> Result<()> {
-    let s = Sessions::new()?;
-    let vol = crate::volume::Volume::new(std::path::Path::new("."))?;
-    let (old, ..) = exchange(&s, 1, 0)?;
-    let first = create(&s, &vol, old, 1, 123)?;
-    assert_eq!(exchange(&s, 1, 0x4000_0000)?, (old, 2, 0x8001_0000));
-    assert_eq!(exchange(&s, 2, 0x4000_0000), Err(NOT_SAME));
-    let (new, ..) = exchange(&s, 2, 0)?;
-    assert_eq!(create(&s, &vol, new, 2, 123), Err(MISORDERED));
-    assert_eq!(s.find(first)?.client, old);
-    let second = create(&s, &vol, new, 1, 123)?;
-    assert_eq!(s.find(second)?.client, new);
-    assert_eq!(s.find(first).err(), Some(BAD_SESSION));
-    assert_eq!(create(&s, &vol, old, 2, 123), Err(STALE_CLIENT));
-    Ok(())
-}
-
-#[test]
-fn creation_replay_is_separate_from_session_slots_and_lifetime() -> Result<()> {
-    let s = Sessions::new()?;
-    let vol = crate::volume::Volume::new(std::path::Path::new("."))?;
-    let (id, ..) = exchange(&s, 1, 0)?;
-    let first = create(&s, &vol, id, 1, 123)?;
-    let active = s.find(first)?;
-    let mut bindings = Bindings::default();
-    bindings.attach(&active);
-    assert_eq!(
-        s.destroy_session(
-            Input(&first).fixed()?,
-            Some(&active),
-            false,
-            Budget::UNLIMITED,
-            &bindings
-        ),
-        Err(NOT_ONLY_OP)
-    );
-    assert_eq!(
-        s.destroy_session(
-            Input(&first).fixed()?,
-            None,
-            true,
-            Budget::UNLIMITED,
-            &bindings
-        ),
-        Err(DELAY)
-    );
-    s.destroy_session(
-        Input(&first).fixed()?,
-        Some(&active),
-        true,
-        Budget::UNLIMITED,
-        &bindings,
-    )?;
-    assert_eq!(create(&s, &vol, id, 1, 321)?, first);
-    assert_eq!(s.find(first).err(), Some(BAD_SESSION));
-    let second = create(&s, &vol, id, 2, 123)?;
-    assert_ne!(first, second);
-    let next = s.find(second)?;
-    // The completion belongs to the client, not to a session: it holds across
-    // both sessions, and a second one is COMPLETE_ALREADY.
-    assert_eq!(next.client, active.client);
-    vol.complete(id)?;
-    assert_eq!(vol.complete(id), Err(COMPLETE_ALREADY));
-    Ok(())
-}
-
+// Kept: needs a request held in flight on the old session, which no COMPOUND from a client can arrange.
 #[test]
 fn delayed_replacement_preserves_old_session_and_replays_error() -> Result<()> {
     let s = Sessions::new()?;
@@ -508,6 +308,7 @@ fn callback_fixture() -> Result<(crate::server::Export, SessionId)> {
     Ok((export, first))
 }
 
+// Kept: races two admissions of one slot through begin() with a barrier, which COMPOUND serialises.
 #[test]
 fn concurrent_slots_admit_one_execution_each_then_replay_their_own_error() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -618,6 +419,7 @@ pub(in crate::session) fn control(
     result.end()
 }
 
+// Kept: asserts the stored callback configuration, which only a live callback connection could observe.
 #[test]
 fn callback_update_and_replay() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -676,6 +478,7 @@ fn callback_update_and_replay() -> Result<()> {
     Ok(())
 }
 
+// Kept: asserts the stored callback configuration is unchanged, which only a live callback connection could observe.
 #[test]
 fn callback_update_rejects_missing_gss_and_bad_xdr() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -702,6 +505,7 @@ fn callback_update_rejects_missing_gss_and_bad_xdr() -> Result<()> {
     Ok(())
 }
 
+// Kept: asserts the stored callback configuration is unchanged, which only a live callback connection could observe.
 #[test]
 fn callback_update_must_fit_before_it_is_published() -> Result<()> {
     let (export, first) = callback_fixture()?;
@@ -721,24 +525,7 @@ fn callback_update_must_fit_before_it_is_published() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn callback_control_requires_a_session() -> Result<()> {
-    let (export, _) = callback_fixture()?;
-    let mut call = Output::default();
-    call.words(&[0, 1, 1, 40, 123, 1, 0]);
-    let mut reply = Output::default();
-    crate::nfs::compound(
-        &mut Input(&call.0),
-        &mut reply,
-        &export,
-        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
-    )?;
-    let mut expected = Output::default();
-    expected.words(&[10071, 0, 1, 40, 10071]);
-    assert_eq!(reply.0, expected.0);
-    Ok(())
-}
-
+// Kept: drives the callback transport's reply path directly, which needs a callback peer.
 #[test]
 fn callback_retirement_rejects_a_late_acknowledgement() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -764,6 +551,7 @@ fn callback_retirement_rejects_a_late_acknowledgement() -> Result<()> {
     Ok(())
 }
 
+// Kept: drives the callback transport's reply path directly, which needs a callback peer.
 #[test]
 fn auth_short_only_confirms_a_well_formed_sys_reply() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -790,6 +578,7 @@ fn auth_short_only_confirms_a_well_formed_sys_reply() -> Result<()> {
     Ok(())
 }
 
+// Kept: counts Arc weak references, internal state with no wire path.
 #[test]
 fn callback_work_cannot_pin_a_sessions_replay_reservation() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -803,93 +592,6 @@ fn callback_work_cannot_pin_a_sessions_replay_reservation() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn trailing_fields_cannot_consume_a_create_session_serial() -> Result<()> {
-    let s = Sessions::new()?;
-    let volume = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    let mut args = Output::default();
-    args.quad(client.0);
-    args.words(&[1, 2]);
-    for _ in 0..2 {
-        args.words(&[0, 8192, 8192, 1024, 2, 4, 0]);
-    }
-    args.words(&[123, 1, 0, 42]);
-    assert_eq!(
-        s.create(
-            &mut Input(&args.0),
-            &mut Output::default(),
-            &volume,
-            Budget::UNLIMITED,
-            &mut Bindings::default()
-        ),
-        Err(BAD_XDR)
-    );
-    let table = lock(&s.table)?;
-    assert!(table.sessions.is_empty());
-    assert_eq!(table.clients.get(&client).ok_or(STALE_CLIENT)?.serial, 0);
-    Ok(())
-}
-
-#[test]
-fn callback_grant_is_part_of_the_creation_reply_cache() -> Result<()> {
-    let s = Sessions::new()?;
-    let volume = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    let mut arg = Output::default();
-    arg.quad(client.0);
-    arg.words(&[1, 2]);
-    for _ in 0..2 {
-        arg.words(&[0, 8192, 8192, 2128, 16, 8, 0]);
-    }
-    arg.words(&[0x4000_0004, 1, 0]);
-    let mut link = Bindings::default();
-    let mut issue = || -> Result<_> {
-        let mut out = Output::default();
-        s.create(
-            &mut Input(&arg.0),
-            &mut out,
-            &volume,
-            Budget::UNLIMITED,
-            &mut link,
-        )?;
-        Ok(out.0)
-    };
-    let reply = issue()?;
-    assert_eq!(Input(reply.get(20..).ok_or(BAD_XDR)?).word()?, 2);
-    assert_eq!(issue()?, reply);
-    Ok(())
-}
-
-#[test]
-fn creation_caches_missing_callback_context_error() -> Result<()> {
-    let sessions = Sessions::new()?;
-    let vol = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&sessions, 1, 0)?;
-    let mut arg = Output::default();
-    arg.quad(client.0);
-    arg.words(&[1, 2]);
-    for _ in 0..2 {
-        arg.words(&[0, 8192, 8192, 8192, 128, 8, 0]);
-    }
-    arg.word(123);
-    arg.words(MISSING_GSS);
-    assert_eq!(
-        sessions.create(
-            &mut Input(&arg.0),
-            &mut Output::default(),
-            &vol,
-            Budget::UNLIMITED,
-            &mut Bindings::default()
-        ),
-        Err(NOENT)
-    );
-    assert_eq!(create(&sessions, &vol, client, 1, 123), Err(NOENT));
-    assert!(lock(&sessions.table)?.sessions.is_empty());
-    create(&sessions, &vol, client, 2, 123)?;
-    Ok(())
-}
-
 impl Sessions {
     pub(crate) fn swap_renewal_for_test(&self, id: SessionId, at: Instant) -> Result<Instant> {
         let table = lock(&self.table)?;
@@ -900,6 +602,7 @@ impl Sessions {
     }
 }
 
+// Kept: holds admitted requests and injects the clock, which no COMPOUND can arrange.
 #[test]
 fn expiry_retires_the_whole_client_only_after_the_last_reply() -> Result<()> {
     use std::time::{Duration, Instant};
@@ -929,6 +632,7 @@ fn expiry_retires_the_whole_client_only_after_the_last_reply() -> Result<()> {
     Ok(())
 }
 
+// Kept: holds admitted requests and injects the clock, which no COMPOUND can arrange.
 #[test]
 fn failed_sequence_and_unconfirmed_clients_do_not_pin_capacity() -> Result<()> {
     let s = Sessions::new()?;
@@ -945,6 +649,7 @@ fn failed_sequence_and_unconfirmed_clients_do_not_pin_capacity() -> Result<()> {
     Ok(())
 }
 
+// Kept: ignored release-mode timing experiment, not a behaviour test.
 #[test]
 #[ignore = "release-mode timing experiment"]
 fn overdue_pin_sweep_cost() -> Result<()> {
@@ -971,6 +676,7 @@ fn overdue_pin_sweep_cost() -> Result<()> {
     Ok(())
 }
 
+// Kept: fails the socket write from inside it and inspects the lease pin, internal state with no wire path.
 #[test]
 fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<()> {
     use std::time::{Duration, Instant};
@@ -1082,16 +788,7 @@ fn offered_session(
     Ok((id, fore, back))
 }
 
-#[test]
-fn backchannel_counts_match_the_clients_offer() -> Result<()> {
-    let s = Sessions::new()?;
-    let volume = Volume::new(std::path::Path::new("."))?;
-    let (client, ..) = exchange(&s, 1, 0)?;
-    let (_, fore, back) = offered_session(&s, &volume, client, 1, &mut Bindings::default())?;
-    assert_eq!((fore, back), (16, 47));
-    Ok(())
-}
-
+// Kept: sizes the 64 MiB replay pool from size_of::<Mutex<Slot>>, an internal constant.
 #[test]
 fn replay_space_is_reserved_only_once_and_cached_failure_survives_reuse() -> Result<()> {
     let s = Sessions::new()?;
@@ -1131,6 +828,7 @@ fn replay_space_is_reserved_only_once_and_cached_failure_survives_reuse() -> Res
     Ok(())
 }
 
+// Kept: ignored release-mode timing experiment, not a behaviour test.
 #[test]
 #[ignore = "local release timing, not a network benchmark"]
 fn replay_slot_request_cost() -> Result<()> {
@@ -1172,6 +870,7 @@ fn replay_slot_request_cost() -> Result<()> {
     Ok(())
 }
 
+// Kept: needs a request held in flight on the old session and the exact internal replay budget.
 #[test]
 fn replacement_waits_for_a_live_session_then_reuses_the_exact_budget() -> Result<()> {
     let s = Sessions::with_space(69632 + 2128 + size_of::<Mutex<Slot>>())?;
@@ -1192,6 +891,7 @@ fn replacement_waits_for_a_live_session_then_reuses_the_exact_budget() -> Result
     Ok(())
 }
 
+// Kept: needs a request held in flight on the old session and the exact internal replay budget.
 #[test]
 fn failed_larger_replacement_keeps_incumbent_and_expiry_waits_for_drop() -> Result<()> {
     let s = Sessions::with_space(8192 + 256 + size_of::<Mutex<Slot>>())?;
@@ -1217,6 +917,7 @@ fn failed_larger_replacement_keeps_incumbent_and_expiry_waits_for_drop() -> Resu
     Ok(())
 }
 
+// Kept: asserts buffer reuse inside one slot, internal state with no wire path.
 #[test]
 fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
     let (export, id) = callback_fixture()?;
@@ -1265,6 +966,7 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
     Ok(())
 }
 
+// Kept: sizes the replay pool from internal constants, no wire view.
 #[test]
 fn crowded_export_can_reconnect_without_exceeding_replay_space() -> Result<()> {
     let s = Sessions::new()?;
@@ -1295,6 +997,7 @@ fn crowded_export_can_reconnect_without_exceeding_replay_space() -> Result<()> {
     Ok(())
 }
 
+// Kept: asserts registry positions and the internal object limit, no wire view.
 #[test]
 fn small_offers_cannot_exceed_object_limit_and_replacement_reuses_positions() -> Result<()> {
     let s = Sessions::with_space(2 << 20)?;
@@ -1336,6 +1039,7 @@ fn small_offers_cannot_exceed_object_limit_and_replacement_reuses_positions() ->
     Ok(())
 }
 
+// Kept: injects the clock and a storage failure in the recovery book's directory, internal state with no wire path.
 #[test]
 fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
     let path = std::env::temp_dir().join(format!(
@@ -1370,13 +1074,6 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
 // ---- Independent RFC 8881 tests for the remaining sessions gap rows ----
 // Expectations come from the RFC text quoted per test, not from the code.
 
-pub(super) fn open_export() -> Result<crate::server::Export> {
-    Ok(crate::server::Export {
-        sessions: Sessions::new()?,
-        volume: Volume::new(std::path::Path::new("."))?,
-    })
-}
-
 pub(super) struct Seq {
     pub(super) id: SessionId,
     pub(super) serial: u32,
@@ -1389,7 +1086,6 @@ pub(super) struct Answer {
     pub(super) status: u32,
     // sr_sequenceid, sr_slotid, sr_highest_slotid, sr_target_highest_slotid, flags.
     pub(super) sequence: Option<[u32; 5]>,
-    raw: Vec<u8>,
 }
 
 // COMPOUND with SEQUENCE first, then `count` more operations given as XDR words.
@@ -1422,166 +1118,7 @@ pub(super) fn run(
         x.fixed::<16>()?;
         sequence = Some([x.word()?, x.word()?, x.word()?, x.word()?, x.word()?]);
     }
-    Ok(Answer {
-        status,
-        sequence,
-        raw: reply.0,
-    })
-}
-
-pub(super) fn create_slots(
-    export: &crate::server::Export,
-    slots: u32,
-) -> Result<(ClientId, SessionId)> {
-    let (client, ..) = exchange(&export.sessions, 1, 0)?;
-    let mut arg = Output::default();
-    arg.quad(client.0);
-    arg.words(&[1, 0]);
-    for _ in 0..2 {
-        arg.words(&[0, 8192, 8192, 8192, 128, slots, 0]);
-    }
-    arg.words(&[0, 0]);
-    let mut reply = Output::default();
-    export.sessions.create(
-        &mut Input(&arg.0),
-        &mut reply,
-        &export.volume,
-        Budget::UNLIMITED,
-        &mut Bindings::default(),
-    )?;
-    let id: SessionId = Input(&reply.0).fixed()?;
-    Ok((client, id))
-}
-
-// RFC 8881 §18.36.3: CREATE_SESSION after SEQUENCE has no direct relation to
-// the SEQUENCE's session: the new session belongs to csa_clientid.
-// §18.36.4: a retry may arrive in a compound with another SEQUENCE and
-// returns the cached result with the same session.
-#[test]
-fn create_session_inside_a_sequence_compound_is_unrelated_and_retries_replay() -> Result<()> {
-    let export = open_export()?;
-    let (x, id) = create_slots(&export, 2)?;
-    let (y, ..) = {
-        let mut arg = Output::default();
-        arg.quad(2);
-        arg.opaque(b"other")?;
-        arg.words(&[0, 0, 0]);
-        let mut reply = Output::default();
-        export
-            .sessions
-            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
-        (ClientId(Input(&reply.0).quad()?), ())
-    };
-    let mut create = Output::default();
-    create.word(43);
-    create.quad(y.0);
-    create.words(&[1, 0]);
-    for _ in 0..2 {
-        create.words(&[0, 8192, 8192, 8192, 128, 2, 0]);
-    }
-    create.words(&[0, 0]);
-    let mut bindings = Bindings::default();
-    let seq = |serial| Seq {
-        id,
-        serial,
-        slot: 0,
-        highest: 1,
-        cache: true,
-    };
-    let first = run(&export, &seq(1), 1, &create.0, &mut bindings)?;
-    assert_eq!(first.status, 0);
-    // The CREATE_SESSION result follows SEQUENCE's: op, status, session ID.
-    let created = |a: &Answer| -> Result<SessionId> {
-        let mut x = Input(a.raw.get(28..).ok_or(BAD_XDR)?);
-        x.word()?;
-        x.opaque(0)?;
-        x.word()?;
-        x.take(8 + 16 + 20)?; // op, status, sessionid, five result words
-        assert_eq!(x.word()?, 43);
-        assert_eq!(x.word()?, 0);
-        x.fixed()
-    };
-    let session = created(&first)?;
-    assert_eq!(export.sessions.find(session)?.client, y);
-    assert_ne!(export.sessions.find(session)?.client, x);
-    // The retry (csa_sequenceid 1 again) rides on SEQUENCE's next serial.
-    let retry = run(&export, &seq(2), 1, &create.0, &mut bindings)?;
-    assert_eq!(retry.status, 0);
-    assert_eq!(created(&retry)?, session);
-    Ok(())
-}
-
-// RFC 8881 §2.10.6.1: slot ID, sequence ID and session ID replace the XID for
-// matching, but the replier MUST return the XID of the request it answers. A
-// retry on a new XID gets a reply carrying that new XID.
-#[test]
-fn replies_carry_the_xid_of_their_own_request_including_retries() -> Result<()> {
-    let export = open_export()?;
-    let (_, id) = create_slots(&export, 1)?;
-    let mut input = Vec::new();
-    for xid in [0xaaaa_0001_u32, 0xbbbb_0002, 0xcccc_0003] {
-        let mut body = Output::default();
-        body.words(&[0, xid, 0, 2, 100003, 4, 1, 0, 0, 0, 0]);
-        body.words(&[0, 1, 1, 53]);
-        body.0.extend_from_slice(&id);
-        body.words(&[1, 0, 0, 1]); // the same slot request each time
-        let marker = 0x8000_0000 | u32::try_from(body.0.len() - 4).map_err(|_| INVAL)?;
-        input.extend_from_slice(&marker.to_be_bytes());
-        input.extend_from_slice(body.0.get(4..).ok_or(INVAL)?);
-    }
-    let mut wire = Vec::new();
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    // The connection ends with an I/O error when the input runs out.
-    let _ = crate::rpc::connection(input.as_slice(), &mut wire, &export, &stop);
-    let mut x = Input(&wire);
-    let mut xids = Vec::new();
-    while !x.0.is_empty() {
-        let len = x.word()? & 0x7fff_ffff;
-        let mut record = Input(x.take(len as usize)?);
-        xids.push(record.word()?);
-        assert_eq!(record.word()?, 1, "REPLY");
-    }
-    assert_eq!(xids, [0xaaaa_0001, 0xbbbb_0002, 0xcccc_0003]);
-    Ok(())
-}
-
-// ST-K12. RFC 8881 18.51.3 and 2.10.6.1: RECLAIM_COMPLETE is not one of the
-// operations allowed outside a session, so as the first operation of a
-// COMPOUND it is NFS4ERR_OP_NOT_IN_SESSION; behind a SEQUENCE for a session
-// that does not exist (a client that never confirmed has none) it is
-// NFS4ERR_BADSESSION.
-#[test]
-fn reclaim_complete_needs_a_session_of_a_confirmed_client() -> Result<()> {
-    let export = open_export()?;
-    let mut call = Output::default();
-    call.words(&[0, 1, 1, 58, 0]);
-    let mut reply = Output::default();
-    crate::nfs::compound(
-        &mut Input(&call.0),
-        &mut reply,
-        &export,
-        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
-    )?;
-    let mut expected = Output::default();
-    expected.words(&[10071, 0, 1, 58, 10071]);
-    assert_eq!(reply.0, expected.0);
-    // An EXCHANGE_ID without CREATE_SESSION leaves the client unconfirmed.
-    exchange(&export.sessions, 1, 0)?;
-    let seq = Seq {
-        id: [7; 16],
-        serial: 1,
-        slot: 0,
-        highest: 0,
-        cache: false,
-    };
-    let mut ops = Output::default();
-    ops.words(&[58, 0]);
-    let mut link = Bindings::default();
-    assert_eq!(
-        run(&export, &seq, 1, &ops.0, &mut link)?.status,
-        BAD_SESSION.0
-    );
-    Ok(())
+    Ok(Answer { status, sequence })
 }
 
 fn flags_at(export: &crate::server::Export, id: SessionId, serial: u32) -> Result<u32> {

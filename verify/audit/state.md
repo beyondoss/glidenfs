@@ -86,7 +86,7 @@ other sections attach to the operation (§8.2.2-8.2.4, §8.5, §15.2,
 
 | id | RFC | kw | party | disp | production | existing check | cmp | proof | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ST-F01 | §18.38.1 `FREE_STATEID4args { stateid4 fsa_stateid; }` exactly one 16-byte stateid, then end of op; short or long args are NFS4ERR_BADXDR (§15.2 list) | u | S | A | `volume.rs:625` -> `locks.rs:197` decodes one stateid; trailing bytes caught by the compound reader | none | y | - | covered: `free_stateid_needs_no_filehandle_and_checks_its_arguments` (`volume/locks.rs`) |
+| ST-F01 | §18.38.1 `FREE_STATEID4args { stateid4 fsa_stateid; }` exactly one 16-byte stateid, then end of op; short or long args are NFS4ERR_BADXDR (§15.2 list) | u | S | A | `volume.rs:625` -> `locks.rs:197` decodes one stateid; trailing bytes caught by the compound reader | none | y | - | covered: `st_free_stateid_needs_no_filehandle_and_checks_its_arguments` (`volume/locks.rs`) |
 | ST-F02 | §18.38.2 reply is status only, no body on success | u | S | A | `locks.rs:215` returns Ok with nothing written | none | n | - | covered: `free_stateid_success_has_no_result_body` (`volume/state_gaps.rs`) |
 | ST-F03 | §18.38.3 "free a stateid that no longer has any associated locks (including opens, byte-range locks, delegations, and layouts)" : success frees a lock stateid whose ranges are all released | u | S | A | `locks.rs:205-216` frees only when `owner.held.is_empty()` | none (PBT omits op 45) | y | stateid-life kernel (state, held-set -> LOCKS_HELD or free) | covered: `st_f16_free_stateid_ok_only_once_no_locks_remain` (`nfs/tests/volume/state.rs`) |
 | ST-F04 | §18.38.3 "If there are valid locks (of any kind) ... NFS4ERR_LOCKS_HELD ... and the associated stateid will not be freed" : lock stateid with held ranges | u | S | A | `locks.rs:211` | none | y | same kernel; mutant: free when held non-empty | covered: `st_f16_free_stateid_ok_only_once_no_locks_remain` (`nfs/tests/volume/state.rs`) |
@@ -98,9 +98,9 @@ other sections attach to the operation (§8.2.2-8.2.4, §8.5, §15.2,
 | ST-F10 | §18.38.3 "Once a successful FREE_STATEID is done ..., any subsequent use of that stateid will result in NFS4ERR_BAD_STATEID" (for use in LOCK, LOCKU, READ, WRITE, CLOSE, TEST_STATEID, FREE_STATEID) | u | S | A | `locks.rs:214` `swap_remove`; later lookups miss -> `BAD_STATE` (10025) at `locks.rs:203-206`, `volume.rs:904`, `state.rs:157` | none | y | same kernel (freed -> never valid, "other" never reused) | covered: `every_stateid_kind_on_every_stateid_operation_follows_8_2_4` (`nfs/tests/volume/matrix.rs`) (freed lock stateid is BAD_STATEID on all nine operations) |
 | ST-F11 | §8.2.4 stateid validation applies: other of a different client or object is BAD_STATEID; seqid above current BAD_STATEID, below OLD_STATEID, zero accepted (§15.2 lists both) | u | S | A | `locks.rs:197-210` (client filter, `id.check`) | none for op 45 (PBT covers CLOSE, OPEN_DOWNGRADE, TEST only) | y | stateid-check kernel (ST-S05) | covered: `every_stateid_kind_on_every_stateid_operation_follows_8_2_4` (`nfs/tests/volume/matrix.rs`) |
 | ST-F12 | §8.2.3 special stateids (all-zero, all-ones other) are BAD_STATEID unless the exact special forms; for FREE_STATEID no special form is meaningful | u | S | A | other-zero and other-ones are never allocated (`state.rs:15`) so lookups miss -> BAD_STATEID | none | y | - | covered: `every_stateid_kind_on_every_stateid_operation_follows_8_2_4` (`nfs/tests/volume/matrix.rs`) (special stateids) |
-| ST-F13 | §16.2.3.1.2 "(1,0)" in FREE_STATEID: the operation takes a stateid but returns none, so the current stateid is unchanged; substitution of a current stateid for (1,0) is not stated for this op | u | S | A | `locks.rs:197` calls `stateid(x,false)`, which substitutes the current open or lock stateid with seqid 0 (`state.rs:88-99`) | CSID9 sends the current stateid (name only; assertion not read, pynfs checkout absent) | y | - | covered: `free_stateid_current_stateid_follows_the_rfc` (`volume/locks.rs`) |
+| ST-F13 | §16.2.3.1.2 "(1,0)" in FREE_STATEID: the operation takes a stateid but returns none, so the current stateid is unchanged; substitution of a current stateid for (1,0) is not stated for this op | u | S | A | `locks.rs:197` calls `stateid(x,false)`, which substitutes the current open or lock stateid with seqid 0 (`state.rs:88-99`) | CSID9 sends the current stateid (name only; assertion not read, pynfs checkout absent) | y | - | covered: `st_free_stateid_current_stateid_follows_the_rfc` (`volume/locks.rs`) |
 | ST-F14 | §8.2.4 lock stateids "remain valid even if a LOCKU frees all remaining locks ... unless the client frees the stateids via FREE_STATEID" : LOCKU leaves the stateid in place and FREE_STATEID of it succeeds | u | S | A | `locks.rs:236` keeps the Owner after LOCKU; FREE frees it | none | y | same kernel | covered: `free_stateid_with_held_ranges_is_locks_held_then_succeeds_after_locku` (`volume/locks.rs`), `every_stateid_kind_on_every_stateid_operation_follows_8_2_4` (`nfs/tests/volume/matrix.rs`) |
-| ST-F15 | §18.38 needs no current filehandle; op is allowed without PUTFH and during grace and after storage loss (state release stays available) | u | S | A | `volume.rs:545-549` exempts op 45 from `ordinary_io`/`writeback.ready`; `locks.rs:196` never calls `node()` | none | y | - | covered: `free_stateid_needs_no_filehandle_and_checks_its_arguments` (`volume/locks.rs`), `releasing_and_testing_state_stays_available_during_grace` (`volume/state_gaps.rs`) |
+| ST-F15 | §18.38 needs no current filehandle; op is allowed without PUTFH and during grace and after storage loss (state release stays available) | u | S | A | `volume.rs:545-549` exempts op 45 from `ordinary_io`/`writeback.ready`; `locks.rs:196` never calls `node()` | none | y | - | covered: `st_free_stateid_needs_no_filehandle_and_checks_its_arguments` (`volume/locks.rs`), `releasing_and_testing_state_stays_available_during_grace` (`volume/state_gaps.rs`) |
 | ST-F16 | §15.2 FREE_STATEID error set: BADXDR, BAD_STATEID, DEADSESSION, DELAY, LOCKS_HELD, OLD_STATEID, OP_NOT_IN_SESSION, REP_TOO_BIG..., SERVERFAULT, TOO_MANY_OPS, WRONG_CRED : nothing else (no NOFILEHANDLE, no ROFS) | u | S | A | `locks.rs:196-217`; `budget.check` at `locks.rs:213` | none | y | - | covered: `every_stateid_kind_on_every_stateid_operation_follows_8_2_4` (`nfs/tests/volume/matrix.rs`) (only OK, BAD_STATEID, OLD_STATEID, LOCKS_HELD occur) |
 | ST-F17 | §8.2.4 "other must never be reused for a different purpose within a client ID" : freeing must not make the freed `other` reusable | MUST-ish (lowercase "must") | S | A | `state.rs:14-24` draws 96 random bits and rejects only live collisions (`volume.rs:800-806`, `locks.rs:322-326`); a freed value can recur with probability 2^-96 | none | n | stateid-life kernel with a monotone counter (replace random + live check by a counter-derived other) | covered: B2 (`lk_62_other_values_are_distinct_and_never_special`, `st_f17_a_freed_other_is_never_issued_again_for_another_purpose`) |
 
@@ -113,7 +113,7 @@ revoked state exists.
 
 | id | RFC | kw | party | disp | production | existing check | cmp | proof | status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ST-T01 | §18.48.1 args `stateid4 ts_stateids<>` (count, then 16 bytes each); short array BADXDR | u | S | A | `state.rs:149-153`, `take(count*16)` overflow-checked | none for malformed counts | y | - | covered: `test_stateid_checks_its_count` (`volume/locks.rs`) |
+| ST-T01 | §18.48.1 args `stateid4 ts_stateids<>` (count, then 16 bytes each); short array BADXDR | u | S | A | `state.rs:149-153`, `take(count*16)` overflow-checked | none for malformed counts | y | - | covered: `st_test_stateid_with_a_count_the_arguments_cannot_satisfy_is_badxdr` (`volume/locks.rs`) |
 | ST-T02 | §18.48.2 reply: NFS4_OK then `tsr_status_codes<>`, one entry per input, same order, count equals input count | u | S | A | `state.rs:154-169` | PBT `Action::Test` (count 1 only, `stateids.rs:243-251`) | n | - | covered: `test_stateid_reports_each_stateid_in_order` (`volume/locks.rs`) (n=0, n=1, n>1) |
 | ST-T03 | §18.48.3 "For each stateid, the server returns the status code that would be returned if that stateid were to be used": OK for current, OLD_STATEID below, BAD_STATEID above, BAD_STATEID unknown | u | S | A | `state.rs:156-168`, `StateId::check` `state.rs:40-51` | PBT `judge` oracle, TEST arm | n | stateid-check kernel (ST-S05) | covered |
 | ST-T04 | same: "Returning such a status ... is not an error and does not cause COMPOUND processing to terminate" : a non-OK per-stateid code with a top-level OK, following ops still run | u | S | A | `state.rs:166` writes code, returns Ok | PBT TEST arm checks per-id code; no check that a later op runs | n | - | covered: `test_stateid_reports_each_stateid_in_order` (`volume/locks.rs`) (non-OK per-stateid codes under a top-level OK) |
@@ -265,7 +265,7 @@ revoked state exists.
 | ST-C10 | §15.2 CLOSE error set: ADMIN_REVOKED, BADXDR, BAD_STATEID, DEADSESSION, DELAY, EXPIRED, FHEXPIRED, LOCKS_HELD, MOVED, NOFILEHANDLE, OLD_STATEID, ... STALE, WRONG_CRED; ROFS and ISDIR absent | u | S | A | pseudo-root FH returns ROFS via `node()` (`volume.rs:489-491`) | none | y | - | covered: `every_stateid_kind_on_every_stateid_operation_follows_8_2_4` (`nfs/tests/volume/matrix.rs`), B5 |
 | ST-C11 | §18.2 CLOSE during grace and with no FH: no FH is NOFILEHANDLE | u | S | A | `volume.rs:918`; state release not blocked by grace (`volume.rs:545`) | none | n | - | covered: `close_returns_the_invalid_stateid_frees_locks_and_keeps_the_filehandle` (`volume/state_gaps.rs`) (NOFILEHANDLE), `releasing_and_testing_state_stays_available_during_grace` (`volume/state_gaps.rs`) |
 | ST-C12 | §18.2.4 CLOSE may make delegations grantable | u | S | N | no delegations | - | n | - | N |
-| ST-C13 | §18.2 closing the last open of an unlinked file retires the handle | u | S | A | `volume.rs:930`, `retire` | `unlink_racing_last_close_retires_the_handle` (`locks.rs:613`) | n | - | covered |
+| ST-C13 | §18.2 closing the last open of an unlinked file retires the handle | u | S | A | `volume.rs:930`, `retire` | `st_an_unlink_racing_the_last_close_retires_the_handle` (`locks.rs:613`) | n | - | covered |
 
 ### 2.8 OPEN_DOWNGRADE (§18.18)
 
@@ -298,7 +298,7 @@ revoked state exists.
 | ST-K09 | §18.51.4 per-fs misuse: SHOULD be ignored where migration unsupported | SHOULD | S | A | `session.rs:702-703` ("No migrating filesystems here") | none | n | - | covered: `reclaim_complete_for_one_fs_needs_a_filehandle_and_completes_nothing` (rca_one_fs TRUE completes nothing) |
 | ST-K10 | §8.4.2.1 server "SHOULD NOT terminate the grace period before a time equal to the lease period"; grace at least the previous lease | SHOULD/must | S | A | `grace.rs:117,173-175` | recovery tests | n | - | covered: `volume/grace.rs::tests::grace_lasts_at_least_one_lease_period` (deadline at least one `LEASE_SECONDS`, pending client kept until then) |
 | ST-K11 | §8.4.2.1 during grace READ, WRITE and non-reclaim locking get GRACE unless safe | must | S | A | `grace.rs:271-279`, `volume.rs:545` | recovery tests | y | - | covered: crates/glidenfs/src/nfs/tests/volume/reclaim.rs::read_write_and_size_setattr_wait_for_the_grace_period (GRACE) + volume/state_gaps.rs::releasing_and_testing_state_stays_available_during_grace |
-| ST-K12 | §18.51 RECLAIM_COMPLETE arrives in a session of a confirmed client only | u | S | A | via SEQUENCE admission | - | n | - | covered: `session/lifecycle.rs::reclaim_complete_needs_a_session_of_a_confirmed_client` (OP_NOT_IN_SESSION outside a session, BADSESSION for a client with none) |
+| ST-K12 | §18.51 RECLAIM_COMPLETE arrives in a session of a confirmed client only | u | S | A | via SEQUENCE admission | - | n | - | covered: `nfs/tests/lifecycle_wire.rs::st_reclaim_complete_needs_a_session_of_a_confirmed_client` (OP_NOT_IN_SESSION outside a session, BADSESSION for a client with none) |
 
 ### 2.10 Prohibited and refused (cross-cutting)
 
@@ -466,7 +466,7 @@ unfixed code, then GREEN.
   stateid" leaves the current stateid unchanged. FREE_STATEID takes a
   stateid, so substituting the current one (seqid 0) is required, and with
   none established BAD_STATEID is required. The code already did exactly
-  this. `free_stateid_current_stateid_follows_the_rfc` pins it (current open
+  this. `st_free_stateid_current_stateid_follows_the_rfc` pins it (current open
   -> LOCKS_HELD, current lock stateid with no ranges -> freed, current
   stateid unchanged afterwards, none -> BAD_STATEID).
 - **B2 fixed.** `other` is now boot nonce (4 random bytes) plus a per-volume
@@ -485,11 +485,11 @@ unfixed code, then GREEN.
   longer applies. No delegation is ever granted, so the delegation stateid
   they carry designates nothing: BAD_STATEID. NFS4ERR_NOTSUPP is not in the
   OPEN error list (§15.2), BAD_STATEID is. Test
-  `delegation_current_claims_are_never_grace` (both claims, with and
+  `st_delegation_current_claims_are_never_grace` (both claims, with and
   without RECLAIM_COMPLETE).
 - **B5 fixed.** CLOSE and OPEN_DOWNGRADE on the pseudo-root return
   BAD_STATEID (`Files::stateid_node`). Test
-  `close_and_downgrade_on_the_pseudo_root_are_bad_stateid`.
+  `st_close_and_downgrade_on_the_pseudo_root_are_bad_stateid`.
 - Rows now independently tested: ST-F01..F05, F07, F10..F16 (not F06, F08,
   F09: N), ST-T01, T02 (n=0 and n>1), T04, T05, T07, T08, S11, S17, S18, S25
   in part: `free_stateid_*` and `test_stateid_*` in `volume/locks.rs`. ST-F17

@@ -55,8 +55,10 @@ fn locku(held: Stateid, lo: u64, len: u64) -> Output {
 
 /// LOCKT of one byte by the lock-owner `owner`.
 fn probe(f: &Fixture, p: &mut Peer, kind: u32, byte: u64, owner: &[u8]) -> Result<u32> {
-    Ok(f.at(p, Place::Child(ITEM), &lock_test(kind, byte, 1, owner)?)?
-        .status)
+    Ok(
+        f.at(p, Place::Child(ITEM), &lock_test(kind, byte, 1, owner)?)?
+            .status,
+    )
 }
 
 // RFC 8881 §9.5 ("a lock-owner can hold locks under several opens") and
@@ -76,20 +78,32 @@ fn lk_last_change_wins_across_open_owners() -> Result<()> {
     assert_eq!(other(&f, &mut q, READ_LT, 1)?, DENIED.0, "byte 1 is write");
     assert_eq!(other(&f, &mut q, READ_LT, 2)?, 0, "byte 2 became read");
     assert_eq!(other(&f, &mut q, WRITE_LT, 2)?, DENIED.0);
-    assert_eq!(other(&f, &mut q, READ_LT, 6)?, DENIED.0, "byte 6 stays write");
+    assert_eq!(
+        other(&f, &mut q, READ_LT, 6)?,
+        DENIED.0,
+        "byte 6 stays write"
+    );
     assert_eq!(probe(&f, &mut p, WRITE_LT, 6, b"shared")?, 0, "own lock");
 
     // Unlocking byte 3 via the first stateid also removes the second's byte.
     let reply = f.at(&mut p, Place::Child(ITEM), &locku(left, 3, 1))?;
     assert_eq!(reply.status, 0, "LOCKU");
-    assert_eq!(reply.stateid()?[0], left[0] + 1, "only the used one advances");
+    assert_eq!(
+        reply.stateid()?[0],
+        left[0] + 1,
+        "only the used one advances"
+    );
     let tested = f.at(&mut p, Place::Child(ITEM), &test_stateid(&[right])?)?;
     assert_eq!(tested.words(), [1, 0], "the second stateid did not advance");
     assert_eq!(other(&f, &mut q, WRITE_LT, 3)?, 0);
     assert_eq!(other(&f, &mut q, WRITE_LT, 4)?, DENIED.0);
 
     assert_eq!(f.at(&mut p, Place::Child(ITEM), &close(b))?.status, 0);
-    assert_eq!(other(&f, &mut q, WRITE_LT, 4)?, 0, "the second open's range");
+    assert_eq!(
+        other(&f, &mut q, WRITE_LT, 4)?,
+        0,
+        "the second open's range"
+    );
     assert_eq!(other(&f, &mut q, READ_LT, 6)?, DENIED.0);
     Ok(())
 }
@@ -121,7 +135,11 @@ fn lk_a_rejected_range_split_preserves_every_range_and_stateid() -> Result<()> {
     let cut = f.at(&mut p, Place::Child(ITEM), &locku(state, 1, 1))?;
     assert_eq!(cut.status, LOCK_RANGE.0, "an unlock that splits a range");
     for byte in [0, 1, 2, 4 * (RANGES_PER_STATE - 1)] {
-        assert_eq!(probe(&f, &mut q, READ_LT, byte, b"other")?, DENIED.0, "{byte}");
+        assert_eq!(
+            probe(&f, &mut q, READ_LT, byte, b"other")?,
+            DENIED.0,
+            "{byte}"
+        );
     }
     // Bridging two adjacent ranges makes room, and the stateid advanced once.
     let bridge = f.at(
@@ -207,10 +225,14 @@ fn lk_unlocking_a_range_leaves_exactly_the_bytes_outside_it() -> Result<()> {
                 for b in a..BYTES {
                     round += 1;
                     let open = open(&f, &mut p, format!("o{round}").as_bytes())?;
-                    let state = lock_under(&f, &mut p, open, WRITE_LT, lo, hi - lo + 1)?
-                        .stateid()?;
+                    let state =
+                        lock_under(&f, &mut p, open, WRITE_LT, lo, hi - lo + 1)?.stateid()?;
                     let cut = f.at(&mut p, Place::Child(ITEM), &locku(state, a, b - a + 1))?;
-                    assert!([0, LOCK_RANGE.0].contains(&cut.status), "{cut_status}", cut_status = cut.status);
+                    assert!(
+                        [0, LOCK_RANGE.0].contains(&cut.status),
+                        "{cut_status}",
+                        cut_status = cut.status
+                    );
                     for byte in 0..BYTES {
                         let held = (lo..=hi).contains(&byte) && !(a..=b).contains(&byte);
                         let got = probe(&f, &mut q, WRITE_LT, byte, b"other")?;
@@ -234,7 +256,11 @@ fn st_the_handle_of_an_unlinked_file_goes_stale_with_its_last_close() -> Result<
     let mut p = f.caller(true)?;
     let fh = f.handle_of(&mut p, ITEM)?;
     let held = open(&f, &mut p, b"closing")?;
-    assert_eq!(f.at(&mut p, Place::Root, &named_remove()?)?.status, 0, "REMOVE");
+    assert_eq!(
+        f.at(&mut p, Place::Root, &named_remove()?)?.status,
+        0,
+        "REMOVE"
+    );
     let alive = f.at(&mut p, Place::Handle(&fh), &getattr_change())?;
     assert_eq!(alive.status, 0, "an open file stays reachable");
     let closed = f.at(&mut p, Place::Handle(&fh), &close(held))?;

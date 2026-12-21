@@ -6,7 +6,7 @@ use super::principals::{Who, anonymous, who};
 use super::*;
 use crate::status::{
     BAD_SESSION, BAD_XDR, CLIENTID_BUSY, COMPLETE_ALREADY, INVAL, MISORDERED, NOENT, NOT_SAME,
-    NOTSUPP, OP_NOT_IN_SESSION, REP_TOO_BIG_TO_CACHE, STALE_CLIENT, TOOSMALL,
+    OP_NOT_IN_SESSION, REP_TOO_BIG_TO_CACHE, STALE_CLIENT, TOOSMALL,
 };
 
 const OP_EXCHANGE_ID: u32 = 42;
@@ -54,9 +54,6 @@ fn create(
     f.solo(by, OP_CREATE_SESSION, &arg)
 }
 
-/// cb_program 123 and one AUTH_NONE callback security parameter.
-const CALLBACK: &[u32] = &[123, 1, 0];
-
 /// The `csr_flags` word of a CREATE_SESSION reply (after sessionid and seqid).
 fn granted_flags(body: &[u8]) -> Result<u32> {
     let mut x = Input(body);
@@ -94,7 +91,10 @@ fn cl_ssv_requires_both_algorithm_lists_and_a_window() -> Result<()> {
         }
         arg.words(&[window, 0, 0]); // window, zero GSS handles, no impl id
         let (status, _) = f.solo(&mut by, OP_EXCHANGE_ID, &arg)?;
-        assert_eq!(status, INVAL.0, "hashes {hashes} ciphers {ciphers} window {window}");
+        assert_eq!(
+            status, INVAL.0,
+            "hashes {hashes} ciphers {ciphers} window {window}"
+        );
     }
     Ok(())
 }
@@ -114,6 +114,7 @@ fn cl_an_invalid_exchange_id_leaves_the_pending_client_confirmable() -> Result<(
         (&[3, 0], BAD_XDR),         // unknown union arm
         (&[1, 2, 1], BAD_XDR),      // short enforcement bitmap
         (&[2, 0, 0, 1, 12, 0], BAD_XDR), // short OID
+        (&[1, 0, 0, 0], INVAL),     // machine credential without integrity
         (&[2, 0, 0, 0, 0, 0, 0, 0], INVAL),
         (&[0, 1, 0, 0, 0, 0, 1_000_000_000], INVAL),
         (&[0, 1, 0, 1, 0xff00_0000, 0, 0, 0], INVAL),
@@ -161,10 +162,20 @@ fn cs_a_session_declines_persistence_even_when_requested() -> Result<()> {
     let channels = ([0, 8192, 8192, 8192, 16, 1], [0, 8192, 8192, 8192, 16, 1]);
     let mut granted = |seq, flags| -> Result<(u32, u32)> {
         let (status, body) = create(&f, &mut by, client, (seq, flags), channels, &[123, 1, 0])?;
-        Ok((status, if status == OK { granted_flags(&body)? } else { 0 }))
+        Ok((
+            status,
+            if status == OK {
+                granted_flags(&body)?
+            } else {
+                0
+            },
+        ))
     };
     assert_eq!(granted(1, PERSIST)?, (OK, 0));
-    assert_eq!(granted(2, PERSIST | CONN_BACK_CHAN | CONN_RDMA)?, (OK, CONN_BACK_CHAN));
+    assert_eq!(
+        granted(2, PERSIST | CONN_BACK_CHAN | CONN_RDMA)?,
+        (OK, CONN_BACK_CHAN)
+    );
     assert_eq!(granted(3, 8)?.0, INVAL.0, "an undefined flag bit");
     Ok(())
 }
@@ -199,7 +210,10 @@ fn cs_undersized_offers_are_toosmall_and_a_replay_returns_the_session() -> Resul
         (8, fore(8192, 8192, 0), back(96, 76, 1)),
     ] {
         let (status, _) = try_with(&f, &mut by, seq, fore_offer, back_offer)?;
-        assert_eq!(status, TOOSMALL.0, "sequence {seq}: {fore_offer:?} {back_offer:?}");
+        assert_eq!(
+            status, TOOSMALL.0,
+            "sequence {seq}: {fore_offer:?} {back_offer:?}"
+        );
     }
     assert_eq!(f.answers(original, 1)?, OK, "the session already there");
     let (status, body) = try_with(&f, &mut by, 9, ROOMY, back(96, 76, 1))?;
@@ -252,11 +266,15 @@ fn cs_creation_replay_outlives_its_session_and_completion_is_per_client() -> Res
     let (status, first) = f.create_as(&mut by, client, 1)?;
     assert_eq!(status, OK);
     assert_eq!(f.destroy_session_as(&mut by, first)?, OK);
-    assert_eq!(f.create_as(&mut by, client, 1)?, (OK, first), "cached reply");
+    assert_eq!(
+        f.create_as(&mut by, client, 1)?,
+        (OK, first),
+        "cached reply"
+    );
     assert_eq!(f.answers(first, 1)?, BAD_SESSION.0);
     let (status, second) = f.create_as(&mut by, client, 2)?;
     assert_eq!((status, second == first), (OK, false));
-    let mut complete = |serial| {
+    let complete = |serial| {
         f.on_slot(second, (0, serial, 0, false), &[&[OP_RECLAIM_COMPLETE, 0]])
             .map(|(status, ..)| status)
     };
@@ -274,9 +292,20 @@ fn cs_trailing_fields_cannot_consume_a_create_session_serial() -> Result<()> {
     let mut by = who("alice");
     let client = pending(&f, &mut by, b"client", 1)?;
     let narrow = [0, 8192, 8192, 1024, 2, 4];
-    let (status, _) = create(&f, &mut by, client, (1, CONN_BACK_CHAN), (narrow, narrow), &[123, 1, 0, 42])?;
+    let (status, _) = create(
+        &f,
+        &mut by,
+        client,
+        (1, CONN_BACK_CHAN),
+        (narrow, narrow),
+        &[123, 1, 0, 42],
+    )?;
     assert_eq!(status, BAD_XDR.0);
-    assert_eq!(f.create_as(&mut by, client, 1)?.0, OK, "sequence id 1 is unused");
+    assert_eq!(
+        f.create_as(&mut by, client, 1)?.0,
+        OK,
+        "sequence id 1 is unused"
+    );
     Ok(())
 }
 
@@ -289,7 +318,14 @@ fn cs_the_callback_grant_is_part_of_the_creation_reply_cache() -> Result<()> {
     let client = pending(&f, &mut by, b"client", 1)?;
     let channels = ([0, 8192, 8192, 2128, 16, 8], [0, 8192, 8192, 2128, 16, 8]);
     let ask = |f: &Fixture, by: &mut Who| {
-        create(f, by, client, (1, CONN_BACK_CHAN), channels, &[0x4000_0004, 1, 0])
+        create(
+            f,
+            by,
+            client,
+            (1, CONN_BACK_CHAN),
+            channels,
+            &[0x4000_0004, 1, 0],
+        )
     };
     let (status, reply) = ask(&f, &mut by)?;
     assert_eq!(status, OK);
@@ -309,7 +345,14 @@ fn cs_a_missing_callback_context_is_cached_as_noent() -> Result<()> {
     let client = pending(&f, &mut by, b"client", 1)?;
     let mut tail = vec![123];
     tail.extend_from_slice(MISSING_GSS);
-    let (status, _) = create(&f, &mut by, client, (1, CONN_BACK_CHAN), (ROOMY, ROOMY), &tail)?;
+    let (status, _) = create(
+        &f,
+        &mut by,
+        client,
+        (1, CONN_BACK_CHAN),
+        (ROOMY, ROOMY),
+        &tail,
+    )?;
     assert_eq!(status, NOENT.0);
     assert_eq!(f.create_as(&mut by, client, 1)?.0, NOENT.0, "replayed");
     assert_eq!(f.create_as(&mut by, client, 2)?.0, OK);
@@ -325,7 +368,14 @@ fn cs_backchannel_slot_counts_match_the_clients_offer() -> Result<()> {
     let mut by = who("alice");
     let client = pending(&f, &mut by, b"client", 1)?;
     let offer = |slots| [0, 69632, 69632, 2128, 35, slots];
-    let (status, body) = create(&f, &mut by, client, (1, 0), (offer(16), offer(47)), &[123, 1, 0])?;
+    let (status, body) = create(
+        &f,
+        &mut by,
+        client,
+        (1, 0),
+        (offer(16), offer(47)),
+        &[123, 1, 0],
+    )?;
     assert_eq!(status, OK);
     let mut r = Input(&body);
     r.take(16 + 8 + 16)?; // session id, sequence, flags, pad and the three sizes
@@ -347,7 +397,13 @@ fn bc_backchannel_ctl_without_sequence_is_op_not_in_session() -> Result<()> {
     request.words(&[0, 1, 1, OP_BACKCHANNEL_CTL, 123, 1, 0]);
     let out = f.dispatch(&request)?;
     let mut expected = Output::default();
-    expected.words(&[OP_NOT_IN_SESSION.0, 0, 1, OP_BACKCHANNEL_CTL, OP_NOT_IN_SESSION.0]);
+    expected.words(&[
+        OP_NOT_IN_SESSION.0,
+        0,
+        1,
+        OP_BACKCHANNEL_CTL,
+        OP_NOT_IN_SESSION.0,
+    ]);
     assert_eq!(out.0.get(28..), Some(expected.0.as_slice()));
     Ok(())
 }
@@ -364,7 +420,13 @@ fn st_reclaim_complete_needs_a_session_of_a_confirmed_client() -> Result<()> {
     request.words(&[0, 1, 1, OP_RECLAIM_COMPLETE, 0]);
     let out = f.dispatch(&request)?;
     let mut expected = Output::default();
-    expected.words(&[OP_NOT_IN_SESSION.0, 0, 1, OP_RECLAIM_COMPLETE, OP_NOT_IN_SESSION.0]);
+    expected.words(&[
+        OP_NOT_IN_SESSION.0,
+        0,
+        1,
+        OP_RECLAIM_COMPLETE,
+        OP_NOT_IN_SESSION.0,
+    ]);
     assert_eq!(out.0.get(28..), Some(expected.0.as_slice()));
     // An EXCHANGE_ID without CREATE_SESSION leaves the client unconfirmed.
     pending(&f, &mut who("alice"), b"client", 1)?;
@@ -416,7 +478,11 @@ fn cs_create_session_inside_a_sequence_belongs_to_the_named_client() -> Result<(
     assert_eq!((r.word()?, r.word()?), (OP_CREATE_SESSION, OK));
     let session: [u8; 16] = r.fixed()?;
     assert_eq!(f.answers(session, 1)?, OK, "the session exists");
-    assert_eq!(f.destroy_client_as(&mut by, y)?, CLIENTID_BUSY.0, "it is y's");
+    assert_eq!(
+        f.destroy_client_as(&mut by, y)?,
+        CLIENTID_BUSY.0,
+        "it is y's"
+    );
     assert_ne!(x.0, y);
     // The retry on the carrier's next serial returns the cached result.
     assert_eq!(created(&f, 2)?, (OK, first));
