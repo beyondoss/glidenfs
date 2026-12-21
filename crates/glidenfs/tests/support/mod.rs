@@ -31,6 +31,8 @@ pub const INIT: u32 = 1;
 pub const DATA: u32 = 0;
 pub const INTEGRITY: u32 = 2;
 pub static STOP: AtomicBool = AtomicBool::new(false);
+/// The longest a test waits for one line from a [`Controlled`] server.
+pub const LINE_WAIT: Duration = Duration::from_secs(30);
 
 /// The tests of one binary share [`STOP`] and one loopback block: they take
 /// turns, and each starts with the flag clear.
@@ -439,7 +441,15 @@ impl Controlled {
     }
 
     /// The next line the server printed, without its newline; empty at EOF.
+    /// A server that stays silent fails the test after [`LINE_WAIT`] instead
+    /// of hanging it: a controller or revocation path that stops answering
+    /// is a failure, never a wait for the test runner's timeout.
     pub fn line(&mut self) -> Result<String> {
+        self.line_within(LINE_WAIT)?
+            .ok_or_else(|| Error::other(format!("the server printed no line within {LINE_WAIT:?}")))
+    }
+
+    fn read_line(&mut self) -> Result<String> {
         let mut got = String::new();
         self.stdout.read_line(&mut got)?;
         Ok(got.trim_end().to_owned())
@@ -459,7 +469,7 @@ impl Controlled {
                 return Ok(None);
             }
         }
-        self.line().map(Some)
+        self.read_line().map(Some)
     }
 
     /// Send one raw controller line.

@@ -9,7 +9,7 @@ use crate::session::callback_client::{
     backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
     lease_renewed, new_client, next_call, none, offer, recall, restage, run_while_routes_held,
     scarce_export, slot_bytes, space_export, started, started_scarce, started_sized, sys,
-    sys_named, wake,
+    sys_named, wake, wake_after,
 };
 use crate::status::{INVAL, NO_SPACE};
 
@@ -1065,15 +1065,17 @@ fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> 
         flush(&mut bindings)?;
         let (server, mut client) = stream_pair()?;
         let began = std::time::Instant::now();
-        let woken = std::thread::scope(|scope| -> Result<bool> {
-            let notifier = scope.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                wake(&export, id)
-            });
-            let socket = bindings.back.wait(&server)?;
-            notifier.join().map_err(|_| INVAL)??;
-            Ok(socket)
-        })?;
+        // The wake call is awaited for a bounded time: one that never returns
+        // fails this test in ten seconds.
+        let returned = wake_after(&export, id, std::time::Duration::from_millis(300))?;
+        let woken = bindings.back.wait(&server)?;
+        assert!(
+            matches!(
+                returned.recv_timeout(std::time::Duration::from_secs(10)),
+                Ok(Ok(()))
+            ),
+            "the wakeup call did not return (eventfd {with_fd})"
+        );
         assert!(!woken, "a wakeup is not the socket (eventfd {with_fd})");
         assert!(
             began.elapsed() < std::time::Duration::from_secs(30),

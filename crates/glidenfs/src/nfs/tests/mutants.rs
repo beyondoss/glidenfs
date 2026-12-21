@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+/// RFC 8881 §15.1: NFS4_OK.
+const OK: u32 = 0;
 const OP_CREATE: u32 = 6;
 const OP_RENAME: u32 = 29;
 const OP_SETATTR: u32 = 34;
@@ -388,4 +390,83 @@ fn a_poisoned_lock_is_refused_and_reported_each_time() {
     assert_eq!(crate::server::reported(), before + 1);
     assert!(crate::session::lock_io(&poisoned).is_err());
     assert_eq!(crate::server::reported(), before + 2);
+}
+
+// RFC 8881 §18.35.4: "unconfirmed record ... SHOULD be removed", so a full
+// pending table must drop something to admit a new owner. What it drops is the
+// server's policy (principal.rs `pending_victim`): the oldest record of the
+// principal holding the most, so a principal that holds one record is never
+// the one shed while another holds 824. 200 principals hold one record each,
+// one principal holds 824 (the table's 1,024); a newcomer's EXCHANGE_ID
+// makes room. Every one-record principal's client ID must still create its
+// session, and the flooder's oldest must be the one gone. A count that grows
+// by `*= 1` makes every principal look equal, and the first principal listed
+// is shed instead.
+#[test]
+fn a_full_pending_table_sheds_the_principal_that_holds_the_most() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut small = Vec::new();
+    for n in 0..200u32 {
+        let mut by = who(&format!("small{n}"));
+        let (status, client) = f.exchange_as(&mut by, format!("small-{n}").as_bytes(), 1, 0)?;
+        assert_eq!(status, OK);
+        small.push((by, client));
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    let mut flooder = who("flooder");
+    let oldest = f.exchange_as(&mut flooder, b"flood-0", 1, 0)?.1;
+    for n in 1..824u32 {
+        assert_eq!(
+            f.exchange_as(&mut flooder, format!("flood-{n}").as_bytes(), 1, 0)?
+                .0,
+            OK
+        );
+    }
+    let mut newcomer = who("newcomer");
+    assert_eq!(f.exchange_as(&mut newcomer, b"late", 1, 0)?.0, OK);
+    assert_eq!(
+        f.create_as(&mut flooder, oldest, 1)?.0,
+        STALE_CLIENT.0,
+        "the flooder's oldest record was kept"
+    );
+    for (n, (by, client)) in small.iter_mut().enumerate() {
+        assert_eq!(
+            f.create_as(by, *client, 1)?.0,
+            OK,
+            "principal small{n} lost its only record while another held 824"
+        );
+    }
+    Ok(())
+}
+
+// RFC 8881 §16.2 defines the result of an operation as a member of the union
+// `nfs_resop4`, discriminated by its own operation number: "case OP_VERIFY:
+// VERIFY4res opverify;" (and OP_NVERIFY likewise). So the result of VERIFY
+// (37) is tagged 37 and the result of NVERIFY (17) is tagged 17, whatever
+// their statuses: both ops share one argument decoder, which must remember
+// which of the two it decoded.
+#[test]
+fn verify_and_nverify_answer_under_their_own_operation_number() -> Result<()> {
+    const OP_NVERIFY: u32 = 17;
+    const OP_VERIFY: u32 = 37;
+    let f = Fixture::new()?;
+    fs::write(f.root.join("f"), b"payload")?;
+    let mut w = Wire::new(&f)?;
+    for opcode in [OP_VERIFY, OP_NVERIFY] {
+        let mut req = Request::default();
+        req.at(&[V, b"f"])?.op(opcode);
+        // attribute 4 (size), compared with 8 zero bytes: the statuses of the
+        // two operations differ from each other; only their tags are asked.
+        req.fattr(4, &[0; 8])?;
+        let reply = w.send(&req)?;
+        let mut x = reply.results();
+        assert_eq!(x.word()?, 24, "PUTROOTFH result");
+        assert_eq!(x.word()?, 0);
+        assert_eq!(x.word()?, 15, "LOOKUP result");
+        assert_eq!(x.word()?, 0);
+        assert_eq!(x.word()?, 15, "LOOKUP result");
+        assert_eq!(x.word()?, 0);
+        assert_eq!(x.word()?, opcode, "the result of operation {opcode}");
+    }
+    Ok(())
 }

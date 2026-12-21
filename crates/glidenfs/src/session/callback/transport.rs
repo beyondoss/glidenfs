@@ -15,7 +15,7 @@ impl Wake {
     // A retransmitted CREATE_SESSION must still return its original
     // grant when no spare eventfd is available. Poll only in that case.
     fn wait_without_fd(&self, stream: &TcpStream) -> io::Result<bool> {
-        let deadline = Instant::now() + crate::rpc::IDLE;
+        let deadline = Instant::now() + crate::rpc::BACK_WAIT;
         let mut fds = [PollFd::new(stream, PollFlags::IN)];
         while !self.dirty.load(Ordering::Acquire) {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -54,7 +54,7 @@ impl Wake {
             PollFd::new(fd, PollFlags::IN),
         ];
         let timeout =
-            Timespec::try_from(crate::rpc::IDLE).map_err(|_| io::ErrorKind::InvalidInput)?;
+            Timespec::try_from(crate::rpc::BACK_WAIT).map_err(|_| io::ErrorKind::InvalidInput)?;
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) => Err(io::ErrorKind::TimedOut.into()),
             Err(Errno::INTR) => Ok(false),

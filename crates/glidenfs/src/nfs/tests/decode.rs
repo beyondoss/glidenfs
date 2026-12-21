@@ -336,3 +336,67 @@ fn an_illegal_operation_ends_decoding() -> Result<()> {
     assert_eq!(f.outcome(&bad)?, (10044, 4));
     Ok(())
 }
+
+// RFC 8881 §15.1.1.1: BADXDR is for arguments that "do not match those
+// specified in the XDR definition"; an argument that is well formed but not
+// acceptable is another status (INVAL, §15.1.1.4). §16.2.3: the server stops
+// at the first operation whose status is not NFS4_OK. A last operation that
+// is refused before its arguments are read to the end (createattrs naming
+// mode_set_masked, which only SETATTR accepts; a callback offer of 17
+// alternatives, where 16 is the most the server takes) answers INVAL, as the
+// last result. Its unread bytes are no later operation's, so they must not
+// turn the answer into BADXDR.
+#[test]
+fn a_refused_last_operation_answers_its_own_status_not_badxdr() -> Result<()> {
+    const INVAL: u32 = 22;
+    const MODE_SET_MASKED_WORD: u32 = 1 << (74 - 64);
+    let create = op(
+        6,
+        &[2],
+        &[
+            &opaque(b"made")?,
+            // The attribute mask: three words, attribute 74 set; then its value.
+            &words(&[3, 0, 0, MODE_SET_MASKED_WORD, 4, 0o755]),
+        ],
+    );
+    // BACKCHANNEL_CTL: cb_program, then 17 sec_parms alternatives, none read.
+    let backchannel = op(40, &[0x4000_0000, 17], &[&words(&[0; 4])]);
+    // SETATTR: the current-state stateid, then both mode and mode_set_masked.
+    let setattr = op(
+        34,
+        &[0; 4],
+        &[&words(&[
+            3,
+            0,
+            1 << (33 - 32),
+            MODE_SET_MASKED_WORD,
+            4,
+            0o755,
+        ])],
+    );
+    // OPEN: seqid, access, deny, clientid, owner, OPEN4_CREATE with UNCHECKED4
+    // and the same refused createattrs; the claim after it is never read.
+    let open = op(
+        18,
+        &[0, 1, 0, 0, 0],
+        &[
+            &opaque(b"o")?,
+            &words(&[1, 0, 3, 0, 0, MODE_SET_MASKED_WORD, 4, 0o755, 0]),
+            &opaque(b"made")?,
+        ],
+    );
+    for (label, refused) in [
+        ("CREATE", create),
+        ("BACKCHANNEL_CTL", backchannel),
+        ("SETATTR", setattr),
+        ("OPEN", open),
+    ] {
+        let f = Fixture::new()?;
+        let request = f.request(256, 0)?;
+        let bad = rebuilt(&request, &refused, 1)?;
+        // SEQUENCE, PUTROOTFH, LOOKUP, then the refused operation.
+        assert_eq!(f.outcome(&bad)?, (INVAL, 4), "{label}");
+        assert!(!f.root.join("made").exists(), "{label}: not executed");
+    }
+    Ok(())
+}

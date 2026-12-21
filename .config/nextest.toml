@@ -1,0 +1,7 @@
+# A test that spins, or waits for a wakeup that never comes, fails after two
+# minutes instead of holding the run for ever. A mutation sweep relies on it:
+# a mutant that makes a test hang is a failed test, not a "timeout" of the
+# whole run. The slowest passing test takes under a minute, even on a loaded
+# machine.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }

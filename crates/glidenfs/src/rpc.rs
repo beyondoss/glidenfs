@@ -45,6 +45,16 @@ fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
 
 pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(180);
 
+/// How long the owner of a back connection sleeps for a wakeup or the
+/// client's data: [`IDLE`]. The library's own tests bound it to ten seconds,
+/// so a wakeup that never arrives fails the test with a timeout error where
+/// it would otherwise hold the test for the whole idle limit.
+pub(crate) const BACK_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(10)
+} else {
+    IDLE
+};
+
 /// A connection with no authenticated RPC yet gets this long to make one
 /// (RFC 2203 negotiation included), then the normal idle timeout applies.
 pub(crate) const PRE_AUTH: std::time::Duration = std::time::Duration::from_secs(5);

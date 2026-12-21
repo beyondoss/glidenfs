@@ -398,6 +398,24 @@ pub(crate) fn wake(export: &Export, session: SessionId) -> Result<()> {
     Ok(())
 }
 
+/// As [`wake`], from a detached thread after `delay`. The receiver gets the
+/// result when the wake call returns. A caller bounds its wait for it, so a
+/// wake call that never returns fails that test where joining the thread
+/// would hold it for ever.
+pub(crate) fn wake_after(
+    export: &Export,
+    session: SessionId,
+    delay: std::time::Duration,
+) -> Result<std::sync::mpsc::Receiver<Result<()>>> {
+    let channel = Arc::clone(&export.sessions.find(session)?.callback);
+    let (done, returned) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _ = done.send(lock(&channel.routes).map(|routes| routes.notify()));
+    });
+    Ok(returned)
+}
+
 /// Bindings whose back connection has no wakeup descriptor, as under
 /// descriptor pressure.
 pub(crate) fn without_eventfd() -> Bindings {
