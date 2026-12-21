@@ -381,7 +381,10 @@ fn setattr_budget_counts_every_word_of_the_attribute_bitmap() -> Result<()> {
     let path = f.root.join("file");
     fs::write(&path, b"original")?;
     let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
-    fs::File::options().write(true).open(&path)?.set_modified(old)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(old)?;
     for (cached, set) in [(123, false), (124, true)] {
         let mut x = f.request(cached, 2)?;
         x.word(15);
@@ -389,7 +392,11 @@ fn setattr_budget_counts_every_word_of_the_attribute_bitmap() -> Result<()> {
         // SETATTR, anonymous stateid, bitmap {0, 1 << 22}, 4 bytes: server time.
         x.words(&[34, 0, 0, 0, 0, 2, 0, 1 << 22, 4, 0]);
         let (code, count) = f.outcome(&x)?;
-        assert_eq!(fs::metadata(&path)?.modified()? != old, set, "cache {cached}");
+        assert_eq!(
+            fs::metadata(&path)?.modified()? != old,
+            set,
+            "cache {cached}"
+        );
         assert_eq!((code, count), if set { (0, 5) } else { (10067, 5) });
     }
     Ok(())

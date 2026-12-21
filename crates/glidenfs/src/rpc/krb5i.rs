@@ -1045,8 +1045,14 @@ mod tests {
         let (live, _) = make()?;
         let (fresh, _) = make()?;
         let table = crate::session::lock_io(&acceptor.contexts)?;
-        assert!(!table.contains_key(&unused), "an unused closed context was kept");
-        assert!(table.contains_key(&owned), "a closed context in use was recycled");
+        assert!(
+            !table.contains_key(&unused),
+            "an unused closed context was kept"
+        );
+        assert!(
+            table.contains_key(&owned),
+            "a closed context in use was recycled"
+        );
         assert!(table.contains_key(&live) && table.contains_key(&fresh));
         Ok(())
     }
