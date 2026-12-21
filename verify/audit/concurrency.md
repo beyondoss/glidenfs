@@ -1,17 +1,57 @@
 # Obligation audit: concurrency
 
-Lane `concurrency`. Result: no product bug found. The shared state below was
+Lane `concurrency`. Result: no product bug found (12-21 tightening: the wire tests now fail when a race does not happen). The shared state below was
 mapped from the code, and the riskiest interleavings plus a seeded multi-client
 stress now run against it. Tests: `crates/glidenfs/tests/concurrency/`
 (`races.rs` wire races on real threads, `stress.rs` seeded stress) and
 `crates/glidenfs/src/nfs/tests/concurrency.rs` (deterministic seam
 interleavings). One test-only seam, `seam::mid_anonymous_io`, was added.
 
-Mutants killed (one-line production changes, each red in at least one of the
-tests above): share conflict ignored, read-lock conflict ignored, a running
-retry re-executed, DESTROY_SESSION ignoring an in-flight compound, CLOSE
-skipping the seqid check, WRITE skipping the change bump, anonymous-I/O gate
-off.
+Wire races cannot pass vacuously (`races.rs`): each sweeps the offset
+between its two requests (`skew`, `skew_wide`), runs past its minimum rounds
+until every branch of the race has been seen at least once (cap 20x), and
+fails as "vacuous" if one is still missing. Branches: open/open and
+lock/lock, each party wins and the requests overlap; retry/original, one
+request DELAY and both replied (identical bytes) and exactly one REMOVE;
+DESTROY_SESSION/COMPOUND, "destroy delayed, compound ran" (DESTROY DELAY,
+REMOVE OK) and "destroy won" (DESTROY OK, REMOVE BADSESSION, file kept), and
+a DESTROY answered BADSESSION or a refused COMPOUND beside a delayed DESTROY
+is a failure; close/reopen, close first (OK, seqid 1) and reopen first
+(OLD_STATEID, seqid 2). `lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes`
+allows two outcomes per race (RFC 8881 §18.2.3, §18.38.3, §15.2, quoted in its
+doc comment): LOCK first then CLOSE OK / FREE_STATEID LOCKS_HELD, or the other
+first then LOCK BAD_STATEID and CLOSE / FREE_STATEID OK, plus the end state
+seen from another client. The six-way same-client race
+(`one_client_racing_its_own_slots_leaves_no_state_behind`) accepts only the 16
+(operation, status) pairs of `LEGAL_UNDER_RACE`, and fails unless every one
+occurred. Reading chosen for CLOSE with locks held: RFC 8881 §18.2.3 allows
+either freeing them or LOCKS_HELD; this server frees them, so the tests treat
+LOCKS_HELD from CLOSE as a failure. Threaded stress: an OPEN that denies is
+answered DELAY only while anonymous I/O of file 0 was in flight at some moment
+of the OPEN (`judge_delay`); the rate is bounded at half of the deny OPENs of
+file 0 and must be above zero in the threaded run. What is NOT forced: the
+wire races cannot hold the server between two operations (the seam hooks are
+in-crate), so overlap is client-side spans plus branch coverage; the seam
+tests T1-T10 force the interleavings themselves.
+
+Seeds. Default: `exact` 40 seeds x 120 steps, `threaded` 40 x 150, `courtesy`
+6 x 200 (3 to 5 clients each). `GNFS_SEEDS=400` replaces all three; run once
+on E2B (12-21, exact + threaded): 400 seeds each, 192,000 + 240,000 steps, all
+invariants held, 1,385 of 11,760 deny OPENs of file 0 delayed (all judged
+legal). The 400 is that one run, not the default.
+
+Mutants (12-21, E2B; `cargo test -p glidenfs --lib nfs::tests::concurrency`
+and `--test concurrency`, each with the one-line change below applied, all red):
+
+| # | Gate | file:line | Change | Red tests |
+|---|------|-----------|--------|-----------|
+| M1 | share conflict (RFC 8881 §9.7) | `crates/kernels/src/shares.rs:90` | condition replaced by `false` | `t1_a_write_open_between_a_deny_write_open_and_its_read_is_refused`; `two_conflicting_opens_have_exactly_one_winner`; `one_client_racing_its_own_slots_leaves_no_state_behind`; `a_renewing_client_is_never_revoked_and_a_lapsed_one_is`; the three stress tests |
+| M2 | read/write byte-range conflict | `crates/glidenfs/src/volume/locks.rs:362` | `(r.write \|\| region.write)` to `(r.write && region.write)` | `lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes`; the three stress tests (no seam test) |
+| M3 | a retry of a running request | `crates/kernels/src/session_replay.rs:205` | `Verdict::Delay` to `Verdict::Run` | `t6_a_retry_while_the_original_runs_is_delayed_and_after_it_replayed`; `a_retry_racing_its_original_executes_once` |
+| M4 | DESTROY_SESSION with a compound in flight | `crates/glidenfs/src/session.rs:826` | `strong_count` check replaced by `false` | `t7_destroy_session_with_a_compound_in_flight_is_delayed_then_succeeds`; `destroy_session_racing_an_in_flight_compound_loses_nothing` |
+| M5 | CLOSE stateid seqid check | `crates/glidenfs/src/volume/open.rs:462` | `state.check(open.id)?;` removed | `t4_close_and_reopen_by_one_open_owner_in_either_order`; `close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open` |
+| M6 | WRITE bumps the change attribute | `crates/glidenfs/src/volume/writeback.rs:367` | `*generation = next;` removed | `t5_write_setattr_size_and_getattr_report_one_snapshot`; the three stress tests |
+| M7 | anonymous-I/O share gate | `crates/glidenfs/src/volume/open.rs:149` | guard `false &&` (deny OPEN never takes the write lock) | `t10_open_deny_write_during_an_anonymous_write_is_not_granted`; `concurrent_clients_hold_no_incompatible_state` (no legal DELAY seen) |
 
 Open design questions: none.
 
@@ -27,9 +67,9 @@ Lock order is documented at `volume.rs:302-318` (ranks 1-8). Entries below are g
 
 | # | State | Guard (file:line) | Interleaving most likely to break it | Status |
 |---|-------|-------------------|--------------------------------------|--------|
-| 1 | Open / share table `Volume.opens: HashMap<Other, Open>` | `Mutex`, `volume.rs:331`; OPEN holds it across scan + insert (`open.rs:236-318`), CLOSE (`open.rs:405`), DOWNGRADE (`state.rs:131`) | two OPENs with crossing deny bits; OPEN upgrade (same owner) vs CLOSE with the old stateid; OPEN vs REMOVE (`detached` node) | races.rs R1, R5; stress; seam T1, T4 |
+| 1 | Open / share table `Volume.opens: HashMap<Other, Open>` | `Mutex`, `volume.rs:331`; OPEN holds it across scan + insert (`open.rs:236-318`), CLOSE (`open.rs:405`), DOWNGRADE (`state.rs:131`) | two OPENs with crossing deny bits; OPEN upgrade (same owner) vs CLOSE with the old stateid; OPEN vs REMOVE (`detached` node) | races.rs `two_conflicting_opens_have_exactly_one_winner`, `close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open`; stress; seam T1, T4 |
 | 2 | Anonymous-I/O share gate `Node.anonymous: RwLock` | `volume.rs:129`; READ/WRITE/SETATTR with special stateid hold `read` for the whole I/O (`open.rs:343`); OPEN with deny or truncate takes `try_write` -> DELAY (`open.rs:140-156`) | anonymous WRITE in flight while another client OPENs deny-write | seam T10 |
-| 3 | Lock table `Volume.locks: Vec<Owner>` | `Mutex`, `volume.rs:330`; LOCK takes `opens` then `locks` (`locks.rs:454-455`), LOCKU `locks` only (`locks.rs:331`), CLOSE both (`open.rs:405-420`) | LOCK on an open that a second connection CLOSEs; LOCKU racing LOCK of the same lock owner; FREE_STATEID vs LOCK | races.rs R3 (lock vs close), stress, seam T2, T3, T9 |
+| 3 | Lock table `Volume.locks: Vec<Owner>` | `Mutex`, `volume.rs:330`; LOCK takes `opens` then `locks` (`locks.rs:454-455`), LOCKU `locks` only (`locks.rs:331`), CLOSE both (`open.rs:405-420`) | LOCK on an open that a second connection CLOSEs; LOCKU racing LOCK of the same lock owner; FREE_STATEID vs LOCK | races.rs `two_conflicting_locks_have_exactly_one_holder`, `lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes`; stress; seam T2, T3, T9 |
 | 4 | Lock-owner pool `lock_share` (rank 8) | `pool::Share::acquire` in LOCK (`locks.rs:483`) | exhaustion while LOCK fails midway: `owners.pop()` (`locks.rs:496`) must undo the push | covered by existing pool tests |
 | 5 | Stateid counter `Volume.stateids: AtomicU64` | lock-free `fetch_update` (`state.rs:96`) | wrap would reuse ids; stops at MAX | reviewed, no race |
 | 6 | Per-file change attribute and size `Node.generation: Mutex<u64>` | `volume.rs:136`; WRITE holds it across `write_at` and the bump (`writeback.rs:362-371`), SETATTR(size) via `Node::modify` (`volume.rs:176`), `snapshot()` reads metadata under it (`volume.rs:171`) | WRITE vs SETATTR(size) vs GETATTR: size and change must be one snapshot and move together | stress (t file), seam T5 |
@@ -39,13 +79,13 @@ Lock order is documented at `volume.rs:302-318` (ranks 1-8). Entries below are g
 | 10 | Reclaim set `Volume.reclaimed` | `Mutex`, `volume.rs:327`, rank 6 leaf | RECLAIM_COMPLETE vs client expiry | existing tests |
 | 11 | Grace book `Grace.book` | `Mutex`, `grace.rs:33`; a `Grant` holds it for the whole first/reclaim request, `Ordinary` only while a courtesy client exists (`grace.rs:133-138`) | OPEN of a courtesy client's file by a second client serialises behind the book; reclaim vs ordinary OPEN | existing grace tests |
 | 12 | Courtesy / revoked state `courtesy::Table.inner` | `Mutex`, `courtesy.rs:56`; revoke runs inside OPEN/LOCK under `opens`+`locks` (`open.rs:204-212`, `locks.rs:431`) | lease lapse of client A while client B's OPEN/LOCK conflicts with A's state | existing courtesy tests (single thread); stress does not lapse leases |
-| 13 | Slot table and replay cache `Session.slots: Box<[Mutex<Slot>]>` | one `Mutex` per slot (`session.rs:212`); `begin` decides under it, sets `Running(serial)` and releases (`session.rs:1190-1289`); `Reservation::finish` / `Drop` re-lock to store the reply (`session.rs:1115`, `1143`) | retry of an executing request: must be DELAY, never a second execution; retry after completion: byte-identical replay; slot-window recall racing admission | races.rs R4; seam T6; every stress run replays slot 0 |
+| 13 | Slot table and replay cache `Session.slots: Box<[Mutex<Slot>]>` | one `Mutex` per slot (`session.rs:212`); `begin` decides under it, sets `Running(serial)` and releases (`session.rs:1190-1289`); `Reservation::finish` / `Drop` re-lock to store the reply (`session.rs:1115`, `1143`) | retry of an executing request: must be DELAY, never a second execution; retry after completion: byte-identical replay; slot-window recall racing admission | races.rs `a_retry_racing_its_original_executes_once`; seam T6; every stress run replays slot 0 |
 | 14 | Slot window `Backchannel.window: AtomicU32` + `routes: Mutex<Routes>` | `callback.rs:266-273`; `advance_window` holds the low slot, takes `routes`, then `try_lock`s upper slots (`recall.rs:159-221`) | SEQUENCE admitted under window W while a recall lowers it (seam `after_window_snapshot`) | existing seam test `session_rows.rs:229`; can_advance stall fixed 16b6582 |
-| 15 | Client and session registry `Sessions.table: Mutex<Registry>` | `session.rs:143`; `admit` pins the client under it (`lease.rs:182`), `destroy_session` checks `Arc::strong_count` under it (`session.rs:826`) | DESTROY_SESSION while a COMPOUND of the session runs; lease expiry while a pinned client runs; EXCHANGE_ID reboot vs in-flight | races.rs R5; existing lifecycle tests |
+| 15 | Client and session registry `Sessions.table: Mutex<Registry>` | `session.rs:143`; `admit` pins the client under it (`lease.rs:182`), `destroy_session` checks `Arc::strong_count` under it (`session.rs:826`) | DESTROY_SESSION while a COMPOUND of the session runs; lease expiry while a pinned client runs; EXCHANGE_ID reboot vs in-flight | races.rs `destroy_session_racing_an_in_flight_compound_loses_nothing`; existing lifecycle tests |
 | 16 | Lease `Client.last_renewal: Arc<Mutex<Instant>>` + `Pin` | `session.rs:115`, `lease.rs:34-70`: pinned = extra Arc; final pin renews on drop | expiry scan seeing a client between last op and pin drop | existing `expiry_retires_the_whole_client_only_after_the_last_reply` |
 | 17 | Connection bindings `Bindings` | per connection, `&mut`, not shared (`session.rs:149`) | none: one thread per connection | n/a |
 | 18 | Callback routes / recall state `Routes`, `Backchannel.advancing`, `lost`, `fault` | `Mutex` + atomics (`callback.rs:266-273`); `can_advance` is lock-free by design (`recall.rs:70`) | forechannel COMPOUND vs callback thread; the can_advance stall | fixed 16b6582; no delegations so only slot recall uses it |
 | 19 | Data-descriptor permits `data::Slots` | `AtomicUsize` + `Arc<Permit>` (`data.rs:12-60`); `retain` runs under `opens` | permit transfer on upgrade when another I/O still holds the old Descriptor (`strong_count(old)==1`) | stress (open/close churn, >256 descriptors) |
 | 20 | Process pools (`pool.rs`): writeback permits, lock owners, courtesy clients, replay-space `AVAILABLE` | atomics | one export draining another's floor | existing pool tests |
 
-Ranked riskiest ten (tested; see results in the lane report): R1 OPEN/OPEN deny, R2 LOCK/LOCK, R3 LOCK vs CLOSE (same open), R4 SEQUENCE retry vs original, R5 DESTROY_SESSION vs in-flight COMPOUND, R6 CLOSE vs OPEN same owner, T5 WRITE/SETATTR(size)/GETATTR snapshot, T2 LOCK vs LOCKU across owners, T9 stale lock stateid after another session's LOCK, T10 anonymous I/O vs OPEN deny.
+Ranked riskiest ten (tested; the R-labels used in the first version of this map are the wire tests named in the table above: R1 OPEN/OPEN deny = `two_conflicting_opens_have_exactly_one_winner`, R2 LOCK/LOCK = `two_conflicting_locks_have_exactly_one_holder`, R3 LOCK vs CLOSE/FREE_STATEID (same open) = `lock_racing_close_and_free_stateid_has_only_the_rfc_outcomes`, R4 SEQUENCE retry vs original = `a_retry_racing_its_original_executes_once`, R5 DESTROY_SESSION vs in-flight COMPOUND = `destroy_session_racing_an_in_flight_compound_loses_nothing`, R6 CLOSE vs OPEN same owner = `close_racing_a_reopen_by_the_same_owner_keeps_one_consistent_open`), T5 WRITE/SETATTR(size)/GETATTR snapshot, T2 LOCK vs LOCKU across owners, T9 stale lock stateid after another session's LOCK, T10 anonymous I/O vs OPEN deny.
