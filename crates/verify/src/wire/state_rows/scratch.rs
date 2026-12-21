@@ -47,7 +47,7 @@ pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, handles: &Handles<'_>)
     let call = then(putfh(handles.directory)?, &create_dir(SCRATCH)?);
     send(rec, a, "scr-mkdir", &[], 2, &call)?;
     let call = then(then(putfh(handles.directory)?, &lookup(SCRATCH)?), &getfh());
-    let reply = send(rec, a, "scr-lookup", &[], 3, &call)?;
+    let reply = send(rec, a, "scr-lookup", &[O03], 3, &call)?;
     let scratch = handle_after(&reply, &[22, OP_LOOKUP])?;
     let in_scratch = |tail: &Call| -> Result<Call> { Ok(then(putfh(&scratch)?, tail)) };
 

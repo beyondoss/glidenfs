@@ -396,7 +396,7 @@ pub(crate) fn check(
         then(next(false), &putfh(&volume)?),
         &then(lookup("d000")?, &getfh()),
     );
-    let sent = rec.call("lookup-dir", &[], 4, &call)?;
+    let sent = rec.call("lookup-dir", &[O03], 4, &call)?;
     let directory = handle_after(&sent.reply, &[22, OP_LOOKUP])?;
     let call = then(
         then(next(false), &putfh(&directory)?),
