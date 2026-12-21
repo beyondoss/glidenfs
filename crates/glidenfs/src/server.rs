@@ -36,9 +36,11 @@ pub(crate) fn report(message: std::fmt::Arguments<'_>) {
 /// A named count of peer-caused events. A peer can cause one per request, so
 /// the first, second, fourth, eighth... is reported, with the count: the log
 /// stays small under a flood and still shows the number in a release build.
+#[cfg(feature = "krb5i")]
 #[derive(Default)]
 pub(crate) struct Counter(std::sync::atomic::AtomicU64);
 
+#[cfg(feature = "krb5i")]
 impl Counter {
     pub(crate) fn bump(&self, name: &str, cause: &dyn std::fmt::Display) {
         let count = self.0.fetch_add(1, Ordering::Relaxed) + 1;
