@@ -236,8 +236,13 @@ impl<'a> Recorder<'a> {
             if record.get(4..8) != Some(&[0u8; 4][..]) {
                 break record;
             }
-            Self::answer_stream(&mut *lane.capture, &mut *stream, &mut self.callbacks, record)
-                .map_err(|e| format!("{step}: {e}"))?;
+            Self::answer_stream(
+                &mut *lane.capture,
+                &mut *stream,
+                &mut self.callbacks,
+                record,
+            )
+            .map_err(|e| format!("{step}: {e}"))?;
         };
         transport::write_frame(&mut *lane.capture, &reply, 0)?;
         let capture = lane.name;
@@ -297,8 +302,13 @@ impl<'a> Recorder<'a> {
                 record.get(4..8) == Some(&[0u8; 4][..]),
                 "a reply where a callback was due",
             )?;
-            Self::answer_stream(&mut *lane.capture, &mut *stream, &mut self.callbacks, record)
-                .map_err(|e| format!("{step}: {e}"))?;
+            Self::answer_stream(
+                &mut *lane.capture,
+                &mut *stream,
+                &mut self.callbacks,
+                record,
+            )
+            .map_err(|e| format!("{step}: {e}"))?;
         }
         let capture = lane.name;
         let Pending { xid, request } = self.callbacks.pop_front().ok_or("no callback")?;
