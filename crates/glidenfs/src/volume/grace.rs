@@ -487,21 +487,6 @@ mod tests {
         Ok(())
     }
 
-    /// RFC 8881 18.51.3: non-reclaim locking before RECLAIM_COMPLETE gets
-    /// NFS4ERR_GRACE, even when the server keeps no recovery store.
-    #[test]
-    fn without_recovery_a_new_request_waits_for_reclaim_complete() -> Result<()> {
-        fixture(|path| {
-            let v = Volume::new(&path.join("v000"))?;
-            assert!(matches!(v.grant(A, false), Err(GRACE)));
-            assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
-            v.complete(A)?;
-            assert!(v.grant(A, false)?.is_none());
-            assert!(matches!(v.grant(A, true), Err(NO_GRACE)));
-            Ok(())
-        })
-    }
-
     #[test]
     fn premature_open_cannot_change_the_previous_set() -> Result<()> {
         fixture(|path| {

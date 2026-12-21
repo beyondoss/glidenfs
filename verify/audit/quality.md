@@ -7,7 +7,7 @@ RECLAIM_COMPLETE, an NFS4ERR_GRACE error will be returned." The rule binds a
 client that has just established its client ID whether or not the server keeps
 a recovery store, so `Wait` -> GRACE is right. The comment now says so, the
 kernel's positional bools became `Standing` + `Request`, and
-`without_recovery_a_new_request_waits_for_reclaim_complete` pins the rule.
+`open_claim_types_follow_18_16_3` (`nfs/tests/volume/open.rs`) pins the rule.
 
 ## Q-10 (measured, no change) EXCHANGE_ID scans every client under the registry lock
 
