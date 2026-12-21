@@ -27,6 +27,8 @@ pub(crate) mod io_recovery_rows;
 #[cfg(test)]
 pub(crate) mod locking_rows;
 #[cfg(test)]
+pub(crate) mod remainder_rows;
+#[cfg(test)]
 pub(crate) mod sessions_rows;
 #[cfg(test)]
 pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
@@ -197,12 +199,17 @@ fn compound(count: u32) -> Result<Call> {
 }
 
 fn compound_with_tag(count: u32, tag: &[u8]) -> Result<Call> {
+    compound_minor(1, count, tag)
+}
+
+/// A COMPOUND header for `minor`; the evidence recorder sends other minor versions on purpose.
+fn compound_minor(minor: u32, count: u32, tag: &[u8]) -> Result<Call> {
     let mut call = Call::default();
     call.words(&[0, 0, 2, 100003, 4, 1, 1, 28, 0]);
     call.opaque(b"bench")?;
     call.words(&[1000, 1000, 0, 0, 0]);
     call.opaque(tag)?;
-    call.words(&[1, count]);
+    call.words(&[minor, count]);
     Ok(call)
 }
 

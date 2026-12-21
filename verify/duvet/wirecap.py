@@ -128,6 +128,8 @@ RESULTS = {
     "GETATTR": f"{{obj_attributes:{FATTR}}}",
     "LOOKUP": "void", "WRITE": "{count:u32 committed:u32 writeverf:b8}", "READ": "{eof:bool data:opaque}",
     "SETATTR": "{attrsset:[u32]}",
+    # RFC 8881 §18.29 secinfo4, shared by SECINFO and SECINFO_NO_NAME; 6 is RPCSEC_GSS (RFC 2203).
+    "SECINFO_NO_NAME": "[{flavor:u32 flavor_info:switch(flavor){6:{oid:opaque qop:u32 service:u32} *:void}}]",
 }
 # A status other than OK carries no body unless listed here (RFC 8881 §15.2 and the operation's own XDR).
 # Keyed `OPERATION:STATUS`, or `OPERATION:*` for every status: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.

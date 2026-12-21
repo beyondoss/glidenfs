@@ -1,0 +1,255 @@
+family = "remainder"
+audit = "verify/audit/remainder.md"
+
+# Paired case: crates/verify/src/wire/remainder_rows.rs, run by fixture::paired::live_ext4_remainder.
+# Offsets index the errata-corrected RFC 8881 text (Duvet). Find one with `rowev.py locate`.
+[[case]]
+name = "remainder"
+test = "live_ext4_remainder"
+
+[[row]]
+id = "RC03"
+case = "remainder"
+offsets = [1081913]
+quote = "the server MUST return an error of NFS4ERR_MINOR_VERS_MISMATCH and a zero-length resultdata array"
+step = "minor-mismatch"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "RC04"
+case = "remainder"
+offsets = [1083015]
+quote = "Therefore, the NFS4ERR_MINOR_VERS_MISMATCH error takes precedence over all other errors."
+step = "minor-mismatch-op2"
+expect_any = [[]]
+assert = ["res.status == 'MINOR_VERS_MISMATCH'"]
+
+[[row]]
+id = "IL03"
+case = "remainder"
+offsets = [1083325]
+quote = "this case, the server's response will encode the opcode OP_ILLEGAL"
+step = "illegal-no-session"
+expect = ["ILLEGAL:OP_ILLEGAL"]
+
+[[row]]
+id = "SS01"
+case = "remainder"
+offsets = [1433641]
+quote = "SET_SSV MUST be preceded by a SEQUENCE operation in the same"
+step = "set-ssv-no-sequence"
+expect = ["SET_SSV:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "IL01"
+case = "remainder"
+offsets = [1455172]
+quote = "The status field of ILLEGAL4res MUST be set to NFS4ERR_OP_ILLEGAL."
+step = "illegal-in-session"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+
+[[row]]
+id = "SN02"
+case = "remainder"
+offsets = [1418267]
+quote = "If SECINFO_STYLE4_PARENT is specified and there is no parent"
+step = "secinfo-parent-of-root"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:NOENT"]
+
+[[row]]
+id = "SN06"
+case = "remainder"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition"
+step = "secinfo-bad-style"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:BADXDR"], ["BADXDR"]]
+
+[row.deviation.linux]
+why = "Linux answers INVAL; RFC 8881 §15.1.1.1 requires BADXDR when the arguments do not match the XDR definition (secinfo_style4 is an enum of 0 and 1)"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:INVAL"]
+
+[[row]]
+id = "OA01"
+case = "remainder"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+step = "openattr"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "OPENATTR:NOTSUPP"]
+
+[[row]]
+id = "SS02"
+case = "remainder"
+offsets = [1433716]
+quote = "It MUST NOT be used if the client did not opt for SP4_SSV"
+step = "set-ssv-sp4-none"
+expect = ["SEQUENCE:OK", "SET_SSV:INVAL"]
+
+[row.deviation.linux]
+why = "Linux nfsd does not implement SET_SSV and answers NOTSUPP; RFC 8881 §18.47.3 requires INVAL for a client ID that did not opt for SP4_SSV"
+expect = ["SEQUENCE:OK", "SET_SSV:NOTSUPP"]
+
+[[row]]
+id = "DG04"
+case = "remainder"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+step = "delegpurge"
+expect = ["SEQUENCE:OK", "DELEGPURGE:NOTSUPP"]
+
+[[row]]
+id = "DG06"
+case = "remainder"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+step = "delegreturn"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "DELEGRETURN:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux checks the current filehandle type first and answers ISDIR for the root directory; RFC 8881 §15.2 lists no ISDIR for DELEGRETURN and NOTSUPP for a server without delegations"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "DELEGRETURN:ISDIR"]
+
+[[row]]
+id = "DG08"
+case = "remainder"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+step = "get-dir-delegation"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK", "GET_DIR_DELEGATION:NOTSUPP"], ["SEQUENCE:OK", "PUTROOTFH:OK", "GET_DIR_DELEGATION:OK"]]
+
+[[row]]
+id = "DG10"
+case = "remainder"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+step = "want-delegation"
+expect = ["SEQUENCE:OK", "WANT_DELEGATION:NOTSUPP"]
+
+[[row]]
+id = "DG15"
+case = "remainder"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition"
+step = "open-undefined-claim"
+expect_any = [["SEQUENCE:OK", "PUTROOTFH:OK", "OPEN:BADXDR"], ["BADXDR"]]
+
+[[row]]
+id = "PN06"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "getdeviceinfo"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICEINFO:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers NOENT although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICEINFO:NOENT"]
+
+[[row]]
+id = "PN07"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "getdevicelist"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "GETDEVICELIST:NOTSUPP"]
+
+[[row]]
+id = "PN08"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutcommit"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTCOMMIT:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers ROFS although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTCOMMIT:ROFS"]
+
+[[row]]
+id = "PN09"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutget"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "PN10"
+case = "remainder"
+offsets = [805146]
+quote = "this case, the server MUST return NFS4ERR_NOTSUPP in response to any"
+step = "layoutreturn"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:NOTSUPP"]
+
+[row.deviation.linux]
+why = "Linux nfsd answers LAYOUTUNAVAILABLE although its EXCHANGE_ID returned NON_PNFS only; RFC 8881 §12.1 requires NOTSUPP for any pNFS operation from a server without the pNFS metadata role"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LAYOUTRETURN:LAYOUTUNAVAILABLE"]
+
+[[row]]
+id = "IL04"
+case = "remainder"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+
+[[row.check]]
+step = "mni-renew"
+expect = ["SEQUENCE:OK", "RENEW:NOTSUPP"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd still implements RENEW in a minor version 1 session and answers OK; RFC 8881 §15.2 requires NOTSUPP for an operation that MUST NOT be implemented in the current minor version (§8.8 lists RENEW; §15.2 gives only NOTSUPP)"
+expect = ["SEQUENCE:OK", "RENEW:OK"]
+
+[[row.check]]
+step = "mni-setclientid"
+expect = ["SEQUENCE:OK", "SETCLIENTID:NOTSUPP"]
+
+[[row.check]]
+step = "mni-setclientid-confirm"
+expect = ["SEQUENCE:OK", "SETCLIENTID_CONFIRM:NOTSUPP"]
+
+[[row.check]]
+step = "mni-release-lockowner"
+expect = ["SEQUENCE:OK", "RELEASE_LOCKOWNER:NOTSUPP"]
+
+[[row]]
+id = "SN04"
+case = "remainder"
+offsets = [1418389]
+quote = "On success, the current filehandle is consumed"
+step = "secinfo-consumes-fh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
+
+[[row]]
+id = "RC10"
+case = "remainder"
+offsets = [1091678]
+quote = "The tag argument is not in UTF-8"
+step = "tag-not-utf8"
+expect_any = [[]]
+assert = ["res.status == 'INVAL'"]
+
+[row.deviation.linux]
+why = "Linux nfsd does not check that the tag is UTF-8 and runs the COMPOUND (here PUTROOTFH without SEQUENCE: OP_NOT_IN_SESSION); RFC 8881 §16.2.3 Table 15 lists NFS4ERR_INVAL for a tag that is not UTF-8"
+expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "PN03"
+case = "remainder"
+offsets = [827264]
+quote = "server MUST only return the following acceptable combinations"
+step = "exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_flags & 458752 in [65536, 131072, 262144, 393216]"]
+
+[[row]]
+id = "SN01"
+case = "remainder"
+offsets = [1417234]
+quote = "If SECINFO_STYLE4_CURRENT_FH is"
+step = "secinfo-consumes-fh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
+assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]

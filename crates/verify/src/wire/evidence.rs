@@ -81,6 +81,19 @@ impl<'a> Recorder<'a> {
         self.send(step, rows, request.0)
     }
 
+    /// Like `call`, for a COMPOUND with its own minor version and tag (RFC 8881 §16.2.3).
+    pub(super) fn call_header(
+        &mut self,
+        step: &'static str,
+        rows: Rows<'_>,
+        (minor, tag, count): (u32, &[u8], u32),
+        ops: &Call,
+    ) -> Result<Sent> {
+        let mut request = compound_minor(minor, count, tag)?;
+        request.0.extend_from_slice(&ops.0);
+        self.send(step, rows, request.0)
+    }
+
     /// Send an earlier request again under a new XID (RFC 8881 §2.10.6.1: a retransmission).
     pub(super) fn resend(
         &mut self,
