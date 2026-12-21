@@ -19,6 +19,7 @@ mod server;
 mod wire;
 
 mod grace;
+mod readonly;
 mod session;
 mod tenants;
 
