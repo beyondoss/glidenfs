@@ -140,7 +140,13 @@ fn enumerate(
         )
     } else {
         resumed = false;
-        (fs::Dir::new(parent.directory()?)?, None, 2, None, Vec::new())
+        (
+            fs::Dir::new(parent.directory()?)?,
+            None,
+            2,
+            None,
+            Vec::new(),
+        )
     };
     // Anchored: skip every entry up to and including the last returned name.
     let mut found = resumed || anchor.is_none();
