@@ -209,6 +209,7 @@ mod tests {
     // reserves exactly one epoch, published durably before the first request.
     // The verifier is epoch ^ mask, so n attachments give n distinct,
     // decodable verifiers.
+    // Kept: reserve() on an epoch file with a chosen key and root; the wire sees only one verifier per restart, not the file's counter or per-identity isolation.
     #[test]
     fn every_attachment_reserves_a_distinct_decodable_verifier() -> io::Result<()> {
         fixture(|dir| {
@@ -231,6 +232,7 @@ mod tests {
         })
     }
 
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn successive_reservations_survive_interrupted_staging() -> io::Result<()> {
         fixture(|dir| {
@@ -275,6 +277,7 @@ mod tests {
         })
     }
 
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn missing_damaged_foreign_and_exhausted_epochs_stop_startup() -> io::Result<()> {
         fixture(|dir| {
@@ -321,6 +324,7 @@ mod tests {
 
     // Restoring one file of the volume against the other is refused with
     // a typed error. The floor is the stamp the previous instance loaded.
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn a_snapshot_older_than_the_counters_floor_is_refused() -> io::Result<()> {
         fixture(|dir| {
@@ -360,6 +364,7 @@ mod tests {
 
     // B-8: an older valid snapshot file restored next to a newer counter
     // does not load. Each boot is reserve, load, bind, then stores.
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn a_restored_older_snapshot_file_is_refused_at_startup() -> io::Result<()> {
         use super::super::snapshot::{Kind, Records, Snapshot};
@@ -393,6 +398,7 @@ mod tests {
         })
     }
 
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn epoch_records_without_a_floor_load_with_floor_zero() -> io::Result<()> {
         fixture(|dir| {
@@ -413,6 +419,7 @@ mod tests {
         fs::set_permissions(dir.join(FILE), fs::Permissions::from_mode(0o600))
     }
 
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn reservation_requires_private_state() -> io::Result<()> {
         fixture(|dir| {
@@ -470,6 +477,7 @@ mod tests {
     }
 
     #[cfg(feature = "fixture")]
+    // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn a_kill_between_staging_and_publication_never_repeats_a_verifier() -> io::Result<()> {
         use std::os::unix::process::ExitStatusExt;

@@ -86,6 +86,7 @@ pub(crate) fn require_durable(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // Kept: a pure decision over a mountinfo line; a wire test cannot provision a memory filesystem.
     #[test]
     fn memory_filesystems_are_refused() {
         assert_eq!(verdict(TMPFS, []), Err(NotDurable::Volatile("tmpfs")));
@@ -96,6 +97,7 @@ mod tests {
         );
     }
 
+    // Kept: a pure decision over mount options; no wire path provisions nobarrier.
     #[test]
     fn disabled_flush_is_refused() {
         assert_eq!(
@@ -108,6 +110,7 @@ mod tests {
         );
     }
 
+    // Kept: a mountinfo parser edge; no wire path.
     #[test]
     fn options_are_read_per_device() {
         let info = "36 35 8:1 / /x rw,relatime shared:1 - ext4 /dev/sda1 rw,nobarrier\n\

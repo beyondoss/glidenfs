@@ -119,6 +119,7 @@ fn close(files: &mut Files<'_>, id: StateId) -> Result<()> {
 // RFC 8881 Table 12 and 15.1: WRITE may fail with NOSPC, DQUOT, FBIG, ROFS or
 // IO. The kernel reports the same conditions as ENOSPC 28, EDQUOT 122, EFBIG
 // 27, EROFS 30, EIO 5. NFS status values are fixed by RFC 8881 section 15.1.
+// Kept: an errno table; the wire cannot make the kernel return each errno.
 #[test]
 fn storage_errors_map_to_the_nfs_status_of_table_12() {
     use rustix::io::Errno;
@@ -243,6 +244,7 @@ fn child(mode: &str) -> Result<std::process::Output> {
         .output()?)
 }
 
+// Kept: RLIMIT_FSIZE is process-wide; the test runs in a child process.
 #[test]
 fn rlimit_fsize_fails_the_write_and_keeps_the_process() -> Result<()> {
     let out = child("handled")?;

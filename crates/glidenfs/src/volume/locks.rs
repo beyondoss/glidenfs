@@ -737,6 +737,7 @@ mod tests {
         )
     }
 
+    // Kept: needs a poisoned handle-table lock, internal state with no wire path.
     #[test]
     fn retirement_failure_preserves_opens_and_locks() -> Result<()> {
         fixture(|volume, node| {
@@ -758,6 +759,7 @@ mod tests {
         })
     }
 
+    // Kept: needs a poisoned handle-table lock, internal state with no wire path.
     #[test]
     fn close_failure_preserves_opens_and_locks() -> Result<()> {
         // RFC 8881 18.2.4: CLOSE either releases all state or returns an error.
