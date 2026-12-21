@@ -1546,7 +1546,9 @@ def commit_pair(report, data, offset):
         test = "commit_limits"
     else:
         level, test = "AUTO", "conformance/commit"
-        module = "nfs" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback"
+        # The COMMIT4args annotation sits on the decoder, which consumes the arguments (3cf4cb6).
+        module = ("nfs/decode" if offset == 1123092 else
+                  "nfs" if offset == 1123314 or offset in commit_pilot.COMPOUND else "volume/writeback")
         source = f"glidenfs/src/{module}"
     prefix = f"rfc8881.txt\t{offset}\t"
     rows = [line.removeprefix(prefix) for line in links if line.startswith(prefix)]

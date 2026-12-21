@@ -229,7 +229,7 @@ def check_return(primary, identity, sid, handle, verifier, data):
 def reattached(stream, seed, primary):
     # Six setup RPCs, the first COMMIT and its replay, then READ. No resend.
     require(len(stream) == 9, "reattached roster")
-    sid, handle, state = open_file(stream, True, seed)
+    sid, handle, state = open_file(stream, True, seed, reclaim=True)
     identity = logical_server(stream)
     for i in (6, 7):
         args, res = sequenced(stream[i], [22, 5, 10], sid, 5, True, [],
@@ -265,7 +265,7 @@ def return_controls(stream, seed, primary):
         identity[i] += "00"
         reject("reattached identity", stream, dict(primary, identity=identity))
         yield "reattached " + part
-    sid, _, _ = open_file(stream, True, seed)
+    sid, _, _ = open_file(stream, True, seed, reclaim=True)
     yield reject("reattached session", stream, dict(primary, session=sid.hex()))
     yield reject("reattached handle", stream, dict(primary, fh=primary["fh"] + "00"))
     bad = stream.copy()

@@ -178,7 +178,7 @@ class Pilot(unittest.TestCase):
             root = Path(tmp)
             report = root / "report.json"
             links = root / "links.tsv"
-            pair = ("rfc8881.txt\t1123092\tAUTO\tCITATION crates/glidenfs/src/volume/writeback.rs:18, "
+            pair = ("rfc8881.txt\t1123092\tAUTO\tCITATION crates/glidenfs/src/nfs/decode.rs:18, "
                     "TEST crates/verify/src/wire/conformance/commit.rs:2\n")
             links.write_text(pair)
             caller = "glidenfs volume::writeback::tests::commit_consumes_exactly_twelve_bytes_before_flush"
@@ -204,7 +204,7 @@ class Pilot(unittest.TestCase):
             for change in (dict(commit_offsets=[]), dict(verus=dict(functions=["commit::select"]))):
                 with patch.dict(data, change), self.assertRaisesRegex(ValueError, "COMMIT arguments"):
                     decision()
-            for bad in ("", pair + pair, pair.replace("writeback", "other"), pair.replace("TEST ", ""),
+            for bad in ("", pair + pair, pair.replace("decode", "other"), pair.replace("TEST ", ""),
                         pair.replace("1123092", "1123093")):
                 links.write_text(bad)
                 with self.assertRaisesRegex(ValueError, "COMMIT arguments"):

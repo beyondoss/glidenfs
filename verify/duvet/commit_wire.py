@@ -213,15 +213,17 @@ def checked(pair, ops, sid, seq, candidate, flags, status=0, retry=None, short=N
     return args, res
 
 
-def sequenced(pair, ops, sid, seq, candidate, flags, status=0, retry=None):
-    args, res = checked(pair, [53, *ops], sid, seq, candidate, flags, status, retry)
+def sequenced(pair, ops, sid, seq, candidate, flags, status=0, retry=None, reclaim=False):
+    args, res = checked(pair, [53, *ops], sid, seq, candidate, flags, status, retry, reclaim=reclaim)
     a, r = args[0].opsequence, res[0].opsequence.sr_resok4
     require(a.sa_highest_slotid == r.sr_highest_slotid == r.sr_target_highest_slotid == 0
             and a.sa_cachethis == (25 not in ops), "slot limits or cachethis")
     return args, res
 
 
-def open_file(stream, candidate, nonce, *, name=b"data"):
+def open_file(stream, candidate, nonce, *, name=b"data", reclaim=False):
+    # reclaim: the client re-attached after a restart, so its RECLAIM_COMPLETE SEQUENCE still
+    # carries SEQ4_STATUS_RESTART_RECLAIM_NEEDED (RFC 8881 18.46.3).
     require(len(stream) >= 6, "RPC roster")
     for xid, (request, reply) in enumerate(stream, 1):
         require(request[:4] == reply[:4] == words(xid) and request[32:60] ==
@@ -251,7 +253,7 @@ def open_file(stream, candidate, nonce, *, name=b"data"):
     sid = grant.csr_sessionid
 
     def call(seq, *ops):
-        return sequenced(stream[seq+1], ops, sid, seq, candidate, [])
+        return sequenced(stream[seq+1], ops, sid, seq, candidate, [], reclaim=reclaim and seq == 1)
 
     args, _ = call(1, 58)
     require(not args[1].opreclaim_complete.rca_one_fs, "RECLAIM_COMPLETE")
