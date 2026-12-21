@@ -428,7 +428,10 @@ The transitions are `glidenfs_kernels::courtesy` (Verus), called by
   client's state stays. The stateid is remembered per client. Operations on it
   fail with EXPIRED, the client's SEQUENCE replies carry
   SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID on it
-  acknowledges the loss, which clears the bit once none is left.
+  acknowledges the loss, which clears the bit once none is left. An operation
+  that passed the revocation check and then finds its state gone checks again:
+  the revoker records the loss before removing the state, so a request racing
+  its own revocation still answers EXPIRED, not BAD_STATEID.
   ALL_STATE_REVOKED is never sent: a conflict revokes part of a client's state
   and the lease is renewed (§18.46.3 forbids renewing under that bit).
 * **Reclaim authority is forfeited first.** A conflicting grant that takes a

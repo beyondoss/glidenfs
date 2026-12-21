@@ -20,6 +20,7 @@ thread_local! {
     static MID_ANONYMOUS_IO: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_OPEN_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static UNDER_SETATTR_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static BEFORE_REVOKE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
 
@@ -54,6 +55,7 @@ enum Slot {
     MidAnonymousIo,
     AfterOpenGrant,
     UnderSetattrLock,
+    BeforeRevoke,
     Site,
 }
 
@@ -77,6 +79,7 @@ impl Drop for Armed {
             Slot::MidAnonymousIo => MID_ANONYMOUS_IO.with(|armed| *armed.borrow_mut() = None),
             Slot::AfterOpenGrant => AFTER_OPEN_GRANT.with(|armed| *armed.borrow_mut() = None),
             Slot::UnderSetattrLock => UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = None),
+            Slot::BeforeRevoke => BEFORE_REVOKE.with(|armed| *armed.borrow_mut() = None),
             Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
     }
@@ -195,6 +198,20 @@ pub(crate) fn arm_under_setattr_lock(hook: impl FnOnce() + 'static) -> Armed {
 /// Called by SETATTR once it holds `namespace`.
 pub(crate) fn under_setattr_lock() {
     if let Some(hook) = UNDER_SETATTR_LOCK.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` once, in the next OPEN on this thread that takes a courtesy
+/// client's state, after it chose what to revoke and before it revokes it.
+pub(crate) fn arm_before_revoke(hook: impl FnOnce() + 'static) -> Armed {
+    BEFORE_REVOKE.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::BeforeRevoke)
+}
+
+/// Called by a conflicting OPEN before it revokes.
+pub(crate) fn before_revoke() {
+    if let Some(hook) = BEFORE_REVOKE.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }

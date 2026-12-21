@@ -250,7 +250,7 @@ impl Files<'_> {
         let owner = owners
             .iter()
             .find(|l| l.client == self.client && l.has_key(id.other))
-            .ok_or(BAD_STATE)?;
+            .ok_or_else(|| self.missing(id.other))?;
         Ok((owner.open, owner.state))
     }
     #[cfg(test)]
@@ -274,10 +274,17 @@ impl Files<'_> {
             return Err(LOCKS_HELD);
         }
         let mut owners = lock(&self.volume.locks)?;
-        let p = owners
+        let held = owners
             .iter()
-            .position(|l| l.has_key(id.other) && l.client == self.client)
-            .ok_or(BAD_STATE)?;
+            .position(|l| l.has_key(id.other) && l.client == self.client);
+        // Revoked since the look above: this is its acknowledgement.
+        let Some(p) = held else {
+            budget.check(0)?;
+            return match self.volume.courtesy.acknowledge(self.client, id.other)? {
+                true => Ok(()),
+                false => Err(BAD_STATE),
+            };
+        };
         let owner = owners.get(p).ok_or(BAD_STATE)?;
         id.check(owner.state)?;
         if !owner.held.is_empty() {
@@ -303,7 +310,7 @@ impl Files<'_> {
             .position(|l| {
                 l.has_key(state.other) && l.client == self.client && Arc::ptr_eq(&l.node, &node)
             })
-            .ok_or(BAD_STATE)?;
+            .ok_or_else(|| self.missing(state.other))?;
         state.check(owners.get(index).ok_or(BAD_STATE)?.state)?;
         budget.check(16)?;
         let updated = Owner::modify(&mut owners, index, region, false, &self.volume.refused)?;

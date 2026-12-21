@@ -121,6 +121,18 @@ impl Files<'_> {
         Ok(id)
     }
 
+    /// What to answer when a lookup under a table lock finds no state for
+    /// `other`. A conflicting request may have revoked it after `resolve`
+    /// looked: it records the loss before it removes the state, under that
+    /// lock, so the loss shows here and the answer is EXPIRED (§8.4.3).
+    pub(super) fn missing(&self, other: Other) -> Status {
+        match self.volume.courtesy.revoked(self.client, other) {
+            Ok(true) => EXPIRED,
+            Ok(false) => BAD_STATE,
+            Err(status) => status,
+        }
+    }
+
     /// `resolve` without the revocation check: FREE_STATEID acknowledges a
     /// revoked stateid, so it has to name one.
     pub(super) fn resolve_unrevoked(&self, id: StateId, exact: bool) -> Result<StateId> {
@@ -149,7 +161,7 @@ impl Files<'_> {
         }
         let node = self.stateid_node()?;
         let mut opens = lock(&self.volume.opens)?;
-        let open = opens.get(&id.other).ok_or(BAD_STATE)?;
+        let open = opens.get(&id.other).ok_or_else(|| self.missing(id.other))?;
         if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
             return Err(BAD_STATE);
         }

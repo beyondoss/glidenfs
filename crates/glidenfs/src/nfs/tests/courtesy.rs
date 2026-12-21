@@ -848,6 +848,8 @@ const DEADLINE: Duration = Duration::from_secs(20);
 const SETATTR: u32 = 34;
 const OPEN_OP: u32 = 18;
 const CLAIM_FH: u32 = 4;
+const GETFH: u32 = 10;
+const PUTFH: u32 = 22;
 const FATTR_SIZE: u32 = 1 << 4;
 
 /// Audit F1. A recovery server, one courtesy client. RFC 8881 §18.30.3: a
@@ -922,5 +924,47 @@ fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -
         assert_eq!(status?, 0, "{request}");
     }
     assert_eq!(fs::read(root.join("item"))?, b"con");
+    Ok(())
+}
+
+/// §8.4.3: once a conflicting request has taken a lapsed client's state,
+/// "operations ... with the now invalid stateids will fail with the server
+/// returning the error NFS4ERR_EXPIRED". The holder comes back while the
+/// conflicting OPEN is between choosing and revoking: its CLOSE must not be
+/// told the stateid never existed (BAD_STATEID).
+#[test]
+fn a_close_that_meets_the_revocation_of_its_open_is_told_it_expired() -> Result<()> {
+    let f = std::sync::Arc::new(Fixture::new()?);
+    let mut holder = f.peer()?;
+    let held = open_item(&f, &mut holder, b"holder", READ_ACCESS, DENY_WRITE, true)?;
+    assert_eq!(held.status, 0);
+    let open = open_stateid(&held)?;
+    // CLOSE goes by handle: a LOOKUP would wait on the directory instead.
+    let found = run(&f, &mut holder, &with_item(&[&[GETFH]]))?;
+    assert_eq!(found.status, 0);
+    // PUTROOTFH and two LOOKUPs, then GETFH and its handle.
+    let mut close = vec![PUTFH];
+    close.extend_from_slice(found.words().get(8..).ok_or(BAD_XDR)?);
+    let mut last = vec![CLOSE, 0];
+    last.extend_from_slice(&open);
+    f.pause(&holder, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let mut rival = f.peer()?;
+    let (done, closed) = std::sync::mpsc::channel();
+    let (answered, during) = std::sync::mpsc::channel();
+    let server = f.clone();
+    let _armed = crate::nfs::seam::arm_before_revoke(move || {
+        std::thread::spawn(move || {
+            let status = run(&server, &mut holder, &[close, last]).map(|reply| reply.status);
+            let _ = done.send(status);
+            let _ = answered.send(());
+        });
+        // The CLOSE waits for this OPEN: give it time to get there.
+        let _ = during.recv_timeout(STEP);
+    });
+    let granted = open_item(&f, &mut rival, b"rival", WRITE_ACCESS, DENY_NONE, false)?;
+    assert_eq!(granted.status, 0, "the lapsed holder must not block");
+    let status = closed.recv_timeout(DEADLINE).map_err(|_| BAD_XDR)??;
+    assert_eq!(status, EXPIRED.0);
     Ok(())
 }

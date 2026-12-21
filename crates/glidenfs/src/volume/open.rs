@@ -238,6 +238,8 @@ impl Files<'_> {
         }
         // Edge condition 1 of §8.4.3: record each loser's reclaim authority
         // as gone before anything of it is taken.
+        #[cfg(test)]
+        crate::nfs::seam::before_revoke();
         for &(client, _) in &gone {
             self.volume.forfeit(grant.as_deref_mut(), client)?;
         }
@@ -498,7 +500,10 @@ impl Files<'_> {
             Some(o) => (o, o.id),
             None => {
                 let (key, state) = self.lock_entry(id)?;
-                (opens.get(&key).ok_or(BAD_STATE)?, state)
+                (
+                    opens.get(&key).ok_or_else(|| self.missing(id.other))?,
+                    state,
+                )
             }
         };
         if open.client != self.client || !Arc::ptr_eq(node, &open.node) {
@@ -514,7 +519,9 @@ impl Files<'_> {
         let state = self.resolve(id, true)?;
         let node = self.stateid_node()?;
         let mut opens = lock(&self.volume.opens)?;
-        let open = opens.get(&state.other).ok_or(BAD_STATE)?;
+        let open = opens
+            .get(&state.other)
+            .ok_or_else(|| self.missing(state.other))?;
         if open.client != self.client || !Arc::ptr_eq(&node, &open.node) {
             return Err(BAD_STATE);
         }
