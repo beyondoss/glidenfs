@@ -8,7 +8,10 @@ use super::{Res, check};
 use std::{
     ffi::OsString,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,13 +19,27 @@ use std::{
 /// and root of each. A test that exhausts a per-export budget (the two cap
 /// tests below) would otherwise leave it exhausted for every test that shares
 /// the exports, so which test saw DELAY depended on thread scheduling.
+///
+/// Only one `Pair` runs at a time. `serve_until` reserves 64 MiB of the
+/// process-wide 512 MiB replay budget for every export it serves
+/// (`session/space.rs` `Partition::new`) and refuses to start when the budget
+/// is gone ("insufficient process replay budget"). The shared server takes
+/// one export; four concurrent pairs made the ninth export fail, so a fourth
+/// two-export test could not start the shared server. Serialising pairs, and
+/// joining the server on drop so its reservation is returned before the next
+/// pair starts, keeps the process at three exports however many tests there are.
 struct Pair {
     exports: [(u16, PathBuf); 2],
     stop: &'static AtomicBool,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    _turn: MutexGuard<'static, ()>,
 }
+
+static ONE_PAIR: Mutex<()> = Mutex::new(());
 
 impl Pair {
     fn start(test: &str) -> Res<Self> {
+        let turn = ONE_PAIR.lock().unwrap_or_else(PoisonError::into_inner);
         let one = |side: &str| -> Res<(u16, PathBuf)> {
             let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
                 .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
@@ -45,8 +62,13 @@ impl Pair {
             ]);
         }
         let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-        std::thread::spawn(move || glidenfs::serve_until(&args, stop));
-        let pair = Self { exports, stop };
+        let thread = std::thread::spawn(move || glidenfs::serve_until(&args, stop));
+        let mut pair = Self {
+            exports,
+            stop,
+            thread: Some(thread),
+            _turn: turn,
+        };
         for (port, _) in &pair.exports {
             let up = (0..400).any(|_| {
                 std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok() || {
@@ -55,7 +77,12 @@ impl Pair {
                 }
             });
             if !up {
-                return Err("an export never accepted a connection".to_string());
+                // Say why: the server's own error, not a bare timeout.
+                let why = match pair.thread.take().filter(|t| t.is_finished()) {
+                    Some(t) => format!("serve_until returned {:?}", t.join()),
+                    None => "no error from serve_until".to_string(),
+                };
+                return Err(format!("an export never accepted a connection: {why}"));
             }
         }
         Ok(pair)
@@ -70,6 +97,9 @@ impl Pair {
 impl Drop for Pair {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -129,6 +159,79 @@ fn tenant_a_handles_and_sessions_mean_nothing_on_tenant_b() {
         }
         if first.sequence != nfs::OK {
             return Err("A's own request failed".to_string());
+        }
+        Ok(())
+    });
+}
+
+/// RFC 8881 §2.10.8.3 (session hijacking): with SP4_NONE state protection,
+/// BIND_CONN_TO_SESSION and DESTROY_SESSION name a session by its ID alone
+/// and need no principal, so the only protection is that an ID the server did
+/// not issue is NFS4ERR_BADSESSION (§15.1.9.2: "the specified session ID is
+/// unknown to the server"; the sentence is §15.1.9.2's, not §2.10.8.3's). So
+/// tenant A's session ID, offered to tenant B's listener in
+/// BIND_CONN_TO_SESSION and DESTROY_SESSION, is BADSESSION and A's session
+/// survives; the neighbours of
+/// A's ID (every byte flipped in turn, ID plus one, all zeros) are BADSESSION
+/// on A's own export; and ten sessions of one export share no 8-byte prefix,
+/// which a counter or a clock would. Closes SS19.
+#[test]
+fn a_session_id_is_not_guessable_and_means_nothing_on_another_export() {
+    const BIND_CONN_TO_SESSION: u32 = 41;
+    check(|| {
+        let pair = Pair::start("sessionids")?;
+        let mut a = pair.client(0, "sid-a")?;
+        let mut b = pair.client(1, "sid-b")?;
+        let status = |c: &mut Client, op: u32, id: &[u8; 16]| -> Res<u32> {
+            let mut ops = Enc::default();
+            ops.word(op).fixed(id);
+            if op == BIND_CONN_TO_SESSION {
+                ops.words(&[3, 0]);
+            }
+            let conn = c.conns.first_mut().ok_or("no connection")?;
+            let reply = conn.compound(&ops, 1)?;
+            Dec(&reply.results).op(op)
+        };
+        for op in [BIND_CONN_TO_SESSION, nfs::DESTROY_SESSION] {
+            let got = status(&mut b, op, &a.session)?;
+            if got != nfs::BADSESSION {
+                return Err(format!("op {op} with A's session on B gave {got}"));
+            }
+        }
+        let mut guesses: Vec<[u8; 16]> = vec![[0; 16]];
+        for i in 0..16 {
+            let mut flipped = a.session;
+            if let Some(byte) = flipped.get_mut(i) {
+                *byte ^= 1;
+            }
+            guesses.push(flipped);
+        }
+        let mut next = u128::from_be_bytes(a.session).wrapping_add(1).to_be_bytes();
+        guesses.push(next);
+        next = u128::from_be_bytes(a.session).wrapping_sub(1).to_be_bytes();
+        guesses.push(next);
+        for guess in &guesses {
+            for op in [BIND_CONN_TO_SESSION, nfs::DESTROY_SESSION] {
+                let got = status(&mut a, op, guess)?;
+                if got != nfs::BADSESSION {
+                    return Err(format!("op {op} with guessed id {guess:02x?} gave {got}"));
+                }
+            }
+        }
+        let mut ops = Enc::default();
+        ops.word(nfs::PUTFH).opaque(&a.dir);
+        if a.run(&ops, 1)?.sequence != nfs::OK {
+            return Err("A's session did not survive the guesses".to_string());
+        }
+        let mut prefixes = std::collections::HashSet::new();
+        let mut keep = Vec::new();
+        for i in 0..10 {
+            let c = pair.client(0, &format!("sid-many-{i}"))?;
+            let prefix: [u8; 8] = c.session.first_chunk().copied().ok_or("short id")?;
+            if !prefixes.insert(prefix) {
+                return Err("two sessions share an 8-byte ID prefix".to_string());
+            }
+            keep.push(c);
         }
         Ok(())
     });

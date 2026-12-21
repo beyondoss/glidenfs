@@ -248,7 +248,13 @@ fn start() -> Res<Server> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    fail("the server never accepted a connection")
+    // Say why: the server's own error (the thread above records it), not a
+    // bare timeout.
+    let why = DOWN.lock().ok().and_then(|d| d.clone());
+    fail(format!(
+        "the server never accepted a connection: {}",
+        why.as_deref().unwrap_or("no error from serve_until")
+    ))
 }
 
 fn server() -> Res<&'static Server> {
