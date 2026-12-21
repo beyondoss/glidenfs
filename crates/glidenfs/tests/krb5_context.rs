@@ -9,7 +9,7 @@ mod support;
 use libgssapi::{
     context::{ClientCtx, CtxFlags},
     name::Name,
-    oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
+    oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL, Oid},
 };
 use std::{
     io::{Error, Result},
@@ -25,12 +25,12 @@ use support::{
 /// Whether the server accepts one creation request: the first RPCSEC_GSS
 /// INIT of a fresh Kerberos context that asks for `want`, carrying `handle`
 /// in its credential. A refusal is a reject record or a close with no reply.
-fn accepted(port: u16, handle: &[u8], want: CtxFlags) -> Result<bool> {
+fn accepted(port: u16, handle: &[u8], want: CtxFlags, mech: Oid<'static>) -> Result<bool> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let target =
         Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(Error::other)?;
-    let mut ctx = ClientCtx::new(None, target, want, Some(GSS_MECH_KRB5));
+    let mut ctx = ClientCtx::new(None, target, want, Some(mech));
     let token = ctx
         .step(None, None)
         .map_err(Error::other)?
@@ -64,18 +64,28 @@ fn a_creation_request_needs_a_null_handle_and_a_mutual_context() -> Result<()> {
         // Wait for the listener with a full signed round trip.
         drop(eventually(port, Duration::from_secs(10))?);
         let both = CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_INTEG_FLAG;
-        let cases: [(&str, &[u8], CtxFlags, bool); 3] = [
-            ("empty handle, mutual and integrity", &[], both, true),
-            ("a handle in the first INIT", &[0x5a; 16], both, false),
+        let cases: [(&str, &[u8], CtxFlags, Oid<'static>, bool); 4] = [
+            ("empty handle, mutual and integrity", &[], both, GSS_MECH_KRB5, true),
+            ("a handle in the first INIT", &[0x5a; 16], both, GSS_MECH_KRB5, false),
             (
                 "integrity without mutual",
                 &[],
                 CtxFlags::GSS_C_INTEG_FLAG,
+                GSS_MECH_KRB5,
+                false,
+            ),
+            // The client forwards its ticket-granting ticket: a delegated
+            // credential is a credential the server must not hold.
+            (
+                "delegation",
+                &[],
+                both | CtxFlags::GSS_C_DELEG_FLAG,
+                GSS_MECH_KRB5,
                 false,
             ),
         ];
-        for (what, handle, want, expect) in cases {
-            let got = accepted(port, handle, want)?;
+        for (what, handle, want, mech, expect) in cases {
+            let got = accepted(port, handle, want, mech)?;
             if got != expect {
                 return Err(Error::other(format!(
                     "{what}: accepted {got}, expected {expect}"

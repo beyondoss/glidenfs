@@ -23,6 +23,7 @@ mod lifecycle_wire;
 mod mutants;
 mod mutants_durable;
 mod mutants_namespace;
+mod mutants_session;
 mod mutants_volume;
 mod principals;
 mod remainder;

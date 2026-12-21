@@ -42,6 +42,7 @@ cat >"$KRB5_CONFIG" <<EOF
     dns_lookup_kdc = false
     dns_lookup_realm = false
     dns_canonicalize_hostname = false
+    forwardable = true
     rdns = false
     udp_preference_limit = 1
     default_rcache_name = file2:$dir/replay
