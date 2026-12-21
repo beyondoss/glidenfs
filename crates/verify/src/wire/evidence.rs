@@ -840,6 +840,18 @@ pub(super) fn open_session_sized(
     granted(&sent.reply)
 }
 
+/// `open_session` offering the fore channel sizes `offer` (a case with many live sessions offers small ones, so
+/// a server that bounds the memory its sessions hold is not asked for more than a slot each needs).
+pub(super) fn open_session_offering(
+    rec: &mut Recorder<'_>,
+    (client, first): (u64, u32),
+    offer: Offer,
+) -> Result<Id> {
+    let call = create_session_offering(client, first, offer);
+    let sent = rec.call("create-session", &[], 1, &call)?;
+    granted(&sent.reply).map(|(id, _)| id)
+}
+
 /// The session id and fore channel sizes of a successful CREATE_SESSION reply.
 pub(super) fn granted(reply: &[u8]) -> Result<(Id, Granted)> {
     let mut res = compound_results(reply)?;

@@ -205,7 +205,8 @@ The decoder reads three things beyond a forechannel COMPOUND.
   recalls session slots when another client exhausts the pool (CB_RECALL_SLOT). The second client is a driver:
   its connection is written to `driver.log`, not a `.wire` capture, and no row reads it. Callback operations
   with a layout: CB_SEQUENCE, CB_RECALL, CB_RECALL_SLOT, CB_NOTIFY_LOCK (`CB_ARGS`, `CB_RESULTS`).
-- **RPC header.** `req.rpc` is `{rpcvers, prog, vers, proc, flavor, verf_flavor, minor}` of the CALL;
+- **RPC header.** `req.rpc` is `{rpcvers, prog, vers, proc, flavor, verf_flavor, minor}` of the CALL (an AUTH_SYS call also
+  has `auth_sys`: `{stamp, machinename, uid, gid, gids}`, read by the callback security rows DELEG5 and DELEG7);
   `res.rpc` is the reply detail (`accept_stat`, `reject_stat`, `low`, `high`, `auth_stat`). NULL (procedure 0)
   has a void argument and result, enforced by the decoder. `req.names` lists the request's operation names. A
   check that expects a rejection or accept error names it in `rpc`; without it a rejected exchange fails the check.

@@ -140,6 +140,19 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+_DECODED = {}
+
+
+def _exchanges(blob, closed):
+    """`wirecap.exchanges`, remembered by the capture's bytes: a control changes one capture at a time, so
+    the others of the family are decoded once, not once per control. Decoding is a pure function of the
+    bytes and the closed claims, and nothing here mutates an exchange."""
+    key = (hashlib.sha256(blob).digest(), frozenset(closed))
+    if key not in _DECODED:
+        _DECODED[key] = wirecap.exchanges(blob, closed)
+    return _DECODED[key]
+
+
 class Decoded:
     """A peer's case after integrity checks: row steps located in decoded exchanges."""
 
@@ -167,7 +180,7 @@ class Decoded:
                 if e.get("capture") == name and e.get("closed"):
                     closed.add(e.get("xid"))
             try:
-                decoded[name] = wirecap.exchanges(data.captures[name], closed)
+                decoded[name] = _exchanges(data.captures[name], closed)
             except wirecap.WireError as error:
                 raise Reject(f"{role} {case}: capture {name} {error}") from error
             if not decoded[name]:

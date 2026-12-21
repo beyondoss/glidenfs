@@ -9,14 +9,27 @@ use super::*;
 use std::path::Path;
 
 mod callbacks;
+mod cbsec;
 mod clients;
 mod conn;
+mod courtesy;
+#[cfg(all(test, feature = "krb5i"))]
+mod principals;
+mod reboot;
 mod scratch;
 mod sessions;
 pub(crate) use callbacks::check as check_callbacks;
 pub(crate) use callbacks::check_programs;
+pub(crate) use cbsec::{
+    Case as CallbackCase, check as check_callback_security,
+    check_parameters as check_callback_parameters,
+};
 pub(crate) use clients::check as check_clients;
 pub(crate) use conn::check as check_conn;
+pub(crate) use courtesy::check as check_courtesy;
+#[cfg(all(test, feature = "krb5i"))]
+pub(crate) use principals::check as check_principals;
+pub(crate) use reboot::{Kind as RebootKind, late as check_late_reclaim, many as check_reboot};
 
 /// Opcode of the ILLEGAL operation (RFC 8881 §18.52), the one illegal opcode the decoder can name.
 const OP_ILLEGAL: u32 = 10_044;
@@ -79,6 +92,50 @@ const CB03: (&str, &[u64]) = ("CB03", &[1_460_735]);
 const CB09: (&str, &[u64]) = ("CB09", &[1_496_100]);
 const CB17: (&str, &[u64]) = ("CB17", &[1_496_701]);
 const CB21: (&str, &[u64]) = ("CB21", &[1_493_136]);
+const COUR1: (&str, &[u64]) = ("COUR1", &[424_811, 401_067]);
+const COUR2: (&str, &[u64]) = ("COUR2", &[423_947, 407_334]);
+const COUR3: (&str, &[u64]) = ("COUR3", &[423_947, 462_177]);
+const COUR4: (&str, &[u64]) = ("COUR4", &[462_177]);
+const COUR5: (&str, &[u64]) = ("COUR5", &[423_947, 462_177]);
+const COUR6: (&str, &[u64]) = ("COUR6", &[423_947, 462_177]);
+const COUR7: (&str, &[u64]) = ("COUR7", &[423_947, 462_177]);
+pub(super) const REBT1: (&str, &[u64]) = ("REBT1", &[406_943, 412_950]);
+const REBT2A: (&str, &[u64]) = ("REBT2a", &[406_788, 406_943, 412_950, 413_491]);
+const REBT2B: (&str, &[u64]) = ("REBT2b", &[406_788, 406_943, 412_950, 413_491]);
+const REBT2C: (&str, &[u64]) = ("REBT2c", &[406_788, 406_943, 412_950, 413_491]);
+const REBT3A: (&str, &[u64]) = ("REBT3a", &[406_788, 406_943, 412_950, 413_491]);
+const REBT3B: (&str, &[u64]) = ("REBT3b", &[406_788, 406_943, 412_950, 413_491]);
+const REBT3C: (&str, &[u64]) = ("REBT3c", &[406_788, 406_943, 412_950, 413_491]);
+const REBT4A: (&str, &[u64]) = ("REBT4a", &[406_943, 412_950, 413_491, 1_448_533, 1_452_021]);
+const REBT4B: (&str, &[u64]) = ("REBT4b", &[406_943, 412_950, 413_491, 1_448_533, 1_452_021]);
+const REBT4C: (&str, &[u64]) = ("REBT4c", &[406_943, 412_950, 413_491, 1_448_533, 1_452_021]);
+const REBT5: (&str, &[u64]) = ("REBT5", &[419_259, 406_943]);
+const DELEG5: (&str, &[u64]) = ("DELEG5", &[164_259]);
+const DELEG6: (&str, &[u64]) = ("DELEG6", &[164_259]);
+const DELEG7: (&str, &[u64]) = ("DELEG7", &[1_278_230, 164_259]);
+const DSESS9002: (&str, &[u64]) = ("DSESS9002", &[106_021]);
+#[cfg(all(test, feature = "krb5i"))]
+const CSESS9: (&str, &[u64]) = ("CSESS9", &[1_346_950]);
+#[cfg(all(test, feature = "krb5i"))]
+const CSESS6: (&str, &[u64]) = ("CSESS6", &[1_346_950]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID5A: (&str, &[u64]) = ("EID5a", &[1_322_045]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID5C: (&str, &[u64]) = ("EID5c", &[1_322_045]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID5E: (&str, &[u64]) = ("EID5e", &[1_320_412]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID5G: (&str, &[u64]) = ("EID5g", &[1_320_412]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID6A: (&str, &[u64]) = ("EID6a", &[1_325_037]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID6C: (&str, &[u64]) = ("EID6c", &[1_325_037]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID6E: (&str, &[u64]) = ("EID6e", &[1_325_536]);
+#[cfg(all(test, feature = "krb5i"))]
+const EID6G: (&str, &[u64]) = ("EID6g", &[1_325_949]);
+const CSESS16: (&str, &[u64]) = ("CSESS16", &[1_339_658]);
+const CSESS16A: (&str, &[u64]) = ("CSESS16a", &[1_339_658]);
 const RC02: (&str, &[u64]) = ("RC02", &[1_069_319]);
 const RC03: (&str, &[u64]) = ("RC03", &[1_081_913]);
 const RC07: (&str, &[u64]) = ("RC07", &[1_083_114]);
@@ -789,4 +846,61 @@ fn file_handle() -> Result<Call> {
 /// PUTROOTFH: the current filehandle the in-session steps start from.
 fn root() -> Call {
     ops(&[OP_PUTROOTFH])
+}
+
+/// The pynfs reboot tests with many clients (RFC 8881 §8.4.2.1): the number of clients is the test's.
+#[derive(Clone, Copy)]
+pub(crate) enum Reboot {
+    Rebt2a,
+    Rebt2b,
+    Rebt2c,
+    Rebt3a,
+    Rebt3b,
+    Rebt3c,
+    Rebt4a,
+    Rebt4b,
+    Rebt4c,
+}
+
+macro_rules! every_step {
+    ($row:expr) => {
+        reboot::Marks {
+            lost: &[$row],
+            stale: &[$row],
+            reclaim: &[$row],
+            complete: &[$row],
+            fresh: &[$row],
+            again: &[$row],
+            again_complete: &[$row],
+        }
+    };
+}
+
+impl Reboot {
+    /// What the server does, how many clients, and the rows the steps carry.
+    pub(crate) fn plan(self) -> (RebootKind, usize, reboot::Marks) {
+        use RebootKind::{DoubleReboot, DoubleReclaim, Reboot as Once};
+        match self {
+            Self::Rebt2a => (Once, 10, every_step!(REBT2A)),
+            Self::Rebt2b => (Once, 100, every_step!(REBT2B)),
+            Self::Rebt2c => (Once, 1000, every_step!(REBT2C)),
+            Self::Rebt3a => (DoubleReboot, 10, every_step!(REBT3A)),
+            Self::Rebt3b => (DoubleReboot, 100, every_step!(REBT3B)),
+            Self::Rebt3c => (DoubleReboot, 1000, every_step!(REBT3C)),
+            Self::Rebt4a => (DoubleReclaim, 10, every_step!(REBT4A)),
+            Self::Rebt4b => (DoubleReclaim, 100, every_step!(REBT4B)),
+            Self::Rebt4c => (DoubleReclaim, 1000, every_step!(REBT4C)),
+        }
+    }
+}
+
+/// REBT5: the rows the late reclaim's steps carry.
+pub(crate) fn late_marks() -> reboot::Marks {
+    reboot::Marks {
+        lost: &[],
+        stale: &[REBT5],
+        reclaim: &[REBT5],
+        complete: &[REBT5],
+        ..reboot::Marks::default()
+    }
 }

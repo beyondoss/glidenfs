@@ -20,6 +20,79 @@ name = "remainder_conn"
 test = "live_ext4_remainder_conn"
 
 [[case]]
+name = "remainder_courtesy"
+test = "live_ext4_remainder_courtesy"
+
+[[case]]
+name = "remainder_cbparms"
+test = "live_ext4_remainder_cbparms"
+
+[[case]]
+name = "remainder_principals"
+test = "live_ext4_remainder_principals"
+realm = true
+
+[[case]]
+name = "remainder_restart"
+test = "live_ext4_remainder_restart"
+
+[[case]]
+name = "remainder_late_reclaim"
+test = "live_ext4_remainder_late_reclaim"
+
+[[case]]
+name = "remainder_reboot_2a"
+test = "live_ext4_remainder_reboot_2a"
+
+[[case]]
+name = "remainder_reboot_2b"
+test = "live_ext4_remainder_reboot_2b"
+
+[[case]]
+name = "remainder_reboot_2c"
+test = "live_ext4_remainder_reboot_2c"
+
+[[case]]
+name = "remainder_reboot_3a"
+test = "live_ext4_remainder_reboot_3a"
+
+[[case]]
+name = "remainder_reboot_3b"
+test = "live_ext4_remainder_reboot_3b"
+
+[[case]]
+name = "remainder_reboot_3c"
+test = "live_ext4_remainder_reboot_3c"
+
+[[case]]
+name = "remainder_reboot_4a"
+test = "live_ext4_remainder_reboot_4a"
+
+[[case]]
+name = "remainder_reboot_4b"
+test = "live_ext4_remainder_reboot_4b"
+
+[[case]]
+name = "remainder_reboot_4c"
+test = "live_ext4_remainder_reboot_4c"
+
+[[case]]
+name = "remainder_deleg5"
+test = "live_ext4_remainder_deleg5"
+
+[[case]]
+name = "remainder_deleg6"
+test = "live_ext4_remainder_deleg6"
+
+[[case]]
+name = "remainder_deleg7"
+test = "live_ext4_remainder_deleg7"
+
+[[case]]
+name = "remainder_dsess9002"
+test = "live_ext4_remainder_dsess9002"
+
+[[case]]
 name = "remainder_programs"
 test = "live_ext4_remainder_programs"
 
@@ -2522,3 +2595,1048 @@ assert = ["req.rpc['proc'] == 0 and req.rpc['vers'] == 1 and req.rpc['prog'] == 
 peers = ["glidenfs"]
 solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a probe to decode"
 # r4 end
+
+# ---- courtesy (case remainder_courtesy): RFC 8881 §8.4.3, §9.7 -------------------------------------------------
+# Holders go quiet for a lease; a client created after the wait conflicts. The case repeats a request that is
+# answered NFS4ERR_DELAY (§15.1.1.3, "retry later": a server that must revoke first), and every attempt carries the
+# row, so the answer that decides it is the first one that is not DELAY. Before the wait the same conflict is asked
+# for by a client that is never idle, and must be refused: the grant afterwards is then the lease's doing.
+# COUR7 holds the file from 8 clients, not pynfs's 1,000: the outcome is per conflicting holder, not a count.
+
+[[row]]
+id = "COUR1"
+case = "remainder_courtesy"
+offsets = [424811, 401067]
+quote = "The server may choose to invalidate the session and the associated client ID"
+
+[[row.check]]
+step = "cour1-locku"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:EXPIRED"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:ADMIN_REVOKED"]]
+
+[[row]]
+id = "COUR2"
+case = "remainder_courtesy"
+offsets = [423947, 407334]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "cour2-lock-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row.check]]
+step = "cour2-lock-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row]]
+id = "COUR3"
+case = "remainder_courtesy"
+offsets = [423947, 462177]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "cour3-reopen"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "cour3-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "cour3-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "COUR4"
+case = "remainder_courtesy"
+offsets = [462177]
+quote = "When doing this checking of share reservations on OPEN, the current"
+step = "cour4-second-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "COUR5"
+case = "remainder_courtesy"
+offsets = [423947, 462177]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "cour5-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "cour5-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "COUR6"
+case = "remainder_courtesy"
+offsets = [423947, 462177]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "cour6-second-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "cour6-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "cour6-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row]]
+id = "COUR7"
+case = "remainder_courtesy"
+offsets = [423947, 462177]
+quote = "locks associated with an expired lease do not prevent such a conflicting lock"
+
+[[row.check]]
+step = "cour7-before"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "cour7-after"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+# ---- reboot (RFC 8881 §8.4.2, §8.4.2.1, §18.51.3) ---------------------------------------------------------------
+# REBT1 shares the io-recovery restart scenario (one client, one restart, then a crash). REBT2 to REBT4 restart the# server once, twice before the first grace ends, or have half the clients reclaim a second time; every client is# recorded, and the rows read the first and the last client of each phase (boot1-*, boot2-*, again-*).# The clients are 10, 100 and 1,000 as in pynfs; a client that has sent RECLAIM_COMPLETE may get GRACE or OK on# a new OPEN (§8.4.2.1: until the period of special handling is over). REBT5 starts reclaiming at lease - 5 s# and sends 8 reclaims (pynfs 42) a quarter second apart, so each lands inside the grace period (it lasts at least a lease, §8.4.2.1).
+[[row]]
+id = "REBT1"
+case = "remainder_restart"
+offsets = [406943, 412950]
+quote = "any attempt to attach a new session to that invalid client ID"
+
+[[row.check]]
+step = "create-session-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "open-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "REBT2a"
+case = "remainder_reboot_2a"
+offsets = [406788, 406943, 412950, 413491]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT2b"
+case = "remainder_reboot_2b"
+offsets = [406788, 406943, 412950, 413491]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT2c"
+case = "remainder_reboot_2c"
+offsets = [406788, 406943, 412950, 413491]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT3a"
+case = "remainder_reboot_3a"
+offsets = [406788, 406943, 412950, 413491]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT3b"
+case = "remainder_reboot_3b"
+offsets = [406788, 406943, 412950, 413491]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT3c"
+case = "remainder_reboot_3c"
+offsets = [406788, 406943, 412950, 413491]
+quote = "associated with a now invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT4a"
+case = "remainder_reboot_4a"
+offsets = [406943, 412950, 413491, 1448533, 1452021]
+quote = "any attempt to attach a new session to that invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "again-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "again-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row.check]]
+step = "again-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "again-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row.check]]
+step = "boot2-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT4b"
+case = "remainder_reboot_4b"
+offsets = [406943, 412950, 413491, 1448533, 1452021]
+quote = "any attempt to attach a new session to that invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "again-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "again-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row.check]]
+step = "again-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "again-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row.check]]
+step = "boot2-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT4c"
+case = "remainder_reboot_4c"
+offsets = [406943, 412950, 413491, 1448533, 1452021]
+quote = "any attempt to attach a new session to that invalid client ID"
+
+[[row.check]]
+step = "boot1-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot1-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot1-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot1-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot1-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot1-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "again-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "again-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row.check]]
+step = "again-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "again-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row.check]]
+step = "boot2-first-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-first-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-first-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-first-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-first-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row.check]]
+step = "boot2-last-lost"
+expect_any = [["SEQUENCE:BADSESSION"], ["SEQUENCE:DEADSESSION"]]
+
+[[row.check]]
+step = "boot2-last-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "boot2-last-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "boot2-last-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "boot2-last-fresh"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "REBT5"
+case = "remainder_late_reclaim"
+offsets = [419259, 406943]
+quote = "the server must establish, for this restart"
+
+[[row.check]]
+step = "late-stale"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row.check]]
+step = "late-reclaim-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "late-reclaim-last"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "late-complete"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+# ---- callback security parameters and the session a callback uses (RFC 8881 §2.10.8.2, §18.33.3) --------------------
+# Linux recalls a read delegation (CB_RECALL); GlideNFS grants none and recalls session slots (CB_RECALL_SLOT). The
+# credential of the CB_COMPOUND is the point of DELEG5 to DELEG7, whichever callback carries it.
+
+[[row]]
+id = "DELEG5"
+case = "remainder_deleg5"
+offsets = [164259]
+quote = "The server is free to use any of the flavor/principal combinations the client offers"
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = ["req.rpc['flavor'] == 1 and req.rpc['auth_sys']['uid'] == 17 and req.rpc['auth_sys']['gid'] == 19"]
+
+[[row]]
+id = "DELEG6"
+case = "remainder_deleg6"
+offsets = [164259]
+quote = "The server is free to use any of the flavor/principal combinations the client offers"
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = ["req.rpc['flavor'] == 0"]
+
+# RFC 8881 §18.33.3: BACKCHANNEL_CTL "replaces the backchannel's callback program number and adds (not replaces)
+# RPCSEC_GSS handles": the AUTH_SYS parameters it carries are the ones the server offers from then on.
+[[row]]
+id = "DELEG7"
+case = "remainder_deleg7"
+offsets = [1278230, 164259]
+quote = "The BACKCHANNEL_CTL operation replaces the backchannel's callback"
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = ["req.rpc['flavor'] == 1 and req.rpc['auth_sys']['uid'] == 29 and req.rpc['auth_sys']['gid'] == 31"]
+
+[[row]]
+id = "DSESS9002"
+case = "remainder_dsess9002"
+offsets = [106021]
+quote = "the client MUST allow the server to choose among all callback channels valid"
+
+[[row.check]]
+step = "cb-compound"
+expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
+assert = [
+  "req.CB_SEQUENCE.csa_sessionid == at('create-session-2').res.CREATE_SESSION.csr_sessionid",
+  "req.CB_SEQUENCE.csa_sessionid != at('create-session-1').res.CREATE_SESSION.csr_sessionid",
+]
+
+# RFC 8881 §18.36.3: "If the RPCSEC_GSS handle identified by gcbp_handle_from_server does not exist on the server,
+# the server will return NFS4ERR_NOENT" -- the handles pynfs offers were never established.
+[[row]]
+id = "CSESS16"
+case = "remainder_cbparms"
+offsets = [1339658]
+quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server"
+step = "offered-gss-middle"
+expect = ["CREATE_SESSION:NOENT"]
+
+[row.deviation.linux]
+why = "Linux nfsd (fs/nfsd/nfs4xdr.c nfsd4_decode_gss_cb_handles4, v6.12) reads the RPCSEC_GSS service and both handles with nfsd4_decode_ignored_string and never looks the handle up, so a handle that does not exist is accepted and the session is created; RFC 8881 §18.36.3 requires NFS4ERR_NOENT when the handle identified by gcbp_handle_from_server does not exist on the server"
+expect = ["CREATE_SESSION:OK"]
+
+[[row]]
+id = "CSESS16a"
+case = "remainder_cbparms"
+offsets = [1339658]
+quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server"
+step = "offered-gss-last"
+expect = ["CREATE_SESSION:NOENT"]
+
+[row.deviation.linux]
+why = "Linux nfsd (fs/nfsd/nfs4xdr.c nfsd4_decode_gss_cb_handles4, v6.12) reads the RPCSEC_GSS service and both handles with nfsd4_decode_ignored_string and never looks the handle up, so a handle that does not exist is accepted and the session is created; RFC 8881 §18.36.3 requires NFS4ERR_NOENT when the handle identified by gcbp_handle_from_server does not exist on the server"
+expect = ["CREATE_SESSION:OK"]
+
+# RFC 8881 §18.35.4 and §18.36.4 with two principals: alice owns the client record, bob presents it.
+
+[[row]]
+id = "CSESS9"
+case = "remainder_principals"
+offsets = [1346950]
+quote = "Neither of these cases is permissible."
+
+[[row.check]]
+step = "confirmation-bob-create-session"
+expect = ["CREATE_SESSION:CLID_INUSE"]
+
+[[row]]
+id = "CSESS6"
+case = "remainder_principals"
+offsets = [1346950]
+quote = "Neither of these cases is permissible."
+
+[[row.check]]
+step = "confirmation-bob-replay-1"
+expect = ["CREATE_SESSION:CLID_INUSE"]
+
+[[row.check]]
+step = "confirmation-bob-replay-2"
+expect = ["CREATE_SESSION:CLID_INUSE"]
+
+[[row]]
+id = "EID5a"
+case = "remainder_principals"
+offsets = [1322045]
+quote = "the server deletes the unconfirmed record, generates a"
+
+[[row.check]]
+step = "replacement-bob-exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('replacement-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "EID5c"
+case = "remainder_principals"
+offsets = [1322045]
+quote = "the server deletes the unconfirmed record, generates a"
+
+[[row.check]]
+step = "replacement-bob-exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('replacement-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "EID5e"
+case = "remainder_principals"
+offsets = [1320412]
+quote = "If there is currently no state associated with old_clientid_ret,"
+
+[[row.check]]
+step = "collision-bob-exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('collision-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row.check]]
+step = "collision-alice-create-session-old"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "EID5g"
+case = "remainder_principals"
+offsets = [1320412]
+quote = "If there is currently no state associated with old_clientid_ret,"
+
+[[row.check]]
+step = "collision-bob-exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('collision-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
+
+[[row.check]]
+step = "collision-alice-create-session-old"
+expect = ["CREATE_SESSION:STALE_CLIENTID"]
+
+[[row]]
+id = "EID6a"
+case = "remainder_principals"
+offsets = [1325037]
+quote = "has no confirmed record corresponding ownerid_arg"
+
+[[row.check]]
+step = "update-bob-exchange-id"
+expect = ["EXCHANGE_ID:NOENT"]
+
+[[row]]
+id = "EID6c"
+case = "remainder_principals"
+offsets = [1325037]
+quote = "has no confirmed record corresponding ownerid_arg"
+
+[[row.check]]
+step = "update-bob-exchange-id"
+expect = ["EXCHANGE_ID:NOENT"]
+
+[[row]]
+id = "EID6e"
+case = "remainder_principals"
+offsets = [1325536]
+quote = "The server returns NFS4ERR_NOT_SAME and leaves the client record intact."
+
+[[row.check]]
+step = "update-bob-exchange-id"
+expect = ["EXCHANGE_ID:NOT_SAME"]
+
+[row.check.deviation.linux]
+why = "Linux nfsd (fs/nfsd/nfs4state.c nfsd4_exchange_id, v6.12) tests the principal before the verifier on an update and answers PERM (its `case 9` branch) when both differ; RFC 8881 §18.35.4 case 9 is the record `{ownerid_arg, verifier_arg, old_principal_arg}`, which needs the verifier to match, while case 8 `{ownerid_arg, old_verifier_arg, *}` matches any principal, so a different verifier is NFS4ERR_NOT_SAME"
+expect = ["EXCHANGE_ID:PERM"]
+
+[[row.check]]
+step = "update-alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "EID6g"
+case = "remainder_principals"
+offsets = [1325949]
+quote = "The server returns NFS4ERR_PERM and leaves the client record intact."
+
+[[row.check]]
+step = "update-bob-exchange-id"
+expect = ["EXCHANGE_ID:PERM"]
+
+[[row.check]]
+step = "update-alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]

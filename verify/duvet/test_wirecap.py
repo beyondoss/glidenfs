@@ -353,6 +353,17 @@ class Gss(unittest.TestCase):
                                   gss_reply(7, results, verifier=b"", verifier_flavor=0)))
         self.assertEqual(w.outcome(ex.reply), ("SEQUENCE:OK", "PUTROOTFH:OK"))
 
+    def test_an_auth_sys_credential_is_read_into_the_call_header(self):
+        # RFC 5531 Appendix A authsys_parms: stamp 13, "fake name", uid 17, gid 19, no groups.
+        body = u32(13) + opaque(b"fake name") + u32(17, 19, 0)
+        ex, = w.exchanges(capture(rpc_call(5, 100003, 4, 0, flavor=1, cred=body), accepted(5, 0)))
+        self.assertEqual(ex.request.rpc["auth_sys"],
+                         {"stamp": 13, "machinename": b"fake name", "uid": 17, "gid": 19, "gids": []})
+        # A body that is not authsys_parms (trailing bytes, or empty) names no user.
+        for bad in (body + u32(1), b""):
+            ex, = w.exchanges(capture(rpc_call(5, 100003, 4, 0, flavor=1, cred=bad), accepted(5, 0)))
+            self.assertNotIn("auth_sys", ex.request.rpc)
+
     def test_other_flavors_are_untouched(self):
         ex, = w.exchanges(capture(*Decode.pair(Decode())))
         self.assertIsNone(ex.request.gss)

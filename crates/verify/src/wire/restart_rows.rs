@@ -6,8 +6,9 @@
 //! from the capture, never here. See verify/EVIDENCE.md "Restart, crash and lease".
 use super::commit_rows::{commit, getfh, putfh, step};
 use super::evidence::{
-    Control, OP_PUTROOTFH, Recorder, Rows, compound_results, create_session, exchange_id, granted,
-    open_session, ops, read_lease, sequence, setup, then, wait_lease,
+    Control, OP_PUTROOTFH, Offer, Recorder, Rows, compound_results, create_session, exchange_id,
+    granted, open_session, open_session_offering, ops, read_lease, sequence, setup, then,
+    wait_lease,
 };
 use super::io_recovery_rows::{
     ANONYMOUS, Claim, D_04, FILE_SYNC4, G_01, G_10, G_13, G_14, G_20, G_25, G_26, R_15, RV_01,
@@ -17,6 +18,7 @@ use super::io_recovery_rows::{
 use super::locking_rows::{
     LK_51, LK_52, LK_53, StateId, lock_new, lock_result, locku, open, open_result, open_stateid,
 };
+use super::remainder_rows::REBT1;
 use super::sessions_rows::{CL24, CL26, CL29, SL35, SQ20};
 use super::state_rows::{F15, H18, K05, K11, L02, L04, L08, O11, O12, R01, R02, S26, T09, T13};
 use super::*;
@@ -30,18 +32,18 @@ pub(crate) use edges::io_recovery_edges;
 pub(crate) use grace::locking_grace;
 
 /// The clientid and session a case holds on one boot of the server.
-struct Boot {
-    client: u64,
-    session: Id,
-    seq: u32,
+pub(super) struct Boot {
+    pub(super) client: u64,
+    pub(super) session: Id,
+    pub(super) seq: u32,
     /// The csa_sequence of the CREATE_SESSION that made the session.
-    created: u32,
+    pub(super) created: u32,
 }
 
 impl Boot {
     /// EXCHANGE_ID with the case's owner (so a restarted server sees the same client again) and
     /// CREATE_SESSION.
-    fn open(rec: &mut Recorder<'_>, nonce: u64) -> Result<Self> {
+    pub(super) fn open(rec: &mut Recorder<'_>, nonce: u64) -> Result<Self> {
         let (client, first) = setup(rec, nonce, &[])?;
         let session = open_session(rec, client, first, &[])?;
         Ok(Self {
@@ -73,7 +75,19 @@ impl Boot {
         })
     }
 
-    fn next(&mut self, cache: bool) -> Call {
+    /// `open` with a session whose fore channel offers `offer`.
+    pub(super) fn open_offering(rec: &mut Recorder<'_>, nonce: u64, offer: Offer) -> Result<Self> {
+        let (client, first) = setup(rec, nonce, &[])?;
+        let session = open_session_offering(rec, (client, first), offer)?;
+        Ok(Self {
+            client,
+            session,
+            seq: 0,
+            created: first,
+        })
+    }
+
+    pub(super) fn next(&mut self, cache: bool) -> Call {
         self.seq += 1;
         sequence(&self.session, self.seq, 0, cache)
     }
@@ -82,7 +96,7 @@ impl Boot {
         Ok(then(then(self.next(false), &putfh(handle)?), op))
     }
 
-    fn global_reclaim_complete(
+    pub(super) fn global_reclaim_complete(
         &mut self,
         rec: &mut Recorder<'_>,
         name: &'static str,
@@ -100,7 +114,7 @@ impl Boot {
 /// A step name and the rows it answers.
 type Labelled<'a> = (&'static str, Rows<'a>);
 
-fn exchange(
+pub(super) fn exchange(
     rec: &mut Recorder<'_>,
     boot: &mut Boot,
     (name, rows, handle, op): (&'static str, Rows<'_>, &[u8], Call),
@@ -435,6 +449,24 @@ fn free_stateid(id: &StateId) -> Call {
     call
 }
 
+/// The remainder rows of the restart scenario (pynfs REBT1: stale client ID, reclaim in grace).
+pub(crate) fn remainder(
+    case: &'static str,
+    streams: (TcpStream, std::fs::File),
+    nonce: u64,
+    peer: Peer,
+    build: &str,
+    dir: &Path,
+    control: Control<'_>,
+) -> Result<()> {
+    let marks = Marks {
+        stale_client: &[REBT1],
+        open_reclaim: &[REBT1],
+        ..Marks::default()
+    };
+    boots(case, streams, (nonce, peer, build, dir), control, &marks)
+}
+
 /// Grace, reclaim and the write verifier: the io-recovery rows of the restart scenario.
 pub(crate) fn io_recovery(
     case: &'static str,
@@ -569,7 +601,7 @@ const DORMANT_SALT: u64 = 0xd0;
 const UNCONFIRMED_SALT: u64 = 0xc0;
 const CONFLICTING_SALT: u64 = 0xb0;
 /// nfs_lock_type4 WRITE_LT (RFC 8881 §18.10.1).
-const WRITE_LT: u32 = 2;
+pub(super) const WRITE_LT: u32 = 2;
 
 /// Rows a family attaches to the steps of `lease`.
 #[derive(Default)]

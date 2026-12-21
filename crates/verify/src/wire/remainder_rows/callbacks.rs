@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// `CREATE_SESSION4_FLAG_CONN_BACK_CHAN` (RFC 8881 §18.36.3): the connection also carries callbacks.
-const CONN_BACK_CHAN: u32 = 2;
+pub(super) const CONN_BACK_CHAN: u32 = 2;
 /// A session of the slot-recall trigger: 16 slots, 2,128 bytes of reply cache, 69,632-byte requests.
 const FORE_CHANNEL: [u32; 7] = [0, 69_632, 69_632, 2_128, 16, 16, 0];
 const BACK_CHANNEL: [u32; 7] = [0, 4_096, 4_096, 0, 2, 1, 0];
@@ -116,26 +116,128 @@ pub(crate) fn check(
 }
 
 /// CREATE_SESSION that offers the recorder's callback program on the connection it arrives on.
-fn callback_session(client: u64, serial: u32) -> Result<Call> {
+pub(super) fn callback_session(client: u64, serial: u32) -> Result<Call> {
     callback_session_for((client, serial), CB_PROGRAM)
 }
 
 /// `callback_session` for another callback program number.
 fn callback_session_for((client, serial): (u64, u32), program: u32) -> Result<Call> {
+    callback_session_with((client, serial), program, &RECORDER_SEC)
+}
+
+/// One `callback_sec_parms4` the client offers for callbacks (RFC 8881 §18.36.3).
+pub(super) enum Sec<'a> {
+    /// AUTH_NONE.
+    None,
+    /// AUTH_SYS with these `authsys_parms` (RFC 5531 §8.2).
+    Sys {
+        stamp: u32,
+        machine: &'a str,
+        uid: u32,
+        gid: u32,
+        gids: &'a [u32],
+    },
+    /// RPCSEC_GSS with the handles of `gss_cb_handles4` (RFC 8881 §18.36.3): the service and two opaque handles.
+    Gss {
+        service: u32,
+        from_server: &'a [u8],
+        from_client: &'a [u8],
+    },
+}
+
+/// `RPC_GSS_SVC_PRIVACY` (RFC 2203 §5): the service pynfs offers.
+pub(super) const GSS_SVC_PRIVACY: u32 = 3;
+/// `AUTH_SYS` and `RPCSEC_GSS` flavor numbers.
+const FLAVOR_GSS: u32 = 6;
+
+impl Sec<'_> {
+    /// One element of the `callback_sec_parms4<>` array.
+    pub(super) fn encode(&self, call: &mut Call) -> Result<()> {
+        match self {
+            Self::None => call.words(&[0]),
+            Self::Sys {
+                stamp,
+                machine,
+                uid,
+                gid,
+                gids,
+            } => {
+                call.words(&[AUTH_SYS, *stamp]);
+                call.opaque(machine.as_bytes())?;
+                call.words(&[
+                    *uid,
+                    *gid,
+                    u32::try_from(gids.len()).map_err(|e| e.to_string())?,
+                ]);
+                call.words(gids);
+            }
+            Self::Gss {
+                service,
+                from_server,
+                from_client,
+            } => {
+                call.words(&[FLAVOR_GSS, *service]);
+                call.opaque(from_server)?;
+                call.opaque(from_client)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the recorder offers when a case does not care.
+const RECORDER_SEC: Sec<'static> = Sec::Sys {
+    stamp: CB_STAMP,
+    machine: CB_MACHINE,
+    uid: CB_UID,
+    gid: CB_GID,
+    gids: &[],
+};
+
+/// CREATE_SESSION with `flags` that offers callback program `program` and the security parameters `secs`.
+pub(super) fn create_session_offering_sec(
+    (client, serial, flags): (u64, u32, u32),
+    program: u32,
+    secs: &[Sec<'_>],
+) -> Result<Call> {
     let mut call = ops(&[43]);
     call.quad(client);
-    call.words(&[serial, CONN_BACK_CHAN]);
+    call.words(&[serial, flags]);
     call.words(&FORE_CHANNEL);
     call.words(&BACK_CHANNEL);
-    // Callback program, one AUTH_SYS security parameter (RFC 8881 §18.36.3 callback_sec_parms4).
-    call.words(&[program, 1, AUTH_SYS, CB_STAMP]);
-    call.opaque(CB_MACHINE.as_bytes())?;
-    call.words(&[CB_UID, CB_GID, 0]);
+    call.words(&[
+        program,
+        u32::try_from(secs.len()).map_err(|e| e.to_string())?,
+    ]);
+    for sec in secs {
+        sec.encode(&mut call)?;
+    }
     Ok(call)
 }
 
+/// CREATE_SESSION with callbacks on this connection that offers callback program `program` and the one
+/// security parameter `sec`.
+pub(super) fn callback_session_with(
+    (client, serial): (u64, u32),
+    program: u32,
+    sec: &Sec<'_>,
+) -> Result<Call> {
+    create_session_offering_sec(
+        (client, serial, CONN_BACK_CHAN),
+        program,
+        std::slice::from_ref(sec),
+    )
+}
+
+/// The session ID of a CREATE_SESSION reply.
+pub(super) fn session_id_of(reply: &[u8]) -> Result<[u8; 16]> {
+    let mut res = compound_results(reply)?;
+    res.op(43)?;
+    res.fixed()
+}
+
 /// PUTROOTFH and LOOKUP down to the fixture directory.
-fn directory() -> Result<Call> {
+pub(super) fn directory() -> Result<Call> {
     let mut call = ops(&[OP_PUTROOTFH]);
     for name in FIXTURE_PATH {
         call = then(call, &lookup(name)?);
@@ -144,7 +246,7 @@ fn directory() -> Result<Call> {
 }
 
 /// OPEN of the fixture file by `owner` (CLAIM_NULL, no create) with `access`, from the directory.
-fn open(client: u64, access: u32, owner: &str) -> Result<Call> {
+pub(super) fn open(client: u64, access: u32, owner: &str) -> Result<Call> {
     let mut call = directory()?;
     call.words(&[OP_OPEN, 0, access, 0]);
     call.quad(client);
@@ -177,7 +279,7 @@ fn delegation_of(reply: &[u8]) -> Result<Option<[u8; 16]>> {
 
 /// Open the file for read until the server grants a read delegation. Linux answers GRACE and grants none
 /// while its grace period lasts, so the open repeats; a server that never grants one is an error.
-fn grant(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Result<[u8; 16]> {
+pub(super) fn grant(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Result<[u8; 16]> {
     for _ in 0..GRANT_TRIES {
         let open = open(client, SHARE_ACCESS_READ, "callbacks-a")?;
         let reply = slot.call(rec, "open-read", &[], (&open, 4))?.reply;
@@ -196,7 +298,7 @@ fn grant(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Result<[u8; 16
 }
 
 /// The second client opens the file for write: the server answers DELAY and recalls the delegation.
-fn conflict(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
+pub(super) fn conflict(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let (client, first) = setup(driver, nonce ^ 1, &[])?;
     let session = open_session(driver, client, first, &[])?;
     let mut slot = Slot {
@@ -219,7 +321,7 @@ fn conflict(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
 }
 
 /// `sr_status_flags` of the SEQUENCE result that opens a reply (RFC 8881 §18.46.3).
-fn sequence_flags(reply: &[u8]) -> Result<u32> {
+pub(super) fn sequence_flags(reply: &[u8]) -> Result<u32> {
     let mut res = compound_results(reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY - 4)?;
@@ -227,7 +329,7 @@ fn sequence_flags(reply: &[u8]) -> Result<u32> {
 }
 
 /// The COMPOUND status of a reply: the word after the RPC accepted-reply header and the SUCCESS word.
-fn compound_status(reply: &[u8]) -> Result<u32> {
+pub(super) fn compound_status(reply: &[u8]) -> Result<u32> {
     let mut res = Xdr(reply);
     for _ in 0..6 {
         res.word()?;
@@ -237,7 +339,7 @@ fn compound_status(reply: &[u8]) -> Result<u32> {
 
 /// CREATE_SESSION for a client that wants every slot it can get; the pool runs out and the server asks the
 /// callback client to give slots back (RFC 8881 §2.10.6.1, §20.8).
-fn exhaust_slots(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
+pub(super) fn exhaust_slots(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let (client, first) = setup(driver, nonce ^ 1, &[])?;
     for serial in first..first + DEMAND_SESSIONS {
         let mut call = ops(&[43]);

@@ -483,6 +483,21 @@ def frames(capture):
     return out
 
 
+AUTH_SYS = 1  # RFC 5531 §8.2
+
+
+def _auth_sys(body):
+    """authsys_parms of RFC 5531 Appendix A (stamp, machinename, uid, gid, gids), or None when the
+    credential body is not one (a call may carry an empty AUTH_SYS credential)."""
+    try:
+        c = Reader(body)
+        parms = {"stamp": c.u32(), "machinename": c.opaque(), "uid": c.u32(), "gid": c.u32()}
+        parms["gids"] = [c.u32() for _ in range(c.u32())]
+        return parms if c.pos == len(c.data) else None
+    except WireError:
+        return None
+
+
 def _call_header(r):
     """The RPC CALL header of RFC 5531 §9 up to and including the verifier."""
     xid = r.u32()
@@ -491,6 +506,10 @@ def _call_header(r):
     rpc = {"rpcvers": r.u32(), "prog": r.u32(), "vers": r.u32(), "proc": r.u32()}
     flavor, body = r.u32(), r.opaque()
     rpc["flavor"], rpc["verf_flavor"] = flavor, r.u32()
+    if flavor == AUTH_SYS:
+        parms = _auth_sys(body)
+        if parms is not None:
+            rpc["auth_sys"] = parms
     verifier = r.opaque()
     return xid, rpc, body, verifier
 

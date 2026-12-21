@@ -917,6 +917,246 @@ fn live_ext4_namespace_exports() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_restart() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::restart_rows::remainder(
+            "remainder_restart",
+            (first, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+            &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_late_reclaim() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::remainder_rows::check_late_reclaim(
+            (first, File::create_new(dir.join("client.wire"))?),
+            "remainder_late_reclaim",
+            nonce,
+            (peer, &build, dir),
+            (
+                &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+                &wire::remainder_rows::late_marks(),
+            ),
+        )?;
+        Ok(())
+    })
+}
+
+/// One of the pynfs reboot tests with many clients.
+#[cfg(test)]
+fn reboot_many(case: &'static str, which: wire::remainder_rows::Reboot) -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    let (kind, clients, marks) = which.plan();
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::remainder_rows::check_reboot(
+            (first, File::create_new(dir.join("client.wire"))?),
+            (case, kind, clients),
+            nonce,
+            (peer, &build, dir),
+            (
+                &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+                &marks,
+            ),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_2a() -> Result<()> {
+    reboot_many("remainder_reboot_2a", wire::remainder_rows::Reboot::Rebt2a)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_2b() -> Result<()> {
+    reboot_many("remainder_reboot_2b", wire::remainder_rows::Reboot::Rebt2b)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_2c() -> Result<()> {
+    reboot_many("remainder_reboot_2c", wire::remainder_rows::Reboot::Rebt2c)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_3a() -> Result<()> {
+    reboot_many("remainder_reboot_3a", wire::remainder_rows::Reboot::Rebt3a)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_3b() -> Result<()> {
+    reboot_many("remainder_reboot_3b", wire::remainder_rows::Reboot::Rebt3b)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_3c() -> Result<()> {
+    reboot_many("remainder_reboot_3c", wire::remainder_rows::Reboot::Rebt3c)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_4a() -> Result<()> {
+    reboot_many("remainder_reboot_4a", wire::remainder_rows::Reboot::Rebt4a)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_4b() -> Result<()> {
+    reboot_many("remainder_reboot_4b", wire::remainder_rows::Reboot::Rebt4b)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_reboot_4c() -> Result<()> {
+    reboot_many("remainder_reboot_4c", wire::remainder_rows::Reboot::Rebt4c)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_deleg5() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_callback_security(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            // The driver client only provokes the callback; its traffic is not evidence.
+            (link(server)?, File::create_new(dir.join("driver.log"))?),
+            (
+                "remainder_deleg5",
+                wire::remainder_rows::CallbackCase::AuthSys,
+            ),
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_deleg6() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_callback_security(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            // The driver client only provokes the callback; its traffic is not evidence.
+            (link(server)?, File::create_new(dir.join("driver.log"))?),
+            (
+                "remainder_deleg6",
+                wire::remainder_rows::CallbackCase::AuthNone,
+            ),
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_deleg7() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_callback_security(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            // The driver client only provokes the callback; its traffic is not evidence.
+            (link(server)?, File::create_new(dir.join("driver.log"))?),
+            (
+                "remainder_deleg7",
+                wire::remainder_rows::CallbackCase::Changed,
+            ),
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_dsess9002() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_callback_security(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            // The driver client only provokes the callback; its traffic is not evidence.
+            (link(server)?, File::create_new(dir.join("driver.log"))?),
+            (
+                "remainder_dsess9002",
+                wire::remainder_rows::CallbackCase::Replaced,
+            ),
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_courtesy() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_courtesy(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            "remainder_courtesy",
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_remainder_cbparms() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair(|server, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_callback_parameters(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            "remainder_cbparms",
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "krb5i")]
+#[test]
+#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
+fn live_ext4_remainder_principals() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair_krb5(|server, _, dir, peer, nonce, _, _| {
+        wire::remainder_rows::check_principals(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
+            "remainder_principals",
+            nonce,
+            (peer, &build, dir),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_remainder_programs() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_pair(|server, dir, peer, nonce, _, _| {
