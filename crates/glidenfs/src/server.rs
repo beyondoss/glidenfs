@@ -955,7 +955,7 @@ mod admit_tests {
     /// make room; and a connection's socket is gone before its permit returns.
     /// Kept as a unit test: neither state can be held open by a wire client.
     #[test]
-    fn the_registry_bounds_a_listener_and_a_finished_connection_frees_its_record_first() -> io::Result<()> {
+    fn the_registry_bounds_a_listener_and_a_socket_drops_before_its_permit() -> io::Result<()> {
         let live = one_stream()?;
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
         let (unauthenticated, sources) = (
@@ -971,7 +971,9 @@ mod admit_tests {
         };
         let stop = AtomicBool::new(false);
         let mut readers = Readers {
-            sockets: vec![Arc::downgrade(&live); admission::PER_EXPORT],
+            sockets: (0..admission::PER_EXPORT)
+                .map(|_| Arc::downgrade(&live))
+                .collect(),
             stop: &stop,
         };
         let peer: SocketAddr = ([10, 9, 9, 9], 4000).into();
