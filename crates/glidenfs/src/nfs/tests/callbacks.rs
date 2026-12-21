@@ -109,6 +109,53 @@ fn a_cb_compound_status_that_disagrees_with_its_last_operation_is_not_an_answer(
     Ok(())
 }
 
+// RFC 8881 §19.2.3: "The "tag" field is handled the same way as that of the
+// COMPOUND procedure (see Section 16.2.3)", and §16.2.3: the tag "is left to
+// the implementor" and the response tag "SHOULD be the same value as provided
+// in the request". The server sends an empty tag; a SHOULD-level deviation in
+// the reply's tag (here a non-empty one) is no XDR error, so a reply that is
+// otherwise valid is still the slot's answer: the next callback counts on to
+// 2. Only a tag whose length runs past the reply (undecodable XDR, §16.2.3 /
+// §15.1.1 NFS4ERR_BADXDR) is not an answer. Closes CB06.
+#[test]
+fn a_reply_tag_is_informational_and_only_malformed_xdr_refuses_it() -> Result<()> {
+    let overlong = u32::MAX.to_be_bytes();
+    for (tag, answered) in [
+        (&b"echo"[..], true),
+        (&b"x"[..], true),
+        (&b""[..], true),
+        (&overlong[..], false),
+    ] {
+        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+        bring_up(&export, id, &mut bindings)?;
+        let call = recall(&export, id, &mut bindings)?;
+        let mut out = Output::default();
+        out.words(&[0, 0, 0, 0, 0]);
+        if answered {
+            out.opaque(tag)?;
+        } else {
+            // A tag length no reply can hold.
+            out.0.extend_from_slice(tag);
+        }
+        out.words(&[2, OP_CB_SEQUENCE, 0]);
+        out.0.extend_from_slice(&id);
+        out.words(&[1, 0, 0, 0, OP_CB_RECALL_SLOT, 0]);
+        let _ = deliver(&export, &mut bindings, call.xid, &out.0);
+        let expected = if answered { 2 } else { 1 };
+        if answered {
+            let again = recall(&export, id, &mut bindings)?;
+            assert_eq!(cb_sequence(&again)?.1[0], expected, "tag {tag:?}");
+        } else {
+            restage(&export, id)?;
+            // The refused reply may also close the back connection (no call).
+            if let Some(again) = next_call(&mut bindings)? {
+                assert_eq!(cb_sequence(&again)?.1[0], expected, "tag {tag:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // RFC 8881 §20.9.3: the replier's "csr_highest_slotid ... SHOULD NOT be less
 // than csa_highest_slotid" is the client's obligation and a SHOULD NOT, so a
 // sender that treated a reply with other slot-ID values as invalid would

@@ -308,7 +308,9 @@ impl Routes {
             return Ok(Outcome::Rejected);
         }
         let status = x.word()?;
-        x.opaque(0)?;
+        // RFC 8881 §19.2.3 / §16.2.3: the tag is informational; accept and
+        // discard it. Only a length past the reply is undecodable (BADXDR).
+        x.opaque(channel.back.response as usize)?;
         let count = x.word()?;
         if count == 0 {
             // RFC 8881 §19.2.5: these statuses come back with a zero-length

@@ -1,7 +1,7 @@
 //! ST-O18: an export on a read-only filesystem, over the wire. The fixture
-//! mounts a tmpfs and remounts it read-only, which needs `sudo -n` (the E2B user has it), so the test
-//! is `#[ignore]` and the E2B runner names it (`-- --ignored readonly`). On
-//! a host without root it fails with the mount error; it never passes empty.
+//! mounts a tmpfs and remounts it read-only, which needs `sudo -n` (the E2B
+//! user has it). The test runs in the normal `cargo test -p glidenfs --tests`
+//! leg; on a host without root it fails with the mount error, never skips.
 
 use crate::{
     server::{Server, Turn, Who, fresh_root},
@@ -82,7 +82,6 @@ fn open_in_v000(c: &mut Client, access: u32, create: Option<&[u8]>, name: &[u8])
 /// that would create one, is NFS4ERR_ROFS, while an OPEN for READ of the
 /// same file is granted. Closes ST-O18.
 #[test]
-#[ignore = "mounts a read-only tmpfs: needs passwordless sudo (E2B runner: -- --ignored readonly)"]
 fn st_o18_open_for_write_or_create_on_a_read_only_filesystem_is_rofs() -> Res<()> {
     let _turn = Turn::real_lease();
     let root = fresh_root("rofs", false)?;
