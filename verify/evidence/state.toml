@@ -803,3 +803,268 @@ quote = "The TEST_STATEID operation is used to check the validity of a set of st
 [[row.check]]
 step = "test-stateid-grace"
 expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+
+[[row]]
+id = "ST-H02"
+case = "state"
+offsets = [461986]
+quote = "if ((request.access & file_state.deny)) ||"
+
+[[row.check]]
+step = "sh-b-write-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row.check]]
+step = "sh-b-deny-read-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row]]
+id = "ST-H03"
+case = "state"
+offsets = [462237]
+quote = "current file_state used in the algorithm includes bits that reflect all"
+step = "sh-se-second"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:SHARE_DENIED"]
+
+[[row]]
+id = "ST-H06"
+case = "state"
+offsets = [463673]
+quote = "The CLOSE operation removes all share reservations held by the open-"
+step = "sh-b-write-after-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "ST-C02"
+case = "state"
+offsets = [1121275]
+quote = "State associated with other OPENs is not affected."
+step = "sh-test-other-open"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = [
+  "res.TEST_STATEID.status_codes == [0]",
+]
+
+[[row]]
+id = "ST-D01"
+case = "state"
+offsets = [1213791]
+quote = "After checking for valid values of share_access and share_deny, the"
+step = "sh-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK"]
+assert = [
+  "res.OPEN_DOWNGRADE.open_stateid['other'] == at('sh-sd-upgrade').res.OPEN.stateid['other']",
+  "res.OPEN_DOWNGRADE.open_stateid['seqid'] == at('sh-sd-upgrade').res.OPEN.stateid['seqid'] + 1",
+]
+
+[[row]]
+id = "ST-D04"
+case = "state"
+offsets = [1214240]
+quote = "The bits in share_deny SHOULD equal the union of the share_deny"
+step = "sh-b-write-after-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "ST-D05"
+case = "state"
+offsets = [1214667]
+quote = "it is not possible for the OPEN_DOWNGRADE request to be denied because of conflicting share"
+step = "sh-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK"]
+
+[[row]]
+id = "ST-D08"
+case = "state"
+offsets = [467168]
+quote = "The stateid returned has the same \"other\" field as"
+step = "sh-chain-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "OPEN_DOWNGRADE:OK", "CLOSE:OK"]
+assert = [
+  "res.OPEN_DOWNGRADE.open_stateid['other'] == res.OPEN.stateid['other']",
+  "res.OPEN_DOWNGRADE.open_stateid['seqid'] == res.OPEN.stateid['seqid'] + 1",
+]
+
+[[row]]
+id = "ST-H10"
+case = "state"
+offsets = [465798]
+quote = "a stateid sharing the same \"other\" field and a seqid of zero"
+step = "sh-close-seqid-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"]
+
+[[row]]
+id = "ST-H14"
+case = "state"
+offsets = [468091]
+quote = "Stateids that share a common value of the \"other\" field can be"
+step = "sh-a-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.stateid['other'] == at('sh-create-a').res.OPEN.stateid['other']",
+  "res.OPEN.stateid['seqid'] == at('sh-create-a').res.OPEN.stateid['seqid'] + 1",
+]
+
+[[row]]
+id = "ST-S04"
+case = "state"
+offsets = [465244]
+quote = "The OPEN is represented by a single stateid whose \"other\" value matches"
+step = "sh-a-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.stateid['other'] == at('sh-create-a').res.OPEN.stateid['other']",
+]
+
+[[row]]
+id = "ST-O36"
+case = "state"
+offsets = [465353]
+quote = "whose \"seqid\" value is incremented to reflect"
+
+[[row.check]]
+step = "sh-create-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = [
+  "res.OPEN.stateid['seqid'] == 1",
+]
+
+[[row.check]]
+step = "sh-a-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.stateid['seqid'] == at('sh-create-a').res.OPEN.stateid['seqid'] + 1",
+]
+
+[[row]]
+id = "ST-S11"
+case = "state"
+offsets = [386774]
+quote = "They may not be assigned by the server"
+step = "sh-create-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = [
+  "res.OPEN.stateid['other'] != b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00' and res.OPEN.stateid['other'] != b'\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff'",
+]
+
+[[row]]
+id = "ST-O15"
+case = "state"
+offsets = [1190647]
+quote = "OPEN4_RESULT_LOCKTYPE_POSIX indicates that the server\"s byte-range"
+step = "sh-create-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = [
+  "res.OPEN.rflags & 4 == 4",
+]
+
+[[row]]
+id = "ST-O34"
+case = "state"
+offsets = [1184081]
+quote = "For the target directory, the server returns change_info4"
+step = "sh-create-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = [
+  "res.OPEN.cinfo['before'] != res.OPEN.cinfo['after']",
+]
+
+[[row]]
+id = "ST-O21"
+case = "state"
+offsets = [1193871]
+quote = "If (share_access & OPEN4_SHARE_ACCESS_WANT_DELEG_MASK) is not zero,"
+step = "sh-want-none"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.delegation['type'] == 3",
+]
+
+[[row]]
+id = "ST-O22"
+case = "state"
+offsets = [1194362]
+quote = "If the server supports the new _WANT_ flags and the client sends one"
+step = "sh-want-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.delegation['type'] in [1, 3]",
+]
+
+[[row]]
+id = "ST-O23"
+case = "state"
+offsets = [1194192]
+quote = "Otherwise, the client is neither indicating a desire nor a non-desire"
+step = "sh-want-unsaid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = [
+  "res.OPEN.delegation['type'] in [0, 1, 3]",
+]
+
+[[row]]
+id = "ST-O10"
+case = "state"
+offsets = [480271]
+quote = "A server MAY support claim types of CLAIM_DELEGATE_PREV"
+step = "sh-claim-delegate-prev"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NOTSUPP"]
+
+[[row]]
+id = "ST-O17"
+case = "state"
+offsets = [1191519]
+quote = "If the component is of zero length, NFS4ERR_INVAL"
+step = "sh-open-empty-name"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:INVAL"]
+
+[[row]]
+id = "ST-C11"
+case = "state"
+offsets = [922006]
+quote = "The logical current or saved filehandle value is required by the"
+step = "sh-close-no-fh"
+expect = ["SEQUENCE:OK", "CLOSE:NOFILEHANDLE"]
+
+[[row]]
+id = "ST-K12"
+case = "state"
+offsets = [925022]
+quote = "Most forward operations and all callback operations are only valid"
+step = "sh-reclaim-no-session"
+expect = ["RECLAIM_COMPLETE:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "ST-T02"
+case = "state"
+offsets = [1437328]
+quote = "tsr_status_codes<>"
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = [
+  "res.TEST_STATEID.status_codes == [0, 10024, 10025, 10025, 10025, 10025, 10025, 0]",
+]
+
+[[row]]
+id = "ST-F02"
+case = "state"
+offsets = [1353602]
+quote = "struct FREE_STATEID4res {"
+step = "lk-free"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:OK"]
+
+[[row]]
+id = "ST-F12"
+case = "state"
+offsets = [389087]
+quote = "If a stateid value is used that has"
+step = "sh-free-zero"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row]]
+id = "ST-K01"
+case = "state"
+offsets = [1447265]
+quote = "bool            rca_one_fs"
+step = "reclaim-global"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]

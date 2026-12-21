@@ -12,6 +12,7 @@ use std::path::Path;
 mod clients;
 mod locks;
 mod scratch;
+mod shares;
 mod special;
 
 const OP_CLOSE: u32 = 4;
@@ -119,6 +120,33 @@ const O03: (&str, &[u64]) = ("ST-O03", &[1_178_339]);
 const O05: (&str, &[u64]) = ("ST-O05", &[1_178_816]);
 const O06: (&str, &[u64]) = ("ST-O06", &[1_179_399]);
 
+const H02: (&str, &[u64]) = ("ST-H02", &[461_986]);
+const H03: (&str, &[u64]) = ("ST-H03", &[462_237]);
+const H06: (&str, &[u64]) = ("ST-H06", &[463_673]);
+const C02: (&str, &[u64]) = ("ST-C02", &[1_121_275]);
+const D01: (&str, &[u64]) = ("ST-D01", &[1_213_791]);
+const D04: (&str, &[u64]) = ("ST-D04", &[1_214_240]);
+const D05: (&str, &[u64]) = ("ST-D05", &[1_214_667]);
+const D08: (&str, &[u64]) = ("ST-D08", &[467_168]);
+const H10: (&str, &[u64]) = ("ST-H10", &[465_798]);
+const H14: (&str, &[u64]) = ("ST-H14", &[468_091]);
+const S04: (&str, &[u64]) = ("ST-S04", &[465_244]);
+const O36: (&str, &[u64]) = ("ST-O36", &[465_353]);
+const S11: (&str, &[u64]) = ("ST-S11", &[386_774]);
+const O15: (&str, &[u64]) = ("ST-O15", &[1_190_647]);
+const O34: (&str, &[u64]) = ("ST-O34", &[1_184_081]);
+const O21: (&str, &[u64]) = ("ST-O21", &[1_193_871]);
+const O22: (&str, &[u64]) = ("ST-O22", &[1_194_362]);
+const O23: (&str, &[u64]) = ("ST-O23", &[1_194_192]);
+const O10: (&str, &[u64]) = ("ST-O10", &[480_271]);
+const O17: (&str, &[u64]) = ("ST-O17", &[1_191_519]);
+const C11: (&str, &[u64]) = ("ST-C11", &[922_006]);
+const K12: (&str, &[u64]) = ("ST-K12", &[925_022]);
+const T02: (&str, &[u64]) = ("ST-T02", &[1_437_328]);
+const F02: (&str, &[u64]) = ("ST-F02", &[1_353_602]);
+const F12: (&str, &[u64]) = ("ST-F12", &[389_087]);
+const K01: (&str, &[u64]) = ("ST-K01", &[1_447_265]);
+
 /// Salt for the second client's EXCHANGE_ID, so it is a different client than the first.
 const SECOND_CLIENT_SALT: u64 = 0xb0b;
 /// The scratch directory every recording creates inside the export and removes again, so the fixture the
@@ -224,6 +252,8 @@ enum Claim<'a> {
     Fh,
     /// CLAIM_PREVIOUS with delegate_type OPEN_DELEGATE_NONE.
     Previous,
+    /// CLAIM_DELEGATE_PREV (RFC 8881 §18.16.1): a delegation claim a server without delegations refuses.
+    DelegatePrev(&'a str),
 }
 
 struct Open<'a> {
@@ -279,6 +309,10 @@ fn open_how(args: &Open<'_>, create: &Create) -> Result<Call> {
         }
         Claim::Fh => call.words(&[4]),          // CLAIM_FH
         Claim::Previous => call.words(&[1, 0]), // CLAIM_PREVIOUS, OPEN_DELEGATE_NONE
+        Claim::DelegatePrev(name) => {
+            call.words(&[3]); // CLAIM_DELEGATE_PREV
+            call.opaque(name.as_bytes())?;
+        }
     }
     Ok(call)
 }
@@ -384,7 +418,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "reclaim-global",
-        &[K02],
+        &[K02, K01],
         2,
         &then(next(false), &reclaim_complete(false)),
     )?;
@@ -525,7 +559,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "test-stateids",
-        &[T03, T07, T10, S07, S17, S06, T06],
+        &[T03, T07, T10, S07, S17, S06, T06, T02],
         2,
         &then(next(false), &test_stateids(&ids)?),
     )?;
@@ -757,6 +791,7 @@ pub(crate) fn check(
     locks::run(&mut rec, &mut a, &handles, &held)?;
     special::run(&mut rec, (&mut a, &mut b), &handles)?;
     scratch::run(&mut rec, &mut a, &handles)?;
+    shares::run(&mut rec, (&mut a, &mut b), &handles)?;
     rec.finish(dir)
 }
 

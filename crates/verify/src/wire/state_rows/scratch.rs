@@ -12,14 +12,14 @@ const EXISTING_FILE: &str = "f";
 const NEW_FILE: &str = "g";
 const HELLO: &[u8] = b"hello";
 
-fn create_dir(name: &str) -> Result<Call> {
+pub(super) fn create_dir(name: &str) -> Result<Call> {
     let mut call = ops(&[OP_CREATE, NF4DIR]);
     call.opaque(name.as_bytes())?;
     call.words(&[2, 0, MODE_WORD, FATTR4_MODE_BYTES, MODE_RWX_OWNER]);
     Ok(call)
 }
 
-fn named(op: u32, name: &str) -> Result<Call> {
+pub(super) fn named(op: u32, name: &str) -> Result<Call> {
     let mut call = ops(&[op]);
     call.opaque(name.as_bytes())?;
     Ok(call)

@@ -86,7 +86,7 @@ pub(super) fn run(
     let call = test_stateids(&[released])?;
     send(rec, a, "lk-test-released", &[S22], 1, &call)?;
     let call = at_file(handles, &free(&released))?;
-    send(rec, a, "lk-free", &[F03, F14], 2, &call)?;
+    send(rec, a, "lk-free", &[F03, F14, F02], 2, &call)?;
 
     // After a successful FREE_STATEID every use of the stateid is BAD_STATEID (§18.38.3).
     let freed = [
