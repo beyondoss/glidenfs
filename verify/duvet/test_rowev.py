@@ -233,7 +233,7 @@ class CompoundRules(unittest.TestCase):
         check = {"expect": [], "assert": [], "rpc": "GARBAGE_ARGS"}
         self.assertEqual(rowev.judge(check, exchange, {}), [])
         self.assertTrue(rowev.judge({**check, "rpc": "SYSTEM_ERR"}, exchange, {}))
-        flipped = rowev._poke(capture(call(9, seq_args(SID, 1, 0, 0)), garbage), 9, lambda reply: reply.accept_at)
+        flipped = rowev._poke(capture(call(9, seq_args(SID, 1, 0, 0)), garbage), (9, False), lambda reply: reply.accept_at)
         self.assertTrue(rowev.judge(check, wirecap.exchanges(flipped)[0], {}))
         # An RPC refusal where the check expects COMPOUND results is still a failure.
         self.assertTrue(rowev.judge({"expect": ["SEQUENCE:OK"], "assert": []}, exchange, {}))

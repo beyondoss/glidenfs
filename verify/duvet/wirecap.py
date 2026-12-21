@@ -74,7 +74,8 @@ IMPL_ID = "[{nii_domain:str nii_name:str nii_date_seconds:i64 nii_date_nseconds:
 BITMAPS = "{spo_must_enforce:[u32] spo_must_allow:[u32]}"
 STATEID = "{seqid:u32 other:b12}"
 OWNER = "{clientid:u64 owner:opaque}"
-FATTR = "{attrmask:[u32] attr_vals:opaque}"
+# Every fattr4 decodes the same way (decode_fattr), so a READDIR entry and a GETATTR reply compare equal.
+FATTR = "fattr"
 NFSACE = "{type:u32 flag:u32 access_mask:u32 who:str}"
 CREATEHOW = "switch(mode){0:FATTR 1:FATTR 2:{verf:b8} 3:{verf:b8 attrs:FATTR}}".replace("FATTR", FATTR)
 OPEN_ARGS = (f"{{seqid:u32 share_access:u32 share_deny:u32 owner:{OWNER} "
@@ -570,7 +571,9 @@ def decode_reply(data, request=None):
     if request is not None and not _is_compound(request.rpc, back):
         if _is_null(request.rpc, back):
             r.end()  # void result
-        return Message(xid, [], rpc=rpc, partial=None if _is_null(request.rpc, back) else "not a reply this decoder reads")
+        message = Message(xid, [], rpc=rpc, partial=None if _is_null(request.rpc, back) else "not a reply this decoder reads")
+        message.accept_at = accept_at  # a NULL reply's whole outcome is accept_stat SUCCESS
+        return message
     results, names = (CB_RESULTS, CB_OPS) if back else (RESULTS, OPS)
     status_at = r.pos
     status = STATUS.get(r.u32(), "UNKNOWN")

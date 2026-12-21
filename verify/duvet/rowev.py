@@ -491,17 +491,20 @@ def report(table, results, extra=()):
 
 # ---- controls ------------------------------------------------------------------------------------
 
-def _poke(capture, xid, place):
-    """Overwrite one word of the reply to `xid`; `place(reply)` names the byte offset within the reply message."""
-    parts = wirecap.frames(capture)
+def _poke(capture, wanted, place):
+    """Overwrite one word of the reply in exchange `wanted` (xid, back); `place(reply)` names its offset in the reply.
+
+    Exchanges are matched by xid and direction, as in `_flip`: a capture with a backchannel interleaves the
+    server's callback calls with the fore channel, so frames do not alternate call, reply.
+    """
     out = bytearray(capture)
-    for i in range(0, len(parts), 2):
-        reply = wirecap.decode_reply(parts[i + 1][1])
-        if reply.xid == xid:
-            at = parts[i + 1][0] + place(reply)
-            old = int.from_bytes(out[at:at + 4], "big")
-            out[at:at + 4] = (10006 if old != 10006 else 10008).to_bytes(4, "big")
-            return bytes(out)
+    for ex in wirecap.exchanges(capture):
+        if (ex.xid, ex.back) != wanted:
+            continue
+        at = ex.reply.base + place(ex.reply)
+        old = int.from_bytes(out[at:at + 4], "big")
+        out[at:at + 4] = (10006 if old != 10006 else 10008).to_bytes(4, "big")
+        return bytes(out)
     raise ValueError("xid not in capture")
 
 
@@ -571,16 +574,18 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
                 raise ValueError(f"{rid}: accepted flip, the row's first check has no expected outcome")
             exchange = Decoded(case, role, data, build).steps[rid, check["step"]]
             if check.get("rpc"):
-                def accept(d, k=(case, role), x=exchange.xid, rid=rid):
+                def accept(d, k=(case, role), x=(exchange.xid, exchange.back), rid=rid):
                     entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
                     d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
                                                             lambda reply: reply.accept_at)
                 yield must_break(f"flip {name} accept status of {rid}", accept, [rid])
                 continue
-            def compound(d, k=(case, role), x=exchange.xid, rid=rid):
+            def compound(d, k=(case, role), x=(exchange.xid, exchange.back), rid=rid):
                 entry = next(e for e in d[k].manifest["rows"] if e["id"] == rid)
+                # A NULL reply has no COMPOUND status: its whole outcome is accept_stat SUCCESS (RFC 5531 §9).
                 d[k].captures[entry["capture"]] = _poke(d[k].captures[entry["capture"]], x,
-                                                        lambda reply: reply.status_at)
+                                                        lambda reply: reply.accept_at if reply.status_at is None
+                                                        else reply.status_at)
             # The COMPOUND status alone: for a reply with results it breaks RFC 8881 §16.2.3 ("must be
             # equivalent to the status of the last operation"), for one without it is the whole outcome.
             yield must_break(f"flip {name} COMPOUND status of {rid}", compound, [rid])
