@@ -191,10 +191,23 @@ fn create_back(
     slots: u32,
     back: [u32; 3],
 ) -> Result<SessionId> {
+    create_full(export, client, serial, offer, [slots, 8192, 8192], back)
+}
+
+/// CREATE_SESSION asking for `fore` = slots, request size and cached reply
+/// size on the forechannel, and `back` as above.
+fn create_full(
+    export: &Export,
+    client: ClientId,
+    serial: u32,
+    offer: &[u8],
+    fore: [u32; 3],
+    back: [u32; 3],
+) -> Result<SessionId> {
     let mut arg = Output::default();
     arg.quad(client.0);
     arg.words(&[serial, 0]);
-    arg.words(&[0, 8192, 8192, 8192, 128, slots, 0]);
+    arg.words(&[0, fore[1], 8192, fore[2], 128, fore[0], 0]);
     arg.words(&[0, back[0], back[1], 8192, back[2], 8, 0]);
     arg.word(PROGRAM);
     arg.0.extend_from_slice(offer);
@@ -276,9 +289,20 @@ pub(crate) fn started_scarce(
 /// An export whose replay space holds exactly `slots` fore-channel slots.
 pub(crate) fn scarce_export(slots: u32) -> Result<Export> {
     // Request, cached reply (CREATE_SESSION caps it at 2128) and the slot.
-    let each = 8192 + 2128 + std::mem::size_of::<Mutex<crate::session::Slot>>();
+    space_export(slot_bytes(8192, 2128) * usize::try_from(slots).unwrap_or(usize::MAX))
+}
+
+/// The replay space one fore-channel slot of `request` bytes and `cached`
+/// reply bytes takes.
+pub(crate) fn slot_bytes(request: u32, cached: u32) -> usize {
+    let each = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+    each(request) + each(cached) + std::mem::size_of::<Mutex<crate::session::Slot>>()
+}
+
+/// An export whose replay space is `bytes`.
+pub(crate) fn space_export(bytes: usize) -> Result<Export> {
     Ok(Export {
-        sessions: Sessions::with_space(each * slots as usize)?,
+        sessions: Sessions::with_space(bytes)?,
         volume: Volume::new(std::path::Path::new("."))?,
     })
 }
@@ -300,6 +324,42 @@ pub(crate) fn create_shaped(
         slots,
         [BACK_REQUEST, response, ops],
     )
+}
+
+/// A new session of `client` whose forechannel takes `slots` slots of
+/// `request` bytes with `cached` bytes of cached reply.
+pub(crate) fn create_fore(
+    export: &Export,
+    client: ClientId,
+    slots: u32,
+    request: u32,
+    cached: u32,
+) -> Result<SessionId> {
+    create_full(
+        export,
+        client,
+        1,
+        &offer(&[none()])?,
+        [slots, request, cached],
+        [BACK_REQUEST, 8192, 128],
+    )
+}
+
+/// The instant the lease of `session`'s client was last renewed, after
+/// moving it `back` into the past when that is given.
+pub(crate) fn lease_renewed(
+    export: &Export,
+    session: SessionId,
+    back: Option<std::time::Duration>,
+) -> Result<Instant> {
+    let client = export.sessions.find(session)?.client;
+    let table = lock(&export.sessions.table)?;
+    let record = table.clients.get(&client).ok_or(INVAL)?;
+    let mut last = lock(&record.last_renewal)?;
+    if let Some(back) = back {
+        *last = Instant::now() - back;
+    }
+    Ok(*last)
 }
 
 /// A new client of the export.

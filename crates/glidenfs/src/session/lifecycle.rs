@@ -593,6 +593,11 @@ fn callback_work_cannot_pin_a_sessions_replay_reservation() -> Result<()> {
 }
 
 impl Sessions {
+    /// When the periodic scan is next due.
+    pub(crate) fn next_expiry_for_test(&self) -> Result<Option<Instant>> {
+        Ok(lock(&self.table)?.next_expiry)
+    }
+
     pub(crate) fn swap_renewal_for_test(&self, id: SessionId, at: Instant) -> Result<Instant> {
         let table = lock(&self.table)?;
         let session = table.sessions.get(&id).ok_or(BAD_SESSION)?;

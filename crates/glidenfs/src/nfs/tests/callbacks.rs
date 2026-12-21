@@ -6,9 +6,9 @@ use super::*;
 use crate::session::SessionId;
 use crate::session::callback_client::{
     CB_COMPOUND, CB_NULL, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer,
-    backchannel_ctl, bring_up, create_again, create_shaped, deliver, flush, new_client, next_call,
-    none, offer, recall, restage, scarce_export, started, started_scarce, started_sized, sys,
-    sys_named, wake,
+    backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
+    lease_renewed, new_client, next_call, none, offer, recall, restage, scarce_export, slot_bytes,
+    space_export, started, started_scarce, started_sized, sys, sys_named, wake,
 };
 use crate::status::{INVAL, NO_SPACE};
 
@@ -653,10 +653,28 @@ fn fore_slots(
     serial: u32,
     highest: u32,
 ) -> Result<(u32, u32, u32)> {
+    fore_slots_with(export, id, serial, highest, &[])
+}
+
+/// `fore_slots` in a COMPOUND that also carries `others` (argument-less
+/// operations after the SEQUENCE).
+fn fore_slots_with(
+    export: &Export,
+    id: SessionId,
+    serial: u32,
+    highest: u32,
+    others: &[u32],
+) -> Result<(u32, u32, u32)> {
     let mut call = Output::default();
-    call.words(&[0, 1, 1, 53]);
+    call.words(&[
+        0,
+        1,
+        1 + u32::try_from(others.len()).map_err(|_| INVAL)?,
+        53,
+    ]);
     call.0.extend_from_slice(&id);
     call.words(&[serial, 0, highest, 0]);
+    call.words(others);
     let mut reply = Output(vec![0; 28]);
     crate::nfs::compound(
         &mut Input(&call.0),
@@ -809,5 +827,101 @@ fn the_sixty_fifth_session_gets_its_share_of_the_space_not_the_window_it_asks_fo
     let id = create_again(&export, client, 1, 16)?;
     let (status, highest, _) = fore_slots(&export, id, 1, 0)?;
     assert_eq!((status, highest + 1), (0, 1), "the 65th session");
+    Ok(())
+}
+
+// RFC 8881 §20.8.3: "CB_RECALL_SLOT is the operation by which the server
+// reduces the number of slots", and a server that cannot grant a new session
+// asks for slots back so that it can: the recall goes to the session whose
+// reduction frees the most replay space. A reduction keeps the lower half of
+// the slots, so it frees (highest - highest / 2) slots of request plus cached
+// reply bytes each: four slots of 2,048+1,024 bytes free 2 x 3,072 = 6,144,
+// three slots of 4,096+256 free 1 x 4,352, and three of 4,096+256 beat three of
+// 2,048+2,048 (4,352 to 4,096 a slot) though their product is smaller. The
+// first session of each pair gives back more.
+#[test]
+fn a_slot_recall_goes_to_the_session_whose_reduction_frees_the_most_bytes() -> Result<()> {
+    // (slots, request bytes, cached reply bytes)
+    let pairs = [
+        ((4, 2048, 1024), (3, 4096, 256)),
+        ((3, 4096, 256), (3, 2048, 2048)),
+    ];
+    for (big, small) in pairs {
+        let count = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        let space =
+            count(big.0) * slot_bytes(big.1, big.2) + count(small.0) * slot_bytes(small.1, small.2);
+        // The export admits one session per 8,192 bytes: room for a third.
+        assert!(space >= 3 * 8192);
+        let export = space_export(space)?;
+        let (many, few) = (new_client(&export, b"many")?, new_client(&export, b"few")?);
+        let big = create_fore(&export, many, big.0, big.1, big.2)?;
+        let small = create_fore(&export, few, small.0, small.1, small.2)?;
+        let (mut big_wire, mut small_wire) = (Bindings::default(), Bindings::default());
+        bring_up(&export, big, &mut big_wire)?;
+        bring_up(&export, small, &mut small_wire)?;
+        let third = new_client(&export, b"third")?;
+        assert_eq!(create_fore(&export, third, 1, 256, 256), Err(NO_SPACE));
+        assert!(
+            next_call(&mut small_wire)?.is_none(),
+            "the lesser reduction"
+        );
+        let call = next_call(&mut big_wire)?.ok_or(INVAL)?;
+        assert_eq!(
+            cb_sequence(&call)?.2.first().copied(),
+            Some(OP_CB_RECALL_SLOT)
+        );
+    }
+    Ok(())
+}
+
+// RFC 8881 §20.8.3: "The client MUST then progress toward reducing the
+// session's highest slot ID to the target value", "by sending a single
+// COMPOUND consisting of a single SEQUENCE operation, with the sa_highestslot
+// field set to rsa_target_highest_slotid". A SEQUENCE that carries other
+// operations is not that report, so the server keeps the grant until the solo
+// one arrives.
+#[test]
+fn only_a_solo_sequence_at_the_target_lets_the_server_lower_the_grant() -> Result<()> {
+    const GRANTED: u32 = 8;
+    const PUTROOTFH: u32 = 24;
+    let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
+    bring_up(&export, id, &mut bindings)?;
+    let other = new_client(&export, b"other")?;
+    assert_eq!(create_again(&export, other, 1, GRANTED), Err(NO_SPACE));
+    let call = next_call(&mut bindings)?.ok_or(INVAL)?;
+    let target = cb_sequence(&call)?.2.get(1).copied().ok_or(INVAL)?;
+    answer(&export, id, &mut bindings, &call, 1)?;
+    let (status, highest, announced) = fore_slots_with(&export, id, 1, target, &[PUTROOTFH])?;
+    assert_eq!((status, highest, announced), (0, GRANTED - 1, target));
+    let mut reply = (0, 0, 0);
+    for serial in 2..=3 {
+        reply = fore_slots(&export, id, serial, target)?;
+        assert_eq!(reply.0, 0, "SEQUENCE {serial}");
+    }
+    assert_eq!((reply.1, reply.2), (target, target), "the solo report");
+    Ok(())
+}
+
+// RFC 8881 §20.9.3: "when the server receives the CB_SEQUENCE reply, renew the
+// lease of state related to the client ID" (§8.3: a callback that executed
+// proves the client is alive). A reply of a CB_COMPOUND that did not execute
+// its CB_SEQUENCE (a failed CB_SEQUENCE, an RPC rejection) does not. The
+// lease is aged 30 s; a failed reply leaves it, an executed one renews it.
+#[test]
+fn only_an_executed_callback_reply_renews_the_clients_lease() -> Result<()> {
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    let aged = lease_renewed(&export, id, Some(std::time::Duration::from_secs(30)))?;
+    let call = recall(&export, id, &mut bindings)?;
+    // CB_COMPOUND status and CB_SEQUENCE result: NFS4ERR_SEQ_MISORDERED.
+    let failed: Vec<u8> = [0u32, 0, 0, 0, 10063, 0, 1, 11, 10063]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+    deliver(&export, &mut bindings, call.xid, &failed)?;
+    assert_eq!(lease_renewed(&export, id, None)?, aged, "a failed callback");
+    let call = recall(&export, id, &mut bindings)?;
+    answer(&export, id, &mut bindings, &call, 1)?;
+    assert!(lease_renewed(&export, id, None)? > aged, "an executed one");
     Ok(())
 }

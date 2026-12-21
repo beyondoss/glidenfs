@@ -210,3 +210,28 @@ fn the_fixture_listener_answers_only_its_peer() -> Result<()> {
         result
     })
 }
+
+// RFC 8881 §4.2.1 (persistent filehandles) and §11.1: a filehandle names an
+// object inside the export, so the export itself must be the directory it was
+// configured as. A configured export that is a symbolic link (it could be
+// swapped for another target) or that is not a directory is refused at
+// startup rather than served; a plain directory starts.
+#[test]
+fn an_export_that_is_a_link_or_not_a_directory_is_refused_at_startup() -> Result<()> {
+    let base = root("args-export-kind")?;
+    let target = base.join("target");
+    std::fs::create_dir(&target)?;
+    let (p, lo) = (free_port()?, "127.0.0.1");
+    let export = base.join("v000");
+    let serve = |base: &PathBuf| run(&[lo, &p, base.to_str().unwrap_or_default(), lo], true);
+    assert!(serve(&base).is_ok(), "a directory");
+    std::fs::remove_dir(&export)?;
+    std::os::unix::fs::symlink(&target, &export)?;
+    let ended = serve(&base);
+    assert!(ended.is_err(), "a link to a directory: {ended:?}");
+    std::fs::remove_file(&export)?;
+    std::fs::write(&export, b"")?;
+    let ended = serve(&base);
+    assert!(ended.is_err(), "a regular file: {ended:?}");
+    Ok(())
+}

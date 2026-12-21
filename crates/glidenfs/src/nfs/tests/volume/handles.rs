@@ -717,3 +717,29 @@ fn setting_the_current_owner_on_a_foreign_file_is_a_no_op() -> Result<()> {
     assert_eq!(other.status, PERM.0, "owner changed");
     Ok(())
 }
+
+// RFC 8881 §4.2.2: an object no longer in the export is NFS4ERR_STALE, however
+// its new path compares with the export's. A sibling directory whose name is
+// as long as the export's, so that the byte where the export's path ends is a
+// slash in both, is still outside it.
+#[test]
+fn a_handle_moved_to_a_sibling_the_length_of_the_export_name_is_stale() -> Result<()> {
+    let e = Escape::new()?;
+    let (f, root) = (&e.f, &e.f.root);
+    // `export` and `exp0rt`: the same length, a different name.
+    let sibling = e.base.join("exp0rt");
+    fs::create_dir(&sibling)?;
+    fs::create_dir_all(root.join("a/kid"))?;
+    fs::write(root.join("a/file"), b"in")?;
+    let mut p = f.caller(true)?;
+    let kid = fh_at(f, &mut p, &[b"a", b"kid"])?;
+    let file = fh_at(f, &mut p, &[b"a", b"file"])?;
+    let mut getfh = Output::default();
+    getfh.word(OP_GETFH);
+    fs::rename(root.join("a/kid"), sibling.join("kid"))?;
+    fs::rename(root.join("a/file"), sibling.join("file"))?;
+    for h in [&kid, &file] {
+        assert_eq!(by_handle(f, &mut p, h, &[&getfh])?.status, STALE.0);
+    }
+    Ok(())
+}

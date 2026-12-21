@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 const SOME_STATE_REVOKED: u32 = 0x10;
 /// A lapse of more than the 90 s lease.
 const PAUSED: Duration = Duration::from_secs(100);
+const READ_LT: u32 = 1;
 const WRITE_LT: u32 = 2;
 const READ_ACCESS: u32 = 1;
 const WRITE_ACCESS: u32 = 2;
@@ -156,13 +157,38 @@ fn open_item(
     deny: u32,
     create: bool,
 ) -> Result<Reply> {
+    open_file(f, peer, b"item", owner, (access, deny), create)
+}
+
+/// OPEN of `name` under /v000 with the given (access, deny) share modes.
+fn open_file(
+    f: &Fixture,
+    peer: &mut Peer,
+    name: &[u8],
+    owner: &[u8],
+    (access, deny): (u32, u32),
+    create: bool,
+) -> Result<Reply> {
     let mut tail = Output::default();
     tail.words(&[18, 0, access, deny]);
     tail.quad(peer.client.0);
     tail.opaque(owner)?;
     tail.words(if create { CREATE_NULL } else { &[0, 0] });
-    tail.opaque(b"item")?;
+    tail.opaque(name)?;
     f.call(peer, &[PUTROOTFH, LOOKUP_V000], &[&tail.0])
+}
+
+/// The operations that make `name` under /v000 the current file.
+fn at_file(name: &[u8]) -> Result<Vec<Vec<u32>>> {
+    let mut lookup = Output::default();
+    lookup.word(15);
+    lookup.opaque(name)?;
+    let words = lookup
+        .0
+        .chunks_exact(4)
+        .filter_map(|c| c.try_into().ok().map(u32::from_be_bytes))
+        .collect();
+    Ok(vec![PUTROOTFH.to_vec(), LOOKUP_V000.to_vec(), words])
 }
 
 fn open_stateid(reply: &Reply) -> Result<Stateid> {
@@ -187,8 +213,20 @@ fn lock_item(
     name: &[u8],
     (offset, length): (u64, u64),
 ) -> Result<Reply> {
+    lock_file(f, peer, b"item", open, (WRITE_LT, name), (offset, length))
+}
+
+/// LOCK of type `kind` on `file` by a new lock-owner `name`.
+fn lock_file(
+    f: &Fixture,
+    peer: &mut Peer,
+    file: &[u8],
+    open: &Stateid,
+    (kind, name): (u32, &[u8]),
+    (offset, length): (u64, u64),
+) -> Result<Reply> {
     let mut tail = Output::default();
-    tail.words(&[LOCK, WRITE_LT, 0]);
+    tail.words(&[LOCK, kind, 0]);
     tail.quad(offset);
     tail.quad(length);
     tail.words(&[1, 0]);
@@ -196,7 +234,9 @@ fn lock_item(
     tail.word(0);
     tail.quad(peer.client.0);
     tail.opaque(name)?;
-    f.call(peer, &FH_ITEM, &[&tail.0])
+    let at = at_file(file)?;
+    let refs: Vec<&[u32]> = at.iter().map(Vec::as_slice).collect();
+    f.call(peer, &refs, &[&tail.0])
 }
 
 fn lock_stateid(reply: &Reply) -> Result<Stateid> {
@@ -378,6 +418,18 @@ fn a_courtesy_client_is_expired_after_the_hold_time() -> Result<()> {
         f.export.volume.has_state(a.client)?,
         "kept as a courtesy client"
     );
+    // The next scan is due when the hold ends, a day after the lease lapsed
+    // (give or take the seconds the hold is counted in): no sooner, which
+    // would scan again and again for a day, and no later, which would hold it
+    // longer.
+    let lapsed = now - PAUSED + crate::session::lease();
+    let due = f.export.sessions.next_expiry_for_test()?.ok_or(BAD_XDR)?;
+    let hold = Duration::from_secs(24 * 3600);
+    assert!(
+        due <= lapsed + hold && due + Duration::from_secs(2) > lapsed + hold,
+        "next scan due {:?} after the lapse",
+        due.saturating_duration_since(lapsed)
+    );
     f.scan(now + Duration::from_secs(23 * 3600))?;
     assert!(
         f.export.volume.has_state(a.client)?,
@@ -551,5 +603,157 @@ fn a_lapsed_client_is_kept_only_for_state_it_holds_itself() -> Result<()> {
     f.scan(Fixture::clock())?;
     assert_eq!(f.sequence_only(&mut idle)?.status, BAD_SESSION.0);
     assert_eq!(f.sequence_only(&mut holder)?.status, 0);
+    Ok(())
+}
+
+/// §8.4.3: "locks associated with an expired lease do not prevent such a
+/// conflicting lock from being granted but MUST be revoked as necessary".
+/// A lock that conflicts with nothing the lapsed client holds takes nothing
+/// from it: a different byte range, a different file, two read locks. One
+/// that does conflict (a write lock against a read lock, a read against a
+/// write, two writes) revokes it, and the client is told on its return.
+#[test]
+fn a_lock_revokes_a_lapsed_holder_only_where_it_conflicts() -> Result<()> {
+    struct Case {
+        name: &'static str,
+        held: u32,
+        file: &'static [u8],
+        range: (u64, u64),
+        kind: u32,
+        revoked: bool,
+    }
+    let case = |name, held, file, range, kind, revoked| Case {
+        name,
+        held,
+        file,
+        range,
+        kind,
+        revoked,
+    };
+    let cases = [
+        case(
+            "another byte range",
+            WRITE_LT,
+            &b"item"[..],
+            (100, 10),
+            WRITE_LT,
+            false,
+        ),
+        case(
+            "another file",
+            WRITE_LT,
+            &b"item2"[..],
+            (0, 10),
+            WRITE_LT,
+            false,
+        ),
+        case(
+            "two read locks",
+            READ_LT,
+            &b"item"[..],
+            (0, 10),
+            READ_LT,
+            false,
+        ),
+        case(
+            "write over read",
+            READ_LT,
+            &b"item"[..],
+            (0, 10),
+            WRITE_LT,
+            true,
+        ),
+        case(
+            "read over write",
+            WRITE_LT,
+            &b"item"[..],
+            (0, 10),
+            READ_LT,
+            true,
+        ),
+        case(
+            "two write locks",
+            WRITE_LT,
+            &b"item"[..],
+            (0, 10),
+            WRITE_LT,
+            true,
+        ),
+    ];
+    for Case {
+        name: case,
+        held,
+        file,
+        range,
+        kind,
+        revoked,
+    } in cases
+    {
+        let f = Fixture::new()?;
+        let mut a = f.peer()?;
+        let opened = open_item(&f, &mut a, b"owner", BOTH_ACCESS, DENY_NONE, true)?;
+        assert_eq!(opened.status, 0, "{case}");
+        let open = open_stateid(&opened)?;
+        let locked = lock_file(&f, &mut a, b"item", &open, (held, b"a-lock"), (0, 10))?;
+        assert_eq!(locked.status, 0, "{case}: A's lock");
+        let lock = lock_stateid(&locked)?;
+        f.pause(&a, PAUSED)?;
+        f.scan(Fixture::clock())?;
+        let mut b = f.peer()?;
+        let create = file != b"item";
+        let opened = open_file(&f, &mut b, file, b"b", (BOTH_ACCESS, DENY_NONE), create)?;
+        assert_eq!(opened.status, 0, "{case}: B's open");
+        let granted = lock_file(
+            &f,
+            &mut b,
+            file,
+            &open_stateid(&opened)?,
+            (kind, b"b-lock"),
+            range,
+        )?;
+        assert_eq!(granted.status, 0, "{case}: B's lock");
+        let seen = f.sequence_only(&mut a)?;
+        assert_eq!(seen.status, 0, "{case}");
+        assert_eq!(
+            seen.flags & SOME_STATE_REVOKED != 0,
+            revoked,
+            "{case}: A's loss"
+        );
+        if revoked {
+            let freed = test_and_free(&f, &mut a, &lock)?;
+            assert_eq!(freed, (EXPIRED.0, 0), "{case}: A's lock stateid");
+        } else {
+            let unlocked = unlock_item(&f, &mut a, &lock)?;
+            assert_eq!(unlocked.status, 0, "{case}: A keeps its lock");
+        }
+    }
+    Ok(())
+}
+
+/// §8.4.3: a server that revokes a lapsed client's open for a conflicting
+/// share also loses the locks held under it, and the client "acknowledge[s]
+/// the revocation ... by doing a FREE_STATEID operation on each of the
+/// invalidated stateids": the lock stateid is revoked (NFS4ERR_EXPIRED)
+/// beside the open's, not unknown.
+#[test]
+fn revoking_a_lapsed_clients_open_revokes_the_lock_stateids_under_it() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut a = f.peer()?;
+    let opened = open_item(&f, &mut a, b"owner", BOTH_ACCESS, DENY_WRITE, true)?;
+    assert_eq!(opened.status, 0);
+    let open = open_stateid(&opened)?;
+    let locked = lock_item(&f, &mut a, &open, b"a-lock", (0, 10))?;
+    assert_eq!(locked.status, 0);
+    let lock = lock_stateid(&locked)?;
+    f.pause(&a, PAUSED)?;
+    f.scan(Fixture::clock())?;
+    let mut b = f.peer()?;
+    let granted = open_item(&f, &mut b, b"b", WRITE_ACCESS, DENY_NONE, false)?;
+    assert_eq!(granted.status, 0, "the paused client must not block B");
+    let seen = f.sequence_only(&mut a)?;
+    assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
+    assert_eq!(test_and_free(&f, &mut a, &lock)?, (EXPIRED.0, 0), "lock");
+    assert_eq!(test_and_free(&f, &mut a, &open)?, (EXPIRED.0, 0), "open");
+    assert_eq!(f.sequence_only(&mut a)?.flags & SOME_STATE_REVOKED, 0);
     Ok(())
 }

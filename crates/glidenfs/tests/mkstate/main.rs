@@ -17,8 +17,10 @@ mod server;
 mod wire;
 
 mod access;
+mod creation;
 mod durable;
 mod exclusive;
+mod handles;
 mod locks;
 mod namespace;
 mod readdir;
