@@ -533,6 +533,22 @@ fn callbacks_carry_auth_none_when_the_client_offers_it() -> Result<()> {
     answer(&export, id, &mut bindings, &call, 1)
 }
 
+// RFC 2203 §5.1 caps a handle inside the 400-byte credential body (RFC 5531
+// §8.2), so a 257-byte back handle is unusable; the offer is refused INVAL and
+// counted, because the peer caused it.
+// Kept: unit test; a malformed GSS offer cannot be built by the wire harness.
+#[test]
+fn an_over_long_back_handle_is_refused_and_counted() -> Result<()> {
+    let mut wire = Output::default();
+    wire.words(&[PROGRAM, 1, 6, 1]);
+    wire.opaque(&[0; 8])?;
+    wire.opaque(&[0; 257])?;
+    let before = MALFORMED_HANDLES.get();
+    assert_eq!(Offer::read(&mut Input(&wire.0)).err(), Some(INVAL));
+    assert!(MALFORMED_HANDLES.get() > before, "counted");
+    Ok(())
+}
+
 // RFC 8881 §18.33.3: "In the arguments of BACKCHANNEL_CTL, the bca_cb_program
 // field and bca_sec_parms fields correspond respectively to the csa_cb_program
 // and csa_sec_parms fields of the arguments of CREATE_SESSION", whose AUTH_SYS

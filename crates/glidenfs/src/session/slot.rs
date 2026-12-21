@@ -40,8 +40,13 @@ impl Slot {
         if required > bytes.capacity() {
             bytes
                 .try_reserve_exact(required - bytes.len())
-                // discard: allocation failure carries no detail; the caller answers DELAY
-                .map_err(|_| DELAY)?;
+                .map_err(|e| {
+                    // Capacity overflow or allocation failure: DELAY alone hides which.
+                    crate::server::report(format_args!(
+                        "reply cache reservation of {required} bytes: {e}"
+                    ));
+                    DELAY
+                })?;
         }
         Ok(std::mem::take(bytes))
     }

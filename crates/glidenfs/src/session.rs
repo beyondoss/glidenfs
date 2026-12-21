@@ -50,8 +50,11 @@ use std::{
 
 pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut id = [0; N];
-    // discard: getrandom's error carries no detail beyond the message here
-    getrandom::fill(&mut id).map_err(|_| io::Error::other("no system entropy"))?;
+    getrandom::fill(&mut id).map_err(|e| {
+        // A local fault (the OS errno is in the message), not a peer's: reported.
+        crate::server::report(format_args!("no system entropy: {e}"));
+        io::Error::other(format!("no system entropy: {e}"))
+    })?;
     Ok(id)
 }
 /// Lock policy, one for the whole crate: a poisoned mutex means a holder

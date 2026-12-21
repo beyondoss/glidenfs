@@ -94,6 +94,9 @@ pub(crate) struct Offer {
     alts: Vec<Alt>,
 }
 
+/// Callback security offers whose back handle the peer malformed.
+pub(crate) static MALFORMED_HANDLES: crate::server::Counter = crate::server::Counter::new();
+
 impl Offer {
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
         let program = x.word()?;
@@ -135,8 +138,15 @@ impl Offer {
                     let from_server = x.opaque(MAX_HANDLE)?.into();
                     // The back handle is sent in a credential: same limit,
                     // held lower here to leave room.
-                    // discard: an over-long or short opaque: the status says which
-                    let from_client = x.opaque(256).map_err(|_| INVAL)?.into();
+                    // A peer's malformed handle is answered INVAL, whether too
+                    // long or truncated; the count is how an operator sees it.
+                    let from_client = x
+                        .opaque(256)
+                        .map_err(|_| {
+                            MALFORMED_HANDLES.bump("callback_handle_malformed", &"opaque over 256 bytes or truncated");
+                            INVAL
+                        })?
+                        .into();
                     Alt::Gss {
                         service,
                         from_server,

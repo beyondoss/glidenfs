@@ -669,9 +669,16 @@ fn privacy_arguments_that_are_not_encrypted_are_refused() -> io::Result<()> {
         out.words(&[0, 7, 1]);
         let mut bindings = Bindings::default();
         let mut call = Call::new(request.len(), &mut bindings);
+        let counted = p.acceptor.credential_failures.get();
         assert!(
             p.acceptor
                 .dispatch(&request, &mut out, &p.export, &mut call)
+        );
+        // A refused argument body is the peer's doing: counted, not silent.
+        assert_eq!(
+            p.acceptor.credential_failures.get() - counted,
+            u64::from(!confidential),
+            "refusal counted, sealed {confidential}"
         );
         // GARBAGE_ARGS ends the reply; a protected result does not.
         let garbage = out.0.last_chunk::<4>().map(|w| u32::from_be_bytes(*w)) == Some(4);

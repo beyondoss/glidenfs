@@ -567,9 +567,15 @@ impl Acceptor {
             ctx.close();
             return Ok(());
         }
-        let Ok(arguments) = ctx.arguments(Input(head.body), seq, service) else {
-            out.patch(status, GARBAGE_ARGS)?;
-            return Ok(());
+        let arguments = match ctx.arguments(Input(head.body), seq, service) {
+            Ok(arguments) => arguments,
+            Err(failure) => {
+                // The peer caused this: counted like any refused credential.
+                self.credential_failures
+                    .bump("credential_failures", &failure);
+                out.patch(status, GARBAGE_ARGS)?;
+                return Ok(());
+            }
         };
         // The reply token has the request token's overhead.
         call.trailer = arguments.trailer.unwrap_or(call.trailer);
@@ -585,7 +591,7 @@ impl Acceptor {
         if service == NONE {
             return Ok(());
         }
-        // discard: the poisoned lock is reported by session::lock; a context fault is counted by dispatch
+        // discard: the poisoned lock is reported by session::lock; Silent sends no reply and is not counted
         let mut ctx = crate::session::lock(&entry).or(Err(Failure::Silent))?;
         ctx.protect_results(service, out, body, call.trailer)
     }

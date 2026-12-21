@@ -974,7 +974,9 @@ fn replay_buffer_survives_failed_growth_and_reuses_storage() -> Result<()> {
         assert_eq!(*address.get_or_insert(ptr), ptr);
         r.finish(2, 2, b"previous error")?;
         let slot = session.slots.first().ok_or(BAD_SESSION)?;
+        let before = crate::server::reported();
         assert_eq!(lock(slot)?.prepare(usize::MAX), Err(DELAY));
+        assert_eq!(crate::server::reported(), before + 1, "refusal reported");
         let mut out = Output::default();
         let replay = session.begin(&seq, &request, 2, 80, 0, &mut out)?;
         if cache {
