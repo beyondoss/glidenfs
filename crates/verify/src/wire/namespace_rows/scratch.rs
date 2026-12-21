@@ -98,7 +98,14 @@ pub(super) fn run(w: &mut Walk<'_, '_>, client: u64, in_dir: &Call) -> Result<()
 
     // A server that refuses the mode (as the RFC requires) made nothing; one that took it made a directory.
     w.go("sc-remove-bad", &[], &[&in_sc, &remove("sc-bad")?])?;
-    make_file(w, client, &in_sc, ("sc-open-f1", "sc-close-f1"), &[NC32], "f1")?;
+    make_file(
+        w,
+        client,
+        &in_sc,
+        ("sc-open-f1", "sc-close-f1"),
+        &[NC32],
+        "f1",
+    )?;
     make_file(w, client, &in_sc, ("sc-open-f2", "sc-close-f2"), &[], "f2")?;
     let sent = w.go("sc-lookup-f2", &[], &[&in_sc, &lookup("f2")?, &getfh])?;
     let in_second = putfh(&handle_after(&sent, &[22, OP_LOOKUP])?)?;
