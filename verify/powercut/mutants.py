@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Deliberate flush-ordering regressions of GlideNFS for the power-cut harness (never merged into the server).
+"""Deliberate durability regressions of GlideNFS for the power-cut harness (never merged into the server).
 
-Each mutant removes one durability step or makes one durability claim a lie. The harness must go red
+Two classes (CLASS below). "flush": the production code drops or reorders an fsync, so a reply leaves
+before the data or directory entry it promises is on stable storage. "claim": the code does not touch a
+flush; it lies about durability (the committed field) or loses a durable record (the write verifier, the
+exclusive-create verifier), which the harness sees only after a restart. Each makes one durability step
+or claim wrong. The harness must go red
 on it, naming the contract it breaks. `apply NAME SRC DST` copies SRC's crates into DST with exactly
 one replacement made (it refuses to continue if the text is not found exactly once, so a mutant
 cannot silently stop mutating after the server changes).
@@ -43,6 +47,22 @@ MUTANTS = {
                        "            if let Some(fd) = metadata_fd.as_ref().or(data_fd.as_deref()) {\n                self.volume.writeback.sync(fd)?;",
                        "            if let Some(fd) = metadata_fd.as_ref().or(data_fd.as_deref()) {\n                let _ = fd;",
                        "SETATTR(size) replies before the size is durable (policy)"),
+    "filesync-write-nosync": (W + "writeback.rs",
+                              "            let n = store()?;\n            export.sync(&fd)?;\n",
+                              "            let n = store()?;\n            let _ = &fd;\n",
+                              "a FILE_SYNC4/DATA_SYNC4 write replies before its data and metadata are synced (18.32.3)"),
+    "filesync-sync-before-write": (W + "writeback.rs",
+                                   "            let n = store()?;\n            export.sync(&fd)?;\n",
+                                   "            export.sync(&fd)?;\n            let n = store()?;\n",
+                                   "a FILE_SYNC4/DATA_SYNC4 write syncs, then writes: the reply leaves with the data unflushed (18.32.3)"),
+    "create-parent-nosync": (W + "namespace.rs",
+                             "        self.settle_created(&target, &dir, name, &child, &parent, mode)?;\n        self.volume.writeback.sync(&parent)?;\n",
+                             "        self.settle_created(&target, &dir, name, &child, &parent, mode)?;\n        let _ = &parent;\n",
+                             "CREATE (mkdir, symlink, special) replies before the directory entry is durable (policy)"),
+    "link-nosync": (W + "namespace.rs",
+                    "        })?;\n        self.volume.writeback.sync(&parent)?;\n        change_info(out, before, dir.change()?);\n        Ok(())\n    }\n",
+                    "        })?;\n        let _ = &parent;\n        change_info(out, before, dir.change()?);\n        Ok(())\n    }\n",
+                    "LINK replies before the new name is durable (policy)"),
     "verifier-static": (W + "epoch.rs",
                         "    Ok(encode_epoch(next, mask(key)).to_be_bytes())",
                         "    Ok(encode_epoch(next.min(1), mask(key)).to_be_bytes())",
@@ -52,6 +72,11 @@ MUTANTS = {
                            "            let _ = record.name();\n",
                            "the exclusive-create verifier is not stored (18.16.4)"),
 }
+
+
+# "flush" mutants drop or reorder a sync in production code; "claim" mutants lie about durability or lose a
+# durable record without touching a flush (filesync-lie answers committed=FILE_SYNC4 for an UNSTABLE write).
+CLASS = {"verifier-static": "claim", "excl-verifier-lost": "claim", "filesync-lie": "claim"}
 
 
 # The default is a filesystem-level run (no server restart); the verifier and exclusive-create
@@ -75,6 +100,6 @@ def apply(name, src, dst):
 if __name__ == "__main__":
     if sys.argv[1] == "list":
         for n, m in MUTANTS.items():
-            print(f"{n}\t{FLAGS.get(n, '--no-server')}\t{m[3]}")
+            print(f"{n}\t{FLAGS.get(n, '--no-server')}\t{m[3]}\t{CLASS.get(n, 'flush')}")
     else:
         apply(*sys.argv[2:5])

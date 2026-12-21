@@ -37,6 +37,8 @@ IMAGE_MB = 128
 DM = f"pc{os.getpid()}"
 EXPORT = "v000/d000"  # relative to the NFS root: the pseudo-root's v000 export, directory d000
 UID = 1000
+SKIP_IDENTICAL = "no unflushed writes, identical to the exact cut"
+SKIP_MAX_RED = "--max-red reached"
 
 
 def sh(*args, **kw):
@@ -343,7 +345,7 @@ class Cutter:
     def job(self, n, c, variant, seed):
         a = self.a
         if a.max_red and self.red >= a.max_red:
-            return None
+            return SKIP_MAX_RED
         tag = f"c{c}" + (f"v{variant}" if variant else "")
         prefix = self.entries[:c]
         extra = []
@@ -352,7 +354,7 @@ class Cutter:
             u = self.unflushed(c)
             extra = [e for e in u if rng.random() < 0.5] if variant > 1 else list(u)
             if not u:
-                return None
+                return SKIP_IDENTICAL
         k = self.ops_acked(prefix)
         res = dict(tag=f"g{self.gen}{tag}", cut=c, acked=k, unflushed_applied=len(extra), problems=[])
         d = self.work / f"cut{self.gen}-{n}"
@@ -421,10 +423,12 @@ class Cutter:
         obs = self.observe_fs(mnt)
         for r in self.verdict(obs, k):
             res["problems"].append("filesystem " + r)
-        # a server restart (and its 90 s grace wait) only on exact durable prefixes whose filesystem
-        # check passed: the variants with extra unflushed writes are filesystem-level checks
-        if a.no_server or variant or res["problems"]:
+        # a server restart (and its 90 s grace wait) on every exact cut and on variants up to
+        # --server-variants whose filesystem check passed; the rest are filesystem-level checks
+        res["server"] = False
+        if a.no_server or variant > a.server_variants or res["problems"]:
             return
+        res["server"] = True
         with self.lock:
             port = next(self.ports)
         server = Server(a.server, mnt / "root", port, d / "server.log")
@@ -509,13 +513,14 @@ def cuts(a, gen=1):
         pts = pts[::step]
     jobs = [(c, v) for c in pts for v in range(0, a.variants + 1)]
     print(f"{len(cu.entries)} log entries, {len(pts)} cut points, {len(jobs)} images, {a.jobs} parallel", flush=True)
-    results, bad = [], 0
+    results, bad, skipped = [], 0, {}
     t0 = time.time()
     with ThreadPoolExecutor(a.jobs) as ex:
         futs = [ex.submit(cu.job, i, c, v, a.seed) for i, (c, v) in enumerate(jobs)]
         for f in futs:
             r = f.result()
-            if r is None:
+            if isinstance(r, str):
+                skipped[r] = skipped.get(r, 0) + 1
                 continue
             results.append(r)
             if r["problems"]:
@@ -528,7 +533,10 @@ def cuts(a, gen=1):
         for p in r["problems"]:
             key = re.sub(r"[0-9]+", "N", p)[:70]
             kinds[key] = kinds.get(key, 0) + 1
+    srv = sum(1 for r in results if r.get("server"))
     print(f"{len(results)} images checked in {time.time() - t0:.0f}s, {bad} red")
+    print(f"{len(jobs)} jobs: {len(results)} images ({srv} restarted GlideNFS and read over NFS, {len(results) - srv} filesystem level only), "
+          f"{sum(skipped.values())} skipped" + "".join(f"; {n} skipped: {why}" for why, n in sorted(skipped.items())))
     for key, n in sorted(kinds.items(), key=lambda x: -x[1]):
         print(f"  {n:5d}  {key}")
     return 1 if bad else 0
@@ -550,6 +558,7 @@ def main():
     p.add_argument("--first-op", type=int, default=0, help="only cut after this many operations were acknowledged")
     p.add_argument("--max-red", type=int, default=0, help="stop starting images after this many red ones (mutant runs)")
     p.add_argument("--no-server", action="store_true", help="filesystem check only (no GlideNFS restart)")
+    p.add_argument("--server-variants", type=int, default=99, help="restart GlideNFS and read over NFS on variants 1..N of each cut too (0: exact cuts only)")
     p.add_argument("--excl", action="store_true", help="retransmit the exclusive create after the cut that follows it")
     a = p.parse_args()
     if os.geteuid():

@@ -95,6 +95,20 @@ def workload():
     # F: exclusive create
     op("excl", path="ex1", verifier=b"powercut")
     op("write", path="ex1", off=0, len=4096, stable=FILE_SYNC)
+    # H: stable write or resize on a file with pending UNSTABLE data (RFC 8881 18.32.3: the stable bytes
+    # and the size survive; the earlier UNSTABLE bytes have no promise until a COMMIT)
+    op("create", path="fi")
+    op("write", path="fi", off=0, len=16384, stable=UNSTABLE)
+    op("write", path="fi", off=100, len=200, stable=FILE_SYNC)  # inside UNSTABLE page 0
+    op("write", path="fi", off=8192, len=4096, stable=DATA_SYNC)  # whole UNSTABLE page 2
+    op("setsize", path="fi", size=6000)  # shrink mid page 1, drops pending pages 2 and 3
+    op("write", path="fi", off=8192, len=4096, stable=UNSTABLE)
+    op("setsize", path="fi", size=100000)  # grow with pending data
+    op("commit", path="fi", off=0, count=0)
+    op("create", path="fj")
+    op("write", path="fj", off=0, len=8192, stable=UNSTABLE)
+    op("write", path="fj", off=4096, len=4096, stable=FILE_SYNC)  # then cut with fj never COMMITted
+    op("write", path="fj", off=20000, len=100, stable=FILE_SYNC)  # extends past the pending data
     # G: churn
     for i in range(6):
         op("create", path=f"g{i}")
@@ -107,9 +121,10 @@ def workload():
 
 def random_workload(seed, count):
     """A seeded mix of the same operations over a small name pool, so renames replace, removes race
-    earlier writes and sizes cross page boundaries. Constraints keep the model exact: UNSTABLE writes
-    are whole pages, and a file with uncommitted UNSTABLE data gets no stable write or resize until a COMMIT
-    (the stable write would credit bytes of its page that were written UNSTABLE)."""
+    earlier writes and sizes cross page boundaries. UNSTABLE writes are whole pages (the model's one
+    constraint). A file with uncommitted UNSTABLE data (`dirty`) also gets FILE_SYNC/DATA_SYNC writes
+    (partial pages included) and SETATTR size: the stable bytes and the size must survive, the earlier
+    UNSTABLE bytes have no promise until a COMMIT (RFC 8881 18.32.3, 18.3.3; model.World._write)."""
     import random
     rng = random.Random(seed)
     ops, n = [], iter(range(1, 10**6))
@@ -136,7 +151,7 @@ def random_workload(seed, count):
         elif name in files:
             if r < 0.6:
                 size = files[name]
-                if rng.random() < 0.6 and name not in dirty:
+                if rng.random() < (0.4 if name in dirty else 0.6):
                     off, ln = rng.randrange(0, max(size, 1) + 8192), rng.choice([100, 4096, 5000, 8192, 20000])
                     op("write", path=name, off=off, len=ln, stable=rng.choice([1, 2, 2]))
                 else:
@@ -147,7 +162,7 @@ def random_workload(seed, count):
             elif r < 0.7 and name in dirty:
                 op("commit", path=name, off=0, count=0)
                 dirty.discard(name)
-            elif r < 0.78 and name not in dirty:
+            elif r < 0.78:
                 size = rng.choice([0, 1000, 4096, 10000, 70000])
                 op("setsize", path=name, size=size)
                 files[name] = size
@@ -226,7 +241,17 @@ class World:
         self._grow(node, old, off // PAGE, loose)
         for p in range(off // PAGE, (end - 1) // PAGE + 1):
             img = node.page_of(p)
-            node.cands[p] = {img} if durable else node.cands.get(p, {ZERO}) | {img}
+            lo, hi = max(off, p * PAGE) - p * PAGE, min(end, (p + 1) * PAGE) - p * PAGE
+            if not durable:
+                node.cands[p] = node.cands.get(p, {ZERO}) | {img}
+            elif lo == 0 and hi == PAGE:
+                node.cands[p] = {img}
+            else:
+                # 18.32.3: the bytes of this write are on stable storage; the rest of the page is not
+                # this write's: it holds the earlier UNSTABLE bytes (img) or whatever was durable
+                # before them (an earlier candidate), because no COMMIT promised the former.
+                mine = img[lo:hi]
+                node.cands[p] = {img} | {c[:lo] + mine + c[hi:] for c in node.cands.get(p, {ZERO})}
         new = len(node.logical)
         # ext4 writeback moves the on-disk size up page by page as the data pages land, so a write
         # that is not yet durable may leave the file at any page boundary between the old end and the new.
@@ -259,7 +284,13 @@ class World:
         if size % PAGE and size < old:
             p = size // PAGE
             img = node.page_of(p)
-            node.cands[p] = node.cands.get(p, set()) | {img} if loose else {img}
+            if loose:
+                node.cands[p] = node.cands.get(p, set()) | {img}
+            else:
+                # the kept prefix is the logical bytes, or (if its UNSTABLE writes were never COMMITted) an
+                # earlier durable image's prefix; everything past `size` in the page reads as zero
+                r = size % PAGE
+                node.cands[p] = {img} | {(c[:r]).ljust(PAGE, b"\0") for c in node.cands.get(p, {ZERO})}
         node.size = node.size | {size} if loose else {size}
 
 
