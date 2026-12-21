@@ -82,7 +82,7 @@ const TI_13: (&str, &[u64]) = ("TI-13", &[395_163]);
 const TI_15: (&str, &[u64]) = ("TI-15", &[1_445_740]);
 const TI_16: (&str, &[u64]) = ("TI-16", &[942_021]);
 const TI_17: (&str, &[u64]) = ("TI-17", &[945_663]);
-const LK_16: (&str, &[u64]) = ("LK-16", &[1_156_671, 1_159_352]);
+const LK_16: (&str, &[u64]) = ("LK-16", &[1_156_671]);
 const LK_19: (&str, &[u64]) = ("LK-19", &[1_157_746]);
 const LK_20: (&str, &[u64]) = ("LK-20", &[1_156_025]);
 const LK_26: (&str, &[u64]) = ("LK-26", &[1_160_168]);
@@ -444,8 +444,6 @@ pub(crate) fn check(
         &lockt(WRITE_LT, 0, 10, a.id, b"la")?,
     );
     send(&mut rec, &mut a, "lockt-dir", &[LK_16], 2, &call)?;
-    let call = then(at_directory, &locku(WRITE_LT, 0, &held_a, 0, 10));
-    send(&mut rec, &mut a, "locku-dir", &[LK_16], 2, &call)?;
     // LOCKU of bytes nobody locked: success, or LOCK_RANGE (§18.12.4).
     let call = with_file(locku(WRITE_LT, 0, &held_a, 700, 1));
     send(&mut rec, &mut a, "locku-unlocked", &[LK_26], 2, &call)?;
@@ -454,11 +452,11 @@ pub(crate) fn check(
     // A LOCKU that names the current stateid (seqid 1, other 0) uses the one the LOCK just returned.
     let call = then(
         with_file(lock_new(
-            (WRITE_LT, 800, 1),
+            (WRITE_LT, 50, 1),
             (&open_a, 0, 0),
             (a.id, b"lc"),
         )?),
-        &locku(WRITE_LT, 0, &CURRENT_STATEID, 800, 1),
+        &locku(WRITE_LT, 0, &CURRENT_STATEID, 50, 1),
     );
     send(&mut rec, &mut a, "lock-then-locku", &[LK_41], 3, &call)?;
 

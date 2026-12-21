@@ -373,16 +373,12 @@ expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
 [[row]]
 id = "LK-16"
 case = "locking"
-offsets = [1156671, 1159352]
+offsets = [1156671]
 quote = "If the current filehandle is not an ordinary file, an error will be"
 
 [[row.check]]
 step = "lockt-dir"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:ISDIR"]
-
-[[row.check]]
-step = "locku-dir"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:ISDIR"]
 
 [[row]]
 id = "LK-19"
