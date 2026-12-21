@@ -1,0 +1,364 @@
+family = "commit"
+
+# COMMIT rows. Rows with a `case` are decided from the paired wire capture (crates/verify/src/wire/commit_rows.rs)
+# and must agree with the older COMMIT reader (`legacy`). The others are decided by that reader alone until
+# their recorders move onto verify/EVIDENCE.md's mechanism.
+[[case]]
+name = "commit"
+test = "live_ext4_commit_rows"
+
+[[row]]
+id = "args"
+offsets = [1123092]
+quote = "struct COMMIT4args { /* CURRENT_FH: file */ offset4 offset; count4 count; };"
+legacy = "args"
+title = "Consume offset4 and count4 on the current file"
+case = "commit"
+
+[[row.check]]
+step = "args-0"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:BADXDR"]
+
+[[row.check]]
+step = "args-4"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:BADXDR"]
+
+[[row.check]]
+step = "args-8"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:BADXDR"]
+
+[[row.check]]
+step = "commit-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK", "GETFH:OK"]
+
+[[row]]
+id = "success"
+offsets = [1123244, 1123314, 1124102, 1126457]
+quote = "struct COMMIT4resok { verifier4 writeverf; }; union COMMIT4res switch (nfsstat4"
+legacy = "success"
+title = "Return exactly one verifier on success"
+case = "commit"
+
+[[row.check]]
+step = "commit-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK", "GETFH:OK"]
+assert = ["len(res.COMMIT.writeverf) == 8"]
+
+[[row]]
+id = "error"
+offsets = [1123314, 1126457]
+quote = "union COMMIT4res switch (nfsstat4 status) { case NFS4_OK: COMMIT4resok resok4;"
+legacy = "error"
+title = "Return status alone on error"
+case = "commit"
+
+[[row.check]]
+step = "commit-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:ISDIR"]
+
+[[row]]
+id = "continue"
+offsets = [1080503]
+quote = "If an operation is executed by the server and the status of that operation is"
+legacy = "continue"
+title = "Execute the next operation after a successful COMMIT"
+case = "commit"
+
+[[row.check]]
+step = "commit-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK", "GETFH:OK"]
+
+[[row]]
+id = "stop"
+offsets = [1080660]
+quote = "The server continues this process until there are no more operations to be"
+legacy = "stop"
+title = "Stop the compound at a failed COMMIT"
+case = "commit"
+
+[[row.check]]
+step = "commit-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:ISDIR"]
+
+[[row]]
+id = "status"
+offsets = [1082079]
+quote = "If the results array length is non-zero, this status must be equivalent to the"
+legacy = "status"
+title = "Return the last executed operation's status for a nonempty result array"
+case = "commit"
+
+[[row.check]]
+step = "commit-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:ISDIR"]
+assert = ["res.status == 'ISDIR'"]
+
+[[row.check]]
+step = "commit-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK", "GETFH:OK"]
+assert = ["res.status == 'OK'"]
+
+[[row]]
+id = "stateid"
+offsets = [1086830]
+quote = "The current stateid may only be changed by an operation that modifies the"
+legacy = "stateid"
+title = "Leave the current stateid unchanged across COMMIT"
+
+[[row]]
+id = "storage"
+offsets = [26898]
+quote = "Stable Storage: Stable storage is storage from which data stored by an NFSv4.1"
+legacy = "storage"
+title = "Recover committed data after cascading power losses, OS failures and hardware failures outside the storage medium"
+
+[[row]]
+id = "unstable"
+offsets = [1123474]
+quote = "The COMMIT operation forces or flushes uncommitted, modified data to stable"
+legacy = "unstable"
+title = "Cover outstanding writes returned as UNSTABLE4 on the current file"
+
+[[row]]
+id = "start"
+offsets = [1123785]
+quote = "The offset specifies the position within the file where the flush is to begin."
+legacy = "start"
+title = "Start at byte zero when offset is zero"
+
+[[row]]
+id = "range"
+offsets = [1123785, 1125539, 1125762, 1126457]
+quote = "The offset specifies the position within the file where the flush is to begin."
+legacy = "range"
+title = "Flush the requested nonzero extent"
+
+[[row]]
+id = "eof"
+offsets = [1123785, 1125762]
+quote = "The offset specifies the position within the file where the flush is to begin."
+legacy = "eof"
+title = "Count zero covers offset through EOF"
+
+[[row]]
+id = "whole"
+offsets = [1125762, 1126457]
+quote = "The server implementation of COMMIT is reasonably simple. If the server"
+legacy = "whole"
+title = "Flush the whole file for (0, 0)"
+
+[[row]]
+id = "continuous"
+offsets = [1270984]
+quote = "This cookie MUST be unchanged during a single instance of the NFSv4.1 server"
+legacy = "continuous"
+title = "Keep one verifier throughout a server instance"
+case = "commit"
+
+[[row.check]]
+step = "commit-ok2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK"]
+assert = ["res.COMMIT.writeverf == at('commit-ok').res.COMMIT.writeverf"]
+
+[[row]]
+id = "unique"
+offsets = [1270984]
+quote = "This cookie MUST be unchanged during a single instance of the NFSv4.1 server"
+legacy = "unique"
+title = "Use a unique verifier for each server instance"
+
+[[row]]
+id = "restart"
+offsets = [1124102, 1268772]
+quote = "The server returns a write verifier upon successful completion of the COMMIT."
+legacy = "restart"
+title = "Change verifier on a restart that can lose data"
+
+[[row]]
+id = "loss"
+offsets = [1124102, 1268772]
+quote = "The server returns a write verifier upon successful completion of the COMMIT."
+legacy = "loss"
+title = "Change verifier on every non-restart event that may lose uncommitted data"
+
+[[row]]
+id = "handle"
+offsets = [1124770]
+quote = "On success, the current filehandle retains its value. 18.3.4. IMPLEMENTATION"
+legacy = "handle"
+title = "Preserve the current handle on success"
+case = "commit"
+
+[[row.check]]
+step = "commit-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == req.PUTFH.object"]
+
+[[row]]
+id = "dirty"
+offsets = [1124853]
+quote = "The COMMIT operation is similar in operation and semantics to the POSIX fsync()"
+legacy = "dirty"
+title = "Synchronize modified data before success"
+
+[[row]]
+id = "metadata"
+offsets = [1124853, 1125762, 1126457]
+quote = "The COMMIT operation is similar in operation and semantics to the POSIX fsync()"
+legacy = "metadata"
+title = "Synchronize associated metadata before success"
+
+[[row]]
+id = "clean"
+offsets = [1124853, 1125762]
+quote = "The COMMIT operation is similar in operation and semantics to the POSIX fsync()"
+legacy = "clean"
+title = "Succeed when nothing is dirty and no error occurred"
+
+[[row]]
+id = "clean_loss"
+offsets = [1125762]
+quote = "The server implementation of COMMIT is reasonably simple. If the server"
+legacy = "clean_loss"
+title = "Do not treat an empty flush after server failure as an error"
+
+[[row]]
+id = "delayed"
+offsets = [1124853]
+quote = "The COMMIT operation is similar in operation and semantics to the POSIX fsync()"
+legacy = "delayed"
+title = "Report an unexpected delayed writeback error"
+
+[[row]]
+id = "request_size"
+offsets = [1332961]
+quote = "This size represents the XDR encoded size of the request, including the RPC"
+legacy = "request_size"
+title = "Count XDR bytes including RPC headers, credentials and verifiers, excluding transport framing"
+
+[[row]]
+id = "request_over"
+offsets = [148048, 1333403]
+quote = "If a request exceeds ca_maxrequestsize, the reply will have the status"
+legacy = "request_over"
+title = "Return REQ_TOO_BIG above the granted request size"
+
+[[row]]
+id = "operations"
+offsets = [1335957]
+quote = "After the session is created, if a requester sends a COMPOUND or CB_COMPOUND"
+legacy = "operations"
+title = "Return TOO_MANY_OPS above the granted operation count"
+case = "commit"
+
+[[row.check]]
+step = "operations-over"
+expect = ["SEQUENCE:TOO_MANY_OPS"]
+
+[[row]]
+id = "request_place"
+offsets = [148144]
+quote = "A replier MAY return NFS4ERR_REQ_TOO_BIG as the status for the first operation"
+legacy = "request_place"
+title = "REQ_TOO_BIG may stop at SEQUENCE or later"
+
+[[row]]
+id = "crossing"
+offsets = [148621]
+quote = "The replier SHOULD set NFS4ERR_REQ_TOO_BIG on the operation that exceeds"
+legacy = "crossing"
+title = "REQ_TOO_BIG SHOULD identify the operation crossing the limit"
+
+[[row]]
+id = "slot_id"
+offsets = [134656]
+quote = "Any time SEQUENCE or CB_SEQUENCE returns an error, the sequence ID of the slot"
+legacy = "slot_id"
+title = "Preserve the slot sequence ID on a SEQUENCE error"
+
+[[row]]
+id = "slot_cache"
+offsets = [134756]
+quote = "The replier MUST NOT modify the reply cache entry for the slot whenever an"
+legacy = "slot_cache"
+title = "Preserve the previous reply cache entry on a SEQUENCE error"
+
+[[row]]
+id = "advance"
+offsets = [135724]
+quote = "If the result of SEQUENCE or CB_SEQUENCE is NFS4_OK, then the slot's sequence"
+legacy = "advance"
+title = "Advance the slot ID once for each new successful SEQUENCE"
+case = "commit"
+
+[[row.check]]
+step = "commit-ok2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('commit-ok').res.SEQUENCE.sr_sequenceid + 1"]
+
+[[row]]
+id = "cache_independent"
+offsets = [135621]
+quote = "Whether or not the requester requests the reply to be cached has no effect on"
+legacy = "cache_independent"
+title = "Process the slot regardless of cachethis"
+
+[[row]]
+id = "response_size"
+offsets = [147679, 1333677, 1334446]
+quote = "When the session is created (Section 18.36), for each channel (fore and back),"
+legacy = "response_size"
+title = "Use the negotiated fore-channel reply and cache sizes including RPC headers"
+
+[[row]]
+id = "response_over"
+offsets = [148720, 1334208]
+quote = "If a reply exceeds ca_maxresponsesize, the reply will have the status"
+legacy = "response_over"
+title = "Return REP_TOO_BIG for reply overflow without caching"
+
+[[row]]
+id = "response_place"
+offsets = [148815]
+quote = "A replier MAY return NFS4ERR_REP_TOO_BIG as the status for the first operation"
+legacy = "response_place"
+title = "REP_TOO_BIG may stop at SEQUENCE or later"
+
+[[row]]
+id = "sequence_exception"
+offsets = [149044]
+quote = "A replier MAY return NFS4ERR_REP_TOO_BIG in the reply to SEQUENCE or"
+legacy = "sequence_exception"
+title = "A SEQUENCE REP_TOO_BIG reply may itself exceed the grant"
+
+[[row]]
+id = "cache_success"
+offsets = [149196]
+quote = "If sa_cachethis or csa_cachethis is TRUE, then the replier MUST cache a reply"
+legacy = "cache_success"
+title = "Cache successful replies when cachethis is true"
+case = "commit"
+
+[[row.check]]
+step = "commit-replay"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK", "GETFH:OK"]
+assert = ["res.COMMIT.writeverf == at('commit-ok').res.COMMIT.writeverf", "res.SEQUENCE.sr_sequenceid == at('commit-ok').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "cache_over"
+offsets = [149379, 1335400]
+quote = "If the reply exceeds ca_maxresponsesize_cached (and sa_cachethis or"
+legacy = "cache_over"
+title = "Return REP_TOO_BIG_TO_CACHE for cached overflow with cachethis true"
+
+[[row]]
+id = "cache_error"
+offsets = [149538]
+quote = "Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that matter) is"
+legacy = "cache_error"
+title = "Cache the prefix and a later error when cachethis is true"
+case = "commit"
+
+[[row.check]]
+step = "commit-dir-replay"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:ISDIR"]

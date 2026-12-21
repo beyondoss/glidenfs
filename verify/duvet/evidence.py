@@ -2240,8 +2240,10 @@ def build_summary(root, out, report):
              f"COMMIT server behaviors verified · {len(verified)}/{len(commit_pilot.SERVER)}", ""]
     spec = (report.parent / "rfc8881.txt").read_text()
     pynfs = rowev.pynfs_outcomes(data["upstream"]) if rb.state.get("upstream") == "ok" else None
+    legacy = {str(key): "observed" for key in witnessed} | {str(key): "verified" for key in verified}
     for family in rowev.tables():
         text = rb.run("rows " + family, row_evidence, directory, data["files"]["server"], family, spec, pynfs,
+                      legacy if family == "commit" else None,
                       covers=("rows_" + family,), needs=("rows_" + family,))
         if text:
             lines += [text, ""]
@@ -2252,9 +2254,9 @@ def build_summary(root, out, report):
     return True, "\n".join(lines)
 
 
-def row_evidence(directory, build, family, spec, pynfs):
+def row_evidence(directory, build, family, spec, pynfs, legacy):
     """Re-decode a family's captures against its table and re-run every tamper control."""
-    table, got, extra, red = rowev.run_family(directory, build, family, spec, pynfs, with_controls=True)
+    table, got, extra, red = rowev.run_family(directory, build, family, spec, pynfs, True, legacy)
     rejected = [r.row["id"] for r in got.values() if r.state == "rejected"]
     require(not rejected and not extra, f"{family} rows rejected: {rejected} {[rid for _, rid in extra]}")
     text = rowev.report(table, got, extra).splitlines()
@@ -2375,5 +2377,5 @@ STEP_NEEDS["share_links"] = tuple(sorted(needs_of(share_links) - {"share_links"}
 STEP_NEEDS["links"] = tuple(sorted(needs_of(commit_links) - {"links"}))
 # The COMMIT family is whatever the COMMIT readback reads.
 FAMILIES = {"commit": needs_of(build_summary, commit_pilot.observations) | {"links"}}
-FAMILIES.update({name: steps_module.close({"rows_" + name}, STEP_NEEDS) | set(ALWAYS)
-                 for name in rowev.tables() if name not in FAMILIES})
+FAMILIES.update({name: FAMILIES.get(name, set(ALWAYS)) | steps_module.close({"rows_" + name}, STEP_NEEDS)
+                 for name in rowev.tables()})

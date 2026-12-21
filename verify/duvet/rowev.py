@@ -172,10 +172,14 @@ class Decoded:
 # ---- expressions ---------------------------------------------------------------------------------
 
 class View:
-    """`req.OP.field` and `res.OP.field` over the first operation of that name."""
+    """`req.OP.field` and `res.OP.field` over the first operation of that name; `res.status` is COMPOUND's."""
 
     def __init__(self, message):
         self.message = message
+
+    @property
+    def status(self):
+        return self.message.status
 
     def __getattr__(self, name):
         if name.startswith("_") or name == "message":
@@ -262,8 +266,11 @@ def pynfs_reasons(row, outcomes):
     return why
 
 
-def decide(table, case_data, build, spec=None, outcomes=None):
-    """Decide every row of a table. `case_data` is {(case, role): Case} from load()."""
+def decide(table, case_data, build, spec=None, outcomes=None, external=None):
+    """Decide every row of a table. `case_data` is {(case, role): Case} from load().
+
+    `external` maps a row's `legacy` key to "verified" or "observed" for rows a family's older reader
+    decides (COMMIT). A row with a case and a `legacy` key must agree with that reader."""
     results, decoded, broken = {}, {}, {}
     for (name, role), data in case_data.items():
         try:
@@ -271,7 +278,7 @@ def decide(table, case_data, build, spec=None, outcomes=None):
         except Reject as error:
             broken[name, role] = str(error)
     for row in table.rows.values():
-        results[row["id"]] = decide_row(table, row, decoded, broken, spec, outcomes)
+        results[row["id"]] = decide_row(table, row, decoded, broken, spec, outcomes, external)
     extra = set()
     for key, dec in decoded.items():
         for rid in dec.rows:
@@ -293,13 +300,21 @@ def spec_reasons(row, spec):
     return why
 
 
-def decide_row(table, row, decoded, broken, spec, outcomes):
+def legacy_state(row, external):
+    return None if external is None else external.get(row.get("legacy"))
+
+
+def decide_row(table, row, decoded, broken, spec, outcomes, external=None):
     rid, name = row["id"], row.get("case")
     bad = spec_reasons(row, spec)
     if bad:
         return Result(row, "rejected", bad)
     if not name:
-        return Result(row, "missing", ["no paired case wired"])
+        state = legacy_state(row, external)
+        if state == "verified":
+            return Result(row, "verified", [], ["legacy reader"])
+        return Result(row, "unverified" if state else "missing",
+                      ["the family's own reader did not verify it" if state else "not observed"])
     if (name, "glidenfs") in broken:
         state = "missing" if broken[name, "glidenfs"].endswith("no evidence.json") else "rejected"
         return Result(row, state, [broken[name, "glidenfs"]])
@@ -344,6 +359,9 @@ def decide_row(table, row, decoded, broken, spec, outcomes):
     else:
         deviations.append("glidenfs-only: " + row.get("solo", "no Linux counterpart"))
     partial += pynfs_reasons(row, outcomes)
+    old = legacy_state(row, external)
+    if row.get("legacy") and external is not None and not mismatch and not partial and old != "verified":
+        partial.append("the wire evidence verifies it but the family's own reader does not")
     if mismatch:
         return Result(row, "mismatch", mismatch + partial, deviations)
     if partial:
@@ -361,19 +379,20 @@ def counts(table, results):
 
 def line(table, results):
     v, o, t = counts(table, results)
+    legacy = sum("legacy reader" in r.deviations for r in results.values())
     deviating = sum(any(not d.startswith("glidenfs-only") for d in r.deviations) and r.state == "verified"
                     for r in results.values())
-    return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "")
+    return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "") + (f" ({legacy} by the family's own reader)" if legacy else "")
 
 
-def run_family(root, build, family, spec=None, outcomes=None, with_controls=False):
+def run_family(root, build, family, spec=None, outcomes=None, with_controls=False, external=None):
     """Decide one family. Returns (table, results, extra, red control names)."""
     table = tables()[family]
     data = load(root, table)
-    got, extra = decide(table, data, build, spec, outcomes)
+    got, extra = decide(table, data, build, spec, outcomes, external)
     red = []
-    if with_controls and any(r.state == "verified" for r in got.values()):
-        red = list(controls(table, data, build, spec, outcomes))
+    if with_controls and any(r.state == "verified" and r.row.get("case") for r in got.values()):
+        red = list(controls(table, data, build, spec, outcomes, external))
     return table, got, extra, red
 
 
@@ -407,7 +426,8 @@ def report(table, results, extra=()):
         if r.state in ("mismatch", "unverified", "rejected"):
             out.append(f"  {r.state.upper()} {r.row['id']}: " + "; ".join(r.reasons))
         elif r.state == "verified":
-            out.extend(f"  DEVIATION {r.row['id']}: {d}" for d in r.deviations if not d.startswith("glidenfs-only"))
+            out.extend(f"  DEVIATION {r.row['id']}: {d}" for d in r.deviations
+                       if not d.startswith("glidenfs-only") and d != "legacy reader")
     out.extend(f"  UNKNOWN ROW {rid} in {key[0]} {key[1]} manifest" for key, rid in extra)
     return "\n".join(out)
 
@@ -433,13 +453,13 @@ def _flip(capture, wanted):
     raise ValueError("xid not in capture")
 
 
-def controls(table, case_data, build, spec=None, outcomes=None):
+def controls(table, case_data, build, spec=None, outcomes=None, external=None):
     """Tamper with the recording; each mutation must leave a named row not verified. Yields names.
 
     Raises ValueError for any mutation a row survives.
     """
-    base, _ = decide(table, case_data, build, spec, outcomes)
-    wired = {rid: r for rid, r in base.items() if r.state == "verified"}
+    base, _ = decide(table, case_data, build, spec, outcomes, external)
+    wired = {rid: r for rid, r in base.items() if r.state == "verified" and r.row.get("case")}
     if not wired:
         raise ValueError(f"{table.family}: no verified rows to control")
     for rid, r in wired.items():
@@ -449,7 +469,7 @@ def controls(table, case_data, build, spec=None, outcomes=None):
     def must_break(label, mutate, rows):
         data = {k: v.copy() for k, v in case_data.items()}
         mutate(data)
-        got, extra = decide(table, data, build, spec, outcomes)
+        got, extra = decide(table, data, build, spec, outcomes, external)
         alive = [rid for rid in rows if got[rid].state == "verified"]
         if alive and not extra:
             raise ValueError(f"accepted {label}: rows {alive} still verified")
@@ -493,7 +513,7 @@ def controls(table, case_data, build, spec=None, outcomes=None):
         d[key].manifest["rows"].append({**d[key].manifest["rows"][0], "id": "ZZ-STRANGER"})
     data = {k: v.copy() for k, v in case_data.items()}
     stranger(data)
-    _, extra = decide(table, data, build, spec, outcomes)
+    _, extra = decide(table, data, build, spec, outcomes, external)
     if not extra:
         raise ValueError("accepted a manifest row the table does not know")
     yield "unknown row in manifest"
