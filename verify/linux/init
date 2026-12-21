@@ -251,7 +251,7 @@ if [ -x /bin/glidenfs ]; then
     # The private image builder uses umask 077. Let the unprivileged server reach its dynamic loader.
     chmod 755 / /bin /run /export
     touch /run/glidenfs-fixture
-    if [ ! -f /suite-reboot ]; then
+    if [ ! -f /suite-reboot ] && [ ! -f /rows-restart ]; then
         set -- 10.0.2.15 2049 /export 10.0.2.2
         if [ -f /fault-neighbor ]; then
             neighbor_relays
@@ -371,6 +371,7 @@ echo READY
 fi
 if [ -f /reclaim ]; then reclaim_run; exit 1; fi
 if [ -f /suite-reboot ]; then . /suite-reboot; fi
+if [ -f /rows-restart ]; then . /rows-restart; fi
 # Read only guest kernel counters, even when storage is held or dead.
 commit_progress() {
     read -r uptime _ </proc/uptime || uptime=unavailable
@@ -379,7 +380,9 @@ commit_progress() {
 }
 commit_step=0
 while read -r command; do
-    if [ "$command" = trace-commit ] && [ -f /trace-commit ]; then
+    if [ -f /rows-restart ] && rows_command "$command"; then
+        :
+    elif [ "$command" = trace-commit ] && [ -f /trace-commit ]; then
         echo 0 >/tracing/tracing_on
         echo "EXT4_SELECTED dev ${device%:*},${device#*:} data $inode item $item_inode" >&2
         commit_progress sync

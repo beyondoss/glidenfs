@@ -469,3 +469,33 @@ quote = "If the EXCHGID4_FLAG_UPD_CONFIRMED_REC_A flag is not set, and the serve
 step = "exchange-id-b-again"
 expect = ["EXCHANGE_ID:OK"]
 assert = ["res.EXCHANGE_ID.eir_clientid != at('exchange-id-b').res.EXCHANGE_ID.eir_clientid", "res.EXCHANGE_ID.eir_flags & 2147483648 == 0"]
+
+# Restart case: crates/verify/src/wire/restart_rows.rs, run by fixture::paired::live_ext4_sessions_restart.
+# The server is crashed after boot 0; see verify/EVIDENCE.md "Restart, crash and lease".
+[[case]]
+name = "sessions_restart"
+test = "live_ext4_sessions_restart"
+
+[[row]]
+id = "SL35"
+case = "sessions_restart"
+offsets = [199130]
+quote = "The replier indicates loss of session"
+step = "seq-lost-session"
+expect = ["SEQUENCE:BADSESSION"]
+
+[[row]]
+id = "SQ20"
+case = "sessions_restart"
+offsets = [1428589]
+quote = "When set, indicates that due to server restart"
+
+[[row.check]]
+step = "seq-before-reclaim"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_status_flags & 256 == 256"]
+
+[[row.check]]
+step = "seq-after-reclaim"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+assert = ["res.SEQUENCE.sr_status_flags & 256 == 0"]

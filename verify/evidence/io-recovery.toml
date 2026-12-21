@@ -306,3 +306,71 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
 step = "getattr-after-write"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
 assert = ["res.GETATTR.obj_attributes['attr_vals'] != at('getattr-after-zero').res.GETATTR.obj_attributes['attr_vals']"]
+
+# Restart case: crates/verify/src/wire/restart_rows.rs, run by fixture::paired::live_ext4_io_recovery_restart.
+# The server is restarted (orderly) after boot 0 and crashed after boot 1; see verify/EVIDENCE.md "Restart, crash and lease".
+[[case]]
+name = "io_recovery_restart"
+test = "live_ext4_io_recovery_restart"
+
+[[row]]
+id = "G-10"
+case = "io_recovery_restart"
+offsets = [415871]
+quote = "NFS4ERR_GRACE must always be returned to clients attempting a non-reclaim lock request"
+
+[[row.check]]
+step = "open-grace"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"]
+
+[[row]]
+id = "R-15"
+case = "io_recovery_restart"
+offsets = [413922]
+quote = "must reject READ and WRITE operations"
+
+[[row.check]]
+step = "read-grace"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]]
+
+[[row]]
+id = "W-27"
+case = "io_recovery_restart"
+offsets = [413922]
+quote = "must reject READ and WRITE operations"
+
+[[row.check]]
+step = "write-grace"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "WRITE:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]]
+
+[[row]]
+id = "G-14"
+case = "io_recovery_restart"
+offsets = [421206]
+quote = "Unless the server maintained a complete record"
+
+[[row.check]]
+step = "open-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "W-08"
+case = "io_recovery_restart"
+offsets = [1271068]
+quote = "MUST be unique between instances"
+
+[[row.check]]
+step = "commit-restart"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK"]
+assert = ["res.COMMIT.writeverf != at('commit-before').res.COMMIT.writeverf"]
+
+[[row]]
+id = "D-04"
+case = "io_recovery_restart"
+offsets = [1270827]
+quote = "determine whether a server has changed instance state"
+
+[[row.check]]
+step = "commit-crash"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "COMMIT:OK"]
+assert = ["res.COMMIT.writeverf != at('write-unstable').res.WRITE.writeverf"]

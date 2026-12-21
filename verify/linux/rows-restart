@@ -1,0 +1,59 @@
+#!/bin/busybox sh
+# Sourced only by the disposable guest's PID 1 when GLIDENFS_ROWS_RESTART=1 (verify/linux.sh).
+# The host asks for `restart` (an orderly stop and start of the server) or `crash` (an unclean one)
+# between two exchanges of a recorded case (crates/verify/src/wire/restart_rows.rs). Both peers keep
+# their durable state: GlideNFS its recovery files in /export, Linux nfsd its nfsdcld database.
+test "$$" -eq 1
+launch_glidenfs() {
+    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        /bin/glidenfs --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
+    server=$!
+}
+wait_listening() {
+    for _ in $(seq 1 200); do
+        if grep -q ':0801 00000000:0000 0A' /proc/net/tcp; then return 0; fi
+        usleep 50000
+    done
+    echo "Timed out waiting for port 2049"
+    exit 1
+}
+# $1 is restart or crash.
+stop_and_start() {
+    status=0
+    if [ -x /bin/glidenfs ]; then
+        if [ "$1" = crash ]; then kill -KILL "$server"; else kill -TERM "$server"; fi
+        wait "$server" || status=$?
+        if [ "$1" = crash ]; then test "$status" = 137; else test "$status" = 0; fi
+        launch_glidenfs
+    else
+        echo 0 >/proc/fs/nfsd/threads
+        grep -qx 0 /proc/fs/nfsd/threads
+        if [ "$1" = crash ]; then
+            # The client-tracking daemon dies without notice; its database stays.
+            kill -KILL "$cld"
+            wait "$cld" || true
+            nfsdcld -F -p /run/rpc_pipefs -s /var/lib/nfs/nfsdcld &
+            cld=$!
+            wait_for_fd "$cld" anon_inode:inotify
+        fi
+        exportfs -ra
+        start_nfsd
+        wait_for_fd "$cld" /nfsd/cld
+        grep -qx 4 /proc/fs/nfsd/threads
+    fi
+    wait_listening
+    printf '\nOBSERVED RESTARTED %s\n' "$1"
+}
+# True when `$1` was a restart command and has been done.
+rows_command() {
+    case "$1" in
+        restart|crash) stop_and_start "$1" ;;
+        *) return 1 ;;
+    esac
+}
+if [ -x /bin/glidenfs ]; then
+    umask 077
+    seed_recovery /export
+    chmod 700 /export
+    launch_glidenfs
+fi

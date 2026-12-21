@@ -47,7 +47,7 @@ pub(super) fn lookup(name: &str) -> Result<Call> {
     Ok(call)
 }
 
-fn commit(offset: u64, count: u32) -> Call {
+pub(super) fn commit(offset: u64, count: u32) -> Call {
     let mut call = ops(&[OP_COMMIT]);
     call.quad(offset);
     call.words(&[count]);

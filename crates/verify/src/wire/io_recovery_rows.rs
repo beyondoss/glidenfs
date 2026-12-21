@@ -20,7 +20,7 @@ const OP_READ: u32 = 25;
 const OP_SETATTR: u32 = 34;
 const OP_WRITE: u32 = 38;
 /// stable_how4 (§18.32.1).
-const UNSTABLE4: u32 = 0;
+pub(super) const UNSTABLE4: u32 = 0;
 const DATA_SYNC4: u32 = 1;
 const FILE_SYNC4: u32 = 2;
 /// A value stable_how4 does not define.
@@ -28,7 +28,7 @@ const UNDEFINED_STABLE: u32 = 3;
 /// The size attribute is bit 4 of the first word of an attribute bitmap (§5.8.1.2).
 const SIZE_BITMAP: u32 = 1 << 4;
 /// The special stateids of §8.2.3, as the 16 bytes of `stateid4`.
-const ANONYMOUS: [u8; 16] = [0; 16];
+pub(super) const ANONYMOUS: [u8; 16] = [0; 16];
 const BYPASS: [u8; 16] = [0xff; 16];
 /// seqid 1, other 0: the placeholder that stands for the current stateid (§16.2.3.1.2).
 const CURRENT: [u8; 16] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -37,7 +37,7 @@ const UNISSUED: [u8; 16] = [0, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6
 /// The fixture file is `1 << 20` zero bytes and the paired witness requires it byte-identical afterwards,
 /// so every WRITE stays inside it and writes zeros.
 const FILE_SIZE: u64 = 1 << 20;
-const ZEROS: [u8; 16] = [0; 16];
+pub(super) const ZEROS: [u8; 16] = [0; 16];
 /// An offset beyond every file system's maximum size and below 2^63.
 const BEYOND_MAX: u64 = 1 << 62;
 /// An offset well past the end of the file that fits every file system.
@@ -67,6 +67,12 @@ const R_12: (&str, &[u64]) = ("R-12", &[930_106]);
 const R_13: (&str, &[u64]) = ("R-13", &[388_457]);
 const S_01: (&str, &[u64]) = ("S-01", &[449_868]);
 const S_02: (&str, &[u64]) = ("S-02", &[927_542]);
+pub(super) const G_10: (&str, &[u64]) = ("G-10", &[415_871]);
+pub(super) const G_14: (&str, &[u64]) = ("G-14", &[421_206]);
+pub(super) const R_15: (&str, &[u64]) = ("R-15", &[413_922]);
+pub(super) const W_27: (&str, &[u64]) = ("W-27", &[413_922]);
+pub(super) const W_08: (&str, &[u64]) = ("W-08", &[1_271_068]);
+pub(super) const D_04: (&str, &[u64]) = ("D-04", &[1_270_827]);
 
 /// One WRITE exchange of the case.
 struct Put<'a> {
@@ -78,7 +84,7 @@ struct Put<'a> {
     data: &'a [u8],
 }
 
-fn write(stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) -> Result<Call> {
+pub(super) fn write(stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) -> Result<Call> {
     let mut call = ops(&[OP_WRITE]);
     call.0.extend_from_slice(stateid);
     call.quad(offset);
@@ -87,7 +93,7 @@ fn write(stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) -> Result<Ca
     Ok(call)
 }
 
-fn read(stateid: &[u8; 16], offset: u64, count: u32) -> Call {
+pub(super) fn read(stateid: &[u8; 16], offset: u64, count: u32) -> Call {
     let mut call = ops(&[OP_READ]);
     call.0.extend_from_slice(stateid);
     call.quad(offset);
@@ -105,7 +111,7 @@ fn set_size(stateid: &[u8; 16], size: u64) -> Call {
 }
 
 /// OPEN without create. `claim` is CLAIM_NULL (0) of `file` or CLAIM_PREVIOUS (1) with no delegation.
-fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
+pub(super) fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
     let mut call = ops(&[OP_OPEN]);
     call.words(&[0, ACCESS_READ, DENY_NONE]);
     call.quad(client);
@@ -121,7 +127,7 @@ fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
     Ok(call)
 }
 
-enum Claim<'a> {
+pub(super) enum Claim<'a> {
     Null(&'a str),
     Previous,
 }
@@ -133,7 +139,7 @@ fn close(stateid: &[u8; 16]) -> Call {
 }
 
 /// The stateid of the OPEN that follows SEQUENCE and PUTFH in `reply`.
-fn opened(reply: &[u8]) -> Result<[u8; 16]> {
+pub(super) fn opened(reply: &[u8]) -> Result<[u8; 16]> {
     let mut res = super::evidence::compound_results(reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY)?;
@@ -148,7 +154,7 @@ fn getattr() -> Call {
     call
 }
 
-fn reclaim_complete(one_fs: bool) -> Call {
+pub(super) fn reclaim_complete(one_fs: bool) -> Call {
     let mut call = ops(&[OP_RECLAIM_COMPLETE]);
     call.words(&[u32::from(one_fs)]);
     call

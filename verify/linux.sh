@@ -13,10 +13,18 @@ reclaim=${GLIDENFS_RECLAIM:-0}
 crash=${GLIDENFS_CRASH_VM:-0}
 storage_cut=${GLIDENFS_CRASH_STORAGE:-0}
 budget=${GLIDENFS_TRACE_BUDGET:-0}
+rows=${GLIDENFS_ROWS_RESTART:-0}
 if [[ $budget != 0 && ( $budget != 1 || $# -gt 2 || $fault != 0 || $restart != 0 ||
     -n ${SUITE_DIR:-} || ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_MOVES:-0} != 0 ||
     ${GLIDENFS_TRACE_COMMIT:-0} != 0 || ! ${GLIDENFS_BUDGET_TRIAL:-} =~ ^[0-9]+$ ) ]]; then
     echo 'COMMIT budget tracing requires a dedicated raw ext4 guest and decimal GLIDENFS_BUDGET_TRIAL.' >&2
+    exit 2
+fi
+if [[ $rows != 0 && ( $rows != 1 || $# != 2 || $fault != 0 || $restart != 0 || $reclaim != 0 ||
+    $crash != 0 || $storage_cut != 0 || $budget != 0 || -n ${SUITE_DIR:-} ||
+    ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_MOVES:-0} != 0 || ${GLIDENFS_TRACE_COMMIT:-0} != 0 ||
+    ${GLIDENFS_GUEST_SIGNED_LOAD:-0} != 0 ) ]]; then
+    echo 'Row restarts need a plain two-argument guest with no other profile.' >&2
     exit 2
 fi
 if [[ $restart != 0 && ( $restart != 1 || $# -lt 3 || -z $2 || ( $# == 3 && -z $3 ) ||
@@ -103,6 +111,10 @@ elif [[ $budget == 1 ]]; then
     install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-budget"
     echo "$GLIDENFS_BUDGET_TRIAL" >"$root/budget-trial"
     sha256sum "$root/trace-budget" >&2
+fi
+if [[ $rows == 1 ]]; then
+    install -m644 "$(dirname "$0")/linux/rows-restart" "$root/rows-restart"
+    sha256sum "$root/rows-restart" >&2
 fi
 if [[ $restart == 1 ]]; then
     install -m755 "$(dirname "$0")/linux/restart-init" "$root/restart-init"
@@ -242,6 +254,9 @@ if [[ $crash == 1 || $reclaim == 1 ]]; then
     # Bash can resume a blocked serial read after a trap. Kill the VM here
     # so that its output pipe closes even if the guest never speaks again.
     trap '[[ -n $before && $cut == 0 ]] || exit 1; cut=1; kill -KILL "$pid"' USR2
+elif [[ $rows == 1 ]]; then
+    trap 'echo restart >&"$input"' USR2
+    trap 'echo crash >&"$input"' URG
 elif [[ $restart == 1 ]]; then
     trap 'echo restart >&"$input"' USR2
 elif [[ $fault == 1 ]]; then

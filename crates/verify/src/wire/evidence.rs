@@ -40,8 +40,29 @@ struct Mark {
     offsets: &'static [u64],
 }
 
+/// How a case stops the server between two exchanges. The guest does it, never the client:
+/// `Restart` is an orderly stop and start (GlideNFS SIGTERM, Linux nfsd threads to 0 and back),
+/// `Crash` an unclean one (GlideNFS SIGKILL; Linux nfsd and its client-tracking daemon killed).
+#[derive(Clone, Copy)]
+pub(crate) enum Stop {
+    Restart,
+    Crash,
+}
+
+/// Stops the peer's server, starts it again and returns a fresh connection to it.
+pub(super) type Control<'c> = &'c mut dyn FnMut(Stop) -> Result<TcpStream>;
+
+/// Seconds added to a lease before a case treats it as expired: Linux's laundromat expires clients
+/// on its own timer, up to a second or two after the lease ends.
+const LEASE_SLACK_SECS: u64 = 3;
+const OP_GETATTR: u32 = 9;
+/// `lease_time` is attribute 10, in the first word of an attribute bitmap (RFC 8881 §5.8.1.11).
+const LEASE_TIME_BIT: u32 = 1 << 10;
+
 struct Lane<'a> {
     stream: &'a mut TcpStream,
+    /// The connection after the latest `restart` or `crash`; every later step on this lane uses it.
+    fresh: Option<TcpStream>,
     capture: &'a mut File,
     name: &'static str,
 }
@@ -49,6 +70,7 @@ struct Lane<'a> {
 pub(super) struct Recorder<'a> {
     lanes: Vec<Lane<'a>>,
     on: usize,
+    control: Option<Control<'a>>,
     case: &'static str,
     peer: Peer,
     build: String,
@@ -77,10 +99,12 @@ impl<'a> Recorder<'a> {
         Self {
             lanes: vec![Lane {
                 stream,
+                fresh: None,
                 capture,
                 name: CAPTURE,
             }],
             on: 0,
+            control: None,
             case,
             peer,
             build: build.to_owned(),
@@ -96,6 +120,7 @@ impl<'a> Recorder<'a> {
     ) -> Self {
         self.lanes.push(Lane {
             stream,
+            fresh: None,
             capture,
             name: CAPTURE_B,
         });
@@ -109,6 +134,33 @@ impl<'a> Recorder<'a> {
             Export::B => 1,
         };
         ensure(self.on < self.lanes.len(), "export B has no connection")
+    }
+
+    /// Let the case stop and start the server (`restart`, `crash`). Without it those steps fail.
+    pub(super) fn controlled(mut self, control: Control<'a>) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    /// Stop the server cleanly and start it again. Steps after it run on a new connection and
+    /// are captured in the same file, with the same step labels and XID sequence.
+    pub(super) fn restart(&mut self) -> Result<()> {
+        self.stop(Stop::Restart)
+    }
+
+    /// Stop the server uncleanly (no shutdown path runs) and start it again, as `restart`.
+    pub(super) fn crash(&mut self) -> Result<()> {
+        self.stop(Stop::Crash)
+    }
+
+    fn stop(&mut self, how: Stop) -> Result<()> {
+        let control = self
+            .control
+            .as_mut()
+            .ok_or("this case has no server control")?;
+        let fresh = control(how)?;
+        self.lanes.get_mut(self.on).ok_or("no connection")?.fresh = Some(fresh);
+        Ok(())
     }
 
     /// Send `COMPOUND(minorversion 1, ops)`, record both frames and the rows `step` answers.
@@ -155,8 +207,9 @@ impl<'a> Recorder<'a> {
             .copy_from_slice(&self.xid.to_be_bytes());
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
         transport::write_frame(&mut *lane.capture, &request, 0)?;
-        transport::send_call(lane.stream, &request).map_err(|e| format!("{step}: {e}"))?;
-        let reply = transport::record(&mut *lane.stream).map_err(|e| format!("{step}: {e}"))?;
+        let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
+        transport::send_call(stream, &request).map_err(|e| format!("{step}: {e}"))?;
+        let reply = transport::record(stream).map_err(|e| format!("{step}: {e}"))?;
         transport::write_frame(&mut *lane.capture, &reply, 0)?;
         let capture = lane.name;
         ensure(
@@ -285,6 +338,33 @@ pub(super) fn setup(rec: &mut Recorder<'_>, nonce: u64, rows: Rows<'_>) -> Resul
     let mut res = compound_results(&sent.reply)?;
     res.op(42)?;
     Ok((res.quad()?, res.word()?))
+}
+
+/// Read the server's lease from the root's `lease_time` (recorded as step `lease-time`, which
+/// renews the lease), then wait until that lease and a margin have passed with no request. Each
+/// peer waits its own configured lease. Returns the lease in seconds.
+pub(super) fn wait_lease(rec: &mut Recorder<'_>, session: &Id, seq: u32) -> Result<u32> {
+    let mut attribute = ops(&[OP_GETATTR]);
+    attribute.words(&[1, LEASE_TIME_BIT]);
+    let call = then(
+        then(sequence(session, seq, 0, false), &ops(&[OP_PUTROOTFH])),
+        &attribute,
+    );
+    let sent = rec.call("lease-time", &[], 3, &call)?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(53)?;
+    res.take(super::commit_rows::SEQUENCE_BODY)?;
+    res.op(OP_PUTROOTFH)?;
+    res.op(OP_GETATTR)?;
+    ensure(res.word()? == 1, "lease_time bitmap length")?;
+    ensure(res.word()? == LEASE_TIME_BIT, "lease_time not returned")?;
+    let value = res.opaque(4)?;
+    let lease = u32::from_be_bytes(value.try_into().map_err(|_| "lease_time is one word")?);
+    ensure(lease > 0, "zero lease")?;
+    std::thread::sleep(std::time::Duration::from_secs(
+        u64::from(lease) + LEASE_SLACK_SECS,
+    ));
+    Ok(lease)
 }
 
 pub(super) fn open_session(

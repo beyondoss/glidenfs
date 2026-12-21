@@ -388,6 +388,80 @@ fn live_ext4_locking() -> Result<()> {
     })
 }
 
+/// A guest whose server the case can stop and start (`linux/rows-restart`), with the same
+/// witnesses as `ext4_pair`.
+#[cfg(test)]
+fn ext4_restart_pair(
+    run: impl Fn(&mut Service, &Path, wire::Peer, u64) -> Result<()>,
+) -> Result<()> {
+    with_pair(|base, name, exe, peer, nonce, hash| {
+        let dir = base.join(name);
+        fs::create_dir(&dir)?;
+        let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+        let mut cmd = guest_command(addr, exe, None, None, wire::Auth::Sys)?;
+        cmd.env("GLIDENFS_ROWS_RESTART", "1");
+        let mut server = Service::start(&dir, cmd, addr, "READY")?;
+        let model = dir.join("model");
+        seed(&model)?;
+        let mut log = File::create_new(dir.join("manifest"))?;
+        writeln!(log, "owner={nonce} candidate_sha256={hash}")?;
+        witness(&mut server, None, &model, &mut log, None)?;
+        run(&mut server, &dir, peer, nonce)?;
+        witness(&mut server, None, &model, &mut log, None)
+    })
+}
+
+/// Ask the guest to stop the server and start it again, wait until it answers, and connect.
+#[cfg(test)]
+fn stop_and_start(server: &mut Service, stop: wire::Stop) -> Result<TcpStream> {
+    let (signal, word) = match stop {
+        wire::Stop::Restart => ("-USR2", "restart"),
+        wire::Stop::Crash => ("-URG", "crash"),
+    };
+    let offset = fs::metadata(&server.log)?.len();
+    server.signal(signal)?;
+    server.wait_for(&format!("OBSERVED RESTARTED {word}"), offset)?;
+    link(server)
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_io_recovery_restart() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::restart_rows::io_recovery(
+            "io_recovery_restart",
+            (first, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+            &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires KVM and a trusted CANDIDATE"]
+fn live_ext4_sessions_restart() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_restart_pair(|server, dir, peer, nonce| {
+        let first = link(server)?;
+        wire::restart_rows::sessions(
+            "sessions_restart",
+            (first, File::create_new(dir.join("client.wire"))?),
+            nonce,
+            peer,
+            &build,
+            dir,
+            &mut |stop| stop_and_start(server, stop).map_err(|e| e.to_string()),
+        )?;
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_remainder() -> Result<()> {

@@ -23,11 +23,15 @@ mod conformance;
 #[cfg(test)]
 pub(crate) mod evidence;
 #[cfg(test)]
+pub(crate) use evidence::Stop;
+#[cfg(test)]
 pub(crate) mod io_recovery_rows;
 #[cfg(test)]
 pub(crate) mod locking_rows;
 #[cfg(test)]
 pub(crate) mod remainder_rows;
+#[cfg(test)]
+pub(crate) mod restart_rows;
 #[cfg(test)]
 pub(crate) mod sessions_rows;
 #[cfg(test)]
