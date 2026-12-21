@@ -11,6 +11,8 @@ use std::{fs, path::PathBuf};
 mod callbacks;
 mod courtesy;
 mod decode;
+#[cfg(feature = "krb5i")]
+mod gss_callbacks;
 mod independent;
 mod independent_b;
 mod independent_b_red;
@@ -19,8 +21,6 @@ mod lifecycle_rows;
 mod lifecycle_wire;
 mod mutants;
 mod mutants_volume;
-#[cfg(feature = "krb5i")]
-mod gss_callbacks;
 mod principals;
 mod remainder;
 mod session_rows;

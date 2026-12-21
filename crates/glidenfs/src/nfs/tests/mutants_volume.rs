@@ -7,8 +7,8 @@ use super::volume::{
 };
 use super::*;
 use crate::status::{
-    ACCESS, DELAY, EXIST, FBIG, INVAL, IO, ISDIR, NO_SPACE, NOENT, NOTDIR, PERM, ROFS, STALE,
-    SYMLINK, XDEV, NAMETOOLONG, GRACE,
+    ACCESS, DELAY, EXIST, FBIG, GRACE, INVAL, IO, ISDIR, NAMETOOLONG, NO_SPACE, NOENT, NOTDIR,
+    PERM, ROFS, STALE, SYMLINK, XDEV,
 };
 use crate::volume::{LockedRoot, arm_fault};
 use rustix::io::Errno;
@@ -78,10 +78,8 @@ fn an_errno_maps_to_the_status_the_rfc_numbers_for_it() {
 // directory are refused, the directory itself is served.
 #[test]
 fn an_export_root_is_a_directory_opened_without_following_a_link() -> Result<()> {
-    let base = std::env::temp_dir().join(format!(
-        "glidenfs-root-{:x}",
-        u64::from_be_bytes(random()?)
-    ));
+    let base =
+        std::env::temp_dir().join(format!("glidenfs-root-{:x}", u64::from_be_bytes(random()?)));
     fs::create_dir_all(base.join("real"))?;
     fs::write(base.join("file"), b"")?;
     std::os::unix::fs::symlink(base.join("real"), base.join("link"))?;
@@ -147,7 +145,10 @@ fn descriptors_for_the_export_and_a_created_file_are_close_on_exec() -> Result<(
     let created = open_named(3, 0, b"owner", &[1, 0, 0, 0, 0], b"made")?;
     let reply = f.on(&mut p, b"", &created)?;
     assert_eq!(reply.status, 0, "OPEN4_CREATE");
-    for (what, path) in [("the export", f.root.clone()), ("the created file", f.root.join("made"))] {
+    for (what, path) in [
+        ("the export", f.root.clone()),
+        ("the created file", f.root.join("made")),
+    ] {
         let (held, inheritable) = descriptors_on(&path)?;
         assert!(held > 0, "{what}: no descriptor found");
         assert_eq!(inheritable, 0, "{what}: not close-on-exec");
@@ -162,7 +163,10 @@ fn descriptors_for_the_export_and_a_created_file_are_close_on_exec() -> Result<(
 fn evicted_after_removal(f: &Fixture, p: &mut Peer, fh: &[u8], name: &str) -> Result<bool> {
     fs::remove_file(f.root.join(name))?;
     let got = f.at(p, Place::Handle(fh), &getattr_change())?.status;
-    assert!(got == 0 || got == STALE.0, "GETATTR through the handle: {got}");
+    assert!(
+        got == 0 || got == STALE.0,
+        "GETATTR through the handle: {got}"
+    );
     Ok(got == STALE.0)
 }
 
@@ -248,7 +252,13 @@ fn an_evicted_objects_change_is_the_one_it_had() -> Result<()> {
     let mut p = f.caller_sized(true, 8192, 69_632)?;
     let object = f.handle_of(&mut p, b"first")?;
     let seeded = change_of(&f.expect(&mut p, b"first", &getattr_change(), 0, "GETATTR")?)?;
-    let wrote = f.expect(&mut p, b"first", &write(ANONYMOUS, 0, FILE_SYNC, b"x")?, 0, "WRITE")?;
+    let wrote = f.expect(
+        &mut p,
+        b"first",
+        &write(ANONYMOUS, 0, FILE_SYNC, b"x")?,
+        0,
+        "WRITE",
+    )?;
     assert_eq!(wrote.words().first(), Some(&1), "bytes written");
     let had = change_of(&f.expect(&mut p, b"first", &getattr_change(), 0, "GETATTR")?)?;
     assert_ne!(had, seeded, "modified");
@@ -282,7 +292,11 @@ fn forgetting_an_object_returns_every_name_it_held() -> Result<()> {
     }
     let mut getfh = Output::default();
     getfh.word(OP_GETFH);
-    assert_eq!(f.at(&mut p, Place::Child(b"x"), &getfh)?.status, DELAY.0, "full");
+    assert_eq!(
+        f.at(&mut p, Place::Child(b"x"), &getfh)?.status,
+        DELAY.0,
+        "full"
+    );
     {
         let _armed = arm_fault("unlinked=errno:5")?;
         let removed = f.at(&mut p, Place::Root, &named(OP_REMOVE, b"one")?)?;
@@ -341,8 +355,14 @@ fn the_resident_table_holds_exactly_its_limit() -> Result<()> {
     let a = f.handle_of(&mut p, b"a")?;
     let b = f.handle_of(&mut p, b"b")?;
     f.handle_of(&mut p, b"c")?;
-    assert!(evicted_after_removal(&f, &mut p, &a, "a")?, "the oldest is evicted");
-    assert!(!evicted_after_removal(&f, &mut p, &b, "b")?, "the next stays");
+    assert!(
+        evicted_after_removal(&f, &mut p, &a, "a")?,
+        "the oldest is evicted"
+    );
+    assert!(
+        !evicted_after_removal(&f, &mut p, &b, "b")?,
+        "the next stays"
+    );
     Ok(())
 }
 
@@ -367,7 +387,10 @@ fn link_in_root(f: &Fixture, p: &mut Peer, from: &[u8], to: &[u8]) -> Result<u32
     root.word(OP_PUTROOTFH);
     let export = named(OP_LOOKUP, b"v000")?;
     let link = named(OP_LINK, to)?;
-    Ok(f.at_all(p, Place::Child(from), &[&save, &root, &export, &link])?.status)
+    Ok(
+        f.at_all(p, Place::Child(from), &[&save, &root, &export, &link])?
+            .status,
+    )
 }
 
 // RFC 8881 §4.2.2: a handle names the object, not one of its names, so it
@@ -410,13 +433,25 @@ fn removing_one_of_two_names_gives_its_place_back() -> Result<()> {
     assert_eq!(link_in_root(&f, &mut p, b"first", b"alias")?, 0, "LINK");
     let mut getfh = Output::default();
     getfh.word(OP_GETFH);
-    assert_eq!(f.at(&mut p, Place::Child(b"other"), &getfh)?.status, DELAY.0, "full");
+    assert_eq!(
+        f.at(&mut p, Place::Child(b"other"), &getfh)?.status,
+        DELAY.0,
+        "full"
+    );
     let removed = f.at(&mut p, Place::Root, &named(OP_REMOVE, b"alias")?)?;
     assert_eq!(removed.status, 0, "REMOVE");
-    assert_eq!(f.at(&mut p, Place::Child(b"other"), &getfh)?.status, 0, "one place");
+    assert_eq!(
+        f.at(&mut p, Place::Child(b"other"), &getfh)?.status,
+        0,
+        "one place"
+    );
     let found = f.at(&mut p, Place::Handle(&object), &getattr_change())?;
     assert_eq!(found.status, 0, "the object keeps the name that remains");
-    assert_eq!(f.at(&mut p, Place::Child(b"another"), &getfh)?.status, DELAY.0, "only one");
+    assert_eq!(
+        f.at(&mut p, Place::Child(b"another"), &getfh)?.status,
+        DELAY.0,
+        "only one"
+    );
     Ok(())
 }
 
@@ -434,13 +469,23 @@ fn a_cold_change_that_moves_while_it_is_read_is_read_again() -> Result<()> {
     f.export.volume.set_handle_limit(1)?;
     let mut p = f.caller_sized(true, 8192, 69_632)?;
     let object = f.handle_of(&mut p, b"first")?;
-    f.expect(&mut p, b"first", &write(ANONYMOUS, 0, FILE_SYNC, b"x")?, 0, "WRITE")?;
+    f.expect(
+        &mut p,
+        b"first",
+        &write(ANONYMOUS, 0, FILE_SYNC, b"x")?,
+        0,
+        "WRITE",
+    )?;
     f.handle_of(&mut p, b"second")?;
     let _armed = crate::nfs::seam::arm_after_entry_stat(|volume| volume.raise_cold_changes(1000));
     let listed = change_of_each_entry(&f, &mut p)?;
     let entry = listed.iter().find(|(name, _)| name == b"first");
     let cold = f.at(&mut p, Place::Handle(&object), &getattr_change())?;
-    assert_eq!(entry.map(|(_, change)| *change), Some(change_of(&cold)?), "READDIR");
+    assert_eq!(
+        entry.map(|(_, change)| *change),
+        Some(change_of(&cold)?),
+        "READDIR"
+    );
     Ok(())
 }
 
@@ -459,7 +504,8 @@ fn releasing_one_clients_state_leaves_every_other_clients_reclaim_complete() -> 
         .volume
         .release_clients(|client| client == gone_client)?;
     let status = |peer: &mut Peer| -> Result<u32> {
-        Ok(f.at(peer, Place::Child(b"item"), &open_fh(1, 0, b"o")?)?.status)
+        Ok(f.at(peer, Place::Child(b"item"), &open_fh(1, 0, b"o")?)?
+            .status)
     };
     assert_eq!(status(&mut done)?, 0, "complete before and after");
     assert_eq!(status(&mut waiting)?, GRACE.0, "never complete");

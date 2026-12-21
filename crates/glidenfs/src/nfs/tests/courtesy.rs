@@ -804,7 +804,9 @@ fn revoking_a_courtesy_open_of_a_removed_file_leaves_its_other_openers_the_handl
     assert_eq!(shared.status, 0, "C's open");
     let got = run(&f, &mut c, &with_item(&[&[10]]))?;
     // PUTROOTFH, LOOKUP and LOOKUP results, then GETFH's.
-    let fh = Input(got.rest.get(32..).ok_or(BAD_XDR)?).opaque(128)?.to_vec();
+    let fh = Input(got.rest.get(32..).ok_or(BAD_XDR)?)
+        .opaque(128)?
+        .to_vec();
     let mut remove = Output::default();
     remove.word(28);
     remove.opaque(b"item")?;

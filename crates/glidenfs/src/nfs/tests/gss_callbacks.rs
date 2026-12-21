@@ -77,8 +77,15 @@ fn a_gss_callback_is_written_when_it_fits_with_room_for_its_mics() -> Result<()>
             }
         }
         let smallest = smallest.ok_or(INVAL)?;
-        assert!(smallest >= size + reserve, "handle {handle}: {smallest} for {size}");
-        assert_eq!(*slack.get_or_insert(smallest - size), smallest - size, "handle {handle}");
+        assert!(
+            smallest >= size + reserve,
+            "handle {handle}: {smallest} for {size}"
+        );
+        assert_eq!(
+            *slack.get_or_insert(smallest - size),
+            smallest - size,
+            "handle {handle}"
+        );
     }
     Ok(())
 }

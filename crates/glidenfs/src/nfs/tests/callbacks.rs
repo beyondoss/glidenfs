@@ -8,8 +8,8 @@ use crate::session::callback_client::{
     CB_COMPOUND, CB_NULL, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer,
     backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
     lease_renewed, new_client, next_call, none, offer, recall, restage, run_while_routes_held,
-    scarce_export, slot_bytes, space_export, started, started_scarce,
-    started_sized, sys, sys_named, wake,
+    scarce_export, slot_bytes, space_export, started, started_scarce, started_sized, sys,
+    sys_named, wake,
 };
 use crate::status::{INVAL, NO_SPACE};
 
@@ -1020,11 +1020,17 @@ fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> 
             Ok(socket)
         })?;
         assert!(!woken, "a wakeup is not the socket (eventfd {with_fd})");
-        assert!(began.elapsed() < std::time::Duration::from_secs(30), "{with_fd}");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "{with_fd}"
+        );
         // The owner flushes what the wakeup was for, then sleeps again.
         flush(&mut bindings)?;
         std::io::Write::write_all(&mut client, &[1])?;
-        assert!(bindings.back.wait(&server)?, "data is the socket ({with_fd})");
+        assert!(
+            bindings.back.wait(&server)?,
+            "data is the socket ({with_fd})"
+        );
     }
     Ok(())
 }
@@ -1051,7 +1057,11 @@ fn a_back_connection_keeps_one_close_on_exec_wakeup_and_forgets_dead_sessions() 
     drop(export);
     let (export, id, _) = started(&[none()])?;
     bindings.bind(&export.sessions.find(id)?, 2)?;
-    assert_eq!(bindings.back.carried(), 1, "the dead session's link is gone");
+    assert_eq!(
+        bindings.back.carried(),
+        1,
+        "the dead session's link is gone"
+    );
     Ok(())
 }
 
@@ -1069,7 +1079,17 @@ fn a_failed_cb_sequence_result_is_the_only_one_and_names_the_compounds_status() 
     for (name, fields) in [
         (
             "two results",
-            [0, 0, 0, 0, SEQ_MISORDERED, 0, 2, OP_CB_SEQUENCE, SEQ_MISORDERED],
+            [
+                0,
+                0,
+                0,
+                0,
+                SEQ_MISORDERED,
+                0,
+                2,
+                OP_CB_SEQUENCE,
+                SEQ_MISORDERED,
+            ],
         ),
         (
             "another COMPOUND status",
@@ -1077,7 +1097,17 @@ fn a_failed_cb_sequence_result_is_the_only_one_and_names_the_compounds_status() 
         ),
         (
             "well formed",
-            [0, 0, 0, 0, SEQ_MISORDERED, 0, 1, OP_CB_SEQUENCE, SEQ_MISORDERED],
+            [
+                0,
+                0,
+                0,
+                0,
+                SEQ_MISORDERED,
+                0,
+                1,
+                OP_CB_SEQUENCE,
+                SEQ_MISORDERED,
+            ],
         ),
     ] {
         let (export, id, mut bindings) = started(&[sys(FIRST)?])?;

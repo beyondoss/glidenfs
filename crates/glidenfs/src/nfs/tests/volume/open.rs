@@ -233,7 +233,11 @@ fn a_truncating_open_without_write_access_leaves_the_file_alone() -> Result<()> 
     assert_eq!(fs::read(f.root.join("item"))?, b"");
     // 18.16.2: the reply's attrset names the attribute the server applied:
     // stateid (4 words), change_info (5), rflags, then the bitmap4 [size].
-    assert_eq!(opened.words().get(10..12), Some(&[1, 1 << 4][..]), "attrset");
+    assert_eq!(
+        opened.words().get(10..12),
+        Some(&[1, 1 << 4][..]),
+        "attrset"
+    );
     Ok(())
 }
 

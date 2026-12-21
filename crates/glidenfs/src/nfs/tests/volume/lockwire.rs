@@ -308,7 +308,11 @@ fn st_an_unlink_racing_the_last_close_retires_the_handle() -> Result<()> {
 
 /// The (offset, length) of the lock a denied LOCKT of one byte names.
 fn denied_range(f: &Fixture, q: &mut Peer, byte: u64) -> Result<(u64, u64)> {
-    let reply = f.at(q, Place::Child(ITEM), &lock_test(WRITE_LT, byte, 1, b"other")?)?;
+    let reply = f.at(
+        q,
+        Place::Child(ITEM),
+        &lock_test(WRITE_LT, byte, 1, b"other")?,
+    )?;
     assert_eq!(reply.status, DENIED.0, "byte {byte}");
     // The results after the setup: LOCKT's opcode and status, then LOCK4denied.
     let mut x = Input(reply.results.get(8..).ok_or(BAD_XDR)?);
@@ -340,11 +344,23 @@ fn lk_a_denied_lock_names_the_range_that_conflicts() -> Result<()> {
     let a = open(&f, &mut p, b"a")?;
     let held = lock_under(&f, &mut p, a, WRITE_LT, 0, EOF)?;
     assert_eq!(held.status, 0, "every byte");
-    let last = f.at(&mut p, Place::Child(ITEM), &locku(held.stateid()?, EOF, EOF))?;
+    let last = f.at(
+        &mut p,
+        Place::Child(ITEM),
+        &locku(held.stateid()?, EOF, EOF),
+    )?;
     assert_eq!(last.status, 0, "unlock of the last byte");
     assert_eq!(denied_range(&f, &mut q, 0)?, (0, EOF - 1), "from the start");
-    assert_eq!(denied_range(&f, &mut q, EOF - 2)?, (0, EOF - 1), "before the end");
-    assert_eq!(denied_range(&f, &mut q, EOF - 1)?, (EOF - 1, 1), "at the end");
+    assert_eq!(
+        denied_range(&f, &mut q, EOF - 2)?,
+        (0, EOF - 1),
+        "before the end"
+    );
+    assert_eq!(
+        denied_range(&f, &mut q, EOF - 1)?,
+        (EOF - 1, 1),
+        "at the end"
+    );
     Ok(())
 }
 
@@ -357,7 +373,11 @@ fn lock_as(
     kind: u32,
     (lo, len): (u64, u64),
 ) -> Result<Reply> {
-    f.at(p, Place::Child(ITEM), &lock_new(open, name, kind, 0, lo, len)?)
+    f.at(
+        p,
+        Place::Child(ITEM),
+        &lock_new(open, name, kind, 0, lo, len)?,
+    )
 }
 
 // RFC 8881 §9.5 and §8.1: a lock-owner is the pair of a client and an
@@ -377,13 +397,21 @@ fn lk_a_lock_changes_only_the_bytes_of_its_own_lock_owner() -> Result<()> {
     let mine = lock_as(&f, &mut p, a, b"shared", READ_LT, (2, 2))?.stateid()?;
     let cut = f.at(&mut p, Place::Child(ITEM), &locku(mine, 2, 2))?;
     assert_eq!(cut.status, 0, "LOCKU");
-    assert_eq!(probe(&f, &mut r, WRITE_LT, 3, b"probe")?, DENIED.0, "same client");
+    assert_eq!(
+        probe(&f, &mut r, WRITE_LT, 3, b"probe")?,
+        DENIED.0,
+        "same client"
+    );
     // Another client, the same lock-owner name.
     lock_as(&f, &mut q, other, b"shared", READ_LT, (100, 10))?.stateid()?;
     let mine = lock_as(&f, &mut p, a, b"shared", READ_LT, (102, 2))?.stateid()?;
     let cut = f.at(&mut p, Place::Child(ITEM), &locku(mine, 102, 2))?;
     assert_eq!(cut.status, 0, "LOCKU");
-    assert_eq!(probe(&f, &mut r, WRITE_LT, 103, b"probe")?, DENIED.0, "same name");
+    assert_eq!(
+        probe(&f, &mut r, WRITE_LT, 103, b"probe")?,
+        DENIED.0,
+        "same name"
+    );
     Ok(())
 }
 
@@ -398,9 +426,15 @@ fn lk_lock_owners_of_one_client_and_names_of_two_clients_conflict() -> Result<()
     let held = lock_as(&f, &mut p, a, b"x", WRITE_LT, (0, 10))?;
     assert_eq!(held.status, 0, "LOCK x");
     let same_client = lock_as(&f, &mut p, a, b"y", WRITE_LT, (5, 10))?;
-    assert_eq!(same_client.status, DENIED.0, "another lock-owner of the client");
+    assert_eq!(
+        same_client.status, DENIED.0,
+        "another lock-owner of the client"
+    );
     let same_name = lock_as(&f, &mut q, other, b"x", WRITE_LT, (5, 10))?;
-    assert_eq!(same_name.status, DENIED.0, "the same name of another client");
+    assert_eq!(
+        same_name.status, DENIED.0,
+        "the same name of another client"
+    );
     Ok(())
 }
 
@@ -416,7 +450,11 @@ fn lk_a_sibling_may_hold_exactly_the_range_limit() -> Result<()> {
     let (a, b) = (open(&f, &mut p, b"a")?, open(&f, &mut p, b"b")?);
     let mut state = lock_under(&f, &mut p, a, WRITE_LT, 0, 3)?.stateid()?;
     for i in 1..RANGES_PER_STATE - 1 {
-        let reply = f.at(&mut p, Place::Child(ITEM), &lock_existing(state, WRITE_LT, 4 * i, 3))?;
+        let reply = f.at(
+            &mut p,
+            Place::Child(ITEM),
+            &lock_existing(state, WRITE_LT, 4 * i, 3),
+        )?;
         assert_eq!(reply.status, 0, "range {i}");
         state = reply.stateid()?;
     }
@@ -440,17 +478,24 @@ fn lk_all_ranges_together_stop_at_the_limit() -> Result<()> {
     for owner in 1..16u64 {
         let name = format!("owner{owner}");
         let base = owner << 20;
-        let mut state =
-            lock_as(&f, &mut p, a, name.as_bytes(), WRITE_LT, (base, 3))?.stateid()?;
+        let mut state = lock_as(&f, &mut p, a, name.as_bytes(), WRITE_LT, (base, 3))?.stateid()?;
         for i in 1..RANGES_PER_STATE {
-            let at = f.at(&mut p, Place::Child(ITEM), &lock_existing(state, WRITE_LT, base + 4 * i, 3))?;
+            let at = f.at(
+                &mut p,
+                Place::Child(ITEM),
+                &lock_existing(state, WRITE_LT, base + 4 * i, 3),
+            )?;
             assert_eq!(at.status, 0, "owner {owner} range {i}");
             state = at.stateid()?;
         }
     }
     let mut state = lock_under(&f, &mut p, a, WRITE_LT, 0, 3)?.stateid()?;
     for i in 1..RANGES_PER_STATE - 2 {
-        let at = f.at(&mut p, Place::Child(ITEM), &lock_existing(state, WRITE_LT, 4 * i, 3))?;
+        let at = f.at(
+            &mut p,
+            Place::Child(ITEM),
+            &lock_existing(state, WRITE_LT, 4 * i, 3),
+        )?;
         assert_eq!(at.status, 0, "range {i}");
         state = at.stateid()?;
     }
