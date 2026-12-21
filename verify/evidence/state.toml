@@ -299,8 +299,14 @@ id = "ST-S15"
 case = "state"
 offsets = [387959]
 quote = "When \"other\" is zero and \"seqid\" is one, the stateid represents the current"
+
+[[row.check]]
 step = "open-close-current"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "CLOSE:OK"]
+
+[[row.check]]
+step = "sp-open-read-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "READ:OK", "CLOSE:OK"]
 
 [[row]]
 id = "ST-S20"
@@ -424,3 +430,294 @@ quote = "On success, the current filehandle retains its value. 18.18.4"
 step = "downgrade-ok"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('open-first').res.GETFH.object"]
+
+[[row]]
+id = "ST-T08"
+case = "state"
+offsets = [1439131]
+quote = "All stateids are interpreted"
+
+[[row.check]]
+step = "xc-test"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025, 0]"]
+
+[[row]]
+id = "ST-S01"
+case = "state"
+offsets = [379589]
+quote = "A stateid with the same bit pattern for one client"
+
+[[row.check]]
+step = "xc-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row.check]]
+step = "xc-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:BAD_STATEID"]
+
+[[row.check]]
+step = "xc-free"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row.check]]
+step = "xc-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row.check]]
+step = "xc-own-test"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+[[row]]
+id = "ST-S02"
+case = "state"
+offsets = [379825]
+quote = "Stateids apply to all sessions associated with the given client ID"
+
+[[row.check]]
+step = "xc-test-a2"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+[[row.check]]
+step = "xc-read-a2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row]]
+id = "ST-S28"
+case = "state"
+offsets = [398454]
+quote = "The server however should not try to enforce these ordering rules"
+
+[[row.check]]
+step = "xc-read-a"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row.check]]
+step = "lk-read-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row]]
+id = "ST-T05"
+case = "state"
+offsets = [1438852]
+quote = "There is no check for the type of stateid object"
+
+[[row.check]]
+step = "lk-test-both"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0, 0]"]
+
+[[row]]
+id = "ST-T04"
+case = "state"
+offsets = [1438619]
+quote = "Returning such a status"
+
+[[row.check]]
+step = "lk-test-then-op"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "TEST_STATEID:OK", "GETFH:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025, 0]"]
+
+[[row]]
+id = "ST-S25"
+case = "state"
+offsets = [395968]
+quote = "In such cases, the server MUST return"
+
+[[row.check]]
+step = "lk-close-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-downgrade-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-locku-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row]]
+id = "ST-F04"
+case = "state"
+offsets = [1353947]
+quote = "If there are valid locks"
+
+[[row.check]]
+step = "lk-free-held"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:LOCKS_HELD"]
+
+[[row.check]]
+step = "lk-test-held"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+[[row]]
+id = "ST-S22"
+case = "state"
+offsets = [390284]
+quote = "Stateids associated with byte-range locks are an exception."
+
+[[row.check]]
+step = "lk-test-released"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+[[row]]
+id = "ST-F03"
+case = "state"
+offsets = [1353700]
+quote = "The FREE_STATEID operation is used to free a stateid that no longer"
+
+[[row.check]]
+step = "lk-free"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:OK"]
+
+[[row]]
+id = "ST-F14"
+case = "state"
+offsets = [390284]
+quote = "Stateids associated with byte-range locks are an exception."
+
+[[row.check]]
+step = "lk-free"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:OK"]
+
+[[row]]
+id = "ST-F10"
+case = "state"
+offsets = [1354490]
+quote = "Once a successful FREE_STATEID is done"
+
+[[row.check]]
+step = "lk-freed-test"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [10025]"]
+
+[[row.check]]
+step = "lk-freed-locku"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-freed-lock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-freed-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-freed-write"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-freed-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row.check]]
+step = "lk-freed-free"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row]]
+id = "ST-S12"
+case = "state"
+offsets = [387332]
+quote = "When an anonymous stateid value is"
+
+[[row.check]]
+step = "sp-anon-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row.check]]
+step = "sp-anon-read-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:LOCKED"]
+
+[[row]]
+id = "ST-S14"
+case = "state"
+offsets = [387764]
+quote = "When used in READ, the server MAY grant access, even if access would normally"
+
+[[row.check]]
+step = "sp-bypass-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row.check]]
+step = "sp-bypass-read-denied"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "READ:OK"], ["SEQUENCE:OK", "PUTFH:OK", "READ:LOCKED"]]
+
+[[row]]
+id = "ST-S16"
+case = "state"
+offsets = [1090111]
+quote = "The final example shows a disallowed use of the current stateid."
+
+[[row.check]]
+step = "sp-current-after-putfh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row]]
+id = "ST-S19"
+case = "state"
+offsets = [389441]
+quote = "In the case of a special stateid designating the current stateid"
+
+[[row.check]]
+step = "sp-current-other-fh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "ST-O02"
+case = "state"
+offsets = [1178140]
+quote = "OPEN4_CREATE, then the claim field of the claim field MUST be one of"
+
+[[row.check]]
+step = "scr-create-claim-fh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:INVAL"]
+
+[[row]]
+id = "ST-O03"
+case = "state"
+offsets = [1178339]
+quote = "Upon success (which might entail creation of a new file), the current"
+
+[[row.check]]
+step = "scr-create"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["res.GETFH.object != at('scr-lookup').res.GETFH.object", "res.GETFH.object != at('lookup-dir').res.GETFH.object"]
+
+[[row]]
+id = "ST-O05"
+case = "state"
+offsets = [1178816]
+quote = "UNCHECKED4 means that the file should be created"
+
+[[row.check]]
+step = "scr-create"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+
+[[row.check]]
+step = "scr-open-existing"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] == b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x05'"]
+
+[[row.check]]
+step = "scr-truncate"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK", "GETATTR:OK"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] == b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'"]
+
+[[row]]
+id = "ST-O06"
+case = "state"
+offsets = [1179399]
+quote = "If GUARDED4 is specified, the server checks for the presence of a"
+
+[[row.check]]
+step = "scr-guarded-existing"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:EXIST"]
+
+[[row.check]]
+step = "scr-guarded-new"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]

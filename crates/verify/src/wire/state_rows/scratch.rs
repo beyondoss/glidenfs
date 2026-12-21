@@ -1,0 +1,129 @@
+//! OPEN with creation (RFC 8881 §18.16.3), in a scratch directory that this case creates inside the export
+//! and removes again, so the fixture the paired run compares before and after is unchanged. Everything
+//! else the case does stays read-only.
+use super::*;
+use crate::wire::locking_rows::open_result;
+
+const NF4DIR: u32 = 2;
+const MODE_WORD: u32 = 0b10;
+const MODE_RWX_OWNER: u32 = 0o700;
+const FATTR4_MODE_BYTES: u32 = 4;
+const EXISTING_FILE: &str = "f";
+const NEW_FILE: &str = "g";
+const HELLO: &[u8] = b"hello";
+
+fn create_dir(name: &str) -> Result<Call> {
+    let mut call = ops(&[OP_CREATE, NF4DIR]);
+    call.opaque(name.as_bytes())?;
+    call.words(&[2, 0, MODE_WORD, FATTR4_MODE_BYTES, MODE_RWX_OWNER]);
+    Ok(call)
+}
+
+fn named(op: u32, name: &str) -> Result<Call> {
+    let mut call = ops(&[op]);
+    call.opaque(name.as_bytes())?;
+    Ok(call)
+}
+
+fn getattr_size() -> Call {
+    let mut call = ops(&[OP_GETATTR, 1]);
+    call.words(&[FATTR4_SIZE_WORD]);
+    call
+}
+
+fn open_in(client: &Client, how: &Create, claim: Claim<'_>, access: u32) -> Result<Call> {
+    let args = Open {
+        seqid: 0,
+        access,
+        deny: DENY_NONE,
+        clientid: client.id,
+        owner: "sc",
+        claim,
+    };
+    open_how(&args, how)
+}
+
+pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, handles: &Handles<'_>) -> Result<()> {
+    let call = then(putfh(handles.directory)?, &create_dir(SCRATCH)?);
+    send(rec, a, "scr-mkdir", &[], 2, &call)?;
+    let call = then(then(putfh(handles.directory)?, &lookup(SCRATCH)?), &getfh());
+    let reply = send(rec, a, "scr-lookup", &[], 3, &call)?;
+    let scratch = handle_after(&reply, &[22, OP_LOOKUP])?;
+    let in_scratch = |tail: &Call| -> Result<Call> { Ok(then(putfh(&scratch)?, tail)) };
+
+    // CREATE is only valid with a name claim (§18.16.3).
+    let tail = open_in(a, &Create::Unchecked, Claim::Fh, ACCESS_BOTH)?;
+    send(
+        rec,
+        a,
+        "scr-create-claim-fh",
+        &[O02],
+        2,
+        &in_scratch(&tail)?,
+    )?;
+
+    // The first UNCHECKED4 creates; the current filehandle is then the file's (§18.16.3).
+    let tail = then(
+        open_in(
+            a,
+            &Create::Unchecked,
+            Claim::Null(EXISTING_FILE),
+            ACCESS_BOTH,
+        )?,
+        &getfh(),
+    );
+    let reply = send(rec, a, "scr-create", &[O03, O05], 3, &in_scratch(&tail)?)?;
+    let (created, file) = open_result(&reply)?;
+    let call = then(putfh(&file)?, &write(&created, HELLO)?);
+    send(rec, a, "scr-write", &[], 2, &call)?;
+    let call = then(putfh(&file)?, &close(0, &created));
+    send(rec, a, "scr-close", &[], 2, &call)?;
+
+    // UNCHECKED4 on an existing file is no error and leaves it alone; with size 0 it truncates (§18.16.3).
+    let name = Claim::Null(EXISTING_FILE);
+    let tail = then(
+        open_in(a, &Create::Unchecked, name, ACCESS_BOTH)?,
+        &then(getfh(), &getattr_size()),
+    );
+    let reply = send(rec, a, "scr-open-existing", &[O05], 4, &in_scratch(&tail)?)?;
+    let (kept, _) = open_result(&reply)?;
+    let name = Claim::Null(EXISTING_FILE);
+    let tail = then(
+        open_in(a, &Create::Truncate, name, ACCESS_BOTH)?,
+        &then(getfh(), &getattr_size()),
+    );
+    send(rec, a, "scr-truncate", &[O05], 4, &in_scratch(&tail)?)?;
+    let call = then(putfh(&file)?, &close(0, &kept));
+    send(rec, a, "scr-close-existing", &[], 2, &call)?;
+
+    // GUARDED4 refuses an existing name and otherwise creates like UNCHECKED4.
+    let name = Claim::Null(EXISTING_FILE);
+    let tail = open_in(a, &Create::Guarded, name, ACCESS_BOTH)?;
+    send(
+        rec,
+        a,
+        "scr-guarded-existing",
+        &[O06],
+        2,
+        &in_scratch(&tail)?,
+    )?;
+    let tail = then(
+        open_in(a, &Create::Guarded, Claim::Null(NEW_FILE), ACCESS_BOTH)?,
+        &getfh(),
+    );
+    let reply = send(rec, a, "scr-guarded-new", &[O06], 3, &in_scratch(&tail)?)?;
+    let (guarded, guarded_file) = open_result(&reply)?;
+    let call = then(putfh(&guarded_file)?, &close(0, &guarded));
+    send(rec, a, "scr-close-guarded", &[], 2, &call)?;
+
+    // Remove what the case made, so the export is as it was.
+    for (name, file) in [
+        ("scr-remove-existing", EXISTING_FILE),
+        ("scr-remove-guarded", NEW_FILE),
+    ] {
+        send(rec, a, name, &[], 2, &in_scratch(&named(OP_REMOVE, file)?)?)?;
+    }
+    let call = then(putfh(handles.directory)?, &named(OP_REMOVE, SCRATCH)?);
+    send(rec, a, "scr-rmdir", &[], 2, &call)?;
+    Ok(())
+}

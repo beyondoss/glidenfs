@@ -231,7 +231,7 @@ fn lock_result(reply: &[u8], op: u32) -> Result<StateId> {
 }
 
 /// The open stateid and the file handle of an OPEN, GETFH reply.
-fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
+pub(super) fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
     let mut res = compound_results(reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY)?;

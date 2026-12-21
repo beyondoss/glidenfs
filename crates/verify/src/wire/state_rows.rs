@@ -9,8 +9,20 @@ use super::evidence::{
 use super::*;
 use std::path::Path;
 
+mod clients;
+mod locks;
+mod scratch;
+mod special;
+
 const OP_CLOSE: u32 = 4;
+const OP_CREATE: u32 = 6;
+const OP_GETATTR: u32 = 9;
 const OP_GETFH: u32 = 10;
+const OP_LOCK: u32 = 12;
+const OP_LOCKU: u32 = 14;
+const OP_READ: u32 = 25;
+const OP_REMOVE: u32 = 28;
+const OP_WRITE: u32 = 38;
 const OP_LOOKUP: u32 = 15;
 const OP_OPEN_CONFIRM: u32 = 20;
 const OP_OPEN: u32 = 18;
@@ -79,6 +91,92 @@ const C04: (&str, &[u64]) = ("ST-C04", &[1_121_654]);
 const C07: (&str, &[u64]) = ("ST-C07", &[1_122_639]);
 const D02: (&str, &[u64]) = ("ST-D02", &[1_213_330]);
 
+const S01: (&str, &[u64]) = ("ST-S01", &[379_589]);
+const S02: (&str, &[u64]) = ("ST-S02", &[379_825]);
+const S12: (&str, &[u64]) = ("ST-S12", &[387_332]);
+const S14: (&str, &[u64]) = ("ST-S14", &[387_764]);
+const S16: (&str, &[u64]) = ("ST-S16", &[1_090_111]);
+const S19: (&str, &[u64]) = ("ST-S19", &[389_441]);
+const S22: (&str, &[u64]) = ("ST-S22", &[390_284]);
+const S25: (&str, &[u64]) = ("ST-S25", &[395_968]);
+const S28: (&str, &[u64]) = ("ST-S28", &[398_454]);
+const T04: (&str, &[u64]) = ("ST-T04", &[1_438_619]);
+const T05: (&str, &[u64]) = ("ST-T05", &[1_438_852]);
+const T08: (&str, &[u64]) = ("ST-T08", &[1_439_131]);
+const F03: (&str, &[u64]) = ("ST-F03", &[1_353_700]);
+const F04: (&str, &[u64]) = ("ST-F04", &[1_353_947]);
+const F10: (&str, &[u64]) = ("ST-F10", &[1_354_490]);
+const F14: (&str, &[u64]) = ("ST-F14", &[390_284]);
+const O02: (&str, &[u64]) = ("ST-O02", &[1_178_140]);
+const O03: (&str, &[u64]) = ("ST-O03", &[1_178_339]);
+const O05: (&str, &[u64]) = ("ST-O05", &[1_178_816]);
+const O06: (&str, &[u64]) = ("ST-O06", &[1_179_399]);
+
+/// Salt for the second client's EXCHANGE_ID, so it is a different client than the first.
+const SECOND_CLIENT_SALT: u64 = 0xb0b;
+/// The scratch directory every recording creates inside the export and removes again, so the fixture the
+/// paired run compares before and after is unchanged (verify/EVIDENCE.md).
+const SCRATCH: &str = "scratch";
+
+/// One client of the case: its client id and one session with the next slot-0 sequence id.
+struct Client {
+    id: u64,
+    session: Id,
+    seq: u32,
+}
+
+impl Client {
+    fn next(&mut self) -> Call {
+        self.seq += 1;
+        sequence(&self.session, self.seq, 0, false)
+    }
+}
+
+/// Send `tail` as the operations after SEQUENCE on `client`'s session.
+fn send(
+    rec: &mut Recorder<'_>,
+    client: &mut Client,
+    name: &'static str,
+    rows: Rows<'_>,
+    tail_ops: u32,
+    tail: &Call,
+) -> Result<Vec<u8>> {
+    let call = then(client.next(), tail);
+    Ok(rec.call(name, rows, 1 + tail_ops, &call)?.reply)
+}
+
+/// File handles of the export the new steps work on.
+struct Handles<'a> {
+    directory: &'a [u8],
+    file: &'a [u8],
+}
+
+fn at_file(handles: &Handles<'_>, tail: &Call) -> Result<Call> {
+    Ok(then(putfh(handles.file)?, tail))
+}
+
+fn read(id: &Stateid) -> Call {
+    let mut call = ops(&[OP_READ]);
+    call.0.extend_from_slice(id);
+    call.quad(0);
+    call.words(&[READ_COUNT]);
+    call
+}
+
+fn write(id: &Stateid, data: &[u8]) -> Result<Call> {
+    let mut call = ops(&[OP_WRITE]);
+    call.0.extend_from_slice(id);
+    call.quad(0);
+    call.words(&[WRITE_FILE_SYNC]);
+    call.opaque(data)?;
+    Ok(call)
+}
+
+/// Bytes a READ asks for: enough to be real I/O, far below any server limit.
+const READ_COUNT: u32 = 16;
+/// stable_how4 FILE_SYNC4 (RFC 8881 §18.32.1).
+const WRITE_FILE_SYNC: u32 = 2;
+
 fn stateid(seqid: u32, other: [u8; 12]) -> Stateid {
     let mut id = [0; 16];
     id[..4].copy_from_slice(&seqid.to_be_bytes());
@@ -130,11 +228,36 @@ struct Open<'a> {
     claim: Claim<'a>,
 }
 
+/// Attribute bit 4 (size) in the first bitmap word, and the width of its value (RFC 8881 §5.8.1.5).
+const FATTR4_SIZE_WORD: u32 = 1 << 4;
+const SIZE_BYTES: u32 = 8;
+
+/// How an OPEN creates the file (RFC 8881 §18.16.1 openflag4, createhow4).
+enum Create {
+    No,
+    Unchecked,
+    /// UNCHECKED4 with createattrs `size = 0` (truncates an existing file).
+    Truncate,
+    Guarded,
+}
+
 fn open(args: &Open<'_>) -> Result<Call> {
+    open_how(args, &Create::No)
+}
+
+fn open_how(args: &Open<'_>, create: &Create) -> Result<Call> {
     let mut call = ops(&[OP_OPEN, args.seqid, args.access, args.deny]);
     call.quad(args.clientid);
     call.opaque(args.owner.as_bytes())?;
-    call.words(&[0]); // OPEN4_NOCREATE
+    match create {
+        Create::No => call.words(&[0]), // OPEN4_NOCREATE
+        Create::Unchecked => call.words(&[1, 0, 0, 0]),
+        Create::Guarded => call.words(&[1, 1, 0, 0]),
+        Create::Truncate => {
+            call.words(&[1, 0, 1, FATTR4_SIZE_WORD, SIZE_BYTES]);
+            call.quad(0);
+        }
+    }
     match args.claim {
         Claim::Null(name) => {
             call.words(&[0]); // CLAIM_NULL
@@ -182,13 +305,18 @@ fn reclaim_complete(one_fs: bool) -> Call {
 
 /// Walk the results of `reply` past SEQUENCE and the `before` operations, then read the OPEN stateid.
 fn open_stateid(reply: &[u8], before: &[u32]) -> Result<Stateid> {
+    result_stateid(reply, before, OP_OPEN)
+}
+
+/// The stateid `op` returns, after SEQUENCE and the `before` operations (OPEN, LOCK, LOCKU: stateid first).
+fn result_stateid(reply: &[u8], before: &[u32], op: u32) -> Result<Stateid> {
     let mut res = compound_results(reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY)?;
-    for op in before {
-        res.op(*op)?;
+    for earlier in before {
+        res.op(*earlier)?;
     }
-    res.op(OP_OPEN)?;
+    res.op(op)?;
     res.fixed()
 }
 
@@ -221,8 +349,8 @@ pub(crate) fn check(
     dir: &Path,
 ) -> Result<()> {
     let mut rec = Recorder::new((&mut stream, &mut capture), "state", peer, build);
-    let (client, first) = setup(&mut rec, nonce, &[])?;
-    let session = open_session(&mut rec, client, first, &[])?;
+    let (client, first_sequence) = setup(&mut rec, nonce, &[])?;
+    let session = open_session(&mut rec, client, first_sequence, &[])?;
     let mut seq = 0;
     let mut next = |cache: bool| {
         seq += 1;
@@ -600,6 +728,21 @@ pub(crate) fn check(
         3,
         &then(then(next(false), &putfh(&file)?), &close(0, &s2)),
     )?;
+    // Two clients, lock stateids, the special stateids and a scratch directory (state rows that need them).
+    let mut a = Client {
+        id: client,
+        session,
+        seq,
+    };
+    let mut b = clients::second_client(&mut rec, nonce)?;
+    let handles = Handles {
+        directory: &directory,
+        file: &file,
+    };
+    let held = clients::run(&mut rec, (&mut a, &mut b), first_sequence, &handles)?;
+    locks::run(&mut rec, &mut a, &handles, &held)?;
+    special::run(&mut rec, (&mut a, &mut b), &handles)?;
+    scratch::run(&mut rec, &mut a, &handles)?;
     rec.finish(dir)
 }
 
