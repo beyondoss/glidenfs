@@ -40,6 +40,14 @@ on E2B (12-21, exact + threaded): 400 seeds each, 192,000 + 240,000 steps, all
 invariants held, 1,385 of 11,760 deny OPENs of file 0 delayed (all judged
 legal). The 400 is that one run, not the default.
 
+Recovery (12-21). The suite runs a second time with `--recovery` and a courtesy
+client present (`the_suite_holds_with_recovery_on_and_a_courtesy_client_present`).
+In that configuration all three runners held at 400 seeds each on E2B. It found
+two defects the first configuration missed: the SETATTR and OPEN lock-order
+deadlock (audit F1, raced by `a_size_setattr_racing_an_open_of_the_same_file_is_answered`)
+and a CLOSE that met its own revocation and was told BAD_STATEID instead of
+EXPIRED.
+
 Mutants (12-21, E2B; `cargo test -p glidenfs --lib nfs::tests::concurrency`
 and `--test concurrency`, each with the one-line change below applied, all red):
 
