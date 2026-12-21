@@ -33,6 +33,26 @@ pub(crate) fn report(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
 
+/// A named count of peer-caused events. A peer can cause one per request, so
+/// the first, second, fourth, eighth... is reported, with the count: the log
+/// stays small under a flood and still shows the number in a release build.
+#[derive(Default)]
+pub(crate) struct Counter(std::sync::atomic::AtomicU64);
+
+impl Counter {
+    pub(crate) fn bump(&self, name: &str, cause: &dyn std::fmt::Display) {
+        let count = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            report(format_args!("{name}={count}: {cause}"));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static REPORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -45,7 +65,8 @@ pub(crate) fn reported() -> usize {
     REPORTED.with(std::cell::Cell::get)
 }
 
-fn invalid() -> io::Error {
+/// The command line or a control command does not match the grammar.
+fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "expected [--recovery] (--krb5i SERVICE | --attested) groups of ADDRESS PORT VOLUME_ROOT GRANT",
@@ -68,7 +89,7 @@ impl Peers {
             (true, true, "10.0.2.2,10.0.2.3") => Ok(Self::RestartGuests),
             (true, _, "10.0.2.2") => Ok(Self::Single(Ipv4Addr::new(10, 0, 2, 2))),
             (false, _, "127.0.0.1") => Ok(Self::Single(Ipv4Addr::LOCALHOST)),
-            _ => Err(invalid()),
+            _ => Err(usage()),
         }
     }
 
@@ -161,9 +182,9 @@ fn fixture_principal(peer: Ipv4Addr) -> Admitted {
 /// broadcast, and, outside the fixture, never loopback (every local
 /// process reaches loopback).
 fn tenant_path(addr: &str) -> io::Result<Ipv4Addr> {
-    let addr: Ipv4Addr = addr.parse().map_err(|_| invalid())?;
+    let addr: Ipv4Addr = addr.parse().map_err(|_| usage())?;
     if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
-        return Err(invalid());
+        return Err(usage());
     }
     Ok(addr)
 }
@@ -172,15 +193,15 @@ fn tenant_path(addr: &str) -> io::Result<Ipv4Addr> {
 fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
     #[cfg(not(feature = "fixture"))]
     if path.is_loopback() {
-        return Err(invalid());
+        return Err(usage());
     }
     let peers = peers
         .split(',')
         .map(|p| p.parse::<Ipv4Addr>().map(u32::from))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
+        .map_err(|_| usage())?;
     if !(1..=64).contains(&peers.len()) {
-        return Err(invalid());
+        return Err(usage());
     }
     Ok(Grant::Attested {
         path: path.into(),
@@ -193,7 +214,7 @@ fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
 pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (flags, args) = Flags::parse(args)?;
     if !args.len().is_multiple_of(4) {
-        return Err(invalid());
+        return Err(usage());
     }
     let exports = args.len() / 4;
     let pool = crate::pool::Pool::new(admission::CONNECTIONS, exports)?;
@@ -213,7 +234,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     };
     for group in args.chunks(4) {
         let [addr, port, root, peer] = group else {
-            return Err(invalid());
+            return Err(usage());
         };
         setup.add(addr, port, root, peer)?;
     }
@@ -259,7 +280,7 @@ impl<'a> Flags<'a> {
         #[cfg(feature = "krb5i")]
         let (service, args) = match args {
             [flag, service, rest @ ..] if flag == "--krb5i" => {
-                (Some(service.to_str().ok_or_else(invalid)?), rest)
+                (Some(service.to_str().ok_or_else(usage)?), rest)
             }
             _ => (None, args),
         };
@@ -274,7 +295,7 @@ impl<'a> Flags<'a> {
         #[cfg(feature = "krb5i")]
         let (services, args) = match args {
             [flag, list, rest @ ..] if service.is_some() && flag == "--krb5-services" => {
-                (parse_services(list.to_str().ok_or_else(invalid)?)?, rest)
+                (parse_services(list.to_str().ok_or_else(usage)?)?, rest)
             }
             _ => (glidenfs_kernels::admission::Services::standard(), args),
         };
@@ -325,17 +346,17 @@ impl Setup<'_> {
         root: &OsString,
         peer: &OsString,
     ) -> io::Result<()> {
-        let address = addr.to_str().ok_or_else(invalid)?;
-        let grant = peer.to_str().ok_or_else(invalid)?;
+        let address = addr.to_str().ok_or_else(usage)?;
+        let grant = peer.to_str().ok_or_else(usage)?;
         let (bind, access, scope) = self.access(address, grant)?;
         if !Path::new(root).join("v000").is_dir() {
-            return Err(invalid());
+            return Err(usage());
         }
         let port: u16 = port
             .to_str()
             .and_then(|p| p.parse().ok())
             .filter(|&p| p >= 1024)
-            .ok_or_else(invalid)?;
+            .ok_or_else(usage)?;
         self.claim_root(root)?;
         let path = Path::new(root).join("v000");
         let locked = crate::volume::LockedRoot::open(&path)?;
@@ -387,13 +408,13 @@ impl Setup<'_> {
                     Ipv4Addr::LOCALHOST
                 };
                 if tenant_path(address)? != local {
-                    return Err(invalid());
+                    return Err(usage());
                 }
                 let peers = Peers::fixture(guest, self.flags.recovery, grant)?;
                 (local, Access::Fixture(peers), b"trusted fixture".to_vec())
             }
             #[cfg(not(feature = "fixture"))]
-            None => return Err(invalid()),
+            None => return Err(usage()),
         })
     }
 
@@ -405,7 +426,7 @@ impl Setup<'_> {
             .iter()
             .any(|other| path.starts_with(other) || other.starts_with(&path))
         {
-            return Err(invalid());
+            return Err(usage());
         }
         self.roots.push(path);
         Ok(())
@@ -507,10 +528,10 @@ fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Service
             "krb5" => &mut services.none,
             "krb5i" => &mut services.integrity,
             "krb5p" => &mut services.privacy,
-            _ => return Err(invalid()),
+            _ => return Err(usage()),
         };
         if std::mem::replace(slot, true) {
-            return Err(invalid());
+            return Err(usage());
         }
     }
     Ok(services)

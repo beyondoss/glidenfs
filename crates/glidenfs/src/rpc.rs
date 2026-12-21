@@ -16,9 +16,7 @@ const AUTH_BODY_MAX: usize = 400;
 const PROC_UNAVAIL: u32 = 3;
 const GARBAGE_ARGS: u32 = 4;
 const MAX_RECORD: usize = 1024 * 1024;
-fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
-}
+const BAD_RECORD: &str = "malformed RPC record";
 
 /// A malformed record, keeping the decoder's reason.
 fn malformed(reason: impl std::fmt::Debug) -> io::Error {
@@ -33,14 +31,17 @@ fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
         let mark = u32::from_be_bytes(header);
         let start = buf.len();
         if !glidenfs_kernels::session_replay::reserve_fragment(buf, mark, MAX_RECORD) {
-            return Err(invalid());
+            return Err(crate::invalid(BAD_RECORD));
         }
-        input.read_exact(buf.get_mut(start..).ok_or_else(invalid)?)?;
+        input.read_exact(
+            buf.get_mut(start..)
+                .ok_or_else(|| crate::invalid(BAD_RECORD))?,
+        )?;
         if mark & LAST != 0 {
             return Ok(());
         }
     }
-    Err(invalid())
+    Err(crate::invalid(BAD_RECORD))
 }
 
 pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(180);
@@ -65,9 +66,10 @@ pub(crate) struct Link<'a> {
     pub(crate) source: Option<std::net::IpAddr>,
     /// The attested peer, for listeners that admit at accept.
     pub(crate) principal: Option<std::sync::Arc<glidenfs_kernels::admission::Principal>>,
-    /// Called once, after the first authenticated RPC.
+    /// Called once, after the first authenticated RPC. A failure ends the
+    /// connection: it must not stay on the pre-authentication limits.
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) on_auth: &'a mut dyn FnMut(),
+    pub(crate) on_auth: &'a mut dyn FnMut() -> io::Result<()>,
 }
 
 /// Reads and writes fail with `TimedOut` once the total pre-authentication
@@ -132,12 +134,13 @@ pub(crate) fn tcp_connection(
             .map(|_| std::time::Instant::now() + PRE_AUTH),
     );
     let mut slot = preauth;
-    let mut authenticated = || {
+    let mut authenticated = || -> io::Result<()> {
         if slot.take().is_some() {
             until.set(None);
-            let _ = stream.set_read_timeout(Some(IDLE));
-            let _ = stream.set_write_timeout(Some(IDLE));
+            stream.set_read_timeout(Some(IDLE))?;
+            stream.set_write_timeout(Some(IDLE))?;
         }
+        Ok(())
     };
     let result = drive(
         io::BufReader::with_capacity(
@@ -190,7 +193,7 @@ pub(crate) fn connection(
         &mut Link {
             source: None,
             principal: Some(std::sync::Arc::new(crate::session::test_principal())),
-            on_auth: &mut || {},
+            on_auth: &mut || Ok(()),
         },
     )
 }
@@ -231,7 +234,7 @@ fn drive<R: Read>(
                 backchannel_reply(xid, x.0, sessions, bindings)?;
                 continue;
             }
-            _ => return Err(invalid()),
+            _ => return Err(crate::invalid(BAD_RECORD)),
         }
         out.0.clear();
         out.words(&[0, xid, 1]);
@@ -254,7 +257,7 @@ fn drive<R: Read>(
             };
             let reply = acceptor.dispatch(&request, &mut out, sessions, &mut call);
             if call.authenticated {
-                (link.on_auth)();
+                (link.on_auth)()?;
             }
             if reply {
                 send(&mut out, &mut socket)?;

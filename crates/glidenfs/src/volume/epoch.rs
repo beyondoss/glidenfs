@@ -16,9 +16,7 @@ const VERSION: &[u8; 8] = b"GNFSEP02";
 const WIDTH: usize = 24 + blake3::OUT_LEN;
 const OLD_WIDTH: usize = 16 + blake3::OUT_LEN;
 
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid write verifier epoch")
-}
+const BAD_EPOCH: &str = "invalid write verifier epoch";
 
 /// The client snapshot is older than the one an earlier instance loaded, or
 /// newer than this instance's counter: part of the volume was restored.
@@ -48,26 +46,30 @@ fn previous(bytes: &[u8], binding: &[u8; 32]) -> io::Result<(u64, u64)> {
     if bytes == NEW {
         return Ok((0, 0));
     }
-    let (body, tag) = bytes.split_last_chunk::<32>().ok_or_else(invalid)?;
+    let (body, tag) = bytes
+        .split_last_chunk::<32>()
+        .ok_or_else(|| crate::invalid(BAD_EPOCH))?;
     if blake3::keyed_hash(binding, body) != *tag {
-        return Err(invalid());
+        return Err(crate::invalid(BAD_EPOCH));
     }
     let (value, floor) = match (body.strip_prefix(VERSION), body.strip_prefix(PREVIOUS)) {
         (Some(value), _) if bytes.len() == WIDTH => {
-            let (epoch, floor) = value.split_first_chunk::<8>().ok_or_else(invalid)?;
+            let (epoch, floor) = value
+                .split_first_chunk::<8>()
+                .ok_or_else(|| crate::invalid(BAD_EPOCH))?;
             (
                 *epoch,
-                u64::from_be_bytes(floor.try_into().map_err(|_| invalid())?),
+                u64::from_be_bytes(floor.try_into().map_err(|_| crate::invalid(BAD_EPOCH))?),
             )
         }
         (_, Some(value)) if bytes.len() == OLD_WIDTH => {
-            (value.try_into().map_err(|_| invalid())?, 0)
+            (value.try_into().map_err(|_| crate::invalid(BAD_EPOCH))?, 0)
         }
-        _ => return Err(invalid()),
+        _ => return Err(crate::invalid(BAD_EPOCH)),
     };
     let epoch = u64::from_be_bytes(value);
     if epoch == 0 || floor >= epoch {
-        return Err(invalid());
+        return Err(crate::invalid(BAD_EPOCH));
     }
     Ok((epoch, floor))
 }
@@ -291,12 +293,17 @@ mod tests {
             assert!(reserve(dir, &KEY, b"replacement").is_err());
             assert_eq!(fs::read(&file)?, good);
             for len in 0..WIDTH {
-                fs::write(&file, good.get(..len).ok_or_else(invalid)?)?;
+                fs::write(
+                    &file,
+                    good.get(..len).ok_or_else(|| crate::invalid(BAD_EPOCH))?,
+                )?;
                 assert!(attempt().is_err());
             }
             for i in 0..WIDTH {
                 let mut damaged = good.clone();
-                *damaged.get_mut(i).ok_or_else(invalid)? ^= 1;
+                *damaged
+                    .get_mut(i)
+                    .ok_or_else(|| crate::invalid(BAD_EPOCH))? ^= 1;
                 fs::write(&file, damaged)?;
                 assert!(attempt().is_err());
             }
@@ -391,7 +398,7 @@ mod tests {
             let path = dir.join(".glidenfs-clients");
             fs::write(&path, first)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            let error = boot().err().ok_or_else(invalid)?;
+            let error = boot().err().ok_or_else(|| crate::invalid(BAD_EPOCH))?;
             let rollback = error.get_ref().and_then(|e| e.downcast_ref::<Rollback>());
             assert!(rollback.is_some_and(|r| (r.stamp, r.floor) == (1, 2)));
             Ok(())

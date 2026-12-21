@@ -21,6 +21,12 @@ pub use server::serve_until;
 #[cfg(feature = "fixture")]
 pub use session::set_fixture_lease_seconds;
 
+/// A malformed or corrupt input, named by `what`: the one `InvalidData` error
+/// every module that rejects stored or received bytes builds.
+pub(crate) fn invalid(what: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what)
+}
+
 mod nfs;
 mod pool;
 mod session;

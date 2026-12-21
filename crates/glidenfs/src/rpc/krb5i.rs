@@ -23,7 +23,7 @@ use std::{
     collections::HashMap,
     io,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
     time::{Duration, Instant},
 };
 const GSS: u32 = 6;
@@ -75,6 +75,9 @@ mod seam {
 
 enum Failure {
     BadCred,
+    /// The request did not decode. It answers like `BadCred` and keeps the
+    /// decoder's status, so a count names the cause.
+    Malformed(Status),
     Rejected,
     BadVerifier,
     Credential,
@@ -83,8 +86,39 @@ enum Failure {
     Silent,
 }
 impl From<Status> for Failure {
-    fn from(_: Status) -> Self {
-        Self::BadCred
+    fn from(status: Status) -> Self {
+        Self::Malformed(status)
+    }
+}
+
+impl Failure {
+    /// The `auth_stat` the peer is answered with (RFC 5531 §9, RFC 2203 §5.3.3.3).
+    /// `Silent` sends no reply.
+    fn reason(&self) -> Option<u32> {
+        match self {
+            Self::Silent => None,
+            Self::BadCred | Self::Malformed(_) => Some(1),
+            Self::Rejected => Some(2),
+            Self::BadVerifier => Some(3),
+            Self::Weak => Some(5),
+            Self::Credential => Some(13),
+            Self::Context => Some(14),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(status) => write!(f, "malformed ({status:?})"),
+            Self::BadCred => f.write_str("bad credential"),
+            Self::Rejected => f.write_str("rejected"),
+            Self::BadVerifier => f.write_str("bad verifier"),
+            Self::Weak => f.write_str("weak"),
+            Self::Credential => f.write_str("credential problem"),
+            Self::Context => f.write_str("context problem"),
+            Self::Silent => f.write_str("silent"),
+        }
     }
 }
 type Result<T> = std::result::Result<T, Failure>;
@@ -223,6 +257,9 @@ pub(crate) struct Acceptor {
     contexts: Mutex<HashMap<Handle, Arc<Mutex<Context>>>>,
     /// Established contexts per principal, capped by the admission kernel.
     established: Counted<Vec<u8>>,
+    /// Calls refused for their credential, verifier or context, whoever sent
+    /// them: the count an operator watches for a guessing or replaying peer.
+    credential_failures: crate::server::Counter,
 }
 
 fn principal(name: &str) -> io::Result<Name> {
@@ -253,7 +290,12 @@ fn negotiation_room(table: &HashMap<Handle, Arc<Mutex<Context>>>, source: Option
                 export += 1;
                 mine += usize::from(ctx.source == source);
             }
-            Err(_) => export += 1,
+            Err(TryLockError::WouldBlock) => export += 1,
+            // A poisoned context still counts, so the table fails closed.
+            Err(TryLockError::Poisoned(e)) => {
+                crate::session::poisoned(&e);
+                export += 1;
+            }
             Ok(_) => {}
         }
     }
@@ -340,6 +382,7 @@ impl Acceptor {
             },
             contexts: Mutex::default(),
             established: Counted::new(admission::may_establish),
+            credential_failures: crate::server::Counter::default(),
         })
     }
     /// Whether a call by `who` under `service` gets WRONGSEC on filehandle
@@ -513,17 +556,15 @@ impl Acceptor {
         export: &Export,
         call: &mut Call<'_>,
     ) -> bool {
-        let result = self.authenticate(request, out, export, call);
-        let reason = match result {
-            Ok(()) => return true,
-            Err(Failure::Silent) => return false,
-            Err(Failure::BadCred) => 1,
-            Err(Failure::Rejected) => 2,
-            Err(Failure::BadVerifier) => 3,
-            Err(Failure::Weak) => 5,
-            Err(Failure::Credential) => 13,
-            Err(Failure::Context) => 14,
+        let Err(failure) = self.authenticate(request, out, export, call) else {
+            return true;
         };
+        let Some(reason) = failure.reason() else {
+            return false;
+        };
+        // The peer caused this, so it is counted, not logged per event.
+        self.credential_failures
+            .bump("credential_failures", &failure);
         out.0.truncate(12);
         out.words(&[1, 1, reason]);
         true
@@ -1559,6 +1600,9 @@ mod tests {
                 3,
             ),
         ];
+        // Each of these is a peer's credential failure and is counted, whether
+        // or not a release build's log is read (fail loud).
+        let (counted, refused) = (p.acceptor.credential_failures.get(), bad.len() as u64);
         for (n, (fields, reason)) in bad.into_iter().enumerate() {
             let fields = Fields {
                 flavor: GSS,
@@ -1570,6 +1614,11 @@ mod tests {
                 "malformed call {n}"
             );
         }
+        assert_eq!(
+            p.acceptor.credential_failures.get() - counted,
+            refused,
+            "every refused credential is counted"
+        );
         // An authenticated call to another program or version is answered
         // under the context (RFC 2203 §5.3.3): accepted with the GSS verifier,
         // then PROG_UNAVAIL, or PROG_MISMATCH with the supported range.

@@ -30,17 +30,12 @@ pub(super) struct Snapshot {
     epoch: u64,
 }
 
-fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid recovery client snapshot",
-    )
-}
+const BAD_SNAPSHOT: &str = "invalid recovery client snapshot";
 
 // The first 24 bytes identify the owner. Exactly one incarnation per owner.
 fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
     if !records.is_sorted_by(|a, b| a.first_chunk::<24>() < b.first_chunk::<24>()) {
-        return Err(invalid());
+        return Err(crate::invalid(BAD_SNAPSHOT));
     }
     Ok(())
 }
@@ -75,32 +70,42 @@ impl Snapshot {
         let mut bytes = Vec::new();
         file.take(u64::try_from(MAX_BYTES + 1).map_err(io::Error::other)?)
             .read_to_end(&mut bytes)?;
-        let (body, tag) = bytes.split_last_chunk::<32>().ok_or_else(invalid)?;
+        let (body, tag) = bytes
+            .split_last_chunk::<32>()
+            .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?;
         if bytes.len() > MAX_BYTES || blake3::keyed_hash(key, body) != *tag {
-            return Err(invalid());
+            return Err(crate::invalid(BAD_SNAPSHOT));
         }
         let (payload, width) = if let Some(bytes) = body.strip_prefix(VERSION) {
-            let (payload, stamp) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
+            let (payload, stamp) = bytes
+                .split_last_chunk::<8>()
+                .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?;
             snapshot.loaded = Some(u64::from_be_bytes(*stamp));
             (payload, WIDTH)
         } else if let Some(bytes) = body.strip_prefix(PREVIOUS) {
             (bytes, WIDTH)
         } else {
-            (body.strip_prefix(LEGACY).ok_or_else(invalid)?, 32)
+            (
+                body.strip_prefix(LEGACY)
+                    .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?,
+                32,
+            )
         };
         let chunks = payload.chunks_exact(width);
         if !chunks.remainder().is_empty() || chunks.len() > LIMIT {
-            return Err(invalid());
+            return Err(crate::invalid(BAD_SNAPSHOT));
         }
         // Check order and duplicates before collection can normalize them.
         validate(chunks.clone())?;
         let mut records = Records::new();
         for chunk in chunks {
-            let (record, tag) = chunk.split_first_chunk::<32>().ok_or_else(invalid)?;
+            let (record, tag) = chunk
+                .split_first_chunk::<32>()
+                .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?;
             let kind = match tag {
                 [] | [1] => Kind::Eligible,
                 [0] => Kind::Participant,
-                _ => return Err(invalid()),
+                _ => return Err(crate::invalid(BAD_SNAPSHOT)),
             };
             records.insert(*record, kind);
         }
@@ -109,7 +114,7 @@ impl Snapshot {
 
     pub(super) fn store(&self, records: &Records) -> io::Result<()> {
         if records.len() > LIMIT {
-            return Err(invalid());
+            return Err(crate::invalid(BAD_SNAPSHOT));
         }
         validate(records.keys().map(<[u8; 32]>::as_slice))?;
         let mut bytes =

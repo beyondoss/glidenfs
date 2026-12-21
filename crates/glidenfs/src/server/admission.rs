@@ -1,6 +1,6 @@
 //! One guaranteed admission slot per listener. Remaining slots are shared.
 //! The lock covers counter updates only, never thread creation or RPCs.
-use crate::pool::Shape;
+use crate::{pool::Shape, session::lock};
 use glidenfs_kernels::admission::{may_preauth_from, may_preauth_pool};
 use std::{
     collections::HashMap,
@@ -36,9 +36,10 @@ impl<K: Hash + Eq + Clone> Counted<K> {
     }
 
     /// Refuse, rather than queue, once the key is at its cap. A poisoned
-    /// table refuses too: a panic already stops the server.
+    /// table refuses too, and `lock` reports it: a panic already stops the
+    /// server.
     pub(crate) fn acquire(&self, key: &K) -> Option<Slot<K>> {
-        let mut held = self.held.lock().ok()?;
+        let mut held = lock(&self.held).ok()?;
         let n = held.get(key).copied().unwrap_or(0);
         if !(self.allow)(n) {
             return None;
@@ -53,7 +54,9 @@ impl<K: Hash + Eq + Clone> Counted<K> {
 
 impl<K: Hash + Eq> Drop for Slot<K> {
     fn drop(&mut self) {
-        let Ok(mut held) = self.held.lock() else {
+        // A poisoned table stays poisoned: `lock` reports it, and every later
+        // acquire refuses.
+        let Ok(mut held) = lock(&self.held) else {
             return;
         };
         if let Some(n) = held.get_mut(&self.key) {
@@ -161,5 +164,25 @@ mod tests {
             .collect();
         assert_eq!(held.len(), PRE_AUTH_PER_SOURCE);
         assert!(pool.acquire(ip(2)).is_some());
+
+        // Fail loud: a table whose holder panicked refuses every new
+        // connection, and each refusal and each lost release is reported.
+        let poisoned = Counted::new(may_preauth_from);
+        let table = Arc::clone(&poisoned.held);
+        let slot = poisoned.acquire(&ip(3));
+        assert!(slot.is_some());
+        assert!(
+            std::thread::spawn(move || {
+                let _held = table.lock();
+                panic!("poison the admission table");
+            })
+            .join()
+            .is_err()
+        );
+        let before = crate::server::reported();
+        assert!(poisoned.acquire(&ip(3)).is_none());
+        assert_eq!(crate::server::reported(), before + 1, "refusal reported");
+        drop(slot);
+        assert_eq!(crate::server::reported(), before + 2, "lost slot reported");
     }
 }

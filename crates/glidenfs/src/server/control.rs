@@ -111,7 +111,7 @@ impl<'scope> Revocations<'scope, '_> {
             .strip_prefix(b"REVOKE ")
             .and_then(|s| std::str::from_utf8(s).ok())
             .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(invalid)?;
+            .ok_or_else(usage)?;
         if let Some(&success) = self.completed.get(&port) {
             return reply(port, success);
         }
@@ -122,11 +122,11 @@ impl<'scope> Revocations<'scope, '_> {
         let target = exports
             .iter()
             .find(|target| target.port == port)
-            .ok_or_else(invalid)?;
+            .ok_or_else(usage)?;
         let acceptor = target
             .export
             .as_ref()
-            .map(|export| export.sessions.integrity.as_ref().ok_or_else(invalid))
+            .map(|export| export.sessions.integrity.as_ref().ok_or_else(usage))
             .transpose()?;
         if let Some(a) = acceptor {
             a.grant.revoke();
@@ -179,10 +179,10 @@ fn pump<'scope>(
         if count == 0 {
             return Err(io::Error::other("grant controller closed"));
         }
-        for &byte in buf.get(..count).ok_or_else(invalid)? {
+        for &byte in buf.get(..count).ok_or_else(usage)? {
             if byte != b'\n' {
                 if line.len() >= COMMAND_MAX {
-                    return Err(invalid());
+                    return Err(usage());
                 }
                 line.push(byte);
                 continue;
@@ -200,8 +200,8 @@ mod tests {
     #[test]
     fn revoke_stops_admission_before_the_last_send_finishes() -> io::Result<()> {
         let grant = Grant::default();
-        let a = grant.enter().ok_or_else(invalid)?;
-        let b = grant.enter().ok_or_else(invalid)?;
+        let a = grant.enter().ok_or_else(usage)?;
+        let b = grant.enter().ok_or_else(usage)?;
         grant.revoke();
         assert!(grant.enter().is_none());
         drop(a);

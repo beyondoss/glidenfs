@@ -62,7 +62,7 @@ pub(crate) fn lock_io<T>(m: &Mutex<T>) -> io::Result<MutexGuard<'_, T>> {
         io::Error::other("a lock holder panicked")
     })
 }
-fn poisoned<G>(e: &std::sync::PoisonError<G>) {
+pub(crate) fn poisoned<G>(e: &std::sync::PoisonError<G>) {
     crate::server::report(format_args!("poisoned lock, failing closed: {e}"));
 }
 /// The operation count an aborted request records. Only a lone SEQUENCE is
