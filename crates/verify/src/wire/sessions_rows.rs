@@ -1,14 +1,12 @@
 //! Audit rows of verify/audit/sessions.md, recorded against Linux nfsd and GlideNFS (RFC 8881 §2.10.6,
 //! §18.34-18.37, §18.46, §18.50). Each step is one COMPOUND. The outcome each row requires lives in
 //! verify/evidence/sessions.toml and is decided by verify/duvet/rowev.py from the capture, never here.
-use super::evidence::{Recorder, Rows};
+use super::evidence::{Recorder, Rows, create_session, ops, open_session, sequence, setup, then, OP_PUTROOTFH, SLOTS};
 use super::*;
 use std::path::Path;
 
-const SLOTS: u32 = 4;
 const BOGUS_SESSION: Id = [0xee; 16];
 const FORE_CHANNEL: u32 = 1;
-const OP_PUTROOTFH: u32 = 24;
 
 const CL8: (&str, &[u64]) = ("CL8", &[827_264]);
 const CL32: (&str, &[u64]) = ("CL32", &[1_446_146]);
@@ -30,77 +28,6 @@ const SQ12: (&str, &[u64]) = ("SQ12", &[942_163]);
 const SS11: (&str, &[u64]) = ("SS11", &[1_280_336]);
 const SS15: (&str, &[u64]) = ("SS15", &[942_021]);
 
-fn ops(words: &[u32]) -> Call {
-    let mut call = Call::default();
-    call.words(words);
-    call
-}
-
-fn sequence(session: &Id, seq: u32, slot: u32, cache: bool) -> Call {
-    let mut call = ops(&[53]);
-    call.0.extend_from_slice(session);
-    call.words(&[seq, slot, slot, u32::from(cache)]);
-    call
-}
-
-fn then(mut first: Call, second: &Call) -> Call {
-    first.0.extend_from_slice(&second.0);
-    first
-}
-
-fn exchange_id(nonce: u64) -> Result<Call> {
-    let mut call = ops(&[42]);
-    call.quad(nonce);
-    call.opaque(format!("rows-{nonce}").as_bytes())?;
-    call.words(&[0, 0, 0]);
-    Ok(call)
-}
-
-fn create_session(client: u64, seq: u32) -> Call {
-    let mut call = ops(&[43]);
-    call.quad(client);
-    // Fore channel: no pad, 1 MiB request and response, 4 KiB cached reply, 16 ops, SLOTS slots, no
-    // RDMA IRD; back channel 4 KiB, 2 ops, 1 request; no callback program; one AUTH_NONE parm.
-    call.words(&[
-        seq, 0, 0, 1_048_576, 1_048_576, 4096, 16, SLOTS, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
-    ]);
-    call
-}
-
-/// Skip the RPC accepted-reply header, check the COMPOUND status word and return what follows the
-/// operation count. The decoder in rowev.py judges every status; this only feeds later requests.
-fn compound_results(reply: &[u8]) -> Result<Xdr<'_>> {
-    let mut res = Xdr(reply);
-    res.word()?;
-    for (field, value) in [
-        ("REPLY", 1),
-        ("ACCEPTED", 0),
-        ("verifier", 0),
-        ("length", 0),
-        ("SUCCESS", 0),
-    ] {
-        res.expect(field, value)?;
-    }
-    res.word()?; // COMPOUND status
-    res.opaque(256)?; // tag
-    res.word()?; // count
-    Ok(res)
-}
-
-fn setup(rec: &mut Recorder<'_>, nonce: u64) -> Result<(u64, u32)> {
-    let sent = rec.call("exchange-id", &[CL8], 1, &exchange_id(nonce)?)?;
-    let mut res = compound_results(&sent.reply)?;
-    res.op(42)?;
-    Ok((res.quad()?, res.word()?))
-}
-
-fn open_session(rec: &mut Recorder<'_>, client: u64, first: u32) -> Result<Id> {
-    let sent = rec.call("create-session", &[CS3], 1, &create_session(client, first))?;
-    let mut res = compound_results(&sent.reply)?;
-    res.op(43)?;
-    res.fixed()
-}
-
 fn step(
     rec: &mut Recorder<'_>,
     name: &'static str,
@@ -119,7 +46,7 @@ pub(crate) fn check(
     dir: &Path,
 ) -> Result<()> {
     let mut rec = Recorder::new((&mut stream, &mut capture), "sessions", peer, build);
-    let (client, first) = setup(&mut rec, nonce)?;
+    let (client, first) = setup(&mut rec, nonce, &[CL8])?;
     // Before the session exists: operations that must stand alone, and unknown identifiers.
     step(
         &mut rec,
@@ -135,7 +62,7 @@ pub(crate) fn check(
         1,
         &create_session(client ^ (0x5555 << 48), first),
     )?;
-    let session = open_session(&mut rec, client, first)?;
+    let session = open_session(&mut rec, client, first, &[CS3])?;
     step(
         &mut rec,
         "no-seq-putrootfh",

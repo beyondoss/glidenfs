@@ -7,6 +7,10 @@ use super::*;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
+/// Slots a recorded session offers; a case that needs a slot beyond the table uses a larger index.
+pub(super) const SLOTS: u32 = 4;
+pub(super) const OP_PUTROOTFH: u32 = 24;
+
 /// The capture file a recorder writes next to `evidence.json`.
 pub(super) const CAPTURE: &str = "client.wire";
 
@@ -149,4 +153,84 @@ impl<'a> Recorder<'a> {
             .map_err(|e| e.to_string())?;
         out.write_all(text.as_bytes()).map_err(|e| e.to_string())
     }
+}
+
+pub(super) fn ops(words: &[u32]) -> Call {
+    let mut call = Call::default();
+    call.words(words);
+    call
+}
+
+pub(super) fn sequence(session: &Id, seq: u32, slot: u32, cache: bool) -> Call {
+    let mut call = ops(&[53]);
+    call.0.extend_from_slice(session);
+    call.words(&[seq, slot, slot, u32::from(cache)]);
+    call
+}
+
+pub(super) fn then(mut first: Call, second: &Call) -> Call {
+    first.0.extend_from_slice(&second.0);
+    first
+}
+
+pub(super) fn exchange_id(nonce: u64) -> Result<Call> {
+    let mut call = ops(&[42]);
+    call.quad(nonce);
+    call.opaque(format!("rows-{nonce}").as_bytes())?;
+    call.words(&[0, 0, 0]);
+    Ok(call)
+}
+
+pub(super) fn create_session(client: u64, seq: u32) -> Call {
+    let mut call = ops(&[43]);
+    call.quad(client);
+    // Fore channel: no pad, 1 MiB request and response, 4 KiB cached reply, 16 ops, SLOTS slots, no
+    // RDMA IRD; back channel 4 KiB, 2 ops, 1 request; no callback program; one AUTH_NONE parm.
+    call.words(&[
+        seq, 0, 0, 1_048_576, 1_048_576, 4096, 16, SLOTS, 0, 0, 4096, 4096, 0, 2, 1, 0, 0, 1, 0,
+    ]);
+    call
+}
+
+/// Skip the RPC accepted-reply header, check the COMPOUND status word and return what follows the
+/// operation count. The decoder in rowev.py judges every status; this only feeds later requests.
+pub(super) fn compound_results(reply: &[u8]) -> Result<Xdr<'_>> {
+    let mut res = Xdr(reply);
+    res.word()?;
+    for (field, value) in [
+        ("REPLY", 1),
+        ("ACCEPTED", 0),
+        ("verifier", 0),
+        ("length", 0),
+        ("SUCCESS", 0),
+    ] {
+        res.expect(field, value)?;
+    }
+    res.word()?; // COMPOUND status
+    res.opaque(256)?; // tag
+    res.word()?; // count
+    Ok(res)
+}
+
+pub(super) fn setup(
+    rec: &mut Recorder<'_>,
+    nonce: u64,
+    rows: Rows<'_>,
+) -> Result<(u64, u32)> {
+    let sent = rec.call("exchange-id", rows, 1, &exchange_id(nonce)?)?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(42)?;
+    Ok((res.quad()?, res.word()?))
+}
+
+pub(super) fn open_session(
+    rec: &mut Recorder<'_>,
+    client: u64,
+    first: u32,
+    rows: Rows<'_>,
+) -> Result<Id> {
+    let sent = rec.call("create-session", rows, 1, &create_session(client, first))?;
+    let mut res = compound_results(&sent.reply)?;
+    res.op(43)?;
+    res.fixed()
 }

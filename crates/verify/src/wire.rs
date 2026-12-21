@@ -18,6 +18,8 @@ pub(crate) mod commit_stale;
 #[cfg(test)]
 pub(crate) mod commit_uncached;
 #[cfg(test)]
+pub(crate) mod commit_rows;
+#[cfg(test)]
 pub(crate) mod evidence;
 #[cfg(test)]
 pub(crate) mod sessions_rows;
