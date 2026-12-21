@@ -14,6 +14,7 @@ from xml.etree import ElementTree
 
 import commit_pilot
 import mounted
+import steps as steps_module
 from commit_range import retry_within_window
 from upstream import outcomes
 
@@ -498,7 +499,47 @@ def partial_reference(data):
             "Neither peer has a result for this case on this build.")
 
 
-def collect(root, out, run, src, data):
+LIVE_STEPS = tuple("live_ext4_" + case for case in sorted(LIVE_CASES - {"commit_tags"}))
+PROFILE_STEPS = ("rpc", "conformance", "check", "isolate", "mounted")
+BOUNDARY_STEPS = ("args", "limits", "uncached", "stale", "budget")
+WRITEBACK_RUNS = (*WRITEBACK.values(), OVERLAP)
+STEPS = ("build", "rust", "verus", "two_restarts", *LIVE_STEPS, "replay", *PROFILE_STEPS, "upstream", "commit",
+         *BOUNDARY_STEPS, *WRITEBACK_RUNS, "writeback", "overlap", "restart", "resend",
+         "ranges", "reclaim", CACHE_WRITEBACK, "cache_writeback", "share_links", "links", "seal")
+# Steps whose output another step decodes. Rows never appear here; their needs are derived.
+STEP_NEEDS = {
+    "commit": ("upstream", "conformance", "live_ext4_operations", "live_ext4_commit_access"),
+    "writeback": tuple(WRITEBACK.values()),
+    "overlap": (OVERLAP,),
+    "cache_writeback": (CACHE_WRITEBACK, "ranges"),
+    "reclaim": ("ranges",),
+    **{p: ("live_ext4_commit_" + p, "upstream") for p in BOUNDARY_STEPS},
+}
+ALWAYS = ("build", "seal")
+
+
+def step_of(token):
+    """The step that produces what a test, proof or data-key name refers to, or None."""
+    if token in STEPS:
+        return token
+    if token.startswith(LIVE) and token != LIVE:
+        return "live_ext4_" + token.removeprefix(LIVE)
+    if token.startswith(WRITEBACK_SUITE + " fixture::writeback::"):
+        return token.rsplit("::", 1)[1]
+    if token == RECOVERY:
+        return "two_restarts"
+    if "::" in token:
+        return "rust" if " " in token else "verus"
+    return None
+
+
+def needs_of(*functions):
+    """Steps that the given checks read, derived from the names they mention."""
+    found = {step_of(token) for token in steps_module.references(functions)}
+    return steps_module.close(found & set(STEPS), STEP_NEEDS) | set(ALWAYS)
+
+
+def collect(root, out, run, src, data, steps):
     require(os.access(root / "target/pynfs-env/bin/python3", os.X_OK),
             "missing target/pynfs-env/bin/python3, follow verify/suite.md")
     for path in inputs(root):
@@ -520,6 +561,9 @@ def collect(root, out, run, src, data):
     env["PATH"] = str(root / "target/pynfs-env/bin") + os.pathsep + env["PATH"]
     target = src / "target"
     commands = data["commands"] = []
+    tests, binaries, references = {}, {}, {}
+    data["tests"], data["references"], data["profiles"] = tests, references, {}
+    built = {}
 
     def execute(log, *args, cwd=src, **overrides):
         print(f"Collecting {log}", flush=True)
@@ -538,178 +582,235 @@ def collect(root, out, run, src, data):
             raise ValueError(f"{log} failed ({result.returncode}), see {run / log} and its stderr")
         return (run / log).read_text()
 
-    execute("rustc.log", "rustc", "-vV")
-    execute("cargo.log", "cargo", "-Vv")
-    execute("nextest.log", "cargo", "nextest", "--version")
-    table = execute("share.in", sys.executable, "verify/share_table.py", out / "inputs")
-    require(table == (src / "verify/fixtures/share-status.in").read_text(), "stale share table")
-    # `--workspace --features pkg/feature` leaves the server binary without its features
-    # (the guest would refuse the trusted loopback fixture, D6): name each package.
-    execute("build.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-verify", "--features", "krb5i")
-    execute("build-server.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs", "--features", "krb5i,fixture")
+    @steps("build", fatal=True)
+    def build():
+        execute("rustc.log", "rustc", "-vV")
+        execute("cargo.log", "cargo", "-Vv")
+        execute("nextest.log", "cargo", "nextest", "--version")
+        table = execute("share.in", sys.executable, "verify/share_table.py", out / "inputs")
+        require(table == (src / "verify/fixtures/share-status.in").read_text(), "stale share table")
+        # `--workspace --features pkg/feature` leaves the server binary without its features
+        # (the guest would refuse the trusted loopback fixture, D6): name each package.
+        execute("build.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-verify", "--features", "krb5i")
+        execute("build-server.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs", "--features", "krb5i,fixture")
+        built["server"], built["verifier"] = run / "server", run / "verifier"
+        shutil.copy(target / "release/glidenfs", built["server"])
+        shutil.copy(target / "release/glidenfs-verify", built["verifier"])
+        shutil.copy(target / "release/mount-probe", run / "mount-probe")
+        built["candidate"] = digest(built["server"])
+        if os.environ.get("CANDIDATE"):
+            require(built["candidate"] == digest(Path(os.environ["CANDIDATE"])), "different candidate")
+        print(f"Release server SHA-256 {built['candidate']}", flush=True)
+        listing = json.loads(execute("list.json", "cargo", "nextest", "list", *FEATURES,
+                                     "--message-format", "json"))
+        for suite, spec in listing["rust-suites"].items():
+            require(spec["status"] == "listed", f"cannot list {suite}")
+            path = Path(spec["binary-path"])
+            binaries[suite] = path
+            shutil.copy(path, run / path.name)
+            for test, info in spec["testcases"].items():
+                tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
+        built["expected"] = {key for key, status in tests.items() if status == "PENDING"}
+        built["live"] = {key for key in tests if key.startswith(LIVE)}
+        require(built["live"] == {LIVE + name for name in LIVE_CASES}, "unexpected live test roster")
+        require(REQUIRED_TESTS <= built["expected"] and RECOVERY in tests
+                and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
+                        for name in (*WRITEBACK.values(), OVERLAP, CACHE_WRITEBACK))
+                and tests.get(TAG_CASE) == "IGNORED"
+                and listing["test-count"] == len(tests), "unexpected test roster")
+        properties = {key for key in tests if key.startswith("glidenfs::properties ")}
+        require(len(properties) >= 19 and len(properties & built["expected"]) >= 18,
+                "incomplete Hegel property roster")
+        engine = run / "hegel"
+        engine.mkdir()
+        for path in engine_files(target, binaries["glidenfs::properties"]):
+            shutil.copyfile(path, engine / path.name)
+        data["harnesses"] = {suite: path.name for suite, path in binaries.items()}
+        data["linux"] = {"release": os.uname().release,
+                         "image": digest(Path("/boot/vmlinuz-" + os.uname().release))}
+        tests[TAG_CASE] = tests[TAG_REFERENCE] = "BLOCKED"
+
     server, verifier = run / "server", run / "verifier"
-    shutil.copy(target / "release/glidenfs", server)
-    shutil.copy(target / "release/glidenfs-verify", verifier)
-    shutil.copy(target / "release/mount-probe", run / "mount-probe")
-    candidate = digest(server)
-    if os.environ.get("CANDIDATE"):
-        require(candidate == digest(Path(os.environ["CANDIDATE"])), "different candidate")
-    print(f"Release server SHA-256 {candidate}", flush=True)
-    listing = json.loads(execute("list.json", "cargo", "nextest", "list", *FEATURES,
-                                 "--message-format", "json"))
-    tests = {}
-    binaries = {}
-    for suite, spec in listing["rust-suites"].items():
-        require(spec["status"] == "listed", f"cannot list {suite}")
-        path = Path(spec["binary-path"])
-        binaries[suite] = path
-        shutil.copy(path, run / path.name)
-        for test, info in spec["testcases"].items():
-            tests[f"{suite} {test}"] = "IGNORED" if info["ignored"] else "PENDING"
-    expected = {key for key, status in tests.items() if status == "PENDING"}
-    live = {key for key in tests if key.startswith(LIVE)}
-    require(REQUIRED_TESTS <= expected and RECOVERY in tests
-            and all(tests.get(WRITEBACK_SUITE + " fixture::writeback::" + name) == "IGNORED"
-                    for name in (*WRITEBACK.values(), OVERLAP, CACHE_WRITEBACK))
-            and tests.get(TAG_CASE) == "IGNORED"
-            and listing["test-count"] == len(tests), "unexpected test roster")
-    properties = {key for key in tests if key.startswith("glidenfs::properties ")}
-    require(len(properties) >= 19 and len(properties & expected) >= 18,
-            "incomplete Hegel property roster")
-    engine = run / "hegel"
-    engine.mkdir()
-    for path in engine_files(target, binaries["glidenfs::properties"]):
-        shutil.copyfile(path, engine / path.name)
-    data["tests"] = tests
-    data["harnesses"] = {suite: path.name for suite, path in binaries.items()}
-    try:
+    candidate = lambda: built["candidate"]  # noqa: E731 - read after the build step ran
+
+    @steps("rust")
+    def rust():
         # The glidenfs/krb5i tests acquire real GSS contexts: run them in the private
         # realm. kdb5_util and krb5kdc live in /usr/sbin, absent from a non-login PATH.
-        execute("rust.log", "bash", "verify/kerberos.sh", "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
-                "--config-file", "verify/duvet/nextest.toml", "-P", "evidence", "-j", "4",
-                PATH=env["PATH"] + os.pathsep + "/usr/sbin")
-    finally:
-        xml = target / "nextest/evidence/results.xml"
-        if xml.exists():
-            shutil.copy(xml, run / "tests.xml")
-            junit(run / "tests.xml", expected, tests)
-    require(xml.exists(), "missing JUnit report")
-    docs = execute("doctests.log", "cargo", "test", *FEATURES, "--doc")
-    doc_tests = re.findall(r"^test (.+) \.\.\. ok$", docs, re.M)
-    require(doc_tests and " ... ignored" not in docs, "missing or ignored doctests")
-    tests.update({"doctest " + name: "PASS" for name in doc_tests})
+        try:
+            execute("rust.log", "bash", "verify/kerberos.sh", "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
+                    "--config-file", "verify/duvet/nextest.toml", "-P", "evidence", "-j", "4",
+                    PATH=env["PATH"] + os.pathsep + "/usr/sbin")
+        finally:
+            xml = target / "nextest/evidence/results.xml"
+            if xml.exists():
+                shutil.copy(xml, run / "tests.xml")
+                junit(run / "tests.xml", built["expected"], tests)
+        require(xml.exists(), "missing JUnit report")
+        docs = execute("doctests.log", "cargo", "test", *FEATURES, "--doc")
+        doc_tests = re.findall(r"^test (.+) \.\.\. ok$", docs, re.M)
+        require(doc_tests and " ... ignored" not in docs, "missing or ignored doctests")
+        tests.update({"doctest " + name: "PASS" for name in doc_tests})
 
-    raw = execute("proof.json", "cargo", "verus", "verify", "--locked", "-p", "glidenfs-kernels",
-                  "--", "--output-json", "--time-expanded", RUSTUP_TOOLCHAIN="1.99.1",
-                  CARGO_TARGET_DIR=str(src / "verus-target"), RUSTFLAGS="")
-    data["verus"] = proofs(raw)
-    data["linux"] = {"release": os.uname().release,
-                     "image": digest(Path("/boot/vmlinuz-" + os.uname().release))}
-    references = data["references"] = {}
-    tests[TAG_CASE] = tests[TAG_REFERENCE] = "BLOCKED"
-    for key in [RECOVERY, *active_cases(live)]:
-        tests[key] = "INCOMPLETE"
-        suite, test = key.split(" ", 1)
-        name = test.split("::")[-1]
-        text = execute(name, binaries[suite], test, "--exact", "--ignored", "--nocapture",
-                       "--test-threads=1", CANDIDATE=str(server))
-        require("test result: ok. 1 passed; 0 failed; 0 ignored;" in text, f"did not run {test}")
-        if key in live:
-            stderr = (run / (name + ".stderr")).read_text()
-            paired(run, src, stderr, name + "-capture", candidate)
-            references[name] = [line for line in (text + stderr).splitlines()
-                                if "REFERENCE FAILURE" in line]
-        tests[key] = "PASS"
+    @steps("verus")
+    def verus():
+        raw = execute("proof.json", "cargo", "verus", "verify", "--locked", "-p", "glidenfs-kernels",
+                      "--", "--output-json", "--time-expanded", RUSTUP_TOOLCHAIN="1.99.1",
+                      CARGO_TARGET_DIR=str(src / "verus-target"), RUSTFLAGS="")
+        data["verus"] = proofs(raw)
 
-    execute("replay.log", verifier, "suite", "replay")
-    profiles = data["profiles"] = {}
-    for profile in ("rpc", "conformance", "check", "isolate", "mounted"):
-        text = execute(profile + ".log", verifier, profile, server)
-        path, = re.findall(r"^Private artifacts: (.+)$", text, re.M)
-        base = Path(path)
-        require(base.parent == target / "verification", f"wrong fixture directory for {profile}")
-        manifests = {"isolate": ["manifest"],
-                     "mounted": ["candidate-revalidate/manifest", "candidate-normal/manifest"]}
-        for manifest in manifests.get(profile, ["candidate/manifest"]):
-            require((base / manifest).read_text().splitlines()[0] == "candidate_sha256=" + candidate,
-                    f"wrong server for {profile}")
-        verdict = (base / "verdict").read_text().strip()
-        require(verdict and verdict in text and not verdict.startswith(("FAIL", "CONTROL")),
-                f"missing verdict for {profile}")
-        profiles[profile] = verdict
-        references[profile] = [line for line in text.splitlines()
-                               if "REFERENCE FAILURE" in line or "differs:" in line]
-        shutil.copytree(base, run / profile, ignore=shutil.ignore_patterns("volume", "model", "left", "right"))
+    def live_case(name, key, *, paired_capture):
+        @steps(name)
+        def case():
+            tests[key] = "INCOMPLETE"
+            suite, test = key.split(" ", 1)
+            log = test.split("::")[-1]
+            text = execute(log, binaries[suite], test, "--exact", "--ignored", "--nocapture",
+                           "--test-threads=1", CANDIDATE=str(server))
+            require("test result: ok. 1 passed; 0 failed; 0 ignored;" in text, f"did not run {test}")
+            if paired_capture:
+                stderr = (run / (log + ".stderr")).read_text()
+                paired(run, src, stderr, log + "-capture", candidate())
+                references[log] = [line for line in (text + stderr).splitlines()
+                                   if "REFERENCE FAILURE" in line]
+            tests[key] = "PASS"
 
-    roster = execute("roster", verifier, "suite", "extended-cases").split()
-    repo = Path(os.environ.get("PYNFS", root / "target/pynfs-src")).resolve()
-    try:
-        execute("upstream.log", "bash", "verify/pynfs.sh", "--verifier", verifier,
-                "--extended", repo, server)
-    finally:
-        for capture in target.glob("pynfs.*/second"):
-            for peer in ("linux", "second"):
-                shutil.copytree(capture.parent / peer, run / peer, ignore=shutil.ignore_patterns("vol"))
-            require((run / "second/fixture.sha256").read_text().strip() == candidate, "wrong pynfs server")
-            data["upstream"] = outcomes(run, roster)
-    upstream_verifier(run, {"verifier": digest(target / "release/glidenfs-verify"),
-                            "upstream.log": digest(run / "upstream.log")})
-    execute("compare.log", verifier, "suite", "compare-extended", run / "linux", run / "second")
-    require("upstream" in data, "missing upstream captures")
-    bindings, = target.glob("pynfs.*/pynfs/nfs4.1")
-    (run / "xdrdef").mkdir()
-    for module in BINDINGS:
-        shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
-    data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
-                                        "verify/duvet/commit_wire.py", run))
+    live_case("two_restarts", RECOVERY, paired_capture=False)
+    for case in sorted(LIVE_CASES - {"commit_tags"}):
+        live_case("live_ext4_" + case, LIVE + case, paired_capture=True)
+
+    def profile_step(profile):
+        @steps(profile)
+        def run_profile():
+            text = execute(profile + ".log", built["verifier"], profile, server)
+            path, = re.findall(r"^Private artifacts: (.+)$", text, re.M)
+            base = Path(path)
+            require(base.parent == target / "verification", f"wrong fixture directory for {profile}")
+            manifests = {"isolate": ["manifest"],
+                         "mounted": ["candidate-revalidate/manifest", "candidate-normal/manifest"]}
+            for manifest in manifests.get(profile, ["candidate/manifest"]):
+                require((base / manifest).read_text().splitlines()[0] == "candidate_sha256=" + candidate(),
+                        f"wrong server for {profile}")
+            verdict = (base / "verdict").read_text().strip()
+            require(verdict and verdict in text and not verdict.startswith(("FAIL", "CONTROL")),
+                    f"missing verdict for {profile}")
+            data["profiles"][profile] = verdict
+            references[profile] = [line for line in text.splitlines()
+                                   if "REFERENCE FAILURE" in line or "differs:" in line]
+            shutil.copytree(base, run / profile, ignore=shutil.ignore_patterns("volume", "model", "left", "right"))
+
+    @steps("replay")
+    def replay():
+        execute("replay.log", built["verifier"], "suite", "replay")
+
+    for profile in PROFILE_STEPS:
+        profile_step(profile)
+
+    @steps("upstream")
+    def upstream():
+        roster = execute("roster", built["verifier"], "suite", "extended-cases").split()
+        repo = Path(os.environ.get("PYNFS", root / "target/pynfs-src")).resolve()
+        try:
+            execute("upstream.log", "bash", "verify/pynfs.sh", "--verifier", built["verifier"],
+                    "--extended", repo, server)
+        finally:
+            for capture in target.glob("pynfs.*/second"):
+                for peer in ("linux", "second"):
+                    shutil.copytree(capture.parent / peer, run / peer, ignore=shutil.ignore_patterns("vol"))
+                require((run / "second/fixture.sha256").read_text().strip() == candidate(), "wrong pynfs server")
+                data["upstream"] = outcomes(run, roster)
+        upstream_verifier(run, {"verifier": digest(target / "release/glidenfs-verify"),
+                                "upstream.log": digest(run / "upstream.log")})
+        execute("compare.log", built["verifier"], "suite", "compare-extended", run / "linux", run / "second")
+        require("upstream" in data, "missing upstream captures")
+        bindings, = target.glob("pynfs.*/pynfs/nfs4.1")
+        (run / "xdrdef").mkdir()
+        for module in BINDINGS:
+            shutil.copyfile(bindings / f"xdrdef/{module}.py", run / f"xdrdef/{module}.py")
+
+    @steps("commit")
+    def commit():
+        data["commit"] = json.loads(execute("commit.json", "python3", "-I", "-B",
+                                            "verify/duvet/commit_wire.py", run))
+
+    def boundary_step(profile):
+        @steps(profile)
+        def decode():
+            data[profile] = json.loads(execute(f"{profile}.json", "python3", "-I", "-B",
+                                               f"verify/duvet/commit_{profile}.py", run, data["linux"]["image"]))
+            boundary_checks(profile, run, data, data[profile])
+
     for profile in active_boundaries():
-        data[profile] = json.loads(execute(f"{profile}.json", "python3", "-I", "-B",
-                                           f"verify/duvet/commit_{profile}.py", run, data["linux"]["image"]))
-        boundary_checks(profile, run, data, data[profile])
-    for name in (*WRITEBACK.values(), OVERLAP):
-        key = WRITEBACK_SUITE + " fixture::writeback::" + name
-        tests[key] = "INCOMPLETE"
-        execute(name, binaries[WRITEBACK_SUITE], "fixture::writeback::" + name,
-                *WRITEBACK_ARGS, CANDIDATE=str(server))
-        text = (run / (name + ".stderr")).read_text()
-        folder, = re.findall(r"^Private artifacts: (.+)$", text, re.M)
-        base = Path(folder)
-        require(base.parent == target / "verification" and not base.is_symlink()
-                and re.fullmatch(r"[a-f0-9]{16}", base.name), "wrong writeback directory")
-        shutil.copytree(base, run / (name + "-capture"))
-    decoded = json.loads(execute("writeback.json", "python3", "-I", "-B",
-                                 "verify/duvet/commit_writeback.py", run, data["linux"]["image"]))
-    writeback_checks(run, data, decoded)
-    data["writeback"] = decoded
-    overlap = json.loads(execute("overlap.json", "python3", "-I", "-B",
-                                 "verify/duvet/commit_overlap.py", run, data["linux"]["image"]))
-    overlap_checks(run, data, overlap)
-    data["overlap"] = overlap
-    tests[WRITEBACK_SUITE + " fixture::writeback::" + OVERLAP] = "PASS"
-    for peer, name in WRITEBACK.items():
-        verdict = decoded["verdicts"][peer]
-        tests[WRITEBACK_SUITE + " fixture::writeback::" + name] = verdict
-        if verdict == "FAILED":
-            references[name] = writeback_reference(decoded, name)
-    # Recovery needs the checkout's ext4 target, even with a tmpfs build.
-    execute("restart.log", sys.executable, "-B", src / "verify/restart.py", server,
-            "--unstable", "--record-unstable", run, cwd=root)
-    data["restart"] = json.loads(execute("restart.json", "python3", "-I", "-B",
-                                         "verify/duvet/commit_restart.py", run))
-    for mode in ("hold", "disconnect"):
-        name = "resend-" + mode
-        flags = ("--disconnect",) if mode == "disconnect" else ()
-        execute(name + ".log", sys.executable, "-B", src / "verify/unstable.py", server,
-                "--probe", run / "mount-probe", "--record", run / name, *flags, cwd=root)
-    data["resend"] = json.loads(execute("resend.json", "python3", "-I", "-B",
-                                        "verify/duvet/commit_resend.py", run,
-                                        data["linux"]["release"], data["linux"]["image"]))
-    if os.environ.get("GLIDENFS_RANGE_CUTS") == "1":
-        # Keep private disks and logs outside the temporary Cargo build.
-        # Record the new trial directly from this invocation, never a glob.
+        boundary_step(profile)
+
+    def writeback_run(name):
+        @steps(name)
+        def case():
+            key = WRITEBACK_SUITE + " fixture::writeback::" + name
+            tests[key] = "INCOMPLETE"
+            execute(name, binaries[WRITEBACK_SUITE], "fixture::writeback::" + name,
+                    *WRITEBACK_ARGS, CANDIDATE=str(server))
+            text = (run / (name + ".stderr")).read_text()
+            folder, = re.findall(r"^Private artifacts: (.+)$", text, re.M)
+            base = Path(folder)
+            require(base.parent == target / "verification" and not base.is_symlink()
+                    and re.fullmatch(r"[a-f0-9]{16}", base.name), "wrong writeback directory")
+            shutil.copytree(base, run / (name + "-capture"))
+
+    for name in WRITEBACK_RUNS:
+        writeback_run(name)
+
+    @steps("writeback")
+    def writeback():
+        decoded = json.loads(execute("writeback.json", "python3", "-I", "-B",
+                                     "verify/duvet/commit_writeback.py", run, data["linux"]["image"]))
+        writeback_checks(run, data, decoded)
+        data["writeback"] = decoded
+        for peer, name in WRITEBACK.items():
+            verdict = decoded["verdicts"][peer]
+            tests[WRITEBACK_SUITE + " fixture::writeback::" + name] = verdict
+            if verdict == "FAILED":
+                references[name] = writeback_reference(decoded, name)
+
+    @steps("overlap")
+    def overlap():
+        result = json.loads(execute("overlap.json", "python3", "-I", "-B",
+                                    "verify/duvet/commit_overlap.py", run, data["linux"]["image"]))
+        overlap_checks(run, data, result)
+        data["overlap"] = result
+        tests[WRITEBACK_SUITE + " fixture::writeback::" + OVERLAP] = "PASS"
+
+    @steps("restart")
+    def restart():
+        # Recovery needs the checkout's ext4 target, even with a tmpfs build.
+        execute("restart.log", sys.executable, "-B", src / "verify/restart.py", server,
+                "--unstable", "--record-unstable", run, cwd=root)
+        data["restart"] = json.loads(execute("restart.json", "python3", "-I", "-B",
+                                             "verify/duvet/commit_restart.py", run))
+
+    @steps("resend")
+    def resend():
+        for mode in ("hold", "disconnect"):
+            name = "resend-" + mode
+            flags = ("--disconnect",) if mode == "disconnect" else ()
+            execute(name + ".log", sys.executable, "-B", src / "verify/unstable.py", server,
+                    "--probe", run / "mount-probe", "--record", run / name, *flags, cwd=root)
+        data["resend"] = json.loads(execute("resend.json", "python3", "-I", "-B",
+                                            "verify/duvet/commit_resend.py", run,
+                                            data["linux"]["release"], data["linux"]["image"]))
+
+    # Private disks and logs stay outside the temporary Cargo build.
+    cuts = os.environ.get("GLIDENFS_RANGE_CUTS") == "1"
+
+    def glidefs():
         glide = Path(os.environ["GLIDEFS"]).resolve(strict=True)
-        before = digest(glide)
-        output = execute("ranges.log", verifier, "recovery", server, glide, "range-commit",
+        return glide, digest(glide)
+
+    @steps("ranges", enabled=cuts)
+    def ranges():
+        glide, before = glidefs()
+        # Record the new trial directly from this invocation, never a glob.
+        output = execute("ranges.log", built["verifier"], "recovery", server, glide, "range-commit",
                          cwd=root, GLIDENFS_STORAGE_VM="1", GLIDENFS_TRACE_COMMIT="1")
         folder, = re.findall(r"^Private artifacts: (.+)$", output, re.M)
         trial = Path(folder)
@@ -719,35 +820,50 @@ def collect(root, out, run, src, data):
                                     "verify/duvet/commit_range.py", run, trial))
         require(result["glidefs"] == before == digest(glide), "changed GlideFS executable")
         data["range_trial"] = trial.name
+
+    @steps("reclaim", enabled=cuts)
+    def reclaim():
+        glide, before = glidefs()
         # Reboot both services after an acknowledged UNSTABLE write.
         # Keep private disk images in the checkout just like range recovery.
         execute("reclaim.log", sys.executable, "-B", root / "verify/reclaim.py", server, glide,
                 run / "reclaim", cwd=root)
-        reclaim = json.loads(execute("reclaim.json", "python3", "-I", "-B",
-                                     "verify/duvet/commit_reclaim.py", run, run / "reclaim",
-                                     root / "target", data["linux"]["image"]))
-        require(reclaim["glidefs"] == before == digest(glide), "changed reclaim executable")
-        name = CACHE_WRITEBACK
-        key = WRITEBACK_SUITE + " fixture::writeback::" + name
+        result = json.loads(execute("reclaim.json", "python3", "-I", "-B",
+                                    "verify/duvet/commit_reclaim.py", run, run / "reclaim",
+                                    root / "target", data["linux"]["image"]))
+        require(result["glidefs"] == before == digest(glide), "changed reclaim executable")
+
+    @steps(CACHE_WRITEBACK, enabled=cuts)
+    def cache_run():
+        glide, _ = glidefs()
+        key = WRITEBACK_SUITE + " fixture::writeback::" + CACHE_WRITEBACK
         tests[key] = "INCOMPLETE"
-        execute(name, binaries[WRITEBACK_SUITE], "fixture::writeback::" + name, *WRITEBACK_ARGS,
-                GLIDENFS_FIXTURE_ROOT=str(root), GLIDENFS_STORAGE_VM="1", GLIDENFS_TRACE_COMMIT="1",
-                GLIDENFS_TRACE_WRITERS="1", GLIDENFS_CACHE_WRITEBACK="1",
+        execute(CACHE_WRITEBACK, binaries[WRITEBACK_SUITE], "fixture::writeback::" + CACHE_WRITEBACK,
+                *WRITEBACK_ARGS, GLIDENFS_FIXTURE_ROOT=str(root), GLIDENFS_STORAGE_VM="1",
+                GLIDENFS_TRACE_COMMIT="1", GLIDENFS_TRACE_WRITERS="1", GLIDENFS_CACHE_WRITEBACK="1",
                 CANDIDATE=str(server), GLIDEFS=str(glide))
+
+    @steps("cache_writeback", enabled=cuts)
+    def cache_decode():
+        glide, before = glidefs()
         trial = cache_directory(root, run)
         cache = json.loads(execute("cache_writeback.json", "python3", "-I", "-B",
                                    "verify/duvet/commit_cache_writeback.py", run, trial,
                                    root / "target", data["linux"]["image"]))
         require(cache["glidefs"] == before == digest(glide), "changed cache executable")
-        tests[key] = "PASS"
-    for path in engine_files(target, binaries["glidenfs::properties"]):
-        require(digest(path) == digest(engine / path.name), "changed Hegel engine")
-    for path in binaries.values():
-        require(digest(path) == digest(run / path.name), f"changed test executable {path.name}")
-    require(digest(run / "mount-probe") == digest(target / "release/mount-probe"), "changed mount probe")
-    require(candidate == digest(server) and digest(verifier) == digest(target / "release/glidenfs-verify"),
-            "changed release executable")
-    require(data["source"] == source_id(src) == source_id(root), "changed verification source")
+        tests[WRITEBACK_SUITE + " fixture::writeback::" + CACHE_WRITEBACK] = "PASS"
+
+    @steps("seal")
+    def seal():
+        for path in engine_files(target, binaries["glidenfs::properties"]):
+            require(digest(path) == digest(run / "hegel" / path.name), "changed Hegel engine")
+        for path in binaries.values():
+            require(digest(path) == digest(run / path.name), f"changed test executable {path.name}")
+        require(digest(run / "mount-probe") == digest(target / "release/mount-probe"), "changed mount probe")
+        require(built["candidate"] == digest(server)
+                and digest(verifier) == digest(target / "release/glidenfs-verify"),
+                "changed release executable")
+        require(data["source"] == source_id(src) == source_id(root), "changed verification source")
 
 
 def upstream_verifier(run, files, *, replay=None):
@@ -910,23 +1026,39 @@ def preserve_failure(src, run):
                 shutil.copyfile(path, saved)
 
 
-def track(root, out, source, report):
+def track(root, out, source, report, only=None):
+    """Record every step, or only those `only` selects. Exits through an error if any step failed."""
     run = Path(tempfile.mkdtemp(prefix="evidence-", dir=out))
     print(f"Private build evidence in {run}", flush=True)
+    plan = None if only is None else steps_module.select(only, STEPS, FAMILIES, STEP_NEEDS, ALWAYS)
+    steps = steps_module.Steps(plan)
     data = {"state": "failed", "source": source, "duvet": digest(report),
-            "lock": digest(root / "Cargo.lock")}
+            "lock": digest(root / "Cargo.lock"), "recording": {"selector": only},
+            "steps": steps.record}
     try:
         with tempfile.TemporaryDirectory(prefix="glidenfs-build-") as scratch:
             src = Path(scratch).resolve()
             try:
-                collect(root, out, run, src, data)
+                collect(root, out, run, src, data, steps)
             except (Exception, KeyboardInterrupt):
                 preserve_failure(src, run)
                 raise
-        data["shares"] = share_links(report, data)
-        selected = ["server", "verifier", *data["commit"]["captures"], *data["commit"]["bindings"]]
-        data["commit_offsets"] = commit_links(report, data, {k: digest(run / k) for k in selected})
+            if steps.failed:
+                preserve_failure(src, run)
+
+        @steps("share_links")
+        def shares():
+            data["shares"] = share_links(report, data)
+
+        @steps("links")
+        def links():
+            selected = ["server", "verifier", *data["commit"]["captures"], *data["commit"]["bindings"]]
+            data["commit_offsets"] = commit_links(report, data, {k: digest(run / k) for k in selected})
+
         data["state"] = "partial"
+        if steps.failed:
+            raise ValueError("evidence steps failed: " +
+                             "; ".join(f"{name} ({why})" for name, why in steps.failed.items()))
     except (Exception, KeyboardInterrupt) as error:
         data["error"] = str(error) or type(error).__name__
         raise
@@ -1882,6 +2014,55 @@ def commit_decisions(run, functions, passed):
     return "\n".join(lines)
 
 
+CHECK_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError,
+                ElementTree.ParseError, json.JSONDecodeError)
+
+
+class Readback:
+    """Re-read recorded evidence. A check whose steps failed or never ran verifies nothing.
+
+    A check that fails on evidence it does read also fails the steps it covers, so every
+    row that needs one of them stays open. Row decisions fail only their own rows.
+    """
+
+    def __init__(self, record):
+        self.state = {name: step["state"] for name, step in record.items()}
+        self.reason = {name: step.get("error", step["state"]) for name, step in record.items()}
+        self.failures = {}
+
+    def run(self, label, function, *args, covers=(), needs=None, default=None, row=False, **kwargs):
+        wanted = needs_of(function) if needs is None else set(needs) | set(ALWAYS)
+        wanted = steps_module.close(wanted | set(covers), STEP_NEEDS)
+        blocked = sorted(n for n in wanted if self.state.get(n) != "ok")
+        if blocked:
+            self.failures[label] = "; ".join(
+                f"step {n} {self.reason.get(n, 'never ran')}" for n in blocked)
+            return default
+        try:
+            return function(*args, **kwargs)
+        except CHECK_ERRORS as error:
+            self.failures[label] = str(error) or type(error).__name__
+            if not row:
+                for name in wanted - set(ALWAYS):
+                    self.state[name], self.reason[name] = "failed", f"{label}: {self.failures[label]}"
+            return default
+
+
+def named_tests(passed):
+    require(REQUIRED_TESTS <= passed.keys(), "missing named JUnit result")
+
+
+def proof_record(directory, data):
+    require("proof.json" in data["files"]
+            and proofs((directory / "proof.json").read_text()) == data["verus"],
+            "missing report or changed proof summary")
+
+
+def commit_link_check(report, directory, root, data):
+    require(commit_links(report, data, data["files"]) == data["commit_offsets"]
+            and recheck(root, directory, "wire") == data["commit"], "changed COMMIT evidence")
+
+
 def build_summary(root, out, report):
     if not (out / "evidence.current").exists():
         return False, "No build evidence attached. Run `mise run verify:evidence`."
@@ -1892,64 +2073,104 @@ def build_summary(root, out, report):
     if data["state"] != "partial":
         return False, f"**Incomplete run** — {data.get('error', 'no verdict')}. {details}"
     directory = out / run
-    upstream_verifier(directory, data["files"], replay=data)
-    passed = recheck_tests(directory, data)
-    require(REQUIRED_TESTS <= passed.keys(), "missing named JUnit result")
-    require({"proof.json", "commit.json", "restart.json"} <= data["files"].keys()
-            and proofs((directory / "proof.json").read_text()) == data["verus"],
-            "missing reports or changed proof summary")
-    recovery_model(directory, data)
-    restart_summary(root, directory, data)
+    rb = Readback(data["steps"])
+    rb.run("pynfs verifier", upstream_verifier, directory, data["files"], replay=data, covers=("upstream",))
+    passed = rb.run("rust tests", recheck_tests, directory, data, covers=("rust",), default={})
+    rb.run("named tests", named_tests, passed, covers=("rust",))
+    rb.run("proof record", proof_record, directory, data, covers=("verus",))
+    rb.run("recovery model", recovery_model, directory, data, covers=("two_restarts",))
+    rb.run("restart", restart_summary, root, directory, data, covers=("restart",))
     for profile in ("args", "limits", "uncached", "stale"):
-        boundary_result(profile, root, directory, data)
-    held = partial_reference(data)
-    budget = budget_summary(root, directory, data)
-    writeback = writeback_summary(root, directory, data)
-    ranges, trials = range_summary(root, directory, data)
-    require(commit_links(report, data, data["files"]) == data["commit_offsets"]
-            and recheck(root, directory, "wire") == data["commit"],
-            "changed COMMIT evidence")
-    observations = commit_pilot.observations(data, trials)
-    glide = json.loads((directory / "ranges.json").read_bytes())["glidefs"] if trials else None
-    cache = cache_summary(root, directory, data, glide)
+        rb.run(profile, boundary_result, profile, root, directory, data, covers=(profile,))
+    held = rb.run("tag comparison", partial_reference, data, default="")
+    budget = rb.run("budget", budget_summary, root, directory, data, covers=("budget",), default="")
+    writeback = rb.run("writeback", writeback_summary, root, directory, data,
+                       covers=("writeback", "overlap"), default="")
+    ranges, trials = rb.run("ranges", range_summary, root, directory, data,
+                            covers=("ranges",), default=("", None))
+    rb.run("links", commit_link_check, report, directory, root, data, covers=("links", "commit"))
+    def guard(label, section, steps):
+        return rb.run("observation " + label, section, covers=steps, needs=(), row=True, default=False)
+
+    observations = commit_pilot.observations(data, trials, guard)
+    glide = (json.loads((directory / "ranges.json").read_bytes())["glidefs"]
+             if trials and rb.state.get("ranges") == "ok" else None)
+    cache = rb.run("cache writeback", cache_summary, root, directory, data, glide,
+                   covers=("cache_writeback",), default="")
     for key in (5, "delayed", "loss"):
-        observations[key] += cache
-    reclaim = reclaim_summary(root, directory, data, glide)
+        if key in observations:
+            observations[key] += cache
+    reclaim = rb.run("reclaim", reclaim_summary, root, directory, data, glide, covers=("reclaim",))
     if reclaim:
         lost = ", ".join(f"{name} {row['lost_bytes']}" for name, row in sorted(reclaim.items()))
         observation = (f" [GlideFS reboot]({run}/reclaim.json) · first COMMIT after OPEN reclaim "
                        f"returned a changed verifier before resend. Bytes lost out of 4096 · {lost}. "
                        "Both peers returned the replacement bytes after FILE_SYNC4 resend.")
-        observations["restart"] += observation
-        if all(row["lost_bytes"] == 4096 for row in reclaim.values()):
-            observations["clean_loss"] += observation
-    observations["mounted"] = mount_observation(directory, data["files"], data["linux"])
-    observations["resend"] = resend_summary(root, directory, data)
-    observations["sequence_exception"] = tagged_sequence_observation(run, passed)
-    observations["reopen"] = reopen_observation(run, passed)
+        for key in ("restart", "clean_loss"):
+            if key in observations and (key == "restart" or all(r["lost_bytes"] == 4096 for r in reclaim.values())):
+                observations[key] += observation
+    for key, label, function, args in (
+            ("mounted", "mounted", mount_observation, (directory, data["files"], data["linux"])),
+            ("resend", "resend", resend_summary, (root, directory, data)),
+            ("sequence_exception", "tagged sequence", tagged_sequence_observation, (run, passed)),
+            ("reopen", "reopen", reopen_observation, (run, passed))):
+        text = rb.run(label, function, *args, covers=({"mounted": "mounted", "resend": "resend"}.get(key, "rust"),))
+        if text:
+            observations[key] = text
     for key in ("slot_id", "slot_cache", "sequence_exception"):
-        observations[key] += " Paired TCP tag comparison blocked."
-    verified = {"args": argument_decision(report, run, data, passed),
-                "success": success_decision(report, run, data, passed),
-                "handle": handle_decision(report, run, data, passed),
-                "stateid": stateid_decision(report, run, data, passed),
-                "continuous": continuity_decision(report, run, data, passed)}
-    verified.update(restart_decisions(report, run, data, passed, reclaim))
-    verified.update(empty_decisions(report, run, data, passed, reclaim))
-    verified.update(range_decisions(report, run, data, passed, trials))
-    verified.update(admission_decisions(report, run, data, passed))
-    verified.update(compound_decisions(report, run, data, passed))
-    verified.update(slot_decisions(report, run, data, passed))
-    verified.update(reply_decisions(report, run, data, passed))
-    verified["unique"] = unique_decision(report, run, data, passed)
-    verified["loss"] = loss_decision(report, run, data, passed)
-    persistence = persistence_decision(report, run, data, passed)
+        if key in observations:
+            observations[key] += " Paired TCP tag comparison blocked."
+    verified = {}
+    decisions = (("args", argument_decision), ("success", success_decision), ("handle", handle_decision),
+                 ("stateid", stateid_decision), ("continuous", continuity_decision),
+                 ("unique", unique_decision), ("loss", loss_decision))
+    for label, decision in decisions:
+        text = rb.run(label, decision, report, run, data, passed, row=True)
+        if text:
+            verified[label] = text
+    for decision in (restart_decisions, empty_decisions):
+        verified.update(rb.run(decision.__name__, decision, report, run, data, passed, reclaim,
+                               row=True, default={}))
+    verified.update(rb.run("range_decisions", range_decisions, report, run, data, passed, trials,
+                           row=True, default={}))
+    for decision in (admission_decisions, compound_decisions, slot_decisions, reply_decisions):
+        verified.update(rb.run(decision.__name__, decision, report, run, data, passed, row=True, default={}))
+    persistence = rb.run("persistence", persistence_decision, report, run, data, passed, row=True)
+    witnessed = commit_pilot.witnessed(observations)
+    for key in sorted(verified.keys() - witnessed, key=str):
+        rb.failures[f"row {key}"] = "decided but never observed"
+        del verified[key]
     pilot = commit_pilot.render(observations, verified=verified, persistence=persistence)
+    body = rb.run("report text", report_text, run, data, passed, details, held, budget, writeback,
+                  ranges, pilot, needs=(), row=True)
+    unverified = sorted(set(commit_pilot.SERVER) - set(verified), key=str)
+    lines = [recording_label(data), "",
+             f"COMMIT server behaviors verified · {len(verified)}/{len(commit_pilot.SERVER)}", ""]
+    if unverified:
+        lines += ["Unverified COMMIT rows · " + ", ".join(map(str, unverified)), ""]
+    lines += [f"- {label} · {reason}" for label, reason in sorted(rb.failures.items())]
+    lines += ["", body or pilot]
+    return True, "\n".join(lines)
+
+
+def recording_label(data):
+    """Say whether this recording is the full release recording or only part of it."""
+    selector = data.get("recording", {}).get("selector")
+    if selector is not None:
+        return f"partial · only `{selector}` was recorded, every other row is unverified"
+    failed = sorted(n for n, s in data.get("steps", {}).items() if s["state"] == "failed")
+    skipped = sorted(n for n, s in data.get("steps", {}).items() if s["state"] == "skipped")
+    if failed or skipped:
+        return f"partial · steps failed {failed or 'none'} · steps skipped {skipped or 'none'}"
+    return "partial"
+
+
+def report_text(run, data, passed, details, held, budget, writeback, ranges, pilot):
     files, tests, proof = data["files"], data["tests"], data["verus"]
     properties = {key.split(" ", 1)[1]: status for key, status in tests.items()
                   if key.startswith("glidenfs::properties ")}
     lines = [
-        "## Exact build evidence · partial", "", held, "",
+        "## Exact build evidence · " + recording_label(data), "", held, "",
         f"Server `{files['server']}` · verifier `{files['verifier']}`",
         f"Source `{data['source']}` · {details}", "",
         f"Rust and live tests · {dict(Counter(tests.values()))}. "
@@ -1969,7 +2190,7 @@ def build_summary(root, out, report):
         "|---|---|---|",
         *[f"| {offset} | {', '.join('matrix' if t == SHARE else 'wire' for t in row['tests'])} "
           f"| {', '.join(row['functions']) or 'Caller selection remains unproved'} |"
-          for offset, row in data["shares"].items()], "",
+          for offset, row in data.get("shares", {}).items()], "",
         pilot, "", commit_decisions(run, proof["functions"], passed),
         "#### Evidence and limitations", "", ranges, "", writeback, "",
         f"[Independent pynfs decode]({run}/commit.json) · release and paired ext4, "
@@ -2037,4 +2258,11 @@ def build_summary(root, out, report):
     for test, messages in data["references"].items():
         log = test + (".log" if test in data["profiles"] else ".stderr")
         lines.extend(f"- [{test}]({run}/{log}) · {message}" for message in messages)
-    return True, "\n".join(lines)
+    return "\n".join(lines)
+
+
+# What a step needs, from the checks that read its output.
+STEP_NEEDS["share_links"] = tuple(sorted(needs_of(share_links) - {"share_links"}))
+STEP_NEEDS["links"] = tuple(sorted(needs_of(commit_links) - {"links"}))
+# The COMMIT family is whatever the COMMIT readback reads.
+FAMILIES = {"commit": needs_of(build_summary, commit_pilot.observations) | {"links"}}

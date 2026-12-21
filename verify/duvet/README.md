@@ -203,6 +203,14 @@ python3 -B -m unittest discover -s verify/duvet -v
 TMPDIR=/dev/shm mise run verify:evidence
 ```
 
+Every evidence step records its own result in `results.json`, and a failed step
+does not stop the later ones. The recording still exits non-zero, and the audit
+leaves unverified every row that reads a step that failed or never ran. `audit.py
+--record --only commit` runs just the steps the COMMIT readback reads (derived from
+`build_summary`); `--only 'live_ext4_operations'` takes a step-name glob. A selected
+recording is labelled partial with its selector and never counts as the full
+release recording, which needs every step.
+
 The [delayed writeback pair](../linux/README.md#delayed-writeback) needs
 the device-mapper fixture tools. A collected profile may contain a
 **FAILED** Linux comparison. It records that verdict only after checking

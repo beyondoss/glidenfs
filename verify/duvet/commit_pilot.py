@@ -533,80 +533,134 @@ def resolved_deviation(result, name="linux_delayed_writeback", table=None):
     return f"{DEVIATION} · RFC 8881 §18.3.3 and §18.32.3 require a changed verifier or an error."
 
 
-def observations(data, trials):
-    """Called only after re-reading the profile, proofs, tests and captures."""
+def witnessed(facts):
+    """The rows with a recorded observation. Context rows and blank text do not count."""
+    return {key for key, value in facts.items() if isinstance(value, str) and value.strip()} - {10078}
+
+
+def observations(data, trials, guard=None):
+    """Each section is all-or-nothing: a section that cannot be read again leaves its rows unobserved.
+
+    `guard(label, section, steps)` runs one section against a scratch copy and reports whether it
+    held. The default runs it and lets any error through.
+    """
     run = data["run"]
+    facts = {}
 
     def link(path, text):
         return f"[{text}]({run}/{path})"
 
-    facts = {k: link("commit.json", v) for k, v in wire_observations(data["commit"]).items()}
-    for key, value in recovery_observations(trials).items():
-        facts[key] = link("ranges.json", value)
-    # commit_links validates both paired profiles, including both peers.
-    states = data["commit"]["stateids"]
-    forms = ", ".join(sorted({r["close"] for r in states.values()}))
-    facts["continue"] = link("commit.json", "GETFH succeeded after COMMIT. In a separate compound CLOSE "
-                              "succeeded after COMMIT and TEST_STATEID confirmed the grant was retired.")
-    facts["stateid"] = link("commit.json", "Both peers closed the OPEN with the current stateid after "
-                             f"GETFH and COMMIT. CLOSE results were {forms}. TEST_STATEID confirmed retirement.")
-    facts["stop"] = link("commit.json", "Both peers stopped at directory COMMIT with ISDIR. An independent "
-                          "client and backing checks found no child before or after the duplicate. The same "
-                          "CREATE without COMMIT succeeded.")
-    result = data["writeback"]
-    for close in ("true", "false"):
-        row = result["trials"]["candidate-close-" + close]
-        require(row["outcomes"] == ["Error(5)", "Error(5)"]
-                and len(set(row["guest"]["healthy_sha256"])) == 2,
-                "missing writeback or neighbor observation")
-    linux = result["verdicts"]["linux"]
-    ref = ("FAILED · Linux returned success with the original verifier after observed loss."
-           if linux == "FAILED" else "Linux returned IO or a changed verifier.")
-    resolved = resolved_deviation(result)
-    if resolved:
-        ref = ("Linux returned success with the original verifier after observed loss. " + resolved)
-    facts[5] = facts["delayed"] = link("writeback.json",
-        "GlideNFS returned IO on four fresh calls and their retries. " + ref)
-    facts["loss"] = link("writeback.json", "GlideNFS refused the subsequent stable WRITE. " + ref)
-    if "overlap" in data:
+    def plain(label, section, steps):
+        return section()
+
+    guard = guard or plain
+
+    def section(label, steps):
+        def decorate(body):
+            scratch = dict(facts)
+            if guard(label, lambda: body(scratch) or True, steps):
+                facts.clear()
+                facts.update(scratch)
+        return decorate
+
+    @section("wire", ("commit",))
+    def wire(facts):
+        facts.update({k: link("commit.json", v) for k, v in wire_observations(data["commit"]).items()})
+        # commit_links validates both paired profiles, including both peers.
+        states = data["commit"]["stateids"]
+        forms = ", ".join(sorted({r["close"] for r in states.values()}))
+        facts["continue"] = link("commit.json", "GETFH succeeded after COMMIT. In a separate compound CLOSE "
+                                  "succeeded after COMMIT and TEST_STATEID confirmed the grant was retired.")
+        facts["stateid"] = link("commit.json", "Both peers closed the OPEN with the current stateid after "
+                                 f"GETFH and COMMIT. CLOSE results were {forms}. TEST_STATEID confirmed retirement.")
+        facts["stop"] = link("commit.json", "Both peers stopped at directory COMMIT with ISDIR. An independent "
+                              "client and backing checks found no child before or after the duplicate. The same "
+                              "CREATE without COMMIT succeeded.")
+
+    @section("range recovery", ("ranges",))
+    def recovery(facts):
+        for key, value in recovery_observations(trials).items():
+            facts[key] = link("ranges.json", value)
+
+    @section("writeback", ("writeback",))
+    def writeback(facts):
+        result = data["writeback"]
+        for close in ("true", "false"):
+            row = result["trials"]["candidate-close-" + close]
+            require(row["outcomes"] == ["Error(5)", "Error(5)"]
+                    and len(set(row["guest"]["healthy_sha256"])) == 2,
+                    "missing writeback or neighbor observation")
+        linux = result["verdicts"]["linux"]
+        ref = ("FAILED · Linux returned success with the original verifier after observed loss."
+               if linux == "FAILED" else "Linux returned IO or a changed verifier.")
+        resolved = resolved_deviation(result)
+        if resolved:
+            ref = ("Linux returned success with the original verifier after observed loss. " + resolved)
+        facts[5] = facts["delayed"] = link("writeback.json",
+            "GlideNFS returned IO on four fresh calls and their retries. " + ref)
+        facts["loss"] = link("writeback.json", "GlideNFS refused the subsequent stable WRITE. " + ref)
+        facts["neighbor"] = link("writeback.json",
+            "Same PID, two devices. Separate logical server identities and distinct WRITE verifiers. "
+            "The other export committed and read back 4096 bytes.")
+
+    @section("overlap", ("overlap", "writeback"))
+    def overlap(facts):
         detail = link("overlap.json", "With sync held across another client's WRITE on the same or a "
                       "second inode, both peers returned IO on the first COMMIT and retry. GlideNFS "
                       "kept returning IO. Linux returned a changed verifier to both clients.")
         for key in (5, "delayed", "loss"):
             facts[key] += " " + detail
-    facts["neighbor"] = link("writeback.json",
-        "Same PID, two devices. Separate logical server identities and distinct WRITE verifiers. "
-        "The other export committed and read back 4096 bytes.")
-    facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
-    facts["clean_loss"] = link("restart.json", clean_loss_observation(data["restart"]))
-    returned = link("writeback.json", "After observed ext4 loss, the first COMMIT and retry on the "
-                    "restarted server succeeded with a changed verifier. Same logical server and handle. "
-                    "READ and direct file and device reads agreed on the original 8192 bytes before resend.")
-    for key in ("restart", "clean_loss", "unique"):
-        facts[key] += " " + returned
-    partial = data["args"]["trials"]
-    facts["args"] += " " + link("args.json", "All 12 partial lengths and the exact GETFH boundary, twice.")
-    rpc = [str(r["bytes"]) for r in partial["linux"] if r["result"] == "GARBAGE_ARGS"]
-    facts[10036] += " " + link("args.json",
-        "GlideNFS returned BADXDR at COMMIT for 0–11 bytes. " +
-        ("Linux rejected argument lengths " + ", ".join(rpc) + " at RPC and returned BADXDR for the rest."
-         if rpc else "Linux matched at every length."))
-    for key, text in reply_observations(data["budget"]["trials"]["candidate"]).items():
-        facts[key] = (facts.get(key, "") + " " + link("budget.json", text)).strip()
-    for code in (10066, 10067):
-        facts[code] = link("budget.json", budget_error(data["budget"]["trials"], code))
-    linux_retry = data["uncached"]["trials"]["linux"]["retry"]
-    result = "RETRY_UNCACHED_REP" if linux_retry == 10068 else "NOFILEHANDLE"
-    facts[10068] = link("uncached.json", "Both original COMMITs returned NOFILEHANDLE. "
-                        f"After reconnect GlideNFS returned RETRY_UNCACHED_REP and Linux returned {result}. "
-                        "Neither returned GETFH. Both accepted the next sequence.")
-    for key, text in stale_observations(data["stale"]["trials"]).items():
-        facts[key] = link("stale.json", text)
-    limits = data["limits"]["trials"]
-    for key, text in request_observations(limits).items():
-        facts[key] = (facts.get(key, "") + " " + link("limits.json", text)).strip()
-    facts["placements"] = commit_errors.placements(data)
-    if 70 not in facts:
+
+    @section("restart", ("restart", "writeback"))
+    def restart(facts):
+        facts["restart"] = facts["unique"] = link("restart.json", "Three distinct GlideNFS verifiers under simulated loss.")
+        facts["clean_loss"] = link("restart.json", clean_loss_observation(data["restart"]))
+        returned = link("writeback.json", "After observed ext4 loss, the first COMMIT and retry on the "
+                        "restarted server succeeded with a changed verifier. Same logical server and handle. "
+                        "READ and direct file and device reads agreed on the original 8192 bytes before resend.")
+        for key in ("restart", "clean_loss", "unique"):
+            facts[key] += " " + returned
+
+    @section("args", ("args",))
+    def args(facts):
+        partial = data["args"]["trials"]
+        facts["args"] += " " + link("args.json", "All 12 partial lengths and the exact GETFH boundary, twice.")
+        rpc = [str(r["bytes"]) for r in partial["linux"] if r["result"] == "GARBAGE_ARGS"]
+        facts[10036] += " " + link("args.json",
+            "GlideNFS returned BADXDR at COMMIT for 0–11 bytes. " +
+            ("Linux rejected argument lengths " + ", ".join(rpc) + " at RPC and returned BADXDR for the rest."
+             if rpc else "Linux matched at every length."))
+
+    @section("budget", ("budget",))
+    def budget(facts):
+        for key, text in reply_observations(data["budget"]["trials"]["candidate"]).items():
+            facts[key] = (facts.get(key, "") + " " + link("budget.json", text)).strip()
+        for code in (10066, 10067):
+            facts[code] = link("budget.json", budget_error(data["budget"]["trials"], code))
+
+    @section("uncached", ("uncached",))
+    def uncached(facts):
+        linux_retry = data["uncached"]["trials"]["linux"]["retry"]
+        result = "RETRY_UNCACHED_REP" if linux_retry == 10068 else "NOFILEHANDLE"
+        facts[10068] = link("uncached.json", "Both original COMMITs returned NOFILEHANDLE. "
+                            f"After reconnect GlideNFS returned RETRY_UNCACHED_REP and Linux returned {result}. "
+                            "Neither returned GETFH. Both accepted the next sequence.")
+
+    @section("stale", ("stale",))
+    def stale(facts):
+        for key, text in stale_observations(data["stale"]["trials"]).items():
+            facts[key] = link("stale.json", text)
+
+    @section("limits", ("limits",))
+    def limits(facts):
+        for key, text in request_observations(data["limits"]["trials"]).items():
+            facts[key] = (facts.get(key, "") + " " + link("limits.json", text)).strip()
+
+    @section("placements", ("commit",))
+    def placements(facts):
+        facts["placements"] = commit_errors.placements(data)
+
+    if 70 not in facts and "saved_lifetime" in facts:
         facts[70] = facts["saved_lifetime"]
     return facts
 

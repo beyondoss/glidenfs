@@ -486,8 +486,13 @@ def main(argv=None):
     mode.add_argument("--offline", action="store_true", help="refresh only the local worklist from cache")
     mode.add_argument("--refresh", action="store_true", help="redownload standards and errata")
     parser.add_argument("--record", action="store_true", help="build and run the evidence profile")
+    parser.add_argument("--only", metavar="FAMILY|STEP-GLOB",
+                        help="with --record, run only this evidence family (commit) or the steps matching a glob; "
+                             "every other row stays unverified and the recording is marked partial")
     parser.add_argument("--strict", action="store_true", help="fail on any unpaired requirement")
     args = parser.parse_args(argv)
+    if args.only and not args.record:
+        parser.error("--only selects what --record runs")
     OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / ".audit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -523,7 +528,7 @@ def update(args):
         require(source == evidence.source_id(ROOT), "source changed while auditing")
         try:
             if args.record:
-                state = evidence.track(ROOT, OUT, source, run / "report.json")
+                state = evidence.track(ROOT, OUT, source, run / "report.json", args.only)
         finally:
             require(source == evidence.source_id(ROOT), "source changed during verification")
             attached, info = evidence.summary(ROOT, OUT, run / "report.json")
@@ -535,7 +540,9 @@ def update(args):
     if args.record:
         require(attached, "recorded evidence did not pass independent readback")
         if state == "partial":
-            raise SystemExit("partial recording saved · blocked reference comparison remains open")
+            raise SystemExit("partial recording saved · " + (
+                f"only `{args.only}` was recorded, every other row is unverified, not the full release recording"
+                if args.only else "blocked reference comparison remains open"))
     if args.strict and missing:
         raise SystemExit(f"unpaired Duvet requirements: {missing}")
     print(f"Checked source links for {SECTION}. Server conformance remains open.")
