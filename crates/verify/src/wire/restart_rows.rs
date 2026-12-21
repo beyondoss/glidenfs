@@ -6,12 +6,13 @@
 //! from the capture, never here. See verify/EVIDENCE.md "Restart, crash and lease".
 use super::commit_rows::{commit, getfh, putfh, step};
 use super::evidence::{
-    Control, OP_PUTROOTFH, Recorder, Rows, compound_results, create_session, exchange_id,
+    Control, OP_PUTROOTFH, Recorder, Rows, compound_results, create_session, exchange_id, granted,
     open_session, ops, read_lease, sequence, setup, then, wait_lease,
 };
 use super::io_recovery_rows::{
-    ANONYMOUS, Claim, D_04, G_10, G_14, G_25, R_15, RV_01, SS_01, SS_02, SS_09, SS_10, UNSTABLE4,
-    W_08, W_27, ZEROS, close, open_read, read, reclaim_complete, write,
+    ANONYMOUS, Claim, D_04, FILE_SYNC4, G_01, G_10, G_13, G_14, G_20, G_25, R_15, RV_01, S_06,
+    SS_01, SS_02, SS_03, SS_04, SS_06, SS_09, SS_10, UNSTABLE4, W_05, W_08, W_27, ZEROS, close,
+    keep_size, open_read, read, reclaim_complete, write,
 };
 use super::locking_rows::{
     LK_51, LK_52, LK_53, StateId, lock_new, lock_result, locku, open, open_result, open_stateid,
@@ -21,7 +22,10 @@ use super::state_rows::{F15, H18, K05, K11, L02, L04, L08, O11, O12, R01, R02, S
 use super::*;
 use std::path::Path;
 
+mod conflict;
+mod edges;
 mod grace;
+pub(crate) use edges::io_recovery_edges;
 pub(crate) use grace::locking_grace;
 
 /// The clientid and session a case holds on one boot of the server.
@@ -39,6 +43,27 @@ impl Boot {
     fn open(rec: &mut Recorder<'_>, nonce: u64) -> Result<Self> {
         let (client, first) = setup(rec, nonce, &[])?;
         let session = open_session(rec, client, first, &[])?;
+        Ok(Self {
+            client,
+            session,
+            seq: 0,
+            created: first,
+        })
+    }
+
+    /// `open`, with the rows `marks` attaches to this boot's EXCHANGE_ID and CREATE_SESSION recorded
+    /// under the step names `labels`.
+    fn open_marked(
+        rec: &mut Recorder<'_>,
+        nonce: u64,
+        (exchange, create): (Labelled<'_>, Labelled<'_>),
+    ) -> Result<Self> {
+        let sent = rec.call(exchange.0, exchange.1, 1, &exchange_id(nonce)?)?;
+        let mut res = compound_results(&sent.reply)?;
+        res.op(42)?;
+        let (client, first) = (res.quad()?, res.word()?);
+        let sent = rec.call(create.0, create.1, 1, &create_session(client, first))?;
+        let (session, _) = granted(&sent.reply)?;
         Ok(Self {
             client,
             session,
@@ -70,6 +95,9 @@ impl Boot {
         )
     }
 }
+
+/// A step name and the rows it answers.
+type Labelled<'a> = (&'static str, Rows<'a>);
 
 fn exchange(
     rec: &mut Recorder<'_>,
@@ -120,6 +148,15 @@ fn lock_open(
 /// Rows a family attaches to the steps of `boots`. A step with no rows still runs: the next one needs it.
 #[derive(Default)]
 struct Marks {
+    /// The first boot's EXCHANGE_ID and CREATE_SESSION, and the second boot's.
+    exchange_first: Rows<'static>,
+    create_first: Rows<'static>,
+    exchange_second: Rows<'static>,
+    create_second: Rows<'static>,
+    destroy_stale: Rows<'static>,
+    setattr_grace: Rows<'static>,
+    open_reclaim_held: Rows<'static>,
+    read_crash: Rows<'static>,
     commit_before: Rows<'static>,
     lost_session: Rows<'static>,
     stale_client: Rows<'static>,
@@ -150,7 +187,14 @@ fn boots(
     let mut rec = Recorder::new((&mut stream, &mut capture), case, peer, build).controlled(control);
     // Boot 0: a client that has finished reclaiming holds an open and a lock and has seen the first
     // verifier.
-    let mut boot = Boot::open(&mut rec, nonce)?;
+    let mut boot = Boot::open_marked(
+        &mut rec,
+        nonce,
+        (
+            ("exchange-id-0", marks.exchange_first),
+            ("create-session-0", marks.create_first),
+        ),
+    )?;
     boot.global_reclaim_complete(&mut rec, "reclaim-complete-0")?;
     let (directory, file) = super::commit_rows::locate(&mut rec, &mut |cache| boot.next(cache))?;
     let open_null = open_read(boot.client, Claim::Null("data"))?;
@@ -177,6 +221,14 @@ fn boots(
         &close(&held),
     );
     step(&mut rec, "seq-lost-session", marks.lost_session, 3, &probe)?;
+    // An operation that takes the old client id and is neither SEQUENCE nor preceded by one.
+    step(
+        &mut rec,
+        "destroy-clientid-stale",
+        marks.destroy_stale,
+        1,
+        &destroy_clientid(lost_client),
+    )?;
     let stale = create_session(lost_client, 1);
     step(
         &mut rec,
@@ -185,7 +237,14 @@ fn boots(
         1,
         &stale,
     )?;
-    let mut boot = Boot::open(&mut rec, nonce)?;
+    let mut boot = Boot::open_marked(
+        &mut rec,
+        nonce,
+        (
+            ("exchange-id-1", marks.exchange_second),
+            ("create-session-1", marks.create_second),
+        ),
+    )?;
     let open_null = open_read(boot.client, Claim::Null("data"))?;
     exchange(
         &mut rec,
@@ -208,6 +267,16 @@ fn boots(
         &mut boot,
         ("write-grace", marks.write_grace, &file, put),
     )?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        (
+            "setattr-grace",
+            marks.setattr_grace,
+            &file,
+            keep_size(&ANONYMOUS),
+        ),
+    )?;
     let test = then(boot.next(false), &test_stateid(&held));
     step(&mut rec, "test-stateid-grace", marks.test_grace, 2, &test)?;
     let reclaim = open_read(boot.client, Claim::Previous)?;
@@ -222,6 +291,18 @@ fn boots(
         &mut rec,
         &mut boot,
         ("lock-reclaim", marks.lock_reclaim, &file, lock),
+    )?;
+    // A reclaim that claims a delegation no server of this boot or the last one granted.
+    let claimed = open_read(boot.client, Claim::PreviousHeld(READ_DELEGATION))?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        (
+            "open-reclaim-delegation",
+            marks.open_reclaim_held,
+            &file,
+            claimed,
+        ),
     )?;
     // FREE_STATEID needs no current filehandle and is not refused in grace (RFC 8881 §15.2 lists neither
     // NOFILEHANDLE nor GRACE for it): a stateid no instance issued is unknown, the reclaimed open is held.
@@ -250,7 +331,7 @@ fn boots(
         &mut boot,
         ("commit-restart", marks.commit_restart, &file, commit(0, 0)),
     )?;
-    let put = write(&ANONYMOUS, 16, UNSTABLE4, &ZEROS)?;
+    let put = write(&ANONYMOUS, 16, UNSTABLE4, &PATTERN)?;
     exchange(
         &mut rec,
         &mut boot,
@@ -265,6 +346,18 @@ fn boots(
         &mut rec,
         &mut boot,
         ("commit-crash", marks.commit_crash, &file, commit(0, 0)),
+    )?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        ("read-crash", marks.read_crash, &file, read(&ANONYMOUS, 16, 16)),
+    )?;
+    // The fixture file must end byte-identical: put the zeros back, stably.
+    let put = write(&ANONYMOUS, 16, FILE_SYNC4, &ZEROS)?;
+    exchange(
+        &mut rec,
+        &mut boot,
+        ("write-restore", &[], &file, put),
     )?;
     if !marks.late_reclaim.is_empty() {
         // Boot 3: the client waits the grace period out, renewing its lease, and then reclaims.
@@ -284,6 +377,19 @@ fn boots(
         )?;
     }
     rec.finish(dir)
+}
+
+/// The data of the UNSTABLE write the crash must not lose without changing the verifier.
+const PATTERN: [u8; 16] = *b"unstable-pattern";
+/// open_delegation_type4 OPEN_DELEGATE_READ (RFC 8881 §18.16.1).
+const READ_DELEGATION: u32 = 1;
+const OP_DESTROY_CLIENTID: u32 = 57;
+
+/// DESTROY_CLIENTID of `client` (RFC 8881 §18.50), alone in its COMPOUND.
+fn destroy_clientid(client: u64) -> Call {
+    let mut call = ops(&[OP_DESTROY_CLIENTID]);
+    call.quad(client);
+    call
 }
 
 /// Seconds between the renewals `hold_lease` sends, as a fraction of the lease.
@@ -324,14 +430,23 @@ pub(crate) fn io_recovery(
     control: Control<'_>,
 ) -> Result<()> {
     let marks = Marks {
+        exchange_first: &[SS_04, SS_06],
+        create_first: &[SS_04],
+        exchange_second: &[SS_04, SS_06],
+        create_second: &[SS_04],
+        destroy_stale: &[SS_03],
+        setattr_grace: &[S_06],
+        open_reclaim_held: &[G_13],
+        read_crash: &[W_05],
         commit_before: &[W_08],
         lost_session: &[SS_01],
         stale_client: &[SS_02, SS_09],
         open_grace: &[G_10],
         read_grace: &[R_15],
         write_grace: &[W_27],
-        open_reclaim: &[G_14],
-        lock_reclaim: &[G_25],
+        open_reclaim: &[G_14, G_01],
+        lock_reclaim: &[G_25, G_01],
+        lock_late: &[G_20],
         commit_restart: &[W_08],
         write_unstable: &[D_04],
         commit_crash: &[D_04],

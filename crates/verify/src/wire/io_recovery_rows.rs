@@ -24,7 +24,7 @@ const OP_WRITE: u32 = 38;
 /// stable_how4 (§18.32.1).
 pub(super) const UNSTABLE4: u32 = 0;
 const DATA_SYNC4: u32 = 1;
-const FILE_SYNC4: u32 = 2;
+pub(super) const FILE_SYNC4: u32 = 2;
 /// A value stable_how4 does not define.
 const UNDEFINED_STABLE: u32 = 3;
 /// The size attribute is bit 4 of the first word of an attribute bitmap (§5.8.1.2).
@@ -100,6 +100,17 @@ pub(super) const SS_09: (&str, &[u64]) = ("SS-09", &[435_217]);
 pub(super) const G_25: (&str, &[u64]) = ("G-25", &[469_388]);
 pub(super) const SS_10: (&str, &[u64]) = ("SS-10", &[424_811]);
 pub(super) const RV_01: (&str, &[u64]) = ("RV-01", &[423_947]);
+pub(super) const G_01: (&str, &[u64]) = ("G-01", &[414_652]);
+pub(super) const G_04: (&str, &[u64]) = ("G-04", &[408_474, 408_769]);
+pub(super) const G_05: (&str, &[u64]) = ("G-05", &[431_582]);
+pub(super) const G_06: (&str, &[u64]) = ("G-06", &[431_676]);
+pub(super) const G_13: (&str, &[u64]) = ("G-13", &[938_071]);
+pub(super) const G_20: (&str, &[u64]) = ("G-20", &[1_452_393, 1_450_385]);
+pub(super) const S_06: (&str, &[u64]) = ("S-06", &[444_896, 413_922]);
+pub(super) const SS_03: (&str, &[u64]) = ("SS-03", &[435_429]);
+pub(super) const SS_04: (&str, &[u64]) = ("SS-04", &[56_272]);
+pub(super) const SS_06: (&str, &[u64]) = ("SS-06", &[420_477]);
+pub(super) const W_05: (&str, &[u64]) = ("W-05", &[1_268_826]);
 
 /// One WRITE exchange of the case.
 struct Put<'a> {
@@ -120,6 +131,11 @@ pub(super) fn write(stateid: &[u8; 16], offset: u64, stable: u32, data: &[u8]) -
     Ok(call)
 }
 
+/// SETATTR of the size to the file's own size, with `stateid`: no data changes, so the fixture stays identical.
+pub(super) fn keep_size(stateid: &[u8; 16]) -> Call {
+    set_size(stateid, FILE_SIZE)
+}
+
 pub(super) fn read(stateid: &[u8; 16], offset: u64, count: u32) -> Call {
     let mut call = ops(&[OP_READ]);
     call.0.extend_from_slice(stateid);
@@ -137,7 +153,8 @@ fn set_size(stateid: &[u8; 16], size: u64) -> Call {
     call
 }
 
-/// OPEN without create. `claim` is CLAIM_NULL (0) of `file` or CLAIM_PREVIOUS (1) with no delegation.
+/// OPEN without create. `claim` is CLAIM_NULL (0) of `file`, or CLAIM_PREVIOUS (1) naming the delegation
+/// type the client says it held (§18.16.1: `open_delegation_type4`, 0 is none).
 pub(super) fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
     let mut call = ops(&[OP_OPEN]);
     call.words(&[0, ACCESS_READ, DENY_NONE]);
@@ -150,6 +167,7 @@ pub(super) fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
             call.opaque(file.as_bytes())?;
         }
         Claim::Previous => call.words(&[1, 0]),
+        Claim::PreviousHeld(delegation) => call.words(&[1, delegation]),
     }
     Ok(call)
 }
@@ -157,6 +175,8 @@ pub(super) fn open_read(client: u64, claim: Claim<'_>) -> Result<Call> {
 pub(super) enum Claim<'a> {
     Null(&'a str),
     Previous,
+    /// CLAIM_PREVIOUS that says the client held a delegation of this `open_delegation_type4`.
+    PreviousHeld(u32),
 }
 
 pub(super) fn close(stateid: &[u8; 16]) -> Call {

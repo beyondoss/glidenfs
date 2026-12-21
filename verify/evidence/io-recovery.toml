@@ -673,6 +673,98 @@ quote = "To reclaim byte-range locks, a LOCK operation with the reclaim paramete
 step = "lock-reclaim"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
 
+[[row]]
+id = "G-20"
+case = "io_recovery_restart"
+offsets = [1452393, 1450385]
+quote = "When a RECLAIM_COMPLETE is sent, the client effectively acknowledges"
+
+[[row.check]]
+step = "lock-reclaim-late"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:NO_GRACE"]
+
+[[row]]
+id = "G-01"
+case = "io_recovery_restart"
+offsets = [414652]
+quote = "the server must maintain in stable storage a list"
+
+[[row.check]]
+step = "open-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "lock-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row]]
+id = "G-13"
+case = "io_recovery_restart"
+offsets = [938071]
+quote = "The server has determined that a reclaim attempted by the client is"
+
+[[row.check]]
+step = "open-reclaim-delegation"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:RECLAIM_BAD"], ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]]
+
+[[row]]
+id = "S-06"
+case = "io_recovery_restart"
+offsets = [444896, 413922]
+quote = "SETATTR operations that change the size"
+
+[[row.check]]
+step = "setattr-grace"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SETATTR:GRACE"], ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OK"]]
+
+[[row]]
+id = "SS-03"
+case = "io_recovery_restart"
+offsets = [435429]
+quote = "receive an error (NFS4ERR_STALE_CLIENTID) on an operation that takes"
+
+[[row.check]]
+step = "destroy-clientid-stale"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "SS-04"
+case = "io_recovery_restart"
+offsets = [56272]
+quote = "not conflict with a client ID previously assigned by the server"
+
+[[row.check]]
+step = "exchange-id-1"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('exchange-id-0').res.EXCHANGE_ID.eir_clientid"]
+
+[[row.check]]
+step = "create-session-1"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid != at('create-session-0').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "SS-06"
+case = "io_recovery_restart"
+offsets = [420477]
+quote = "If the server scope is the same, the client should attempt to"
+
+[[row.check]]
+step = "exchange-id-1"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_server_scope == at('exchange-id-0').res.EXCHANGE_ID.eir_server_scope"]
+
+[[row]]
+id = "W-05"
+case = "io_recovery_restart"
+offsets = [1268826]
+quote = "will not destroy any data"
+
+[[row.check]]
+step = "read-crash"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.data == at('write-unstable').req.WRITE.data or at('commit-crash').res.COMMIT.writeverf != at('write-unstable').res.WRITE.writeverf"]
+
 [[case]]
 name = "io_recovery_lease"
 test = "live_ext4_io_recovery_lease"
@@ -701,3 +793,57 @@ quote = "locks associated with an expired lease do not prevent such a conflictin
 [[row.check]]
 step = "lock-after-expiry"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[case]]
+name = "io_recovery_edges"
+test = "live_ext4_io_recovery_edges"
+
+[[row]]
+id = "G-04"
+case = "io_recovery_edges"
+offsets = [408474, 408769]
+quote = "This signifies the client's new instantiation"
+
+[[row.check]]
+step = "lock-before-new-verifier"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row.check]]
+step = "lock-after-new-verifier"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row]]
+id = "G-05"
+case = "io_recovery_edges"
+offsets = [431582]
+quote = "Hence, the server must reject a reclaim from client A with the error"
+
+[[row.check]]
+step = "lock-after-expiry"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "reclaim-after-expiry"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "reclaim-completed-client"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row]]
+id = "G-06"
+case = "io_recovery_edges"
+offsets = [431676]
+quote = "For the second edge condition, after the server restarts for a second time"
+
+[[row.check]]
+step = "lock-after-grace"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "reclaim-incomplete"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row.check]]
+step = "reclaim-completed-control"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
