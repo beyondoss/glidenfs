@@ -5,7 +5,10 @@ use super::super::evidence::{
     OP_PUTROOTFH, Recorder, create_session, exchange_id_as, ops, sequence, then,
 };
 use super::super::*;
-use super::{CSESS3, CSESS23, CSESS25, DESCID3, DESCID7, DSESS9004, EID4, EID7, SEQ2, Slot};
+use super::{
+    CSESS3, CSESS23, CSESS25, DESCID3, DESCID7, DSESS9004, EID4, EID7, SEQ1, SEQ2, SEQ5, SEQ7,
+    SEQ8, SEQ9A, SEQ13, Slot,
+};
 
 /// An `eia_flags` bit RFC 8881 §18.35.1 does not define.
 const UNDEFINED_EXCHANGE_FLAG: u32 = 0x4;
