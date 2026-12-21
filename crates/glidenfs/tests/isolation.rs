@@ -25,14 +25,17 @@ static STOP_FLOOD: AtomicBool = AtomicBool::new(false);
 fn free_port() -> std::io::Result<u16> {
     static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     // The range stays under 32768, the start of the ephemeral range.
-    let base = 10_000 + u16::try_from(std::process::id() % 20_000).map_err(std::io::Error::other)?;
+    let base =
+        10_000 + u16::try_from(std::process::id() % 20_000).map_err(std::io::Error::other)?;
     for _ in 0..64 {
         let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2_000;
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return Ok(port);
         }
     }
-    Err(std::io::Error::other("no free port below the ephemeral range"))
+    Err(std::io::Error::other(
+        "no free port below the ephemeral range",
+    ))
 }
 
 fn root(name: &str) -> std::io::Result<PathBuf> {
