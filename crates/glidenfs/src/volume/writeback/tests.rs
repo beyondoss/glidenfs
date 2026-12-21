@@ -1076,4 +1076,3 @@ fn write_args(offset: u64, stable: u32, data: &[u8]) -> Result<Output> {
     arg.opaque(data)?;
     Ok(arg)
 }
-

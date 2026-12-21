@@ -6,8 +6,8 @@
 //! server's own tables to decide an outcome. Each case runs on a fresh export
 //! because CLOSE and FREE_STATEID destroy what the next case needs, and every
 //! operation is a COMPOUND through the dispatcher.
-use super::*;
 use super::state_rows::CURRENT;
+use super::*;
 use crate::status::{BAD_STATE, LOCKS_HELD, OLD_STATEID};
 
 const OK: u32 = 0;
@@ -349,18 +349,33 @@ fn stateid_kind_by_access_mode_matrix() -> Result<()> {
                 &[OPENMODE]
             };
             assert!(allowed.contains(&got), "access {access} {name}: {got}");
-            assert_eq!(status(&mut a, [0, id[1], id[2], id[3]])?, got, "seqid 0, {name}");
+            assert_eq!(
+                status(&mut a, [0, id[1], id[2], id[3]])?,
+                got,
+                "seqid 0, {name}"
+            );
             let newer = [id[0] + 1, id[1], id[2], id[3]];
             assert_eq!(status(&mut a, newer)?, BAD_STATE.0, "newer seqid, {name}");
             let unknown = [id[0], 0x5a5a_5a5a, 0x5a5a_5a5a, 0x5a5a_5a5a];
-            assert_eq!(status(&mut a, unknown)?, BAD_STATE.0, "unknown other, {name}");
-            assert_eq!(status(&mut other, id)?, BAD_STATE.0, "foreign client, {name}");
+            assert_eq!(
+                status(&mut a, unknown)?,
+                BAD_STATE.0,
+                "unknown other, {name}"
+            );
+            assert_eq!(
+                status(&mut other, id)?,
+                BAD_STATE.0,
+                "foreign client, {name}"
+            );
             assert_eq!(status(&mut a, ANONYMOUS)?, 0, "anonymous {name}");
             assert_eq!(status(&mut a, BYPASS)?, 0, "bypass {name}");
         }
         // An upgrade bumps the seqid and the earlier one is OLD_STATEID.
         let upgraded = step(&f, &mut a, &open_fh(3, 0, owner.as_bytes())?, "upgrade")?;
-        assert_eq!([upgraded[1], upgraded[2], upgraded[3]], [id[1], id[2], id[3]]);
+        assert_eq!(
+            [upgraded[1], upgraded[2], upgraded[3]],
+            [id[1], id[2], id[3]]
+        );
         if upgraded[0] != id[0] {
             let old = f.at(&mut a, item, &read(id, 0, 1))?.status;
             assert_eq!(old, OLD_STATEID.0, "access {access}: stale seqid");

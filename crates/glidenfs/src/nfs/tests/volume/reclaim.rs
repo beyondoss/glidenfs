@@ -3,9 +3,7 @@
 //! recovery book; a second server over the same book is the restart, and the
 //! clients return with the same EXCHANGE_ID owners.
 use super::*;
-use crate::status::{
-    GRACE, ISDIR, NO_FH, NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED,
-};
+use crate::status::{GRACE, ISDIR, NO_FH, NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED};
 
 const OP_RECLAIM_COMPLETE: u32 = 58;
 const ITEM: &[u8] = b"item";
@@ -97,7 +95,11 @@ fn read_write_and_size_setattr_wait_for_the_grace_period() -> Result<()> {
     let (mut first, mut second) = (r.client(b"first")?, r.client(b"second")?);
     let mut stranger = r.client(b"stranger")?;
     for _ in 0..2 {
-        assert_eq!(r.item(&mut stranger, &read(ANONYMOUS, 0, 4))?, GRACE.0, "READ");
+        assert_eq!(
+            r.item(&mut stranger, &read(ANONYMOUS, 0, 4))?,
+            GRACE.0,
+            "READ"
+        );
         let write = write(ANONYMOUS, 0, 0, b"x")?;
         assert_eq!(r.item(&mut stranger, &write)?, GRACE.0, "WRITE");
         let size = truncate(ANONYMOUS, 1)?;
@@ -106,8 +108,16 @@ fn read_write_and_size_setattr_wait_for_the_grace_period() -> Result<()> {
     r.complete(&mut first)?;
     r.complete(&mut second)?;
     assert_eq!(r.item(&mut stranger, &read(ANONYMOUS, 0, 4))?, 0, "READ");
-    assert_eq!(r.item(&mut stranger, &write(ANONYMOUS, 0, 2, b"x")?)?, 0, "WRITE");
-    assert_eq!(r.item(&mut stranger, &truncate(ANONYMOUS, 1)?)?, 0, "SETATTR size");
+    assert_eq!(
+        r.item(&mut stranger, &write(ANONYMOUS, 0, 2, b"x")?)?,
+        0,
+        "WRITE"
+    );
+    assert_eq!(
+        r.item(&mut stranger, &truncate(ANONYMOUS, 1)?)?,
+        0,
+        "SETATTR size"
+    );
     Ok(())
 }
 
@@ -121,12 +131,20 @@ fn an_open_reclaim_that_conflicts_with_a_reclaimed_open_is_reclaim_conflict() ->
     let held = open_claim(BOTH_ACCESS, DENY_BOTH, b"first", CLAIM_PREVIOUS)?;
     assert_eq!(r.item(&mut first, &held)?, 0, "first reclaim");
     let clash = open_claim(READ_ACCESS, 0, b"second", CLAIM_PREVIOUS)?;
-    assert_eq!(r.item(&mut second, &clash)?, RECLAIM_CONFLICT.0, "second reclaim");
+    assert_eq!(
+        r.item(&mut second, &clash)?,
+        RECLAIM_CONFLICT.0,
+        "second reclaim"
+    );
     // Outside grace the same overlap is an ordinary share denial (18.16.4).
     r.complete(&mut first)?;
     r.complete(&mut second)?;
     let ordinary = open_fh(READ_ACCESS, 0, b"second")?;
-    assert_eq!(r.item(&mut second, &ordinary)?, SHARE_DENIED.0, "ordinary OPEN");
+    assert_eq!(
+        r.item(&mut second, &ordinary)?,
+        SHARE_DENIED.0,
+        "ordinary OPEN"
+    );
     Ok(())
 }
 
@@ -142,7 +160,11 @@ fn claiming_a_delegation_never_granted_is_reclaim_bad() -> Result<()> {
         let got = r.item(&mut first, &claim(delegation)?)?;
         assert_eq!(got, RECLAIM_BAD.0, "delegation type {delegation}");
     }
-    assert_eq!(r.item(&mut first, &claim(99)?)?, BAD_XDR.0, "undefined type");
+    assert_eq!(
+        r.item(&mut first, &claim(99)?)?,
+        BAD_XDR.0,
+        "undefined type"
+    );
     // None is a valid reclaim afterwards: the refusals changed nothing.
     assert_eq!(r.item(&mut first, &claim(0)?)?, 0, "no delegation");
     Ok(())
@@ -157,8 +179,16 @@ fn a_reclaim_open_needs_the_file_as_the_current_filehandle() -> Result<()> {
     let r = recovery(&BOTH_OWNERS)?;
     let mut first = r.client(b"first")?;
     let claim = open_claim(READ_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
-    assert_eq!(r.status(&mut first, Place::Nothing, &claim)?, NO_FH.0, "no filehandle");
-    assert_eq!(r.status(&mut first, Place::Root, &claim)?, ISDIR.0, "directory");
+    assert_eq!(
+        r.status(&mut first, Place::Nothing, &claim)?,
+        NO_FH.0,
+        "no filehandle"
+    );
+    assert_eq!(
+        r.status(&mut first, Place::Root, &claim)?,
+        ISDIR.0,
+        "directory"
+    );
     assert_eq!(r.item(&mut first, &claim)?, 0, "file");
     Ok(())
 }
@@ -169,16 +199,27 @@ fn a_reclaim_open_needs_the_file_as_the_current_filehandle() -> Result<()> {
 // client without published state cannot reclaim (NO_GRACE, 15.1.9.3).
 #[test]
 fn prior_completion_holds_grace_without_granting_reclaim() -> Result<()> {
-    let r = recovery(&[(b"first", Before::Published), (b"next", Before::CompletedOnly)])?;
+    let r = recovery(&[
+        (b"first", Before::Published),
+        (b"next", Before::CompletedOnly),
+    ])?;
     let mut first = r.client(b"first")?;
     let reclaim = open_claim(READ_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
     assert_eq!(r.item(&mut first, &reclaim)?, 0, "first reclaims");
     r.complete(&mut first)?;
     let ordinary = open_fh(READ_ACCESS, 0, b"first")?;
-    assert_eq!(r.item(&mut first, &ordinary)?, GRACE.0, "ordinary OPEN waits for next");
+    assert_eq!(
+        r.item(&mut first, &ordinary)?,
+        GRACE.0,
+        "ordinary OPEN waits for next"
+    );
     let mut next = r.client(b"next")?;
     let stale = open_claim(READ_ACCESS, 0, b"next", CLAIM_PREVIOUS)?;
-    assert_eq!(r.item(&mut next, &stale)?, NO_GRACE.0, "no published state to reclaim");
+    assert_eq!(
+        r.item(&mut next, &stale)?,
+        NO_GRACE.0,
+        "no published state to reclaim"
+    );
     r.complete(&mut next)?;
     assert_eq!(r.item(&mut first, &ordinary)?, 0, "grace over");
     Ok(())

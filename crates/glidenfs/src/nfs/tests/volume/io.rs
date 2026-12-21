@@ -428,15 +428,32 @@ fn a_zero_length_write_changes_neither_data_nor_metadata() -> Result<()> {
     let mut p = f.caller(true)?;
     for (stable, byte) in [(0, b'a'), (1, b'b'), (2, b'c')] {
         let payload = [byte; 8];
-        f.expect(&mut p, b"file", &write(ANONYMOUS, 0, stable, &payload)?, 0, "WRITE")?;
+        f.expect(
+            &mut p,
+            b"file",
+            &write(ANONYMOUS, 0, stable, &payload)?,
+            0,
+            "WRITE",
+        )?;
         let change = change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
         let before = fs::metadata(f.root.join("file"))?;
-        let empty = f.expect(&mut p, b"file", &write(ANONYMOUS, 0, stable, &[])?, 0, "WRITE empty")?;
+        let empty = f.expect(
+            &mut p,
+            b"file",
+            &write(ANONYMOUS, 0, stable, &[])?,
+            0,
+            "WRITE empty",
+        )?;
         assert_eq!(empty.words().first(), Some(&0), "stable {stable}: count");
-        let after_change = change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
+        let after_change =
+            change_of(&f.expect(&mut p, b"file", &getattr_change(), 0, "GETATTR")?)?;
         assert_eq!(change, after_change, "stable {stable}: change");
         let after = fs::metadata(f.root.join("file"))?;
-        assert_eq!(before.modified()?, after.modified()?, "stable {stable}: mtime");
+        assert_eq!(
+            before.modified()?,
+            after.modified()?,
+            "stable {stable}: mtime"
+        );
         assert_eq!(before.len(), after.len(), "stable {stable}: size");
         assert_eq!(fs::read(f.root.join("file"))?, payload);
         f.expect(&mut p, b"file", &commit(), 0, "COMMIT")?;
