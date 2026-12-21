@@ -8,59 +8,69 @@ use super::{Res, check};
 use std::{
     ffi::OsString,
     path::PathBuf,
-    sync::{OnceLock, atomic::AtomicBool},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-static STOP: AtomicBool = AtomicBool::new(false);
-static EXPORTS: OnceLock<Res<[(u16, PathBuf); 2]>> = OnceLock::new();
-
-/// Two exports in one process: the listener port and root of each.
-fn exports() -> Res<&'static [(u16, PathBuf); 2]> {
-    EXPORTS
-        .get_or_init(|| {
-            let one = |name: &str| -> Res<(u16, PathBuf)> {
-                let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-                    .join(format!("{name}-{}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&root);
-                std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
-                let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-                    .and_then(|l| l.local_addr())
-                    .map_err(|e| e.to_string())?
-                    .port();
-                Ok((port, root))
-            };
-            let exports = [one("glidenfs-tenant-a")?, one("glidenfs-tenant-b")?];
-            let mut args: Vec<OsString> = Vec::new();
-            for (port, root) in &exports {
-                args.extend([
-                    "127.0.0.1".into(),
-                    port.to_string().into(),
-                    root.clone().into(),
-                    "127.0.0.1".into(),
-                ]);
-            }
-            std::thread::spawn(move || glidenfs::serve_until(&args, &STOP));
-            for (port, _) in &exports {
-                let up = (0..400).any(|_| {
-                    std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok() || {
-                        std::thread::sleep(Duration::from_millis(25));
-                        false
-                    }
-                });
-                if !up {
-                    return Err("an export never accepted a connection".to_string());
-                }
-            }
-            Ok(exports)
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+/// Two exports served by one process, owned by one test: the listener port
+/// and root of each. A test that exhausts a per-export budget (the two cap
+/// tests below) would otherwise leave it exhausted for every test that shares
+/// the exports, so which test saw DELAY depended on thread scheduling.
+struct Pair {
+    exports: [(u16, PathBuf); 2],
+    stop: &'static AtomicBool,
 }
 
-fn client_of(export: usize, owner: &str) -> Res<Client> {
-    let (port, root) = exports()?.get(export).ok_or("no such export")?;
-    Client::on(*port, root.clone(), 4, owner.as_bytes())
+impl Pair {
+    fn start(test: &str) -> Res<Self> {
+        let one = |side: &str| -> Res<(u16, PathBuf)> {
+            let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .and_then(|l| l.local_addr())
+                .map_err(|e| e.to_string())?
+                .port();
+            Ok((port, root))
+        };
+        let exports = [one("a")?, one("b")?];
+        let mut args: Vec<OsString> = Vec::new();
+        for (port, root) in &exports {
+            args.extend([
+                "127.0.0.1".into(),
+                port.to_string().into(),
+                root.clone().into(),
+                "127.0.0.1".into(),
+            ]);
+        }
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        std::thread::spawn(move || glidenfs::serve_until(&args, stop));
+        let pair = Self { exports, stop };
+        for (port, _) in &pair.exports {
+            let up = (0..400).any(|_| {
+                std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok() || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    false
+                }
+            });
+            if !up {
+                return Err("an export never accepted a connection".to_string());
+            }
+        }
+        Ok(pair)
+    }
+
+    fn client(&self, export: usize, owner: &str) -> Res<Client> {
+        let (port, root) = self.exports.get(export).ok_or("no such export")?;
+        Client::on(*port, root.clone(), 4, owner.as_bytes())
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 /// RFC 8881 §4.1 (a file handle is "a server-assigned identifier... for a
@@ -76,8 +86,9 @@ fn client_of(export: usize, owner: &str) -> Res<Client> {
 #[test]
 fn tenant_a_handles_and_sessions_mean_nothing_on_tenant_b() {
     check(|| {
-        let mut a = client_of(0, "iso-a")?;
-        let mut b = client_of(1, "iso-b")?;
+        let pair = Pair::start("handles")?;
+        let mut a = pair.client(0, "iso-a")?;
+        let mut b = pair.client(1, "iso-b")?;
         let secret = a.open(1, 0, b"iso-a-owner", How::Create(b"secret"))?;
         let probes: [(&str, u32, Vec<u32>); 3] = [
             ("ACCESS", nfs::ACCESS, vec![0x3f]),
@@ -133,8 +144,9 @@ fn tenant_a_handles_and_sessions_mean_nothing_on_tenant_b() {
 #[test]
 fn an_export_at_its_open_cap_leaves_the_other_export_its_opens() {
     check(|| {
-        let mut a = client_of(0, "cap-a")?;
-        let mut b = client_of(1, "cap-b")?;
+        let pair = Pair::start("open-cap")?;
+        let mut a = pair.client(0, "cap-a")?;
+        let mut b = pair.client(1, "cap-b")?;
         let mut held = 0_u32;
         let refused = loop {
             let name = format!("f{held}");
@@ -200,8 +212,9 @@ fn lock_new_owner(c: &mut Client, open: &super::wire::Open, name: &str, at: u64)
 #[test]
 fn an_export_out_of_lock_owners_leaves_the_other_export_its_locks() {
     check(|| {
-        let mut a = client_of(0, "lock-a")?;
-        let mut b = client_of(1, "lock-b")?;
+        let pair = Pair::start("lock-cap")?;
+        let mut a = pair.client(0, "lock-a")?;
+        let mut b = pair.client(1, "lock-b")?;
         let a_file = a.open(3, 0, b"lock-a-open", How::Create(b"f"))?;
         let mut granted = 0_u64;
         let refused = loop {
