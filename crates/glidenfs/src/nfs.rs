@@ -5,9 +5,7 @@ mod decode;
 mod op;
 #[cfg(test)]
 pub(crate) mod seam;
-use crate::status::{
-    BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SERVERFAULT, WRONGSEC,
-};
+use crate::status::{BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SERVERFAULT, WRONGSEC};
 use crate::{
     session::{self, Action, Bindings, Caller, MAX_OPS, Sequence, Session},
     volume::Files,
