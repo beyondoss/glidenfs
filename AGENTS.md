@@ -17,7 +17,7 @@ Follow the [verification method](verify/methodology.md) and [recording guide](ve
 
 ## Tests
 
-- **Test through the protocol.** A new test drives the real server with COMPOUNDs, in process through the dispatcher (`crates/glidenfs/src/nfs/tests`) or over RPC (`crates/glidenfs/tests`), or with a real Linux client in a recording. Do not add unit tests of internal functions. The exception is a decoder edge case no wire test can reach; its doc comment says why.
+- **Test through the protocol.** Prefer tests that drive the real server with COMPOUNDs, in process through the dispatcher (`crates/glidenfs/src/nfs/tests`) or over RPC (`crates/glidenfs/tests`), or with a real Linux client in a recording. A unit test is fine when it is the clearest test of the case; its doc comment says why in one line. Keep unit tests few.
 - **Prove pure decisions in kernels.** Put the decision in `crates/kernels`, prove it with Verus, and keep a mutant that a test calling the real kernel turns red.
 - **Derive the expectation from the RFC.** Quote the section and sentence in the doc comment, and write the expected outcome before reading the code path. Name the audit row the test covers. The test must fail if that behavior changes.
 - **Keep tests lean.** Extend an existing test rather than duplicating it, and use a table for repeated cases. Do not write tests that only check for no panic, read back a value just set, or exercise constants, std or derives.
