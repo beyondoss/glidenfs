@@ -17,10 +17,22 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Each test stops only the server it started.
 static STOP_FLOOD: AtomicBool = AtomicBool::new(false);
 
+/// A port the server can bind, below the kernel's ephemeral range. A port
+/// taken from the ephemeral range (bind to port 0, then close) can be handed
+/// to another test's client socket before the server binds it: the flood and
+/// exhaustion tests open thousands of connections. Each call returns a port
+/// no other call in this process returns.
 fn free_port() -> std::io::Result<u16> {
-    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port())
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    // The range stays under 32768, the start of the ephemeral range.
+    let base = 10_000 + u16::try_from(std::process::id() % 20_000).map_err(std::io::Error::other)?;
+    for _ in 0..64 {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2_000;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(std::io::Error::other("no free port below the ephemeral range"))
 }
 
 fn root(name: &str) -> std::io::Result<PathBuf> {
@@ -31,15 +43,28 @@ fn root(name: &str) -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
-/// RPC NULL over AUTH_NONE (RFC 5531 section 7.1) in one record.
+/// RPC NULL over AUTH_NONE (RFC 5531 section 7.1) in one record. Returns the
+/// reply bytes: the 28-byte reply of an admitted peer, or nothing for a peer
+/// the server closed (EOF or reset). A read that times out is an error: it
+/// proves neither an answer nor a refusal.
 fn null_call(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let words = [0x8000_0028_u32, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0];
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-    stream.write_all(&bytes)?;
+    // A refused peer may already be closed: its write can fail the same way.
+    let _ = stream.write_all(&bytes);
     let mut reply = Vec::new();
-    // A refused peer is closed (EOF) or reset. Neither carries bytes.
-    let _ = stream.read_to_end(&mut reply);
+    // An admitted connection stays open, so read the one reply, not to EOF.
+    let mut chunk = [0_u8; 28];
+    while reply.len() < 28 {
+        let want = 28 - reply.len();
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => return Err(e),
+        }
+    }
     Ok(reply)
 }
 
