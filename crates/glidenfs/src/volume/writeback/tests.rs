@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::{ACCESS, BAD_STATE, DELAY, IO, ISDIR, LOCKED};
+use crate::status::{ACCESS, BAD_STATE, DELAY, IO, LOCKED};
 
 fn fixture(test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>) -> Result<()> {
     let root =

@@ -273,12 +273,8 @@ fn run(op: Op, id: Id) -> Result<u32> {
     };
     if op == Op::Test && reply.status == 0 {
         // tsr_status_codes<> is the last word of the reply: one stateid, one code.
-        return reply
-            .results
-            .rchunks_exact(4)
-            .next()
-            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-            .ok_or(BAD_XDR);
+        let tail = reply.results.len().checked_sub(4).ok_or(BAD_XDR)?;
+        return Input(reply.results.get(tail..).ok_or(BAD_XDR)?).word();
     }
     Ok(reply.status)
 }
@@ -319,6 +315,9 @@ fn every_stateid_kind_on_every_stateid_operation_follows_8_2_4() -> Result<()> {
 // mode. A stateid of another client, an unknown "other" or a newer seqid is
 // BAD_STATEID; seqid zero means the current state; an older seqid is
 // OLD_STATEID (8.2.2); a closed stateid designates nothing (8.2.4).
+/// (operation, the access mode it needs, its arguments given a stateid).
+type AccessCase = (&'static str, u32, fn(Stateid) -> Result<Output>);
+
 #[test]
 fn stateid_kind_by_access_mode_matrix() -> Result<()> {
     const READ_ACCESS: u32 = 1;
@@ -331,13 +330,13 @@ fn stateid_kind_by_access_mode_matrix() -> Result<()> {
     for access in [READ_ACCESS, WRITE_ACCESS, 3] {
         let owner = format!("o{access}");
         let id = step(&f, &mut a, &open_fh(access, 0, owner.as_bytes())?, "OPEN")?;
-        let ops: [(&str, u32, fn(Stateid) -> Result<Output>); 3] = [
+        let ops: [AccessCase; 3] = [
             ("READ", READ_ACCESS, |s| Ok(read(s, 0, 4))),
             ("WRITE", WRITE_ACCESS, |s| write(s, 0, 0, b"zz")),
             ("SETATTR", WRITE_ACCESS, |s| truncate(s, 8)),
         ];
         for (name, needs, op) in &ops {
-            let mut status = |who: &mut Peer, s: Stateid| -> Result<u32> {
+            let status = |who: &mut Peer, s: Stateid| -> Result<u32> {
                 Ok(f.at(who, item, &op(s)?)?.status)
             };
             let got = status(&mut a, id)?;

@@ -8,14 +8,10 @@
     reason = "test tables on small known sizes"
 )]
 use super::*;
-use crate::status::{FBIG, GRACE, ISDIR, NO_FH, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED};
+use crate::status::FBIG;
 use std::process::Command;
 
 pub(super) const ANONYMOUS: [u8; 16] = [0; 16];
-const BYPASS: [u8; 16] = [0xff; 16];
-const READ: u32 = 1;
-const WRITE: u32 = 2;
-const BOTH: u32 = 3;
 
 pub(super) fn export(
     content: &[u8],
@@ -36,32 +32,6 @@ pub(super) fn export(
     result
 }
 
-fn id_bytes(id: StateId) -> [u8; 16] {
-    let mut out = Output::default();
-    id.encode(&mut out);
-    out.0.try_into().unwrap_or([0; 16])
-}
-
-fn read(
-    files: &mut Files<'_>,
-    id: [u8; 16],
-    offset: u64,
-    count: u32,
-    budget: Budget,
-) -> Result<(bool, Vec<u8>)> {
-    let mut args = Output::default();
-    args.0.extend_from_slice(&id);
-    args.quad(offset);
-    args.word(count);
-    let mut out = Output::default();
-    files.operation(25, &mut Input(&args.0), &mut out, budget)?;
-    let mut x = Input(&out.0);
-    let eof = x.word()?;
-    let data = x.opaque(usize::MAX)?.to_vec();
-    x.end()?;
-    Ok((eof == 1, data))
-}
-
 pub(super) fn write_op(
     files: &mut Files<'_>,
     id: [u8; 16],
@@ -77,43 +47,6 @@ pub(super) fn write_op(
     let mut out = Output::default();
     files.operation(38, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     Input(&out.0).word()
-}
-
-fn truncate(files: &mut Files<'_>, id: [u8; 16], size: u64) -> Result<()> {
-    let mut args = Output::default();
-    args.0.extend_from_slice(&id);
-    args.words(&[1, 1 << 4]); // bitmap4 with attribute 4, size
-    args.opaque(&size.to_be_bytes())?;
-    files.operation(
-        34,
-        &mut Input(&args.0),
-        &mut Output::default(),
-        Budget::UNLIMITED,
-    )
-}
-
-fn open(files: &mut Files<'_>, owner: &[u8], access: u32, deny: u32) -> Result<StateId> {
-    let mut args = Output::default();
-    args.words(&[0, access, deny]);
-    args.quad(0);
-    args.opaque(owner)?;
-    args.words(&[0, 4]); // OPEN4_NOCREATE, CLAIM_FH
-    let mut out = Output::default();
-    files.reclaimed()?;
-    files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
-    StateId::decode(&mut Input(&out.0))
-}
-
-fn close(files: &mut Files<'_>, id: StateId) -> Result<()> {
-    let mut args = Output::default();
-    args.word(0);
-    id.encode(&mut args);
-    files.operation(
-        4,
-        &mut Input(&args.0),
-        &mut Output::default(),
-        Budget::UNLIMITED,
-    )
 }
 
 // RFC 8881 Table 12 and 15.1: WRITE may fail with NOSPC, DQUOT, FBIG, ROFS or
