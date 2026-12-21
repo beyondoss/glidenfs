@@ -121,9 +121,15 @@ fn backchannel(rec: &mut Recorder<'_>, session: &Id) -> Result<()> {
 /// ID's, apart from the SEQUENCE slot) is answered with the same session.
 fn create_inside_sequence(rec: &mut Recorder<'_>, session: &Id, owner: u64) -> Result<()> {
     let (client, first) = exchange(rec, "exchange-id-d", owner)?;
-    let create = then(sequence(session, 1, 1, false), &create_session(client, first));
+    let create = then(
+        sequence(session, 1, 1, false),
+        &create_session(client, first),
+    );
     rec.call("create-in-sequence", &[CS2], 2, &create)?;
-    let retry = then(sequence(session, 2, 1, false), &create_session(client, first));
+    let retry = then(
+        sequence(session, 2, 1, false),
+        &create_session(client, first),
+    );
     rec.call("create-in-sequence-retry", &[CS18, CS23], 2, &retry)?;
     step(
         rec,
@@ -156,7 +162,12 @@ fn destroyed_twice(rec: &mut Recorder<'_>, owner: u64) -> Result<()> {
     let (client, first) = exchange(rec, "exchange-id-e", owner)?;
     let sent = rec.call("create-session-e", &[], 1, &create_session(client, first))?;
     let (session, _) = granted(&sent.reply)?;
-    rec.call("exchange-id-e-again", &[], 1, &exchange_id_as(owner, owner)?)?;
+    rec.call(
+        "exchange-id-e-again",
+        &[],
+        1,
+        &exchange_id_as(owner, owner)?,
+    )?;
     step(
         rec,
         "e-still-serving",

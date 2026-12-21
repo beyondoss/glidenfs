@@ -5,9 +5,7 @@
 //! "Two principals"; `verify/evidence/sessions.toml` decides each row from the capture.
 use super::*;
 use crate::wire::evidence::exchange_id;
-use crate::wire::identity_rows::{
-    ALICE_CONTEXT, BOB, BOB_CONTEXT, client_of, session_of,
-};
+use crate::wire::identity_rows::{ALICE_CONTEXT, BOB, BOB_CONTEXT, client_of, session_of};
 use crate::wire::integrity::PRINCIPAL as ALICE;
 
 /// Salt of the client alice never confirms.
@@ -130,4 +128,3 @@ fn unconfirmed(rec: &mut Recorder<'_>, owner: u64) -> Result<()> {
         &create_session(pending, serial),
     )
 }
-
