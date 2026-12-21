@@ -1240,3 +1240,27 @@ solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is 
 step = "cb-null"
 expect_any = [[]]
 assert = ["req.rpc['flavor'] == 1"]
+
+# A request with SEQUENCE runs its other operations; one without it is OP_NOT_IN_SESSION (RFC 8881 §18.46.3).
+[[row]]
+id = "SQ3"
+case = "sessions"
+offsets = [1420814]
+quote = "Operations other than SEQUENCE, BIND_CONN_TO_SESSION, EXCHANGE_ID"
+
+[[row.check]]
+step = "seq-first"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row.check]]
+step = "no-seq-putrootfh"
+expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "SQ26"
+case = "sessions"
+offsets = [1430694]
+quote = "If there are no other"
+step = "uncached-solo-retry"
+expect = ["SEQUENCE:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('uncached-solo').res.SEQUENCE.sr_sequenceid"]

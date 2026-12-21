@@ -131,6 +131,8 @@ const SS1: (&str, &[u64]) = ("SS1", &[93_570]);
 const SQ23: (&str, &[u64]) = ("SQ23", &[1_091_678]);
 const CS12: (&str, &[u64]) = ("CS12", &[1_336_917]);
 const SP3: (&str, &[u64]) = ("SP3", &[1_337_736]);
+const SQ3: (&str, &[u64]) = ("SQ3", &[1_420_814]);
+const SQ26: (&str, &[u64]) = ("SQ26", &[1_430_694]);
 const SS9: (&str, &[u64]) = ("SS9", &[96_396]);
 const SQ7: (&str, &[u64]) = ("SQ7", &[1_431_315]);
 #[cfg(feature = "krb5i")]
@@ -333,7 +335,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "no-seq-putrootfh",
-        &[SQ2],
+        &[SQ2, SQ3],
         1,
         &ops(&[OP_PUTROOTFH]),
     )?;
@@ -388,7 +390,7 @@ pub(crate) fn check(
     )?;
     let root = ops(&[OP_PUTROOTFH]);
     let seq1 = then(sequence(&session, 1, 0, true), &root);
-    let original = rec.call("seq-first", &[SQ5, SL10, SQ14, CS22], 2, &seq1)?;
+    let original = rec.call("seq-first", &[SQ3, SQ5, SL10, SQ14, CS22], 2, &seq1)?;
     rec.resend("replay", &[SL6, SL8, SQ6], &original.request)?;
     // RFC 8881 §2.10.6.1.3.1: the same slot and sequence id with another argument (sa_cachethis) is a false
     // retry; the server may say so or answer from the cache.
@@ -422,8 +424,8 @@ pub(crate) fn check(
         &sequence(&session, 2, 1, false),
     )?;
     let solo = sequence(&session, 1, 2, false);
-    let solo_try = rec.call("uncached-solo", &[], 1, &solo)?;
-    rec.resend("uncached-solo-retry", &[SL18], &solo_try.request)?;
+    let solo_try = rec.call("uncached-solo", &[SQ26], 1, &solo)?;
+    rec.resend("uncached-solo-retry", &[SL18, SQ26], &solo_try.request)?;
     // §2.10.6.1.3: a retry whose second operation NFSv4.1 must not support is never RETRY_UNCACHED_REP.
     let prohibited = then(sequence(&session, 2, 2, false), &ops(&[OP_SETCLIENTID]));
     let prohibited_try = rec.call("prohibited-first", &[], 2, &prohibited)?;
