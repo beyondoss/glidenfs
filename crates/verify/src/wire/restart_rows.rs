@@ -270,7 +270,12 @@ fn boots(
         exchange(
             &mut rec,
             &mut boot,
-            ("open-reclaim-after-grace", marks.late_reclaim, &file, reclaim),
+            (
+                "open-reclaim-after-grace",
+                marks.late_reclaim,
+                &file,
+                reclaim,
+            ),
         )?;
     }
     rec.finish(dir)
@@ -707,7 +712,12 @@ fn state_lease(
 
     // T = 0: the lease is read, which renews only `first`'s.
     first.seq += 1;
-    let lease = u64::from(read_lease(&mut rec, &first.session, first.seq, marks.lease_time)?);
+    let lease = u64::from(read_lease(
+        &mut rec,
+        &first.session,
+        first.seq,
+        marks.lease_time,
+    )?);
     ensure(lease > 2 * LEASE_LEAD, "lease too short to time")?;
     std::thread::sleep(std::time::Duration::from_secs(lease - LEASE_LEAD));
     // T = lease - lead: no client's lease has ended, so both locks still hold.

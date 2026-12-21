@@ -92,13 +92,14 @@ pub(super) fn run(
     // A truncating OPEN (UNCHECKED4 with size 0) conflicts like a write (RFC 8881 §18.16.4). With A's deny WRITE
     // it is a share conflict (§9.7). With read-only access the RFC names no error (the open could not truncate):
     // the row records what both peers answer, and the file stays untouched.
+    let client = b.id;
     let truncating = |access, owner| {
         open_how(
             &Open {
                 seqid: 0,
                 access,
                 deny: DENY_NONE,
-                clientid: b.id,
+                clientid: client,
                 owner,
                 claim: Claim::Null(FILE),
             },

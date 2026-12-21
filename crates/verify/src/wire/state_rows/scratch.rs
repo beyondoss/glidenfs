@@ -152,17 +152,30 @@ pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, handles: &Handles<'_>)
         ),
     ] {
         let with = |verifier| mode.create(verifier);
+        let client = a.id;
         let named_open = |how: &Create| {
-            let tail = then(
-                open_in(a, how, Claim::Null(file_name), ACCESS_BOTH)?,
-                &getfh(),
-            );
+            let args = Open {
+                seqid: 0,
+                access: ACCESS_BOTH,
+                deny: DENY_NONE,
+                clientid: client,
+                owner: "sc",
+                claim: Claim::Null(file_name),
+            };
+            let tail = then(open_how(&args, how)?, &getfh());
             in_scratch(&tail)
         };
         let reply = send(rec, a, create, &[O07], 3, &named_open(&with(VERIFIER))?)?;
         let (exclusive, exclusive_file) = open_result(&reply)?;
         send(rec, a, retry, &[O07, O40], 3, &named_open(&with(VERIFIER))?)?;
-        send(rec, a, other, &[O07], 3, &named_open(&with(OTHER_VERIFIER))?)?;
+        send(
+            rec,
+            a,
+            other,
+            &[O07],
+            3,
+            &named_open(&with(OTHER_VERIFIER))?,
+        )?;
         let call = then(
             putfh(&exclusive_file)?,
             &close(0, &with_seqid(&exclusive, 0)),
