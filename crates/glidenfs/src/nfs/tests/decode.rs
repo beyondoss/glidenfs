@@ -105,9 +105,9 @@ fn grammar() -> Result<Vec<(&'static str, Vec<u8>)>> {
 // SEQUENCE ran, so its slot is used and the next sequence id executes.
 #[test]
 fn bytes_after_the_last_operation_fail_that_operation() -> Result<()> {
-    let f = Fixture::new()?;
-    let mut next = 0;
     for (label, remove) in [("REMOVE", true), ("CREATE", false)] {
+        // A fresh session each: SEQUENCE ids start at 1.
+        let f = Fixture::new()?;
         let path = f.root.join("file");
         fs::write(&path, b"untouched")?;
         let request = f.request(256, 0)?;
@@ -116,20 +116,17 @@ fn bytes_after_the_last_operation_fail_that_operation() -> Result<()> {
         } else {
             op(6, &[2], &[&opaque(b"made")?, &[0; 8]])
         };
-        let mut bad = rebuilt(
+        let bad = rebuilt(
             &request,
             &[op.clone(), vec![0xde, 0xad, 0xbe, 0xef]].concat(),
             1,
         )?;
-        next += 1;
-        bad.patch(32, next)?;
         // SEQUENCE, PUTROOTFH, LOOKUP, then the last operation: BADXDR.
         assert_eq!(f.outcome(&bad)?, (BADXDR, 4), "{label}");
         assert!(path.exists(), "{label}: not executed");
         assert!(!f.root.join("made").exists(), "{label}: not executed");
         let mut good = rebuilt(&request, &op, 1)?;
-        next += 1;
-        good.patch(32, next)?;
+        good.patch(32, 2)?;
         assert_eq!(f.outcome(&good)?, (0, 4), "{label}: slot advanced");
         assert_eq!(path.exists(), !remove, "{label}");
         assert_eq!(f.root.join("made").exists(), !remove, "{label}");
