@@ -280,6 +280,9 @@ fn st_open_result_flags_and_change_info_describe_the_directory() -> Result<()> {
     const CONFIRM: u32 = 0x2;
     const LOCKTYPE_POSIX: u32 = 0x4;
     const PRESERVE_UNLINKED: u32 = 0x8;
+    // Nothing sends CB_NOTIFY_LOCK, so MAY_NOTIFY_LOCK would promise a
+    // callback that never comes (§18.16.3).
+    const MAY_NOTIFY_LOCK: u32 = 0x20;
     let f = Fixture::new()?;
     files(&f)?;
     let mut p = f.caller(true)?;
@@ -300,6 +303,7 @@ fn st_open_result_flags_and_change_info_describe_the_directory() -> Result<()> {
     assert_eq!(flags & CONFIRM, 0, "CONFIRM");
     assert_eq!(flags & LOCKTYPE_POSIX, LOCKTYPE_POSIX, "LOCKTYPE_POSIX");
     assert_eq!(flags & PRESERVE_UNLINKED, 0, "PRESERVE_UNLINKED");
+    assert_eq!(flags & MAY_NOTIFY_LOCK, 0, "MAY_NOTIFY_LOCK");
     // Opening a name that exists changes nothing in the directory.
     let existing = open_named(ACCESS_READ, 0, b"p", NOCREATE_NULL, b"item")?;
     let reply = f.at(&mut p, Place::Root, &existing)?;
@@ -313,7 +317,7 @@ fn st_open_result_flags_and_change_info_describe_the_directory() -> Result<()> {
 
 /// RFC 8881 §16.2.3.1.2: the special stateid (seqid 1, other 0) names the
 /// current stateid.
-const CURRENT: Stateid = [1, 0, 0, 0];
+pub(super) const CURRENT: Stateid = [1, 0, 0, 0];
 
 // 16.2.3.1.2 Figures 4 and 5: the current stateid follows OPEN, LOCK and LOCKU
 // and is saved and restored with the filehandle by SAVEFH and RESTOREFH; 8.2.3

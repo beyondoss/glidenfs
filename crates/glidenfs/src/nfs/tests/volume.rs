@@ -8,6 +8,7 @@ use super::*;
 mod attrs;
 mod escape;
 mod faults;
+mod free;
 mod handles;
 mod io;
 mod locks;
