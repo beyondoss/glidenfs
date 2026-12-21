@@ -239,7 +239,7 @@ pub(super) fn lock_result(reply: &[u8], op: u32) -> Result<StateId> {
     res.fixed()
 }
 
-/// The stateid of an OPEN result, after SEQUENCE, PUTFH and the OPEN operation code.
+/// The stateid of an OPEN result, after SEQUENCE and PUTFH; the delegation that follows is not read.
 fn open_body(res: &mut Xdr<'_>) -> Result<StateId> {
     res.op(OP_OPEN)?;
     let open = res.fixed()?;
@@ -247,7 +247,6 @@ fn open_body(res: &mut Xdr<'_>) -> Result<StateId> {
     res.word()?; // rflags
     let words = usize::try_from(res.word()?).map_err(|_| "attrset")?;
     res.take(4 * words)?;
-    res.expect("OPEN_DELEGATE_NONE", 0)?;
     Ok(open)
 }
 
@@ -267,6 +266,7 @@ pub(super) fn open_result(reply: &[u8]) -> Result<(StateId, Vec<u8>)> {
     res.take(SEQUENCE_BODY)?;
     res.op(OP_PUTFH)?;
     let open = open_body(&mut res)?;
+    res.expect("OPEN_DELEGATE_NONE", 0)?;
     res.op(OP_GETFH)?;
     Ok((open, res.opaque(HANDLE_LIMIT)?.to_vec()))
 }
