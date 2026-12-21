@@ -1370,7 +1370,7 @@ step = "x03-layoutget"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LAYOUTGET:NOTSUPP"]
 
 [row.check.deviation.linux]
-why = "Linux answers LAYOUTUNAVAILABLE to LAYOUTGET on a regular file of an export without layouts"
+why = "Linux nfsd is a pNFS metadata server (its EXCHANGE_ID sets USE_PNFS_MDS, eir_flags 0x20001) and implements LAYOUTGET, so the NOTSUPP rule for an unsupported OPTIONAL operation does not bind it; its LAYOUTUNAVAILABLE for a file of an export without layouts is no counterexample, and GlideNFS (USE_NON_PNFS) answers NOTSUPP"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
 
 # ---- restart ----
