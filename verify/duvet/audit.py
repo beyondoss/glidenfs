@@ -534,8 +534,11 @@ def update(args):
             attached, info = evidence.summary(ROOT, OUT, run / "report.json")
             print(info.splitlines()[0], flush=True)
             # One line per family: how many rows have independent wire evidence (verify/EVIDENCE.md).
+            show = False
             for line in info.splitlines():
-                if line.startswith("Row evidence"):
+                # The family line and the indented MISMATCH / UNVERIFIED / DEVIATION lines under it.
+                show = line.startswith("Row evidence") or (show and line.startswith("  "))
+                if show:
                     print(line, flush=True)
             title, body = (run / "worklist.md").read_text().split("\n", 1)
             (run / "current.tmp").write_text(f"{title}\n\n{info}\n\n## Source coverage\n{body}")

@@ -177,6 +177,9 @@ offsets = [912632]
 quote = "The arguments for this operation do not match those specified in the XDR definition."
 step = "bind-bad-dir"
 expect = ["BIND_CONN_TO_SESSION:BADXDR"]
+[row.deviation.linux]
+why = "Linux answers INVAL for a bctsa_dir outside channel_dir_from_client4; RFC 8881 §15.1.1.1 requires BADXDR for an enumeration value the XDR does not define"
+expect = ["BIND_CONN_TO_SESSION:INVAL"]
 
 [[row]]
 id = "CL3"
