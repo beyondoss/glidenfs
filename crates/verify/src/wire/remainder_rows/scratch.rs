@@ -7,6 +7,7 @@ use super::super::evidence::{Recorder, Rows, Sent, ops, then};
 use super::super::io_recovery_rows::{ANONYMOUS, close, read, write};
 use super::super::locking_rows::open_result;
 use super::super::*;
+mod extra;
 use super::{
     CSID1, CSID3, CSID6, OPEN1, OPEN2, OPEN30, OPEN31, PUTFH1D, PUTFH1R, RNM1A, RNM1D, RNM1R,
     RNM2R, RNM3R, RNM4, RNM5, RNM6, RNM7, RNM10, RNM11, RNM12, RNM13, RNM14, RNM15, RNM16, RNM17,
@@ -317,6 +318,13 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
         (&then(putfh(&w1)?, &close(&CURRENT)), 2),
     )?;
 
+    extra::special_nodes(&mut t)?;
+    extra::opens(&mut t)?;
+    extra::current_stateid(&mut t)?;
+    extra::stale_rename(&mut t)?;
+    extra::replayed_renames(&mut t)?;
+    extra::fixture_objects(&mut t)?;
+
     // Remove everything either peer may have left (each name, then the directory); a name that is gone
     // answers NOENT and nothing reads that status.
     let in_d5 = putfh(&d5)?;
@@ -345,6 +353,27 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
         ("r3-remove-w1", "w1"),
         ("r3-remove-w2", "w2"),
         ("r3-remove-w3", "w3"),
+        ("r4-remove-p1", "p1"),
+        ("r4-remove-p1n", "p1n"),
+        ("r4-remove-k1", "k1"),
+        ("r4-remove-k1n", "k1n"),
+        ("r4-remove-b1", "b1"),
+        ("r4-remove-c1", "c1"),
+        ("r4-remove-x1", "x1"),
+        ("r4-remove-o7", "o7"),
+        ("r4-remove-o8", "o8"),
+        ("r4-remove-c2", "c2"),
+        ("r4-remove-c4", "c4"),
+        ("r4-remove-c5", "c5"),
+        ("r4-remove-c8", "c8"),
+        ("r4-remove-c9", "c9"),
+        ("r4-remove-c10", "c10"),
+        ("r4-remove-s1", "s1"),
+        ("r4-remove-s2", "s2"),
+        ("r4-remove-q9bn", "q9bn"),
+        ("r4-remove-q9dn", "q9dn"),
+        ("r4-remove-q10", "q10"),
+        ("r4-remove-q10n", "q10n"),
     ] {
         t.remove(step, name.as_bytes())?;
     }

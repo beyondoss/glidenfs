@@ -142,7 +142,7 @@ ARGS = {
                + " *:void}} objname:str createattrs:" + FATTR + "}"),
     "REMOVE": "{target:str}", "LINK": "{newname:str}", "RENAME": "{oldname:str newname:str}",
     "NVERIFY": "{obj_attributes:" + FATTR + "}", "VERIFY": "{obj_attributes:" + FATTR + "}",
-    "READLINK": "void", "GETATTR": "{attr_request:[u32]}", "ACCESS": "{access:u32}",
+    "READLINK": "void", "GETATTR": "{attr_request:[u32]}", "ACCESS": "{access:u32}", "SECINFO": "{name:str}",
     "READDIR": "{cookie:u64 cookieverf:b8 dircount:u32 maxcount:u32 attr_request:[u32]}",
 }
 RESULTS = {
@@ -173,6 +173,7 @@ RESULTS = {
     "SETATTR": "{attrsset:[u32]}",
     # RFC 8881 §18.29 secinfo4, shared by SECINFO and SECINFO_NO_NAME; 6 is RPCSEC_GSS (RFC 2203).
     "SECINFO_NO_NAME": "[{flavor:u32 flavor_info:switch(flavor){6:{oid:opaque qop:u32 service:u32} *:void}}]",
+    "SECINFO": "[{flavor:u32 flavor_info:switch(flavor){6:{oid:opaque qop:u32 service:u32} *:void}}]",
     "CREATE": "{cinfo:" + CHANGE_INFO + " attrset:[u32]}", "REMOVE": "{cinfo:" + CHANGE_INFO + "}",
     "LINK": "{cinfo:" + CHANGE_INFO + "}",
     "RENAME": "{source_cinfo:" + CHANGE_INFO + " target_cinfo:" + CHANGE_INFO + "}",

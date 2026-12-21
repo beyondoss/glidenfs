@@ -11,6 +11,10 @@ test = "live_ext4_remainder"
 name = "remainder_callbacks"
 test = "live_ext4_remainder_callbacks"
 
+[[case]]
+name = "remainder_clients"
+test = "live_ext4_remainder_clients"
+
 [[row]]
 id = "RC03"
 case = "remainder"
@@ -1730,3 +1734,692 @@ offsets = [942021]
 quote = "The specified session ID is unknown to the server"
 step = "r3-seq-bad-session"
 expect = ["SEQUENCE:BADSESSION"]
+
+# r4 begin
+
+[[row]]
+id = "EID5b"
+case = "remainder_clients"
+offsets = [1322045]
+quote = "the server deletes the unconfirmed record"
+
+[[row.check]]
+step = "e5b-first"
+expect = ["EXCHANGE_ID:OK"]
+
+[[row.check]]
+step = "e5b-second"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('e5b-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "EID5d"
+case = "remainder_clients"
+offsets = [1322045]
+quote = "the server deletes the unconfirmed record"
+
+[[row.check]]
+step = "e5d-first"
+expect = ["EXCHANGE_ID:OK"]
+
+[[row.check]]
+step = "e5d-second"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('e5d-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "EID5f"
+case = "remainder_clients"
+offsets = [1323602, 1323912]
+quote = "The previously described confirmed record continues to exist"
+
+[[row.check]]
+step = "e5f-restart"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid != at('e5f-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row.check]]
+step = "e5f-seq-before-confirm"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "e5f-seq-after-confirm"
+expect = ["SEQUENCE:BADSESSION"]
+
+[[row]]
+id = "EID5h"
+case = "remainder_clients"
+offsets = [1319063]
+quote = "If the server has the following confirmed record, and the request does not have"
+step = "e5h-again"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid == at('e5h-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "EID6"
+case = "remainder_clients"
+offsets = [1324977]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has no confirmed"
+step = "e6-update-none"
+expect = ["EXCHANGE_ID:NOENT"]
+
+[[row]]
+id = "EID6b"
+case = "remainder_clients"
+offsets = [1324977]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has no confirmed"
+step = "e6b-update"
+expect = ["EXCHANGE_ID:NOENT"]
+
+[[row]]
+id = "EID6d"
+case = "remainder_clients"
+offsets = [1324977]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has no confirmed"
+step = "e6d-update"
+expect = ["EXCHANGE_ID:NOENT"]
+
+[[row]]
+id = "EID6f"
+case = "remainder_clients"
+offsets = [1325224]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has the following confirmed record, then this request is an illegal"
+step = "e6f-update"
+expect = ["EXCHANGE_ID:NOT_SAME"]
+
+[[row]]
+id = "EID6h"
+case = "remainder_clients"
+offsets = [1324468]
+quote = "If EXCHGID4_FLAG_UPD_CONFIRMED_REC_A is set, and the server has the following confirmed record, then this request is an attempt"
+step = "e6h-update"
+expect = ["EXCHANGE_ID:OK"]
+assert = ["res.EXCHANGE_ID.eir_clientid == at('e6h-first').res.EXCHANGE_ID.eir_clientid"]
+
+[[row]]
+id = "EID3"
+case = "remainder_clients"
+offsets = [1287300, 912632]
+quote = "eia_client_impl_id<1>;"
+step = "e3-long-impl-array"
+rpc = "GARBAGE_ARGS"
+
+[[row]]
+id = "EID8"
+case = "remainder_clients"
+offsets = [1290380]
+quote = "If it is not, the server MUST return NFS4ERR_NOT_ONLY_OP."
+step = "e8-not-only"
+expect = ["EXCHANGE_ID:NOT_ONLY_OP"]
+
+[[row]]
+id = "CSESS1"
+case = "remainder_clients"
+offsets = [1327647]
+quote = "This operation is used by the client to create new session objects on the server."
+step = "cs1-session"
+expect = ["CREATE_SESSION:OK"]
+
+[[row]]
+id = "CSESS24"
+case = "remainder_clients"
+offsets = [1329105]
+quote = "csr_sequence, which MUST be equal to csa_sequence"
+step = "cs1-session"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sequence == req.CREATE_SESSION.csa_sequence"]
+
+[[row]]
+id = "CSESS2"
+case = "remainder_clients"
+offsets = [1327736]
+quote = "CREATE_SESSION can be sent with or without a preceding SEQUENCE"
+
+[[row.check]]
+step = "cs2-second-session"
+expect = ["SEQUENCE:OK", "CREATE_SESSION:OK"]
+
+[[row.check]]
+step = "cs2-use-second"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "CSESS2b"
+case = "remainder_clients"
+offsets = [1327846]
+quote = "If CREATE_SESSION is sent with a preceding SEQUENCE operation, any session created by CREATE_SESSION has no direct relation"
+
+[[row.check]]
+step = "cs2b-session"
+expect = ["SEQUENCE:OK", "CREATE_SESSION:OK"]
+
+[[row.check]]
+step = "cs2b-use"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "CSESS4"
+case = "remainder_clients"
+offsets = [1343597, 1344325]
+quote = "records a contrived CREATE_SESSION result"
+step = "cs4-contrived"
+expect = ["CREATE_SESSION:SEQ_MISORDERED"]
+
+[[row]]
+id = "CSESS5"
+case = "remainder_clients"
+offsets = [1344322]
+quote = "If csa_sequenceid is equal to the sequence ID in the client"
+
+[[row.check]]
+step = "cs5-first"
+expect = ["CREATE_SESSION:OK"]
+
+[[row.check]]
+step = "cs5-replay"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid == at('cs5-first').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "CSESS5a"
+case = "remainder_clients"
+offsets = [1342491, 1344322]
+quote = "However, the client MAY send a retry in a COMPOUND that either has no preceding SEQUENCE"
+step = "cs5a-replay"
+expect = ["SEQUENCE:OK", "CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid == at('cs5a-second').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "CSESS5b"
+case = "remainder_clients"
+offsets = [1342491, 1344322]
+quote = "However, the client MAY send a retry in a COMPOUND that either has no preceding SEQUENCE"
+step = "cs5b-replay"
+expect = ["CREATE_SESSION:OK"]
+assert = ["res.CREATE_SESSION.csr_sessionid == at('cs5b-second').res.CREATE_SESSION.csr_sessionid"]
+
+[[row]]
+id = "CSESS7"
+case = "remainder_clients"
+offsets = [1344519]
+quote = "If csa_sequenceid is not equal to the sequence ID in the slot"
+step = "cs7-ahead"
+expect = ["CREATE_SESSION:SEQ_MISORDERED"]
+
+[[row]]
+id = "CSESS8"
+case = "remainder_clients"
+offsets = [1344519]
+quote = "If csa_sequenceid is not equal to the sequence ID in the slot"
+step = "cs8-behind"
+expect = ["CREATE_SESSION:SEQ_MISORDERED"]
+
+[[row]]
+id = "CSESS18"
+case = "remainder_clients"
+offsets = [1336649]
+quote = "This array has a maximum of one element."
+step = "cs18-one-ird"
+expect = ["CREATE_SESSION:OK"]
+
+[[row]]
+id = "CSESS19"
+case = "remainder_clients"
+offsets = [1336649]
+quote = "This array has a maximum of one element."
+step = "cs19-two-ird"
+rpc = "GARBAGE_ARGS"
+
+[[row]]
+id = "CSESS26"
+case = "remainder_clients"
+offsets = [148720]
+quote = "If a reply exceeds ca_maxresponsesize, the reply will have the status"
+step = "cs26-rep-too-big"
+expect_any = [["SEQUENCE:REP_TOO_BIG"]]
+
+[[row]]
+id = "CSESS27"
+case = "remainder_clients"
+offsets = [149379]
+quote = "If the reply exceeds ca_maxresponsesize_cached"
+step = "cs27-rep-too-big-to-cache"
+expect = ["SEQUENCE:REP_TOO_BIG_TO_CACHE"]
+
+[[row]]
+id = "DESCID1"
+case = "remainder_clients"
+offsets = [1445684]
+quote = "The DESTROY_CLIENTID operation destroys the client ID."
+step = "d1-destroy"
+expect = ["DESTROY_CLIENTID:OK"]
+
+[[row]]
+id = "DESCID2"
+case = "remainder_clients"
+offsets = [1445965]
+quote = "DESTROY_CLIENTID MAY be preceded with a SEQUENCE operation as long as the client ID derived"
+step = "d2-destroy-other"
+expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:OK"]
+
+[[row]]
+id = "DESCID4"
+case = "remainder_clients"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+step = "d4-destroy-unknown"
+expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "DESCID5"
+case = "remainder_clients"
+offsets = [1446146]
+quote = "If the client IDs are the same, then the server MUST"
+step = "d5-destroy-own"
+expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "DESCID6"
+case = "remainder_clients"
+offsets = [1445740]
+quote = "If there are sessions (both idle and non-idle), opens, locks, delegations,"
+step = "d6-destroy-with-session"
+expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
+
+[[row]]
+id = "DESCID8"
+case = "remainder_clients"
+offsets = [945663]
+quote = "A client ID not recognized by the server"
+
+[[row.check]]
+step = "d1-destroy"
+expect = ["DESTROY_CLIENTID:OK"]
+
+[[row.check]]
+step = "d8-destroy-again"
+expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
+
+[[row]]
+id = "RECC1"
+case = "remainder_clients"
+offsets = [1448359, 1447753]
+quote = "When the current filehandle designates a filehandle in a file"
+
+[[row.check]]
+step = "r1-one-fs"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "r1-global"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row]]
+id = "RECC2"
+case = "remainder_clients"
+offsets = [1448533]
+quote = "Once a RECLAIM_COMPLETE is done, there can be no further reclaim"
+step = "r2-reclaim-late"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:NO_GRACE"]
+
+[[row]]
+id = "RECC3"
+case = "remainder_clients"
+offsets = [1448883]
+quote = "Whenever a client establishes a new client ID and before it does the first non-reclaim operation"
+step = "r3-open-before-complete"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:GRACE"]
+
+[[row]]
+id = "RECC4"
+case = "remainder_clients"
+offsets = [936110]
+quote = "The client previously sent a successful RECLAIM_COMPLETE"
+
+[[row.check]]
+step = "r4-first"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "r4-second"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row]]
+id = "SEQ11"
+case = "remainder_clients"
+offsets = [1420814]
+quote = "Operations other than SEQUENCE, BIND_CONN_TO_SESSION, EXCHANGE_ID"
+step = "q11-putrootfh-first"
+expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
+
+[[row]]
+id = "SEQ12"
+case = "remainder_clients"
+offsets = [1421515]
+quote = "The sa_slotid argument is the index"
+step = "q12-slots"
+expect = ["SEQUENCE:OK"]
+assert = ["res.SEQUENCE.sr_sessionid == req.SEQUENCE.sa_sessionid", "res.SEQUENCE.sr_sequenceid == req.SEQUENCE.sa_sequenceid", "res.SEQUENCE.sr_slotid == req.SEQUENCE.sa_slotid"]
+
+[[row]]
+id = "SEQ9c"
+case = "remainder_clients"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "q9c-first"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:INVAL"]
+
+[[row.check]]
+step = "q9c-replay"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:INVAL"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('q9c-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SEQ9e"
+case = "remainder_clients"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "q9e-first"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+
+[[row.check]]
+step = "q9e-replay"
+expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('q9e-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SEQ9f"
+case = "remainder_clients"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "q9f-first"
+expect = ["SEQUENCE:OK"]
+
+[[row.check]]
+step = "q9f-replay"
+expect = ["SEQUENCE:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('q9f-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "PUTFH1f"
+case = "remainder"
+offsets = [1215593]
+quote = "This operation replaces the current filehandle with the filehandle"
+step = "r4-putfh-fifo"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+
+[[row]]
+id = "LKPP1f"
+case = "remainder"
+offsets = [1164668]
+quote = "If the current filehandle is not a directory or named attribute"
+step = "r4-lookupp-fifo"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:SYMLINK"]]
+
+[[row]]
+id = "RNM2f"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+step = "r4-rename-saved-fifo"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:SYMLINK"]]
+
+[[row]]
+id = "RNM3f"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+step = "r4-rename-current-fifo"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:SYMLINK"]]
+
+[[row]]
+id = "PUTFH1s"
+case = "remainder"
+offsets = [1215593]
+quote = "This operation replaces the current filehandle with the filehandle"
+step = "r4-putfh-sock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+
+[[row]]
+id = "LKPP1s"
+case = "remainder"
+offsets = [1164668]
+quote = "If the current filehandle is not a directory or named attribute"
+step = "r4-lookupp-sock"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:SYMLINK"]]
+
+[[row]]
+id = "RNM2s"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+step = "r4-rename-saved-sock"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:SYMLINK"]]
+
+[[row]]
+id = "RNM3s"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+step = "r4-rename-current-sock"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:SYMLINK"]]
+
+[[row]]
+id = "PUTFH1a"
+case = "remainder"
+offsets = [1215593]
+quote = "This operation replaces the current filehandle with the filehandle"
+step = "r4-putfh-lnk"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "GETFH:OK"]
+
+[[row]]
+id = "LKPP1a"
+case = "remainder"
+offsets = [1164668]
+quote = "If the current filehandle is not a directory or named attribute"
+step = "r4-lookupp-lnk"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "LOOKUPP:SYMLINK"]]
+
+[[row]]
+id = "RNM2a"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+step = "r4-rename-saved-lnk"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:SYMLINK"]]
+
+[[row]]
+id = "RNM3a"
+case = "remainder"
+offsets = [922312]
+quote = "The current (or saved) filehandle designates an object that is not a"
+step = "r4-rename-current-lnk"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:NOTDIR"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:SYMLINK"]]
+
+[[row]]
+id = "RNM1f"
+case = "remainder"
+offsets = [1240684]
+quote = "On success, the current filehandle will"
+step = "r4-rename-valid-fifo"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "RNM1s"
+case = "remainder"
+offsets = [1240684]
+quote = "On success, the current filehandle will"
+step = "r4-rename-valid-sock"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"]
+
+[[row]]
+id = "OPEN6"
+case = "remainder"
+offsets = [1180382]
+quote = "If the stored verifier does not match, then an error of"
+
+[[row.check]]
+step = "r4-open-exclusive"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "r4-open-exclusive-other"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:EXIST"]
+
+[[row]]
+id = "OPEN7"
+case = "remainder"
+offsets = [1171233]
+quote = "CLAIM_FH = 4, /* new to v4.1 */"
+
+[[row.check]]
+step = "r4-open-claim-fh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+
+[[row.check]]
+step = "r4-claim-fh-write"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+
+[[row.check]]
+step = "r4-claim-fh-read"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+
+[[row]]
+id = "OPEN8"
+case = "remainder"
+offsets = [465798]
+quote = "a stateid sharing the same"
+step = "r4-close-seqid-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"]
+
+[[row]]
+id = "CSID2"
+case = "remainder"
+offsets = [1086951]
+quote = "If an operation returns a stateid, it MUST set the current stateid to"
+step = "r4-lock-locku-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "LOCKU:OK"]
+
+[[row]]
+id = "CSID4"
+case = "remainder"
+offsets = [1353947]
+quote = "If there are valid locks"
+step = "r4-lock-write-locku-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "WRITE:OK", "LOCKU:OK", "CLOSE:OK"]
+
+[[row]]
+id = "CSID5"
+case = "remainder"
+offsets = [389441]
+quote = "In the case of a special stateid"
+step = "r4-open-lookup-close-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "LOOKUP:OK", "CLOSE:BAD_STATEID"]
+
+[[row]]
+id = "CSID8"
+case = "remainder"
+offsets = [387959]
+quote = "When \"other\" is zero and \"seqid\" is one, the stateid represents"
+step = "r4-open-setattr-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK", "SETATTR:OK"]
+
+[[row]]
+id = "CSID9"
+case = "remainder"
+offsets = [387959]
+quote = "When \"other\" is zero and \"seqid\" is one, the stateid represents"
+step = "r4-open-free-close-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK", "FREE_STATEID:LOCKS_HELD"]
+
+[[row]]
+id = "CSID10"
+case = "remainder"
+offsets = [1087718]
+quote = "The SAVEFH and RESTOREFH operations will save and restore both the"
+step = "r4-open-savefh-restorefh-close"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "SAVEFH:OK", "PUTFH:OK", "RESTOREFH:OK", "CLOSE:OK"]
+
+[[row]]
+id = "RNM21"
+case = "remainder"
+offsets = [927791]
+quote = "Servers may, but are not required to, disallow"
+step = "r4-rename-over-open"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK", "GETFH:OK"], ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:FILE_OPEN"]]
+
+[[row]]
+id = "SEQ9b"
+case = "remainder"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "r4-q9b-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
+
+[[row.check]]
+step = "r4-q9b-replay"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('r4-q9b-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SEQ9d"
+case = "remainder"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "r4-q9d-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+
+[[row.check]]
+step = "r4-q9d-replay"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:INVAL"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('r4-q9d-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SEQ10b"
+case = "remainder"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "r4-q10-first"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
+
+[[row.check]]
+step = "r4-q10-replay"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SAVEFH:OK", "PUTFH:OK", "RENAME:OK"]
+assert = ["res.SEQUENCE.sr_sequenceid == at('r4-q10-first').res.SEQUENCE.sr_sequenceid"]
+
+[[row]]
+id = "SEC1"
+case = "remainder"
+offsets = [1251242]
+quote = "The SECINFO operation is used by the client to obtain a list of valid"
+step = "r4-secinfo"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "SECINFO:OK"]
+
+[[row]]
+id = "SEC2"
+case = "remainder"
+offsets = [1252884]
+quote = "On success, the current filehandle is consumed"
+step = "r4-secinfo-getfh"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "SECINFO:OK", "GETFH:NOFILEHANDLE"]
+
+[[row]]
+id = "VF1r"
+case = "remainder"
+offsets = [1265117]
+quote = "The VERIFY operation is used to verify that attributes have the value"
+step = "r4-verify-mandatory"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "VERIFY:OK"]
+# r4 end

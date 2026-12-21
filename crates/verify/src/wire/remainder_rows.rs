@@ -9,9 +9,11 @@ use super::*;
 use std::path::Path;
 
 mod callbacks;
+mod clients;
 mod scratch;
 mod sessions;
 pub(crate) use callbacks::check as check_callbacks;
+pub(crate) use clients::check as check_clients;
 
 /// Opcode of the ILLEGAL operation (RFC 8881 §18.52), the one illegal opcode the decoder can name.
 const OP_ILLEGAL: u32 = 10_044;
@@ -46,6 +48,10 @@ const OP_RECLAIM_COMPLETE: u32 = 58;
 /// `OPEN4_SHARE_ACCESS_READ` and `OPEN4_SHARE_ACCESS_WANT_READ_DELEG` (RFC 8881 §18.16.1).
 const SHARE_ACCESS_READ: u32 = 1;
 const WANT_READ_DELEG: u32 = 0x100;
+/// `open_claim_type4` CLAIM_PREVIOUS (§18.16.1), whose body is the `open_delegation_type4` held (none).
+const CLAIM_PREVIOUS: u32 = 1;
+/// CLAIM_FH (RFC 8881 §18.16.1).
+const CLAIM_FH: u32 = 4;
 /// `open_claim_type4` CLAIM_DELEGATE_PREV and CLAIM_DELEG_PREV_FH (§18.16.1).
 const CLAIM_DELEGATE_PREV: u32 = 3;
 const CLAIM_DELEG_PREV_FH: u32 = 6;
@@ -227,6 +233,79 @@ const SEQ8: (&str, &[u64]) = ("SEQ8", &[942_163]);
 const SEQ7: (&str, &[u64]) = ("SEQ7", &[1_335_996]);
 const SEQ5: (&str, &[u64]) = ("SEQ5", &[942_021]);
 
+// r4 consts begin
+const EID5B: (&str, &[u64]) = ("EID5b", &[1_322_045]);
+const EID5D: (&str, &[u64]) = ("EID5d", &[1_322_045]);
+const EID5F: (&str, &[u64]) = ("EID5f", &[1_323_602, 1_323_912]);
+const EID5H: (&str, &[u64]) = ("EID5h", &[1_319_063]);
+const EID6: (&str, &[u64]) = ("EID6", &[1_324_977]);
+const EID6B: (&str, &[u64]) = ("EID6b", &[1_324_977]);
+const EID6D: (&str, &[u64]) = ("EID6d", &[1_324_977]);
+const EID6F: (&str, &[u64]) = ("EID6f", &[1_325_224]);
+const EID6H: (&str, &[u64]) = ("EID6h", &[1_324_468]);
+const EID3: (&str, &[u64]) = ("EID3", &[1_287_300, 912_632]);
+const EID8: (&str, &[u64]) = ("EID8", &[1_290_380]);
+const CSESS1: (&str, &[u64]) = ("CSESS1", &[1_327_647]);
+const CSESS24: (&str, &[u64]) = ("CSESS24", &[1_329_105]);
+const CSESS2: (&str, &[u64]) = ("CSESS2", &[1_327_736]);
+const CSESS2B: (&str, &[u64]) = ("CSESS2b", &[1_327_846]);
+const CSESS4: (&str, &[u64]) = ("CSESS4", &[1_343_597, 1_344_325]);
+const CSESS5: (&str, &[u64]) = ("CSESS5", &[1_344_322]);
+const CSESS5A: (&str, &[u64]) = ("CSESS5a", &[1_342_491, 1_344_322]);
+const CSESS5B: (&str, &[u64]) = ("CSESS5b", &[1_342_491, 1_344_322]);
+const CSESS7: (&str, &[u64]) = ("CSESS7", &[1_344_519]);
+const CSESS8: (&str, &[u64]) = ("CSESS8", &[1_344_519]);
+const CSESS18: (&str, &[u64]) = ("CSESS18", &[1_336_649]);
+const CSESS19: (&str, &[u64]) = ("CSESS19", &[1_336_649]);
+const CSESS26: (&str, &[u64]) = ("CSESS26", &[148_720]);
+const CSESS27: (&str, &[u64]) = ("CSESS27", &[149_379]);
+const DESCID1: (&str, &[u64]) = ("DESCID1", &[1_445_684]);
+const DESCID2: (&str, &[u64]) = ("DESCID2", &[1_445_965]);
+const DESCID4: (&str, &[u64]) = ("DESCID4", &[945_663]);
+const DESCID5: (&str, &[u64]) = ("DESCID5", &[1_446_146]);
+const DESCID6: (&str, &[u64]) = ("DESCID6", &[1_445_740]);
+const DESCID8: (&str, &[u64]) = ("DESCID8", &[945_663]);
+const RECC1: (&str, &[u64]) = ("RECC1", &[1_448_359, 1_447_753]);
+const RECC2: (&str, &[u64]) = ("RECC2", &[1_448_533]);
+const RECC3: (&str, &[u64]) = ("RECC3", &[1_448_883]);
+const RECC4: (&str, &[u64]) = ("RECC4", &[936_110]);
+const SEQ11: (&str, &[u64]) = ("SEQ11", &[1_420_814]);
+const SEQ12: (&str, &[u64]) = ("SEQ12", &[1_421_515]);
+const SEQ9C: (&str, &[u64]) = ("SEQ9c", &[123_671]);
+const SEQ9E: (&str, &[u64]) = ("SEQ9e", &[123_671]);
+const SEQ9F: (&str, &[u64]) = ("SEQ9f", &[123_671]);
+const PUTFH1F: (&str, &[u64]) = ("PUTFH1f", &[1_215_593]);
+const LKPP1F: (&str, &[u64]) = ("LKPP1f", &[1_164_668]);
+const RNM2F: (&str, &[u64]) = ("RNM2f", &[922_312]);
+const RNM3F: (&str, &[u64]) = ("RNM3f", &[922_312]);
+const PUTFH1S: (&str, &[u64]) = ("PUTFH1s", &[1_215_593]);
+const LKPP1S: (&str, &[u64]) = ("LKPP1s", &[1_164_668]);
+const RNM2S: (&str, &[u64]) = ("RNM2s", &[922_312]);
+const RNM3S: (&str, &[u64]) = ("RNM3s", &[922_312]);
+const PUTFH1A: (&str, &[u64]) = ("PUTFH1a", &[1_215_593]);
+const LKPP1A: (&str, &[u64]) = ("LKPP1a", &[1_164_668]);
+const RNM2A: (&str, &[u64]) = ("RNM2a", &[922_312]);
+const RNM3A: (&str, &[u64]) = ("RNM3a", &[922_312]);
+const RNM1F: (&str, &[u64]) = ("RNM1f", &[1_240_684]);
+const RNM1S: (&str, &[u64]) = ("RNM1s", &[1_240_684]);
+const OPEN6: (&str, &[u64]) = ("OPEN6", &[1_180_382]);
+const OPEN7: (&str, &[u64]) = ("OPEN7", &[1_171_233]);
+const OPEN8: (&str, &[u64]) = ("OPEN8", &[465_798]);
+const CSID2: (&str, &[u64]) = ("CSID2", &[1_086_951]);
+const CSID4: (&str, &[u64]) = ("CSID4", &[1_353_947]);
+const CSID5: (&str, &[u64]) = ("CSID5", &[389_441]);
+const CSID8: (&str, &[u64]) = ("CSID8", &[387_959]);
+const CSID9: (&str, &[u64]) = ("CSID9", &[387_959]);
+const CSID10: (&str, &[u64]) = ("CSID10", &[1_087_718]);
+const RNM21: (&str, &[u64]) = ("RNM21", &[927_791]);
+const SEQ9B: (&str, &[u64]) = ("SEQ9b", &[123_671]);
+const SEQ9D: (&str, &[u64]) = ("SEQ9d", &[123_671]);
+const SEQ10B: (&str, &[u64]) = ("SEQ10b", &[123_671]);
+const SEC1: (&str, &[u64]) = ("SEC1", &[1_251_242]);
+const SEC2: (&str, &[u64]) = ("SEC2", &[1_252_884]);
+const VF1R: (&str, &[u64]) = ("VF1r", &[1_265_117]);
+// r4 consts end
+
 /// One session slot and its next sequence ID; every in-session step advances it.
 struct Slot {
     session: Id,
@@ -241,9 +320,20 @@ impl Slot {
         rec: &mut Recorder<'_>,
         name: &'static str,
         rows: Rows<'_>,
-        (body, body_ops): (&Call, u32),
+        body: (&Call, u32),
     ) -> Result<Sent> {
-        let call = then(sequence(&self.session, self.next, self.slot, false), body);
+        self.call_caching(rec, name, rows, (body, false))
+    }
+
+    /// `call` with `sa_cachethis` set to `cache`: the reply is kept for a retransmission (RFC 8881 §2.10.6.1.3).
+    fn call_caching(
+        &mut self,
+        rec: &mut Recorder<'_>,
+        name: &'static str,
+        rows: Rows<'_>,
+        ((body, body_ops), cache): ((&Call, u32), bool),
+    ) -> Result<Sent> {
+        let call = then(sequence(&self.session, self.next, self.slot, cache), body);
         self.next += 1;
         rec.call(name, rows, 1 + body_ops, &call)
     }
@@ -645,8 +735,10 @@ fn walk(names: &[&str]) -> Result<Call> {
 /// OPEN of `file` by `owner` without create (RFC 8881 §18.16.1).
 enum Claim<'a> {
     Null(&'a str),
+    Previous,
     DelegatePrev(&'a str),
     DelegPrevFh,
+    Fh,
 }
 
 fn open_call(client: u64, access: u32, owner: &[u8], claim: Claim<'_>) -> Result<Call> {
@@ -659,11 +751,13 @@ fn open_call(client: u64, access: u32, owner: &[u8], claim: Claim<'_>) -> Result
             call.words(&[0]);
             call.opaque(file.as_bytes())?;
         }
+        Claim::Previous => call.words(&[CLAIM_PREVIOUS, 0]),
         Claim::DelegatePrev(file) => {
             call.words(&[CLAIM_DELEGATE_PREV]);
             call.opaque(file.as_bytes())?;
         }
         Claim::DelegPrevFh => call.words(&[CLAIM_DELEG_PREV_FH]),
+        Claim::Fh => call.words(&[CLAIM_FH]),
     }
     Ok(call)
 }
