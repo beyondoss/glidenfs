@@ -500,8 +500,9 @@ impl Files<'_> {
             });
             index
         };
-        let change =
-            grace::Grant::install(grant, || Owner::modify(&mut owners, active, region, true, &self.volume.refused));
+        let change = grace::Grant::install(grant, || {
+            Owner::modify(&mut owners, active, region, true, &self.volume.refused)
+        });
         if change.is_err() && prior.is_none() {
             owners.pop();
         }
