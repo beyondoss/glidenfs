@@ -24,6 +24,8 @@ mod conformance;
 pub(crate) mod evidence;
 #[cfg(test)]
 pub(crate) use evidence::Stop;
+#[cfg(all(test, feature = "krb5i"))]
+pub(crate) mod identity_rows;
 #[cfg(test)]
 pub(crate) mod io_recovery_rows;
 #[cfg(test)]
@@ -41,6 +43,8 @@ pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shar
 #[cfg(feature = "krb5i")]
 pub(crate) mod integrity;
 mod load;
+#[cfg(all(test, feature = "krb5i"))]
+pub(crate) mod machine_rows;
 #[cfg(test)]
 pub(crate) mod namespace_rows;
 #[cfg(test)]

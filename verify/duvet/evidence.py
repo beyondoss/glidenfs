@@ -671,14 +671,21 @@ def collect(root, out, run, src, data, steps):
                       CARGO_TARGET_DIR=str(src / "verus-target"), RUSTFLAGS="")
         data["verus"] = proofs(raw)
 
-    def live_case(name, key, *, paired_capture):
+    def live_case(name, key, *, paired_capture, realm=False):
         @steps(name)
         def case():
             tests[key] = "INCOMPLETE"
             suite, test = key.split(" ", 1)
             log = test.split("::")[-1]
-            text = execute(log, binaries[suite], test, "--exact", "--ignored", "--nocapture",
-                           "--test-threads=1", CANDIDATE=str(server))
+            command = [binaries[suite], test, "--exact", "--ignored", "--nocapture", "--test-threads=1"]
+            overrides = {"CANDIDATE": str(server)}
+            if realm:
+                # Two principals (verify/EVIDENCE.md): a private realm whose ticket collection holds both,
+                # which the recorder reads by name. kdb5_util and krb5kdc live in /usr/sbin.
+                command = ["bash", "verify/kerberos.sh", "bash", "-c",
+                           'KRB5CCNAME=$GLIDENFS_CCACHE_COLLECTION exec "$@"', "realm", *command]
+                overrides["PATH"] = env["PATH"] + os.pathsep + "/usr/sbin"
+            text = execute(log, *command, **overrides)
             require("test result: ok. 1 passed; 0 failed; 0 ignored;" in text, f"did not run {test}")
             if paired_capture:
                 stderr = (run / (log + ".stderr")).read_text()
@@ -689,7 +696,7 @@ def collect(root, out, run, src, data, steps):
 
     live_case("two_restarts", RECOVERY, paired_capture=False)
     for case in sorted(LIVE_CASES - {"commit_tags"}):
-        live_case("live_ext4_" + case, LIVE + case, paired_capture=True)
+        live_case("live_ext4_" + case, LIVE + case, paired_capture=True, realm=case in rowev.realm_cases())
 
     def row_family(family):
         @steps("rows_" + family)

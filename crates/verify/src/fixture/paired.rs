@@ -171,31 +171,62 @@ fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
 fn ext4_pair_two_exports(
     run: impl Fn(&mut Service, SocketAddr, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
 ) -> Result<()> {
-    ext4_pair_on(true, |server, second, dir, peer, nonce, log, expected| {
-        run(
-            server,
-            second.ok_or("no second export")?,
-            dir,
-            peer,
-            nonce,
-            log,
-            expected,
-        )
-    })
+    ext4_pair_on(
+        true,
+        wire::Auth::Sys,
+        |server, second, dir, peer, nonce, log, expected| {
+            run(
+                server,
+                second.ok_or("no second export")?,
+                dir,
+                peer,
+                nonce,
+                log,
+                expected,
+            )
+        },
+    )
 }
 
 #[cfg(test)]
 fn ext4_pair(
     run: impl Fn(&mut Service, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
 ) -> Result<()> {
-    ext4_pair_on(false, |server, _, dir, peer, nonce, log, expected| {
-        run(server, dir, peer, nonce, log, expected)
-    })
+    ext4_pair_on(
+        false,
+        wire::Auth::Sys,
+        |server, _, dir, peer, nonce, log, expected| run(server, dir, peer, nonce, log, expected),
+    )
+}
+
+/// `ext4_pair_two_exports` with both peers on RPCSEC_GSS krb5i: GlideNFS grants alice and bob on each
+/// export, Linux nfsd authenticates them with rpc.svcgssd. Run under verify/kerberos.sh with
+/// `KRB5CCNAME=$GLIDENFS_CCACHE_COLLECTION` (verify/EVIDENCE.md "Two principals").
+#[cfg(all(test, feature = "krb5i"))]
+fn ext4_pair_krb5(
+    run: impl Fn(&mut Service, SocketAddr, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
+) -> Result<()> {
+    ext4_pair_on(
+        true,
+        wire::Auth::Krb5i,
+        |server, second, dir, peer, nonce, log, expected| {
+            run(
+                server,
+                second.ok_or("no second export")?,
+                dir,
+                peer,
+                nonce,
+                log,
+                expected,
+            )
+        },
+    )
 }
 
 #[cfg(test)]
 fn ext4_pair_on(
     two_exports: bool,
+    auth: wire::Auth,
     run: impl Fn(
         &mut Service,
         Option<SocketAddr>,
@@ -212,7 +243,7 @@ fn ext4_pair_on(
             fs::create_dir(&dir)?;
             let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
             let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-            let mut cmd = guest_command(addr, exe, None, None, wire::Auth::Sys)?;
+            let mut cmd = guest_command(addr, exe, None, None, auth)?;
             cmd.env("GLIDENFS_SECOND_EXPORT_PORT", second.port().to_string());
             println!("Starting {name} with two exports");
             (Service::start(&dir, cmd, addr, "READY")?, Some(second))
@@ -416,6 +447,46 @@ fn live_ext4_locking() -> Result<()> {
                     File::create_new(dir.join("client-b.wire"))?,
                 ),
             ],
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "krb5i")]
+#[test]
+#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
+fn live_ext4_identity() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair_krb5(|server, second, dir, peer, nonce, _, _| {
+        wire::identity_rows::check(
+            [
+                (link(server)?, File::create_new(dir.join("client.wire"))?),
+                (
+                    connect(&second)?,
+                    File::create_new(dir.join("client-b.wire"))?,
+                ),
+            ],
+            nonce,
+            peer,
+            &build,
+            dir,
+        )?;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "krb5i")]
+#[test]
+#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
+fn live_ext4_machine() -> Result<()> {
+    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
+    ext4_pair_krb5(|server, _, dir, peer, nonce, _, _| {
+        wire::machine_rows::check(
+            (link(server)?, File::create_new(dir.join("client.wire"))?),
             nonce,
             peer,
             &build,

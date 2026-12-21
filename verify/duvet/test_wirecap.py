@@ -1,8 +1,8 @@
 """The independent decoder reads captures with its own tables and rejects malformed ones."""
 import unittest
 
-from capsynth import (accepted, Back, call, capture, cb_call, cb_reply, denied, opaque, reply, rpc_call,
-                      seq_args, seq_res, u32)
+from capsynth import (accepted, Back, call, capture, cb_call, cb_reply, compound_args, compound_results, denied,
+                      gss_call, gss_cred, gss_reply, integrity, opaque, reply, rpc_call, seq_args, seq_res, u32)
 import wirecap as w
 
 SID = bytes(range(16))
@@ -232,3 +232,128 @@ class Attributes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Gss(unittest.TestCase):
+    """RPCSEC_GSS (RFC 2203, RFC 5403): credential, context creation, the three services, the opaque ones."""
+
+    ARGS = (compound_args(seq_args(SID, 3, 0, 0), u32(24)),
+            compound_results(("SEQUENCE", "OK", seq_res(SID, 3, 0)), ("PUTROOTFH", "OK", b"")))
+
+    def data(self, service, seq=5, xid=11, body_seq=None, reply_seq=None):
+        args, results = self.ARGS
+        cred = gss_cred("DATA", seq, service)
+        if service == "integrity":
+            args = integrity(seq if body_seq is None else body_seq, args)
+            results = integrity(seq if reply_seq is None else reply_seq, results)
+        return capture(gss_call(xid, cred, args), gss_reply(xid, results))
+
+    def test_credential_fields_are_decoded(self):
+        for version in (1, 2):
+            ex, = w.exchanges(self.data("none") if version == 1 else capture(
+                gss_call(1, gss_cred("DATA", 9, "none", b"handle!!", 2), self.ARGS[0]), gss_reply(1, self.ARGS[1])))
+            self.assertEqual((ex.request.gss["procedure"], ex.request.gss["service"], ex.request.gss["version"]),
+                             ("DATA", "none", version))
+        self.assertEqual(ex.request.gss["seq_num"], 9)
+        self.assertEqual(ex.request.gss["handle"], b"handle!!")
+        self.assertEqual(ex.request.gss["verifier"], b"MIC-OF-HEADER")
+
+    def test_bad_credentials_are_rejected(self):
+        for cred, why in ((gss_cred(version=3), "version 3"),
+                          (u32(1, 9, 1, 1) + opaque(b"h"), "procedure 9"),
+                          (u32(1, 0, 1, 7) + opaque(b"h"), "service 7"),
+                          (gss_cred() + u32(0), "trailing")):
+            with self.assertRaisesRegex(w.WireError, why):
+                w.exchanges(capture(gss_call(2, cred, self.ARGS[0]), gss_reply(2, self.ARGS[1])))
+
+    def test_svc_none_carries_the_compound_in_the_clear(self):
+        ex, = w.exchanges(self.data("none"))
+        self.assertEqual(w.outcome(ex.reply), ("SEQUENCE:OK", "PUTROOTFH:OK"))
+        self.assertEqual(ex.request.ops[0].sa_sequenceid, 3)
+        self.assertEqual(ex.reply.gss["service"], "none")
+
+    def test_svc_integrity_carries_seq_num_then_the_compound(self):
+        ex, = w.exchanges(self.data("integrity"))
+        self.assertEqual(w.outcome(ex.reply), ("SEQUENCE:OK", "PUTROOTFH:OK"))
+        self.assertEqual(ex.request.ops[0].sa_sequenceid, 3)
+        self.assertEqual(ex.request.gss["body_seq_num"], 5)
+        self.assertEqual(ex.request.gss["checksum"], b"CHECKSUM")  # recorded, never verified
+        self.assertEqual(ex.reply.gss["body_seq_num"], 5)
+        # Offsets stay offsets into the reply message: the tamper controls write there.
+        frame = w.frames(self.data("integrity"))[1][1]
+        poked = bytearray(frame)
+        poked[ex.reply.status_at:ex.reply.status_at + 4] = u32(10006)
+        self.assertEqual(w.decode_reply(bytes(poked), ex.request).status, "SERVERFAULT")
+
+    def test_a_body_seq_num_that_differs_from_the_credential_fails(self):
+        # RFC 2203 §5.3.2.2: "seq_num must have the same value as in the credential". Tamper control.
+        with self.assertRaisesRegex(w.WireError, "request body seq_num 6 differs from the credential's 5"):
+            w.exchanges(self.data("integrity", body_seq=6))
+        with self.assertRaisesRegex(w.WireError, "reply body seq_num 4 differs from the credential's 5"):
+            w.exchanges(self.data("integrity", reply_seq=4))
+
+    def test_integrity_body_is_bounded_and_needs_its_checksum(self):
+        args, results = self.ARGS
+        cred = gss_cred("DATA", 5, "integrity")
+        # Bytes after the last operation inside databody_integ are the case's to assert, as for AUTH_SYS.
+        ex, = w.exchanges(capture(gss_call(3, cred, integrity(5, args + u32(0))), gss_reply(3, integrity(5, results))))
+        self.assertEqual(ex.request.trailing, 4)
+        with self.assertRaises(w.WireError):  # no checksum
+            w.exchanges(capture(gss_call(3, cred, opaque(u32(5) + args)), gss_reply(3, integrity(5, results))))
+        with self.assertRaises(w.WireError):  # a result body cut inside its databody_integ
+            w.exchanges(capture(gss_call(3, cred, integrity(5, args)), gss_reply(3, integrity(5, results[:-4]))))
+
+    def test_privacy_is_opaque_and_says_so(self):
+        # RFC 2203 §5.3.2.3: without keys the body is not readable. Nothing is guessed.
+        args, results = self.ARGS
+        ex, = w.exchanges(capture(gss_call(4, gss_cred("DATA", 7, "privacy"), opaque(b"\x01" * 40)),
+                                  gss_reply(4, opaque(b"\x02" * 36))))
+        self.assertEqual((ex.request.ops, ex.reply.ops), ([], []))
+        self.assertIn("privacy", ex.request.partial)
+        self.assertIn("privacy", ex.reply.partial)
+        self.assertEqual(ex.request.gss["privacy_bytes"], 40)
+        self.assertEqual(w.outcome(ex.reply), ())
+
+    def test_context_creation_exchanges(self):
+        init = gss_call(1, gss_cred("INIT", 0, "none", b""), opaque(b"AP-REQ"), procedure=0)
+        done = gss_reply(1, opaque(b"ctx-handle") + u32(0, 0, 128) + opaque(b"AP-REP"))
+        more = gss_call(2, gss_cred("CONTINUE_INIT", 0, "none", b"ctx-handle"), opaque(b"tok2"), procedure=0)
+        cont = gss_reply(2, opaque(b"ctx-handle") + u32(1, 0, 128) + opaque(b"tok3"))
+        destroy = gss_call(3, gss_cred("DESTROY", 4, "none", b"ctx-handle"), procedure=0)
+        gone = gss_reply(3)
+        a, b, c = w.exchanges(capture(init, done, more, cont, destroy, gone))
+        self.assertEqual((a.request.gss["procedure"], a.request.gss["token"]), ("INIT", b"AP-REQ"))
+        self.assertEqual(a.reply.gss["result"]["handle"], b"ctx-handle")
+        self.assertEqual((a.reply.gss["result"]["major_name"], a.reply.gss["result"]["seq_window"]), ("COMPLETE", 128))
+        self.assertEqual(b.reply.gss["result"]["major_name"], "CONTINUE_NEEDED")
+        self.assertEqual(c.request.gss["procedure"], "DESTROY")
+        self.assertEqual(w.outcome(a.reply), ())
+        with self.assertRaises(w.WireError):  # an INIT that leaves bytes after its token
+            w.exchanges(capture(init + u32(0), done))
+        with self.assertRaises(w.WireError):  # an INIT reply cut short
+            w.exchanges(capture(init, done[:-8]))
+
+    def test_denied_reply_reports_the_auth_error(self):
+        denied = u32(5, 1, 1, 1, 14)  # MSG_DENIED, AUTH_ERROR, RPCSEC_GSS_CTXPROBLEM
+        ex, = w.exchanges(capture(gss_call(5, gss_cred("DATA", 2, "integrity"), integrity(2, self.ARGS[0])), denied))
+        self.assertEqual((ex.reply.rpc["auth_stat"], ex.reply.rpc["auth_name"]), (14, "RPCSEC_GSS_CTXPROBLEM"))
+
+    def test_channel_binding_procedure_and_service(self):
+        # RFC 5403 §3.3: the NULL procedure; both verifiers carry the bind structures.
+        verf = opaque(b"tls-unique") + opaque(b"\x06\x09oid") + opaque(b"MIC")
+        bind = gss_call(6, gss_cred("BIND_CHANNEL", 3, "none", b"ctx", 2), verifier=verf, procedure=0)
+        ok = gss_reply(6, verifier=u32(0) + opaque(b"MIC2"))
+        ex, = w.exchanges(capture(bind, ok))
+        self.assertEqual(ex.request.gss["bind"]["prefix"], b"tls-unique")
+        self.assertEqual(ex.reply.gss["result"], {"stat": 0, "mic": b"MIC2"})
+        # RFC 5403 §3.4: channel_prot is like none with AUTH_NONE verifiers.
+        args, results = self.ARGS
+        ex, = w.exchanges(capture(gss_call(7, gss_cred("DATA", 4, "channel_prot", b"ctx", 2), args,
+                                           verifier=b"", verifier_flavor=0),
+                                  gss_reply(7, results, verifier=b"", verifier_flavor=0)))
+        self.assertEqual(w.outcome(ex.reply), ("SEQUENCE:OK", "PUTROOTFH:OK"))
+
+    def test_other_flavors_are_untouched(self):
+        ex, = w.exchanges(capture(*Decode.pair(Decode())))
+        self.assertIsNone(ex.request.gss)
+        self.assertEqual(ex.request.rpc["flavor"], 1)

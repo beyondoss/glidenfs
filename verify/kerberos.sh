@@ -108,9 +108,14 @@ for attempt in {1..100}; do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then break; fi
     sleep 0.05
 done
+# One DIR collection holding both principals: a client that must act as either (the row evidence
+# recorder, verify/EVIDENCE.md "Two principals") points KRB5CCNAME at it and acquires a credential by name.
+mkdir -m 700 "$dir/collection"
+export GLIDENFS_CCACHE_COLLECTION=DIR:$dir/collection
 for name in alice bob; do
     kinit -k -t "$dir/$name.keytab" -c "FILE:$dir/$name.ccache" "$name@$realm"
     kvno -c "FILE:$dir/$name.ccache" -k "$KRB5_KTNAME" "nfs/localhost@$realm" >/dev/null
+    kinit -k -t "$dir/$name.keytab" -c "DIR::$dir/collection/tkt$name" "$name@$realm"
 done
 rm -- "$dir/alice.keytab" "$dir/bob.keytab"
 if [[ ${GLIDENFS_GUEST_REALM:-} == "$dir" ]]; then

@@ -228,6 +228,11 @@ if [ -f /load.keytab ]; then
     echo '10.0.2.15 glidenfs-reference' >>/etc/hosts
     echo 'alice:x:1000:1000:alice:/:/bin/sh' >>/etc/passwd
     echo 'alice:x:1000:' >>/etc/group
+    # The second principal of the row evidence guest (a second export): known to the idmap like alice.
+    if [ -f /second ]; then
+        echo 'bob:x:1001:1001:bob:/:/bin/sh' >>/etc/passwd
+        echo 'bob:x:1001:' >>/etc/group
+    fi
     printf '[General]\nDomain = glidenfs.test\nLocal-Realms = GLIDENFS.TEST\n[Translation]\nMethod = nsswitch\n' >/etc/idmapd.conf
     export KRB5_CONFIG=/run/krb5.conf
     cat >"$KRB5_CONFIG" <<'EOF'
@@ -268,8 +273,15 @@ if [ -x /bin/glidenfs ]; then
             seed_recovery /export
             chown 1000:1000 /run/test /run/test/service
             set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST 10.0.2.15 2049 /export alice@GLIDENFS.TEST
+            if [ -f /second ]; then
+                # Two exports, two principals on each (RFC 2203 contexts of alice and bob share one connection).
+                seed_recovery /export/b
+                grant=alice@GLIDENFS.TEST,bob@GLIDENFS.TEST
+                set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST \
+                       10.0.2.15 2049 /export "$grant" 10.0.2.15 2050 /export/b "$grant"
+            fi
         fi
-        if [ -f /second ]; then
+        if [ -f /second ] && [ "$security" != krb5i ]; then
             # A server of two exports binds loopback only; relay one connection to each, as the writeback fault guest does.
             set -- 127.0.0.1 3049 /export 127.0.0.1 127.0.0.1 3050 /export/b 127.0.0.1
             relay="/bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs /bin/nc -l -p"

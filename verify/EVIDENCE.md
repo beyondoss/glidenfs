@@ -116,12 +116,15 @@ code. A failing decode is a finding, not a reason to loosen the decoder.
    a second export of its one server (`/export/b/v000`, `fsid=2`; reach it with `LOOKUP b`). Linux has ONE
    session, client id, file handle and stateid space for both exports, GlideNFS one per export, so a check where
    GlideNFS must refuse A's identifier on B declares the Linux answer as a deviation whose `why` says so; a
-   stateid of another client is refused by both. Principal 2 is not available: the decoder
-   (`wirecap.py`) does not unwrap RPCSEC_GSS, so a krb5i capture decodes to nothing; GlideNFS grants exactly one
-   principal per export (`--krb5i SERVICE ADDR PORT ROOT PRINCIPAL`), so a second principal cannot share an
-   export with the first; and AUTH_SYS gives no distinct principal. Rows the RFC ties to principals (TI-11,
-   TI-12, TI-14, TI-15 by another principal, SB-T2) stay on their unit tests until `wirecap.py` reads
-   integrity-protected frames.
+   stateid of another client is refused by both. Two principals: a case with `realm = true` runs under
+   `verify/kerberos.sh` with `KRB5CCNAME=$GLIDENFS_CCACHE_COLLECTION` (a DIR collection holding alice and bob);
+   `rec.sign(&["alice", "bob"])` opens one RPCSEC_GSS integrity context per principal on the one connection, and
+   `rec.as_principal(i)` picks who sends. The capture holds the real signed frames; `wirecap.py` decodes the
+   credential, control calls, `rpc_gss_svc_none` and `rpc_gss_svc_integrity` bodies (a differing inner seq_num
+   is a decode error, the tamper control; checksums are recorded, not verified; krb5p is opaque, never guessed).
+   In the guest both principals are granted on GlideNFS (`--krb5i SERVICE ADDR PORT ROOT "alice@R,bob@R"`).
+   TI-11, TI-12, TI-14, TI-03 (`identity`) and CL10, DS10, SS18, SP2 (`machine`) are wired this way.
+   Not wired: a GSS context used on the other export (no RFC 8881 anchor).
 7. **Run it.**
    - `cd verify/duvet && python3 -B -m unittest test_rowev test_wirecap test_rowev_tables` (needs `target/duvet/inputs`).
    - `~/.cache/tmp/gnfs-e2b.sh ... cargo clippy -p glidenfs-verify --all-targets -- -D warnings` and `cargo fmt --check`.

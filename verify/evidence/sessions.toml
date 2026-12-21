@@ -15,6 +15,13 @@ test = "live_ext4_sessions_conn"
 name = "sessions_sizes"
 test = "live_ext4_sessions_sizes"
 
+# SP4_MACH_CRED under two RPCSEC_GSS principals: crates/verify/src/wire/machine_rows.rs, run by
+# fixture::paired::live_ext4_machine inside the private realm of verify/kerberos.sh (verify/EVIDENCE.md).
+[[case]]
+name = "machine"
+test = "live_ext4_machine"
+realm = true
+
 [[row]]
 id = "CL8"
 case = "sessions"
@@ -807,3 +814,70 @@ expect = ["SEQUENCE:OK"]
 [[row.check]]
 step = "seq-old-confirmed"
 expect = ["SEQUENCE:BADSESSION"]
+
+# ---- SP4_MACH_CRED under two principals (case machine) ----------------------------------------------
+
+[[row]]
+id = "CL10"
+case = "machine"
+offsets = [1303791, 1306725]
+quote = "The server MUST note the principal the EXCHANGE_ID operation was sent with"
+step = "alice-machine-exchange-id"
+expect = ["EXCHANGE_ID:OK"]
+# §18.35.3: "the result spo_must_enforce MUST include the operations the client requested from that set":
+# BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION and DESTROY_CLIENTID (word 1, bits 9 to 12 and 25).
+assert = ["res.EXCHANGE_ID.eir_state_protect['spo_must_enforce'][1] & 33562112 == 33562112"]
+
+[row.deviation.linux]
+why = "rpc.svcgssd hands nfsd no client principal, and nfsd4_exchange_id refuses SP4_MACH_CRED with SERVERFAULT when the credential has none (nfs4state.c), so Linux cannot hold a machine-credential client in this guest"
+expect = ["EXCHANGE_ID:SERVERFAULT"]
+
+[[row]]
+id = "DS10"
+case = "machine"
+offsets = [1351354]
+quote = "the RPCSEC_GSS principal that created the session MUST be the one that destroys the session"
+peers = ["glidenfs"]
+solo = "Linux has no machine-credential client in this guest (CL10): rpc.svcgssd gives nfsd no principal to enforce"
+
+[[row.check]]
+step = "bob-destroy-session"
+expect = ["DESTROY_SESSION:WRONG_CRED"]
+
+[[row.check]]
+step = "alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "SS18"
+case = "machine"
+offsets = [1306829]
+quote = "If spo_must_enforce in the results has BIND_CONN_TO_SESSION set, then connection binding enforcement is enabled"
+peers = ["glidenfs"]
+solo = "Linux has no machine-credential client in this guest (CL10): rpc.svcgssd gives nfsd no principal to enforce"
+
+[[row.check]]
+step = "bob-bind-connection"
+# RFC 8881 §18.34.3 lists both BADSESSION and WRONG_CRED for BIND_CONN_TO_SESSION; GlideNFS reports the
+# session as unknown to another principal (nfs.rs), which cannot tell it apart from one that is.
+expect_any = [["BIND_CONN_TO_SESSION:BADSESSION"], ["BIND_CONN_TO_SESSION:WRONG_CRED"]]
+
+[[row.check]]
+step = "alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "SP2"
+case = "machine"
+offsets = [932210]
+quote = "An operation that manipulates state was attempted by a principal that was not allowed"
+peers = ["glidenfs"]
+solo = "Linux has no machine-credential client in this guest (CL10): rpc.svcgssd gives nfsd no principal to enforce"
+
+[[row.check]]
+step = "bob-destroy-clientid"
+expect = ["DESTROY_CLIENTID:WRONG_CRED"]
+
+[[row.check]]
+step = "alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]

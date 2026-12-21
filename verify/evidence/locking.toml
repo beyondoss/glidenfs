@@ -7,6 +7,13 @@ audit = "verify/audit/locking-isolation.md"
 name = "locking"
 test = "live_ext4_locking"
 
+# Two RPCSEC_GSS principals (krb5i) on both peers: crates/verify/src/wire/identity_rows.rs, run by
+# fixture::paired::live_ext4_identity inside the private realm of verify/kerberos.sh (verify/EVIDENCE.md).
+[[case]]
+name = "identity"
+test = "live_ext4_identity"
+realm = true
+
 [[row]]
 id = "LK-01"
 case = "locking"
@@ -784,3 +791,75 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
 [[row.check]]
 step = "lock-other-file"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
+
+# ---- two principals (case identity) ----------------------------------------------------------------
+
+[[row]]
+id = "TI-12"
+case = "identity"
+offsets = [1346950]
+quote = "Neither of these cases is permissible."
+
+[[row.check]]
+step = "bob-confirms-alices-client"
+expect = ["CREATE_SESSION:CLID_INUSE"]
+
+# RFC 8881 §18.36.4: "No changes are made to any client records", so alice still confirms her own client.
+[[row.check]]
+step = "alice-create-session-after"
+expect = ["CREATE_SESSION:OK"]
+
+[row.check.deviation.linux]
+why = "recorded: after another principal's refused CREATE_SESSION on her unconfirmed client, nfsd refuses alice's own with CLID_INUSE too (cause not isolated); §18.36.4 makes no change to any client record, so this is a Linux departure"
+expect = ["CREATE_SESSION:CLID_INUSE"]
+
+[[row]]
+id = "TI-11"
+case = "identity"
+offsets = [944586]
+quote = "While processing an EXCHANGE_ID operation, the server was presented with a co_ownerid field"
+
+[[row.check]]
+step = "bob-exchange-id-same-owner"
+expect = ["EXCHANGE_ID:CLID_INUSE"]
+
+[[row.check]]
+step = "alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "TI-14"
+case = "identity"
+offsets = [932210]
+quote = "An operation that manipulates state was attempted by a principal that was not allowed"
+
+[[row.check]]
+step = "bob-create-session-confirmed"
+expect_any = [["CREATE_SESSION:CLID_INUSE"], ["CREATE_SESSION:WRONG_CRED"]]
+
+[row.check.deviation.linux]
+why = "nfsd4_create_session on a confirmed client checks only nfsd4_mach_creds_match, never the principal; RFC 8881 §18.36.4 requires the principal check only for EXCHANGE_ID, so another principal gets a session"
+expect = ["CREATE_SESSION:OK"]
+
+# RFC 8881 §18.50.3 requires CLIENTID_BUSY while sessions exist; §15.1.6.4 lets a server refuse the other principal first.
+[[row.check]]
+step = "bob-destroy-clientid"
+expect_any = [["DESTROY_CLIENTID:WRONG_CRED"], ["DESTROY_CLIENTID:CLIENTID_BUSY"]]
+
+[[row.check]]
+step = "alice-still-serving"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
+
+[[row]]
+id = "TI-03"
+case = "identity"
+offsets = [922491]
+quote = "The current or saved filehandle value designating an argument to the current operation is invalid."
+
+[[row.check]]
+step = "alice-foreign-handle-on-b"
+expect = ["SEQUENCE:OK", "PUTFH:STALE"]
+
+[row.check.deviation.linux]
+why = "one nfsd serves both exports: A's file handle names a file of the same server"
+expect = ["SEQUENCE:OK", "PUTFH:OK"]

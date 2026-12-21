@@ -87,6 +87,11 @@ def audit_ids(path):
                                                           else TABLES.parents[1] / path).read_text()))
 
 
+def realm_cases(directory=TABLES):
+    """Cases that run in the private Kerberos realm of verify/kerberos.sh (`realm = true` in the table)."""
+    return {c["test"].removeprefix("live_ext4_") for t in tables(directory).values() for c in t.cases.values() if c.get("realm")}
+
+
 def tables(directory=TABLES):
     return {t.family: t for t in (Table(p) for p in sorted(Path(directory).glob("*.toml")))}
 
@@ -233,6 +238,14 @@ class View:
     @property
     def names(self):
         return [op.name for op in self.message.ops]
+
+    @property
+    def gss(self):
+        """The RPCSEC_GSS fields of the message (RFC 2203 §5): `procedure`, `service`, `seq_num`, `handle`,
+        and on a reply to a context creation `result`. Absent on any other flavor."""
+        if self.message.gss is None:
+            raise LookupError("the message is not RPCSEC_GSS")
+        return self.message.gss
 
     def __getattr__(self, name):
         if name.startswith("_") or name in ("message", "rpc", "names"):
@@ -658,6 +671,21 @@ def _append_exchange(capture):
     return capture + capture[:first[0][0] + len(first[0][1])]
 
 
+def _gss_seq(capture):
+    """Add one to the seq_num inside the first integrity-protected body, leaving the credential alone."""
+    parts = wirecap.frames(capture)
+    out = bytearray(capture)
+    for base, call, back in parts:
+        if back or int.from_bytes(call[4:8], "big") != 0:
+            continue  # a callback, or a reply
+        message = wirecap.decode_call(call)
+        if message.gss and message.gss["service"] == "integrity" and "seq_at" in message.gss:
+            at = base + message.gss["seq_at"]
+            out[at:at + 4] = ((message.gss["body_seq_num"] + 1) & 0xFFFFFFFF).to_bytes(4, "big")
+            return bytes(out)
+    return None
+
+
 def controls(table, case_data, build, spec=None, outcomes=None, external=None):
     """Tamper with the recording; each mutation must leave a named row not verified. Yields names.
 
@@ -701,6 +729,13 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
         def drop_row(d, k=(case, role), victim=rows[0]):
             d[k].manifest["rows"] = [e for e in d[k].manifest["rows"] if e["id"] != victim]
         yield must_break(f"drop row {rows[0]} from {name}", drop_row, [rows[0]])
+        for capture_name, blob in sorted(data.captures.items()):
+            if _gss_seq(blob) is not None:
+                def gss_seq(d, k=(case, role), n=capture_name):
+                    d[k].captures[n] = _gss_seq(d[k].captures[n])
+                # RFC 2203 §5.3.2.2: the body's seq_num must equal the credential's. A capture whose
+                # body disagrees is not evidence of anything.
+                yield must_break(f"tamper {name} {capture_name} GSS body seq_num", gss_seq, rows)
         for rid in rows:
             check = wired[rid].row["check"][0]
             if not (check["expect"] or check.get("expect_any") or check.get("rpc")):

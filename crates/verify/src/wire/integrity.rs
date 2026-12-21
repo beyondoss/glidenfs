@@ -3,6 +3,7 @@
 use super::{Call, Result, Xdr, ensure, transport};
 use libgssapi::{
     context::{ClientCtx, CtxFlags, SecurityContext},
+    credential::{Cred, CredUsage},
     name::Name,
     oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
 };
@@ -31,11 +32,19 @@ pub(crate) fn check_realm() -> Result<()> {
     )
 }
 
-pub(super) struct Client<'a> {
-    stream: &'a mut TcpStream,
+/// One RPCSEC_GSS context: the GSS state, the server's handle and the last sequence number used.
+/// It holds no connection, so two contexts (two principals) can share one TCP connection.
+pub(super) struct Session {
     ctx: ClientCtx,
     handle: Vec<u8>,
     sequence: u32,
+}
+
+/// What one signed exchange put on the wire, and the protected reply body inside it.
+pub(super) struct Wire {
+    pub(super) request: Vec<u8>,
+    pub(super) reply: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 pub(super) struct Verified {
@@ -67,22 +76,48 @@ fn accepted<'a>(reply: &mut Xdr<'a>, xid: u32) -> Result<&'a [u8]> {
     Ok(mic)
 }
 
-impl<'a> Client<'a> {
-    pub(super) fn connect(stream: &'a mut TcpStream) -> Result<Self> {
+/// A request built for AUTH_SYS (24 header bytes, the AUTH_SYS credential, an AUTH_NONE verifier): the
+/// COMPOUND that follows, which RPCSEC_GSS protects instead.
+pub(super) fn compound_of(call: &[u8]) -> Result<&[u8]> {
+    let mut request = Xdr(call);
+    request.take(24)?;
+    request.expect("fixture AUTH_SYS", 1)?;
+    request.opaque(400)?;
+    request.expect("fixture AUTH_NONE", 0)?;
+    request.expect("empty verifier", 0)?;
+    Ok(request.0)
+}
+
+impl Session {
+    /// Create a context for `who` (a credential named from the ccache collection, or the default one, which must be `PRINCIPAL`, when None) and
+    /// return the INIT exchange with it. `xid` numbers the INIT call.
+    pub(super) fn connect(
+        stream: &mut TcpStream,
+        who: Option<&str>,
+        xid: u32,
+    ) -> Result<(Self, Wire)> {
         let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(gss)?;
         let required = CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_INTEG_FLAG;
-        let mut ctx = ClientCtx::new(None, target, required, Some(GSS_MECH_KRB5));
+        let cred = match who {
+            None => None,
+            Some(name) => {
+                let name = Name::new(name.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(gss)?;
+                Some(Cred::acquire(Some(&name), None, CredUsage::Initiate, None).map_err(gss)?)
+            }
+        };
+        let who = who.unwrap_or(PRINCIPAL);
+        let mut ctx = ClientCtx::new(cred, target, required, Some(GSS_MECH_KRB5));
         let token = ctx
             .step(None, None)
             .map_err(gss)?
             .ok_or("missing Kerberos INIT token")?;
-        let mut init = header(0, 0, 1, 0, &[])?;
+        let mut init = header(xid, 0, 1, 0, &[])?;
         init.words(&[0, 0]);
         init.opaque(&token)?;
         transport::send_call(stream, &init.0)?;
         let bytes = transport::record(stream)?;
         let mut reply = Xdr(&bytes);
-        let mic = accepted(&mut reply, 0)?;
+        let mic = accepted(&mut reply, xid)?;
         let handle = reply.opaque(380)?.to_vec();
         reply.expect("GSS_S_COMPLETE", 0)?;
         reply.expect("minor status", 0)?;
@@ -107,36 +142,29 @@ impl<'a> Client<'a> {
                 && !info
                     .flags
                     .intersects(CtxFlags::GSS_C_ANON_FLAG | CtxFlags::GSS_C_DELEG_FLAG)
-                && &*info.source_name.display_name().map_err(gss)? == PRINCIPAL.as_bytes()
+                && &*info.source_name.display_name().map_err(gss)? == who.as_bytes()
                 && &*info.target_name.display_name().map_err(gss)? == SERVICE.as_bytes(),
             "unexpected Kerberos identities or context properties",
         )?;
         ctx.verify_mic(&window.to_be_bytes(), mic).map_err(gss)?;
-        Ok(Self {
-            stream,
-            ctx,
-            handle,
-            sequence: 0,
-        })
+        let wire = Wire {
+            request: init.0,
+            reply: bytes,
+            body: Vec::new(),
+        };
+        Ok((
+            Self {
+                ctx,
+                handle,
+                sequence: 0,
+            },
+            wire,
+        ))
     }
 
-    pub(super) fn compound(&mut self, call: &Call) -> Result<Verified> {
-        // Request builds a conventional CALL for the other fixture profiles.
-        // Strip the entire RPC header, including both opaque_auth values.
-        let mut request = Xdr(&call.0);
-        request.take(24)?;
-        request.expect("fixture AUTH_SYS", 1)?;
-        request.opaque(400)?;
-        request.expect("fixture AUTH_NONE", 0)?;
-        request.expect("empty verifier", 0)?;
-        self.protected(Some(request.0))
-    }
-
-    pub(super) fn destroy(&mut self) -> Result<()> {
-        self.protected(None).map(drop)
-    }
-
-    fn protected(&mut self, compound: Option<&[u8]>) -> Result<Verified> {
+    /// The signed request for `compound` (a COMPOUND without its RPC header), or for destroying the
+    /// context when it is None, and the sequence number it carries.
+    fn request(&mut self, xid: u32, compound: Option<&[u8]>) -> Result<(Call, u32)> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -144,7 +172,7 @@ impl<'a> Client<'a> {
             .ok_or("GSS sequence exhausted")?;
         let seq = self.sequence;
         let (procedure, control) = if compound.is_some() { (1, 0) } else { (0, 3) };
-        let mut req = header(seq, procedure, control, seq, &self.handle)?;
+        let mut req = header(xid, procedure, control, seq, &self.handle)?;
         let verifier = self.ctx.get_mic(&req.0).map_err(gss)?;
         req.words(&[GSS]);
         req.opaque(&verifier)?;
@@ -155,10 +183,22 @@ impl<'a> Client<'a> {
             req.opaque(&data.0)?;
             req.opaque(&self.ctx.get_mic(&data.0).map_err(gss)?)?;
         }
-        transport::send_call(self.stream, &req.0)?;
-        let bytes = transport::record(self.stream)?;
+        Ok((req, seq))
+    }
+
+    /// Send `compound` under integrity protection, or destroy the context when it is None, and verify
+    /// every MIC of the reply. `xid` numbers the call.
+    pub(super) fn protected(
+        &mut self,
+        stream: &mut TcpStream,
+        xid: u32,
+        compound: Option<&[u8]>,
+    ) -> Result<Wire> {
+        let (req, seq) = self.request(xid, compound)?;
+        transport::send_call(stream, &req.0)?;
+        let bytes = transport::record(stream)?;
         let mut reply = Xdr(&bytes);
-        let verifier = accepted(&mut reply, seq)?;
+        let verifier = accepted(&mut reply, xid)?;
         self.ctx
             .verify_mic(&seq.to_be_bytes(), verifier)
             .map_err(gss)?;
@@ -173,9 +213,41 @@ impl<'a> Client<'a> {
             Vec::new()
         };
         reply.end()?;
-        Ok(Verified {
+        Ok(Wire {
+            request: req.0,
+            reply: bytes,
             body,
-            wire_lengths: (req.0.len(), bytes.len()),
+        })
+    }
+}
+
+pub(super) struct Client<'a> {
+    stream: &'a mut TcpStream,
+    session: Session,
+}
+
+impl<'a> Client<'a> {
+    pub(super) fn connect(stream: &'a mut TcpStream) -> Result<Self> {
+        let (session, _) = Session::connect(stream, None, 0)?;
+        Ok(Self { stream, session })
+    }
+
+    pub(super) fn compound(&mut self, call: &Call) -> Result<Verified> {
+        // Request builds a conventional CALL for the other fixture profiles.
+        self.protected(Some(compound_of(&call.0)?))
+    }
+
+    pub(super) fn destroy(&mut self) -> Result<()> {
+        self.protected(None).map(drop)
+    }
+
+    fn protected(&mut self, compound: Option<&[u8]>) -> Result<Verified> {
+        // The load client numbers each call by its sequence number.
+        let xid = self.session.sequence + 1;
+        let wire = self.session.protected(self.stream, xid, compound)?;
+        Ok(Verified {
+            wire_lengths: (wire.request.len(), wire.reply.len()),
+            body: wire.body,
         })
     }
 }
@@ -278,9 +350,11 @@ mod tests {
         assert!(ctx.is_complete() && service.is_complete());
         let mut client = Client {
             stream: &mut sock,
-            ctx,
-            handle: vec![1; 16],
-            sequence: 0,
+            session: Session {
+                ctx,
+                handle: vec![1; 16],
+                sequence: 0,
+            },
         };
         for (case, expected) in [
             ("control", None),
@@ -292,7 +366,7 @@ mod tests {
             ("trailing", Some("trailing XDR")),
             ("repeat control", None),
         ] {
-            let seq = client.sequence + 1;
+            let seq = client.session.sequence + 1;
             let mut reply = Call::default();
             reply.words(&[
                 seq + u32::from(case == "xid"),

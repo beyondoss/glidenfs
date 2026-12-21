@@ -4,7 +4,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from capsynth import call, capture, dump, manifest, opaque, reply, seq_args, seq_res, u32
+from capsynth import (call, capture, compound_args, compound_results, dump, gss_call, gss_cred, gss_reply, integrity,
+                      manifest, opaque, reply, seq_args, seq_res, u32)
 import rowev
 import wirecap as w
 import wirecap
@@ -421,6 +422,38 @@ class OwnDeviationsAndErrorSets(unittest.TestCase):
         got = self.decide()
         self.assertEqual(got["G1"].state, "mismatch")
         self.assertIn("follows the RFC", got["G1"].reasons[0])
+
+
+def gss_pair(xid, seqid, slot, status, flags=0):
+    """The same exchange under RPCSEC_GSS krb5i: xid doubles as the GSS sequence number."""
+    body = seq_res(SID, seqid, slot, flags=flags) if status == "OK" else b""
+    args = compound_args(seq_args(SID, seqid, slot, slot))
+    results = compound_results(("SEQUENCE", status, body))
+    return [gss_call(xid, gss_cred("DATA", xid, "integrity"), integrity(xid, args)),
+            gss_reply(xid, integrity(xid, results))]
+
+
+class GssRows(Rows):
+    """Every row test again over integrity-protected captures, and the RFC 2203 §5.3.2.2 control."""
+
+    def data(self, linux_slot="INVAL", glide_slot="BADSLOT"):
+        data = super().data(linux_slot, glide_slot)
+        for (case, role), entry in data.items():
+            slot = linux_slot if role == "linux" else glide_slot
+            entry.captures["client.wire"] = capture(*gss_pair(1, 0, 0, "SEQ_MISORDERED"), *gss_pair(2, 1, 9, slot),
+                                                    *gss_pair(3, 1, 0, "OK"), *gss_pair(4, 1, 0, "OK"))
+        return data
+
+    def test_a_body_seq_num_that_disagrees_with_the_credential_stops_every_row(self):
+        names = list(rowev.controls(self.table, self.data(), BUILD, outcomes=self.outcomes))
+        self.assertIn("tamper glidenfs demo client.wire GSS body seq_num", names)
+        self.assertIn("tamper linux demo client.wire GSS body seq_num", names)
+        data = self.data()
+        blob = rowev._gss_seq(data["demo", "glidenfs"].captures["client.wire"])
+        data["demo", "glidenfs"].captures["client.wire"] = blob
+        got, _ = self.decide(data)
+        self.assertEqual({got[rid].state for rid in ("D1", "D2", "D3", "D4")}, {"rejected"})
+        self.assertIn("differs from the credential", got["D1"].reasons[0])
 
 
 class CompoundRules(unittest.TestCase):

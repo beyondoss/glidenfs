@@ -77,7 +77,7 @@ drives=()
 if [[ -n $second ]]; then
     if [[ ! $second =~ ^[1-9][0-9]{3,4}$ ]] || ((second < 1024 || second > 65535 || second == port)) ||
        [[ -n $neighbor || $fault != 0 || $restart != 0 || $budget != 0 || $crash != 0 || -n ${SUITE_DIR:-} ||
-          ${GLIDENFS_GUEST_SIGNED_LOAD:-0} != 0 || ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_COMMIT:-0} != 0 ]]; then
+          ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_COMMIT:-0} != 0 ]]; then
         echo 'A second export needs a distinct port and a plain guest.' >&2
         exit 2
     fi
@@ -160,7 +160,8 @@ if [[ -n ${2:-} ]]; then
 fi
 modules=(virtio_blk ext4 nfsd)
 if [[ ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 1 ]]; then
-    [[ $# == 4 && $restart == 0 && $fault == 0 && -z ${SUITE_DIR:-} &&
+    # Two arguments with a second export: the row evidence guest (verify/EVIDENCE.md "Two principals").
+    [[ ( $# == 4 || ( $# == 2 && -n $second ) ) && $restart == 0 && $fault == 0 && -z ${SUITE_DIR:-} &&
        ${GLIDENFS_SQLITE:-0} == 0 && $tmp == /dev/shm/* &&
        ${KRB5_KTNAME:-} =~ ^FILE:/dev/shm/glidenfs-kerberos\.[[:alnum:]]{8}/nfs\.keytab$ ]] || exit 2
     install -m600 "${KRB5_KTNAME#FILE:}" "$root/load.keytab"
