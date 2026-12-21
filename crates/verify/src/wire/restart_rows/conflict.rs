@@ -33,7 +33,8 @@ pub(crate) fn io_recovery_conflict(
         places,
         ("open-x", "lock-x", b"conflict-x"),
         (X_BYTE, 1),
-    )?;
+    )
+    .map_err(|e| format!("open-x: {e}"))?;
     let mut y = Boot::open(&mut rec, nonce ^ Y_SALT)?;
     y.global_reclaim_complete(&mut rec, "reclaim-complete-y")?;
     open_and_lock(
@@ -42,7 +43,8 @@ pub(crate) fn io_recovery_conflict(
         places,
         ("open-y", "lock-y", b"conflict-y"),
         (Y_BYTE, 1),
-    )?;
+    )
+    .map_err(|e| format!("open-y: {e}"))?;
 
     rec.restart()?;
     // X reclaims its write lock first; Y, which reclaims a read open, then asks for a read lock on the
@@ -50,13 +52,13 @@ pub(crate) fn io_recovery_conflict(
     let mut x = Boot::open(&mut rec, nonce ^ X_SALT)?;
     let claim = open_previous_both(x.client)?;
     let reclaimed = exchange(&mut rec, &mut x, ("reclaim-open-x", &[], &file, claim))?;
-    let held = open_stateid(&reclaimed)?;
+    let held = open_stateid(&reclaimed).map_err(|e| format!("reclaim-open-x: {e}"))?;
     let lock = lock_open(WRITE_LT, true, &held, x.client, (X_BYTE, 1))?;
     exchange(&mut rec, &mut x, ("reclaim-lock-x", &[G_12], &file, lock))?;
     let mut y = Boot::open(&mut rec, nonce ^ Y_SALT)?;
     let claim = open_read(y.client, Claim::Previous)?;
     let reclaimed = exchange(&mut rec, &mut y, ("reclaim-open-y", &[], &file, claim))?;
-    let held = open_stateid(&reclaimed)?;
+    let held = open_stateid(&reclaimed).map_err(|e| format!("reclaim-open-y: {e}"))?;
     let lock = lock_open(READ_LT, true, &held, y.client, (X_BYTE, 1))?;
     exchange(
         &mut rec,
