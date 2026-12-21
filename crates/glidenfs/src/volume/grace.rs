@@ -145,8 +145,9 @@ impl Grant<'_> {
     /// Idempotent: a client already forfeited, or with no record, changes
     /// nothing.
     pub(super) fn forfeit(&mut self, client: ClientId) -> Result<()> {
-        let (Self::First(grace, book, _) | Self::Reclaim(grace, book, _) | Self::Ordinary(grace, book)) =
-            self;
+        let (Self::First(grace, book, _)
+        | Self::Reclaim(grace, book, _)
+        | Self::Ordinary(grace, book)) = self;
         let Some(record) = book.clients.get(&client).map(|c| c.record) else {
             return Ok(());
         };
@@ -443,7 +444,9 @@ impl Volume {
                 *grace.deadline.get().ok_or(IO)?,
             ))),
             Admission::First => Ok(Some(Grant::First(grace, book, record))),
-            Admission::Ordinary if self.courtesy.occupied() => Ok(Some(Grant::Ordinary(grace, book))),
+            Admission::Ordinary if self.courtesy.occupied() => {
+                Ok(Some(Grant::Ordinary(grace, book)))
+            }
             Admission::Ordinary => Ok(None),
         }
     }

@@ -4,8 +4,9 @@
 //! restart decides what it may reclaim after it.
 use crate::{
     ops::{Out, exec, granted, lock_new},
-    renew, rfc, stay_alive,
+    renew, rfc,
     server::{SHORT_LEASE, Server, Turn, Who},
+    stay_alive,
     wire::{Client, Dec, Enc, How, Res, StateId, fail, nfs},
 };
 use std::time::{Duration, Instant};

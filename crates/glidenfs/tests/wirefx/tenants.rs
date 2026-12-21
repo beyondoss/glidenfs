@@ -91,7 +91,8 @@ fn root_handle(c: &mut Client, lookup: Option<&[u8]>) -> Res<Vec<u8>> {
 // current filehandle, that operation will fail with the status
 // NFS4ERR_NOFILEHANDLE."
 #[test]
-fn ti_09_secinfo_and_secinfo_no_name_give_one_ordered_array_and_consume_the_filehandle() -> Res<()> {
+fn ti_09_secinfo_and_secinfo_no_name_give_one_ordered_array_and_consume_the_filehandle() -> Res<()>
+{
     let _turn = Turn::real_lease();
     let server = exports("wirefx-ti09", 1)?;
     let mut c = server.client(0, b"ti09")?;
@@ -108,9 +109,15 @@ fn ti_09_secinfo_and_secinfo_no_name_give_one_ordered_array_and_consume_the_file
         assert_eq!(body, direct, "{object:?}: one array for both operations");
         arrays.push(direct);
     }
-    assert!(arrays.windows(2).all(|w| w[0] == w[1]), "policy differs inside one export");
+    assert!(
+        arrays.windows(2).all(|w| w[0] == w[1]),
+        "policy differs inside one export"
+    );
     let first = arrays.first().ok_or("no array")?;
-    assert!(!flavors(&mut Dec(first))?.is_empty(), "the export offers a flavor");
+    assert!(
+        !flavors(&mut Dec(first))?.is_empty(),
+        "the export offers a flavor"
+    );
     // The current filehandle is consumed on success.
     let mut ops = Enc::default();
     ops.word(nfs::PUTFH).opaque(&dir);
@@ -238,7 +245,12 @@ fn raise_descriptor_limit() -> Res<()> {
 /// holds no OPEN on it.
 fn closed_file(c: &mut Client, index: usize) -> Res<Open> {
     let name = format!("w{index}");
-    let file = c.open(WRITE_ACCESS, DENY_NONE, name.as_bytes(), How::Create(name.as_bytes()))?;
+    let file = c.open(
+        WRITE_ACCESS,
+        DENY_NONE,
+        name.as_bytes(),
+        How::Create(name.as_bytes()),
+    )?;
     assert_eq!(c.close(&file)?, nfs::OK);
     Ok(file)
 }
@@ -251,7 +263,8 @@ fn closed_file(c: &mut Client, index: usize) -> Res<Open> {
 fn take_permits(c: &mut Client, tries: usize) -> Res<Vec<Vec<u8>>> {
     let mut held = Vec::new();
     for index in 0..tries {
-        let file = closed_file(c, index).map_err(|e| format!("file {index} after {} permits: {e}", held.len()))?;
+        let file = closed_file(c, index)
+            .map_err(|e| format!("file {index} after {} permits: {e}", held.len()))?;
         let mut a = Enc::default();
         a.stateid(ANONYMOUS).quad(0).word(UNSTABLE).opaque(b"x");
         let (status, body) = exec(c, &file.fh, nfs::WRITE, &a)?;
@@ -306,7 +319,11 @@ fn ti_26_eight_exports_hammering_writeback_leave_the_ninth_its_floor() -> Res<()
     let mut held = Vec::new();
     for hammerer in &mut clients {
         let mine = take_permits(hammerer, CEILING + 8)?;
-        assert!(mine.len() <= CEILING, "an export exceeded its ceiling: {}", mine.len());
+        assert!(
+            mine.len() <= CEILING,
+            "an export exceeded its ceiling: {}",
+            mine.len()
+        );
         held.push(mine);
     }
     let total: usize = held.iter().map(Vec::len).sum();
