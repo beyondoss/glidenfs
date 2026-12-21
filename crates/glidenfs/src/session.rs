@@ -820,17 +820,14 @@ impl Sessions {
         last: bool,
         budget: Budget,
         bindings: &Bindings,
+        who: Option<&Principal>,
     ) -> Result<()> {
         budget.check(0)?;
         let mut table = lock(&self.table)?;
         let target = table.sessions.get(&id).ok_or(BAD_SESSION)?;
         // RFC 8881 §18.37.3: under SP4_MACH_CRED, "the RPCSEC_GSS principal
         // that created the session MUST be the one that destroys the session".
-        if !table.machine_permits(
-            target.client,
-            DESTROY_SESSION,
-            bindings.principal.as_deref(),
-        ) {
+        if !table.machine_permits(target.client, DESTROY_SESSION, who) {
             return Err(WRONG_CRED);
         }
         let same = current.is_some_and(|s| std::ptr::eq(s, target.as_ref()));

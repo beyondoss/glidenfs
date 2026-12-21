@@ -445,7 +445,14 @@ fn t7_destroy_session_with_a_compound_in_flight_is_delayed_then_succeeds() -> Re
         }
         Ok(f.export
             .sessions
-            .destroy_session(session, None, true, Budget::UNLIMITED, &bindings)
+            .destroy_session(
+                session,
+                None,
+                true,
+                Budget::UNLIMITED,
+                &bindings,
+                bindings.principal.as_deref(),
+            )
             .map_err(|status| status.0))
     }
     let destroy_now = |f: &Fixture| destroy_in_hook(f, session);

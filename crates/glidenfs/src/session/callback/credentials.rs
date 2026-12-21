@@ -584,9 +584,14 @@ fn a_callback_after_destroy_session_arrives_on_the_new_session() -> Result<()> {
     let (export, first, mut old) = started(&[sys(FIRST)?])?;
     let client = export.sessions.find(first)?.client;
     old.bind(&export.sessions.find(first)?, 2)?;
-    export
-        .sessions
-        .destroy_session(first, None, true, Budget::UNLIMITED, &old)?;
+    export.sessions.destroy_session(
+        first,
+        None,
+        true,
+        Budget::UNLIMITED,
+        &old,
+        old.principal.as_deref(),
+    )?;
     let second = create(&export, client, 2, &offer(&[sys(FIRST)?])?)?;
     let mut bindings = Bindings::default();
     bring_up(&export, second, &mut bindings)?;
@@ -619,9 +624,14 @@ fn an_unanswered_callback_does_not_stop_the_new_session_from_getting_one() -> Re
     bring_up(&export, first, &mut old)?;
     let unanswered = recall(&export, first, &mut old)?;
     let destroy = |export: &Export, bindings: &Bindings| {
-        export
-            .sessions
-            .destroy_session(first, None, true, Budget::UNLIMITED, bindings)
+        export.sessions.destroy_session(
+            first,
+            None,
+            true,
+            Budget::UNLIMITED,
+            bindings,
+            bindings.principal.as_deref(),
+        )
     };
     if let Err(refused) = destroy(&export, &old) {
         assert!(

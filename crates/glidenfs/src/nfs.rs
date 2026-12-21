@@ -35,6 +35,10 @@ pub(crate) struct Call<'a> {
     pub(crate) wrongsec: bool,
     /// The AUTH_SYS user of this RPC, when that is its flavor.
     pub(crate) sys: Option<crate::session::SysCred>,
+    /// The caller of this RPC, issued by the admission kernel. A value of the
+    /// request, not of the connection: a GSS connection can carry several
+    /// principals, and a request that runs elsewhere must not read another's.
+    pub(crate) principal: Option<std::sync::Arc<Principal>>,
     pin: Option<crate::session::Pin>,
 }
 impl<'a> Call<'a> {
@@ -46,7 +50,7 @@ impl<'a> Call<'a> {
     /// The admitted caller, from the GSS context.
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) fn admit(&mut self, who: Option<std::sync::Arc<Principal>>) {
-        self.bindings.principal = who;
+        self.principal = who;
     }
     pub(crate) fn unauthenticated(len: usize, bindings: &'a mut Bindings) -> Self {
         Self {
@@ -56,6 +60,7 @@ impl<'a> Call<'a> {
             authenticated: false,
             wrongsec: false,
             sys: None,
+            principal: bindings.principal.clone(),
             bindings,
             pin: None,
         }
@@ -208,7 +213,7 @@ fn first(
             if !sessions.machine_permits(
                 session.client,
                 session::BIND_CONN_TO_SESSION,
-                call.bindings.principal.as_deref(),
+                call.principal.as_deref(),
             )? {
                 return Err(BAD_SESSION);
             }
@@ -220,11 +225,11 @@ fn first(
             args,
             out,
             Budget::UNLIMITED,
-            call.bindings.principal.as_deref().ok_or(SERVERFAULT)?,
+            call.principal.as_deref().ok_or(SERVERFAULT)?,
             Some(&export.volume),
         )?,
         Op::CreateSession(args) => {
-            let who = call.bindings.principal.clone().ok_or(SERVERFAULT)?;
+            let who = call.principal.clone().ok_or(SERVERFAULT)?;
             sessions.create_for(
                 args,
                 out,
@@ -234,11 +239,16 @@ fn first(
                 &who,
             )?
         }
-        Op::DestroySession(id) => {
-            sessions.destroy_session(*id, None, true, Budget::UNLIMITED, call.bindings)?
-        }
+        Op::DestroySession(id) => sessions.destroy_session(
+            *id,
+            None,
+            true,
+            Budget::UNLIMITED,
+            call.bindings,
+            call.principal.as_deref(),
+        )?,
         Op::DestroyClientid(id) => {
-            let who = call.bindings.principal.as_deref().ok_or(SERVERFAULT)?;
+            let who = call.principal.as_deref().ok_or(SERVERFAULT)?;
             sessions.destroy_client_for(*id, &export.volume, Budget::UNLIMITED, who)?
         }
         _ if count != 1 && matches!(op.code(), 41..=44 | 57) => return Err(NOT_ONLY_OP),
@@ -258,7 +268,7 @@ fn sequenced(
     identity: &[u8],
 ) -> Result<(u32, u32)> {
     let mut seq = seq.clone();
-    seq.caller = Caller::new(call.bindings.principal.clone(), call.sys);
+    seq.caller = Caller::new(call.principal.clone(), call.sys);
     let (session, mut pin) = export.sessions.admit(seq.id, &export.volume)?;
     seq.reclaim_needed = export.volume.reclaim_needed(session.client)?;
     seq.revoked = export.volume.some_state_revoked(session.client)?;
@@ -308,6 +318,7 @@ struct Execution<'a> {
     session: &'a Session,
     files: Files<'a>,
     bindings: &'a mut Bindings,
+    principal: Option<std::sync::Arc<Principal>>,
 }
 
 impl Execution<'_> {
@@ -315,53 +326,34 @@ impl Execution<'_> {
     fn run(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget, following: u32) -> Result<()> {
         let (export, session) = (self.export, self.session);
         let (files, bindings) = (&mut self.files, &mut *self.bindings);
+        let principal = &self.principal;
         match op {
             Op::Refused { status, .. } => Err(*status),
             Op::Open(request) => files.open_request(request, out, budget),
             Op::BackchannelCtl(offer) => session.backchannel_ctl(offer, budget, &export.sessions),
-            Op::ExchangeId(args) => bindings
-                .principal
-                .clone()
-                .ok_or(SERVERFAULT)
-                .and_then(|who| {
-                    export
-                        .sessions
-                        .exchange_for(args, out, budget, &who, Some(&export.volume))
-                }),
-            Op::CreateSession(args) => {
-                bindings
-                    .principal
-                    .clone()
-                    .ok_or(SERVERFAULT)
-                    .and_then(|who| {
-                        export.sessions.create_for(
-                            args,
-                            out,
-                            &export.volume,
-                            budget,
-                            bindings,
-                            &who,
-                        )
-                    })
-            }
+            Op::ExchangeId(args) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
+                export
+                    .sessions
+                    .exchange_for(args, out, budget, &who, Some(&export.volume))
+            }),
+            Op::CreateSession(args) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
+                export
+                    .sessions
+                    .create_for(args, out, &export.volume, budget, bindings, &who)
+            }),
             Op::DestroySession(id) => export.sessions.destroy_session(
                 *id,
                 Some(session),
                 following == 0,
                 budget,
                 bindings,
+                principal.as_deref(),
             ),
-            Op::DestroyClientid(id) => {
-                bindings
-                    .principal
-                    .clone()
-                    .ok_or(SERVERFAULT)
-                    .and_then(|who| {
-                        export
-                            .sessions
-                            .destroy_client_for(*id, &export.volume, budget, &who)
-                    })
-            }
+            Op::DestroyClientid(id) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
+                export
+                    .sessions
+                    .destroy_client_for(*id, &export.volume, budget, &who)
+            }),
             Op::ReclaimComplete(one_fs) => {
                 if *one_fs && !files.has_handle() {
                     return Err(NO_FH);
@@ -437,6 +429,7 @@ fn execute(
         session,
         files,
         bindings: &mut *call.bindings,
+        principal: call.principal.clone(),
     };
     //= rfc8881.txt#section-16.2.3
     //# If an operation is executed by the server

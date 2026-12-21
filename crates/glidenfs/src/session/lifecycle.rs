@@ -172,7 +172,14 @@ fn reconnect_and_churn_do_not_retain_destroyed_sessions() -> Result<()> {
             } else {
                 &reconnected
             };
-            s.destroy_session(Input(id).fixed()?, None, true, Budget::UNLIMITED, transport)?;
+            s.destroy_session(
+                Input(id).fixed()?,
+                None,
+                true,
+                Budget::UNLIMITED,
+                transport,
+                transport.principal.as_deref(),
+            )?;
         }
         assert!(lock(&s.table)?.sessions.is_empty());
         assert!(
@@ -545,9 +552,14 @@ fn callback_retirement_rejects_a_late_acknowledgement() -> Result<()> {
     drop(session);
     a.back.reply(1, &[0; 16], &export)?;
     assert_eq!(in_flight.status(), 0);
-    export
-        .sessions
-        .destroy_session(Input(&id).fixed()?, None, true, Budget::UNLIMITED, &a)?;
+    export.sessions.destroy_session(
+        Input(&id).fixed()?,
+        None,
+        true,
+        Budget::UNLIMITED,
+        &a,
+        a.principal.as_deref(),
+    )?;
     assert_eq!(in_flight.status(), CB_PATH_DOWN);
     b.back.reply(1, &[0; 16], &export)?;
     assert_eq!(in_flight.status(), CB_PATH_DOWN);
@@ -826,7 +838,14 @@ fn replay_space_is_reserved_only_once_and_cached_failure_survives_reuse() -> Res
         Err(NO_SPACE)
     );
     let id = ids.first().ok_or(BAD_SESSION)?;
-    s.destroy_session(Input(id).fixed()?, None, true, Budget::UNLIMITED, &link)?;
+    s.destroy_session(
+        Input(id).fixed()?,
+        None,
+        true,
+        Budget::UNLIMITED,
+        &link,
+        link.principal.as_deref(),
+    )?;
     assert_eq!(
         offered_session(&s, &volume, client, seq, &mut link),
         Err(NO_SPACE)
