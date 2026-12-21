@@ -1,9 +1,11 @@
 //! RFC 8881 §16.2.3: the COMPOUND is decoded, up to the first operation whose
 //! arguments do not, before any operation runs. Operations before it run and
 //! the operation itself answers NFS4ERR_BADXDR, an operation status
-//! (§15.1.1.1), as the last result (R-4 revised). Bytes after the last
-//! operation, which belong to no operation, fail the whole request with an
-//! empty result array (RC13).
+//! (§15.1.1.1), as the last result (R-4 revised), including the first
+//! operation. Bytes after the last operation mean its arguments do not match
+//! its XDR (§15.1.1.1), so it answers BADXDR unexecuted (RC13). Only where no
+//! operation can be named (header, unreadable opcode word) is the result
+//! array empty.
 use super::*;
 
 const BADXDR: u32 = 10036;
@@ -95,12 +97,16 @@ fn grammar() -> Result<Vec<(&'static str, Vec<u8>)>> {
     ])
 }
 
-// A well-formed operation followed by four more bytes: the argarray length
-// fixes the operations, so the extra bytes are an XDR error (RC13). Nothing
-// executes, and the slot is not consumed: the same SEQUENCE then succeeds.
+// A well-formed operation followed by four more bytes. RFC 8881 §15.1.1.1:
+// BADXDR is "The arguments for this operation do not match those specified in
+// the XDR definition." The argarray length fixes the operations, so the extra
+// bytes belong to the last operation's arguments: the operations before it
+// run (§16.2.3) and the last answers BADXDR without executing (RC13). The
+// SEQUENCE ran, so its slot is used and the next sequence id executes.
 #[test]
-fn bytes_after_the_last_operation_have_no_effect() -> Result<()> {
+fn bytes_after_the_last_operation_fail_that_operation() -> Result<()> {
     let f = Fixture::new()?;
+    let mut next = 0;
     for (label, remove) in [("REMOVE", true), ("CREATE", false)] {
         let path = f.root.join("file");
         fs::write(&path, b"untouched")?;
@@ -110,20 +116,98 @@ fn bytes_after_the_last_operation_have_no_effect() -> Result<()> {
         } else {
             op(6, &[2], &[&opaque(b"made")?, &[0; 8]])
         };
-        let bad = rebuilt(
+        let mut bad = rebuilt(
             &request,
             &[op.clone(), vec![0xde, 0xad, 0xbe, 0xef]].concat(),
             1,
         )?;
-        assert_eq!(f.outcome(&bad)?, (BADXDR, 0), "{label}");
-        assert!(path.exists(), "{label}");
-        assert!(!f.root.join("made").exists(), "{label}");
-        let good = rebuilt(&request, &op, 1)?;
-        assert_eq!(f.outcome(&good)?, (0, 4), "{label}: slot unchanged");
+        next += 1;
+        bad.patch(32, next)?;
+        // SEQUENCE, PUTROOTFH, LOOKUP, then the last operation: BADXDR.
+        assert_eq!(f.outcome(&bad)?, (BADXDR, 4), "{label}");
+        assert!(path.exists(), "{label}: not executed");
+        assert!(!f.root.join("made").exists(), "{label}: not executed");
+        let mut good = rebuilt(&request, &op, 1)?;
+        next += 1;
+        good.patch(32, next)?;
+        assert_eq!(f.outcome(&good)?, (0, 4), "{label}: slot advanced");
         assert_eq!(path.exists(), !remove, "{label}");
         assert_eq!(f.root.join("made").exists(), !remove, "{label}");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(f.root.join("made"));
+    }
+    Ok(())
+}
+
+// RFC 8881 §16.2.3: "The server continues this process until there are no
+// more operations to be executed or until one of the operations has a status
+// value other than NFS4_OK." Bytes after the third of three operations make
+// the third's arguments not match its XDR (§15.1.1.1): SEQUENCE and PUTROOTFH
+// execute, LOOKUP answers BADXDR. Three results.
+#[test]
+fn a_trailing_word_after_three_operations_fails_the_third() -> Result<()> {
+    let f = Fixture::new()?;
+    let bad = rebuilt(&f.request(256, 0)?, &[0, 0, 0, 7], 0)?;
+    assert_eq!(f.outcome(&bad)?, (BADXDR, 3));
+    let first = f.run(&bad, BADXDR, 3)?;
+    // PUTROOTFH executed (status 0); LOOKUP did not.
+    assert_eq!(first, words(&[24, 0, 15, BADXDR]));
+    Ok(())
+}
+
+// RFC 8881 §15.1.1.1: BADXDR is an operation status, "includes situations in
+// which the request ends before all the arguments have been seen"; §16.2.3
+// evaluates operations in order, so the first operation is no exception: it
+// answers as the only result (nothing executes, `Op::Refused`). A lone
+// EXCHANGE_ID with a word after its arguments (the AWS recording's
+// `pending_after_bad_xdr`) is one result and does not register a client.
+#[test]
+fn a_malformed_first_operation_is_the_only_result() -> Result<()> {
+    let f = Fixture::new()?;
+    let exchange = [
+        words(&[0, 1, 1, 42]),
+        vec![9; 8],
+        opaque(b"owner")?,
+        words(&[0, 0, 0]),
+    ]
+    .concat();
+    let mut padded = exchange.clone();
+    padded.extend_from_slice(&words(&[99]));
+    let cases = [
+        ("SEQUENCE cut", [words(&[0, 1, 1, 53]), vec![1; 6]].concat(), 53),
+        ("EXCHANGE_ID cut", exchange.get(..20).ok_or(BAD_XDR)?.to_vec(), 42),
+        ("EXCHANGE_ID trailing word", padded, 42),
+    ];
+    for (label, bytes, code) in cases {
+        let out = f.dispatch(&Output(bytes))?;
+        let mut x = Input(&out.0);
+        x.take(28)?;
+        assert_eq!(x.word()?, BADXDR, "{label}");
+        x.opaque(usize::MAX)?;
+        assert_eq!(x.word()?, 1, "{label}: one result");
+        assert_eq!((x.word()?, x.word()?), (code, BADXDR), "{label}");
+        x.end()?;
+    }
+    Ok(())
+}
+
+// RFC 8881 §16.2.3 names the COMPOUND header (tag, minorversion, argarray
+// length) and each operation by its opcode; a result needs an opcode to name
+// (§15.2 resop). Where the header or the first opcode word is unreadable no
+// operation exists, so the request does not decode and there is no reply to
+// carry results.
+#[test]
+fn an_unreadable_header_or_opcode_has_no_result() -> Result<()> {
+    let f = Fixture::new()?;
+    let long_tag = [words(&[1025]), vec![b'a'; 1028], words(&[1, 1])].concat();
+    for (label, bytes) in [
+        ("tag cut", vec![0, 0, 0, 5, b'a']),
+        ("minorversion missing", words(&[0])),
+        ("count missing", words(&[0, 1])),
+        ("tag over 1024", long_tag),
+        ("opcode cut", [words(&[0, 1, 1]), vec![0, 0, 0]].concat()),
+    ] {
+        assert_eq!(f.dispatch(&Output(bytes)).err(), Some(BAD_XDR), "{label}");
     }
     Ok(())
 }
@@ -205,7 +289,8 @@ fn a_request_cut_at_the_second_or_third_operation_answers_there() -> Result<()> 
 
 // Every operation: any prefix of its arguments answers BADXDR as that
 // operation's result (RFC 8881 §15.1.1.1); any extra bytes after the last
-// operation fail the whole COMPOUND with BADXDR and no results (RC13).
+// operation mean its arguments do not match its XDR, so it answers BADXDR too
+// (RC13).
 #[test]
 fn every_operation_decodes_completely_or_answers_badxdr() -> Result<()> {
     let f = Fixture::new()?;
@@ -223,9 +308,12 @@ fn every_operation_decodes_completely_or_answers_badxdr() -> Result<()> {
             let bad = sequenced(rebuilt(&request, op.get(..cut).ok_or(BAD_XDR)?, 1)?)?;
             assert_eq!(f.outcome(&bad)?, (BADXDR, 4), "{label} cut at {cut}");
         }
-        // Not decoded as a whole, so SEQUENCE never ran: no slot used.
-        let tail = rebuilt(&request, &[op.clone(), vec![0, 0, 0, 0]].concat(), 1)?;
-        assert_eq!(f.outcome(&tail)?, (BADXDR, 0), "{label} with a tail");
+        let tail = sequenced(rebuilt(
+            &request,
+            &[op.clone(), vec![0, 0, 0, 0]].concat(),
+            1,
+        )?)?;
+        assert_eq!(f.outcome(&tail)?, (BADXDR, 4), "{label} with a tail");
         let whole = sequenced(rebuilt(&request, &op, 1)?)?;
         assert_ne!(f.outcome(&whole)?.1, 0, "{label} decodes whole");
     }
