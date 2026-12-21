@@ -44,11 +44,11 @@ type Handle = [u8; 16];
 /// guards its shape sees it. The real mechanism never produces a token that
 /// trips these guards, so a test cannot reach them any other way.
 #[cfg(test)]
-mod seam {
+pub(crate) mod seam {
     use std::cell::Cell;
 
     #[derive(Clone, Copy, PartialEq)]
-    pub(super) enum Token {
+    pub(crate) enum Token {
         /// The privacy wrap of a reply's results.
         Wrap,
         /// The MIC that verifies a reply.
@@ -62,7 +62,7 @@ mod seam {
     }
 
     /// Change the next `which` token this thread's server produces, then disarm.
-    pub(super) fn arm(which: Token, change: fn(&mut Vec<u8>)) {
+    pub(crate) fn arm(which: Token, change: fn(&mut Vec<u8>)) {
         ARMED.with(|armed| armed.set(Some((which, change))));
     }
 
@@ -724,6 +724,13 @@ impl<'a> Credential<'a> {
 
 #[cfg(test)]
 impl Acceptor {
+    /// The first RPCSEC_GSS INIT of a negotiation carrying `token`, as the
+    /// dispatcher hands it to the server; the failure it would answer with.
+    pub(crate) fn negotiate_for_test(&self, token: &[u8]) -> io::Result<()> {
+        self.establish(INIT, &[], token, None, &mut Output::default())
+            .map_err(|failure| io::Error::other(failure.to_string()))
+    }
+
     /// Run the handshake in process and register the result as an established context.
     pub(crate) fn adopt_for_test(
         &self,

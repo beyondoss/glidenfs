@@ -14,16 +14,16 @@ const LEGACY: &[u8; 8] = b"GNFSCL01";
 const PREVIOUS: &[u8; 8] = b"GNFSCL02";
 const VERSION: &[u8; 8] = b"GNFSCL03";
 const WIDTH: usize = 33;
-pub(super) const LIMIT: usize = 1024;
+pub(crate) const LIMIT: usize = 1024;
 const MAX_BYTES: usize = VERSION.len() + LIMIT * WIDTH + 8 + blake3::OUT_LEN;
-pub(super) type Records = BTreeMap<[u8; 32], Kind>;
+pub(crate) type Records = BTreeMap<[u8; 32], Kind>;
 
-pub(super) use glidenfs_kernels::grace::Kind;
+pub(crate) use glidenfs_kernels::grace::Kind;
 
 /// `loaded` is the epoch of the instance that wrote the snapshot read at
 /// startup. `epoch::bind` refuses one older than the floor the previous
 /// instance recorded, so a partially restored volume is detected.
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     dir: Directory,
     key: [u8; 32],
     loaded: Option<u64>,
@@ -43,16 +43,16 @@ fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
 impl Snapshot {
     /// The epoch stamp of the snapshot read at startup: 0 for a legacy file,
     /// None when there is no file.
-    pub(super) fn loaded(&self) -> Option<u64> {
+    pub(crate) fn loaded(&self) -> Option<u64> {
         self.loaded
     }
 
     /// Stamp later stores with this instance's epoch.
-    pub(super) fn stamp_with(&mut self, epoch: u64) {
+    pub(crate) fn stamp_with(&mut self, epoch: u64) {
         self.epoch = epoch;
     }
 
-    pub(super) fn load(root: &Path, key: &[u8; 32]) -> io::Result<(Self, Records)> {
+    pub(crate) fn load(root: &Path, key: &[u8; 32]) -> io::Result<(Self, Records)> {
         let dir = Directory::open(root)?;
         let mut snapshot = Self {
             dir,
@@ -112,7 +112,7 @@ impl Snapshot {
         Ok((snapshot, records))
     }
 
-    pub(super) fn store(&self, records: &Records) -> io::Result<()> {
+    pub(crate) fn store(&self, records: &Records) -> io::Result<()> {
         if records.len() > LIMIT {
             return Err(crate::invalid(BAD_SNAPSHOT));
         }

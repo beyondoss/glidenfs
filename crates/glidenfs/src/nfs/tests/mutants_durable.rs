@@ -7,7 +7,10 @@
 use super::independent_b::{Reply, Request, Wire};
 use super::*;
 use crate::nfs::seam::{self, Site};
-use crate::volume::{DurableDirectory, arm_fault, ext4::Ext4, object_id, scan_reserving};
+use crate::volume::{
+    DurableDirectory, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, arm_fault, ext4::Ext4,
+    object_id, scan_reserving,
+};
 use rustix::{
     fs::{OFlags, fcntl_getfl},
     io::{Errno, FdFlags, fcntl_getfd},
@@ -286,6 +289,46 @@ fn an_entry_with_the_root_or_pseudo_identity_refuses_the_scan() -> Result<()> {
     scan_reserving(&key, &root, &other, &another)?;
     assert!(scan_reserving(&key, &root, &id, &another).is_err(), "root identity");
     assert!(scan_reserving(&key, &root, &other, &id).is_err(), "pseudo identity");
+    Ok(())
+}
+
+// The recovery snapshot is read with a bound and without ever blocking. A
+// file longer than a full snapshot is not a snapshot, even when its first
+// bytes are a valid one: nothing after the signed end is ignored. A FIFO in
+// its place is refused at once; opening it for reading would wait for a
+// writer that never comes and the export would never start.
+#[test]
+fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
+    const KEY: [u8; 32] = [3; 32];
+    let scratch = Scratch::new()?;
+    let (mut snapshot, _) = Snapshot::load(&scratch.0, &KEY)?;
+    snapshot.stamp_with(1);
+    let full: Records = (0..SNAPSHOT_LIMIT)
+        .map(|i| {
+            let mut record = [0; 32];
+            record[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            (record, SnapshotKind::Participant)
+        })
+        .collect();
+    snapshot.store(&full)?;
+    assert_eq!(Snapshot::load(&scratch.0, &KEY)?.1, full, "a full snapshot loads");
+    let file = scratch.0.join(".glidenfs-clients");
+    let mut open = std::fs::OpenOptions::new().append(true).open(&file)?;
+    std::io::Write::write_all(&mut open, b"x")?;
+    assert!(Snapshot::load(&scratch.0, &KEY).is_err(), "bytes after a full snapshot");
+    fs::remove_file(&file)?;
+    let made = std::process::Command::new("mkfifo").arg(&file).status()?;
+    assert!(made.success(), "mkfifo");
+    let (done, result) = std::sync::mpsc::channel();
+    let root = scratch.0.clone();
+    std::thread::spawn(move || {
+        done.send(Snapshot::load(&root, &KEY).is_err()).ok();
+    });
+    assert_eq!(
+        result.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok(true),
+        "the snapshot reader did not refuse a FIFO"
+    );
     Ok(())
 }
 

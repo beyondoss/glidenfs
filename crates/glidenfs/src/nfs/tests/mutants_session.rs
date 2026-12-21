@@ -52,7 +52,16 @@ fn a_session_refused_for_lack_of_positions_recalls_no_slots() -> Result<()> {
 #[cfg(feature = "krb5i")]
 mod machine {
     use super::*;
+    use crate::rpc::krb5i::seam;
     use crate::session::callback_gss::fixture;
+    use crate::status::INVAL;
+    use libgssapi::{
+        context::{ClientCtx, CtxFlags},
+        name::Name,
+        oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
+    };
+
+    const SERVICE: &str = "nfs/localhost@GLIDENFS.TEST";
 
     /// The smallest reply room an EXCHANGE_ID with spa_how `how` is granted,
     /// and the number of bytes its result takes.
@@ -85,6 +94,38 @@ mod machine {
         let plain = smallest_room(&f.export.sessions, &[0, 0])?;
         let machine = smallest_room(&f.export.sessions, &[1, 2, 0, 0, 0, 0])?;
         assert_eq!(machine.0 - plain.0, machine.1 - plain.1);
+        Ok(())
+    }
+
+    // RFC 2203 §5.2.3.1 carries the negotiation token in an opaque of its own;
+    // this server bounds one at 65,536 bytes (the limit it puts on the tokens
+    // it reads, too). A token of exactly that size is sent and one byte more
+    // is a context problem. The mechanism's AP-REP is a few hundred bytes, so
+    // the seam resizes the one it produced.
+    #[test]
+    fn negotiation_tokens_are_sent_up_to_the_limit() -> Result<()> {
+        const LIMIT: usize = 65_536;
+        type Change = fn(&mut Vec<u8>);
+        let cases: [(Change, Option<&str>); 2] = [
+            (|t| t.resize(LIMIT, 0), None),
+            (|t| t.resize(LIMIT + 1, 0), Some("context problem")),
+        ];
+        for (change, refused) in cases {
+            let f = fixture()?;
+            let acceptor = f.export.sessions.integrity.as_ref().ok_or(INVAL)?;
+            let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL))
+                .map_err(|_| INVAL)?;
+            let mut client = ClientCtx::new(
+                None,
+                target,
+                CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG,
+                Some(GSS_MECH_KRB5),
+            );
+            let token = client.step(None, None).map_err(|_| INVAL)?.ok_or(INVAL)?;
+            seam::arm(seam::Token::Negotiation, change);
+            let result = acceptor.negotiate_for_test(&token);
+            assert_eq!(result.err().map(|e| e.to_string()).as_deref(), refused);
+        }
         Ok(())
     }
 }

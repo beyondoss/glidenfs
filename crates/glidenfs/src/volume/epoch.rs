@@ -315,8 +315,12 @@ mod tests {
                 .update(b"glidenfs/write-epoch/v1")
                 .update(ROOT)
                 .finalize();
-            fs::write(&file, record(0, 0, binding.as_bytes()))?;
-            assert!(attempt().is_err());
+            // RFC 8881 §18.32.3: the counter only grows. A record whose counter
+            // is zero, or not above its own floor, is not one this server wrote.
+            for (epoch, floor) in [(0, 0), (5, 5), (5, 9)] {
+                fs::write(&file, record(epoch, floor, binding.as_bytes()))?;
+                assert!(attempt().is_err(), "epoch {epoch} floor {floor}");
+            }
             fs::write(&file, record(u64::MAX - 1, 0, binding.as_bytes()))?;
             attempt()?;
             assert!(attempt().is_err());
