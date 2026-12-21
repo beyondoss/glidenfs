@@ -296,7 +296,7 @@ assert = ["res.WRITE.count == 0"]
 [[row.check]]
 step = "getattr-after-zero"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
-assert = ["res.GETATTR.obj_attributes.attr_vals == at('getattr-before').res.GETATTR.obj_attributes.attr_vals"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] == at('getattr-before').res.GETATTR.obj_attributes['attr_vals']"]
 
 [[row.check]]
 step = "write-changes"
@@ -305,4 +305,4 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
 [[row.check]]
 step = "getattr-after-write"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "GETATTR:OK"]
-assert = ["res.GETATTR.obj_attributes.attr_vals != at('getattr-after-zero').res.GETATTR.obj_attributes.attr_vals"]
+assert = ["res.GETATTR.obj_attributes['attr_vals'] != at('getattr-after-zero').res.GETATTR.obj_attributes['attr_vals']"]
