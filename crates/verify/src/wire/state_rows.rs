@@ -10,6 +10,7 @@ use super::*;
 use std::path::Path;
 
 mod clients;
+mod declines;
 mod locks;
 mod scratch;
 mod shares;
@@ -51,6 +52,12 @@ type Stateid = [u8; 16];
 
 const K02: (&str, &[u64]) = ("ST-K02", &[1_447_753]);
 const K03: (&str, &[u64]) = ("ST-K03", &[1_448_359]);
+const K09: (&str, &[u64]) = ("ST-K09", &[1_453_708]);
+const S24: (&str, &[u64]) = ("ST-S24", &[395_055, 395_163, 395_460, 396_214]);
+const X03: (&str, &[u64]) = ("ST-X03", &[918_792]);
+const O39: (&str, &[u64]) = ("ST-O39", &[123_671]);
+const H16: (&str, &[u64]) = ("ST-H16", &[444_026]);
+const O35: (&str, &[u64]) = ("ST-O35", &[1_181_539]);
 const K06: (&str, &[u64]) = ("ST-K06", &[936_110]);
 const O08: (&str, &[u64]) = ("ST-O08", &[1_185_246]);
 const O09: (&str, &[u64]) = ("ST-O09", &[1_185_345]);
@@ -446,14 +453,14 @@ pub(crate) fn check(
     step(
         &mut rec,
         "reclaim-one-fs",
-        &[K03],
+        &[K03, K09],
         3,
         &then(then(next(false), &root), &reclaim_complete(true)),
     )?;
     step(
         &mut rec,
         "reclaim-global",
-        &[K02, K01],
+        &[K02, K01, K09],
         2,
         &then(next(false), &reclaim_complete(false)),
     )?;
@@ -869,6 +876,7 @@ pub(crate) fn check(
     special::run(&mut rec, (&mut a, &mut b), &handles)?;
     scratch::run(&mut rec, &mut a, &handles)?;
     shares::run(&mut rec, (&mut a, &mut b), &handles)?;
+    declines::run(&mut rec, &mut a, &handles)?;
     rec.finish(dir)
 }
 

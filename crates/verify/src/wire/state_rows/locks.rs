@@ -74,6 +74,10 @@ pub(super) fn run(
     send(rec, a, "lk-downgrade-lock", &[S25], 2, &call)?;
     let call = at_file(handles, &locku(open_a))?;
     send(rec, a, "lk-locku-open", &[S25], 2, &call)?;
+    // The type is checked before the seqid: an old open stateid in LOCKU is BAD_STATEID, not OLD_STATEID.
+    let old_open = with_seqid(open_a, 1);
+    let call = at_file(handles, &locku(&old_open))?;
+    send(rec, a, "s24-wrong-type-old-seqid", &[S24], 2, &call)?;
 
     // Held locks: FREE_STATEID refuses and the stateid stays (§18.38.3).
     let call = at_file(handles, &free(&held))?;

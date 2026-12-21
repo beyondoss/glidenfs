@@ -1246,6 +1246,133 @@ step = "scr-excl4-retry"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
 assert = ["res.GETFH.object == at('scr-excl4-create').res.GETFH.object"]
 
+# ST-K09. RFC 8881 §18.51.4: a per-fs RECLAIM_COMPLETE where migration is unsupported SHOULD be ignored. It is
+# not treated as a global one: the global RECLAIM_COMPLETE that follows is still OK, not COMPLETE_ALREADY.
+[[row]]
+id = "ST-K09"
+case = "state"
+offsets = [1453708]
+quote = "When servers have no support for becoming the destination server"
+
+[[row.check]]
+step = "reclaim-one-fs"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row.check]]
+step = "reclaim-global"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+# ST-S24. RFC 8881 §8.2.4: the checks run filehandle, client, type, then seqid. A's first stateid is older than its
+# current one (the reopen moved it on), so only a check ahead of the seqid check keeps OLD_STATEID from showing.
+[[row]]
+id = "ST-S24"
+case = "state"
+offsets = [395055, 395163, 395460, 396214]
+quote = "If the selected table entry does not match the current filehandle"
+
+[[row.check]]
+step = "s24-reopen"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = ["res.OPEN.stateid['other'] == at('xc-open-a').res.OPEN.stateid['other']", "res.OPEN.stateid['seqid'] > at('xc-open-a').res.OPEN.stateid['seqid']"]
+
+[[row.check]]
+step = "s24-old-seqid-alone"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OLD_STATEID"]
+
+[[row.check]]
+step = "s24-other-client-old-seqid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[[row.check]]
+step = "s24-other-file-old-seqid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BAD_STATEID"]
+
+[row.check.deviation.linux]
+why = "Linux checks the seqid before the filehandle: its CLOSE with the old stateid on another file's handle answers OLD_STATEID (RFC 8881 §8.2.4 lists the procedure as one that could be used)"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OLD_STATEID"]
+
+[[row.check]]
+step = "s24-wrong-type-old-seqid"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
+
+# ST-H16. RFC 8881 §9.1.1: an owner is the opaque bytes together with the client ID. B's open-owner with the
+# bytes of A's is another owner: its OPEN gets a stateid of its own and A's open is untouched.
+[[row]]
+id = "ST-H16"
+case = "state"
+offsets = [444026]
+quote = "Owners of opens and owners of byte-range locks are separate"
+
+[[row.check]]
+step = "h16-b-open-same-owner-bytes"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = ["res.OPEN.stateid['other'] != at('xc-open-a').res.OPEN.stateid['other']"]
+
+[[row.check]]
+step = "h16-a-test"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes == [0]"]
+
+# ST-O35. RFC 8881 §18.16.3: for EXCLUSIVE4_1 "attrset, indicates both which attributes the server set from
+# cva_attrs and which attributes the server used to store the verifier". The request set mode (attribute 33,
+# bit 1 of the second word) and the server applied it, so attrset names it.
+[[row]]
+id = "ST-O35"
+case = "state"
+offsets = [1181539]
+quote = "The response field, attrset, indicates"
+
+[[row.check]]
+step = "scr-excl41-create"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK", "GETFH:OK"]
+assert = ["req.OPEN.openhow['how']['mode'] == 3", "len(res.OPEN.attrset) >= 2 and res.OPEN.attrset[1] & 2 == 2"]
+
+# ST-O39. RFC 8881 §2.10.6.1.3: a retransmitted OPEN (same slot, same sequence id) gets the cached reply, with the
+# same stateid and seqid: the file is not opened a second time.
+[[row]]
+id = "ST-O39"
+case = "state"
+offsets = [123671]
+quote = "A retransmitted request, in which"
+
+[[row.check]]
+step = "o39-open-replay"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
+assert = ["res.OPEN.stateid == at('o39-open').res.OPEN.stateid", "res.SEQUENCE.sr_sequenceid == at('o39-open').res.SEQUENCE.sr_sequenceid"]
+
+# ST-X03. RFC 8881 §15.1.1.4: a server that does not offer delegations or layouts answers the operations that
+# need them NFS4ERR_NOTSUPP. A server that does (DELEGRETURN, GET_DIR_DELEGATION) answers a stateid it never
+# issued BAD_STATEID or may grant; both are in §15.2's lists for those operations.
+[[row]]
+id = "ST-X03"
+case = "state"
+offsets = [918792]
+quote = "Operation not supported, either because the operation is an OPTIONAL"
+
+[[row.check]]
+step = "x03-delegpurge"
+expect = ["SEQUENCE:OK", "DELEGPURGE:NOTSUPP"]
+
+[[row.check]]
+step = "x03-delegreturn"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "DELEGRETURN:NOTSUPP"], ["SEQUENCE:OK", "PUTFH:OK", "DELEGRETURN:BAD_STATEID"]]
+
+[[row.check]]
+step = "x03-get-dir-delegation"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "GET_DIR_DELEGATION:NOTSUPP"], ["SEQUENCE:OK", "PUTFH:OK", "GET_DIR_DELEGATION:OK"]]
+
+[[row.check]]
+step = "x03-want-delegation"
+expect = ["SEQUENCE:OK", "WANT_DELEGATION:NOTSUPP"]
+
+[[row.check]]
+step = "x03-layoutget"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LAYOUTGET:NOTSUPP"]
+
+[row.check.deviation.linux]
+why = "Linux answers LAYOUTUNAVAILABLE to LAYOUTGET on a regular file of an export without layouts"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
+
 # ---- restart ----
 
 # ST-T09. RFC 8881 §18.48.3: TEST_STATEID reads "All stateids ... as being associated with the client for the

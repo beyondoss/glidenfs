@@ -165,7 +165,14 @@ pub(super) fn run(rec: &mut Recorder<'_>, a: &mut Client, handles: &Handles<'_>)
             let tail = then(open_how(&args, how)?, &getfh());
             in_scratch(&tail)
         };
-        let reply = send(rec, a, create, &[O07], 3, &named_open(&with(VERIFIER))?)?;
+        let reply = send(
+            rec,
+            a,
+            create,
+            &[O07, O35],
+            3,
+            &named_open(&with(VERIFIER))?,
+        )?;
         let (exclusive, exclusive_file) = open_result(&reply)?;
         send(rec, a, retry, &[O07, O40], 3, &named_open(&with(VERIFIER))?)?;
         send(

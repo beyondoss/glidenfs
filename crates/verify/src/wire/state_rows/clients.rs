@@ -52,7 +52,7 @@ pub(super) fn run(
     handles: &Handles<'_>,
 ) -> Result<Stateid> {
     let call = at_file(handles, &open_file(a, "xa", ACCESS_BOTH)?)?;
-    let reply = send(rec, a, "xc-open-a", &[], 2, &call)?;
+    let reply = send(rec, a, "xc-open-a", &[S24, H16], 2, &call)?;
     let open_a = open_stateid(&reply, &[22])?;
     let call = at_file(handles, &open_file(b, "xb", ACCESS_READ)?)?;
     let reply = send(rec, b, "xc-open-b", &[], 2, &call)?;
@@ -92,7 +92,54 @@ pub(super) fn run(
     let call = at_file(handles, &read(&open_a))?;
     send(rec, &mut second, "xc-read-a2", &[S02], 2, &call)?;
 
+    let open_a = same_owner_and_order(rec, (a, b), handles, &open_a)?;
+    open_replay(rec, a, handles)?;
     let call = at_file(handles, &close(0, &open_b))?;
     send(rec, b, "xc-close-b", &[], 2, &call)?;
     Ok(open_a)
+}
+
+/// Another client's open-owner with the same bytes is another owner (RFC 8881 §9.1.1), and the checks of a
+/// stateid run in the order of §8.2.4: filehandle, client, type, then seqid. Reopening moves A's stateid on,
+/// so the one A first got is older than A's current one; every step names it. Returns A's current stateid.
+fn same_owner_and_order(
+    rec: &mut Recorder<'_>,
+    (a, b): (&mut Client, &mut Client),
+    handles: &Handles<'_>,
+    first: &Stateid,
+) -> Result<Stateid> {
+    let call = at_file(handles, &open_file(b, "xa", ACCESS_READ)?)?;
+    let reply = send(rec, b, "h16-b-open-same-owner-bytes", &[H16], 2, &call)?;
+    let open_b_same = open_stateid(&reply, &[22])?;
+    send(rec, a, "h16-a-test", &[H16], 1, &test_stateids(&[*first])?)?;
+    let call = at_file(handles, &close(0, &open_b_same))?;
+    send(rec, b, "h16-b-close", &[], 2, &call)?;
+
+    let call = at_file(handles, &open_file(a, "xa", ACCESS_BOTH)?)?;
+    let reply = send(rec, a, "s24-reopen", &[S24], 2, &call)?;
+    let current = open_stateid(&reply, &[22])?;
+    // Alone, the old seqid is OLD_STATEID: the seqid check is live. Behind another failing check it never shows.
+    let call = at_file(handles, &close(0, first))?;
+    send(rec, a, "s24-old-seqid-alone", &[S24], 2, &call)?;
+    let call = at_file(handles, &close(0, first))?;
+    send(rec, b, "s24-other-client-old-seqid", &[S24], 2, &call)?;
+    let call = then(putfh(handles.directory)?, &close(0, first));
+    send(rec, a, "s24-other-file-old-seqid", &[S24], 2, &call)?;
+    Ok(current)
+}
+
+/// A retransmitted OPEN is answered from the slot's reply cache: the same stateid, no second open (RFC 8881
+/// §2.10.6.1.3). The first OPEN asks for its reply to be cached.
+fn open_replay(rec: &mut Recorder<'_>, a: &mut Client, handles: &Handles<'_>) -> Result<()> {
+    a.seq += 1;
+    let call = then(
+        sequence(&a.session, a.seq, 0, true),
+        &at_file(handles, &open_file(a, "xr", ACCESS_READ)?)?,
+    );
+    let original = rec.call("o39-open", &[O39], 3, &call)?;
+    rec.resend("o39-open-replay", &[O39], &original.request)?;
+    let held = open_stateid(&original.reply, &[22])?;
+    let call = at_file(handles, &close(0, &held))?;
+    send(rec, a, "o39-close", &[], 2, &call)?;
+    Ok(())
 }
