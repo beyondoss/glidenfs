@@ -978,7 +978,8 @@ mod admit_tests {
         assert!(gate.admit(&live, peer, &mut readers).is_none());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT);
         let gone = one_stream()?;
-        readers.sockets[0] = Arc::downgrade(&gone);
+        readers.sockets.truncate(admission::PER_EXPORT - 1);
+        readers.sockets.push(Arc::downgrade(&gone));
         drop(gone);
         assert!(gate.admit(&live, peer, &mut readers).is_some());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT - 1);
