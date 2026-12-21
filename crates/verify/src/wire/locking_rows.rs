@@ -11,6 +11,8 @@ use super::evidence::{
 use super::*;
 use std::path::Path;
 
+mod ranges;
+
 type StateId = [u8; 16];
 
 const OP_CLOSE: u32 = 4;
@@ -91,6 +93,10 @@ const TI_13: (&str, &[u64]) = ("TI-13", &[395_163]);
 const TI_15: (&str, &[u64]) = ("TI-15", &[1_445_740]);
 const TI_16: (&str, &[u64]) = ("TI-16", &[942_021]);
 const TI_17: (&str, &[u64]) = ("TI-17", &[945_663]);
+const LK_18: (&str, &[u64]) = ("LK-18", &[446_958]);
+const LK_23: (&str, &[u64]) = ("LK-23", &[454_698, 455_225]);
+const LK_25: (&str, &[u64]) = ("LK-25", &[453_675]);
+const LK_33: (&str, &[u64]) = ("LK-33", &[457_115]);
 const LK_16: (&str, &[u64]) = ("LK-16", &[1_156_671]);
 const LK_19: (&str, &[u64]) = ("LK-19", &[1_157_746]);
 const LK_20: (&str, &[u64]) = ("LK-20", &[1_156_025]);
@@ -656,6 +662,14 @@ pub(crate) fn check(
         open: &open_a,
     };
     cross_export(&mut rec, &mut a, nonce, peer, &held)?;
+
+    let shared = ranges::Shared {
+        open_a: &open_a,
+        open_b: &open_b,
+        file: &file,
+        directory: &directory,
+    };
+    ranges::run(&mut rec, (&mut a, &mut b), &shared)?;
 
     // CLOSE while B still holds a lock: the server frees the lock or refuses (§18.2.3).
     let call = with_file(with_stateid(OP_CLOSE, &open_b));

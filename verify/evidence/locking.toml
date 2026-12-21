@@ -581,3 +581,99 @@ assert = ["res.LOCK.lock_stateid['other'] != at('open-a').res.OPEN.stateid['othe
 step = "lock-b-read"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "GETFH:OK"]
 assert = ["res.LOCK.lock_stateid['other'] != at('lock-a-first').res.LOCK.lock_stateid['other']", "res.LOCK.lock_stateid['other'] != at('open-b').res.OPEN.stateid['other']"]
+
+[[row]]
+id = "LK-18"
+case = "locking"
+offsets = [446958]
+quote = "When byte-range locks are advisory, they only prevent the granting of conflicting lock requests"
+
+[[row.check]]
+step = "rg-b-read-vs-write"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row.check]]
+step = "rg-b-adjacent"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "rg-b-overlap"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row.check]]
+step = "rg-b-read-shared"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row]]
+id = "LK-23"
+case = "locking"
+offsets = [454698, 455225]
+quote = "If the server supports atomic downgrade, the request will succeed"
+
+[[row.check]]
+step = "rg-a-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "rg-b-read-after-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
+
+[[row.check]]
+step = "rg-b-write-after-downgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row.check]]
+step = "rg-a-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "rg-b-read-after-upgrade"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row.check]]
+step = "rg-a-upgrade-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:DENIED"]
+
+[[row]]
+id = "LK-25"
+case = "locking"
+offsets = [453675]
+quote = "the server is allowed to return the error NFS4ERR_LOCK_RANGE"
+
+[[row.check]]
+step = "rg-split-locku"
+expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"], ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:LOCK_RANGE"]]
+
+[[row.check]]
+step = "rg-split-low"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row.check]]
+step = "rg-split-middle"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
+
+[[row.check]]
+step = "rg-split-high"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
+
+[[row]]
+id = "LK-33"
+case = "locking"
+offsets = [457115]
+quote = "the locking status of each byte"
+
+[[row.check]]
+step = "rg-via-second"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
+
+[[row.check]]
+step = "rg-unlock-first-range"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"]
+
+[[row.check]]
+step = "rg-b-first-range"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:OK"]
+
+[[row.check]]
+step = "rg-b-second-range"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKT:DENIED"]
