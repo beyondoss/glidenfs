@@ -71,7 +71,7 @@ fn hold(
     let open_null = open_both(boot.client, false)?;
     let opened = exchange(rec, &mut boot, ("open-before", &[], &directory, open_null))?;
     let held = open_stateid(&opened)?;
-    let lock = lock_open(false, &held, boot.client, range)?;
+    let lock = lock_open(READ_LT, false, &held, boot.client, range)?;
     exchange(rec, &mut boot, ("lock-before", &[], &file, lock))?;
     Ok((boot, directory, file))
 }
