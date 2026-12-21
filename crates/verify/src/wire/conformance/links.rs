@@ -106,7 +106,7 @@ impl Trace<'_> {
         let mut req = self.sequence("READDIR linked attributes", 3, false)?;
         req.args.putfh(dir)?;
         req.args.words(&[26, 0, 0, 0, 0, 2048, 4096, 3]);
-        req.args.words(&MASK);
+        req.args.words(&mask(peer));
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
         res.op(22)?;
@@ -181,7 +181,7 @@ impl Trace<'_> {
         let mut req = self.sequence("GETATTR linked file", 4, false)?;
         req.args.putfh(item)?;
         req.args.words(&[9, 3]);
-        req.args.words(&MASK);
+        req.args.words(&mask(peer));
         req.args.words(&[10]);
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
@@ -193,9 +193,15 @@ impl Trace<'_> {
     }
 }
 
-// All 40 readable attributes independently enumerated for the current GlideNFS profile.
+// The 40 readable attributes both peers return, independently enumerated (GlideNFS adds fs_charset_cap).
 // Linux supports additional attributes outside this request.
 const MASK: [u32; 3] = [0xfcf8_8fff, 0x00b8_be3e, 0x800];
+// fs_charset_cap (attribute 76) is advertised by GlideNFS and requested from it only; the Linux
+// reference does not support it.
+const FS_CHARSET_CAP: u32 = 1 << 12;
+fn mask(peer: Peer) -> [u32; 3] {
+    [MASK[0], MASK[1], MASK[2] | if peer == Peer::GlideNfs { FS_CHARSET_CAP } else { 0 }]
+}
 type Stamp = (i64, u32);
 pub(super) fn stamp(x: &mut Xdr<'_>) -> Result<Stamp> {
     let seconds = i64::from_be_bytes(x.fixed()?);
@@ -233,8 +239,8 @@ struct Object {
 impl Object {
     fn read(peer: Peer, res: &mut Xdr<'_>, handle: &[u8]) -> Result<Self> {
         let requested = optional::bitmap(res)?;
-        let expected =
-            u128::from(MASK[0]) | (u128::from(MASK[1]) << 32) | (u128::from(MASK[2]) << 64);
+        let m = mask(peer);
+        let expected = u128::from(m[0]) | (u128::from(m[1]) << 32) | (u128::from(m[2]) << 64);
         ensure(requested == expected, "incomplete GETATTR reply")?;
         let mut x = Xdr(res.opaque(2048)?);
         let supported = optional::bitmap(&mut x)?;
@@ -302,6 +308,12 @@ impl Object {
         )?;
         if local {
             ensure(exclusive == required, "exclusive-create attributes")?;
+        }
+        if local {
+            // RFC 8881 §14.4 (fs_charset_cap): FSCHARSET_CAP4_CONTAINS_NON_UTF8 = 0x1; GlideNFS
+            // stores names as bytes, so it must say names may be non-UTF-8 and not claim
+            // ALLOWS_ONLY_UTF8 (0x2).
+            ensure(x.word()? == 1, "fs_charset_cap is CONTAINS_NON_UTF8")?;
         }
         x.end()?;
         Ok(Self {
