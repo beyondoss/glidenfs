@@ -295,15 +295,21 @@ decoded once. After the header, `nfs/decode.rs` reads each
 operation into an `Op` (`nfs/op.rs`): a typed enum whose variants borrow the
 request buffer. The decoded operations live in a fixed array on the stack, one
 slot per `MAX_OPS`, so decoding allocates nothing per operation. Decoding then
-requires the input to be exhausted. An operation after the first whose
+requires the input to be exhausted. An operation whose
 arguments do not decode (the request ends inside them, or they do not match
-the XDR) is never interpreted: its slot is `Op::Refused` with NFS4ERR_BADXDR
-(§15.1.1.1, an operation status), decoding stops there, the operations before
-it run, and BADXDR is the last result and the COMPOUND status, cached in the
-slot like any executed reply (§2.10.6.1.3) so a retry replays it. A COMPOUND
-whose first operation or header does not decode, or that has bytes after its
-last operation, runs nothing, does not touch the slot, and answers
-NFS4ERR_BADXDR with no results.
+the XDR), the first included, is never interpreted: its slot is `Op::Refused`
+with NFS4ERR_BADXDR (§15.1.1.1, an operation status), decoding stops there,
+the operations before it run, and BADXDR is the last result and the COMPOUND
+status. Bytes left after the last operation mean its arguments do not match
+its XDR (§15.1.1.1: "The arguments for this operation do not match those
+specified in the XDR definition."), so the last operation answers BADXDR
+unexecuted and the ones before it run (§16.2.3: "The server continues this
+process until there are no more operations to be executed or until one of the
+operations has a status value other than NFS4_OK."). The reply is cached in the
+slot like any executed reply (§2.10.6.1.3) when SEQUENCE ran, so a retry
+replays it. Only a malformed header (tag, minorversion, count) or an
+unreadable opcode word, where no operation can be named, answers BADXDR with no
+results, runs nothing and leaves the slot alone.
 An operation refused whatever its arguments (unknown opcode, SEQUENCE or a
 session operation out of place) is decoded as `Op::Refused` and ends decoding,
 as does a reader whose own refusal is the operation's answer (attributes, an

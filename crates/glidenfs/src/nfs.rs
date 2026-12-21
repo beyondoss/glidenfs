@@ -98,8 +98,10 @@ pub(crate) fn compound(
     }
     // RFC 8881 §16.2.3, the second pass: an operation whose arguments do not
     // decode answers NFS4ERR_BADXDR in its own slot after the operations
-    // before it. Only a malformed first operation, or bytes after the last,
-    // fail the whole request.
+    // before it, the first operation included. Bytes after the last operation
+    // mean its arguments do not match the XDR (§15.1.1.1), so it answers
+    // BADXDR unexecuted. Only a malformed header or an unreadable opcode word
+    // fails the whole request.
     let decoded = match decode::tier(count) {
         1 => decoded::<1>(x, count, out, export, call, identity)?,
         4 => decoded::<4>(x, count, out, export, call, identity)?,
@@ -123,8 +125,8 @@ pub(crate) fn compound(
 }
 
 enum Decoded {
-    /// The request has no decodable first operation, or bytes after the last:
-    /// no operation ran.
+    /// The header or the first opcode word does not decode: no operation can
+    /// be named, none ran.
     Malformed(Status),
     Answered {
         status: u32,

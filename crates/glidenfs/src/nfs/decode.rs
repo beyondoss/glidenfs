@@ -3,9 +3,13 @@
 //! XDR. That operation is never interpreted: its slot answers NFS4ERR_BADXDR
 //! (§15.1.1.1 is an operation status, and "the request ends before all the
 //! arguments have been seen" is one of its causes), so the operations before
-//! it, all fully decoded, run and the COMPOUND ends there. A malformed first
-//! operation or header, or bytes after the last operation, have no operation
-//! to answer: the whole request fails as BADXDR and runs nothing.
+//! it, all fully decoded, run and the COMPOUND ends there. That includes the
+//! first operation (one result) and the last when bytes remain after it:
+//! §15.1.1.1 "The arguments for this operation do not match those specified
+//! in the XDR definition", and the argarray length fixes the operations, so
+//! the leftover bytes are that operation's, which answers BADXDR unexecuted
+//! (RC13). Only a malformed header or an unreadable first opcode word has no
+//! operation to name: the request fails as BADXDR with no results.
 //!
 //! Each operation is read exactly once into an [`Op`] that borrows the
 //! request, and execution never reads the request again. Only BADXDR from a
@@ -108,7 +112,7 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
                 *slot = Some(Op::Refused { code, status: e });
             }
             // Op `index` is malformed; its arguments are never interpreted.
-            Err(BAD_XDR) if index > 0 => {
+            Err(BAD_XDR) => {
                 *slot = Some(Op::Refused {
                     code,
                     status: BAD_XDR,
@@ -121,7 +125,21 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
             return Ok(());
         }
     }
-    x.end()
+    // RFC 8881 §15.1.1.1: bytes left after the last operation mean its
+    // arguments do not match the XDR definition (RC13). It answers BADXDR and
+    // does not run; the operations before it do.
+    match x.end() {
+        Err(BAD_XDR) => {
+            let last = ops.slots.get_mut(count as usize - 1).ok_or(BAD_XDR)?;
+            let code = last.as_ref().map_or(ILLEGAL, Op::code);
+            *last = Some(Op::Refused {
+                code,
+                status: BAD_XDR,
+            });
+            Ok(())
+        }
+        done => done,
+    }
 }
 
 /// Prohibited v4.0 operations and unknown opcodes have mandatory errors,

@@ -194,8 +194,7 @@ fn a_malformed_first_operation_is_the_only_result() -> Result<()> {
 // RFC 8881 §16.2.3 names the COMPOUND header (tag, minorversion, argarray
 // length) and each operation by its opcode; a result needs an opcode to name
 // (§15.2 resop). Where the header or the first opcode word is unreadable no
-// operation exists, so the request does not decode and there is no reply to
-// carry results.
+// operation exists, so the request does not decode and no result is carried.
 #[test]
 fn an_unreadable_header_or_opcode_has_no_result() -> Result<()> {
     let f = Fixture::new()?;
@@ -205,10 +204,12 @@ fn an_unreadable_header_or_opcode_has_no_result() -> Result<()> {
         ("minorversion missing", words(&[0])),
         ("count missing", words(&[0, 1])),
         ("tag over 1024", long_tag),
-        ("opcode cut", [words(&[0, 1, 1]), vec![0, 0, 0]].concat()),
     ] {
         assert_eq!(f.dispatch(&Output(bytes)).err(), Some(BAD_XDR), "{label}");
     }
+    // The opcode word is cut: the COMPOUND answers BADXDR with no results.
+    let cut = Output([words(&[0, 1, 1]), vec![0, 0, 0]].concat());
+    assert_eq!(f.outcome(&cut)?, (BADXDR, 0), "opcode cut");
     Ok(())
 }
 
