@@ -1,11 +1,37 @@
 //! CREATE and SETATTR as a client sees them (RFC 8881 §§18.4, 18.30).
 use crate::{
+    ops::exec,
     util::{
         MODE, NF4DIR, NF4FIFO, NF4LNK, NF4SOCK, TIME_ACCESS, TIME_MODIFY, TYPE, create, getattr,
         mkdir, setattr,
     },
-    wire::{Client, Enc, Res, nfs},
+    wire::{Client, Dec, Enc, Res, nfs},
 };
+
+const LOOKUPP: u32 = 16;
+const NOTDIR: u32 = 20;
+
+/// LOOKUPP (RFC 8881 §18.14) on `fh`: the status, and the parent's handle
+/// when it succeeded.
+fn lookupp(c: &mut Client, fh: &[u8]) -> Res<(u32, Vec<u8>)> {
+    let mut ops = Enc::default();
+    ops.word(nfs::PUTFH)
+        .opaque(fh)
+        .word(LOOKUPP)
+        .word(nfs::GETFH);
+    let done = c.run(&ops, 3)?;
+    let mut d = Dec(&done.rest);
+    let put = d.op(nfs::PUTFH)?;
+    if put != nfs::OK {
+        return Ok((put, Vec::new()));
+    }
+    let status = d.op(LOOKUPP)?;
+    if status != nfs::OK {
+        return Ok((status, Vec::new()));
+    }
+    d.ok(nfs::GETFH)?;
+    Ok((status, d.opaque(128)?.to_vec()))
+}
 
 // RFC 8881 §18.4.3: "The server will create the object... with the attributes
 // in createattrs"; createtype4 (§18.4.1) names NF4DIR, NF4LNK, NF4SOCK and
@@ -74,5 +100,28 @@ fn n2_setattr_sets_mode_and_client_times_and_reports_them() -> Res<()> {
     v.word(0o700);
     assert_eq!(setattr(&mut c, &sub, &[MODE], &v)?.0, nfs::OK);
     assert_eq!(getattr(&mut c, &sub, &[MODE])?.mode, Some(0o700));
+    Ok(())
+}
+
+// RFC 8881 §18.14.3: LOOKUPP "assigns the current filehandle to be the parent
+// of the current filehandle"; §18.14.4 lists NFS4ERR_NOTDIR for a current
+// filehandle that is not a directory and NFS4ERR_STALE (§15.1.2.7) for one
+// whose object no longer exists. So the parent of a directory made under the
+// client's directory is that directory, the "parent" of a FIFO is NOTDIR, and
+// the parent of a directory since removed is STALE.
+#[test]
+fn p1_lookupp_names_the_parent_and_refuses_a_non_directory_and_a_removed_one() -> Res<()> {
+    let mut c = Client::new(2)?;
+    let home = c.dir.clone();
+    let sub = mkdir(&mut c, b"d")?;
+    assert_eq!(lookupp(&mut c, &sub)?, (nfs::OK, home.clone()));
+    let (status, fifo) = create(&mut c, &home, NF4FIFO, b"p", 0o600)?;
+    assert_eq!(status, nfs::OK);
+    assert_eq!(lookupp(&mut c, &fifo)?.0, NOTDIR);
+    let gone = mkdir(&mut c, b"gone")?;
+    let mut name = Enc::default();
+    name.opaque(b"gone");
+    assert_eq!(exec(&mut c, &home, nfs::REMOVE, &name)?.0, nfs::OK);
+    assert_eq!(lookupp(&mut c, &gone)?.0, nfs::STALE);
     Ok(())
 }
