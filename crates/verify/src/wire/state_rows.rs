@@ -68,6 +68,10 @@ const O01: (&str, &[u64]) = ("ST-O01", &[912_632]);
 const C01: (&str, &[u64]) = ("ST-C01", &[912_632]);
 const K04: (&str, &[u64]) = ("ST-K04", &[1_448_533]);
 const D03: (&str, &[u64]) = ("ST-D03", &[1_214_422]);
+const S06: (&str, &[u64]) = ("ST-S06", &[384_463]);
+const T06: (&str, &[u64]) = ("ST-T06", &[1_438_965]);
+const D06: (&str, &[u64]) = ("ST-D06", &[1_214_783]);
+const D07: (&str, &[u64]) = ("ST-D07", &[1_214_886]);
 const F05: (&str, &[u64]) = ("ST-F05", &[1_353_947]);
 const F07: (&str, &[u64]) = ("ST-F07", &[1_353_947]);
 const C03: (&str, &[u64]) = ("ST-C03", &[1_121_654]);
@@ -379,7 +383,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "test-stateids",
-        &[T03, T07, T10, S07, S17],
+        &[T03, T07, T10, S07, S17, S06, T06],
         2,
         &then(next(false), &test_stateids(&ids)?),
     )?;
@@ -540,9 +544,12 @@ pub(crate) fn check(
     )?;
     let call = then(
         then(next(false), &putfh(&file)?),
-        &downgrade(&s1, UNUSED_SEQID, ACCESS_READ, DENY_NONE),
+        &then(
+            downgrade(&s1, UNUSED_SEQID, ACCESS_READ, DENY_NONE),
+            &getfh(),
+        ),
     );
-    let sent = rec.call("downgrade-ok", &[H12], 3, &call)?;
+    let sent = rec.call("downgrade-ok", &[H12, D06, D07], 4, &call)?;
     let mut res = compound_results(&sent.reply)?;
     res.op(53)?;
     res.take(SEQUENCE_BODY)?;

@@ -259,7 +259,7 @@ quote = "The \"seqid\" value in the returned stateid MUST be incremented"
 
 [[row.check]]
 step = "downgrade-ok"
-expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK"]
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK", "GETFH:OK"]
 assert = ["res.OPEN_DOWNGRADE.open_stateid['other'] == at('open-upgrade').res.OPEN.stateid['other']", "res.OPEN_DOWNGRADE.open_stateid['seqid'] == at('open-upgrade').res.OPEN.stateid['seqid'] + 1"]
 
 [[row]]
@@ -388,3 +388,39 @@ offsets = [1214422]
 quote = "If the above constraints are not respected, the server SHOULD return"
 step = "downgrade-beyond"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:INVAL"]
+
+[[row]]
+id = "ST-S06"
+case = "state"
+offsets = [384463]
+quote = "It may set the seqid to zero to indicate"
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes[7] == 0"]
+
+[[row]]
+id = "ST-T06"
+case = "state"
+offsets = [1438965]
+quote = "There is no reference to the current filehandle"
+step = "test-stateids"
+expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
+assert = ["res.TEST_STATEID.status_codes[0] == 0"]
+
+[[row]]
+id = "ST-D06"
+case = "state"
+offsets = [1214783]
+quote = "The seqid argument is not used in NFSv4.1, MAY be any value, and MUST be ignored"
+step = "downgrade-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK", "GETFH:OK"]
+assert = ["res.OPEN_DOWNGRADE.open_stateid['seqid'] != 0"]
+
+[[row]]
+id = "ST-D07"
+case = "state"
+offsets = [1214886]
+quote = "On success, the current filehandle retains its value. 18.18.4"
+step = "downgrade-ok"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN_DOWNGRADE:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == at('open-first').res.GETFH.object"]
