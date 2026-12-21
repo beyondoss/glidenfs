@@ -6,7 +6,7 @@ mod op;
 #[cfg(test)]
 pub(crate) mod seam;
 use crate::status::{
-    BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SEQUENCE_POS, SERVERFAULT, WRONGSEC,
+    BAD_SESSION, NO_FH, NOT_ONLY_OP, OP_NOT_IN_SESSION, SERVERFAULT, WRONGSEC,
 };
 use crate::{
     session::{self, Action, Bindings, Caller, MAX_OPS, Sequence, Session},
@@ -377,9 +377,6 @@ impl Execution<'_> {
                     export.volume.complete(session.client)
                 }
             }
-            // Decoding refuses these anywhere but first.
-            Op::Sequence(_) => Err(SEQUENCE_POS),
-            Op::BindConn { .. } | Op::Misplaced(_) => Err(NOT_ONLY_OP),
             _ => files.execute(op, out, budget),
         }
     }
