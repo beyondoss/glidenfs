@@ -694,6 +694,10 @@ step = "readdir-badverf"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:OK"]
 assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[0]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[1]['name'] in ['ns-e1', 'ns-e2']", "res.READDIR.entries[0]['name'] != res.READDIR.entries[1]['name']", "res.READDIR.eof == True", "req.READDIR.cookie == 0", "req.READDIR.cookieverf != at('readdir-all').req.READDIR.cookieverf"]
 
+[row.check.deviation.linux]
+why = "Linux answers BAD_COOKIE for cookie 0 with a nonzero verifier; RFC 8881 §18.23.3 says only that cookieverf should be zero with cookie zero and reserves BAD_COOKIE for an invalid cookie, so GlideNFS starts the listing"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READDIR:BAD_COOKIE"]
+
 [[row]]
 id = "NR-05"
 case = "namespace"
@@ -774,6 +778,11 @@ quote = "A successful reply consists of a list of directory entries."
 step = "readdir-root"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "READDIR:OK"]
 assert = ["len(res.READDIR.entries) == 1", "res.READDIR.entries[0]['name'] == 'v000'", "res.READDIR.eof == True"]
+
+[row.check.deviation.linux]
+why = "Linux serves the exported ext4 root as its root, so its listing also holds lost+found; RFC 8881 §18.23.3 requires only a list of directory entries"
+expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "READDIR:OK"]
+assert = ["len(res.READDIR.entries) == 2", "res.READDIR.entries[1]['name'] == 'v000'", "res.READDIR.eof == True"]
 
 [[row]]
 id = "NR-14"
