@@ -504,7 +504,11 @@ fn first_commit_barrier_failure_reports_io() {
         let export = Writeback::default();
         let first = crate::server::reported();
         let failure = export.finish_sync(Err(io::Error::from_raw_os_error(errno)));
-        assert_eq!(crate::server::reported(), first + 1, "first failure reported");
+        assert_eq!(
+            crate::server::reported(),
+            first + 1,
+            "first failure reported"
+        );
         assert_eq!(failure.map_err(|e| export.commit_error(e)), Err(IO));
         assert_eq!(export.ready(), Err(IO));
         // Only the first failure is reported: the export is already fenced.
