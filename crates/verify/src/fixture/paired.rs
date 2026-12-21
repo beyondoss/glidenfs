@@ -282,7 +282,8 @@ fn live_ext4_sessions() -> Result<()> {
             peer,
             &build,
             dir,
-        )
+        )?;
+        Ok(())
     })
 }
 

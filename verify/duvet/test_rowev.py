@@ -164,7 +164,7 @@ class Rows(unittest.TestCase):
 
     def test_load_reads_the_peer_directories(self):
         for role, directory in rowev.PEERS.items():
-            base = self.root / "demo" / directory
+            base = self.root / "live_ext4_demo-capture" / directory
             base.mkdir(parents=True)
             case = self.data()["demo", role]
             (base / "evidence.json").write_text(dump(case.manifest))

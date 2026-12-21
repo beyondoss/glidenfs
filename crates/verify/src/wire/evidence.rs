@@ -8,15 +8,14 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 /// The capture file a recorder writes next to `evidence.json`.
-pub(crate) const CAPTURE: &str = "client.wire";
+pub(super) const CAPTURE: &str = "client.wire";
 
 /// Audit rows an exchange answers: `(row id, Duvet offsets)`.
-pub(crate) type Rows<'r> = &'r [(&'static str, &'static [u64])];
+pub(super) type Rows<'r> = &'r [(&'static str, &'static [u64])];
 
-pub(crate) struct Sent {
-    pub(crate) xid: u32,
-    pub(crate) request: Vec<u8>,
-    pub(crate) reply: Vec<u8>,
+pub(super) struct Sent {
+    pub(super) request: Vec<u8>,
+    pub(super) reply: Vec<u8>,
 }
 
 struct Mark {
@@ -26,7 +25,7 @@ struct Mark {
     offsets: &'static [u64],
 }
 
-pub(crate) struct Recorder<'a> {
+pub(super) struct Recorder<'a> {
     stream: &'a mut TcpStream,
     capture: &'a mut File,
     case: &'static str,
@@ -48,7 +47,7 @@ fn token(text: &str) -> Result<&str> {
 }
 
 impl<'a> Recorder<'a> {
-    pub(crate) fn new(
+    pub(super) fn new(
         (stream, capture): (&'a mut TcpStream, &'a mut File),
         case: &'static str,
         peer: Peer,
@@ -66,7 +65,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// Send `COMPOUND(minorversion 1, ops)`, record both frames and the rows `step` answers.
-    pub(crate) fn call(
+    pub(super) fn call(
         &mut self,
         step: &'static str,
         rows: Rows<'_>,
@@ -79,7 +78,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// Send an earlier request again under a new XID (RFC 8881 §2.10.6.1: a retransmission).
-    pub(crate) fn resend(
+    pub(super) fn resend(
         &mut self,
         step: &'static str,
         rows: Rows<'_>,
@@ -110,15 +109,11 @@ impl<'a> Recorder<'a> {
                 offsets,
             });
         }
-        Ok(Sent {
-            xid: self.xid,
-            request,
-            reply,
-        })
+        Ok(Sent { request, reply })
     }
 
     /// Write `evidence.json` into `dir`, once. The capture is complete only after this succeeds.
-    pub(crate) fn finish(self, dir: &Path) -> Result<()> {
+    pub(super) fn finish(self, dir: &Path) -> Result<()> {
         let peer = match self.peer {
             Peer::Linux => "linux",
             Peer::GlideNfs => "glidenfs",

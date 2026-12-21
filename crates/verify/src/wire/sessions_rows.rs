@@ -72,7 +72,13 @@ fn create_session(client: u64, seq: u32) -> Call {
 fn compound_results(reply: &[u8]) -> Result<Xdr<'_>> {
     let mut res = Xdr(reply);
     res.word()?;
-    for (field, value) in [("REPLY", 1), ("ACCEPTED", 0), ("verifier", 0), ("length", 0), ("SUCCESS", 0)] {
+    for (field, value) in [
+        ("REPLY", 1),
+        ("ACCEPTED", 0),
+        ("verifier", 0),
+        ("length", 0),
+        ("SUCCESS", 0),
+    ] {
         res.expect(field, value)?;
     }
     res.word()?; // COMPOUND status
@@ -130,7 +136,13 @@ pub(crate) fn check(
         &create_session(client ^ (0x5555 << 48), first),
     )?;
     let session = open_session(&mut rec, client, first)?;
-    step(&mut rec, "no-seq-putrootfh", &[SQ2], 1, &ops(&[OP_PUTROOTFH]))?;
+    step(
+        &mut rec,
+        "no-seq-putrootfh",
+        &[SQ2],
+        1,
+        &ops(&[OP_PUTROOTFH]),
+    )?;
     let mut bind = ops(&[41]);
     bind.0.extend_from_slice(&BOGUS_SESSION);
     bind.words(&[FORE_CHANNEL, 0]);
@@ -159,12 +171,24 @@ pub(crate) fn check(
     step(&mut rec, "destroyclient-unknown", &[CL34], 1, &unknown)?;
 
     // Slot 0 of the new session: RFC 8881 §2.10.6.1 sequence IDs and the reply cache.
-    step(&mut rec, "first-seq-zero", &[SL3], 1, &sequence(&session, 0, 0, false))?;
+    step(
+        &mut rec,
+        "first-seq-zero",
+        &[SL3],
+        1,
+        &sequence(&session, 0, 0, false),
+    )?;
     let root = ops(&[OP_PUTROOTFH]);
     let seq1 = then(sequence(&session, 1, 0, true), &root);
     let original = rec.call("seq-first", &[SQ5], 2, &seq1)?;
     rec.resend("replay", &[SL6], &original.request)?;
-    step(&mut rec, "seq-skip", &[SL7], 1, &sequence(&session, 3, 0, false))?;
+    step(
+        &mut rec,
+        "seq-skip",
+        &[SL7],
+        1,
+        &sequence(&session, 3, 0, false),
+    )?;
     rec.resend("replay-after-error", &[SL15], &original.request)?;
     let seq2 = then(sequence(&session, 2, 0, false), &root);
     rec.call("seq-second", &[SL15], 2, &seq2)?;
@@ -180,7 +204,10 @@ pub(crate) fn check(
         "seq-not-first",
         &[SQ1],
         2,
-        &then(sequence(&session, 3, 0, false), &sequence(&session, 4, 0, false)),
+        &then(
+            sequence(&session, 3, 0, false),
+            &sequence(&session, 4, 0, false),
+        ),
     )?;
     let mut destroy = ops(&[44]);
     destroy.0.extend_from_slice(&session);
@@ -201,7 +228,13 @@ pub(crate) fn check(
         &then(sequence(&session, 5, 0, false), &busy),
     )?;
     step(&mut rec, "destroy-session", &[], 1, &destroy)?;
-    step(&mut rec, "seq-destroyed", &[DS9], 1, &sequence(&session, 6, 0, false))?;
+    step(
+        &mut rec,
+        "seq-destroyed",
+        &[DS9],
+        1,
+        &sequence(&session, 6, 0, false),
+    )?;
     let mut last = ops(&[57]);
     last.quad(client);
     step(&mut rec, "destroyclient", &[], 1, &last)?;

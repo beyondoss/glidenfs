@@ -93,11 +93,11 @@ class Case:
 
 
 def load(root, table):
-    """Read every case of a table from <root>/<case>/<peer dir>/. Absent files stay absent."""
+    """Read every case from <root>/<test>-capture/<peer dir>/ (evidence.paired copies it there)."""
     out = {}
-    for name in table.cases:
+    for name, case in table.cases.items():
         for role, directory in PEERS.items():
-            base = Path(root) / name / directory
+            base = Path(root) / (case["test"] + "-capture") / directory
             manifest = None
             if (base / MANIFEST).is_file():
                 try:
@@ -107,6 +107,16 @@ def load(root, table):
             captures = {p.name: p.read_bytes() for p in base.glob("*.wire")} if base.is_dir() else {}
             out[name, role] = Case(manifest, captures)
     return out
+
+
+def live_cases(directory=TABLES):
+    """Names of the paired tests (without `live_ext4_`) that the tables need recorded."""
+    return {c["test"].removeprefix("live_ext4_") for t in tables(directory).values() for c in t.cases.values()}
+
+
+def pynfs_outcomes(upstream):
+    """upstream.outcomes() names its peers linux/second; the tables say linux/glidenfs."""
+    return {"linux": upstream["linux"], "glidenfs": upstream["second"]}
 
 
 def digest(path):
@@ -349,6 +359,21 @@ def line(table, results):
     return f"{table.family}: {v} verified / {o} observed / {t} total" + (f" ({deviating} reference deviations)" if deviating else "")
 
 
+def run_all(root, build, spec=None, outcomes=None, family=None, with_controls=False):
+    """Decide every table. Returns (text, failed). Integrity failures and wrong outcomes both fail."""
+    lines, failed = [], False
+    for name, table in tables().items():
+        if family and name != family:
+            continue
+        data = load(root, table)
+        got, extra = decide(table, data, build, spec, outcomes)
+        lines.append(report(table, got, extra))
+        failed |= bool(extra) or any(r.state in ("mismatch", "rejected") for r in got.values())
+        if with_controls:
+            lines.extend(f"  RED {c}" for c in controls(table, data, build, spec, outcomes))
+    return "\n".join(lines), failed
+
+
 def report(table, results, extra=()):
     out = [line(table, results)]
     for r in results.values():
@@ -490,16 +515,7 @@ if __name__ == "__main__":
         for offset in locate(corrected_spec(args.inputs), args.quote):
             print(offset)
         raise SystemExit(0)
-    spec = corrected_spec(args.inputs) if args.inputs else None
-    failed = False
-    for name, table in tables().items():
-        if args.family and name != args.family:
-            continue
-        data = load(args.evidence, table)
-        got, extra = decide(table, data, args.build, spec)
-        print(report(table, got, extra))
-        failed |= bool(extra) or any(r.state in ("mismatch", "rejected") for r in got.values())
-        if args.controls:
-            for control in controls(table, data, args.build, spec):
-                print(f"  RED {control}")
+    text, failed = run_all(args.evidence, args.build, corrected_spec(args.inputs) if args.inputs else None,
+                           family=args.family, with_controls=args.controls)
+    print(text)
     raise SystemExit(1 if failed else 0)
