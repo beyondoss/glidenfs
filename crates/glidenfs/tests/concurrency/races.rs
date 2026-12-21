@@ -375,7 +375,9 @@ fn two_connections(c: &mut Client) -> Res<Conn> {
 /// answers NOENT if it runs twice. The directory's change attribute moves
 /// once. The race must take both branches: in some round one of the two
 /// requests is answered DELAY, in another both are answered with the same
-/// reply (and never both DELAY).
+/// reply (and never both DELAY). Load can keep the retry inside the original
+/// every time, so in one round of 16 the retry waits for the original's reply:
+/// the client has it, so the retry must get it too, never DELAY.
 #[test]
 fn a_retry_racing_its_original_executes_once() {
     let _turn = serial();
@@ -399,10 +401,15 @@ fn a_retry_racing_its_original_executes_once() {
             ops.word(nfs::REMOVE).opaque(name.as_bytes());
             let session = a.session;
             let start = Barrier::new(2);
+            let after_reply = round % 16 == 0;
+            let answered = std::sync::atomic::AtomicBool::new(false);
             let (first, again) = std::thread::scope(|s| {
                 let t = s.spawn(|| {
                     start.wait();
                     skew_wide(round, 1);
+                    while after_reply && !answered.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
                     let began = std::time::Instant::now();
                     let r = raw(&mut second, session, (0, seqid), &ops, 2);
                     (r, began, std::time::Instant::now())
@@ -412,6 +419,7 @@ fn a_retry_racing_its_original_executes_once() {
                 let began = std::time::Instant::now();
                 let first = raw(&mut a.conns[0], session, (0, seqid), &ops, 2);
                 let spans = (began, std::time::Instant::now());
+                answered.store(true, std::sync::atomic::Ordering::Release);
                 (first.map(|f| (f, spans)), t.join())
             });
             a.seq[0] = seqid;
@@ -432,6 +440,12 @@ fn a_retry_racing_its_original_executes_once() {
                 return fail(format!(
                     "round {round}: SEQUENCE statuses {} and {}",
                     first.sequence, again.sequence
+                ));
+            }
+            if after_reply && ran.len() != 2 {
+                return fail(format!(
+                    "round {round}: a retry sent after the reply got SEQUENCE {}",
+                    again.sequence
                 ));
             }
             if ran
