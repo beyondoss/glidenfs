@@ -1195,6 +1195,9 @@ quote = "If an operation uses a stateid as an argument but does not return a"
 [[row.check]]
 step = "lk-free-current-lock"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK", "FREE_STATEID:OK"]
+[row.check.deviation.linux]
+why = "Linux answers BAD_STATEID for FREE_STATEID (1, 0) right after LOCKU in the same COMPOUND, though it substitutes the current stateid for an OPEN's (the next check, LOCKS_HELD); RFC 8881 §8.2.3 and §16.2.3.1.2 make no exception for the lock stateid LOCKU returns"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK", "FREE_STATEID:BAD_STATEID"]
 
 [[row.check]]
 step = "lk-free-current-open"
@@ -1259,8 +1262,10 @@ expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
 assert = ["res.TEST_STATEID.status_codes == [10025]"]
 
 # ST-F15. RFC 8881 §15.2 gives FREE_STATEID neither NFS4ERR_NOFILEHANDLE nor NFS4ERR_GRACE: the steps send it
-# with no PUTFH, in the grace period after a restart, with the previous instance's open (unknown:
-# BAD_STATEID) and with the open the client has just reclaimed (held: LOCKS_HELD).
+# with no PUTFH, in the grace period after a restart, with a stateid nobody issued (unknown: BAD_STATEID) and
+# with the open the client has just reclaimed (held: LOCKS_HELD). (A first recording sent the previous
+# instance's own open stateid: Linux answered LOCKS_HELD for it, resolving it to the reclaimed open, which
+# has the same table index. That is a Linux lookup quirk, not about grace, so the step uses an unknown one.)
 [[row]]
 id = "ST-F15"
 case = "state_restart"

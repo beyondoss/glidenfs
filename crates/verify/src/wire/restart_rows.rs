@@ -221,8 +221,10 @@ fn boots(
         ("lock-reclaim", marks.lock_reclaim, &file, lock),
     )?;
     // FREE_STATEID needs no current filehandle and is not refused in grace (RFC 8881 §15.2 lists neither
-    // NOFILEHANDLE nor GRACE for it): the previous instance's stateid is unknown, the reclaimed open is held.
-    let free_old = then(boot.next(false), &free_stateid(&held));
+    // NOFILEHANDLE nor GRACE for it): a stateid no instance issued is unknown, the reclaimed open is held.
+    let mut unknown = held;
+    unknown[4..].fill(UNKNOWN_OTHER);
+    let free_old = then(boot.next(false), &free_stateid(&unknown));
     step(&mut rec, "free-grace", marks.free_grace, 2, &free_old)?;
     let free_new = then(boot.next(false), &free_stateid(&reopened));
     step(
@@ -297,6 +299,9 @@ fn hold_lease(rec: &mut Recorder<'_>, boot: &mut Boot) -> Result<()> {
     }
     Ok(())
 }
+
+/// An `other` field no server ever issued.
+const UNKNOWN_OTHER: u8 = 0x5a;
 
 /// FREE_STATEID of one stateid (RFC 8881 §18.38.1).
 fn free_stateid(id: &StateId) -> Call {
