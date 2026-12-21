@@ -225,7 +225,9 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     t.rename("r3-rename-empty-old", &[RNM6], (b"", b"x"))?;
     t.rename("r3-rename-empty-new", &[RNM7], (b"f5", b""))?;
     t.rename("r3-rename-badutf8-old", &[RNM8], (NOT_UTF8, b"x"))?;
-    t.rename("r3-rename-badutf8-new", &[RNM9], (b"f5", NOT_UTF8))?;
+    // A server that does not check UTF-8 renames this file to the invalid name, so it is not f5.
+    t.make_file(("r3-open-f6", "r3-close-f6"), &[], "f6")?;
+    t.rename("r3-rename-badutf8-new", &[RNM9], (b"f6", NOT_UTF8))?;
     t.rename("r3-rename-dot-old", &[RNM10], (b".", b"x"))?;
     t.rename("r3-rename-dotdot-old", &[RNM10], (b"..", b"x"))?;
     t.rename("r3-rename-dot-new", &[RNM11], (b"f5", b"."))?;
@@ -351,6 +353,8 @@ pub(super) fn run(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Resul
     ] {
         t.remove(step, name.as_bytes())?;
     }
+    t.remove("r3-remove-f6", b"f6")?;
+    t.remove("r3-remove-badutf8", NOT_UTF8)?;
     let body = then(
         directory_handle()?,
         &name_op(OP_REMOVE, SCRATCH.as_bytes())?,
