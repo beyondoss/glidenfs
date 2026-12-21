@@ -139,13 +139,28 @@ about grace.
 
 Rows that qualify: an RFC outcome that needs a prior boot's state, and a case a single connection cannot
 reach. Constants for these rows live in the family's `<family>_rows.rs` (the table test reads them
-there); the case function lives in `restart_rows.rs`. Wired so far: io-recovery G-10 (non-reclaim OPEN in
-grace), R-15 and W-27 (READ and WRITE in grace; the RFC lets a server serve them when safe, so both
-outcomes are allowed), G-14 (reclaim OPEN), W-08 (write verifier after a restart), D-04 (verifier after a
-crash); sessions SL35 (old session after a crash is BADSESSION) and SQ20 (RESTART_RECLAIM_NEEDED until
-RECLAIM_COMPLETE; a client with no state owes no reclaim, so the case opens a file first; Linux never sets the
-bit, declared as a deviation). Not for this mechanism: anything decided on disk (D-*, power loss) or by a multi-client
-race.
+there); the case functions live in `restart_rows.rs`. Two scenarios, each run once per family with that
+family's rows attached to its steps (`Marks`, `LeaseMarks`):
+
+- `boots` (`live_ext4_{io_recovery,state,locking}_restart`): a client holds an open and a read lock, the
+  server restarts, then the client probes its old session and client id, sends everything grace refuses
+  before RECLAIM_COMPLETE, reclaims the open and the lock, completes, tries a reclaim again, and the
+  server then crashes. Wired: io-recovery G-10, R-15, W-27, G-14, W-08, D-04, SS-01, SS-02, SS-09, G-25;
+  state ST-O11, ST-K05, ST-K11, ST-H18, ST-S26, ST-R01, ST-T13; locking LK-53 (a reclaim after
+  RECLAIM_COMPLETE is NO_GRACE). READ and WRITE in grace allow both outcomes (the RFC lets a server
+  serve them when safe).
+- `lease` (`live_ext4_{sessions,locking,io_recovery}_lease`): no restart. A holder keeps a write lock, a
+  second client has no state, a third never confirmed; the holder renews, the others wait a lease; then
+  the second and third are probed, the second owner exchanges again, and a fourth client takes the
+  holder's lock. Wired: sessions CL24, CL26, CL29; locking LK-51, LK-52; io-recovery SS-10, RV-01. The RFC
+  lets a server keep an expired client's state, so a released client is judged by "BADSESSION at
+  SEQUENCE if and only if STALE_CLIENTID at CREATE_SESSION", not by one fixed outcome.
+- sessions SL35 (old session after a crash is BADSESSION) and SQ20 (RESTART_RECLAIM_NEEDED until
+  RECLAIM_COMPLETE; a client with no state owes no reclaim, so the case opens a file first; Linux never
+  sets the bit, declared as a deviation) keep their own case, `sessions`.
+
+Not for this mechanism: anything decided on disk (D-*, power loss), by a multi-client race, or by a
+second connection or principal (DS3, SL22, CL16 and CL23 need one).
 
 ## Callbacks, RPC-level calls and attributes
 
