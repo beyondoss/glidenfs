@@ -38,7 +38,7 @@ class Tables(unittest.TestCase):
         # The Rust side names each row's Duvet offsets; the manifest must say what the table says.
         seen = {}
         for source in (RUST / "wire").glob("*_rows.rs"):
-            family = source.stem.removesuffix("_rows")
+            family = source.stem.removesuffix("_rows").replace("_", "-")
             for const, rid, offsets in CONST.findall(source.read_text()):
                 seen.setdefault(family, {})[rid] = [int(o.replace("_", "")) for o in offsets.split(",")]
         tables = rowev.tables()

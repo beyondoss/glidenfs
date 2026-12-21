@@ -1,0 +1,279 @@
+family = "io-recovery"
+audit = "verify/audit/io-recovery.md"
+
+# Paired case: crates/verify/src/wire/io_recovery_rows.rs, run by fixture::paired::live_ext4_io_recovery.
+# Offsets index the errata-corrected RFC 8881 text (Duvet). Find one with `rowev.py locate`.
+[[case]]
+name = "io_recovery"
+test = "live_ext4_io_recovery"
+
+[[row]]
+id = "G-16"
+case = "io_recovery"
+offsets = [1447748]
+quote = "When rca_one_fs is FALSE, a global RECLAIM_COMPLETE is being done."
+
+[[row.check]]
+step = "reclaim-global"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row]]
+id = "G-17"
+case = "io_recovery"
+offsets = [1448270]
+quote = "Presence of a current filehandle is required when rca_one_fs is set to TRUE."
+
+[[row.check]]
+step = "reclaim-one-fs-no-fh"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:NOFILEHANDLE"]
+
+[[row.check]]
+step = "reclaim-one-fs"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row]]
+id = "G-18"
+case = "io_recovery"
+offsets = [1452140]
+quote = "If it is done a second time, the error NFS4ERR_COMPLETE_ALREADY will result."
+
+[[row.check]]
+step = "reclaim-again"
+expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
+
+[[row]]
+id = "R-01"
+case = "io_recovery"
+offsets = [1221127]
+quote = "If offset is greater than or equal to the size of the file, the status NFS4_OK is returned"
+
+[[row.check]]
+step = "read-at-end"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.eof", "len(res.READ.data) == 0"]
+
+[[row.check]]
+step = "read-far"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.eof", "len(res.READ.data) == 0"]
+
+[[row]]
+id = "R-03"
+case = "io_recovery"
+offsets = [1221339]
+quote = "If the client specifies a count value of zero, the READ succeeds"
+
+[[row.check]]
+step = "read-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["len(res.READ.data) == 0"]
+
+[[row]]
+id = "R-05"
+case = "io_recovery"
+offsets = [1222049]
+quote = "If the read ended at the end-of-file (formally"
+
+[[row.check]]
+step = "read-whole"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.eof", "len(res.READ.data) == 16"]
+
+[[row.check]]
+step = "read-short"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["not res.READ.eof", "len(res.READ.data) == 8"]
+
+[[row.check]]
+step = "read-past-end"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
+assert = ["res.READ.eof", "len(res.READ.data) == 8"]
+
+[[row]]
+id = "R-06"
+case = "io_recovery"
+offsets = [1222536]
+quote = "In the case that the current filehandle represents an object of type NF4DIR, NFS4ERR_ISDIR is returned."
+
+[[row.check]]
+step = "read-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:ISDIR"]
+
+[[row]]
+id = "R-12"
+case = "io_recovery"
+offsets = [930106]
+quote = "A stateid does not properly designate any valid state."
+
+[[row.check]]
+step = "read-unissued"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row.check]]
+step = "write-unissued"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:BAD_STATEID"]
+
+[[row]]
+id = "R-13"
+case = "io_recovery"
+offsets = [388457]
+quote = "If there is no operation in the COMPOUND that has returned a stateid value, the server MUST return the error"
+
+[[row.check]]
+step = "read-current"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:BAD_STATEID"]
+
+[[row]]
+id = "S-02"
+case = "io_recovery"
+offsets = [927542]
+quote = "The file is too large. The operation would have caused the file to grow beyond the server's limit."
+
+[[row.check]]
+step = "setattr-beyond-max"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:FBIG"]
+
+[[row]]
+id = "W-02"
+case = "io_recovery"
+offsets = [1267630]
+quote = "If the count is zero, the WRITE will succeed and return a count of zero"
+
+[[row.check]]
+step = "write-zero"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.count == 0"]
+
+[[row]]
+id = "W-03"
+case = "io_recovery"
+offsets = [1267924]
+quote = "If stable is FILE_SYNC4, the server MUST commit the data written plus all file system metadata"
+
+[[row.check]]
+step = "write-file-sync"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.committed == 2"]
+
+[[row]]
+id = "W-04"
+case = "io_recovery"
+offsets = [1268181]
+quote = "If stable is DATA_SYNC4, then the server MUST commit all of the data"
+
+[[row.check]]
+step = "write-data-sync"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.committed >= 1"]
+
+[[row]]
+id = "W-06"
+case = "io_recovery"
+offsets = [1269872]
+quote = "The server MUST commit the data at a level at least as high as that committed."
+
+[[row.check]]
+step = "write-data-sync"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.committed >= req.WRITE.stable"]
+
+[[row.check]]
+step = "write-file-sync"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.committed >= req.WRITE.stable"]
+
+[[row]]
+id = "W-07"
+case = "io_recovery"
+offsets = [1270984]
+quote = "This cookie MUST be unchanged during a single instance"
+
+[[row.check]]
+step = "write-unstable"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+
+[[row.check]]
+step = "write-unstable2"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+assert = ["res.WRITE.writeverf == at('write-unstable').res.WRITE.writeverf"]
+
+[[row]]
+id = "W-13"
+case = "io_recovery"
+offsets = [1272006]
+quote = "For a WRITE with a stateid value of all bits equal to 1, the server MUST NOT allow"
+
+[[row.check]]
+step = "write-ones"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK"]
+
+[[row]]
+id = "W-16"
+case = "io_recovery"
+offsets = [1274842]
+quote = "In the case that the current filehandle is of type NF4DIR, the server will return NFS4ERR_ISDIR."
+
+[[row.check]]
+step = "write-dir"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:ISDIR"]
+
+[[row]]
+id = "W-21"
+case = "io_recovery"
+offsets = [927542]
+quote = "The file is too large. The operation would have caused the file to grow beyond the server's limit."
+
+[[row.check]]
+step = "write-beyond-max"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:FBIG"]
+
+[[row]]
+id = "W-23"
+case = "io_recovery"
+offsets = [912632]
+quote = "The arguments for this operation do not match those specified in the XDR definition."
+
+[[row.check]]
+step = "write-bad-stable"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:BADXDR"]
+
+[[row]]
+id = "W-25"
+case = "io_recovery"
+offsets = [1272227]
+quote = "were used. On success, the current filehandle retains its value."
+
+[[row.check]]
+step = "write-getfh"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OK", "GETFH:OK"]
+assert = ["res.GETFH.object == req.PUTFH.object"]
+
+[[row]]
+id = "G-15"
+case = "io_recovery"
+offsets = [1448679]
+quote = "Once the client sends RECLAIM_COMPLETE, the server will"
+
+[[row.check]]
+step = "open-reclaim"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
+
+[[row]]
+id = "S-01"
+case = "io_recovery"
+offsets = [449868]
+quote = "In the case of WRITE-type operations (i.e., WRITEs and SETATTRs that"
+
+[[row.check]]
+step = "setattr-read-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:OPENMODE"]
+
+[[row]]
+id = "W-28"
+case = "io_recovery"
+offsets = [449868]
+quote = "In the case of WRITE-type operations (i.e., WRITEs and SETATTRs that"
+
+[[row.check]]
+step = "write-read-open"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "WRITE:OPENMODE"]

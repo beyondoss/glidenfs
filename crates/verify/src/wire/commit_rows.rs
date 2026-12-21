@@ -6,11 +6,11 @@ use super::evidence::{OP_PUTROOTFH, Recorder, Rows, ops, sequence, setup, then};
 use super::*;
 use std::path::Path;
 
-const OP_COMMIT: u32 = 5;
-const OP_GETFH: u32 = 10;
-const OP_LOOKUP: u32 = 15;
-const OP_RECLAIM_COMPLETE: u32 = 58;
-const SEQUENCE_BODY: usize = 16 + 5 * 4;
+pub(super) const OP_COMMIT: u32 = 5;
+pub(super) const OP_GETFH: u32 = 10;
+pub(super) const OP_LOOKUP: u32 = 15;
+pub(super) const OP_RECLAIM_COMPLETE: u32 = 58;
+pub(super) const SEQUENCE_BODY: usize = 16 + 5 * 4;
 const HANDLE_LIMIT: usize = 128;
 /// More operations than any session grants (the case offers 16 and no server grants more).
 const EXCESS_OPS: u32 = 64;
@@ -64,7 +64,7 @@ pub(super) fn getfh() -> Call {
     ops(&[OP_GETFH])
 }
 
-fn step(
+pub(super) fn step(
     rec: &mut Recorder<'_>,
     name: &'static str,
     rows: Rows<'_>,
@@ -72,6 +72,31 @@ fn step(
     call: &Call,
 ) -> Result<()> {
     rec.call(name, rows, count, call).map(|_| ())
+}
+
+/// Walk to the fixture's directory (`v000/d000`) and its file (`data`); returns both handles.
+pub(super) fn locate(
+    rec: &mut Recorder<'_>,
+    next: &mut impl FnMut(bool) -> Call,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let walk = [OP_PUTROOTFH, OP_LOOKUP, OP_LOOKUP];
+    let mut path = ops(&[OP_PUTROOTFH]);
+    path = then(path, &lookup("v000")?);
+    path = then(path, &lookup("d000")?);
+    let sent = rec.call(
+        "lookup-dir",
+        &[],
+        5,
+        &then(then(next(false), &path), &getfh()),
+    )?;
+    let directory = handle_after(&sent.reply, &walk)?;
+    let call = then(
+        then(next(false), &putfh(&directory)?),
+        &then(lookup("data")?, &getfh()),
+    );
+    let sent = rec.call("lookup-file", &[], 4, &call)?;
+    let file = handle_after(&sent.reply, &[22, OP_LOOKUP])?;
+    Ok((directory, file))
 }
 
 pub(crate) fn check(
@@ -98,24 +123,7 @@ pub(crate) fn check(
         2,
         &then(next(false), &reclaim),
     )?;
-    let walk = [OP_PUTROOTFH, OP_LOOKUP, OP_LOOKUP];
-    let mut path = ops(&[OP_PUTROOTFH]);
-    path = then(path, &lookup("v000")?);
-    path = then(path, &lookup("d000")?);
-    let sent = rec.call(
-        "lookup-dir",
-        &[],
-        5,
-        &then(then(next(false), &path), &getfh()),
-    )?;
-    let directory = handle_after(&sent.reply, &walk)?;
-    let call = then(
-        then(next(false), &putfh(&directory)?),
-        &then(lookup("data")?, &getfh()),
-    );
-    let sent = rec.call("lookup-file", &[], 4, &call)?;
-    let file = handle_after(&sent.reply, &[22, OP_LOOKUP])?;
-
+    let (directory, file) = locate(&mut rec, &mut next)?;
     let call = then(
         then(next(true), &putfh(&file)?),
         &then(commit(0, 0), &getfh()),

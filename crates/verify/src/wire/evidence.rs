@@ -98,8 +98,8 @@ impl<'a> Recorder<'a> {
             .ok_or("missing XID")?
             .copy_from_slice(&self.xid.to_be_bytes());
         transport::write_frame(&mut *self.capture, &request, 0)?;
-        transport::send_call(self.stream, &request)?;
-        let reply = transport::record(&mut *self.stream)?;
+        transport::send_call(self.stream, &request).map_err(|e| format!("{step}: {e}"))?;
+        let reply = transport::record(&mut *self.stream).map_err(|e| format!("{step}: {e}"))?;
         transport::write_frame(&mut *self.capture, &reply, 0)?;
         ensure(
             reply.get(..4) == Some(&self.xid.to_be_bytes()[..]),

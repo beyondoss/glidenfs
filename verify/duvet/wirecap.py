@@ -56,6 +56,20 @@ IMPL_ID = "[{nii_domain:str nii_name:str nii_date_seconds:i64 nii_date_nseconds:
 BITMAPS = "{spo_must_enforce:[u32] spo_must_allow:[u32]}"
 STATEID = "{seqid:u32 other:b12}"
 OWNER = "{clientid:u64 owner:opaque}"
+FATTR = "{attrmask:[u32] attr_vals:opaque}"
+NFSACE = "{type:u32 flag:u32 access_mask:u32 who:str}"
+CREATEHOW = "switch(mode){0:FATTR 1:FATTR 2:{verf:b8} 3:{verf:b8 attrs:FATTR}}".replace("FATTR", FATTR)
+OPEN_ARGS = (f"{{seqid:u32 share_access:u32 share_deny:u32 owner:{OWNER} "
+             "openhow:{opentype:u32 how:switch(opentype){1:{mode:u32 createattrs:CREATEHOW} *:void}} "
+             "claim:{claim_type:u32 body:switch(claim_type){0:{file:str} 1:{delegate_type:u32} "
+             "2:{delegate_stateid:STATEID file:str} 3:{file:str} 4:void 5:{delegate_stateid:STATEID} 6:void}}}"
+             ).replace("CREATEHOW", CREATEHOW).replace("STATEID", STATEID)
+OPEN_RESULT = ("{stateid:STATEID cinfo:{atomic:bool before:u64 after:u64} rflags:u32 attrset:[u32] "
+               "delegation:{type:u32 body:switch(type){0:void 1:{stateid:STATEID recall:bool permissions:ACE} "
+               "2:{stateid:STATEID recall:bool space_limit:{limitby:u32 limit:switch(limitby){1:{filesize:u64} "
+               "2:{num_blocks:u32 bytes_per_block:u32}}} permissions:ACE} "
+               "3:{why:u32 push:switch(why){1:{will_push:bool} 2:{will_signal:bool} *:void}}}}}"
+               ).replace("ACE", NFSACE).replace("STATEID", STATEID)
 # Operation layouts (RFC 8881 §18, XDR in RFC 5662). Extend, never restate in code.
 ARGS = {
     "SEQUENCE": "{sa_sessionid:b16 sa_sequenceid:u32 sa_slotid:u32 sa_highest_slotid:u32 sa_cachethis:bool}",
@@ -74,8 +88,7 @@ ARGS = {
     "PUTFH": "{object:opaque}", "PUTROOTFH": "void", "PUTPUBFH": "void", "GETFH": "void",
     "SAVEFH": "void", "RESTOREFH": "void", "LOOKUPP": "void",
     "COMMIT": "{offset:u64 count:u32}",
-    "OPEN": (f"{{seqid:u32 share_access:u32 share_deny:u32 owner:{OWNER} openhow:{{opentype:u32 how:switch(opentype){{*:void}}}} "
-             "claim:{claim_type:u32 file:switch(claim_type){0:str}}}"),
+    "OPEN": OPEN_ARGS,
     "CLOSE": f"{{seqid:u32 open_stateid:{STATEID}}}",
     "LOCK": (f"{{locktype:u32 reclaim:bool offset:u64 length:u64 locker:{{new_lock_owner:bool "
              f"body:switch(new_lock_owner){{True:{{open_seqid:u32 open_stateid:{STATEID} lock_seqid:u32 lock_owner:{OWNER}}} "
@@ -85,6 +98,10 @@ ARGS = {
     "RELEASE_LOCKOWNER": f"{{lock_owner:{OWNER}}}",
     "FREE_STATEID": f"{{stateid:{STATEID}}}",
     "TEST_STATEID": f"{{stateids:[{STATEID}]}}",
+    "LOOKUP": "{objname:str}",
+    "WRITE": f"{{stateid:{STATEID} offset:u64 stable:u32 data:opaque}}",
+    "READ": f"{{stateid:{STATEID} offset:u64 count:u32}}",
+    "SETATTR": f"{{stateid:{STATEID} obj_attributes:{FATTR}}}",
 }
 RESULTS = {
     "SEQUENCE": ("{sr_sessionid:b16 sr_sequenceid:u32 sr_slotid:u32 sr_highest_slotid:u32 "
@@ -100,19 +117,21 @@ RESULTS = {
     "DESTROY_SESSION": "void", "DESTROY_CLIENTID": "void", "RECLAIM_COMPLETE": "void", "BACKCHANNEL_CTL": "void",
     "PUTFH": "void", "PUTROOTFH": "void", "PUTPUBFH": "void", "SAVEFH": "void", "RESTOREFH": "void",
     "LOOKUPP": "void", "GETFH": "{object:opaque}", "COMMIT": "{writeverf:b8}",
-    "OPEN": (f"{{stateid:{STATEID} cinfo:{{atomic:bool before:u64 after:u64}} rflags:u32 attrset:[u32] "
-             "delegation:{type:u32 body:switch(type){0:void}}}"),
+    "OPEN": OPEN_RESULT,
     "CLOSE": f"{{open_stateid:{STATEID}}}",
     "LOCK": f"{{lock_stateid:{STATEID}}}",
     "LOCKT": "void",
     "LOCKU": f"{{lock_stateid:{STATEID}}}",
     "FREE_STATEID": "void",
     "TEST_STATEID": "{status_codes:[u32]}",
+    "LOOKUP": "void", "WRITE": "{count:u32 committed:u32 writeverf:b8}", "READ": "{eof:bool data:opaque}",
+    "SETATTR": "{attrsset:[u32]}",
 }
 # A status other than OK carries no body unless listed here (RFC 8881 §15.2 and the operation's own XDR).
-# Keyed `OPERATION:STATUS`: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.
+# Keyed `OPERATION:STATUS`, or `OPERATION:*` for every status: LOCK4denied (RFC 8881 §18.10.2) accompanies NFS4ERR_DENIED only.
 DENIED = f"{{offset:u64 length:u64 locktype:u32 owner:{OWNER}}}"
-ERROR_BODIES = {"LOCK:DENIED": DENIED, "LOCKT:DENIED": DENIED}
+# SETATTR4res carries attrsset whatever the status (RFC 8881 §18.30.2).
+ERROR_BODIES = {"LOCK:DENIED": DENIED, "LOCKT:DENIED": DENIED, "SETATTR:*": "{attrsset:[u32]}"}
 
 
 class WireError(ValueError):
@@ -377,8 +396,8 @@ def decode_reply(data):
         if code == 0:
             tree = layout(RESULTS, name)
         else:
-            key = f"{name}:{state}"
-            tree = layout(ERROR_BODIES, key) if key in ERROR_BODIES else parse_layout("void")
+            key = next((k for k in (f"{name}:{state}", f"{name}:*") if k in ERROR_BODIES), None)
+            tree = layout(ERROR_BODIES, key) if key else parse_layout("void")
         if tree is None:
             ops.append(Op(name, state, None, at))
             partial = f"no layout for {name} results"
