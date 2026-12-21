@@ -198,7 +198,11 @@ fn the_idle_sweep_expires_an_overdue_client_once_a_second_and_not_before() -> Re
     let overdue = base + Duration::from_secs(3600);
     let mut last = overdue - Duration::from_millis(999);
     expire_leases(Some(&f.export), &mut last, overdue);
-    assert_eq!(last, overdue - Duration::from_millis(999), "too soon to sweep");
+    assert_eq!(
+        last,
+        overdue - Duration::from_millis(999),
+        "too soon to sweep"
+    );
     assert_eq!(f.answers(session, 2)?, OK, "no sweep, no expiry");
     let mut last = overdue - Duration::from_secs(1);
     expire_leases(Some(&f.export), &mut last, overdue);

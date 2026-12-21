@@ -36,7 +36,10 @@ fn an_accept_loop_survives_what_accept_and_poll_say_is_transient_and_ends_on_the
         matches!(settled::<()>(Err(Errno::CONNABORTED.into())), Ok(None)),
         "accept ECONNABORTED"
     );
-    assert!(settled::<()>(Err(Errno::BADF.into())).is_err(), "accept EBADF");
+    assert!(
+        settled::<()>(Err(Errno::BADF.into())).is_err(),
+        "accept EBADF"
+    );
     assert!(matches!(settled(Ok(7)), Ok(Some(7))));
     for errno in [Errno::BADF, Errno::ACCESS, Errno::INVAL, Errno::IO] {
         assert!(

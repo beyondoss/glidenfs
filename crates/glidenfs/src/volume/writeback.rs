@@ -431,7 +431,8 @@ impl Files<'_> {
 impl Volume {
     /// (fsyncs of one file, syncfs of the export) taken so far.
     pub(crate) fn barriers_for_test(&self) -> (usize, usize) {
-        let load = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
+        let load =
+            |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
         (
             load(&self.writeback.barriers.file),
             load(&self.writeback.barriers.filesystem),

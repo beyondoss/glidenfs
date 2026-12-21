@@ -52,7 +52,9 @@ fn every_attribute_a_setattr_changes_is_made_durable_before_the_reply() -> Resul
     type Build = dyn Fn(&mut Request) -> Result<()>;
     let cases: [(&str, &Build); 5] = [
         ("size", &|r| setattr(r, [1 << 4, 0], &1u64.to_be_bytes())),
-        ("mode", &|r| setattr(r, [0, 1 << 1], &0o640u32.to_be_bytes())),
+        ("mode", &|r| {
+            setattr(r, [0, 1 << 1], &0o640u32.to_be_bytes())
+        }),
         ("time_access_set", &|r| {
             setattr(r, [0, TIME_ACCESS_SET], &client_times(true, false).0)
         }),
@@ -110,7 +112,11 @@ fn a_setattr_from_mode_000_syncs_the_file_and_a_fifo_syncs_the_filesystem() -> R
         let before = barriers(&f);
         let mut req = Request::default();
         req.at(&[V, name.as_bytes()])?.setattr_mode(asked)?;
-        assert_eq!(w.send(&req)?.status, 0, "SETATTR mode {asked:o} on {name:?}");
+        assert_eq!(
+            w.send(&req)?.status,
+            0,
+            "SETATTR mode {asked:o} on {name:?}"
+        );
         let after = barriers(&f);
         assert_eq!(
             (after.0 - before.0, after.1 - before.1),
@@ -140,21 +146,34 @@ fn create_never_changes_the_mode_of_what_took_the_new_name() -> Result<()> {
     for kind in ["file", "link"] {
         let name = f.root.join(format!("d-{kind}"));
         let swap = name.clone();
+        let swapped = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let record = std::rc::Rc::clone(&swapped);
         let _armed = crate::nfs::seam::arm_before_settle(move || {
-            fs::remove_dir(&swap).expect("the new directory is there");
-            if kind == "file" {
-                fs::write(&swap, b"not a directory").expect("replace it");
-                fs::set_permissions(&swap, fs::Permissions::from_mode(0o644)).expect("mode");
-            } else {
-                std::os::unix::fs::symlink("target", &swap).expect("replace it");
-            }
+            let result = (|| -> std::io::Result<()> {
+                fs::remove_dir(&swap)?;
+                if kind == "file" {
+                    fs::write(&swap, b"not a directory")?;
+                    fs::set_permissions(&swap, fs::Permissions::from_mode(0o644))
+                } else {
+                    std::os::unix::fs::symlink("target", &swap)
+                }
+            })();
+            *record.borrow_mut() = Some(result);
         });
         let mut req = Request::default();
         req.at(&[V])?.op(OP_CREATE);
         req.body.word(2); // NF4DIR
         req.body.opaque(format!("d-{kind}").as_bytes())?;
         req.fattr(33, &0o700u32.to_be_bytes())?;
-        assert_ne!(w.send(&req)?.status, 0, "CREATE of a replaced name ({kind})");
+        assert_ne!(
+            w.send(&req)?.status,
+            0,
+            "CREATE of a replaced name ({kind})"
+        );
+        assert!(
+            matches!(*swapped.borrow(), Some(Ok(()))),
+            "the name was replaced mid-CREATE ({kind})"
+        );
         assert!(!fs::symlink_metadata(&name)?.is_dir(), "{kind}");
         if kind == "file" {
             assert_eq!(fs::metadata(&name)?.mode() & 0o7777, 0o644);
