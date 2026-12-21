@@ -359,10 +359,15 @@ class Gss(unittest.TestCase):
         ex, = w.exchanges(capture(rpc_call(5, 100003, 4, 0, flavor=1, cred=body), accepted(5, 0)))
         self.assertEqual(ex.request.rpc["auth_sys"],
                          {"stamp": 13, "machinename": b"fake name", "uid": 17, "gid": 19, "gids": []})
-        # A body that is not authsys_parms (trailing bytes, or empty) names no user.
-        for bad in (body + u32(1), b""):
-            ex, = w.exchanges(capture(rpc_call(5, 100003, 4, 0, flavor=1, cred=bad), accepted(5, 0)))
-            self.assertNotIn("auth_sys", ex.request.rpc)
+        # An empty credential names no user.
+        ex, = w.exchanges(capture(rpc_call(5, 100003, 4, 0, flavor=1, cred=b""), accepted(5, 0)))
+        self.assertNotIn("auth_sys", ex.request.rpc)
+        # A body that is not exactly one authsys_parms is a malformed capture, never a guessed user:
+        # trailing bytes, truncation, machinename over 255 bytes, more than 16 gids.
+        for bad in (body + u32(1), body[:-4], u32(13) + opaque(b"x" * 256) + u32(17, 19, 0),
+                    u32(13) + opaque(b"fake name") + u32(17, 19, 17) + u32(*range(17))):
+            with self.assertRaises(w.WireError):
+                w.exchanges(capture(rpc_call(5, 100003, 4, 0, flavor=1, cred=bad), accepted(5, 0)))
 
     def test_other_flavors_are_untouched(self):
         ex, = w.exchanges(capture(*Decode.pair(Decode())))

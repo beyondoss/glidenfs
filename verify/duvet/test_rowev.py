@@ -505,3 +505,15 @@ class CompoundRules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DecodeMemo(unittest.TestCase):
+    """rowev remembers decodes by the capture's bytes, so a tamper control's changed bytes are never judged
+    with the decode of the untouched capture."""
+
+    def test_changed_bytes_get_their_own_decode(self):
+        clean, other = wire("OK"), wire("BADSLOT")
+        first = rowev._exchanges(clean, set())
+        self.assertIs(rowev._exchanges(clean, set()), first)
+        self.assertEqual(w.outcome(rowev._exchanges(other, set())[1].reply), ("SEQUENCE:BADSLOT",))
+        self.assertEqual(w.outcome(first[1].reply), ("SEQUENCE:OK",))

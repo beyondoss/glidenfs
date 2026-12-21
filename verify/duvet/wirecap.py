@@ -487,15 +487,21 @@ AUTH_SYS = 1  # RFC 5531 §8.2
 
 
 def _auth_sys(body):
-    """authsys_parms of RFC 5531 Appendix A (stamp, machinename, uid, gid, gids), or None when the
-    credential body is not one (a call may carry an empty AUTH_SYS credential)."""
-    try:
-        c = Reader(body)
-        parms = {"stamp": c.u32(), "machinename": c.opaque(), "uid": c.u32(), "gid": c.u32()}
-        parms["gids"] = [c.u32() for _ in range(c.u32())]
-        return parms if c.pos == len(c.data) else None
-    except WireError:
+    """authsys_parms of RFC 5531 Appendix A (stamp, machinename<255>, uid, gid, gids<16>), or None for an
+    empty credential body (a call may carry an empty AUTH_SYS credential). Any other body that is not
+    exactly one authsys_parms is a malformed capture: raise, never guess a user."""
+    if not body:
         return None
+    c = Reader(body)
+    parms = {"stamp": c.u32(), "machinename": c.opaque(), "uid": c.u32(), "gid": c.u32()}
+    if len(parms["machinename"]) > 255:
+        raise WireError(f"AUTH_SYS machinename of {len(parms['machinename'])} bytes (limit 255)")
+    count = c.u32()
+    if count > 16:
+        raise WireError(f"AUTH_SYS with {count} gids (limit 16)")
+    parms["gids"] = [c.u32() for _ in range(count)]
+    c.end()
+    return parms
 
 
 def _call_header(r):
