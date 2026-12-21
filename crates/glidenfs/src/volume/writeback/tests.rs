@@ -502,9 +502,16 @@ fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
 fn first_commit_barrier_failure_reports_io() {
     for errno in [5, 13, 24, 28, 30, 122] {
         let export = Writeback::default();
+        let first = crate::server::reported();
         let failure = export.finish_sync(Err(io::Error::from_raw_os_error(errno)));
+        assert_eq!(crate::server::reported(), first + 1, "first failure reported");
         assert_eq!(failure.map_err(|e| export.commit_error(e)), Err(IO));
         assert_eq!(export.ready(), Err(IO));
+        // Only the first failure is reported: the export is already fenced.
+        let before = crate::server::reported();
+        let again = export.finish_sync(Err(io::Error::from_raw_os_error(errno)));
+        assert!(again.is_err());
+        assert_eq!(crate::server::reported(), before);
     }
 }
 
@@ -512,6 +519,21 @@ impl Volume {
     pub(crate) fn fail_next_commit_reopen(&self, errno: rustix::io::Errno) -> Result<()> {
         assert!(lock(&self.writeback.reopen_error)?.replace(errno).is_none());
         Ok(())
+    }
+
+    /// Dirty one page of the export's file system and flush the whole of it,
+    /// as the namespace code does for an object `fsync` cannot reach.
+    pub(crate) fn dirty_and_sync_export_for_test(&self) -> io::Result<()> {
+        let fd = fs::openat(
+            &self.root.file,
+            "dirty",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        io::Write::write_all(&mut File::from(fd), &[0xa5; 1 << 16])?;
+        self.writeback
+            .sync_filesystem(&self.root.file)
+            .map_err(|_| io::Error::other("syncfs failed"))
     }
 
     pub(crate) fn pending_for_test(&self, name: &[u8]) -> Result<bool> {

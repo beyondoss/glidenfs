@@ -154,3 +154,18 @@ fn a_failed_flush_never_commits_for_either_of_two_owners() -> Result<()> {
     );
     Ok(())
 }
+
+// RFC 8881 §18.3.3: a flush that fails must not look like a success. Flushing
+// a whole file system (the fallback for an object `fsync` cannot reach) on a
+// file system that can no longer write must fail, and the failure is reported
+// ("recovery required") for the operator.
+#[test]
+fn a_failed_file_system_flush_is_an_error_and_is_reported() -> Result<()> {
+    let ext4 = Ext4::on_small_backing()?;
+    let volume = ext4.attach()?;
+    ext4.exhaust_backing()?;
+    let before = crate::server::reported();
+    assert!(volume.dirty_and_sync_export_for_test().is_err());
+    assert_eq!(crate::server::reported(), before + 1);
+    Ok(())
+}
