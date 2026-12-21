@@ -12,7 +12,9 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
-use support::{BOTH, STOP, Signed, eventually, free_port, serial, start_granting};
+use support::{
+    BOTH, Controlled, STOP, Signed, eventually, free_port, fresh_root, serial, start_granting,
+};
 
 const EXCHANGE_ID: u32 = 42;
 const CREATE_SESSION: u32 = 43;
@@ -302,4 +304,39 @@ fn a_retry_by_another_principal_is_a_false_retry() -> Result<()> {
         .join()
         .map_err(|_| Error::other("server thread panicked"))??;
     result
+}
+
+const WRONGSEC: u32 = 10016;
+
+// RFC 8881 section 2.6.3.1.1.1 and 15.1.6: an operation that sets the current
+// filehandle under a security service the export does not accept fails with
+// NFS4ERR_WRONGSEC; under an accepted one it does not. `--krb5-services` names
+// the accepted set (RFC 2203 section 5: krb5i is integrity). The context is
+// made either way: the service is judged per call. PUTROOTFH follows a
+// SEQUENCE that the established session admits.
+#[test]
+fn a_service_the_listener_does_not_accept_gets_wrongsec_on_the_filehandle() -> Result<()> {
+    for (list, refused) in [("krb5p", true), ("krb5i", false)] {
+        let port = free_port()?;
+        let _server = Controlled::start_with(
+            &["--krb5-services", list],
+            &[(port, fresh_root("wrongsec")?)],
+        )?;
+        let mut client = eventually(port, Duration::from_secs(10))?;
+        let (_, session) = establish(&mut client, 3, b"wrongsec-owner", SP4_NONE, &[])?;
+        let mut ops = vec![SEQUENCE];
+        ops.extend(session);
+        ops.extend([1, 0, 0, 0, PUTROOTFH]);
+        let (status, rest) = client.compound_ops(5, 2, &ops)?;
+        // Results: count, then SEQUENCE (op, status, nine result words), then
+        // PUTROOTFH (op, status).
+        let putrootfh = rest.get(12..14);
+        assert_eq!(rest.get(1), Some(&SEQUENCE), "{list}: {rest:?}");
+        assert_eq!(
+            putrootfh.and_then(|r| r.get(1)) == Some(&WRONGSEC),
+            refused,
+            "PUTROOTFH under krb5i on a {list} listener: compound {status}, {rest:?}"
+        );
+    }
+    Ok(())
 }

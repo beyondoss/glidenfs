@@ -40,7 +40,10 @@ fn a_revocation_is_durable_and_a_restart_keeps_the_export_closed() -> Result<()>
     server.revoke(pa)?;
     server.revoke(pa)?;
     let stat = std::fs::symlink_metadata(marker(&roots[0].1))?;
-    assert!(stat.is_file() && stat.len() == 0, "marker is not an empty file");
+    assert!(
+        stat.is_file() && stat.len() == 0,
+        "marker is not an empty file"
+    );
     assert_eq!(stat.mode() & 0o7777, 0o600, "marker mode");
     assert!(
         !marker(&roots[1].1).exists(),
@@ -102,7 +105,9 @@ fn an_existing_marker_is_accepted_only_when_it_is_exactly_the_server_s_own() -> 
                 .args(["-m", "600"])
                 .arg(marker(r))
                 .status()?;
-            made.success().then_some(()).ok_or_else(|| Error::other("mkfifo"))
+            made.success()
+                .then_some(())
+                .ok_or_else(|| Error::other("mkfifo"))
         }),
     ];
     for (name, setup) in cases {
@@ -147,7 +152,10 @@ fn a_broken_controller_stops_the_server() -> Result<()> {
         } else {
             server.send_line(&line)?;
         }
-        assert!(server.exited_within(SECS)?, "{line:?} did not stop the server");
+        assert!(
+            server.exited_within(SECS)?,
+            "{line:?} did not stop the server"
+        );
     }
     Ok(())
 }
@@ -159,6 +167,35 @@ fn losing_the_controller_stops_the_server() -> Result<()> {
     let port = free_port()?;
     let mut server = Controlled::start_on(&[(port, fresh_root("rev-lost")?)])?;
     server.close_pipe();
-    assert!(server.exited_within(SECS)?, "the server outlived its controller");
+    assert!(
+        server.exited_within(SECS)?,
+        "the server outlived its controller"
+    );
+    Ok(())
+}
+
+// RFC 2203 section 5: the services are none (krb5), integrity (krb5i) and
+// privacy (krb5p); a server accepts the ones its administrator names. The
+// list is `krb5`, `krb5i`, `krb5p`, each at most once; anything else is
+// refused at startup. A list without integrity admits no integrity client,
+// one with it does.
+#[test]
+fn the_service_list_names_what_a_listener_accepts() -> Result<()> {
+    for (list, starts) in [
+        ("krb5", true),
+        ("krb5i", true),
+        ("krb5p", true),
+        ("krb5,krb5i,krb5p", true),
+        ("krb5i,krb5i", false),
+        ("krb6", false),
+        ("", false),
+    ] {
+        let port = free_port()?;
+        let started = Controlled::start_with(
+            &["--krb5-services", list],
+            &[(port, fresh_root("rev-svc")?)],
+        );
+        assert_eq!(started.is_ok(), starts, "list {list:?}");
+    }
     Ok(())
 }

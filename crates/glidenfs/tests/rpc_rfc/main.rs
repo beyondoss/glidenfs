@@ -176,9 +176,9 @@ fn rc_22_auth_sys_takes_sixteen_gids_and_refuses_seventeen() -> Res<()> {
         let xid = conn.next_xid();
         conn.send(&call_with_cred(xid, 0, 1, &cred.0, b""))?;
         // reply: xid, REPLY, MSG_ACCEPTED, verifier flavor, length, accept_stat.
-        let success = conn
-            .recv()?
-            .is_some_and(|r| r.get(..24) == Some(&[xid, 1, 0, 0, 0, 0].map(u32::to_be_bytes).concat()[..]));
+        let success = conn.recv()?.is_some_and(|r| {
+            r.get(..24) == Some(&[xid, 1, 0, 0, 0, 0].map(u32::to_be_bytes).concat()[..])
+        });
         assert_eq!(success, ok, "AUTH_SYS with {count} gids");
     }
     Ok(())

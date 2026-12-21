@@ -380,8 +380,15 @@ impl Controlled {
 
     /// The server on existing roots. An `Err` means it never said READY.
     pub fn start_on(roots: &[(u16, PathBuf)]) -> Result<Self> {
+        Self::start_with(&[], roots)
+    }
+
+    /// As [`Self::start_on`], with `flags` between the service and the
+    /// controller flag.
+    pub fn start_with(flags: &[&str], roots: &[(u16, PathBuf)]) -> Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
-        command.args(["--krb5i", SERVICE, "--control-stdin"]);
+        command.args(["--krb5i", SERVICE]).args(flags);
+        command.arg("--control-stdin");
         for (port, root) in roots {
             command.arg("127.0.0.1").arg(port.to_string());
             command.arg(root).arg(PRINCIPAL);
@@ -425,7 +432,10 @@ impl Controlled {
 
     /// Send bytes exactly as given, with no newline added.
     pub fn send_raw(&mut self, bytes: &str) -> Result<()> {
-        let pipe = self.stdin.as_mut().ok_or_else(|| Error::other("pipe closed"))?;
+        let pipe = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Error::other("pipe closed"))?;
         pipe.write_all(bytes.as_bytes())?;
         pipe.flush()
     }
