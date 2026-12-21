@@ -55,7 +55,7 @@ fn null_call(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let _ = stream.write_all(&bytes);
     let mut reply = Vec::new();
     // An admitted connection stays open, so read the one reply, not to EOF.
-    match stream.by_ref().take(28).read_to_end(&mut reply) {
+    match Read::take(&mut *stream, 28).read_to_end(&mut reply) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
         Err(e) => return Err(e),
