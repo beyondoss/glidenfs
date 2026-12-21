@@ -527,7 +527,11 @@ fn a_negotiation_call_is_refused_for_every_combination_of_wrong_fields() -> io::
         let fields = (
             if off & 1 != 0 { OTHER_PROGRAM } else { right.0 },
             if off & 2 != 0 { OTHER_VERSION } else { right.1 },
-            if off & 4 != 0 { OTHER_PROCEDURE } else { right.2 },
+            if off & 4 != 0 {
+                OTHER_PROCEDURE
+            } else {
+                right.2
+            },
         );
         assert_eq!(
             init_answer(&mut p, fields, (0, &[]))?,

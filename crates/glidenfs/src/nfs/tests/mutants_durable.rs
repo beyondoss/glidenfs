@@ -476,9 +476,7 @@ fn scan_with_change(
 fn a_single_link_file_moved_during_the_scan_is_accepted() -> Result<()> {
     let scanned = scan_with_change(
         |_| Ok(()),
-        |export| {
-            fs::rename(export.join("f"), export.join("sub/g"))
-        },
+        |export| fs::rename(export.join("f"), export.join("sub/g")),
     )?;
     assert!(scanned.is_ok(), "{scanned:?}");
     Ok(())
@@ -491,9 +489,7 @@ fn a_single_link_file_moved_during_the_scan_is_accepted() -> Result<()> {
 fn a_link_added_during_the_scan_is_refused_as_an_unaccounted_link() -> Result<()> {
     let scanned = scan_with_change(
         |_| Ok(()),
-        |export| {
-            fs::hard_link(export.join("f"), export.join("sub/h"))
-        },
+        |export| fs::hard_link(export.join("f"), export.join("sub/h")),
     )?;
     let error = scanned.err().ok_or(Errno::INVAL)?;
     assert_eq!(error.to_string(), "hard link outside export");
@@ -507,9 +503,7 @@ fn a_link_added_during_the_scan_is_refused_as_an_unaccounted_link() -> Result<()
 fn a_link_removed_during_the_scan_is_refused() -> Result<()> {
     let scanned = scan_with_change(
         |export| Ok(fs::hard_link(export.join("f"), export.join("sub/g"))?),
-        |export| {
-            fs::remove_file(export.join("sub/g"))
-        },
+        |export| fs::remove_file(export.join("sub/g")),
     )?;
     let error = scanned.err().ok_or(Errno::INVAL)?;
     assert_eq!(error.to_string(), "hard link outside export");
