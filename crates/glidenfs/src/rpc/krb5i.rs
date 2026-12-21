@@ -1246,6 +1246,249 @@ mod tests {
                 "COMPOUND, service {service}"
             );
         }
+        refusals_follow_rfc_5531(&mut p)
+    }
+
+    /// The reply words after the RPC header (record mark, xid, REPLY) of a
+    /// call with the given header fields. `mic` signs the call up to its
+    /// verifier when `signed`.
+    fn answer(p: &mut Peer2, f: &Fields<'_>) -> io::Result<Vec<u32>> {
+        let mut request = Vec::new();
+        put(
+            &mut request,
+            &[7, 0, 2, f.program, f.version, f.procedure, f.flavor],
+        );
+        put_opaque(&mut request, f.cred);
+        let mic = if f.signed {
+            let signature = p.client.get_mic(&request).map_err(io::Error::other)?;
+            signature.to_vec()
+        } else {
+            f.mic.to_vec()
+        };
+        put(&mut request, &[f.verifier]);
+        put_opaque(&mut request, &mic);
+        request.extend_from_slice(f.body);
+        let mut out = Output::default();
+        out.words(&[0, 7, 1]);
+        let mut bindings = Bindings::default();
+        let mut call = Call::new(request.len(), &mut bindings);
+        if !p
+            .acceptor
+            .dispatch(&request, &mut out, &p.export, &mut call)
+        {
+            return Ok(vec![u32::MAX]);
+        }
+        let mut x = Input(&out.0);
+        x.take(12).map_err(|_| io::Error::other("short"))?;
+        let mut words = Vec::new();
+        while let Ok(word) = x.word() {
+            words.push(word);
+        }
+        Ok(words)
+    }
+
+    struct Fields<'a> {
+        program: u32,
+        version: u32,
+        procedure: u32,
+        flavor: u32,
+        cred: &'a [u8],
+        verifier: u32,
+        mic: &'a [u8],
+        body: &'a [u8],
+        signed: bool,
+    }
+
+    /// RFC 5531 §7.2.1 and §9 for what a Kerberos-only export answers before
+    /// authentication; RFC 2203 §5.2.2 and §5.3.3 for malformed RPCSEC_GSS
+    /// calls. The reply is MSG_DENIED(1), AUTH_ERROR(1), the auth_stat:
+    /// AUTH_BADCRED 1, AUTH_BADVERF 3, AUTH_TOOWEAK 5 (RFC 5531 §9).
+    fn refusals_follow_rfc_5531(p: &mut Peer2) -> io::Result<()> {
+        const OTHER_PROGRAM: u32 = 100_004;
+        let none = Fields {
+            program: NFS_PROGRAM,
+            version: NFS_VERSION,
+            procedure: 0,
+            flavor: 0,
+            cred: &[],
+            verifier: 0,
+            mic: &[],
+            body: &[],
+            signed: false,
+        };
+        // The NULL probe: accepted (0, empty verifier), then the accept_stat.
+        let probes = [
+            (Fields { ..none }, vec![0, 0, 0, 0]),
+            (
+                Fields {
+                    program: OTHER_PROGRAM,
+                    ..none
+                },
+                vec![0, 0, 0, 1],
+            ),
+            (Fields { version: 3, ..none }, vec![0, 0, 0, 2, 4, 4]),
+        ];
+        for (fields, expected) in probes {
+            assert_eq!(answer(p, &fields)?, expected, "NULL probe");
+        }
+        // One field off from the NULL probe is not a probe: AUTH_TOOWEAK.
+        let tweak = [
+            Fields {
+                procedure: 1,
+                ..none
+            },
+            Fields {
+                cred: &[1, 2, 3, 4],
+                ..none
+            },
+            Fields {
+                verifier: 1,
+                ..none
+            },
+            Fields {
+                mic: &[1, 2, 3, 4],
+                ..none
+            },
+            Fields {
+                body: &[0, 0, 0, 0],
+                ..none
+            },
+        ];
+        for fields in tweak {
+            assert_eq!(answer(p, &fields)?, vec![1, 1, 5]);
+        }
+        // RPCSEC_GSS credential: version 1, control, seq, service, handle.
+        let cred = |control: u32, service: u32, seq: u32| {
+            let mut cred = Vec::new();
+            put(&mut cred, &[1, control, seq, service]);
+            put_opaque(&mut cred, &p.handle);
+            cred
+        };
+        let gss = Fields {
+            flavor: GSS,
+            verifier: GSS,
+            signed: true,
+            ..none
+        };
+        // BADCRED: an unknown control, DESTROY as a procedure other than NULL,
+        // an unknown service; BADVERF: a data verifier that is not RPCSEC_GSS.
+        let (unknown, destroy, service) =
+            (cred(5, 1, 100), cred(DESTROY, 1, 100), cred(DATA, 4, 100));
+        let (data, init) = (cred(DATA, 1, 100), cred(INIT, 1, 100));
+        let later = cred(DATA, 1, 101);
+        let bad = [
+            (
+                Fields {
+                    cred: &unknown,
+                    ..gss
+                },
+                1,
+            ),
+            (
+                Fields {
+                    cred: &destroy,
+                    procedure: 1,
+                    ..gss
+                },
+                1,
+            ),
+            (
+                Fields {
+                    cred: &service,
+                    ..gss
+                },
+                1,
+            ),
+            (
+                Fields {
+                    cred: &data,
+                    verifier: 0,
+                    signed: false,
+                    ..gss
+                },
+                3,
+            ),
+            // INIT is a NULL call to the NFS program with an empty verifier.
+            (
+                Fields {
+                    cred: &init,
+                    procedure: 1,
+                    ..gss
+                },
+                1,
+            ),
+            (
+                Fields {
+                    cred: &init,
+                    program: OTHER_PROGRAM,
+                    ..gss
+                },
+                1,
+            ),
+            (
+                Fields {
+                    cred: &init,
+                    version: 3,
+                    ..gss
+                },
+                1,
+            ),
+            (
+                Fields {
+                    cred: &init,
+                    verifier: GSS,
+                    signed: false,
+                    ..none
+                },
+                3,
+            ),
+            (
+                Fields {
+                    cred: &init,
+                    mic: &[1, 2, 3, 4],
+                    ..none
+                },
+                3,
+            ),
+        ];
+        for (n, (fields, reason)) in bad.into_iter().enumerate() {
+            let fields = Fields {
+                flavor: GSS,
+                ..fields
+            };
+            assert_eq!(
+                answer(p, &fields)?,
+                vec![1, 1, reason],
+                "malformed call {n}"
+            );
+        }
+        // An authenticated call to another program or version is answered
+        // under the context (RFC 2203 §5.3.3): accepted with the GSS verifier,
+        // then PROG_UNAVAIL, or PROG_MISMATCH with the supported range.
+        for (fields, tail) in [
+            (
+                Fields {
+                    cred: &data,
+                    program: OTHER_PROGRAM,
+                    ..gss
+                },
+                vec![1],
+            ),
+            (
+                Fields {
+                    cred: &later,
+                    version: 3,
+                    ..gss
+                },
+                vec![2, 4, 4],
+            ),
+        ] {
+            let words = answer(p, &fields)?;
+            // accepted, verifier flavor, verifier length, its words, accept_stat.
+            let mic = words.get(2).map_or(0, |n| (*n as usize).div_ceil(4));
+            assert_eq!(words.get(..2), Some(&[0, GSS][..]));
+            assert_eq!(words.get(3 + mic..), Some(&tail[..]));
+        }
         Ok(())
     }
 
