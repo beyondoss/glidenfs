@@ -1,0 +1,202 @@
+//! WRITE and COMMIT rows that used to be unit tests of
+//! `volume/writeback/tests.rs`, through COMPOUND (RFC 8881 §18.3, §18.32).
+//! Each test quotes the RFC text its expectation comes from.
+use super::namespace::{named, raw};
+use super::state_rows::{ACCESS_BOTH, CURRENT};
+use super::*;
+use crate::status::{BAD_XDR, IO};
+
+const OP_REMOVE: u32 = 28;
+const OP_SAVEFH: u32 = 32;
+const OP_RESTOREFH: u32 = 31;
+const OP_GETFH: u32 = 10;
+const OP_PUTROOTFH: u32 = 24;
+const OP_LOOKUP: u32 = 15;
+const UNSTABLE: u32 = 0;
+const DATA_SYNC: u32 = 1;
+const FILE_SYNC: u32 = 2;
+
+fn two_files(f: &Fixture) -> Result<()> {
+    fs::write(f.root.join("item"), b"original")?;
+    fs::write(f.root.join("other"), b"original")?;
+    Ok(())
+}
+
+/// WRITE of `data` at 0 under the anonymous stateid: (committed, verifier).
+fn put(f: &Fixture, p: &mut Peer, name: &[u8], stable: u32, data: &[u8]) -> Result<(u32, [u8; 8])> {
+    let reply = f.on(p, name, &write(ANONYMOUS, 0, stable, data)?)?;
+    assert_eq!(reply.status, 0, "WRITE stable_how {stable}");
+    let w = reply.words();
+    assert_eq!(w.first(), Some(&u32::try_from(data.len()).map_err(|_| BAD_XDR)?));
+    let committed = *w.get(1).ok_or(BAD_XDR)?;
+    let verifier = reply.body.get(8..16).ok_or(BAD_XDR)?;
+    Ok((committed, verifier.try_into().map_err(|_| BAD_XDR)?))
+}
+
+/// COMMIT of the whole file: its verifier.
+fn flush(f: &Fixture, p: &mut Peer, name: &[u8]) -> Result<[u8; 8]> {
+    let reply = f.on(p, name, &commit())?;
+    assert_eq!(reply.status, 0, "COMMIT");
+    reply.body.get(..8).ok_or(BAD_XDR)?.try_into().map_err(|_| BAD_XDR)
+}
+
+// RFC 8881 §18.32.3 and §18.3.3: "the write verifier ... MUST be unchanged
+// during a single instance of the server", whichever client, file or
+// stability level; a stable WRITE (§18.32.3: DATA_SYNC4 and FILE_SYNC4
+// "committed to stable storage") has its data on disk when it returns.
+#[test]
+fn wb_one_write_verifier_across_clients_files_and_stability_levels() -> Result<()> {
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let (mut a, mut b) = (f.caller(true)?, f.caller(true)?);
+    let expected = flush(&f, &mut a, b"item")?;
+    for (p, name) in [(&mut a, &b"item"[..]), (&mut b, &b"other"[..])] {
+        assert_eq!(put(&f, p, name, UNSTABLE, b"unstable")?, (0, expected));
+    }
+    assert_eq!(flush(&f, &mut b, b"item")?, expected);
+    let (level, verifier) = put(&f, &mut a, b"other", DATA_SYNC, b"datasync")?;
+    assert!(matches!(level, DATA_SYNC | FILE_SYNC), "committed {level}");
+    assert_eq!(verifier, expected);
+    assert_eq!(flush(&f, &mut b, b"other")?, expected);
+    assert_eq!(put(&f, &mut b, b"item", FILE_SYNC, b"filesync")?, (2, expected));
+    assert_eq!(flush(&f, &mut a, b"item")?, expected);
+    assert_eq!(fs::read(f.root.join("item"))?, b"filesync");
+    assert_eq!(fs::read(f.root.join("other"))?, b"datasync");
+    Ok(())
+}
+
+// RFC 8881 §18.32.3: the verifier "MUST be unchanged during a single instance
+// of the NFSv4.1 server and MUST be unique between instances". A new server
+// instance over the same directory draws a new one, and loses no data.
+#[test]
+fn wb_a_new_server_instance_draws_a_new_write_verifier_without_data_loss() -> Result<()> {
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let mut p = f.caller(true)?;
+    let mut seen = std::collections::HashSet::from([flush(&f, &mut p, b"item")?]);
+    for _ in 0..8 {
+        let next = Fixture {
+            root: PathBuf::from("/nonexistent/glidenfs-second-instance"),
+            export: Export {
+                sessions: Sessions::new()?,
+                volume: Volume::new(&f.root)?,
+            },
+        };
+        let mut q = next.caller(true)?;
+        let before = flush(&next, &mut q, b"item")?;
+        assert!(seen.insert(before), "a verifier was reused across instances");
+        assert_eq!(put(&next, &mut q, b"item", FILE_SYNC, b"original")?, (2, before));
+        assert_eq!(flush(&next, &mut q, b"item")?, before);
+    }
+    assert_eq!(fs::read(f.root.join("item"))?, b"original");
+    Ok(())
+}
+
+// RFC 8881 §16.2.3.1.1: "COMMIT ... the current filehandle is not changed",
+// and §16.2.3.1.2: an operation that "uses a stateid but returns none" leaves
+// the current stateid, and SAVEFH/RESTOREFH carry the saved one. One COMPOUND
+// opens `other`, saves it, opens `item`, commits it, closes the current
+// stateid (which names `item`'s open), restores `other` and reads it with the
+// restored current stateid: every step succeeds only if COMMIT changed none
+// of them.
+#[test]
+fn wb_a_successful_commit_preserves_current_and_saved_handles_and_stateids() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("item"), b"current")?;
+    fs::write(f.root.join("other"), b"saved")?;
+    let mut p = f.caller_sized(true, 8192, 8192)?;
+    assert_eq!(put(&f, &mut p, b"item", UNSTABLE, b"flushed")?.0, 0);
+    let steps = [
+        open_fh(ACCESS_BOTH, 0, b"saved")?,
+        raw(OP_SAVEFH, &[]),
+        raw(OP_PUTROOTFH, &[]),
+        named(OP_LOOKUP, b"v000")?,
+        named(OP_LOOKUP, b"item")?,
+        open_fh(ACCESS_BOTH, 0, b"current")?,
+        commit(),
+        close(CURRENT),
+        raw(OP_RESTOREFH, &[]),
+        read(CURRENT, 0, 5),
+    ];
+    let refs: Vec<&Output> = steps.iter().collect();
+    let reply = f.at_all(&mut p, Place::Child(b"other"), &refs)?;
+    assert_eq!(reply.status, 0, "the whole COMPOUND");
+    assert!(
+        reply.results.ends_with(b"saved\0\0\0"),
+        "READ with the restored stateid returned the saved file"
+    );
+    assert_eq!(fs::read(f.root.join("item"))?, b"flushed");
+    Ok(())
+}
+
+// RFC 8881 §18.3.3 and §18.32.3: a server event that may lose uncommitted
+// data must change the write verifier. A failed durability barrier is such an
+// event and the export has no in-place recovery, so it fails closed: no WRITE
+// or COMMIT on any file of the fenced export returns a verifier, the old one
+// included, so a client holding it never sees a success that hides the loss.
+#[test]
+fn wb_a_fenced_export_returns_no_verifier_from_any_write_or_commit() -> Result<()> {
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let mut p = f.caller(true)?;
+    f.export.volume.fail_commit_for_test(b"item")?;
+    for name in [&b"item"[..], b"other"] {
+        assert_eq!(f.on(&mut p, name, &commit())?.status, IO.0, "COMMIT {name:?}");
+        for stable in [UNSTABLE, DATA_SYNC, FILE_SYNC] {
+            let got = f.on(&mut p, name, &write(ANONYMOUS, 0, stable, b"x")?)?;
+            assert_eq!(got.status, IO.0, "WRITE {name:?} stable {stable}");
+            assert!(got.body.is_empty(), "no verifier in a failed reply");
+        }
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.32.3: "stable_how ... FILE_SYNC4": the server "may" commit at
+// a stronger level; a file that was unlinked while open has nowhere to defer
+// unstable data to, so a later WRITE through the open is committed
+// FILE_SYNC4 and carries the instance's verifier.
+#[test]
+fn wb_a_write_to_an_unlinked_open_file_is_committed_stable() -> Result<()> {
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let mut p = f.caller_sized(true, 8192, 8192)?;
+    let fh = f.handle_of(&mut p, b"item")?;
+    let expected = flush(&f, &mut p, b"item")?;
+    let opened = f.on(&mut p, b"item", &open_fh(ACCESS_BOTH, 0, b"owner")?)?;
+    assert_eq!(opened.status, 0);
+    let held = opened.stateid()?;
+    let first = f.at(&mut p, Place::Handle(&fh), &write(held, 0, UNSTABLE, b"a")?)?;
+    assert_eq!(&first.words()[..2], [1, 0], "an ordinary file defers it");
+    let mut remove = Output::default();
+    remove.word(OP_REMOVE);
+    remove.opaque(b"item")?;
+    assert_eq!(f.on(&mut p, b"", &remove)?.status, 0, "REMOVE");
+    assert!(!f.root.join("item").exists());
+    let later = f.at(&mut p, Place::Handle(&fh), &write(held, 0, UNSTABLE, b"b")?)?;
+    assert_eq!(later.status, 0);
+    assert_eq!(&later.words()[..2], [1, 2], "committed FILE_SYNC4");
+    assert_eq!(later.body.get(8..16), Some(&expected[..]));
+    Ok(())
+}
+
+// RFC 8881 §18.3.2: COMMIT4args is `offset4 offset; count4 count`, twelve
+// bytes. Fewer do not decode (BADXDR) and flush nothing; exactly twelve are
+// consumed so the operation after COMMIT decodes (GETFH answers).
+#[test]
+fn wb_commit_consumes_exactly_twelve_bytes() -> Result<()> {
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let mut p = f.caller(true)?;
+    let mut args = Output::default();
+    args.quad(0x0102_0304_0506_0708);
+    args.word(0x090a_0b0c);
+    for len in 0..12 {
+        let short = raw(OP_COMMIT, args.0.get(..len).ok_or(BAD_XDR)?);
+        let got = f.on(&mut p, b"item", &short)?.status;
+        assert_eq!(got, BAD_XDR.0, "{len} bytes");
+    }
+    let (full, getfh) = (raw(OP_COMMIT, &args.0), raw(OP_GETFH, &[]));
+    let reply = f.at_all(&mut p, Place::Child(b"item"), &[&full, &getfh])?;
+    assert_eq!(reply.status, 0, "COMMIT then GETFH");
+    Ok(())
+}
