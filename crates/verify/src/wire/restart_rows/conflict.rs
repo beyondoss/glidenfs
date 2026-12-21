@@ -57,7 +57,7 @@ pub(crate) fn io_recovery_conflict(
         let mut boot = Boot::open(&mut rec, nonce ^ salt)?;
         let claim = open_previous_both(boot.client)?;
         let reclaimed = exchange(&mut rec, &mut boot, (open_step, &[], &file, claim))?;
-        let held = open_stateid(&reclaimed)?;
+        let held = open_stateid(&reclaimed).map_err(|e| format!("{open_step}: {e}"))?;
         let lock = lock_open(WRITE_LT, true, &held, boot.client, (X_BYTE, 1))?;
         exchange(&mut rec, &mut boot, (lock_step, rows, &file, lock))?;
     }
