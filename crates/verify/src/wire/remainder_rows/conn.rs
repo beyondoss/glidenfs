@@ -3,8 +3,8 @@
 //! (`client.wire`, `client-c.wire`).
 use super::super::evidence::{Export, Recorder, create_session, granted, ops};
 use super::super::*;
-use super::{SEQ4, TRUNK1, TRUNK2};
 use super::clients::{Session, confirm, new_client};
+use super::{SEQ4, TRUNK1, TRUNK2};
 use std::path::Path;
 
 const OP_DESTROY_SESSION: u32 = 44;
@@ -23,7 +23,11 @@ pub(crate) fn check(
     let mut session = confirm(&mut rec, ("q4-session", &[]), client)?;
     session.call(&mut rec, ("q4-first", &[SEQ4]), (&Call::default(), 0))?;
     rec.second_connection()?;
-    session.call(&mut rec, ("q4-unbound-connection", &[SEQ4]), (&Call::default(), 0))?;
+    session.call(
+        &mut rec,
+        ("q4-unbound-connection", &[SEQ4]),
+        (&Call::default(), 0),
+    )?;
     rec.to(Export::A)?;
 
     // TRUNK1: one client, two sessions (§2.10.2).
@@ -35,13 +39,20 @@ pub(crate) fn check(
         1,
         &create_session(client.id, client.first + 1),
     )?;
-    let mut second_session = Session { id: granted(&sent.reply)?.0, next: 1 };
+    let mut second_session = Session {
+        id: granted(&sent.reply)?.0,
+        next: 1,
+    };
     // TRUNK2: both sessions work, the first is destroyed, the second still works.
     first.call(&mut rec, ("t2-first", &[TRUNK2]), (&Call::default(), 0))?;
     second_session.call(&mut rec, ("t2-second", &[TRUNK2]), (&Call::default(), 0))?;
     let mut destroy = ops(&[OP_DESTROY_SESSION]);
     destroy.0.extend_from_slice(&first.id);
     rec.call("t2-destroy-first", &[TRUNK2], 1, &destroy)?;
-    second_session.call(&mut rec, ("t2-second-after", &[TRUNK2]), (&Call::default(), 0))?;
+    second_session.call(
+        &mut rec,
+        ("t2-second-after", &[TRUNK2]),
+        (&Call::default(), 0),
+    )?;
     rec.finish(dir)
 }

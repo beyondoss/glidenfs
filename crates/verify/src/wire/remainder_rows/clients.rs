@@ -2,19 +2,20 @@
 //! (RFC 8881 §18.35.4, §18.36.3, §18.50.3, §18.51.3, §2.10.6.1). Every test of those families starts with a
 //! client of its own, so each step group here makes one: a new owner string, then EXCHANGE_ID, CREATE_SESSION.
 //! Only the fixture file is read; nothing in the tree changes.
-use super::super::evidence::{
-    OP_PUTROOTFH, Recorder, Rows, Sent, compound_results, create_session, granted, ops,
-    sequence, then,
-};
 use super::super::commit_rows::SEQUENCE_BODY;
-use super::super::*;
-use super::{
-    Claim, CSESS1, CSESS2, CSESS2B, CSESS4, CSESS5, CSESS5A, CSESS5B, CSESS7, CSESS8, CSESS18,
-    CSESS19, CSESS24, CSESS26, CSESS27, DESCID1, DESCID2, DESCID4, DESCID5, DESCID6, DESCID8, EID3,
-    EID5B, EID5D, EID5F, EID5H, EID6, EID6B, EID6D, EID6F, EID6H, EID8, RECC1, RECC2, RECC3, RECC4,
-    DELEG4, DELEG9, SEQ9C, SEQ9E, SEQ9F, SEQ11, SEQ12, directory_handle, file_handle, open_call,
+use super::super::evidence::{
+    OP_PUTROOTFH, Recorder, Rows, Sent, compound_results, create_session, granted, ops, sequence,
+    then,
 };
 use super::super::io_recovery_rows::close;
+use super::super::*;
+use super::{
+    CSESS1, CSESS2, CSESS2B, CSESS4, CSESS5, CSESS5A, CSESS5B, CSESS7, CSESS8, CSESS18, CSESS19,
+    CSESS24, CSESS26, CSESS27, Claim, DELEG4, DELEG9, DESCID1, DESCID2, DESCID4, DESCID5, DESCID6,
+    DESCID8, EID3, EID5B, EID5D, EID5F, EID5H, EID6, EID6B, EID6D, EID6F, EID6H, EID8, RECC1,
+    RECC2, RECC3, RECC4, SEQ9C, SEQ9E, SEQ9F, SEQ11, SEQ12, directory_handle, file_handle,
+    open_call,
+};
 use std::path::Path;
 
 const OP_EXCHANGE_ID: u32 = 42;
@@ -258,7 +259,10 @@ fn exchange_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     }
     rec.call("e3-long-impl-array", &[EID3], 1, &long)?;
     // RFC 8881 §18.35.3: EXCHANGE_ID without SEQUENCE must be the only operation.
-    let not_only = then(exchange(nonce, "e8", (FIRST_INCARNATION, 0))?, &ops(&[OP_PUTROOTFH]));
+    let not_only = then(
+        exchange(nonce, "e8", (FIRST_INCARNATION, 0))?,
+        &ops(&[OP_PUTROOTFH]),
+    );
     rec.call("e8-not-only", &[EID8], 2, &not_only)?;
     Ok(())
 }
@@ -280,7 +284,11 @@ fn create_session_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         id: session_after_sequence(&sent.reply)?,
         next: 1,
     };
-    second.call(rec, ("cs2-use-second", &[CSESS2]), (&ops(&[OP_PUTROOTFH]), 1))?;
+    second.call(
+        rec,
+        ("cs2-use-second", &[CSESS2]),
+        (&ops(&[OP_PUTROOTFH]), 1),
+    )?;
     let other = new_client(rec, ("cs2b-exchange", &[]), (nonce, "cs2b"))?;
     let after = then(
         sequence(&first.id, first.next, 0, false),
@@ -294,7 +302,11 @@ fn create_session_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     other_session.call(rec, ("cs2b-use", &[CSESS2B]), (&ops(&[OP_PUTROOTFH]), 1))?;
     // The contrived replay: the slot starts one below the first sequence ID.
     let c = new_client(rec, ("cs4-exchange", &[]), (nonce, "cs4"))?;
-    create_at(rec, ("cs4-contrived", &[CSESS4]), (c.id, c.first.wrapping_sub(1)))?;
+    create_at(
+        rec,
+        ("cs4-contrived", &[CSESS4]),
+        (c.id, c.first.wrapping_sub(1)),
+    )?;
     // A replay of a successful CREATE_SESSION returns the cached result: alone, then from the second
     // session's SEQUENCE, then as the second CREATE_SESSION of a COMPOUND replayed without SEQUENCE.
     let c = new_client(rec, ("cs5-exchange", &[]), (nonce, "cs5"))?;
@@ -312,16 +324,27 @@ fn create_session_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let c = new_client(rec, ("cs5b-exchange", &[]), (nonce, "cs5b"))?;
     let session = confirm(rec, ("cs5b-first", &[]), c)?;
     let next = c.first.wrapping_add(1);
-    let second = then(sequence(&session.id, 1, 0, false), &create_session(c.id, next));
+    let second = then(
+        sequence(&session.id, 1, 0, false),
+        &create_session(c.id, next),
+    );
     rec.call("cs5b-second", &[CSESS5B], 2, &second)?;
     create_at(rec, ("cs5b-replay", &[CSESS5B]), (c.id, next))?;
     // A sequence ID two ahead, and one behind, of the slot is SEQ_MISORDERED.
     let c = new_client(rec, ("cs7-exchange", &[]), (nonce, "cs7"))?;
     confirm(rec, ("cs7-session", &[]), c)?;
-    create_at(rec, ("cs7-ahead", &[CSESS7]), (c.id, c.first.wrapping_add(2)))?;
+    create_at(
+        rec,
+        ("cs7-ahead", &[CSESS7]),
+        (c.id, c.first.wrapping_add(2)),
+    )?;
     let c = new_client(rec, ("cs8-exchange", &[]), (nonce, "cs8"))?;
     confirm(rec, ("cs8-session", &[]), c)?;
-    create_at(rec, ("cs8-behind", &[CSESS8]), (c.id, c.first.wrapping_sub(1)))?;
+    create_at(
+        rec,
+        ("cs8-behind", &[CSESS8]),
+        (c.id, c.first.wrapping_sub(1)),
+    )?;
     // ca_rdma_ird holds at most one element.
     for (steps, rows, tag, rdma) in [
         (("cs18-exchange", "cs18-one-ird"), CSESS18, "cs18", RDMA_ONE),
@@ -394,7 +417,11 @@ fn destroy_clientid_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let holder = new_client(rec, ("d2-exchange-holder", &[]), (nonce, "d2h"))?;
     let mut session = confirm(rec, ("d2-session", &[]), holder)?;
     let other = new_client(rec, ("d2-exchange-other", &[]), (nonce, "d2o"))?;
-    session.call(rec, ("d2-destroy-other", &[DESCID2]), (&destroy(other.id), 1))?;
+    session.call(
+        rec,
+        ("d2-destroy-other", &[DESCID2]),
+        (&destroy(other.id), 1),
+    )?;
     session.call(
         rec,
         ("d4-destroy-unknown", &[DESCID4]),
@@ -405,7 +432,12 @@ fn destroy_clientid_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
         ("d5-destroy-own", &[DESCID5]),
         (&destroy(holder.id), 1),
     )?;
-    rec.call("d6-destroy-with-session", &[DESCID6], 1, &destroy(holder.id))?;
+    rec.call(
+        "d6-destroy-with-session",
+        &[DESCID6],
+        1,
+        &destroy(holder.id),
+    )?;
     Ok(())
 }
 
@@ -498,18 +530,32 @@ fn settled_client(
 /// RFC 8881 §18.16.3: OPEN4_SHARE_ACCESS_WANT_NO_DELEG is answered without a delegation, and a client
 /// that asks for a read delegation while another client holds the file open for write does not get one.
 fn delegation_rows(rec: &mut Recorder<'_>, nonce: u64) -> Result<()> {
-    let (c, mut session) = settled_client(rec, (nonce, "d4"), ["d4-exchange", "d4-session", "d4-reclaim"])?;
+    let (c, mut session) = settled_client(
+        rec,
+        (nonce, "d4"),
+        ["d4-exchange", "d4-session", "d4-reclaim"],
+    )?;
     let open = open_data(c.id, ACCESS_READ | WANT_NO_DELEG, b"remainder-d4")?;
     session.call(rec, ("d4-no-deleg", &[DELEG4]), (&open, 4))?;
-    let (a, mut session_a) = settled_client(rec, (nonce, "d9a"), ["d9a-exchange", "d9a-session", "d9a-reclaim"])?;
+    let (a, mut session_a) = settled_client(
+        rec,
+        (nonce, "d9a"),
+        ["d9a-exchange", "d9a-session", "d9a-reclaim"],
+    )?;
     let open = open_data(a.id, ACCESS_BOTH, b"remainder-d9a")?;
     let sent = session_a.call(rec, ("d9-write-open", &[]), (&open, 4))?;
     let stateid = opened_in_fixture(&sent.reply)?;
-    let (b, mut session_b) = settled_client(rec, (nonce, "d9b"), ["d9b-exchange", "d9b-session", "d9b-reclaim"])?;
+    let (b, mut session_b) = settled_client(
+        rec,
+        (nonce, "d9b"),
+        ["d9b-exchange", "d9b-session", "d9b-reclaim"],
+    )?;
     let open = open_data(b.id, ACCESS_READ | WANT_READ_DELEG, b"remainder-d9b")?;
     session_b.call(rec, ("d9-read-want-deleg", &[DELEG9]), (&open, 4))?;
     let close = then(file_handle()?, &close(&stateid));
-    session_a.call(rec, ("d9-write-close", &[]), (&close, 5)).map(|_| ())
+    session_a
+        .call(rec, ("d9-write-close", &[]), (&close, 5))
+        .map(|_| ())
 }
 
 /// The stateid of the OPEN that follows SEQUENCE, PUTROOTFH and the two LOOKUPs of `directory_handle`.

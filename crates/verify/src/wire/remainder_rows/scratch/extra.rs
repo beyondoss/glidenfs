@@ -3,14 +3,14 @@
 //! rename over an open file, VERIFY of the mandatory attributes and the replay of RENAME (RFC 8881
 //! §18.4, §18.14, §18.16, §18.26, §18.31, §16.2.3.1.2, §2.10.6.1.3). Device nodes are created without a
 //! row, so the capture records whether either peer lets a client make them.
-use super::super::{
-    CSID2, CSID4, CSID5, CSID8, CSID9, CSID10, Claim, LKPP1A, LKPP1F, LKPP1S, OPEN6, OPEN7,
-    OPEN8, PUTFH1A, PUTFH1F, PUTFH1S, RNM1F, RNM1S, RNM2A, RNM2F, RNM2S, RNM3A, RNM3F, RNM3S, RNM21,
-    SEC1, SEC2, SEQ9B, SEQ9D, SEQ10B, VF1R, file_handle, open_call,
-};
 use super::super::evidence::compound_results;
-use super::super::locking_rows::{StateId, lock_new, locku};
 use super::super::io_recovery_rows::opened;
+use super::super::locking_rows::{StateId, lock_new, locku};
+use super::super::{
+    CSID2, CSID4, CSID5, CSID8, CSID9, CSID10, Claim, LKPP1A, LKPP1F, LKPP1S, OPEN6, OPEN7, OPEN8,
+    PUTFH1A, PUTFH1F, PUTFH1S, RNM1F, RNM1S, RNM2A, RNM2F, RNM2S, RNM3A, RNM3F, RNM3S, RNM21, SEC1,
+    SEC2, SEQ9B, SEQ9D, SEQ10B, VF1R, file_handle, open_call,
+};
 use super::*;
 
 const OP_LOOKUPP: u32 = 16;
@@ -152,12 +152,18 @@ impl Tree<'_, '_> {
         self.go(put.0, put.1, (&then(putfh(handle)?, &getfh()), 2))?;
         self.go(up.0, up.1, (&then(putfh(handle)?, &ops(&[OP_LOOKUPP])), 2))?;
         let body = then(
-            then(then(putfh(handle)?, &ops(&[OP_SAVEFH])), &self.in_scratch()?),
+            then(
+                then(putfh(handle)?, &ops(&[OP_SAVEFH])),
+                &self.in_scratch()?,
+            ),
             &rename_of(b"a", b"b")?,
         );
         self.go(saved.0, saved.1, (&body, 4))?;
         let body = then(
-            then(then(self.in_scratch()?, &ops(&[OP_SAVEFH])), &putfh(handle)?),
+            then(
+                then(self.in_scratch()?, &ops(&[OP_SAVEFH])),
+                &putfh(handle)?,
+            ),
             &rename_of(b"a", b"b")?,
         );
         self.go(current.0, current.1, (&body, 4)).map(|_| ())
@@ -169,11 +175,17 @@ impl Tree<'_, '_> {
 pub(super) fn special_nodes(t: &mut Tree<'_, '_>) -> Result<()> {
     let fifo = t.make_node(
         ("r4-mkfifo", "r4-lookup-fifo"),
-        &Node { kind: NF4FIFO, name: "p1" },
+        &Node {
+            kind: NF4FIFO,
+            name: "p1",
+        },
     )?;
     let socket = t.make_node(
         ("r4-mksock", "r4-lookup-sock"),
-        &Node { kind: NF4SOCK, name: "k1" },
+        &Node {
+            kind: NF4SOCK,
+            name: "k1",
+        },
     )?;
     let link = t.handle_of("r4-lookup-lnk", &[], "lnk2")?;
     t.probe_object(
@@ -215,10 +227,16 @@ pub(super) fn special_nodes(t: &mut Tree<'_, '_>) -> Result<()> {
 /// OPEN6, OPEN7 and OPEN8: exclusive create, CLAIM_FH and CLOSE with a zero seqid (RFC 8881 §18.16.3,
 /// §8.2.2).
 pub(super) fn opens(t: &mut Tree<'_, '_>) -> Result<()> {
-    let first = then(t.in_scratch()?, &open_exclusive(t.client, "x1", VERIFIER_A)?);
+    let first = then(
+        t.in_scratch()?,
+        &open_exclusive(t.client, "x1", VERIFIER_A)?,
+    );
     let sent = t.go("r4-open-exclusive", &[OPEN6], (&first, 2))?;
     t.close_by_name(("r4-lookup-x1", "r4-close-x1"), &sent, "x1")?;
-    let other = then(t.in_scratch()?, &open_exclusive(t.client, "x1", VERIFIER_B)?);
+    let other = then(
+        t.in_scratch()?,
+        &open_exclusive(t.client, "x1", VERIFIER_B)?,
+    );
     t.go("r4-open-exclusive-other", &[OPEN6], (&other, 2))?;
 
     let handle = t.make_file(("r4-open-o7", "r4-close-o7"), &[], "o7")?;
@@ -238,7 +256,11 @@ pub(super) fn opens(t: &mut Tree<'_, '_>) -> Result<()> {
     t.close_open("r4-claim-fh-close", &[], (&stateid, &handle))?;
 
     let (open, handle) = t.open_keep("r4-open-o8", &[], "o8")?;
-    t.close_open("r4-close-seqid-zero", &[OPEN8], (&seqid_zero(&open), &handle))
+    t.close_open(
+        "r4-close-seqid-zero",
+        &[OPEN8],
+        (&seqid_zero(&open), &handle),
+    )
 }
 
 /// CSID2 to CSID10: operations that take the current stateid, in the COMPOUND that produced it.
@@ -246,7 +268,11 @@ pub(super) fn current_stateid(t: &mut Tree<'_, '_>) -> Result<()> {
     let client = t.client;
     // LOCK then LOCKU, and LOCK, WRITE, LOCKU, CLOSE, each on an open the previous COMPOUND made.
     let (open, handle) = t.open_keep("r4-open-c2", &[], "c2")?;
-    let lock = lock_new((WRITE_LT, WHOLE_FILE.0, WHOLE_FILE.1), (&open, 0, 0), (client, LOCK_OWNER))?;
+    let lock = lock_new(
+        (WRITE_LT, WHOLE_FILE.0, WHOLE_FILE.1),
+        (&open, 0, 0),
+        (client, LOCK_OWNER),
+    )?;
     let body = then(
         then(putfh(&handle)?, &lock),
         &locku(WRITE_LT, 0, &CURRENT, WHOLE_FILE.0, WHOLE_FILE.1),
@@ -254,10 +280,17 @@ pub(super) fn current_stateid(t: &mut Tree<'_, '_>) -> Result<()> {
     t.go("r4-lock-locku-current", &[CSID2], (&body, 3))?;
     t.close_open("r4-close-c2", &[], (&open, &handle))?;
     let (open, handle) = t.open_keep("r4-open-c4", &[], "c4")?;
-    let lock = lock_new((WRITE_LT, WHOLE_FILE.0, WHOLE_FILE.1), (&open, 0, 0), (client, LOCK_OWNER))?;
+    let lock = lock_new(
+        (WRITE_LT, WHOLE_FILE.0, WHOLE_FILE.1),
+        (&open, 0, 0),
+        (client, LOCK_OWNER),
+    )?;
     let body = then(
         then(
-            then(then(putfh(&handle)?, &lock), &write(&CURRENT, CLAIM_FH_OFFSET, FILE_SYNC4, PAYLOAD)?),
+            then(
+                then(putfh(&handle)?, &lock),
+                &write(&CURRENT, CLAIM_FH_OFFSET, FILE_SYNC4, PAYLOAD)?,
+            ),
             &locku(WRITE_LT, 0, &CURRENT, WHOLE_FILE.0, WHOLE_FILE.1),
         ),
         &close(&open),
@@ -284,10 +317,14 @@ pub(super) fn current_stateid(t: &mut Tree<'_, '_>) -> Result<()> {
     let sent = t.go("r4-open-free-close-current", &[CSID9], (&body, 5))?;
     t.close_by_name(("r4-lookup-c9", "r4-close-c9"), &sent, "c9")?;
     let body = then(
-        then(then(then(t.create("c10")?, &ops(&[OP_SAVEFH])), &t.in_scratch()?), &ops(&[OP_RESTOREFH])),
+        then(
+            then(then(t.create("c10")?, &ops(&[OP_SAVEFH])), &t.in_scratch()?),
+            &ops(&[OP_RESTOREFH]),
+        ),
         &close(&CURRENT),
     );
-    t.go("r4-open-savefh-restorefh-close", &[CSID10], (&body, 6)).map(|_| ())
+    t.go("r4-open-savefh-restorefh-close", &[CSID10], (&body, 6))
+        .map(|_| ())
 }
 
 /// RENAME of a file over another that a client holds open (RFC 8881 §18.26.4), then the CLOSE of the
@@ -303,14 +340,20 @@ pub(super) fn stale_rename(t: &mut Tree<'_, '_>) -> Result<()> {
 pub(super) fn replayed_renames(t: &mut Tree<'_, '_>) -> Result<()> {
     t.make_file(("r4-open-q9b", "r4-close-q9b"), &[], "q9b")?;
     let body = t.rename_body(b"q9b", b"q9bn")?;
-    let first = t.slot.call_caching(t.rec, "r4-q9b-first", &[SEQ9B], ((&body, 4), true))?;
+    let first = t
+        .slot
+        .call_caching(t.rec, "r4-q9b-first", &[SEQ9B], ((&body, 4), true))?;
     t.rec.resend("r4-q9b-replay", &[SEQ9B], &first.request)?;
     let body = t.rename_body(b"", b"q9dn")?;
-    let first = t.slot.call_caching(t.rec, "r4-q9d-first", &[SEQ9D], ((&body, 4), true))?;
+    let first = t
+        .slot
+        .call_caching(t.rec, "r4-q9d-first", &[SEQ9D], ((&body, 4), true))?;
     t.rec.resend("r4-q9d-replay", &[SEQ9D], &first.request)?;
     t.make_file(("r4-open-q10", "r4-close-q10"), &[], "q10")?;
     let body = t.rename_body(b"q10", b"q10n")?;
-    let first = t.slot.call_caching(t.rec, "r4-q10-first", &[SEQ10B], ((&body, 4), false))?;
+    let first = t
+        .slot
+        .call_caching(t.rec, "r4-q10-first", &[SEQ10B], ((&body, 4), false))?;
     t.rec.resend("r4-q10-replay", &[SEQ10B], &first.request)?;
     Ok(())
 }
@@ -328,11 +371,14 @@ pub(super) fn fixture_objects(t: &mut Tree<'_, '_>) -> Result<()> {
     let sent = t.go(
         "r4-getattr-mandatory",
         &[],
-        (&then(file_handle()?, &{
-            let mut g = Call::default();
-            g.0.append(&mut getattr.0);
-            g
-        }), 5),
+        (
+            &then(file_handle()?, &{
+                let mut g = Call::default();
+                g.0.append(&mut getattr.0);
+                g
+            }),
+            5,
+        ),
     )?;
     let attributes = mandatory_attributes(&sent.reply)?;
     let body = then(file_handle()?, &attributes);

@@ -13,7 +13,8 @@ use super::super::evidence::{
 };
 use super::super::*;
 use super::{
-    CB01, CB03, CB09, CB17, CB21, CSESS20, CSESS21, FIXTURE_FILE, FIXTURE_PATH, OP_OPEN, OP_RECLAIM_COMPLETE, Slot,
+    CB01, CB03, CB09, CB17, CB21, CSESS20, CSESS21, FIXTURE_FILE, FIXTURE_PATH, OP_OPEN,
+    OP_RECLAIM_COMPLETE, Slot,
 };
 use std::fs::File;
 use std::path::Path;
@@ -277,13 +278,24 @@ pub(crate) fn check_programs(
         rec.set_callback_program(program);
         let (client, first) = setup(&mut rec, nonce ^ u64::from(program), &[])?;
         rec.call(
-            if tag == "a" { "csp-session-a" } else { "csp-session-b" },
+            if tag == "a" {
+                "csp-session-a"
+            } else {
+                "csp-session-b"
+            },
             &[],
             1,
             &callback_session_for((client, first), program)?,
         )?;
         if peer == Peer::GlideNfs {
-            rec.callback(if tag == "a" { "csp-null-a" } else { "csp-null-b" }, &[rows])?;
+            rec.callback(
+                if tag == "a" {
+                    "csp-null-a"
+                } else {
+                    "csp-null-b"
+                },
+                &[rows],
+            )?;
         }
     }
     rec.finish(dir)
