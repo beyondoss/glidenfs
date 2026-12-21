@@ -2,7 +2,9 @@
 //! §16.2.3, §18.45, §18.47, §12.1). Each step is one COMPOUND. The outcome each row requires lives in
 //! verify/evidence/remainder.toml and is decided by verify/duvet/rowev.py from the capture, never here.
 use super::commit_rows::lookup;
-use super::evidence::{OP_PUTROOTFH, Recorder, Rows, Sent, open_session, ops, sequence, setup, then};
+use super::evidence::{
+    OP_PUTROOTFH, Recorder, Rows, Sent, open_session, ops, sequence, setup, then,
+};
 use super::*;
 use std::path::Path;
 

@@ -71,7 +71,11 @@ pub(crate) fn check(
     let mut res = compound_results(&created.reply)?;
     res.op(43)?;
     let session: [u8; 16] = res.fixed()?;
-    let mut slot = Slot { session, next: 1 };
+    let mut slot = Slot {
+        session,
+        slot: 0,
+        next: 1,
+    };
     let reclaim = slot.call(
         &mut rec,
         "reclaim-complete",
@@ -189,7 +193,11 @@ fn grant(rec: &mut Recorder<'_>, slot: &mut Slot, client: u64) -> Result<[u8; 16
 fn conflict(driver: &mut Recorder<'_>, nonce: u64) -> Result<()> {
     let (client, first) = setup(driver, nonce ^ 1, &[])?;
     let session = open_session(driver, client, first, &[])?;
-    let mut slot = Slot { session, next: 1 };
+    let mut slot = Slot {
+        session,
+        slot: 0,
+        next: 1,
+    };
     slot.step(
         driver,
         "driver-reclaim",
