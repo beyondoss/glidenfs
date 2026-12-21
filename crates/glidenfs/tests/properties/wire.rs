@@ -233,12 +233,17 @@ fn start() -> Res<Server> {
         .and_then(|l| l.local_addr())
         .map_err(|e| e.to_string())?
         .port();
-    let args: Vec<OsString> = vec![
+    let mut args: Vec<OsString> = Vec::new();
+    if recovery() {
+        recovery_files(&root)?;
+        args.push("--recovery".into());
+    }
+    args.extend([
         "127.0.0.1".into(),
         port.to_string().into(),
         root.into(),
         "127.0.0.1".into(),
-    ];
+    ]);
     std::thread::spawn(move || {
         let ended = glidenfs::serve_until(&args, &STOP);
         if let Ok(mut down) = DOWN.lock() {
@@ -259,6 +264,36 @@ fn start() -> Res<Server> {
         "the server never accepted a connection: {}",
         why.as_deref().unwrap_or("no error from serve_until")
     ))
+}
+
+/// Set to run the shared server with recovery (`--recovery`), as release
+/// deployments do. The concurrency suite runs itself a second time with it.
+pub(crate) const RECOVERY: &str = "GNFS_RECOVERY";
+
+pub(crate) fn recovery() -> bool {
+    std::env::var_os(RECOVERY).is_some()
+}
+
+/// The identity key and epoch file a new volume starts from.
+fn recovery_files(root: &std::path::Path) -> Res<()> {
+    use std::{io::Read, io::Write, os::unix::fs::OpenOptionsExt};
+    let mut key = [0_u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .map_err(|e| e.to_string())?;
+    for (file, contents) in [
+        (".glidenfs-key", &key[..]),
+        (".glidenfs-epoch", b"GNFSNEW1"),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join(file))
+            .and_then(|mut f| f.write_all(contents).and_then(|()| f.sync_all()))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn server() -> Res<&'static Server> {

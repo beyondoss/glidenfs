@@ -28,7 +28,7 @@ use crate::wire::{
     Boot, Client, Conn, Dec, Enc, How, Res, StateId, compound_args, fail, nfs, parse_compound,
     parse_reply,
 };
-use crate::{SHARE_DENIED, budget, change_size, open_modes, serial};
+use crate::{SHARE_DENIED, budget, change_size, open_modes, serial, set_size};
 use std::sync::{Barrier, Mutex};
 
 const OLD_STATEID: u32 = 10024;
@@ -358,6 +358,48 @@ fn two_conflicting_locks_have_exactly_one_holder() {
             |rs| racers_branches(rs, nfs::OK).complete(),
         )?;
         judge_racers("lock/lock", &results, nfs::OK, nfs::DENIED)
+    };
+    assert_eq!(run(), Ok(()));
+}
+
+/// RFC 8881 §18.30.3 lets a size SETATTR use the anonymous stateid, and
+/// §18.16.3 lets CLAIM_FH open the current filehandle. Two clients send one
+/// each for one file at the same instant: both MUST be answered NFS4_OK, in
+/// every round. With recovery on and a courtesy client present, a server that
+/// takes its recovery records and the file's lock in opposite orders for the
+/// two answers neither (audit F1); the read timeout then fails the test.
+#[test]
+fn a_size_setattr_racing_an_open_of_the_same_file_is_answered() {
+    let _turn = serial();
+    let rounds = budget("GNFS_ROUNDS", 600) as usize;
+    let run = || -> Res<()> {
+        let mut a = Client::new(2)?;
+        let b = Client::new(2)?;
+        let fh = make_file(&mut a, b"truncated")?;
+        let results = pair(
+            rounds,
+            [(a, (fh.clone(), true)), (b, (fh, false))],
+            |c, (fh, truncates), round| {
+                if *truncates {
+                    let anonymous = StateId {
+                        seq: 0,
+                        other: [0; 12],
+                    };
+                    return Ok((set_size(c, fh, anonymous, round as u64 % 2)?, None));
+                }
+                let owner = format!("o{}-{round}", c.clientid);
+                open_modes(c, fh, 3, 0, owner.as_bytes())
+            },
+            |c, (fh, _), id| match ops::close(c, fh, id)? {
+                nfs::OK => Ok(()),
+                s => fail(format!("CLOSE status {s}")),
+            },
+            |_| true,
+        )?;
+        match results.iter().find(|r| r.status != [nfs::OK; 2]) {
+            Some(r) => fail(format!("SETATTR and OPEN: statuses {:?}", r.status)),
+            None => Ok(()),
+        }
     };
     assert_eq!(run(), Ok(()));
 }
