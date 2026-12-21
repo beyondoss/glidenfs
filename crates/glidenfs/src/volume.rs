@@ -50,9 +50,9 @@ pub(crate) use recovery::{object_id, scan_reserving};
 pub(crate) mod ext4;
 mod grace;
 mod snapshot;
+use creation::Creation;
 #[cfg(test)]
 pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot};
-use creation::Creation;
 #[cfg(all(test, feature = "fixture"))]
 mod fault_rows;
 #[cfg(test)]
