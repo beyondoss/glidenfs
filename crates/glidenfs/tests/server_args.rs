@@ -178,7 +178,7 @@ fn the_fixture_listener_answers_only_its_peer() -> Result<()> {
         stream.read_exact(&mut vec![0; length])?;
         Ok(4 + length)
     };
-    let outcome = std::thread::scope(|scope| -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
         let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
         let work = || -> Result<()> {
             // The listener is ready once an attested connect is answered.
@@ -208,6 +208,5 @@ fn the_fixture_listener_answers_only_its_peer() -> Result<()> {
             .join()
             .map_err(|_| std::io::Error::other("server panicked"))??;
         result
-    });
-    outcome
+    })
 }
