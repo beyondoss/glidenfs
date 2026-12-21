@@ -1076,3 +1076,33 @@ offsets = [1447265]
 quote = "bool            rca_one_fs"
 step = "reclaim-global"
 expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
+
+[[row]]
+id = "ST-H08"
+case = "state"
+offsets = [464225]
+quote = "Without a valid stateid, the server"
+step = "sp-anon-read-denied"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:LOCKED"]
+
+[[row]]
+id = "ST-F16"
+case = "state"
+offsets = [962263]
+quote = "FREE_STATEID | NFS4ERR_BADXDR, NFS4ERR_BAD_STATEID,"
+
+[[row.check]]
+step = "free-unknown"
+expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
+
+[[row.check]]
+step = "free-open"
+expect = ["SEQUENCE:OK", "FREE_STATEID:LOCKS_HELD"]
+
+[[row]]
+id = "ST-X02"
+case = "state"
+offsets = [1210453]
+quote = "The OPENATTR operation is used to obtain the filehandle of the named"
+step = "sh-openattr"
+expect = ["SEQUENCE:OK", "PUTFH:OK", "OPENATTR:NOTSUPP"]

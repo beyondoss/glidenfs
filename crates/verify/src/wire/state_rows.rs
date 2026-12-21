@@ -146,6 +146,9 @@ const T02: (&str, &[u64]) = ("ST-T02", &[1_437_328]);
 const F02: (&str, &[u64]) = ("ST-F02", &[1_353_602]);
 const F12: (&str, &[u64]) = ("ST-F12", &[389_087]);
 const K01: (&str, &[u64]) = ("ST-K01", &[1_447_265]);
+const H08: (&str, &[u64]) = ("ST-H08", &[464_225]);
+const F16: (&str, &[u64]) = ("ST-F16", &[962_263]);
+const X02: (&str, &[u64]) = ("ST-X02", &[1_210_453]);
 
 /// Salt for the second client's EXCHANGE_ID, so it is a different client than the first.
 const SECOND_CLIENT_SALT: u64 = 0xb0b;
@@ -568,7 +571,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "free-open",
-        &[F05],
+        &[F05, F16],
         2,
         &then(next(false), &free(&s2)),
     )?;
@@ -655,7 +658,7 @@ pub(crate) fn check(
     step(
         &mut rec,
         "free-unknown",
-        &[F11],
+        &[F11, F16],
         2,
         &then(next(false), &free(&bogus(1))),
     )?;

@@ -6,6 +6,7 @@ use super::scratch::{create_dir, named};
 use super::*;
 use crate::wire::locking_rows::open_result;
 
+const OP_OPENATTR: u32 = 19;
 const DIR: &str = "shr";
 const FILE: &str = "h";
 const ACCESS_WRITE: u32 = 2;
@@ -175,6 +176,10 @@ pub(super) fn run(
     )?;
     let empty = named_open(a, "sx", ACCESS_READ, DENY_NONE, Claim::Null(""))?;
     send(rec, a, "sh-open-empty-name", &[O17], 2, &in_dir(&empty)?)?;
+    // OPENATTR is optional (§18.17); neither peer supports named attributes.
+    let mut openattr = ops(&[OP_OPENATTR]);
+    openattr.words(&[0]);
+    send(rec, a, "sh-openattr", &[X02], 2, &at_file(&openattr)?)?;
     // Without a current filehandle CLOSE is NOFILEHANDLE; without a session RECLAIM_COMPLETE is refused.
     send(rec, a, "sh-close-no-fh", &[C11], 1, &close(0, &downgraded))?;
     rec.call("sh-reclaim-no-session", &[K12], 1, &reclaim_complete(false))?;

@@ -35,7 +35,7 @@ pub(super) fn run(
     let reply = send(rec, b, "sp-open-deny", &[], 2, &call)?;
     let denying = open_stateid(&reply, &[22])?;
     let call = at_file(handles, &read(&ANONYMOUS))?;
-    send(rec, a, "sp-anon-read-denied", &[S12], 2, &call)?;
+    send(rec, a, "sp-anon-read-denied", &[S12, H08], 2, &call)?;
     let call = at_file(handles, &read(&BYPASS))?;
     send(rec, a, "sp-bypass-read-denied", &[S14], 2, &call)?;
     let call = at_file(handles, &close(0, &denying))?;
