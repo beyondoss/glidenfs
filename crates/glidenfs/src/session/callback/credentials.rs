@@ -16,7 +16,7 @@ const PROGRAM: u32 = 0x4000_0001;
 const AUTH_NONE: u32 = 0;
 const AUTH_SYS: u32 = 1;
 /// RFC 8881 §20: CB_COMPOUND is procedure 1, CB_NULL procedure 0.
-const CB_NULL: u32 = 0;
+pub(crate) const CB_NULL: u32 = 0;
 pub(crate) const CB_COMPOUND: u32 = 1;
 /// RFC 8881 §20.8 and §20.9.
 pub(crate) const OP_CB_SEQUENCE: u32 = 11;
@@ -171,11 +171,31 @@ fn create_with(
     back_request: u32,
     slots: u32,
 ) -> Result<SessionId> {
+    create_back(
+        export,
+        client,
+        serial,
+        offer,
+        slots,
+        [back_request, 8192, 128],
+    )
+}
+
+/// CREATE_SESSION whose back channel takes `back` = request size, response
+/// size and operation count.
+fn create_back(
+    export: &Export,
+    client: ClientId,
+    serial: u32,
+    offer: &[u8],
+    slots: u32,
+    back: [u32; 3],
+) -> Result<SessionId> {
     let mut arg = Output::default();
     arg.quad(client.0);
     arg.words(&[serial, 0]);
     arg.words(&[0, 8192, 8192, 8192, 128, slots, 0]);
-    arg.words(&[0, back_request, 8192, 8192, 128, 8, 0]);
+    arg.words(&[0, back[0], back[1], 8192, back[2], 8, 0]);
     arg.word(PROGRAM);
     arg.0.extend_from_slice(offer);
     let mut reply = Output::default();
@@ -247,15 +267,39 @@ pub(crate) fn started_scarce(
     alts: &[Vec<u8>],
     slots: u32,
 ) -> Result<(Export, SessionId, Bindings)> {
-    // Request, cached reply (CREATE_SESSION caps it at 2128) and the slot.
-    let each = 8192 + 2128 + std::mem::size_of::<Mutex<crate::session::Slot>>();
-    let export = Export {
-        sessions: Sessions::with_space(each * slots as usize)?,
-        volume: Volume::new(std::path::Path::new("."))?,
-    };
+    let export = scarce_export(slots)?;
     let (client, ..) = exchange(&export.sessions, 1, 0)?;
     let session = create_with(&export, client, 1, &offer(alts)?, BACK_REQUEST, slots)?;
     Ok((export, session, Bindings::default()))
+}
+
+/// An export whose replay space holds exactly `slots` fore-channel slots.
+pub(crate) fn scarce_export(slots: u32) -> Result<Export> {
+    // Request, cached reply (CREATE_SESSION caps it at 2128) and the slot.
+    let each = 8192 + 2128 + std::mem::size_of::<Mutex<crate::session::Slot>>();
+    Ok(Export {
+        sessions: Sessions::with_space(each * slots as usize)?,
+        volume: Volume::new(std::path::Path::new("."))?,
+    })
+}
+
+/// A new session of `client` with `slots` fore slots and a back channel taking
+/// `ops` operations and `response` bytes per reply.
+pub(crate) fn create_shaped(
+    export: &Export,
+    client: ClientId,
+    slots: u32,
+    response: u32,
+    ops: u32,
+) -> Result<SessionId> {
+    create_back(
+        export,
+        client,
+        1,
+        &offer(&[none()])?,
+        slots,
+        [BACK_REQUEST, response, ops],
+    )
 }
 
 /// A new client of the export.

@@ -5,9 +5,10 @@
 use super::*;
 use crate::session::SessionId;
 use crate::session::callback_client::{
-    CB_COMPOUND, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer, backchannel_ctl,
-    bring_up, create_again, deliver, flush, new_client, next_call, none, offer, recall, restage,
-    started, started_scarce, started_sized, sys, sys_named, wake,
+    CB_COMPOUND, CB_NULL, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer,
+    backchannel_ctl, bring_up, create_again, create_shaped, deliver, flush, new_client, next_call,
+    none, offer, recall, restage, scarce_export, started, started_scarce, started_sized, sys,
+    sys_named, wake,
 };
 use crate::status::{INVAL, NO_SPACE};
 
@@ -706,6 +707,75 @@ fn a_refused_create_session_recalls_slots_and_the_reduced_session_frees_them() -
     assert!(
         create_again(&export, other, 2, GRANTED).is_ok(),
         "freed slots"
+    );
+    Ok(())
+}
+
+// RFC 8881 §20.8.3: "CB_RECALL_SLOT ... is the operation by which the server
+// reduces the number of slots" and §20.9.3 / §2.10.6.3: a callback is sent
+// only on a session whose back channel can carry it: the path is confirmed
+// (§19.1.3), and "csa_back_chan_attrs" give room for CB_SEQUENCE plus one
+// operation (ca_maxoperations at least 2) and its reply (ca_maxresponsesize
+// at least 84 bytes of CB_SEQUENCE and CB_RECALL_SLOT results). When a
+// CREATE_SESSION fails for want of space, the recall goes to a session that
+// can carry it, however much larger the unfit one is.
+#[test]
+fn a_slot_recall_goes_to_a_session_that_can_carry_it_and_to_the_one_with_the_most_to_give()
+-> Result<()> {
+    // (back-channel operations, response bytes, answers CB_NULL)
+    for (ops, response, up, name) in [
+        (1, 8192, true, "one operation"),
+        (128, 83, true, "83 reply bytes"),
+        (128, 8192, false, "unconfirmed path"),
+    ] {
+        let export = scarce_export(14)?;
+        let big = create_shaped(&export, new_client(&export, b"big")?, 8, response, ops)?;
+        let small = create_shaped(&export, new_client(&export, b"small")?, 6, 8192, 128)?;
+        let (mut big_wire, mut small_wire) = (Bindings::default(), Bindings::default());
+        if up {
+            bring_up(&export, big, &mut big_wire)?;
+        } else {
+            big_wire.bind(&export.sessions.find(big)?, 2)?;
+            // The CB_NULL probe goes unanswered.
+            assert_eq!(
+                next_call(&mut big_wire)?.map(|c| c.procedure),
+                Some(CB_NULL)
+            );
+        }
+        bring_up(&export, small, &mut small_wire)?;
+        let third = new_client(&export, b"third")?;
+        assert_eq!(create_again(&export, third, 1, 8), Err(NO_SPACE), "{name}");
+        assert!(next_call(&mut big_wire)?.is_none(), "{name}: unfit session");
+        let call = next_call(&mut small_wire)?.ok_or(INVAL)?;
+        let (_, _, rest) = cb_sequence(&call)?;
+        assert_eq!(rest.first().copied(), Some(OP_CB_RECALL_SLOT), "{name}");
+    }
+    // The smallest back channel that suffices: two operations, 84 bytes.
+    let export = scarce_export(8)?;
+    let only = create_shaped(&export, new_client(&export, b"only")?, 8, 84, 2)?;
+    let mut wire = Bindings::default();
+    bring_up(&export, only, &mut wire)?;
+    let other = new_client(&export, b"other")?;
+    assert_eq!(create_again(&export, other, 1, 8), Err(NO_SPACE));
+    let call = next_call(&mut wire)?.ok_or(INVAL)?;
+    assert_eq!(
+        cb_sequence(&call)?.2.first().copied(),
+        Some(OP_CB_RECALL_SLOT)
+    );
+    // Of two sessions that can both carry it, the one that gives the most.
+    let export = scarce_export(14)?;
+    let large = create_shaped(&export, new_client(&export, b"large")?, 8, 8192, 128)?;
+    let little = create_shaped(&export, new_client(&export, b"little")?, 6, 8192, 128)?;
+    let (mut large_wire, mut little_wire) = (Bindings::default(), Bindings::default());
+    bring_up(&export, large, &mut large_wire)?;
+    bring_up(&export, little, &mut little_wire)?;
+    let third = new_client(&export, b"third")?;
+    assert_eq!(create_again(&export, third, 1, 8), Err(NO_SPACE));
+    assert!(next_call(&mut little_wire)?.is_none(), "the smaller window");
+    let call = next_call(&mut large_wire)?.ok_or(INVAL)?;
+    assert_eq!(
+        cb_sequence(&call)?.2.first().copied(),
+        Some(OP_CB_RECALL_SLOT)
     );
     Ok(())
 }
