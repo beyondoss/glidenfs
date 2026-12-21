@@ -20,6 +20,7 @@ const EXCHANGE_ID: u32 = 42;
 const CREATE_SESSION: u32 = 43;
 const DESTROY_SESSION: u32 = 44;
 const BIND_CONN_TO_SESSION: u32 = 41;
+const DELEGPURGE: u32 = 7;
 const OPEN: u32 = 18;
 const PUTROOTFH: u32 = 24;
 const SEQUENCE: u32 = 53;
@@ -184,7 +185,8 @@ fn a_machine_credential_offer_is_accepted_noted_and_enforced() -> Result<()> {
             (
                 b"enforce-destroy",
                 SP4_MACH_CRED,
-                &[DESTROY_SESSION],
+                // DELEGPURGE (operation 7) is in the first bitmap word, DESTROY_SESSION in the second.
+                &[DELEGPURGE, DESTROY_SESSION],
                 0,
                 WRONG_CRED,
             ),

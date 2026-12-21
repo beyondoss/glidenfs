@@ -549,6 +549,14 @@ impl Registry {
 }
 
 impl Sessions {
+    /// The (clients, sessions) the registry holds: what a refused operation
+    /// must leave unchanged.
+    #[cfg(test)]
+    pub(crate) fn census(&self) -> Result<(usize, usize)> {
+        let table = lock(&self.table)?;
+        Ok((table.clients.len(), table.sessions.len()))
+    }
+
     pub(crate) fn set_owner(&mut self, owner: [u8; 18]) {
         self.owner = owner;
     }

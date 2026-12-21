@@ -1014,6 +1014,48 @@ mod tests {
         assert!(!negotiation_room(&table, ip(5)), "export cap of 16");
     }
 
+    /// A context whose lock is held is mid-step: it counts against the export
+    /// and against no source, so sixteen of them close the export to everyone.
+    #[test]
+    fn contexts_mid_step_count_against_the_export() {
+        let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
+        let contexts: Vec<_> = (0..16u8)
+            .map(|n| negotiating(Some(IpAddr::from([10, 0, 1, n]))))
+            .collect();
+        let mut held = Vec::new();
+        for (n, ctx) in (0u8..).zip(&contexts) {
+            assert!(negotiation_room(&table, None), "{n} mid-step contexts");
+            table.insert([n; 16], Arc::clone(ctx));
+            held.extend(ctx.lock());
+        }
+        assert!(!negotiation_room(&table, None), "the export cap of 16");
+    }
+
+    /// A new context recycles dead handles nobody holds, and keeps a closed
+    /// one a request still owns (the Arc a request retains through reply
+    /// signing), and a live negotiation.
+    #[test]
+    fn creating_a_context_recycles_only_unused_dead_handles() -> io::Result<()> {
+        let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
+        let make = || {
+            acceptor
+                .create(None)
+                .map_err(|_| io::Error::other("create"))
+        };
+        let (unused, context) = make()?;
+        crate::session::lock_io(&context)?.close();
+        drop(context);
+        let (owned, owned_context) = make()?;
+        crate::session::lock_io(&owned_context)?.close();
+        let (live, _) = make()?;
+        let (fresh, _) = make()?;
+        let table = crate::session::lock_io(&acceptor.contexts)?;
+        assert!(!table.contains_key(&unused), "an unused closed context was kept");
+        assert!(table.contains_key(&owned), "a closed context in use was recycled");
+        assert!(table.contains_key(&live) && table.contains_key(&fresh));
+        Ok(())
+    }
+
     /// Attack: a peer that did not begin a negotiation presents the handle
     /// in a CONTINUE (it learned or guessed it). Guarantee (ARCHITECTURE.md
     /// "Who can access a volume?"): a negotiation belongs to the address
@@ -1046,6 +1088,8 @@ mod tests {
         assert!(principal("alice").is_err());
         assert!(principal(r"alice\@REALM").is_err());
         assert!(principal("alice@ONE@TWO").is_err());
+        assert!(principal("alice@").is_err());
+        assert!(principal("@GLIDENFS.TEST").is_err());
         assert!(principal("alice@GLIDENFS.TEST").is_ok());
     }
 

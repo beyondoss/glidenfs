@@ -429,6 +429,73 @@ fn sequence_leaves_room_for_the_next_operations_failure() -> Result<()> {
     Ok(())
 }
 
+/// RFC 8881 §18.36.3 ("if a requester sends a request for which the size of
+/// the reply would exceed this value, the replier will return
+/// NFS4ERR_REP_TOO_BIG") with §2.10.6.4 (that status may come on a subsequent
+/// operation). The server decides before it acts: a refused EXCHANGE_ID
+/// creates no client and a refused CREATE_SESSION no session. The reply is
+/// the 80 bytes of RPC header, COMPOUND header and SEQUENCE, the echoed tag,
+/// the operation's 8, and its result: 80 bytes for EXCHANGE_ID (clientid 8,
+/// sequenceid 4, flags 4, spa_how 4, minor id 8, major id and scope 24 each
+/// for the 18-byte server owner, implementation ids 4) and 80 for
+/// CREATE_SESSION (session id 16, sequence 4, flags 4, two 28-byte channels).
+/// With maxresponsesize 256 the tag that fits exactly is 256 - 80 - 8 - 80 = 88.
+#[test]
+fn session_operations_are_refused_before_they_run_when_the_reply_would_not_fit() -> Result<()> {
+    const EXCHANGE_ID: u32 = 42;
+    const CREATE_SESSION: u32 = 43;
+    const FITS: usize = 88;
+    let f = Fixture::new()?;
+    // SEQUENCE on a fresh session, a tag of `tag` bytes, then `op`.
+    let call = |tag: usize, op: &Output| -> Result<(u32, u32)> {
+        let mut x = Output::default();
+        x.opaque(&vec![b't'; tag])?;
+        x.words(&[1, 2, 53]);
+        x.0.extend_from_slice(&f.session(256)?);
+        x.words(&[1, 0, 0, 0]);
+        x.0.extend_from_slice(&op.0);
+        f.outcome(&x)
+    };
+    let exchange = || -> Result<Output> {
+        let mut op = Output::default();
+        op.word(EXCHANGE_ID);
+        op.quad(1);
+        op.opaque(&random::<8>()?)?;
+        op.words(&[0, 0, 0]);
+        Ok(op)
+    };
+    // EXCHANGE_ID: the exact fit runs; one word more is refused unrun.
+    let (clients, sessions) = f.export.sessions.census()?;
+    assert_eq!(call(FITS + 4, &exchange()?)?, (10066, 2));
+    // Only the SEQUENCE session's own client and session exist.
+    assert_eq!(f.export.sessions.census()?, (clients + 1, sessions + 1));
+    assert_eq!(call(FITS, &exchange()?)?, (0, 2));
+    assert_eq!(f.export.sessions.census()?, (clients + 3, sessions + 2));
+    // CREATE_SESSION for an unconfirmed client.
+    let mut arg = Output::default();
+    arg.quad(1);
+    arg.opaque(&random::<8>()?)?;
+    arg.words(&[0, 0, 0]);
+    let mut reply = Output::default();
+    f.export
+        .sessions
+        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    let mut create = Output::default();
+    create.word(CREATE_SESSION);
+    create.quad(Input(&reply.0).quad()?);
+    create.words(&[1, 0]);
+    for _ in 0..2 {
+        create.words(&[0, 8192, 256, 256, 16, 1, 0]);
+    }
+    create.words(&[0, 0]);
+    let (_, sessions) = f.export.sessions.census()?;
+    assert_eq!(call(FITS + 4, &create)?, (10066, 2));
+    assert_eq!(f.export.sessions.census()?.1, sessions + 1);
+    assert_eq!(call(FITS, &create)?, (0, 2));
+    assert_eq!(f.export.sessions.census()?.1, sessions + 3);
+    Ok(())
+}
+
 #[test]
 fn cached_successful_prefix_survives_failed_tail() -> Result<()> {
     let f = Fixture::new()?;
