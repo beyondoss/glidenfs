@@ -178,10 +178,15 @@ impl Actor {
     }
 
     /// Read before an OPEN that may be delayed.
+    ///
+    /// `started` is read first and an anonymous I/O raises `anon_inflight`
+    /// first: one that had not raised `anon_started` when the mark read it
+    /// shows as a change, and one that had is in flight unless it is over.
     fn anon_mark(w: &World) -> AnonMark {
+        let started = w.anon_started.load(Ordering::SeqCst);
         AnonMark {
             inflight: w.anon_inflight.load(Ordering::SeqCst),
-            started: w.anon_started.load(Ordering::SeqCst),
+            started,
         }
     }
 
@@ -608,8 +613,9 @@ impl Actor {
                 .collect::<Vec<_>>()
         };
         let before = denied_by(&lock(&w.ledger));
-        w.anon_started.fetch_add(1, Ordering::SeqCst);
+        // In this order: see `anon_mark`.
         w.anon_inflight.fetch_add(1, Ordering::SeqCst);
+        w.anon_started.fetch_add(1, Ordering::SeqCst);
         let io = if write {
             write_anon(&mut self.client, &w.files[0], offset, &data).map(|(s, _)| (s, Vec::new()))
         } else {
