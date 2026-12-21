@@ -8,6 +8,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const OP_CREATE: u32 = 6;
 const OP_SETATTR: u32 = 34;
+/// RFC 8881 §15.1: NFS4ERR_IO and NFS4ERR_DELAY.
+const STATUS_IO: u32 = 5;
+const STATUS_DELAY: u32 = 10008;
 const V: &[u8] = b"v000";
 /// RFC 8881 §5.6 Table 4: attribute numbers, as bits of the second bitmap word.
 const TIME_ACCESS_SET: u32 = 1 << (48 - 32);
@@ -328,5 +331,44 @@ fn a_readdir_reply_exactly_the_limit_is_carried_and_one_byte_over_is_refused() -
         TOOSMALL,
         "one byte over maxcount"
     );
+    Ok(())
+}
+
+// Audit F8. RFC 8881 §15.1.1.4 makes NFS4ERR_IO a "hard error", so the server
+// is where its cause has to be found: a storage errno no rule expects (EIO),
+// and a shortage answered NFS4ERR_DELAY (EMFILE), are reported with the
+// operation (GETATTR, 9) and the errno; an ordinary refusal (ENOENT) is the
+// client's business and is not. A repeat is counted, not logged again (the
+// third is silent). The fault is in the statvfs behind space_avail (§5.8.2.12).
+#[test]
+fn an_unexpected_storage_error_is_reported_on_the_server() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut w = Wire::new(&f)?;
+    let mut req = Request::default();
+    req.at(&[V])?.getattr(42)?;
+    let cases = [
+        (2, 2, None),
+        (5, STATUS_IO, Some("storage_errors=1: operation 9")),
+        (5, STATUS_IO, Some("storage_errors=2: operation 9")),
+        (5, STATUS_IO, None),
+        (24, STATUS_DELAY, Some("resource_errors=1: operation 9")),
+    ];
+    for (errno, status, said) in cases {
+        let before = crate::server::reported();
+        let _armed = crate::volume::fault::arm(&format!("statvfs=errno:{errno}"))?;
+        assert_eq!(w.send(&req)?.status, status, "errno {errno}");
+        let counted: Vec<String> = crate::server::reports_since(before)
+            .into_iter()
+            .filter(|line| line.contains("_errors="))
+            .collect();
+        match said {
+            None => assert!(counted.is_empty(), "errno {errno}: {counted:?}"),
+            Some(said) => assert!(
+                matches!(&counted[..], [line] if line.starts_with(said)
+                    && line.ends_with(&format!("errno {errno}"))),
+                "errno {errno}: {counted:?}"
+            ),
+        }
+    }
     Ok(())
 }

@@ -37,8 +37,12 @@ mod courtesy;
 mod creation;
 mod data;
 mod durable;
+mod errors;
 #[cfg(test)]
 pub(crate) use durable::Directory as DurableDirectory;
+/// The fault points, armed by dispatcher tests (`nfs/tests`).
+#[cfg(test)]
+pub(crate) use durable::fault;
 /// A test arms a syscall fault for its thread, then drives COMPOUND.
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) use durable::fault::arm as arm_fault;
@@ -84,41 +88,6 @@ use state::{Grants, Other};
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
-impl From<io::Error> for Status {
-    fn from(error: io::Error) -> Self {
-        rustix::io::Errno::from_io_error(&error).map_or(Self(5), Self::from)
-    }
-}
-
-impl From<rustix::io::Errno> for Status {
-    fn from(errno: rustix::io::Errno) -> Self {
-        use rustix::io::Errno;
-        // RFC 5662 nfsstat4 numbers are independent of the host errno ABI.
-        match errno {
-            Errno::PERM => Self(1),
-            Errno::NOENT => NOENT,
-            Errno::NXIO => Self(6),
-            Errno::ACCESS => Self(13),
-            Errno::EXIST => Self(17),
-            Errno::XDEV => Self(18),
-            Errno::NOTDIR => Self(20),
-            Errno::ISDIR => Self(21),
-            Errno::INVAL => INVAL,
-            Errno::FBIG => Self(27),
-            Errno::NOSPC => Self(28),
-            Errno::ROFS => Self(30),
-            Errno::MLINK => Self(31),
-            Errno::NAMETOOLONG => Self(63),
-            Errno::NOTEMPTY => Self(66),
-            Errno::DQUOT => Self(69),
-            Errno::STALE => STALE,
-            Errno::LOOP => Self(10029),
-            Errno::MFILE | Errno::NFILE | Errno::NOMEM => DELAY,
-            _ => Self(5),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key(u64, u64);
 impl From<&Metadata> for Key {
@@ -362,6 +331,8 @@ pub(crate) struct Volume {
     /// Namespace changes whose catalog update failed and was repaired by
     /// dropping the affected entries (`after_effect`).
     catalog_repairs: std::sync::atomic::AtomicU64,
+    /// The unexpected storage errnos of this export's operations.
+    pub(crate) errors: errors::Unexpected,
     writeback: writeback::Writeback,
     /// This export's share of the process lock-owner pool (rank 4, with `locks`).
     lock_share: crate::pool::Share,
@@ -524,6 +495,7 @@ impl Volume {
             boot: random()?,
             stateids: std::sync::atomic::AtomicU64::new(0),
             catalog_repairs: std::sync::atomic::AtomicU64::new(0),
+            errors: errors::Unexpected::default(),
             //= rfc8881.txt#section-18.32.3
             //# This cookie MUST be unchanged during a single
             //# instance of the NFSv4.1 server and MUST be unique between instances

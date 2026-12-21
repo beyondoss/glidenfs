@@ -404,6 +404,20 @@ pub(crate) struct Connection<'a> {
 impl Execution<'_> {
     // One operation, after SEQUENCE.
     fn run(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget, following: u32) -> Result<()> {
+        let export = self.export;
+        export
+            .volume
+            .errors
+            .during(op.code(), || self.dispatch(op, out, budget, following))
+    }
+
+    fn dispatch(
+        &mut self,
+        op: &Op<'_>,
+        out: &mut Output,
+        budget: Budget,
+        following: u32,
+    ) -> Result<()> {
         let (export, session) = (self.export, self.session);
         let files = &mut self.files;
         let principal = &self.conn.principal;

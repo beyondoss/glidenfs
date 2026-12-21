@@ -534,6 +534,10 @@ The CLI registers SIGTERM and SIGINT with signal-hook. Failure to write
 or flush READY stops startup and requests listener shutdown. Diagnostics
 are best effort. A stderr write error must not unwind a worker holding a
 filesystem lock. A blocked output stream can still delay progress.
+A storage errno that no rule expects, answered NFS4ERR_IO, is reported as
+`storage_errors`; a descriptor or memory shortage, answered NFS4ERR_DELAY, as
+`resource_errors`. Both are counted per export, name the NFS operation number
+and the errno, and are logged at the first, second, fourth, eighth... event.
 Each listener checks
 for cancellation during its one-second poll cycle. Scoped threads keep
 the process alive while admitted work drains. A weak socket reference

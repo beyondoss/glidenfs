@@ -31,7 +31,7 @@ pub(crate) struct Export {
 // A failed diagnostic must not unwind a worker or poison filesystem locks.
 pub(crate) fn report(message: std::fmt::Arguments<'_>) {
     #[cfg(test)]
-    REPORTED.with(|n| n.set(n.get() + 1));
+    REPORTED.with(|said| said.borrow_mut().push(message.to_string()));
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
 
@@ -61,14 +61,20 @@ impl Counter {
 
 #[cfg(test)]
 thread_local! {
-    static REPORTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPORTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// How many diagnostics this thread has reported: a test reads what a fault
 /// said, since stderr is not capturable in process.
 #[cfg(test)]
 pub(crate) fn reported() -> usize {
-    REPORTED.with(std::cell::Cell::get)
+    REPORTED.with(|said| said.borrow().len())
+}
+
+/// What this thread's diagnostics from number `from` on said.
+#[cfg(test)]
+pub(crate) fn reports_since(from: usize) -> Vec<String> {
+    REPORTED.with(|said| said.borrow().iter().skip(from).cloned().collect())
 }
 
 /// The command line or a control command does not match the grammar.
