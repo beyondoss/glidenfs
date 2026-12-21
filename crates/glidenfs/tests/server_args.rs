@@ -169,9 +169,14 @@ fn the_fixture_listener_answers_only_its_peer() -> Result<()> {
         let mut stream = TcpStream::from(sock);
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.write_all(&null)?;
-        let mut bytes = Vec::new();
-        let _ = stream.read_to_end(&mut bytes);
-        Ok(bytes.len())
+        // One reply record, or nothing when the server closes unanswered.
+        let mut mark = [0; 4];
+        if stream.read_exact(&mut mark).is_err() {
+            return Ok(0);
+        }
+        let length = (u32::from_be_bytes(mark) & 0x7fff_ffff) as usize;
+        stream.read_exact(&mut vec![0; length])?;
+        Ok(4 + length)
     };
     let outcome = std::thread::scope(|scope| -> Result<()> {
         let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
@@ -189,6 +194,12 @@ fn the_fixture_listener_answers_only_its_peer() -> Result<()> {
             }
             assert!(got > 0, "the attested peer was not answered");
             assert_eq!(answer("127.0.0.2")?, 0, "an unattested peer got bytes");
+            // ARCHITECTURE.md "Who can access a volume?": a listener holds
+            // at most 256 connections, and a closed one no longer counts, so
+            // 300 one-call connections in a row are all answered.
+            for n in 0..300 {
+                assert!(answer("127.0.0.1")? > 0, "connection {n} was refused");
+            }
             Ok(())
         };
         let result = work();

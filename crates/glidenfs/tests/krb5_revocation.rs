@@ -199,3 +199,24 @@ fn the_service_list_names_what_a_listener_accepts() -> Result<()> {
     }
     Ok(())
 }
+
+// ARCHITECTURE.md: "A repeated command ... shares its reply" is for the same
+// port only; two revocations that arrive in one write are two commands, and
+// each export gets its own acknowledgement and its own marker.
+#[test]
+fn revocations_of_two_exports_in_one_write_are_both_acknowledged() -> Result<()> {
+    let (pa, pb) = (free_port()?, free_port()?);
+    let roots = [
+        (pa, fresh_root("rev-two-a")?),
+        (pb, fresh_root("rev-two-b")?),
+    ];
+    let mut server = Controlled::start_on(&roots)?;
+    server.send_raw(&format!("REVOKE {pa}\nREVOKE {pb}\n"))?;
+    let mut answers = [server.line()?, server.line()?];
+    answers.sort();
+    let mut want = [format!("REVOKED {pa}"), format!("REVOKED {pb}")];
+    want.sort();
+    assert_eq!(answers, want);
+    assert!(marker(&roots[0].1).exists() && marker(&roots[1].1).exists());
+    Ok(())
+}
