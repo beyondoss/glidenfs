@@ -2,7 +2,7 @@
 //! value is quoted from RFC 8881 in the comment above its test, never from
 //! what the code returns. Section numbers are RFC 8881.
 use super::*;
-use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE, SERVERFAULT};
+use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE};
 
 pub(super) fn code<T>(r: Result<T>) -> u32 {
     r.err().map_or(0, |e| e.0)
@@ -63,23 +63,11 @@ pub(super) fn open_args(
 }
 
 pub(super) const FH: &[u32] = &[0, 4]; // OPEN4_NOCREATE, CLAIM_FH
-const NULL: &[u32] = &[0, 0]; // OPEN4_NOCREATE, CLAIM_NULL (name follows)
-const CREATE: &[u32] = &[1, 1, 0, 0, 0]; // GUARDED, no attrs, CLAIM_NULL
 
 pub(super) fn open(files: &mut Files<'_>, args: &Output) -> Result<Vec<u8>> {
     let mut out = Output::default();
     files.open(&mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
     Ok(out.0)
-}
-
-pub(super) fn plain(
-    files: &mut Files<'_>,
-    owner: &[u8],
-    access: u32,
-    deny: u32,
-) -> Result<StateId> {
-    let out = open(files, &open_args(0, access, deny, 0, owner, FH, b"")?)?;
-    StateId::decode(&mut Input(&out))
 }
 
 pub(super) fn op(files: &mut Files<'_>, number: u32, args: &Output) -> Result<Vec<u8>> {
@@ -119,140 +107,6 @@ fn open_arguments_that_do_not_decode_are_badxdr() -> Result<()> {
             part.0.extend_from_slice(whole.0.get(..cut).ok_or(BAD_XDR)?);
             assert_eq!(code(open(&mut files, &part)), BAD_XDR.0, "cut at {cut}");
         }
-        Ok(())
-    })
-}
-
-// 18.16.3: OPEN4_RESULT_CONFIRM "MUST NOT be returned"; LOCKTYPE_POSIX
-// describes the server; PRESERVE_UNLINKED promises the file survives "through
-// the grace period after server restart", which an unlinked-open file does not,
-// so it stays clear. 18.16.2: cinfo is the directory's change attribute before
-// and after; an open that changes nothing leaves it equal.
-#[test]
-fn open_result_flags_and_change_info_describe_the_directory() -> Result<()> {
-    fixture(|volume, _| {
-        let mut files = at(volume, 1, b"")?;
-        files.reclaimed()?;
-        let before = volume.root.change()?;
-        let out = open(&mut files, &open_args(0, 3, 0, 0, b"o", CREATE, b"made")?)?;
-        let after = volume.root.change()?;
-        let mut x = Input(&out);
-        StateId::decode(&mut x)?;
-        let (atomic, was, now) = (x.word()?, x.quad()?, x.quad()?);
-        let flags = x.word()?;
-        assert_eq!((was, now), (before, after));
-        assert_ne!(was, now, "creating a name changes the directory");
-        assert_eq!(atomic, 1);
-        assert_eq!(flags & 0x2, 0, "CONFIRM");
-        assert_eq!(flags & 0x4, 0x4, "LOCKTYPE_POSIX");
-        assert_eq!(flags & 0x8, 0, "PRESERVE_UNLINKED");
-        // Opening a name that exists changes nothing in the directory.
-        files.set(Handle::Real(volume.root.clone()));
-        let out = open(&mut files, &open_args(0, 1, 0, 0, b"p", NULL, b"item")?)?;
-        let mut x = Input(&out);
-        StateId::decode(&mut x)?;
-        x.word()?;
-        assert_eq!(x.quad()?, x.quad()?);
-        Ok(())
-    })
-}
-
-// 16.2.3.1.2 Figures 4 and 5: the current stateid follows OPEN, LOCK and LOCKU
-// and is saved and restored with the filehandle by SAVEFH and RESTOREFH; 8.2.3
-// and Figure 6: (1, 0) with no current stateid (PUTFH resets it to the special
-// (0, 0)) is BAD_STATE.0. Figure 5 itself WRITEs (1, 0) after a PUTFH, which
-// contradicts Figure 6 and 8.2.3; the contradiction is left to the audit note.
-#[test]
-fn the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
-    fixture(|volume, _| {
-        let read = |files: &mut Files<'_>| {
-            let mut args = Output::default();
-            special(1, 0).encode(&mut args);
-            args.quad(0);
-            args.word(1);
-            code(op(files, 25, &args))
-        };
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        assert_eq!(read(&mut files), BAD_STATE.0, "PUTFH leaves (0, 0)");
-        let sid1 = plain(&mut files, b"o", 3, 0)?;
-        assert_eq!(read(&mut files), 0, "OPEN sets the current stateid");
-        let mut lock_args = Output::default();
-        lock_args.words(&[2, 0]);
-        lock_args.quad(0);
-        lock_args.quad(1024);
-        lock_args.words(&[1, 0]);
-        sid1.encode(&mut lock_args);
-        lock_args.word(0);
-        lock_args.quad(0);
-        lock_args.opaque(b"holder")?;
-        let sid2 = StateId::decode(&mut Input(&op(&mut files, 12, &lock_args)?))?;
-        assert_eq!(files.state, Some(sid2));
-        assert_eq!(read(&mut files), 0);
-        let mut unlock = Output::default();
-        unlock.words(&[2, 0]);
-        special(1, 0).encode(&mut unlock);
-        unlock.quad(0);
-        unlock.quad(1024);
-        let sid3 = StateId::decode(&mut Input(&op(&mut files, 14, &unlock)?))?;
-        assert_eq!((sid3.other, sid3.seq), (sid2.other, sid2.seq + 1));
-        assert_eq!(files.state, Some(sid3));
-        op(&mut files, 32, &Output::default())?; // SAVEFH
-        files.set(Handle::Real(volume.open_child(&volume.root, b"elsewhere")?));
-        assert_eq!(read(&mut files), BAD_STATE.0, "a stateid of another file");
-        op(&mut files, 31, &Output::default())?; // RESTOREFH
-        assert_eq!(files.state, Some(sid3));
-        assert_eq!(read(&mut files), 0);
-        // CLOSE (1, 0) closes the open and leaves the invalid stateid current.
-        let mut close = Output::default();
-        close.word(0);
-        special(1, 0).encode(&mut close);
-        op(&mut files, 21, &stateid_then(sid1, &[0, 3, 0]))?; // downgrade bumps it
-        op(&mut files, 4, &close)?;
-        assert_eq!(read(&mut files), BAD_STATE.0, "after CLOSE");
-        Ok(())
-    })
-}
-
-// 8.2.4 and 18.48.3: a stateid from a previous server instance is never
-// recognised ("session semantics prevent" it; TEST_STATEID does not consider a
-// previous instance): BAD_STATE.0 everywhere.
-#[test]
-fn stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
-    fixture(|volume, path| {
-        let mut files = at(volume, 1, b"item")?;
-        files.reclaimed()?;
-        let old = plain(&mut files, b"o", 3, 0)?;
-        let again = Volume::new(path)?;
-        let mut files = at(&again, 1, b"item")?;
-        files.reclaimed()?;
-        let new = plain(&mut files, b"o", 3, 0)?;
-        assert_ne!(old.other, new.other);
-        for number in [4, 21, 45, 25] {
-            let args = match number {
-                4 => {
-                    let mut a = Output::default();
-                    a.word(0);
-                    old.encode(&mut a);
-                    a
-                }
-                21 => stateid_then(old, &[0, 3, 0]),
-                25 => stateid_then(old, &[0, 0, 0, 1]),
-                _ => stateid_then(old, &[]),
-            };
-            assert_eq!(
-                code(op(&mut files, number, &args)),
-                BAD_STATE.0,
-                "op {number}"
-            );
-        }
-        let mut ids = Output::default();
-        ids.word(1);
-        old.encode(&mut ids);
-        assert_eq!(
-            Input(&op(&mut files, 55, &ids)?).quad()?,
-            (1 << 32) | u64::from(BAD_STATE.0)
-        );
         Ok(())
     })
 }
@@ -316,41 +170,9 @@ fn releasing_and_testing_state_stays_available_during_grace() -> Result<()> {
     result
 }
 
-// 9.10: parallel OPENs of one owner on one file each succeed and are ordered
-// by the stateid seqid: every reply carries the same "other" and a distinct
-// seqid, together 1..=N.
-#[test]
-fn parallel_opens_of_one_owner_get_distinct_ordered_seqids() -> Result<()> {
-    const N: usize = 8;
-    fixture(|volume, _| {
-        let ids = std::thread::scope(|s| -> Result<Vec<StateId>> {
-            let threads: Vec<_> = (0..N)
-                .map(|_| {
-                    s.spawn(|| -> Result<StateId> {
-                        let mut files = at(volume, 1, b"item")?;
-                        files.reclaimed()?;
-                        plain(&mut files, b"same", 1, 0)
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .map(|t| t.join().map_err(|_| SERVERFAULT)?)
-                .collect()
-        })?;
-        let first = ids.first().ok_or(BAD_XDR)?;
-        assert!(ids.iter().all(|id| id.other == first.other));
-        let mut seqs: Vec<u32> = ids.iter().map(|id| id.seq).collect();
-        seqs.sort_unstable();
-        assert_eq!(
-            seqs,
-            (1..=u32::try_from(N).map_err(|_| BAD_XDR)?).collect::<Vec<_>>()
-        );
-        Ok(())
-    })
-}
-
 // RFC 8881 8.2.3: "other" is never reused. The counter stops at its end.
+// Kept: the counter would need 2^64 OPENs to reach its end on the wire; the
+// test sets it directly.
 #[test]
 fn the_stateid_counter_stops_at_the_end_instead_of_wrapping() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;

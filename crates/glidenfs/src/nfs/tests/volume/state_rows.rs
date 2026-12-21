@@ -1,6 +1,7 @@
 //! Stateid and OPEN result rows of `verify/audit/state.md` through COMPOUND
 //! (RFC 8881 §8.2, §18.2, §18.16). Every expectation is quoted from RFC 8881
 //! at the test; the server's behaviour was not consulted.
+use super::namespace::{named, raw};
 use super::*;
 use crate::status::{BAD_STATE, DENIED, INVAL, OLD_STATEID};
 use std::collections::HashSet;
@@ -266,5 +267,184 @@ fn st_o17_a_zero_length_component_is_inval() -> Result<()> {
         assert_eq!(got, INVAL.0, "{tail:?}");
     }
     assert_eq!(fs::read_dir(&f.root)?.count(), 2, "nothing was created");
+    Ok(())
+}
+
+// 18.16.3: OPEN4_RESULT_CONFIRM "MUST NOT be returned"; LOCKTYPE_POSIX
+// describes the server; PRESERVE_UNLINKED promises the file survives "through
+// the grace period after server restart", which an unlinked-open file does not,
+// so it stays clear. 18.16.2: cinfo is the directory's change attribute before
+// and after; an open that changes nothing leaves it equal.
+#[test]
+fn st_open_result_flags_and_change_info_describe_the_directory() -> Result<()> {
+    const CONFIRM: u32 = 0x2;
+    const LOCKTYPE_POSIX: u32 = 0x4;
+    const PRESERVE_UNLINKED: u32 = 0x8;
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    let change =
+        |p: &mut Peer| -> Result<u64> { change_of(&f.at(p, Place::Root, &getattr_change())?) };
+    let before = change(&mut p)?;
+    let create = open_named(ACCESS_BOTH, 0, b"o", CREATE_NULL, b"made")?;
+    let reply = f.at(&mut p, Place::Root, &create)?;
+    assert_eq!(reply.status, 0, "OPEN create");
+    let after = change(&mut p)?;
+    let mut x = Input(&reply.body);
+    x.take(16)?; // stateid
+    let (atomic, was, now) = (x.word()?, x.quad()?, x.quad()?);
+    let flags = x.word()?;
+    assert_eq!((was, now), (before, after));
+    assert_ne!(was, now, "creating a name changes the directory");
+    assert_eq!(atomic, 1);
+    assert_eq!(flags & CONFIRM, 0, "CONFIRM");
+    assert_eq!(flags & LOCKTYPE_POSIX, LOCKTYPE_POSIX, "LOCKTYPE_POSIX");
+    assert_eq!(flags & PRESERVE_UNLINKED, 0, "PRESERVE_UNLINKED");
+    // Opening a name that exists changes nothing in the directory.
+    let existing = open_named(ACCESS_READ, 0, b"p", NOCREATE_NULL, b"item")?;
+    let reply = f.at(&mut p, Place::Root, &existing)?;
+    assert_eq!(reply.status, 0, "OPEN existing");
+    let mut x = Input(&reply.body);
+    x.take(16)?;
+    x.word()?;
+    assert_eq!(x.quad()?, x.quad()?);
+    Ok(())
+}
+
+/// RFC 8881 §16.2.3.1.2: the special stateid (seqid 1, other 0) names the
+/// current stateid.
+const CURRENT: Stateid = [1, 0, 0, 0];
+
+// 16.2.3.1.2 Figures 4 and 5: the current stateid follows OPEN, LOCK and LOCKU
+// and is saved and restored with the filehandle by SAVEFH and RESTOREFH; 8.2.3
+// and Figure 6: (1, 0) with no current stateid (PUTFH resets it to the special
+// (0, 0)) is BAD_STATE.0. Figure 5 itself WRITEs (1, 0) after a PUTFH, which
+// contradicts Figure 6 and 8.2.3; the contradiction is left to the audit note.
+// Each case is one COMPOUND that ends in a READ with (1, 0); the operations
+// before it set, move or clear the current stateid.
+#[test]
+fn st_the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
+    const OP_SAVEFH: u32 = 32;
+    const OP_RESTOREFH: u32 = 31;
+    const OP_PUTROOTFH: u32 = 24;
+    const OP_LOOKUP: u32 = 15;
+    let f = Fixture::new()?;
+    files(&f)?;
+    // A session whose reply cache holds the longest of these COMPOUNDs.
+    let (session, client) = f.sized_session(2048, 8192, 4096)?;
+    f.export.volume.complete(client)?;
+    let mut p = Peer { session, serial: 0 };
+    let open = open_fh(ACCESS_BOTH, 0, b"o")?;
+    let lock = lock_new(CURRENT, b"holder", WRITE_LT, 0, 0, 1024)?;
+    let unlock = unlock(CURRENT, 1024);
+    let read = read(CURRENT, 0, 1);
+    let (save, restore) = (raw(OP_SAVEFH, &[]), raw(OP_RESTOREFH, &[]));
+    let (root, export) = (raw(OP_PUTROOTFH, &[]), named(OP_LOOKUP, b"v000")?);
+    let elsewhere = named(OP_LOOKUP, b"elsewhere")?;
+    let downgrade = downgrade(CURRENT, ACCESS_BOTH, 0);
+    let close = close(CURRENT);
+    let to_elsewhere = [&save, &root, &export, &elsewhere];
+    let cases: [(&str, Vec<&Output>, u32); 7] = [
+        ("PUTFH leaves (0, 0)", vec![&read], BAD_STATE.0),
+        ("OPEN sets the current stateid", vec![&open, &read], 0),
+        ("LOCK sets it", vec![&open, &lock, &read], 0),
+        ("LOCKU sets it", vec![&open, &lock, &unlock, &read], 0),
+        (
+            "a stateid of another file",
+            [&[&open, &lock, &unlock][..], &to_elsewhere, &[&read]].concat(),
+            BAD_STATE.0,
+        ),
+        (
+            "RESTOREFH restores it",
+            [
+                &[&open, &lock, &unlock][..],
+                &to_elsewhere,
+                &[&restore, &read],
+            ]
+            .concat(),
+            0,
+        ),
+        // CLOSE (1, 0) closes the open and leaves the invalid stateid current.
+        (
+            "after CLOSE",
+            vec![&open, &downgrade, &close, &read],
+            BAD_STATE.0,
+        ),
+    ];
+    for (label, ops, want) in cases {
+        let got = f.at_all(&mut p, Place::Child(b"item"), &ops)?.status;
+        assert_eq!(got, want, "{label}");
+    }
+    Ok(())
+}
+
+// 8.2.4 and 18.48.3: a stateid from a previous server instance is never
+// recognised ("session semantics prevent" it; TEST_STATEID does not consider a
+// previous instance): BAD_STATE.0 everywhere.
+#[test]
+fn st_stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
+    let f = Fixture::new()?;
+    files(&f)?;
+    let mut p = f.caller(true)?;
+    let old = open_item(&f, &mut p, b"o")?;
+    let again = Fixture {
+        root: f.root.with_extension("again"),
+        export: Export {
+            sessions: Sessions::new()?,
+            volume: Volume::new(&f.root)?,
+        },
+    };
+    let mut q = again.caller(true)?;
+    let new = open_item(&again, &mut q, b"o")?;
+    assert_ne!(other(old), other(new));
+    let ops = [
+        ("CLOSE", close(old)),
+        ("OPEN_DOWNGRADE", downgrade(old, ACCESS_BOTH, 0)),
+        ("FREE_STATEID", free_stateid(old)),
+        ("READ", read(old, 0, 1)),
+    ];
+    for (label, op) in &ops {
+        let got = again.at(&mut q, Place::Child(b"item"), op)?.status;
+        assert_eq!(got, BAD_STATE.0, "{label}");
+    }
+    let tested = again.at(&mut q, Place::Child(b"item"), &test_stateid(&[old])?)?;
+    assert_eq!(tested.words(), [1, BAD_STATE.0], "TEST_STATEID");
+    Ok(())
+}
+
+// 9.10: parallel OPENs of one owner on one file each succeed and are ordered
+// by the stateid seqid: every reply carries the same "other" and a distinct
+// seqid, together 1..=N.
+#[test]
+fn st_parallel_opens_of_one_owner_get_distinct_ordered_seqids() -> Result<()> {
+    const N: u32 = 8;
+    let f = Fixture::new()?;
+    files(&f)?;
+    // One client with N sessions, so N OPENs are in flight at once.
+    let (first, client) = f.fresh_session(256)?;
+    f.export.volume.complete(client)?;
+    let mut peers = vec![Peer {
+        session: first,
+        serial: 0,
+    }];
+    for sequence in 2..=N {
+        let session = f.create_session(client, sequence, 256)?;
+        peers.push(Peer { session, serial: 0 });
+    }
+    let ids = std::thread::scope(|s| -> Result<Vec<Stateid>> {
+        let threads: Vec<_> = peers
+            .iter_mut()
+            .map(|peer| s.spawn(|| open_item(&f, peer, b"same")))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().map_err(|_| crate::status::SERVERFAULT)?)
+            .collect()
+    })?;
+    let first = ids.first().ok_or(BAD_XDR)?;
+    assert!(ids.iter().all(|id| other(*id) == other(*first)));
+    let mut seqs: Vec<u32> = ids.iter().map(|id| id[0]).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=N).collect::<Vec<_>>());
     Ok(())
 }
