@@ -91,6 +91,11 @@ pub(crate) fn check(
     rec.as_principal(BOB_CONTEXT);
     rec.call("bob-destroy-clientid", &[SP2], 1, &destroy_clientid(client))?;
     rec.as_principal(ALICE_CONTEXT);
-    rec.call("alice-destroy-clientid", &[SP2], 1, &destroy_clientid(client))?;
+    rec.call(
+        "alice-destroy-clientid",
+        &[SP2],
+        1,
+        &destroy_clientid(client),
+    )?;
     rec.finish(dir)
 }
