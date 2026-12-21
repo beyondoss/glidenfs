@@ -30,6 +30,9 @@ struct Target<'x> {
     sync_parent: Option<File>,
 }
 
+/// The open table, locked.
+type OpenTable<'o> = MutexGuard<'o, HashMap<Other, Open>>;
+
 /// What the deny scan learned from the existing opens of one node.
 struct Scanned<'o> {
     grants: Grants,
@@ -355,8 +358,8 @@ impl Files<'_> {
         parent: &Arc<Node>,
         name: &[u8],
         fd: &data::Descriptor,
-        opens: MutexGuard<'o, HashMap<Other, Open>>,
-    ) -> Result<(Arc<Node>, MutexGuard<'o, HashMap<Other, Open>>)> {
+        opens: OpenTable<'o>,
+    ) -> Result<(Arc<Node>, OpenTable<'o>)> {
         let node = self.volume.pin(fd.try_clone()?, cache::Source::Staged)?;
         let staged = format!("/proc/self/fd/{}", fd.as_raw_fd());
         if let Err(e) = self.volume.publish(parent, name, || {

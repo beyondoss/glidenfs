@@ -533,7 +533,7 @@ impl Files<'_> {
         moved: &Arc<Node>,
         replaced: Option<Arc<Node>>,
     ) -> Result<()> {
-        let target = replaced.as_ref().unwrap_or(&moved);
+        let target = replaced.as_ref().unwrap_or(moved);
         let barrier = replaced
             .as_ref()
             .map(|victim| victim.barrier(&self.volume.writeback))
@@ -560,9 +560,9 @@ impl Files<'_> {
                     durable::fault::hit(durable::fault::Point::Renamed)?;
                     let mut handles = lock(&self.volume.handles)?;
                     if let Some(victim) = &replaced {
-                        handles.catalog.unlink(victim, &dest, new)?;
+                        handles.catalog.unlink(victim, dest, new)?;
                     }
-                    handles.catalog.unlink(&moved, &source, old)?;
+                    handles.catalog.unlink(moved, source, old)?;
                     handles.catalog.remember(
                         &moved.id,
                         moved.key.1,
