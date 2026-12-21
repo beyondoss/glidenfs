@@ -1246,7 +1246,45 @@ mod tests {
                 "COMPOUND, service {service}"
             );
         }
-        refusals_follow_rfc_5531(&mut p)
+        refusals_follow_rfc_5531(&mut p)?;
+        dead_contexts_are_refused()
+    }
+
+    /// RFC 2203 §5.3.3.3: a call on a context that is closed or idle finds no
+    /// context (RPCSEC_GSS_CREDPROBLEM, 13); one past its lifetime is
+    /// RPCSEC_GSS_CTXPROBLEM (14). The auth_stat follows MSG_DENIED and
+    /// AUTH_ERROR (RFC 5531 §9).
+    fn dead_contexts_are_refused() -> io::Result<()> {
+        let idle = IDLE_CONTEXT + Duration::from_secs(1);
+        let cases: [(fn(&mut Context, Duration), u32); 3] = [
+            (|c, _| c.phase = Phase::Closed, 13),
+            (|c, idle| c.last_use = Instant::now() - idle, 13),
+            (|c, _| c.until = Instant::now() - Duration::from_secs(1), 14),
+        ];
+        for (n, (age, reason)) in cases.into_iter().enumerate() {
+            let mut p = peer()?;
+            let context = crate::session::lock_io(&p.acceptor.contexts)?
+                .get(&p.handle)
+                .cloned()
+                .ok_or_else(|| io::Error::other("no context"))?;
+            age(&mut *crate::session::lock_io(&context)?, idle);
+            let mut cred = Vec::new();
+            put(&mut cred, &[1, DATA, 5, INTEGRITY]);
+            put_opaque(&mut cred, &p.handle);
+            let fields = Fields {
+                program: NFS_PROGRAM,
+                version: NFS_VERSION,
+                procedure: 0,
+                flavor: GSS,
+                cred: &cred,
+                verifier: GSS,
+                mic: &[],
+                body: &[],
+                signed: true,
+            };
+            assert_eq!(answer(&mut p, &fields)?, vec![1, 1, reason], "case {n}");
+        }
+        Ok(())
     }
 
     /// The reply words after the RPC header (record mark, xid, REPLY) of a
@@ -1611,6 +1649,12 @@ mod tests {
         for seq in [0, 1, 4, 2, 3, 100, 37, 51, 0x7fff_ffff] {
             assert!(w.record(seq).is_ok());
             assert!(matches!(w.record(seq), Err(Failure::Silent)));
+            // RFC 2203 §5.3.3.1: a serial seen before the window moved on is
+            // still refused after it moved.
+            if seq == 4 {
+                assert!(matches!(w.record(1), Err(Failure::Silent)));
+                assert!(matches!(w.record(0), Err(Failure::Silent)));
+            }
             if seq == 100 {
                 assert!(matches!(w.record(36), Err(Failure::Silent)));
             }

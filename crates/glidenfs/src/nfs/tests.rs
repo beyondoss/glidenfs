@@ -504,6 +504,54 @@ fn session_operations_are_refused_before_they_run_when_the_reply_would_not_fit()
     Ok(())
 }
 
+/// RFC 8881 §18.36.3: NFS4ERR_TOOSMALL answers channel attributes that cannot
+/// carry the smallest operation. The least this server accepts is its stated
+/// minimum: a forechannel of 256 request and 256 response bytes, and a
+/// backchannel that holds one CB_SEQUENCE with AUTH_NONE (request 40 + 16 +
+/// 40 = 96 bytes, reply 24 + 12 + 40 = 76). Each limit is exact: one byte
+/// under it is refused, the limit itself is granted.
+#[test]
+fn create_session_channel_minimums_are_exact() -> Result<()> {
+    let least = [256_u32, 256, 96, 76];
+    for under in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let f = Fixture::new()?;
+        let mut arg = Output::default();
+        arg.quad(1);
+        arg.opaque(&random::<8>()?)?;
+        arg.words(&[0, 0, 0]);
+        let mut reply = Output::default();
+        f.export
+            .sessions
+            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+        let mut sizes = least;
+        if let Some(n) = under {
+            if let Some(size) = sizes.get_mut(n) {
+                *size -= 1;
+            }
+        }
+        let [fore_request, fore_response, back_request, back_response] = sizes;
+        let mut create = Output::default();
+        create.quad(Input(&reply.0).quad()?);
+        create.words(&[1, 0]);
+        create.words(&[0, fore_request, fore_response, 256, 16, 1, 0]);
+        create.words(&[0, back_request, back_response, 0, 1, 1, 0]);
+        create.words(&[0, 0]);
+        let result = f.export.sessions.create(
+            &mut Input(&create.0),
+            &mut Output::default(),
+            &f.export.volume,
+            Budget::UNLIMITED,
+            &mut Bindings::default(),
+        );
+        assert_eq!(
+            result.err(),
+            under.map(|_| crate::status::TOOSMALL),
+            "{under:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn cached_successful_prefix_survives_failed_tail() -> Result<()> {
     let f = Fixture::new()?;
