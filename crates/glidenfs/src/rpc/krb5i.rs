@@ -45,6 +45,7 @@ type Handle = [u8; 16];
 /// trips these guards, so a test cannot reach them any other way.
 #[cfg(test)]
 pub(crate) mod seam {
+    use libgssapi::context::CtxInfo;
     use std::cell::Cell;
 
     #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +56,25 @@ pub(crate) mod seam {
         Verifier,
         /// The token a context negotiation answers with.
         Negotiation,
+    }
+
+    thread_local! {
+        static INFO: Cell<Option<fn(&mut CtxInfo)>> = const { Cell::new(None) };
+    }
+
+    /// Change what the mechanism reports about the next context this thread's
+    /// server completes, then disarm. The mechanism reports an open, remotely
+    /// initiated krb5 context for every one it accepts, so a test cannot reach
+    /// the refusals of any other kind any other way.
+    pub(crate) fn arm_info(change: fn(&mut CtxInfo)) {
+        INFO.with(|armed| armed.set(Some(change)));
+    }
+
+    pub(super) fn alter(mut info: CtxInfo) -> CtxInfo {
+        if let Some(change) = INFO.with(Cell::take) {
+            change(&mut info);
+        }
+        info
     }
 
     thread_local! {
@@ -400,6 +420,8 @@ impl Acceptor {
             .gss
             .info()
             .map_err(fault("context info", Failure::Context))?;
+        #[cfg(test)]
+        let info = seam::alter(info);
         if !info.open
             || info.local
             || info.mechanism != GSS_MECH_KRB5

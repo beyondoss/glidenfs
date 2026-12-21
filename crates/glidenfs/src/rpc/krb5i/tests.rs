@@ -166,9 +166,9 @@ fn only_explicit_realms_are_accepted() {
 // shares no encoder with the server.
 use crate::session::Bindings;
 use libgssapi::{
-    context::{ClientCtx, SecurityContext},
+    context::{ClientCtx, CtxInfo, SecurityContext},
     name::Name,
-    oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
+    oid::{GSS_MECH_KRB5, GSS_MECH_SPNEGO, GSS_NT_KRB5_PRINCIPAL},
 };
 
 const SERVICE_NAME: &str = "nfs/localhost@GLIDENFS.TEST";
@@ -412,6 +412,133 @@ struct Fields<'a> {
     mic: &'a [u8],
     body: &'a [u8],
     signed: bool,
+}
+
+// RFC 2203 §5.2.3.1 and RFC 2744 §5.19: a server completes only a context the
+// mechanism reports open, initiated by the peer (not locally) and of the krb5
+// mechanism. Each report is refused alone and in every pair, so no refusal
+// is cancelled by another one holding at the same time. The mechanism reports
+// none of them for a context it accepts, so the seam reports them.
+#[test]
+fn a_context_that_is_not_open_remote_and_krb5_is_not_completed() -> io::Result<()> {
+    type Change = fn(&mut CtxInfo);
+    let closed: Change = |info| info.open = false;
+    let local: Change = |info| info.local = true;
+    let other: Change = |info| info.mechanism = GSS_MECH_SPNEGO;
+    let cases: [(&str, Change); 7] = [
+        ("closed", closed),
+        ("local", local),
+        ("other mechanism", other),
+        ("closed and local", |info| {
+            info.open = false;
+            info.local = true;
+        }),
+        ("local and other mechanism", |info| {
+            info.local = true;
+            info.mechanism = GSS_MECH_SPNEGO;
+        }),
+        ("closed and other mechanism", |info| {
+            info.open = false;
+            info.mechanism = GSS_MECH_SPNEGO;
+        }),
+        ("all three", |info| {
+            info.open = false;
+            info.local = true;
+            info.mechanism = GSS_MECH_SPNEGO;
+        }),
+    ];
+    let first_token = || -> io::Result<Vec<u8>> {
+        let target = Name::new(SERVICE_NAME.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL))
+            .map_err(io::Error::other)?;
+        let mut client = ClientCtx::new(
+            None,
+            target,
+            CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG,
+            Some(GSS_MECH_KRB5),
+        );
+        client
+            .step(None, None)
+            .map_err(io::Error::other)?
+            .map(|token| token.to_vec())
+            .ok_or_else(|| io::Error::other("no first token"))
+    };
+    let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
+    acceptor.negotiate_for_test(&first_token()?)?;
+    for (what, change) in cases {
+        seam::arm_info(change);
+        let refused = acceptor.negotiate_for_test(&first_token()?);
+        assert_eq!(
+            refused.err().map(|e| e.to_string()).as_deref(),
+            Some("bad credential"),
+            "{what}"
+        );
+    }
+    Ok(())
+}
+
+/// AUTH_BADCRED and AUTH_BADVERF (RFC 5531 §9), as the denial words
+/// MSG_DENIED, AUTH_ERROR, auth_stat.
+const DENIED_BADCRED: [u32; 3] = [1, 1, 1];
+const DENIED_BADVERF: [u32; 3] = [1, 1, 3];
+
+/// An RPCSEC_GSS INIT call with the given header fields.
+fn init_answer(
+    p: &mut Peer2,
+    (program, version, procedure): (u32, u32, u32),
+    (verifier, mic): (u32, &[u8]),
+) -> io::Result<Vec<u32>> {
+    let mut cred = Vec::new();
+    put(&mut cred, &[1, INIT, 0, 0]);
+    put_opaque(&mut cred, &[]);
+    answer(
+        p,
+        &Fields {
+            program,
+            version,
+            procedure,
+            flavor: GSS,
+            cred: &cred,
+            verifier,
+            mic,
+            body: &[],
+            signed: false,
+        },
+    )
+}
+
+// RFC 2203 §5.2.2: INIT and CONTINUE are calls "to procedure NULL" of the
+// service's own program and version, and §5.2.3.1 their verifier is NULL
+// (flavor AUTH_NONE, empty body). A call off in the procedure, the program or
+// the version is refused with AUTH_BADCRED however many of the three are off
+// at once; a verifier that is not NULL in its flavor or in its body is
+// AUTH_BADVERF however many of the two are off at once.
+#[test]
+fn a_negotiation_call_is_refused_for_every_combination_of_wrong_fields() -> io::Result<()> {
+    const OTHER_PROGRAM: u32 = 100_004;
+    const OTHER_VERSION: u32 = 3;
+    const OTHER_PROCEDURE: u32 = 1;
+    let mut p = peer()?;
+    let right = (NFS_PROGRAM, NFS_VERSION, 0);
+    for off in 1..8u32 {
+        let fields = (
+            if off & 1 != 0 { OTHER_PROGRAM } else { right.0 },
+            if off & 2 != 0 { OTHER_VERSION } else { right.1 },
+            if off & 4 != 0 { OTHER_PROCEDURE } else { right.2 },
+        );
+        assert_eq!(
+            init_answer(&mut p, fields, (0, &[]))?,
+            DENIED_BADCRED,
+            "{fields:?}"
+        );
+    }
+    for (verifier, mic) in [(1, &[][..]), (0, &[1, 2, 3, 4][..]), (1, &[1, 2, 3, 4][..])] {
+        assert_eq!(
+            init_answer(&mut p, right, (verifier, mic))?,
+            DENIED_BADVERF,
+            "verifier {verifier} mic {mic:?}"
+        );
+    }
+    Ok(())
 }
 
 /// RFC 5531 §7.2.1 and §9 for what a Kerberos-only export answers before

@@ -437,3 +437,81 @@ mod revocation {
         Ok(())
     }
 }
+
+/// The export `root` holds a file `f` and a directory `sub`, scanned with the
+/// host changing the tree once, after the root's entries were read and before
+/// `sub`'s are: `change` receives the export path.
+fn scan_with_change(
+    prepare: impl FnOnce(&Path) -> Result<()>,
+    change: impl FnOnce(&Path) -> std::io::Result<()> + 'static,
+) -> Result<std::io::Result<()>> {
+    let ext4 = Ext4::new()?;
+    let export = ext4.export();
+    fs::create_dir(export.join("sub"))?;
+    fs::write(export.join("f"), b"x")?;
+    prepare(&export)?;
+    let (mut change, path) = (Some(change), export.clone());
+    let done = Rc::new(RefCell::new(None));
+    let sink = Rc::clone(&done);
+    let _armed = seam::arm_site(move |site| {
+        if matches!(site, Site::Scanned) {
+            if let Some(change) = change.take() {
+                *sink.borrow_mut() = Some(change(&path));
+            }
+        }
+    });
+    let root = File::open(&export)?;
+    let scanned = scan_reserving(&[7; 32], &root, &[1; 16], &[2; 16]);
+    // The host's change happened, and happened once.
+    done.take().ok_or(Errno::INVAL)??;
+    Ok(scanned)
+}
+
+// RFC 8881 §4.2.2: a filehandle names one object. A file with a single link
+// that the host moves between two directories during the scan is seen under
+// two names; it is one object with one link, and the scan accepts it. A
+// file with one link is owed no further link, so a second sighting of it is
+// not a link-count error.
+#[test]
+fn a_single_link_file_moved_during_the_scan_is_accepted() -> Result<()> {
+    let scanned = scan_with_change(
+        |_| Ok(()),
+        |export| {
+            fs::rename(export.join("f"), export.join("sub/g"))
+        },
+    )?;
+    assert!(scanned.is_ok(), "{scanned:?}");
+    Ok(())
+}
+
+// A link added during the scan to a file already seen with one link leaves a
+// link the scan cannot account for: the export is refused, as a hard link
+// outside the export is, not as a count that went below zero.
+#[test]
+fn a_link_added_during_the_scan_is_refused_as_an_unaccounted_link() -> Result<()> {
+    let scanned = scan_with_change(
+        |_| Ok(()),
+        |export| {
+            fs::hard_link(export.join("f"), export.join("sub/h"))
+        },
+    )?;
+    let error = scanned.err().ok_or(Errno::INVAL)?;
+    assert_eq!(error.to_string(), "hard link outside export");
+    Ok(())
+}
+
+// A link removed during the scan leaves a link the scan expected and never
+// finds. The scan fails closed (the export is refused and a retry sees the
+// tree as it is); it never accepts a tree it did not see whole.
+#[test]
+fn a_link_removed_during_the_scan_is_refused() -> Result<()> {
+    let scanned = scan_with_change(
+        |export| Ok(fs::hard_link(export.join("f"), export.join("sub/g"))?),
+        |export| {
+            fs::remove_file(export.join("sub/g"))
+        },
+    )?;
+    let error = scanned.err().ok_or(Errno::INVAL)?;
+    assert_eq!(error.to_string(), "hard link outside export");
+    Ok(())
+}

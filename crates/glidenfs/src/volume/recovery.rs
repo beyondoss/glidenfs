@@ -205,6 +205,8 @@ fn scan(
     let mut here = file.try_clone()?;
     loop {
         scan.read_entries(&here, &mut current)?;
+        #[cfg(test)]
+        crate::nfs::seam::site(crate::nfs::seam::Site::Scanned);
         while current.children.is_empty() {
             let Some(parent) = parents.pop() else {
                 return scan.finish();
