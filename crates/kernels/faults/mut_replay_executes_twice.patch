@@ -1,0 +1,36 @@
+verus: refused
+tests: a_retry_by_another_caller_is_a_false_retry replay_holds
+--- a/crates/kernels/src/session_replay.rs
++++ b/crates/kernels/src/session_replay.rs
+@@ -207,8 +207,9 @@
+             Verdict::Delay
+         } else {
+             Verdict::Misordered
+         },
++        Phase::Done { serial: n, .. } if n == serial && same.request && same.caller => Verdict::Run,
+         Phase::Done { serial: n, replayable } if n == serial => if !same.request || !same.caller {
+             //= rfc8881.txt#section-2.10.6.1.3.1
+             //# If the replier determines the users are
+             //# different between the original request and a retry, then the replier
+--- a/crates/kernels/tests/session_replay_model.rs
++++ b/crates/kernels/tests/session_replay_model.rs
+@@ -489,8 +489,19 @@
+     println!("states: {} unique", checker.unique_state_count());
+     checker.assert_properties();
+ }
+ 
++/// With the negative control, the model must find a double execution.
++#[test]
++fn control_counterexample() {
++    let checker = model().checker().target_max_depth(12).spawn_bfs().join();
++    let path = checker.discovery("at most one execution per sequence ID");
++    assert!(path.is_some(), "the control must be caught");
++    for step in path.into_iter().flat_map(|p| p.into_actions()) {
++        println!("{step:?}");
++    }
++}
++
+ /// RFC 8881 §2.10.6.1.3.1: "If the replier determines the users are different
+ /// between the original request and a retry, then the replier MUST return
+ /// NFS4ERR_SEQ_FALSE_RETRY." Whatever the slot cached, and whether or not the
+ /// retry's request bytes match, a retry by a different caller is a false

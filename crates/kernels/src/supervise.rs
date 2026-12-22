@@ -170,9 +170,6 @@ fn restart(e: Export, failures: u32, now: u64) -> (out: (Export, Action))
         over_limit(failures, e.served) ==> out.0.phase is GaveUp && out.1 is GiveUp,
         !over_limit(failures, e.served) ==> out.0.phase is Waiting && out.1 is Nothing,
 {
-    #[cfg(feature = "mut_supervise_never_gives_up")]
-    let gives_up = false;
-    #[cfg(not(feature = "mut_supervise_never_gives_up"))]
     let gives_up = failures > if e.served { RESTARTS } else { START_RESTARTS };
     if gives_up {
         (Export { phase: Phase::GaveUp, failures, ..e }, Action::GiveUp)
@@ -215,9 +212,6 @@ fn exited(e: Export, now: u64) -> (out: (Export, Action))
         Phase::Serving { since, .. } if now >= since && now - since >= STABLE_MS => 1,
         _ => if e.failures <= RESTARTS { e.failures + 1 } else { e.failures },
     };
-    #[cfg(feature = "mut_supervise_reopens_revoked")]
-    let revoking = false;
-    #[cfg(not(feature = "mut_supervise_reopens_revoked"))]
     let revoking = e.revoking;
     if revoking {
         // The dead process may not have written the marker: nothing starts
@@ -327,9 +321,6 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
             (Export { phase, revoking: false, ..e }, Action::Answer { revoked: true })
         },
         (Event::Stop, Phase::Waiting { .. }) => {
-            #[cfg(feature = "mut_supervise_restarts_in_shutdown")]
-            return (Export { stopping: true, ..e }, Action::Nothing);
-            #[cfg(not(feature = "mut_supervise_restarts_in_shutdown"))]
             (Export { phase: Phase::Stopped, stopping: true, ..e }, Action::Nothing)
         },
         (Event::Stop, Phase::Starting) | (Event::Stop, Phase::Serving { .. }) => (

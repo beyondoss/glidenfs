@@ -1,0 +1,14 @@
+verus: refused
+tests: isolation_holds the_shared_remainder_follows_units_above_the_floor
+--- a/crates/kernels/src/budget.rs
++++ b/crates/kernels/src/budget.rs
+@@ -49,8 +49,9 @@
+ pub fn shared_after_release(used: usize, floor: usize, shared: usize) -> (s: usize)
+     requires 1 <= used, shared < usize::MAX,
+     ensures s == if used > floor { (shared + 1) as usize } else { shared },
+ {
++    return shared;
+     if used > floor { shared + 1 } else { shared }
+ }
+ 
+ /// (b) Whether `tenants` floors fit in `total`. A pool that does not fit

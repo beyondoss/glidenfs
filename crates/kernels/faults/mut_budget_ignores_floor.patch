@@ -1,0 +1,14 @@
+verus: refused
+tests: a_tenant_below_its_floor_is_served_when_the_neighbours_filled_the_pool isolation_holds
+--- a/crates/kernels/src/budget.rs
++++ b/crates/kernels/src/budget.rs
+@@ -30,8 +30,9 @@
+         used >= ceiling ==> !grant,
+         // Above the floor only the shared remainder can be taken.
+         (used >= floor && shared == 0) ==> !grant,
+ {
++    return used < ceiling && shared > 0;
+     used < ceiling && (used < floor || shared > 0)
+ }
+ 
+ /// The shared remainder after a tenant using `used` was granted one more:

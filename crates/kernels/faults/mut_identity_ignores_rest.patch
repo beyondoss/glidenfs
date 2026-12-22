@@ -1,0 +1,15 @@
+verus: refused
+tests: a_request_that_differs_has_another_identity
+model: retry
+--- a/crates/kernels/src/session_replay.rs
++++ b/crates/kernels/src/session_replay.rs
+@@ -343,8 +343,9 @@
+         id.prefix@.len() <= IDENTITY_BYTES,
+         id.rest == rest,
+ {
+     let end = if request.len() <= IDENTITY_BYTES { request.len() } else { IDENTITY_BYTES };
++    let rest = 0;
+     let mut prefix: Vec<u8> = Vec::with_capacity(end);
+     let mut i = 0;
+     while i < end
+         invariant

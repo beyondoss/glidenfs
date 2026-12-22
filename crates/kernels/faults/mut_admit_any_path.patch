@@ -1,0 +1,15 @@
+verus: refused
+tests: peer_from_another_path_is_denied
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -324,9 +324,9 @@
+             _ => Decision::Deny,
+         },
+         Grant::Attested { path, peers } => match (evidence, flavor) {
+             (Evidence::Path { local, peer }, Flavor::Sys) => {
+-                let here = local == *path;
++                let here = true;
+                 if here && has_peer(peers.as_slice(), peer) {
+                     Decision::Admit(Principal::Peer(peer))
+                 } else {
+                     Decision::Deny

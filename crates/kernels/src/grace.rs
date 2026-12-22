@@ -63,10 +63,6 @@ pub fn forfeit(previous: Option<Kind>) -> (record: Option<Kind>)
         previous is None ==> record is None,
         previous is Some ==> record == Some(Kind::Participant),
 {
-    #[cfg(feature = "mut_forfeit_keeps_authority")]
-    {
-        return previous;
-    }
     match previous {
         Some(_) => Some(Kind::Participant),
         None => None,
@@ -106,10 +102,6 @@ pub fn complete(already: bool) -> (result: Completion)
     ensures
         result is Already <==> already,
 {
-    #[cfg(feature = "mut_complete_twice")]
-    {
-        return Completion::Done;
-    }
     if already {
         Completion::Already
     } else {
@@ -161,14 +153,6 @@ pub fn reclaim_needed(who: Standing) -> (result: bool)
         who.complete ==> !result,
         who.record != Some(Kind::Eligible) ==> !result,
 {
-    #[cfg(feature = "mut_reclaim_flag_never")]
-    {
-        return false;
-    }
-    #[cfg(feature = "mut_reclaim_flag_after_complete")]
-    {
-        return who.pending && matches!(who.record, Some(Kind::Eligible));
-    }
     matches!(admit(who, Request::Reclaim), Admission::Reclaim)
 }
 
@@ -189,8 +173,6 @@ pub fn admit(who: Standing, request: Request) -> (result: Admission)
             && who.record is None),
 {
     let open = !who.complete;
-    #[cfg(feature = "mut_reclaim_after_complete")]
-    let open = true;
     match request {
         Request::Reclaim => {
             if open && who.pending && matches!(who.record, Some(Kind::Eligible)) {

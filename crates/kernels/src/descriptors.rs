@@ -138,8 +138,6 @@ pub fn plan(limit: usize, exports: usize) -> (r: Option<Plan>)
     let more_transient = least_of(surplus / 16, MAX_TRANSIENT - MIN_TRANSIENT);
     let spent = PER_CONNECTION * more_connections + more_writeback + more_transient;
     let left = surplus - spent;
-    #[cfg(feature = "mut_descriptors_overcommit")]
-    let left = surplus;
     let pairs = 2 * exports;
     let grown = left / pairs;
     proof {

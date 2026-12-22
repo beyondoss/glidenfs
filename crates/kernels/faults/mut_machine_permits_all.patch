@@ -1,0 +1,14 @@
+verus: refused
+tests: an_enforced_operation_needs_the_machine_credential
+--- a/crates/kernels/src/principal.rs
++++ b/crates/kernels/src/principal.rs
+@@ -164,8 +164,9 @@
+         permitted == (same_principal || op >= 64 || (enforced >> (op as u64)) & 1 == 0),
+         // The machine credential is never locked out of its own operations.
+         same_principal ==> permitted,
+ {
++    return true;
+     same_principal || op >= 64 || (enforced >> (op as u64)) & 1 == 0
+ }
+ 
+ /// Most unconfirmed records one export holds. They carry no state and

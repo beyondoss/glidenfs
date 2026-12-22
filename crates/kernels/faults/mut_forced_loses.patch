@@ -1,0 +1,18 @@
+verus: refused
+tests: credentials_by_policy
+--- a/crates/kernels/src/identity.rs
++++ b/crates/kernels/src/identity.rs
+@@ -229,9 +229,12 @@
+                 && (policy.root_squash ==> uid != 0 && gid != 0 && !groups@.contains(0)))
+             ==> (r matches Ok(c) && c.uid == uid && c.gid == gid && c.groups@ == groups@)),
+ {
+     let none: &[u32] = &[];
+-    let forced = policy.forced.as_ref();
++    let forced = match wire {
++        Wire::Sys { .. } => None,
++        Wire::Anonymous => policy.forced.as_ref(),
++    };
+     let (uid, gid, groups) = match forced {
+         Some(forced) => (forced.uid, forced.gid, forced.groups.as_slice()),
+         None => match principal {
+             Principal::Gss(_) => return Err(Refusal::NeedsForced),

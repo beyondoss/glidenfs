@@ -20,7 +20,7 @@ export RUSTFLAGS="${RUSTFLAGS:-} -Dwarnings"
 export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -Dwarnings"
 cargo fmt --all --check
 # --all-features also enables deliberate faults in the proof kernels (and so
-# fails a release build, crates/kernels/build.rs).
+# fails a release build, crates/state/build.rs).
 features=glidenfs/krb5i,glidenfs/fixture,glidenfs-verify/krb5i
 cargo clippy --workspace --locked --features "$features" --all-targets -- -D warnings -F unsafe_code
 cargo test --workspace --locked --features "$features"

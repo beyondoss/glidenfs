@@ -1,0 +1,17 @@
+verus: refused
+tests: the_supervisor_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/supervise.rs
++++ b/crates/kernels/src/supervise.rs
+@@ -320,10 +320,10 @@
+             };
+             (Export { phase, revoking: false, ..e }, Action::Answer { revoked: true })
+         },
+         (Event::Stop, Phase::Waiting { .. }) => {
+-            (Export { phase: Phase::Stopped, stopping: true, ..e }, Action::Nothing)
+-        },
++            return (Export { stopping: true, ..e }, Action::Nothing);
++},
+         (Event::Stop, Phase::Starting) | (Event::Stop, Phase::Serving { .. }) => (
+             Export {
+                 phase: Phase::Draining { deadline: after(now, DRAIN_MS) },
+                 stopping: true,

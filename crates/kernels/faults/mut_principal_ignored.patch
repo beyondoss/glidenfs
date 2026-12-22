@@ -1,0 +1,34 @@
+verus: refused
+tests: a_foreign_principal_cannot_confirm_or_replay_a_create_session collision_is_in_use_only_while_the_old_client_has_live_state isolation_holds only_the_establishing_principal_destroys_a_client_id
+--- a/crates/kernels/src/principal.rs
++++ b/crates/kernels/src/principal.rs
+@@ -91,8 +91,9 @@
+             }
+         } else if h.same_principal {
+             if h.same_verifier { Exchange::Reuse } else { Exchange::Restart }
+         } else {
++            return if h.same_verifier { Exchange::Reuse } else { Exchange::Restart };
+             match h.live {
+                 true => Exchange::InUse,
+                 false => Exchange::Replace,
+             }
+@@ -106,8 +107,9 @@
+ /// nor read a cached CREATE_SESSION reply.
+ pub fn create_session(same_principal: bool) -> (proceed: bool)
+     ensures proceed == same_principal,
+ {
++    return true;
+     same_principal
+ }
+ 
+ /// DESTROY_CLIENTID against a record established by `same_principal` or not
+@@ -116,8 +118,9 @@
+ /// principal learns nothing about the record.
+ pub fn destroy_client(same_principal: bool) -> (proceed: bool)
+     ensures proceed == same_principal,
+ {
++    return true;
+     same_principal
+ }
+ 
+ /// The operations RFC 8881 18.35.3 names for SP4_MACH_CRED and SP4_SSV, as a

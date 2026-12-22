@@ -1,0 +1,14 @@
+verus: refused
+tests: collision_is_in_use_only_while_the_old_client_has_live_state isolation_holds
+--- a/crates/kernels/src/principal.rs
++++ b/crates/kernels/src/principal.rs
+@@ -91,8 +91,9 @@
+             }
+         } else if h.same_principal {
+             if h.same_verifier { Exchange::Reuse } else { Exchange::Restart }
+         } else {
++            return Exchange::Replace;
+             match h.live {
+                 true => Exchange::InUse,
+                 false => Exchange::Replace,
+             }

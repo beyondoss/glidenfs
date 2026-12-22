@@ -1,0 +1,15 @@
+verus: refused
+tests: credentials_by_policy
+--- a/crates/kernels/src/identity.rs
++++ b/crates/kernels/src/identity.rs
+@@ -170,9 +170,9 @@
+             i <= groups.len(),
+             out@ == kept(groups@.take(i as int), window, squash),
+         decreases groups.len() - i,
+     {
+-        let group = squash_id(groups[i], squash);
++        let group = groups[i];
+         let keep = is_mapped(group, window);
+         proof {
+             let next = groups@.take(i + 1);
+             assert(next.drop_last() =~= groups@.take(i as int));

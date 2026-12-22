@@ -1,0 +1,15 @@
+verus: refused
+tests: a_protected_export_accepts_a_live_integrity_offer_among_unusable_ones
+--- a/crates/kernels/src/callback_security.rs
++++ b/crates/kernels/src/callback_security.rs
+@@ -63,8 +63,10 @@
+         b == usable(protected, o),
+ {
+     match o {
+         Offered::Gss { service, known } => protected && service == INTEGRITY && known,
++        // Negative control: accept an unprotected credential on a protected export.
++        Offered::AuthSys => true,
+         _ => !protected,
+     }
+ }
+ 

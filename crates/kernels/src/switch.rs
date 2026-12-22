@@ -38,11 +38,7 @@ pub enum Step {
 pub const STEPS: usize = 4;
 
 /// The steps of every switch, in order.
-#[cfg(not(feature = "mut_switch_uid_first"))]
 pub const PLAN: [Step; STEPS] = [Step::Root, Step::Groups, Step::Gid, Step::Uid];
-/// The faulty order.
-#[cfg(feature = "mut_switch_uid_first")]
-pub const PLAN: [Step; STEPS] = [Step::Root, Step::Uid, Step::Groups, Step::Gid];
 
 /// What the kernel holds for one thread.
 pub struct Actual {
@@ -175,9 +171,6 @@ impl Record {
     pub fn new() -> (r: Record)
         ensures r.known() is None, forall|thread: Actual| #[trigger] r.holds(thread),
     {
-        #[cfg(feature = "mut_thread_trusts_record")]
-        return Record(Some(Credentials { uid: 0, gid: 0, groups: alloc::vec::Vec::new() }));
-        #[cfg(not(feature = "mut_thread_trusts_record"))]
         Record(None)
     }
 
@@ -197,10 +190,7 @@ impl Record {
         if there {
             return None;
         }
-        #[cfg(not(feature = "mut_switch_keeps_old_record"))]
-        {
-            self.0 = None;
-        }
+        self.0 = None;
         Some(Switch(owned(wanted)))
     }
 
@@ -212,9 +202,6 @@ impl Record {
             succeeded == STEPS ==> final(self).known() == Some(switch.target()),
             succeeded != STEPS ==> final(self).known() is None,
     {
-        #[cfg(feature = "mut_record_after_failure")]
-        let done = succeeded <= STEPS;
-        #[cfg(not(feature = "mut_record_after_failure"))]
         let done = succeeded == STEPS;
         if done {
             self.0 = Some(switch.0);

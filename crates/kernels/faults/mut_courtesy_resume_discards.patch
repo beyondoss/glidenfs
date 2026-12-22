@@ -1,0 +1,22 @@
+verus: refused
+tests: a_renewal_resumes_without_dropping_state
+--- a/crates/kernels/src/courtesy.rs
++++ b/crates/kernels/src/courtesy.rs
+@@ -129,8 +129,17 @@
+         // Expired is final.
+         standing is Expired ==> (out.standing is Expired && out.action is Nothing),
+ {
+     match standing {
++        Standing::Courtesy { .. } => match event {
++            Event::Renewed => {
++                return Outcome { standing: Standing::Expired, action: Action::Discard };
++            },
++            _ => {},
++        },
++        _ => {},
++    }
++    match standing {
+         Standing::Expired => Outcome { standing, action: Action::Nothing },
+         Standing::Active => match event {
+             Event::Lapse { at, room } => {
+                 if room {

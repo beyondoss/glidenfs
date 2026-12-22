@@ -1,0 +1,17 @@
+verus: refused
+tests: a_switch_arrives_from_any_identity
+--- a/crates/kernels/src/switch.rs
++++ b/crates/kernels/src/switch.rs
+@@ -170,10 +170,10 @@
+     /// A new thread's record: unknown, whatever the thread inherited.
+     pub fn new() -> (r: Record)
+         ensures r.known() is None, forall|thread: Actual| #[trigger] r.holds(thread),
+     {
+-        Record(None)
+-    }
++        return Record(Some(Credentials { uid: 0, gid: 0, groups: alloc::vec::Vec::new() }));
++}
+ 
+     /// `None` when the thread already is `wanted`. Otherwise the record is
+     /// unknown until [`Record::finish`].
+     pub fn enter(&mut self, wanted: &Credentials) -> (switch: Option<Switch>)

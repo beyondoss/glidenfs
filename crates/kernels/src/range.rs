@@ -45,16 +45,7 @@ pub fn range(offset: u64, length: u64, write: bool) -> (r: Option<Range>)
         u64::MAX
     } else {
         match offset.checked_add(length) {
-            Some(end) => {
-                #[cfg(feature = "mut_range_one_past")]
-                {
-                    end
-                }
-                #[cfg(not(feature = "mut_range_one_past"))]
-                {
-                    end - 1
-                }
-            },
+            Some(end) => end - 1,
             None => return None,
         }
     };
@@ -83,10 +74,6 @@ pub fn conflicts(a: Range, b: Range) -> (result: bool)
     ensures
         result <==> ((a.write || b.write) && exists|x: int| #[trigger] a.has(x) && b.has(x)),
 {
-    #[cfg(feature = "mut_range_reads_conflict_never")]
-    {
-        return a.write && b.write && overlaps(a, b);
-    }
     (a.write || b.write) && overlaps(a, b)
 }
 

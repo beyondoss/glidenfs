@@ -31,8 +31,6 @@ pub fn acquire(used: usize, floor: usize, ceiling: usize, shared: usize) -> (gra
         // Above the floor only the shared remainder can be taken.
         (used >= floor && shared == 0) ==> !grant,
 {
-    #[cfg(feature = "mut_budget_ignores_floor")]
-    return used < ceiling && shared > 0;
     used < ceiling && (used < floor || shared > 0)
 }
 
@@ -52,8 +50,6 @@ pub fn shared_after_release(used: usize, floor: usize, shared: usize) -> (s: usi
     requires 1 <= used, shared < usize::MAX,
     ensures s == if used > floor { (shared + 1) as usize } else { shared },
 {
-    #[cfg(feature = "mut_budget_leaks_shared")]
-    return shared;
     if used > floor { shared + 1 } else { shared }
 }
 

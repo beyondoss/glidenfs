@@ -208,14 +208,6 @@ pub fn decide(slot: Phase, serial: u32, same: Retry) -> (verdict: Verdict)
         } else {
             Verdict::Misordered
         },
-        #[cfg(feature = "mut_replay_executes_twice")]
-        Phase::Done { serial: n, .. } if n == serial && same.request && same.caller => Verdict::Run,
-        #[cfg(feature = "mut_replay_ignores_principal")]
-        Phase::Done { serial: n, replayable } if n == serial && same.request => if replayable {
-            Verdict::Replay
-        } else {
-            Verdict::RetryUncached
-        },
         Phase::Done { serial: n, replayable } if n == serial => if !same.request || !same.caller {
             //= rfc8881.txt#section-2.10.6.1.3.1
             //# If the replier determines the users are
@@ -352,10 +344,6 @@ pub fn identity(request: &[u8], rest: u128) -> (id: Identity)
         id.rest == rest,
 {
     let end = if request.len() <= IDENTITY_BYTES { request.len() } else { IDENTITY_BYTES };
-    #[cfg(feature = "mut_identity_length_only")]
-    let end = 0;
-    #[cfg(feature = "mut_identity_ignores_rest")]
-    let rest = 0;
     let mut prefix: Vec<u8> = Vec::with_capacity(end);
     let mut i = 0;
     while i < end

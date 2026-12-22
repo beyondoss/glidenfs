@@ -1,0 +1,16 @@
+verus: refused
+tests: ranges_follow_the_wire_rules
+--- a/crates/kernels/src/range.rs
++++ b/crates/kernels/src/range.rs
+@@ -73,8 +73,11 @@
+     requires a.wf(), b.wf(),
+     ensures
+         result <==> ((a.write || b.write) && exists|x: int| #[trigger] a.has(x) && b.has(x)),
+ {
++    {
++        return a.write && b.write && overlaps(a, b);
++    }
+     (a.write || b.write) && overlaps(a, b)
+ }
+ 
+ /// What is left of `held` once `cut`'s bytes are taken: the part below it and

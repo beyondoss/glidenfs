@@ -1,0 +1,16 @@
+verus: refused
+tests: second_global_reclaim_complete_is_complete_already
+--- a/crates/kernels/src/grace.rs
++++ b/crates/kernels/src/grace.rs
+@@ -101,8 +101,11 @@
+ pub fn complete(already: bool) -> (result: Completion)
+     ensures
+         result is Already <==> already,
+ {
++    {
++        return Completion::Done;
++    }
+     if already {
+         Completion::Already
+     } else {
+         Completion::Done

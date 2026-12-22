@@ -1,0 +1,15 @@
+verus: refused
+tests: a_failed_step_leaves_the_record_unknown
+--- a/crates/kernels/src/switch.rs
++++ b/crates/kernels/src/switch.rs
+@@ -201,9 +201,9 @@
+         ensures
+             succeeded == STEPS ==> final(self).known() == Some(switch.target()),
+             succeeded != STEPS ==> final(self).known() is None,
+     {
+-        let done = succeeded == STEPS;
++        let done = succeeded <= STEPS;
+         if done {
+             self.0 = Some(switch.0);
+         }
+     }

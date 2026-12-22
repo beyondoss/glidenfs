@@ -1,0 +1,14 @@
+verus: refused
+tests: one_principal_is_bounded_in_established_contexts
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -489,8 +489,9 @@
+         // loses a context can establish again.
+         held == 0 ==> ok,
+         held + 1 == ESTABLISHED_PER_PRINCIPAL ==> ok,
+ {
++    return true;
+     held < ESTABLISHED_PER_PRINCIPAL
+ }
+ 
+ /// Liveness: at its cap, one principal leaves room in the export's table

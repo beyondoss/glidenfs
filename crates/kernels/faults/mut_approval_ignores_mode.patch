@@ -1,0 +1,15 @@
+verus: refused
+tests: an_approval_lasts_while_nothing_changed
+--- a/crates/kernels/src/io_check.rs
++++ b/crates/kernels/src/io_check.rs
+@@ -93,9 +93,9 @@
+     }
+     let approved = match approval {
+         Some(a) => {
+             let who = same_identity(&a.who, caller);
+-            let unchanged = a.file.uid == file.uid && a.file.gid == file.gid && a.file.mode == file.mode;
++            let unchanged = a.file.uid == file.uid && a.file.gid == file.gid;
+             who && a.access.covers(access) && unchanged
+         },
+         None => false,
+     };

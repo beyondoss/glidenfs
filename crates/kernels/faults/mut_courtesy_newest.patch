@@ -1,0 +1,15 @@
+verus: refused
+tests: the_pool_expires_the_oldest_first
+--- a/crates/kernels/src/courtesy.rs
++++ b/crates/kernels/src/courtesy.rs
+@@ -178,9 +178,9 @@
+             best < i,
+             forall|j: int| 0 <= j < i ==> since@[best as int] <= #[trigger] since@[j],
+         decreases since.len() - i,
+     {
+-        let better = since[i] < since[best];
++        let better = since[i] > since[best];
+         if better {
+             best = i;
+         }
+         i += 1;

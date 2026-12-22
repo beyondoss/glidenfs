@@ -42,10 +42,6 @@ pub fn seed(epoch: u64, nonce: u64) -> (v: Option<u64>)
     if epoch == 0 || epoch > MAX_EPOCH {
         return None;
     }
-    #[cfg(feature = "mut_change_seed_ignores_epoch")]
-    return Some(0);
-    #[cfg(feature = "mut_change_seed_ignores_nonce")]
-    return Some(epoch << 40u64);
     let start = nonce & START_MASK;
     assert(
         (((epoch << 40u64) | start) >> 40u64) == epoch
@@ -74,8 +70,6 @@ pub fn advance(v: u64) -> (n: Option<u64>)
         requires sequence == v & 0xFF_FFFF_FFFFu64;
     let epoch_bits = v & !0xFF_FFFF_FFFFu64;
     let next = sequence + 1;
-    #[cfg(feature = "mut_change_advance_leaks_epoch")]
-    return Some(epoch_bits.wrapping_add(1u64 << 40) | next);
     assert(
         ((epoch_bits | next) > v) && (((epoch_bits | next) >> 40u64) == (v >> 40u64))
             && ((epoch_bits | next) & 0xFF_FFFF_FFFFu64) == next

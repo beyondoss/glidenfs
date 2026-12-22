@@ -64,9 +64,6 @@ fn is_usable(protected: bool, o: Offered) -> (b: bool)
 {
     match o {
         Offered::Gss { service, known } => protected && service == INTEGRITY && known,
-        // Negative control: accept an unprotected credential on a protected export.
-        #[cfg(feature = "mut_callback_downgrade")]
-        Offered::AuthSys => true,
         _ => !protected,
     }
 }

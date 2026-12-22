@@ -11,7 +11,6 @@
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 use crate::identity::Credentials;
-#[cfg(not(feature = "mut_approval_ignores_groups"))]
 use crate::switch::same_identity;
 
 use vstd::prelude::*;
@@ -94,13 +93,7 @@ pub fn io_check(caller: &Credentials, access: Access, file: File, approval: Opti
     }
     let approved = match approval {
         Some(a) => {
-            #[cfg(feature = "mut_approval_ignores_groups")]
-            let who = a.who.uid == caller.uid && a.who.gid == caller.gid;
-            #[cfg(not(feature = "mut_approval_ignores_groups"))]
             let who = same_identity(&a.who, caller);
-            #[cfg(feature = "mut_approval_ignores_mode")]
-            let unchanged = a.file.uid == file.uid && a.file.gid == file.gid;
-            #[cfg(not(feature = "mut_approval_ignores_mode"))]
             let unchanged = a.file.uid == file.uid && a.file.gid == file.gid && a.file.mode == file.mode;
             who && a.access.covers(access) && unchanged
         },

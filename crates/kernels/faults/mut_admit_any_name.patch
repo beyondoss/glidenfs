@@ -1,0 +1,14 @@
+verus: refused
+tests: default_deny foreign_name_is_denied isolation_holds
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -314,8 +314,9 @@
+ {
+     match grant {
+         Grant::Krb5i { principals, .. } => match (evidence, flavor) {
+             (Evidence::Name(name), Flavor::Gss) => {
++                return Decision::Admit(Principal::Gss(copy(name)));
+                 if member(principals.as_slice(), name) {
+                     Decision::Admit(Principal::Gss(copy(name)))
+                 } else {
+                     Decision::Deny

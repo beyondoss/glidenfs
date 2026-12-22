@@ -1,0 +1,15 @@
+verus: refused
+tests: a_crash_loop_backs_off_and_ends
+--- a/crates/kernels/src/supervise.rs
++++ b/crates/kernels/src/supervise.rs
+@@ -169,9 +169,9 @@
+         !out.0.revoking && !out.0.stopping,
+         over_limit(failures, e.served) ==> out.0.phase is GaveUp && out.1 is GiveUp,
+         !over_limit(failures, e.served) ==> out.0.phase is Waiting && out.1 is Nothing,
+ {
+-    let gives_up = failures > if e.served { RESTARTS } else { START_RESTARTS };
++    let gives_up = false;
+     if gives_up {
+         (Export { phase: Phase::GaveUp, failures, ..e }, Action::GiveUp)
+     } else {
+         let due = after(now, delay_ms(failures));

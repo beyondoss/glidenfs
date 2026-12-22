@@ -171,13 +171,7 @@ fn supplementary(groups: &[u32], window: u32, squash: bool) -> (out: Vec<u32>)
             out@ == kept(groups@.take(i as int), window, squash),
         decreases groups.len() - i,
     {
-        #[cfg(feature = "mut_squash_keeps_group_zero")]
-        let group = groups[i];
-        #[cfg(not(feature = "mut_squash_keeps_group_zero"))]
         let group = squash_id(groups[i], squash);
-        #[cfg(feature = "mut_drop_window_group")]
-        let keep = is_mapped(group, window) && i != 1;
-        #[cfg(not(feature = "mut_drop_window_group"))]
         let keep = is_mapped(group, window);
         proof {
             let next = groups@.take(i + 1);
@@ -236,12 +230,6 @@ pub fn credentials(policy: &Policy, principal: &Principal, wire: Wire<'_>) -> (r
             ==> (r matches Ok(c) && c.uid == uid && c.gid == gid && c.groups@ == groups@)),
 {
     let none: &[u32] = &[];
-    #[cfg(feature = "mut_forced_loses")]
-    let forced = match wire {
-        Wire::Sys { .. } => None,
-        Wire::Anonymous => policy.forced.as_ref(),
-    };
-    #[cfg(not(feature = "mut_forced_loses"))]
     let forced = policy.forced.as_ref();
     let (uid, gid, groups) = match forced {
         Some(forced) => (forced.uid, forced.gid, forced.groups.as_slice()),
@@ -255,9 +243,6 @@ pub fn credentials(policy: &Policy, principal: &Principal, wire: Wire<'_>) -> (r
     };
     let uid = squash_id(uid, policy.root_squash);
     let gid = squash_id(gid, policy.root_squash);
-    #[cfg(feature = "mut_window_uid_accepted")]
-    let refused = !is_mapped(gid, policy.window);
-    #[cfg(not(feature = "mut_window_uid_accepted"))]
     let refused = !is_mapped(uid, policy.window) || !is_mapped(gid, policy.window);
     if refused {
         return Err(Refusal::Unmapped);

@@ -1,0 +1,14 @@
+verus: refused
+tests: an_exhausted_sequence_fails_instead_of_entering_the_next_epoch an_instance_never_takes_a_value_of_an_earlier_instance two_instances_of_one_epoch_start_apart
+--- a/crates/kernels/src/change.rs
++++ b/crates/kernels/src/change.rs
+@@ -41,8 +41,9 @@
+ {
+     if epoch == 0 || epoch > MAX_EPOCH {
+         return None;
+     }
++    return Some(0);
+     let start = nonce & START_MASK;
+     assert(
+         (((epoch << 40u64) | start) >> 40u64) == epoch
+             && (((epoch << 40u64) | start) & 0xFF_FFFF_FFFFu64) == start

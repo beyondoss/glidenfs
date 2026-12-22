@@ -45,20 +45,21 @@ duplicate that survives 2^32 operations on one slot.
 
 ## Negative controls
 
-A `mut_*` feature is a deliberate fault. A release build with any of them,
-`--all-features` included, fails in `crates/kernels/build.rs`, which
-`crates/state/build.rs` includes for the state core's faults; build a faulty
-server with the dev profile, and run the state model's faults with the `mutant`
-profile (`crates/state/mutants.sh`).
-
-`mut_replay_executes_twice` makes a finished request's retry run again.
+A deliberate fault in the kernels is a patch, `crates/kernels/faults/<name>.patch`,
+named in `crates/kernels/faults.list`; production source holds none. The
+runner applies each to a copy of the tree and requires what its header names to
+go red: the prover, kernel tests, the state model.
 
 ```sh
-RUSTUP_TOOLCHAIN=1.99.1 CARGO_TARGET_DIR="$PWD/target/verus" \
-    cargo verus verify --locked -p glidenfs-kernels --features mut_replay_executes_twice
-cargo test --locked -p glidenfs-kernels --features mut_replay_executes_twice \
-    --test session_replay_model -- --nocapture
+crates/kernels/faults.sh                              # every fault
+crates/kernels/faults.sh mut_replay_executes_twice    # one
 ```
+
+The state core's faults are still `mut_*` features, run by
+`crates/state/mutants.sh` with the `mutant` profile. A release build with any of
+them, `--all-features` included, fails in `crates/state/build.rs`.
+
+`mut_replay_executes_twice` makes a finished request's retry run again.
 
 `mut_replay_ignores_principal` makes a retry by another caller get the
 cached reply. Verus reports the `Replay` and `RetryUncached` postconditions

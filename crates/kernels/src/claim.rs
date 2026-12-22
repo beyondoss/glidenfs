@@ -29,9 +29,6 @@ pub enum PortPolicy {
 pub fn port_admission(policy: PortPolicy, port: u16) -> (admitted: bool)
     ensures admitted == (policy is Any || port < PRIVILEGED_PORTS),
 {
-    #[cfg(feature = "mut_port_boundary")]
-    let privileged = port <= PRIVILEGED_PORTS;
-    #[cfg(not(feature = "mut_port_boundary"))]
     let privileged = port < PRIVILEGED_PORTS;
     matches!(policy, PortPolicy::Any) || privileged
 }
@@ -124,9 +121,6 @@ pub fn range_claim(claims: &[Claim], root: &[u8], base: u32, window: u32) -> (gr
             Holder::Export(holder) => claim.base == base && same_root(holder.as_slice(), root),
             Holder::Host => false,
         };
-        #[cfg(feature = "mut_claims_overlap")]
-        let shared = claim.base == base;
-        #[cfg(not(feature = "mut_claims_overlap"))]
         let shared = claim.len > 0 && (claim.base as u64) < end
             && (base as u64) < claim.base as u64 + claim.len as u64;
         if !mine && shared {

@@ -1,0 +1,14 @@
+verus: refused
+tests: judge::a_call_is_judged_by_caller_and_service_together
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -395,8 +395,9 @@
+ {
+     if !admitted(grant, evidence, flavor) {
+         return Verdict::Deny;
+     }
++    return Verdict::Allow;
+     match grant {
+         Grant::Krb5i { services, .. } => {
+             if services.accepts(service) {
+                 Verdict::Allow

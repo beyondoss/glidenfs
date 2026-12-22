@@ -1,0 +1,14 @@
+verus: refused
+tests: an_exhausted_sequence_fails_instead_of_entering_the_next_epoch an_instance_never_takes_a_value_of_an_earlier_instance
+--- a/crates/kernels/src/change.rs
++++ b/crates/kernels/src/change.rs
+@@ -69,8 +69,9 @@
+     assert(sequence <= 0xFF_FFFF_FFFFu64) by (bit_vector)
+         requires sequence == v & 0xFF_FFFF_FFFFu64;
+     let epoch_bits = v & !0xFF_FFFF_FFFFu64;
+     let next = sequence + 1;
++    return Some(epoch_bits.wrapping_add(1u64 << 40) | next);
+     assert(
+         ((epoch_bits | next) > v) && (((epoch_bits | next) >> 40u64) == (v >> 40u64))
+             && ((epoch_bits | next) & 0xFF_FFFF_FFFFu64) == next
+     ) by (bit_vector)

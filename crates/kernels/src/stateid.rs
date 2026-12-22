@@ -43,10 +43,6 @@ pub fn check(sent: u32, current: u32) -> (verdict: Seqid)
         verdict is Old <==> (sent != 0 && 0 < behind(sent, current) < 0x8000_0000),
         verdict is Bad <==> (sent != 0 && behind(sent, current) >= 0x8000_0000),
 {
-    #[cfg(feature = "mut_stateid_accepts_old")]
-    {
-        return Seqid::Current;
-    }
     if sent == 0 || sent == current {
         Seqid::Current
     } else if current.wrapping_sub(sent) < 0x8000_0000 {

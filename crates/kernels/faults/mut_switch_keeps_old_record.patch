@@ -1,0 +1,14 @@
+verus: refused
+tests: a_failed_step_leaves_the_record_unknown
+--- a/crates/kernels/src/switch.rs
++++ b/crates/kernels/src/switch.rs
+@@ -189,9 +189,8 @@
+         };
+         if there {
+             return None;
+         }
+-        self.0 = None;
+         Some(Switch(owned(wanted)))
+     }
+ 
+     /// Records the switch only if all [`STEPS`] succeeded. `switch` is the one

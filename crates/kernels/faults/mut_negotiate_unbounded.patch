@@ -1,0 +1,14 @@
+verus: refused
+tests: negotiation_is_bounded_per_export_and_per_source
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -527,8 +527,9 @@
+         ok <==> (in_export < NEGOTIATING_PER_EXPORT && from_source < NEGOTIATING_PER_SOURCE),
+         // Liveness: an idle export always has room for a first context.
+         (in_export == 0 && from_source == 0) ==> ok,
+ {
++    return true;
+     in_export < NEGOTIATING_PER_EXPORT && from_source < NEGOTIATING_PER_SOURCE
+ }
+ 
+ /// The frame: members other than the caller never change the verdict.

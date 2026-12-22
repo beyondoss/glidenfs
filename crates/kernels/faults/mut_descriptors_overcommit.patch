@@ -1,0 +1,14 @@
+verus: refused
+tests: every_plan_fits_the_limit_and_keeps_room_beside_the_open_files
+--- a/crates/kernels/src/descriptors.rs
++++ b/crates/kernels/src/descriptors.rs
+@@ -137,8 +137,9 @@
+     let more_writeback = least_of(surplus / 32, MAX_WRITEBACK - exports);
+     let more_transient = least_of(surplus / 16, MAX_TRANSIENT - MIN_TRANSIENT);
+     let spent = PER_CONNECTION * more_connections + more_writeback + more_transient;
+     let left = surplus - spent;
++    let left = surplus;
+     let pairs = 2 * exports;
+     let grown = left / pairs;
+     proof {
+         vstd::arithmetic::div_mod::lemma_fundamental_div_mod(left as int, pairs as int);

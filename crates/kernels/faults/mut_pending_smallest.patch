@@ -1,0 +1,15 @@
+verus: refused
+tests: pending::a_full_table_sheds_the_largest_holder_and_only_then
+--- a/crates/kernels/src/principal.rs
++++ b/crates/kernels/src/principal.rs
+@@ -198,9 +198,9 @@
+             best < i,
+             forall|j: int| 0 <= j < i ==> #[trigger] counts@[j] <= counts@[best as int],
+         decreases counts.len() - i,
+     {
+-        let better = counts[i] > counts[best];
++        let better = counts[i] < counts[best];
+         if better {
+             best = i;
+         }
+         i += 1;

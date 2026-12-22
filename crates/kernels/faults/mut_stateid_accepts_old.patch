@@ -1,0 +1,16 @@
+verus: refused
+tests: a_seqid_is_current_old_or_bad
+--- a/crates/kernels/src/stateid.rs
++++ b/crates/kernels/src/stateid.rs
+@@ -42,8 +42,11 @@
+         verdict is Current <==> (sent == 0 || sent == current),
+         verdict is Old <==> (sent != 0 && 0 < behind(sent, current) < 0x8000_0000),
+         verdict is Bad <==> (sent != 0 && behind(sent, current) >= 0x8000_0000),
+ {
++    {
++        return Seqid::Current;
++    }
+     if sent == 0 || sent == current {
+         Seqid::Current
+     } else if current.wrapping_sub(sent) < 0x8000_0000 {
+         Seqid::Old

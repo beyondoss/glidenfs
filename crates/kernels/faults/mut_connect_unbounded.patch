@@ -1,0 +1,14 @@
+verus: refused
+tests: one_source_is_bounded_on_a_kerberos_listener
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -513,8 +513,9 @@
+         // that closes one connection can open one again.
+         from_source == 0 ==> ok,
+         from_source + 1 == CONNECTIONS_PER_SOURCE ==> ok,
+ {
++    return true;
+     from_source < CONNECTIONS_PER_SOURCE
+ }
+ 
+ /// Whether one more context may begin negotiating (RFC 2203 section 5.2.2),

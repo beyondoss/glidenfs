@@ -129,32 +129,6 @@ pub fn step(standing: Standing, event: Event, now: u64) -> (out: Outcome)
         // Expired is final.
         standing is Expired ==> (out.standing is Expired && out.action is Nothing),
 {
-    #[cfg(feature = "mut_courtesy_blocks_conflict")]
-    match standing {
-        Standing::Courtesy { .. } => match event {
-            Event::Conflict => return Outcome { standing, action: Action::Deny },
-            _ => {},
-        },
-        _ => {},
-    }
-    #[cfg(feature = "mut_courtesy_never_ages")]
-    match standing {
-        Standing::Courtesy { .. } => match event {
-            Event::Tick => return Outcome { standing, action: Action::Keep },
-            _ => {},
-        },
-        _ => {},
-    }
-    #[cfg(feature = "mut_courtesy_resume_discards")]
-    match standing {
-        Standing::Courtesy { .. } => match event {
-            Event::Renewed => {
-                return Outcome { standing: Standing::Expired, action: Action::Discard };
-            },
-            _ => {},
-        },
-        _ => {},
-    }
     match standing {
         Standing::Expired => Outcome { standing, action: Action::Nothing },
         Standing::Active => match event {
@@ -205,9 +179,6 @@ pub fn oldest(since: &[u64]) -> (victim: Option<usize>)
             forall|j: int| 0 <= j < i ==> since@[best as int] <= #[trigger] since@[j],
         decreases since.len() - i,
     {
-        #[cfg(feature = "mut_courtesy_newest")]
-        let better = since[i] > since[best];
-        #[cfg(not(feature = "mut_courtesy_newest"))]
         let better = since[i] < since[best];
         if better {
             best = i;

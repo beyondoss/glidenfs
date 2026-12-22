@@ -1,0 +1,25 @@
+verus: refused
+tests: an_approval_lasts_while_nothing_changed
+--- a/crates/kernels/src/io_check.rs
++++ b/crates/kernels/src/io_check.rs
+@@ -10,9 +10,8 @@
+ //! Nothing calls this yet. Step 10 will.
+ // Verus generates undocumented accessors for variants that carry fields.
+ #![allow(missing_docs)]
+ use crate::identity::Credentials;
+-use crate::switch::same_identity;
+ 
+ use vstd::prelude::*;
+ 
+ verus! {
+@@ -92,9 +91,9 @@
+         return Check::Allow;
+     }
+     let approved = match approval {
+         Some(a) => {
+-            let who = same_identity(&a.who, caller);
++            let who = a.who.uid == caller.uid && a.who.gid == caller.gid;
+             let unchanged = a.file.uid == file.uid && a.file.gid == file.gid && a.file.mode == file.mode;
+             who && a.access.covers(access) && unchanged
+         },
+         None => false,

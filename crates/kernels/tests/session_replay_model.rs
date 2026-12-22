@@ -490,18 +490,6 @@ fn replay_holds() {
     checker.assert_properties();
 }
 
-/// With the negative control, the model must find a double execution.
-#[cfg(feature = "mut_replay_executes_twice")]
-#[test]
-fn control_counterexample() {
-    let checker = model().checker().target_max_depth(12).spawn_bfs().join();
-    let path = checker.discovery("at most one execution per sequence ID");
-    assert!(path.is_some(), "the control must be caught");
-    for step in path.into_iter().flat_map(|p| p.into_actions()) {
-        println!("{step:?}");
-    }
-}
-
 /// RFC 8881 §2.10.6.1.3.1: "If the replier determines the users are different
 /// between the original request and a retry, then the replier MUST return
 /// NFS4ERR_SEQ_FALSE_RETRY." Whatever the slot cached, and whether or not the

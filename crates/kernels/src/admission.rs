@@ -315,8 +315,6 @@ pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision
     match grant {
         Grant::Krb5i { principals, .. } => match (evidence, flavor) {
             (Evidence::Name(name), Flavor::Gss) => {
-                #[cfg(feature = "mut_admit_any_name")]
-                return Decision::Admit(Principal::Gss(copy(name)));
                 if member(principals.as_slice(), name) {
                     Decision::Admit(Principal::Gss(copy(name)))
                 } else {
@@ -327,9 +325,6 @@ pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision
         },
         Grant::Attested { path, peers } => match (evidence, flavor) {
             (Evidence::Path { local, peer }, Flavor::Sys) => {
-                #[cfg(feature = "mut_admit_any_path")]
-                let here = true;
-                #[cfg(not(feature = "mut_admit_any_path"))]
                 let here = local == *path;
                 if here && has_peer(peers.as_slice(), peer) {
                     Decision::Admit(Principal::Peer(peer))
@@ -401,8 +396,6 @@ pub fn judge(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor, service: u32
     if !admitted(grant, evidence, flavor) {
         return Verdict::Deny;
     }
-    #[cfg(feature = "mut_judge_ignores_service")]
-    return Verdict::Allow;
     match grant {
         Grant::Krb5i { services, .. } => {
             if services.accepts(service) {
@@ -458,8 +451,6 @@ pub fn may_preauth_from(from_source: usize) -> (ok: bool)
         from_source == 0 ==> ok,
         from_source + 1 == PRE_AUTH_PER_SOURCE ==> ok,
 {
-    #[cfg(feature = "mut_preauth_source_unbounded")]
-    return true;
     from_source < PRE_AUTH_PER_SOURCE
 }
 
@@ -499,8 +490,6 @@ pub fn may_establish(held: usize) -> (ok: bool)
         held == 0 ==> ok,
         held + 1 == ESTABLISHED_PER_PRINCIPAL ==> ok,
 {
-    #[cfg(feature = "mut_establish_unbounded")]
-    return true;
     held < ESTABLISHED_PER_PRINCIPAL
 }
 
@@ -525,8 +514,6 @@ pub fn may_connect(from_source: usize) -> (ok: bool)
         from_source == 0 ==> ok,
         from_source + 1 == CONNECTIONS_PER_SOURCE ==> ok,
 {
-    #[cfg(feature = "mut_connect_unbounded")]
-    return true;
     from_source < CONNECTIONS_PER_SOURCE
 }
 
@@ -541,8 +528,6 @@ pub fn may_negotiate(in_export: usize, from_source: usize) -> (ok: bool)
         // Liveness: an idle export always has room for a first context.
         (in_export == 0 && from_source == 0) ==> ok,
 {
-    #[cfg(feature = "mut_negotiate_unbounded")]
-    return true;
     in_export < NEGOTIATING_PER_EXPORT && from_source < NEGOTIATING_PER_SOURCE
 }
 

@@ -1,0 +1,16 @@
+verus: refused
+tests: a_failed_step_leaves_the_record_unknown a_switch_arrives_from_any_identity
+--- a/crates/kernels/src/switch.rs
++++ b/crates/kernels/src/switch.rs
+@@ -37,9 +37,10 @@
+ /// How many steps a switch has.
+ pub const STEPS: usize = 4;
+ 
+ /// The steps of every switch, in order.
+-pub const PLAN: [Step; STEPS] = [Step::Root, Step::Groups, Step::Gid, Step::Uid];
++/// The faulty order.
++pub const PLAN: [Step; STEPS] = [Step::Root, Step::Uid, Step::Groups, Step::Gid];
+ 
+ /// What the kernel holds for one thread.
+ pub struct Actual {
+     pub uid: u32,

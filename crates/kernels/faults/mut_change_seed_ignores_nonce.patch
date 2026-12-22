@@ -1,0 +1,14 @@
+verus: refused
+tests: two_instances_of_one_epoch_start_apart
+--- a/crates/kernels/src/change.rs
++++ b/crates/kernels/src/change.rs
+@@ -41,8 +41,9 @@
+ {
+     if epoch == 0 || epoch > MAX_EPOCH {
+         return None;
+     }
++    return Some(epoch << 40u64);
+     let start = nonce & START_MASK;
+     assert(
+         (((epoch << 40u64) | start) >> 40u64) == epoch
+             && (((epoch << 40u64) | start) & 0xFF_FFFF_FFFFu64) == start

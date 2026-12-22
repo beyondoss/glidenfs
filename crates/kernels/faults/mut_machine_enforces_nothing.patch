@@ -1,0 +1,14 @@
+verus: refused
+tests: every_requested_machine_operation_is_enforced
+--- a/crates/kernels/src/principal.rs
++++ b/crates/kernels/src/principal.rs
+@@ -142,8 +142,9 @@
+         // Nothing else is promised.
+         enforced & !MACHINE_OPS == 0,
+         enforced & !requested == 0,
+ {
++    return 0;
+     let enforced = requested & MACHINE_OPS;
+     proof {
+         assert((requested & MACHINE_OPS) & !enforced == 0) by (bit_vector)
+             requires enforced == requested & MACHINE_OPS;

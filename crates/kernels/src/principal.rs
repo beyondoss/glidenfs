@@ -92,11 +92,10 @@ pub fn exchange(confirmed: Option<Held>, update: bool) -> (r: Exchange)
         } else if h.same_principal {
             if h.same_verifier { Exchange::Reuse } else { Exchange::Restart }
         } else {
-            #[cfg(feature = "mut_principal_ignored")]
-            return if h.same_verifier { Exchange::Reuse } else { Exchange::Restart };
-            #[cfg(feature = "mut_replace_live")]
-            return Exchange::Replace;
-            if h.live { Exchange::InUse } else { Exchange::Replace }
+            match h.live {
+                true => Exchange::InUse,
+                false => Exchange::Replace,
+            }
         },
     }
 }
@@ -108,8 +107,6 @@ pub fn exchange(confirmed: Option<Held>, update: bool) -> (r: Exchange)
 pub fn create_session(same_principal: bool) -> (proceed: bool)
     ensures proceed == same_principal,
 {
-    #[cfg(feature = "mut_principal_ignored")]
-    return true;
     same_principal
 }
 
@@ -120,8 +117,6 @@ pub fn create_session(same_principal: bool) -> (proceed: bool)
 pub fn destroy_client(same_principal: bool) -> (proceed: bool)
     ensures proceed == same_principal,
 {
-    #[cfg(feature = "mut_principal_ignored")]
-    return true;
     same_principal
 }
 
@@ -148,8 +143,6 @@ pub fn machine_enforced(requested: u64) -> (enforced: u64)
         enforced & !MACHINE_OPS == 0,
         enforced & !requested == 0,
 {
-    #[cfg(feature = "mut_machine_enforces_nothing")]
-    return 0;
     let enforced = requested & MACHINE_OPS;
     proof {
         assert((requested & MACHINE_OPS) & !enforced == 0) by (bit_vector)
@@ -172,10 +165,6 @@ pub fn machine_permits(enforced: u64, op: u32, same_principal: bool) -> (permitt
         // The machine credential is never locked out of its own operations.
         same_principal ==> permitted,
 {
-    #[cfg(feature = "mut_machine_permits_all")]
-    return true;
-    #[cfg(feature = "mut_machine_credential_refused")]
-    return !(op < 64 && (enforced >> (op as u64)) & 1 == 1);
     same_principal || op >= 64 || (enforced >> (op as u64)) & 1 == 0
 }
 
@@ -210,9 +199,6 @@ pub fn pending_victim(counts: &[usize], total: usize) -> (victim: Option<usize>)
             forall|j: int| 0 <= j < i ==> #[trigger] counts@[j] <= counts@[best as int],
         decreases counts.len() - i,
     {
-        #[cfg(feature = "mut_pending_smallest")]
-        let better = counts[i] < counts[best];
-        #[cfg(not(feature = "mut_pending_smallest"))]
         let better = counts[i] > counts[best];
         if better {
             best = i;

@@ -1,0 +1,14 @@
+verus: refused
+tests: no_reclaim_is_accepted_after_the_clients_reclaim_complete restart_reclaim_needed_is_exactly_an_eligible_pending_client_before_completing
+--- a/crates/kernels/src/grace.rs
++++ b/crates/kernels/src/grace.rs
+@@ -172,8 +172,9 @@
+         result is Inconsistent <==> (request is New && who.complete && !who.waiting
+             && who.record is None),
+ {
+     let open = !who.complete;
++    let open = true;
+     match request {
+         Request::Reclaim => {
+             if open && who.pending && matches!(who.record, Some(Kind::Eligible)) {
+                 Admission::Reclaim

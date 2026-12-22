@@ -1,0 +1,15 @@
+verus: refused
+tests: ranges_follow_the_wire_rules
+--- a/crates/kernels/src/range.rs
++++ b/crates/kernels/src/range.rs
+@@ -44,9 +44,9 @@
+     let hi = if length == u64::MAX {
+         u64::MAX
+     } else {
+         match offset.checked_add(length) {
+-            Some(end) => end - 1,
++            Some(end) => end,
+             None => return None,
+         }
+     };
+     Some(Range { lo: offset, hi, write })
