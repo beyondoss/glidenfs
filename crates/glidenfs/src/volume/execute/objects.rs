@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::status::{ACCESS, EXIST, INVAL, PERM};
-use attributes::{Attributes, SET_TIMES, check_directory_mode};
+use attributes::{Attributes, OWNERSHIP, SET_TIMES, check_directory_mode};
 use creation::{Creation, Record};
+use glidenfs_kernels::io_check::Access;
 use glidenfs_state::STAGED_PREFIX;
 
 /// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
@@ -55,16 +56,29 @@ impl Opening<'_> {
         who: &AsCaller<'_>,
         dir: &File,
         found: Option<&Pinned>,
-        max_file_size: u64,
+        volume: &Volume,
     ) -> Result<Option<glidenfs_state::Status>> {
         if self.first && found.is_none() && !matches!(self.create, Creation::Existing) {
             disk::caller::may_create_in(who, dir)?;
         }
         let mut attrset = self.asked.bits;
         if let Some(found) = found {
+            // A retried exclusive create reads the file's verifier: not for a
+            // user who may not use the file.
+            if volume.owners
+                && matches!(self.create, Creation::Exclusive(_))
+                && found.metadata.is_file()
+            {
+                volume.may_open(who, &found.file, self.access, true)?;
+            }
             match self.create.existing(found, self.asked) {
                 Ok(bits) => {
-                    if self.first {
+                    // With real owners, before State can take anything
+                    // from another holder for this user.
+                    if volume.owners && found.metadata.is_file() {
+                        let retry = matches!(self.create, Creation::Exclusive(_));
+                        volume.may_open(who, &found.file, self.access, retry)?;
+                    } else if self.first {
                         drop(disk::caller::open(who, &found.file, self.access)?);
                     }
                     attrset = bits;
@@ -75,7 +89,7 @@ impl Opening<'_> {
         }
         if found.is_some() || !matches!(self.create, Creation::Existing) {
             (self.fits)(attrset)?;
-            self.asked.check_size(max_file_size)?;
+            self.asked.check_size(volume.max_file_size)?;
         }
         self.attrset = attrset;
         Ok(None)
@@ -163,7 +177,9 @@ impl Volume {
 
     fn build_named(&self, who: &AsCaller<'_>, dir: &File, request: &mut Make<'_, '_>) -> Outcome {
         let Make { new, attrs, .. } = *request;
-        attrs.check_parent(dir)?;
+        if !self.owners {
+            attrs.check_parent(dir)?;
+        }
         let mode = create_mode(attrs.mode);
         let name = staged_name()?;
         make(who, dir, new, &name, mode)?;
@@ -202,11 +218,17 @@ impl Volume {
     ) -> Result<Pinned> {
         crate::seam::before_settle();
         let pinned = disk::caller::lookup(who, dir, name, None)?;
-        attrs.check_ownership(&pinned)?;
+        if !self.owners {
+            attrs.check_ownership(&pinned)?;
+        }
         if let New::Special(kind) = new
             && fs::FileType::from_raw_mode(fs::fstat(&pinned)?.st_mode) != kind
         {
             return Err(STALE);
+        }
+        // Before the mode: a chown clears set-ID bits.
+        if self.owners {
+            attrs.chown(who, &pinned)?;
         }
         settle(who, &pinned, new, mode)?;
         if let Some(times) = attrs
@@ -223,7 +245,11 @@ impl Volume {
         let attrs = request.asked;
         let staged = disk::caller::tmpfile(who, dir)?;
         durable::fault::hit(durable::fault::Point::Created)?;
-        attrs.check_ownership(&staged)?;
+        if self.owners {
+            attrs.chown(who, &staged)?;
+        } else {
+            attrs.check_ownership(&staged)?;
+        }
         if let Creation::Exclusive(verifier) = request.create {
             let record = Record {
                 verifier: *verifier,
@@ -284,9 +310,9 @@ impl Volume {
         if truncate && request.access & 2 == 0 {
             return Err(INVAL.into());
         }
-        let file = disk::caller::open(who, object, access)?;
-        let fd = self.data_slots.retain(file, Key::from(&metadata), access)?;
-        if matches!(request.create, Creation::Exclusive(_)) {
+        let retry = matches!(request.create, Creation::Exclusive(_));
+        let fd = self.open_retained(who, object, access, retry)?;
+        if retry {
             self.writeback
                 .sync(&disk::server::flushable(&AsServer::server(), parent)?)?;
         }
@@ -298,11 +324,18 @@ impl Volume {
     }
 
     /// The descriptor of an open made by handle.
-    pub(super) fn open_file(&self, who: &AsCaller<'_>, pin: &File, access: u32) -> Outcome {
-        let metadata = pin.metadata()?;
-        let file = disk::caller::open(who, pin, access)?;
-        let fd = self.data_slots.retain(file, Key::from(&metadata), access)?;
-        Ok(Done::Opened(fd))
+    /// A reclaim has the owner's allowance, so a file made with a mode that
+    /// admits no writer keeps its open across a restart. Any other open by
+    /// handle is the kernel's alone, as an open by name is: the Linux client
+    /// leaves open(2)'s permission check to the server.
+    pub(super) fn open_file(
+        &self,
+        who: &AsCaller<'_>,
+        pin: &File,
+        access: u32,
+        reclaim: bool,
+    ) -> Outcome {
+        Ok(Done::Opened(self.open_retained(who, pin, access, reclaim)?))
     }
 
     pub(super) fn set_attr(
@@ -317,17 +350,22 @@ impl Volume {
             return Err(SERVERFAULT.into());
         };
         let attrs = request.attrs;
-        attrs.check_ownership(pin)?;
+        if !self.owners {
+            attrs.check_ownership(pin)?;
+        }
         let kind = fs::FileType::from_raw_mode(pin.metadata()?.mode());
         let metadata_fd = metadata_descriptor(who, pin, kind, attrs)?;
         // The open's descriptor, or one of this request's own.
         let anonymous = match (size, fd) {
             (true, None) => {
                 crate::seam::mid_anonymous_io();
-                Some(disk::caller::open(who, pin, 2)?)
+                Some(self.open_for(who, pin, 2, true)?)
             }
             _ => None,
         };
+        if let (true, Some(fd)) = (size, fd) {
+            self.permit_io(who, pin, fd, Access::Write)?;
+        }
         let data = fd.map(|fd| &**fd).or(anonymous.as_ref());
         crate::seam::under_setattr_lock();
         let mutation = apply(
@@ -337,6 +375,7 @@ impl Volume {
             data,
             metadata_fd.as_ref(),
             &mut request.applied,
+            self.owners,
         );
         // Flush any successful prefix even if a later attribute failed.
         if request.applied != 0 {
@@ -374,7 +413,8 @@ fn metadata_descriptor(
     kind: fs::FileType,
     attrs: &Attributes,
 ) -> Result<Option<File>> {
-    if attrs.mode.is_none() && attrs.times.is_none() {
+    let owned = super::disk::identity::owned().is_some() && attrs.sets_ownership();
+    if attrs.mode.is_none() && attrs.times.is_none() && !owned {
         return Ok(None);
     }
     Ok(match kind {
@@ -413,6 +453,7 @@ fn apply_mode(
     pin: &File,
     mode: u32,
     metadata_fd: Option<&File>,
+    owners: bool,
 ) -> Result<bool> {
     /// The permission, set-ID and sticky bits of st_mode (RFC 8881 §6.2.4).
     const MODE_BITS: u32 = 0o7777;
@@ -430,7 +471,9 @@ fn apply_mode(
     };
     let old = read()?;
     chmod(mode)?;
-    if read()? == mode {
+    // With real owners the kernel's rules are the export's: a setgid it drops
+    // for a non-member stays dropped.
+    if owners || read()? == mode {
         return Ok(true);
     }
     chmod(old)?;
@@ -446,13 +489,19 @@ fn apply(
     data: Option<&File>,
     metadata_fd: Option<&File>,
     applied: &mut u128,
+    owners: bool,
 ) -> Result<()> {
     if let (Some(len), Some(fd)) = (attrs.size, data) {
         fd.set_len(len)?;
         *applied |= Attribute::Size.bit();
     }
+    // Size, owner, mode, times: a chown clears set-ID bits the mode then sets.
+    if owners && attrs.sets_ownership() {
+        attrs.chown(who, pin)?;
+        *applied |= attrs.bits & OWNERSHIP;
+    }
     if let Some(mode) = attrs.mode {
-        if !apply_mode(who, pin, mode, metadata_fd)? {
+        if !apply_mode(who, pin, mode, metadata_fd, owners)? {
             return Err(PERM);
         }
         *applied |= Attribute::Mode.bit();

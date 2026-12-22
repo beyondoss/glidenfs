@@ -13,14 +13,17 @@ use std::{
 /// The first words of a supervisor started by the preparation program:
 /// `--handed-over N`, the number of exports waiting on stdin.
 const FLAG: &str = "--handed-over";
-/// `ADDRESS PORT`, at its longest.
-const NAME_MAX: usize = 24;
+/// `ADDRESS PORT SETTINGS`, at its longest: a forced identity names up to 16
+/// groups.
+const NAME_MAX: usize = 512;
 
 /// What one export's process is confined to.
 pub(super) struct Handed {
     pub(super) namespace: OwnedFd,
     pub(super) tree: OwnedFd,
     pub(super) private: OwnedFd,
+    /// The export's identity settings ([`crate::server::owned::Settings`]).
+    pub(super) settings: OsString,
 }
 
 /// Where the supervisor writes an export's revocation marker.
@@ -66,12 +69,13 @@ impl Handover {
         for _ in 0..count {
             let mut name = [0; NAME_MAX];
             let (length, [namespace, tree, private]) = crate::handover::receive(&stdin, &mut name)?;
-            let address = address(name.get(..length).unwrap_or_default())
+            let (address, settings) = export(name.get(..length).unwrap_or_default())
                 .ok_or_else(|| crate::invalid("a handed-over export's address"))?;
             let handed = Handed {
                 namespace,
                 tree,
                 private,
+                settings,
             };
             if handover.exports.insert(address, handed).is_some() {
                 return Err(crate::invalid("an export handed over twice"));
@@ -80,6 +84,11 @@ impl Handover {
         let (_, [controller]) = crate::handover::receive(&stdin, &mut [0])?;
         handover.controller = Some(controller);
         Ok((handover, rest))
+    }
+
+    /// The identity settings of the export at `address`, if handed over.
+    pub(super) fn settings(&self, address: (Ipv4Addr, u16)) -> Option<&OsString> {
+        self.exports.get(&address).map(|handed| &handed.settings)
     }
 
     pub(super) fn has(&self, address: (Ipv4Addr, u16)) -> bool {
@@ -108,7 +117,9 @@ impl Handover {
     }
 }
 
-fn address(name: &[u8]) -> Option<(Ipv4Addr, u16)> {
-    let (address, port) = std::str::from_utf8(name).ok()?.split_once(' ')?;
-    Some((address.parse().ok()?, port.parse().ok()?))
+fn export(name: &[u8]) -> Option<((Ipv4Addr, u16), OsString)> {
+    let text = std::str::from_utf8(name).ok()?;
+    let mut words = text.splitn(3, ' ');
+    let address = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+    Some((address, words.next().unwrap_or_default().into()))
 }

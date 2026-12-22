@@ -9,7 +9,9 @@
 #[cfg(feature = "fixture")]
 mod fault;
 
-use super::{Flags, Setup, confine::confine, group, revocation::Directory, say, usage};
+use super::{
+    Flags, Setup, confine::confine, group, owned::Settings, revocation::Directory, say, usage,
+};
 use crate::volume::{VolumeRoot, reopen};
 use rustix::process::Pid;
 use std::{
@@ -38,7 +40,10 @@ const BEAT_EVERY: Duration = Duration::from_millis(500);
 /// serves, the server's flags and this export's four words.
 pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (supervisor, args) = match args {
-        [flag, pid, rest @ ..] if flag == OWNED => (Some(process_id(pid)?), rest),
+        [flag, pid, settings, rest @ ..] if flag == OWNED => {
+            let settings = Settings::parse(settings.to_str().ok_or_else(usage)?)?;
+            (Some((process_id(pid)?, settings)), rest)
+        }
         _ => (None, args),
     };
     // A process must not outlive its supervisor: it would hold the export's
@@ -68,9 +73,9 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             let [listener] = receive()?;
             (listener, VolumeRoot::open(group.root)?)
         }
-        Some(supervisor) => {
+        Some((supervisor, settings)) => {
             let [listener, namespace, tree, private] = receive()?;
-            confine(namespace, supervisor)?;
+            confine(namespace, supervisor, settings)?;
             let root = VolumeRoot::within(tree, private)?;
             // Where a Kerberos export keeps its keytab and replay cache.
             rustix::process::fchdir(&root.private)?;
@@ -79,30 +84,39 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             (listener, root)
         }
     };
-    let mut setup = Setup::new(&flags, exports)?;
-    setup.add(group, root, || Ok(TcpListener::from(listener)))?;
-    let identity = setup.identity();
-    let ready = || match identity {
-        Some(id) => say(format_args!("READY {}", hex(&id))),
-        None => say(format_args!("READY -")),
-    };
-    let last = Mutex::new(None::<Instant>);
-    let beat = || {
-        #[cfg(feature = "fixture")]
-        faults.at_beat();
-        let Ok(mut last) = crate::sync::lock_io(&last) else {
-            return;
+    // All of it on a thread of its own: the main thread never does the
+    // export's disk work, so it never switches identity, and keeps the
+    // parent-death signal.
+    let serve = || -> io::Result<()> {
+        let mut setup = Setup::new(&flags, exports)?;
+        setup.add(group, root, || Ok(TcpListener::from(listener)))?;
+        let identity = setup.identity();
+        let ready = || match identity {
+            Some(id) => say(format_args!("READY {}", hex(&id))),
+            None => say(format_args!("READY -")),
         };
-        if last.is_some_and(|at| at.elapsed() < BEAT_EVERY) {
-            return;
-        }
-        *last = Some(Instant::now());
-        // Nobody to tell: the supervisor is gone.
-        if say(format_args!("BEAT")).is_err() {
-            stop.store(true, Ordering::Release);
-        }
+        let last = Mutex::new(None::<Instant>);
+        let beat = || {
+            #[cfg(feature = "fixture")]
+            faults.at_beat();
+            let Ok(mut last) = crate::sync::lock_io(&last) else {
+                return;
+            };
+            if last.is_some_and(|at| at.elapsed() < BEAT_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+            // Nobody to tell: the supervisor is gone.
+            if say(format_args!("BEAT")).is_err() {
+                stop.store(true, Ordering::Release);
+            }
+        };
+        setup.run(stop, &ready, &beat)
     };
-    setup.run(stop, &ready, &beat)
+    std::thread::scope(|scope| {
+        let serving = scope.spawn(serve);
+        crate::report::joined("export", serving.join())?
+    })
 }
 
 /// Write one handed-over export's revocation marker, confined as its server
@@ -114,8 +128,12 @@ pub(crate) fn persist(args: &[OsString]) -> io::Result<()> {
     };
     name()?;
     let [namespace, private] = receive()?;
-    confine(namespace, process_id(supervisor)?)?;
-    Directory::of(&reopen(private)?)?.persist()
+    confine(namespace, process_id(supervisor)?, Settings::default())?;
+    let private = reopen(private)?;
+    std::thread::scope(|scope| {
+        let write = scope.spawn(|| Directory::of(&private)?.persist());
+        crate::report::joined("marker writer", write.join())?
+    })
 }
 
 /// Exec'd through /proc/self/exe, this process and every thread it starts

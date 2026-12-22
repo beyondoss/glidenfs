@@ -4,21 +4,24 @@
 //! never widens a read-only open.
 //!
 //! The caller observes [`File`] before it asks the kernel, and stores that
-//! observation in the [`Approval`]: a chmod between the two then asks again.
-//! A yes for read and write together is assumed to be a yes for each.
+//! observation in the [`Approval`]: a chmod between the two then asks again,
+//! unless it is undone before the next I/O. State orders a mode or owner
+//! change against I/O, so only an OPEN's own approval can see one. A yes for
+//! read and write together is assumed to be a yes for each.
 //!
-//! Nothing calls this yet. Step 10 will.
+//! [`Approvals`] is what one open file's descriptor keeps.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 use crate::identity::Credentials;
 use crate::switch::same_identity;
+use alloc::vec::Vec;
 
 use vstd::prelude::*;
 
 verus! {
 
 /// What an open or an I/O does with the data.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Access {
     /// Read.
     Read,
@@ -45,7 +48,7 @@ impl Access {
 }
 
 /// The file attributes permission depends on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct File {
     /// Owner.
     pub uid: u32,
@@ -102,4 +105,86 @@ pub fn io_check(caller: &Credentials, access: Access, file: File, approval: Opti
     if approved { Check::Allow } else { Check::Ask }
 }
 
+/// Approvals one descriptor keeps: enough for the users that share an open
+/// file, few enough to search.
+pub const APPROVALS: usize = 8;
+
+/// The yeses the kernel gave about I/O through one descriptor, newest last.
+#[derive(Debug)]
+pub struct Approvals(Vec<Approval>);
+
+impl Approvals {
+    /// The approvals held.
+    pub closed spec fn held(self) -> Seq<Approval> {
+        self.0@
+    }
+
+    /// None yet.
+    pub fn new() -> (r: Approvals)
+        ensures r.held().len() == 0,
+    {
+        Approvals(Vec::new())
+    }
+
+    /// [`io_check`] against every approval held: with none that still holds,
+    /// only the owner is allowed without asking.
+    pub fn check(&self, caller: &Credentials, access: Access, file: File) -> (check: Check)
+        ensures
+            check is Allow <==> caller.uid == file.uid || exists|i: int| 0 <= i < self.held().len()
+                && still_approves(#[trigger] self.held()[i], crate::switch::actual(*caller), access, file),
+    {
+        let mut i = 0;
+        while i < self.0.len()
+            invariant
+                i <= self.0.len(),
+                forall|j: int| 0 <= j < i ==> !still_approves(
+                    #[trigger] self.0@[j], crate::switch::actual(*caller), access, file),
+            decreases self.0.len() - i,
+        {
+            #[allow(clippy::indexing_slicing)]
+            let approval = &self.0[i];
+            if let Check::Allow = io_check(caller, access, file, Some(approval)) {
+                assert(caller.uid == file.uid || still_approves(
+                    self.held()[i as int], crate::switch::actual(*caller), access, file));
+                return Check::Allow;
+            }
+            i += 1;
+        }
+        io_check(caller, access, file, None)
+    }
+
+    /// Keep `approval`, giving up the oldest when full. Nothing else is added.
+    pub fn remember(&mut self, approval: Approval)
+        requires old(self).held().len() <= APPROVALS,
+        ensures
+            final(self).held().len() <= APPROVALS,
+            final(self).held().len() > 0,
+            final(self).held().last() == approval,
+            forall|i: int| 0 <= i < final(self).held().len() - 1
+                ==> old(self).held().contains(#[trigger] final(self).held()[i]),
+    {
+        if self.0.len() >= APPROVALS {
+            self.0.remove(0);
+        }
+        let ghost kept = self.0@;
+        proof {
+            assert forall|i: int| 0 <= i < kept.len() implies old(self).held().contains(#[trigger] kept[i]) by {
+                if old(self).held().len() >= APPROVALS {
+                    assert(kept[i] == old(self).held()[i + 1]);
+                } else {
+                    assert(kept[i] == old(self).held()[i]);
+                }
+            }
+        }
+        self.0.push(approval);
+        assert(self.0@ =~= kept.push(approval));
+    }
+}
+
 } // verus!
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self::new()
+    }
+}

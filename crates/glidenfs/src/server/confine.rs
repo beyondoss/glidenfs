@@ -3,6 +3,8 @@
 //! a root there could use to reach past the export's two mounts (design: real
 //! file owners, section 4.2). It must run while the process has one thread, so
 //! every later thread inherits all of it.
+use super::owned::{Settings, window};
+use crate::volume::identity::{KEPT, RAISED, act_as_owners};
 use rustix::{
     process::{Pid, Signal, getppid, set_parent_process_death_signal},
     thread::{
@@ -14,14 +16,6 @@ use rustix::{
 use seccompiler::sock_filter;
 use std::{io, os::fd::AsFd};
 
-/// What the process keeps inside its namespace: becoming a caller, and acting
-/// on files whoever in the window owns them.
-const KEPT: CapabilitySet = CapabilitySet::SETUID
-    .union(CapabilitySet::SETGID)
-    .union(CapabilitySet::CHOWN)
-    .union(CapabilitySet::FOWNER)
-    .union(CapabilitySet::DAC_OVERRIDE)
-    .union(CapabilitySet::DAC_READ_SEARCH);
 /// `CAP_*` numbers end below this; the kernel answers EINVAL past its last.
 const CAPABILITY_BITS: u32 = 64;
 
@@ -86,12 +80,17 @@ const FIRST_ARGUMENT_AT: u32 = 16;
 
 /// Enter the namespace behind `namespace` and drop to what serving needs.
 /// `parent` is the supervisor: if it has already died, this fails.
-pub(crate) fn confine(namespace: impl AsFd, parent: Pid) -> io::Result<()> {
+pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> io::Result<()> {
     move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::User))?;
     // The process has one thread here, so the per-thread calls are whole.
     set_thread_groups(&[])?;
     set_thread_res_gid(Gid::ROOT, Gid::ROOT, Gid::ROOT)?;
     set_thread_res_uid(Uid::ROOT, Uid::ROOT, Uid::ROOT)?;
+    // Every token switches identity from here, while there is one thread. A
+    // client applies its own umask; the server's would strip bits from what a
+    // caller makes.
+    act_as_owners(settings.owned(window()?)?)?;
+    rustix::process::umask(rustix::fs::Mode::empty());
     // While it still may: no namespace below this one.
     for kind in NAMESPACES {
         #[allow(clippy::disallowed_methods, reason = "host settings, not an export")]
@@ -112,7 +111,7 @@ pub(crate) fn confine(namespace: impl AsFd, parent: Pid) -> io::Result<()> {
 fn drop_capabilities() -> io::Result<()> {
     for bit in 0..CAPABILITY_BITS {
         let capability = CapabilitySet::from_bits_retain(1 << bit);
-        if KEPT.contains(capability) {
+        if KEPT.union(RAISED).contains(capability) {
             continue;
         }
         match remove_capability_from_bounding_set(capability) {
@@ -124,7 +123,7 @@ fn drop_capabilities() -> io::Result<()> {
         None,
         CapabilitySets {
             effective: KEPT,
-            permitted: KEPT,
+            permitted: KEPT.union(RAISED),
             inheritable: CapabilitySet::empty(),
         },
     )?;

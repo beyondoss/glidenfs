@@ -2,6 +2,7 @@
 //! it that root later acts on is then fixed: no one else can change a name on
 //! the way.
 use crate::arguments::Request;
+use glidenfs_kernels::identity::PRIVATE;
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Statx, StatxFlags};
 use std::{
     io,
@@ -50,8 +51,8 @@ fn directory(parent: impl AsFd, name: &Path, shown: &Path) -> io::Result<(OwnedF
 }
 
 /// `root` is root's, mode 0700, below directories only root can write, and
-/// holds `v000` and a `private` directory only root can enter, both on its
-/// own mount.
+/// holds `v000` and a `private` directory of the private id (which no window
+/// holds) closed to everyone else, both on its own mount.
 pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
     let mut components = root.components();
     if components.next() != Some(Component::RootDir) {
@@ -81,8 +82,11 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
         if inner.stx_mnt_id != stat.stx_mnt_id {
             return Err(refused(&path, "not on the volume root's own mount"));
         }
-        if private && (inner.stx_uid != 0 || inner.stx_mode & OTHERS != 0) {
-            return Err(refused(&path, "owned by root, closed to everyone else"));
+        if private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0) {
+            return Err(refused(
+                &path,
+                "owned by the private id 4294967294, closed to everyone else",
+            ));
         }
     }
     Ok(())

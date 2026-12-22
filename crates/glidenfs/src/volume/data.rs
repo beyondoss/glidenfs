@@ -1,6 +1,7 @@
 //! Per-export OPEN data descriptors.
 use super::*;
 use crate::status::DELAY;
+use glidenfs_kernels::io_check::Approvals;
 use std::sync::{Weak, atomic::AtomicUsize};
 
 /// Free descriptor slots, the descriptors opens can share, and how many opens
@@ -35,6 +36,9 @@ pub(crate) struct Descriptor {
     /// server cannot open such a file again, so this description stands in
     /// for the writeback witness and carries the right to COMMIT.
     made_read_only: bool,
+    /// The yeses the kernel gave about I/O through this descriptor (real
+    /// owners). They die with the opens that hold it.
+    pub(super) approved: Mutex<Approvals>,
     _charge: Charge,
 }
 
@@ -43,6 +47,7 @@ impl Descriptor {
         Arc::new(Self {
             file,
             made_read_only: false,
+            approved: Mutex::default(),
             _charge: Charge::Pin,
         })
     }
@@ -51,6 +56,7 @@ impl Descriptor {
         Arc::new(Self {
             file,
             made_read_only: false,
+            approved: Mutex::default(),
             _charge: Charge::Witness(permit),
         })
     }
@@ -108,6 +114,7 @@ impl Slots {
         let descriptor = Arc::new(Descriptor {
             file,
             made_read_only,
+            approved: Mutex::default(),
             _charge: Charge::Open(Slot(self.free.clone())),
         });
         // Closed descriptors leave their entries: at most `limit` are live.

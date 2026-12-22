@@ -7,7 +7,8 @@ const WINDOW: u32 = 1 << 20;
 /// Where the claims on host id ranges are kept.
 const CLAIMS: &str = "/var/lib/glidenfs/ranges";
 const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
-    (--export ADDRESS PORT VOLUME_ROOT GRANT BASE)... -- /PATH/glidenfs [SERVER FLAGS]";
+    (--export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
+    [--identity UID:GID[:GID,...]])... -- /PATH/glidenfs [SERVER FLAGS]";
 
 /// One export to prepare.
 pub(crate) struct Request {
@@ -17,6 +18,8 @@ pub(crate) struct Request {
     pub(crate) grant: OsString,
     /// The first host id of its range.
     pub(crate) base: u32,
+    /// Its identity settings, as the server reads them.
+    pub(crate) settings: Vec<String>,
 }
 
 pub(crate) struct Arguments {
@@ -36,6 +39,11 @@ fn usage() -> io::Error {
 
 pub(crate) fn word<T: std::str::FromStr>(word: &OsString) -> io::Result<T> {
     word.to_str().and_then(|w| w.parse().ok()).ok_or_else(usage)
+}
+
+fn setting(exports: &mut [Request], word: String) -> io::Result<()> {
+    exports.last_mut().ok_or_else(usage)?.settings.push(word);
+    Ok(())
 }
 
 impl Arguments {
@@ -80,7 +88,25 @@ impl Arguments {
                         root: root.into(),
                         grant: grant.clone(),
                         base: word(base)?,
+                        settings: Vec::new(),
                     });
+                    rest
+                }
+                // Of the export before it. The server parses them.
+                [flag, rest @ ..] if flag == "--root-squash" => {
+                    setting(&mut exports, "squash".into())?;
+                    rest
+                }
+                [flag, rest @ ..] if flag == "--any-port" => {
+                    setting(&mut exports, "any-port".into())?;
+                    rest
+                }
+                [flag, value, rest @ ..] if flag == "--identity" => {
+                    let value = value
+                        .to_str()
+                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit() || b":,".contains(&b)))
+                        .ok_or_else(usage)?;
+                    setting(&mut exports, format!("identity={value}"))?;
                     rest
                 }
                 [flag, server, rest @ ..] if flag == "--" => {

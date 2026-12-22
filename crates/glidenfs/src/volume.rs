@@ -86,6 +86,7 @@ mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
 mod open;
+mod permission;
 #[cfg(test)]
 mod persistent_rows;
 mod readdir;
@@ -105,8 +106,8 @@ pub(crate) mod unprivileged;
 mod wire;
 mod writeback;
 use args::Secinfo;
-pub(crate) use disk::revocation;
 pub(crate) use disk::root::{VolumeRoot, reopen};
+pub(crate) use disk::{identity, revocation};
 pub(crate) use stateid::StateId;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -152,6 +153,10 @@ pub(crate) struct Volume {
     identity_key: [u8; 32],
     /// Who the requests of this export act as.
     identity: Policy,
+    /// The files have real owners and the kernel is asked as the caller.
+    owners: bool,
+    /// Requests refused because their ids are not the export's.
+    unmapped: crate::report::Counter,
     /// OPEN records, and so open files, this export may hold (`descriptors`).
     open_limit: usize,
     /// Resident handles State may pin.
@@ -300,7 +305,12 @@ impl Volume {
             root,
             max_file_size,
             identity_key,
-            identity: credentials::own_identity()?,
+            identity: match disk::identity::owned() {
+                Some(owned) => owned.policy.clone(),
+                None => credentials::own_identity()?,
+            },
+            owners: disk::identity::owned().is_some(),
+            unmapped: crate::report::Counter::new(),
             open_limit: shares.opens,
             table: shares.table,
             names: glidenfs_kernels::descriptors::names(exports),

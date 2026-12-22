@@ -95,7 +95,7 @@ pub proof fn plan_arrives(thread: Actual, wanted: Actual)
 }
 
 /// The identity a thread last reached, if it is known.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Record(Option<Credentials>);
 
 /// A switch in progress: the identity being entered.

@@ -1,8 +1,9 @@
 //! Who a request acts as on this export: one [`Credentials`] per COMPOUND,
 //! from [`glidenfs_kernels::identity`], made at admission and carried in
 //! `nfs::Admitted` to [`Files`]. It names the user; [`Principal`] still names
-//! the tenant. Every export forces the server's own identity, so the disk
-//! work is done as the server, whatever the wire claims.
+//! the tenant. Without real owners every export forces the server's own
+//! identity, so the disk work is done as the server, whatever the wire claims.
+//! With them the export's own policy decides.
 use super::Volume;
 use crate::{
     session::SysCred,
@@ -54,7 +55,8 @@ impl Volume {
             groups: sys.gids.get(..sys.count).unwrap_or(&sys.gids),
         });
         credentials(&self.identity, principal, wire).map_err(|refusal| -> Status {
-            crate::report::report(format_args!("a request has no identity: {refusal:?}"));
+            self.unmapped
+                .bump("requests_without_identity", &format_args!("{refusal:?}"));
             ACCESS
         })
     }

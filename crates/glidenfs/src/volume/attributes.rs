@@ -3,9 +3,10 @@
 use super::*;
 use crate::status::{ACCESS, ATTRNOTSUPP, BADOWNER, FBIG, INVAL, PERM};
 use attribute_table::{SETATTR_ONLY, Set};
-// Both startup scans need to list and traverse every directory as its owner.
+// Without real owners both startup scans list and traverse every directory as
+// its owner. With them the server's scans override the mode.
 pub(super) fn check_directory_mode(mode: u32) -> Result<()> {
-    if mode & 0o500 != 0o500 {
+    if super::disk::identity::owned().is_none() && mode & 0o500 != 0o500 {
         return Err(ACCESS);
     }
     Ok(())
@@ -21,6 +22,7 @@ pub(super) struct Attributes {
     pub(super) times: Option<fs::Timestamps>,
 }
 
+pub(super) const OWNERSHIP: u128 = Attribute::Owner.bit() | Attribute::OwnerGroup.bit();
 pub(super) const SET_TIMES: u128 = Attribute::TimeAccessSet.bit() | Attribute::TimeModifySet.bit();
 const OMIT: fs::Timespec = fs::Timespec {
     tv_sec: 0,
@@ -60,6 +62,24 @@ fn local_id(name: &[u8]) -> Result<u32> {
 }
 
 impl Attributes {
+    pub(super) fn sets_ownership(&self) -> bool {
+        self.owner.is_some() || self.group.is_some()
+    }
+
+    /// Change what `pin` names to the owner and group asked, as the caller:
+    /// the kernel decides who may.
+    pub(super) fn chown(&self, who: &AsCaller<'_>, pin: &File) -> Result<()> {
+        if !self.sets_ownership() {
+            return Ok(());
+        }
+        match disk::caller::chown(who, pin, self.owner, self.group) {
+            // RFC 8881 §18.30.4: succeed when the value equals the current
+            // one, which the kernel refuses a user who owns neither.
+            Err(rustix::io::Errno::PERM) => Ok(self.check_ownership(pin)?),
+            done => Ok(done?),
+        }
+    }
+
     // The export permits keeping assigned identities, never transferring
     // ownership. Check the pinned inode before any size or mode mutation.
     pub(super) fn check_ownership(&self, file: &File) -> Result<()> {

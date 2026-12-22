@@ -125,3 +125,10 @@ pub(in crate::volume) fn attribute(
 ) -> rustix::io::Result<usize> {
     who.run(|| fs::getxattr(proc_path(file), name, value))
 }
+
+/// The data of a file its user may not open for this access but may still use:
+/// the owner's allowance, or execute counting as read. The caller's right was
+/// checked first.
+pub(in crate::volume) fn open_allowed(who: &AsServer, pin: &File, access: u32) -> Result<File> {
+    who.run(|| regular(pin, access))
+}

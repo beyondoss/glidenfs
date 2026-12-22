@@ -33,6 +33,8 @@ pub(super) enum Args<'r, 'a> {
     Create(Make<'r, 'a>),
     /// OPEN, by name or by handle.
     Open(Opening<'r>),
+    /// OPEN with CLAIM_PREVIOUS: the open the client held before a restart.
+    Reclaim,
     /// SETATTR.
     SetAttr(Setting<'r>),
     /// READ.
@@ -148,7 +150,9 @@ impl Volume {
                 access,
                 truncate,
             } => self.open_data(who, &object, &parent, access, truncate, args),
-            Work::OpenFile { pin, access, .. } => self.open_file(who, &pin, access),
+            Work::OpenFile { pin, access, .. } => {
+                self.open_file(who, &pin, access, matches!(args, Args::Reclaim))
+            }
             Work::Link { object, at } => self.link(who, &object, &at, args),
             Work::Remove { at, directory } => self.remove(who, &at, directory, args),
             Work::Rename { from, to } => self.rename(who, &from, &to, args),
@@ -198,9 +202,7 @@ impl Volume {
                     .map(|p| p.as_ref().map(|p| (p.id, p.metadata.ino())));
             }
             Args::Open(opening) => {
-                if let Some(refused) =
-                    opening.look(who, &first.pin, found[0].as_ref(), self.max_file_size)?
-                {
+                if let Some(refused) = opening.look(who, &first.pin, found[0].as_ref(), self)? {
                     return Ok(Done::Refused(refused));
                 }
             }

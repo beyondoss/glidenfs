@@ -32,9 +32,38 @@ pub(in crate::volume) fn reopen_for(who: &AsCaller<'_>, file: &File, access: u32
     who.run(|| reopen(file, access))
 }
 
-/// READDIR: the directory, to be listed.
+/// READDIR: the directory, to be listed. Listing needs read permission only,
+/// so a directory the user may not search is opened by its own descriptor,
+/// not as its `.`.
 pub(in crate::volume) fn list(who: &AsCaller<'_>, dir: &File) -> Result<File> {
-    who.run(|| open_dir(dir))
+    who.run(|| match super::identity::owned() {
+        None => open_dir(dir),
+        Some(_) => Ok(File::from(fs::openat(
+            fs::CWD,
+            proc_path(dir),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)),
+    })
+}
+
+/// SETATTR and CREATE: give what `pin` names (a symlink itself) an owner and
+/// group. The kernel decides who may.
+pub(in crate::volume) fn chown(
+    who: &AsCaller<'_>,
+    pin: &File,
+    owner: Option<u32>,
+    group: Option<u32>,
+) -> rustix::io::Result<()> {
+    who.run_keeping_setgid(|| {
+        fs::chownat(
+            pin,
+            c"",
+            owner.map(rustix::process::Uid::from_raw),
+            group.map(rustix::process::Gid::from_raw),
+            AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        )
+    })
 }
 
 /// ACCESS: whether the user has `mode` on what `pin` names. rustix `accessat`
@@ -105,7 +134,9 @@ pub(in crate::volume) fn mknod(
 /// fchmod, and opening a FIFO or socket for data is never part of a metadata
 /// update.
 pub(in crate::volume) fn chmod(who: &AsCaller<'_>, pin: &File, mode: Mode) -> std::io::Result<()> {
-    who.run(|| fs::chmodat(fs::CWD, proc_path(pin), mode, AtFlags::empty()).map_err(Into::into))
+    who.run_keeping_setgid(|| {
+        fs::chmodat(fs::CWD, proc_path(pin), mode, AtFlags::empty()).map_err(Into::into)
+    })
 }
 
 pub(in crate::volume) fn fchmod(
@@ -113,7 +144,7 @@ pub(in crate::volume) fn fchmod(
     file: &File,
     mode: Mode,
 ) -> rustix::io::Result<()> {
-    who.run(|| fs::fchmod(file, mode))
+    who.run_keeping_setgid(|| fs::fchmod(file, mode))
 }
 
 /// Set the times of what `pin` names, the symlink itself for one.

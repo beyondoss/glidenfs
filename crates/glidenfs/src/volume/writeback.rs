@@ -94,8 +94,13 @@ impl Files<'_> {
         if let Some(errno) = self.volume.commit_fault.take()? {
             return Err(storage_error(errno.into()));
         }
-        match disk::caller::open(&who, &view.pin, 2) {
-            Ok(_) => {}
+        let checked = if self.volume.owners {
+            self.volume.permit_commit(&who, &view.pin)
+        } else {
+            disk::caller::open(&who, &view.pin, 2).map(drop)
+        };
+        match checked {
+            Ok(()) => {}
             // A file made with a mode that admits no writer: the open that
             // made it may commit what it wrote through it.
             Err(ACCESS) if self.core.wrote_read_only(self.running, file) => {}

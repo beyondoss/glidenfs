@@ -139,7 +139,12 @@ fn become_supervisor(args: &Arguments, ready: &[Prepared<'_>]) -> io::Result<()>
     // A queue too small for the messages is an error, never a wait.
     rustix::io::ioctl_fionbio(&ours, true)?;
     for p in ready {
-        let name = format!("{} {}", p.request.address, p.request.port);
+        let name = format!(
+            "{} {} {}",
+            p.request.address,
+            p.request.port,
+            p.request.settings.join(" ")
+        );
         let fds = [p.namespace.as_fd(), p.tree.as_fd(), p.private.as_fd()];
         handover::send(&ours, name.as_bytes(), &fds)?;
     }

@@ -5,6 +5,7 @@ use crate::limits::MAX_TRANSFER;
 use crate::status::DELAY;
 use crate::status::FBIG;
 use crate::xdr::BAD_XDR;
+use glidenfs_kernels::io_check::Access;
 use rustix::io::{ReadWriteFlags, preadv2};
 use std::io::IoSliceMut;
 
@@ -30,6 +31,7 @@ fn extent_fits(offset: u64, len: usize, max: u64) -> bool {
 impl Volume {
     /// The open's descriptor, or one of this request's own.
     fn data_file(
+        &self,
         who: &AsCaller<'_>,
         pin: &File,
         fd: Option<&data::Descriptor>,
@@ -39,7 +41,7 @@ impl Volume {
             Some(_) => None,
             None => {
                 crate::seam::mid_anonymous_io();
-                Some(disk::caller::open(who, pin, access)?)
+                Some(self.open_for(who, pin, access, true)?)
             }
         })
     }
@@ -54,7 +56,10 @@ impl Volume {
         let Args::Read(request) = args else {
             return Err(SERVERFAULT.into());
         };
-        let own = Self::data_file(who, pin, fd, 1)?;
+        if let Some(fd) = fd {
+            self.permit_io(who, pin, fd, Access::Read)?;
+        }
+        let own = self.data_file(who, pin, fd, 1)?;
         let file = fd.map(|fd| &**fd).or(own.as_ref()).ok_or(SERVERFAULT)?;
         encode_read(file, request)?;
         Ok(Done::Ok)
@@ -91,7 +96,10 @@ impl Volume {
             return Err(FBIG.into());
         }
         self.writeback.ready()?;
-        let own = Self::data_file(who, pin, fd.as_deref(), 2)?;
+        if let Some(fd) = fd.as_deref() {
+            self.permit_io(who, pin, fd, Access::Write)?;
+        }
+        let own = self.data_file(who, pin, fd.as_deref(), 2)?;
         let file = fd.as_deref().map(|fd| &**fd).or(own.as_ref());
         let file = file.ok_or(SERVERFAULT)?;
         // The writer can already hold a valid OPEN despite a later chmod. An

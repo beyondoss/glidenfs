@@ -168,24 +168,30 @@ impl Files<'_> {
     ) -> Result<()> {
         let who = self.caller();
         let file = self.object()?;
+        let reclaim = matches!(args.claim, Claim::Previous(_));
         // A COMPOUND can hold the handle past its last name and open.
         self.view(file)?;
         let before = self.core.change_of(file);
         budget.open(args.attrs.bits, args.requested)?;
-        if self.core.records_first(self.running) {
-            drop(disk::caller::open(
-                &who,
-                &self.view(file)?.pin,
-                args.share.access,
-            )?);
+        // With real owners the check comes before State takes anything from
+        // another holder for this user.
+        if self.volume.owners || self.core.records_first(self.running) {
+            drop(
+                self.volume
+                    .open_for(&who, &self.view(file)?.pin, args.share.access, reclaim)?,
+            );
         }
         let op = Op::OpenFh {
             file,
             owner: args.owner.to_vec(),
             share: args.share,
-            reclaim: matches!(args.claim, Claim::Previous(_)),
+            reclaim,
         };
-        let mut request = Args::Names(Default::default());
+        let mut request = if reclaim {
+            Args::Reclaim
+        } else {
+            Args::Names(Default::default())
+        };
         let Res::Opened { stateid, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {

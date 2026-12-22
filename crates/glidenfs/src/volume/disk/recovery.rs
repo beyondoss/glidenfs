@@ -2,6 +2,7 @@
 //! file handle is an identity input only. Never open a client-provided ID
 //! with open_by_handle_at or interpret it as a pathname.
 use super::*;
+use glidenfs_kernels::identity::NOBODY;
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use std::{io::Read, time::UNIX_EPOCH};
 
@@ -24,7 +25,7 @@ fn read_key(on: &AsPrivate, private: &File) -> io::Result<[u8; 32]> {
         || m.nlink() != 1
         || m.len() != 32
         || m.mode() & 0o7777 != 0o600
-        || m.uid() != rustix::process::geteuid().as_raw()
+        || m.uid() != super::identity::private_uid()
     {
         return Err(io::Error::other(
             "expected a private 32-byte export key, mode 0600",
@@ -141,6 +142,34 @@ fn remove_private(here: &File, names: &[Vec<u8>]) -> io::Result<()> {
     }
 }
 
+/// With real owners every file in the export belongs to ids of its window:
+/// no other id can be a caller's, and the dropped groups of a request can then
+/// own nothing here. An id the namespace does not map shows as 65534, like a
+/// real one, but even the server may not write its file.
+fn owned_ids(pin: &File, m: &Metadata) -> io::Result<()> {
+    let Some(owned) = super::identity::owned() else {
+        return Ok(());
+    };
+    let inside = |id: u32| id < owned.policy.window;
+    let unmapped = (m.uid() == NOBODY || m.gid() == NOBODY)
+        && fs::accessat(
+            fs::CWD,
+            super::proc_path(pin).as_str(),
+            fs::Access::WRITE_OK,
+            AtFlags::EACCESS,
+        )
+        .is_err();
+    if inside(m.uid()) && inside(m.gid()) && !unmapped {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "inode {} is owned by {}:{}, outside the export's ids",
+        m.ino(),
+        m.uid(),
+        m.gid()
+    )))
+}
+
 const SCAN_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -168,6 +197,7 @@ impl Scan<'_> {
                 RESOLVE,
             )?);
             let m = child.metadata()?;
+            owned_ids(&child, &m)?;
             let id = object_id(self.key, &child, &m)?;
             if id == self.root || id == self.pseudo {
                 return Err(io::Error::other("reserved file handle collision"));
@@ -256,6 +286,7 @@ fn walk(
         children: Vec::new(),
     };
     let mut here = file.try_clone()?;
+    owned_ids(&here, &here.metadata()?)?;
     loop {
         scan.read_entries(&here, &mut current)?;
         #[cfg(test)]

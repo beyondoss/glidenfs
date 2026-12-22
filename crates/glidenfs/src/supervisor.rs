@@ -10,7 +10,7 @@ mod tenant;
 
 use crate::{
     report::report,
-    server::{self, Flags, child, commands::Commands, revocation::Directory, say},
+    server::{self, Flags, child, commands::Commands, owned::Settings, revocation::Directory, say},
 };
 use cgroup::Limits;
 use glidenfs_kernels::supervise::{Event, Phase};
@@ -108,6 +108,18 @@ impl Supervisor {
         crate::descriptors::plan(groups.len())?;
         if let Some(limits) = &limits {
             limits.prepare()?;
+        }
+        for group in &groups {
+            let Some(settings) = handover.settings(group.address()) else {
+                continue;
+            };
+            let settings = Settings::parse(settings.to_str().ok_or_else(server::usage)?)?;
+            if flags.kerberos() && !settings.forces_identity() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a Kerberos export with owners needs identity=UID:GID[:GID,...]",
+                ));
+            }
         }
         let exports = OsString::from(groups.len().to_string());
         let mut tenants = Vec::with_capacity(groups.len());

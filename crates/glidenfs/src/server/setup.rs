@@ -157,6 +157,10 @@ pub(crate) struct Flags<'a> {
 }
 
 impl<'a> Flags<'a> {
+    pub(crate) fn kerberos(&self) -> bool {
+        self.service.is_some()
+    }
+
     /// A launcher owns a pipe on stdin that can revoke exports.
     pub(crate) fn controlled(&self) -> bool {
         #[cfg(feature = "krb5i")]
@@ -359,8 +363,11 @@ impl<'a> Setup<'a> {
         export.owner = owner.unwrap_or(export.owner);
         #[cfg(feature = "krb5i")]
         if let Some(name) = self.flags.service {
-            export.integrity =
-                Some(rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)?);
+            // The GSS library reads the keytab itself, and this thread may
+            // still be the private files' owner.
+            export.integrity = Some(crate::volume::identity::as_server(|| {
+                rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)
+            })?);
         }
         #[cfg(not(feature = "krb5i"))]
         let _ = grant;

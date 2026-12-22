@@ -57,7 +57,7 @@ impl Directory {
     pub(crate) fn require_private(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let metadata = self.file.metadata()?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        if metadata.uid() != super::identity::private_uid() || metadata.mode() & 0o022 != 0 {
             return Err(io::Error::other("unsafe recovery directory permissions"));
         }
         Ok(())
@@ -115,7 +115,7 @@ impl Directory {
                         || metadata.nlink() != 1
                         || metadata.len() != 0
                         || metadata.mode() & 0o7777 != 0o600
-                        || metadata.uid() != rustix::process::geteuid().as_raw()
+                        || metadata.uid() != super::identity::private_uid()
                     {
                         return Err(io::Error::other("invalid revocation marker"));
                     }

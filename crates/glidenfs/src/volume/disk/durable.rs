@@ -21,7 +21,7 @@ fn private(file: &File) -> io::Result<()> {
     if !m.is_file()
         || m.nlink() != 1
         || m.mode() & 0o7777 != 0o600
-        || m.uid() != rustix::process::geteuid().as_raw()
+        || m.uid() != super::identity::private_uid()
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -6,10 +6,12 @@ pub(crate) mod commands;
 mod confine;
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
+pub(crate) mod owned;
 mod setup;
 pub(crate) use setup::{Flags, Setup, group, groups};
 #[cfg(test)]
 mod tests;
+use crate::volume::identity;
 pub(crate) use crate::volume::revocation;
 use crate::{
     admission::{self, PreAuthSlot},
@@ -18,7 +20,7 @@ use crate::{
     rpc::{self, stream::socket::Socket, workers::StopOnPanic},
 };
 use access::{Access, Admitted};
-use glidenfs_kernels::admission::Principal;
+use glidenfs_kernels::{admission::Principal, claim::port_admission};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -138,6 +140,15 @@ fn resource_pressure(error: &io::Error) -> bool {
 
 const RETRY: Duration = Duration::from_millis(100);
 
+/// Connections one listener refused, by why.
+#[derive(Default)]
+struct Refusals {
+    /// The export's socket table was full.
+    sockets: Counter,
+    /// Their source port.
+    unprivileged: Counter,
+}
+
 /// The admission state of one listener. The checks run in a fixed order;
 /// each refusal closes the connection without a reply.
 struct Gate<'a> {
@@ -146,8 +157,7 @@ struct Gate<'a> {
     sources: &'a admission::Sources,
     pool: &'a Arc<crate::pool::Pool>,
     index: usize,
-    /// Connections refused because the export's socket table was full.
-    refused: Counter,
+    refused: Refusals,
 }
 
 /// What an admitted connection holds until its handler ends.
@@ -165,6 +175,17 @@ impl Gate<'_> {
         peer: SocketAddr,
         readers: &mut Readers<'_>,
     ) -> Option<Admission> {
+        // Real owners: a source port below 1024, which only a privileged
+        // process on the peer can bind, unless the export switches it off.
+        if let Some(owned) = identity::owned()
+            && !port_admission(owned.ports, peer.port())
+        {
+            self.refused.unprivileged.bump(
+                "unprivileged_source_ports_refused",
+                &format_args!("port {}", peer.port()),
+            );
+            return None;
+        }
         let principal = match self.access.admit(stream, peer) {
             Admitted::Refused => return None,
             Admitted::Pending => None,
@@ -173,7 +194,7 @@ impl Gate<'_> {
         if readers.sockets.len() == admission::PER_EXPORT {
             readers.sockets.retain(|s| s.strong_count() != 0);
             if readers.sockets.len() == admission::PER_EXPORT {
-                self.refused.bump(
+                self.refused.sockets.bump(
                     "export_sockets_refused",
                     &format_args!("{} live", admission::PER_EXPORT),
                 );
@@ -304,7 +325,7 @@ fn accept(
         sources: &sources,
         pool,
         index,
-        refused: Counter::new(),
+        refused: Refusals::default(),
     };
     thread::scope(|scope| {
         let mut readers = Readers {
@@ -532,7 +553,7 @@ mod admit_tests {
             sources: &sources,
             pool: &pool,
             index: 0,
-            refused: Counter::new(),
+            refused: Refusals::default(),
         };
         let stop = AtomicBool::new(false);
         let mut readers = Readers {

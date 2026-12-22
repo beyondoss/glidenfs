@@ -40,12 +40,13 @@ impl Process {
     ) -> io::Result<Self> {
         let (control, theirs) = UnixStream::pair()?;
         let mut command = own_program(FLAG);
-        if handed.is_some() {
+        if let Some(handed) = handed {
             // A Kerberos export's keytab and replay cache are in the private
             // directory, which its process makes its working directory.
             command
                 .arg(OWNED)
                 .arg(std::process::id().to_string())
+                .arg(&handed.settings)
                 .env("KRB5_KTNAME", "FILE:keytab")
                 .env("KRB5RCACHEDIR", ".");
         }
