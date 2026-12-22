@@ -93,7 +93,8 @@ fn an_existing_marker_is_accepted_only_when_it_is_exactly_the_server_s_own() -> 
         revoke_over("rev-valid", |r| make(&marker(r), 0o600, b""))?,
         "REVOKED"
     );
-    let cases: [(&str, fn(&Path) -> Result<()>); 4] = [
+    type Case = (&'static str, fn(&Path) -> Result<()>);
+    let cases: [Case; 4] = [
         ("rev-mode", |r| make(&marker(r), 0o644, b"")),
         ("rev-bytes", |r| make(&marker(r), 0o600, b"x")),
         ("rev-links", |r| {

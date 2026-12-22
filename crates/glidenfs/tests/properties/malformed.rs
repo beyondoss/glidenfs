@@ -55,7 +55,9 @@ pub(crate) fn well_formed(reply: &[u8], xid: Option<u32>) -> Res<()> {
         return if rpcvers == 2 && vers == 1 && proc_ <= 1 {
             Ok(())
         } else {
-            Err(format!("a call from the server: rpc {rpcvers} version {vers} procedure {proc_}"))
+            Err(format!(
+                "a call from the server: rpc {rpcvers} version {vers} procedure {proc_}"
+            ))
         };
     }
     if kind != 1 {

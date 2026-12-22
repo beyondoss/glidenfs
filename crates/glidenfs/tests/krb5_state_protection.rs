@@ -32,15 +32,14 @@ const WRONG_CRED: u32 = 10082;
 const CONN_NOT_BOUND_TO_SESSION: u32 = 10055;
 const CDFC4_FORE_OR_BOTH: u32 = 3;
 
-/// The words of a bitmap4 holding operations `ops`.
-fn bitmap(ops: &[u32]) -> Vec<u32> {
-    let mut words = vec![0u32; 2];
-    for op in ops {
-        words[(op / 32) as usize] |= 1 << (op % 32);
-    }
-    let mut out = vec![u32::try_from(words.len()).unwrap_or(2)];
-    out.extend(words);
-    out
+/// A two-word bitmap4 holding operations `ops` (all below 64), with its length.
+fn bitmap(ops: &[u32]) -> [u32; 3] {
+    let word = |n| {
+        ops.iter()
+            .filter(|&op| op / 32 == n)
+            .fold(0, |bits, op| bits | 1 << (op % 32))
+    };
+    [2, word(0), word(1)]
 }
 
 /// EXCHANGE_ID for `owner` (RFC 8881 18.35.1) with `protect` as spa_how and
@@ -173,7 +172,8 @@ fn a_machine_credential_offer_is_accepted_noted_and_enforced() -> Result<()> {
     let work = || -> Result<()> {
         let mut alice = eventually(port, Duration::from_secs(10))?;
         // (owner, spa_how, requested must_enforce, bob's BIND, bob's DESTROY)
-        let cases: [(&[u8], u32, &[u32], u32, u32); 3] = [
+        type Case = (&'static [u8], u32, &'static [u32], u32, u32);
+        let cases: [Case; 3] = [
             // OPEN is outside the set and is not promised in the result.
             (
                 b"enforce-bind",
@@ -196,7 +196,7 @@ fn a_machine_credential_offer_is_accepted_noted_and_enforced() -> Result<()> {
             let seq = 3 + 2 * u32::try_from(n).map_err(Error::other)?;
             let (result, session) = establish(&mut alice, seq, owner, protect, enforce)?;
             // Skip clientid, sequenceid and eir_flags: the state protection follows.
-            let protection = &result[4..];
+            let protection = result.get(4..).unwrap_or_default();
             if protect == SP4_MACH_CRED {
                 let promised: Vec<u32> = enforce.iter().copied().filter(|&op| op != OPEN).collect();
                 let mut want = vec![SP4_MACH_CRED];

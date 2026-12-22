@@ -921,7 +921,7 @@ fn serve(p: &mut Peer2, request: &[u8]) -> (bool, crate::rpc::ReplyFrame) {
     out.words(&[0, 7, 1]);
     let mut bindings = Bindings::default();
     let mut call = Call::new(request.len(), &mut bindings);
-    let replied = (p.acceptor.dispatch(request, &mut out, &p.export, &mut call) && out.seal());
+    let replied = p.acceptor.dispatch(request, &mut out, &p.export, &mut call) && out.seal();
     (replied, out)
 }
 

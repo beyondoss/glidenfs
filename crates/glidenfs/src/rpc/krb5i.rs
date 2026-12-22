@@ -77,8 +77,11 @@ pub(crate) mod seam {
         info
     }
 
+    /// A token to change, and the change.
+    type Armed = (Token, fn(&mut Vec<u8>));
+
     thread_local! {
-        static ARMED: Cell<Option<(Token, fn(&mut Vec<u8>))>> = const { Cell::new(None) };
+        static ARMED: Cell<Option<Armed>> = const { Cell::new(None) };
     }
 
     /// Change the next `which` token this thread's server produces, then disarm.
@@ -88,11 +91,11 @@ pub(crate) mod seam {
 
     pub(super) fn apply(which: Token, token: &[u8]) -> Vec<u8> {
         let mut token = token.to_vec();
-        if let Some((armed, change)) = ARMED.with(Cell::get) {
-            if armed == which {
-                ARMED.with(|armed| armed.set(None));
-                change(&mut token);
-            }
+        if let Some((armed, change)) = ARMED.with(Cell::get)
+            && armed == which
+        {
+            ARMED.with(|armed| armed.set(None));
+            change(&mut token);
         }
         token
     }
