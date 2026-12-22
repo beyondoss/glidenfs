@@ -80,7 +80,17 @@ say(os.stat("..").st_ino == os.stat(".").st_ino, "private-mount-root", "")
 refused("client-tree-from-private", lambda: os.stat("../v000"))
 held = [f for f in os.listdir("/proc/self/fd") if int(f) > 2]
 status = dict(line.split(":\t", 1) for line in open("/proc/self/status").read().splitlines() if ":\t" in line)
-say(status["CapEff"] == "00000000000000cf", "capabilities", status["CapEff"])
+# The server's own sets: CAP_FSETID (bit 4) is permitted, and in no thread's
+# effective set.
+def sets(path):
+    return dict(line.split(":\t", 1) for line in open(path).read().splitlines() if ":\t" in line)
+
+
+server = f"/proc/{os.getppid()}"
+own = sets(f"{server}/status")
+threads = {sets(f"{server}/task/{t}/status")["CapEff"] for t in os.listdir(f"{server}/task")}
+say(own["CapPrm"] == own["CapBnd"] == "00000000000000df", "capabilities-permitted", own["CapPrm"])
+say(all(int(t, 16) & ~0xCF == 0 for t in threads), "capabilities-effective", str(sorted(threads)))
 say(status["NoNewPrivs"] == "1" and status["Seccomp"] == "2", "seccomp", status["Seccomp"])
 thread = threading.Thread(target=lambda: None)
 thread.start()

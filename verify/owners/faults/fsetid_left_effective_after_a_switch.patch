@@ -1,0 +1,12 @@
+--- a/crates/glidenfs/src/volume/disk/identity.rs
++++ b/crates/glidenfs/src/volume/disk/identity.rs
+@@ -255,8 +255,7 @@
+         // Coming back to effective uid 0 the kernel makes every permitted
+         // capability effective again, CAP_FSETID with them.
+         Step::Root => {
+-            set_thread_res_uid(Uid::ROOT, Uid::ROOT, Uid::ROOT)?;
+-            without_raised()
++            set_thread_res_uid(Uid::ROOT, Uid::ROOT, Uid::ROOT)
+         }
+         Step::Groups => {
+             let mut groups = [Gid::ROOT; MAX_GROUPS];

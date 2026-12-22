@@ -1,0 +1,11 @@
+--- a/crates/glidenfs/src/volume/permission.rs
++++ b/crates/glidenfs/src/volume/permission.rs
+@@ -133,7 +133,7 @@
+         fd: &data::Descriptor,
+         access: Access,
+     ) -> Result<()> {
+-        if !self.owners {
++        if self.owners {
+             return Ok(());
+         }
+         let file = observe(pin)?;

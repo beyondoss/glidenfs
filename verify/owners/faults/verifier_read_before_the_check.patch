@@ -1,0 +1,17 @@
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -63,14 +63,6 @@
+         }
+         let mut attrset = self.asked.bits;
+         if let Some(found) = found {
+-            // A retried exclusive create reads the file's verifier: not for a
+-            // user who may not use the file.
+-            if volume.owners
+-                && matches!(self.create, Creation::Exclusive(_))
+-                && found.metadata.is_file()
+-            {
+-                volume.may_open(who, &found.file, self.access, true)?;
+-            }
+             match self.create.existing(found, self.asked) {
+                 Ok(bits) => {
+                     // With real owners, before State can take anything

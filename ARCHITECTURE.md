@@ -87,10 +87,12 @@ request.
 
 ## Exports with `owners` on (in progress, off by default)
 
-Step 9 of the real-file-owners design: an export can be served by a process
-confined to its own user namespace and two mounts. Nothing uses it unless a
-launcher starts the server through `glidenfs-prepare`, and it is not released:
-clients still act as one identity.
+An export with `owners` on has real file owners: each request acts as the
+user its AUTH_SYS body names, and the Linux kernel decides what that user may
+do. It is served by a process confined to its own user namespace and two
+mounts. An export has `owners` on when a launcher hands it over through
+`glidenfs-prepare`, and only then. It is not released: without it every client
+acts as one identity, and step 11 removes that path.
 
 | Program | Runs as | Does |
 |---|---|---|
@@ -100,12 +102,13 @@ clients still act as one identity.
 
 ```
 glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
-    --export ADDRESS PORT VOLUME_ROOT GRANT BASE... -- /PATH/glidenfs [SERVER FLAGS]
+    --export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
+        [--identity UID:GID[:GID,...]]... -- /PATH/glidenfs [SERVER FLAGS]
 ```
 
 - **Volume root.** Owned by root, mode 0700, every parent root's and writable
   by no one else, no symbolic link on the way. It holds `v000` and `private`
-  (root, mode 0700) on its own mount. The key, epoch, recovery records,
+  (the private id 4294967294, closed to everyone else) on its own mount. The key, epoch, recovery records,
   revocation marker and Kerberos `keytab` live in `private`. A new volume's
   owner creates them; nothing migrates an existing one yet.
 - **Host ids.** An export takes `BASE ..= BASE + IDS` (default 2^20). The range
@@ -116,7 +119,7 @@ glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
   object the host moves out of such a mount reads back as `/`: a wire handle to
   it is `STALE`.
 - **Confinement**, while the process has one thread: enter the namespace; limit
-  it to no further namespaces; keep six capabilities; `no_new_privs`; seccomp
+  it to no further namespaces; keep six capabilities effective and `CAP_FSETID` permitted only; `no_new_privs`; seccomp
   (the table in `confine.rs`); then the parent-death signal.
 - **Failure.** An export that fails preparation is not started and the reason is
   printed; the others are. A revocation with no export process running is
@@ -125,8 +128,68 @@ glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
 - **Restart.** The descriptors live in the supervisor: it restarts export
   processes alone, and a restart of the supervisor runs preparation again.
 
-[The gate](verify/owners/gate.sh) runs all of this on a disposable root
-machine, with the attempts to escape made from inside the confined process.
+### Who a request is
+
+[`identity`](crates/kernels/src/identity.rs) makes one set of credentials per
+COMPOUND from the export's policy: the AUTH_SYS ids (AUTH_NONE is 65534),
+after the forced identity or root squash. A uid or primary gid outside the
+window refuses the request. A supplementary group outside it is dropped: no
+file in the export can carry it, because startup refuses a volume with an owner
+or group outside the window, `chgrp` to one is EINVAL and setgid directories
+only copy existing groups. A Kerberos export must force an identity or the
+server does not start. Source ports of 1024 and above are refused unless the
+export says `--any-port`: root inside a client can still claim any user.
+
+### How a thread acts
+
+[`identity`](crates/glidenfs/src/volume/disk/identity.rs) alone changes a
+thread's identity, through [`switch`](crates/kernels/src/switch.rs): effective
+uid 0, groups, gid, uid, with the real ids left 0. A thread keeps its last
+identity and switches only on change; a new thread trusts nothing; a switch
+that fails part way ends the process; the main thread never does disk work.
+Code that reads the server's files outside the disk module (the GSS library)
+runs through `identity::as_server`.
+
+### What is asked when
+
+| Work | Check |
+|---|---|
+| LOOKUP, ACCESS, READDIR (read on every page, search for attributes), every change | the kernel, as the caller |
+| OPEN by name, or by handle | the kernel, as the caller, before State takes anything from another holder; a read refused is allowed where the caller may execute |
+| Reclaim (CLAIM_PREVIOUS) | as OPEN, and the file's owner is allowed, in grace only |
+| Exclusive create over an existing file | the caller's right first, then the verifier |
+| READ, WRITE, size change under a stateid | after State accepted it: [`io_check`](crates/kernels/src/io_check.rs): the owner, an earlier yes for these credentials and unchanged uid, gid and mode, or ask |
+| READ, WRITE without a stateid | a fresh open as the caller, with the owner's allowance |
+| COMMIT | the owner, or write permission now |
+
+The reclaim allowance is more than Linux nfsd gives: 6.12 refuses the reclaim
+of an owner's 0444 file (measured), so such a file's open would not survive a
+restart. It is safe because the owner could chmod the file anyway. An open by
+handle that is no reclaim has no allowance: the Linux client leaves
+`open(2)`'s check to the server.
+
+An OPEN records the kernel's yes with the file as it looked before asking. A
+chmod between the two asks again, unless it is undone before the next I/O;
+State orders chmod against I/O, so only an OPEN can see that, and it grants no
+more than a local process's open file would keep.
+
+chown follows the kernel: only root changes an owner; an owner gives a file
+only to its own groups. SETATTR applies size, owner, mode, then times.
+`CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
+keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
+chmod drops it; and a write clears set-ID bits, root's too.
+
+### How it is checked
+
+[The gate](verify/owners/gate.sh) runs on a disposable root machine: the
+refusals, attempts to escape from inside the confined process, a Linux mount,
+and [the two-user sweep](verify/owners/sweep.py) with
+[reclaim](verify/owners/reclaim.py). [`faults.sh`](verify/owners/faults.sh)
+plants each fault and requires the sweep or the gate to fail. [`setgid-compare.sh`](verify/owners/setgid-compare.sh)
+compares what root's `tar` and a package install leave against nfsd. The
+[model](crates/kernels/tests/owners_model.rs) runs the switch and approval
+kernels with root and two users; it does not model State, COMMIT, replay,
+restart or reclaim. The kernels are proven in Verus.
 
 ## Who can access a volume?
 
@@ -184,13 +247,8 @@ mutants (`mut_principal_ignored`, `mut_replace_live`, `mut_admit_any_name`,
 BIND_CONN_TO_SESSION, SEQUENCE and DESTROY_SESSION by a principal other than the
 owner (decision D2).
 
-The kernels for real file owners are proven and not yet called:
-[`identity`](crates/kernels/src/identity.rs) (who a request acts as),
-[`switch`](crates/kernels/src/switch.rs) (how a thread changes identity),
-[`io_check`](crates/kernels/src/io_check.rs) (when an I/O asks the kernel
-again) and [`claim`](crates/kernels/src/claim.rs) (source ports and host id
-ranges). Each module says which step will call it. Every export still has one
-identity.
+[Exports with `owners` on](#exports-with-owners-on-in-progress-off-by-default)
+give each request its own user within the one tenant its grant admits.
 
 An export holds at most 1024 unconfirmed client records (RFC 8881 18.35.4:
 they have no state and SHOULD be dropped when not confirmed within a lease). A
@@ -280,8 +338,9 @@ comparisons before claiming parity.
 
 At admission the [`identity`](crates/kernels/src/identity.rs) kernel makes one
 `Credentials` per COMPOUND, carried in `nfs::Admitted` to the operations
-([`credentials.rs`](crates/glidenfs/src/volume/credentials.rs)). Every export
-forces the server's own identity, so the wire ids still choose nothing.
+([`credentials.rs`](crates/glidenfs/src/volume/credentials.rs)). Without
+`owners` every export forces the server's own identity, so the wire ids choose
+nothing.
 
 Every call that resolves a name or asks the file system for permission is in
 [`volume/disk`](crates/glidenfs/src/volume/disk.rs), and
@@ -296,8 +355,9 @@ names (and, with real owners, changes) a thread's identity:
 | `AsServer` | nothing | `server`: flushes, the writeback witness, cold handles, undo, staged names, the create verifier, the startup scan |
 | `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files |
 
-`held` has the calls on held descriptors that ask no permission. All three
-tokens are the process's own identity today; no thread switches.
+`held` has the calls on held descriptors that ask no permission. Without
+`owners` all three tokens are the process's own identity and no thread
+switches.
 
 ### Whose files are these?
 

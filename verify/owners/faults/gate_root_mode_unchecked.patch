@@ -1,0 +1,11 @@
+--- a/crates/prepare/src/checks.rs
++++ b/crates/prepare/src/checks.rs
+@@ -73,7 +73,7 @@
+         shown.push(name);
+         (here, stat) = directory(&here, Path::new(name), &shown)?;
+     }
+-    if stat.stx_uid != 0 || stat.stx_mode & MODE != ROOT_MODE {
++    if stat.stx_uid != 0 && stat.stx_mode & MODE != ROOT_MODE {
+         return Err(refused(root, "a volume root is owned by root, mode 0700"));
+     }
+     for (name, private) in [("v000", false), ("private", true)] {

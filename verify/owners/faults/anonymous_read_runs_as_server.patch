@@ -1,0 +1,12 @@
+--- a/crates/glidenfs/src/volume/execute/transfer.rs
++++ b/crates/glidenfs/src/volume/execute/transfer.rs
+@@ -42,7 +42,8 @@
+             None => {
+                 #[cfg(test)]
+                 crate::seam::mid_anonymous_io();
+-                Some(self.open_for(who, pin, access, true)?)
++                let _ = who;
++                Some(disk::server::open_allowed(&AsServer::server(), pin, access)?)
+             }
+         })
+     }

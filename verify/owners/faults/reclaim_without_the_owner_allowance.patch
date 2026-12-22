@@ -1,0 +1,22 @@
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -336,7 +336,7 @@
+         access: u32,
+         reclaim: bool,
+     ) -> Outcome {
+-        Ok(Done::Opened(self.open_retained(who, pin, access, reclaim)?))
++        Ok(Done::Opened(self.open_retained(who, pin, access, false && reclaim)?))
+     }
+ 
+     pub(super) fn set_attr(
+--- a/crates/glidenfs/src/volume/open.rs
++++ b/crates/glidenfs/src/volume/open.rs
+@@ -178,7 +178,7 @@
+         if self.volume.owners || self.core.records_first(self.running) {
+             drop(
+                 self.volume
+-                    .open_for(&who, &self.view(file)?.pin, args.share.access, reclaim)?,
++                    .open_for(&who, &self.view(file)?.pin, args.share.access, false && reclaim)?,
+             );
+         }
+         let op = Op::OpenFh {

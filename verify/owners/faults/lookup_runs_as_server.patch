@@ -1,0 +1,11 @@
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -10,7 +10,7 @@
+     name: &[u8],
+     uncached: Option<&Cell<bool>>,
+ ) -> Result<File> {
+-    who.run(|| pin_child(dir, name, uncached))
++    super::identity::AsServer::server().run(|| pin_child(dir, name, uncached))
+ }
+ 
+ /// LOOKUPP: the directory `..` names.

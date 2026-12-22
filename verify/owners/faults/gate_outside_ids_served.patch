@@ -1,0 +1,11 @@
+--- a/crates/glidenfs/src/volume/disk/recovery.rs
++++ b/crates/glidenfs/src/volume/disk/recovery.rs
+@@ -159,7 +159,7 @@
+             AtFlags::EACCESS,
+         )
+         .is_err();
+-    if inside(m.uid()) && inside(m.gid()) && !unmapped {
++    if inside(m.uid()) || !unmapped {
+         return Ok(());
+     }
+     Err(io::Error::other(format!(

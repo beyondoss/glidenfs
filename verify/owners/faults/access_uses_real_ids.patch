@@ -1,0 +1,11 @@
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -74,7 +74,7 @@
+     pin: &File,
+     mode: Access,
+ ) -> rustix::io::Result<()> {
+-    who.run(|| fs::accessat(fs::CWD, proc_path(pin).as_str(), mode, AtFlags::EACCESS))
++    who.run(|| fs::accessat(fs::CWD, proc_path(pin).as_str(), mode, AtFlags::empty()))
+ }
+ 
+ /// Whether the user may make a name in `dir`, asked before anything is staged.

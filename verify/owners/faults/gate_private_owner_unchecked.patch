@@ -1,0 +1,11 @@
+--- a/crates/prepare/src/checks.rs
++++ b/crates/prepare/src/checks.rs
+@@ -82,7 +82,7 @@
+         if inner.stx_mnt_id != stat.stx_mnt_id {
+             return Err(refused(&path, "not on the volume root's own mount"));
+         }
+-        if private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0) {
++        if private && inner.stx_mode & OTHERS != 0 && PRIVATE > 0 {
+             return Err(refused(
+                 &path,
+                 "owned by the private id 4294967294, closed to everyone else",

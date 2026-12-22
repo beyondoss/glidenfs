@@ -25,6 +25,7 @@ new_root() {
     head -c 32 /dev/urandom >"$root/private/.glidenfs-key"
     printf GNFSNEW1 >"$root/private/.glidenfs-epoch"
     chmod 600 "$root/private/.glidenfs-key" "$root/private/.glidenfs-epoch"
+    chown -R 4294967294:4294967294 "$root/private"
 }
 new_root /srv/owners/e1
 new_root /srv/owners/e2
@@ -143,17 +144,21 @@ rm -f /srv/owners/e3/private/keytab
 kadmin.local ktadd -k /srv/owners/e3/private/keytab -norandkey nfs/localhost@GLIDENFS.TEST >/dev/null 2>&1
 chmod 600 /srv/owners/e3/private/keytab
 marker=/srv/owners/e3/private/.glidenfs-revoked
+refuses kerberos-without-identity "needs identity=" "${prepare[@]}" \
+    --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 -- \
+    /usr/local/bin/glidenfs --recovery --krb5i nfs/localhost@GLIDENFS.TEST
 # A controlled Kerberos server of one handed-over export, its export process
 # killed twice so the second restart waits, and no process is there to revoke.
 controlled() {
     rm -f $marker /tmp/control /tmp/said /tmp/said.err
     mkfifo /tmp/control
-    "${prepare[@]}" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 -- \
+    "${prepare[@]}" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 \
+        --identity 1000:1000 -- \
         /usr/local/bin/glidenfs --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
         </tmp/control >/tmp/said 2>/tmp/said.err &
     server_pid=$!
     exec 9>/tmp/control
-    wait_for grep -qx READY /tmp/said || return 1
+    wait_for grep -qx READY /tmp/said || { cat /tmp/said.err; return 1; }
     kill -9 "$(export_pid 270532610)"
     wait_for export_pid_again
 }
@@ -169,7 +174,7 @@ sleep 0.02
 echo "REVOKE 20491" >&9
 check revoked wait_for grep -qx 'REVOKED 20491' /tmp/said
 check by-the-confined-writer grep -q 'a confined process writes' /tmp/said.err
-check marker-owner-and-mode bash -c "[ \"\$(stat -c %u:%a:%s $marker)\" = 0:600:0 ]"
+check marker-owner-and-mode bash -c "[ \"\$(stat -c %u:%a:%s $marker)\" = 4294967294:600:0 ]"
 finished
 # A marker that is not as written: the write fails, and says so.
 check krb5-ready-again controlled
@@ -180,6 +185,30 @@ echo "REVOKE 20491" >&9
 check revoke-failed-is-reported wait_for grep -qx 'REVOKE_FAILED 20491' /tmp/said
 check failed-by-the-confined-writer grep -q "marker's writer" /tmp/said.err
 finished
+
+echo "== the two-user sweep and the escape test"
+bash "$here/sweep.sh" "$bin" || failed=1
+
+echo "== a file of an id the export does not have: it does not start"
+refused_start() {
+    "${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}" \
+        </dev/null >/tmp/outside.said 2>/tmp/outside.err &
+    local server_pid=$!
+    wait_for grep -q "$1" /tmp/outside.err; local rc=$?
+    grep -qx READY /tmp/outside.said && rc=1
+    kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
+    return $rc
+}
+touch /srv/sweep/e1/v000/outside && chown 5000000:0 /srv/sweep/e1/v000/outside
+check outside-owner-refused refused_start "outside the export's ids"
+chown 0:5000000 /srv/sweep/e1/v000/outside
+check outside-group-refused refused_start "outside the export's ids"
+chown 4294967294:0 /srv/sweep/e1/v000/outside
+check private-id-in-the-tree-refused refused_start "outside the export's ids"
+rm /srv/sweep/e1/v000/outside
+chown 0:0 /srv/sweep/e1/private
+refuses private-not-the-private-id "private id" "${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}"
+chown 4294967294:4294967294 /srv/sweep/e1/private
 
 [ $failed = 0 ] && echo "GATE: ALL PASS" || echo "GATE: FAILED"
 exit $failed

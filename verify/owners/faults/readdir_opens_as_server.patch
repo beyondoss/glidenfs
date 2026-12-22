@@ -1,0 +1,11 @@
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -36,7 +36,7 @@
+ /// so a directory the user may not search is opened by its own descriptor,
+ /// not as its `.`.
+ pub(in crate::volume) fn list(who: &AsCaller<'_>, dir: &File) -> Result<File> {
+-    who.run(|| match super::identity::owned() {
++    super::identity::AsServer::server().run(|| match super::identity::owned() {
+         None => open_dir(dir),
+         Some(_) => Ok(File::from(fs::openat(
+             fs::CWD,

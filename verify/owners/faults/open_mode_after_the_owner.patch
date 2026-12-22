@@ -1,0 +1,12 @@
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -131,6 +131,9 @@
+             Named::Entry(id) => {
+                 let open = self.open_behind(id).and_then(|open| self.states.get(open));
+                 let fd = match open.map(|h| &h.held) {
++                    Some(Held::Open { modes, fds, .. }) if modes.access & want.mode == 0 => {
++                        fds.iter().flatten().next().cloned()
++                    }
+                     Some(Held::Open { modes, fds, .. }) if modes.access & want.mode != 0 => {
+                         fds.get(want.mode as usize - 1).cloned().flatten()
+                     }

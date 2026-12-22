@@ -1,0 +1,29 @@
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -79,7 +79,7 @@
+ 
+ /// Whether the user may make a name in `dir`, asked before anything is staged.
+ pub(in crate::volume) fn may_create_in(who: &AsCaller<'_>, dir: &File) -> Result<()> {
+-    who.run(|| {
++    super::identity::AsServer::server().run(|| {
+         Ok(fs::accessat(
+             dir,
+             c".",
+@@ -91,7 +91,7 @@
+ 
+ /// A file with no name yet, in `dir`.
+ pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File) -> Result<File> {
+-    who.run(|| {
++    super::identity::AsServer::server().run(|| {
+         Ok(File::from(fs::openat2(
+             dir,
+             c".",
+@@ -108,7 +108,7 @@
+     name: &[u8],
+     mode: Mode,
+ ) -> rustix::io::Result<()> {
+-    who.run(|| fs::mkdirat(dir, name, mode))
++    super::identity::AsServer::server().run(|| fs::mkdirat(dir, name, mode))
+ }
+ 
+ pub(in crate::volume) fn symlink(
