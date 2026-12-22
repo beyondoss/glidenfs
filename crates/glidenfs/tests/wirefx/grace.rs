@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 const WRITE_LT: u32 = 2;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
-const BOTH: u32 = 3;
-const DENY_NONE: u32 = 0;
+pub(crate) const BOTH: u32 = 3;
+pub(crate) const DENY_NONE: u32 = 0;
 const DENY_WRITE: u32 = 2;
 const OPEN_CLAIM_FH: u32 = 4;
 const OPEN_CLAIM_PREVIOUS: u32 = 1;
 
-const A: Who = Who {
+pub(crate) const A: Who = Who {
     owner: b"grace-a",
     verifier: 1,
 };
@@ -53,7 +53,7 @@ fn open_claim(
 }
 
 /// A reclaim OPEN, as a returning client sends it.
-fn reclaim(
+pub(crate) fn reclaim(
     c: &mut Client,
     fh: &[u8],
     share: (u32, u32),

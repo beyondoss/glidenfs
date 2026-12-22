@@ -22,6 +22,7 @@ mod descriptors;
 mod grace;
 mod limited;
 mod readonly;
+mod restored;
 mod session;
 mod tenants;
 
