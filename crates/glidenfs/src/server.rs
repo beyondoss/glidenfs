@@ -384,7 +384,10 @@ fn accept(
     } = *serving;
     listener.set_nonblocking(true)?;
     let unauthenticated = admission::PreAuth::default();
-    let sources = admission::Sources::new(glidenfs_kernels::admission::may_connect);
+    let sources = admission::Sources::new(
+        "source_connections_refused",
+        glidenfs_kernels::admission::may_connect,
+    );
     let gate = Gate {
         access,
         unauthenticated: &unauthenticated,
@@ -623,7 +626,10 @@ mod admit_tests {
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
         let (unauthenticated, sources) = (
             admission::PreAuth::default(),
-            admission::Sources::new(glidenfs_kernels::admission::may_connect),
+            admission::Sources::new(
+                "source_connections_refused",
+                glidenfs_kernels::admission::may_connect,
+            ),
         );
         let gate = Gate {
             access: &Access::Principals,

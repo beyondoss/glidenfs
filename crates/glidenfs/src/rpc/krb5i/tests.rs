@@ -1036,6 +1036,54 @@ fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
     Ok(())
 }
 
+// Unit: expiry is a ticket's lifetime, which no wire test can wait for. RFC
+// 2203 §5.3.3.3: an expired context is finished. A session's callback holds its
+// context for the session's life; expiry must still take it out of the table
+// and give its principal's place back (audit 7b3490ae finding 12). An idle one
+// that is held stays.
+#[test]
+fn an_expired_context_leaves_the_table_whoever_holds_it() -> io::Result<()> {
+    let base = Instant::now();
+    for (expired, kept) in [(true, false), (false, true)] {
+        let p = peer()?;
+        let held = crate::sync::lock_io(&p.acceptor.contexts)?
+            .get(&p.handle)
+            .cloned()
+            .ok_or_else(|| io::Error::other("no context"))?;
+        let now = base + IDLE_CONTEXT * 2;
+        crate::sync::lock_io(&held)?.until = if expired { now } else { now + IDLE_CONTEXT };
+        p.acceptor
+            .create_at(None, now)
+            .map_err(|_| io::Error::other("create"))?;
+        let present = crate::sync::lock_io(&p.acceptor.contexts)?.contains_key(&p.handle);
+        assert_eq!(present, kept, "expired {expired}");
+        let ctx = crate::sync::lock_io(&held)?;
+        assert_eq!(ctx.established.is_some(), kept, "expired {expired}");
+    }
+    Ok(())
+}
+
+// The refusal of a principal's ninth context names that limit, not the
+// connection cap (audit 7b3490ae finding 18).
+#[test]
+fn a_principal_at_its_context_cap_is_reported_as_that() -> io::Result<()> {
+    let p = peer()?;
+    let name = b"mallory".to_vec();
+    let held: Vec<_> = std::iter::from_fn(|| p.acceptor.established.acquire(&name))
+        .take(64)
+        .collect();
+    let before = crate::report::reported();
+    assert!(p.acceptor.established.acquire(&name).is_none());
+    let said = crate::report::reports_since(before);
+    assert!(
+        said.iter()
+            .all(|line| line.starts_with("principal_contexts_refused=")),
+        "{said:?} after {} held",
+        held.len()
+    );
+    Ok(())
+}
+
 // Unit: no wire client can make `set_read_timeout` fail, so the seam is the
 // `on_auth` hook `tcp_connection` installs.
 //

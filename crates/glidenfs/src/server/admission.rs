@@ -19,7 +19,9 @@ use std::{
 pub(crate) struct Counted<K> {
     allow: fn(usize) -> bool,
     held: Arc<Mutex<HashMap<K, usize>>>,
-    /// Acquisitions refused because the key was at its cap.
+    /// Acquisitions refused because the key was at its cap, counted under
+    /// `name`: the limit an operator would look at.
+    name: &'static str,
     refused: crate::report::Counter,
 }
 
@@ -31,8 +33,9 @@ pub(crate) struct Slot<K: Hash + Eq> {
 
 impl<K: Hash + Eq + Clone> Counted<K> {
     /// `allow` is the kernel's decision for a key already holding `n`.
-    pub(crate) fn new(allow: fn(usize) -> bool) -> Self {
+    pub(crate) fn new(name: &'static str, allow: fn(usize) -> bool) -> Self {
         Self {
+            name,
             allow,
             held: Arc::default(),
             refused: crate::report::Counter::new(),
@@ -56,10 +59,8 @@ impl<K: Hash + Eq + Clone> Counted<K> {
             n
         };
         // A report may block on stderr: not under the lock.
-        self.refused.bump(
-            "source_connections_refused",
-            &format_args!("{refused} held"),
-        );
+        self.refused
+            .bump(self.name, &format_args!("{refused} held"));
         None
     }
 }
@@ -101,7 +102,7 @@ impl Default for PreAuth {
         Self {
             in_pool: Arc::default(),
             refused: crate::report::Counter::new(),
-            sources: Counted::new(may_preauth_from),
+            sources: Counted::new("pre_auth_source_refused", may_preauth_from),
         }
     }
 }
@@ -190,11 +191,20 @@ mod tests {
             (PRE_AUTH_POOL - PRE_AUTH_PER_SOURCE) as u64,
             "every source-cap refusal is counted"
         );
+        // Each limit reports under its own name (audit 7b3490ae finding 18).
+        let before = crate::report::reported();
+        let one = Counted::new("some_limit_refused", |held| held == 0);
+        let _held = one.acquire(&ip(9));
+        assert!(one.acquire(&ip(9)).is_none());
+        assert_eq!(
+            crate::report::reports_since(before),
+            ["some_limit_refused=1: 1 held"]
+        );
         assert!(pool.acquire(ip(2)).is_some());
 
         // Fail loud: a table whose holder panicked refuses every new
         // connection, and each refusal and each lost release is reported.
-        let poisoned = Counted::new(may_preauth_from);
+        let poisoned = Counted::new("pre_auth_source_refused", may_preauth_from);
         let table = Arc::clone(&poisoned.held);
         let slot = poisoned.acquire(&ip(3));
         assert!(slot.is_some());

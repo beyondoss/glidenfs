@@ -292,7 +292,7 @@ impl Acceptor {
                 services: Services::standard(),
             },
             contexts: Mutex::default(),
-            established: Counted::new(admission::may_establish),
+            established: Counted::new("principal_contexts_refused", admission::may_establish),
             credential_failures: crate::report::Counter::default(),
         })
     }
@@ -326,15 +326,23 @@ impl Acceptor {
     ) -> Result<(Handle, Arc<Mutex<Context>>)> {
         // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
         let mut table = crate::sync::lock(&self.contexts).or(Err(Failure::Context))?;
-        table.retain(|_, entry| {
-            // Only recycle unused handles. A request can release the GSS
-            // mutex while retaining an Arc through reply signing.
-            Arc::strong_count(entry) > 1
-                || entry.try_lock().is_ok_and(|ctx| {
-                    !matches!(ctx.phase, Phase::Closed)
-                        && now < ctx.until
+        table.retain(|_, entry| match entry.try_lock() {
+            // Expired: it goes, whoever else holds it, and gives its
+            // principal's place back. A callback finds it closed (`Peer`).
+            Ok(mut ctx) if now >= ctx.until => {
+                ctx.close();
+                false
+            }
+            // Closed or idle: only unused handles. A request can release the
+            // GSS mutex while retaining an Arc through reply signing.
+            Ok(ctx) => {
+                Arc::strong_count(entry) > 1
+                    || !matches!(ctx.phase, Phase::Closed)
                         && now.saturating_duration_since(ctx.last_use) < IDLE_CONTEXT
-                })
+            }
+            // Mid-step, or poisoned and still held.
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(_)) => Arc::strong_count(entry) > 1,
         });
         let id = crate::random::random().map_err(fault("entropy", Failure::Context))?;
         if table.contains_key(&id) {
