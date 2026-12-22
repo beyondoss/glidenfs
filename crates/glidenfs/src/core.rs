@@ -41,6 +41,14 @@ pub fn fixture_parked_requests() -> u64 {
     PARKED.load(Ordering::Relaxed)
 }
 
+/// How often the state lock is tried before its taker sleeps: the smallest
+/// count measured to give most of the gain (20 gave half of it; 150 and 300
+/// gave no more).
+const LOCK_TRIES: u32 = 60;
+/// Spin-loop hints between two tries, so the lock's cache line is left to the
+/// holder for a moment.
+const PAUSES_PER_TRY: u32 = 4;
+
 /// How long a parked operation waits before it is told to retry (DELAY).
 const PARK_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -238,7 +246,23 @@ impl Core {
 
     /// State is half updated if a holder panicked, and every request depends
     /// on it: end the process and let recovery take over.
+    ///
+    /// A holder is done in a microsecond or two, less than sleeping and being
+    /// woken costs, so try for a while before sleeping. Without this, 64
+    /// writers on one connection kept its reader, which takes the lock for
+    /// every request, asleep behind the workers. The bound keeps what is
+    /// wasted on a holder that was preempted to about what the sleep it put
+    /// off would have cost.
     fn lock(&self) -> MutexGuard<'_, State<Server>> {
+        for _ in 0..LOCK_TRIES {
+            // Poisoned is for the blocking path below to report.
+            if let Ok(state) = self.state.try_lock() {
+                return state;
+            }
+            for _ in 0..PAUSES_PER_TRY {
+                std::hint::spin_loop();
+            }
+        }
         match crate::sync::lock(&self.state) {
             Ok(state) => state,
             Err(_) => std::process::abort(),

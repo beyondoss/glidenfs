@@ -238,6 +238,58 @@ impl<T: Types> State<T> {
             return Next::fail(Status::OpNotInSession);
         }
         match op {
+            op @ (Op::ExchangeId { .. }
+            | Op::CreateSession { .. }
+            | Op::DestroySession { .. }
+            | Op::BindConn { .. }
+            | Op::BackchannelCtl { .. }
+            | Op::DestroyClientId { .. }) => self.start_session(ctx, key, op, bare && alone),
+            // §8.4.2.1: an open not yet reclaimed could forbid these.
+            Op::Remove { .. } | Op::Rename { .. }
+                if self.book.waiting() && !cfg!(feature = "mut_grace_open_only") =>
+            {
+                Next::fail(Status::Grace)
+            }
+            Op::Link { .. } | Op::SetAttr { size: false, .. }
+                if self.book.waiting() && !cfg!(feature = "mut_attrs_in_grace") =>
+            {
+                Next::fail(Status::Grace)
+            }
+            op @ (Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. }) => {
+                match self.look(&op) {
+                    Ok(work) => Next::Run(Stage::Looking, work),
+                    Err(status) => Next::fail(status),
+                }
+            }
+            // These reserve before they look at anything.
+            Op::Create { .. } | Op::Link { .. } => Next::Again(Stage::Found([None, None])),
+            Op::OpenFh {
+                file: _,
+                owner,
+                share,
+                reclaim,
+            } => self.open_by_handle(ctx, key, &owner, share, reclaim),
+            Op::Close { stateid, .. } => self.close(ctx, key, stateid),
+            Op::Downgrade { stateid, share, .. } => self.downgrade(key, stateid, share),
+            op @ (Op::Lock { .. } | Op::LockTest { .. } | Op::Unlock { .. }) => {
+                self.start_lock(ctx, key, op)
+            }
+            Op::FreeStateid { stateid } => self.free_stateid(ctx, key, stateid),
+            Op::TestStateid { stateids } => self.test_stateids(key, &stateids),
+            Op::ReclaimComplete => self.reclaim_complete(ctx, key),
+            Op::Read { stateid, .. } => self.read(ctx, key, stateid),
+            Op::List { dir } => self.list(ctx, key, dir),
+            Op::Write {
+                stateid, stable, ..
+            } => self.write(ctx, key, stateid, stable),
+            Op::SetAttr { stateid, size, .. } => self.set_attr(ctx, key, stateid, size),
+            Op::Commit { .. } => self.observe(key),
+        }
+    }
+
+    /// The session operations. `lone`: without SEQUENCE and alone.
+    fn start_session(&mut self, ctx: &mut Ctx<T>, key: Key, op: Op<T>, lone: bool) -> Next<T> {
+        match op {
             Op::ExchangeId {
                 owner,
                 verifier,
@@ -278,37 +330,16 @@ impl<T: Types> State<T> {
             Op::BindConn {
                 session,
                 backchannel,
-            } if bare && alone => self.bind_conn(key, session, backchannel),
+            } if lone => self.bind_conn(key, session, backchannel),
             Op::BindConn { .. } => Next::fail(Status::NotOnlyOp),
             Op::BackchannelCtl { callback } => self.backchannel_ctl(key, callback),
             Op::DestroyClientId { client } => self.destroy_client(ctx, key, client),
-            // §8.4.2.1: an open not yet reclaimed could forbid these.
-            Op::Remove { .. } | Op::Rename { .. }
-                if self.book.waiting() && !cfg!(feature = "mut_grace_open_only") =>
-            {
-                Next::fail(Status::Grace)
-            }
-            Op::Link { .. } | Op::SetAttr { size: false, .. }
-                if self.book.waiting() && !cfg!(feature = "mut_attrs_in_grace") =>
-            {
-                Next::fail(Status::Grace)
-            }
-            op @ (Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. }) => {
-                match self.look(&op) {
-                    Ok(work) => Next::Run(Stage::Looking, work),
-                    Err(status) => Next::fail(status),
-                }
-            }
-            // These reserve before they look at anything.
-            Op::Create { .. } | Op::Link { .. } => Next::Again(Stage::Found([None, None])),
-            Op::OpenFh {
-                file: _,
-                owner,
-                share,
-                reclaim,
-            } => self.open_by_handle(ctx, key, &owner, share, reclaim),
-            Op::Close { stateid, .. } => self.close(ctx, key, stateid),
-            Op::Downgrade { stateid, share, .. } => self.downgrade(key, stateid, share),
+            _ => Next::fail(Status::ServerFault),
+        }
+    }
+
+    fn start_lock(&mut self, ctx: &mut Ctx<T>, key: Key, op: Op<T>) -> Next<T> {
+        match op {
             Op::Lock {
                 file: _,
                 locker,
@@ -352,16 +383,7 @@ impl<T: Types> State<T> {
                 length,
                 ..
             } => self.unlock(key, stateid, offset, length),
-            Op::FreeStateid { stateid } => self.free_stateid(ctx, key, stateid),
-            Op::TestStateid { stateids } => self.test_stateids(key, &stateids),
-            Op::ReclaimComplete => self.reclaim_complete(ctx, key),
-            Op::Read { stateid, .. } => self.read(ctx, key, stateid),
-            Op::List { dir } => self.list(ctx, key, dir),
-            Op::Write {
-                stateid, stable, ..
-            } => self.write(ctx, key, stateid, stable),
-            Op::SetAttr { stateid, size, .. } => self.set_attr(ctx, key, stateid, size),
-            Op::Commit { .. } => self.observe(key),
+            _ => Next::fail(Status::ServerFault),
         }
     }
 

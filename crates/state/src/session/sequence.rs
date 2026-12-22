@@ -227,7 +227,109 @@ impl<T: Types> Weigh for Session<T> {
     }
 }
 
+/// The request against the fore channel's limits.
+fn fits(arrival: &Arrival, fore: Channel) -> Result<(), Status> {
+    //= rfc8881.txt#section-18.36.3
+    //# If a requester sends a
+    //# request that exceeds ca_maxrequestsize, the error
+    //# NFS4ERR_REQ_TOO_BIG will be returned per the description in
+    //# Section 2.10.6.4.
+    match admit_request(
+        arrival.ops,
+        arrival.bytes,
+        0,
+        MAX_OPS.min(fore.ops),
+        fore.request,
+    ) {
+        Ok(()) => Ok(()),
+        Err(_) if arrival.ops > MAX_OPS.min(fore.ops) => Err(Status::TooManyOps),
+        //= rfc8881.txt#section-2.10.6.4
+        //# The replier SHOULD set NFS4ERR_REQ_TOO_BIG on
+        //# the operation that exceeds ca_maxrequestsize.
+        Err(_) => Err(Status::ReqTooBig),
+    }
+}
+
+impl<R: Clone> Slot<R> {
+    /// What the slot says of a request with `serial`.
+    fn verdict(&self, serial: u32, arrival: &Arrival) -> Verdict {
+        let same = self.record.as_ref().map_or(
+            Retry {
+                request: false,
+                caller: false,
+            },
+            |r| Retry {
+                request: r.identity == arrival.identity,
+                caller: cfg!(feature = "mut_cache_ignores_caller") || r.caller == arrival.caller,
+            },
+        );
+        //= rfc8881.txt#section-2.10.6.1.3
+        //# Whether or not the requester requests the reply to be cached has no effect
+        //# on the slot processing.
+        let verdict = decide(self.phase, serial, same);
+        #[cfg(feature = "mut_retry_runs_again")]
+        let verdict = if verdict == Verdict::Delay {
+            Verdict::Run
+        } else {
+            verdict
+        };
+        verdict
+    }
+
+    /// Give the slot to the request that is about to run.
+    fn start(&mut self, serial: u32, arrival: &Arrival, replies: &mut Vec<R>) {
+        self.phase = started(serial);
+        let record = Record {
+            identity: arrival.identity.clone(),
+            caller: arrival.caller.clone(),
+            reply: None,
+        };
+        replies.extend(self.record.replace(record).and_then(|r| r.reply));
+    }
+}
+
 impl<T: Types> State<T> {
+    /// While the record is being rewritten a client that lapsed can neither
+    /// resume nor be told it is gone. A live client's own record may be on
+    /// its way to disk: its requests run, and one that needs the record
+    /// waits for it (§15.1.1.3 DELAY makes a Linux client sleep 15 s here).
+    fn busy_refuses(&self, client: ClientId, now: u64) -> bool {
+        !cfg!(feature = "mut_resume_while_recording")
+            && self.clients.get(client).is_some_and(|c| {
+                let own = matches!(c.busy, Some(Busy::Writing(Some(_))));
+                c.busy.is_some() && (!own || self.lapsed(c, now))
+            })
+    }
+
+    /// Why a new request may not run, if it may not. One above the window
+    /// proves the client has the old reply and retires the slot.
+    fn refused_to_run(
+        &mut self,
+        sequence: Sequence,
+        replies: &mut Vec<T::Reply>,
+    ) -> Option<Status> {
+        let retires =
+            sequence.slot > sequence.highest_granted && !cfg!(feature = "mut_window_ignored");
+        let held = self
+            .sessions
+            .get_mut(sequence.session)
+            .and_then(|s| s.slots.get_mut(sequence.slot as usize));
+        if retires {
+            if let Some(held) = held {
+                held.phase = Phase::Retired;
+                replies.extend(held.record.take().and_then(|r| r.reply));
+            }
+            return Some(Status::BadSlot);
+        }
+        #[cfg(feature = "mut_refusal_spends_serial")]
+        if sequence.refuse_run.is_some()
+            && let Some(held) = held
+        {
+            held.phase = finished(sequence.serial, false, 2);
+        }
+        sequence.refuse_run
+    }
+
     /// SEQUENCE, or the framing of a request without one. An admitted request
     /// holds its slot and its client's lease until `complete`.
     pub fn admit(&mut self, now: u64, arrival: Arrival) -> (Admission<T>, Outcome<T>) {
@@ -321,60 +423,17 @@ impl<T: Types> State<T> {
             return refused(Status::BadSession);
         };
         let (client, fore) = (s.client, s.fore);
-        //= rfc8881.txt#section-18.36.3
-        //# If a requester sends a
-        //# request that exceeds ca_maxrequestsize, the error
-        //# NFS4ERR_REQ_TOO_BIG will be returned per the description in
-        //# Section 2.10.6.4.
-        match admit_request(
-            arrival.ops,
-            arrival.bytes,
-            0,
-            MAX_OPS.min(fore.ops),
-            fore.request,
-        ) {
-            Ok(()) => {}
-            Err(_) if arrival.ops > MAX_OPS.min(fore.ops) => return refused(Status::TooManyOps),
-            //= rfc8881.txt#section-2.10.6.4
-            //# The replier SHOULD set NFS4ERR_REQ_TOO_BIG on
-            //# the operation that exceeds ca_maxrequestsize.
-            Err(_) => return refused(Status::ReqTooBig),
+        if let Err(status) = fits(arrival, fore) {
+            return refused(status);
         }
-        // While the record is being rewritten a client that lapsed can neither
-        // resume nor be told it is gone. A live client's own record may be on
-        // its way to disk: its requests run, and one that needs the record
-        // waits for it (§15.1.1.3 DELAY makes a Linux client sleep 15 s here).
-        #[cfg(not(feature = "mut_resume_while_recording"))]
-        if self.clients.get(client).is_some_and(|c| {
-            let own = matches!(c.busy, Some(Busy::Writing(Some(_))));
-            c.busy.is_some() && (!own || self.lapsed(c, now))
-        }) {
+        if self.busy_refuses(client, now) {
             return refused(Status::Delay);
         }
         let at = slot as usize;
         let Some(held) = s.slots.get(at) else {
             return refused(Status::BadSlot);
         };
-        let same = held.record.as_ref().map_or(
-            Retry {
-                request: false,
-                caller: false,
-            },
-            |r| Retry {
-                request: r.identity == arrival.identity,
-                caller: cfg!(feature = "mut_cache_ignores_caller") || r.caller == arrival.caller,
-            },
-        );
-        //= rfc8881.txt#section-2.10.6.1.3
-        //# Whether or not the requester requests the reply to be cached has no effect
-        //# on the slot processing.
-        let verdict = decide(held.phase, serial, same);
-        #[cfg(feature = "mut_retry_runs_again")]
-        let verdict = if verdict == Verdict::Delay {
-            Verdict::Run
-        } else {
-            verdict
-        };
+        let verdict = held.verdict(serial, arrival);
         let cached = match verdict {
             Verdict::Run | Verdict::RetryUncached => None,
             Verdict::Replay => held.record.as_ref().and_then(|r| r.reply.clone()),
@@ -386,31 +445,8 @@ impl<T: Types> State<T> {
             Verdict::Retired => return refused(Status::BadSlot),
         };
         if verdict == Verdict::Run
-            && slot > sequence.highest_granted
-            && !cfg!(feature = "mut_window_ignored")
+            && let Some(status) = self.refused_to_run(sequence, replies)
         {
-            // A new sequence ID proves the client has the old reply.
-            if let Some(held) = self
-                .sessions
-                .get_mut(session)
-                .and_then(|s| s.slots.get_mut(at))
-            {
-                held.phase = Phase::Retired;
-                replies.extend(held.record.take().and_then(|r| r.reply));
-            }
-            return refused(Status::BadSlot);
-        }
-        if verdict == Verdict::Run
-            && let Some(status) = sequence.refuse_run
-        {
-            #[cfg(feature = "mut_refusal_spends_serial")]
-            if let Some(held) = self
-                .sessions
-                .get_mut(session)
-                .and_then(|s| s.slots.get_mut(at))
-            {
-                held.phase = finished(serial, false, 2);
-            }
             return refused(status);
         }
         self.renew(now, client);
@@ -418,13 +454,7 @@ impl<T: Types> State<T> {
         if let Some(s) = self.sessions.get_mut(session) {
             s.bind(arrival.conn);
             if run && let Some(held) = s.slots.get_mut(at) {
-                held.phase = started(serial);
-                let record = Record {
-                    identity: arrival.identity.clone(),
-                    caller: arrival.caller.clone(),
-                    reply: None,
-                };
-                replies.extend(held.record.replace(record).and_then(|r| r.reply));
+                held.start(serial, arrival, replies);
             }
         }
         if run {
