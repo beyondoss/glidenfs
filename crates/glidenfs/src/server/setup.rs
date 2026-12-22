@@ -210,7 +210,6 @@ pub(crate) struct Setup<'a> {
     /// Connections this export and its neighbours share.
     connections: usize,
     pools: crate::volume::Pools,
-    replay: crate::session::Partition,
     listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
     #[cfg(feature = "krb5i")]
     grants: Vec<control::Target>,
@@ -227,7 +226,6 @@ impl<'a> Setup<'a> {
             exports,
             connections: plan.connections,
             pools: crate::volume::Pools::new(exports, &plan)?,
-            replay: crate::session::Partition::new(exports)?,
             listeners: Vec::new(),
             #[cfg(feature = "krb5i")]
             grants: Vec::new(),
@@ -323,25 +321,29 @@ impl<'a> Setup<'a> {
         scope: &[u8],
         grant: &str,
     ) -> io::Result<Arc<Export>> {
-        let mut sessions = self.replay.sessions()?;
         let shares = self.pools.share(self.listeners.len())?;
         let mut volume =
             crate::volume::Volume::attach(locked, path, self.exports, self.flags.recovery, shares)?;
-        if self.flags.recovery {
+        let owner = if self.flags.recovery {
             let owner = volume.configure_recovery(path, scope)?;
             if !self.identities.insert(owner) {
                 return Err(io::Error::other("duplicate export identity"));
             }
-            sessions.set_owner(owner);
-        }
+            Some(owner)
+        } else {
+            None
+        };
+        #[cfg_attr(not(feature = "krb5i"), allow(unused_mut))]
+        let mut export = Export::new(volume, Export::replay_bytes(self.exports))?;
+        export.owner = owner.unwrap_or(export.owner);
         #[cfg(feature = "krb5i")]
         if let Some(name) = self.flags.service {
-            sessions.integrity =
+            export.integrity =
                 Some(rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)?);
         }
         #[cfg(not(feature = "krb5i"))]
         let _ = grant;
-        Ok(Arc::new(Export { sessions, volume }))
+        Ok(Arc::new(export))
     }
 }
 

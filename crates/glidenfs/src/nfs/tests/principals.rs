@@ -8,7 +8,6 @@ use crate::status::{
     BAD_SESSION, CLID_INUSE, CLIENTID_BUSY, IO, NOT_SAME, PERM, STALE_CLIENT, WRONG_CRED,
 };
 use glidenfs_kernels::admission::Principal;
-use std::time::{Duration, Instant};
 
 const OP_EXCHANGE_ID: u32 = 42;
 const OP_CREATE_SESSION: u32 = 43;
@@ -62,6 +61,22 @@ impl Fixture {
             x.0.to_vec()
         };
         Ok((status, body))
+    }
+
+    /// RECLAIM_COMPLETE (§18.51.3) as `by`, the first request on the slot.
+    pub(super) fn reclaim_complete_as(&self, by: &mut Who, session: [u8; 16]) -> Result<u32> {
+        let mut request = Output::default();
+        request.words(&[0, 1, 2, 53]);
+        request.0.extend_from_slice(&session);
+        request.words(&[1, 0, 0, 0, 58, 0]);
+        let mut out = Output::default();
+        compound(
+            &mut Input(&request.0),
+            &mut out,
+            &self.export,
+            &mut Call::new(request.0.len() + 64, &mut by.0),
+        )?;
+        Input(&out.0).word()
     }
 
     /// EXCHANGE_ID: (status, client id).
@@ -252,11 +267,11 @@ fn t3_7_a_stateless_record_is_replaced_by_another_principal() -> Result<()> {
 #[test]
 fn t3_7_an_expired_lease_never_blocks_another_principal() -> Result<()> {
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
     let (mut alice, mut bob) = (who("alice"), who("bob"));
     let (client, session) = f.confirmed_as(&mut alice, b"owner")?;
-    f.export
-        .sessions
-        .swap_renewal_for_test(session, Instant::now() - Duration::from_secs(1000))?;
+    // A thousand seconds pass with no request and no sweep.
+    f.export.core.step_clock_for_test(1000);
     let (status, fresh) = f.exchange_as(&mut bob, b"owner", 5, 0)?;
     assert_eq!(status, OK);
     assert_ne!(fresh, client);
@@ -291,10 +306,10 @@ fn ti15_another_principal_cannot_destroy_a_client_id() -> Result<()> {
 fn cl35_a_failed_withdrawal_fails_loudly_and_leaves_the_client() -> Result<()> {
     let mut f = Fixture::new()?;
     let root = f.root.clone();
-    f.export.volume.test_grace(&root)?;
+    f.export.recover_from(&root)?;
     let mut alice = who("alice");
     let (client, session) = f.confirmed_as(&mut alice, b"owner")?;
-    f.export.volume.complete(crate::ids::ClientId(client))?;
+    assert_eq!(f.reclaim_complete_as(&mut alice, session)?, OK);
     assert_eq!(f.destroy_session_as(&mut alice, session)?, OK);
     // The snapshot is written through this name; a directory there fails the write.
     let obstacle = root.join(".glidenfs-clients.tmp");

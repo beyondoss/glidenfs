@@ -2,6 +2,7 @@
 //! server can read it, wait for it and close it, and only a
 //! [`super::ReplyStream`] can write it.
 use super::Transport;
+use rustix::io::ioctl_fionread;
 use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, recv, sendmsg};
 use std::{
     io::{self, IoSlice, Read},
@@ -92,14 +93,10 @@ impl Socket {
         Ok(recv(&self.stream, buf, RecvFlags::DONTWAIT)?.0)
     }
 
-    /// Whether bytes, or the end of the stream, wait to be read.
-    pub(super) fn has_input(&self) -> bool {
-        recv(
-            &self.stream,
-            &mut [0_u8; 1],
-            RecvFlags::PEEK | RecvFlags::DONTWAIT,
-        )
-        .is_ok()
+    /// Bytes that have arrived and are not yet read.
+    pub(super) fn arrived(&self) -> usize {
+        // A failed query is a dead socket, which the next read reports.
+        usize::try_from(ioctl_fionread(&self.stream).unwrap_or(0)).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn peer(&self) -> Option<IpAddr> {

@@ -15,6 +15,15 @@ workspace = true
 mut_replay_executes_twice = []
 # Negative control: a retry by a different principal gets the cached reply. Verus and the kernel test must go red.
 mut_replay_ignores_principal = []
+# Negative control: a slot keeps only a request's length. Verus and the state model must go red.
+mut_identity_length_only = []
+# Negative control: a slot ignores the digest of what follows the prefix. Verus and the state model must go red.
+mut_identity_ignores_rest = []
+# Negative control: an old stateid seqid is taken as current. Verus and the kernel test must go red.
+mut_stateid_accepts_old = []
+# Negative controls: a finite range ends one byte late; a read lock never conflicts with a write lock. Verus and the kernel test must go red.
+mut_range_one_past = []
+mut_range_reads_conflict_never = []
 # Negative control: a protected export accepts an AUTH_SYS callback. Verus and the kernel test must go red.
 mut_callback_downgrade = []
 # Negative controls: a second RECLAIM_COMPLETE succeeds; a reclaim is accepted after the client completed.
@@ -68,7 +77,7 @@ mut_supervise_never_gives_up = []
 mut_supervise_restarts_in_shutdown = []
 
 [dependencies]
-vstd = "=0.0.0-2026-11-01-0251"
+vstd = { version = "=0.0.0-2026-11-01-0251", default-features = false, features = ["alloc"] }
 
 [package.metadata.verus]
 verify = true

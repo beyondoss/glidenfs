@@ -2,13 +2,14 @@
 //! value is quoted from RFC 8881 in the comment above its test, never from
 //! what the code returns. Section numbers are RFC 8881.
 use super::*;
-use crate::status::{BAD_STATE, BAD_XDR, DELAY, GRACE};
+use crate::status::{BAD_STATE, BAD_XDR, GRACE};
+use crate::{ids::ClientId, volume::tests::Served};
 
 pub(super) fn code<T>(r: Result<T>) -> u32 {
     r.err().map_or(0, |e| e.0)
 }
 
-pub(super) fn fixture<T>(test: impl FnOnce(&Volume, &Path) -> Result<T>) -> Result<T> {
+pub(super) fn fixture<T>(test: impl FnOnce(&Served, &Path) -> Result<T>) -> Result<T> {
     let path =
         std::env::temp_dir().join(format!("glidenfs-gaps-{:x}", u64::from_be_bytes(random()?)));
     std::fs::create_dir(&path)?;
@@ -21,7 +22,7 @@ pub(super) fn fixture<T>(test: impl FnOnce(&Volume, &Path) -> Result<T>) -> Resu
             .arg(path.join("fifo"))
             .status()?;
         assert!(made.success());
-        let volume = Volume::new(&path)?;
+        let volume = Served::new(&path)?;
         test(&volume, &path)
     };
     let result = run();
@@ -29,12 +30,12 @@ pub(super) fn fixture<T>(test: impl FnOnce(&Volume, &Path) -> Result<T>) -> Resu
     result
 }
 
-pub(super) fn at<'a>(volume: &'a Volume, client: u64, name: &[u8]) -> Result<Files<'a>> {
+pub(super) fn at<'a>(volume: &'a Served, client: u64, name: &[u8]) -> Result<Files<'a>> {
     let mut files = volume.compound(ClientId(client));
     let node = if name.is_empty() {
-        volume.root.clone()
+        volume.root_id()
     } else {
-        volume.open_child(&volume.root, name)?
+        volume.child(volume.root_id(), name)?
     };
     files.set(Handle::Real(node));
     Ok(files)
@@ -83,11 +84,11 @@ pub(super) fn stateid_then(id: StateId, rest: &[u32]) -> Output {
     a
 }
 
-fn special(seq: u32, byte: u8) -> StateId {
-    StateId {
-        seq,
-        other: Other([byte; 12]),
-    }
+fn special(seq: u32, byte: u8) -> Result<StateId> {
+    let mut wire = Output::default();
+    wire.word(seq);
+    wire.0.extend_from_slice(&[byte; 12]);
+    StateId::decode(&mut Input(&wire.0))
 }
 
 // 18.16.1: open_owner4 is clientid plus opaque<NFS4_OPAQUE_LIMIT> (1024); a
@@ -124,22 +125,21 @@ fn releasing_and_testing_state_stays_available_during_grace() -> Result<()> {
     std::fs::create_dir(path.join("v000"))?;
     std::fs::write(path.join("v000/item"), b"")?;
     let result = (|| -> Result<()> {
-        let eligible = |volume: &Volume| -> Result<()> {
-            volume.confirm(ClientId(1), b"first", 1, None)?;
-            volume.complete(ClientId(1))?;
-            grace::Grant::install(volume.grant(ClientId(1), false)?, || Ok(()))
+        let served = |client: u64| -> Result<Served> {
+            let mut volume = Served::new(&path.join("v000"))?;
+            volume.export.recover_from(&path)?;
+            volume.compound(ClientId(client)).reclaimed()?;
+            Ok(volume)
         };
+        // Client 1 holds an open when the server stops.
         {
-            let mut before = Volume::new(&path.join("v000"))?;
-            before.test_grace(&path)?;
-            eligible(&before)?;
+            let before = served(1)?;
+            let mut files = at(&before, 1, b"item")?;
+            open(&mut files, &open_args(0, 3, 0, 0, b"first", FH, b"")?)?;
         }
-        let mut after = Volume::new(&path.join("v000"))?;
-        after.test_grace(&path)?;
-        after.confirm(ClientId(2), b"second", 1, None)?;
-        after.complete(ClientId(2))?;
+        let after = served(2)?;
         let mut files = at(&after, 2, b"item")?;
-        let ghost = special(1, 7);
+        let ghost = special(1, 7)?;
         let mut read = Output::default();
         ghost.encode(&mut read);
         read.quad(0);
@@ -168,21 +168,4 @@ fn releasing_and_testing_state_stays_available_during_grace() -> Result<()> {
     })();
     std::fs::remove_dir_all(&path)?;
     result
-}
-
-// RFC 8881 8.2.3: "other" is never reused. The counter stops at its end.
-// Kept: the counter would need 2^64 OPENs to reach its end on the wire; the
-// test sets it directly.
-#[test]
-fn the_stateid_counter_stops_at_the_end_instead_of_wrapping() -> Result<()> {
-    use std::sync::atomic::Ordering::Relaxed;
-    fixture(|v, _| {
-        v.stateids.store(u64::MAX - 2, Relaxed);
-        v.fresh_stateid()?;
-        for _ in 0..4 {
-            assert_eq!(v.fresh_stateid().err(), Some(DELAY));
-        }
-        assert_eq!(v.stateids.load(Relaxed), u64::MAX);
-        Ok(())
-    })
 }

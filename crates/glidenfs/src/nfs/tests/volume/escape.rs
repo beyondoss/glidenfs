@@ -38,10 +38,7 @@ impl Escape {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&outside)?;
         fs::write(outside.join("secret"), b"secret")?;
-        let export = Export {
-            sessions: Sessions::new()?,
-            volume: Volume::new(&root)?,
-        };
+        let export = crate::testing::export(Volume::new(&root)?)?;
         Ok(Self {
             base,
             outside,
@@ -235,10 +232,7 @@ fn nf_09_no_status_change_or_restart_turns_an_issued_handle_into_badhandle() -> 
     // New server instance on the same tree: the handles it issued before.
     let again = Fixture {
         root: e.base.join("scratch"),
-        export: Export {
-            sessions: Sessions::new()?,
-            volume: Volume::new(root)?,
-        },
+        export: crate::testing::export(Volume::new(root)?)?,
     };
     let mut q = again.caller(true)?;
     for fh in &handles {

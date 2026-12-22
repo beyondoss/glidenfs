@@ -1,0 +1,716 @@
+//! The one place the server holds protocol state. `glidenfs_state::State`
+//! decides; this locks it, runs what it plans, parks and wakes, and releases
+//! what it lets go of after the lock is dropped.
+//!
+//! A request's path: [`Core::admit`], [`Core::run`] for each operation that
+//! touches shared state, then [`Core::complete`] before the reply is sent.
+//!
+//! No lock is taken under the state lock but a leaf the callback channels use.
+
+use crate::{
+    report::report,
+    session::callback::{Backchannels, Callback},
+    status,
+    volume::{data::Descriptor, records::Records},
+    xdr::{Result, Status},
+};
+use glidenfs_kernels::session_replay::{self as replay, IDENTITY_BYTES, Identity};
+use glidenfs_state::{
+    self as state, Channel, ClientId, Conn, Done, Entry, Flags, Handle, Host, Limits, Op, Outcome,
+    Plan, RequestId, Res, SessionId, State, Ticket, Turn, View, Work,
+};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Deref,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// Operations parked since the process started, so a wire test can tell that a
+/// claim made one wait. Fixture builds only.
+#[cfg(feature = "fixture")]
+static PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// How many operations have been parked. Fixture builds only.
+#[cfg(feature = "fixture")]
+pub fn fixture_parked_requests() -> u64 {
+    PARKED.load(Ordering::Relaxed)
+}
+
+/// How long a parked operation waits before it is told to retry (DELAY).
+const PARK_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The server's side of [`state::Types`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Server {}
+
+/// An object's handle bytes as State names it: files and directories alike.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ObjectId {
+    len: u8,
+    bytes: [u8; 16],
+}
+
+impl ObjectId {
+    /// `None` when `id` is longer than any handle this server issues.
+    pub(crate) fn new(id: &[u8]) -> Option<Self> {
+        let mut bytes = [0; 16];
+        bytes.get_mut(..id.len())?.copy_from_slice(id);
+        let len = u8::try_from(id.len()).ok()?;
+        Some(Self { len, bytes })
+    }
+}
+
+impl Deref for ObjectId {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
+
+impl state::Types for Server {
+    type Object = ObjectId;
+    type Name = Vec<u8>;
+    type Fd = Arc<Descriptor>;
+    type Reply = Arc<[u8]>;
+    type Callback = Arc<Callback>;
+}
+
+// State compares and stores descriptors and callbacks and nothing else, so
+// each one is itself and equal to no other.
+macro_rules! by_address {
+    ($($name:ty),*) => {$(
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                std::ptr::eq(self, other)
+            }
+        }
+        impl Eq for $name {}
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, hasher: &mut H) {
+                std::ptr::hash(self, hasher);
+            }
+        }
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(stringify!($name))
+            }
+        }
+    )*};
+}
+by_address!(Descriptor, Callback);
+
+/// The disk work behind one operation's plans (`Work::Lookup`, `OpenFile`,
+/// `Read`, `Write` and so on): the caller of [`Core::run`] captures the
+/// operation's arguments and reply buffer in it, and keeps its own errno. The
+/// recovery records and `Probe` never reach it.
+pub(crate) type Disk<'a> = dyn FnMut(Work<Server>) -> Done<Server> + 'a;
+
+/// One export's protocol state, and the only way to it.
+pub(crate) struct Core {
+    /// For what outlives the call that starts it (a callback probe).
+    this: Weak<Core>,
+    state: Mutex<State<Server>>,
+    /// The recovery records on disk; `None` without recovery.
+    records: Option<Mutex<Records>>,
+    /// Callback channels and their slot windows, by session.
+    pub(crate) backchannels: Backchannels,
+    /// Turns for parked requests.
+    mail: Mutex<HashMap<RequestId, Turn<Server>>>,
+    arrived: Condvar,
+    /// The origin of State's clock, whose unit is one second.
+    start: OnceLock<Instant>,
+    /// The last second [`Core::tick`] ran.
+    ticked: AtomicU64,
+    /// Seconds a test has moved the clock on.
+    #[cfg(test)]
+    skew: AtomicU64,
+    /// Whether the clock stands still but for what a test moves it.
+    #[cfg(test)]
+    frozen: std::sync::atomic::AtomicBool,
+    /// Keys the request digests of this instance.
+    digest_key: [u8; 32],
+    /// OPENs answered SERVERFAULT: the export's open table was full.
+    open_refused: crate::report::Counter,
+}
+
+/// What [`Core::admit`] says.
+pub(crate) enum Admission {
+    /// Run its operations, then [`Core::complete`] it. The flags are
+    /// `sr_status_flags` as they are now, without the backchannel's bits.
+    Run(Running, Flags),
+    /// A retry: send the cached reply.
+    Replay { reply: Arc<[u8]>, flags: Flags },
+    /// A retry of a request whose reply was not cached.
+    Uncached(Flags),
+    /// SEQUENCE's status, or a lone operation's. Nothing changed.
+    Refused(Status),
+}
+
+/// An admitted request. It holds its slot and its client's lease. Dropped
+/// without [`Core::complete`], it records that its sequence ID was spent.
+pub(crate) struct Running {
+    core: Arc<Core>,
+    handle: Option<Handle>,
+    admitted: Option<state::Admitted>,
+    sequence: Option<state::Sequence>,
+}
+
+impl Running {
+    /// The session's client; `None` for a request without SEQUENCE.
+    pub(crate) fn client(&self) -> Option<ClientId> {
+        self.admitted.map(|a| a.client)
+    }
+
+    /// SEQUENCE's arguments.
+    pub(crate) fn sequence(&self) -> Option<state::Sequence> {
+        self.sequence
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.core.answer(handle, None);
+        }
+    }
+}
+
+impl Core {
+    /// `records` is what the previous instance left; without it nothing can
+    /// be reclaimed. Grace ends one lease after the clock starts. `seed` is
+    /// the first change value of this instance.
+    pub(crate) fn new(
+        limits: Limits,
+        records: Option<Records>,
+        seed: u64,
+        digest_key: [u8; 32],
+    ) -> Arc<Self> {
+        let recovery = records.as_ref().map(|r| r.recovery(limits.lease));
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            state: Mutex::new(State::new(limits, recovery, seed)),
+            records: records.map(Mutex::new),
+            backchannels: Backchannels::default(),
+            mail: Mutex::default(),
+            arrived: Condvar::new(),
+            start: OnceLock::new(),
+            ticked: AtomicU64::new(0),
+            #[cfg(test)]
+            skew: AtomicU64::new(0),
+            #[cfg(test)]
+            frozen: false.into(),
+            digest_key,
+            open_refused: crate::report::Counter::new(),
+        })
+    }
+
+    /// The name State knows the client of `co_ownerid` by.
+    pub(crate) fn owner(&self, co_ownerid: &[u8]) -> Result<Vec<u8>> {
+        Ok(match &self.records {
+            Some(records) => crate::sync::lock(records)?.owner(co_ownerid),
+            None => co_ownerid.to_vec(),
+        })
+    }
+
+    /// What a slot keeps of a request to tell a retry from a new one.
+    pub(crate) fn identity(&self, request: &[u8]) -> Identity {
+        let rest = request.get(IDENTITY_BYTES..).map_or(0, |tail| {
+            let hash = blake3::keyed_hash(&self.digest_key, tail);
+            let mut half = [0; 16];
+            half.copy_from_slice(&hash.as_bytes()[..16]);
+            u128::from_be_bytes(half)
+        });
+        replay::identity(request, rest)
+    }
+
+    fn now(&self) -> u64 {
+        let now = self.start.get_or_init(Instant::now).elapsed().as_secs();
+        #[cfg(test)]
+        let now = if self.frozen.load(Ordering::Relaxed) {
+            self.skew.load(Ordering::Relaxed)
+        } else {
+            now + self.skew.load(Ordering::Relaxed)
+        };
+        now
+    }
+
+    /// State is half updated if a holder panicked, and every request depends
+    /// on it: end the process and let recovery take over.
+    fn lock(&self) -> MutexGuard<'_, State<Server>> {
+        match crate::sync::lock(&self.state) {
+            Ok(state) => state,
+            Err(_) => std::process::abort(),
+        }
+    }
+
+    fn drive(
+        &self,
+        disk: Option<&mut Disk<'_>>,
+        id: Option<RequestId>,
+        call: impl FnOnce(&mut State<Server>, u64) -> Outcome<Server>,
+    ) -> Option<Res<Server>> {
+        state::drive(&mut Run { core: self, disk }, id, call)
+    }
+
+    /// SEQUENCE, or the framing of a request without one. Leases are looked at
+    /// first, at most once a second. `refuse_run` sees the session's fore
+    /// channel and says why a request that would run must not
+    /// (`Sequence::refuse_run`).
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        mut arrival: state::Arrival,
+        refuse_run: impl FnOnce(Channel) -> Option<state::Status>,
+    ) -> Admission {
+        self.tick_if_due();
+        let session = arrival.sequence.map(|s| s.session);
+        let mut answer = None;
+        let mut flags = Flags::default();
+        let mut sequence = None;
+        self.drive(None, None, |state, now| {
+            if let (Some(seq), Some(view)) = (
+                arrival.sequence.as_mut(),
+                session.and_then(|id| state.session(id)),
+            ) {
+                seq.refuse_run = refuse_run(view.fore);
+            }
+            sequence = arrival.sequence;
+            let (admission, outcome) = state.admit(now, arrival);
+            if let state::Admission::Run(handle, _) = &admission {
+                flags = state.status_flags(handle);
+            }
+            answer = Some(admission);
+            outcome
+        });
+        match answer {
+            Some(state::Admission::Run(handle, admitted)) => Admission::Run(
+                Running {
+                    core: Arc::clone(self),
+                    handle: Some(handle),
+                    admitted,
+                    sequence,
+                },
+                flags,
+            ),
+            Some(state::Admission::Replay { reply, flags }) => Admission::Replay { reply, flags },
+            Some(state::Admission::Uncached(flags)) => Admission::Uncached(flags),
+            Some(state::Admission::Refused(status)) => Admission::Refused(wire(status)),
+            None => Admission::Refused(status::SERVERFAULT),
+        }
+    }
+
+    /// The periodic scan, unless this second already had one.
+    pub(crate) fn tick_if_due(&self) {
+        if self.ticked.load(Ordering::Relaxed) != self.now() {
+            self.tick();
+        }
+    }
+
+    /// One operation on shared state. `Err` is the status State decided for a
+    /// failed operation; `Ok` carries a success or LOCK's `Res::Denied`.
+    pub(crate) fn run(
+        &self,
+        running: &Running,
+        op: Op<Server>,
+        disk: &mut Disk<'_>,
+    ) -> Result<Res<Server>> {
+        let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
+        let id = handle.id();
+        let opening = matches!(op, Op::Open { .. } | Op::OpenFh { .. });
+        let deadline = Instant::now() + PARK_DEADLINE;
+        let mut res = self.drive(Some(&mut *disk), Some(id), |state, now| {
+            state.operation(now, handle, op)
+        });
+        #[cfg(feature = "fixture")]
+        if res.is_none() {
+            PARKED.fetch_add(1, Ordering::Relaxed);
+        }
+        loop {
+            match res {
+                Some(Res::Failed(status)) => {
+                    if opening && status == state::Status::ServerFault {
+                        self.open_refused
+                            .bump("open_table_refused", &"no record left for an open file");
+                    }
+                    return Err(wire(status));
+                }
+                Some(done) => return Ok(done),
+                None => {}
+            }
+            res = match self.await_turn(id, deadline)? {
+                Some(Turn::Done(done)) => Some(done),
+                Some(Turn::Run(Plan { ticket, work })) => {
+                    let done = Run {
+                        core: self,
+                        disk: Some(&mut *disk),
+                    }
+                    .work(work);
+                    self.drive(Some(&mut *disk), Some(id), |state, now| {
+                        state.finished(now, ticket, done)
+                    })
+                }
+                None => self.drive(Some(&mut *disk), Some(id), |state, now| {
+                    state.timeout(now, id)
+                }),
+            };
+        }
+    }
+
+    /// The turn another request's step left for `id`; `None` at `deadline`.
+    /// Past it, the wait goes on in short steps: the operation may have a plan
+    /// running, which no timeout cancels.
+    fn await_turn(&self, id: RequestId, deadline: Instant) -> Result<Option<Turn<Server>>> {
+        let mut mail = crate::sync::lock(&self.mail)?;
+        loop {
+            if let Some(turn) = mail.remove(&id) {
+                return Ok(Some(turn));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = left.max(Duration::from_millis(100));
+            let (next, timed) = self.arrived.wait_timeout(mail, wait).map_err(|e| {
+                crate::sync::poisoned(&e);
+                status::SERVERFAULT
+            })?;
+            mail = next;
+            if timed.timed_out() && Instant::now() >= deadline {
+                return Ok(mail.remove(&id));
+            }
+        }
+    }
+
+    /// The request is answered: record the reply in its slot and give up the
+    /// slot and the lease. Call it BEFORE sending. `reply` is what a retry
+    /// gets; `None` when the slot keeps none.
+    pub(crate) fn complete(&self, mut running: Running, reply: Option<Arc<[u8]>>) {
+        if let Some(handle) = running.handle.take() {
+            self.answer(handle, reply);
+        }
+    }
+
+    fn answer(&self, handle: Handle, reply: Option<Arc<[u8]>>) {
+        self.drive(None, None, |state, now| state.complete(now, handle, reply));
+    }
+
+    /// The periodic scan: leases, courtesy and grace.
+    pub(crate) fn tick(&self) {
+        self.ticked.store(self.now(), Ordering::Relaxed);
+        self.drive(None, None, |state, now| {
+            // A wire test shortens the lease of a running server.
+            #[cfg(feature = "fixture")]
+            state.set_lease(crate::session::lease_units());
+            state.tick(now)
+        });
+    }
+
+    /// A CREATE_SESSION made or replayed `session`: give it a callback channel
+    /// if it is still there.
+    pub(crate) fn open_backchannel(&self, session: SessionId, highest_slot: u32) {
+        let state = self.lock();
+        if let Some(view) = state.session(session) {
+            self.backchannels.open(
+                session,
+                view.client,
+                Arc::clone(view.callback),
+                view.back,
+                highest_slot,
+            );
+        }
+    }
+
+    /// The pin and kind of a resident object.
+    pub(crate) fn view(&self, object: ObjectId) -> Option<View<Server>> {
+        self.lock().view(object)
+    }
+
+    /// The change attribute. Read it before what it speaks for.
+    pub(crate) fn change_of(&self, object: ObjectId) -> u64 {
+        self.lock().change_of(object)
+    }
+
+    /// `read` an object's attributes with the change value that speaks for
+    /// them (`State::report_change`).
+    pub(crate) fn settled<R>(
+        &self,
+        object: ObjectId,
+        mut read: impl FnMut() -> Result<R>,
+    ) -> Result<(u64, R)> {
+        loop {
+            let (change, busy) = self.lock().report_change(object);
+            let attributes = read()?;
+            if busy || self.lock().still_speaks_for(object, change) {
+                return Ok((change, attributes));
+            }
+        }
+    }
+
+    /// As [`Core::settled`], for attributes `read` may already have taken: an
+    /// object still at `seed` has not changed, so they are its own.
+    pub(crate) fn settled_from<R>(
+        &self,
+        object: ObjectId,
+        seed: u64,
+        mut read: impl FnMut() -> Result<R>,
+    ) -> Result<(u64, R)> {
+        let (change, busy) = self.lock().report_change(object);
+        if change == seed && !busy {
+            return Ok((change, read()?));
+        }
+        // What was taken before the value was read may be older than it.
+        drop(read()?);
+        self.settled(object, read)
+    }
+
+    /// Tell State what a lookup in `dir`, seen at `token`, found.
+    pub(crate) fn found(
+        &self,
+        running: &Running,
+        dir: ObjectId,
+        token: u64,
+        entry: Entry<Server>,
+    ) -> Result<()> {
+        let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
+        let (result, outcome) = self.lock().found(handle, dir, token, entry);
+        drop(outcome);
+        result.map_err(wire)
+    }
+
+    /// Admit the export's root, which is never given up.
+    pub(crate) fn root(&self, entry: Entry<Server>) -> Result<()> {
+        let who = glidenfs_kernels::admission::Principal::Peer(0);
+        let (result, outcome) = self.lock().root(&who, entry);
+        drop(outcome);
+        result.map_err(wire)
+    }
+
+    /// The witnesses of writes no flush has covered, for shutdown.
+    pub(crate) fn unflushed(&self) -> Vec<Arc<Descriptor>> {
+        self.lock().unflushed()
+    }
+
+    /// A flush, an undo or a record write failed: nothing may report success.
+    pub(crate) fn fenced(&self) -> bool {
+        self.lock().fenced()
+    }
+
+    /// What grace alone answers this request's client, for new state or a
+    /// reclaim: the OPEN claims refused without asking State for anything.
+    pub(crate) fn grace_refusal(&self, running: &Running, reclaim: bool) -> Option<Status> {
+        let client = running.client()?;
+        let now = self.now();
+        self.lock().grace_refusal(now, client, reclaim).map(wire)
+    }
+
+    /// Whether an open now would first write this client's recovery record.
+    pub(crate) fn records_first(&self, running: &Running) -> bool {
+        let now = self.now();
+        running
+            .client()
+            .is_some_and(|client| self.lock().records_first(now, client))
+    }
+
+    /// Whether no slot of `session` above `highest` runs; with `release`,
+    /// give those slots' memory back (CB_RECALL_SLOT).
+    pub(crate) fn recall_slots(&self, session: SessionId, highest: u32, release: bool) -> bool {
+        let (idle, replies) = self.lock().recall_slots(session, highest, release);
+        drop(replies);
+        idle
+    }
+
+    /// The client answered on a session's backchannel (§8.3).
+    pub(crate) fn renew(&self, session: SessionId) {
+        let now = self.now();
+        self.lock().renew_session(now, session);
+    }
+
+    /// A connection closed.
+    pub(crate) fn closed(&self, conn: Conn) {
+        self.lock().closed(conn);
+    }
+
+    /// The result of the CB_NULL `Backchannels::probe` was given `ticket` for.
+    pub(crate) fn probed(&self, ticket: Ticket, ok: bool) {
+        let done = if ok { Done::Ok } else { Done::Err };
+        self.drive(None, None, |state, now| state.finished(now, ticket, done));
+    }
+}
+
+#[cfg(test)]
+impl Core {
+    /// Stop State's clock at 0: a test then moves it, and nothing else does.
+    /// Before the first request.
+    pub(crate) fn freeze_for_test(&self) {
+        self.frozen.store(true, Ordering::Relaxed);
+    }
+
+    /// The lease, which is also how long grace lasts from the start.
+    pub(crate) fn lease_for_test(&self) -> u64 {
+        crate::session::lease_units()
+    }
+
+    /// Move the clock on to `second`, if it is not there yet, and look at the
+    /// leases.
+    pub(crate) fn run_to_for_test(&self, second: u64) {
+        self.skew.fetch_max(second, Ordering::Relaxed);
+        self.tick();
+    }
+
+    /// Move the clock on by `seconds` without looking at anything.
+    pub(crate) fn step_clock_for_test(&self, seconds: u64) {
+        self.skew.fetch_add(seconds, Ordering::Relaxed);
+    }
+
+    /// Drop `client`'s state, as its expiry does.
+    pub(crate) fn forget_for_test(self: &Arc<Self>, client: ClientId) {
+        self.drive(None, None, |state, now| state.forget_for_test(now, client));
+    }
+
+    /// Move State's clock on by `seconds` and look at the leases.
+    pub(crate) fn advance_for_test(&self, seconds: u64) {
+        self.skew.fetch_add(seconds, Ordering::Relaxed);
+        self.tick();
+    }
+
+    /// State itself, for what `test-util` reads and sets.
+    pub(crate) fn state_for_test<R>(&self, read: impl FnOnce(&mut State<Server>) -> R) -> R {
+        read(&mut self.lock())
+    }
+}
+
+/// One call's [`state::Host`].
+struct Run<'a, 'd, 'e> {
+    core: &'a Core,
+    disk: Option<&'d mut Disk<'e>>,
+}
+
+impl Run<'_, '_, '_> {
+    fn work(&mut self, work: Work<Server>) -> Done<Server> {
+        match work {
+            Work::Confirm { .. } | Work::Record { .. } | Work::Expire { .. } => {
+                let Some(records) = &self.core.records else {
+                    return Done::Ok;
+                };
+                #[cfg(test)]
+                crate::nfs::seam::before_record();
+                // A poisoned book may or may not match the disk.
+                crate::sync::lock(records)
+                    .map_or(Done::FlushFailed, |mut records| records.execute(work))
+            }
+            work => match self.disk.as_mut() {
+                Some(disk) => disk(work),
+                None => {
+                    report(format_args!("a plan with no request to run it"));
+                    Done::Err
+                }
+            },
+        }
+    }
+}
+
+impl Host<Server> for Run<'_, '_, '_> {
+    fn locked(
+        &mut self,
+        call: impl FnOnce(&mut State<Server>, u64) -> Outcome<Server>,
+    ) -> Outcome<Server> {
+        let now = self.core.now();
+        let mut state = self.core.lock();
+        let mut outcome = call(&mut state, now);
+        for session in outcome.ended.drain(..) {
+            self.core.backchannels.close(session);
+        }
+        drop(state);
+        // A probe's answer comes later, so `drive` never sees its plan.
+        let (probes, plans) = std::mem::take(&mut outcome.plans)
+            .into_iter()
+            .partition::<Vec<_>, _>(|p| matches!(p.work, Work::Probe { .. }));
+        outcome.plans = plans;
+        for Plan { ticket, work } in probes {
+            // Every caller of a `Core` method holds it.
+            if let Some(core) = self.core.this.upgrade()
+                && let Work::Probe {
+                    session,
+                    conn,
+                    callback,
+                } = work
+            {
+                core.backchannels
+                    .probe(&core, session, conn, callback, ticket);
+            }
+        }
+        outcome
+    }
+
+    fn execute(&mut self, work: Work<Server>) -> Done<Server> {
+        self.work(work)
+    }
+
+    fn resume(&mut self, id: RequestId, turn: Turn<Server>) {
+        let Ok(mut mail) = crate::sync::lock(&self.core.mail) else {
+            return;
+        };
+        mail.insert(id, turn);
+        drop(mail);
+        self.core.arrived.notify_all();
+    }
+
+    fn close(&mut self, fd: Arc<Descriptor>) {
+        drop(fd);
+    }
+}
+
+/// The NFS number of a status State decided.
+pub(crate) fn wire(status: state::Status) -> Status {
+    use state::Status as S;
+    match status {
+        S::Ok => status::OK,
+        S::NoEnt => status::NOENT,
+        S::Exist => status::EXIST,
+        S::ShareDenied => status::SHARE_DENIED,
+        S::Denied => status::DENIED,
+        S::Locked => status::LOCKED,
+        S::LockRange => status::LOCK_RANGE,
+        S::LocksHeld => status::LOCKS_HELD,
+        S::OpenMode => status::OPENMODE,
+        S::FileOpen => status::FILE_OPEN,
+        S::Delay => status::DELAY,
+        S::Io => status::IO,
+        S::Perm => status::PERM,
+        S::Inval => status::INVAL,
+        S::NoSpace => status::NO_SPACE,
+        S::Quota => status::DQUOT,
+        S::ServerFault => status::SERVERFAULT,
+        S::NoFileHandle => status::NO_FH,
+        S::IsDir => status::ISDIR,
+        S::NotDir => status::NOTDIR,
+        S::Symlink => status::SYMLINK,
+        S::WrongType => status::WRONG_TYPE,
+        S::BadStateid => status::BAD_STATE,
+        S::OldStateid => status::OLD_STATEID,
+        S::Expired => status::EXPIRED,
+        S::Grace => status::GRACE,
+        S::NoGrace => status::NO_GRACE,
+        S::ReclaimConflict => status::RECLAIM_CONFLICT,
+        S::CompleteAlready => status::COMPLETE_ALREADY,
+        S::StaleClientId => status::STALE_CLIENT,
+        S::ClidInUse => status::CLID_INUSE,
+        S::NotSame => status::NOT_SAME,
+        S::WrongCred => status::WRONG_CRED,
+        S::ClientIdBusy => status::CLIENTID_BUSY,
+        S::BadSession => status::BAD_SESSION,
+        S::BadSlot => status::BADSLOT,
+        S::SeqMisordered => status::MISORDERED,
+        S::SeqFalseRetry => status::FALSE_RETRY,
+        S::RetryUncached => status::RETRY_UNCACHED_REP,
+        S::NotOnlyOp => status::NOT_ONLY_OP,
+        S::OpNotInSession => status::OP_NOT_IN_SESSION,
+        S::ConnNotBound => status::CONN_NOT_BOUND_TO_SESSION,
+        S::TooManyOps => status::TOO_MANY_OPS,
+        S::ReqTooBig => status::REQ_TOO_BIG,
+        S::RepTooBig => status::REP_TOO_BIG,
+        S::RepTooBigToCache => status::REP_TOO_BIG_TO_CACHE,
+        S::TooSmall => status::TOOSMALL,
+    }
+}

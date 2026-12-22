@@ -133,12 +133,6 @@ impl Pool {
 }
 
 impl Share {
-    /// Refusals this pool has counted.
-    #[cfg(test)]
-    pub(crate) fn refused(&self) -> u64 {
-        self.pool.refused.get()
-    }
-
     pub(crate) fn acquire(&self) -> Option<Permit> {
         self.pool.acquire(self.export)
     }

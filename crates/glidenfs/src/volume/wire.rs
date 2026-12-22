@@ -34,8 +34,4 @@ impl Files<'_> {
     ) -> Result<()> {
         self.operation(OpCode::Open.wire(), x, out, budget)
     }
-
-    pub(super) fn fd_wire(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {
-        self.fd(StateId::decode(x)?, access)
-    }
 }

@@ -40,6 +40,7 @@ pub(crate) fn mkdir(c: &mut Client, name: &[u8]) -> Res<Vec<u8>> {
 pub(crate) struct Attrs {
     pub(crate) kind: Option<u32>,
     pub(crate) size: Option<u64>,
+    pub(crate) change: Option<u64>,
     pub(crate) mode: Option<u32>,
     pub(crate) nlink: Option<u32>,
     pub(crate) owner: Option<Vec<u8>>,
@@ -49,6 +50,7 @@ pub(crate) struct Attrs {
 }
 
 pub(crate) const TYPE: u32 = 1;
+pub(crate) const CHANGE: u32 = 3;
 pub(crate) const SIZE: u32 = 4;
 pub(crate) const MODE: u32 = 33;
 pub(crate) const NUMLINKS: u32 = 35;
@@ -101,6 +103,7 @@ pub(crate) fn getattr(c: &mut Client, fh: &[u8], list: &[u32]) -> Res<Attrs> {
         }
         match *bit {
             TYPE => a.kind = Some(d.word()?),
+            CHANGE => a.change = Some(d.quad()?),
             SIZE => a.size = Some(d.quad()?),
             MODE => a.mode = Some(d.word()?),
             NUMLINKS => a.nlink = Some(d.word()?),

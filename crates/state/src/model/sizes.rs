@@ -1,0 +1,247 @@
+//! Tests at the sizes a server runs with, through `drive`.
+#![allow(clippy::panic)]
+
+use super::wire::M;
+use crate::session::{Admission, Arrival, Sequence, Slot};
+use crate::{
+    Caller, Channel, ClientId, Conn, Done, Handle, Host, Limits, Op, Outcome, RECORD_BYTES,
+    RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS, SessionId, State, Status, Turn, Work, drive,
+};
+use crate::{Entry, ObjectKind};
+use glidenfs_kernels::{admission::Principal, session_replay::identity};
+use std::{println, sync::Arc, vec::Vec};
+
+/// `drive` over a disk that always succeeds.
+struct Server {
+    state: State<M>,
+    /// Turns handed to requests that were parked.
+    resumed: Vec<(RequestId, Turn<M>)>,
+    executed: usize,
+}
+
+impl Server {
+    fn new() -> Self {
+        let mut state = State::new(Limits::export(), None, 1);
+        let root = Entry {
+            object: 0,
+            kind: ObjectKind::Directory,
+            fd: 1,
+        };
+        let (rooted, _) = state.root(&Principal::Peer(0), root);
+        assert_eq!(rooted, Ok(()));
+        Self {
+            state,
+            resumed: Vec::new(),
+            executed: 0,
+        }
+    }
+
+    fn admit(&mut self, principal: u32, sequence: Option<Sequence>, ops: u32) -> Handle {
+        let (admission, _) = self.state.admit(
+            0,
+            Arrival {
+                conn: Conn(u64::from(principal)),
+                caller: Caller {
+                    principal: Principal::Peer(principal),
+                    user: None,
+                },
+                identity: identity(&[], 0),
+                bytes: 0,
+                ops,
+                sequence,
+            },
+        );
+        match admission {
+            Admission::Run(handle, _) => handle,
+            other => panic!("not admitted: {other:?}"),
+        }
+    }
+
+    fn run(&mut self, handle: &Handle, op: Op<M>) -> Option<Res<M>> {
+        drive(self, Some(handle.id()), |state, now| {
+            state.operation(now, handle, op)
+        })
+    }
+
+    fn complete(&mut self, handle: Handle) {
+        let answered = drive(self, None, |state, now| state.complete(now, handle, None));
+        assert!(answered.is_none());
+    }
+
+    /// One session operation as a request of its own.
+    fn alone(&mut self, principal: u32, op: Op<M>) -> Option<Res<M>> {
+        let handle = self.admit(principal, None, 1);
+        let res = self.run(&handle, op);
+        self.complete(handle);
+        res
+    }
+}
+
+impl Host<M> for Server {
+    fn locked(&mut self, call: impl FnOnce(&mut State<M>, u64) -> Outcome<M>) -> Outcome<M> {
+        call(&mut self.state, 0)
+    }
+
+    fn execute(&mut self, work: Work<M>) -> Done<M> {
+        self.executed += 1;
+        match work {
+            Work::Lookup { .. } => Done::Found([None, None]),
+            Work::Build { .. } => Done::Built {
+                entry: Entry {
+                    object: 50,
+                    kind: ObjectKind::Directory,
+                    fd: 2,
+                },
+                staged: Some(100),
+                data: None,
+            },
+            _ => Done::Ok,
+        }
+    }
+
+    fn resume(&mut self, id: RequestId, turn: Turn<M>) {
+        self.resumed.push((id, turn));
+    }
+
+    fn close(&mut self, _fd: u8) {}
+}
+
+fn exchange(owner: u64) -> Op<M> {
+    Op::ExchangeId {
+        owner: owner.to_be_bytes().to_vec(),
+        verifier: 1,
+        update: false,
+        machine: None,
+        fresh: ClientId(owner),
+    }
+}
+
+fn create_session(client: u64, fresh: u128, slots: u32) -> Op<M> {
+    let channel = Channel {
+        request: 1 << 20,
+        response: 1 << 20,
+        cached: 2048,
+        ops: 16,
+        slots,
+    };
+    Op::CreateSession {
+        client: ClientId(client),
+        serial: 1,
+        fore: channel,
+        back: channel,
+        backchannel: false,
+        callback: Ok(0),
+        fresh: SessionId(fresh),
+    }
+}
+
+/// Session memory: with the production limits an export holds well over 256
+/// sessions of 32 slots, and refuses the rest with NOSPC before it passes
+/// 64 MiB.
+#[test]
+fn an_export_holds_hundreds_of_full_sessions() {
+    let mut server = Server::new();
+    let limit = server.state.limits.sessions;
+    let mut granted = 0;
+    for n in 0..1024_u32 {
+        let id = u64::from(n) + 1;
+        server.alone(n % 8, exchange(id));
+        match server.alone(n % 8, create_session(id, 10_000 + u128::from(n), SLOTS)) {
+            Some(Res::Session { fore, .. }) if fore.slots == SLOTS => granted += 1,
+            Some(Res::Failed(Status::NoSpace)) => break,
+            other => panic!("session {n}: {other:?}"),
+        }
+    }
+    println!(
+        "{granted} sessions of {SLOTS} slots, {} bytes of {}",
+        server.state.sessions.bytes(),
+        limit.bytes
+    );
+    assert!(granted >= 256);
+    assert_eq!(
+        granted,
+        limit.bytes / (SESSION_BYTES + SLOTS as usize * SLOT_BYTES)
+    );
+    assert!(server.state.sessions.within());
+    // A slot's record and a principal name of 256 bytes fit its overhead.
+    let record = size_of::<Slot<Arc<[u8]>>>() + 256;
+    assert!(record <= RECORD_BYTES, "{record}");
+}
+
+/// A COMPOUND runs every plan once. An operation that has to wait leaves
+/// `drive` with nothing in hand, and whoever frees what it wants runs it.
+#[test]
+fn drive_runs_each_plan_once_and_a_waiting_request_holds_no_thread() {
+    let mut server = Server::new();
+    server.alone(1, exchange(1));
+    server.alone(1, create_session(1, 2, 2));
+    let on = |slot, serial| {
+        Some(Sequence {
+            session: SessionId(2),
+            slot,
+            serial,
+            cache: false,
+            highest_granted: u32::MAX,
+            refuse_run: None,
+        })
+    };
+    let complete = server.admit(1, on(1, 1), 2);
+    server.run(&complete, Op::ReclaimComplete);
+    server.complete(complete);
+    server.executed = 0;
+
+    let make = || Op::Create { dir: 0, name: 1 };
+    // The first stops at its lookup, holding the directory.
+    let first = server.admit(1, on(0, 1), 2);
+    let mut out = server.state.operation(0, &first, make());
+    let Some(Turn::Run(plan)) = out.take(first.id()) else {
+        panic!("no plan");
+    };
+    let second = server.admit(1, on(1, 2), 2);
+    assert_eq!(server.run(&second, make()), None);
+    assert_eq!((server.resumed.len(), server.executed), (0, 0));
+
+    let done = server.execute(plan.work);
+    let res = drive(&mut server, Some(first.id()), |state, now| {
+        state.finished(now, plan.ticket, done)
+    });
+    assert!(
+        matches!(res, Some(Res::Changed { object: 50, .. })),
+        "{res:?}"
+    );
+    // The second got its turn from the first: a plan to run.
+    let (id, turn) = server.resumed.pop().unwrap_or_else(|| panic!("not woken"));
+    assert_eq!(id, second.id());
+    let Turn::Run(plan) = turn else {
+        panic!("not a plan");
+    };
+    let done = server.execute(plan.work);
+    let res = drive(&mut server, Some(id), |state, now| {
+        state.finished(now, plan.ticket, done)
+    });
+    assert!(matches!(res, Some(Res::Changed { .. })), "{res:?}");
+    // A look, a build and a publication each.
+    assert_eq!(server.executed, 6);
+    assert!(server.state.reserved.idle());
+}
+
+/// Audit F5 at real sizes: one principal loops EXCHANGE_ID, CREATE_SESSION and
+/// DESTROY_SESSION with 4096 new owners. It keeps at most its share of records
+/// and every request is still answered with success.
+#[test]
+fn one_principal_cannot_grow_the_client_table() {
+    let mut server = Server::new();
+    let share = Limits::export().clients.share;
+    for n in 1..=4096_u64 {
+        let session = SessionId(10_000 + u128::from(n));
+        let destroy = Op::DestroySession {
+            session,
+            last: true,
+        };
+        for op in [exchange(n), create_session(n, session.0, 1), destroy] {
+            let result = server.alone(0, op);
+            assert!(!matches!(result, None | Some(Res::Failed(_))), "{result:?}");
+        }
+        assert!(server.state.clients.iter().count() <= share);
+    }
+}

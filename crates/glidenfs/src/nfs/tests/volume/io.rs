@@ -467,19 +467,18 @@ fn a_zero_length_write_changes_neither_data_nor_metadata() -> Result<()> {
 /// operations alone do not fit (then the READ says nothing about its room).
 fn read_with_room(
     f: &Fixture,
-    response: u32,
+    peer: &mut Peer,
     fill: &[&Output],
     (offset, count): (u64, u32),
 ) -> Result<Option<(u32, usize)>> {
-    let mut peer = f.caller_sized(true, 8192, response)?;
-    let before = f.at_all(&mut peer, Place::Child(b"file"), fill)?;
+    let before = f.at_all(peer, Place::Child(b"file"), fill)?;
     if before.status != 0 {
         return Ok(None);
     }
     let read = read(ANONYMOUS, offset, count);
     let mut all = fill.to_vec();
     all.push(&read);
-    let reply = f.at_all(&mut peer, Place::Child(b"file"), &all)?;
+    let reply = f.at_all(peer, Place::Child(b"file"), &all)?;
     if reply.status != 0 {
         return Ok(Some((reply.status, 0)));
     }
@@ -507,10 +506,12 @@ fn a_read_without_data_to_give_needs_no_room_for_data() -> Result<()> {
     save.word(OP_SAVEFH);
     let mut window = 0;
     for response in 256..260 {
+        // One client per response size: a principal holds a bounded number.
+        let mut peer = f.caller_sized(true, 8192, response)?;
         for (gets, saves) in (0..9).flat_map(|g| (0..5).map(move |s| (g, s))) {
             let mut fill: Vec<&Output> = vec![&change; gets];
             fill.extend(std::iter::repeat_n(&save, saves));
-            let at = |offset, count| read_with_room(&f, response, &fill, (offset, count));
+            let mut at = |offset, count| read_with_room(&f, &mut peer, &fill, (offset, count));
             let (Some(data), Some(zero), Some(at_eof)) = (at(0, 100)?, at(0, 0)?, at(100, 100)?)
             else {
                 continue;

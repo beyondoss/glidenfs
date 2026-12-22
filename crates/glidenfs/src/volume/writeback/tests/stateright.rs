@@ -1,9 +1,9 @@
 //! The batch model replays one inode, two callers and an optional overtaker
-//! on a fresh file. The fence model overlaps two inodes on one export.
+//! on a fresh file, against the server: `State` decides what each COMMIT
+//! does. The fence model overlaps two inodes on one export.
 //! The epoch model explores restarts with simulated storage.
 //! Kernel writeback, lock fairness and actual crashes are outside these bounds.
 use super::*;
-use crate::status::{ACCESS, IO};
 use ::stateright::{Checker, Model, Property, StateRecorder};
 use std::{collections::HashSet, os::unix::fs::PermissionsExt};
 
@@ -23,7 +23,7 @@ enum Step {
 use Step::*;
 
 fn terminal(steps: &[Step]) -> bool {
-    matches!(steps.last(), Some(Allow | Deny | Fail))
+    matches!(steps.last(), Some(Allow | Deny | Fail | Overtake))
 }
 
 struct Batches;
@@ -43,23 +43,19 @@ impl Model for Batches {
         }
         if steps.len() < 5 {
             for action in [Begin, Finish, Observe, Write, Link] {
-                if steps.contains(&action) || (action == Finish && !steps.contains(&Begin)) {
-                    continue;
-                }
-                actions.push(action);
-                if action == Finish && steps.len() == 4 {
-                    // All mutations and the follower snapshot precede the fence.
-                    actions.push(Fail);
+                if !(steps.contains(&action) || (action == Finish && !steps.contains(&Begin))) {
+                    actions.push(action);
                 }
             }
         } else {
-            actions.extend([Allow, Deny]);
-            // A third COMMIT can take a second batch seen by the follower.
+            actions.extend([Allow, Deny, Fail]);
+            // A third COMMIT can take a second batch seen by the follower:
+            // one that waits, like it, for a write made during the flush.
             if steps
                 .iter()
-                .filter(|s| matches!(s, Begin | Write | Observe | Overtake))
+                .filter(|s| matches!(s, Begin | Write | Observe | Finish))
                 .copied()
-                .eq([Begin, Write, Observe])
+                .eq([Begin, Write, Observe, Finish])
             {
                 actions.push(Overtake);
             }
@@ -75,151 +71,207 @@ impl Model for Batches {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![Property::<Self>::always(
             "a follower requires successful coverage, current access and a healthy export",
-            |_, steps| !terminal(steps) || fixture(|v, n, p| replay(v, n, p, steps)).is_ok(),
+            |_, steps| !terminal(steps) || fixture(|v, id, p| replay(v, id, p, steps)).is_ok(),
         )]
     }
 }
 
+#[track_caller]
 fn require(valid: bool) -> Result<()> {
+    if !valid {
+        eprintln!("require failed at {}", std::panic::Location::caller());
+    }
     if valid { Ok(()) } else { Err(IO) }
 }
 
-// Count acknowledged mutations independently of pending.taken and generation.
-// Each successful sync earns credit only through its start. A link affects
-// the required revision without creating a new writeback descriptor.
-fn replay(volume: &Volume, node: &Arc<Node>, path: &Path, steps: &[Step]) -> Result<()> {
-    let export = &volume.writeback;
-    require(write(volume, node, 0, b"previous")? == 0)?;
+fn link(volume: &Served, id: ObjectId) -> Result<()> {
+    let mut files = volume.compound(ClientId(7));
+    files.set(Handle::Real(id));
+    io_status(&mut files, 32, &Output::default())?; // SAVEFH
+    files.set(Handle::Real(volume.root_id()));
+    let mut name = Output::default();
+    name.opaque(b"alias")?;
+    io_status(&mut files, 11, &name).map(drop)
+}
+
+// Count acknowledged writes and the flushes each reply needs, from the history
+// alone: a successful flush earns credit only through its start.
+fn replay(volume: &Served, id: ObjectId, path: &Path, steps: &[Step]) -> Result<()> {
+    require(write(volume, id, 0, b"previous")? == 0)?;
+    let end = *steps.last().ok_or(IO)?;
     let mut revision = 1;
-    let mut last_write = revision;
     let mut start = 0;
     let mut synced = 0;
-    let mut detaches = 0;
-    let mut active = None;
-    let mut snapshot = None;
-    for step in steps {
-        match step {
-            Begin => {
-                let leader = node.commit_target()?;
-                require(leader == Target::Waiting(detaches))?;
-                let batch = node.begin_commit(export, leader)?;
-                require(matches!(batch.1, Commit::Flush(_)))?;
-                detaches += 1;
-                active = Some(batch);
-                start = revision;
+    let mut syncs = 0;
+    let before = volume.barriers_for_test().0;
+    std::thread::scope(|scope| -> Result<()> {
+        let mut held = None;
+        let mut leader = None;
+        // (thread, the writes it must cover, whether it may succeed)
+        let mut follower: Option<(std::thread::ScopedJoinHandle<'_, _>, u64, bool)> = None;
+        let mut overtaker = None;
+        let mut failed = false;
+        // A LINK while the flush ran: that flush speaks for no later COMMIT.
+        let mut linked = false;
+        for step in steps.iter().take(5) {
+            match step {
+                Begin => {
+                    let gate = HeldSync::arm(volume);
+                    leader = Some(scope.spawn(move || commit_reply(volume, ClientId(3), id)));
+                    gate.wait()?;
+                    held = Some(gate);
+                    start = revision;
+                    syncs += 1;
+                }
+                Finish => {
+                    let gate = held.take().ok_or(IO)?;
+                    failed = end == Fail;
+                    let bad = if failed { Some(pin(volume, id)?) } else { None };
+                    gate.release(bad)?;
+                    let answer = join(leader.take().ok_or(IO)?);
+                    require(answer == if failed { Err(IO) } else { Ok(volume.verifier) })?;
+                    if !failed {
+                        synced = synced.max(start);
+                        // A follower with something to flush runs now: let it
+                        // finish before the next step, so it takes exactly the
+                        // writes made so far.
+                        if let Some((thread, observed, linked)) = &follower
+                            && (*observed > start || *linked)
+                            && end != Overtake
+                        {
+                            while !thread.is_finished() {
+                                std::thread::yield_now();
+                            }
+                            synced = revision;
+                        }
+                    }
+                }
+                Observe => {
+                    let in_flight = held.is_some();
+                    let dirty = revision > start;
+                    if end == Overtake {
+                        overtaker =
+                            Some(scope.spawn(move || commit_reply(volume, ClientId(4), id)));
+                        parked(volume, id, (0, 1))?;
+                        syncs += 1;
+                    }
+                    if end == Deny {
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
+                        require(commit_reply(volume, ClientId(5), id) == Err(ACCESS))?;
+                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                        continue;
+                    }
+                    let thread = scope.spawn(move || commit_reply(volume, ClientId(5), id));
+                    if in_flight {
+                        parked(volume, id, (0, 1 + usize::from(overtaker.is_some())))?;
+                        // Waiting costs a flush only for writes no one else
+                        // takes, or a change made since the flush began.
+                        syncs += usize::from((dirty || linked) && end != Overtake && end != Fail);
+                        follower = Some((thread, revision, linked));
+                    } else {
+                        let answer = join(thread);
+                        require(answer == if failed { Err(IO) } else { Ok(volume.verifier) })?;
+                        if !failed {
+                            synced = revision;
+                            syncs += 1;
+                        }
+                    }
+                }
+                Write => {
+                    let answer = write(volume, id, 0, b"nextdata");
+                    require(answer == if failed { Err(IO) } else { Ok(0) })?;
+                    if !failed {
+                        revision += 1;
+                    }
+                }
+                Link => {
+                    // LINK makes itself durable: its own flushes are not a
+                    // COMMIT's.
+                    let flushed = volume.barriers_for_test().0;
+                    let answer = link(volume, id);
+                    require(answer == if failed { Err(IO) } else { Ok(()) })?;
+                    syncs += volume.barriers_for_test().0 - flushed;
+                    linked = held.is_some();
+                }
+                _ => return Err(IO),
             }
-            Finish => {
-                node.finish_commit(export, active.take().ok_or(IO)?)?;
-                synced = start;
-            }
-            Observe => {
-                let target = node.commit_target()?;
-                let expected = if last_write > start {
-                    Target::Waiting(detaches)
-                } else if active.is_some() && revision == start {
-                    Target::InFlight
-                } else {
-                    Target::Empty
-                };
-                require(target == expected)?;
-                snapshot = Some((target, revision, synced == 0));
-            }
-            Write | Overtake => {
-                let bytes = if *step == Overtake {
-                    commit(volume, node)?;
-                    detaches += 1;
-                    synced = revision;
-                    b"lastdata"
-                } else {
-                    b"nextdata"
-                };
-                require(write(volume, node, 0, bytes)? == 0)?;
-                revision += 1;
-                last_write = revision;
-            }
-            Link => {
-                node.modify(|| std::fs::hard_link(path, path.with_file_name("alias")))?;
-                revision += 1;
-            }
-            Fail => {
-                let (guard, Commit::Flush(mut witness)) = active.take().ok_or(IO)? else {
-                    return Err(IO);
-                };
-                // Force a real fsync error using the pinned O_PATH descriptor.
-                witness.file = node.file.try_clone()?;
-                require(node.finish_commit(export, (guard, Commit::Flush(witness))) == Err(IO))?;
-                let (target, _, _) = snapshot.ok_or(IO)?;
-                require(node.flush_commit(export, target) == Err(IO))?;
-                require(commit(volume, node) == Err(IO))?;
-                require(lock(&node.pending)?.taken == detaches)?;
-                require(lock(&node.pending)?.witness.is_some() == (last_write > start))?;
-                require(volume.drain().is_err())?;
-                return require(export.available() == PER_EXPORT);
-            }
-            Allow | Deny => break,
         }
-        require(lock(&node.pending)?.taken == detaches)?;
-    }
-    let (target, observed, before_finish) = snapshot.ok_or(IO)?;
-    let dirty = last_write > synced;
-    if steps.last() == Some(&Deny) {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))?;
-        require(node.flush_commit(export, target) == Err(ACCESS))?;
-        require(lock(&node.pending)?.witness.is_some() == dirty)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    } else {
-        let batch = node.begin_commit(export, target)?;
-        let shared = matches!(batch.1, Commit::Covered);
-        // Check sharing separately from the safety property. An extra
-        // sync can satisfy durability while losing the batching benefit.
-        require(shared == ((before_finish || steps.contains(&Overtake)) && synced >= observed))?;
-        require(matches!(batch.1, Commit::Flush(_)) == (!shared && dirty))?;
-        detaches += u64::from(!shared && dirty);
-        node.finish_commit(export, batch)?;
-        if !shared {
+        if let Some(thread) = overtaker {
+            join(thread)?;
+            // It flushed every write made before it arrived.
             synced = revision;
         }
-        require(synced >= observed)?;
-        require(lock(&node.pending)?.witness.is_some() == (last_write > synced))?;
+        if let Some((thread, observed, _)) = follower {
+            let answer = join(thread);
+            if failed {
+                require(answer == Err(IO))?;
+            } else {
+                require(answer == Ok(volume.verifier))?;
+                require(synced >= observed)?;
+            }
+        }
+        require(failed == (end == Fail))
+    })?;
+    require(volume.barriers_for_test().0 - before == syncs)?;
+    if end == Fail {
+        require(commit(volume, id) == Err(IO))?;
+        require(volume.export.core.fenced())?;
+        return require(volume.export.drain().is_err());
     }
-    require(lock(&node.pending)?.taken == detaches)?;
-    commit(volume, node)?;
-    require(lock(&node.pending)?.taken == detaches + u64::from(last_write > synced))?;
-    require(export.available() == PER_EXPORT)?;
-    let expected = if steps.contains(&Overtake) {
-        b"lastdata"
-    } else {
+    require(pending(volume, id) == (revision > synced))?;
+    commit(volume, id)?;
+    require(!pending(volume, id))?;
+    require(volume.writeback.available() == PER_EXPORT)?;
+    let expected: &[u8] = if steps.contains(&Write) {
         b"nextdata"
+    } else {
+        b"previous"
     };
     require(std::fs::read(path)? == expected)
 }
 
+/// Both cases are arranged behind a held FILE_SYNC write, which drains the
+/// pending writes while the COMMIT waits for the file.
 #[test]
 fn queued_commit_rechecks_pending_after_stable_drain() -> Result<()> {
     for fresh_write in [false, true] {
-        fixture(|volume, node, _| {
-            let export = &volume.writeback;
-            assert_eq!(write(volume, node, 0, b"previous")?, 0);
-            let queued = node.commit_target()?;
-            assert_eq!(queued, Target::Waiting(0));
-            // FILE_SYNC drains the earlier witness without detaching a COMMIT batch.
-            assert_eq!(write(volume, node, 2, b"filedata")?, 2);
-            assert_eq!(node.commit_target()?, Target::Empty);
-            assert_eq!(lock(&node.pending)?.taken, 0);
-            if fresh_write {
-                assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
-                assert_eq!(node.commit_target()?, Target::Waiting(0));
-            }
-            let batch = node.begin_commit(export, queued)?;
-            if fresh_write {
-                assert!(matches!(batch.1, Commit::Flush(_)));
-            } else {
-                assert!(matches!(batch.1, Commit::Empty(_)));
-            }
-            node.finish_commit(export, batch)?;
-            assert_eq!(lock(&node.pending)?.taken, u64::from(fresh_write));
-            assert_eq!(node.commit_target()?, Target::Empty);
-            assert_eq!(export.available(), PER_EXPORT);
+        fixture(|volume, id, _| {
+            assert_eq!(write(volume, id, 0, b"previous")?, 0);
+            assert_eq!(flush_state(volume, id)?, (true, 0, false));
+            let barriers = volume.barriers_for_test();
+            std::thread::scope(|scope| -> Result<()> {
+                let held = HeldSync::arm(volume);
+                // FILE_SYNC drains the earlier witness.
+                let stable =
+                    scope.spawn(move || write_reply(volume, ClientId(3), id, 0, 2, b"filedata"));
+                held.wait()?;
+                let mut fresh = None;
+                if fresh_write {
+                    fresh =
+                        Some(scope.spawn(move || {
+                            write_reply(volume, ClientId(4), id, 0, 0, b"nextdata")
+                        }));
+                    parked(volume, id, (1, 0))?;
+                }
+                let queued = scope.spawn(move || commit_reply(volume, ClientId(5), id));
+                parked(volume, id, (1 + usize::from(fresh_write), 0))?;
+                held.release(None)?;
+                assert_eq!(join(stable)?.0, 2);
+                if let Some(fresh) = fresh {
+                    assert_eq!(join(fresh)?.0, 0);
+                }
+                assert_eq!(join(queued)?, volume.verifier);
+                Ok(())
+            })?;
+            // The write and the drain are the only flushes: the queued COMMIT
+            // looked again, found its writes flushed, and left the later one.
+            assert_eq!(volume.barriers_for_test(), (barriers.0 + 2, barriers.1));
+            assert_eq!(flush_state(volume, id)?, (fresh_write, 1, false));
+            assert_eq!(pending(volume, id), fresh_write);
+            assert_eq!(
+                volume.writeback.available(),
+                PER_EXPORT - usize::from(fresh_write)
+            );
             Ok(())
         })?;
     }
@@ -228,24 +280,14 @@ fn queued_commit_rechecks_pending_after_stable_drain() -> Result<()> {
 
 #[test]
 fn queued_commit_preserves_new_witness_across_counter_wrap() -> Result<()> {
-    fixture(|volume, node, _| {
-        let export = &volume.writeback;
-        lock(&node.pending)?.taken = u64::MAX;
-        assert_eq!(write(volume, node, 0, b"previous")?, 0);
-        let queued = node.commit_target()?;
-        assert_eq!(queued, Target::Waiting(u64::MAX));
-        commit(volume, node)?;
-        assert_eq!(lock(&node.pending)?.taken, 0);
-        assert_eq!(write(volume, node, 0, b"nextdata")?, 0);
-        assert_eq!(node.commit_target()?, Target::Waiting(0));
-        let batch = node.begin_commit(export, queued)?;
-        assert!(matches!(batch.1, Commit::Covered));
-        node.finish_commit(export, batch)?;
-        assert_eq!(node.commit_target()?, Target::Waiting(0));
-        commit(volume, node)?;
-        assert_eq!(lock(&node.pending)?.taken, 1);
-        assert_eq!(node.commit_target()?, Target::Empty);
-        assert_eq!(export.available(), PER_EXPORT);
+    fixture(|volume, id, _| {
+        // The count wraps to 0 as the flush ahead of the queued COMMIT takes
+        // its batch.
+        queued_behind_a_write(volume, id, u64::MAX)?;
+        assert_eq!(flush_state(volume, id)?, (true, 0, false));
+        commit(volume, id)?;
+        assert_eq!(flush_state(volume, id)?, (false, 1, false));
+        assert_eq!(volume.writeback.available(), PER_EXPORT);
         Ok(())
     })
 }
@@ -257,17 +299,20 @@ fn commit_coverage_under_reordering() {
     assert!(checker.is_done());
     checker.assert_properties();
     let histories: HashSet<_> = states().into_iter().filter(|s| terminal(s)).collect();
-    for end in [Allow, Deny] {
-        let cases = histories.iter().filter(|h| h.last() == Some(&end));
-        // Five events ordered only by Begin < Finish. Overtakes also
-        // require Begin < Write < Observe, giving 3 orders times 5 link positions.
-        assert_eq!(cases.clone().filter(|h| !h.contains(&Overtake)).count(), 60);
-        assert_eq!(cases.filter(|h| h.contains(&Overtake)).count(), 15);
+    // Five events ordered only by Begin < Finish.
+    for end in [Allow, Deny, Fail] {
+        assert_eq!(
+            histories.iter().filter(|h| h.last() == Some(&end)).count(),
+            60
+        );
     }
-    // For a failed sync in final position the other four events are free.
+    // Begin < Write < Observe < Finish, times 5 link positions.
     assert_eq!(
-        histories.iter().filter(|h| h.last() == Some(&Fail)).count(),
-        24
+        histories
+            .iter()
+            .filter(|h| h.last() == Some(&Overtake))
+            .count(),
+        5
     );
     eprintln!(
         "{} unique states, {} terminal histories",
@@ -321,7 +366,7 @@ impl Model for Fence {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![Property::<Self>::always(
             "a failed sync fences both inodes without consuming later writes",
-            |_, history| history.len() < 5 || fixture(|v, n, p| race(v, n, p, history)).is_ok(),
+            |_, history| history.len() < 5 || fixture(|v, id, p| race(v, id, p, history)).is_ok(),
         )]
     }
 }
@@ -329,61 +374,78 @@ impl Model for Fence {
 // Start two flushes with a follower waiting on the second. Delay the first
 // fsync error until FailFirst. O_PATH exercises the real error path, without
 // simulating device loss. Read back live bytes only.
-fn race(volume: &Volume, first: &Arc<Node>, path: &Path, history: &[Race]) -> Result<()> {
+fn race(volume: &Served, first: ObjectId, path: &Path, history: &[Race]) -> Result<()> {
     use Race::*;
-    let export = &volume.writeback;
-    let other = path.with_file_name("other");
-    std::fs::write(&other, b"original")?;
-    let second = volume.open_child(&volume.root, b"other")?;
-    require(first.key != second.key)?;
-    for node in [first, &second] {
-        require(write(volume, node, 0, b"previous")? == 0)?;
+    let second = other(volume, path, b"original")?;
+    let beside = path.with_file_name("other");
+    require(volume.inode(first)? != volume.inode(second)?)?;
+    for id in [first, second] {
+        require(write(volume, id, 0, b"previous")? == 0)?;
     }
-    let (guard, Commit::Flush(mut witness)) = first.begin_commit(export, first.commit_target()?)?
-    else {
-        return Err(IO);
-    };
-    witness.file = first.file.try_clone()?;
-    let mut failing = Some((guard, Commit::Flush(witness)));
-    let mut healthy = Some(second.begin_commit(export, second.commit_target()?)?);
-    let queued = second.commit_target()?;
-    require(queued == Target::InFlight)?;
-
     // Derive the permitted successes solely from the scheduled error.
     let mut expected = Ok(());
-    for step in history {
-        match step {
-            FailFirst => {
-                require(first.finish_commit(export, failing.take().ok_or(IO)?) == Err(IO))?;
-                expected = Err(IO);
+    std::thread::scope(|scope| -> Result<()> {
+        let fail = HeldSync::arm(volume);
+        let failing = scope.spawn(move || commit_reply(volume, ClientId(3), first));
+        fail.wait()?;
+        let good = HeldSync::arm(volume);
+        let healthy = scope.spawn(move || commit_reply(volume, ClientId(4), second));
+        good.wait()?;
+        let queued = scope.spawn(move || commit_reply(volume, ClientId(5), second));
+        parked(volume, second, (0, 1))?;
+        let (mut failing, mut healthy, mut queued) = (Some(failing), Some(healthy), Some(queued));
+        // What the waiting follower was told, by the first event to reach it.
+        let mut answered = Ok(());
+        for step in history {
+            match step {
+                FailFirst => {
+                    fail.release(Some(pin(volume, first)?))?;
+                    require(join(failing.take().ok_or(IO)?) == Err(IO))?;
+                    expected = Err(IO);
+                }
+                FinishSecond => {
+                    good.release(None)?;
+                    let answer = join(healthy.take().ok_or(IO)?);
+                    require(answer.map(drop) == expected)?;
+                    answered = expected;
+                }
+                FollowSecond => {
+                    let follower = join(queued.take().ok_or(IO)?);
+                    require(follower.map(drop) == answered)?;
+                    // A COMMIT arriving on a fenced export. A healthy one
+                    // would take the batch the checks below look for.
+                    if expected.is_err() {
+                        require(commit_reply(volume, ClientId(6), second) == Err(IO))?;
+                    }
+                }
+                WriteFirst | WriteSecond => {
+                    let id = if *step == WriteFirst { first } else { second };
+                    require(
+                        write_at(volume, id, 4, 0, b"next")
+                            == if expected.is_ok() { Ok(0) } else { Err(IO) },
+                    )?;
+                }
             }
-            FinishSecond => {
-                require(second.finish_commit(export, healthy.take().ok_or(IO)?) == expected)?;
-            }
-            FollowSecond => require(second.flush_commit(export, queued) == expected)?,
-            WriteFirst | WriteSecond => {
-                let node = if *step == WriteFirst { first } else { &second };
-                require(
-                    write_at(volume, node, 4, 0, b"next")
-                        == if expected.is_ok() { Ok(0) } else { Err(IO) },
-                )?;
-            }
+            require(volume.writeback.ready() == expected)?;
+            require(volume.export.core.fenced() == expected.is_err())?;
         }
-        require(export.ready() == expected)?;
-    }
+        Ok(())
+    })?;
 
     let before_failure = history.iter().take_while(|&&step| step != FailFirst);
-    for (node, file, step) in [
+    let mut retained = 0;
+    for (id, file, step) in [
         (first, path, WriteFirst),
-        (&second, other.as_path(), WriteSecond),
+        (second, beside.as_path(), WriteSecond),
     ] {
         let written = before_failure.clone().any(|&s| s == step);
-        require(commit(volume, node) == Err(IO))?;
-        require(lock(&node.pending)?.witness.is_some() == written)?;
+        retained += usize::from(written);
+        require(commit(volume, id) == Err(IO))?;
+        require(pending(volume, id) == written)?;
         require(std::fs::read(file)? == if written { b"prevnext" } else { b"previous" })?;
     }
-    require(volume.drain().is_err())?;
-    require(export.available() == PER_EXPORT)
+    require(volume.export.drain().is_err())?;
+    require(volume.writeback.available() == PER_EXPORT - retained)
 }
 
 #[test]

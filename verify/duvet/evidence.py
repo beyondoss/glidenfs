@@ -68,7 +68,7 @@ CLEAN_REOPEN = "glidenfs volume::writeback::tests::commit_after_independent_sync
 SELECTED_SYNC = "glidenfs volume::writeback::tests::commit_syncs_only_the_selected_witness"
 CLEAN_SYNC = "glidenfs volume::writeback::tests::clean_commit_checks_the_sync_result"
 REVOKED = "glidenfs volume::writeback::tests::revoked_commit_keeps_the_writeback_error_for_an_authorized_flush"
-RECOVERY = "glidenfs volume::grace::tests::stateright::two_restarts"
+RECOVERY = "glidenfs volume::tests::recovery::two_restarts"
 LIVE = "glidenfs-verify::bin/glidenfs-verify fixture::paired::live_ext4_"
 WRITEBACK_SUITE = LIVE.split()[0]
 WRITEBACK = {"linux": "linux_delayed_writeback", "candidate": "live_delayed_writeback"}
@@ -148,32 +148,32 @@ FRAGMENT_TESTS = (
 REQUEST_SOURCES = {
     148048: ("AUTO", "kernels/src/session_replay"),
     148144: ("MAY", "glidenfs/src/nfs"),
-    148621: ("SHOULD", "glidenfs/src/session/sequence"),
+    148621: ("SHOULD", "state/src/session/sequence"),
     1332961: ("AUTO", "glidenfs/src/rpc"),
-    1333403: ("AUTO", "glidenfs/src/session/sequence"),
+    1333403: ("AUTO", "state/src/session/sequence"),
     1335957: ("MUST", "kernels/src/session_replay"),
 }
 REPLY_SOURCES = {
     147679: ("AUTO", "glidenfs/src/session/args"),
-    1333677: ("AUTO", "glidenfs/src/session/sequence"),
+    1333677: ("AUTO", "glidenfs/src/nfs"),
     1334446: ("MUST", "glidenfs/src/session"),
     148720: ("AUTO", "kernels/src/reply"),
     148815: ("MAY", "glidenfs/src/nfs/budget"),
     149379: ("MUST", "kernels/src/reply"),
-    1334208: ("AUTO", "glidenfs/src/session/sequence"),
-    1335400: ("AUTO", "glidenfs/src/session/sequence"),
+    1334208: ("AUTO", "glidenfs/src/nfs"),
+    1335400: ("AUTO", "glidenfs/src/nfs"),
 }
 SLOT_SOURCES = {
-    135621: ("AUTO", "glidenfs/src/session/sequence", "commit_uncached"),
+    135621: ("AUTO", "state/src/session/sequence", "commit_uncached"),
     135724: ("MUST", "kernels/src/session_replay", "commit_budget"),
     149196: ("MUST", "kernels/src/session_replay", "commit_budget"),
-    149538: ("MUST", "glidenfs/src/session/slot", "commit_budget"),
+    149538: ("MUST", "glidenfs/src/nfs/request", "commit_budget"),
 }
 # SEQUENCE rules the dispatcher test tagged_sequence_error_preserves_reply_and_slot pairs with session.rs.
 NFS_TESTED = {
-    134656: ("MUST", "glidenfs/src/session/slot"),
-    134756: ("MUST", "glidenfs/src/session/slot"),
-    149044: ("MAY", "glidenfs/src/session/sequence"),
+    134656: ("MUST", "state/src/session/sequence"),
+    134756: ("MUST", "state/src/session/sequence"),
+    149044: ("MAY", "glidenfs/src/nfs"),
 }
 REPLAY_PROOFS = tuple("session_replay::" + name for name in (
     "needs_identity", "next", "decide", "started", "replayable", "record_reply", "finished",

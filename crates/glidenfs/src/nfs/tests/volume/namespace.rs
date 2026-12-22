@@ -554,3 +554,38 @@ fn ns_setattr_mode_grants_set_id_and_ignores_the_stateid_without_size() -> Resul
     assert_eq!(mode & 0o7000, 0o6000);
     Ok(())
 }
+
+// RFC 8881 §10.8.1: a client keeps its cache of a directory when
+// change_info4.before is the change attribute it holds. Attributes read while
+// a RENAME runs carry values of their own (§5.8.1.4), and none of them is the
+// value the directory had before it.
+#[test]
+fn a_rename_read_while_it_runs_reports_the_change_it_started_from() -> Result<()> {
+    let f = std::sync::Arc::new(Fixture::new()?);
+    fs::write(f.root.join("item"), b"")?;
+    let (mut p, mut observer) = (f.caller(true)?, f.caller(true)?);
+    let read = |f: &Fixture, p: &mut Peer| change_of(&f.at(p, Place::Root, &getattr_change())?);
+    let before = read(&f, &mut p)?;
+    let server = std::sync::Arc::clone(&f);
+    let _armed = crate::nfs::seam::arm_during_rename(move || {
+        let during = read(&server, &mut observer);
+        assert!(
+            during.is_ok_and(|during| during != before),
+            "read while it runs"
+        );
+    });
+    let mut save = Output::default();
+    save.word(32); // SAVEFH
+    let mut rename = Output::default();
+    rename.word(29);
+    rename.opaque(b"item")?;
+    rename.opaque(b"moved")?;
+    let reply = f.at_all(&mut p, Place::Root, &[&save, &rename])?;
+    assert_eq!(reply.status, 0, "RENAME");
+    // RENAME's opcode and status, then source_cinfo's atomic, before, after.
+    let mut x = Input(&reply.body);
+    x.take(12)?;
+    assert_eq!(x.quad()?, before, "change_info4.before");
+    assert!(x.quad()? > before);
+    Ok(())
+}

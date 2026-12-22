@@ -1,14 +1,18 @@
 //! RFC 8881 §§2.10.6.1, 20.8–9. A request to lower the forechannel
-//! limit is advisory until we can account for pipelined requests.
-use super::*;
-use crate::status::DELAY;
+//! limit is advisory until we can account for pipelined requests. State
+//! refuses a new request above the enforced limit and retires its slot; a
+//! retry there is still answered from the slot's cache.
+use super::{table::Routes, *};
+use crate::sync::lock;
+use std::sync::atomic::Ordering;
 
-// One snapshot for the hot SEQUENCE path. All values are slot IDs,
-// bounded by the server's 32-slot ceiling (space::SLOTS). Writes hold the routes mutex.
+/// One snapshot for the hot SEQUENCE path: the enforced and target highest
+/// slot IDs (RFC 8881 §2.10.6.1). Writes hold the routes mutex.
 #[derive(Clone, Copy)]
-pub(in crate::session) struct Window {
-    pub(in crate::session) highest: u32,
-    pub(in crate::session) target: u32,
+pub(crate) struct Window {
+    pub(crate) highest: u32,
+    pub(crate) target: u32,
+    /// The highest slot the client may not yet know it lost.
     retained: u32,
 }
 
@@ -25,16 +29,16 @@ impl Window {
         debug_assert!(
             self.target <= self.highest
                 && self.highest <= self.retained
-                && (self.retained as usize) < crate::session::space::SLOTS
+                && self.retained < glidenfs_state::SLOTS
         );
         self.highest | self.target << 8 | self.retained << 16
     }
-    pub(in crate::session) fn pending(self) -> bool {
+    pub(super) fn pending(self) -> bool {
         self.retained != self.target
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Stage {
     #[default]
     Idle,
@@ -69,7 +73,7 @@ impl Backchannel {
     /// operations may then carry the window forward. Lock-free, so that no
     /// other COMPOUND takes `routes`, which the callback path holds while it
     /// builds or parses a callback (never across the socket I/O).
-    pub(in crate::session) fn can_advance(&self) -> bool {
+    fn can_advance(&self) -> bool {
         self.advancing.load(Ordering::Acquire)
     }
 
@@ -87,7 +91,7 @@ impl Backchannel {
         }
     }
 
-    pub(in crate::session) fn window(&self) -> Window {
+    pub(crate) fn window(&self) -> Window {
         let word = self.window.load(Ordering::Acquire);
         Window {
             highest: word & 255,
@@ -96,7 +100,88 @@ impl Backchannel {
         }
     }
 
-    fn eligible(&self, routes: &Routes) -> bool {
+    /// A new request was admitted on `slot` under `admitted`: what its
+    /// SEQUENCE reply grants. A limit lowered since admission is not
+    /// reported below the slot just served (RFC 8881 §2.10.6.1). `used` is
+    /// its sa_highest_slotid and `ops` its operation count. `slots` asks
+    /// State whether the slots above a limit are idle, and with `true` to
+    /// release them.
+    pub(crate) fn accepted(
+        &self,
+        admitted: Window,
+        slot: u32,
+        used: u32,
+        ops: u32,
+        slots: impl Fn(u32, bool) -> bool,
+    ) -> Window {
+        #[cfg(test)]
+        crate::nfs::seam::after_window_snapshot();
+        let Some(granted) = usize::try_from(slot)
+            .ok()
+            .and_then(|at| self.granted.get(at))
+        else {
+            return admitted;
+        };
+        let mut window = admitted;
+        if window.pending() && used <= window.target && (ops == 1 || self.can_advance()) {
+            window = self.advance(ops, granted.load(Ordering::Acquire), slots);
+        }
+        granted.store(window.highest, Ordering::Release);
+        window
+    }
+
+    /// `previous` is what the last reply on the same slot granted. Never
+    /// waits on a higher slot, including one running on another stream.
+    fn advance(&self, ops: u32, previous: u32, slots: impl Fn(u32, bool) -> bool) -> Window {
+        let Ok(mut routes) = lock(&self.routes) else {
+            return self.window();
+        };
+        let mut next = self.window();
+        // The target is already visible on the forechannel. Its only
+        // solo report may arrive between backchannel connections. It
+        // cannot lower the grant until the callback succeeds.
+        if ops == 1
+            && matches!(
+                routes.recall.stage,
+                Stage::Ready | Stage::Sent | Stage::Retry | Stage::Accepted
+            )
+        {
+            routes.recall.reported = true;
+        }
+        // Keep the old replies until a successor in the SAME low slot proves
+        // receipt of a response carrying the new grant.
+        let release = match routes.recall.stage {
+            Stage::Accepted if routes.recall.reported => false,
+            Stage::Draining if previous == next.highest => true,
+            _ => return next,
+        };
+        let stage = routes.recall.stage;
+        let highest = if release { next.highest } else { next.target };
+        // State's lock is above `routes`.
+        drop(routes);
+        if !slots(highest, release) {
+            return next;
+        }
+        let Ok(mut routes) = lock(&self.routes) else {
+            return next;
+        };
+        next = self.window();
+        if routes.recall.stage != stage {
+            return next;
+        }
+        if release {
+            next.retained = next.highest;
+            routes.recall.stage = Stage::Idle;
+            self.advancing.store(false, Ordering::Release);
+        } else {
+            next.highest = next.target;
+            routes.recall.stage = Stage::Draining;
+        }
+        self.window.store(next.packed(), Ordering::Release);
+        next
+    }
+
+    pub(super) fn eligible(&self, routes: &Routes) -> bool {
         routes.confirmed != 0
             && !routes.retired
             && self.window().highest > 0
@@ -107,8 +192,8 @@ impl Backchannel {
             && routes.config.fits(self.back.request)
     }
 
-    fn request(&self) {
-        let Ok(mut routes) = self.routes.lock() else {
+    pub(super) fn request(&self) {
+        let Ok(mut routes) = lock(&self.routes) else {
             return;
         };
         if !self.eligible(&routes) {
@@ -126,111 +211,12 @@ impl Backchannel {
     }
 }
 
-impl Registry {
-    pub(in crate::session) fn request_slots(&self) {
-        // Only on a failed reservation and at most one recall per new
-        // CREATE_SESSION. A repeated cached error cannot generate callbacks.
-        // The session whose reduction frees the most bytes; equal ones go to
-        // the lowest session ID, so that the choice never depends on the
-        // order of the registry's map.
-        let best = self
-            .sessions
-            .values()
-            .filter(|s| {
-                s.callback
-                    .routes
-                    .lock()
-                    .is_ok_and(|r| s.callback.eligible(&r))
-            })
-            .max_by_key(|s| {
-                let window = s.callback.window();
-                let freed = (window.highest - window.highest / 2) as usize
-                    * (s.fore.request as usize + s.fore.cached as usize);
-                (freed, std::cmp::Reverse(s.callback.id))
-            })
-            .map(|s| &s.callback);
-        if let Some(channel) = best {
-            channel.request();
-        }
-    }
-}
-
-impl Session {
-    // Called with the low slot locked, after admission and buffer reservation.
-    // Never wait on a higher slot, including one running on another stream.
-    pub(in crate::session) fn advance_window(
-        &self,
-        seq: &Sequence,
-        count: u32,
-        previous: Option<u32>,
-    ) -> Window {
-        let channel = &self.callback;
-        let Ok(mut routes) = channel.routes.lock() else {
-            return channel.window();
-        };
-        let mut next = channel.window();
-        if seq.highest > next.target {
-            return next;
-        }
-        // The target is already visible on the forechannel. Its only
-        // solo report may arrive between backchannel connections. It
-        // cannot lower the grant until the callback succeeds.
-        if count == 1
-            && matches!(
-                routes.recall.stage,
-                Stage::Ready | Stage::Sent | Stage::Retry | Stage::Accepted
-            )
-        {
-            routes.recall.reported = true;
-        }
-        let draining = match routes.recall.stage {
-            Stage::Accepted if routes.recall.reported => false,
-            Stage::Draining if previous == Some(next.highest) => true,
-            _ => return next,
-        };
-        let Some(range) = self
-            .slots
-            .get(next.target as usize + 1..=next.retained as usize)
-        else {
-            return next;
-        };
-        let Ok(mut upper) = range
-            .iter()
-            .map(Mutex::try_lock)
-            .collect::<std::result::Result<Vec<_>, _>>()
-        else {
-            return next;
-        };
-        if upper.iter().any(|s| matches!(**s, Slot::Running(_))) {
-            return next;
-        }
-        if !draining {
-            // Keep the old replies until a successor in the SAME low
-            // slot proves receipt of a response carrying the new grant.
-            next.highest = next.target;
-            routes.recall.stage = Stage::Draining;
-        } else {
-            for state in &mut upper {
-                **state = Slot::Retired;
-            }
-            self.charge.release_payload(
-                upper.len() * (self.fore.request as usize + self.fore.cached as usize),
-            );
-            next.retained = next.highest;
-            routes.recall.stage = Stage::Idle;
-            channel.advancing.store(false, Ordering::Release);
-        }
-        channel.window.store(next.packed(), Ordering::Release);
-        next
-    }
-}
-
 // An upper bound on a Kerberos MIC token (RFC 4121 §4.2.6.1: 16 bytes of
 // header and a checksum).
 const GSS_MIC: usize = 64;
 
 impl Callback {
-    fn fits(&self, limit: u32) -> bool {
+    pub(super) fn fits(&self, limit: u32) -> bool {
         // Empty tag, CB_SEQUENCE without referring calls and CB_RECALL_SLOT.
         let auth = match &self.security {
             Security::Unavailable => return false,
@@ -277,7 +263,7 @@ impl Routes {
         let reply = self.config.encode_header(out, *xid, 1)?;
         let body = out.0.len();
         out.words(&[0, 1, 0, 2, 11]);
-        out.0.extend_from_slice(&channel.id);
+        out.0.extend_from_slice(&channel.id.0.to_be_bytes());
         // One slot. Reduction is idempotent, including for clients with
         // no callback payload cache. No delegation refers to earlier calls.
         out.words(&[self.recall.serial, 0, 0, 0, 0, 10, channel.window().target]);
@@ -367,7 +353,7 @@ impl Routes {
             return self.failed_sequence(channel, &mut x, (count, status), seq);
         }
         if count != 2
-            || x.fixed::<16>()? != channel.id
+            || x.fixed::<16>()? != channel.id.0.to_be_bytes()
             || x.word()? != self.recall.serial
             || x.word()? != 0
         {
@@ -397,51 +383,23 @@ impl Routes {
 }
 
 #[cfg(test)]
-impl Sessions {
-    /// Test control for the rows that need the server to have lowered the
-    /// fore-channel's enforced highest slot ID (RFC 8881 §2.10.6.1): set the
-    /// enforced and target highest slot IDs of `id` to `highest` at once.
-    /// Production lowers them only through the recall above, after a
-    /// backchannel round trip; a test cannot wait for that without a client.
-    pub(crate) fn lower_enforced_highest_for_test(
-        &self,
-        id: SessionId,
-        highest: u32,
-    ) -> Result<()> {
-        let table = lock(&self.table)?;
-        let session = table.sessions.get(&id).ok_or(crate::status::BAD_SESSION)?;
-        session.lower_enforced_highest_for_test(highest)
-    }
-}
-
-#[cfg(test)]
-impl Session {
-    /// `Sessions::lower_enforced_highest_for_test` on a session already in
-    /// hand, so a seam hook can move the window without the registry.
-    pub(crate) fn lower_enforced_highest_for_test(&self, highest: u32) -> Result<()> {
-        let channel = &self.callback;
-        let _routes = lock(&channel.routes)?;
-        let mut window = channel.window();
-        window.highest = highest;
-        window.target = highest;
-        channel.window.store(window.packed(), Ordering::Release);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::status::{DELAY, MISORDERED};
+    use super::{super::table::Backchannel, *};
+    use crate::status::DELAY;
+    use glidenfs_state::{ClientId, SessionId};
+    use std::sync::Weak;
+    fn config(security: Security) -> Arc<Callback> {
+        Arc::new(Callback {
+            program: 123,
+            security,
+        })
+    }
     fn channel() -> Backchannel {
         Backchannel::new(
-            Callback {
-                program: 123,
-                security: Security::AuthNone,
-            },
+            config(Security::AuthNone),
             Arc::default(),
-            [8; 16],
-            Channel {
+            (SessionId(u128::from_be_bytes([8; 16])), ClientId(1)),
+            glidenfs_state::Channel {
                 request: 104,
                 response: 84,
                 cached: 0,
@@ -546,31 +504,13 @@ mod tests {
         Ok(())
     }
 
-    fn seq(slot: u32, serial: u32) -> Sequence {
-        Sequence {
-            caller: Caller::default(),
-            id: [8; 16],
-            slot,
-            serial,
-            highest: slot,
-            cache: true,
-            next_error: 8,
-            reclaim_needed: false,
-            revoked: false,
-        }
-    }
-
-    fn accept(s: &Arc<Session>, seq: &Sequence, count: u32) -> Result<u32> {
-        let mut out = Output::default();
-        let Action::Execute(r) = s.begin(seq, b"low", count, 128, 0, &mut out)? else {
-            return Err(MISORDERED);
-        };
-        r.finish(0, count, &[])?;
-        let mut reply = Input(&out.0);
-        reply.take(24)?;
-        reply.word()
-    }
-
+    // CB_RECALL_SLOT, RFC 8881 §2.10.6.1: "The replier can infer that the
+    // requester has seen such a reply when it receives a new request with the
+    // same slot ID as the request replied to and the next higher sequence ID."
+    // The client's only report of the lower highest slot may arrive before its
+    // answer to the callback, and across a reconnection.
+    // Kept: the race is between the two channels; the wire harness cannot hold
+    // a callback reply between a SEQUENCE and the next.
     #[test]
     fn report_racing_callback_and_busy_upper_slot_releases_once() -> Result<()> {
         race_report(false)?;
@@ -578,27 +518,21 @@ mod tests {
     }
 
     fn race_report(disconnect: bool) -> Result<()> {
-        let channel = Arc::new(channel());
-        let space = space::Space::new(16 * 8192);
-        let session = Arc::new(Session {
-            client: ClientId(1),
-            callback: Arc::clone(&channel),
-            fore: Channel {
-                request: 7168,
-                response: 8192,
-                cached: 1024,
-                ops: 4,
-                slots: 16,
-            },
-            slots: (0..16).map(|_| Mutex::new(Slot::New)).collect(),
-            charge: space.charge(16 * 8192)?,
-        });
-        let high = seq(15, 1);
-        let Action::Execute(pending) =
-            session.begin(&high, b"busy", 2, 128, 0, &mut Output::default())?
-        else {
-            return Err(MISORDERED);
+        let channel = channel();
+        let busy = std::cell::Cell::new(true);
+        let released = std::cell::RefCell::new(Vec::new());
+        let accept = |slot: u32, used: u32, ops: u32| {
+            let admitted = channel.window();
+            let window = channel.accepted(admitted, slot, used, ops, |highest, release| {
+                let idle = !busy.get();
+                if idle && release {
+                    released.borrow_mut().push(highest);
+                }
+                idle
+            });
+            window.highest
         };
+        assert_eq!(accept(15, 15, 2), 15);
         lock(&channel.routes)?.confirmed = 1;
         channel.paths.store(1, Ordering::Release);
         channel.request();
@@ -607,29 +541,24 @@ mod tests {
             lock(&channel.routes)?.disconnected();
         }
         // The only solo report arrives before the callback RPC response.
-        assert_eq!(accept(&session, &seq(0, 1), 1)?, 15);
+        assert_eq!(accept(0, 0, 1), 15);
         if disconnect {
             call = send(&mut *lock(&channel.routes)?, &channel)?;
         }
         lock(&channel.routes)?.receive_recall(&channel, &call, &reply(1, 0))?;
-        assert_eq!(accept(&session, &seq(0, 2), 2)?, 15);
-        pending.finish(0, 2, &[42])?;
-        assert_eq!(accept(&session, &seq(0, 3), 2)?, 7);
-        assert_eq!(accept(&session, &seq(1, 1), 2)?, 7);
-        assert!(space.charge(1).is_err());
-        assert!(matches!(
-            session.begin(&high, b"busy", 2, 128, 0, &mut Output::default())?,
-            Action::Cached { .. }
-        ));
-        assert_eq!(accept(&session, &seq(0, 4), 2)?, 7);
-        assert_eq!(accept(&session, &seq(1, 2), 2)?, 7);
-        assert_eq!(session.charge.bytes(), 8 * 8192);
-        let refund = space.charge(8 * 8192)?;
-        assert!(space.charge(1).is_err());
-        drop(session);
-        let remainder = space.charge(8 * 8192)?;
-        assert!(space.charge(1).is_err());
-        drop((refund, remainder));
+        // Slot 15 still runs.
+        assert_eq!(accept(0, 0, 2), 15);
+        busy.set(false);
+        assert_eq!(accept(0, 0, 2), 7);
+        assert_eq!(accept(1, 0, 2), 7);
+        assert!(
+            released.borrow().is_empty(),
+            "not before the slot's successor"
+        );
+        assert_eq!(accept(0, 0, 2), 7);
+        assert_eq!(accept(1, 0, 2), 7);
+        assert_eq!(*released.borrow(), [7], "released once");
+        assert!(!channel.window().pending());
         Ok(())
     }
 
@@ -643,18 +572,18 @@ mod tests {
         routes.disconnected();
         // A new AUTH_SYS probe can succeed within 104 bytes, but the
         // retry needs 124. A CB_NULL response alone cannot restore it.
-        routes.config.security = Security::AuthSys {
+        routes.config = config(Security::AuthSys {
             stamp: 1,
             machine: Box::default(),
             uid: 1,
             gid: 1,
             groups: Vec::new(),
-        };
+        });
         routes.confirmed = 1;
         c.paths.store(1, Ordering::Release);
         c.update_loss(&routes);
         assert_eq!(c.status(), 0x200);
-        routes.config.security = Security::AuthNone;
+        routes.config = config(Security::AuthNone);
         c.update_loss(&routes);
         assert_eq!(c.status(), 0);
         send(&mut routes, &c)?;

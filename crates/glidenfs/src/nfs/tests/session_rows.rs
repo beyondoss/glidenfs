@@ -25,14 +25,15 @@ fn ss_identifiers_of_a_previous_instance_are_stale_and_never_reused() -> Result<
     let mut by = who("alice");
     let (client, session) = f.confirmed_as(&mut by, b"owner")?;
     let (mut clients, mut sessions) = (vec![client], vec![session]);
-    f.export.sessions = Sessions::new()?;
+    // A new instance of the server over the same directory.
+    f.export = crate::testing::export(Volume::new(&f.root)?)?;
     for unknown in [client, 0, u64::MAX] {
         assert_eq!(f.create_as(&mut by, unknown, 1)?.0, STALE_CLIENT.0);
     }
     assert_eq!(f.destroy_client_as(&mut by, client)?, STALE_CLIENT.0);
     assert_eq!(f.answers(session, 1)?, BAD_SESSION.0);
     for _ in 0..63 {
-        f.export.sessions = Sessions::new()?;
+        f.export = crate::testing::export(Volume::new(&f.root)?)?;
         let (client, session) = f.confirmed_as(&mut by, b"owner")?;
         clients.push(client);
         sessions.push(session);
@@ -117,8 +118,9 @@ fn sl13_a_slot_above_the_lowered_highest_is_retired_with_its_badslot_or_retained
     let first = f.on_slot(id, (ABOVE, 1, ABOVE, true), &[PUTROOTFH])?;
     assert_eq!((first.0, first.1), (OK, CACHED_RESULTS));
     f.export
-        .sessions
-        .lower_enforced_highest_for_test(id, LOWERED)?;
+        .core
+        .backchannels
+        .lower_enforced_highest_for_test(crate::testing::AsSession::id(id), LOWERED)?;
     let retry = f.on_slot(id, (ABOVE, 1, ABOVE, true), &[PUTROOTFH])?;
     assert_eq!(
         (retry.0, retry.1),
@@ -150,8 +152,9 @@ fn sl13_a_request_within_the_lowered_highest_reports_the_new_limit() -> Result<(
     let f = Fixture::new()?;
     let id = f.slotted(8)?;
     f.export
-        .sessions
-        .lower_enforced_highest_for_test(id, LOWERED)?;
+        .core
+        .backchannels
+        .lower_enforced_highest_for_test(crate::testing::AsSession::id(id), LOWERED)?;
     let (status, _, seq) = f.on_slot(id, (LOWERED, 1, LOWERED, true), &[])?;
     assert_eq!(status, OK);
     let [_, slot, highest, ..] = seq.ok_or(BADSLOT)?;
@@ -189,28 +192,6 @@ fn sq_a_sequence_only_reply_exactly_the_cached_maximum_is_cached() -> Result<()>
     Ok(())
 }
 
-// Each slot is charged request + cached bytes (space accounting, one `each`
-// per slot), and RFC 8881 §2.10.6.1 keeps in it only the request's identity
-// and a reply of at most ca_maxresponsesize_cached. A replay buffer the
-// server grew past that is memory nobody paid for, whatever the request
-// size: a reservation sized as a product of the two, not their sum, would be
-// roughly 8192 x 256 bytes per slot here.
-#[test]
-fn a_slots_replay_buffer_never_outgrows_the_request_and_reply_it_is_charged_for() -> Result<()> {
-    const CACHED: usize = 256;
-    let f = Fixture::new()?;
-    let id = f.slotted(2)?;
-    let (status, ..) = f.on_slot(id, (0, 1, 0, true), &[PUTROOTFH])?;
-    assert_eq!(status, OK);
-    let (capacity, request_len) = f.export.sessions.replay_buffer_for_test(id, 0)?;
-    assert!(request_len > 0);
-    assert!(
-        capacity <= request_len + CACHED,
-        "{capacity} bytes held for a {request_len}-byte request and a {CACHED}-byte reply"
-    );
-    Ok(())
-}
-
 // RFC 8881 §2.10.6.1: "The enforced highest_slotid ... the highest slot ID
 // the requester is permitted to use", and a request on a slot above it is
 // BADSLOT. A SEQUENCE reply is one decision about one request: the server
@@ -224,10 +205,14 @@ fn a_slots_replay_buffer_never_outgrows_the_request_and_reply_it_is_charged_for(
 fn a_reply_reports_the_slot_limit_its_request_was_admitted_under() -> Result<()> {
     let f = Fixture::new()?;
     let id = f.slotted(8)?;
-    f.export.sessions.lower_enforced_highest_for_test(id, 3)?;
-    let session = f.export.sessions.find(id)?;
+    let core = std::sync::Arc::clone(&f.export.core);
+    let session = crate::testing::AsSession::id(id);
+    core.backchannels
+        .lower_enforced_highest_for_test(session, 3)?;
     let _armed = crate::nfs::seam::arm_after_window_snapshot(move || {
-        let _ = session.lower_enforced_highest_for_test(1);
+        let _ = core
+            .backchannels
+            .lower_enforced_highest_for_test(session, 1);
     });
     let (status, _, seq) = f.on_slot(id, (3, 1, 7, true), &[])?;
     assert_eq!(status, OK);

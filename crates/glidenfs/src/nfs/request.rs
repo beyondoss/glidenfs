@@ -5,15 +5,16 @@
 //! §2.10.6.2, `session_replay::decide`). What is left is an [`Admitted`]
 //! value that owns everything it needs: the reader runs it at once, or moves
 //! it to a worker with its record.
-use super::{Budget, Op, RunsOn, decode, decode::Ops, decode::Slot};
+use super::{Budget, Op, decode, decode::Ops, decode::Slot, placement::Needs};
 use crate::status::{NO_FH, OK, SERVERFAULT, WRONGSEC};
 use crate::{
-    session::{Bindings, MAX_OPS, Reservation, Session},
+    core::Running,
+    session::{self, Bindings, MAX_OPS},
     volume::Files,
-    xdr::{BAD_XDR, Input, Output, Result},
+    xdr::{BAD_XDR, Input, Output, Result, Status},
 };
-use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::opcode::OpCode;
+use glidenfs_state::Op as StateOp;
 
 /// Where the COMPOUND header's status and result count go in the reply.
 #[derive(Clone, Copy)]
@@ -34,10 +35,12 @@ impl Header {
     }
 }
 
-/// A COMPOUND SEQUENCE admitted. Dropped unrun, its reservation records that
+/// A COMPOUND SEQUENCE admitted. Dropped unrun, its `Running` records that
 /// the sequence ID was spent.
 pub(crate) struct Admitted {
-    pub(super) reservation: Box<Reservation>,
+    pub(super) running: Box<Running>,
+    pub(super) limit: usize,
+    pub(super) too_big: Status,
     pub(super) header: Header,
     /// Bytes from the first operation to the end of the RPC record.
     pub(super) ops_tail: usize,
@@ -45,37 +48,39 @@ pub(crate) struct Admitted {
     pub(super) reply_start: usize,
     pub(super) count: u32,
     pub(super) wrongsec: bool,
-    pub(super) runs_on: RunsOn,
+    pub(super) needs: Needs,
 }
 
 impl Admitted {
-    /// Which thread may run it (rule: [`Op::runs_on`]).
-    pub(crate) fn runs_on(&self) -> RunsOn {
-        self.runs_on
+    /// What running it may wait for ([`super::placement`] decides where).
+    pub(crate) fn needs(&self) -> Needs {
+        self.needs
     }
 
     /// Execute the operations after SEQUENCE, record the reply in the slot and
     /// complete the COMPOUND header. `record` is any slice that ends where the
-    /// RPC record ends.
+    /// RPC record ends. Without `wait`, a READ that would have to go to the
+    /// disk gives the request back, its slot still held, to be run again.
     pub(crate) fn run(
         self,
         record: &[u8],
         out: &mut Output,
         export: &crate::server::Export,
         conn: Option<Connection<'_>>,
-    ) -> Result<()> {
+        wait: bool,
+    ) -> Result<Option<Self>> {
         #[cfg(test)]
-        let _during = {
-            let (id, slot, serial) = self.reservation.key();
-            super::seam::before_operations(&id, slot, serial)
-        };
+        let _during = self
+            .running
+            .sequence()
+            .map(|s| super::seam::before_operations(&s.session, s.slot, s.serial));
         let start = record.len().checked_sub(self.ops_tail).ok_or(SERVERFAULT)?;
         let ops = record.get(start..).ok_or(SERVERFAULT)?;
         match decode::tier(self.count) {
-            1 => self.decoded::<1>(ops, out, export, conn),
-            4 => self.decoded::<4>(ops, out, export, conn),
-            8 => self.decoded::<8>(ops, out, export, conn),
-            _ => self.decoded::<{ MAX_OPS as usize }>(ops, out, export, conn),
+            1 => self.decoded::<1>(ops, out, export, conn, wait),
+            4 => self.decoded::<4>(ops, out, export, conn, wait),
+            8 => self.decoded::<8>(ops, out, export, conn, wait),
+            _ => self.decoded::<{ MAX_OPS as usize }>(ops, out, export, conn, wait),
         }
     }
 
@@ -87,21 +92,35 @@ impl Admitted {
         out: &mut Output,
         export: &crate::server::Export,
         conn: Option<Connection<'_>>,
-    ) -> Result<()> {
+        wait: bool,
+    ) -> Result<Option<Self>> {
         let mut slots: [Slot<'_>; N] = [const { None }; N];
         let mut decoded = Ops::new(&mut slots);
         decode::request(&mut decoded, &mut Input(ops), self.count)?;
-        let (status, done) = execute(&decoded, out, &self, export, conn)?;
+        let Some((status, done)) = execute(&decoded, out, &self, export, conn, wait)? else {
+            out.0.truncate(self.reply_start);
+            return Ok(Some(self));
+        };
         let suffix = out.0.get(self.reply_start..).ok_or(BAD_XDR)?;
-        self.reservation.finish(status, done, suffix)?;
-        self.header.patch(out, status, done)
+        let cache = self.running.sequence().is_some_and(|s| s.cache);
+        //= rfc8881.txt#section-2.10.6.4
+        //# Even if NFS4ERR_REP_TOO_BIG_TO_CACHE (or any other error for that
+        //# matter) is returned on an operation other than the first operation
+        //# (SEQUENCE or CB_SEQUENCE), then the reply MUST be cached if sa_cachethis
+        //# or csa_cachethis is TRUE.
+        let reply = super::cached_reply(cache, self.count, status, done, suffix);
+        // Before the send: a client may destroy the session or itself as soon
+        // as it reads the reply.
+        export.core.complete(*self.running, reply);
+        self.header.patch(out, status, done)?;
+        Ok(None)
     }
 }
 
 // The operations of one COMPOUND after SEQUENCE, in order.
 struct Execution<'a> {
     export: &'a crate::server::Export,
-    session: &'a Session,
+    running: &'a Running,
     files: Files<'a>,
     conn: Option<Connection<'a>>,
 }
@@ -111,7 +130,6 @@ struct Execution<'a> {
 /// it leaves the reader (`Op::needs_connection`).
 pub(crate) struct Connection<'a> {
     pub(crate) bindings: &'a mut Bindings,
-    pub(crate) principal: Option<std::sync::Arc<Principal>>,
 }
 
 impl Execution<'_> {
@@ -133,40 +151,21 @@ impl Execution<'_> {
         budget: Budget,
         following: u32,
     ) -> Result<()> {
-        let (export, session) = (self.export, self.session);
+        let (export, running) = (self.export, self.running);
         let files = &mut self.files;
-        let principal = &self.conn.as_ref().and_then(|c| c.principal.clone());
         match op {
             Op::Refused { status, .. } => Err(*status),
-            Op::BackchannelCtl(offer) => session.backchannel_ctl(offer, budget, &export.sessions),
-            Op::ExchangeId(args) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
-                export
-                    .sessions
-                    .exchange_for(args, out, budget, &who, Some(&export.volume))
-            }),
+            Op::BackchannelCtl(offer) => session::backchannel_ctl(export, running, offer, budget),
+            Op::ExchangeId(args) => session::exchange_id(export, running, args, out, budget),
             Op::CreateSession(args) => {
-                let who = principal.clone().ok_or(SERVERFAULT)?;
                 let bindings = &mut *self.conn.as_mut().ok_or(SERVERFAULT)?.bindings;
-                export
-                    .sessions
-                    .create_for(args, out, &export.volume, budget, bindings, &who)
+                session::create_session(export, running, args, out, budget, bindings)
             }
             Op::DestroySession(id) => {
                 let bindings = &mut *self.conn.as_mut().ok_or(SERVERFAULT)?.bindings;
-                export.sessions.destroy_session(
-                    *id,
-                    Some(session),
-                    following == 0,
-                    budget,
-                    bindings,
-                    principal.as_deref(),
-                )
+                session::destroy_session(export, running, *id, following == 0, budget, bindings)
             }
-            Op::DestroyClientid(id) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
-                export
-                    .sessions
-                    .destroy_client_for(*id, &export.volume, budget, &who)
-            }),
+            Op::DestroyClientid(id) => session::destroy_client(export, running, *id, budget),
             Op::ReclaimComplete(one_fs) => {
                 if *one_fs && !files.has_handle() {
                     return Err(NO_FH);
@@ -177,7 +176,12 @@ impl Execution<'_> {
                 if *one_fs {
                     Ok(())
                 } else {
-                    export.volume.complete(session.client)
+                    export
+                        .core
+                        .run(running, StateOp::ReclaimComplete, &mut |_| {
+                            glidenfs_state::Done::Err
+                        })
+                        .map(drop)
                 }
             }
             Op::File(op) => files.execute(op, out, budget),
@@ -238,20 +242,22 @@ fn execute(
     admitted: &Admitted,
     export: &crate::server::Export,
     conn: Option<Connection<'_>>,
-) -> Result<(u32, u32)> {
+    wait: bool,
+) -> Result<Option<(u32, u32)>> {
     let Admitted {
-        ref reservation,
+        ref running,
         count,
         wrongsec,
+        limit,
+        too_big,
         ..
     } = *admitted;
-    let (limit, too_big) = reservation.reply_limit();
-    let session = reservation.session();
-    let mut files = export.volume.compound(session.client);
-    files.services = export.sessions.services();
+    let mut files = export.volume.compound(&export.core, running);
+    files.services = export.services();
+    files.must_not_wait = (!wait).then(Default::default);
     let mut run = Execution {
         export,
-        session,
+        running,
         files,
         conn,
     };
@@ -276,14 +282,13 @@ fn execute(
         .before(ops.code(index + 1), ops.code(index + 2));
         // Earlier operations in this COMPOUND may have blocked past another
         // client's deadline. Recheck before granting a lock or share.
-        let result = if code.grants_state() {
-            export
-                .sessions
-                .expire(&export.volume, std::time::Instant::now())
-        } else {
-            Ok(())
-        };
-        let result = result.and_then(|()| run.run(op, out, budget, following));
+        if code.grants_state() {
+            export.core.tick_if_due();
+        }
+        let result = run.run(op, out, budget, following);
+        if run.files.would_have_waited() {
+            return Ok(None);
+        }
         let result = refuse_wrongsec(wrongsec, code, ops.code(index + 1), result);
         // Read-only responses can be sized after encoding. A failure may
         // itself carry data (LOCK_DENIED or a partially applied SETATTR).
@@ -304,8 +309,8 @@ fn execute(
             //# The server continues this
             //# process until there are no more operations to be executed or until
             //# one of the operations has a status value other than NFS4_OK.
-            return Ok(stop);
+            return Ok(Some(stop));
         }
     }
-    Ok((OK.0, count))
+    Ok(Some((OK.0, count)))
 }

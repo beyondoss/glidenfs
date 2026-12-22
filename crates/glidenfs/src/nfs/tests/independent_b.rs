@@ -152,7 +152,7 @@ impl Reply {
 impl<'a> Wire<'a> {
     pub(super) fn new(f: &'a Fixture) -> Result<Self> {
         let (session, client) = f.sized_session(256, 8192, 65536)?;
-        f.export.volume.complete(client)?;
+        f.export.reclaim_completed(client)?;
         Ok(Self {
             f,
             session,
@@ -162,7 +162,7 @@ impl<'a> Wire<'a> {
     /// A client whose channels carry `request` and `response` bytes.
     pub(super) fn sized(f: &'a Fixture, request: u32, response: u32) -> Result<Self> {
         let (session, client) = f.sized_session(256, request, response)?;
-        f.export.volume.complete(client)?;
+        f.export.reclaim_completed(client)?;
         Ok(Self {
             f,
             session,

@@ -953,6 +953,7 @@ fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default
     let first = budget("GNFS_SEED0", 0x5eed_0000);
     let mut ops_run = 0;
     let (mut delayed, mut attempts) = (0, 0);
+    let parked_before = glidenfs::fixture_parked_requests();
     for seed in first..first + count {
         let n = 3 + (seed % 3) as usize;
         match run(seed, n, steps, threaded, pausing) {
@@ -972,11 +973,14 @@ fn seeds(label: &str, threaded: bool, pausing: bool, default_seeds: u64, default
         "{label}: {delayed} of {attempts} deny OPENs of file 0 were answered DELAY"
     );
     // The gate is exercised: with anonymous I/O in flight on 3% to 12% of the
-    // deny OPENs, a run of none delayed has the gate off (RFC 8881 §9.7's
-    // share reservation then lets an OPEN deny what an anonymous I/O uses).
+    // deny OPENs, a run that neither delayed one nor made a request wait for
+    // another has the gate off (RFC 8881 §9.7's share reservation then lets an
+    // OPEN deny what an anonymous I/O uses). A claim that conflicts waits for
+    // the other; past its deadline it answers DELAY.
     let gate_must_show = threaded && !pausing && count >= 10;
+    let parked = glidenfs::fixture_parked_requests() - parked_before;
     assert!(
-        !gate_must_show || delayed > 0,
+        !gate_must_show || delayed > 0 || parked > 0,
         "{label}: no deny OPEN of file 0 met anonymous I/O in {attempts} attempts: the gate was not exercised"
     );
     eprintln!(

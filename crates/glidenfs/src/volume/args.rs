@@ -7,14 +7,12 @@
 //! orders before it, so these types hold what the wire said. A reader whose
 //! refusal is the operation's own answer (attributes, an open's createhow)
 //! keeps its refusal as a `Result` for the operation to report at that point.
-use super::{
-    attrs::Bitmap,
-    creation::Creation,
-    namespace::{Attributes, LINK_LIMIT},
-    state::StateId,
-};
+use super::{attributes::Attributes, attrs::Bitmap, creation::Creation, stateid::StateId};
 use crate::xdr::{BAD_XDR, Input, Result, refusable};
 use glidenfs_kernels::opcode::OpCode;
+
+/// Largest linktext this server decodes for CREATE of a symlink.
+const LINK_LIMIT: usize = 4096;
 
 /// NFS4_OPAQUE_LIMIT as this server applies it to lock and open owners
 /// (RFC 8881 §18.10.1).
@@ -358,7 +356,6 @@ impl<'a> LockArgs<'a> {
 
 /// LOCKU4args (RFC 8881 §18.12.1).
 pub(crate) struct UnlockArgs {
-    pub(super) kind: u32,
     pub(super) stateid: StateId,
     pub(super) offset: u64,
     pub(super) length: u64,
@@ -366,10 +363,9 @@ pub(crate) struct UnlockArgs {
 
 impl UnlockArgs {
     pub(crate) fn decode(x: &mut Input<'_>) -> Result<Self> {
-        let kind = lock_type(x)?;
+        lock_type(x)?; // It plays no part in which bytes are released.
         x.word()?; // seqid
         Ok(Self {
-            kind,
             stateid: StateId::decode(x)?,
             offset: x.quad()?,
             length: x.quad()?,

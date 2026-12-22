@@ -7,6 +7,7 @@
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 use crate::status::{REQ_TOO_BIG, TOO_MANY_OPS};
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
@@ -298,6 +299,93 @@ pub proof fn aborted_is_terminal(serial: u32)
         is_retry(Phase::Done { serial, replayable: false }, serial),
         is_new(Phase::Done { serial, replayable: false }, succ(serial)),
 {
+}
+
+/// The request bytes a slot keeps to compare exactly.
+///
+/// §2.10.6.1.3: "Since the replier may only cache a small amount of the
+/// information that would be required to determine whether this is a case of
+/// a false retry", the replier may also answer a differing retry with the
+/// cached reply. §2.10.6.1.3.1 makes only the differing user a MUST.
+pub const IDENTITY_BYTES: usize = 1024;
+
+/// What a slot keeps of a request: its length, its leading bytes and a digest
+/// of the rest.
+///
+/// **Assumption, not proven.** The caller computes `rest` outside this crate:
+/// a 128-bit keyed digest of the bytes from `IDENTITY_BYTES` on, under a key
+/// drawn at random at each server start. Two requests that differ only there
+/// are taken to have different digests; they collide with probability about
+/// 2^-128, and a client does not know the key. Length and prefix are exact.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Identity {
+    /// The whole request's length.
+    pub len: usize,
+    /// Its first `IDENTITY_BYTES` bytes, or all of it.
+    pub prefix: Vec<u8>,
+    /// The keyed digest of what follows them.
+    pub rest: u128,
+}
+
+/// The bytes of `request` an identity keeps.
+pub open spec fn kept(request: Seq<u8>) -> Seq<u8> {
+    if request.len() <= IDENTITY_BYTES { request } else { request.take(IDENTITY_BYTES as int) }
+}
+
+/// The bytes of `request` only the digest speaks for.
+pub open spec fn tail(request: Seq<u8>) -> Seq<u8> {
+    if request.len() <= IDENTITY_BYTES {
+        Seq::empty()
+    } else {
+        request.skip(IDENTITY_BYTES as int)
+    }
+}
+
+/// The identity of `request`, given the digest of its tail. It never holds
+/// more than `IDENTITY_BYTES`.
+#[allow(clippy::indexing_slicing)] // Verus proves `i` in bounds.
+pub fn identity(request: &[u8], rest: u128) -> (id: Identity)
+    ensures
+        id.len == request@.len(),
+        id.prefix@ == kept(request@),
+        id.prefix@.len() <= IDENTITY_BYTES,
+        id.rest == rest,
+{
+    let end = if request.len() <= IDENTITY_BYTES { request.len() } else { IDENTITY_BYTES };
+    #[cfg(feature = "mut_identity_length_only")]
+    let end = 0;
+    #[cfg(feature = "mut_identity_ignores_rest")]
+    let rest = 0;
+    let mut prefix: Vec<u8> = Vec::with_capacity(end);
+    let mut i = 0;
+    while i < end
+        invariant
+            i <= end <= request.len(),
+            prefix@ == request@.take(i as int),
+        decreases end - i,
+    {
+        prefix.push(request[i]);
+        assert(request@.take(i + 1) =~= request@.take(i as int).push(request@[i as int]));
+        i += 1;
+    }
+    assert(request@.take(request.len() as int) =~= request@);
+    Identity { len: request.len(), prefix, rest }
+}
+
+/// What two identities being equal says about the requests. A true retry is
+/// never refused; up to `IDENTITY_BYTES` any difference is seen; past them it
+/// is seen if the digest tells the two tails apart (the assumption above).
+pub proof fn identity_is_exact(a: Seq<u8>, b: Seq<u8>, digest: spec_fn(Seq<u8>) -> u128)
+    ensures
+        a == b ==> (a.len() == b.len() && kept(a) == kept(b) && digest(tail(a)) == digest(tail(b))),
+        (a.len() <= IDENTITY_BYTES && a.len() == b.len() && kept(a) == kept(b)) ==> a == b,
+        (a.len() == b.len() && kept(a) == kept(b) && digest(tail(a)) == digest(tail(b))
+            && (digest(tail(a)) == digest(tail(b)) ==> tail(a) == tail(b))) ==> a == b,
+{
+    if a.len() > IDENTITY_BYTES && a.len() == b.len() && kept(a) == kept(b) && tail(a) == tail(b) {
+        assert(a =~= kept(a) + tail(a));
+        assert(b =~= kept(b) + tail(b));
+    }
 }
 
 /// One execution per (slot, ID). After a request starts, or finishes, the

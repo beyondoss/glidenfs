@@ -18,6 +18,7 @@ fixture = []
 
 [dependencies]
 glidenfs-kernels = { path = "../kernels" }
+glidenfs-state = { path = "../state" }
 blake3 = "1.8.5"
 name-to-handle-at = "0.1.0"
 libgssapi = { version = "0.11.0", optional = true }
@@ -29,6 +30,7 @@ rustix = { version = "1.1.6", features = ["fs", "event", "net", "process"] }
 # The integration targets drive the trusted loopback fixture (D6), so tests
 # build the library with `fixture`. Dev-dependencies never reach a release build.
 glidenfs = { path = ".", features = ["fixture"] }
+glidenfs-state = { path = "../state", features = ["test-util"] }
 stateright = "=0.31.0"
 hegeltest = "0.50.4"
 

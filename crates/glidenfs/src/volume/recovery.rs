@@ -46,9 +46,19 @@ fn derive<const N: usize>(key: &[u8; 32], domain: &[u8]) -> [u8; N] {
 }
 
 pub(crate) fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result<Id> {
-    let (native, _) = name_to_handle_at(file, Path::new(""), AT_EMPTY_PATH)?;
-    let created = m
-        .created()?
+    object_id_at(key, file, Path::new(""), AT_EMPTY_PATH, m.created()?)
+}
+
+/// The identity of what `name` shows in `dir`, born at `created`.
+pub(super) fn object_id_at(
+    key: &[u8; 32],
+    dir: &File,
+    name: &Path,
+    flags: i32,
+    created: std::time::SystemTime,
+) -> io::Result<Id> {
+    let (native, _) = name_to_handle_at(dir, name, flags)?;
+    let created = created
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
     let mut id = [0; CHILD_ID_BYTES];
@@ -68,7 +78,7 @@ impl Index {
         file: &File,
         metadata: &Metadata,
         exports: usize,
-    ) -> io::Result<(Self, cache::Catalog)> {
+    ) -> io::Result<(Self, catalog::Catalog)> {
         // Typed refusal first: tmpfs, ramfs, or a mount without device flush.
         storage::require_durable(file)?;
         if fs::fstatfs(file)?.f_type != 0xef53 {
@@ -99,8 +109,31 @@ struct Scan<'a> {
     file: &'a File,
     root: &'a [u8],
     pseudo: &'a [u8],
-    catalog: cache::Catalog,
+    catalog: catalog::Catalog,
     missing: HashMap<Id, u64>,
+}
+
+/// Remove what a crash left under private names: no client ever saw them. A
+/// directory among them is empty, since nothing is made inside one before it
+/// is published; anything else fails the attach.
+fn remove_private(here: &File, names: &[Vec<u8>]) -> io::Result<()> {
+    for name in names {
+        let stat = fs::statat(here, name.as_slice(), AtFlags::SYMLINK_NOFOLLOW)?;
+        let flags = if fs::FileType::from_raw_mode(stat.st_mode).is_dir() {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        fs::unlinkat(here, name.as_slice(), flags)?;
+        crate::report::report(format_args!(
+            "removed a private name left by an unfinished create"
+        ));
+    }
+    if names.is_empty() {
+        Ok(())
+    } else {
+        here.sync_all()
+    }
 }
 
 const SCAN_FLAGS: OFlags = OFlags::RDONLY
@@ -111,10 +144,15 @@ const SCAN_FLAGS: OFlags = OFlags::RDONLY
 impl Scan<'_> {
     /// Record every entry of `here`, queueing its subdirectories on `current`.
     fn read_entries(&mut self, here: &File, current: &mut Directory) -> io::Result<()> {
+        let mut left = Vec::new();
         for next in fs::Dir::read_from(here)? {
             let next = next?;
             let name = next.file_name().to_bytes();
             if matches!(name, b"." | b"..") {
+                continue;
+            }
+            if private(name) {
+                left.push(name.to_vec());
                 continue;
             }
             let child = File::from(fs::openat2(
@@ -138,12 +176,12 @@ impl Scan<'_> {
                     .ok_or_else(|| io::Error::other("inconsistent link count"))?;
             }
             self.catalog
-                .remember(&id, m.ino(), cache::Route::new(&current.id, name))
+                .remember(&id, m.ino(), catalog::Route::new(&current.id, name))
                 .map_err(|e| {
                     io::Error::other(format!("duplicate identity or export name limit: {e:?}"))
                 })?;
         }
-        Ok(())
+        remove_private(here, &left)
     }
 
     /// Return only to previously verified ancestors. Reuse the pinned root
@@ -174,7 +212,7 @@ impl Scan<'_> {
         Ok(down)
     }
 
-    fn finish(self) -> io::Result<cache::Catalog> {
+    fn finish(self) -> io::Result<catalog::Catalog> {
         if self.missing.values().any(|n| *n != 0) {
             return Err(io::Error::other("hard link outside export"));
         }
@@ -188,13 +226,13 @@ fn scan(
     root: &[u8],
     pseudo: &[u8],
     exports: usize,
-) -> io::Result<cache::Catalog> {
+) -> io::Result<catalog::Catalog> {
     let mut scan = Scan {
         key,
         file,
         root,
         pseudo,
-        catalog: cache::Catalog::new(exports),
+        catalog: catalog::Catalog::new(exports),
         missing: HashMap::new(),
     };
     let mut parents = Vec::<Directory>::new();
@@ -283,11 +321,7 @@ impl Volume {
             &volume.pseudo,
             exports,
         )?;
-        volume
-            .handles
-            .get_mut()
-            .map_err(|e| io::Error::other(e.to_string()))?
-            .catalog = catalog;
+        volume.catalog = Mutex::new(catalog);
         Ok(volume)
     }
 
@@ -300,9 +334,10 @@ impl Volume {
         binding.update(b"glidenfs/reclaims/v1").update(&index.root);
         binding.update(scope);
         let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut grace = grace::Grace::load(root, binding.finalize().into())?;
-        grace.bind(|stamp| epoch::bind(root, &index.key, &index.root, stamp))?;
-        self.grace = Some(grace);
+        let records = records::Records::load(root, binding.finalize().into(), |stamp| {
+            epoch::bind(root, &index.key, &index.root, stamp)
+        })?;
+        self.records = Some(records);
         Ok(owner)
     }
 }

@@ -1,7 +1,7 @@
 //! Drive COMPOUND against a real disposable export. Check the backing path
 //! independently of both the reply decoder and the slot cache.
 use super::*;
-use crate::{random::random, server::Export, session::Sessions, volume::Volume};
+use crate::{random::random, server::Export, volume::Volume};
 use std::{fs, path::PathBuf};
 
 mod callbacks;
@@ -76,21 +76,38 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let root = std::env::temp_dir().join(format!(
+        Self::under(&std::env::temp_dir())
+    }
+
+    /// On the disk the sources are on: the temporary directory may be tmpfs,
+    /// which cannot say whether a read would block.
+    fn on_disk() -> Result<Self> {
+        // A recorder builds in a `/dev/shm` scratch tree, and tmpfs cannot say
+        // what is cached, so every READ there would leave the reader.
+        const MEMORY_BACKED: [u64; 2] = [0x0102_1994, 0x8584_58f6];
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&target)?;
+        let memory = MEMORY_BACKED.contains(&rustix::fs::statfs(&target)?.f_type.cast_unsigned());
+        Self::under(if memory {
+            std::path::Path::new("/var/tmp")
+        } else {
+            &target
+        })
+    }
+
+    fn under(parent: &std::path::Path) -> Result<Self> {
+        let root = parent.join(format!(
             "glidenfs-budget-{:x}",
             u64::from_be_bytes(random()?)
         ));
         fs::create_dir(&root)?;
-        let export = Export {
-            sessions: Sessions::new()?,
-            volume: Volume::new(&root)?,
-        };
+        let export = crate::testing::export(Volume::new(&root)?)?;
         Ok(Self { root, export })
     }
     // A confirmed client whose RECLAIM_COMPLETE has been sent.
     fn session(&self, cached: u32) -> Result<[u8; 16]> {
         let (session, client) = self.fresh_session(cached)?;
-        self.export.volume.complete(client)?;
+        self.export.reclaim_completed(client)?;
         Ok(session)
     }
 
@@ -122,9 +139,7 @@ impl Fixture {
         arg.opaque(owner)?;
         arg.words(&[0, 0, 0]);
         let mut reply = Output::default();
-        self.export
-            .sessions
-            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+        self.export.exchange(&arg.0, &mut reply)?;
         let client = crate::ids::ClientId(Input(&reply.0).quad()?);
         Ok((
             self.create_session_sized(client, 1, cached, (request, response))?,
@@ -159,13 +174,8 @@ impl Fixture {
         }
         arg.words(&[0, 0]);
         let mut reply = Output::default();
-        self.export.sessions.create(
-            &mut Input(&arg.0),
-            &mut reply,
-            &self.export.volume,
-            Budget::UNLIMITED,
-            &mut Bindings::default(),
-        )?;
+        self.export
+            .create_session(&arg.0, &mut reply, &mut Bindings::default())?;
         let mut grant = Input(&reply.0);
         let session = grant.fixed()?;
         grant.take(12)?; // sequence, flags and forechannel header padding
@@ -477,21 +487,19 @@ fn session_operations_are_refused_before_they_run_when_the_reply_would_not_fit()
         Ok(op)
     };
     // EXCHANGE_ID: the exact fit runs; one word more is refused unrun.
-    let (clients, sessions) = f.export.sessions.census()?;
+    let (clients, sessions) = f.export.census();
     assert_eq!(call(FITS + 4, &exchange()?)?, (10066, 2));
     // Only the SEQUENCE session's own client and session exist.
-    assert_eq!(f.export.sessions.census()?, (clients + 1, sessions + 1));
+    assert_eq!(f.export.census(), (clients + 1, sessions + 1));
     assert_eq!(call(FITS, &exchange()?)?, (0, 2));
-    assert_eq!(f.export.sessions.census()?, (clients + 3, sessions + 2));
+    assert_eq!(f.export.census(), (clients + 3, sessions + 2));
     // CREATE_SESSION for an unconfirmed client.
     let mut arg = Output::default();
     arg.quad(1);
     arg.opaque(&random::<8>()?)?;
     arg.words(&[0, 0, 0]);
     let mut reply = Output::default();
-    f.export
-        .sessions
-        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    f.export.exchange(&arg.0, &mut reply)?;
     let mut create = Output::default();
     create.word(CREATE_SESSION);
     create.quad(Input(&reply.0).quad()?);
@@ -500,11 +508,11 @@ fn session_operations_are_refused_before_they_run_when_the_reply_would_not_fit()
         create.words(&[0, 8192, 256, 256, 16, 1, 0]);
     }
     create.words(&[0, 0]);
-    let (_, sessions) = f.export.sessions.census()?;
+    let (_, sessions) = f.export.census();
     assert_eq!(call(FITS + 4, &create)?, (10066, 2));
-    assert_eq!(f.export.sessions.census()?.1, sessions + 1);
+    assert_eq!(f.export.census().1, sessions + 1);
     assert_eq!(call(FITS, &create)?, (0, 2));
-    assert_eq!(f.export.sessions.census()?.1, sessions + 3);
+    assert_eq!(f.export.census().1, sessions + 3);
     Ok(())
 }
 
@@ -524,9 +532,7 @@ fn create_session_channel_minimums_are_exact() -> Result<()> {
         arg.opaque(&random::<8>()?)?;
         arg.words(&[0, 0, 0]);
         let mut reply = Output::default();
-        f.export
-            .sessions
-            .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+        f.export.exchange(&arg.0, &mut reply)?;
         let mut sizes = least;
         if let Some(size) = under.and_then(|n| sizes.get_mut(n)) {
             *size -= 1;
@@ -538,13 +544,9 @@ fn create_session_channel_minimums_are_exact() -> Result<()> {
         create.words(&[0, fore_request, fore_response, 256, 16, 1, 0]);
         create.words(&[0, back_request, back_response, 0, 1, 1, 0]);
         create.words(&[0, 0]);
-        let result = f.export.sessions.create(
-            &mut Input(&create.0),
-            &mut Output::default(),
-            &f.export.volume,
-            Budget::UNLIMITED,
-            &mut Bindings::default(),
-        );
+        let result =
+            f.export
+                .create_session(&create.0, &mut Output::default(), &mut Bindings::default());
         assert_eq!(
             result.err(),
             under.map(|_| crate::status::TOOSMALL),
@@ -705,7 +707,7 @@ fn commit_reply_counts_rpc_verifier_and_trailer_on_execution_and_replay() -> Res
                 assert_eq!(bytes + saved, limit + excess);
                 Ok(())
             };
-            let pending = || f.export.volume.pending_for_test(b"file");
+            let pending = || f.export.pending_for_test(b"file");
             assert!(pending()?);
             dispatch(header + extra_header, trailer + extra_trailer, false)?;
             assert_eq!(pending()?, !fits);
@@ -730,11 +732,10 @@ fn commit_slot_retries_across_wrap_preserve_read_and_later_error() -> Result<()>
     for cached in [false, true] {
         let f = Fixture::new()?;
         let file = dirty_file(&f)?;
-        let volume = &f.export.volume;
         let mut header = Input(&file.first.0);
         header.take(16)?;
         let id = header.fixed::<16>()?;
-        f.export.sessions.find(id)?.seed_before_wrap_for_test()?;
+        assert!(f.export.seed_before_wrap(id), "a new session");
 
         // Use the opposite cache mode after wrap. Each dispatch starts
         // with new transport bindings. The slot belongs to the session.
@@ -757,9 +758,9 @@ fn commit_slot_retries_across_wrap_preserve_read_and_later_error() -> Result<()>
                 request.opaque(b"child")?;
                 expected.words(&[15, 20]);
             }
-            assert!(volume.pending_for_test(b"file")?);
+            assert!(f.export.pending_for_test(b"file")?);
             assert_eq!(f.run(&request, status, count)?, expected.0);
-            assert!(!volume.pending_for_test(b"file")?);
+            assert!(!f.export.pending_for_test(b"file")?);
 
             // A new UNSTABLE WRITE changes the bytes READ would return
             // and leaves a pending witness a repeated COMMIT would drain.
@@ -770,7 +771,7 @@ fn commit_slot_retries_across_wrap_preserve_read_and_later_error() -> Result<()>
             write.opaque(after)?;
             f.run(&write, 0, 5)?;
             assert_eq!(fs::read(f.root.join("file"))?, after);
-            assert!(volume.pending_for_test(b"file")?);
+            assert!(f.export.pending_for_test(b"file")?);
 
             let mut skipped = Output(request.0.clone());
             skipped.patch(32, serial.wrapping_add(2))?;
@@ -782,11 +783,11 @@ fn commit_slot_retries_across_wrap_preserve_read_and_later_error() -> Result<()>
                 retry.words(&[22, 10068]);
                 assert_eq!(f.run(&request, 10068, 2)?, retry.0);
             }
-            assert!(volume.pending_for_test(b"file")?);
+            assert!(f.export.pending_for_test(b"file")?);
         }
         // A fresh serial after the failed LOOKUP can flush the last write.
         assert_eq!(f.run(&file.first, 0, 4)?, file.success);
-        assert!(!volume.pending_for_test(b"file")?);
+        assert!(!f.export.pending_for_test(b"file")?);
     }
     Ok(())
 }
@@ -798,43 +799,31 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
     let mut input = Input(&file.first.0);
     input.take(8)?;
     let identity = input.0;
-    let count = input.word()?;
-    let ops_tail = input.0.len();
-    assert_eq!(input.word()?, 53);
-    let mut seq = Sequence::read(&mut input)?;
-    // The later retries come from the test principal, the caller of record.
-    seq.caller = session::Caller::new(Some(std::sync::Arc::new(session::test_principal())), None);
-    let session = f.export.sessions.find(seq.id)?;
-    // Pause the actual slot reservation before executing its suffix.
-    let mut out = Output(vec![0; 48]);
-    let Action::Execute(reservation) =
-        session.begin(&seq, identity, count, file.first.0.len() + 64, 0, &mut out)?
-    else {
-        return Err(BAD_XDR);
-    };
+    // SEQUENCE admits the request, and its operations are left to run.
+    let mut bindings = Bindings::default();
+    let mut call = Call::new(file.first.0.len() + 64, &mut bindings);
+    call.defer = true;
+    let mut out = Output::default();
+    compound(&mut Input(&file.first.0), &mut out, &f.export, &mut call)?;
+    let admitted = call.deferred.take().ok_or(BAD_XDR)?;
     sequence_error(&f, &file.first, 10008)?;
     sequence_error(&f, &file.next, 10063)?;
     sequence_error(&f, &file.first, 10008)?;
-    assert!(f.export.volume.pending_for_test(b"file")?);
+    assert!(f.export.pending_for_test(b"file")?);
 
-    let admitted = Admitted {
-        reservation,
-        header: super::request::Header {
-            status_at: 0,
-            count_at: 4,
-        },
-        ops_tail,
-        reply_start: out.0.len(),
-        count,
-        wrongsec: false,
-        runs_on: super::RunsOn::Worker,
-    };
-    let start = admitted.reply_start;
-    drop(session);
-    admitted.run(identity, &mut out, &f.export, None)?;
-    assert_eq!(out.0.get(..8), Some([0, 0, 0, 0, 0, 0, 0, 4].as_slice()));
+    let start = out.0.len();
+    assert!(
+        admitted
+            .run(identity, &mut out, &f.export, None, true)?
+            .is_none()
+    );
+    // Status 0, an empty tag, four results.
+    assert_eq!(
+        out.0.get(..12),
+        Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4].as_slice())
+    );
     assert_eq!(out.0.get(start..).ok_or(BAD_XDR)?, file.success);
-    assert!(!f.export.volume.pending_for_test(b"file")?);
+    assert!(!f.export.pending_for_test(b"file")?);
     assert_eq!(f.run(&file.first, 0, 4)?, file.success);
     assert_eq!(f.run(&file.next, 0, 4)?, file.success);
     Ok(())
@@ -856,13 +845,13 @@ fn commit_reopen_error_stops_before_getfh_and_preserves_the_pending_write() -> R
         let mut expected = Output::default();
         expected.words(&[22, 0, 5, status]);
         assert_eq!(f.run(&file.first, status, 3)?, expected.0);
-        assert!(volume.pending_for_test(b"file")?);
+        assert!(f.export.pending_for_test(b"file")?);
         // A duplicate sees the cached error after the fault has cleared.
         // A new attempt advances the serial.
         assert_eq!(f.run(&file.first, status, 3)?, expected.0);
-        assert!(volume.pending_for_test(b"file")?);
+        assert!(f.export.pending_for_test(b"file")?);
         assert_eq!(f.run(&file.next, 0, 4)?, file.success);
-        assert!(!volume.pending_for_test(b"file")?);
+        assert!(!f.export.pending_for_test(b"file")?);
         assert_eq!(fs::read(f.root.join("file"))?, b"written!");
     }
     Ok(())
@@ -920,7 +909,7 @@ fn commit_error_stops_before_remove_and_success_removes_only_once() -> Result<()
     for _ in 0..2 {
         check(&file.first, 1, 10008, 3, &failure.0)?;
         assert_eq!(fs::read(&path)?, b"original");
-        assert!(volume.pending_for_test(b"file")?);
+        assert!(f.export.pending_for_test(b"file")?);
     }
 
     let mut success = Output(file.success);
@@ -928,7 +917,7 @@ fn commit_error_stops_before_remove_and_success_removes_only_once() -> Result<()
     success.quad(before);
     success.quad(before.wrapping_add(1));
     check(&file.next, 2, 0, 7, &success.0)?;
-    assert!(!volume.pending_for_test(b"file")?);
+    assert!(!f.export.pending_for_test(b"file")?);
     assert!(!path.try_exists()?);
     fs::write(&path, b"replacement")?;
     check(&file.next, 2, 0, 7, &success.0)?;
@@ -945,7 +934,7 @@ fn cached_commit_survives_export_fence_but_fresh_commit_reports_io() -> Result<(
 
     // Re-execution would now hit the fence. Only the next sequence may
     // report IO, with no verifier or trailing GETFH.
-    f.export.volume.fail_commit_for_test(b"other")?;
+    f.export.fail_commit_for_test(b"other")?;
     assert_eq!(f.run(&file.first, 0, 4)?, file.success);
     let mut failure = Output::default();
     failure.words(&[22, 0, 5, 5]);
@@ -972,9 +961,9 @@ fn reserve_setattr_error_bitmap_before_earlier_removal() -> Result<()> {
 
 #[test]
 fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
-    use std::time::{Duration, Instant};
-
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
+    f.export.core.run_to_for_test(100);
     let session = f.session(256)?;
     let path = f.root.join("file");
     fs::write(&path, b"original")?;
@@ -1001,8 +990,13 @@ fn tagged_sequence_error_preserves_reply_and_slot() -> Result<()> {
     };
     // RFC 8881 §18.46.3. Seed an unexpired lease in the past so each
     // call can be checked independently without waiting for a clock tick.
-    let baseline = Instant::now() - Duration::from_secs(1);
-    let reset = || f.export.sessions.swap_renewal_for_test(session, baseline);
+    let baseline = 99;
+    // What the client had last renewed at, ageing it again.
+    let reset = || -> Result<u64> {
+        let was = f.export.renewed(session).ok_or(BAD_XDR)?;
+        f.export.set_renewed(session, baseline)?;
+        Ok(was)
+    };
     let _ = reset()?;
 
     // RFC 8881 §2.10.6.4 permits REP_TOO_BIG at SEQUENCE even if the
@@ -1237,21 +1231,18 @@ fn destroying_a_session_waits_for_a_running_request_and_keeps_the_clients_state(
     let id = f.session(256)?;
     let open = open_in(&f, id, 1, CREATE_NULL, b"item")?;
     f.run(&open, 0, 4)?;
-    let client = f.export.sessions.find(id)?.client;
-    assert!(f.export.volume.has_state(client)?);
+    let client = f.export.client_of(id)?;
+    assert!(f.export.has_state(client));
     let mut link = Bindings::default();
     let sequence = standalone(53, &id, &[2, 0, 0, 1]);
     assert_eq!(status(&f, &mut link, &sequence)?, 0);
     let destroy = standalone(44, &id, &[]);
-    let running = f.export.sessions.admit(id, &f.export.volume)?;
+    let running = f.export.hold_slot(id, 0, 3)?;
     assert_eq!(status(&f, &mut link, &destroy)?, 10008, "request in flight");
     drop(running);
     assert_eq!(status(&f, &mut link, &destroy)?, 0);
     assert_eq!(status(&f, &mut link, &destroy)?, 10052);
-    assert!(
-        f.export.volume.has_state(client)?,
-        "the client's state stays"
-    );
+    assert!(f.export.has_state(client), "the client's state stays");
     let mut destroy_client = Output::default();
     destroy_client.words(&[0, 1, 1, 57]);
     destroy_client.quad(client.0);
@@ -1598,7 +1589,7 @@ fn destroy_clientid_is_busy_while_the_client_has_a_session() -> Result<()> {
     // client ID is STALE_CLIENTID.
     let f = Fixture::new()?;
     let id = f.session(256)?;
-    let client = f.export.sessions.find(id)?.client;
+    let client = f.export.client_of(id)?;
     let mut standalone_destroy = Output::default();
     standalone_destroy.words(&[0, 1, 1, 57]);
     standalone_destroy.quad(client.0);
@@ -1813,8 +1804,8 @@ fn a_stateid_belongs_to_the_client_of_the_session_it_arrives_on() -> Result<()> 
     let (opener, client) = f.fresh_session(256)?;
     let sibling = f.create_session(client, 2, 256)?;
     let (stranger, other) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
-    f.export.volume.complete(other)?;
+    f.export.reclaim_completed(client)?;
+    f.export.reclaim_completed(other)?;
     let open = open_in(&f, opener, 1, CREATE_NULL, b"item")?;
     let reply = f.run(&open, 0, 4)?;
     // PUTROOTFH, LOOKUP, then OPEN: status, then the stateid (seqid, other).

@@ -4,27 +4,23 @@
 //! Compiled for tests only; same thread-local arm/disarm pattern as
 //! `volume::durable::fault`. The same file holds the hooks a test needs
 //! inside one operation, where a concurrent request can be made to interleave
-//! deterministically ([`arm_mid_grant`], [`arm_between_rename_locks`]).
-use crate::volume::Volume;
+//! deterministically ([`arm_during_rename`]).
 use std::cell::RefCell;
 
 type Hook = Box<dyn FnOnce()>;
 
 thread_local! {
     static ARMED: RefCell<Option<(u32, Hook)>> = const { RefCell::new(None) };
-    static MID_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    static BETWEEN_RENAME_LOCKS: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static DURING_RENAME: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BEFORE_SETTLE: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_WINDOW_SNAPSHOT: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    static AFTER_ENTRY_STAT: RefCell<Option<VolumeHook>> = const { RefCell::new(None) };
     static MID_ANONYMOUS_IO: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static AFTER_OPEN_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static UNDER_SETATTR_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    static BEFORE_REVOKE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static BEFORE_RECORD: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
 
-type VolumeHook = Box<dyn FnOnce(&Volume)>;
 type SiteHook = Box<dyn FnMut(Site<'_>)>;
 
 /// A point inside a durable-state operation where a test looks at the
@@ -47,15 +43,13 @@ pub(crate) enum Site<'a> {
 #[derive(Clone, Copy)]
 enum Slot {
     BetweenOperations,
-    MidGrant,
-    BetweenRenameLocks,
+    DuringRename,
     BeforeSettle,
     AfterWindowSnapshot,
-    AfterEntryStat,
     MidAnonymousIo,
     AfterOpenGrant,
     UnderSetattrLock,
-    BeforeRevoke,
+    BeforeRecord,
     Site,
 }
 
@@ -67,43 +61,41 @@ impl Drop for Armed {
     fn drop(&mut self) {
         match self.0 {
             Slot::BetweenOperations => ARMED.with(|armed| *armed.borrow_mut() = None),
-            Slot::MidGrant => MID_GRANT.with(|armed| *armed.borrow_mut() = None),
-            Slot::BetweenRenameLocks => {
-                BETWEEN_RENAME_LOCKS.with(|armed| *armed.borrow_mut() = None);
+            Slot::DuringRename => {
+                DURING_RENAME.with(|armed| *armed.borrow_mut() = None);
             }
             Slot::BeforeSettle => BEFORE_SETTLE.with(|armed| *armed.borrow_mut() = None),
             Slot::AfterWindowSnapshot => {
                 AFTER_WINDOW_SNAPSHOT.with(|armed| *armed.borrow_mut() = None);
             }
-            Slot::AfterEntryStat => AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = None),
             Slot::MidAnonymousIo => MID_ANONYMOUS_IO.with(|armed| *armed.borrow_mut() = None),
             Slot::AfterOpenGrant => AFTER_OPEN_GRANT.with(|armed| *armed.borrow_mut() = None),
             Slot::UnderSetattrLock => UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = None),
-            Slot::BeforeRevoke => BEFORE_REVOKE.with(|armed| *armed.borrow_mut() = None),
+            Slot::BeforeRecord => BEFORE_RECORD.with(|armed| *armed.borrow_mut() = None),
             Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
     }
 }
 
-/// Run `hook` once, in the next request on this thread that holds its
-/// recovery grant (`Grant::install`), before the request's own work.
-pub(crate) fn arm_mid_grant(hook: impl FnOnce() + 'static) -> Armed {
-    MID_GRANT.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
-    Armed(Slot::MidGrant)
+/// Run `hook` once, in the next write of the recovery records this thread
+/// makes, while the record is on its way to disk.
+pub(crate) fn arm_before_record(hook: impl FnOnce() + 'static) -> Armed {
+    BEFORE_RECORD.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::BeforeRecord)
 }
 
-/// Called by `Grant::install` before the work it guards.
-pub(crate) fn mid_grant() {
-    if let Some(hook) = MID_GRANT.with(|armed| armed.borrow_mut().take()) {
+/// Called before the recovery records are written.
+pub(crate) fn before_record() {
+    if let Some(hook) = BEFORE_RECORD.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }
 
-/// Run `hook` once, in the next RENAME on this thread, after the first of
-/// the two directory locks is taken and before the second is.
-pub(crate) fn arm_between_rename_locks(hook: impl FnOnce() + 'static) -> Armed {
-    BETWEEN_RENAME_LOCKS.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
-    Armed(Slot::BetweenRenameLocks)
+/// Run `hook` once, in the next RENAME on this thread, while it holds both
+/// directories and before the file system changes.
+pub(crate) fn arm_during_rename(hook: impl FnOnce() + 'static) -> Armed {
+    DURING_RENAME.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::DuringRename)
 }
 
 /// Run `hook` once, in the next CREATE on this thread, after the new object
@@ -121,9 +113,9 @@ pub(crate) fn before_settle() {
     }
 }
 
-/// Called by RENAME between its two directory locks.
-pub(crate) fn between_rename_locks() {
-    if let Some(hook) = BETWEEN_RENAME_LOCKS.with(|armed| armed.borrow_mut().take()) {
+/// Called by RENAME's disk work.
+pub(crate) fn during_rename() {
+    if let Some(hook) = DURING_RENAME.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }
@@ -140,21 +132,6 @@ pub(crate) fn arm_after_window_snapshot(hook: impl FnOnce() + 'static) -> Armed 
 pub(crate) fn after_window_snapshot() {
     if let Some(hook) = AFTER_WINDOW_SNAPSHOT.with(|armed| armed.borrow_mut().take()) {
         hook();
-    }
-}
-
-/// Run `hook` once, in the next cold read of an object's change attribute on
-/// this thread, after the object was statted and before the table is read
-/// again: a concurrent request that changes the object lands exactly there.
-pub(crate) fn arm_after_entry_stat(hook: impl FnOnce(&Volume) + 'static) -> Armed {
-    AFTER_ENTRY_STAT.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
-    Armed(Slot::AfterEntryStat)
-}
-
-/// Called by `Volume::entry_snapshot` between its stat and its second look.
-pub(crate) fn after_entry_stat(volume: &Volume) {
-    if let Some(hook) = AFTER_ENTRY_STAT.with(|armed| armed.borrow_mut().take()) {
-        hook(volume);
     }
 }
 
@@ -198,20 +175,6 @@ pub(crate) fn arm_under_setattr_lock(hook: impl FnOnce() + 'static) -> Armed {
 /// Called by SETATTR once it holds `namespace`.
 pub(crate) fn under_setattr_lock() {
     if let Some(hook) = UNDER_SETATTR_LOCK.with(|armed| armed.borrow_mut().take()) {
-        hook();
-    }
-}
-
-/// Run `hook` once, in the next OPEN on this thread that takes a courtesy
-/// client's state, after it chose what to revoke and before it revokes it.
-pub(crate) fn arm_before_revoke(hook: impl FnOnce() + 'static) -> Armed {
-    BEFORE_REVOKE.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
-    Armed(Slot::BeforeRevoke)
-}
-
-/// Called by a conflicting OPEN before it revokes.
-pub(crate) fn before_revoke() {
-    if let Some(hook) = BEFORE_REVOKE.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }
@@ -339,4 +302,26 @@ impl Gate {
         }
         Open(std::sync::Arc::clone(self))
     }
+}
+
+static UNCACHED: std::sync::Mutex<Vec<crate::ids::ClientId>> = std::sync::Mutex::new(Vec::new());
+
+/// Until dropped, a READ of `client` that may not wait finds nothing cached.
+pub(crate) fn arm_uncached(client: crate::ids::ClientId) -> impl Drop {
+    struct Disarm(crate::ids::ClientId);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            if let Ok(mut uncached) = UNCACHED.lock() {
+                uncached.retain(|c| *c != self.0);
+            }
+        }
+    }
+    if let Ok(mut uncached) = UNCACHED.lock() {
+        uncached.push(client);
+    }
+    Disarm(client)
+}
+
+pub(crate) fn uncached(client: crate::ids::ClientId) -> bool {
+    UNCACHED.lock().is_ok_and(|u| u.contains(&client))
 }

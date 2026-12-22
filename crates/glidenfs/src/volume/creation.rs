@@ -2,7 +2,8 @@
 //! with the inode, independently of the volatile session reply cache.
 use super::*;
 use crate::status::{EXIST, INVAL, IO};
-use namespace::Attributes;
+use attributes::Attributes;
+use execute::Pinned;
 
 pub(super) const EXCLUSIVE_ATTRS: u128 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37);
 const VERIFIER: &str = "user.glidenfs.create_verifier";
@@ -10,13 +11,13 @@ const VERIFIER: &str = "user.glidenfs.create_verifier";
 // Reading a user xattr value requires file read permission. The supported
 // Linux exports can enumerate names even on write-only files. Keep the
 // immutable creation record in one name, separate from access decisions.
-struct Record {
-    verifier: [u8; 8],
-    bits: u128,
+pub(super) struct Record {
+    pub(super) verifier: [u8; 8],
+    pub(super) bits: u128,
 }
 
 impl Record {
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!(
             "{VERIFIER}.v1.{:016x}.{:032x}",
             u64::from_be_bytes(self.verifier),
@@ -24,7 +25,7 @@ impl Record {
         )
     }
 
-    fn read(file: &File) -> Result<Self> {
+    pub(super) fn read(file: &File) -> Result<Self> {
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let mut small = [0; 256];
         let mut large;
@@ -121,84 +122,26 @@ impl Creation {
         Ok((mode, Attributes::for_create(x)?))
     }
 
-    pub(super) fn existing(&self, node: &Node, a: &mut Attributes) -> Result<()> {
-        match self {
-            Self::Existing => {}
+    /// What an OPEN by name may do with a file already there: the attribute
+    /// set its reply names, or `EXIST` for one this createhow refuses.
+    pub(super) fn existing(&self, found: &Pinned, a: &Attributes) -> Result<u128> {
+        Ok(match self {
+            Self::Existing => a.bits,
             Self::Guarded => return Err(EXIST),
-            Self::Unchecked => {
-                let truncate = a.size == Some(0);
-                *a = Attributes::default();
-                if truncate {
-                    a.bits = 1 << 4;
-                    a.size = Some(0);
-                }
-            }
+            // Only a size of zero applies to a file already there.
+            Self::Unchecked if a.size == Some(0) => 1 << 4,
+            Self::Unchecked => 0,
             Self::Exclusive(verifier) => {
-                if !node.file.metadata()?.is_file() {
+                if !found.metadata.is_file() {
                     return Err(EXIST);
                 }
-                let record = Record::read(&node.file)?;
+                let record = Record::read(&found.file)?;
                 if record.verifier != *verifier {
                     return Err(EXIST);
                 }
-                *a = Attributes::default();
-                a.bits = record.bits;
+                record.bits
             }
-        }
-        Ok(())
-    }
-
-    pub(super) fn stage(
-        &self,
-        parent: &Node,
-        a: &Attributes,
-        access: u32,
-        export: &writeback::Writeback,
-    ) -> Result<File> {
-        let staged = File::from(fs::openat2(
-            &parent.file,
-            c".",
-            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-            RESOLVE,
-        )?);
-        a.check_ownership(&staged)?;
-        if let Self::Exclusive(verifier) = self {
-            let record = Record {
-                verifier: *verifier,
-                bits: a.bits,
-            };
-            fs::fsetxattr(&staged, record.name(), &[], fs::XattrFlags::CREATE)?;
-        }
-        if let Some(size) = a.size {
-            staged.set_len(size)?;
-        }
-        // O_TMPFILE requires write access. Narrow the data descriptor
-        // before applying a final mode that may disallow any later OPEN.
-        let narrow = (access != 3)
-            .then(|| reopen_file(&staged, access))
-            .transpose()?;
-        if let Some(mode) = a.mode {
-            fs::fchmod(&staged, Mode::from_bits_truncate(mode))?;
-        }
-        if let Some(times) = &a.times {
-            fs::futimens(&staged, times)?;
-        }
-        export.sync(&staged)?;
-        Ok(narrow.unwrap_or(staged))
-    }
-}
-
-impl Node {
-    pub(super) fn directory(&self) -> Result<File> {
-        // Child handles can be O_PATH, which cannot be synced directly.
-        Ok(File::from(fs::openat2(
-            &self.file,
-            c".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            RESOLVE,
-        )?))
+        })
     }
 }
 

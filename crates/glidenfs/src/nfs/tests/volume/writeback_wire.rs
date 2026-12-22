@@ -88,10 +88,7 @@ fn wb_a_new_server_instance_draws_a_new_write_verifier_without_data_loss() -> Re
     for _ in 0..8 {
         let next = Fixture {
             root: PathBuf::from("/nonexistent/glidenfs-second-instance"),
-            export: Export {
-                sessions: Sessions::new()?,
-                volume: Volume::new(&f.root)?,
-            },
+            export: crate::testing::export(Volume::new(&f.root)?)?,
         };
         let mut q = next.caller(true)?;
         let before = flush(&next, &mut q, b"item")?;
@@ -156,7 +153,7 @@ fn wb_a_fenced_export_returns_no_verifier_from_any_write_or_commit() -> Result<(
     let f = Fixture::new()?;
     two_files(&f)?;
     let mut p = f.caller(true)?;
-    f.export.volume.fail_commit_for_test(b"item")?;
+    f.export.fail_commit_for_test(b"item")?;
     for name in [&b"item"[..], b"other"] {
         assert_eq!(
             f.on(&mut p, name, &commit())?.status,
@@ -227,5 +224,54 @@ fn wb_commit_consumes_exactly_twelve_bytes() -> Result<()> {
     let (full, getfh) = (raw(OP_COMMIT, &args.0), raw(OP_GETFH, &[]));
     let reply = f.at_all(&mut p, Place::Child(b"item"), &[&full, &getfh])?;
     assert_eq!(reply.status, 0, "COMMIT then GETFH");
+    Ok(())
+}
+
+// RFC 8881 §2.10.6.4 with §18.3: a COMMIT refused because its reply cannot
+// fit has flushed nothing: the bytes stay pending for the COMMIT that follows.
+#[test]
+fn wb_a_commit_refused_for_its_reply_size_flushes_nothing() -> Result<()> {
+    const REP_TOO_BIG: u32 = 10_066;
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let mut p = f.caller_sized(true, 8192, 256)?;
+    let change = getattr_change();
+    let commit = commit();
+    let mut refused = 0;
+    for fill in 0..12 {
+        put(&f, &mut p, b"item", UNSTABLE, b"unstable")?;
+        let mut ops: Vec<&Output> = vec![&change; fill];
+        ops.push(&commit);
+        let status = f.at_all(&mut p, Place::Child(b"item"), &ops)?.status;
+        let pending = f.export.pending_for_test(b"item")?;
+        match status {
+            0 => assert!(!pending, "{fill}: a COMMIT that succeeded flushed"),
+            REP_TOO_BIG => {
+                assert!(pending, "{fill}: a refused COMMIT flushed");
+                refused += 1;
+            }
+            other => assert_eq!(other, 0, "{fill}"),
+        }
+    }
+    assert!(refused > 0, "no COMPOUND was too big for COMMIT's reply");
+    Ok(())
+}
+
+// §18.32.3: what the server answered UNSTABLE4 it still owes: an export that
+// stops flushes it through the descriptor it kept, and says so when it cannot.
+#[test]
+fn wb_a_draining_export_flushes_what_is_pending_or_reports_it() -> Result<()> {
+    let f = Fixture::new()?;
+    two_files(&f)?;
+    let mut p = f.caller(true)?;
+    put(&f, &mut p, b"item", UNSTABLE, b"unstable")?;
+    f.export.drain()?;
+    put(&f, &mut p, b"other", UNSTABLE, b"unstable")?;
+    // A descriptor that cannot be synced: the drain has to meet it.
+    f.export.break_witness_for_test(b"other")?;
+    assert!(
+        f.export.drain().is_err(),
+        "a lost flush is not a clean stop"
+    );
     Ok(())
 }

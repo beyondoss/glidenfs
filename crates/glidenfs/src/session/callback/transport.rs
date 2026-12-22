@@ -2,7 +2,15 @@
 //! matches their replies, even when another transport changes its callback
 //! parameters via BACKCHANNEL_CTL; other threads only mark it and wake it.
 use super::*;
-use crate::{status::DELAY, wake::Wake};
+use crate::{sync::lock, wake::Wake};
+use glidenfs_state::SessionId;
+use std::{
+    io,
+    sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// What a session's callback state holds of a connection that carries it: a
 /// mark that there is something to send, and the connection's wakeup.
@@ -29,8 +37,8 @@ pub(crate) struct Links {
 }
 
 struct Link {
-    // A callback must never acquire a session reference during replacement.
-    // That would race the registry's check for outstanding replay charges.
+    session: SessionId,
+    // Weak: the session's end drops the channel, whatever still sends on it.
     channel: Weak<Backchannel>,
     signal: Weak<Signal>,
     epoch: Option<u64>,
@@ -38,7 +46,6 @@ struct Link {
     recall: Option<recall::Outstanding>,
 }
 
-#[cfg_attr(test, derive(PartialEq))]
 enum Probe {
     Down,
     Pending(u32, Reply),
@@ -50,7 +57,7 @@ impl Drop for Link {
         let Some(channel) = self.channel.upgrade() else {
             return;
         };
-        let Ok(mut routes) = crate::sync::lock(&channel.routes) else {
+        let Ok(mut routes) = lock(&channel.routes) else {
             return;
         };
         if routes.retired {
@@ -60,14 +67,20 @@ impl Drop for Link {
         if self.recall.is_some() {
             routes.disconnected();
         }
+        let mut unanswered = None;
         if routes.peers.is_empty() {
             channel.lost.store(true, Ordering::Release);
+            unanswered = routes.probe.take();
         }
         if matches!(self.state, Probe::Up) && self.epoch == Some(routes.epoch) {
             routes.confirmed -= 1;
             channel.paths.fetch_sub(1, Ordering::AcqRel);
         }
         channel.update_loss(&routes);
+        drop(routes);
+        if let Some(probe) = unanswered {
+            probe.answer(false);
+        }
     }
 }
 
@@ -89,10 +102,10 @@ impl Links {
         !self.peers.is_empty()
     }
 
-    pub(in crate::session) fn contains(&self, session: &Arc<Session>) -> bool {
+    pub(crate) fn contains(&self, session: SessionId) -> bool {
         self.peers
             .iter()
-            .any(|link| link.channel.as_ptr() == Arc::as_ptr(&session.callback))
+            .any(|link| link.session == session && link.channel.strong_count() != 0)
     }
 
     /// The wakeup descriptor of this transport, if it has one.
@@ -107,10 +120,15 @@ impl Links {
         self.peers.len()
     }
 
-    pub(in crate::session) fn attach(&mut self, session: &Arc<Session>) -> Result<()> {
+    /// Carry `session`'s callbacks on this connection. A session that ended
+    /// since it was bound has none.
+    pub(crate) fn attach(&mut self, table: &Backchannels, session: SessionId) -> Result<()> {
         if self.contains(session) {
             return Ok(());
         }
+        let Some(channel) = table.get(session) else {
+            return Ok(());
+        };
         let signal = self.signal.get_or_insert_with(|| {
             Arc::new(Signal {
                 wake: Arc::clone(&self.wake),
@@ -118,11 +136,12 @@ impl Links {
             })
         });
         self.peers.retain(|link| link.channel.strong_count() != 0);
-        let mut routes = lock(&session.callback.routes)?;
+        let mut routes = lock(&channel.routes)?;
         routes.peers.push(Arc::downgrade(signal));
-        session.callback.update_loss(&routes);
+        channel.update_loss(&routes);
         self.peers.push(Link {
-            channel: Arc::downgrade(&session.callback),
+            session,
+            channel: Arc::downgrade(&channel),
             signal: Arc::downgrade(signal),
             epoch: None,
             state: Probe::Down,
@@ -194,7 +213,7 @@ impl Links {
             channel.update_loss(&routes);
             drop(routes);
             if outcome == recall::Outcome::Renew {
-                export.sessions.renew_callback(&channel, &export.volume)?;
+                export.core.renew(channel.id);
             }
             return Ok(());
         }
@@ -210,10 +229,11 @@ impl Links {
         };
         if let Some(channel) = link.channel.upgrade() {
             let mut routes = lock(&channel.routes)?;
-            if !routes.retired
-                && link.epoch == Some(routes.epoch)
-                && check.check_null(payload).is_ok()
-            {
+            if routes.retired || link.epoch != Some(routes.epoch) {
+                return Ok(());
+            }
+            let up = check.check_null(payload).is_ok();
+            if up {
                 routes.confirmed += 1;
                 channel.paths.fetch_add(1, Ordering::AcqRel);
                 link.state = Probe::Up;
@@ -223,6 +243,11 @@ impl Links {
                 {
                     signal.dirty.store(true, Ordering::Release);
                 }
+            }
+            let probe = routes.probe.take();
+            drop(routes);
+            if let Some(probe) = probe {
+                probe.answer(up);
             }
         }
         Ok(())

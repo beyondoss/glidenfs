@@ -1,0 +1,62 @@
+//! One export's protocol state and the single way to change it.
+//!
+//! The server runs a COMPOUND; `State` decides one operation at a time.
+//! Every method takes data and returns what to run, close and drop. Nothing
+//! here does I/O. `drive` is the loop around it.
+//!
+//! A request's path:
+//! 1. `State::admit` (`session::sequence`): SEQUENCE runs it, replays it or
+//!    refuses it.
+//! 2. `State::operation`, for each operation that touches shared state: it has
+//!    a result, asks for a plan (`State::finished` moves it on), or is parked
+//!    in a queue (`reserve`). Between operations it holds nothing.
+//! 3. `State::complete` records the reply in the slot, before it is sent.
+//!
+//! `session::lease` expires clients, `recovery` runs the grace period, and
+//! `room` makes space in a full table. `bounded` limits every table.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+mod bounded;
+mod drive;
+#[cfg(feature = "mut_two_lock_orders")]
+mod fault;
+mod files;
+mod holding;
+#[cfg(test)]
+mod model;
+mod op;
+mod plan;
+#[cfg(feature = "probe_extern_std")]
+pub mod probes;
+mod recovery;
+mod reply;
+mod reserve;
+mod room;
+mod session;
+mod state;
+#[cfg(feature = "test-util")]
+mod test_util;
+mod types;
+
+/// The server's private names start with this: an object is made under one
+/// before it is published. Clients can never see, name or create one, and
+/// startup removes what a crash left.
+pub const STAGED_PREFIX: &[u8] = b".glidenfs-new-";
+
+pub use bounded::{Bounded, Full, Limit, Weigh};
+pub use drive::{Host, drive};
+pub use files::View;
+pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Share, Stable, StateId};
+pub use plan::{At, Done, Entry, ObjectKind, Outcome, Plan, Ticket, Turn, Undo, Work};
+pub use recovery::{Recovered, Recovery};
+pub use reply::{Change, Flags, Res, Status};
+pub use session::{Admission, Admitted, Arrival, Sequence, SessionView};
+pub use state::{
+    CACHED_REPLY_BYTES, Limits, RECORD_BYTES, SESSION_BYTES, SLOT_BYTES, SLOTS, State,
+};
+pub use types::{Caller, Channel, ClientId, Conn, Handle, Key, RequestId, SessionId, Types, User};

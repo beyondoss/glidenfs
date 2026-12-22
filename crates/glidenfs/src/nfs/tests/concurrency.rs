@@ -432,22 +432,11 @@ fn t7_destroy_session_with_a_compound_in_flight_is_delayed_then_succeeds() -> Re
     let request = remove_request(session, 1, b"victim")?;
     fn destroy_in_hook(f: &Fixture, session: [u8; 16]) -> Result<std::result::Result<(), u32>> {
         let mut bindings = crate::session::Bindings::default();
-        {
-            // The connection's binding holds no strong reference: drop ours
-            // before DESTROY_SESSION counts the references to the session.
-            let found = f.export.sessions.find(session)?;
-            bindings.attach(&found);
-        }
+        // DESTROY_SESSION is accepted only from a connection bound to the
+        // session (§18.37.3): bind this one, fore channel.
+        f.export.bind(&mut bindings, session, 1)?;
         Ok(f.export
-            .sessions
-            .destroy_session(
-                session,
-                None,
-                true,
-                Budget::UNLIMITED,
-                &bindings,
-                bindings.principal.as_deref(),
-            )
+            .destroy_session(crate::testing::AsSession::id(session), &mut bindings)
             .map_err(|status| status.0))
     }
     let destroy_now = |f: &Fixture| destroy_in_hook(f, session);

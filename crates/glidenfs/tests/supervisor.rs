@@ -120,6 +120,19 @@ struct Server {
 impl Server {
     /// Serve each (port, root), inside `cgroup` with a 256 MiB limit if given.
     fn spawn(exports: &[(u16, &Path)], cgroup: Option<&Cgroup>) -> Result<Self> {
+        let exports: Vec<_> = exports
+            .iter()
+            .map(|&(port, root)| (LO, port, root))
+            .collect();
+        Self::spawn_on(&[], &exports, cgroup)
+    }
+
+    /// As `spawn`, each export on its own address, after `flags`.
+    fn spawn_on(
+        flags: &[&str],
+        exports: &[(&str, u16, &Path)],
+        cgroup: Option<&Cgroup>,
+    ) -> Result<Self> {
         let binary = env!("CARGO_BIN_EXE_glidenfs");
         let mut command = match cgroup {
             None => Command::new(binary),
@@ -136,8 +149,9 @@ impl Server {
                 shell
             }
         };
-        for (port, root) in exports {
-            command.arg(LO).arg(port.to_string()).arg(root).arg(LO);
+        command.args(flags);
+        for (address, port, root) in exports {
+            command.arg(address).arg(port.to_string()).arg(root).arg(LO);
         }
         let mut child = command
             .stdout(Stdio::piped())
@@ -319,6 +333,32 @@ fn a_tenant_that_exhausts_memory_is_killed_alone_and_restarted() -> Result<()> {
     Ok(())
 }
 
+// Isolation: two exports may share a port on two addresses. Each has its own
+// cgroup, so one's memory limit and OOM kill never reach the other.
+#[test]
+fn exports_that_share_a_port_have_their_own_cgroups() -> Result<()> {
+    const OTHER: &str = "127.0.0.2";
+    let cgroup = Cgroup::new("shared-port")?;
+    let (ra, rb) = (root("shared-port-a")?, root("shared-port-b")?);
+    let port = free_port()?;
+    let mut server = Server::spawn_on(
+        // The trusted fixture binds 127.0.0.1 only.
+        &["--attested"],
+        &[(LO, port, &ra), (OTHER, port, &rb)],
+        Some(&cgroup),
+    )?;
+    server.expect("READY")?;
+    for address in [LO, OTHER] {
+        let cell = cgroup
+            .0
+            .join(format!("export-{address}-{port}/cgroup.procs"));
+        let held = std::fs::read_to_string(cell)?;
+        assert_eq!(held.lines().count(), 1, "{address}: {held}");
+    }
+    assert!(server.stop()?.success());
+    Ok(())
+}
+
 // Failure table and isolation: a tenant spinning on more threads than the
 // host has cores takes its own CPU weight only; the neighbour is answered.
 #[test]
@@ -327,7 +367,7 @@ fn a_spinning_tenant_does_not_stall_its_neighbour() -> Result<()> {
     let mut t = tenants("spin", Some(&cgroup))?;
     let (port, root, _) = &t.a;
     let usage = || -> Result<u64> {
-        std::fs::read_to_string(cgroup.0.join(format!("export-{port}/cpu.stat")))?
+        std::fs::read_to_string(cgroup.0.join(format!("export-{LO}-{port}/cpu.stat")))?
             .lines()
             .find_map(|l| l.strip_prefix("usage_usec "))
             .and_then(|n| n.parse().ok())

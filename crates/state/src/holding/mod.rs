@@ -1,0 +1,183 @@
+//! Opens and byte-range locks: one table of stateids (RFC 8881 §§8.2, 9).
+//! A revoked stateid keeps its entry until its client frees it, so revoking
+//! needs no room and can always answer for itself.
+
+mod conflict;
+mod free;
+mod lock;
+mod open;
+mod stateid;
+
+pub(crate) use conflict::Claimants;
+pub(crate) use lock::Wanted;
+pub(crate) use stateid::{Named, Wants};
+
+use crate::bounded::Weigh;
+use crate::plan::Outcome;
+use crate::state::State;
+use crate::types::{ClientId, Types};
+use alloc::vec::Vec;
+use glidenfs_kernels::shares::Modes;
+
+/// What a stateid can be looked up by.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum By<F> {
+    File(F),
+    Client(ClientId),
+}
+
+/// The share modes an open-owner was granted, so that OPEN_DOWNGRADE can only
+/// return to some of them (§18.18.3).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct Grants {
+    /// Whether READ, WRITE and BOTH were each granted.
+    access: [bool; 3],
+    deny: [bool; 3],
+}
+
+impl Grants {
+    pub(crate) fn add(&mut self, want: Modes) {
+        for (granted, mode) in self.access.iter_mut().zip(1..) {
+            *granted |= want.access == mode;
+        }
+        for (granted, mode) in self.deny.iter_mut().zip(1..) {
+            *granted |= want.deny == mode;
+        }
+    }
+
+    /// Keep the grants inside `requested`, if their union is all of it. A
+    /// single grant of BOTH cannot be split.
+    fn retain([read, write, both]: [bool; 3], requested: u32) -> Option<[bool; 3]> {
+        match requested {
+            0 => Some([false; 3]),
+            1 => read.then_some([true, false, false]),
+            2 => write.then_some([false, true, false]),
+            _ => (both || read && write).then_some([read, write, both]),
+        }
+    }
+
+    fn downgrade(self, to: Modes) -> Option<Self> {
+        Some(Self {
+            access: Self::retain(self.access, to.access)?,
+            deny: Self::retain(self.deny, to.deny)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Held<T: Types> {
+    Open {
+        modes: Stored,
+        grants: Grants,
+        /// A descriptor that can read, and one that can write. They only ever
+        /// fill, so none is closed while the open lives.
+        fds: [Option<T::Fd>; 2],
+    },
+    Lock {
+        /// The `other` of the open it is under.
+        open: u64,
+    },
+    /// Taken by a conflicting request from a client whose lease had lapsed.
+    Revoked,
+}
+
+/// The share kernel's `Modes`, with a `Hash`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Stored {
+    pub access: u32,
+    pub deny: u32,
+}
+
+impl From<Stored> for Modes {
+    fn from(m: Stored) -> Modes {
+        Modes {
+            access: m.access,
+            deny: m.deny,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Holding<T: Types> {
+    pub client: ClientId,
+    pub file: T::Object,
+    pub seq: u32,
+    /// The open-owner or lock-owner.
+    pub owner: Vec<u8>,
+    pub held: Held<T>,
+}
+
+impl<T: Types> Holding<T> {
+    pub(crate) fn weight_of(owner: &[u8]) -> usize {
+        size_of::<Self>() + owner.len()
+    }
+}
+
+impl<T: Types> Weigh for Holding<T> {
+    type By = By<T::Object>;
+    fn weight(&self) -> usize {
+        Self::weight_of(&self.owner)
+    }
+    fn by(&self) -> [Option<Self::By>; 2] {
+        [Some(By::File(self.file)), Some(By::Client(self.client))]
+    }
+}
+
+impl<T: Types> State<T> {
+    pub(crate) fn on_file(&self, file: T::Object) -> impl Iterator<Item = (u64, &Holding<T>)> {
+        let by = By::File(file);
+        let ids: Vec<u64> = self.states.by(&by).collect();
+        ids.into_iter()
+            .filter_map(|id| Some((id, self.states.get(id)?)))
+    }
+
+    /// Whether the table already holds `cap` stateids of one kind.
+    pub(crate) fn at_cap(&self, cap: usize, kind: impl Fn(&Held<T>) -> bool) -> bool {
+        // Fewer entries than the cap cannot be `cap` of anything.
+        self.states.len() >= cap && self.states.iter().filter(|(_, h)| kind(&h.held)).count() >= cap
+    }
+
+    pub(crate) fn of_client(&self, client: ClientId) -> Vec<u64> {
+        self.states.by(&By::Client(client)).collect()
+    }
+
+    /// Whether the client holds an open or a lock state nothing revoked.
+    pub(crate) fn has_state(&self, client: ClientId) -> bool {
+        self.of_client(client).into_iter().any(|id| {
+            self.states
+                .get(id)
+                .is_some_and(|h| !matches!(h.held, Held::Revoked))
+        })
+    }
+
+    /// Asked on every SEQUENCE, so the table is only searched while some
+    /// stateid in it is revoked.
+    pub(crate) fn has_revoked(&self, client: ClientId) -> bool {
+        self.revoked > 0
+            && self.states.by(&By::Client(client)).any(|id| {
+                self.states
+                    .get(id)
+                    .is_some_and(|h| matches!(h.held, Held::Revoked))
+            })
+    }
+
+    /// Remove a stateid with its ranges, giving up the descriptors it held.
+    pub(crate) fn discard(&mut self, id: u64, out: &mut Outcome<T>) {
+        self.unlock_all(id);
+        if let Some(holding) = self.states.remove(id) {
+            if matches!(holding.held, Held::Revoked) {
+                self.revoked = self.revoked.saturating_sub(1);
+            }
+            retire(&holding.held, &mut out.retired);
+            self.reap(out, holding.file);
+        }
+    }
+}
+
+/// The descriptors of an entry that is going, each once.
+pub(crate) fn retire<T: Types>(held: &Held<T>, retired: &mut Vec<T::Fd>) {
+    if let Held::Open { fds: [a, b], .. } = held {
+        retired.extend(a.clone());
+        retired.extend(b.clone().filter(|b| a.as_ref() != Some(b)));
+    }
+}

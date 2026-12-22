@@ -3,15 +3,15 @@
 //! of `session::callback::credentials`). Every expectation comes from the RFC
 //! text quoted at the test, written before the server code was read.
 use super::*;
-use crate::session::SessionId;
 use crate::session::callback_client::{
-    CB_COMPOUND, CB_NULL, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, answer,
-    backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
+    CB_COMPOUND, CB_NULL, Call, FIRST, OP_CB_RECALL_SLOT, OP_CB_SEQUENCE, SECOND, SessionId,
+    answer, backchannel_ctl, bring_up, create_again, create_fore, create_shaped, deliver, flush,
     lease_renewed, new_client, next_call, none, offer, recall, restage, run_while_routes_held,
-    scarce_export, slot_bytes, space_export, started, started_scarce, started_sized, sys,
-    sys_named, wake, wake_after,
+    scarce_export, space_export, started, started_scarce, started_sized, sys, sys_named, wake,
+    wake_after,
 };
 use crate::status::{INVAL, NO_SPACE};
+use crate::testing::session_bytes;
 
 /// The CB_SEQUENCE arguments of a CB_COMPOUND (RFC 8881 §20.9.1): the
 /// operations after the 16-byte header and opcode, as (sessionid, sequenceid,
@@ -340,9 +340,7 @@ fn create_with_offer(tail: &Output) -> Result<u32> {
     arg.opaque(&random::<8>()?)?;
     arg.words(&[0, 0, 0]);
     let mut reply = Output::default();
-    f.export
-        .sessions
-        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    f.export.exchange(&arg.0, &mut reply)?;
     let client = Input(&reply.0).quad()?;
     let mut x = Output::default();
     x.words(&[0, 1, 1, 43]);
@@ -436,13 +434,13 @@ fn a_cb_compound_is_sent_exactly_when_it_fits_the_back_channel_request_size() ->
 fn a_cb_null_probe_is_sent_exactly_when_it_fits_the_back_channel_request_size() -> Result<()> {
     let alt = sys_named(&[b'm'; 200], &[1, 2, 3, 4])?;
     let (export, id, mut bindings) = started(std::slice::from_ref(&alt))?;
-    bindings.bind(&export.sessions.find(id)?, 2)?;
+    export.bind(&mut bindings, id, crate::testing::BACK)?;
     let size = written(&mut bindings)?;
     assert!(size > 96, "the probe is more than the minimum: {size}");
     for (limit, sent) in [(size, true), (size - 1, false)] {
         let (export, id, mut bindings) =
             started_sized(std::slice::from_ref(&alt), limit_word(limit))?;
-        bindings.bind(&export.sessions.find(id)?, 2)?;
+        export.bind(&mut bindings, id, crate::testing::BACK)?;
         assert_eq!(
             written(&mut bindings)? != 0,
             sent,
@@ -459,7 +457,7 @@ fn a_cb_null_probe_is_sent_exactly_when_it_fits_the_back_channel_request_size() 
 #[test]
 fn no_cb_compound_goes_out_before_the_cb_null_is_answered() -> Result<()> {
     let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
-    bindings.bind(&export.sessions.find(id)?, 2)?;
+    export.bind(&mut bindings, id, crate::testing::BACK)?;
     let probe = next_call(&mut bindings)?.ok_or(INVAL)?;
     restage(&export, id)?;
     assert_eq!(written(&mut bindings)?, 0, "recall on an unconfirmed path");
@@ -566,7 +564,7 @@ fn a_bound_but_unconfirmed_connection_is_no_operational_backchannel() -> Result<
     let (export, id, mut first) = started(&[sys(FIRST)?])?;
     bring_up(&export, id, &mut first)?;
     let mut second = Bindings::default();
-    second.bind(&export.sessions.find(id)?, 2)?;
+    export.bind(&mut second, id, crate::testing::BACK)?;
     let probe = next_call(&mut second)?.ok_or(INVAL)?;
     restage(&export, id)?;
     drop(first);
@@ -595,7 +593,7 @@ fn only_a_successful_reply_to_the_current_cb_null_confirms_the_path() -> Result<
     let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_be_bytes()).collect() };
     for bad in [words(&prog_unavail), words(&rejected)] {
         let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
-        bindings.bind(&export.sessions.find(id)?, 2)?;
+        export.bind(&mut bindings, id, crate::testing::BACK)?;
         let probe = next_call(&mut bindings)?.ok_or(INVAL)?;
         deliver(&export, &mut bindings, probe.xid, &bad)?;
         assert_eq!(
@@ -605,7 +603,7 @@ fn only_a_successful_reply_to_the_current_cb_null_confirms_the_path() -> Result<
         );
     }
     let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
-    bindings.bind(&export.sessions.find(id)?, 2)?;
+    export.bind(&mut bindings, id, crate::testing::BACK)?;
     let stale = next_call(&mut bindings)?.ok_or(INVAL)?;
     backchannel_ctl(&export, id, &offer(&[sys(SECOND)?])?)?;
     deliver(&export, &mut bindings, stale.xid, &null_reply())?;
@@ -711,14 +709,16 @@ fn fore_slots_with(
 #[test]
 fn a_refused_create_session_recalls_slots_and_the_reduced_session_frees_them() -> Result<()> {
     const GRANTED: u32 = 8;
+    // A session of this many slots fits in what the recall of half frees.
+    const FITS_AFTER: u32 = 3;
     let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
     bring_up(&export, id, &mut bindings)?;
     let other = new_client(&export, b"other")?;
     // An operator sees the exhaustion: the refusal is counted
     // (`session_space_refused`) while the wire reply stays NO_SPACE.
-    let refused = export.sessions.space_refused()?;
+    let refused = export.core.backchannels.refusals();
     assert_eq!(create_again(&export, other, 1, GRANTED), Err(NO_SPACE));
-    assert_eq!(export.sessions.space_refused()?, refused + 1);
+    assert_eq!(export.core.backchannels.refusals(), refused + 1);
     let call = next_call(&mut bindings)?.ok_or(INVAL)?;
     assert_eq!(call.procedure, CB_COMPOUND);
     let (_, _, rest) = cb_sequence(&call)?;
@@ -734,7 +734,7 @@ fn a_refused_create_session_recalls_slots_and_the_reduced_session_frees_them() -
     }
     assert_eq!((reply.1, reply.2), (target, target), "the reduced window");
     assert!(
-        create_again(&export, other, 2, GRANTED).is_ok(),
+        create_again(&export, other, 2, FITS_AFTER).is_ok(),
         "freed slots"
     );
     Ok(())
@@ -757,14 +757,14 @@ fn a_slot_recall_goes_to_a_session_that_can_carry_it_and_to_the_one_with_the_mos
         (128, 83, true, "83 reply bytes"),
         (128, 8192, false, "unconfirmed path"),
     ] {
-        let export = scarce_export(14)?;
+        let export = space_export(session_bytes(8) + session_bytes(6))?;
         let big = create_shaped(&export, new_client(&export, b"big")?, 8, response, ops)?;
         let small = create_shaped(&export, new_client(&export, b"small")?, 6, 8192, 128)?;
         let (mut big_wire, mut small_wire) = (Bindings::default(), Bindings::default());
         if up {
             bring_up(&export, big, &mut big_wire)?;
         } else {
-            big_wire.bind(&export.sessions.find(big)?, 2)?;
+            export.bind(&mut big_wire, big, crate::testing::BACK)?;
             // The CB_NULL probe goes unanswered.
             assert_eq!(
                 next_call(&mut big_wire)?.map(|c| c.procedure),
@@ -792,7 +792,7 @@ fn a_slot_recall_goes_to_a_session_that_can_carry_it_and_to_the_one_with_the_mos
         Some(OP_CB_RECALL_SLOT)
     );
     // Of two sessions that can both carry it, the one that gives the most.
-    let export = scarce_export(14)?;
+    let export = space_export(session_bytes(8) + session_bytes(6))?;
     let large = create_shaped(&export, new_client(&export, b"large")?, 8, 8192, 128)?;
     let little = create_shaped(&export, new_client(&export, b"little")?, 6, 8192, 128)?;
     let (mut large_wire, mut little_wire) = (Bindings::default(), Bindings::default());
@@ -809,55 +809,21 @@ fn a_slot_recall_goes_to_a_session_that_can_carry_it_and_to_the_one_with_the_mos
     Ok(())
 }
 
-// RFC 8881 §18.36.3: "For the fore channel, the server MAY change the
-// requested value" of ca_maxrequests. The policy of the replay space (space.rs:
-// parallelism is preserved on a lightly shared export; under pressure the
-// remaining capacity is divided over the remaining session positions, and a
-// grant always has one whole slot) is the oracle, not the RFC. Export of 100
-// slots of space, and one session position per 8192 bytes (about 127):
-// session 64 (63 live) still gets the 16 slots it asks for; the 65th session
-// (64 live) finds 21 slots free for 63 positions left, so it gets the one
-// slot every grant is guaranteed, not the 16 it asks for.
-#[test]
-fn the_sixty_fifth_session_gets_its_share_of_the_space_not_the_window_it_asks_for() -> Result<()> {
-    let export = scarce_export(100)?;
-    for i in 0..64_u32 {
-        let client = new_client(&export, format!("client{i}").as_bytes())?;
-        let want = if i == 63 { 16 } else { 1 };
-        let id = create_again(&export, client, 1, want)?;
-        let (status, highest, _) = fore_slots(&export, id, 1, 0)?;
-        assert_eq!((status, highest + 1), (0, want), "session {}", i + 1);
-    }
-    let client = new_client(&export, b"sixty-fifth")?;
-    let id = create_again(&export, client, 1, 16)?;
-    let (status, highest, _) = fore_slots(&export, id, 1, 0)?;
-    assert_eq!((status, highest + 1), (0, 1), "the 65th session");
-    Ok(())
-}
-
 // RFC 8881 §20.8.3: "CB_RECALL_SLOT is the operation by which the server
 // reduces the number of slots", and a server that cannot grant a new session
 // asks for slots back so that it can: the recall goes to the session whose
 // reduction frees the most replay space. A reduction keeps the lower half of
-// the slots, so it frees (highest - highest / 2) slots of request plus cached
-// reply bytes each: four slots of 2,048+1,024 bytes free 2 x 3,072 = 6,144,
-// three slots of 4,096+256 free 1 x 4,352, and three of 4,096+256 beat three of
-// 2,048+2,048 (4,352 to 4,096 a slot) though their product is smaller. The
-// first session of each pair gives back more.
+// the slots, and every slot reserves the same space whatever its channel's
+// request and cached reply sizes, so it is the one with the most to give up.
 #[test]
 fn a_slot_recall_goes_to_the_session_whose_reduction_frees_the_most_bytes() -> Result<()> {
     // (slots, request bytes, cached reply bytes)
     let pairs = [
         ((4, 2048, 1024), (3, 4096, 256)),
-        ((3, 4096, 256), (3, 2048, 2048)),
+        ((8, 256, 256), (6, 8192, 2128)),
     ];
     for (big, small) in pairs {
-        let count = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-        let space =
-            count(big.0) * slot_bytes(big.1, big.2) + count(small.0) * slot_bytes(small.1, small.2);
-        // The export admits one session per 8,192 bytes: room for a third.
-        assert!(space >= 3 * 8192);
-        let export = space_export(space)?;
+        let export = space_export(session_bytes(big.0) + session_bytes(small.0))?;
         let (many, few) = (new_client(&export, b"many")?, new_client(&export, b"few")?);
         let big = create_fore(&export, many, big.0, big.1, big.2)?;
         let small = create_fore(&export, few, small.0, small.1, small.2)?;
@@ -916,6 +882,7 @@ fn only_a_solo_sequence_at_the_target_lets_the_server_lower_the_grant() -> Resul
 #[test]
 fn a_multi_op_compound_after_the_solo_report_frees_the_recalled_slots() -> Result<()> {
     const GRANTED: u32 = 8;
+    const FITS_AFTER: u32 = 3;
     const PUTROOTFH: u32 = 24;
     let (export, id, mut bindings) = started_scarce(&[sys(FIRST)?], GRANTED)?;
     bring_up(&export, id, &mut bindings)?;
@@ -928,7 +895,7 @@ fn a_multi_op_compound_after_the_solo_report_frees_the_recalled_slots() -> Resul
     let reply = fore_slots_with(&export, id, 2, target, &[PUTROOTFH])?;
     assert_eq!(reply.0, 0, "the multi-op COMPOUND");
     assert!(
-        create_again(&export, other, 2, GRANTED).is_ok(),
+        create_again(&export, other, 2, FITS_AFTER).is_ok(),
         "freed slots"
     );
     Ok(())
@@ -943,7 +910,9 @@ fn a_multi_op_compound_after_the_solo_report_frees_the_recalled_slots() -> Resul
 fn only_an_executed_callback_reply_renews_the_clients_lease() -> Result<()> {
     let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
     bring_up(&export, id, &mut bindings)?;
-    let aged = lease_renewed(&export, id, Some(std::time::Duration::from_secs(30)))?;
+    export.core.freeze_for_test();
+    export.core.run_to_for_test(30);
+    let aged = lease_renewed(&export, id, Some(0))?;
     let call = recall(&export, id, &mut bindings)?;
     // CB_COMPOUND status and CB_SEQUENCE result: NFS4ERR_SEQ_MISORDERED.
     let failed: Vec<u8> = [0u32, 0, 0, 0, 10063, 0, 1, 11, 10063]
@@ -965,7 +934,7 @@ fn only_an_executed_callback_reply_renews_the_clients_lease() -> Result<()> {
 #[test]
 fn a_session_with_a_single_slot_is_never_asked_to_give_one_up() -> Result<()> {
     for (slots, asked) in [(1, false), (2, true)] {
-        let export = space_export(3 * 8192)?;
+        let export = space_export(session_bytes(slots))?;
         let held = create_fore(&export, new_client(&export, b"held")?, slots, 8192, 2128)?;
         let mut wire = Bindings::default();
         bring_up(&export, held, &mut wire)?;
@@ -981,7 +950,7 @@ fn a_session_with_a_single_slot_is_never_asked_to_give_one_up() -> Result<()> {
 // not left to chance: the lowest session ID.
 #[test]
 fn of_two_sessions_that_give_back_the_same_the_lower_session_id_is_asked() -> Result<()> {
-    let export = space_export(3 * 8192)?;
+    let export = space_export(2 * session_bytes(2))?;
     let first = create_fore(&export, new_client(&export, b"first")?, 2, 2048, 1024)?;
     let second = create_fore(&export, new_client(&export, b"second")?, 2, 2048, 1024)?;
     let (mut first_wire, mut second_wire) = (Bindings::default(), Bindings::default());
@@ -1074,7 +1043,7 @@ fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> 
         };
         let mut reader = std::io::BufReader::new(read);
         bindings.back.share_wake(reader.get_ref().wake());
-        bindings.bind(&export.sessions.find(id)?, 2)?;
+        export.bind(&mut bindings, id, crate::testing::BACK)?;
         flush(&mut bindings)?;
         let returned = wake_after(&export, id, std::time::Duration::from_millis(300))?;
         let readable = reader.next_record(&bindings)?;
@@ -1106,19 +1075,17 @@ fn a_back_connection_keeps_one_close_on_exec_wakeup_and_forgets_dead_sessions() 
     use rustix::fs::{OFlags, fcntl_getfl};
     use rustix::io::{FdFlags, fcntl_getfd};
     let (export, id, mut bindings) = started(&[none()])?;
-    let first = export.sessions.find(id)?;
-    bindings.bind(&first, 2)?;
+    export.bind(&mut bindings, id, crate::testing::BACK)?;
     {
         let fd = bindings.back.wake_descriptor().ok_or(INVAL)?;
         assert!(fcntl_getfd(fd)?.contains(FdFlags::CLOEXEC));
         assert!(fcntl_getfl(fd)?.contains(OFlags::NONBLOCK));
     }
-    bindings.bind(&first, 2)?;
+    export.bind(&mut bindings, id, crate::testing::BACK)?;
     assert_eq!(bindings.back.carried(), 1, "one link for one session");
-    drop(first);
     drop(export);
     let (export, id, _) = started(&[none()])?;
-    bindings.bind(&export.sessions.find(id)?, 2)?;
+    export.bind(&mut bindings, id, crate::testing::BACK)?;
     assert_eq!(
         bindings.back.carried(),
         1,

@@ -18,56 +18,65 @@ import sys
 from pathlib import Path
 
 W = "crates/glidenfs/src/volume/"
+X = W + "execute/"
+WRITE = """        if !bytes.is_empty() {
+            *count = file.write_at(bytes, offset)?;
+            if *count == 0 {
+                return Err(crate::status::IO.into());
+            }
+        }
+        if synced {
+"""
 MUTANTS = {
-    "sync-noop": (W + "writeback.rs",
-                  "        self.finish_sync(file.sync_all())\n",
-                  "        let _ = file;\n        self.finish_sync(Ok(()))\n",
+    "sync-noop": (X + "flush.rs",
+                  "        self.finish(file.sync_all())\n",
+                  "        let _ = file;\n        self.finish(Ok(()))\n",
                   "every fsync is a no-op: FILE_SYNC data, COMMIT, SETATTR, directory syncs"),
-    "filesync-lie": (W + "writeback.rs",
-                     "(n, 0)\n        } else {",
-                     "(n, 2)\n        } else {",
+    "filesync-lie": (X + "transfer.rs",
+                     "            synced,\n            changed: *count != 0,\n",
+                     "            synced: true,\n            changed: *count != 0,\n",
                      "an UNSTABLE write answers committed=FILE_SYNC4 without syncing (18.32.3)"),
-    "commit-nosync": (W + "writeback.rs",
-                      "        export.sync(&witness.file)?;\n        lock(&self.pending)?.flushing = None;",
-                      "        let _ = &witness;\n        lock(&self.pending)?.flushing = None;",
+    "commit-nosync": (X + "transfer.rs",
+                      "            Some(witness) => self.writeback.sync(witness)?,\n",
+                      "            Some(_) => {}\n",
                       "COMMIT returns OK without flushing the UNSTABLE data (18.3.3)"),
-    "remove-nosync": (W + "namespace.rs",
-                      "        self.volume.retire(&child)?;\n        self.volume.writeback.sync(&parent)?;\n",
-                      "        self.volume.retire(&child)?;\n        let _ = &parent;\n",
+    "remove-nosync": (X + "names.rs",
+                      "            Some(durable::fault::Point::Unlinked),\n        );\n        self.writeback.sync(&flushable)?;\n",
+                      "            Some(durable::fault::Point::Unlinked),\n        );\n        let _ = &flushable;\n",
                       "REMOVE replies before the directory is durable (policy)"),
-    "rename-nosync": (W + "namespace.rs",
-                      "        self.volume.writeback.sync(&to)?;\n        if let Some(from) = from {\n            self.volume.writeback.sync(&from)?;\n        }\n",
-                      "        let _ = (&to, &from);\n",
+    "rename-nosync": (X + "names.rs",
+                      "            Some(durable::fault::Point::Renamed),\n        );\n        for dir in &flushable {\n            self.writeback.sync(dir)?;\n        }\n",
+                      "            Some(durable::fault::Point::Renamed),\n        );\n        let _ = &flushable;\n",
                       "RENAME replies before either directory is durable (policy; atomicity 18.26.3 must still hold)"),
-    "open-create-nosync": (W + "open.rs",
-                           "            if let Some(dir) = sync_parent {\n                self.volume.writeback.sync(&dir)?;\n            }\n",
-                           "            let _ = &sync_parent;\n",
+    "open-create-nosync": (X + "names.rs",
+                           "|c| c.remember(&id, inode, name), None);\n        self.writeback.sync(&flushable)?;\n",
+                           "|c| c.remember(&id, inode, name), None);\n        if staged.is_some() {\n            self.writeback.sync(&flushable)?;\n        }\n",
                            "OPEN(CREATE) replies before the new directory entry is durable (policy)"),
-    "setsize-nosync": (W + "namespace.rs",
-                       "            if let Some(fd) = metadata_fd.as_ref().or(data_fd.as_deref()) {\n                self.volume.writeback.sync(fd)?;",
-                       "            if let Some(fd) = metadata_fd.as_ref().or(data_fd.as_deref()) {\n                let _ = fd;",
+    "setsize-nosync": (X + "objects.rs",
+                       "            if let Some(fd) = metadata_fd.as_ref().or(data) {\n                self.writeback.sync(fd)?;\n",
+                       "            if let Some(fd) = metadata_fd.as_ref().or(data) {\n                let _ = fd;\n",
                        "SETATTR(size) replies before the size is durable (policy)"),
-    "filesync-write-nosync": (W + "writeback.rs",
-                              "            let n = store()?;\n            export.sync(&fd)?;\n",
-                              "            let n = store()?;\n            let _ = &fd;\n",
+    "filesync-write-nosync": (X + "transfer.rs",
+                              "        if synced {\n            self.writeback.sync(file)?;\n",
+                              "        if synced {\n            let _ = file;\n",
                               "a FILE_SYNC4/DATA_SYNC4 write replies before its data and metadata are synced (18.32.3)"),
-    "filesync-sync-before-write": (W + "writeback.rs",
-                                   "            let n = store()?;\n            export.sync(&fd)?;\n",
-                                   "            export.sync(&fd)?;\n            let n = store()?;\n",
+    "filesync-sync-before-write": (X + "transfer.rs",
+                                   WRITE + "            self.writeback.sync(file)?;\n",
+                                   "        if synced {\n            self.writeback.sync(file)?;\n        }\n" + WRITE,
                                    "a FILE_SYNC4/DATA_SYNC4 write syncs, then writes: the reply leaves with the data unflushed (18.32.3)"),
-    "create-parent-nosync": (W + "namespace.rs",
-                             "        self.settle_created(&target, &dir, name, &child, &parent, mode)?;\n        self.volume.writeback.sync(&parent)?;\n",
-                             "        self.settle_created(&target, &dir, name, &child, &parent, mode)?;\n        let _ = &parent;\n",
+    "create-parent-nosync": (X + "names.rs",
+                             "|c| c.remember(&id, inode, name), None);\n        self.writeback.sync(&flushable)?;\n",
+                             "|c| c.remember(&id, inode, name), None);\n        if staged.is_none() {\n            self.writeback.sync(&flushable)?;\n        }\n",
                              "CREATE (mkdir, symlink, special) replies before the directory entry is durable (policy)"),
-    "link-nosync": (W + "namespace.rs",
-                    "        })?;\n        self.volume.writeback.sync(&parent)?;\n        change_info(out, before, dir.change()?);\n        Ok(())\n    }\n",
-                    "        })?;\n        let _ = &parent;\n        change_info(out, before, dir.change()?);\n        Ok(())\n    }\n",
+    "link-nosync": (X + "names.rs",
+                    "            Some(durable::fault::Point::Linked),\n        );\n        self.writeback.sync(&flushable)?;\n",
+                    "            Some(durable::fault::Point::Linked),\n        );\n        let _ = &flushable;\n",
                     "LINK replies before the new name is durable (policy)"),
     "verifier-static": (W + "epoch.rs",
                         "    Ok(encode_epoch(next, mask(key)).to_be_bytes())",
                         "    Ok(encode_epoch(next.min(1), mask(key)).to_be_bytes())",
                         "the write verifier is the same after a restart (18.32.3, 18.3.3)"),
-    "excl-verifier-lost": (W + "creation.rs",
+    "excl-verifier-lost": (X + "objects.rs",
                            "            fs::fsetxattr(&staged, record.name(), &[], fs::XattrFlags::CREATE)?;\n",
                            "            let _ = record.name();\n",
                            "the exclusive-create verifier is not stored (18.16.4)"),
@@ -81,7 +90,7 @@ CLASS = {"verifier-static": "claim", "excl-verifier-lost": "claim", "filesync-li
 
 # The default is a filesystem-level run (no server restart); the verifier and exclusive-create
 # mutants are only visible through a restarted server, whose first reads wait out a 90 s grace.
-FLAGS = {"verifier-static": "--limit 6", "excl-verifier-lost": "--first-op 49 --limit 3"}
+FLAGS = {"verifier-static": "--limit 6", "excl-verifier-lost": "--first-op 52 --limit 3"}
 
 
 def apply(name, src, dst):

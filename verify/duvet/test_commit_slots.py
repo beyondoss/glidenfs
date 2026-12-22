@@ -155,7 +155,7 @@ class AnchorsFollowTheSource(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ev, "commit_pair_offsets", lambda: sorted(reply)):
             (Path(tmp)/"links.tsv").write_text("".join(rows.values()))
             ev.check_commit_pairs(Path(tmp)/"report.json")
-            moved = rows[1333677].replace("session/sequence.rs", "session.rs")
+            moved = rows[1333677].replace("src/nfs.rs", "src/session.rs")
             (Path(tmp)/"links.tsv").write_text("".join(rows.values()).replace(rows[1333677], moved))
             with self.assertRaisesRegex(ValueError, "anchors moved: .1333677"):
                 ev.check_commit_pairs(Path(tmp)/"report.json")

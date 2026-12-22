@@ -8,6 +8,7 @@
 )]
 use super::*;
 use crate::status::INVAL;
+use crate::{ids::ClientId, volume::tests::Served};
 
 pub(super) struct Tree(pub(super) std::path::PathBuf);
 impl Tree {
@@ -74,7 +75,7 @@ pub(super) fn getattr_one(ops: &mut Files<'_>, n: u32) -> Result<(Vec<u32>, Vec<
     Ok((bits, x.opaque(usize::MAX)?.to_vec()))
 }
 
-pub(super) fn fixture() -> Result<(Tree, Volume)> {
+pub(super) fn fixture() -> Result<(Tree, Served)> {
     let tree = Tree::new()?;
     std::fs::write(tree.0.join("f"), b"x")?;
     std::fs::create_dir(tree.0.join("d"))?;
@@ -87,11 +88,11 @@ pub(super) fn fixture() -> Result<(Tree, Volume)> {
         Mode::from_raw_mode(0o600),
         0,
     )?;
-    let volume = Volume::new(&tree.0)?;
+    let volume = Served::new(&tree.0)?;
     Ok((tree, volume))
 }
-pub(super) fn handle(volume: &Volume, n: &[u8]) -> Result<Handle> {
-    Ok(Handle::Real(volume.open_child(&volume.root, n)?))
+pub(super) fn handle(volume: &Served, n: &[u8]) -> Result<Handle> {
+    Ok(Handle::Real(volume.child(volume.root_id(), n)?))
 }
 
 // Kept: the wire covers SAVEFH/RESTOREFH carrying the stateid and PUTFH and
@@ -108,21 +109,22 @@ fn savefh_restorefh_carry_the_stateid_and_namespace_operations_clear_it() -> Res
     let mut ops = volume.compound(ClientId(1));
     let f = handle(&volume, b"f")?;
     let d = handle(&volume, b"d")?;
-    let (first, second) = (StateId::new([0; 4], 1)?, StateId::new([0; 4], 2)?);
-    ops.set(f.clone());
+    let id = |other| state::StateId { seq: 1, other };
+    let (first, second) = (id(1), id(2));
+    ops.set(f);
     ops.state = Some(first);
     op(&mut ops, 32, &[])?;
-    ops.set(d.clone());
+    ops.set(d);
     assert!(ops.state.is_none());
     ops.state = Some(second);
     op(&mut ops, 32, &[])?; // overwrites the first save
     assert!(
-        matches!(&ops.saved, Some((Handle::Real(n), Some(_))) if matches!(&d, Handle::Real(m) if Arc::ptr_eq(n, m)))
+        matches!(&ops.saved, Some((Handle::Real(n), Some(_))) if matches!(&d, Handle::Real(m) if n == m))
     );
-    ops.set(f.clone());
+    ops.set(f);
     op(&mut ops, 31, &[])?;
     assert!(
-        matches!(&ops.current, Some(Handle::Real(n)) if matches!(&d, Handle::Real(m) if Arc::ptr_eq(n, m)))
+        matches!(&ops.current, Some(Handle::Real(n)) if matches!(&d, Handle::Real(m) if n == m))
     );
     assert_eq!(
         ops.state.map(|s| s.other),
@@ -139,12 +141,12 @@ fn savefh_restorefh_carry_the_stateid_and_namespace_operations_clear_it() -> Res
     create.opaque(b"made")?;
     create.words(&[0, 0]);
     for (label, code, args, from) in [
-        ("PUTFH", 22, putfh, d.clone()),
-        ("PUTROOTFH", 24, vec![], d.clone()),
-        ("PUTPUBFH", 23, vec![], d.clone()),
-        ("LOOKUP", 15, name(b"sub")?, d.clone()),
-        ("LOOKUPP", 16, vec![], d.clone()),
-        ("CREATE", 6, create.0, d.clone()),
+        ("PUTFH", 22, putfh, d),
+        ("PUTROOTFH", 24, vec![], d),
+        ("PUTPUBFH", 23, vec![], d),
+        ("LOOKUP", 15, name(b"sub")?, d),
+        ("LOOKUPP", 16, vec![], d),
+        ("CREATE", 6, create.0, d),
     ] {
         ops.set(from);
         ops.state = Some(first);

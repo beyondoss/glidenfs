@@ -3,14 +3,14 @@
 mod budget;
 mod decode;
 mod op;
+pub(crate) mod placement;
 mod request;
 #[cfg(test)]
 pub(crate) mod seam;
-use crate::status::{
-    BAD_SESSION, INVAL, MINOR_VERS_MISMATCH, NOT_ONLY_OP, OK, OP_NOT_IN_SESSION, SERVERFAULT,
-};
+use crate::status::{INVAL, MINOR_VERS_MISMATCH, NOT_ONLY_OP, OK, OP_NOT_IN_SESSION, SERVERFAULT};
 use crate::{
-    session::{self, Action, Bindings, Caller, MAX_OPS, Reservation, Sequence, SessionId},
+    core::{Admission, Running},
+    session::{self, Bindings, MAX_OPS, Sequence},
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 pub(crate) use budget::{Budget, error_size};
@@ -19,12 +19,14 @@ pub(crate) use decode::rest as decode_operation;
 use decode::{Ops, Slot};
 use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::opcode::OpCode;
-pub(crate) use glidenfs_kernels::opcode::RunsOn;
+use glidenfs_kernels::{session_replay::replayable, status as nfsstat};
+use glidenfs_state::{Arrival, Channel, Flags};
 pub(crate) use op::{FileOp, Op};
+use placement::Needs;
 use request::Header;
 pub(crate) use request::{Admitted, Connection};
 
-// Keep the lease pinned until the RPC layer has sent the complete reply.
+/// One RPC call as the COMPOUND path sees it.
 pub(crate) struct Call<'a> {
     bindings: &'a mut Bindings,
     len: usize,
@@ -45,7 +47,6 @@ pub(crate) struct Call<'a> {
     /// request, not of the connection: a GSS connection can carry several
     /// principals, and a request that runs elsewhere must not read another's.
     pub(crate) principal: Option<std::sync::Arc<Principal>>,
-    pin: Option<crate::session::Pin>,
     /// The transport decides where an admitted COMPOUND runs. Off for a
     /// request whose reply the RPC layer still has to seal (RPCSEC_GSS) and
     /// for callers that have no transport: [`compound`] then runs it.
@@ -65,10 +66,6 @@ impl<'a> Call<'a> {
     pub(crate) fn admit(&mut self, who: Option<std::sync::Arc<Principal>>) {
         self.principal = who;
     }
-    /// The lease pin this call holds: it must outlive the reply's send.
-    pub(crate) fn take_pin(&mut self) -> Option<crate::session::Pin> {
-        self.pin.take()
-    }
     pub(crate) fn unauthenticated(len: usize, bindings: &'a mut Bindings) -> Self {
         Self {
             len,
@@ -79,7 +76,6 @@ impl<'a> Call<'a> {
             sys: None,
             principal: bindings.principal.clone(),
             bindings,
-            pin: None,
             defer: false,
             deferred: None,
         }
@@ -101,9 +97,10 @@ pub(crate) fn compound(
     let status_at = out.0.len();
     out.word(0);
     out.opaque(tag)?;
+    let count_at = out.0.len();
     let header = Header {
         status_at,
-        count_at: out.0.len(),
+        count_at,
     };
     out.word(0);
     if minor != 1 {
@@ -139,28 +136,31 @@ pub(crate) fn compound(
         Decoded::Malformed(e) => out.patch(status_at, e.0),
         Decoded::Answered { status, done } => header.patch(out, status, done),
         Decoded::Admitted {
-            reservation,
+            running,
             reply_start,
-            runs_on,
+            limit,
+            too_big,
+            needs,
         } => {
             let admitted = Admitted {
-                reservation,
+                running,
+                limit,
+                too_big,
                 header,
                 ops_tail,
                 reply_start,
                 count,
                 wrongsec: call.wrongsec,
-                runs_on,
+                needs,
             };
             if call.defer {
                 call.deferred = Some(admitted);
                 return Ok(());
             }
-            let conn = Connection {
+            let conn = Some(Connection {
                 bindings: call.bindings,
-                principal: call.principal.clone(),
-            };
-            admitted.run(identity, out, export, Some(conn))
+            });
+            admitted.run(identity, out, export, conn, true).map(drop)
         }
     }
 }
@@ -173,9 +173,13 @@ enum Decoded {
     Answered { status: u32, done: u32 },
     /// SEQUENCE admitted the request and its operations are left to run.
     Admitted {
-        reservation: Box<Reservation>,
+        running: Box<Running>,
         reply_start: usize,
-        runs_on: RunsOn,
+        /// The largest reply the operations may build, and the status that
+        /// says it would not fit (RFC 8881 §2.10.6.4).
+        limit: usize,
+        too_big: Status,
+        needs: Needs,
     },
 }
 
@@ -250,40 +254,12 @@ fn first(
     if let Op::Sequence(seq) = op {
         return sequenced(seq, ops, count, out, export, call, identity);
     }
-    let sessions = &export.sessions;
-    sessions.expire(&export.volume, std::time::Instant::now())?;
     match op {
-        Op::BindConn { id, direction } => bind_connection(*id, *direction, out, sessions, call)?,
-        Op::ExchangeId(args) => sessions.exchange_for(
-            args,
-            out,
-            Budget::UNLIMITED,
-            call.principal.as_deref().ok_or(SERVERFAULT)?,
-            Some(&export.volume),
-        )?,
-        Op::CreateSession(args) => {
-            let who = call.principal.clone().ok_or(SERVERFAULT)?;
-            sessions.create_for(
-                args,
-                out,
-                &export.volume,
-                Budget::UNLIMITED,
-                call.bindings,
-                &who,
-            )?
-        }
-        Op::DestroySession(id) => sessions.destroy_session(
-            *id,
-            None,
-            true,
-            Budget::UNLIMITED,
-            call.bindings,
-            call.principal.as_deref(),
-        )?,
-        Op::DestroyClientid(id) => {
-            let who = call.principal.as_deref().ok_or(SERVERFAULT)?;
-            sessions.destroy_client_for(*id, &export.volume, Budget::UNLIMITED, who)?
-        }
+        Op::BindConn { .. }
+        | Op::ExchangeId(_)
+        | Op::CreateSession(_)
+        | Op::DestroySession(_)
+        | Op::DestroyClientid(_) => bare(op, out, export, call)?,
         Op::Misplaced(
             OpCode::BindConnToSession
             | OpCode::ExchangeId
@@ -305,29 +281,110 @@ fn first(
     })
 }
 
-// BIND_CONN_TO_SESSION, alone in its COMPOUND (RFC 8881 §18.34).
-fn bind_connection(
-    id: SessionId,
-    direction: u32,
+// A session operation alone in its COMPOUND, without SEQUENCE.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn bare(
+    op: &Op<'_>,
     out: &mut Output,
-    sessions: &session::Sessions,
+    export: &crate::server::Export,
     call: &mut Call<'_>,
 ) -> Result<()> {
-    let session = sessions.find(id)?;
-    // RFC 8881 §18.35.3: a connection of another principal does not bind
-    // where BIND_CONN_TO_SESSION is enforced. The session is reported as
-    // unknown, so it is not told apart from one that is.
-    if !sessions.machine_permits(
-        session.client,
-        session::BIND_CONN_TO_SESSION,
-        call.principal.as_deref(),
-    )? {
-        return Err(BAD_SESSION);
+    let principal = call.principal.clone().ok_or(SERVERFAULT)?;
+    let arrival = Arrival {
+        conn: call.bindings.conn(),
+        caller: session::caller(&principal, call.sys),
+        // Only a slot compares requests.
+        identity: export.core.identity(&[]),
+        bytes: call.len,
+        ops: 1,
+        sequence: None,
+    };
+    let running = match export.core.admit(arrival, |_| None) {
+        Admission::Run(running, _) => running,
+        Admission::Refused(status) => return Err(status),
+        Admission::Replay { .. } | Admission::Uncached(_) => return Err(SERVERFAULT),
+    };
+    let answered = match op {
+        Op::BindConn { id, direction } => {
+            session::bind_conn(export, &running, *id, *direction, out, call.bindings)
+        }
+        Op::ExchangeId(args) => {
+            session::exchange_id(export, &running, args, out, Budget::UNLIMITED)
+        }
+        Op::CreateSession(args) => session::create_session(
+            export,
+            &running,
+            args,
+            out,
+            Budget::UNLIMITED,
+            call.bindings,
+        ),
+        Op::DestroySession(id) => session::destroy_session(
+            export,
+            &running,
+            *id,
+            true,
+            Budget::UNLIMITED,
+            call.bindings,
+        ),
+        Op::DestroyClientid(id) => {
+            session::destroy_client(export, &running, *id, Budget::UNLIMITED)
+        }
+        Op::Refused { .. }
+        | Op::Sequence(_)
+        | Op::Misplaced(_)
+        | Op::BackchannelCtl(_)
+        | Op::ReclaimComplete(_)
+        | Op::File(_) => Err(SERVERFAULT),
+    };
+    export.core.complete(running, None);
+    answered
+}
+
+/// The bytes SEQUENCE4resok takes: a session ID and five words (§18.46.1).
+const SEQUENCE_RESULT: usize = 16 + 5 * 4;
+
+/// The reply a request may build under its channel: the limit the operations
+/// run under, the room left for them, and the status that reports an overflow.
+type Room = std::result::Result<(usize, usize, Status), Status>;
+
+fn reply_room(fore: Channel, seq: &Sequence, count: u32, trailer: usize, written: usize) -> Room {
+    let (bound, overflow) =
+        //= rfc8881.txt#section-18.36.3
+        //# After the session is created, if a requester sends a request for which
+        //# the size of the reply would exceed ca_maxresponsesize_cached, the
+        //# replier will return NFS4ERR_REP_TOO_BIG_TO_CACHE, per the description in
+        //# Section 2.10.6.4.
+        glidenfs_kernels::reply::limit(fore.response, fore.cached, seq.cache);
+    //= rfc8881.txt#section-18.36.3
+    //# After the session is created, if a requester sends a request for which the
+    //# size of the reply would exceed this value, the replier will return
+    //# NFS4ERR_REP_TOO_BIG, per the description in Section 2.10.6.4.
+    let too_big = Status(overflow);
+    // Replay can arrive on a context with different RPC overhead.
+    //= rfc8881.txt#section-18.36.3
+    //# ca_maxresponsesize:
+    //# The maximum size of a COMPOUND or CB_COMPOUND reply that the
+    //# requester will accept from the replier including RPC headers
+    //# (see the ca_maxrequestsize definition).
+    let capacity = glidenfs_kernels::reply::capacity(bound, written, trailer);
+    //= rfc8881.txt#section-2.10.6.4
+    //# A replier MAY return
+    //# NFS4ERR_REP_TOO_BIG in the reply to SEQUENCE or CB_SEQUENCE, even if
+    //# the response would still exceed ca_maxresponsesize.
+    let (limit, room) = capacity.ok_or(too_big)?;
+    if count > 1 && room < seq.next_error {
+        return Err(too_big);
     }
-    let granted = call.bindings.bind(&session, direction)?;
-    out.0.extend_from_slice(&id);
-    out.words(&[granted, OK.0]);
-    Ok(())
+    Ok((limit, room, too_big))
+}
+
+fn refusal(status: Status) -> glidenfs_state::Status {
+    if status.0 == nfsstat::REP_TOO_BIG_TO_CACHE {
+        glidenfs_state::Status::RepTooBigToCache
+    } else {
+        glidenfs_state::Status::RepTooBig
+    }
 }
 
 // A COMPOUND that opens with SEQUENCE: admit it, then replay it or leave its
@@ -341,11 +398,13 @@ fn sequenced(
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Decoded> {
-    let mut seq = seq.clone();
-    seq.caller = Caller::new(call.principal.clone(), call.sys);
-    let (session, mut pin) = export.sessions.admit(seq.id, &export.volume)?;
-    seq.reclaim_needed = export.volume.reclaim_needed(session.client)?;
-    seq.revoked = export.volume.some_state_revoked(session.client)?;
+    let channel = export.core.backchannels.get(seq.id);
+    let window = channel.as_ref().map(|c| c.window());
+    let highest = window.map_or(u32::MAX, |w| w.highest);
+    let arrival = arrival(seq, highest, count, export, call, identity)?;
+    let written = out.0.len() + SEQUENCE_RESULT;
+    let trailer = call.trailer;
+    let mut room = None;
     //= rfc8881.txt#section-2.10.6.4
     //# A replier MAY return NFS4ERR_REQ_TOO_BIG
     //# as the status for the first operation (SEQUENCE or CB_SEQUENCE) in
@@ -355,45 +414,149 @@ fn sequenced(
     //# COMPOUND or CB_COMPOUND request (which means that at least one
     //# operation did execute and that the state of the slot in the reply
     //# cache does change).
-    let action = session.begin(&seq, identity, count, call.len, call.trailer, out)?;
-    // SP4_NONE allows implicit association, including a retransmission.
-    call.bindings.attach(&session);
-    pin.accept();
-    // RFC 8881 §8.3: a SEQUENCE on a lapsed lease renews it, and a courtesy
-    // client returns to service with the state it held.
-    if export.volume.courtesy_resume(session.client)? {
-        export.sessions.rearm(std::time::Instant::now())?;
-    }
-    call.pin = Some(pin);
-    Ok(match action {
-        Action::Cached { status, count } => Decoded::Answered {
-            status,
-            done: count,
-        },
-        Action::Uncached => {
-            let (op, status) = ops.get(1).map_or((OpCode::Illegal, BAD_XDR), |op| {
-                (op.code(), decode::opcode_status(op.code()))
-            });
-            out.words(&[op.wire(), status.0]);
-            if op == OpCode::Setattr {
-                out.word(0);
-            }
-            Decoded::Answered {
-                status: status.0,
-                done: 2,
-            }
+    let admission = export.core.admit(arrival, |fore| {
+        let fits = reply_room(fore, seq, count, trailer, written);
+        room = Some(fits);
+        fits.err().map(refusal)
+    });
+    let flags = match &admission {
+        Admission::Refused(status) => return Err(*status),
+        Admission::Run(_, flags) | Admission::Replay { flags, .. } | Admission::Uncached(flags) => {
+            *flags
         }
-        // `session` ends here: the reservation holds the only reference this
-        // request adds, which DESTROY_SESSION counts.
-        Action::Execute(reservation) => Decoded::Admitted {
-            reservation,
+    };
+    let channel = channel.ok_or(SERVERFAULT)?;
+    let (limit, room, too_big) = room.ok_or(SERVERFAULT)??;
+    // SP4_NONE allows implicit association, including a retransmission.
+    call.bindings.attach(seq.id);
+    let window = match (&admission, window) {
+        (Admission::Run(..), Some(admitted)) => channel.accepted(
+            admitted,
+            seq.slot,
+            seq.highest,
+            count,
+            |highest, release| export.core.recall_slots(seq.id, highest, release),
+        ),
+        _ => channel.window(),
+    };
+    sequence_result(
+        seq,
+        window.highest,
+        window.target,
+        flags,
+        channel.status(),
+        out,
+    );
+    Ok(match admission {
+        Admission::Replay { reply, .. } => replay(&reply, (room, too_big), out)?,
+        Admission::Uncached(_) => uncached(ops, out),
+        Admission::Run(running, _) => Decoded::Admitted {
+            running: Box::new(running),
             reply_start: out.0.len(),
-            runs_on: (1..count)
+            limit,
+            too_big,
+            needs: (1..count)
                 .filter_map(|i| ops.get(i))
-                .map(Op::runs_on)
+                .map(Needs::of)
                 .max()
-                .unwrap_or(RunsOn::Either),
+                .unwrap_or(Needs::Memory),
         },
+        Admission::Refused(status) => return Err(status),
+    })
+}
+
+/// What `Core::admit` is told of a request that opens with SEQUENCE.
+fn arrival(
+    seq: &Sequence,
+    highest_granted: u32,
+    count: u32,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+    identity: &[u8],
+) -> Result<Arrival> {
+    let principal = call.principal.clone().ok_or(SERVERFAULT)?;
+    Ok(Arrival {
+        conn: call.bindings.conn(),
+        caller: session::caller(&principal, call.sys),
+        identity: export.core.identity(identity),
+        bytes: call.len,
+        ops: count,
+        sequence: Some(glidenfs_state::Sequence {
+            session: seq.id,
+            slot: seq.slot,
+            serial: seq.serial,
+            cache: seq.cache,
+            highest_granted,
+            refuse_run: None,
+        }),
+    })
+}
+
+/// A retry: the cached results, if they fit this transport's room.
+fn replay(reply: &[u8], (room, too_big): (usize, Status), out: &mut Output) -> Result<Decoded> {
+    let (status, rest) = reply.split_first_chunk::<4>().ok_or(SERVERFAULT)?;
+    let (done, tail) = rest.split_first_chunk::<4>().ok_or(SERVERFAULT)?;
+    if tail.len() > room {
+        return Err(too_big);
+    }
+    out.0.extend_from_slice(tail);
+    Ok(Decoded::Answered {
+        status: u32::from_be_bytes(*status),
+        done: u32::from_be_bytes(*done),
+    })
+}
+
+/// A retry of a request whose reply was not kept: the second operation is
+/// NFS4ERR_RETRY_UNCACHED_REP, or says why it does not decode.
+fn uncached(ops: &Ops<'_, '_>, out: &mut Output) -> Decoded {
+    let (op, status) = ops.get(1).map_or((OpCode::Illegal, BAD_XDR), |op| {
+        (op.code(), decode::opcode_status(op.code()))
+    });
+    out.words(&[op.wire(), status.0]);
+    if op == OpCode::Setattr {
+        out.word(0);
+    }
+    Decoded::Answered {
+        status: status.0,
+        done: 2,
+    }
+}
+
+/// The SEQUENCE result (RFC 8881 §18.46.1). Its flags are recomputed on a
+/// replay (§2.10.6.1.1). The callback path bits are the backchannel's, which
+/// sees every connection of the session; State's `callback_down` knows one.
+fn sequence_result(
+    seq: &Sequence,
+    highest: u32,
+    target: u32,
+    flags: Flags,
+    callback: u32,
+    out: &mut Output,
+) {
+    let bit = |set: bool, bit: u32| if set { bit } else { 0 };
+    let status = callback
+        | bit(flags.reclaim_needed, session::RESTART_RECLAIM_NEEDED)
+        | bit(flags.revoked, session::EXPIRED_SOME_STATE_REVOKED);
+    out.0.extend_from_slice(&seq.id.0.to_be_bytes());
+    out.words(&[seq.serial, seq.slot, highest, target, status]);
+}
+
+/// What a slot replays: the COMPOUND's status, its result count and the bytes
+/// after SEQUENCE's result. `None` when the slot keeps nothing.
+fn cached_reply(
+    cache: bool,
+    count: u32,
+    status: u32,
+    done: u32,
+    suffix: &[u8],
+) -> Option<std::sync::Arc<[u8]>> {
+    replayable(cache, count).then(|| {
+        status
+            .to_be_bytes()
+            .into_iter()
+            .chain(done.to_be_bytes())
+            .chain(suffix.iter().copied())
+            .collect()
     })
 }
 

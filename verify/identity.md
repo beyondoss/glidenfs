@@ -158,7 +158,7 @@ and [§18.36.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.4).
    [SEQ_FALSE_RETRY](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.3.1).
    That rule differs from standalone CREATE_SESSION sequencing.
    [Recovery](../crates/glidenfs/src/volume/recovery.rs) currently binds a
-   signed export to one grant and [grace records](../crates/glidenfs/src/volume/grace.rs)
+   signed export to one grant and [grace records](../crates/state/src/recovery.rs)
    use owner and verifier. Preserve principal separation across restart,
    recheck permissions on reclaim and verify revocation of one grant leaves
    the other functional.

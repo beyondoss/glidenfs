@@ -30,7 +30,7 @@ fn other_of(id: Stateid) -> [u32; 3] {
 /// A session whose reply cache holds a COMPOUND of several operations.
 fn roomy(f: &Fixture) -> Result<Peer> {
     let (session, client) = f.sized_session(2048, 8192, 4096)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     Ok(Peer { session, serial: 0 })
 }
 
@@ -103,7 +103,7 @@ fn st_delegation_current_claims_are_never_grace() -> Result<()> {
     let mut p = Peer { session, serial: 0 };
     for complete in [false, true] {
         if complete {
-            f.export.volume.complete(client)?;
+            f.export.reclaim_completed(client)?;
         }
         for claim in [2_u32, 5] {
             // OPEN4_NOCREATE, the claim, the delegation stateid, then for

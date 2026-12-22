@@ -49,6 +49,8 @@ def workload():
                         (100000, 100, FILE_SYNC), (0, 4096, FILE_SYNC), (1048576, 4096, FILE_SYNC),
                         (8192, 4096, DATA_SYNC), (3, 5000, FILE_SYNC)]:
         op("write", path="fs", off=off, len=ln, stable=st)
+    # R: a second client that opens and leaves, so recovery records are written between data writes
+    op("client", path="fs")
     # B: UNSTABLE + COMMIT (whole file and a range)
     op("create", path="fc")
     op("write", path="fc", off=0, len=16384, stable=UNSTABLE)
@@ -60,10 +62,12 @@ def workload():
     op("write", path="fc", off=0, len=16384, stable=UNSTABLE)
     op("commit", path="fc", off=4096, count=4096)
     op("commit", path="fc", off=0, count=0)
+    op("client", path="fc")
     # C: UNSTABLE never committed
     op("create", path="fu")
     op("write", path="fu", off=0, len=8192, stable=UNSTABLE)
     op("write", path="fu", off=8192, len=4096, stable=UNSTABLE)
+    op("client", path="fu")
     # D: SETATTR(size)
     op("create", path="ft")
     op("write", path="ft", off=0, len=65536, stable=FILE_SYNC)
@@ -149,7 +153,9 @@ def random_workload(seed, count):
                 files[name] = 0
                 op("create", path=name)
         elif name in files:
-            if r < 0.6:
+            if rng.random() < 0.05:
+                op("client", path=name)
+            elif r < 0.6:
                 size = files[name]
                 if rng.random() < (0.4 if name in dirty else 0.6):
                     off, ln = rng.randrange(0, max(size, 1) + 8192), rng.choice([100, 4096, 5000, 8192, 20000])

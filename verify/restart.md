@@ -208,7 +208,7 @@ expectations, including fileid equal to the backing inode on real files.
 
 ## Recovery state exploration
 
-Run the [Stateright model](../crates/glidenfs/src/volume/grace/tests/stateright.rs)
+Run the [Stateright model](../crates/glidenfs/src/volume/tests/recovery.rs)
 with scratch space for disposable snapshots. Run the separate proof with
 Verus `0.2026.11.02.8bf68ee` on PATH and its Rust 1.99.1 toolchain.
 The ordinary build uses the workspace Rust pin. Keep the two target

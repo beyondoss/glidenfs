@@ -36,7 +36,7 @@ const NOSPC: u32 = 28;
 const DELAY: u32 = 10_008;
 const GRACE: u32 = 10_013;
 /// More CREATE_SESSIONs than the slot pool can grant at 16 slots each (a pool of 64 MiB over 71 KiB a slot).
-const DEMAND_SESSIONS: u32 = 120;
+const DEMAND_SESSIONS: u32 = 2_200;
 /// Opens of the file that wait for Linux to leave its grace period before it grants a delegation.
 const GRANT_TRIES: u32 = 60;
 const RETRY: Duration = Duration::from_millis(500);

@@ -9,13 +9,14 @@
 )]
 use super::*;
 use crate::status::FBIG;
+use crate::{ids::ClientId, volume::tests::Served};
 use std::process::Command;
 
 pub(super) const ANONYMOUS: [u8; 16] = [0; 16];
 
 pub(super) fn export(
     content: &[u8],
-    test: impl FnOnce(&Volume, &Arc<Node>, &Path) -> Result<()>,
+    test: impl FnOnce(&Served, ObjectId, &Path) -> Result<()>,
 ) -> Result<()> {
     let root =
         std::env::temp_dir().join(format!("glidenfs-gaps-{:x}", u64::from_be_bytes(random()?)));
@@ -23,9 +24,9 @@ pub(super) fn export(
     let run = || -> Result<()> {
         let path = root.join("file");
         std::fs::write(&path, content)?;
-        let volume = Volume::new(&root)?;
-        let node = volume.open_child(&volume.root, b"file")?;
-        test(&volume, &node, &path)
+        let volume = Served::new(&root)?;
+        let node = volume.child(volume.root_id(), b"file")?;
+        test(&volume, node, &path)
     };
     let result = run();
     std::fs::remove_dir_all(root)?;
@@ -120,7 +121,7 @@ fn rlimit_child() -> Result<()> {
     rustix::process::setrlimit(rustix::process::Resource::Fsize, limit)?;
     export(b"", |volume, node, _| {
         let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(node.clone()));
+        files.set(Handle::Real(node));
         for stable in [0, 2] {
             // Crossing the limit writes the part below it.
             let n = write_op(&mut files, ANONYMOUS, 0, stable, &vec![1; 8192])?;

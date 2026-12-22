@@ -18,20 +18,25 @@
 
 // Leaves: they import only each other (verify/duvet/test_layering.py).
 mod buffers;
+mod core;
 mod ids;
 mod limits;
 mod random;
 mod report;
 mod status;
 mod sync;
+#[cfg(test)]
+mod testing;
 mod wake;
 mod xdr;
 
 mod rpc;
 mod server;
 mod supervisor;
-pub use server::serve_until;
 /// Shorten the lease in this process. Fixture builds only.
+#[cfg(feature = "fixture")]
+pub use core::fixture_parked_requests;
+pub use server::serve_until;
 #[cfg(feature = "fixture")]
 pub use session::set_fixture_lease_seconds;
 pub use supervisor::run;

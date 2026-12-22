@@ -21,6 +21,7 @@
 #![allow(missing_docs)]
 // Verus proves every index below is in bounds (loop invariants).
 #![allow(clippy::indexing_slicing)]
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
@@ -71,7 +72,7 @@ pub enum Grant {
 }
 
 /// The authenticated caller, byte-comparable and never parsed.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Principal {
     /// Exported GSS source name.
     Gss(Vec<u8>),

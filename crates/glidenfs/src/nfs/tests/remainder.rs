@@ -284,7 +284,7 @@ fn secinfo_no_name_lists_exactly_the_accepted_services() -> Result<()> {
     let mut f = Fixture::new()?;
     let acceptor =
         crate::rpc::krb5i::Acceptor::new("nfs/localhost@GLIDENFS.TEST", "alice@GLIDENFS.TEST")?;
-    f.export.sessions.integrity = Some(acceptor);
+    f.export.integrity = Some(acceptor);
     for (services, listed) in [
         (Services::standard(), vec![2_u32, 3]),
         (
@@ -312,8 +312,8 @@ fn secinfo_no_name_lists_exactly_the_accepted_services() -> Result<()> {
             vec![1],
         ),
     ] {
-        let acceptor = f.export.sessions.integrity.take().ok_or(BAD_XDR)?;
-        f.export.sessions.integrity = Some(acceptor.accept(services).map_err(|_| BAD_XDR)?);
+        let acceptor = f.export.integrity.take().ok_or(BAD_XDR)?;
+        f.export.integrity = Some(acceptor.accept(services).map_err(|_| BAD_XDR)?);
         let mut req = f.request(256, 1)?;
         req.words(&[52, 0]);
         let tail = f.run(&req, 0, 4)?;

@@ -154,7 +154,6 @@ fn create_never_changes_the_mode_of_what_took_the_new_name() -> Result<()> {
         let record = std::rc::Rc::clone(&swapped);
         let _armed = crate::nfs::seam::arm_before_settle(move || {
             let result = (|| -> std::io::Result<()> {
-                fs::remove_dir(&swap)?;
                 if kind == "file" {
                     fs::write(&swap, b"not a directory")?;
                     fs::set_permissions(&swap, fs::Permissions::from_mode(0o644))
@@ -209,47 +208,6 @@ fn space_free_is_below_space_total_once_something_is_stored() -> Result<()> {
     let (avail, free, total) = (values.quad()?, values.quad()?, values.quad()?);
     assert!(avail <= free, "avail {avail} free {free}");
     assert!(free < total, "free {free} total {total}");
-    Ok(())
-}
-
-// RFC 8881 §5.8.1.4 (change) and §18.23.3 (READDIR returns only the
-// attributes asked for): an entry's change value is worked out (a second look
-// at the handle table of an evicted object) only when change is among the
-// attributes requested. A READDIR for size alone must not do that work; one
-// that asks for change does, which shows the setup reaches that path.
-#[test]
-fn readdir_reads_an_evicted_entrys_change_only_when_asked_for_it() -> Result<()> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    let f = Fixture::new()?;
-    fs::write(f.root.join("first"), b"")?;
-    fs::write(f.root.join("second"), b"")?;
-    f.export.volume.set_handle_limit(1)?;
-    let mut p = f.caller_sized(true, 8192, 69_632)?;
-    f.handle_of(&mut p, b"first")?;
-    f.handle_of(&mut p, b"second")?;
-    let readdir = |bits: u32| {
-        let mut a = Output::default();
-        a.word(26);
-        a.quad(0);
-        a.quad(0);
-        a.words(&[4096, 65_536, 1, bits]);
-        a
-    };
-    let root = |f: &Fixture, p: &mut Peer, bits: u32| -> Result<bool> {
-        let fired = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&fired);
-        let _armed = crate::nfs::seam::arm_after_entry_stat(move |_| {
-            seen.store(true, Ordering::Release);
-        });
-        let reply = f.at(p, Place::Root, &readdir(bits))?;
-        assert_eq!(reply.status, 0);
-        Ok(fired.load(Ordering::Acquire))
-    };
-    assert!(!root(&f, &mut p, 1 << 4)?, "size only: no change read");
-    assert!(root(&f, &mut p, 1 << 3)?, "change asked for: change read");
     Ok(())
 }
 

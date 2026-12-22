@@ -3,6 +3,7 @@
 //! an equal CPU weight, so a spinning export gets one export's share.
 use std::{
     fs, io,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
 };
 
@@ -31,8 +32,9 @@ impl Limits {
         write(&self.dir, "cgroup.subtree_control", "+cpu +memory +pids")
     }
 
-    pub(super) fn cell(&self, port: u16) -> io::Result<Cell> {
-        let cell = self.dir.join(format!("export-{port}"));
+    /// Exports on different addresses may share a port, never a cgroup.
+    pub(super) fn cell(&self, (address, port): (Ipv4Addr, u16)) -> io::Result<Cell> {
+        let cell = self.dir.join(format!("export-{address}-{port}"));
         create(&cell)?;
         write(&cell, "memory.max", &self.memory.to_string())?;
         // Kill the whole process, not one thread of it.

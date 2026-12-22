@@ -308,8 +308,13 @@ fn two_conflicting_opens_have_exactly_one_winner() {
     let rounds = budget("GNFS_ROUNDS", 150) as usize;
     let run = || -> Res<()> {
         let mut a = Client::new(2)?;
-        let b = Client::new(2)?;
+        let mut b = Client::new(2)?;
         let fh = make_file(&mut a, b"share")?;
+        // Each client holds a file of its own, so that neither is stateless
+        // between rounds: on a recovering export a stateless client's OPEN
+        // waits for its record to be written, and it would lose every time.
+        a.open(1, 0, b"keep", How::Create(b"keep-a"))?;
+        b.open(1, 0, b"keep", How::Create(b"keep-b"))?;
         let results = pair(
             rounds,
             [(a, fh.clone()), (b, fh)],
@@ -1012,6 +1017,98 @@ fn rename(c: &mut Client, dir: &[u8], from: &str, to: &str) -> Res<u32> {
     d.ok(nfs::PUTFH)?;
     d.ok(32)?;
     d.op(29)
+}
+
+/// The verifier and the names of one READDIR of `dir`, whole.
+fn listing(c: &mut Client, dir: &[u8]) -> Res<(u64, Vec<Vec<u8>>)> {
+    let mut ops = put(dir);
+    ops.words(&[nfs::READDIR, 0, 0, 0, 0, 8192, 8192, 0]);
+    let done = c.run(&ops, 2)?;
+    let mut d = Dec(&done.rest);
+    d.ok(nfs::PUTFH)?;
+    d.ok(nfs::READDIR)?;
+    let verifier = d.quad()?;
+    let mut names = Vec::new();
+    while d.boolean()? {
+        d.quad()?;
+        names.push(d.opaque(255)?.to_vec());
+        d.bitmap()?;
+        d.opaque(64)?;
+    }
+    if !d.boolean()? {
+        return fail("a listing without EOF");
+    }
+    names.sort();
+    Ok((verifier, names))
+}
+
+fn subdirectory(c: &mut Client, parent: &[u8], name: &str) -> Res<Vec<u8>> {
+    let status = mkdir(c, parent, name)?;
+    if status != nfs::OK {
+        return fail(format!("CREATE {name}: status {status}"));
+    }
+    let mut ops = put(parent);
+    ops.word(15).opaque(name.as_bytes()).word(10); // LOOKUP, GETFH
+    let done = c.run(&ops, 3)?;
+    let mut d = Dec(&done.rest);
+    d.ok(nfs::PUTFH)?;
+    d.ok(15)?;
+    d.ok(10)?;
+    Ok(d.opaque(128)?.to_vec())
+}
+
+/// RFC 8881 §5.8.1.4, change: "A value created by the server that the client
+/// can use to determine if file data, directory contents, or attributes of
+/// the object have been modified." The READDIR cookie verifier here is that
+/// value, so two listings under one verifier hold the same contents, and each
+/// holds the renamed entry under exactly one of its names (§18.26.3: RENAME
+/// "MUST" be atomic to the client).
+#[test]
+fn a_listing_beside_renames_is_one_state_of_the_directory() {
+    let _turn = serial();
+    let rounds = budget("GNFS_ROUNDS", 150);
+    let run = || -> Res<()> {
+        let mut reader = Client::new(2)?;
+        let mut writer = Client::new(2)?;
+        let root = writer.dir.clone();
+        let dir = subdirectory(&mut writer, &root, "listed")?;
+        for name in (0..16).map(|n| format!("still{n}")).chain(["a".into()]) {
+            subdirectory(&mut writer, &dir, &name)?;
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let renames = s.spawn(|| -> Res<()> {
+                let result = (0..rounds).try_for_each(|k| {
+                    let (from, to) = if k % 2 == 0 { ("a", "b") } else { ("b", "a") };
+                    match rename(&mut writer, &dir, from, to)? {
+                        nfs::OK => Ok(()),
+                        status => fail(format!("RENAME: status {status}")),
+                    }
+                });
+                done.store(true, std::sync::atomic::Ordering::Release);
+                result
+            });
+            let mut seen = std::collections::HashMap::new();
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let (verifier, names) = listing(&mut reader, &dir)?;
+                let moved = names.iter().filter(|n| matches!(&n[..], b"a" | b"b"));
+                if moved.count() != 1 || names.len() != 17 {
+                    return fail(format!("a torn listing under {verifier}: {names:?}"));
+                }
+                if let Some(first) = seen.insert(verifier, names.clone())
+                    && first != names
+                {
+                    return fail(format!(
+                        "verifier {verifier} listed {first:?} and then {names:?}"
+                    ));
+                }
+            }
+            renames.join().map_err(|_| "the renaming thread panicked")?
+        })
+    };
+    if let Err(e) = run() {
+        panic!("{e}");
+    }
 }
 
 /// RFC 8881 §5.8.1.4 and §18.4, §18.25, §18.29: every namespace operation

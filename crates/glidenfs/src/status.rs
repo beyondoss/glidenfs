@@ -62,8 +62,10 @@ pub(crate) const COMPLETE_ALREADY: Status = Status(10054);
 pub(crate) const CONN_NOT_BOUND_TO_SESSION: Status = Status(10055);
 pub(crate) const MISORDERED: Status = Status(10063);
 pub(crate) const SEQUENCE_POS: Status = Status(10064);
+pub(crate) const FILE_OPEN: Status = Status(10046);
+pub(crate) const REQ_TOO_BIG: Status = Status(nfsstat::REQ_TOO_BIG);
+pub(crate) const TOO_MANY_OPS: Status = Status(nfsstat::TOO_MANY_OPS);
 pub(crate) const REP_TOO_BIG: Status = Status(nfsstat::REP_TOO_BIG);
-#[cfg(test)]
 pub(crate) const REP_TOO_BIG_TO_CACHE: Status = Status(nfsstat::REP_TOO_BIG_TO_CACHE);
 pub(crate) const RETRY_UNCACHED_REP: Status = Status(10068);
 pub(crate) const OP_NOT_IN_SESSION: Status = Status(10071);

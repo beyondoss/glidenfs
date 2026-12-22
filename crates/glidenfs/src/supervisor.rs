@@ -110,7 +110,10 @@ impl Supervisor {
             let mut argv = vec![exports.clone()];
             argv.extend_from_slice(flag_words);
             argv.extend_from_slice(group.words);
-            let cell = limits.as_ref().map(|l| l.cell(group.port)).transpose()?;
+            let cell = limits
+                .as_ref()
+                .map(|l| l.cell(group.address()))
+                .transpose()?;
             tenants.push(Tenant::new(
                 group.port,
                 argv,

@@ -1,0 +1,317 @@
+//! The private `State`, and `step`, the only way it changes.
+
+use crate::bounded::{Bounded, Limit, Weigh};
+use crate::files::{Cold, Node};
+use crate::holding::Holding;
+use crate::op::{MAX_OWNER, Op, StateId};
+use crate::plan::{Done, Outcome, Owner, Plan, Ticket, Turn, Work};
+use crate::recovery::{Book, Recovery};
+use crate::reserve::{Reservations, Resource};
+use crate::session::{Client, Request, Session};
+use crate::types::{ClientId, Conn, Handle, Key, RequestId, SessionId, Types};
+use alloc::collections::{BTreeMap, VecDeque};
+use glidenfs_kernels::{courtesy::Standing, range::Range, session_replay::IDENTITY_BYTES};
+
+/// Most slots one session is granted.
+pub const SLOTS: u32 = 64;
+/// The largest `ca_maxresponsesize_cached` granted, as CREATE_SESSION says it.
+pub(crate) const CACHED_REPLY: u32 = 2128;
+/// The same, as memory is counted.
+pub const CACHED_REPLY_BYTES: usize = CACHED_REPLY as usize;
+/// A slot's own record, with a principal name of up to 256 bytes.
+pub const RECORD_BYTES: usize = 512;
+/// The tail digest of a request identity.
+const DIGEST_BYTES: usize = 16;
+/// Reserved for one slot: the cached reply, the request identity and the
+/// record. It does not grow with `ca_maxrequestsize`.
+pub const SLOT_BYTES: usize = CACHED_REPLY_BYTES + IDENTITY_BYTES + DIGEST_BYTES + RECORD_BYTES;
+/// Reserved for a session beside its slots: its record and its connections.
+pub const SESSION_BYTES: usize = 1024;
+
+/// The limits of one export.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Limits {
+    /// Client records.
+    pub clients: Limit,
+    /// Sessions and the memory they reserve.
+    pub sessions: Limit,
+    /// Requests without SEQUENCE that may be running at once.
+    pub bare: usize,
+    /// Open and lock stateids, revoked ones included. An open keeps its
+    /// file's handle resident, so this is also the most resident places opens
+    /// can pin: the handle table must have one more for every request that
+    /// can run at once.
+    pub states: Limit,
+    /// Open stateids, within `states`.
+    pub opens: usize,
+    /// Lock stateids, within `states`.
+    pub lock_states: usize,
+    /// Locked byte ranges.
+    pub ranges: Limit,
+    /// Locked byte ranges under one lock stateid.
+    pub ranges_per_state: usize,
+    /// Resident objects. A full table with nothing to give up refuses.
+    pub handles: Limit,
+    /// Change values kept of objects that were given up after they changed.
+    /// Give it as many as the server can name, so that none is ever refused.
+    pub cold: Limit,
+    /// Files that may keep a descriptor to learn of a failed flush. Beyond it
+    /// a WRITE is made stable.
+    pub witnesses: usize,
+    /// Courtesy clients kept at once.
+    pub courtesy: usize,
+    /// The lease, in the unit of the time given to `step`.
+    pub lease: u64,
+}
+
+impl Limits {
+    /// The limits a server runs one export with.
+    pub fn export() -> Self {
+        let limit = |count, bytes, share| Limit {
+            count,
+            bytes,
+            share,
+        };
+        Self {
+            // A thousand clients under one principal restart together (audit
+            // row REBT); half a table is left for everyone else.
+            clients: limit(4096, 4 << 20, 2048),
+            sessions: limit(4096, 64 << 20, 2048),
+            bare: 256,
+            states: limit(65_536, (65_536 / 16) * MAX_OWNER, 16_384),
+            opens: 1024,
+            lock_states: 4096,
+            ranges: limit(65_536, 4 << 20, 65_536),
+            ranges_per_state: 4096,
+            handles: limit(65_536, 16 << 20, 65_536),
+            cold: limit(1 << 20, 64 << 20, 1 << 20),
+            witnesses: 4096,
+            courtesy: 128,
+            lease: 90,
+        }
+    }
+}
+
+/// All shared protocol state of one export. Every field is private to the
+/// crate. Each public method is one atomic step: it takes data, runs nothing,
+/// and says what the caller has to do.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct State<T: Types> {
+    pub(crate) limits: Limits,
+    pub(crate) clients: Bounded<ClientId, Client<T>>,
+    pub(crate) sessions: Bounded<SessionId, Session<T>>,
+    pub(crate) requests: Bounded<Key, Request<T>>,
+    /// Open and lock stateids, by the `other` of the stateid.
+    pub(crate) states: Bounded<u64, Holding<T>>,
+    /// Locked ranges, by lock stateid and first byte.
+    pub(crate) ranges: Bounded<(u64, u64), Range>,
+    pub(crate) nodes: Bounded<T::Object, Node<T>>,
+    /// Handles by last use, oldest first: what a full table gives up.
+    pub(crate) idle: BTreeMap<u64, T::Object>,
+    pub(crate) uses: u64,
+    pub(crate) cold: Bounded<T::Object, Cold>,
+    /// The change value of an object nothing has touched in this instance.
+    pub(crate) seed: u64,
+    /// Witnesses held or being opened.
+    pub(crate) witnesses: usize,
+    /// Names removed so far, to tell a lookup that may be stale.
+    pub(crate) unnamings: u64,
+    pub(crate) book: Book,
+    pub(crate) reserved: Reservations<T>,
+    /// Revoked stateids in `states`.
+    pub(crate) revoked: usize,
+    /// The last `other` given out. Never reused (RFC 8881 §8.2.4).
+    pub(crate) issued: u64,
+    /// A flush or an undo failed: nothing may report success again.
+    pub(crate) failed: bool,
+    /// A step did not end.
+    #[cfg(test)]
+    pub(crate) spun: bool,
+}
+
+/// What one step is building.
+pub(crate) struct Ctx<T: Types> {
+    pub now: u64,
+    pub out: Outcome<T>,
+    /// Waiting requests to try again.
+    pub woken: VecDeque<Key>,
+}
+
+impl<T: Types> Ctx<T> {
+    fn new(now: u64) -> Self {
+        Self {
+            now,
+            out: Outcome::default(),
+            woken: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn plan(&mut self, work: Work<T>, owner: Owner) {
+        self.out.plans.push(Plan {
+            ticket: Ticket(owner),
+            work,
+        });
+    }
+
+    pub(crate) fn turn(&mut self, id: RequestId, turn: Turn<T>) {
+        self.out.turns.push((id, turn));
+    }
+
+    pub(crate) fn wake(&mut self, keys: impl IntoIterator<Item = Key>) {
+        #[cfg(not(feature = "mut_forget_wake"))]
+        self.woken.extend(keys);
+        #[cfg(feature = "mut_forget_wake")]
+        drop(keys.into_iter());
+    }
+}
+
+impl<T: Types> State<T> {
+    /// The state at server start. `recovery` is what the previous instance
+    /// left on disk; without it nothing can be reclaimed. `seed` is this
+    /// instance's first change value (`kernels::change::seed`).
+    pub fn new(limits: Limits, recovery: Option<Recovery>, seed: u64) -> Self {
+        let requests = limits
+            .sessions
+            .count
+            .saturating_mul(SLOTS as usize)
+            .saturating_add(limits.bare);
+        Self {
+            limits,
+            clients: Bounded::new(limits.clients),
+            sessions: Bounded::new(limits.sessions),
+            requests: Bounded::new(Limit {
+                count: requests,
+                bytes: usize::MAX,
+                share: requests,
+            }),
+            states: Bounded::new(limits.states),
+            ranges: Bounded::new(limits.ranges),
+            nodes: Bounded::new(limits.handles),
+            idle: BTreeMap::new(),
+            uses: 0,
+            cold: Bounded::new(limits.cold),
+            seed,
+            witnesses: 0,
+            unnamings: 0,
+            book: Book::new(recovery, limits.lease),
+            reserved: Reservations::default(),
+            revoked: 0,
+            issued: 0,
+            failed: false,
+            #[cfg(test)]
+            spun: false,
+        }
+    }
+
+    /// Run one step, then move everything it woke.
+    pub(crate) fn step(
+        &mut self,
+        now: u64,
+        apply: impl FnOnce(&mut Self, &mut Ctx<T>),
+    ) -> Outcome<T> {
+        let mut ctx = Ctx::new(now);
+        apply(self, &mut ctx);
+        // For the model: requests that wake each other for ever would hold
+        // the lock for ever, so a step this long is a broken property there
+        // and not a hang.
+        #[cfg(test)]
+        let mut moved = 0;
+        while let Some(key) = ctx.woken.pop_front() {
+            #[cfg(test)]
+            {
+                moved += 1;
+                if moved > 256 {
+                    self.spun = true;
+                    break;
+                }
+            }
+            self.advance(&mut ctx, key);
+        }
+        ctx.out
+    }
+
+    /// Start one operation of an admitted request. Its turn is in the outcome
+    /// under `handle.id()`, or the request is parked.
+    pub fn operation(&mut self, now: u64, handle: &Handle, op: Op<T>) -> Outcome<T> {
+        let id = handle.0;
+        self.step(now, |state, ctx| state.begin(ctx, id, op))
+    }
+
+    /// A plan ended. A callback's reply or timeout arrives this way too.
+    pub fn finished(&mut self, now: u64, ticket: Ticket, done: Done<T>) -> Outcome<T> {
+        self.step(now, |state, ctx| state.settle_plan(ctx, ticket.0, done))
+    }
+
+    /// The request is answered: record the reply in its slot and give up the
+    /// slot and the lease. Call it before sending: a client may destroy the
+    /// session or itself as soon as it reads the reply.
+    pub fn complete(&mut self, now: u64, handle: Handle, reply: Option<T::Reply>) -> Outcome<T> {
+        self.step(now, |state, ctx| state.answered(ctx, handle.0, reply))
+    }
+
+    /// A parked request reached its deadline.
+    pub fn timeout(&mut self, now: u64, id: RequestId) -> Outcome<T> {
+        self.step(now, |state, ctx| state.expire_wait(ctx, id))
+    }
+
+    /// The periodic scan: leases, courtesy and grace.
+    pub fn tick(&mut self, now: u64) -> Outcome<T> {
+        self.step(now, |state, ctx| {
+            state.tick_leases(ctx);
+            state.tick_grace(ctx);
+        })
+    }
+
+    /// The client answered on a session's backchannel (§8.3). It does not
+    /// bring back a client whose lease already ran out.
+    pub fn renew_session(&mut self, now: u64, session: SessionId) {
+        let Some(client) = self.sessions.get(session).map(|s| s.client) else {
+            return;
+        };
+        let lease = self.limits.lease;
+        if let Some(c) = self.clients.get_mut(client)
+            && (cfg!(feature = "mut_callback_revives")
+                || c.standing == Standing::Active && now < c.renewed.saturating_add(lease))
+        {
+            c.renewed = now;
+        }
+    }
+
+    /// A flush, an undo or a recovery write failed: the export no longer
+    /// reports success. The server's own operations ask before they run.
+    pub fn fenced(&self) -> bool {
+        self.failed
+    }
+
+    /// A connection closed.
+    pub fn closed(&mut self, conn: Conn) {
+        self.unbind(conn);
+    }
+
+    /// The export stops reporting success. Everyone waiting is told now.
+    pub(crate) fn fence(&mut self, ctx: &mut Ctx<T>) {
+        if !self.failed {
+            self.failed = true;
+            ctx.wake(self.reserved.everyone());
+        }
+    }
+
+    pub(crate) fn wake(&mut self, ctx: &mut Ctx<T>, resource: Resource<T>) {
+        ctx.wake(self.reserved.waiters(resource));
+    }
+
+    pub(crate) fn fresh_stateid(&mut self) -> StateId {
+        self.issued = self.issued.saturating_add(1);
+        StateId {
+            seq: 1,
+            other: self.issued,
+        }
+    }
+}
+impl Weigh for Range {
+    /// The lock stateid it is under is the first half of its key.
+    type By = ();
+    fn weight(&self) -> usize {
+        size_of::<Self>()
+    }
+}

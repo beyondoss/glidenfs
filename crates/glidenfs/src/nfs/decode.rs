@@ -19,7 +19,7 @@
 use super::{FileOp, Op};
 use crate::{
     ids::ClientId,
-    session::{CreateSessionArgs, ExchangeArgs, MAX_OPS, Offer, Sequence},
+    session::{CreateSessionArgs, ExchangeArgs, MAX_OPS, Offer, Sequence, SessionId},
     status::{NOT_ONLY_OP, NOTSUPP, OP_ILLEGAL, RETRY_UNCACHED_REP, SEQUENCE_POS},
     volume::{
         Bitmap, StateId,
@@ -185,7 +185,7 @@ fn first<'a>(code: OpCode, count: u32, x: &mut Input<'a>, slot: &mut Slot<'a>) -
 }
 
 fn bind_conn<'a>(x: &mut Input<'a>) -> Result<Op<'a>> {
-    let id = x.fixed()?;
+    let id = session_id(x)?;
     let direction = x.word()?;
     x.boolean()?;
     // channel_dir_from_client4 is an XDR enum (§15.1.1.1).
@@ -255,7 +255,7 @@ pub(crate) fn rest<'a>(code: OpCode, x: &mut Input<'a>, slot: &mut Slot<'a>) -> 
         OpCode::BindConnToSession => *slot = refused(code, NOT_ONLY_OP),
         OpCode::ExchangeId => *slot = Some(Op::ExchangeId(ExchangeArgs::decode(x)?)),
         OpCode::CreateSession => *slot = Some(Op::CreateSession(CreateSessionArgs::decode(x)?)),
-        OpCode::DestroySession => *slot = Some(Op::DestroySession(x.fixed()?)),
+        OpCode::DestroySession => *slot = Some(Op::DestroySession(session_id(x)?)),
         OpCode::Sequence => *slot = refused(code, SEQUENCE_POS),
         // SET_SSV: the state protection this server grants never allows it
         // (§18.47.3), so its arguments are read for the answer and nothing more.
@@ -319,4 +319,8 @@ fn set_ssv(x: &mut Input<'_>) -> Status {
         Ok(_) => crate::status::INVAL,
         Err(e) => e,
     }
+}
+
+fn session_id(x: &mut Input<'_>) -> Result<SessionId> {
+    Ok(SessionId(u128::from_be_bytes(x.fixed()?)))
 }

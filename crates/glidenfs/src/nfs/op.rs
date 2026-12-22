@@ -14,7 +14,7 @@ use crate::{
     },
     xdr::{Result, Status},
 };
-use glidenfs_kernels::opcode::{OpCode, RunsOn};
+use glidenfs_kernels::opcode::OpCode;
 
 pub(crate) enum Op<'a> {
     /// An operation the server answers with `status` without looking at its
@@ -91,22 +91,6 @@ impl Op<'_> {
             Self::BackchannelCtl(_) => OpCode::BackchannelCtl,
             Self::ReclaimComplete(_) => OpCode::ReclaimComplete,
             Self::File(op) => op.code(),
-        }
-    }
-
-    /// Where the operation may run: nothing blocks to refuse one.
-    pub(crate) fn runs_on(&self) -> RunsOn {
-        match self {
-            Self::Refused { .. } | Self::Misplaced(_) => RunsOn::Either,
-            Self::Sequence(_)
-            | Self::BindConn { .. }
-            | Self::ExchangeId(_)
-            | Self::CreateSession(_)
-            | Self::DestroySession(_)
-            | Self::DestroyClientid(_)
-            | Self::BackchannelCtl(_)
-            | Self::ReclaimComplete(_)
-            | Self::File(_) => self.code().runs_on(),
         }
     }
 

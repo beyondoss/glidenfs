@@ -1,6 +1,7 @@
 //! CREATE and SETATTR as a client sees them (RFC 8881 §§18.4, 18.30).
 use crate::{
     ops::exec,
+    server::{Server, fresh_root},
     util::{
         MODE, NF4DIR, NF4FIFO, NF4LNK, NF4SOCK, TIME_ACCESS, TIME_MODIFY, TYPE, create, getattr,
         mkdir, setattr,
@@ -123,5 +124,136 @@ fn p1_lookupp_names_the_parent_and_refuses_a_non_directory_and_a_removed_one() -
     name.opaque(b"gone");
     assert_eq!(exec(&mut c, &home, nfs::REMOVE, &name)?.0, nfs::OK);
     assert_eq!(lookupp(&mut c, &gone)?.0, nfs::STALE);
+    Ok(())
+}
+
+/// RFC 8881 §15.1.
+const BADNAME: u32 = 10041;
+
+/// The status of `op` on the current filehandle `dir`, with `args`.
+fn on(c: &mut Client, dir: &[u8], op: u32, args: &Enc) -> Res<u32> {
+    Ok(exec(c, dir, op, args)?.0)
+}
+
+/// The status of an `op` that takes a saved and a current filehandle.
+fn pair(c: &mut Client, saved: &[u8], current: &[u8], op: u32, args: &Enc) -> Res<u32> {
+    let mut ops = Enc::default();
+    ops.word(nfs::PUTFH)
+        .opaque(saved)
+        .word(nfs::SAVEFH)
+        .word(nfs::PUTFH)
+        .opaque(current)
+        .word(op)
+        .append(args);
+    let done = c.run(&ops, 4)?;
+    let mut d = Dec(&done.rest);
+    d.ok(nfs::PUTFH)?;
+    d.ok(nfs::SAVEFH)?;
+    d.ok(nfs::PUTFH)?;
+    d.op(op)
+}
+
+fn names(args: &[&[u8]]) -> Enc {
+    let mut enc = Enc::default();
+    for name in args {
+        enc.opaque(name);
+    }
+    enc
+}
+
+/// What a crash in a CREATE would leave: a directory, a symlink and a FIFO
+/// under the server's private prefix.
+fn leftovers(dir: &std::path::Path) -> Res<()> {
+    let io = |e: std::io::Error| e.to_string();
+    std::fs::create_dir(dir.join(".glidenfs-new-0000000000000001")).map_err(io)?;
+    std::os::unix::fs::symlink("elsewhere", dir.join(".glidenfs-new-0000000000000002"))
+        .map_err(io)?;
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        dir.join(".glidenfs-new-0000000000000003"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_bits_truncate(0o600),
+        0,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn private_names(dir: &std::path::Path) -> Res<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        count += usize::from(name.to_string_lossy().starts_with(".glidenfs-new-"));
+    }
+    Ok(count)
+}
+
+// RFC 8881 §15.1.3.1 (NFS4ERR_BADNAME): "A name string in a request consisted
+// of valid UTF-8 characters supported by the server, but the name is not
+// supported by the server as a valid name for the current operation." The
+// prefix is the server's own: no operation names such an entry, and a listing
+// does not show one that is there.
+#[test]
+fn n4_a_private_name_cannot_be_named_or_seen() -> Res<()> {
+    let root = fresh_root("mk-private", false)?;
+    let server = Server::start(std::slice::from_ref(&root), false)?;
+    let mut c = server.client(0, b"private")?;
+    let dir = c.dir.clone();
+    let inner = mkdir(&mut c, b"d")?;
+    let name: &[u8] = b".glidenfs-new-0000000000000001";
+    let mut kind = Enc::default();
+    kind.words(&[2]).opaque(name).words(&[0, 0]);
+    assert_eq!(
+        on(&mut c, &dir, nfs::LOOKUP, &names(&[name]))?,
+        BADNAME,
+        "LOOKUP"
+    );
+    assert_eq!(on(&mut c, &dir, nfs::CREATE, &kind)?, BADNAME, "CREATE");
+    assert_eq!(
+        on(&mut c, &dir, nfs::REMOVE, &names(&[name]))?,
+        BADNAME,
+        "REMOVE"
+    );
+    for (from, to) in [(name, &b"x"[..]), (b"d", name)] {
+        assert_eq!(
+            pair(&mut c, &dir, &dir, nfs::RENAME, &names(&[from, to]))?,
+            BADNAME,
+            "RENAME"
+        );
+    }
+    let fifo = create(&mut c, &dir, NF4FIFO, b"p", 0o600)?.1;
+    assert_eq!(
+        pair(&mut c, &fifo, &dir, nfs::LINK, &names(&[name]))?,
+        BADNAME,
+        "LINK"
+    );
+
+    // One made behind the server's back is not listed.
+    let at = c.host_dir().join("d");
+    leftovers(&at)?;
+    let mut args = Enc::default();
+    args.quad(0).quad(0).words(&[4096, 4096, 0]);
+    let (status, body) = exec(&mut c, &inner, nfs::READDIR, &args)?;
+    assert_eq!(status, nfs::OK);
+    let mut d = Dec(&body);
+    d.fixed::<8>()?;
+    assert!(!d.boolean()?, "a private name was listed");
+    Ok(())
+}
+
+// A create that a crash cut short leaves only its private name. No client ever
+// saw it, so the next instance removes it before it serves.
+#[test]
+fn n5_startup_removes_what_an_unfinished_create_left() -> Res<()> {
+    let root = fresh_root("mk-leftover", true)?;
+    // The export is the volume's `v000`; its recovery files sit beside it.
+    let export = root.join("v000");
+    let nested = export.join("deeper");
+    std::fs::create_dir(&nested).map_err(|e| e.to_string())?;
+    leftovers(&export)?;
+    leftovers(&nested)?;
+    let server = Server::start(std::slice::from_ref(&root), true)?;
+    assert_eq!(private_names(&export)?, 0, "left in the root");
+    assert_eq!(private_names(&nested)?, 0, "left below the root");
+    server.stop()?;
     Ok(())
 }

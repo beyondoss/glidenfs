@@ -6,6 +6,7 @@
 use super::durable::fault;
 use super::namespace_gaps::{fixture, handle, name, op};
 use super::*;
+use crate::{ids::ClientId, volume::tests::Served};
 
 fn name_arg(n: &str) -> Result<Vec<u8>> {
     name(n.as_bytes())
@@ -21,17 +22,17 @@ const OP_REMOVE: u32 = 28;
 const OP_RENAME: u32 = 29;
 const OP_LOOKUP: u32 = 15;
 
-pub(super) fn saved_in_root(ops: &mut Files<'_>, volume: &Volume, object: &[u8]) -> Result<()> {
+pub(super) fn saved_in_root(ops: &mut Files<'_>, volume: &Served, object: &[u8]) -> Result<()> {
     ops.set(handle(volume, object)?);
     op(ops, OP_SAVEFH, &[])?;
-    ops.set(Handle::Real(volume.root.clone()));
+    ops.set(Handle::Real(volume.root_id()));
     Ok(())
 }
 
 /// One operation under a fault that lands right after its change took effect.
 struct Case {
     plan: &'static str,
-    run: fn(&Volume, &mut Files<'_>) -> Result<Vec<u8>>,
+    run: fn(&Served, &mut Files<'_>) -> Result<Vec<u8>>,
     /// Whether the change is visible on the backing file system.
     performed: fn(&Path) -> bool,
     /// The names the change touched, for the LOOKUPs after the fault.
@@ -44,7 +45,7 @@ const POST_EFFECT: [(&str, Case); 3] = [
         Case {
             plan: "renamed=errno:5",
             run: |volume, ops| {
-                ops.set(Handle::Real(volume.root.clone()));
+                ops.set(Handle::Real(volume.root_id()));
                 op(ops, OP_SAVEFH, &[])?;
                 let mut a = Output::default();
                 a.opaque(b"f")?;
@@ -72,7 +73,7 @@ const POST_EFFECT: [(&str, Case); 3] = [
         Case {
             plan: "unlinked=errno:5",
             run: |volume, ops| {
-                ops.set(Handle::Real(volume.root.clone()));
+                ops.set(Handle::Real(volume.root_id()));
                 op(ops, OP_REMOVE, &name(b"f")?)
             },
             performed: |t| !exists(t, "f"),
@@ -98,8 +99,8 @@ fn a_change_that_took_effect_is_reported_as_done() -> Result<()> {
         (case.run)(&volume, &mut volume.compound(ClientId(1)))?;
         assert!((case.performed)(&t.0), "control run of {operation}");
         let (t, volume) = fixture()?;
-        let object = volume.open_child(&volume.root, b"f")?.id.clone();
-        assert!(lock(&volume.handles)?.catalog.knows(&object));
+        let object = volume.child(volume.root_id(), b"f")?;
+        assert!(lock(&volume.catalog)?.knows(&object));
         let replied = {
             let _armed = fault::arm(case.plan)?;
             (case.run)(&volume, &mut volume.compound(ClientId(1)))
@@ -120,13 +121,10 @@ fn a_change_that_took_effect_is_reported_as_done() -> Result<()> {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
-        assert!(
-            !lock(&volume.handles)?.catalog.knows(&object),
-            "{operation}"
-        );
+        assert!(!lock(&volume.catalog)?.knows(&object), "{operation}");
         let mut ops = volume.compound(ClientId(1));
         for name in case.names {
-            ops.set(Handle::Real(volume.root.clone()));
+            ops.set(Handle::Real(volume.root_id()));
             let found = op(&mut ops, OP_LOOKUP, &name_arg(name)?);
             assert_eq!(
                 found.is_ok(),
@@ -134,7 +132,7 @@ fn a_change_that_took_effect_is_reported_as_done() -> Result<()> {
                 "{operation}: LOOKUP {name}"
             );
         }
-        let known = lock(&volume.handles)?.catalog.knows(&object);
+        let known = lock(&volume.catalog)?.knows(&object);
         assert_eq!(
             known,
             exists(&t.0, case.names[1]),

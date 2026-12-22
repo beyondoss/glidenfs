@@ -51,6 +51,11 @@ pub(crate) mod nfs {
     pub(crate) const CREATE: u32 = 6;
     pub(crate) const GETATTR: u32 = 9;
     pub(crate) const GETFH: u32 = 10;
+    #[allow(
+        dead_code,
+        reason = "used by the mkstate binary, which shares this file"
+    )]
+    pub(crate) const LINK: u32 = 11;
     pub(crate) const LOCK: u32 = 12;
     pub(crate) const READ: u32 = 25;
     pub(crate) const READDIR: u32 = 26;
@@ -220,8 +225,22 @@ struct Server {
 fn properties_root() -> PathBuf {
     // One root per process: nextest runs each test in its own process, and a
     // shared path let one process delete the export another was serving.
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("glidenfs-properties-{}", std::process::id()))
+    durable_base().join(format!("glidenfs-properties-{}", std::process::id()))
+}
+
+/// The target directory's scratch space, unless that is memory-backed (a
+/// recorder builds under `/dev/shm`) and the export needs recovery, which the
+/// server refuses there; then `/var/tmp`.
+fn durable_base() -> PathBuf {
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    // statfs f_type: tmpfs, ramfs.
+    let in_memory = rustix::fs::statfs(&target)
+        .is_ok_and(|fs| [0x0102_1994, 0x8584_58f6].contains(&fs.f_type.cast_unsigned()));
+    if recovery() && in_memory {
+        PathBuf::from("/var/tmp")
+    } else {
+        target
+    }
 }
 
 fn start() -> Res<Server> {
@@ -1164,7 +1183,16 @@ impl Client {
     /// Send a COMPOUND on slot 0 with the next sequence id. SEQUENCE must succeed.
     pub(crate) fn run(&mut self, ops: &Enc, count: u32) -> Res<Reply> {
         let next = self.seq.first().copied().unwrap_or(0).wrapping_add(1);
-        let reply = self.call(0, (next, 0, 0, true), ops, count)?;
+        let mut reply = self.call(0, (next, 0, 0, true), ops, count)?;
+        // RFC 8881 §2.10.6.1.2: a refused SEQUENCE leaves the slot unchanged,
+        // and DELAY asks for the same request again (§15.1.1.3).
+        for _ in 0..1000 {
+            if reply.sequence != nfs::DELAY {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            reply = self.call(0, (next, 0, 0, true), ops, count)?;
+        }
         if reply.sequence != nfs::OK {
             return fail(format!("SEQUENCE failed with status {}", reply.sequence));
         }

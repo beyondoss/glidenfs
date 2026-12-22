@@ -26,10 +26,7 @@ fn attach(ext4: &Ext4) -> Result<Fixture> {
     fs::create_dir(&root)?;
     Ok(Fixture {
         root,
-        export: Export {
-            sessions: Sessions::new()?,
-            volume: ext4.attach()?,
-        },
+        export: crate::testing::export(ext4.attach()?)?,
     })
 }
 

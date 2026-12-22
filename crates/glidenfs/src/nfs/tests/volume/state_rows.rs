@@ -342,7 +342,7 @@ fn st_the_current_stateid_follows_16_2_3_1_2() -> Result<()> {
     files(&f)?;
     // A session whose reply cache holds the longest of these COMPOUNDs.
     let (session, client) = f.sized_session(2048, 8192, 4096)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let mut p = Peer { session, serial: 0 };
     let open = open_fh(ACCESS_BOTH, 0, b"o")?;
     let lock = lock_new(CURRENT, b"holder", WRITE_LT, 0, 0, 1024)?;
@@ -399,10 +399,7 @@ fn st_stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
     let old = open_item(&f, &mut p, b"o")?;
     let again = Fixture {
         root: f.root.with_extension("again"),
-        export: Export {
-            sessions: Sessions::new()?,
-            volume: Volume::new(&f.root)?,
-        },
+        export: crate::testing::export(Volume::new(&f.root)?)?,
     };
     let mut q = again.caller(true)?;
     let new = open_item(&again, &mut q, b"o")?;
@@ -432,7 +429,7 @@ fn st_parallel_opens_of_one_owner_get_distinct_ordered_seqids() -> Result<()> {
     files(&f)?;
     // One client with N sessions, so N OPENs are in flight at once.
     let (first, client) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let mut peers = vec![Peer {
         session: first,
         serial: 0,

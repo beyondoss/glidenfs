@@ -8,6 +8,7 @@ use crate::session::callback_gss::{
     Fixture, answer, create, create_sized, fixture, flush, gss, gss_back, receive_for,
 };
 use crate::status::INVAL;
+use crate::testing::AsSession;
 use libgssapi::context::SecurityContext;
 
 // RFC 2203 §5.2.3.3: a context that was destroyed or has expired cannot sign
@@ -20,7 +21,7 @@ fn a_back_connection_bound_after_the_context_ended_gets_no_probe() -> Result<()>
     let f = fixture()?;
     let mut bindings = Bindings::default();
     create(&f, &mut bindings, &[gss(2, &f.handle)?])?;
-    f.export.sessions.integrity.as_ref().ok_or(INVAL)?.clear()?;
+    f.export.integrity.as_ref().ok_or(INVAL)?.clear()?;
     assert!(flush(&mut bindings)?.is_empty());
     Ok(())
 }
@@ -34,6 +35,14 @@ fn recall_on_the_wire(f: &mut Fixture, request: u32, back: &[u8]) -> Result<Opti
     let (id, _) = create_sized(f, &mut bindings, &alts, request)?;
     let wire = flush(&mut bindings)?;
     if wire.is_empty() {
+        let client = f.export.client_of(id)?;
+        f.export.destroy_session(AsSession::id(id), &mut bindings)?;
+        f.export.lone(
+            &mut bindings,
+            57,
+            &client.0.to_be_bytes(),
+            &mut Output::default(),
+        )?;
         return Ok(None);
     }
     let probe = receive_for(f, &wire, 0, back)?;
@@ -41,6 +50,15 @@ fn recall_on_the_wire(f: &mut Fixture, request: u32, back: &[u8]) -> Result<Opti
     bindings.back.reply(probe.xid, &reply, &f.export)?;
     restage(&f.export, id)?;
     let wire = flush(&mut bindings)?;
+    // A principal holds a bounded number of clients, and this makes hundreds.
+    let client = f.export.client_of(id)?;
+    f.export.destroy_session(AsSession::id(id), &mut bindings)?;
+    f.export.lone(
+        &mut bindings,
+        57,
+        &client.0.to_be_bytes(),
+        &mut Output::default(),
+    )?;
     Ok((!wire.is_empty()).then_some(wire))
 }
 

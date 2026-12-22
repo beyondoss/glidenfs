@@ -3,10 +3,19 @@
 //! of every frame is written from the RFCs against libgssapi, not from the
 //! server's encoder. Run under the disposable realm:
 //! `bash verify/kerberos.sh cargo test -p glidenfs --features krb5i callback::gss`.
-use super::*;
-use crate::rpc::krb5i::Acceptor;
-use crate::status::{INVAL, NOENT};
-use crate::volume::Volume;
+use super::{
+    credentials::{SessionId, channel},
+    *,
+};
+use crate::{
+    rpc::krb5i::Acceptor,
+    session::Bindings,
+    status::{INVAL, NOENT},
+    sync::lock,
+    testing::AsSession,
+    volume::Volume,
+};
+use glidenfs_state::ClientId;
 use libgssapi::{
     context::{ClientCtx, CtxFlags, SecurityContext},
     name::Name,
@@ -39,12 +48,8 @@ pub(crate) fn fixture() -> Result<Fixture> {
         Some(GSS_MECH_KRB5),
     );
     let handle = acceptor.adopt_for_test(&mut client)?;
-    let mut sessions = Sessions::new()?;
-    sessions.integrity = Some(acceptor);
-    let export = crate::server::Export {
-        sessions,
-        volume: Volume::new(std::path::Path::new("."))?,
-    };
+    let mut export = crate::testing::export(Volume::new(std::path::Path::new("."))?)?;
+    export.integrity = Some(acceptor);
     Ok(Fixture {
         export,
         client,
@@ -113,9 +118,7 @@ pub(crate) fn create_sized(
     x.opaque(format!("client{n}").as_bytes())?;
     x.words(&[0, 0, 0]);
     let mut reply = Output::default();
-    f.export
-        .sessions
-        .exchange(&mut Input(&x.0), &mut reply, Budget::UNLIMITED)?;
+    f.export.exchange(&x.0, &mut reply)?;
     let client = ClientId(Input(&reply.0).quad()?);
     arg.quad(client.0);
     arg.words(&[1, 2]); // CREATE_SESSION4_FLAG_CONN_BACK_CHAN
@@ -124,38 +127,44 @@ pub(crate) fn create_sized(
     }
     arg.0.extend_from_slice(&offer(alts).0);
     let mut reply = Output::default();
-    f.export.sessions.create(
-        &mut Input(&arg.0),
-        &mut reply,
-        &f.export.volume,
-        Budget::UNLIMITED,
-        bindings,
-    )?;
+    f.export.create_session(&arg.0, &mut reply, bindings)?;
     let mut x = Input(&reply.0);
     let id = x.fixed()?;
     x.word()?;
     Ok((id, x.word()?))
 }
 
-fn control(f: &Fixture, session: &Session, alts: &[Output]) -> Result<()> {
-    let arg = offer(alts);
-    let mut x = Input(&arg.0);
-    session.backchannel_ctl(&Offer::read(&mut x), Budget::UNLIMITED, &f.export.sessions)
+/// BACKCHANNEL_CTL as the request `serial` of slot 0 of `session`.
+fn control(f: &Fixture, session: SessionId, serial: u32, alts: &[Output]) -> Result<()> {
+    let mut call = Output::default();
+    call.words(&[0, 1, 2, 53]);
+    call.0.extend_from_slice(&session);
+    call.words(&[serial, 0, 0, 0, 40]);
+    call.0.extend_from_slice(&offer(alts).0);
+    let mut reply = Output::default();
+    crate::nfs::compound(
+        &mut Input(&call.0),
+        &mut reply,
+        &f.export,
+        &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
+    )?;
+    match Input(&reply.0).word()? {
+        0 => Ok(()),
+        status => Err(crate::xdr::Status(status)),
+    }
 }
 
-fn security(session: &Session) -> Result<Callback> {
-    let routes = lock(&session.callback.routes)?;
-    Ok(Callback {
-        program: routes.config.program,
-        security: match &routes.config.security {
-            Security::Gss(g) => Security::Gss(Gss {
-                handle: g.handle.clone(),
-                peer: g.peer.clone(),
-            }),
-            Security::AuthNone => Security::AuthNone,
-            Security::Unavailable => Security::Unavailable,
-            Security::AuthSys { .. } => return Err(INVAL),
-        },
+fn security(f: &Fixture, session: SessionId) -> Result<Security> {
+    let channel = channel(&f.export, session)?;
+    let routes = lock(&channel.routes)?;
+    Ok(match &routes.config.security {
+        Security::Gss(g) => Security::Gss(Gss {
+            handle: g.handle.clone(),
+            peer: g.peer.clone(),
+        }),
+        Security::AuthNone => Security::AuthNone,
+        Security::Unavailable => Security::Unavailable,
+        Security::AuthSys { .. } => return Err(INVAL),
     })
 }
 
@@ -264,8 +273,7 @@ fn an_integrity_offer_is_chosen_over_unprotected_ones() -> Result<()> {
     // RFC 8881 §2.10.8.2: the server may use any offered flavor. The
     // protected export uses only the RPCSEC_GSS one.
     assert_eq!(flags & 2, 2);
-    let session = f.export.sessions.find(id)?;
-    assert!(matches!(security(&session)?.security, Security::Gss(_)));
+    assert!(matches!(security(&f, id)?, Security::Gss(_)));
     Ok(())
 }
 
@@ -283,12 +291,11 @@ fn an_offer_with_no_usable_credential_claims_no_backchannel() -> Result<()> {
         let (id, flags) = create(&f, &mut bindings, &alts)?;
         // §18.36.3: csr_flags must not claim a channel the server will not use.
         assert_eq!(flags & 2, 0);
-        let session = f.export.sessions.find(id)?;
-        assert_eq!(security(&session)?.security, Security::Unavailable);
+        assert!(matches!(security(&f, id)?, Security::Unavailable));
         assert!(flush(&mut bindings)?.is_empty());
         // BACKCHANNEL_CTL succeeds and leaves no usable path.
-        control(&f, &session, &alts)?;
-        assert_eq!(security(&session)?.security, Security::Unavailable);
+        control(&f, id, 1, &alts)?;
+        assert!(matches!(security(&f, id)?, Security::Unavailable));
     }
     Ok(())
 }
@@ -299,29 +306,28 @@ fn an_unknown_fore_handle_is_noent_even_beside_a_good_offer() -> Result<()> {
     let f = fixture()?;
     let mut bindings = Bindings::default();
     let (id, _) = create(&f, &mut bindings, &[gss(2, &f.handle)?])?;
-    let session = f.export.sessions.find(id)?;
-    for alts in [
+    for (serial, alts) in (1..).zip([
         vec![gss(2, &[9; 16])?],
         vec![gss(2, &f.handle)?, gss(2, &[9; 16])?],
         vec![gss(2, &[9; 16])?, gss(2, &f.handle)?],
         vec![none(), gss(2, b"")?],
-    ] {
-        assert_eq!(control(&f, &session, &alts), Err(NOENT));
+    ]) {
+        assert_eq!(control(&f, id, serial, &alts), Err(NOENT));
     }
     // The failed updates changed nothing (§18.33.3).
-    assert!(matches!(security(&session)?.security, Security::Gss(_)));
-    control(&f, &session, &[gss(2, &f.handle)?])?;
+    assert!(matches!(security(&f, id)?, Security::Gss(_)));
+    control(&f, id, 5, &[gss(2, &f.handle)?])?;
     Ok(())
 }
 
 // One back-bound session, with its CB_NULL probe on the wire and unanswered.
 #[allow(clippy::type_complexity)]
-fn probed() -> Result<(Fixture, Bindings, Arc<Session>, SessionId, Vec<u8>)> {
+fn probed() -> Result<(Fixture, Bindings, Arc<Backchannel>, SessionId, Vec<u8>)> {
     let mut f = fixture()?;
     let mut bindings = Bindings::default();
     let (id, _) = create(&f, &mut bindings, &[gss(2, &f.handle)?])?;
-    let session = f.export.sessions.find(id)?;
-    assert_eq!(session.callback.status(), 1, "path down until probed");
+    let session = channel(&f.export, id)?;
+    assert_eq!(session.status(), 1, "path down until probed");
     let wire = flush(&mut bindings)?;
     // CB_NULL: header MIC, integrity-wrapped empty body.
     let probe = receive(&mut f, &wire, 0)?;
@@ -362,7 +368,7 @@ fn a_probe_reply_the_client_did_not_sign_for_this_call_leaves_the_path_down() ->
             _ => {}
         }
         let _ = bindings.back.reply(probe.xid, &reply, &f.export);
-        assert_eq!(session.callback.status(), 1, "variant {variant}");
+        assert_eq!(session.status(), 1, "variant {variant}");
     }
     Ok(())
 }
@@ -374,14 +380,10 @@ fn probe_and_slot_recall_use_rpcsec_gss_integrity_and_a_forward_sequence() -> Re
     let probe = receive(&mut f, &wire, 0)?;
     let reply = answer(&mut f, &probe, b"")?;
     bindings.back.reply(probe.xid, &reply, &f.export)?;
-    assert_eq!(
-        session.callback.status(),
-        0,
-        "a verified reply confirms the path"
-    );
+    assert_eq!(session.status(), 0, "a verified reply confirms the path");
 
     {
-        let mut routes = lock(&session.callback.routes)?;
+        let mut routes = lock(&session.routes)?;
         routes.recall.stage = recall::Stage::Ready;
         routes.notify();
     }
@@ -402,7 +404,7 @@ fn probe_and_slot_recall_use_rpcsec_gss_integrity_and_a_forward_sequence() -> Re
     results.words(&[1, 0, 0, 0, 10, 0]);
     let reply = answer(&mut f, &call, &results.0)?;
     bindings.back.reply(call.xid, &reply, &f.export)?;
-    assert!(lock(&session.callback.routes)?.recall.stage == recall::Stage::Accepted);
+    assert!(lock(&session.routes)?.recall.stage == recall::Stage::Accepted);
     Ok(())
 }
 
@@ -413,9 +415,9 @@ fn revoking_the_export_ends_its_callbacks() -> Result<()> {
     let probe = receive(&mut f, &wire, 0)?;
     let reply = answer(&mut f, &probe, b"")?;
     bindings.back.reply(probe.xid, &reply, &f.export)?;
-    f.export.sessions.integrity.as_ref().ok_or(INVAL)?.clear()?;
+    f.export.integrity.as_ref().ok_or(INVAL)?.clear()?;
     {
-        let mut routes = lock(&session.callback.routes)?;
+        let mut routes = lock(&session.routes)?;
         routes.recall.stage = recall::Stage::Ready;
         routes.notify();
     }
@@ -445,7 +447,7 @@ fn bind_conn_to_session_accepts_a_back_direction_on_the_integrity_export() -> Re
         let mut result = Input(&reply.0);
         result.take(28)?;
         assert_eq!(result.word()?, 0, "direction {direction}");
-        assert!(bindings.back.contains(&f.export.sessions.find(id)?));
+        assert!(bindings.back.contains(AsSession::id(id)));
     }
     Ok(())
 }

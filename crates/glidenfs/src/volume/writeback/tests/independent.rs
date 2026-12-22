@@ -16,11 +16,11 @@ use super::*;
 #[test]
 fn w_04_w_05_w_19_committed_level_follows_table_20_and_stable_data_survives_the_process()
 -> Result<()> {
-    fixture(|volume, node, path| {
+    fixture(|volume, id, path| {
         let allowed: [(u32, &[u32]); 3] = [(0, &[0, 1, 2]), (1, &[1, 2]), (2, &[2])];
         for (stable, ok) in allowed {
             let mut files = volume.compound(ClientId(1));
-            files.set(Handle::Real(node.clone()));
+            files.set(Handle::Real(id));
             let data = [if stable == 0 {
                 b'a'
             } else {
@@ -37,9 +37,9 @@ fn w_04_w_05_w_19_committed_level_follows_table_20_and_stable_data_survives_the_
             if stable > 0 && committed >= stable {
                 // A reply of DATA_SYNC4 or better is a promise of durability:
                 // an unrelated server instance reads it back.
-                let root = path.parent().ok_or(crate::status::IO)?;
-                let restarted = Volume::new(root)?;
-                restarted.open_child(&restarted.root, b"file")?;
+                let root = path.parent().ok_or(IO)?;
+                let restarted = Served::new(root)?;
+                lookup(&restarted, b"file")?;
                 assert_eq!(std::fs::read(path)?.get(..4), Some(&data[..]));
             }
         }

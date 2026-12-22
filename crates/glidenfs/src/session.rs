@@ -1,86 +1,55 @@
-//! Client and session state belongs to one export. RFC 8881 sections 2.10 and 18.
-mod callback;
+//! The session operations and what one connection holds of them (RFC 8881
+//! §§2.10, 18.33-37, 18.50). `Core` decides; this decodes what State cannot
+//! see, asks it, and encodes the answer.
+pub(crate) mod callback;
 #[cfg(test)]
 pub(crate) use callback::credentials as callback_client;
 #[cfg(all(test, feature = "krb5i"))]
 pub(crate) use callback::gss as callback_gss;
 mod args;
 mod lease;
-mod pending;
-mod sequence;
-mod slot;
-mod space;
 use crate::status::{
-    BAD_SESSION, BADSLOT, CLID_INUSE, CLIENTID_BUSY, CONN_NOT_BOUND_TO_SESSION, DELAY, FALSE_RETRY,
-    INVAL, MISORDERED, NOENT, NOT_ONLY_OP, NOT_SAME, NOTSUPP, PERM, SERVERFAULT, STALE_CLIENT,
-    TOOSMALL, WRONG_CRED,
+    BAD_SESSION, INVAL, NO_SPACE, NOENT, NOTSUPP, SERVERFAULT, TOOSMALL, WRONG_CRED,
 };
 use crate::{
-    ids::ClientId,
+    core::{Running, Server},
     limits::MAX_REQUEST,
-    nfs::{Budget, error_size},
+    nfs::Budget,
     random::random,
-    sync::lock,
-    volume::Volume,
-    xdr::{BAD_XDR, Input, Output, Result, Status, refusable},
+    server::Export,
+    xdr::{BAD_XDR, Input, Output, Result},
 };
 pub(crate) use args::{
-    AUTH_SYS_MAX_GIDS, Caller, CreateSessionArgs, ExchangeArgs, Sequence, SysCred,
+    AUTH_SYS_MAX_GIDS, CreateSessionArgs, ExchangeArgs, Sequence, SysCred, caller,
 };
 pub(crate) use callback::Offer;
-use callback::{Backchannel, Callback};
-use glidenfs_kernels::{
-    admission::{Principal, same_principal},
-    principal::{self as binding, Exchange, Held},
-    session_replay::{self as replay, Phase, Retry, Verdict},
-};
+use glidenfs_kernels::{admission::Principal, session_replay as replay};
+use glidenfs_state::{Channel, ClientId, Conn, Done, Op, Res};
+pub(crate) use glidenfs_state::{MAX_OPS, SessionId};
 #[cfg(feature = "fixture")]
 pub use lease::set_fixture_lease_seconds;
-pub(crate) use lease::{LEASE_SECONDS, Pin, lease};
-pub(crate) use sequence::Action;
-use sequence::{EXPIRED_SOME_STATE_REVOKED, RESTART_RECLAIM_NEEDED};
-pub(crate) use slot::Reservation;
-use slot::{Decision, Slot};
-pub(crate) use space::Partition;
-use std::time::Instant;
-use std::{
-    collections::HashMap,
-    io,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+pub(crate) use lease::{LEASE_SECONDS, lease_units};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
-/// The operation count an aborted request records. Only a lone SEQUENCE is
-/// replayable without a cached reply (RFC 8881 §2.10.6.1.1), so any count other
-/// than 1 leaves the slot unreplayable, which `replay::aborted` names.
-const ABORTED_OPS: u32 = 2;
 const UPDATE: u32 = 0x4000_0000;
 const CONFIRMED: u32 = 0x8000_0000;
-const CB_PATH_DOWN: u32 = 1;
 const NON_PNFS: u32 = 0x0001_0000;
-/// SEQ4_STATUS_CB_PATH_DOWN_SESSION and SEQ4_STATUS_BACKCHANNEL_FAULT (RFC
-/// 8881 §18.46.3), the other two bits of `Backchannel::status`.
-const CB_PATH_DOWN_SESSION: u32 = 0x200;
-const BACKCHANNEL_FAULT: u32 = 0x400;
 /// The EXCHANGE_ID flag bits a client may set besides UPDATE (RFC 8881 §18.35.3:
 /// SUPP_MOVED_REFER, SUPP_MOVED_MIGR, BIND_PRINC_STATEID, USE_*_PNFS_*).
 const EXCHANGE_FLAGS: u32 = 0x0007_0103;
-// Each word below is built with `|` from flag bits that never overlap, so `|`,
-// `^` and `+` give one value: the status word of a SEQUENCE reply (the three
-// callback bits, reclaim needed, state revoked), the EXCHANGE_ID reply flags
-// (confirmed, non-pNFS) and the EXCHANGE_ID flags a request may carry.
-const _: () = {
-    let callback = CB_PATH_DOWN | CB_PATH_DOWN_SESSION | BACKCHANNEL_FAULT;
-    assert!(callback & RESTART_RECLAIM_NEEDED == 0);
-    assert!(callback & EXPIRED_SOME_STATE_REVOKED == 0);
-    assert!(RESTART_RECLAIM_NEEDED & EXPIRED_SOME_STATE_REVOKED == 0);
-    assert!(CONFIRMED & NON_PNFS == 0);
-    assert!(UPDATE & EXCHANGE_FLAGS == 0);
-};
-
-pub(crate) type SessionId = [u8; 16];
+/// SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (RFC 8881 §18.46.3).
+pub(crate) const EXPIRED_SOME_STATE_REVOKED: u32 = 0x10;
+/// SEQ4_STATUS_RESTART_RECLAIM_NEEDED (§18.46.3).
+pub(crate) const RESTART_RECLAIM_NEEDED: u32 = 0x100;
+const _: () = assert!(CONFIRMED & NON_PNFS == 0 && UPDATE & EXCHANGE_FLAGS == 0);
+/// CREATE_SESSION4_FLAG_CONN_BACK_CHAN (§18.36.1).
+const CONN_BACK_CHAN: u32 = 2;
+/// Sessions a connection remembers its fore channel for. The oldest is
+/// forgotten first; only the BIND_CONN_TO_SESSION direction reads it.
+const BOUND_SESSIONS: usize = 64;
 
 /// The principal the unit tests act as unless a test says otherwise.
 #[cfg(test)]
@@ -88,51 +57,12 @@ pub(crate) fn test_principal() -> Principal {
     Principal::Peer(0)
 }
 
-struct Client {
-    /// Who established this record (RFC 8881 §18.35.4 item 3). Under
-    /// SP4_MACH_CRED this principal and the one GSS mechanism the server
-    /// speaks are the machine credential (§18.35.3).
-    principal: Principal,
-    /// `Some(operations)` when the client chose SP4_MACH_CRED: the
-    /// `spo_must_enforce` the server returned, as a bitmap of operation
-    /// numbers. `None` is SP4_NONE.
-    machine: Option<u64>,
-    last_renewal: Arc<Mutex<Instant>>,
-    owner: Vec<u8>,
-    verifier: u64,
-    confirmed: bool,
-    serial: u32,
-    last: Result<Created>,
-    paths: Arc<std::sync::atomic::AtomicUsize>,
-}
-// RFC 8881 §18.36.4. A one-slot reply cache per client survives the
-// destruction of the very session it created. Never retain the session here.
-struct Created {
-    flags: u32,
-    id: SessionId,
-    fore: Channel,
-    back: Channel,
-}
-#[derive(Default)]
-struct Registry {
-    space: space::Space,
-    next_expiry: Option<Instant>,
-    overdue: Vec<ClientId>,
-    clients: HashMap<ClientId, Client>,
-    sessions: HashMap<SessionId, Arc<Session>>,
-}
-pub(crate) struct Sessions {
-    #[cfg(feature = "krb5i")]
-    pub(crate) integrity: Option<crate::rpc::krb5i::Acceptor>,
-    owner: [u8; 18],
-    table: Mutex<Registry>,
-}
-
-// Each transport owns these associations. Weak references cannot keep
-// slots or leases alive or identify a later allocation at this address.
+/// What one connection is associated with.
 #[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Bindings {
-    fore: Vec<Weak<Session>>,
+    /// The connection's name to State; 0 until first asked.
+    conn: u64,
+    fore: Vec<SessionId>,
     pub(crate) back: callback::Links,
     /// The caller of the RPC being served, issued by the admission kernel.
     /// Set per RPC: a GSS connection can carry several principals.
@@ -144,293 +74,324 @@ pub(crate) struct Bindings {
 impl Default for Bindings {
     fn default() -> Self {
         Self {
+            conn: 0,
             fore: Vec::new(),
             back: callback::Links::default(),
             principal: Some(Arc::new(test_principal())),
         }
     }
 }
+
 impl Bindings {
-    // RFC 8881 §18.34.3. An existing association cannot change direction.
-    pub(crate) fn bind(&mut self, session: &Arc<Session>, requested: u32) -> Result<u32> {
+    pub(crate) fn conn(&mut self) -> Conn {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.conn == 0 {
+            self.conn = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        Conn(self.conn)
+    }
+
+    /// The connection's name, if it ever had one.
+    pub(crate) fn named(&self) -> Option<Conn> {
+        (self.conn != 0).then_some(Conn(self.conn))
+    }
+
+    pub(crate) fn attach(&mut self, session: SessionId) {
+        if !self.fore.contains(&session) {
+            if self.fore.len() == BOUND_SESSIONS {
+                self.fore.remove(0);
+            }
+            self.fore.push(session);
+        }
+    }
+
+    fn detach(&mut self, session: SessionId) {
+        self.fore.retain(|s| *s != session);
+    }
+
+    /// RFC 8881 §18.34.3: the directions `requested` grants over what the
+    /// connection already carries. An existing association cannot change
+    /// direction.
+    fn direction(&self, session: SessionId, requested: u32) -> Result<u32> {
         let current =
-            u32::from(self.contains(session)) | (u32::from(self.back.contains(session)) << 1);
+            u32::from(self.fore.contains(&session)) | (u32::from(self.back.contains(session)) << 1);
         match (current, requested) {
-            (0, 1 | 3) => {
-                self.attach(session);
-                Ok(1)
-            }
-            (0, 2 | 7) => {
-                self.back.attach(session)?;
-                if requested == 7 {
-                    self.attach(session);
-                    Ok(3)
-                } else {
-                    Ok(2)
-                }
-            }
+            (0, 1 | 3) => Ok(1),
+            (0, 2) => Ok(2),
+            (0, 7) => Ok(3),
             (1, 1 | 3) | (2, 2 | 7) | (3, 3 | 7) => Ok(current),
             _ => Err(INVAL),
         }
     }
-
-    fn contains(&self, session: &Arc<Session>) -> bool {
-        self.fore
-            .iter()
-            .rev()
-            .any(|s| s.as_ptr() == Arc::as_ptr(session))
-    }
-
-    pub(crate) fn attach(&mut self, session: &Arc<Session>) {
-        if !self.contains(session) {
-            // Compact on insertion to bound retention under churn.
-            self.fore.retain(|s| s.strong_count() != 0);
-            self.fore.push(Arc::downgrade(session));
-        }
-    }
 }
 
-pub(crate) struct Session {
-    pub client: ClientId,
-    callback: Arc<Backchannel>,
-    fore: Channel,
-    slots: Box<[Mutex<Slot>]>,
-    // Field order keeps the charge live until the buffers are gone.
-    charge: space::Charge,
+/// The plans of a session operation are record writes, which `Core` runs.
+fn no_disk(_: glidenfs_state::Work<Server>) -> Done<Server> {
+    Done::Err
 }
-/// The most operations one COMPOUND may carry on any session (the grant is
-/// capped here at CREATE_SESSION, RFC 8881 §18.36.3).
-pub(crate) const MAX_OPS: u32 = 16;
 
-#[derive(Default, Clone, Copy)]
-struct Channel {
-    request: u32,
-    response: u32,
-    cached: u32,
-    ops: u32,
-    slots: u32,
+fn operate(export: &Export, running: &Running, op: Op<Server>) -> Result<Res<Server>> {
+    export.core.run(running, op, &mut no_disk)
 }
-impl Channel {
-    fn read(x: &mut Input<'_>) -> Result<Self> {
-        x.word()?;
-        let request = x.word()?.min(MAX_REQUEST);
-        let response = x.word()?.min(MAX_REQUEST);
-        //= rfc8881.txt#section-18.36.3
-        //# ca_maxresponsesize_cached:
-        //# Like ca_maxresponsesize, but the maximum size of a reply that
-        //# will be stored in the reply cache (Section 2.10.6.1). For each
-        //# channel, the server MAY decrease this value, but MUST NOT
-        //# increase it.
-        let cached = x.word()?.min(2128).min(response);
-        let ops = x.word()?;
-        let slots = x.word()?;
-        if x.boolean()? {
-            x.word()?;
+
+/// EXCHANGE_ID (RFC 8881 §18.35).
+pub(crate) fn exchange_id(
+    export: &Export,
+    running: &Running,
+    args: &ExchangeArgs<'_>,
+    out: &mut Output,
+    budget: Budget,
+) -> Result<()> {
+    let flags = args.flags;
+    if flags & !(UPDATE | EXCHANGE_FLAGS) != 0 || !args.valid_impl {
+        return Err(INVAL);
+    }
+    let offered = args.protection.machine();
+    args.protection.validate(export.protected())?;
+    // clientid, sequence, flags, the state protection (SP4_NONE, or
+    // SP4_MACH_CRED with two bitmaps of at most two words), owner, scope,
+    // no impl ID.
+    budget.check(
+        8 + 12
+            + if offered.is_some() { MACHINE_RESULT } else { 0 }
+            + 8
+            + 2 * (4 + export.owner.len().next_multiple_of(4))
+            + 4,
+    )?;
+    let op = Op::ExchangeId {
+        owner: export.core.owner(args.owner)?,
+        verifier: args.verifier,
+        update: flags & UPDATE != 0,
+        machine: offered,
+        fresh: ClientId(u64::from_be_bytes(random()?)),
+    };
+    let Res::Client {
+        client,
+        serial,
+        confirmed,
+        machine,
+    } = operate(export, running, op)?
+    else {
+        return Err(SERVERFAULT);
+    };
+    out.quad(client.0);
+    let confirmed = if confirmed { CONFIRMED } else { 0 };
+    out.words(&[serial, confirmed | NON_PNFS]);
+    match machine {
+        None => out.word(0),
+        Some(enforce) => {
+            // SP4_MACH_CRED, spo_must_enforce, and an empty spo_must_allow:
+            // no operation is allowed with the machine credential beyond
+            // the ones its owner may already do (§18.35.3 "MAY be different").
+            // Both halves fit: the mask is split at 32 bits.
+            let low = u32::try_from(enforce & 0xffff_ffff).unwrap_or_default();
+            let high = u32::try_from(enforce >> 32).unwrap_or_default();
+            out.words(&[1, 2, low, high, 0]);
         }
-        Ok(Self {
-            request,
-            response,
-            cached,
-            ops,
-            slots,
-        })
     }
-    fn encode(self, out: &mut Output) {
-        out.words(&[
-            0,
-            self.request,
-            self.response,
-            self.cached,
-            self.ops,
-            self.slots,
-            0,
-        ]);
-    }
+    out.quad(0);
+    out.opaque(&export.owner)?;
+    out.opaque(&export.owner)?;
+    out.word(0);
+    Ok(())
 }
-impl Registry {
-    // The fixture uses one export identity. For each owner a confirmed
-    // incarnation may coexist with a pending successor (§18.35.4 case 5).
-    fn by_owner(&self, owner: &[u8], confirmed: bool) -> Option<ClientId> {
-        self.clients
-            .iter()
-            .find_map(|(&id, c)| (c.confirmed == confirmed && c.owner == owner).then_some(id))
-    }
 
-    /// Whether a record has state a collision must not destroy: a live
-    /// session, an in-flight call, or opens and locks (RFC 8881 §18.35.4
-    /// case 3). Expired leases were removed by `expire` before this runs.
-    fn in_use(&self, id: ClientId, volume: Option<&Volume>) -> Result<bool> {
-        let Some(c) = self.clients.get(&id) else {
-            return Ok(false);
-        };
-        // An in-flight call keeps the lease alive. Otherwise an expired
-        // lease never protects state (§18.35.4 case 3), even before the
-        // periodic scan has removed it.
-        let lease = lease::lease();
-        if !c.pinned() && *lock(&c.last_renewal)? + lease <= Instant::now() {
-            return Ok(false);
-        }
-        Ok(c.pinned()
-            || self.sessions.values().any(|s| s.client == id)
-            || volume.map_or(Ok(false), |v| v.has_state(id))?)
-    }
+/// The callback a CREATE_SESSION offers, or why it is refused, as State
+/// caches it (§18.36.4).
+fn offered(
+    export: &Export,
+    args: &CreateSessionArgs,
+) -> Result<std::result::Result<Arc<callback::Callback>, glidenfs_state::Status>> {
+    use glidenfs_state::Status as S;
+    let offer = args.offer.as_ref().map_err(|e| *e)?;
+    let callback = offer.resolve(export).and_then(|callback| {
+        check_offer(args.flags, &args.fore, &args.back)?;
+        Ok(Arc::new(callback))
+    });
+    Ok(callback.map_err(|status| match status {
+        NOENT => S::NoEnt,
+        INVAL => S::Inval,
+        TOOSMALL => S::TooSmall,
+        crate::status::DELAY => S::Delay,
+        _ => S::ServerFault,
+    }))
+}
 
-    /// Delete a confirmed record that has no live state, with its leftovers.
-    fn retire(&mut self, volume: &Volume, id: ClientId) -> Result<()> {
-        volume.withdraw(|c| c == id)?;
-        // Invalidate first, as `expire` does.
-        self.sessions.retain(|_, s| s.client != id);
-        if self.clients.remove(&id).is_some_and(|c| c.confirmed) {
-            volume.release_clients(|c| c == id)?;
+/// CREATE_SESSION (RFC 8881 §18.36).
+pub(crate) fn create_session(
+    export: &Export,
+    running: &Running,
+    args: &CreateSessionArgs,
+    out: &mut Output,
+    budget: Budget,
+    bindings: &mut Bindings,
+) -> Result<()> {
+    // Session ID, sequence, flags and two seven-word channel descriptors.
+    budget.check(16 + 8 + 2 * 28)?;
+    let callback = offered(export, args)?;
+    // Never claim a callback on an integrity-only export when the client
+    // offered no RPCSEC_GSS context it may use (§2.10.8.2).
+    let usable = callback.as_ref().is_ok_and(|c| c.usable());
+    let backchannel = args.flags & CONN_BACK_CHAN != 0 && (!export.protected() || usable);
+    let op = Op::CreateSession {
+        client: args.client,
+        serial: args.seq,
+        fore: args.fore,
+        back: args.back,
+        backchannel,
+        callback,
+        fresh: SessionId(u128::from_be_bytes(random()?)),
+    };
+    let Res::Session {
+        session,
+        fore,
+        back,
+        backchannel,
+    } = operate(export, running, op).inspect_err(|status| {
+        if *status == NO_SPACE {
+            export.core.backchannels.space_refused();
         }
-        Ok(())
+    })?
+    else {
+        return Err(SERVERFAULT);
+    };
+    // A cached success can outlive the session it names.
+    export
+        .core
+        .open_backchannel(session, fore.slots.saturating_sub(1));
+    if export.core.backchannels.get(session).is_some() {
+        if backchannel {
+            bindings.back.attach(&export.core.backchannels, session)?;
+        }
+        bindings.attach(session);
     }
+    out.0.extend_from_slice(&session.0.to_be_bytes());
+    //= rfc8881.txt#section-18.36.3
+    //# If the server does not or cannot
+    //# provide a persistent reply cache, the server MUST NOT set
+    //# CREATE_SESSION4_FLAG_PERSIST in the field csr_flags.
+    let flags = replay::grant_flags(if backchannel { CONN_BACK_CHAN } else { 0 });
+    out.words(&[args.seq, flags]);
+    write_channel(fore, out);
+    write_channel(back, out);
+    Ok(())
+}
 
-    /// RFC 8881 §18.35.4. `glidenfs_kernels::principal::exchange` picks the
-    /// scenario from what the caller's principal and the record say.
-    fn exchange(
-        &mut self,
-        owner: &[u8],
-        verifier: u64,
-        update: bool,
-        who: &Principal,
-        volume: Option<&Volume>,
-    ) -> Result<ClientId> {
-        if let Some(volume) = volume {
-            self.expire(volume, Instant::now())?;
-        }
-        let confirmed = self.by_owner(owner, true);
-        let held = match confirmed {
-            None => None,
-            Some(id) => {
-                let c = self.clients.get(&id).ok_or(STALE_CLIENT)?;
-                let same = same_principal(&c.principal, who);
-                Some(Held {
-                    same_principal: same,
-                    same_verifier: c.verifier == verifier,
-                    live: !same && self.in_use(id, volume)?,
-                })
-            }
-        };
-        match (binding::exchange(held, update), confirmed) {
-            (Exchange::NoEnt, _) => return Err(NOENT),
-            (Exchange::NotSame, _) => return Err(NOT_SAME),
-            (Exchange::Perm, _) => return Err(PERM),
-            (Exchange::InUse, _) => return Err(CLID_INUSE),
-            (Exchange::Update, Some(id)) => return Ok(id),
-            (Exchange::Reuse, Some(id)) => {
-                if let Some(old) = self.by_owner(owner, false) {
-                    self.clients.remove(&old);
-                }
-                return Ok(id);
-            }
-            (Exchange::Replace, Some(id)) => {
-                self.retire(volume.ok_or(SERVERFAULT)?, id)?;
-            }
-            _ => {}
-        }
-        let pending = self.by_owner(owner, false);
-        let id = ClientId(u64::from_be_bytes(random()?));
-        if self.clients.contains_key(&id) {
-            return Err(DELAY);
-        }
-        if let Some(old) = pending {
-            self.clients.remove(&old);
+/// DESTROY_SESSION (RFC 8881 §18.37). `last`: nothing follows it in its
+/// COMPOUND.
+pub(crate) fn destroy_session(
+    export: &Export,
+    running: &Running,
+    session: SessionId,
+    last: bool,
+    budget: Budget,
+    bindings: &mut Bindings,
+) -> Result<()> {
+    budget.check(0)?;
+    operate(export, running, Op::DestroySession { session, last })?;
+    bindings.detach(session);
+    Ok(())
+}
+
+/// DESTROY_CLIENTID (RFC 8881 §18.50).
+pub(crate) fn destroy_client(
+    export: &Export,
+    running: &Running,
+    client: ClientId,
+    budget: Budget,
+) -> Result<()> {
+    budget.check(0)?;
+    operate(export, running, Op::DestroyClientId { client }).map(drop)
+}
+
+/// BIND_CONN_TO_SESSION, alone in its COMPOUND (RFC 8881 §18.34).
+pub(crate) fn bind_conn(
+    export: &Export,
+    running: &Running,
+    session: SessionId,
+    requested: u32,
+    out: &mut Output,
+    bindings: &mut Bindings,
+) -> Result<()> {
+    if export.core.backchannels.get(session).is_none() {
+        return Err(BAD_SESSION);
+    }
+    let granted = bindings.direction(session, requested)?;
+    let backchannel = granted & 2 != 0;
+    let op = Op::BindConn {
+        session,
+        backchannel,
+    };
+    // RFC 8881 §18.35.3: where BIND_CONN_TO_SESSION is enforced, a session of
+    // another principal is reported as unknown, so it is not told apart from
+    // one that is.
+    operate(export, running, op).map_err(|status| {
+        if status == WRONG_CRED {
+            BAD_SESSION
         } else {
-            self.make_room()?;
+            status
         }
-        let now = Instant::now();
-        self.deadline(now);
-        self.clients.insert(
-            id,
-            Client {
-                principal: who.clone(),
-                machine: None,
-                last_renewal: Arc::new(Mutex::new(now)),
-                owner: owner.to_vec(),
-                verifier,
-                confirmed: false,
-                serial: 0,
-                last: Err(MISORDERED),
-                paths: Arc::default(),
-            },
-        );
-        Ok(id)
+    })?;
+    if backchannel {
+        bindings.back.attach(&export.core.backchannels, session)?;
     }
-
-    fn create(
-        &mut self,
-        client: ClientId,
-        flags: u32,
-        mut fore: Channel,
-        back: Channel,
-        callback: Callback,
-        volume: &Volume,
-    ) -> Result<Created> {
-        check_offer(flags, &fore, &back)?;
-        let c = self.clients.get(&client).ok_or(STALE_CLIENT)?;
-        let old = self.by_owner(&c.owner, true).filter(|id| *id != client);
-        let id = random()?;
-        if self.sessions.contains_key(&id) {
-            return Err(DELAY);
-        }
-        let paths = Arc::clone(&c.paths);
-        let mut refund = 0;
-        let mut live = self.sessions.len();
-        if let Some(old) = old {
-            // The table mutex blocks new find() calls. If an admitted RPC
-            // still owns an old session, leave its state intact and delay
-            // confirmation until a new CREATE_SESSION sequence can run.
-            if self.clients.get(&old).is_some_and(Client::pinned) {
-                return Err(DELAY);
-            }
-            for session in self.sessions.values().filter(|s| s.client == old) {
-                if Arc::strong_count(session) != 1 {
-                    return Err(DELAY);
-                }
-                refund += session.charge.bytes();
-                live -= 1;
-            }
-        }
-        // §18.36.3–4. Only the forechannel grant is adjustable. A failed
-        // grant leaves the previous confirmed incarnation and cache intact.
-        fore.ops = fore.ops.min(MAX_OPS);
-        let bytes = self.space.plan(&mut fore, refund, live).inspect_err(|_| {
-            // Preserve this CREATE_SESSION result for replay. A later
-            // create can spend space actually returned by another session.
-            if live < self.space.sessions {
-                self.request_slots();
-            }
-        })?;
-        if !c.confirmed {
-            volume.confirm(client, &c.owner, c.verifier, old)?;
-        }
-        if let Some(old) = old {
-            volume.release_clients(|id| id == old)?;
-            self.sessions.retain(|_, s| s.client != old);
-            self.clients.remove(&old);
-        }
-        let charge = self.space.charge(bytes)?;
-        let session = Arc::new(Session {
-            client,
-            callback: Arc::new(Backchannel::new(callback, paths, id, back, fore.slots - 1)),
-            fore,
-            slots: (0..fore.slots).map(|_| Mutex::new(Slot::New)).collect(),
-            charge,
-        });
-        self.sessions.insert(id, session);
-        Ok(Created {
-            id,
-            fore,
-            back,
-            //= rfc8881.txt#section-18.36.3
-            //# If the server does not or cannot
-            //# provide a persistent reply cache, the server MUST NOT set
-            //# CREATE_SESSION4_FLAG_PERSIST in the field csr_flags.
-            flags: replay::grant_flags(flags),
-        })
+    if granted & 1 != 0 {
+        bindings.attach(session);
     }
+    out.0.extend_from_slice(&session.0.to_be_bytes());
+    out.words(&[granted, 0]);
+    Ok(())
 }
+
+/// BACKCHANNEL_CTL, on the request's own session (RFC 8881 §18.33).
+pub(crate) fn backchannel_ctl(
+    export: &Export,
+    running: &Running,
+    offer: &Result<Offer>,
+    budget: Budget,
+) -> Result<()> {
+    let callback = Arc::new(offer.as_ref().map_err(|e| *e)?.resolve(export)?);
+    budget.check(0)?;
+    let session = running.sequence().ok_or(SERVERFAULT)?.session;
+    let op = Op::BackchannelCtl {
+        callback: Arc::clone(&callback),
+    };
+    operate(export, running, op)?;
+    export.core.backchannels.reconfigure(session, callback);
+    Ok(())
+}
+
+/// The channel attributes CREATE_SESSION4args carries, capped to what this
+/// server offers (§18.36.3).
+fn read_channel(x: &mut Input<'_>) -> Result<Channel> {
+    x.word()?;
+    let request = x.word()?.min(MAX_REQUEST);
+    let response = x.word()?.min(MAX_REQUEST);
+    //= rfc8881.txt#section-18.36.3
+    //# ca_maxresponsesize_cached:
+    //# Like ca_maxresponsesize, but the maximum size of a reply that
+    //# will be stored in the reply cache (Section 2.10.6.1). For each
+    //# channel, the server MAY decrease this value, but MUST NOT
+    //# increase it.
+    let cached = x.word()?.min(2128).min(response);
+    let ops = x.word()?;
+    let slots = x.word()?;
+    if x.boolean()? {
+        x.word()?;
+    }
+    Ok(Channel {
+        request,
+        response,
+        cached,
+        ops,
+        slots,
+    })
+}
+
+fn write_channel(c: Channel, out: &mut Output) {
+    out.words(&[0, c.request, c.response, c.cached, c.ops, c.slots, 0]);
+}
+
 /// An offer no session can run on is refused before it can take part in
 /// CREATE_SESSION replay (RFC 8881 §18.36.3).
 fn check_offer(flags: u32, fore: &Channel, back: &Channel) -> Result<()> {
@@ -542,411 +503,7 @@ impl StateProtection {
     }
 }
 
-/// NFS operation numbers of the session operations the machine credential
-/// protects (RFC 8881 §18.37, §18.34).
-const DESTROY_SESSION: u32 = 44;
-pub(crate) const BIND_CONN_TO_SESSION: u32 = 41;
-
-impl Registry {
-    /// The kernel decision `glidenfs_kernels::principal::machine_permits`
-    /// for the record of `client`; an unknown caller is never the machine.
-    fn machine_permits(&self, client: ClientId, op: u32, who: Option<&Principal>) -> bool {
-        let Some(record) = self.clients.get(&client) else {
-            return true;
-        };
-        record.machine.is_none_or(|enforced| {
-            let same = who.is_some_and(|who| same_principal(&record.principal, who));
-            glidenfs_kernels::principal::machine_permits(enforced, op, same)
-        })
-    }
-}
-
-impl Sessions {
-    /// The (clients, sessions) the registry holds: what a refused operation
-    /// must leave unchanged.
-    #[cfg(test)]
-    pub(crate) fn census(&self) -> Result<(usize, usize)> {
-        let table = lock(&self.table)?;
-        Ok((table.clients.len(), table.sessions.len()))
-    }
-
-    pub(crate) fn set_owner(&mut self, owner: [u8; 18]) {
-        self.owner = owner;
-    }
-
-    /// Session creations refused for want of replay space, as counted.
-    #[cfg(test)]
-    pub(crate) fn space_refused(&self) -> Result<u64> {
-        Ok(lock(&self.table)?.space.refused.get())
-    }
-
-    fn with_space(bytes: usize) -> io::Result<Self> {
-        Ok(Self {
-            owner: random()?,
-            #[cfg(feature = "krb5i")]
-            integrity: None,
-            table: Mutex::new(Registry {
-                space: space::Space::new(bytes),
-                ..Registry::default()
-            }),
-        })
-    }
-    #[cfg(feature = "krb5i")]
-    fn peer(&self, handle: &[u8]) -> Option<callback::Peer> {
-        self.integrity.as_ref()?.peer(handle)
-    }
-    #[cfg(not(feature = "krb5i"))]
-    fn peer(&self, _: &[u8]) -> Option<callback::Peer> {
-        None
-    }
-    /// The RPCSEC_GSS services this export accepts, or `None` when it is not
-    /// a Kerberos export.
-    pub(crate) fn services(&self) -> Option<glidenfs_kernels::admission::Services> {
-        #[cfg(feature = "krb5i")]
-        return self.integrity.as_ref().and_then(|a| a.services());
-        #[cfg(not(feature = "krb5i"))]
-        None
-    }
-    pub(crate) fn protected(&self) -> bool {
-        #[cfg(feature = "krb5i")]
-        return self.integrity.is_some();
-        #[cfg(not(feature = "krb5i"))]
-        false
-    }
-
-    /// Unit tests act as [`test_principal`] and have no volume state.
-    #[cfg(test)]
-    pub(crate) fn exchange(
-        &self,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        budget: Budget,
-    ) -> Result<()> {
-        let args = ExchangeArgs::decode(x)?;
-        x.end()?;
-        self.exchange_for(&args, out, budget, &test_principal(), None)
-    }
-
-    pub(crate) fn exchange_for(
-        &self,
-        args: &ExchangeArgs<'_>,
-        out: &mut Output,
-        budget: Budget,
-        who: &Principal,
-        volume: Option<&Volume>,
-    ) -> Result<()> {
-        let flags = args.flags;
-        if flags & !(UPDATE | EXCHANGE_FLAGS) != 0 || !args.valid_impl {
-            return Err(INVAL);
-        }
-        let machine = args.protection.machine();
-        args.protection.validate(self.protected())?;
-        // clientid, sequence, flags, the state protection (SP4_NONE, or
-        // SP4_MACH_CRED with two bitmaps of at most two words), owner, scope,
-        // no impl ID.
-        budget.check(
-            8 + 12
-                + if machine.is_some() { MACHINE_RESULT } else { 0 }
-                + 8
-                + 2 * (4 + self.owner.len().next_multiple_of(4))
-                + 4,
-        )?;
-        let mut table = lock(&self.table)?;
-        let id = table.exchange(args.owner, args.verifier, flags & UPDATE != 0, who, volume)?;
-        let client = table.clients.get_mut(&id).ok_or(STALE_CLIENT)?;
-        // An update or a retry answers the confirmed record, which keeps the
-        // protection its first EXCHANGE_ID chose; only a new record takes this one.
-        if !client.confirmed {
-            client.machine = machine;
-        }
-        let flags = if client.confirmed {
-            CONFIRMED | NON_PNFS
-        } else {
-            NON_PNFS
-        };
-        out.quad(id.0);
-        out.words(&[client.serial.wrapping_add(1), flags]);
-        match client.machine {
-            None => out.word(0),
-            Some(enforce) => {
-                // SP4_MACH_CRED, spo_must_enforce, and an empty spo_must_allow:
-                // no operation is allowed with the machine credential beyond
-                // the ones its owner may already do (§18.35.3 "MAY be different").
-                // Both halves fit: the mask is split at 32 bits.
-                let low = u32::try_from(enforce & 0xffff_ffff).unwrap_or_default();
-                let high = u32::try_from(enforce >> 32).unwrap_or_default();
-                out.words(&[1, 2, low, high, 0]);
-            }
-        }
-        out.quad(0);
-        out.opaque(&self.owner)?;
-        out.opaque(&self.owner)?;
-        out.word(0);
-        Ok(())
-    }
-    /// Unit tests act as [`test_principal`].
-    #[cfg(test)]
-    pub(crate) fn create(
-        &self,
-        x: &mut Input<'_>,
-        out: &mut Output,
-        volume: &Volume,
-        budget: Budget,
-        bindings: &mut Bindings,
-    ) -> Result<()> {
-        let args = CreateSessionArgs::decode(x)?;
-        x.end()?;
-        self.create_for(&args, out, volume, budget, bindings, &test_principal())
-    }
-
-    pub(crate) fn create_for(
-        &self,
-        args: &CreateSessionArgs,
-        out: &mut Output,
-        volume: &Volume,
-        budget: Budget,
-        bindings: &mut Bindings,
-        who: &Principal,
-    ) -> Result<()> {
-        let CreateSessionArgs {
-            client,
-            seq,
-            flags,
-            fore,
-            back,
-            ..
-        } = *args;
-        let offer = args.offer.as_ref().map_err(|e| *e)?;
-        // Session ID, sequence, flags and two seven-word channel descriptors.
-        budget.check(16 + 8 + 2 * 28)?;
-        let mut table = lock(&self.table)?;
-        table.expire(volume, Instant::now())?;
-        let record = table.clients.get(&client).ok_or(STALE_CLIENT)?;
-        // §18.36.4 phase 3 "Unsuccessful Confirmation": a record held by
-        // another principal is CLID_INUSE, with no change. Decided before the
-        // sequence slot, so a foreign principal can neither confirm the
-        // record nor read a cached reply that names a session.
-        if !binding::create_session(same_principal(&record.principal, who)) {
-            return Err(CLID_INUSE);
-        }
-        let prev = record.serial;
-        if seq == prev.wrapping_add(1) {
-            let result = offer.resolve(self).and_then(|callback| {
-                // Never claim a callback on an integrity-only export when the
-                // client offered no RPCSEC_GSS context it may use (§2.10.8.2).
-                let flags = if self.protected() && !callback.usable() {
-                    flags & !2
-                } else {
-                    flags
-                };
-                table.create(client, flags, fore, back, callback, volume)
-            });
-            let c = table.clients.get_mut(&client).ok_or(STALE_CLIENT)?;
-            // RFC 8881 §15.1.1.3: DELAY is a transient refusal, and nothing
-            // was created. Leave the slot so the same csa_sequenceid retries.
-            if result.as_ref().is_err_and(|e| *e == DELAY) {
-                return Err(DELAY);
-            }
-            c.serial = seq;
-            if result.is_ok() && !c.confirmed {
-                *lock(&c.last_renewal)? = Instant::now();
-                c.confirmed = true;
-            }
-            c.last = result;
-        } else if seq != prev {
-            return Err(MISORDERED);
-        }
-        let session = table
-            .clients
-            .get(&client)
-            .ok_or(STALE_CLIENT)?
-            .last
-            .as_ref()
-            .map_err(|s| Status(s.0))?;
-        // A cached CREATE_SESSION success can outlive the session itself.
-        if let Some(live) = table.sessions.get(&session.id) {
-            if session.flags & 2 != 0 {
-                bindings.back.attach(live)?;
-            }
-            bindings.attach(live);
-        }
-        out.0.extend_from_slice(&session.id);
-        out.words(&[seq, session.flags]);
-        session.fore.encode(out);
-        session.back.encode(out);
-        Ok(())
-    }
-    /// Whether `who` may send operation `op` for `client` under the state
-    /// protection its EXCHANGE_ID chose (RFC 8881 §18.35.3).
-    pub(crate) fn machine_permits(
-        &self,
-        client: ClientId,
-        op: u32,
-        who: Option<&Principal>,
-    ) -> Result<bool> {
-        Ok(lock(&self.table)?.machine_permits(client, op, who))
-    }
-    pub(crate) fn find(&self, id: SessionId) -> Result<Arc<Session>> {
-        lock(&self.table)?
-            .sessions
-            .get(&id)
-            .cloned()
-            .ok_or(BAD_SESSION)
-    }
-    pub(crate) fn destroy_session(
-        &self,
-        id: SessionId,
-        current: Option<&Session>,
-        last: bool,
-        budget: Budget,
-        bindings: &Bindings,
-        who: Option<&Principal>,
-    ) -> Result<()> {
-        budget.check(0)?;
-        let mut table = lock(&self.table)?;
-        let target = table.sessions.get(&id).ok_or(BAD_SESSION)?;
-        // RFC 8881 §18.37.3: under SP4_MACH_CRED, "the RPCSEC_GSS principal
-        // that created the session MUST be the one that destroys the session".
-        if !table.machine_permits(target.client, DESTROY_SESSION, who) {
-            return Err(WRONG_CRED);
-        }
-        let same = current.is_some_and(|s| std::ptr::eq(s, target.as_ref()));
-        if same && !last {
-            return Err(NOT_ONLY_OP);
-        }
-        // RFC 8881 §18.37.3. The target can differ from SEQUENCE's session.
-        if !bindings.contains(target) && !bindings.back.contains(target) {
-            return Err(CONN_NOT_BOUND_TO_SESSION);
-        }
-        if Arc::strong_count(target) > 1 + usize::from(same) {
-            return Err(DELAY);
-        }
-        table.sessions.remove(&id);
-        Ok(())
-    }
-    /// RFC 8881 18.50.3 and 15.1.6.4: only the principal that established the
-    /// client ID may destroy it; any other gets NFS4ERR_WRONG_CRED, whether
-    /// or not the record is busy. `binding::destroy_client` decides.
-    pub(crate) fn destroy_client_for(
-        &self,
-        id: ClientId,
-        volume: &Volume,
-        budget: Budget,
-        who: &Principal,
-    ) -> Result<()> {
-        budget.check(0)?;
-        let mut t = lock(&self.table)?;
-        if let Some(record) = t.clients.get(&id)
-            && !binding::destroy_client(same_principal(&record.principal, who))
-        {
-            return Err(WRONG_CRED);
-        }
-        // A request in progress keeps its session here (DESTROY_SESSION answers
-        // DELAY), so a lease pin without one is only a reply being written.
-        if t.sessions.values().any(|s| s.client == id) || volume.has_state(id)? {
-            return Err(CLIENTID_BUSY);
-        }
-        if t.clients.get(&id).is_some_and(|c| c.confirmed) {
-            volume.withdraw(|candidate| candidate == id)?;
-        }
-        t.clients.remove(&id).ok_or(STALE_CLIENT)?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl Sessions {
-    /// The replay buffer of `slot` after its request ran: (capacity,
-    /// identity length). A test reads what the slot really holds.
-    pub(crate) fn replay_buffer_for_test(
-        &self,
-        id: SessionId,
-        slot: usize,
-    ) -> Result<(usize, usize)> {
-        let session = self.find(id)?;
-        let state = lock(session.slots.get(slot).ok_or(BADSLOT)?)?;
-        match &*state {
-            Slot::Done {
-                bytes, request_len, ..
-            } => Ok((bytes.capacity(), *request_len)),
-            _ => Err(MISORDERED),
-        }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::slot::Reply;
-    use super::*;
-    use crate::status::{BAD_SESSION, DELAY, FALSE_RETRY, MISORDERED};
-    impl Session {
-        // Skip the first 2^32 - 2 requests. The test starts with a fresh
-        // serial and never attempts to replay the synthetic predecessor.
-        pub(crate) fn seed_before_wrap_for_test(&self) -> Result<()> {
-            let mut slot = lock(self.slots.first().ok_or(BAD_SESSION)?)?;
-            assert!(matches!(*slot, Slot::New));
-            *slot = Slot::Done {
-                serial: u32::MAX - 1,
-                bytes: Vec::new(),
-                request_len: 0,
-                caller: Caller::default(),
-                granted: 0,
-                reply: None,
-            };
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn check_sequence_transitions() {
-        for serial in [1, 2, 42, u32::MAX] {
-            let running = Slot::Running(serial);
-            let done = Slot::Done {
-                serial,
-                bytes: vec![4],
-                request_len: 1,
-                caller: Caller::default(),
-                granted: 0,
-                reply: None,
-            };
-            assert_eq!(running.decide(serial, &[4], &Caller::default()), Err(DELAY));
-            assert_eq!(
-                done.decide(serial, &[4], &Caller::default()),
-                Ok(Decision::Uncached)
-            );
-            assert_eq!(
-                done.decide(serial, &[5], &Caller::default()),
-                Err(FALSE_RETRY)
-            );
-            assert_eq!(
-                done.decide(serial.wrapping_add(1), &[4], &Caller::default()),
-                Ok(Decision::Run)
-            );
-            assert_eq!(
-                done.decide(serial.wrapping_add(2), &[4], &Caller::default()),
-                Err(MISORDERED)
-            );
-        }
-        assert_eq!(
-            Slot::New.decide(0, &[], &Caller::default()),
-            Err(MISORDERED)
-        );
-    }
-    #[test]
-    fn check_slot_phase_matches_kernel() {
-        assert_eq!(Slot::Running(7).phase(), replay::started(7));
-        for (cache, count) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
-            let done = Slot::Done {
-                serial: 7,
-                bytes: Vec::new(),
-                request_len: 0,
-                caller: Caller::default(),
-                granted: 0,
-                reply: replay::replayable(cache, count).then_some(Reply { status: 0, count }),
-            };
-            assert_eq!(done.phase(), replay::finished(7, cache, count));
-        }
-    }
-}
-
 #[cfg(test)]
 mod lifecycle;
+#[cfg(test)]
+mod tests;

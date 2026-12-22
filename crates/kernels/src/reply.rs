@@ -1,6 +1,7 @@
 //! NFSv4.1 reply admission for a supplied channel and operation (RFC 8881 §2.10.6.4).
 use crate::opcode::OpCode;
 use crate::status::{DENIED, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE};
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {

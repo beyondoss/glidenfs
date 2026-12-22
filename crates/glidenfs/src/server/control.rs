@@ -118,7 +118,7 @@ impl<'scope> Revocations<'scope, '_> {
         let acceptor = target
             .export
             .as_ref()
-            .map(|export| export.sessions.integrity.as_ref().ok_or_else(usage))
+            .map(|export| export.integrity.as_ref().ok_or_else(usage))
             .transpose()?;
         if let Some(a) = acceptor {
             a.grant.revoke();

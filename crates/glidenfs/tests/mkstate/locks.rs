@@ -60,6 +60,7 @@ fn l1_a_conflict_reports_the_exact_range_of_the_lock_it_hit() -> Res<()> {
     Ok(())
 }
 
+const SERVERFAULT: u32 = 10006;
 const PER_STATE: u64 = 4096;
 const PER_EXPORT: u64 = 65_536;
 
@@ -90,10 +91,10 @@ fn fill(
 // lock owners and 65,536 ranges, with up to 4,096 ranges per lock state.
 // Splitting a range on partial LOCKU can require another entry. If that would
 // exceed either range limit, the server preserves the old state and returns
-// LOCK_RANGE", and a refused LOCK answers DELAY (RFC 8881 §15.2 lists both as
-// non-conflict LOCK errors). So sixteen states of exactly 4,096 ranges are all
-// granted, the 4,097th range of one state and a seventeenth state's first
-// range are refused with DELAY, a LOCKU that would split a range into a
+// LOCK_RANGE", a LOCK past one state's bound answers DELAY and past the
+// export's SERVERFAULT (RFC 8881 §15.1.1.6). So sixteen states of exactly
+// 4,096 ranges are all granted, the 4,097th range of one state is refused with
+// DELAY, a seventeenth state's first range with SERVERFAULT, a LOCKU that would split a range into a
 // 4,097th is refused with LOCK_RANGE and leaves the byte locked, and once one
 // range is released the same split succeeds.
 #[test]
@@ -127,7 +128,7 @@ fn l2_the_range_limits_are_exact_per_state_and_per_export() -> Res<()> {
     );
     assert_eq!(
         lock_new(&mut c, &file.fh, file.id, (WRITE_LT, last, 1), b"extra")?,
-        Out::Status(DELAY),
+        Out::Status(SERVERFAULT),
         "a range past the export's 65,536"
     );
     assert!(
@@ -267,7 +268,7 @@ fn l5_a_sibling_state_may_be_split_into_exactly_the_per_state_bound() -> Res<()>
 }
 
 // ARCHITECTURE.md "Limits of this implementation" (above): 65,536 ranges in an
-// export, a refused LOCK answering DELAY and changing nothing. An export that
+// export, a refused LOCK answering SERVERFAULT and changing nothing. An export that
 // holds 65,535 ranges, 4,095 of them one owner's through one open, takes a
 // LOCK of that owner through another open that splits one of them: the LOCK
 // adds one range and splits one, so it needs 65,537 and is refused, with the
@@ -294,7 +295,7 @@ fn l6_a_split_of_a_sibling_state_counts_against_the_export_bound() -> Res<()> {
     }
     assert_eq!(
         lock_new(&mut c, &file.fh, second, (WRITE_LT, 1, 1), b"L")?,
-        Out::Status(DELAY),
+        Out::Status(SERVERFAULT),
         "65,537 ranges"
     );
     let first = others.first().copied().ok_or("no state")?;

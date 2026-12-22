@@ -541,3 +541,20 @@ fn a_retry_by_another_caller_is_a_false_retry() {
         }
     }
 }
+
+/// RFC 8881 §2.10.6.1.3.1: a retry with "different operations or different
+/// arguments" is a false retry. Within `IDENTITY_BYTES` it is always seen, and
+/// past them it is seen when the digest of the rest differs.
+#[test]
+fn a_request_that_differs_has_another_identity() {
+    use glidenfs_kernels::session_replay::{IDENTITY_BYTES, identity};
+    let request = vec![7u8; IDENTITY_BYTES];
+    let mut other = request.clone();
+    if let Some(last) = other.last_mut() {
+        *last = 8;
+    }
+    assert_ne!(identity(&request, 0), identity(&other, 0));
+    assert_eq!(identity(&request, 0), identity(&request.clone(), 0));
+    // Equal length and prefix: only the tail's digest tells them apart.
+    assert_ne!(identity(&request, 1), identity(&request, 2));
+}

@@ -27,7 +27,7 @@ struct Owner {
 impl Owner {
     fn new(f: &Fixture) -> Result<Self> {
         let (session, client): ([u8; 16], ClientId) = f.sized_session(256, CHANNEL.0, CHANNEL.1)?;
-        f.export.volume.complete(client)?;
+        f.export.reclaim_completed(client)?;
         Ok(Self { session, serial: 1 })
     }
 
@@ -109,10 +109,7 @@ fn a_failed_flush_never_commits_for_either_of_two_owners() -> Result<()> {
     fs::create_dir(&scratch)?;
     let f = Fixture {
         root: scratch,
-        export: Export {
-            sessions: Sessions::new()?,
-            volume: ext4.attach()?,
-        },
+        export: crate::testing::export(ext4.attach()?)?,
     };
     let (mut a, mut b) = (Owner::new(&f)?, Owner::new(&f)?);
     let (id_a, id_b) = (a.open(&f, true)?, b.open(&f, false)?);

@@ -1,0 +1,190 @@
+//! READ, WRITE and COMMIT's disk half.
+
+use super::*;
+use crate::status::DELAY;
+use crate::status::FBIG;
+use crate::xdr::BAD_XDR;
+use rustix::io::{ReadWriteFlags, preadv2};
+use std::io::IoSliceMut;
+
+/// Most bytes one WRITE stores; writing fewer than sent is allowed
+/// (§18.32.3), so a larger payload is cut to the advertised maxwrite.
+pub(super) const MAX_WRITE: usize = 65536;
+
+/// READ's arguments and the reply it fills.
+pub(crate) struct Reading<'r> {
+    pub(crate) args: &'r args::ReadArgs,
+    pub(crate) out: &'r mut Output,
+    pub(crate) budget: Budget,
+    /// Set when the READ may take only what is cached; made true if the disk
+    /// would have had to be read.
+    pub(crate) uncached: Option<&'r std::cell::Cell<bool>>,
+    #[cfg(test)]
+    pub(crate) client: Option<crate::ids::ClientId>,
+}
+
+/// Whether `offset + len` fits under the export's maximum file size.
+fn extent_fits(offset: u64, len: usize, max: u64) -> bool {
+    offset.checked_add(len as u64).is_some_and(|end| end <= max)
+}
+
+impl Volume {
+    /// The open's descriptor, or one of this request's own.
+    fn data_file(pin: &File, fd: Option<&data::Descriptor>, access: u32) -> Result<Option<File>> {
+        Ok(match fd {
+            Some(_) => None,
+            None => {
+                #[cfg(test)]
+                crate::nfs::seam::mid_anonymous_io();
+                Some(regular(pin, access)?)
+            }
+        })
+    }
+
+    pub(super) fn read_file(
+        &self,
+        pin: &File,
+        fd: Option<&data::Descriptor>,
+        args: &mut Args<'_, '_>,
+    ) -> Outcome {
+        let Args::Read(request) = args else {
+            return Err(SERVERFAULT.into());
+        };
+        let own = Self::data_file(pin, fd, 1)?;
+        let file = fd.map(|fd| &**fd).or(own.as_ref()).ok_or(SERVERFAULT)?;
+        encode_read(file, request)?;
+        Ok(Done::Ok)
+    }
+
+    /// Write the request's bytes, with the witness that will hear of a failed
+    /// writeback opened first. Without one the write is made stable.
+    pub(super) fn write_file(
+        &self,
+        pin: &File,
+        fd: Option<std::sync::Arc<data::Descriptor>>,
+        witness: bool,
+        sync: bool,
+        drain: Option<&data::Descriptor>,
+        args: &mut Args<'_, '_>,
+    ) -> Outcome {
+        let Args::Write {
+            bytes,
+            offset,
+            count,
+        } = args
+        else {
+            return Err(SERVERFAULT.into());
+        };
+        let (bytes, offset) = (*bytes, *offset);
+        let bytes = bytes.get(..MAX_WRITE).unwrap_or(bytes);
+        // FBIG is decided here, not by pwrite: an offset above i64::MAX would
+        // reach the kernel as a negative offset and come back as EINVAL.
+        if !extent_fits(offset, bytes.len(), self.max_file_size) {
+            return Err(FBIG.into());
+        }
+        self.writeback.ready()?;
+        let own = Self::data_file(pin, fd.as_deref(), 2)?;
+        let file = fd.as_deref().map(|fd| &**fd).or(own.as_ref());
+        let file = file.ok_or(SERVERFAULT)?;
+        // The writer can already hold a valid OPEN despite a later chmod. An
+        // unavailable extra descriptor forces a synchronous write.
+        let opened = (witness && !bytes.is_empty())
+            .then(|| {
+                let permit = self.writeback.permit()?;
+                let file = regular(pin, 2).ok()?;
+                Some(data::Descriptor::witness(file, permit))
+            })
+            .flatten();
+        let synced = sync || witness && opened.is_none() && !bytes.is_empty();
+        if !bytes.is_empty() {
+            *count = file.write_at(bytes, offset)?;
+            if *count == 0 {
+                return Err(crate::status::IO.into());
+            }
+        }
+        if synced {
+            self.writeback.sync(file)?;
+            if let Some(drain) = drain {
+                self.writeback.sync(drain)?;
+            }
+        }
+        Ok(Done::Wrote {
+            witness: opened,
+            synced,
+            changed: *count != 0,
+        })
+    }
+
+    pub(super) fn flush_file(&self, pin: &File, witness: Option<&data::Descriptor>) -> Outcome {
+        match witness {
+            Some(witness) => self.writeback.sync(witness)?,
+            // Nothing is pending. Opening is also COMMIT's access check.
+            None => self.writeback.sync(&regular(pin, 2)?)?,
+        }
+        Ok(Done::Ok)
+    }
+}
+
+/// `pread`, or with `uncached` only what is cached: a READ that would have to
+/// go to the disk, or get less than the file holds, is marked and answered
+/// DELAY, which the caller discards.
+fn read_data(fd: &File, request: &mut Reading<'_>, start: usize, offset: u64) -> Result<usize> {
+    let into = request.out.0.get_mut(start..).ok_or(BAD_XDR)?;
+    let Some(waited) = request.uncached else {
+        return Ok(fd.read_at(into, offset)?);
+    };
+    #[cfg(test)]
+    if request.client.is_some_and(crate::nfs::seam::uncached) {
+        waited.set(true);
+        return Err(DELAY);
+    }
+    let wanted = into.len();
+    let read = preadv2(
+        fd,
+        &mut [IoSliceMut::new(into)],
+        offset,
+        ReadWriteFlags::NOWAIT,
+    );
+    match read {
+        Ok(n) if n == wanted || offset.saturating_add(n as u64) >= fd.metadata()?.len() => Ok(n),
+        // Partly cached, not cached, or a filesystem that cannot say: a
+        // worker reads it, and reports any real error.
+        _ => {
+            waited.set(true);
+            Err(DELAY)
+        }
+    }
+}
+
+fn encode_read(fd: &File, reading: &mut Reading<'_>) -> Result<()> {
+    let (args, budget) = (reading.args, reading.budget);
+    let out = &mut *reading.out;
+    let offset = args.offset;
+    let request = args.count as usize;
+    let count = request
+        .min(65536)
+        .min(budget.available().saturating_sub(8) & !3);
+    // An empty read at EOF is valid. A short read before EOF must
+    // leave enough space to make progress on the next request.
+    if count == 0 && request != 0 && offset < fd.metadata()?.len() {
+        budget.check(12)?;
+    }
+    let pos = out.0.len();
+    out.words(&[0, 0]);
+    let start = out.0.len();
+    out.0.resize(start + count, 0);
+    // An offset above i64::MAX is past any file: pread would reject it
+    // as negative. RFC 8881 18.22.3 answers OK, no data, eof TRUE.
+    let n = if i64::try_from(offset).is_ok() {
+        read_data(fd, reading, start, offset)?
+    } else {
+        0
+    };
+    let out = &mut *reading.out;
+    out.0.resize(start + n.next_multiple_of(4), 0);
+    let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
+    out.patch(pos, u32::from(eof))?;
+    // discard: TryFromIntError carries no information; the size is the caller's
+    out.patch(pos + 4, u32::try_from(n).map_err(|_| BAD_XDR)?)?;
+    Ok(())
+}

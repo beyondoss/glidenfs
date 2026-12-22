@@ -1,56 +1,29 @@
 //! Tests written to kill mutants of `session.rs`. Expectations come from the
 //! quoted text, not from the code under test.
 use super::*;
-use crate::session::callback_client::{bring_up, create_fore, new_client, next_call, space_export};
-use crate::status::NO_SPACE;
 
 // RFC 8881 §18.35.3: "eir_server_owner ... so_major_id" and "eir_server_scope"
 // name the server instance; an export that has an identity of its own
 // (recovery mode: the identity derived from its key) reports that one in both,
 // so two exports are never mistaken for one server. The identity set on the
-// registry is the identity the client reads back.
+// export is the identity the client reads back.
 #[test]
-fn the_exchange_id_reply_names_the_identity_set_on_the_registry() -> Result<()> {
+fn the_exchange_id_reply_names_the_identity_set_on_the_export() -> Result<()> {
     const IDENTITY: [u8; 18] = [0x42; 18];
-    let mut sessions = Sessions::new()?;
-    sessions.set_owner(IDENTITY);
+    let mut f = Fixture::new()?;
+    f.export.owner = IDENTITY;
     let mut arg = Output::default();
     arg.quad(7);
     arg.opaque(b"owner")?;
     arg.words(&[0, 0, 0]);
     let mut reply = Output::default();
-    sessions.exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    f.export.exchange(&arg.0, &mut reply)?;
     let found = reply
         .0
         .windows(IDENTITY.len())
         .filter(|w| *w == IDENTITY)
         .count();
     assert_eq!(found, 2, "so_major_id and eir_server_scope");
-    Ok(())
-}
-
-// RFC 8881 §18.36.3: "the server MAY change the requested value" of a
-// session's resources: a CREATE_SESSION it cannot grant fails, and a server
-// short of replay space then asks a session to give slots back (§20.8.3). That
-// only helps when the shortage is space. At the limit of session positions an
-// export has room for the replay buffers and a recall would free nothing a new
-// session could use, so a refusal for positions asks nobody for slots.
-#[test]
-fn a_session_refused_for_lack_of_positions_recalls_no_slots() -> Result<()> {
-    // Two session positions (one per 8,192 bytes), room enough for both in full.
-    let export = space_export(2 * 8192)?;
-    let (mut first_wire, mut second_wire) = (Bindings::default(), Bindings::default());
-    let first = create_fore(&export, new_client(&export, b"first")?, 8, 256, 256)?;
-    let second = create_fore(&export, new_client(&export, b"second")?, 8, 256, 256)?;
-    bring_up(&export, first, &mut first_wire)?;
-    bring_up(&export, second, &mut second_wire)?;
-    let third = new_client(&export, b"third")?;
-    assert_eq!(create_fore(&export, third, 1, 256, 256), Err(NO_SPACE));
-    assert!(next_call(&mut first_wire)?.is_none(), "recall to the first");
-    assert!(
-        next_call(&mut second_wire)?.is_none(),
-        "recall to the second"
-    );
     Ok(())
 }
 
@@ -70,7 +43,7 @@ mod machine {
 
     /// The smallest reply room an EXCHANGE_ID with spa_how `how` is granted,
     /// and the number of bytes its result takes.
-    fn smallest_room(sessions: &Sessions, how: &[u32]) -> Result<(usize, usize)> {
+    fn smallest_room(export: &crate::server::Export, how: &[u32]) -> Result<(usize, usize)> {
         for room in 0..1024 {
             let mut arg = Output::default();
             arg.quad(7);
@@ -79,10 +52,7 @@ mod machine {
             arg.words(how);
             let mut out = Output::default();
             let budget = Budget::new(room, 0, REP_TOO_BIG_STATUS);
-            if sessions
-                .exchange(&mut Input(&arg.0), &mut out, budget)
-                .is_ok()
-            {
+            if export.exchange_within(&arg.0, &mut out, budget).is_ok() {
                 return Ok((room, out.0.len()));
             }
         }
@@ -99,8 +69,8 @@ mod machine {
     #[test]
     fn a_machine_credential_reply_needs_exactly_the_room_its_result_takes() -> Result<()> {
         let f = fixture()?;
-        let plain = smallest_room(&f.export.sessions, &[0, 0])?;
-        let machine = smallest_room(&f.export.sessions, &[1, 2, 0, 0, 0, 0])?;
+        let plain = smallest_room(&f.export, &[0, 0])?;
+        let machine = smallest_room(&f.export, &[1, 2, 0, 0, 0, 0])?;
         assert_eq!(machine.0 - plain.0, machine.1 - plain.1);
         Ok(())
     }
@@ -120,7 +90,7 @@ mod machine {
         ];
         for (change, refused) in cases {
             let f = fixture()?;
-            let acceptor = f.export.sessions.integrity.as_ref().ok_or(INVAL)?;
+            let acceptor = f.export.integrity.as_ref().ok_or(INVAL)?;
             let target =
                 Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
             let mut client = ClientCtx::new(

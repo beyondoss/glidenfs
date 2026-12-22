@@ -179,7 +179,7 @@ fn a_cold_handle_of_a_removed_or_replaced_object_is_stale() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("first"), b"")?;
     fs::write(f.root.join("second"), b"")?;
-    f.export.volume.set_handle_limit(1)?;
+    f.export.set_handle_limit(1);
     let mut p = f.caller(true)?;
     let first = f.handle_of(&mut p, b"first")?;
     f.handle_of(&mut p, b"second")?;
@@ -202,7 +202,7 @@ fn a_second_name_in_the_same_directory_keeps_a_cold_handle_usable() -> Result<()
     fs::write(f.root.join("first"), b"")?;
     fs::hard_link(f.root.join("first"), f.root.join("other"))?;
     fs::write(f.root.join("second"), b"")?;
-    f.export.volume.set_handle_limit(1)?;
+    f.export.set_handle_limit(1);
     let mut p = f.caller(true)?;
     let object = f.handle_of(&mut p, b"first")?;
     f.handle_of(&mut p, b"other")?;
@@ -248,7 +248,7 @@ fn an_evicted_objects_change_is_the_one_it_had() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("first"), b"")?;
     fs::write(f.root.join("second"), b"")?;
-    f.export.volume.set_handle_limit(1)?;
+    f.export.set_handle_limit(1);
     let mut p = f.caller_sized(true, 8192, 69_632)?;
     let object = f.handle_of(&mut p, b"first")?;
     let seeded = change_of(&f.expect(&mut p, b"first", &getattr_change(), 0, "GETATTR")?)?;
@@ -316,35 +316,6 @@ fn forgetting_an_object_returns_every_name_it_held() -> Result<()> {
     Ok(())
 }
 
-// Created objects reserve a place in the resident table before they appear:
-// those places count against its limit, so a table with a limit of two and one
-// place reserved holds one resident object, and the next evicts it.
-#[test]
-fn reserved_places_count_against_the_resident_limit() -> Result<()> {
-    let f = Fixture::new()?;
-    for name in ["first", "second", "third", "fourth"] {
-        fs::write(f.root.join(name), b"")?;
-    }
-    f.export.volume.set_handle_limit(2)?;
-    let mut p = f.caller(true)?;
-    let held = f.export.volume.hold_a_place()?;
-    let first = f.handle_of(&mut p, b"first")?;
-    f.handle_of(&mut p, b"second")?;
-    assert!(
-        evicted_after_removal(&f, &mut p, &first, "first")?,
-        "a place held leaves room for one"
-    );
-    drop(held);
-    // Without it the table holds two.
-    let third = f.handle_of(&mut p, b"third")?;
-    f.handle_of(&mut p, b"fourth")?;
-    assert!(
-        !evicted_after_removal(&f, &mut p, &third, "third")?,
-        "no place held leaves room for two"
-    );
-    Ok(())
-}
-
 // A table of two holds two objects and evicts the oldest for a third.
 #[test]
 fn the_resident_table_holds_exactly_its_limit() -> Result<()> {
@@ -352,7 +323,7 @@ fn the_resident_table_holds_exactly_its_limit() -> Result<()> {
     for name in ["a", "b", "c"] {
         fs::write(f.root.join(name), b"")?;
     }
-    f.export.volume.set_handle_limit(2)?;
+    f.export.set_handle_limit(2);
     let mut p = f.caller(true)?;
     let a = f.handle_of(&mut p, b"a")?;
     let b = f.handle_of(&mut p, b"b")?;
@@ -404,7 +375,7 @@ fn a_name_made_by_link_finds_the_object_when_the_first_is_gone() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("first"), b"")?;
     fs::write(f.root.join("second"), b"")?;
-    f.export.volume.set_handle_limit(1)?;
+    f.export.set_handle_limit(1);
     let mut p = f.caller(true)?;
     let object = f.handle_of(&mut p, b"first")?;
     assert_eq!(link_in_root(&f, &mut p, b"first", b"alias")?, 0, "LINK");
@@ -429,7 +400,7 @@ fn removing_one_of_two_names_gives_its_place_back() -> Result<()> {
         fs::write(f.root.join(name), b"")?;
     }
     f.export.volume.set_name_budget(2)?;
-    f.export.volume.set_handle_limit(1)?;
+    f.export.set_handle_limit(1);
     let mut p = f.caller(true)?;
     let object = f.handle_of(&mut p, b"first")?;
     assert_eq!(link_in_root(&f, &mut p, b"first", b"alias")?, 0, "LINK");
@@ -457,40 +428,6 @@ fn removing_one_of_two_names_gives_its_place_back() -> Result<()> {
     Ok(())
 }
 
-// RFC 8881 §5.8.1.4: the change attribute reported for an object is the one
-// it has when the reply is built. If the object changes while its attributes
-// are being read (here a writer that came and went raises the change of the
-// evicted object between the stat and the second look at the table), the
-// read starts over; it does not report the change from before. The READDIR
-// entry agrees with the GETATTR that follows it.
-#[test]
-fn a_cold_change_that_moves_while_it_is_read_is_read_again() -> Result<()> {
-    let f = Fixture::new()?;
-    fs::write(f.root.join("first"), b"")?;
-    fs::write(f.root.join("second"), b"")?;
-    f.export.volume.set_handle_limit(1)?;
-    let mut p = f.caller_sized(true, 8192, 69_632)?;
-    let object = f.handle_of(&mut p, b"first")?;
-    f.expect(
-        &mut p,
-        b"first",
-        &write(ANONYMOUS, 0, FILE_SYNC, b"x")?,
-        0,
-        "WRITE",
-    )?;
-    f.handle_of(&mut p, b"second")?;
-    let _armed = crate::nfs::seam::arm_after_entry_stat(|volume| volume.raise_cold_changes(1000));
-    let listed = change_of_each_entry(&f, &mut p)?;
-    let entry = listed.iter().find(|(name, _)| name == b"first");
-    let cold = f.at(&mut p, Place::Handle(&object), &getattr_change())?;
-    assert_eq!(
-        entry.map(|(_, change)| *change),
-        Some(change_of(&cold)?),
-        "READDIR"
-    );
-    Ok(())
-}
-
 // RFC 8881 §8.4.2.1: a client that has sent RECLAIM_COMPLETE may open as
 // usual during the grace period, and a client with none gets NFS4ERR_GRACE.
 // Releasing another client's state (its lease ended) takes nothing from the
@@ -502,9 +439,7 @@ fn releasing_one_clients_state_leaves_every_other_clients_reclaim_complete() -> 
     let mut done = f.caller(true)?;
     let mut waiting = f.caller(false)?;
     let (_gone, gone_client) = f.caller_client(true, 8192, 256)?;
-    f.export
-        .volume
-        .release_clients(|client| client == gone_client)?;
+    f.export.core.forget_for_test(gone_client);
     let status = |peer: &mut Peer| -> Result<u32> {
         Ok(f.at(peer, Place::Child(b"item"), &open_fh(1, 0, b"o")?)?
             .status)

@@ -15,10 +15,8 @@ impl Write for Writer<'_> {
 
 #[test]
 fn stop_during_reply_finishes_one_record_and_excludes_the_pipeline() -> io::Result<()> {
-    let export = crate::server::Export {
-        sessions: crate::session::Sessions::new()?,
-        volume: crate::volume::Volume::new(std::path::Path::new("."))?,
-    };
+    let export = crate::testing::export(crate::volume::Volume::new(std::path::Path::new("."))?)
+        .map_err(|status| io::Error::other(format!("{status:?}")))?;
     let mut requests = Output::default();
     for xid in [2, 3] {
         requests.words(&[LAST | 40, xid, 0, 2, 100003, 4, 0, 0, 0, 0, 0]);
@@ -41,10 +39,8 @@ fn record_limits_precede_allocation() {
 }
 
 fn call(records: &[u32]) -> io::Result<Vec<u8>> {
-    let export = crate::server::Export {
-        sessions: crate::session::Sessions::new()?,
-        volume: crate::volume::Volume::new(std::path::Path::new("."))?,
-    };
+    let export = crate::testing::export(crate::volume::Volume::new(std::path::Path::new("."))?)
+        .map_err(|status| io::Error::other(format!("{status:?}")))?;
     let mut input = Output::default();
     input.words(records);
     let mut sent = Vec::new();

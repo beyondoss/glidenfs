@@ -165,3 +165,83 @@ fn lk_51_a_conflicting_lock_is_granted_once_the_holders_lease_has_run_out() -> R
         }
     }
 }
+
+/// Far more client IDs than one principal can have a use for at once.
+const CHURN: usize = 4096;
+
+/// EXCHANGE_ID for a new owner: the client ID and its first sequence id, or
+/// `None` when the server refuses another.
+fn exchange(conn: &mut Conn, owner: &[u8]) -> Res<Option<(u64, u32)>> {
+    let mut ops = Enc::default();
+    ops.word(nfs::EXCHANGE_ID)
+        .quad(1)
+        .opaque(owner)
+        .words(&[0, 0, 0]);
+    let reply = conn.compound(&ops, 1)?;
+    let mut d = Dec(&reply.results);
+    if d.op(nfs::EXCHANGE_ID)? != nfs::OK {
+        return Ok(None);
+    }
+    Ok(Some((d.quad()?, d.word()?)))
+}
+
+/// CREATE_SESSION, then DESTROY_SESSION of what it made: the client ID stays
+/// confirmed with no session. The status of CREATE_SESSION.
+fn confirm_and_leave(conn: &mut Conn, clientid: u64, first: u32) -> Res<u32> {
+    let reply = conn.compound(&create_session_op(clientid, first, 1, LIMITS), 1)?;
+    let mut d = Dec(&reply.results);
+    let status = d.op(nfs::CREATE_SESSION)?;
+    if status == nfs::OK {
+        let mut ops = Enc::default();
+        ops.word(nfs::DESTROY_SESSION).fixed(&d.fixed::<16>()?);
+        assert_eq!(bare(conn, &ops)?, nfs::OK, "DESTROY_SESSION");
+    }
+    Ok(status)
+}
+
+// Audit F5. One principal that loops EXCHANGE_ID, CREATE_SESSION,
+// DESTROY_SESSION with new owners must not grow the client table without
+// limit. The RFC allows either bound: refuse another client ID, or (§2.4.2,
+// "If the server determines that the client holds no associated state for its
+// client ID ... the server MAY choose to unilaterally release the client ID in
+// order to conserve resources") release an old one, which then gets
+// NFS4ERR_STALE_CLIENTID (§15.1.13.5). All of it within one lease, so expiry
+// cannot be what released it.
+#[test]
+fn a_principal_cannot_grow_the_client_table_by_destroying_its_sessions() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let server = Server::single("wirefx-idle", false)?;
+    let mut conn = Conn::open_at(server.port(0)?)?;
+    let started = Instant::now();
+    let mut oldest = None;
+    let mut refused = false;
+    for i in 0..CHURN {
+        let Some((id, first)) = exchange(&mut conn, format!("idle-{i}").as_bytes())? else {
+            refused = true;
+            break;
+        };
+        if confirm_and_leave(&mut conn, id, first)? != nfs::OK {
+            refused = true;
+            break;
+        }
+        if oldest.is_none() {
+            oldest = Some((id, first));
+            // The server orders records by the whole second it last heard
+            // from them: put the first one alone in its own.
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+    }
+    let Some((id, first)) = oldest else {
+        return fail("no client ID was ever confirmed");
+    };
+    let released = confirm_and_leave(&mut conn, id, first.wrapping_add(1))? == rfc::STALE_CLIENTID;
+    assert!(
+        started.elapsed() < Duration::from_secs(90),
+        "the churn outlived a lease: inconclusive"
+    );
+    assert!(
+        refused || released,
+        "{CHURN} client IDs without a session, all kept"
+    );
+    Ok(())
+}

@@ -27,7 +27,7 @@ glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] (--krb5i SERVICE | --att
 `DIR` is a cgroup v2 directory the launcher delegated to the server's user
 (systemd: `Delegate=yes`), with the `cpu`, `memory` and `pids` controllers.
 The server must be inside it, as the launcher's cgroup of it or a descendant.
-It creates `DIR/export-PORT` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
+It creates `DIR/export-ADDRESS-PORT` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
 no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
 not start without `--cgroup`. If it starts in `DIR` itself it moves to
 `DIR/supervisor`. A process joins its cgroup before it is given its listener,
@@ -324,6 +324,33 @@ grant replacement, production key management or proven tenant containment.
 Rust's unsafe-code prohibition covers workspace code. GSS uses native code
 through a third-party library.
 
+## Protocol state
+
+All shared protocol state of an export is one value,
+[`glidenfs_state::State`](crates/state/src/lib.rs): client records, sessions,
+slots, leases, opens, byte-range locks, stateids, the recovery book, courtesy
+standing and the reservations of running requests. It is `no_std`, so no file,
+socket or thread exists inside it. [`core.rs`](crates/glidenfs/src/core.rs) is
+the only module that locks it, one lock per export:
+
+1. `Core::admit` decides SEQUENCE: run, replay, or refuse.
+2. `Core::run` decides one operation. A decision that needs disk work returns a
+   plan; the server runs it with the lock released and feeds the result back, so
+   each effect is finished exactly once. The recovery records are written by
+   `Core` itself; a callback probe is answered later by the callback channel.
+3. `Core::complete` records the reply in the slot, before it is sent.
+
+A request holds nothing between two operations, and gets every reservation one
+operation needs in one step or none. A request that cannot is *parked*: it is
+data in State, and its thread waits for the turn another request's step leaves
+it, at most 10 s before it answers DELAY. Only running requests hold anything,
+so no cycle of waits can form. What State lets go of (descriptors, cached
+replies, files whose last open ended) is released after the lock is dropped,
+except that a removed file's handle is forgotten under it, so that no new open
+comes in between. A panic while the state is half changed ends the process and
+recovery takes over. Every table has a count limit, a byte limit and a
+per-principal share (`bounded.rs`).
+
 ## Requests and replay
 
 A blocking reader thread per admitted connection reads each record and admits it: SEQUENCE
@@ -350,38 +377,38 @@ descriptors per export and two pipes per running process.
 
 SEQUENCE's admission leaves one value, `nfs::Admitted` (`nfs/request.rs`), and
 running it is the only way the operations after SEQUENCE execute. Where it runs
-is decided per operation by `OpCode::runs_on`, an exhaustive match; a COMPOUND
-takes the strictest of its operations (a refused one is `Either`):
-
-Every operation number of RFC 8881 is a variant of
-[`OpCode`](crates/kernels/src/opcode.rs), which also says which are not served
-and what storage each needs. `Execution::dispatch` (`nfs/request.rs`) runs what
-follows SEQUENCE and hands the filehandle's operations (`FileOp`) to
-`Files::execute`. Those matches have no catch-all, so a new operation does not
-compile until each handles it.
+is decided in one place, [`nfs/placement.rs`](crates/glidenfs/src/nfs/placement.rs),
+from what each operation needs and from whether this connection's requests
+overlap. Every operation number of RFC 8881 is a variant of
+[`OpCode`](crates/kernels/src/opcode.rs), which also says which are not served,
+what storage each needs and, in the exhaustive match `OpCode::runs_on`, which
+thread it needs; a COMPOUND takes the strictest of its operations (a refused one
+is `Either`). `Execution::dispatch` (`nfs/request.rs`) runs what follows
+SEQUENCE and hands the filehandle's operations (`FileOp`) to `Files::execute`.
+Those matches have no catch-all, so a new operation does not compile until each
+handles it.
 
 | `RunsOn` | Operations | Thread |
 | --- | --- | --- |
-| `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, LOOKUP, PUTFH, VERIFY and the like; SEQUENCE alone) | the reader, unless more of the stream has already arrived |
-| `Worker` | anything that reads or writes data, flushes, or takes the open and lock tables | a worker |
+| `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, LOOKUP, PUTFH, VERIFY and the like; SEQUENCE alone) | always the reader |
+| `Worker`, READ | file data | the reader, unless `preadv2(RWF_NOWAIT)` says it would block or more than `READ_BACKLOG` bytes wait behind it: then a worker |
+| `Worker`, the rest | anything that may flush, or takes the open and lock tables | a worker; the reader on a calm connection |
 | `Reader` | BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID | the reader |
 
-`Either` means no I/O of the request's own. It can still wait for a lock that
-another request holds across a flush. A request no worker is free for runs on
-the reader. RPCSEC_GSS requests always run there: verification and sealing are
-ordered per context.
-
-An admitted request owns its slot reservation (`session::Reservation`, which
-holds the session and a copy of the request identity), so dropping it unrun
-records that the sequence ID was spent. Recording the reply releases the
-session reference before the reply is sent, so a DESTROY_SESSION that follows
-the reply is not told DELAY. A reader finishes what it admitted, and sends it,
-before its connection's bindings drop.
+A connection is calm after `CALM_REQUESTS` = 8 requests in a row with no
+overlap: nothing more had arrived and none was on a worker. A client with one
+request outstanding then pays no thread hand-off. The first overlap, including
+bytes found waiting after the reader ran a request itself, sends what may flush
+back to the workers. The cost: a request that arrives while the reader runs one
+waits for it, once. A request for which no worker is free and none may be
+started runs on the reader. Among the free workers the one that finished last is
+taken. RPCSEC_GSS requests always run on the reader: verification and sealing
+are ordered per context.
 
 ### How a reply is sent
 
 The reply is one `rpc::ReplyFrame` (`rpc/frame.rs`): a pooled buffer, where
-GARBAGE_ARGS goes, the lease pin, which drops when the send is over, and under
+GARBAGE_ARGS goes and under
 Kerberos the protection applied last. It is posted to the connection's
 `ReplyStream` (`rpc/stream.rs`), the only thing that can write the socket: the
 `TcpStream` is private to `rpc/stream/socket.rs`, and the reader's `ReadHalf`
@@ -415,31 +442,34 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connections. Its readers stop at 64 MiB lent; one with nothing outstanding
   still gets a request, so no connection is starved.
 * **Threads** are one reader per connection (at most 256), one for the
-  listener, and `min(64, 1024 / exports)` workers, spawned when the listener
-  starts. `pids.max` of the export's cgroup caps them all.
+  listener, and at most `min(64, 1024 / exports)` workers, started when a request
+  needs one and gone after a second without work, so an idle export holds none.
+  `pids.max` of the export's cgroup caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
-  `memory.max` of its cgroup.
+  `memory.max` of its cgroup: each export is its own process, so one export's
+  64 MiB of buffers is not another's problem. Without a cgroup limit the worst
+  case across exports is exports x 64 MiB (16 GiB at 256 exports).
 * **Descriptors.** See [Descriptors](#descriptors). Each export's process has a
   limit of its own and divides it as one process serving all the exports would.
   A connection that has had a request leave its reader, or carries a callback
   path, holds an eventfd for each. Without a spare descriptor its reader looks
   again every 10 ms.
+>>>>>>> ae1992ec (rpc: decide the thread by whether a request will block; workers start on demand)
 
-Not covered: kernel socket buffers, thread stacks, client records and
-filesystem state.
+Not covered: kernel socket buffers, thread stacks and filesystem state.
 
 The record reader caps bytes and
 fragment count, reads into pooled buffers, borrows XDR fields and reads file data into
 the reply buffer. The [timings](verify/results.md) cover framing and one
 active session. They do not establish that this scheduler scales best.
 
-The TCP connection tracks the sessions it carries with weak references.
-A live CREATE_SESSION result, an explicit forechannel bind or a successful
-SP4_NONE SEQUENCE associates a session. DESTROY_SESSION requires an
-association with its target, including when SEQUENCE names another session.
-Closing the stream drops all its associations. A client may reconnect
-during the lease. Implicit association is a protocol feature under
-SP4_NONE and supplies no proof of client identity.
+State remembers the connections bound to each session, at most 16. A live
+CREATE_SESSION result, an explicit forechannel bind or a successful SP4_NONE
+SEQUENCE associates one. DESTROY_SESSION requires an association with its
+target, including when SEQUENCE names another session. Closing the stream drops
+all its associations. A client may reconnect during the lease. Implicit
+association is a protocol feature under SP4_NONE and supplies no proof of
+client identity.
 
 SP4_MACH_CRED (RFC 8881 18.35.3) is accepted on an export that authenticates
 with RPCSEC_GSS integrity. EXCHANGE_ID notes the principal (the machine
@@ -451,21 +481,27 @@ Of those, BIND_CONN_TO_SESSION (BADSESSION) and DESTROY_SESSION (WRONG_CRED)
 refuse another principal where enforced (`principal::machine_permits`). The
 others are principal-bound for every client. SP4_SSV is not supported.
 
-CREATE_SESSION reserves [replay space](crates/glidenfs/src/session/space.rs)
-for the maximum request, cached response and mutex-protected state of every
-granted slot. One process has 512 MiB. A server reserves equal export shares
-at startup, capped at 64 MiB each. This protects quiet neighbors but leaves
-unused capacity idle. A client may get fewer slots or NOSPC. Each slot reuses
-one allocation for the request and cached reply. Growth precedes admission
-so a failed allocation preserves the old retry result. Retiring slots returns their payload
-reservation. Remaining space returns when the final session reference
-drops.
+CREATE_SESSION charges each granted slot a fixed
+`SLOT_BYTES` (3,680: the cached reply of at most 2,128 bytes, the first 1,024
+bytes of the request, a 128-bit digest of the rest and the slot's record). It
+does not grow with `ca_maxrequestsize`, and the request is not copied whole. A
+server has 512 MiB for this; each export gets an equal share, at most 64 MiB,
+and a principal at most half the export's 1,024 sessions. A session is granted
+up to 64 slots (`SLOTS`), so a full export holds 283 sessions of 64 slots. A
+grant is never shrunk at CREATE_SESSION: a table with no room first gives up
+dead clients (`room.rs`), then answers NOSPC. A restarted client's new session
+may take the room of its old incarnation's.
 
 Each slot decides whether to run, reject or replay a request. An accepted
-sequence enters the running state before executing operations. The server
-releases the slot mutex during execution, then records the result before
-writing the reply. A COMPOUND stops at the first error. Earlier effects can
-remain visible. State and replies are in memory only.
+sequence enters the running state before executing operations, so a retry that
+arrives while it runs answers DELAY, and the reply is recorded before it is
+written. A COMPOUND stops at the first error. Earlier effects can remain
+visible. State and replies are in memory only.
+
+A retry is recognised by the caller, the request's length, its first 1,024
+bytes and a keyed digest of the rest (the key is random per server start). The
+first three are exact; a request that differs only past 1,024 bytes is missed
+with probability about 2^-128, stated as an assumption of the replay kernel.
 
 A request is decoded before any operation runs (RFC 8881 §16.2.3, the
 second pass), up to the first operation whose arguments do not decode, and
@@ -511,11 +547,10 @@ retry equals the recorded request and came from the recorded caller. Verus prove
 a request runs exactly when its ID is one more than the slot's (wrapping at
 2^32), and a retry replays, is refused as uncached, delayed, false or
 misordered. A [Stateright model](crates/kernels/tests/session_replay_model.rs)
-drives the same functions. See [the proof notes](verify/replay.md). `Slot::decide`
-and `Reservation::finish` in `session.rs` call the kernel and keep only the
-request-byte and caller comparison and the wire error mapping.
+drives the same functions. See [the proof notes](verify/replay.md). State calls
+it from [`session/sequence.rs`](crates/state/src/session/sequence.rs).
 
-A slot's reply entry records its caller (`session::Caller`): the admitted
+A slot's reply entry records its caller (`glidenfs_state::Caller`): the admitted
 principal (GSS name or attested peer) and, for an AUTH_SYS call, the uid, gid
 and group list the credential named (never the stamp or machine name). A retry
 from another caller is NFS4ERR_SEQ_FALSE_RETRY, never the cached reply (RFC
@@ -523,13 +558,15 @@ from another caller is NFS4ERR_SEQ_FALSE_RETRY, never the cached reply (RFC
 selects a principal; it only distinguishes retries. The original caller's own
 retry still replays.
 
-Each client has one [90-second lease](crates/glidenfs/src/session/lease.rs)
-across all its sessions. SEQUENCE admission pins it through reply transmission.
-Success renews the lease even on a replay or a later operation error. Failed
-SEQUENCE attempts do not renew it. Each listener sweeps idle clients and
-the request path checks expiry before conflicting operations. Expiry retires
-the whole client's sessions, open state and locks. A disconnected client can
-return during the lease. A socket's 180-second I/O timeout is separate.
+Each client has one [90-second lease](crates/state/src/session/lease.rs)
+across all its sessions. A running or parked request keeps it, and `complete`
+renews it, replays and failed operations included. Failed SEQUENCE attempts do
+not renew it; a callback reply does, while the lease is current. The listener
+and the request path look at leases at most once a second (`Core::tick`), so
+State's clock is in whole seconds and counts the lease one second longer than
+the client is told. Expiry retires the whole client's sessions, open state and
+locks. A disconnected client can return during the lease. A socket's 180-second
+I/O timeout is separate.
 
 ### Courtesy clients
 
@@ -542,54 +579,43 @@ confirmed client that holds opens or locks when its lease lapses becomes a
 locks. A client with no state is discarded as before.
 
 The transitions are `glidenfs_kernels::courtesy` (Verus), called by
-`Registry::settle` and the `volume/courtesy.rs` table.
+[`glidenfs-state`](crates/state/src/session/lease.rs): the courtesy standing is a
+field of the client record.
 
 * **Resume.** Any SEQUENCE that succeeds (a replay too) returns the client to
-  service with the state it held. The registry's next scan is re-armed because
-  the client's lease runs again.
-* **Conflict.** An OPEN share check (§9.7), a LOCK range, and an anonymous I/O
-  check against a deny mode never wait on a courtesy holder. The request
-  revokes the holder's conflicting state and proceeds in the same call, with no
-  DELAY: §8.4.3 says expired locks "do not prevent such a conflicting lock from
-  being granted", and nothing in §8.3 or §8.4.3 asks the server to delay it.
+  service with the state it held.
+* **Conflict.** An OPEN share check (§9.7), a LOCK range, a REMOVE or RENAME over
+  a denied file, and an anonymous I/O check against a deny mode never wait on a
+  courtesy holder ([`holding/conflict.rs`](crates/state/src/holding/conflict.rs)).
+  The holder's conflicting state is revoked and the request proceeds: §8.4.3 says
+  expired locks "do not prevent such a conflicting lock from being granted".
   LOCKT ignores a courtesy holder, as the LOCK it predicts would succeed.
 * **Revocation is per stateid.** §8.4.3 "must revoke all locks associated with
   a given stateid, even if the conflict is with only a subset": the lock owner
-  (or the open, with its lock states) is removed whole and the rest of the
-  client's state stays. The stateid is remembered per client. Operations on it
-  fail with EXPIRED, the client's SEQUENCE replies carry
+  (or the open, with its lock states) is revoked whole and the rest of the
+  client's state stays. The table entry itself says it is revoked, so revoking
+  needs no room and no request can find the state gone without finding why:
+  operations on it fail with EXPIRED, the client's SEQUENCE replies carry
   SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID on it
-  acknowledges the loss, which clears the bit once none is left. An operation
-  that passed the revocation check and then finds its state gone checks again:
-  the revoker records the loss before removing the state, so a request racing
-  its own revocation still answers EXPIRED, not BAD_STATEID.
-  ALL_STATE_REVOKED is never sent: a conflict revokes part of a client's state
-  and the lease is renewed (§18.46.3 forbids renewing under that bit).
+  acknowledges the loss, which clears the bit once none is left.
+  ALL_STATE_REVOKED is never sent.
 * **Reclaim authority is forfeited first.** A conflicting grant that takes a
   courtesy client's state ends that client's right to reclaim it
   (§8.4.3 edge condition 1: "the server must reject a reclaim from client A
-  with NFS4ERR_NO_GRACE"). Before the revocation, `Grant::forfeit` demotes the
-  client's recovery record from `Eligible` to `Participant` and writes the
-  snapshot (`glidenfs_kernels::grace::forfeit`, Verus). The record stays, so
-  grace still waits for the client, but `admit` answers its reclaim NO_GRACE
-  after a restart. While any courtesy client exists, an ordinary OPEN, LOCK
-  or anonymous-stateid I/O holds the recovery book through the request
-  (`Grant::Ordinary`, rank 1) so the write precedes the grant. A request that
-  finds a courtesy client it did not hold the book for (the lease lapsed
-  after admission) answers DELAY and the retry holds it. A forfeited client
-  that later publishes new state is promoted again; the book records
-  clients, not ranges, so a client that reclaims state it was told it lost
-  is outside what the server can check.
-* **Bounds.** Each export draws courtesy slots from a `pool::Pool` ruled by
-  `glidenfs_kernels::budget`: a floor of 16 per export, 1,024 at most, 4,096 per
-  process, so no export's courtesy clients take another's slots and a client
-  with live state is never refused room by one. When the pool is full the
-  courtesy client whose lease lapsed first is discarded, and a hold lasts at
-  most 24 hours from the lapse. Discarding is the old expiry: the sessions go
-  and the client sees BADSESSION.
-* **Restart.** The table is in memory. A restart goes through grace and reclaim
-  as for any client, and the recovery records of courtesy clients are kept
-  while they hold state, except those forfeited above.
+  with NFS4ERR_NO_GRACE"). The record write that demotes the client from
+  `Eligible` to `Participant` (`glidenfs_kernels::grace::forfeit`, Verus) is a
+  plan the request waits for; the state is taken only in a later step, after the
+  write. The client is made eligible again by a new grant only once it has freed
+  every revoked stateid (§18.38.3: "once all such revoked state is
+  acknowledged").
+* **Bounds.** An export keeps at most 128 courtesy clients. When another lease
+  lapses, the one whose lease lapsed first is discarded, and a hold lasts at most
+  24 hours from the lapse. Discarding is expiry: the sessions go and the client
+  sees BADSESSION. A table that is full gives up dead clients first
+  ([`room.rs`](crates/state/src/room.rs)).
+* **Restart.** Courtesy standing is in memory. A restart goes through grace and
+  reclaim as for any client, and the recovery records of courtesy clients are
+  kept while they hold state, except those forfeited above.
 
 ### Callback probes
 
@@ -604,15 +630,22 @@ most one extra eventfd. Without a spare descriptor its reader checks for
 updates every 10 ms while idle. A partial incoming record or blocked
 socket write can delay delivery. There is no independent probe deadline.
 
-A callback holds only the session's separate callback state while
-encoding or validating a probe. It cannot pin replay memory. The worker
-releases that state before socket I/O. Destroying a session revokes
-all its paths, even if a callback reply is in flight. SEQUENCE samples
-path status on both new and replayed requests. CB_PATH_DOWN reports no
-confirmed path for the client. CB_PATH_DOWN_SESSION reports loss of the
-last backchannel connection or a pending recall without a usable route.
-After a credential change a probe can fit even when the queued recall
-exceeds the negotiated request size. That session still reports loss.
+Callback state is not protocol state. `session::callback::Backchannels`
+keeps one channel per session, outside State's lock: State says when a
+session begins, changes its callback or ends, and `Core` opens, reconfigures
+and closes the channel. Closing runs under State's lock, so the channel's
+locks are leaves and none is held over a call into `Core`. State's
+`Work::Probe` is answered from what the connections know: at once when a
+path is already confirmed or the credential cannot be used, otherwise when
+the next CB_NULL ends. A channel is never held by socket I/O, so it cannot
+pin replay memory. Destroying a session revokes all its paths, even if a
+callback reply is in flight. A successful CB_SEQUENCE renews the client's
+lease through `Core`. SEQUENCE samples path status on both new and replayed
+requests. CB_PATH_DOWN reports no confirmed path for the client.
+CB_PATH_DOWN_SESSION reports loss of the last backchannel connection or a
+pending recall without a usable route. After a credential change a probe can
+fit even when the queued recall exceeds the negotiated request size. That
+session still reports loss.
 
 ### Callback security
 
@@ -640,13 +673,24 @@ number. A reply is accepted only if its verifier is a MIC of that number
 and its body checks and echoes it. Otherwise the probe never confirms a
 path, and a malformed body closes the transport.
 
+### Stateid numbers
+
+A stateid's `other` comes from one counter per export and is never reused. The
+counter saturates at its last value instead of refusing: reaching it takes
+2^64 OPENs and LOCKs in one server instance.
+
 ### Returning slots under pressure
 
-When a new CREATE_SESSION cannot reserve even one slot, its cached
-result stays NOSPC. The server asks one eligible session on the same
-export to return the upper half of its slots. It picks the largest
-potential payload refund. A successful retry of the same CREATE_SESSION
-is impossible by design. A fresh serial can use any released budget.
+A CREATE_SESSION State refuses for room is counted
+(`session_space_refused`), its cached result stays NOSPC, and the server asks
+one eligible session on the same export to return the upper half of its
+slots. Every slot reserves the same memory, so it asks the session with the
+most slots to give up, the lowest session ID among equals. A successful retry
+of the same CREATE_SESSION is impossible by design. A fresh sequence can use
+the released room. State does not say what it lacked, so a refusal for lack of
+table positions recalls slots too, though slots free no position. A grant is all the slots asked for, up to the ceiling, or
+none: the server no longer shrinks a new session's grant under pressure,
+because a full export answers NOSPC (per-principal share first).
 
 [Callback slot zero](crates/glidenfs/src/session/callback/recall.rs) carries
 one CB_SEQUENCE and an idempotent CB_RECALL_SLOT. On disconnect the
@@ -654,21 +698,22 @@ server can reissue the same request through another confirmed connection
 on that session. A successful CB_SEQUENCE advances its serial even when
 the recall itself failed. Rejected RPCs and CB_SEQUENCE errors do not.
 A lost cached result on retransmission allows one immediate new call.
-Further attempts wait for demand. Successful CB_SEQUENCE renews a live
-client's lease after a registry check.
+Further attempts wait for demand.
 
-The forechannel reports the reduced target while retaining the original
+The fore channel reports the reduced target while retaining the original
 grant. Both a successful callback and a new low solo SEQUENCE must
-arrive in either order. The server remembers a report received while
-the callback connection is being replaced. When no upper slot is
-running or busy, the server can lower
-the enforced limit. Existing high-slot replies remain replayable until
-a same-slot successor proves the client received a reduced grant. A
-high slot's own next serial can retire it earlier with BADSLOT.
-The server releases payload memory only after discarding the upper
-buffers. Slot structures remain charged. Limits never grow in place.
-A silent client can keep its original reservation while renewing its
-lease. There is no forced retirement timer or fairness guarantee.
+arrive, in either order. The server remembers a report received while
+the callback connection is being replaced. When no upper slot is running,
+the server lowers the enforced limit (the window each channel keeps, which
+State is given with every SEQUENCE). Existing high-slot replies remain
+replayable until a same-slot successor proves the client received the
+reduced grant; then `State::recall_slots` drops the upper slots and gives
+their memory back, and a request on one is BADSLOT. A high slot's own next
+sequence can retire it earlier with BADSLOT. A reply never reports a limit
+below the slot it just served, even if a recall lowered it in between.
+Limits never grow in place. A silent client can keep its original
+reservation while renewing its lease. There is no forced retirement timer or
+fairness guarantee.
 
 ### Shutdown
 
@@ -689,7 +734,7 @@ the process alive while admitted work drains. A weak socket reference
 per live connection allows cancelling reads without duplicating file
 descriptors. The last stop check after reading the record determines
 admission. A started request attempts to finish the reply, including
-short writes, before releasing the lease. A blocked syscall can delay
+short writes. A blocked syscall can delay
 exit. No fixed upper bound or delivery guarantee follows from the idle
 shutdown test. After joining its workers each listener drains outstanding
 writeback descriptors, continuing past individual errors. A failed sync
@@ -801,9 +846,9 @@ handle only after the encoded entry fits both page and channel limits.
 
 Unlink and overwrite check the victim's link count while its change counter
 is locked. Successful removal of the last name marks the inode detached.
-The last open holds the handle live. Client replacement and expiry release
-opens and locks without querying storage again. A failed cleanup lock
-acquisition during replacement leaves the incumbent state intact.
+The last open holds the handle live: when it ends, State names the file and its
+handle is forgotten before State's lock is released. Client replacement and
+expiry release opens and locks without querying storage again.
 
 Under the exclusive-writer assumption, each pinned inode has a generation
 (the `change` attribute) seeded from the instance's change seed, `epoch << 40`.
@@ -864,26 +909,37 @@ with ACCESS if the value is unreadable. There is no implicit migration.
 Older binaries cannot recognize the new records on downgrade. Verify
 [filesystem and cache recovery](verify/linux/persistent.md) separately.
 
-## Anonymous I/O and share reservations
+## Opens, locks and anonymous I/O
 
-Anonymous READ, WRITE and size SETATTR have no OPEN granting access.
-GlideNFS also checks the all-ones READ stateid against denials. A reader
-guard on the pinned inode spans the share check, reopen and I/O. Hard
-links use the same inode. A conflicting reservation returns LOCKED.
-An existing-file OPEN adding a deny or requesting truncation needs
-exclusive access to that guard. If busy, it returns DELAY before
-mutation so it can release its parent directory lock. Even compatible
-requests can see DELAY and sustained contention can require repeated
-retries. Normal stateful reads and writes skip this guard. Downgrade,
-close and lease expiry only remove rights or relax denials.
+One [`State`](crates/state/src/lib.rs) per export holds every open, byte-range
+lock and stateid, with the sessions, leases and grace book, and decides one
+operation at a time under one lock ([`core.rs`](crates/glidenfs/src/core.rs)).
+It does no I/O. An operation that needs the disk is given a plan; the volume
+code runs it with nothing locked in State and reports how it ended. Meanwhile the
+request holds a reservation on the file or directory, so a request that conflicts
+waits for the outcome. A request holds nothing between two operations and takes
+all its reservations in one step, so reservations cannot deadlock. The volume's
+own locks (a directory's `namespace`, the writeback locks, the handle table) are
+taken inside a plan or under State's lock, and none is held across a call into
+State except the handle table's two hooks, which take no other lock.
 
-Acquire the inode guard before the export's open table. An anonymous
-request releases the table before reopening the inode. A size SETATTR takes
-its descriptor, and with it the recovery book and this guard, before the
-inode's `namespace` lock: OPEN holds the book through its `namespace` lock, so
-the other order deadlocks the export. See the
-[blocked write test](verify/README.md#anonymous-io) and
-[RFC 8881 §9.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.1).
+OPEN by name, REMOVE and RENAME over a file learn which file they affect only
+from the disk. They look it up, reserve the directories and the file, and look
+again. A CREATE or LINK is not yet run by State, so an OPEN or RENAME that finds
+a name one of them made since the look answers DELAY.
+
+Anonymous READ, WRITE and size SETATTR have no OPEN granting access. They are
+checked against every deny mode, the all-ones READ stateid too, and reserve the
+file with their access, so an OPEN that would deny them, or truncate, waits until
+they finish. A conflicting deny mode returns LOCKED
+([RFC 8881 §9.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-9.1)).
+
+An open records the share bits each OPEN asked for, which is what OPEN_DOWNGRADE
+may return to (§18.18.3). It keeps up to two descriptors, one that can read and
+one that can write, and closes neither until the open goes. REMOVE and RENAME
+over a file another client opened with deny WRITE or BOTH answer FILE_OPEN
+(§18.25.4). Truncating counts as writing in the share check of §9.7, and needs
+write access: an OPEN without it fails with INVAL and leaves the bytes.
 
 ## Writeback and COMMIT
 
@@ -979,36 +1035,35 @@ of 1,048,576 across the invocation. Changing the export count can change
 admission. Directories must remain readable and searchable by the fixture
 owner. The service still reports volatile handles.
 
-The [grace logic](crates/glidenfs/src/volume/grace.rs) follows
-[RFC 8881 §8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4).
-Global RECLAIM_COMPLETE records the client owner digest and verifier
-as a participant in a [snapshot](crates/glidenfs/src/volume/snapshot.rs).
-The first ordinary OPEN reserves eligibility before it can truncate
-an existing file or publish a new name. If installation fails, the
-server restores participant status before releasing the lock. A crash
-between persistence and installation can leave an eligible client
-with no corresponding OPEN. A new client that opens a file costs two snapshot
-updates. A participant alone cannot reclaim. The map holds 1,024 client
-incarnations, including prior clients still in grace. When full it
-delays new enrollment without displacing any prior client.
-The authentication mode, principal, service and root bind the snapshot
-to its intended export. Changes use file sync, atomic rename and directory
-sync. A failed update stops new grants. Confirmation of a replacement,
-expiry and client destruction withdraw old eligibility before state release.
+The [grace logic](crates/state/src/recovery.rs) follows
+[RFC 8881 §8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4),
+and [`records.rs`](crates/glidenfs/src/volume/records.rs) keeps what it asks in a
+[snapshot](crates/glidenfs/src/volume/snapshot.rs). Global RECLAIM_COMPLETE
+records the client owner digest and verifier as a participant. A client's first
+new state makes its record eligible, on disk, before the OPEN may truncate or
+publish anything. A crash between the write and the grant, or a failed OPEN, can
+leave an eligible client with no corresponding OPEN. A new client that opens a
+file costs two snapshot updates. A participant alone cannot reclaim. The map
+holds 1,024 client incarnations, including prior clients still in grace; a new
+record past that is refused with DELAY and displaces nobody. The authentication
+mode, principal, service and root bind the snapshot to its intended export.
+Changes use file sync, atomic rename and directory sync. A failed write fences
+the export: nothing reports success until a restart. Confirmation of a
+replacement, expiry and client destruction withdraw old eligibility before state
+release.
 
 After restart, only eligible client incarnations may reclaim. The server
 trusts their description of previous opens and byte ranges and rechecks
-current permissions and conflicts. The grace mutex covers each reclaim
-through publication. Ordinary opens, lock requests, reads, writes and
-conflicting namespace changes wait for global RECLAIM_COMPLETE from all
-prior participants or an initial 90-second deadline. Successful OPEN
-and LOCK reclaims leave at least one second for further requests,
-capped at 180 seconds after startup. New clients cannot extend grace
-by joining. Before ending grace at the
-deadline the server persists withdrawal of incomplete clients. Another
-crash during grace can still recover the previous set if competing
-access has not resumed. The snapshot records clients, not specific
-grants. The snapshot alone cannot establish which grants a client may reclaim. This limits the fixture to trusted clients.
+current permissions and conflicts. Ordinary opens, lock requests, reads, writes
+and conflicting namespace changes get GRACE until every prior participant has
+sent its global RECLAIM_COMPLETE or one lease has passed since the server began
+serving. Successful OPEN and LOCK reclaims leave at least one second for further
+requests, capped at one more lease. New clients cannot extend grace by joining.
+At the deadline the server deletes the record of each client that did not
+finish, one write at a time, before granting what it held. Another crash during
+grace can still recover the previous set if competing access has not resumed.
+The snapshot records clients, not specific grants, so it cannot establish which
+grants a client may reclaim. This limits the fixture to trusted clients.
 
 ## How is request cost measured?
 
@@ -1033,10 +1088,13 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 ## Limits of this implementation
 
 - An export can hold 4,096 lock owners and 65,536 ranges, with up to
-  4,096 ranges per lock state. Splitting a range on partial LOCKU can
-  require another entry. If that would exceed either range limit,
-  the server preserves the old state and returns LOCK_RANGE. Check
-  client behavior under saturation before relying on partial unlocks.
+  4,096 ranges per lock state. A LOCK that would pass a lock state's bound
+  answers DELAY, one that the export has no room for SERVERFAULT (§15.1.1.6),
+  and neither changes anything. Splitting a range on partial LOCKU can require
+  another entry; past either range limit the server preserves the old state and
+  returns LOCK_RANGE. Check client behavior under saturation before relying on
+  partial unlocks. An OPEN past the export's opens answers SERVERFAULT
+  (§15.1.1.6), which a UNIX client reports as EIO.
 - Test fixtures use one effective identity. POSIX permission translation,
   delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
@@ -1045,19 +1103,13 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   divided by the export count, capped at 131,072 per export. Aliases count
   separately. OPEN conflict checks scan the export's opens, so their cost grows
   with the files held open. See the [churn test](verify/restart.md#descriptor-churn).
-- Namespace changes can hold directory locks over I/O. Open upgrades and
-  truncation, downgrade and create publication can hold the per-export
-  open table lock during I/O. There is no cross-export
-  table lock. Slow-storage and overload behavior need multi-client measurements.
-- Each export allows one session per 8 KiB of replay budget up to 2,048
-  sessions. The 256-export case allows 256 sessions per export. Grants
-  still require enough bytes to reserve complete slots. The first 64
-  sessions can obtain up to 32 slots each (so one connection can run 32 requests at once; a full grant reserves about 2.25 MiB of replay budget, so a 64 MiB export fully grants about 28 sessions before later ones get fewer). Subsequent grants divide
-  remaining slots over available session positions with a minimum of
-  one if it fits. Existing grants are unchanged. The replay
-  reservation covers retained payloads and slot state only. Allocator
-  overhead, stacks, client records, CREATE_SESSION
-  results and filesystem state still need separate resource budgets.
+- Namespace changes can hold directory locks over I/O. State's lock is never
+  held over I/O. There is no cross-export lock. Slow-storage and overload
+  behavior need multi-client measurements.
+- A 64 MiB share holds 283 sessions of 64 slots (236,544 bytes each); the
+  256-export case leaves each export 2 MiB, 8 sessions. The charge covers
+  cached replies, request identities and slot records, not allocator overhead,
+  stacks or filesystem state.
 - The [delayed writeback test](verify/linux/README.md#delayed-writeback)
   uses disposable ext4 images. Successful calls and matching readback do not establish end-to-end crash
   durability on the underlying block store. Exclusive creation across

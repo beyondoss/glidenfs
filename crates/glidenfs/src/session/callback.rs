@@ -4,22 +4,31 @@ pub(crate) mod credentials;
 #[cfg(all(test, feature = "krb5i"))]
 pub(crate) mod gss;
 mod recall;
+mod table;
 mod transport;
-use super::*;
-use crate::status::{DELAY, INVAL, NOENT};
+#[cfg(test)]
+mod updates;
+use crate::{
+    server::Export,
+    status::{DELAY, INVAL, NOENT},
+    xdr::{BAD_XDR, Input, Output, Result},
+};
 use glidenfs_kernels::callback_security::{Choice, Offered, choose};
-use recall::Recall;
-pub(in crate::session) use recall::Window;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+pub(crate) use table::{Backchannel, Backchannels};
 pub(crate) use transport::Links;
+
+/// SEQ4_STATUS_CB_PATH_DOWN, SEQ4_STATUS_CB_PATH_DOWN_SESSION and
+/// SEQ4_STATUS_BACKCHANNEL_FAULT (RFC 8881 §18.46.3).
+pub(crate) const CB_PATH_DOWN: u32 = 1;
+pub(crate) const CB_PATH_DOWN_SESSION: u32 = 0x200;
+pub(crate) const BACKCHANNEL_FAULT: u32 = 0x400;
 
 #[cfg(feature = "krb5i")]
 pub(super) use crate::rpc::krb5i::Peer;
 // Without the feature no RPCSEC_GSS context can exist.
 #[cfg(not(feature = "krb5i"))]
 #[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) enum Peer {}
 #[cfg(not(feature = "krb5i"))]
 impl Peer {
@@ -37,17 +46,25 @@ impl Peer {
     }
 }
 
+/// The live RPCSEC_GSS context `handle` names on `export`.
+#[cfg(feature = "krb5i")]
+fn peer(export: &Export, handle: &[u8]) -> Option<Peer> {
+    export.integrity.as_ref()?.peer(handle)
+}
+#[cfg(not(feature = "krb5i"))]
+fn peer(_: &Export, _: &[u8]) -> Option<Peer> {
+    None
+}
+
 /// RFC 8881 §18.36.3 `gss_cb_handles4` after resolution: the back handle
 /// the client maps to the context, and the context itself. The service is
 /// always integrity.
-#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) struct Gss {
     handle: Box<[u8]>,
     peer: Peer,
 }
 
 #[derive(Default)]
-#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) enum Security {
     #[default]
     Unavailable,
@@ -62,9 +79,10 @@ pub(super) enum Security {
     },
 }
 
+/// A backchannel's program and credential, as CREATE_SESSION and
+/// BACKCHANNEL_CTL negotiate them.
 #[derive(Default)]
-#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
-pub(super) struct Callback {
+pub(crate) struct Callback {
     pub(super) program: u32,
     pub(super) security: Security,
 }
@@ -164,14 +182,14 @@ impl Offer {
     // `callback_security::choose` decides. An unknown handle invalidates even
     // a mixed offer. Delay the semantic check until CREATE_SESSION can
     // record its per-client replay result.
-    pub(super) fn resolve(&self, sessions: &Sessions) -> Result<Callback> {
+    pub(crate) fn resolve(&self, export: &Export) -> Result<Callback> {
         // Pair each alternative with the live context its handle names.
         let alts: Vec<(&Alt, Option<Peer>)> = self
             .alts
             .iter()
             .map(|alt| {
                 let peer = match alt {
-                    Alt::Gss { from_server, .. } => sessions.peer(from_server),
+                    Alt::Gss { from_server, .. } => peer(export, from_server),
                     _ => None,
                 };
                 (alt, peer)
@@ -188,7 +206,7 @@ impl Offer {
                 },
             })
             .collect();
-        let security = match choose(sessions.protected(), &offered) {
+        let security = match choose(export.protected(), &offered) {
             Choice::UnknownHandle => return Err(NOENT),
             Choice::NoUsable => Security::Unavailable,
             Choice::Pick(i) => match alts.into_iter().nth(i) {
@@ -229,142 +247,8 @@ impl Offer {
     }
 }
 
-impl Sessions {
-    // Callback reception cannot pin leases. Recheck expiration and
-    // incarnation under the registry lock after releasing the routes lock.
-    pub(in crate::session) fn renew_callback(
-        &self,
-        channel: &Arc<Backchannel>,
-        volume: &Volume,
-    ) -> Result<()> {
-        let mut table = lock(&self.table)?;
-        let now = Instant::now();
-        table.expire(volume, now)?;
-        if let Some(s) = table.sessions.get(&channel.id)
-            && Arc::ptr_eq(&s.callback, channel)
-            && let Some(c) = table.clients.get(&s.client)
-        {
-            let mut last = lock(&c.last_renewal)?;
-            *last = now.max(*last);
-        }
-        Ok(())
-    }
-}
-
-impl Session {
-    pub(crate) fn backchannel_ctl(
-        &self,
-        offer: &Result<Offer>,
-        budget: Budget,
-        sessions: &Sessions,
-    ) -> Result<()> {
-        let callback = offer.as_ref().map_err(|e| *e)?.resolve(sessions)?;
-        budget.check(0)?;
-        let mut routes = lock(&self.callback.routes)?;
-        routes.epoch = routes.epoch.checked_add(1).ok_or(DELAY)?;
-        routes.config = callback;
-        self.callback
-            .paths
-            .fetch_sub(std::mem::take(&mut routes.confirmed), Ordering::AcqRel);
-        self.callback.update_loss(&routes);
-        routes.notify();
-        Ok(())
-    }
-}
-
-// Connections own their probes. The session retains only notification
-// handles, and the client shares one count across all its sessions.
-#[derive(Default)]
-pub(super) struct Backchannel {
-    pub(super) routes: Mutex<Routes>,
-    paths: Arc<AtomicUsize>,
-    lost: AtomicBool,
-    id: SessionId,
-    back: Channel,
-    window: AtomicU32,
-    fault: AtomicBool,
-    advancing: AtomicBool,
-}
-
-#[derive(Default)]
-pub(super) struct Routes {
-    epoch: u64,
-    recall: Recall,
-    pub(super) config: Callback,
-    confirmed: usize,
-    retired: bool,
-    peers: Vec<Weak<transport::Signal>>,
-}
-
-impl Routes {
-    fn notify(&self) {
-        for peer in self.peers.iter().filter_map(Weak::upgrade) {
-            peer.notify();
-        }
-    }
-}
-
-impl Backchannel {
-    pub(super) fn new(
-        config: Callback,
-        paths: Arc<AtomicUsize>,
-        id: SessionId,
-        back: Channel,
-        highest: u32,
-    ) -> Self {
-        Self {
-            routes: Mutex::new(Routes {
-                config,
-                ..Routes::default()
-            }),
-            paths,
-            id,
-            back,
-            window: AtomicU32::new(Window::initial(highest)),
-            fault: AtomicBool::new(false),
-            advancing: AtomicBool::new(false),
-            lost: AtomicBool::new(false),
-        }
-    }
-
-    pub(super) fn status(&self) -> u32 {
-        let client = if self.paths.load(Ordering::Acquire) == 0 {
-            CB_PATH_DOWN
-        } else {
-            0
-        };
-        let session = if self.lost.load(Ordering::Acquire) {
-            CB_PATH_DOWN_SESSION
-        } else {
-            0
-        };
-        let fault = if self.fault.load(Ordering::Acquire) {
-            BACKCHANNEL_FAULT
-        } else {
-            0
-        };
-        client | session | fault
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // A callback worker can still be finishing an RPC after the
-        // registry released the session and its slot reservation.
-        let channel = &self.callback;
-        let Ok(mut routes) = lock(&channel.routes) else {
-            return;
-        };
-        routes.retired = true;
-        channel
-            .paths
-            .fetch_sub(std::mem::take(&mut routes.confirmed), Ordering::AcqRel);
-    }
-}
-
 /// How a callback's reply is verified. Retained per call: BACKCHANNEL_CTL
 /// can change a session's credentials while an earlier callback is on the wire.
-#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(super) enum Reply {
     Plain,
     Sys,
@@ -434,7 +318,7 @@ impl Reply {
 
 impl Callback {
     /// The credential can still be used: RPCSEC_GSS contexts end.
-    pub(super) fn usable(&self) -> bool {
+    pub(crate) fn usable(&self) -> bool {
         match &self.security {
             Security::Unavailable => false,
             Security::Gss(g) => g.peer.is_live(),

@@ -3,7 +3,7 @@
 //! the test, never taken from what the server returns.
 use super::namespace::assert_keeps_the_handle;
 use super::*;
-use crate::status::{BAD_STATE, DELAY, DENIED, INVAL, OLD_STATEID, OPENMODE};
+use crate::status::{BAD_STATE, DENIED, INVAL, OLD_STATEID, OPENMODE};
 
 const MAX: u64 = u64::MAX;
 const MAX_SEQ: u32 = u32::MAX;
@@ -651,9 +651,9 @@ fn lk_48_test_stateid_reports_each_lock_stateid() -> Result<()> {
 
 // LK-50. RELEASE_LOCKOWNER is not implemented in 4.1, so an owner's state is
 // held until CLOSE, FREE_STATEID or lease expiry. At the cap LOCK must fail
-// visibly (DELAY, §15.1.1 allows it) without partial state, and succeed again
-// after FREE_STATEID releases an owner; CLOSE releases every owner of the
-// open.
+// visibly (SERVERFAULT, a full table, §15.1.1.6) without partial state, and
+// succeed again after FREE_STATEID releases an owner; CLOSE releases every
+// owner of the open.
 #[test]
 fn lk_50_the_lock_owner_table_is_bounded_visibly_and_recovers_after_free_stateid() -> Result<()> {
     let l = lab()?;
@@ -668,7 +668,10 @@ fn lk_50_the_lock_owner_table_is_bounded_visibly_and_recovers_after_free_stateid
         )?);
     }
     let overflow = new_owner((1, 0, 1), open, (0, 0, 1), b"one-too-many")?;
-    assert_eq!(l.status(&mut p, b"item", &overflow)?, DELAY.0);
+    assert_eq!(
+        l.status(&mut p, b"item", &overflow)?,
+        crate::status::SERVERFAULT.0
+    );
     let first = *ids.first().ok_or(BAD_XDR)?;
     let first = l.granted(&mut p, b"item", &unlock_span((1, 0, 1), 0, first))?;
     let freed = l.f.at(&mut p, Place::Nothing, &free_stateid(first))?;

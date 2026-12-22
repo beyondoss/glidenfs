@@ -37,20 +37,15 @@ const SETTLED: Duration = Duration::from_secs(10);
 /// keep the failing run quick.
 const NOT_BLOCKED: Duration = Duration::from_secs(2);
 
-// grace.rs `Grant::Ordinary` doc: "An ordinary request made while a courtesy
-// client holds state. It may take that state from the client, which must first
-// be recorded (`forfeit`), and the book ranks above every lock the request
-// takes." With no courtesy client there is nothing to take, so an ordinary
-// request must not keep the recovery book (the one lock every client's
-// recovery decision takes) through its work: a new client's CREATE_SESSION
-// (RFC 8881 §18.36, whose confirmation takes the book and nothing else)
-// finishes while the first client's OPEN is mid-request. Guard `occupied()` -> true holds the
-// book through every ordinary request.
+// §8.4.3: the recovery book is written when a client's right to reclaim
+// changes, and no other request waits on it: an ordinary OPEN held in the
+// middle of its work keeps nothing another client's confirmation needs, so a
+// new client's CREATE_SESSION (RFC 8881 §18.36) finishes while it is held.
 #[test]
 fn an_ordinary_request_without_a_courtesy_client_does_not_hold_the_recovery_book() -> Result<()> {
     let mut volume = Fixture::new()?;
     let scratch = volume.root.clone();
-    volume.export.volume.test_grace(&scratch)?;
+    volume.export.recover_from(&scratch)?;
     let f = Arc::new(volume);
     fs::write(f.root.join("a"), b"a")?;
     fs::write(f.root.join("b"), b"b")?;
@@ -60,7 +55,7 @@ fn an_ordinary_request_without_a_courtesy_client_does_not_hold_the_recovery_book
     f.at(&mut first, Place::Child(b"a"), &open_fh(1, 0, b"o1")?)?;
     let (done, outcome) = mpsc::channel();
     let server = Arc::clone(&f);
-    let _armed = crate::nfs::seam::arm_mid_grant(move || {
+    let _armed = crate::nfs::seam::arm_after_open_grant(move || {
         let (finished, wait) = mpsc::channel();
         thread::spawn(move || {
             // A new client's CREATE_SESSION confirms it in the book.
@@ -90,7 +85,7 @@ fn an_ordinary_request_without_a_courtesy_client_does_not_hold_the_recovery_book
 // that lock) and both finish, a call-order rename leaves each holding one lock
 // and neither is ever answered.
 #[test]
-fn renames_in_opposite_directions_take_the_directory_locks_in_one_order() -> Result<()> {
+fn renames_in_opposite_directions_both_finish() -> Result<()> {
     let f = Arc::new(Fixture::new()?);
     fs::create_dir_all(f.root.join("d1"))?;
     fs::create_dir_all(f.root.join("d2"))?;
@@ -108,7 +103,7 @@ fn renames_in_opposite_directions_take_the_directory_locks_in_one_order() -> Res
                 req.at(&[V, to.as_bytes()])?.op(OP_RENAME);
                 req.body.opaque(old.as_bytes())?;
                 req.body.opaque(new.as_bytes())?;
-                let _armed = crate::nfs::seam::arm_between_rename_locks(move || {
+                let _armed = crate::nfs::seam::arm_during_rename(move || {
                     let (held, changed) = &*rendezvous;
                     let Ok(mut held) = held.lock() else { return };
                     *held += 1;
@@ -304,7 +299,7 @@ fn setattr_times_and_mode_on_a_device_node_are_applied() -> Result<()> {
 fn replacing_a_stateless_record_takes_nothing_from_another_client() -> Result<()> {
     let mut f = Fixture::new()?;
     let scratch = f.root.clone();
-    f.export.volume.test_grace(&scratch)?;
+    f.export.recover_from(&scratch)?;
     fs::write(f.root.join("a"), b"a")?;
     let (mut alice, mut bob) = (who("alice"), who("bob"));
     let (stateless, session) = f.confirmed_as(&mut alice, b"owner")?;
@@ -315,7 +310,7 @@ fn replacing_a_stateless_record_takes_nothing_from_another_client() -> Result<()
             .status,
         0
     );
-    assert!(f.export.volume.has_state(client)?, "the open is state");
+    assert!(f.export.has_state(client), "the open is state");
 
     let (status, fresh) = f.exchange_as(&mut bob, b"owner", 2, 0)?;
     assert_eq!(status, 0, "replaced at once");
@@ -328,10 +323,12 @@ fn replacing_a_stateless_record_takes_nothing_from_another_client() -> Result<()
         0,
         "its session"
     );
-    assert!(f.export.volume.has_state(client)?, "its open");
+    assert!(f.export.has_state(client), "its open");
+    let mut again = Output::default();
+    again.words(&[58, 0]);
     assert_eq!(
-        f.export.volume.complete(client),
-        Err(crate::status::COMPLETE_ALREADY),
+        f.at(&mut other, Place::Nothing, &again)?.status,
+        crate::status::COMPLETE_ALREADY.0,
         "its recovery entry"
     );
     Ok(())
@@ -405,6 +402,7 @@ fn a_poisoned_lock_is_refused_and_reported_each_time() {
 #[test]
 fn a_full_pending_table_sheds_the_principal_that_holds_the_most() -> Result<()> {
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
     let mut small = Vec::new();
     for n in 0..200u32 {
         let mut by = who(&format!("small{n}"));
@@ -412,9 +410,12 @@ fn a_full_pending_table_sheds_the_principal_that_holds_the_most() -> Result<()> 
         assert_eq!(status, OK);
         small.push((by, client));
     }
-    std::thread::sleep(Duration::from_millis(5));
+    // State orders records by the second they were last heard from.
+    f.export.core.step_clock_for_test(1);
     let mut flooder = who("flooder");
     let oldest = f.exchange_as(&mut flooder, b"flood-0", 1, 0)?.1;
+    // State keeps whole seconds: within one, "oldest" is a tie.
+    f.export.core.step_clock_for_test(1);
     for n in 1..824u32 {
         assert_eq!(
             f.exchange_as(&mut flooder, format!("flood-{n}").as_bytes(), 1, 0)?

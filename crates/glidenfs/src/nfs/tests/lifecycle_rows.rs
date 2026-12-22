@@ -8,7 +8,6 @@ use crate::status::{
     BAD_SESSION, BADSLOT, CLIENTID_BUSY, FALSE_RETRY, INVAL, MISORDERED, OP_NOT_IN_SESSION,
     SEQUENCE_POS, STALE_CLIENT,
 };
-use std::time::{Duration, Instant};
 
 const OK: u32 = 0;
 const TOO_MANY_OPS: u32 = 10070;
@@ -42,10 +41,12 @@ fn an_empty_owner_is_a_legal_client() -> Result<()> {
 #[test]
 fn a_flood_of_unconfirmed_records_never_blocks_a_new_owner() -> Result<()> {
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
     let mut by = who("alice");
     let (confirmed, session) = f.confirmed_as(&mut by, b"confirmed")?;
     let first = f.exchange_as(&mut by, &0u32.to_be_bytes(), 1, 0)?.1;
-    std::thread::sleep(Duration::from_millis(5));
+    // State orders records by the second they were last heard from.
+    f.export.core.step_clock_for_test(1);
     for n in 1..1024u32 {
         assert_eq!(f.exchange_as(&mut by, &n.to_be_bytes(), 1, 0)?.0, OK);
     }
@@ -87,7 +88,7 @@ fn a_slot_above_the_highest_argument_is_not_an_enforced_limit_violation() -> Res
 fn every_sequence_error_leaves_the_slot_id_and_cached_reply_unchanged() -> Result<()> {
     let f = Fixture::new()?;
     let (session, client) = f.sized_session(256, 512, 256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let first = f.on_slot(session, at(0, 1, 0, true), &[PUTROOTFH])?;
     assert_eq!((first.0, first.1), (OK, 2));
     // 17 operations against ca_maxoperations 16.
@@ -157,8 +158,9 @@ fn create_session_grants_never_exceed_the_offer_or_use_rdma() -> Result<()> {
 fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
     const LEASE_TIME: u32 = 1 << 10; // attribute 10
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
     let (session, client) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let reply = f.run(
         &f.steps(session, 1, &[PUTROOTFH, &[9, 1, LEASE_TIME]])?,
         OK,
@@ -167,15 +169,11 @@ fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
     let mut x = Input(&reply);
     x.take(16)?; // PUTROOTFH, GETATTR and their statuses
     assert_eq!((x.word()?, x.word()?), (1, LEASE_TIME));
-    let period = Duration::from_secs(u64::from(Input(x.opaque(4)?).word()?));
-    let one = Duration::from_secs(1);
-    f.export
-        .sessions
-        .expire(&f.export.volume, Instant::now() + period - one)?;
+    let period = u64::from(Input(x.opaque(4)?).word()?);
+    f.export.core.run_to_for_test(period - 1);
     assert_eq!(f.answers(session, 2)?, OK, "inside the lease");
-    f.export
-        .sessions
-        .expire(&f.export.volume, Instant::now() + period + one)?;
+    // State's clock has whole seconds: it keeps one more than the period.
+    f.export.core.run_to_for_test((period - 1) + (period + 1));
     assert_eq!(f.answers(session, 3)?, BAD_SESSION.0, "beyond the lease");
     Ok(())
 }
@@ -183,31 +181,22 @@ fn lease_time_attribute_is_the_period_the_server_enforces() -> Result<()> {
 // RFC 8881 §8.3: "the lease period ... is the period of time ... the server
 // is willing to wait for the client to renew". The server's own sweep (it runs
 // when no client is calling) drops a client whose lease has run out, and runs
-// no more often than once a second: a sweep 999 ms after the last one does
-// nothing, one exactly a second after does, and the clock it records is the
-// one it read. Drives the sweep with its clock, as the lease-time test above
-// drives `Sessions::expire`.
+// no more often than once a second of State's clock.
 #[test]
 fn the_idle_sweep_expires_an_overdue_client_once_a_second_and_not_before() -> Result<()> {
     use crate::server::expire_leases;
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
+    f.export.core.run_to_for_test(200);
     let (session, client) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     assert_eq!(f.answers(session, 1)?, OK, "a live client");
-    let base = Instant::now();
-    let overdue = base + Duration::from_secs(3600);
-    let mut last = overdue - Duration::from_millis(999);
-    expire_leases(Some(&f.export), &mut last, overdue);
-    assert_eq!(
-        last,
-        overdue - Duration::from_millis(999),
-        "too soon to sweep"
-    );
-    assert_eq!(f.answers(session, 2)?, OK, "no sweep, no expiry");
-    let mut last = overdue - Duration::from_secs(1);
-    expire_leases(Some(&f.export), &mut last, overdue);
-    assert_eq!(last, overdue, "the sweep ran at the clock it read");
-    assert_eq!(f.answers(session, 3)?, BAD_SESSION.0, "swept");
+    f.export.set_renewed(session, 100)?;
+    expire_leases(Some(&f.export));
+    assert!(f.export.client_of(session).is_ok(), "too soon to sweep");
+    f.export.core.step_clock_for_test(1);
+    expire_leases(Some(&f.export));
+    assert_eq!(f.answers(session, 2)?, BAD_SESSION.0, "swept");
     Ok(())
 }
 
@@ -244,17 +233,13 @@ fn every_incarnation_of_an_owner_gets_a_different_client_id() -> Result<()> {
 #[test]
 fn an_unconfirmed_client_is_removed_after_one_lease_period() -> Result<()> {
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
     let mut by = who("alice");
-    let start = Instant::now();
     let kept = f.exchange_as(&mut by, b"kept", 1, 0)?.1;
     let lapsed = f.exchange_as(&mut by, b"lapsed", 1, 0)?.1;
-    f.export
-        .sessions
-        .expire(&f.export.volume, start + Duration::from_secs(89))?;
+    f.export.core.run_to_for_test(89);
     assert_eq!(f.create_as(&mut by, kept, 1)?.0, OK, "inside the lease");
-    f.export
-        .sessions
-        .expire(&f.export.volume, Instant::now() + Duration::from_secs(91))?;
+    f.export.core.run_to_for_test(89 + 92);
     assert_eq!(
         f.create_as(&mut by, lapsed, 1)?.0,
         STALE_CLIENT.0,
@@ -269,11 +254,10 @@ fn an_unconfirmed_client_is_removed_after_one_lease_period() -> Result<()> {
 #[test]
 fn an_owner_whose_lease_expired_can_exchange_and_confirm_again() -> Result<()> {
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
     let mut by = who("alice");
     let (old, session) = f.confirmed_as(&mut by, b"client")?;
-    f.export
-        .sessions
-        .expire(&f.export.volume, Instant::now() + Duration::from_secs(91))?;
+    f.export.core.run_to_for_test(92);
     assert_eq!(f.answers(session, 1)?, BAD_SESSION.0);
     let (status, new, flags) = f.exchange_flags_as(&mut by, b"client", 1, 0)?;
     assert_eq!(status, OK);
@@ -375,9 +359,16 @@ fn sequence_not_first_fails_with_a_session_error_and_leaves_the_slot_unused() ->
 #[test]
 fn only_a_successful_sequence_renews_the_lease() -> Result<()> {
     let f = Fixture::new()?;
+    f.export.core.freeze_for_test();
+    f.export.core.run_to_for_test(100);
     let session = f.slotted(2)?;
-    let aged = Instant::now() - Duration::from_secs(30);
-    let probe = |at: Instant| f.export.sessions.swap_renewal_for_test(session, at);
+    let aged = 70;
+    // What the client had last renewed at, aging it again.
+    let probe = |at: u64| -> Result<u64> {
+        let was = f.export.renewed(session).ok_or(BAD_SESSION)?;
+        f.export.set_renewed(session, at)?;
+        Ok(was)
+    };
     probe(aged)?;
     assert_eq!(f.on_slot(session, at(0, 9, 1, true), &[])?.0, MISORDERED.0);
     assert_eq!(f.on_slot(session, at(5, 1, 1, true), &[])?.0, BADSLOT.0);
@@ -421,15 +412,26 @@ fn every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_comple
     let mut by = who("alice");
     let mut before = Fixture::new()?;
     let book = before.root.clone();
-    before.export.volume.test_grace(&book)?;
-    let (holder, _) = before.confirmed_as(&mut by, b"holder")?;
-    let holder = crate::ids::ClientId(holder);
-    before.export.volume.complete(holder)?;
-    before.export.volume.publish_first_state(holder)?;
+    before.export.recover_from(&book)?;
+    fs::write(before.root.join("item"), b"data")?;
+    let (_, held_before) = before.confirmed_as(&mut by, b"holder")?;
+    assert_eq!(before.reclaim_complete_as(&mut by, held_before)?, OK);
+    // The first state a client holds is what it may reclaim (§8.4.3).
+    let open: &[u32] = &[18, 0, 1, 0, 0, 0, 1, 0x6f00_0000, 0, 0, 4, 0x6974_656d];
+    assert_eq!(
+        before
+            .on_slot(
+                held_before,
+                at(0, 2, 0, false),
+                &[PUTROOTFH, LOOKUP_V000, open]
+            )?
+            .0,
+        OK
+    );
 
     // The restart: a new registry and volume over the same recovery book.
     let mut after = Fixture::new()?;
-    after.export.volume.test_grace(&book)?;
+    after.export.recover_from(&book)?;
     let (_, held) = after.confirmed_as(&mut by, b"holder")?;
     let (_, stranger) = after.confirmed_as(&mut by, b"stranger")?;
     let flags = |f: &Fixture, id, serial, ops: &[&[u32]]| -> Result<u32> {

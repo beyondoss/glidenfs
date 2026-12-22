@@ -654,10 +654,7 @@ fn nr_35_access_on_an_append_only_file_offers_neither_modify_nor_delete() -> Res
     let ext4 = Ext4::new()?;
     let f = Fixture {
         root: ext4.export(),
-        export: Export {
-            sessions: Sessions::new()?,
-            volume: ext4.attach()?,
-        },
+        export: crate::testing::export(ext4.attach()?)?,
     };
     fs::write(f.root.join("f"), b"abc")?;
     let _append_only = Appendable::set(f.root.join("f"))?;

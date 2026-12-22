@@ -4,7 +4,7 @@ use vstd::prelude::*;
 verus! {
 
 /// The on-disk record for one client incarnation. Preserve the V2 discriminants.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum Kind {
     /// Wait for this client at restart, without granting reclaim authority.

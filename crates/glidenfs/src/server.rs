@@ -15,9 +15,10 @@ pub(crate) use setup::{Flags, Setup, group, groups};
 #[cfg(test)]
 mod tests;
 use crate::{
+    core::Core,
+    random::random,
     report::{Counter, report},
     rpc::{self, stream::socket::Socket},
-    session::Sessions,
 };
 use access::{Access, Admitted};
 use glidenfs_kernels::admission::Principal;
@@ -33,9 +34,74 @@ use std::{
     time::Duration,
 };
 
+/// The reply cache memory every export of one server draws on, and the most
+/// one of them gets.
+const PROCESS_REPLAY_BYTES: usize = 512 << 20;
+const EXPORT_REPLAY_BYTES: usize = 64 << 20;
+
 pub(crate) struct Export {
-    pub sessions: Sessions,
-    pub volume: crate::volume::Volume,
+    /// The export's protocol state.
+    pub core: Arc<Core>,
+    pub volume: Arc<crate::volume::Volume>,
+    /// EXCHANGE_ID's server owner and scope (RFC 8881 §2.10).
+    pub owner: [u8; 18],
+    #[cfg(feature = "krb5i")]
+    pub integrity: Option<crate::rpc::krb5i::Acceptor>,
+}
+
+impl Export {
+    /// An export of `volume` that keeps at most `replay_bytes` of sessions.
+    pub(crate) fn new(mut volume: crate::volume::Volume, replay_bytes: usize) -> io::Result<Self> {
+        let records = volume.take_records();
+        let volume = Arc::new(volume);
+        Ok(Self {
+            core: Self::core(&volume, records, replay_bytes)?,
+            volume,
+            owner: random()?,
+            #[cfg(feature = "krb5i")]
+            integrity: None,
+        })
+    }
+
+    pub(crate) fn core(
+        volume: &Arc<crate::volume::Volume>,
+        records: Option<crate::volume::records::Records>,
+        replay_bytes: usize,
+    ) -> io::Result<Arc<Core>> {
+        let mut limits = volume.limits();
+        limits.sessions.bytes = replay_bytes;
+        limits.lease = crate::session::lease_units();
+        let core = Core::new(limits, records, volume.change_seed(), random()?);
+        core.root(volume.root_entry()?)
+            .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
+        Ok(core)
+    }
+
+    /// Flush what is still owed, at shutdown.
+    pub(crate) fn drain(&self) -> io::Result<()> {
+        self.volume.drain(self.core.unflushed())
+    }
+
+    /// The replay share of each of `exports`.
+    pub(crate) fn replay_bytes(exports: usize) -> usize {
+        (PROCESS_REPLAY_BYTES / exports.max(1)).min(EXPORT_REPLAY_BYTES)
+    }
+
+    /// The RPCSEC_GSS services this export accepts, or `None` when it is not
+    /// a Kerberos export.
+    pub(crate) fn services(&self) -> Option<glidenfs_kernels::admission::Services> {
+        #[cfg(feature = "krb5i")]
+        return self.integrity.as_ref().and_then(|a| a.services());
+        #[cfg(not(feature = "krb5i"))]
+        None
+    }
+
+    pub(crate) fn protected(&self) -> bool {
+        #[cfg(feature = "krb5i")]
+        return self.integrity.is_some();
+        #[cfg(not(feature = "krb5i"))]
+        false
+    }
 }
 
 /// The command line or a control command does not match the grammar.
@@ -93,13 +159,14 @@ fn run_listeners(
         let mut workers = Vec::new();
         for (index, (listener, export, access)) in listeners.into_iter().enumerate() {
             if let Some(export) = &export {
-                export.volume.start_grace();
+                // Starts State's clock, so grace runs from here.
+                export.core.tick();
             }
             workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let _stop = StopOnExit(stop);
                 let result = listen(listener, export.as_deref(), &access, serving, index);
                 stop.store(true, Ordering::Release);
-                let drained = export.map_or(Ok(()), |export| export.volume.drain());
+                let drained = export.map_or(Ok(()), |export| export.drain());
                 result.and(drained)
             })?);
         }
@@ -220,21 +287,10 @@ impl Gate<'_> {
     }
 }
 
-/// Once a second, drop expired leases. `last` is when the sweep last ran and
-/// `now` the clock the sweep reads.
-pub(crate) fn expire_leases(
-    export: Option<&Export>,
-    last: &mut std::time::Instant,
-    now: std::time::Instant,
-) {
-    if now.saturating_duration_since(*last) < Duration::from_secs(1) {
-        return;
-    }
-    *last = now;
-    if let Some(export) = export
-        && let Err(e) = export.sessions.expire(&export.volume, now)
-    {
-        report(format_args!("lease cleanup failed with status {}", e.0));
+/// Once a second, drop expired leases.
+pub(crate) fn expire_leases(export: Option<&Export>) {
+    if let Some(export) = export {
+        export.core.tick_if_due();
     }
 }
 
@@ -307,10 +363,8 @@ fn listen(
 ) -> io::Result<()> {
     let capacity = &rpc::Capacity::new(serving.threads);
     thread::scope(|workers| {
-        let _workers = export
-            .map(|export| capacity.start(workers, export, serving.stop))
-            .transpose()?;
-        accept(listener, export, access, serving, capacity, index)
+        let staff = export.map(|export| capacity.start(workers, export, serving.stop));
+        accept(listener, export, access, serving, staff.as_ref(), index)
     })
 }
 
@@ -319,7 +373,7 @@ fn accept(
     export: Option<&Export>,
     access: &Access,
     serving: &Serving<'_>,
-    capacity: &rpc::Capacity,
+    staff: Option<&rpc::Staff<'_, '_>>,
     index: usize,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags};
@@ -343,9 +397,8 @@ fn accept(
             stop,
         };
         let mut fds = [PollFd::new(&listener, PollFlags::IN)];
-        let mut last = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
-            expire_leases(export, &mut last, std::time::Instant::now());
+            expire_leases(export);
             // After the sweep, which takes the export's state locks: a
             // deadlocked export stops beating.
             beat();
@@ -355,7 +408,8 @@ fn accept(
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let Some(export) = export else {
+            // A revoked export has no staff: its connections close unread.
+            let Some(staff) = staff else {
                 continue;
             };
             let Some(admitted) = gate.admit(&stream, peer, &mut readers) else {
@@ -376,7 +430,7 @@ fn accept(
                     _permit: permit,
                 };
                 let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&held.socket, export, stop, preauth, principal, capacity)
+                if let Err(e) = handle(&held.socket, preauth, principal, staff)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     report(format_args!("connection: {e}"));
@@ -416,16 +470,14 @@ impl Drop for StopOnPanic<'_> {
 
 fn handle(
     socket: &Arc<Socket>,
-    export: &Export,
-    stop: &AtomicBool,
     preauth: Option<PreAuthSlot>,
     principal: Option<Arc<Principal>>,
-    capacity: &rpc::Capacity,
+    staff: &rpc::Staff<'_, '_>,
 ) -> io::Result<()> {
     // Until the first signed RPC the connection runs on the pre-authentication
     // deadline, for writes as for reads; `rpc::tcp_connection` enforces it.
     socket.configure(rpc::IDLE)?;
-    rpc::tcp_connection(socket, export, stop, preauth, principal, capacity)
+    rpc::tcp_connection(socket, preauth, principal, staff)
 }
 
 #[cfg(feature = "fixture")]

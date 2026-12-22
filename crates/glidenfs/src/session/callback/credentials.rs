@@ -7,9 +7,17 @@
 //! and answers it. Every expectation comes from the RFC 8881 text quoted at
 //! the test, never from the server's encoder.
 use super::*;
-use crate::server::Export;
-use crate::session::lifecycle::exchange;
-use crate::volume::Volume;
+use crate::{
+    server::Export,
+    session::Bindings,
+    sync::lock,
+    testing::{AsSession, BACK},
+    volume::Volume,
+};
+use glidenfs_state::ClientId;
+
+/// A session ID as the wire carries it.
+pub(crate) type SessionId = [u8; 16];
 
 const PROGRAM: u32 = 0x4000_0001;
 /// RFC 5531 §8.2 flavors.
@@ -80,10 +88,7 @@ fn parse(wire: &[u8]) -> Result<Call> {
 }
 
 fn export() -> Result<Export> {
-    Ok(Export {
-        sessions: Sessions::new()?,
-        volume: Volume::new(std::path::Path::new("."))?,
-    })
+    crate::testing::export(Volume::new(std::path::Path::new("."))?)
 }
 
 /// An AUTH_SYS alternative of a callback offer (RFC 5531 §8.2 authsys_parms).
@@ -227,13 +232,7 @@ fn create_full(
     arg.word(PROGRAM);
     arg.0.extend_from_slice(offer);
     let mut reply = Output::default();
-    export.sessions.create(
-        &mut Input(&arg.0),
-        &mut reply,
-        &export.volume,
-        Budget::UNLIMITED,
-        &mut Bindings::default(),
-    )?;
+    export.create_session(&arg.0, &mut reply, &mut Bindings::default())?;
     Input(&reply.0).fixed()
 }
 
@@ -272,7 +271,7 @@ pub(crate) fn bring_up(
     session: SessionId,
     bindings: &mut Bindings,
 ) -> Result<Call> {
-    bindings.bind(&export.sessions.find(session)?, 2)?;
+    export.bind(bindings, session, BACK)?;
     let probe = next_call(bindings)?.ok_or(INVAL)?;
     assert_eq!(probe.procedure, CB_NULL);
     let reply: Vec<u8> = NULL_REPLY.iter().flat_map(|w| w.to_be_bytes()).collect();
@@ -280,47 +279,46 @@ pub(crate) fn bring_up(
     Ok(probe)
 }
 
+/// The callback channel of `session`.
+pub(crate) fn channel(export: &Export, session: SessionId) -> Result<Arc<Backchannel>> {
+    export
+        .core
+        .backchannels
+        .get(AsSession::id(session))
+        .ok_or(crate::status::BAD_SESSION)
+}
+
 /// Make the server want to recall slots on `session` again.
 pub(crate) fn restage(export: &Export, session: SessionId) -> Result<()> {
-    let session = export.sessions.find(session)?;
-    let mut routes = lock(&session.callback.routes)?;
+    let channel = channel(export, session)?;
+    let mut routes = lock(&channel.routes)?;
     routes.recall.stage = recall::Stage::Ready;
     routes.notify();
     Ok(())
 }
 
-/// `started` on an export whose replay space holds exactly `slots` fore-channel
-/// slots of the requests `create` makes: a second session cannot be granted
-/// any until the first gives slots back. Also the first session's client.
+/// `started` on an export whose replay space holds exactly one session of
+/// `slots` fore-channel slots: a second session cannot be granted any. Also the
+/// first session's client.
 pub(crate) fn started_scarce(
     alts: &[Vec<u8>],
     slots: u32,
 ) -> Result<(Export, SessionId, Bindings)> {
     let export = scarce_export(slots)?;
-    let (client, ..) = exchange(&export.sessions, 1, 0)?;
+    let client = new_client(&export, b"client")?;
     let session = create_with(&export, client, 1, &offer(alts)?, BACK_REQUEST, slots)?;
     Ok((export, session, Bindings::default()))
 }
 
-/// An export whose replay space holds exactly `slots` fore-channel slots.
+/// An export whose replay space holds exactly one session of `slots` fore
+/// slots.
 pub(crate) fn scarce_export(slots: u32) -> Result<Export> {
-    // Request, cached reply (CREATE_SESSION caps it at 2128) and the slot.
-    space_export(slot_bytes(8192, 2128) * usize::try_from(slots).unwrap_or(usize::MAX))
-}
-
-/// The replay space one fore-channel slot of `request` bytes and `cached`
-/// reply bytes takes.
-pub(crate) fn slot_bytes(request: u32, cached: u32) -> usize {
-    let each = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-    each(request) + each(cached) + std::mem::size_of::<Mutex<crate::session::Slot>>()
+    space_export(crate::testing::session_bytes(slots))
 }
 
 /// An export whose replay space is `bytes`.
 pub(crate) fn space_export(bytes: usize) -> Result<Export> {
-    Ok(Export {
-        sessions: Sessions::with_space(bytes)?,
-        volume: Volume::new(std::path::Path::new("."))?,
-    })
+    crate::testing::export_with_replay(Volume::new(std::path::Path::new("."))?, bytes)
 }
 
 /// A new session of `client` with `slots` fore slots and a back channel taking
@@ -361,21 +359,13 @@ pub(crate) fn create_fore(
     )
 }
 
-/// The instant the lease of `session`'s client was last renewed, after
-/// moving it `back` into the past when that is given.
-pub(crate) fn lease_renewed(
-    export: &Export,
-    session: SessionId,
-    back: Option<std::time::Duration>,
-) -> Result<Instant> {
-    let client = export.sessions.find(session)?.client;
-    let table = lock(&export.sessions.table)?;
-    let record = table.clients.get(&client).ok_or(INVAL)?;
-    let mut last = lock(&record.last_renewal)?;
-    if let Some(back) = back {
-        *last = Instant::now() - back;
+/// The second of State's clock at which `session`'s client last renewed,
+/// after saying it was `at` when that is given.
+pub(crate) fn lease_renewed(export: &Export, session: SessionId, at: Option<u64>) -> Result<u64> {
+    if let Some(at) = at {
+        export.set_renewed(session, at)?;
     }
-    Ok(*last)
+    export.renewed(session).ok_or(crate::status::BAD_SESSION)
 }
 
 /// A new client of the export.
@@ -385,9 +375,7 @@ pub(crate) fn new_client(export: &Export, owner: &[u8]) -> Result<ClientId> {
     arg.opaque(owner)?;
     arg.words(&[0, 0, 0]);
     let mut reply = Output::default();
-    export
-        .sessions
-        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    export.exchange(&arg.0, &mut reply)?;
     Ok(ClientId(Input(&reply.0).quad()?))
 }
 
@@ -410,7 +398,7 @@ pub(crate) fn create_again(
 
 /// Wake the session's workers without asking for a recall.
 pub(crate) fn wake(export: &Export, session: SessionId) -> Result<()> {
-    lock(&export.sessions.find(session)?.callback.routes)?.notify();
+    lock(&channel(export, session)?.routes)?.notify();
     Ok(())
 }
 
@@ -423,7 +411,7 @@ pub(crate) fn wake_after(
     session: SessionId,
     delay: std::time::Duration,
 ) -> Result<std::sync::mpsc::Receiver<Result<()>>> {
-    let channel = Arc::clone(&export.sessions.find(session)?.callback);
+    let channel = channel(export, session)?;
     let (done, returned) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         std::thread::sleep(delay);
@@ -440,7 +428,7 @@ pub(crate) fn run_while_routes_held<T: Send>(
     session: SessionId,
     work: impl FnOnce() -> T + Send,
 ) -> Result<(bool, T)> {
-    let channel = Arc::clone(&export.sessions.find(session)?.callback);
+    let channel = channel(export, session)?;
     let held = lock(&channel.routes)?;
     std::thread::scope(|scope| {
         let (done, wait) = std::sync::mpsc::channel();
@@ -503,7 +491,7 @@ pub(crate) fn started_sized(
     back_request: u32,
 ) -> Result<(Export, SessionId, Bindings)> {
     let export = export()?;
-    let (client, ..) = exchange(&export.sessions, 1, 0)?;
+    let client = new_client(&export, b"client")?;
     let session = create_sized(&export, client, 1, &offer(alts)?, back_request)?;
     Ok((export, session, Bindings::default()))
 }
@@ -597,16 +585,9 @@ fn backchannel_ctl_changes_the_credential_of_the_next_callback() -> Result<()> {
 #[test]
 fn a_callback_after_destroy_session_arrives_on_the_new_session() -> Result<()> {
     let (export, first, mut old) = started(&[sys(FIRST)?])?;
-    let client = export.sessions.find(first)?.client;
-    old.bind(&export.sessions.find(first)?, 2)?;
-    export.sessions.destroy_session(
-        first,
-        None,
-        true,
-        Budget::UNLIMITED,
-        &old,
-        old.principal.as_deref(),
-    )?;
+    let client = export.client_of(first)?;
+    export.bind(&mut old, first, BACK)?;
+    export.destroy_session(first, &mut old)?;
     let second = create(&export, client, 2, &offer(&[sys(FIRST)?])?)?;
     let mut bindings = Bindings::default();
     bring_up(&export, second, &mut bindings)?;
@@ -635,26 +616,18 @@ fn a_callback_after_destroy_session_arrives_on_the_new_session() -> Result<()> {
 #[test]
 fn an_unanswered_callback_does_not_stop_the_new_session_from_getting_one() -> Result<()> {
     let (export, first, mut old) = started(&[sys(FIRST)?])?;
-    let client = export.sessions.find(first)?.client;
+    let client = export.client_of(first)?;
     bring_up(&export, first, &mut old)?;
     let unanswered = recall(&export, first, &mut old)?;
-    let destroy = |export: &Export, bindings: &Bindings| {
-        export.sessions.destroy_session(
-            first,
-            None,
-            true,
-            Budget::UNLIMITED,
-            bindings,
-            bindings.principal.as_deref(),
-        )
-    };
-    if let Err(refused) = destroy(&export, &old) {
+    let destroy =
+        |export: &Export, bindings: &mut Bindings| export.destroy_session(first, bindings);
+    if let Err(refused) = destroy(&export, &mut old) {
         assert!(
             [CB_PATH_DOWN_STATUS, CB_BACK_CHAN_BUSY].contains(&refused.0),
             "refusal {refused:?}"
         );
         answer(&export, first, &mut old, &unanswered, 1)?;
-        destroy(&export, &old)?;
+        destroy(&export, &mut old)?;
     }
     let second = create(&export, client, 2, &offer(&[sys(FIRST)?])?)?;
     let mut bindings = Bindings::default();

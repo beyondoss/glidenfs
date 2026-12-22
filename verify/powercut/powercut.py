@@ -194,6 +194,15 @@ class Recorder:
         elif k == "setsize":
             fh, st = self.fh_of(c, o["path"])
             c.setattr_size(fh, st, o["size"])
+        elif k == "client":
+            # The server's recovery book: confirm, first state, then forgotten again (no file changes).
+            other = nfs4.Client(self.a.port, 1000 + o["id"])
+            other.setup()
+            d, n = self.split(o["path"])
+            st, fh = other.open(d, n)
+            other.close_file(fh, st)
+            other.destroy()
+            other.close()
         elif k == "mkdir":
             d, n = self.split(o["path"])
             c.mkdir(d, n)

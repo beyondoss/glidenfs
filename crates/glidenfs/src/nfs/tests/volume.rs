@@ -18,6 +18,7 @@ mod names;
 mod namespace;
 mod open;
 mod persist;
+mod publication;
 mod reclaim;
 mod rows;
 mod state;
@@ -119,10 +120,14 @@ impl Fixture {
         response: u32,
     ) -> Result<(Peer, crate::ids::ClientId)> {
         let (session, client) = self.sized_session(256, request, response)?;
+        let mut peer = Peer { session, serial: 0 };
         if complete {
-            self.export.volume.complete(client)?;
+            // RECLAIM_COMPLETE (§18.51.3), global.
+            let mut done = Output::default();
+            done.words(&[58, 0]);
+            assert_eq!(self.at(&mut peer, Place::Nothing, &done)?.status, 0);
         }
-        Ok((Peer { session, serial: 0 }, client))
+        Ok((peer, client))
     }
 
     /// A second session of `client`, as a caller of its own.

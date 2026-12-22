@@ -221,9 +221,10 @@ fn an_export_out_of_lock_owners_leaves_the_other_export_its_locks() {
                 return Err("tenant A was never refused".to_string());
             }
         };
-        if refused != nfs::DELAY {
+        // NFS4ERR_SERVERFAULT: a full table (RFC 8881 §15.1.1.6).
+        if refused != 10006 {
             return Err(format!(
-                "A's lock-owner past the cap gave {refused}, not DELAY"
+                "A's lock-owner past the cap gave {refused}, not SERVERFAULT"
             ));
         }
         let b_file = b.open(3, 0, b"lock-b-open", How::Create(b"f"))?;

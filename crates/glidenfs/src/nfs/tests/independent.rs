@@ -46,8 +46,8 @@ fn ss1_another_clients_session_cannot_use_or_free_a_stateid() -> Result<()> {
     let f = Fixture::new()?;
     let (owner_session, owner) = f.fresh_session(256)?;
     let (other_session, other) = f.fresh_session(256)?;
-    f.export.volume.complete(owner)?;
-    f.export.volume.complete(other)?;
+    f.export.reclaim_completed(owner)?;
+    f.export.reclaim_completed(other)?;
     let id = created_item(&f, owner_session, 1)?;
 
     let free = f.steps(other_session, 1, &[&free_args(&id)])?;
@@ -90,7 +90,7 @@ fn ss1_another_clients_session_cannot_use_or_free_a_stateid() -> Result<()> {
 fn st_t04_test_stateid_failures_do_not_stop_the_compound() -> Result<()> {
     let f = Fixture::new()?;
     let (session, client) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let id = created_item(&f, session, 1)?;
     let ids = [[0, 0, 0, 0], [7, 0x5a5a_5a5a, 0x5a5a_5a5a, 0x5a5a_5a5a], id];
     let request = f.steps(
@@ -185,9 +185,7 @@ fn cl9_exchange_id_with_sp4_none_gets_sp4_none_back() -> Result<()> {
     arg.opaque(b"sp4-none-client")?;
     arg.words(&[0, SP4_NONE, 0]);
     let mut reply = Output::default();
-    f.export
-        .sessions
-        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    f.export.exchange(&arg.0, &mut reply)?;
     let mut x = Input(&reply.0);
     x.quad()?; // eir_clientid
     x.word()?; // eir_sequenceid
@@ -205,7 +203,7 @@ fn ds1_destroying_a_session_leaves_the_clients_open_state() -> Result<()> {
     let f = Fixture::new()?;
     let (first, client) = f.fresh_session(256)?;
     let second = f.create_session(client, 2, 256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let id = created_item(&f, first, 1)?;
     // The destroying connection must be associated with the session (18.37.3).
     let mut link = Bindings::default();
@@ -231,7 +229,7 @@ fn ds1_destroying_a_session_leaves_the_clients_open_state() -> Result<()> {
 fn st_o03_open_makes_the_opened_file_the_current_filehandle() -> Result<()> {
     let f = Fixture::new()?;
     let (session, client) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     created_item(&f, session, 1)?;
     let looked_up = f.steps(
         session,
@@ -266,9 +264,7 @@ fn exchange_with(f: &Fixture, owner: &[u8], flags: u32) -> Result<(u64, u32)> {
     arg.opaque(owner)?;
     arg.words(&[flags, 0, 0]);
     let mut reply = Output::default();
-    f.export
-        .sessions
-        .exchange(&mut Input(&arg.0), &mut reply, Budget::UNLIMITED)?;
+    f.export.exchange(&arg.0, &mut reply)?;
     let mut x = Input(&reply.0);
     let client = x.quad()?;
     x.word()?; // eir_sequenceid
@@ -314,7 +310,7 @@ fn cl8_exchange_id_replies_only_with_an_acceptable_role_combination() -> Result<
 fn cl25_a_flood_of_unconfirmed_owners_leaves_a_confirmed_client_intact() -> Result<()> {
     let f = Fixture::new()?;
     let (session, client) = f.fresh_session(256)?;
-    f.export.volume.complete(client)?;
+    f.export.reclaim_completed(client)?;
     let id = created_item(&f, session, 1)?;
     for n in 0..2000u32 {
         exchange_with(&f, format!("flood-{n}").as_bytes(), 0)?;
@@ -374,13 +370,8 @@ fn offered_attrs(
     }
     arg.words(&[0, 0]);
     let mut reply = Output::default();
-    f.export.sessions.create(
-        &mut Input(&arg.0),
-        &mut reply,
-        &f.export.volume,
-        Budget::UNLIMITED,
-        &mut Bindings::default(),
-    )?;
+    f.export
+        .create_session(&arg.0, &mut reply, &mut Bindings::default())?;
     let mut x = Input(&reply.0);
     x.take(24)?; // sessionid, sequence, flags
     let mut channels = [[0; 7]; 2];
@@ -440,13 +431,10 @@ fn granted_session(f: &Fixture, response: u32) -> Result<Option<([u8; 16], Clien
     }
     arg.words(&[0, 0]);
     let mut reply = Output::default();
-    match f.export.sessions.create(
-        &mut Input(&arg.0),
-        &mut reply,
-        &f.export.volume,
-        Budget::UNLIMITED,
-        &mut Bindings::default(),
-    ) {
+    match f
+        .export
+        .create_session(&arg.0, &mut reply, &mut Bindings::default())
+    {
         Err(e) if e == TOOSMALL => return Ok(None),
         other => other?,
     }
@@ -480,7 +468,7 @@ fn sl29_a_reply_never_exceeds_the_response_limit_and_only_ever_says_rep_too_big(
             continue;
         };
         tried += 1;
-        f.export.volume.complete(client)?;
+        f.export.reclaim_completed(client)?;
         let name = format!("sl29-{offered}");
         let mut request = open_in(&f, session, 1, CREATE_NULL, name.as_bytes())?;
         request.patch(8, 5)?;

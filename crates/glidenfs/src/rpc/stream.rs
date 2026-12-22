@@ -95,21 +95,31 @@ pub(crate) struct ReplyStream<T> {
 
 /// A request running away from the reader, charged to its connection until
 /// this drops.
-pub(crate) struct Running<T: Transport>(Arc<ReplyStream<T>>);
+pub(crate) struct Running<T: Transport> {
+    replies: Arc<ReplyStream<T>>,
+    /// Still counted in `Outbox::running`.
+    counted: bool,
+}
 
 impl<T: Transport> Running<T> {
-    pub(crate) fn replies(&self) -> &ReplyStream<T> {
-        &self.0
+    /// The request is done: post its reply. It stops counting as running
+    /// before any of the reply can reach the client, so a request the client
+    /// sends on receiving it does not look like an overlap.
+    pub(crate) fn answer(mut self, reply: ReplyFrame) {
+        self.counted = false;
+        self.replies.queue(reply, true);
     }
 }
 
 impl<T: Transport> Drop for Running<T> {
     fn drop(&mut self) {
         // A poisoned outbox is reported by `lock_io` and fails the reader too.
-        if let Ok(mut outbox) = lock_io(&self.0.outbox) {
+        if self.counted
+            && let Ok(mut outbox) = lock_io(&self.replies.outbox)
+        {
             outbox.running -= 1;
             if outbox.reader_waits {
-                self.0.wake.notify();
+                self.replies.wake.notify();
             }
         }
     }
@@ -150,17 +160,37 @@ impl<T: Transport> ReplyStream<T> {
     /// Charge one request that is about to run elsewhere.
     pub(crate) fn start(self: &Arc<Self>) -> io::Result<Running<T>> {
         lock_io(&self.outbox)?.running += 1;
-        Ok(Running(Arc::clone(self)))
+        Ok(Running {
+            replies: Arc::clone(self),
+            counted: true,
+        })
+    }
+
+    /// Requests of this connection on workers now.
+    pub(crate) fn running(&self) -> io::Result<usize> {
+        Ok(lock_io(&self.outbox)?.running)
     }
 
     /// Hand over one record. Never waits for the peer. A failed send ends
     /// the connection and is kept for [`ReplyStream::failure`].
-    pub(crate) fn post(&self, mut record: ReplyFrame) {
+    pub(crate) fn post(&self, record: ReplyFrame) {
+        self.queue(record, false);
+    }
+
+    /// [`ReplyStream::post`], and with `finishes` the running request whose
+    /// reply this is stops being counted, in the same step.
+    fn queue(&self, mut record: ReplyFrame, finishes: bool) {
         record.mark();
         let Ok(mut outbox) = lock_io(&self.outbox) else {
             return self.fail(io::ErrorKind::Other);
         };
+        if finishes {
+            outbox.running -= 1;
+        }
         if self.failed.get().is_some() {
+            if outbox.reader_waits {
+                self.wake.notify();
+            }
             return;
         }
         outbox.posted.push(record);
@@ -436,8 +466,8 @@ fn wait_for(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<()>
 pub(crate) trait Inbound: Read {
     /// Wait until a record can be read; `false` to send callbacks first.
     fn next_record(&mut self, bindings: &Bindings) -> io::Result<bool>;
-    /// Whether more of the stream has already arrived.
-    fn more_waiting(&self) -> bool;
+    /// Bytes of the stream that have already arrived behind the last record.
+    fn backlog(&self) -> usize;
 }
 
 /// The reading side of a connection. It has no way to write.
@@ -521,8 +551,8 @@ impl Inbound for io::BufReader<ReadHalf> {
         Ok(false)
     }
 
-    fn more_waiting(&self) -> bool {
-        !self.buffer().is_empty() || self.get_ref().socket.has_input()
+    fn backlog(&self) -> usize {
+        self.buffer().len() + self.get_ref().socket.arrived()
     }
 }
 
@@ -532,8 +562,8 @@ impl Inbound for &[u8] {
         Ok(true)
     }
 
-    fn more_waiting(&self) -> bool {
-        !self.is_empty()
+    fn backlog(&self) -> usize {
+        self.len()
     }
 }
 

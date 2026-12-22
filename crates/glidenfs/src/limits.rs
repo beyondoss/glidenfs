@@ -25,5 +25,8 @@ pub(crate) const EXPORT_BUFFER_BYTES: usize = 64 << 20;
 /// Worker threads of one export, at most.
 pub(crate) const EXPORT_WORKERS: usize = 64;
 
+/// A worker with no request for this long leaves.
+pub(crate) const WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Worker threads of one server process, shared equally by its exports.
 pub(crate) const PROCESS_WORKERS: usize = 1024;

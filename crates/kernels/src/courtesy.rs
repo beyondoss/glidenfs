@@ -28,7 +28,7 @@ verus! {
 pub const MAX_HOLD: u64 = 86_400;
 
 /// Where a client's lease stands. `since` is when the lease lapsed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Standing {
     /// The lease is current, or the client holds nothing worth keeping.
     Active,

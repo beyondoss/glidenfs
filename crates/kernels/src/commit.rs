@@ -2,6 +2,7 @@
 // Verus generates undocumented accessors for variants with fields.
 #![allow(missing_docs)]
 use crate::status as nfsstat;
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
@@ -72,7 +73,7 @@ pub proof fn later_instance_has_a_new_verifier(earlier: u64, later: u64, mask: u
 }
 
 /// What the caller saw before waiting for the serial sync lock.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Target {
     /// A pending write, with the detach counter at observation time.
     Waiting(u64),

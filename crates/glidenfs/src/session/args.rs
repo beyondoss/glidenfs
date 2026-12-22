@@ -1,6 +1,10 @@
 //! The decoded arguments of EXCHANGE_ID, CREATE_SESSION and SEQUENCE, and
 //! who sent the request (RFC 8881 §18.35, §18.36, §18.46).
-use super::*;
+use super::{Offer, StateProtection, read_channel};
+use crate::nfs::error_size;
+use crate::xdr::{Input, Result, refusable};
+use glidenfs_kernels::admission::Principal;
+use glidenfs_state::{Caller, Channel, ClientId, SessionId, User};
 
 /// EXCHANGE_ID4args (RFC 8881 §18.35.1), decoded whole.
 pub(crate) struct ExchangeArgs<'a> {
@@ -42,7 +46,7 @@ impl<'a> ExchangeArgs<'a> {
 
 /// CREATE_SESSION4args (RFC 8881 §18.36.1). The callback offer is decoded
 /// whole, but a refusal in it is the operation's own answer, so it is kept
-/// for [`Sessions::create_for`] to report.
+/// for [`super::create_session`] to report.
 pub(crate) struct CreateSessionArgs {
     pub(super) client: ClientId,
     pub(super) seq: u32,
@@ -68,8 +72,8 @@ impl CreateSessionArgs {
         //# send or process (ca_maxrequestsize), the maximum-sized reply they
         //# will return or process (ca_maxresponsesize), and the maximum-sized
         //# reply they will store in the reply cache (ca_maxresponsesize_cached).
-        let fore = Channel::read(x)?;
-        let back = Channel::read(x)?;
+        let fore = read_channel(x)?;
+        let back = read_channel(x)?;
         let offer = refusable(Offer::read(x))?;
         Ok(Self {
             client,
@@ -96,56 +100,45 @@ pub(crate) struct SysCred {
     pub(crate) count: usize,
 }
 
-/// Who sent a request: the admitted principal (GSS name or attested peer) and,
-/// under AUTH_SYS, the user it named.
-#[derive(Clone, Default)]
-pub(crate) struct Caller {
-    pub(super) principal: Option<Arc<Principal>>,
-    pub(super) sys: Option<SysCred>,
-}
-impl Caller {
-    pub(crate) fn new(principal: Option<Arc<Principal>>, sys: Option<SysCred>) -> Self {
-        Self { principal, sys }
-    }
-
-    pub(super) fn same(&self, other: &Self) -> bool {
-        self.sys == other.sys
-            && match (&self.principal, &other.principal) {
-                (Some(a), Some(b)) => same_principal(a, b),
-                (None, None) => true,
-                _ => false,
-            }
+/// Who sent a request, as the replay check compares it. An unused group is
+/// the invalid gid, so two group lists of different length never match.
+pub(crate) fn caller(principal: &Principal, sys: Option<SysCred>) -> Caller {
+    let user = sys.map(|sys| {
+        let mut gids = [u32::MAX; AUTH_SYS_MAX_GIDS];
+        for (to, from) in gids.iter_mut().zip(sys.gids.iter().take(sys.count)) {
+            *to = *from;
+        }
+        User {
+            uid: sys.uid,
+            gid: sys.gid,
+            gids,
+        }
+    });
+    Caller {
+        principal: principal.clone(),
+        user,
     }
 }
 
-#[derive(Clone)]
+/// SEQUENCE4args (§18.46.1).
+#[derive(Clone, Copy)]
 pub(crate) struct Sequence {
-    /// Who sent this request. Set by the dispatcher, never decoded.
-    pub(crate) caller: Caller,
     pub id: SessionId,
-    pub(super) serial: u32,
-    pub(super) slot: u32,
-    pub(super) highest: u32,
-    pub(super) cache: bool,
-    pub(super) next_error: usize,
-    /// The client owes a reclaim: set by the dispatcher from `Volume::reclaim_needed`.
-    pub(crate) reclaim_needed: bool,
-    /// The client lost state to a conflict while its lease had lapsed: set by
-    /// the dispatcher from `Volume::some_state_revoked`.
-    pub(crate) revoked: bool,
+    pub(crate) serial: u32,
+    pub(crate) slot: u32,
+    pub(crate) highest: u32,
+    pub(crate) cache: bool,
+    pub(crate) next_error: usize,
 }
 impl Sequence {
     pub(crate) fn read(x: &mut Input<'_>) -> Result<Self> {
         Ok(Self {
-            caller: Caller::default(),
-            id: x.fixed()?,
+            id: SessionId(u128::from_be_bytes(x.fixed()?)),
             serial: x.word()?,
             slot: x.word()?,
             highest: x.word()?,
             cache: x.boolean()?,
             next_error: error_size(x),
-            reclaim_needed: false,
-            revoked: false,
         })
     }
 }

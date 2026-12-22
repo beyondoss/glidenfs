@@ -5,7 +5,21 @@
     clippy::unwrap_used
 )]
 use super::*;
-use crate::rpc::stream::{Memory, ReplyStream};
+use crate::rpc::stream::{Memory, ReplyStream, Transport};
+
+/// Workers that only count what they are offered.
+#[derive(Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl<T: Transport> crate::rpc::Hands<T> for Counting {
+    fn offer(
+        &self,
+        job: Box<crate::rpc::Job<T>>,
+    ) -> std::result::Result<(), Box<crate::rpc::Job<T>>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(job)
+    }
+}
 
 fn negotiating(source: Option<IpAddr>) -> Arc<Mutex<Context>> {
     let now = Instant::now();
@@ -192,10 +206,8 @@ fn peer() -> io::Result<Peer2> {
         Some(GSS_MECH_KRB5),
     );
     let handle = acceptor.adopt_for_test(&mut client)?;
-    let export = Export {
-        sessions: crate::session::Sessions::new()?,
-        volume: crate::volume::Volume::new(std::path::Path::new("."))?,
-    };
+    let export = crate::testing::export(crate::volume::Volume::new(std::path::Path::new("."))?)
+        .map_err(|status| io::Error::other(format!("{status:?}")))?;
     Ok(Peer2 {
         acceptor,
         client,
@@ -1040,7 +1052,7 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
         put(&mut input, &[crate::rpc::LAST | request.len() as u32]);
         input.extend_from_slice(&request);
     }
-    p.export.sessions.integrity = Some(p.acceptor);
+    p.export.integrity = Some(p.acceptor);
     let mut sent = Vec::new();
     let mut hooks = 0;
     let mut on_auth = || -> io::Result<()> {
@@ -1051,7 +1063,7 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
     // to them, whatever it is (RFC 2203 §5.3.3.1: the sequence window and the
     // MIC are per context and ordered, so verification and sealing stay on
     // the reader).
-    let workers = crate::rpc::workers::Workers::new(4);
+    let hands = Counting::default();
     let replies = Arc::new(ReplyStream::new(Memory(std::sync::Mutex::new(&mut sent))));
     let buffers = Arc::default();
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1062,7 +1074,7 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
             stop: &stop,
             replies: &replies,
             buffers: &buffers,
-            workers: Some(&workers),
+            workers: Some(&hands),
         },
         &mut Bindings::default(),
         &mut crate::rpc::Link {
@@ -1071,10 +1083,9 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
             on_auth: &mut on_auth,
         },
     );
-    let submitted = workers.offered();
+    let submitted = hands.0.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(submitted, 0, "an integrity call was handed to a worker");
     drop(replies);
-    drop(workers);
     let error = result.err().map(|e| e.to_string());
     assert_eq!(error.as_deref(), Some("cannot set the idle timeout"));
     assert_eq!(hooks, 1, "the second record was read after the failure");

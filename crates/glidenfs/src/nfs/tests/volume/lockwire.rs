@@ -465,11 +465,11 @@ fn lk_a_sibling_may_hold_exactly_the_range_limit() -> Result<()> {
     Ok(())
 }
 
-// RFC 8881 §18.10.4: the ranges of all lock-owners together are bounded
-// (NFS4ERR_DELAY: "retry later"): 65,536 are held, one more is not. Fifteen
-// lock-owners hold 4096 ranges each; one more holds some under one open and
-// has them split by a lock under another until the total is exactly the
-// limit, which is granted, and then one over it, which is not.
+// The ranges of all lock-owners together are bounded: 65,536 are held, one
+// more is not, and a full table answers NFS4ERR_SERVERFAULT (RFC 8881
+// §15.1.1.6). Fifteen lock-owners hold 4096 ranges each; one more holds some
+// under one open and has them split by a lock under another until the total is
+// exactly the limit, which is granted, and then one over it, which is not.
 #[test]
 fn lk_all_ranges_together_stop_at_the_limit() -> Result<()> {
     let f = lab()?;
@@ -504,6 +504,6 @@ fn lk_all_ranges_together_stop_at_the_limit() -> Result<()> {
     assert_eq!(exactly.status, 0, "exactly the limit");
     // One more split: 4096 here and 2 there: 65,538.
     let over = lock_under(&f, &mut p, b, WRITE_LT, 5, 1)?;
-    assert_eq!(over.status, DELAY.0, "over the limit");
+    assert_eq!(over.status, crate::status::SERVERFAULT.0, "over the limit");
     Ok(())
 }

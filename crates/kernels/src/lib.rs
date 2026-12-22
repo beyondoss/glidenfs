@@ -1,6 +1,9 @@
 //! Production NFS decisions. Callers hold the corresponding state lock
 //! across observation, decision and publication.
+#![no_std]
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
+
+extern crate alloc;
 
 pub mod admission;
 pub mod budget;
@@ -12,8 +15,10 @@ pub mod descriptors;
 pub mod grace;
 pub mod opcode;
 pub mod principal;
+pub mod range;
 pub mod reply;
 pub mod session_replay;
 pub mod shares;
+pub mod stateid;
 pub mod status;
 pub mod supervise;

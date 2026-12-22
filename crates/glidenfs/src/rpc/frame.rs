@@ -1,5 +1,5 @@
 //! One reply, from its header to its send.
-use crate::{buffers::Buffer, session::Pin, xdr::Output};
+use crate::{buffers::Buffer, xdr::Output};
 use std::ops::{Deref, DerefMut};
 
 /// RFC 5531 §9 `accept_stat` GARBAGE_ARGS.
@@ -10,15 +10,11 @@ const LAST: u32 = 1 << 31;
 const HEADER: usize = 12;
 
 /// The reply to one call: the record being built, what turns it into
-/// GARBAGE_ARGS, the lease it keeps alive until it has been sent, and the
-/// protection applied last.
+/// GARBAGE_ARGS, and the protection applied last.
 pub(crate) struct ReplyFrame {
     out: Buffer,
     /// Where `accept_stat` is, once the accepted header has been written.
     accept_at: Option<usize>,
-    /// RFC 8881 §8.3: renewal is by completed requests, so the lease stays
-    /// pinned until the whole reply is written and the frame drops.
-    pin: Option<Pin>,
     #[cfg(feature = "krb5i")]
     seal: Option<super::krb5i::Seal>,
 }
@@ -28,7 +24,6 @@ impl ReplyFrame {
         Self {
             out,
             accept_at: None,
-            pin: None,
             #[cfg(feature = "krb5i")]
             seal: None,
         }
@@ -39,7 +34,6 @@ impl ReplyFrame {
         self.out.0.clear();
         self.out.words(&[0, xid, 1]);
         self.accept_at = None;
-        self.pin = None;
         #[cfg(feature = "krb5i")]
         {
             self.seal = None;
@@ -67,10 +61,6 @@ impl ReplyFrame {
             self.accept();
         }
         self.out.word(GARBAGE_ARGS);
-    }
-
-    pub(crate) fn hold(&mut self, pin: Option<Pin>) {
-        self.pin = pin;
     }
 
     #[cfg(feature = "krb5i")]

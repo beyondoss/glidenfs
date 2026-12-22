@@ -36,22 +36,28 @@ struct Recovery {
 
 fn recovery(clients: &[(&[u8], Before)]) -> Result<Recovery> {
     let mut before = Fixture::new()?;
+    fs::write(before.root.join("item"), b"data")?;
     let book = before.root.clone();
-    before.export.volume.test_grace(&book)?;
+    before.export.recover_from(&book)?;
     let mut published = vec![];
     for (owner, how) in clients {
-        let (_, id) = before.owned_session(owner, 256, 8192, 256)?;
-        before.export.volume.complete(id)?;
+        let (session, _) = before.owned_session(owner, 256, 8192, 256)?;
+        let mut peer = Peer { session, serial: 0 };
+        let mut done = Output::default();
+        done.words(&[58, 0]);
+        assert_eq!(before.at(&mut peer, Place::Nothing, &done)?.status, 0);
         if matches!(how, Before::Published) {
-            published.push(id);
+            published.push(peer);
         }
     }
-    for id in published {
-        before.export.volume.publish_first_state(id)?;
+    for mut peer in published {
+        // The first state a client holds is what it may reclaim (§8.4.3).
+        let open = open_named(1, 0, b"first", &[0, 0], b"item")?;
+        assert_eq!(before.at(&mut peer, Place::Root, &open)?.status, 0);
     }
     let mut after = Fixture::new()?;
     fs::write(after.root.join("item"), b"data")?;
-    after.export.volume.test_grace(&book)?;
+    after.export.recover_from(&book)?;
     Ok(Recovery {
         _before: before,
         after,
@@ -287,4 +293,28 @@ fn completing_an_already_eligible_client_rewrites_nothing() -> Result<()> {
     fs::create_dir(r._before.root.join(".glidenfs-clients.tmp"))?;
     let mut first = r.client(b"first")?;
     r.complete(&mut first)
+}
+
+// RFC 8881 §8.4.2.1: the server "SHOULD NOT" end the grace period before a
+// time equal to the lease period, so a client of the previous instance that
+// has not come back keeps its right to reclaim until a whole lease has passed.
+#[test]
+fn grace_lasts_at_least_one_lease_period() -> Result<()> {
+    let r = recovery(&[(b"first", Before::Published)])?;
+    // State's clock starts with this instance, so it is at 0.
+    r.after.export.core.freeze_for_test();
+    let lease = u64::from(crate::session::LEASE_SECONDS);
+    let mut stranger = r.client(b"stranger")?;
+    r.complete(&mut stranger)?;
+    let open = open_fh(READ_ACCESS, 0, b"stranger")?;
+    r.after.export.core.run_to_for_test(lease - 1);
+    let mut late = r.client(b"late")?;
+    r.complete(&mut late)?;
+    assert_eq!(r.item(&mut late, &open)?, GRACE.0, "inside the lease");
+    // Past the lease the missing client is given up, and others are served.
+    r.after.export.core.run_to_for_test(2 * lease);
+    let mut new = r.client(b"new")?;
+    r.complete(&mut new)?;
+    assert_eq!(r.item(&mut new, &open)?, 0, "grace over");
+    Ok(())
 }

@@ -1,0 +1,37 @@
+# file name | what bounds it
+bounded.rs entries | the table itself, inside its limits
+bounded.rs held | one count per principal that holds an entry
+bounded.rs index | at most two keys per entry of the table it belongs to
+drive.rs events | one per plan of the steps this call ran
+holding/lock.rs add | the ranges one LOCK leaves: at most what it merges and one more
+holding/lock.rs owner | at most MAX_OWNER, weighed by the stateid table
+holding/lock.rs remove | the ranges one LOCK or LOCKU replaces, each already in the range table
+holding/mod.rs owner | at most MAX_OWNER, weighed by the stateid table
+op.rs ops | at most MAX_OPS, checked at arrival
+op.rs owner | at most MAX_OWNER, checked where it is kept; the record is bounded where it is read
+op.rs stateids | bounded by the size of the record it was read from
+plan.rs answers | what one step answers: at most the requests in the table
+plan.rs ended | the sessions one step ended: at most the session table
+plan.rs owner | a copy of a weighed co_ownerid
+plan.rs plans | what one step starts: at most one per request, client, session, and one for grace
+plan.rs replies | the cached replies of the slots one step dropped
+plan.rs retired | the descriptors of the entries one step removed
+plan.rs turns | at most one per request in the table
+recovery.rs By | at most MAX_OWNER, weighed with its record
+recovery.rs owner | at most MAX_OWNER, weighed with its record
+recovery.rs records | the recovery snapshot, bounded where it is loaded
+reply.rs owner | a copy of a weighed lock-owner
+reply.rs results | one per operation
+reserve.rs Entry | the claims on one resource, one per request
+reserve.rs held | one claim per running request and resource; requests are bounded by slots
+reserve.rs queued | one claim per waiting request and resource
+room.rs By | at most MAX_OWNER, charged twice for the index
+session/client.rs owner | at most MAX_OWNER, weighed by the client table
+session/request.rs holds | at most 3 claims per operation
+session/request.rs ops | at most MAX_OPS, checked at arrival
+session/request.rs queued | at most 3 claims per operation
+session/request.rs results | one per operation
+session/sequence.rs conns | at most MAX_CONNS
+session/sequence.rs slots | at most SLOTS, weighed by the session table
+state.rs idle | one per resident handle, inside the handle table limit
+state.rs woken | waiters of what one step freed

@@ -11,7 +11,7 @@
 //! 4. `nfs::compound` decodes the operations. SEQUENCE takes the slot
 //!    (`Session::begin`); a replay is answered from it.
 //! 5. What SEQUENCE admitted is one value, `nfs::Admitted`. It runs here, or
-//!    on one of the export's [`workers`] (`Serving::runs_elsewhere`).
+//!    on one of the export's [`workers`] (`nfs::placement` decides).
 //! 6. `Admitted::run` executes the operations in order (`nfs/request.rs`,
 //!    `volume`), records the reply in the slot and releases the session.
 //! 7. The reply, a [`ReplyFrame`], is posted to the `ReplyStream`, which
@@ -25,7 +25,7 @@ pub(crate) mod workers;
 use crate::{
     buffers::{Buffer, Buffers},
     limits::MAX_RECORD,
-    nfs::RunsOn,
+    nfs::placement::{Placement, Thread},
     server::Export,
     xdr::{BAD_XDR, Input, Output, Result},
 };
@@ -101,10 +101,11 @@ pub(crate) struct Link<'a> {
 /// starts, shared by its connections.
 pub(crate) struct Capacity {
     buffers: Arc<Buffers>,
-    workers: Workers<Job<Arc<Socket>>>,
+    workers: Workers<Box<Job<Arc<Socket>>>>,
 }
 
 impl Capacity {
+    /// At most `threads` workers.
     pub(crate) fn new(threads: usize) -> Self {
         Self {
             buffers: Arc::default(),
@@ -112,21 +113,63 @@ impl Capacity {
         }
     }
 
-    /// Spawn the export's workers; they leave when the guard drops.
+    /// Serve `export`'s requests; its workers are started in `scope` as they
+    /// are needed, and end when the value drops.
     pub(crate) fn start<'scope, 'env>(
         &'env self,
         scope: &'scope thread::Scope<'scope, 'env>,
         export: &'env Export,
         stop: &'env AtomicBool,
-    ) -> io::Result<workers::Closing<'env, Job<Arc<Socket>>>> {
-        self.workers
-            .start(scope, stop, move |job: Job<Arc<Socket>>| job.run(export))
+    ) -> Staff<'scope, 'env> {
+        Staff {
+            capacity: self,
+            scope,
+            export,
+            stop,
+        }
+    }
+}
+
+/// A [`Capacity`] at work: what every connection of one export is served with.
+pub(crate) struct Staff<'scope, 'env> {
+    capacity: &'env Capacity,
+    scope: &'scope thread::Scope<'scope, 'env>,
+    export: &'env Export,
+    stop: &'env AtomicBool,
+}
+
+impl Drop for Staff<'_, '_> {
+    fn drop(&mut self) {
+        self.capacity.workers.close();
+    }
+}
+
+#[cfg(test)]
+impl Staff<'_, '_> {
+    pub(crate) fn busy(&self) -> usize {
+        self.capacity.workers.busy()
     }
 
-    /// Worker threads with a request now.
-    #[cfg(test)]
-    pub(crate) fn busy(&self) -> usize {
-        self.workers.busy()
+    pub(crate) fn live(&self) -> usize {
+        self.capacity.workers.live()
+    }
+}
+
+/// Where a reader can send a request.
+trait Hands<T: Transport> {
+    /// Take `job` for another thread, or give it back.
+    fn offer(&self, job: Box<Job<T>>) -> std::result::Result<(), Box<Job<T>>>;
+}
+
+impl Hands<Arc<Socket>> for Staff<'_, '_> {
+    fn offer(&self, job: Box<Job<Arc<Socket>>>) -> std::result::Result<(), Box<Job<Arc<Socket>>>> {
+        let export = self.export;
+        self.capacity.workers.offer(
+            self.scope,
+            self.stop,
+            move |job: Box<Job<_>>| job.run(export),
+            job,
+        )
     }
 }
 
@@ -148,11 +191,14 @@ impl<T: Transport> Job<T> {
             mut reply,
             running,
         } = self;
-        if admitted.run(&record.0, &mut reply, export, None).is_err() {
+        if admitted
+            .run(&record.0, &mut reply, export, None, true)
+            .is_err()
+        {
             reply.garbage_args();
         }
         drop(record);
-        running.replies().post(reply);
+        running.answer(reply);
     }
 }
 
@@ -163,12 +209,33 @@ struct Serving<'a, T: Transport> {
     replies: &'a Arc<ReplyStream<T>>,
     buffers: &'a Arc<Buffers>,
     /// None: every request runs on the reader.
-    workers: Option<&'a Workers<Job<T>>>,
+    workers: Option<&'a dyn Hands<T>>,
 }
 
 impl<T: Transport> Serving<'_, T> {
     fn frame(&self) -> ReplyFrame {
         ReplyFrame::new(self.buffers.take())
+    }
+
+    /// Offer the request and its buffers to a worker, leaving fresh ones.
+    fn hand_over(
+        &self,
+        workers: &dyn Hands<T>,
+        admitted: crate::nfs::Admitted,
+        record: &mut Buffer,
+        out: &mut ReplyFrame,
+    ) -> io::Result<()> {
+        let job = Box::new(Job {
+            admitted,
+            record: std::mem::replace(record, self.buffers.take()),
+            reply: std::mem::replace(out, self.frame()),
+            running: self.replies.start()?,
+        });
+        // No worker is free: this thread runs it.
+        if let Err(job) = workers.offer(job) {
+            job.run(self.export);
+        }
+        Ok(())
     }
 
     /// Post the reply in `out`, leaving a fresh frame there.
@@ -182,16 +249,6 @@ impl<T: Transport> Serving<'_, T> {
     fn send_now(&self, out: &mut ReplyFrame) -> io::Result<()> {
         self.send(out)?;
         self.replies.flush()
-    }
-
-    /// Rule: the reader runs what only it can run, and what cannot block when
-    /// nothing else has arrived for it to read.
-    fn runs_elsewhere(&self, runs_on: RunsOn, input: &impl Inbound) -> bool {
-        match runs_on {
-            RunsOn::Reader => false,
-            RunsOn::Worker => true,
-            RunsOn::Either => input.more_waiting(),
-        }
     }
 }
 
@@ -215,11 +272,9 @@ impl<T: Transport> Write for Records<'_, '_, T> {
 
 pub(crate) fn tcp_connection(
     socket: &Arc<Socket>,
-    export: &Export,
-    stop: &AtomicBool,
     preauth: Option<crate::server::PreAuthSlot>,
     principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
-    capacity: &Capacity,
+    staff: &Staff<'_, '_>,
 ) -> io::Result<()> {
     let mut bindings = crate::session::Bindings::default();
     let mut slot = preauth;
@@ -234,11 +289,11 @@ pub(crate) fn tcp_connection(
     let result = drive(
         io::BufReader::with_capacity(8192, reader),
         &Serving {
-            export,
-            stop,
+            export: staff.export,
+            stop: staff.stop,
             replies: &replies,
-            buffers: &capacity.buffers,
-            workers: Some(&capacity.workers),
+            buffers: &staff.capacity.buffers,
+            workers: Some(staff),
         },
         &mut bindings,
         &mut Link {
@@ -250,6 +305,9 @@ pub(crate) fn tcp_connection(
     // Whatever ended the reader, what it admitted still finishes and is sent,
     // and only then do the connection's bindings drop.
     let finished = replies.finish();
+    if let Some(conn) = bindings.named() {
+        staff.export.core.closed(conn);
+    }
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
     replies.close();
@@ -315,6 +373,7 @@ fn drive<T: Transport>(
     let mut request = serving.buffers.take();
     let mut out = serving.frame();
     let mut callback = Output::default();
+    let mut placement = Placement::default();
     while !serving.stop.load(Ordering::Acquire) {
         serving.replies.failure()?;
         bindings.back.flush(&mut callback, &mut Records(serving))?;
@@ -342,31 +401,36 @@ fn drive<T: Transport>(
             Step::Sent => {}
             Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
-                if let Some(workers) = serving.workers
-                    && serving.runs_elsewhere(admitted.runs_on(), &input)
-                {
-                    let job = Job {
-                        admitted,
-                        record: std::mem::replace(&mut request, serving.buffers.take()),
-                        reply: std::mem::replace(&mut out, serving.frame()),
-                        running: serving.replies.start()?,
-                    };
-                    // No worker is free: this thread runs it.
-                    if let Err(job) = workers.offer(job) {
-                        job.run(serving.export);
+                let thread = placement.place(
+                    admitted.needs(),
+                    input.backlog(),
+                    serving.replies.running()? != 0,
+                );
+                let elsewhere = match (thread, serving.workers) {
+                    (Thread::Worker, Some(_)) => Some(admitted),
+                    (thread, _) => {
+                        let conn = crate::nfs::Connection { bindings };
+                        let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
+                        match admitted.run(&request.0, &mut out, serving.export, Some(conn), wait) {
+                            Ok(unrun) => {
+                                if unrun.is_none() {
+                                    if input.backlog() != 0 {
+                                        placement.overlapped();
+                                    }
+                                    serving.send(&mut out)?;
+                                }
+                                unrun
+                            }
+                            Err(_) => {
+                                out.garbage_args();
+                                serving.send(&mut out)?;
+                                None
+                            }
+                        }
                     }
-                } else {
-                    let conn = crate::nfs::Connection {
-                        bindings,
-                        principal: link.principal.clone(),
-                    };
-                    if admitted
-                        .run(&request.0, &mut out, serving.export, Some(conn))
-                        .is_err()
-                    {
-                        out.garbage_args();
-                    }
-                    serving.send(&mut out)?;
+                };
+                if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
+                    serving.hand_over(workers, admitted, &mut request, &mut out)?;
                 }
             }
         }
@@ -398,7 +462,7 @@ fn call_record<T: Transport>(
     let mut call = crate::nfs::Call::unauthenticated(request.len(), bindings);
     call.source = link.source;
     #[cfg(feature = "krb5i")]
-    if let Some(acceptor) = &sessions.sessions.integrity {
+    if let Some(acceptor) = &sessions.integrity {
         // The integrity branch stays serial: RPCSEC_GSS verification and
         // sealing are per-context and ordered, and it never parks a call.
         //
@@ -413,7 +477,6 @@ fn call_record<T: Transport>(
         if call.authenticated {
             (link.on_auth)()?;
         }
-        out.hold(call.take_pin());
         if reply && out.seal() {
             serving.send_now(out)?;
         }
@@ -422,7 +485,6 @@ fn call_record<T: Transport>(
     call.defer = true;
     let failed = dispatch(&mut x, out, sessions, &mut call).is_err();
     let admitted = call.deferred.take();
-    out.hold(call.take_pin());
     // Dropping an admitted request with a failed reply records that its
     // sequence ID was spent.
     if failed {
@@ -444,7 +506,6 @@ fn backchannel_reply(
 ) -> io::Result<()> {
     #[cfg(feature = "krb5i")]
     let _permit = sessions
-        .sessions
         .integrity
         .as_ref()
         .map(|acceptor| {

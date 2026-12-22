@@ -92,7 +92,7 @@ pub enum Support {
 /// operations'.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RunsOn {
-    /// It cannot block: the reader may run it when nothing else is waiting.
+    /// It cannot block: the reader runs it.
     Either,
     /// It can block: a worker runs it if one is free.
     Worker,

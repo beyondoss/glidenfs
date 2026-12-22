@@ -5,6 +5,7 @@
 use super::ext4::Ext4;
 use super::namespace_gaps::{create_dir, getattr_one, name, op};
 use super::*;
+use crate::{ids::ClientId, volume::tests::Served};
 
 const OP_LOOKUP: u32 = 15;
 /// fattr4 id of `change` (RFC 8881 §5.8.1.4).
@@ -13,14 +14,14 @@ const ATTR_CHANGE: u32 = 3;
 const MUTATIONS: usize = 5;
 
 /// CREATE leaves the new directory as the current filehandle; make one in the root.
-fn mkdir(volume: &Volume, ops: &mut Files<'_>, name: &str) -> Result<()> {
-    ops.set(Handle::Real(volume.root.clone()));
+fn mkdir(volume: &Served, ops: &mut Files<'_>, name: &str) -> Result<()> {
+    ops.set(Handle::Real(volume.root_id()));
     create_dir(ops, name.as_bytes(), &[], &[])?;
     Ok(())
 }
 
-fn at(volume: &Volume, ops: &mut Files<'_>, path: &[&[u8]]) -> Result<()> {
-    ops.set(Handle::Real(volume.root.clone()));
+fn at(volume: &Served, ops: &mut Files<'_>, path: &[&[u8]]) -> Result<()> {
+    ops.set(Handle::Real(volume.root_id()));
     for part in path {
         op(ops, OP_LOOKUP, &name(part)?)?;
     }
@@ -29,14 +30,14 @@ fn at(volume: &Volume, ops: &mut Files<'_>, path: &[&[u8]]) -> Result<()> {
 
 /// The change attribute of the child directory `d` of the root, read through
 /// a compound of its own so that no handle of `d` outlives the call.
-fn change_of_d(volume: &Volume) -> Result<u64> {
+fn change_of_d(volume: &Served) -> Result<u64> {
     let mut ops = volume.compound(ClientId(1));
     at(volume, &mut ops, &[b"d"])?;
     Input(&getattr_one(&mut ops, ATTR_CHANGE)?.1).quad()
 }
 
 /// Make one entry in `d`, a new state of `d`.
-fn mutate_d(volume: &Volume) -> Result<()> {
+fn mutate_d(volume: &Served) -> Result<()> {
     let mut ops = volume.compound(ClientId(1));
     at(volume, &mut ops, &[b"d"])?;
     let entry = format!("e{}", random::<4>()?.map(|b| format!("{b:02x}")).concat());
@@ -62,22 +63,21 @@ fn the_change_attribute_never_repeats_across_an_eviction() -> Result<()> {
     for other in ["x1", "x2", "x3", "x4"] {
         std::fs::create_dir(export.join(other))?;
     }
-    let volume = ext4.attach()?;
+    let volume = Served::over(ext4.attach()?)?;
     // Room for two idle handles, so each LOOKUP below evicts the oldest.
-    lock(&volume.handles)?.limit = 2;
+    volume.export.set_handle_limit(2);
     let mut ops = volume.compound(ClientId(1));
     mkdir(&volume, &mut ops, "d")?;
-    drop(ops);
-    let id = volume.open_child(&volume.root, b"d")?.id.clone();
+    let id = volume.child(volume.root_id(), b"d")?;
     let mut states = vec![change_of_d(&volume)?];
     for _ in 0..MUTATIONS {
         mutate_d(&volume)?;
         states.push(change_of_d(&volume)?);
     }
     for other in ["x1", "x2", "x3", "x4"] {
-        volume.open_child(&volume.root, other.as_bytes())?;
+        volume.child(volume.root_id(), other.as_bytes())?;
     }
-    assert!(volume.pinned(&id)?.is_none(), "d was not evicted");
+    assert!(!volume.resident(id), "d was not evicted");
     // `d` did not change while it was evicted.
     assert_eq!(Some(change_of_d(&volume)?), states.last().copied());
     for _ in 0..MUTATIONS {

@@ -32,14 +32,14 @@ class Traceability(unittest.TestCase):
         linked = (self.run_dir / "links.tsv").read_text().splitlines()
         for start, level, source in [
             (147679, "AUTO", "session/args.rs"),
-            (1333677, "AUTO", "session/sequence.rs"),
+            (1333677, "AUTO", "nfs.rs"),
             (1334446, "MUST", "session.rs"),
         ]:
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\t{level}\t"))
             self.assertIn(f"CITATION crates/glidenfs/src/{source}:", row)
             self.assertIn("TEST crates/verify/src/wire/commit_budget.rs:", row)
         crossing, = (s for s in linked if s.startswith("rfc8881.txt\t148621\tSHOULD\t"))
-        self.assertIn("CITATION crates/glidenfs/src/session/sequence.rs:", crossing)
+        self.assertIn("CITATION crates/state/src/session/sequence.rs:", crossing)
         self.assertIn("TEST crates/verify/src/wire/commit_limits.rs:", crossing)
         grant, = (s for s in linked if s.startswith("rfc8881.txt\t1330013\tMUST\t"))
         self.assertIn("CITATION crates/glidenfs/src/session.rs:", grant)
@@ -241,7 +241,7 @@ class Traceability(unittest.TestCase):
             audit.report(self.run_dir)
 
     def test_missing_implementation(self):
-        self.change("crates/glidenfs/src/volume/open.rs", "//= " + audit.SECTION, "// disabled")
+        self.change("crates/state/src/holding/open.rs", "//= " + audit.SECTION, "// disabled")
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 
@@ -252,14 +252,14 @@ class Traceability(unittest.TestCase):
             audit.report(self.run_dir)
 
     def test_partial_quote(self):
-        self.change("crates/glidenfs/src/volume/open.rs",
+        self.change("crates/state/src/holding/open.rs",
                     "        //# file_state used in the algorithm includes bits that reflect all\n", "")
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 
     def test_misplaced_link(self):
-        self.change("crates/glidenfs/src/volume/open.rs", "for other in opens\n",
-                    "let _unrelated = ();\n        for other in opens\n")
+        self.change("crates/state/src/holding/open.rs", "self.on_file(file)\n            .filter(|(_, h)| Some(h.client) != own)",
+                    "let _unrelated = ();\n        self.on_file(file)\n            .filter(|(_, h)| Some(h.client) != own)")
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 
@@ -327,7 +327,7 @@ class Traceability(unittest.TestCase):
             audit.report(self.run_dir)
 
     def test_fuzzy_quote(self):
-        self.change("crates/glidenfs/src/volume/open.rs", "file_state used", "file_state useD")
+        self.change("crates/state/src/holding/open.rs", "file_state used", "file_state useD")
         with self.assertRaisesRegex(ValueError, "inexact quote"):
             audit.report(self.run_dir)
 

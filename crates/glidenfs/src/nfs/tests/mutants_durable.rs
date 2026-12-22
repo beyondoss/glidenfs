@@ -266,10 +266,7 @@ fn the_pseudo_root_handle_depends_on_the_export_key() -> Result<()> {
     fn pseudo(ext4: &Ext4) -> Result<Vec<u8>> {
         let f = Fixture {
             root: ext4.export(),
-            export: Export {
-                sessions: Sessions::new()?,
-                volume: ext4.attach()?,
-            },
+            export: crate::testing::export(ext4.attach()?)?,
         };
         let mut w = Wire::new(&f)?;
         let mut req = Request::default();
