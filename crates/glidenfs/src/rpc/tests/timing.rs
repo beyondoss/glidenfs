@@ -29,11 +29,15 @@ fn trial(buffered: bool, n: usize) -> io::Result<()> {
             stream: &sock,
         };
         let mut input = BufReader::with_capacity(if buffered { 8192 } else { 0 }, &mut reader);
-        let mut data = Vec::new();
+        let mut data = std::sync::Arc::<crate::buffers::Buffers>::default().take();
         for _ in 0..N + WARMUP {
-            read_record(&mut input, &mut data)?;
-            assert_eq!(data.len(), n);
-            socket.write_all(data.first_chunk::<4>().ok_or(io::ErrorKind::InvalidData)?)?;
+            read_record(&mut input, &mut data, crate::limits::MAX_RECORD, |_| Ok(()))?;
+            assert_eq!(data.0.len(), n);
+            socket.write_all(
+                data.0
+                    .first_chunk::<4>()
+                    .ok_or(io::ErrorKind::InvalidData)?,
+            )?;
         }
         Ok(reader.calls)
     });

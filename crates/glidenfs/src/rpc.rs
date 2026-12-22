@@ -24,7 +24,7 @@ pub(crate) mod workers;
 
 use crate::{
     buffers::{Buffer, Buffers},
-    limits::MAX_RECORD,
+    limits::{LARGE_RECORD_DEADLINE, MAX_RECORD, SMALL_RECORD},
     nfs::placement::{Placement, Thread},
     server::Export,
     xdr::{BAD_XDR, Input, Output, Result},
@@ -37,6 +37,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Instant,
 };
 use stream::{Inbound, ReplyStream, Running, Transport, socket::Socket};
 use workers::Workers;
@@ -62,27 +63,64 @@ fn malformed(reason: impl std::fmt::Debug) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}"))
 }
 
-/// Read one record. A record above [`MAX_RECORD`] is refused from its mark,
-/// before its body is read or stored.
-fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
-    buf.clear();
+/// Read one record into a small buffer, or, when a fragment does not fit it,
+/// into the large one `enlarge` makes of it. A record above `max` is refused
+/// from its mark, before its body is read or stored; a large one must arrive
+/// within [`LARGE_RECORD_DEADLINE`].
+fn read_record(
+    input: &mut impl Read,
+    record: &mut Buffer,
+    max: usize,
+    mut enlarge: impl FnMut(&mut Buffer) -> io::Result<()>,
+) -> io::Result<()> {
+    record.0.clear();
+    let mut deadline = None;
     for _ in 0..MAX_FRAGMENTS {
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
         let mark = u32::from_be_bytes(header);
-        let start = buf.len();
-        if !glidenfs_kernels::session_replay::reserve_fragment(buf, mark, MAX_RECORD) {
+        let start = record.0.len();
+        let end = start.saturating_add((mark & !LAST) as usize);
+        if end > SMALL_RECORD && end <= max && !record.is_large() {
+            enlarge(record)?;
+            deadline = Some(Instant::now() + LARGE_RECORD_DEADLINE);
+        }
+        if !glidenfs_kernels::session_replay::reserve_fragment(&mut record.0, mark, max) {
             return Err(crate::invalid(BAD_RECORD));
         }
-        input.read_exact(
-            buf.get_mut(start..)
-                .ok_or_else(|| crate::invalid(BAD_RECORD))?,
-        )?;
+        let body = record
+            .0
+            .get_mut(start..)
+            .ok_or_else(|| crate::invalid(BAD_RECORD))?;
+        read_body(input, body, deadline)?;
         if mark & LAST != 0 {
             return Ok(());
         }
     }
     Err(crate::invalid(BAD_RECORD))
+}
+
+/// `read_exact` that gives up at `deadline`, however slowly the bytes trickle.
+fn read_body(
+    input: &mut impl Read,
+    mut body: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let Some(deadline) = deadline else {
+        return input.read_exact(body);
+    };
+    while !body.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match input.read(body) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => body = body.get_mut(n..).ok_or(io::ErrorKind::InvalidData)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What the transport tells the RPC layer about its peer.
@@ -191,6 +229,7 @@ impl<T: Transport> Job<T> {
             mut reply,
             running,
         } = self;
+        make_room(&admitted, &mut reply);
         if admitted
             .run(&record.0, &mut reply, export, None, true)
             .is_err()
@@ -199,6 +238,21 @@ impl<T: Transport> Job<T> {
         }
         drop(record);
         running.answer(reply);
+    }
+}
+
+/// READs that could not get a large buffer and so come back short.
+static SHORT_FOR_BUFFERS: crate::report::Counter = crate::report::Counter::new();
+
+/// Give a reply that will carry more than a small buffer's READ data a large
+/// buffer. Nothing waits here: the request holds its slot, so without one the
+/// READ is answered short (RFC 8881 §18.22.3) and counted.
+fn make_room(admitted: &crate::nfs::Admitted, reply: &mut ReplyFrame) {
+    if admitted.wants_large_reply() && !reply.enlarge() {
+        SHORT_FOR_BUFFERS.bump(
+            "read_shortened_for_buffers",
+            &"no large buffer for the reply",
+        );
     }
 }
 
@@ -375,13 +429,26 @@ fn drive<T: Transport>(
     let mut callback = Output::default();
     let mut placement = Placement::default();
     while !serving.stop.load(Ordering::Acquire) {
+        // A large buffer is one of few: none is held between records.
+        if request.is_large() {
+            request = serving.buffers.take();
+        }
         serving.replies.failure()?;
         bindings.back.flush(&mut callback, &mut Records(serving))?;
         serving.replies.wait_for_room(serving.buffers)?;
         if !input.next_record(bindings)? {
             continue;
         }
-        read_record(&mut input, &mut request.0)?;
+        // RFC 2203 context tokens fit a small record, so a peer that has yet
+        // to authenticate never gets a large buffer.
+        let max = if input.unauthenticated()? {
+            SMALL_RECORD
+        } else {
+            MAX_RECORD
+        };
+        read_record(&mut input, &mut request, max, |record| {
+            serving.replies.wait_for_large(record, serving.stop)
+        })?;
         // Admission point. A stop after this check lets this RPC finish,
         // including its send, but never dispatches another buffered record.
         if serving.stop.load(Ordering::Acquire) {
@@ -410,6 +477,7 @@ fn drive<T: Transport>(
                     (Thread::Worker, Some(_)) => Some(admitted),
                     (thread, _) => {
                         let conn = crate::nfs::Connection { bindings };
+                        make_room(&admitted, &mut out);
                         let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
                         match admitted.run(&request.0, &mut out, serving.export, Some(conn), wait) {
                             Ok(unrun) => {

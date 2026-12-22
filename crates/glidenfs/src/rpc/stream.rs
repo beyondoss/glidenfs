@@ -21,7 +21,11 @@ pub(crate) mod socket;
 
 use super::ReplyFrame;
 use crate::{
-    buffers::Buffers, limits::CONNECTION_REPLIES, session::Bindings, sync::lock_io, wake::Wake,
+    buffers::{Buffer, Buffers},
+    limits::CONNECTION_REPLIES,
+    session::Bindings,
+    sync::lock_io,
+    wake::Wake,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -29,7 +33,10 @@ use socket::Socket;
 use std::{
     collections::VecDeque,
     io::{self, IoSlice, Read},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -429,6 +436,23 @@ impl<T: Transport> ReplyStream<T> {
         self.failure()
     }
 
+    /// Make `record` a large buffer, waiting while the export's are all
+    /// lent: the reader takes no more of the stream meanwhile. It holds only
+    /// its own queued replies, which this keeps sending.
+    pub(crate) fn wait_for_large(&self, record: &mut Buffer, stop: &AtomicBool) -> io::Result<()> {
+        while !record.enlarge() {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Other connections return buffers without waking this one.
+            match self.wait(false, Some(Instant::now() + LOOK_AGAIN)) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.failure()?,
+                other => drop(other?),
+            }
+        }
+        Ok(())
+    }
+
     /// The connection's budget (R5): wait while it has its limit of requests
     /// and replies outstanding, or the export has lent its buffers.
     pub(crate) fn wait_for_room(&self, buffers: &Buffers) -> io::Result<()> {
@@ -468,6 +492,10 @@ pub(crate) trait Inbound: Read {
     fn next_record(&mut self, bindings: &Bindings) -> io::Result<bool>;
     /// Bytes of the stream that have already arrived behind the last record.
     fn backlog(&self) -> usize;
+    /// Whether the peer is still inside its pre-authentication deadline.
+    fn unauthenticated(&self) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// The reading side of a connection. It has no way to write.

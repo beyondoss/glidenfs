@@ -14,7 +14,7 @@ impl Trace<'_> {
         let body = self.envelope(&reply, &req)?;
         let grant = self.session_grant(body, serial, CACHE)?;
         ensure(
-            grant.1.request == 69632 && grant.1.cached == CACHE && grant.1.slots <= SLOTS,
+            grant.1.request == 1048576 && grant.1.cached == CACHE && grant.1.slots <= SLOTS,
             "unexpected capacity probe limits",
         )?;
         // Each CREATE_SESSION has its own sequencing independent of SEQUENCE.

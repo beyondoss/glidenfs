@@ -198,7 +198,8 @@ impl Fixture {
     }
 
     fn dispatch(&self, request: &Output) -> Result<Output> {
-        let mut out = Output::default();
+        // A large reply buffer, as the reader gives a large READ.
+        let mut out = Output(Vec::with_capacity(crate::limits::LARGE_BUFFER));
         // TCP marker and AUTH_NONE-verifier RPC accepted header.
         out.words(&[0, 1, 1, 0, 0, 0, 0]);
         compound(

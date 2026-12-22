@@ -285,7 +285,7 @@ impl Object {
         for _ in 0..2 {
             let max = x.quad()?;
             ensure(
-                max >= 4096 && (!local || max == 65536),
+                max >= 4096 && (!local || max == 1 << 20),
                 "maxread or maxwrite",
             )?;
         }

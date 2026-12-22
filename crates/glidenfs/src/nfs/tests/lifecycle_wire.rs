@@ -413,6 +413,44 @@ fn cs_a_fore_channel_offer_above_64_slots_is_granted_64() -> Result<()> {
     Ok(())
 }
 
+// RFC 8881 §18.36.3: "ca_maxrequestsize" and "ca_maxresponsesize" are
+// offered by the client and the server MAY decrease them, never raise them.
+// A client offering 4 MiB is granted 1 MiB + 4 KiB on the fore channel (one
+// maxread/maxwrite transfer and its headers) and 68 KiB on the back channel;
+// a smaller offer comes back as it was.
+#[test]
+fn cs_channel_sizes_never_exceed_the_offer_or_one_transfer() -> Result<()> {
+    for (offered, fore, back) in [
+        (4 << 20, 1_052_672, 69_632),
+        (69_632, 69_632, 69_632),
+        (8192, 8192, 8192),
+    ] {
+        let f = Fixture::new()?;
+        let mut by = who("alice");
+        let client = pending(&f, &mut by, b"client", 1)?;
+        let offer = [0, offered, offered, 2128, 16, 4];
+        let (status, body) = create(&f, &mut by, client, (1, 0), (offer, offer), &[123, 1, 0])?;
+        assert_eq!(status, OK);
+        let mut r = Input(&body);
+        r.take(16 + 8 + 4)?;
+        assert_eq!(r.word()?, fore, "ca_maxrequestsize for offer {offered}");
+        assert_eq!(r.word()?, fore, "ca_maxresponsesize for offer {offered}");
+        // cached, operations, slots, no RDMA, then the back channel's padding.
+        r.take(4 * 4 + 4)?;
+        assert_eq!(
+            r.word()?,
+            back,
+            "back ca_maxrequestsize for offer {offered}"
+        );
+        assert_eq!(
+            r.word()?,
+            back,
+            "back ca_maxresponsesize for offer {offered}"
+        );
+    }
+    Ok(())
+}
+
 // RFC 8881 §18.33.3 and §2.10.6.1: BACKCHANNEL_CTL is not allowed outside a
 // session, so as the first operation it is NFS4ERR_OP_NOT_IN_SESSION and the
 // COMPOUND stops there.

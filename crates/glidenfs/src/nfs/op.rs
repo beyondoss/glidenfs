@@ -78,6 +78,14 @@ pub(crate) enum FileOp<'a> {
 }
 
 impl Op<'_> {
+    /// The data a READ asks for; nothing for any other operation.
+    pub(super) fn read_count(&self) -> usize {
+        match self {
+            Self::File(FileOp::Read(args)) => args.count() as usize,
+            _ => 0,
+        }
+    }
+
     /// The opcode of this operation in the request and its reply (§18, §16.2.3).
     pub(crate) fn code(&self) -> OpCode {
         match self {

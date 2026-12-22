@@ -433,15 +433,37 @@ inode answers success.
 
 The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 
-* **Record size.** A record above `MAX_REQUEST` (69,632 bytes, the largest a
-  session negotiates) plus 4,096 is refused from its record mark, before its
-  body is read. Every buffer has that capacity; none larger is kept.
+* **Transfer size.** `maxread` and `maxwrite` are 1 MiB (`MAX_TRANSFER`).
+  A fore channel is granted at most 1 MiB + 4 KiB (`MAX_REQUEST`) for requests
+  and replies; a back channel, and the fore channel of an RPCSEC_GSS export
+  (verified and sealed on the reader, one at a time), at most 69,632 bytes
+  (`SMALL_REQUEST`). A request above its grant is REQ_TOO_BIG, never cut. A
+  grant costs no replay memory: a slot keeps a digest, not the request, so
+  large channels take no sessions or slots from anyone.
+* **Record size.** A record above `MAX_REQUEST` plus 4,096 is refused from its
+  record mark, before its body is read; before authentication the limit is
+  `SMALL_REQUEST` plus 4,096.
+* **Two buffer sizes.** Everything uses a small buffer (73,732 bytes). A large
+  one (1,056,772 bytes) is taken only for a record that does not fit a small
+  one, or for a READ reply that would not, and is given back with that request.
+  At most 31 are lent at once (`EXPORT_LARGE_BYTES` = 32 MiB, inside the
+  64 MiB below), so small requests keep at least half of it. Without one, a
+  large WRITE's reader stops reading until one returns (TCP pushes back), and
+  a large READ comes back short, which RFC 8881 §18.22.3 allows (counted:
+  `read_shortened_for_buffers`); it holds its slot, so it never waits. A large
+  record must arrive within `LARGE_RECORD_DEADLINE` = 30 s (plus at most one
+  idle timeout) or the connection ends. The reply's room is also bounded by
+  its buffer's capacity, so no reply grows a buffer. Not bounded per
+  connection: one peer that stops reading can hold all 31 until the send
+  timeout, delaying other peers' large transfers, not their small ones.
 * **A connection** has at most `CONNECTION_REPLIES` = 32 requests running or
   waiting to be sent. Its reader then stops reading, and TCP pushes back.
 * **An export's buffers** are bounded by
-  `64 MiB + connections x 2 x (MAX_RECORD + 4)`, at most about 100 MiB with 256
+  `64 MiB + connections x 2 x 73,732`, at most about 100 MiB with 256
   connections. Its readers stop at 64 MiB lent; one with nothing outstanding
-  still gets a request, so no connection is starved.
+  still gets a small request, so no connection is starved. Large buffers are
+  never lent past the 64 MiB. Returned buffers the pool keeps add at most
+  another 64 MiB.
 * **Threads** are one reader per connection (at most 256), one for the
   listener, and at most `min(64, 1024 / exports)` workers, started when a request
   needs one and gone after a second without work, so an idle export holds none.
@@ -455,7 +477,6 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   A connection that has had a request leave its reader, or carries a callback
   path, holds an eventfd for each. Without a spare descriptor its reader looks
   again every 10 ms.
->>>>>>> ae1992ec (rpc: decide the thread by whether a request will block; workers start on demand)
 
 Not covered: kernel socket buffers, thread stacks and filesystem state.
 

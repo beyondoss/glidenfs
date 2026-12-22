@@ -1,15 +1,12 @@
 //! READ, WRITE and COMMIT's disk half.
 
 use super::*;
+use crate::limits::MAX_TRANSFER;
 use crate::status::DELAY;
 use crate::status::FBIG;
 use crate::xdr::BAD_XDR;
 use rustix::io::{ReadWriteFlags, preadv2};
 use std::io::IoSliceMut;
-
-/// Most bytes one WRITE stores; writing fewer than sent is allowed
-/// (§18.32.3), so a larger payload is cut to the advertised maxwrite.
-pub(super) const MAX_WRITE: usize = 65536;
 
 /// READ's arguments and the reply it fills.
 pub(crate) struct Reading<'r> {
@@ -76,7 +73,9 @@ impl Volume {
             return Err(SERVERFAULT.into());
         };
         let (bytes, offset) = (*bytes, *offset);
-        let bytes = bytes.get(..MAX_WRITE).unwrap_or(bytes);
+        // Writing fewer than sent is allowed (§18.32.3): a payload past the
+        // advertised maxwrite is cut to it.
+        let bytes = bytes.get(..MAX_TRANSFER).unwrap_or(bytes);
         // FBIG is decided here, not by pwrite: an offset above i64::MAX would
         // reach the kernel as a negative offset and come back as EINVAL.
         if !extent_fits(offset, bytes.len(), self.max_file_size) {
@@ -162,7 +161,7 @@ fn encode_read(fd: &File, reading: &mut Reading<'_>) -> Result<()> {
     let offset = args.offset;
     let request = args.count as usize;
     let count = request
-        .min(65536)
+        .min(MAX_TRANSFER)
         .min(budget.available().saturating_sub(8) & !3);
     // An empty read at EOF is valid. A short read before EOF must
     // leave enough space to make progress on the next request.

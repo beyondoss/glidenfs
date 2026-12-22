@@ -63,6 +63,12 @@ impl ReplyFrame {
         self.out.word(GARBAGE_ARGS);
     }
 
+    /// Room for a reply larger than a small buffer; `false` if no large
+    /// buffer can be lent now.
+    pub(crate) fn enlarge(&mut self) -> bool {
+        self.out.enlarge()
+    }
+
     #[cfg(feature = "krb5i")]
     pub(crate) fn seal_with(&mut self, seal: super::krb5i::Seal) {
         self.seal = Some(seal);

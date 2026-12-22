@@ -245,7 +245,7 @@ fn undecodable_arguments_get_a_typed_reply(tc: TestCase) {
 }
 
 /// RFC 5531 §11 leaves the size of a record open, so this is server policy
-/// (1 MiB per fragment, 256 fragments per record): a fragment that claims
+/// (1 MiB + 8 KiB per record, 256 fragments per record): a fragment that claims
 /// more, or a record of more fragments, closes the connection without a reply
 /// and without the server reading or allocating what was claimed. A server
 /// that fails this does not close; the connection's 60 s read timeout then
@@ -254,7 +254,7 @@ fn undecodable_arguments_get_a_typed_reply(tc: TestCase) {
 fn oversized_records_close_the_connection(tc: TestCase) {
     let claimed = tc.draw(
         gs::integers::<u32>()
-            .min_value((1 << 20) + 1)
+            .min_value((1 << 20) + 8192 + 1)
             .max_value((1 << 31) - 1),
     );
     let fragments = tc.draw(gs::integers::<usize>().min_value(257).max_value(300));

@@ -279,7 +279,7 @@ impl Files<'_> {
                 27 => out.quad(self.volume.max_file_size),
                 28 => out.word(65000),
                 29 => out.word(MAX_NAME),
-                30 | 31 => out.quad(65536),
+                30 | 31 => out.quad(crate::limits::MAX_TRANSFER as u64),
                 33 => out.word(if pseudo { 0o555 } else { m.mode & 0o7777 }),
                 35 => out.word(u32::try_from(m.nlink).unwrap_or(u32::MAX)),
                 // RFC 8881 §5.9. Report the same numeric IDs used by the

@@ -9,22 +9,24 @@ use crate::status::{FBIG, ISDIR, SYMLINK, WRONG_TYPE};
 // size, comes back short and not at end of file.
 #[test]
 fn read_is_capped_by_the_wire_and_the_reply_budget() -> Result<()> {
-    const WIRE_MAX: usize = 65_536;
+    const WIRE_MAX: usize = 1 << 20;
     let f = Fixture::new()?;
-    fs::write(f.root.join("file"), vec![9; 70_000])?;
+    fs::write(f.root.join("file"), vec![9; WIRE_MAX + 70_000])?;
     for (response, exactly) in [
-        (69_632, Some(WIRE_MAX)),
+        (1_052_672, Some(WIRE_MAX)),
+        (69_632, None),
         (1_000, None),
         (4_000, None),
         (40_000, None),
     ] {
         let mut peer = f.caller_sized(true, 8192, response)?;
-        let reply = f.expect(&mut peer, b"file", &read(ANONYMOUS, 0, 70_000), 0, "READ")?;
+        let ask = u32::try_from(WIRE_MAX + 70_000).map_err(|_| BAD_XDR)?;
+        let reply = f.expect(&mut peer, b"file", &read(ANONYMOUS, 0, ask), 0, "READ")?;
         let mut x = Input(&reply.body);
         let eof = x.word()?;
         let n = x.opaque(usize::MAX)?.len();
         assert_eq!(eof, 0, "response {response}: a short read is not eof");
-        assert!(n > 0 && n < 70_000, "response {response}: n {n}");
+        assert!(n > 0 && n < WIRE_MAX + 70_000, "response {response}: n {n}");
         assert!(
             reply.bytes <= response as usize,
             "response {response}: reply {}",
@@ -97,20 +99,20 @@ fn w_16_r_06_read_and_write_name_the_type_error_of_the_current_filehandle() -> R
 
 // RFC 8881 18.32.3: "If so, the actual number of bytes written starting at
 // location, offset, is returned." This server writes at most its advertised
-// maximum transfer, 65,536 bytes: a larger WRITE is short at exactly that
+// maximum transfer, 1,048,576 bytes: a larger WRITE is short at exactly that
 // count, the file then holds exactly the first count bytes at the offset, and
 // the RFC names no BADXDR for the larger count.
 //= rfc8881.txt#section-18.32.3
 //# The server MAY write fewer bytes than requested by the client.
 #[test]
 fn w_24_a_write_above_the_advertised_maximum_is_a_short_write() -> Result<()> {
-    const WIRE_MAX: usize = 65_536;
+    const WIRE_MAX: usize = 1 << 20;
     let f = Fixture::new()?;
     fs::write(f.root.join("file"), b"")?;
-    let data: Vec<u8> = (0..68_000_u32)
+    let data: Vec<u8> = (0..(WIRE_MAX as u32 + 2_000))
         .map(|i| u8::try_from(i % 251).unwrap_or(0))
         .collect();
-    let mut p = f.caller_sized(true, 69_632, 8192)?;
+    let mut p = f.caller_sized(true, 1_052_672, 8192)?;
     for stable in [0, 2] {
         let reply = f.expect(
             &mut p,
@@ -145,11 +147,11 @@ fn read_reply(reply: &Reply) -> Result<(bool, Vec<u8>)> {
 // is set to TRUE." Count zero succeeds with zero bytes. eof is TRUE when
 // offset + count reaches the size, otherwise FALSE; an empty file is always
 // TRUE. The expected tuple is (data length, eof), derived from those words;
-// the server reads at most 65,536 bytes at a time.
+// the server reads at most 1 MiB at a time.
 #[test]
 fn read_offset_count_and_eof_table() -> Result<()> {
     const SIZES: [usize; 4] = [0, 1, 8, 4096];
-    const WIRE_MAX: u64 = 65_536;
+    const WIRE_MAX: u64 = 1 << 20;
     for size in SIZES {
         let f = Fixture::new()?;
         let content: Vec<u8> = (0..size)

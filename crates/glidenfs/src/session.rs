@@ -13,7 +13,7 @@ use crate::status::{
 };
 use crate::{
     core::{Running, Server},
-    limits::MAX_REQUEST,
+    limits::SMALL_REQUEST,
     nfs::Budget,
     random::random,
     server::Export,
@@ -236,7 +236,7 @@ pub(crate) fn create_session(
     let op = Op::CreateSession {
         client: args.client,
         serial: args.seq,
-        fore: args.fore,
+        fore: fore_for(export, args.fore),
         back: args.back,
         backchannel,
         callback,
@@ -361,12 +361,25 @@ pub(crate) fn backchannel_ctl(
     Ok(())
 }
 
+/// An RPCSEC_GSS export verifies and seals on the reader, one request at a
+/// time, so its fore channel stays within a small buffer.
+fn fore_for(export: &Export, fore: Channel) -> Channel {
+    if !export.protected() {
+        return fore;
+    }
+    Channel {
+        request: fore.request.min(SMALL_REQUEST),
+        response: fore.response.min(SMALL_REQUEST),
+        ..fore
+    }
+}
+
 /// The channel attributes CREATE_SESSION4args carries, capped to what this
 /// server offers (§18.36.3).
-fn read_channel(x: &mut Input<'_>) -> Result<Channel> {
+fn read_channel(x: &mut Input<'_>, largest: u32) -> Result<Channel> {
     x.word()?;
-    let request = x.word()?.min(MAX_REQUEST);
-    let response = x.word()?.min(MAX_REQUEST);
+    let request = x.word()?.min(largest);
+    let response = x.word()?.min(largest);
     //= rfc8881.txt#section-18.36.3
     //# ca_maxresponsesize_cached:
     //# Like ca_maxresponsesize, but the maximum size of a reply that

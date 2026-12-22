@@ -1,17 +1,39 @@
 //! Every bound on a connection's and an export's memory and threads, in one
 //! place (ARCHITECTURE.md, "What one tenant can make the server hold"). A leaf.
 
-/// The largest request or reply a session negotiates (`ca_maxrequestsize`,
-/// `ca_maxresponsesize`, RFC 8881 §18.36.3). Every buffer is sized from it.
-pub(crate) const MAX_REQUEST: u32 = 69_632;
+/// The most payload one READ or WRITE carries, and the `maxread`/`maxwrite`
+/// every export advertises (RFC 8881 §§5.8.2.19, 5.8.2.20).
+pub(crate) const MAX_TRANSFER: usize = TRANSFER as usize;
+/// [`MAX_TRANSFER`] as a channel attribute counts it.
+const TRANSFER: u32 = 1 << 20;
+
+/// The largest fore channel request or reply a session is granted
+/// (`ca_maxrequestsize`, `ca_maxresponsesize`, RFC 8881 §18.36.3): one
+/// transfer and 4 KiB for the headers around it.
+pub(crate) const MAX_REQUEST: u32 = TRANSFER + 4096;
+
+/// The largest request or reply that fits a small buffer: what a back channel,
+/// and an RPCSEC_GSS export's fore channel, are granted at most.
+pub(crate) const SMALL_REQUEST: u32 = 69_632;
 
 /// The largest RPC record the server reads. A record above `MAX_REQUEST` is
 /// still read, within this margin, so SEQUENCE can answer REQ_TOO_BIG; one
 /// above it is refused from its record mark, before its body.
 pub(crate) const MAX_RECORD: usize = MAX_REQUEST as usize + 4096;
 
-/// A buffer's capacity: the largest record and its record mark.
-pub(crate) const BUFFER: usize = MAX_RECORD + 4;
+/// The largest record a small buffer takes. A connection that has not
+/// authenticated may send nothing larger.
+pub(crate) const SMALL_RECORD: usize = SMALL_REQUEST as usize + 4096;
+
+/// A small buffer's capacity: a small record and its record mark.
+pub(crate) const BUFFER: usize = SMALL_RECORD + 4;
+
+/// A large buffer's capacity: the largest record and its record mark.
+pub(crate) const LARGE_BUFFER: usize = MAX_RECORD + 4;
+
+/// A large record must have arrived this long after its mark (plus at most one
+/// idle timeout), or the connection ends: it holds one of few large buffers.
+pub(crate) const LARGE_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Requests one connection may have running or waiting to be sent. At the
 /// limit its reader stops reading. The largest slot grant of one session.
@@ -21,6 +43,10 @@ pub(crate) const CONNECTION_REPLIES: usize = 32;
 /// connection with nothing outstanding always gets one request, so no
 /// connection can be starved by its neighbours.
 pub(crate) const EXPORT_BUFFER_BYTES: usize = 64 << 20;
+
+/// The part of [`EXPORT_BUFFER_BYTES`] large buffers may take. Small requests
+/// keep the rest, however many large transfers are in flight.
+pub(crate) const EXPORT_LARGE_BYTES: usize = 32 << 20;
 
 /// Worker threads of one export, at most.
 pub(crate) const EXPORT_WORKERS: usize = 64;

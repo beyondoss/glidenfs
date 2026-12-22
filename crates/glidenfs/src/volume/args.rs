@@ -26,6 +26,10 @@ pub(crate) struct ReadArgs {
 }
 
 impl ReadArgs {
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
     pub(crate) fn decode(x: &mut Input<'_>) -> Result<Self> {
         Ok(Self {
             stateid: StateId::decode(x)?,

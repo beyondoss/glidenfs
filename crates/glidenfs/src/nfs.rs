@@ -141,6 +141,7 @@ pub(crate) fn compound(
             limit,
             too_big,
             needs,
+            read_bytes,
         } => {
             let admitted = Admitted {
                 running,
@@ -152,6 +153,7 @@ pub(crate) fn compound(
                 count,
                 wrongsec: call.wrongsec,
                 needs,
+                read_bytes,
             };
             if call.defer {
                 call.deferred = Some(admitted);
@@ -180,6 +182,7 @@ enum Decoded {
         limit: usize,
         too_big: Status,
         needs: Needs,
+        read_bytes: usize,
     },
 }
 
@@ -460,6 +463,10 @@ fn sequenced(
                 .map(Needs::of)
                 .max()
                 .unwrap_or(Needs::Memory),
+            read_bytes: (1..count)
+                .filter_map(|i| ops.get(i))
+                .fold(0_usize, |sum, op| sum.saturating_add(op.read_count()))
+                .min(limit),
         },
         Admission::Refused(status) => return Err(status),
     })

@@ -596,9 +596,10 @@ fn a_connection_stops_being_read_at_its_budget() -> Result<()> {
 fn an_oversized_record_is_refused_before_its_body() -> Result<()> {
     let f = Fixture::new()?;
     serve(&f, 1, |client, _, _| {
-        // The largest negotiable request (69,632) and its margin (4,096), plus
-        // one byte: written out, so raising the constant has to be meant.
-        client.write_all(&(0x8000_0000_u32 | (69_632 + 4096 + 1)).to_be_bytes())?;
+        // The largest negotiable request (1 MiB + 4,096) and its margin
+        // (4,096), plus one byte: written out, so raising the constant has to
+        // be meant.
+        client.write_all(&(0x8000_0000_u32 | (1_052_672 + 4096 + 1)).to_be_bytes())?;
         assert_eq!(client.read(&mut [0; 1])?, 0, "the connection stayed open");
         Ok(())
     })
@@ -997,4 +998,239 @@ fn after_a_torn_record_nothing_more_reaches_the_socket() -> Result<()> {
     assert_eq!(replies.failure().map_err(|e| e.kind()), torn);
     assert_eq!(calls.load(Ordering::SeqCst), written);
     Ok(())
+}
+
+/// The largest fore channel: 1 MiB and 4 KiB of headers.
+const LARGE: u32 = 1_052_672;
+const MIB: u32 = 1 << 20;
+const REQ_TOO_BIG: u32 = 10065;
+
+/// A confirmed client whose session offers `size` for both fore channel
+/// limits.
+fn session_of_size(f: &Fixture, size: u32) -> Result<SessionId> {
+    let mut arg = Output::default();
+    arg.quad(1);
+    arg.opaque(&random::<8>()?)?;
+    arg.words(&[0, 0, 0]);
+    let mut reply = Output::default();
+    f.export.exchange(&arg.0, &mut reply)?;
+    let client = ClientId(Input(&reply.0).quad()?);
+    let mut arg = Output::default();
+    arg.quad(client.0);
+    arg.words(&[1, 0]);
+    for _ in 0..2 {
+        arg.words(&[0, size, size, 0, 16, 8, 0]);
+    }
+    arg.words(&[0, 0]);
+    let mut reply = Output::default();
+    f.export
+        .create_session(&arg.0, &mut reply, &mut Bindings::default())?;
+    let session = Input(&reply.0).fixed()?;
+    f.export.reclaim_completed(client)?;
+    Ok(session)
+}
+
+/// A FILE_SYNC WRITE of `data` words at offset 0, anonymous stateid.
+fn write_words(data: &[u32]) -> Vec<u32> {
+    let mut op = vec![
+        38,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        4 * u32::try_from(data.len()).unwrap_or(0),
+    ];
+    op.extend_from_slice(data);
+    op
+}
+
+/// Read requests of `big` for `count` bytes from the start.
+fn read_of(f: &Fixture, session: SessionId, id: (u32, u32, u32), count: u32) -> Result<Vec<u8>> {
+    let [root, v000, name] = file(b"big");
+    call(
+        f,
+        session,
+        id,
+        &[&root, &v000, &name, &[25, 0, 0, 0, 0, 0, 0, count]],
+    )
+}
+
+/// RFC 8881 §18.22.3 and §18.32.3: on a session granted 1 MiB + 4 KiB a
+/// 1 MiB WRITE is stored whole and a 1 MiB READ returns it whole.
+#[test]
+fn a_mebibyte_is_written_and_read_in_one_request_each() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), b"")?;
+    let session = session_of_size(&f, LARGE)?;
+    let data: Vec<u32> = (0..MIB / 4).collect();
+    serve(&f, 2, |client, _, _| {
+        let [root, v000, name] = file(b"big");
+        client.write_all(&call(
+            &f,
+            session,
+            (1, 0, 1),
+            &[&root, &v000, &name, &write_words(&data)],
+        )?)?;
+        let (_, reply) = read_reply(client)?;
+        assert_eq!(reply[REPLY_STATUS], 0, "WRITE");
+        // count, committed, verifier (2 words)
+        assert_eq!(reply[reply.len() - 4], MIB);
+        client.write_all(&read_of(&f, session, (2, 0, 2), MIB)?)?;
+        let (_, reply) = read_reply(client)?;
+        assert_eq!(reply[REPLY_STATUS], 0, "READ");
+        // eof, count, then the data.
+        let at = reply.len() - data.len();
+        assert_eq!(reply[at - 2..at], [1, MIB]);
+        assert_eq!(reply[at..], data[..]);
+        Ok(())
+    })?;
+    let on_disk = fs::read(f.root.join("big"))?;
+    assert_eq!(on_disk.len(), MIB as usize);
+    assert!(
+        on_disk
+            .chunks_exact(4)
+            .zip(&data)
+            .all(|(b, w)| b == w.to_be_bytes())
+    );
+    Ok(())
+}
+
+/// RFC 8881 §2.10.6.4: "The replier SHOULD set NFS4ERR_REQ_TOO_BIG on the
+/// operation that exceeds ca_maxrequestsize." A 1 MiB WRITE on a session
+/// granted 64 KiB is refused, not cut: nothing is written, and the connection
+/// still serves.
+#[test]
+fn a_write_over_the_grant_is_refused_not_cut() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), b"")?;
+    let session = session_of_size(&f, 69_632)?;
+    let data = vec![7; (MIB / 4) as usize];
+    serve(&f, 2, |client, _, _| {
+        let [root, v000, name] = file(b"big");
+        client.write_all(&call(
+            &f,
+            session,
+            (1, 0, 1),
+            &[&root, &v000, &name, &write_words(&data)],
+        )?)?;
+        let (_, reply) = read_reply(client)?;
+        assert_eq!(reply[REPLY_STATUS], REQ_TOO_BIG);
+        assert_eq!(fs::metadata(f.root.join("big"))?.len(), 0);
+        // SEQUENCE's error did not spend the sequence ID (§2.10.6.1.2).
+        client.write_all(&read_of(&f, session, (2, 0, 1), 4)?)?;
+        let (_, reply) = read_reply(client)?;
+        assert_eq!(reply[REPLY_STATUS], 0);
+        Ok(())
+    })
+}
+
+/// A second connection to `f`'s export, served with `staff`.
+fn connect<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    staff: &'env Staff<'_, '_>,
+) -> Result<TcpStream> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let stream = TcpStream::connect(listener.local_addr()?)?;
+    let (peer, _) = listener.accept()?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(WAIT))?;
+    let socket = Arc::new(Socket::new(peer, false));
+    scope.spawn(move || {
+        crate::rpc::tcp_connection(&socket, None, Some(Arc::new(test_principal())), staff)
+    });
+    Ok(stream)
+}
+
+/// ARCHITECTURE "What one tenant can make the server hold": while every large
+/// buffer is held by records still arriving, a large READ comes back short and
+/// not at end of file (§18.22.3), a large WRITE waits unanswered, small
+/// requests are served, and all of it recovers when the buffers return.
+#[test]
+fn with_no_large_buffer_reads_are_short_writes_wait_and_small_requests_run() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; MIB as usize])?;
+    let session = session_of_size(&f, LARGE)?;
+    let data = vec![9; (MIB / 4) as usize];
+    with_workers(&f, 2, |staff| {
+        std::thread::scope(|scope| {
+            let mut client = connect(scope, staff)?;
+            let _close = Close(client.try_clone()?);
+            client.write_all(&read_of(&f, session, (1, 0, 1), MIB)?)?;
+            let (_, full) = read_reply(&mut client)?;
+            // Where the READ's count is, in every reply to this COMPOUND.
+            let count_at = full.len() - (MIB / 4) as usize - 1;
+            assert_eq!(full[count_at], MIB);
+            // Each sends the mark of a large record and no more.
+            let mut holders = Vec::new();
+            for _ in 0..crate::buffers::LARGE_BUFFERS {
+                let mut holder = connect(scope, staff)?;
+                holder.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
+                holders.push(Close(holder));
+            }
+            // The holders' readers take their buffers in their own time.
+            let deadline = Instant::now() + WAIT;
+            let mut serial = 1;
+            loop {
+                serial += 1;
+                client.write_all(&read_of(&f, session, (serial, 0, serial), MIB)?)?;
+                let (_, reply) = read_reply(&mut client)?;
+                assert_eq!(reply[REPLY_STATUS], 0);
+                let (eof, count) = (reply[count_at - 1], reply[count_at]);
+                if count < MIB {
+                    // A small buffer's worth, short of the file's end.
+                    assert!((65_536..74_000).contains(&count), "count {count}");
+                    assert_eq!(eof, 0);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the buffers never ran out");
+            }
+            let [root, v000, name] = file(b"big");
+            let mut writer = connect(scope, staff)?;
+            let _closing = Close(writer.try_clone()?);
+            writer.write_all(&call(
+                &f,
+                session,
+                (100, 1, 1),
+                &[&root, &v000, &name, &write_words(&data)],
+            )?)?;
+            writer.set_read_timeout(Some(Duration::from_millis(500)))?;
+            assert!(
+                writer.read(&mut [0; 4]).is_err(),
+                "answered without a buffer"
+            );
+            serial += 1;
+            client.write_all(&read_of(&f, session, (serial, 0, serial), 4)?)?;
+            let (_, reply) = read_reply(&mut client)?;
+            assert_eq!(reply[REPLY_STATUS], 0, "a small request");
+            drop(holders);
+            writer.set_read_timeout(Some(WAIT))?;
+            let (_, reply) = read_reply(&mut writer)?;
+            assert_eq!(reply[REPLY_STATUS], 0, "the WRITE, once a buffer is free");
+            assert_eq!(reply[reply.len() - 4], MIB);
+            Ok(())
+        })
+    })
+}
+
+/// A peer that has not authenticated never gets a large buffer: its large
+/// record mark closes the connection.
+#[test]
+fn a_large_record_before_authentication_closes_the_connection() -> Result<()> {
+    let f = Fixture::new()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let (peer, _) = listener.accept()?;
+    client.set_read_timeout(Some(WAIT))?;
+    let socket = Arc::new(Socket::new(peer, true));
+    with_workers(&f, 1, |staff| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| crate::rpc::tcp_connection(&socket, None, None, staff));
+            client.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
+            assert_eq!(client.read(&mut [0; 1])?, 0, "the connection stayed open");
+            Ok(())
+        })
+    })
 }

@@ -16,6 +16,10 @@ use crate::{
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_state::Op as StateOp;
 
+/// The most READ data a small buffer's reply takes, leaving a page for the
+/// results around it.
+const SMALL_DATA: usize = crate::limits::BUFFER - 4096;
+
 /// Where the COMPOUND header's status and result count go in the reply.
 #[derive(Clone, Copy)]
 pub(super) struct Header {
@@ -49,9 +53,16 @@ pub(crate) struct Admitted {
     pub(super) count: u32,
     pub(super) wrongsec: bool,
     pub(super) needs: Needs,
+    /// The READ data this request may return, under its channel's limit.
+    pub(super) read_bytes: usize,
 }
 
 impl Admitted {
+    /// Whether its reply can outgrow a small buffer.
+    pub(crate) fn wants_large_reply(&self) -> bool {
+        self.read_bytes > SMALL_DATA
+    }
+
     /// What running it may wait for ([`super::placement`] decides where).
     pub(crate) fn needs(&self) -> Needs {
         self.needs
@@ -274,8 +285,11 @@ fn execute(
         out.words(&[code.wire(), OK.0]);
         let following = count - index - 1;
         // Skip the TCP record marker in the negotiated response size.
+        // No reply grows its buffer: a small one that could not be made large
+        // bounds the results too.
+        let buffered = out.0.capacity().max(crate::limits::BUFFER);
         let budget = Budget::new(
-            (limit + 4).saturating_sub(out.0.len()),
+            (limit + 4).min(buffered).saturating_sub(out.0.len()),
             following,
             too_big.0,
         )

@@ -330,7 +330,7 @@ fn na_11_unmappable_owner_strings_are_badowner_and_returned_ones_round_trip() ->
 fn na_22_a_request_of_the_advertised_maximum_size_is_served() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("f"), b"")?;
-    let mut w = Wire::sized(&f, 69_632, 69_632)?;
+    let mut w = Wire::sized(&f, 1_052_672, 1_052_672)?;
     let (map, value) = getattr_of(&mut w, &[V, b"f"], &[ATTR_MAXREAD, ATTR_MAXWRITE])?;
     assert!(has(&map, ATTR_MAXREAD) && has(&map, ATTR_MAXWRITE));
     let mut x = Input(&value);

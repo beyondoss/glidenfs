@@ -32,10 +32,26 @@ fn stop_during_reply_finishes_one_record_and_excludes_the_pipeline() -> io::Resu
 
 #[test]
 fn record_limits_precede_allocation() {
-    let mut buf = Vec::new();
-    assert!(read_record(&mut [0xff; 4].as_slice(), &mut buf).is_err());
-    assert_eq!(buf.capacity(), 0);
-    assert!(read_record(&mut [0; 1024].as_slice(), &mut buf).is_err());
+    let mut record = Arc::<Buffers>::default().take();
+    let mut read = |input: &[u8]| read_record(&mut &*input, &mut record, MAX_RECORD, |_| Ok(()));
+    assert!(read(&[0xff; 4]).is_err());
+    assert!(read(&[0; 1024]).is_err());
+    assert_eq!(record.0.capacity(), crate::limits::BUFFER);
+}
+
+// Unit: ARCHITECTURE "What one tenant can make the server hold": a large
+// record that trickles in ends at its deadline, which a test cannot wait for.
+#[test]
+fn a_large_record_past_its_deadline_is_abandoned() {
+    struct Trickle;
+    impl io::Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Ok(1.min(buf.len()))
+        }
+    }
+    let past = Instant::now();
+    let got = read_body(&mut Trickle, &mut [0; 8], Some(past));
+    assert_eq!(got.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
 }
 
 fn call(records: &[u32]) -> io::Result<Vec<u8>> {
