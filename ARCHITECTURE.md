@@ -53,6 +53,7 @@ start, restart, kill and give-up; a
 | Process exits, panics or is killed | Reported; restarted with recovery, at once if it had been ready for 30 s, else after 0.1 s doubling to 30 s. |
 | Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. A deadlock that leaves that loop running is not detected. |
 | Process exceeds its memory | The cgroup kills it; the report says `killed for memory`; then as above. |
+| An export's process cannot be watched (its pipe, its status) or its cgroup is gone | Reported under its port and counted as that export's exit, so it is restarted and then given up. Only the launcher's pipe and `poll` end the whole server. |
 | Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |
 | Partial start | The other exports serve; `READY` follows when each is serving or given up. If none serves, the server exits with an error. |
 | Shutdown during a restart | The pending restart is dropped; running processes drain. |
@@ -470,8 +471,9 @@ A poster that finds nobody writing sends everything queued in one vectored
 `MSG_DONTWAIT` write. No thread waits for a peer to take a reply: a full socket
 is finished by the connection's own reader, in the `poll(2)` where it also
 waits for requests and for callbacks to send (an eventfd wakes it). A send that
-makes no progress for the socket's send timeout, or any failed send, ends the
-connection: part of a record may be on the stream, and a client would read
+makes no progress for the socket's send timeout, a reply in a large buffer that
+has not left `LARGE_RECORD_DEADLINE` after it was queued, or any failed send,
+ends the connection: part of a record may be on the stream, and a client would read
 whatever followed as the rest of it. The stream is marked dead, the socket is
 shut down in both directions and the queue is dropped. Admitted requests still
 execute and record their replies in their slots for a retry.
@@ -497,12 +499,15 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   64 MiB below), so small requests keep at least half of it. Without one, a
   large WRITE's reader stops reading until one returns (TCP pushes back), and
   a large READ comes back short, which RFC 8881 §18.22.3 allows (counted:
-  `read_shortened_for_buffers`); it holds its slot, so it never waits. A large
+  `read_shortened_for_buffers`); it holds its slot, so it never waits. Its
+  READs then share one small buffer's data, less a page for the results around
+  them, so the operations after them still fit. A large
   record must arrive within `LARGE_RECORD_DEADLINE` = 30 s (plus at most one
   idle timeout) or the connection ends. The reply's room is also bounded by
   its buffer's capacity, so no reply grows a buffer. One connection holds at
   most `CONNECTION_LARGE_BUFFERS` = 8, so a peer that stops reading keeps 8
-  until its send timeout, not 31; four such connections can still hold them
+  until its send timeout, not 31, and one that reads a little at a time keeps
+  them for at most `LARGE_RECORD_DEADLINE` from each reply's queueing; four such connections can still hold them
   all, delaying others' large transfers, never their small ones.
 * **A connection** has at most `CONNECTION_REPLIES` = 32 requests running or
   waiting to be sent. Its reader then stops reading, and TCP pushes back.
@@ -969,7 +974,11 @@ it and fails otherwise. LINK of a symlink returns NOTSUPP: `linkat` through the
 pinned descriptor would follow the link and `AT_EMPTY_PATH` needs a capability
 the server does not hold. A wire filehandle is re-proved to lie under the
 export root each time PUTFH resolves it from the cache (two procfs readlinks,
-about 2 µs); an object the host has moved out of the export is STALE.
+about 2 µs); an object the host has moved out of the export is STALE. The
+kernel prints no path past `PATH_MAX`: a deeper directory is instead climbed
+`..` by `..` to the export root (one `openat2` a level), and a deeper file is
+looked for under the name it was recorded by, in a directory proved that way.
+A deeper file that was unlinked while open has neither, and is STALE.
 
 VERIFY followed by SETATTR is two operations with no lock between them. RFC
 8881 §18.30.4 only advises that a server avoid delays between the two, so the

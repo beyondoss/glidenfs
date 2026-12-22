@@ -22,7 +22,7 @@ pub(crate) mod socket;
 use super::ReplyFrame;
 use crate::{
     buffers::{Buffer, Buffers, Share},
-    limits::CONNECTION_REPLIES,
+    limits::{CONNECTION_REPLIES, LARGE_RECORD_DEADLINE},
     session::Bindings,
     sync::lock_io,
     wake::Wake,
@@ -83,6 +83,19 @@ struct Batch {
 }
 
 impl Outbox {
+    /// When a stalled stream is given up: the send timeout without progress,
+    /// or, however much it progresses, the deadline of the oldest reply that
+    /// holds a large buffer.
+    fn expiry(&self, limit: Option<Duration>) -> Option<Instant> {
+        let since = self.stalled?;
+        let queued = self.idle.iter().flat_map(|batch| &batch.records);
+        let large = queued.chain(&self.posted).find_map(|record| record.send_by);
+        [limit.map(|limit| since + limit), large]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     /// Drop everything queued: the leases unpin and the buffers return.
     fn discard(&mut self, batch: &mut Batch) {
         *batch = Batch::default();
@@ -100,6 +113,8 @@ pub(crate) struct ReplyStream<T> {
     wake: Arc<Wake>,
     /// The large buffers this connection holds.
     share: Arc<Share>,
+    /// How long a reply in a large buffer may take to leave.
+    large_deadline: Duration,
 }
 
 /// A request running away from the reader, charged to its connection until
@@ -154,6 +169,7 @@ impl<T: Transport> ReplyStream<T> {
             failed: OnceLock::new(),
             wake: Arc::default(),
             share: Arc::default(),
+            large_deadline: LARGE_RECORD_DEADLINE,
         }
     }
 
@@ -196,6 +212,9 @@ impl<T: Transport> ReplyStream<T> {
     /// reply this is stops being counted, in the same step.
     fn queue(&self, mut record: ReplyFrame, finishes: bool) {
         record.mark();
+        record.send_by = record
+            .is_large()
+            .then(|| Instant::now() + self.large_deadline);
         let Ok(mut outbox) = lock_io(&self.outbox) else {
             return self.fail(io::ErrorKind::Other);
         };
@@ -327,8 +346,8 @@ impl<T: Transport> ReplyStream<T> {
 
     /// One wait of the reader: for a request if `input`, and always for room
     /// in a stalled socket and for wakeups. `true` if the socket can be read.
-    /// Fails once a stall outlasts the send timeout, at the
-    /// pre-authentication deadline, and at `deadline`.
+    /// Fails once a stall outlasts the send timeout or a large reply's
+    /// deadline, at the pre-authentication deadline, and at `deadline`.
     fn wait(&self, input: bool, deadline: Option<Instant>) -> io::Result<bool> {
         self.resume()?;
         self.failure()?;
@@ -336,10 +355,8 @@ impl<T: Transport> ReplyStream<T> {
             return Ok(input);
         };
         let now = Instant::now();
-        let stall = match (lock_io(&self.outbox)?.stalled, socket.timeouts()?.1) {
-            (Some(since), Some(limit)) => Some(since + limit),
-            _ => None,
-        };
+        let limit = socket.timeouts()?.1;
+        let stall = lock_io(&self.outbox)?.expiry(limit);
         let preauth = socket.preauth_left()?.map(|left| now + left);
         let until = [deadline, stall, preauth].into_iter().flatten().min();
         let mut timeout = until.map(|until| until.saturating_duration_since(now));
@@ -401,10 +418,9 @@ impl<T: Transport> ReplyStream<T> {
 
     fn expire_stall(&self, socket: &Socket) -> io::Result<()> {
         self.resume()?;
-        let stalled = lock_io(&self.outbox)?.stalled;
-        if let (Some(since), Some(limit)) = (stalled, socket.timeouts()?.1)
-            && since.elapsed() >= limit
-        {
+        let limit = socket.timeouts()?.1;
+        let expiry = lock_io(&self.outbox)?.expiry(limit);
+        if expiry.is_some_and(|at| Instant::now() >= at) {
             self.fail(io::ErrorKind::WouldBlock);
         }
         self.failure()
@@ -520,6 +536,17 @@ pub(crate) struct ReadHalf {
 /// The one socket of a connection, split into what reads it and what writes it.
 pub(crate) fn split(socket: Arc<Socket>) -> (ReadHalf, Arc<ReplyStream<Arc<Socket>>>) {
     let replies = ReplyStream::new(Arc::clone(&socket));
+    join(socket, replies)
+}
+
+/// [`split`] with a shorter deadline for large replies than a test can wait.
+#[cfg(test)]
+pub(crate) fn split_with_large_deadline(
+    socket: Arc<Socket>,
+    deadline: Duration,
+) -> (ReadHalf, Arc<ReplyStream<Arc<Socket>>>) {
+    let mut replies = ReplyStream::new(Arc::clone(&socket));
+    replies.large_deadline = deadline;
     join(socket, replies)
 }
 

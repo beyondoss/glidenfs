@@ -31,7 +31,8 @@ pub(crate) const BUFFER: usize = SMALL_RECORD + 4;
 /// A large buffer's capacity: the largest record and its record mark.
 pub(crate) const LARGE_BUFFER: usize = MAX_RECORD + 4;
 
-/// A large record must have arrived this long after its mark (plus at most one
+/// A large record must have arrived this long after its mark, and a reply in a
+/// large buffer have left this long after it was queued (each plus at most one
 /// idle timeout), or the connection ends: it holds one of few large buffers.
 pub(crate) const LARGE_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 

@@ -6,6 +6,7 @@ use crate::{
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
+    time::Instant,
 };
 
 /// RFC 5531 §9 `accept_stat` GARBAGE_ARGS.
@@ -19,6 +20,8 @@ const HEADER: usize = 12;
 /// GARBAGE_ARGS, and the protection applied last.
 pub(crate) struct ReplyFrame {
     out: Buffer,
+    /// When this reply must have left, if it holds a large buffer.
+    pub(super) send_by: Option<Instant>,
     /// Where `accept_stat` is, once the accepted header has been written.
     accept_at: Option<usize>,
     #[cfg(feature = "krb5i")]
@@ -29,6 +32,7 @@ impl ReplyFrame {
     pub(crate) fn new(out: Buffer) -> Self {
         Self {
             out,
+            send_by: None,
             accept_at: None,
             #[cfg(feature = "krb5i")]
             seal: None,
@@ -78,6 +82,10 @@ impl ReplyFrame {
     #[cfg(feature = "krb5i")]
     pub(crate) fn seal_with(&mut self, seal: super::krb5i::Seal) {
         self.seal = Some(seal);
+    }
+
+    pub(super) fn is_large(&self) -> bool {
+        self.out.is_large()
     }
 
     /// Fill in the record mark: one fragment, all of it.
