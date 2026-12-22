@@ -444,12 +444,14 @@ handles it.
 | `RunsOn` | Operations | Thread |
 | --- | --- | --- |
 | `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, VERIFY and the like; SEQUENCE alone) | always the reader |
-| `Either`, a name walk | LOOKUP, LOOKUPP, PUTFH, SECINFO, SECINFO_NO_NAME | the reader, unless it would block (below) or more than `READ_BACKLOG` bytes wait behind it: then a worker |
-| `Worker`, READ | file data | the same as a name walk |
+| `Either`, a name walk | LOOKUP, LOOKUPP, PUTFH, SECINFO, SECINFO_NO_NAME | the reader, unless it would block (below) or more than `READ_BACKLOG` bytes wait behind it: then a worker. On a calm connection the reader waits for the disk |
+| `Worker`, READ | file data | as a name walk, but its reader never waits |
 | `Worker`, the rest | anything that may flush, or takes the open and lock tables | a worker; the reader on a calm connection |
 | `Reader` | BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID | the reader |
 
-The reader never waits for a name walk or a READ. A walk opens with
+The reader waits for no READ, and for a name walk only on a calm connection
+(below), where one hand-off per cold LOOKUP cost a serial walk 14% and delays
+nothing. A walk opens with
 `openat2(RESOLVE_CACHED)` (LOOKUP, LOOKUPP, SECINFO, and a PUTFH whose handle
 State gave up), a READ reads with `preadv2(RWF_NOWAIT)`, and a READ State parks
 behind another request's claim is withdrawn with `State::timeout` in

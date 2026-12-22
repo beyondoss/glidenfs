@@ -9,6 +9,8 @@
 //!   (`RWF_NOWAIT` and `RESOLVE_CACHED` ask the kernel, State says whether
 //!   another request is in the way) or many requests are already waiting
 //!   behind them;
+//! * a lookup or put of a filehandle that would read the disk stays too on a
+//!   connection that has lately had one request at a time;
 //! * what may flush stays only on a connection that has lately had one request
 //!   at a time.
 use super::Op;
@@ -31,10 +33,12 @@ pub(crate) const READ_BACKLOG: usize = 8192;
 pub(crate) enum Needs {
     /// Nothing is read from or written to the disk.
     Memory,
-    /// File data or names, which may or may not be cached. Every other
-    /// operation of the COMPOUND only reads, so it can be run again if this
-    /// one would block.
-    Cached,
+    /// Names, which may or may not be cached. Every other operation of the
+    /// COMPOUND only reads, so it can be run again if this one would block.
+    Names,
+    /// As [`Needs::Names`], with file data too: a READ, which may also find
+    /// another request in its way.
+    Data,
     /// It may flush, or read the disk with no way to ask first.
     Disk,
     /// Only the connection's reader has what it needs.
@@ -50,12 +54,12 @@ impl Needs {
             return Self::Memory;
         }
         match op.code() {
-            OpCode::Read
-            | OpCode::Lookup
+            OpCode::Read => Self::Data,
+            OpCode::Lookup
             | OpCode::Lookupp
             | OpCode::Putfh
             | OpCode::Secinfo
-            | OpCode::SecinfoNoName => Self::Cached,
+            | OpCode::SecinfoNoName => Self::Names,
             code => match code.runs_on() {
                 RunsOn::Either => Self::Memory,
                 RunsOn::Worker => Self::Disk,
@@ -93,9 +97,14 @@ impl Placement {
         }
         match needs {
             Needs::Memory | Needs::Connection => Thread::Reader,
-            Needs::Cached if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
-            Needs::Disk if backlog == 0 && !running && calm >= CALM_REQUESTS => Thread::Reader,
-            Needs::Cached | Needs::Disk => Thread::Worker,
+            // A walk the reader waits for costs no hand-off, and delays nothing
+            // while requests come one at a time. A READ may wait for another
+            // connection's WRITE, so it never does.
+            Needs::Names | Needs::Disk if backlog == 0 && !running && calm >= CALM_REQUESTS => {
+                Thread::Reader
+            }
+            Needs::Names | Needs::Data if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
+            Needs::Names | Needs::Data | Needs::Disk => Thread::Worker,
         }
     }
 

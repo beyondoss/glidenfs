@@ -1427,3 +1427,44 @@ fn a_parked_read_does_not_delay_the_request_behind_it() -> Result<()> {
     );
     Ok(())
 }
+
+/// Audit finding 1, the other side of it: with one request at a time a
+/// hand-off delays nothing and costs a wakeup, so a LOOKUP that reads the disk
+/// then stays on its reader. Before the connection is calm it runs on the
+/// reader, which gives it back, and again on a worker.
+#[test]
+fn a_cold_lookup_of_a_calm_connection_stays_on_its_reader() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("cld"), b"cold")?;
+    let session = session_with(&f, 4, 8192)?;
+    let (entered, release) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    release.open();
+    let _slow = seam::arm_slow(
+        f.export.client_of(session)?,
+        Some(b"cld"),
+        &entered,
+        &release,
+    );
+    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _record = record_threads(session, &ran);
+    let calm = CALM_REQUESTS as usize;
+    serve(&f, 4, |client, _, _| {
+        let mut serial = 0;
+        for _ in 0..=calm {
+            serial += 1;
+            let [root, v000, cold] = file(b"cld");
+            client.write_all(&call(
+                &f,
+                session,
+                (serial, 0, serial),
+                &[&root, &v000, &cold],
+            )?)?;
+            assert_eq!(read_reply(client)?.1[REPLY_STATUS], 0);
+        }
+        Ok(())
+    })?;
+    let mut expected = [false, true].repeat(calm);
+    expected.push(false);
+    assert_eq!(ran.lock().map(|r| r.clone()).unwrap_or_default(), expected);
+    Ok(())
+}
