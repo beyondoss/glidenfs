@@ -7,6 +7,7 @@
 //! no COMPOUND) is printed first: subtract it to read the COMPOUND cost.
 //! Not a check and not in main-check; compare the same case before and after
 //! a change to the request path, on the same machine.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 use std::{
     ffi::OsString,
     io::{Error, Read, Result, Write},

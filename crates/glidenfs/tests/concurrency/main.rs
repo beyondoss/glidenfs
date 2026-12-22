@@ -11,6 +11,7 @@
 //!
 //! Everything runs twice: on a server without recovery, and on one with
 //! recovery and a courtesy client present, as release deployments are.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

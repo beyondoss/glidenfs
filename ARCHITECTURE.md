@@ -283,13 +283,21 @@ At admission the [`identity`](crates/kernels/src/identity.rs) kernel makes one
 ([`credentials.rs`](crates/glidenfs/src/volume/credentials.rs)). Every export
 forces the server's own identity, so the wire ids still choose nothing.
 
-A request's disk work goes through [`volume/disk`](crates/glidenfs/src/volume/disk.rs),
-in two sets of functions. `caller` takes `ForCaller`, which only `Credentials`
-make: lookups, opens, listings, ACCESS and every change the user asked for.
-`server` takes `ForServer`: flushes, the writeback witness, cold handles, undo,
-staged names and the exclusive-create verifier. Startup, recovery and the
-server's private files have no caller and use neither token's caller side.
-Both sets are the process's own identity today; no thread switches.
+Every call that resolves a name or asks the file system for permission is in
+[`volume/disk`](crates/glidenfs/src/volume/disk.rs), and
+[`clippy.toml`](crates/glidenfs/clippy.toml) refuses it anywhere else. Each
+function runs under a token from
+[`identity`](crates/glidenfs/src/volume/disk/identity.rs), the only module that
+names (and, with real owners, changes) a thread's identity:
+
+| Token | Made from | Work |
+|---|---|---|
+| `AsCaller` | a request's `Credentials` | `caller`: lookups, opens, listings, ACCESS, every change the user asked for |
+| `AsServer` | nothing | `server`: flushes, the writeback witness, cold handles, undo, staged names, the create verifier, the startup scan |
+| `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files |
+
+`held` has the calls on held descriptors that ask no permission. All three
+tokens are the process's own identity today; no thread switches.
 
 ### Whose files are these?
 
@@ -1193,7 +1201,7 @@ durable data. At shutdown every witness left is flushed
 
 ## Restart on ext4
 
-The [recovery index](crates/glidenfs/src/volume/recovery.rs) reads an
+The [recovery index](crates/glidenfs/src/volume/disk/recovery.rs) reads an
 explicitly provisioned 32-byte key outside the NFS namespace. A keyed
 BLAKE3 digest of the native Linux handle type, bytes and birth time gives
 a 16-byte object ID. The server uses the safe Rust interface to

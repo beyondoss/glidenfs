@@ -2,6 +2,7 @@
 //! attribute results (§18.30, §18.4). Each expectation comes from the RFC
 //! sentences quoted above its test; they target cargo-mutants survivors of
 //! the server and namespace code.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

@@ -94,6 +94,7 @@ pub(crate) fn confine(namespace: impl AsFd, parent: Pid) -> io::Result<()> {
     set_thread_res_uid(Uid::ROOT, Uid::ROOT, Uid::ROOT)?;
     // While it still may: no namespace below this one.
     for kind in NAMESPACES {
+        #[allow(clippy::disallowed_methods, reason = "host settings, not an export")]
         std::fs::write(format!("/proc/sys/user/max_{kind}_namespaces"), "0")?;
     }
     drop_capabilities()?;

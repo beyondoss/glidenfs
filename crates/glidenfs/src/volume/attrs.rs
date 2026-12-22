@@ -378,11 +378,11 @@ mod tests {
                 kind
             );
             assert_eq!(
-                disk::caller::open(&ForCaller::new(volume.own()), &pin, 1).err(),
+                disk::caller::open(&AsCaller::caller(volume.own()), &pin, 1).err(),
                 Some(WRONG_TYPE)
             );
             assert_eq!(
-                disk::caller::open(&ForCaller::new(volume.own()), &pin, 2).err(),
+                disk::caller::open(&AsCaller::caller(volume.own()), &pin, 2).err(),
                 Some(WRONG_TYPE)
             );
             assert_eq!(create(&mut ops, kind, name), Err(EXIST));
@@ -414,11 +414,11 @@ mod tests {
             let id = volume.child(volume.root_id(), name)?;
             let pin = ops.view(id)?.pin;
             assert_eq!(
-                disk::caller::open(&ForCaller::new(volume.own()), &pin, 1).err(),
+                disk::caller::open(&AsCaller::caller(volume.own()), &pin, 1).err(),
                 Some(WRONG_TYPE)
             );
             assert_eq!(
-                disk::caller::open(&ForCaller::new(volume.own()), &pin, 2).err(),
+                disk::caller::open(&AsCaller::caller(volume.own()), &pin, 2).err(),
                 Some(WRONG_TYPE)
             );
             ops.set(Handle::Real(id));

@@ -52,7 +52,7 @@ impl Opening<'_> {
     /// a file not there yet). `Some` is a refusal of this target.
     pub(super) fn look(
         &mut self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         dir: &File,
         found: Option<&Pinned>,
         max_file_size: u64,
@@ -110,7 +110,7 @@ fn create_mode(asked: Option<u32>) -> Mode {
 }
 
 /// Make the object under its private name.
-fn make(who: &ForCaller<'_>, dir: &File, new: New<'_>, name: &[u8], mode: Mode) -> Result<()> {
+fn make(who: &AsCaller<'_>, dir: &File, new: New<'_>, name: &[u8], mode: Mode) -> Result<()> {
     match new {
         New::Directory => {
             check_directory_mode(mode.bits())?;
@@ -123,7 +123,7 @@ fn make(who: &ForCaller<'_>, dir: &File, new: New<'_>, name: &[u8], mode: Mode) 
 }
 
 /// What a restrictive umask or a setgid parent left to correct.
-fn settle(who: &ForCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result<()> {
+fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result<()> {
     let actual = Mode::from_raw_mode(fs::fstat(pinned)?.st_mode);
     match new {
         New::Link(_) => {}
@@ -150,7 +150,7 @@ impl Volume {
     /// transaction (ext4 `data=ordered`; a new file has no data yet).
     pub(super) fn build_object(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         dir: &File,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
@@ -161,7 +161,7 @@ impl Volume {
         }
     }
 
-    fn build_named(&self, who: &ForCaller<'_>, dir: &File, request: &mut Make<'_, '_>) -> Outcome {
+    fn build_named(&self, who: &AsCaller<'_>, dir: &File, request: &mut Make<'_, '_>) -> Outcome {
         let Make { new, attrs, .. } = *request;
         attrs.check_parent(dir)?;
         let mode = create_mode(attrs.mode);
@@ -181,7 +181,7 @@ impl Volume {
             }
             Err(status) => {
                 let flags = unstage_flags(matches!(new, New::Directory));
-                if let Err(e) = disk::server::unlink(&ForServer::new(), dir, &name, flags) {
+                if let Err(e) = disk::server::unlink(&AsServer::server(), dir, &name, flags) {
                     crate::report::report(format_args!(
                         "a staged object was left for startup: {e}"
                     ));
@@ -193,7 +193,7 @@ impl Volume {
 
     fn finish(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         dir: &File,
         new: New<'_>,
         name: &[u8],
@@ -220,7 +220,7 @@ impl Volume {
         self.identify(pinned)
     }
 
-    fn build_file(&self, who: &ForCaller<'_>, dir: &File, request: &mut Opening<'_>) -> Outcome {
+    fn build_file(&self, who: &AsCaller<'_>, dir: &File, request: &mut Opening<'_>) -> Outcome {
         let attrs = request.asked;
         let staged = disk::caller::tmpfile(who, dir)?;
         durable::fault::hit(durable::fault::Point::Created)?;
@@ -230,7 +230,7 @@ impl Volume {
                 verifier: *verifier,
                 bits: attrs.bits,
             };
-            fs::fsetxattr(&staged, record.name(), &[], fs::XattrFlags::CREATE)?;
+            disk::caller::set_mark(who, &staged, &record.name())?;
         }
         if let Some(size) = attrs.size {
             staged.set_len(size)?;
@@ -244,14 +244,9 @@ impl Volume {
             disk::caller::fchmod(who, &staged, Mode::from_bits_truncate(mode))?;
         }
         if let Some(times) = &attrs.times {
-            fs::futimens(&staged, times)?;
+            disk::caller::set_staged_times(who, &staged, times)?;
         }
-        let pin = File::from(fs::openat(
-            fs::CWD,
-            format!("/proc/self/fd/{}", staged.as_raw_fd()),
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
+        let pin = disk::caller::pin_staged(who, &staged)?;
         let pinned = self.identify(pin)?;
         request.made = Some((pinned.id, pinned.metadata.ino()));
         let data = self.data_slots.retain_as(
@@ -271,7 +266,7 @@ impl Volume {
     /// makes its first try durable.
     pub(super) fn open_data(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         object: &File,
         parent: &File,
         access: u32,
@@ -294,7 +289,7 @@ impl Volume {
         let fd = self.data_slots.retain(file, Key::from(&metadata), access)?;
         if matches!(request.create, Creation::Exclusive(_)) {
             self.writeback
-                .sync(&disk::server::flushable(&ForServer::new(), parent)?)?;
+                .sync(&disk::server::flushable(&AsServer::server(), parent)?)?;
         }
         if truncate {
             fd.set_len(0)?;
@@ -304,7 +299,7 @@ impl Volume {
     }
 
     /// The descriptor of an open made by handle.
-    pub(super) fn open_file(&self, who: &ForCaller<'_>, pin: &File, access: u32) -> Outcome {
+    pub(super) fn open_file(&self, who: &AsCaller<'_>, pin: &File, access: u32) -> Outcome {
         let metadata = pin.metadata()?;
         let file = disk::caller::open(who, pin, access)?;
         let fd = self.data_slots.retain(file, Key::from(&metadata), access)?;
@@ -313,7 +308,7 @@ impl Volume {
 
     pub(super) fn set_attr(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         pin: &File,
         fd: Option<&data::Descriptor>,
         size: bool,
@@ -355,7 +350,7 @@ impl Volume {
             };
             if let Some(fd) = metadata_fd.as_ref().or(data) {
                 self.writeback.sync(fd)?;
-            } else if let Ok(fd) = disk::server::open_to_flush(&ForServer::new(), pin, access) {
+            } else if let Ok(fd) = disk::server::open_to_flush(&AsServer::server(), pin, access) {
                 // Restoring access from mode 000 allows a file-local sync.
                 self.writeback.sync(&fd)?;
             } else {
@@ -377,7 +372,7 @@ impl Volume {
 /// The descriptor a mode or time change goes through; `None` when the object
 /// is changed through its pin instead.
 fn metadata_descriptor(
-    who: &ForCaller<'_>,
+    who: &AsCaller<'_>,
     pin: &File,
     kind: fs::FileType,
     attrs: &Attributes,
@@ -392,7 +387,7 @@ fn metadata_descriptor(
             }
             // Opened to flush the change, and to change the mode through: the
             // change itself is checked against the caller.
-            Some(disk::server::flushable(&ForServer::new(), pin)?)
+            Some(disk::server::flushable(&AsServer::server(), pin)?)
         }
         fs::FileType::RegularFile => match disk::caller::reopen_for(who, pin, 1) {
             Ok(file) => Some(file),
@@ -417,7 +412,7 @@ fn metadata_descriptor(
 // and answers PERM (§6.2.4 MODE4_SUID/SGID), which keeps SETATTR atomic and
 // never lists a mode that was not set.
 fn apply_mode(
-    who: &ForCaller<'_>,
+    who: &AsCaller<'_>,
     pin: &File,
     mode: u32,
     metadata_fd: Option<&File>,
@@ -448,7 +443,7 @@ fn apply_mode(
 /// Apply in order, recording each that took effect so a failure partway
 /// reports the successful prefix (§18.30.3).
 fn apply(
-    who: &ForCaller<'_>,
+    who: &AsCaller<'_>,
     pin: &File,
     attrs: &Attributes,
     data: Option<&File>,

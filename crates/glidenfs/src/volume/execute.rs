@@ -110,7 +110,7 @@ impl Volume {
     /// identity and inode State is told of.
     #[cfg(test)]
     pub(super) fn pin_name(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
-        self.identify(disk::server::lookup(&ForServer::new(), dir, name, None)?)
+        self.identify(disk::server::lookup(&AsServer::server(), dir, name, None)?)
     }
 
     /// The identity of what `file` pins.
@@ -129,11 +129,11 @@ impl Volume {
     /// the user `who`.
     pub(super) fn execute(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         work: Work<Server>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
-        let server = ForServer::new();
+        let server = AsServer::server();
         match work {
             Work::Lookup { first, second } => self.lookup_names(who, &first, second.as_ref(), args),
             Work::Build { dir } => self.build_object(who, &dir, args),
@@ -177,7 +177,7 @@ impl Volume {
     /// here, before State reserves or changes anything for it.
     fn lookup_names(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         first: &At<Server>,
         second: Option<&At<Server>>,
         args: &mut Args<'_, '_>,
@@ -227,7 +227,8 @@ impl Volume {
     ) -> Result<()> {
         let inode = pinned.metadata.ino();
         lock(&self.catalog)?.found(&pinned.id, inode, catalog::Route::new(dir, name), || {
-            fs::statat(pin, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| stat.st_ino == inode)
+            disk::server::stat(&AsServer::server(), pin, name)
+                .is_ok_and(|stat| stat.st_ino == inode)
         })
     }
 }

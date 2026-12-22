@@ -1,6 +1,7 @@
 //! One cgroup per export under a directory the launcher delegated (cgroup v2):
 //! a memory limit that kills only that export's process, a thread limit, and
 //! an equal CPU weight, so a spinning export gets one export's share.
+#![allow(clippy::disallowed_methods, reason = "cgroupfs, not an export")]
 use std::{
     fs, io,
     net::Ipv4Addr,

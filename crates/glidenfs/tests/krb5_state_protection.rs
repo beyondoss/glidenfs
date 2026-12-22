@@ -3,6 +3,7 @@
 //! `verify/kerberos.sh`; without the realm the listener never starts and the
 //! tests fail. Bob, the second member of the grant, is a child process with
 //! his own credential cache.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "krb5i")]
 
 mod support;

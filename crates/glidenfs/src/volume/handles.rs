@@ -62,12 +62,11 @@ impl Files<'_> {
         let parent = ObjectId::new(&edge.parent).ok_or(STALE)?;
         let dir = self.view(parent)?;
         self.volume.contained(&dir.pin)?;
-        let named = fs::statat(&**dir.pin, &edge.name[..], AtFlags::SYMLINK_NOFOLLOW).map_err(
-            |e| match e {
+        let named =
+            disk::server::stat(&AsServer::server(), &dir.pin, &edge.name).map_err(|e| match e {
                 Errno::NOENT => STALE,
                 other => other.into(),
-            },
-        )?;
+            })?;
         if Key(named.st_dev, named.st_ino) != Key::from(&view.pin.metadata()?) {
             return Err(STALE);
         }
@@ -167,7 +166,7 @@ impl Files<'_> {
     fn pin_cold(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
         self.would_wait_for(name)?;
         let uncached = self.must_not_wait.as_ref();
-        let file = disk::server::lookup(&ForServer::new(), dir, name, uncached)?;
+        let file = disk::server::lookup(&AsServer::server(), dir, name, uncached)?;
         self.volume.identify(file)
     }
 
@@ -250,20 +249,12 @@ impl Volume {
     /// Whether the kernel's path of `pin` lies under the root's; `None` when
     /// either is too long to print. Anything else that fails is STALE.
     fn printed(&self, pin: &File) -> Result<Option<bool>> {
-        use std::{ffi::CStr, io::Write, mem::MaybeUninit};
+        use std::mem::MaybeUninit;
         // Stack buffers: no allocation on the PUTFH path. A path that fills
         // the buffer may be cut short, so it counts as unprintable.
-        fn proc_path<'b>(file: &File, path: &'b mut [u8; 40]) -> Option<&'b CStr> {
-            let mut w = &mut path[..39];
-            write!(w, "/proc/self/fd/{}", file.as_raw_fd()).ok()?;
-            CStr::from_bytes_until_nul(path).ok()
-        }
         fn live<'b>(file: &File, buf: &'b mut [MaybeUninit<u8>; 4096]) -> Result<Option<&'b [u8]>> {
-            let mut path = [0u8; 40];
-            let path = proc_path(file, &mut path).ok_or(STALE)?;
-            match fs::readlinkat_raw(fs::CWD, path, buf) {
-                Ok((got, _)) => Ok((got.len() < 4096).then_some(&*got)),
-                Err(Errno::NAMETOOLONG) => Ok(None),
+            match disk::held::path(file, buf) {
+                Ok(path) => Ok(path),
                 Err(_) => Err(STALE),
             }
         }
@@ -285,7 +276,7 @@ impl Volume {
     /// the file system's (moved out). Each step is the kernel's own view of
     /// the dentry chain, one system call, with no path.
     fn climb(&self, dir: &File) -> Result<()> {
-        let server = ForServer::new();
+        let server = AsServer::server();
         let mut here = dir.try_clone()?;
         let mut key = Key::from(&here.metadata()?);
         while key != self.root.key {

@@ -1,43 +1,33 @@
-//! The entry to the export's disk for a request (design: real file owners,
-//! steps 2 and 7). Two sets of functions, told apart by the authority they
-//! take:
+//! Every call that resolves a name or asks the file system for permission
+//! (design: real file owners, steps 2 and 7). `clippy.toml` bans them
+//! elsewhere in this crate. Each takes the authority it runs under
+//! ([`identity`]):
 //!
-//! - [`caller`], with [`ForCaller`]: work a request's user asked for, which
+//! - [`caller`], with [`AsCaller`]: work a request's user asked for, which
 //!   the file system checks against that user. Only [`Credentials`] make one,
 //!   so startup, shutdown and recovery cannot call it.
-//! - [`server`], with [`ForServer`]: what the server opens and does for itself
+//! - [`server`], with [`AsServer`]: what the server opens and does for itself
 //!   (flushes, the writeback witness, cold handles, undo, staged names, the
 //!   create verifier). A caller's authority does not fit these.
+//! - [`durable`], [`recovery`] and [`revocation`], with [`AsPrivate`]: the
+//!   server's own files.
 //!
-//! Today both are the process's own identity. The primitives that open an
-//! existing object are private to this module.
+//! [`held`] has the calls on held descriptors that ask no permission. The
+//! primitives that open an existing object are private to this module.
+#![allow(clippy::disallowed_methods, reason = "this is the disk module")]
 use super::*;
-use glidenfs_kernels::identity::Credentials;
 use std::{cell::Cell, fs::File};
 
 pub(super) mod caller;
+pub(crate) mod durable;
+pub(super) mod held;
+pub(crate) mod identity;
+pub(crate) mod recovery;
+pub(crate) mod revocation;
+pub(super) mod root;
 pub(super) mod server;
 
-/// Authority for work done for one request's user.
-pub(super) struct ForCaller<'a> {
-    #[allow(dead_code, reason = "entered by the identity switch of step 10")]
-    who: &'a Credentials,
-}
-
-impl<'a> ForCaller<'a> {
-    pub(super) fn new(who: &'a Credentials) -> Self {
-        Self { who }
-    }
-}
-
-/// The server's own authority. Each use of it is written out.
-pub(super) struct ForServer(());
-
-impl ForServer {
-    pub(super) const fn new() -> Self {
-        Self(())
-    }
-}
+pub(crate) use identity::{AsCaller, AsPrivate, AsServer};
 
 /// How `..` is followed: never across a mount or through a link.
 const PARENT: ResolveFlags = ResolveFlags::NO_XDEV.union(ResolveFlags::NO_SYMLINKS);

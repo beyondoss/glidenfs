@@ -7,21 +7,18 @@ use std::{io::Read, time::UNIX_EPOCH};
 
 type Id = [u8; CHILD_ID_BYTES];
 
-pub(super) struct Index {
+pub(in crate::volume) struct Index {
     /// The directory of the server's own files.
-    pub(super) private: File,
-    pub(super) key: [u8; 32],
-    pub(super) root: Id,
-    pub(super) pseudo: Id,
+    pub(in crate::volume) private: File,
+    pub(in crate::volume) key: [u8; 32],
+    pub(in crate::volume) root: Id,
+    pub(in crate::volume) pseudo: Id,
 }
 
-fn read_key(private: &File) -> io::Result<[u8; 32]> {
-    let mut file = File::from(fs::openat(
-        private,
-        ".glidenfs-key",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?);
+fn read_key(on: &AsPrivate, private: &File) -> io::Result<[u8; 32]> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let opened = on.run(|| fs::openat(private, ".glidenfs-key", flags, Mode::empty()))?;
+    let mut file = File::from(opened);
     let m = file.metadata()?;
     if !m.is_file()
         || m.nlink() != 1
@@ -52,7 +49,7 @@ pub(crate) fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result
 }
 
 /// The identity of what `name` shows in `dir`, born at `created`.
-pub(super) fn object_id_at(
+pub(in crate::volume) fn object_id_at(
     key: &[u8; 32],
     dir: &File,
     name: &Path,
@@ -75,7 +72,7 @@ pub(super) fn object_id_at(
 }
 
 impl Index {
-    pub(super) fn load(
+    pub(in crate::volume) fn load(
         private: File,
         file: &File,
         metadata: &Metadata,
@@ -86,7 +83,7 @@ impl Index {
         if fs::fstatfs(file)?.f_type != 0xef53 {
             return Err(io::Error::other("recovery requires an ext4 export"));
         }
-        let key = read_key(&private)?;
+        let key = read_key(&AsPrivate::private(), &private)?;
         let root = object_id(&key, file, metadata)?;
         let pseudo = derive(&key, b"glidenfs/pseudo/v1");
         if root == pseudo {
@@ -229,6 +226,16 @@ impl Scan<'_> {
 }
 
 fn scan(
+    key: &[u8; 32],
+    file: &File,
+    root: &[u8],
+    pseudo: &[u8],
+    exports: usize,
+) -> io::Result<catalog::Catalog> {
+    AsServer::server().run(|| walk(key, file, root, pseudo, exports))
+}
+
+fn walk(
     key: &[u8; 32],
     file: &File,
     root: &[u8],

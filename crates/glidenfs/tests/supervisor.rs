@@ -5,6 +5,7 @@
 //! The faults are the fixture build's: a name written to `ROOT/.glidenfs-fault`
 //! makes that export's process misbehave. The memory and spin rows need cgroup
 //! v2 and `sudo -n`, and fail without them.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
 use std::{

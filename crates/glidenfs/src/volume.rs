@@ -49,22 +49,21 @@ mod creation;
 mod credentials;
 pub(crate) mod data;
 mod disk;
-mod durable;
 mod errors;
 mod execute;
 mod fileop;
 pub(crate) use fileop::FileOp;
 mod handles;
 #[cfg(test)]
-pub(crate) use durable::Directory as DurableDirectory;
+pub(crate) use disk::durable::Directory as DurableDirectory;
 /// The fault points, armed by dispatcher tests (`nfs/tests`).
 #[cfg(test)]
-pub(crate) use durable::fault;
+pub(crate) use disk::durable::fault;
 /// A test arms a syscall fault for its thread, then drives COMPOUND.
 #[cfg(all(test, feature = "fixture"))]
-pub(crate) use durable::fault::arm as arm_fault;
+pub(crate) use disk::durable::fault::arm as arm_fault;
 /// The revocation marker's crash window is a fault point of its own.
-pub(crate) use durable::fault::{Point as FaultPoint, hit as hit_fault};
+pub(crate) use disk::durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]
 pub(crate) use recovery::{object_id, scan_reserving};
@@ -74,7 +73,7 @@ mod snapshot;
 mod stat;
 use attribute_table::Attribute;
 use creation::Creation;
-use disk::{ForCaller, ForServer};
+use disk::{AsCaller, AsServer, durable, recovery};
 use handles::directory_or;
 #[cfg(test)]
 pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot};
@@ -91,8 +90,6 @@ mod open;
 mod persistent_rows;
 mod readdir;
 pub(crate) mod records;
-mod recovery;
-mod root;
 #[cfg(test)]
 mod seams;
 mod shared;
@@ -108,7 +105,8 @@ pub(crate) mod unprivileged;
 mod wire;
 mod writeback;
 use args::Secinfo;
-pub(crate) use root::{VolumeRoot, reopen};
+pub(crate) use disk::revocation;
+pub(crate) use disk::root::{VolumeRoot, reopen};
 pub(crate) use stateid::StateId;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -424,8 +422,8 @@ fn change_info(out: &mut Output, before: u64, after: u64) {
 }
 impl<'a> Files<'a> {
     /// The authority of this request's user.
-    fn caller(&self) -> ForCaller<'a> {
-        ForCaller::new(self.credentials)
+    fn caller(&self) -> AsCaller<'a> {
+        AsCaller::caller(self.credentials)
     }
     pub(crate) fn has_handle(&self) -> bool {
         self.current.is_some()
@@ -533,7 +531,7 @@ impl<'a> Files<'a> {
         if view.kind != ObjectKind::Symlink {
             return Err(WRONG_TYPE);
         }
-        out.opaque(fs::readlinkat(&**view.pin, "", Vec::new())?.as_bytes())?;
+        out.opaque(disk::held::target(&view.pin)?.as_bytes())?;
         Ok(())
     }
     /// Run one decoded operation on the current filehandle.

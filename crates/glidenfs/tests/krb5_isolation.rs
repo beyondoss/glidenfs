@@ -2,6 +2,7 @@
 //! RPCSEC_GSS client (verify/isolation-design.md T1.3, T1.4). Run under
 //! `verify/kerberos.sh`; without the realm no listener starts and the tests
 //! fail.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "krb5i")]
 
 mod support;

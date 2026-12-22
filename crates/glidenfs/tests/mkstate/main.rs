@@ -2,6 +2,7 @@
 //! the state, durability and callback modules (lane mk-state). Each
 //! expectation comes from the RFC sentence quoted above its test; the
 //! mutants each one kills are listed in `verify/mutants-state.md`.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

@@ -11,14 +11,14 @@ use rustix::io::Errno;
 
 /// Whether removing this name removes the object's last one.
 fn last_link(dir: &File, name: &[u8]) -> Result<bool> {
-    let stat = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let stat = disk::server::stat(&AsServer::server(), dir, name)?;
     Ok(stat.st_nlink == 1 || fs::FileType::from_raw_mode(stat.st_mode).is_dir())
 }
 
 /// The directories a change to the names at `a` and `b` must flush: one when
 /// both are in the same directory.
 fn parents(a: &At<Server>, b: &At<Server>) -> Result<[Option<File>; 2]> {
-    let server = ForServer::new();
+    let server = AsServer::server();
     let open = |at: &At<Server>| disk::server::flushable(&server, &at.pin);
     let other = (a.dir != b.dir).then(|| open(b)).transpose()?;
     Ok([Some(open(a)?), other])
@@ -66,13 +66,13 @@ impl Volume {
     /// Give a built object its name, never replacing one.
     pub(super) fn publish(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         at: &At<Server>,
         staged: Option<&[u8]>,
         data: Option<&data::Descriptor>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
-        let flushable = disk::server::flushable(&ForServer::new(), &at.pin)?;
+        let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
         let (id, inode) = match args {
             Args::Create(make) => make.made,
             Args::Open(opening) => opening.made,
@@ -95,7 +95,7 @@ impl Volume {
         Ok(Done::Ok)
     }
 
-    pub(super) fn discard(&self, server: &ForServer, at: &At<Server>, directory: bool) -> Outcome {
+    pub(super) fn discard(&self, server: &AsServer, at: &At<Server>, directory: bool) -> Outcome {
         if let Err(e) = disk::server::unlink(server, &at.pin, &at.name, unstage_flags(directory)) {
             crate::report::report(format_args!("a staged object was left for startup: {e}"));
             return Err(e.into());
@@ -103,7 +103,7 @@ impl Volume {
         Ok(Done::Ok)
     }
 
-    pub(super) fn undo(&self, server: &ForServer, undo: &Undo<Server>) -> Outcome {
+    pub(super) fn undo(&self, server: &AsServer, undo: &Undo<Server>) -> Outcome {
         match undo {
             Undo::Unlink { at, directory } => {
                 let flushable = disk::server::flushable(server, &at.pin)?;
@@ -138,7 +138,7 @@ impl Volume {
 
     pub(super) fn link(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         object: &File,
         at: &At<Server>,
         args: &mut Args<'_, '_>,
@@ -152,7 +152,7 @@ impl Volume {
         if metadata.is_symlink() {
             return Err(NOTSUPP.into());
         }
-        let flushable = disk::server::flushable(&ForServer::new(), &at.pin)?;
+        let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
         let name = route(at);
         lock(&self.catalog)?.reserve(name.clone())?;
         if let Err(e) = disk::caller::link(who, object, &at.pin, &at.name) {
@@ -177,7 +177,7 @@ impl Volume {
 
     pub(super) fn remove(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         at: &At<Server>,
         directory: bool,
         args: &mut Args<'_, '_>,
@@ -186,7 +186,7 @@ impl Volume {
             return Err(SERVERFAULT.into());
         };
         let (victim, _) = seen.0[0].ok_or(SERVERFAULT)?;
-        let flushable = disk::server::flushable(&ForServer::new(), &at.pin)?;
+        let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
         let last = last_link(&at.pin, &at.name)?;
         disk::caller::unlink(who, &at.pin, &at.name, unstage_flags(directory))?;
         self.after_effect(
@@ -201,7 +201,7 @@ impl Volume {
 
     pub(super) fn rename(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         from: &At<Server>,
         to: &At<Server>,
         args: &mut Args<'_, '_>,

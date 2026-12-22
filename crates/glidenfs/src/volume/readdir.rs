@@ -66,7 +66,7 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
-    fn resume(&self, who: &ForCaller<'_>, dir: &File) -> Option<(fs::Dir, fs::DirEntry)> {
+    fn resume(&self, who: &AsCaller<'_>, dir: &File) -> Option<(fs::Dir, fs::DirEntry)> {
         let file = disk::caller::list(who, dir).ok()?;
         fs::seek(&file, fs::SeekFrom::Start(self.position)).ok()?;
         let mut dir = fs::Dir::new(file).ok()?;
@@ -140,7 +140,7 @@ pub(crate) mod zero_offsets {
 }
 
 fn enumerate(
-    who: &ForCaller<'_>,
+    who: &AsCaller<'_>,
     parent: &File,
     saved: &mut Option<Box<Checkpoint>>,
     change: u64,
@@ -666,7 +666,7 @@ mod tests {
             let root = &volume.export.volume.root.file;
             let mut point = None;
             let mut names = Vec::new();
-            let who = ForCaller::new(volume.own());
+            let who = AsCaller::caller(volume.own());
             assert!(enumerate(
                 &who,
                 root,

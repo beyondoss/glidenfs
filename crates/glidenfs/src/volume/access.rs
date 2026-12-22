@@ -36,7 +36,7 @@ impl Files<'_> {
 
 /// What the effective identity may do with what `pin` names, of `supported`.
 fn pinned_access(
-    who: &ForCaller<'_>,
+    who: &AsCaller<'_>,
     pin: &File,
     kind: ObjectKind,
     supported: u32,
@@ -68,14 +68,12 @@ fn pinned_access(
         granted |= writes;
         if writes & (MODIFY | DELETE) != 0 {
             durable::fault::hit(durable::fault::Point::AccessAppend)?;
-            let stat = fs::statx(pin, c"", AtFlags::EMPTY_PATH, fs::StatxFlags::empty()).map_err(
-                |err| {
-                    // APPEND decides whether MODIFY and DELETE are granted.
-                    // An unknown answer must not grant either.
-                    crate::report::report(format_args!("statx for ACCESS failed: {err}"));
-                    IO
-                },
-            )?;
+            let stat = disk::held::statx(pin, fs::StatxFlags::empty()).map_err(|err| {
+                // APPEND decides whether MODIFY and DELETE are granted.
+                // An unknown answer must not grant either.
+                crate::report::report(format_args!("statx for ACCESS failed: {err}"));
+                IO
+            })?;
             if stat.stx_attributes.contains(fs::StatxAttributes::APPEND) {
                 granted &= !(MODIFY | DELETE);
             }
@@ -96,7 +94,7 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         let run = || -> Result<()> {
             let volume = Volume::new(&path)?;
-            let who = ForCaller::new(volume.own());
+            let who = AsCaller::caller(volume.own());
             let original = path.join("file");
             let moved = path.join("moved");
             std::fs::write(&original, [])?;

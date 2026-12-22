@@ -1,6 +1,7 @@
 //! Fixture builds only: a fault a test asks of one export's process, by
 //! writing its name into `ROOT/.glidenfs-fault`. It is how the isolation tests
 //! make one tenant panic, exhaust memory, spin or hang.
+#![allow(clippy::disallowed_methods, reason = "a fixture's own trigger files")]
 use std::{
     io,
     path::{Path, PathBuf},

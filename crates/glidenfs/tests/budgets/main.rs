@@ -3,6 +3,7 @@
 //! stall. Nothing here names a server type: the server is `serve_until`, the
 //! clients speak the wire (audit 3ccf0eb, F3). RED until connection buffers
 //! and worker threads are budgeted.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

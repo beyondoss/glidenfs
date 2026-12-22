@@ -7,6 +7,7 @@
 //!
 //! `generators` holds every strategy. `wire` holds the client: XDR, RPC
 //! framing, session setup and the operation encoders.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 
 mod callbacks;
 mod codec;

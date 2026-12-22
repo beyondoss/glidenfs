@@ -73,6 +73,10 @@ pub(crate) fn require_durable(file: &File) -> io::Result<()> {
     let st = fs::fstatfs(file)?;
     let dev = file.metadata()?.dev();
     let id = format!("{}:{}", fs::major(dev), fs::minor(dev));
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a fact about the host, not the export"
+    )]
     let info = std::fs::read_to_string("/proc/self/mountinfo")?;
     let options = device_options(&info, &id);
     verdict(

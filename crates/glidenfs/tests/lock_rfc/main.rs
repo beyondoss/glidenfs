@@ -3,6 +3,7 @@
 //! expectation comes from the RFC sentences quoted above its test, written
 //! before the server code for that rule was read. Rows: `verify/audit/
 //! locking-isolation.md` LK-21/25/31/34/44/50/61/62/63/64.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

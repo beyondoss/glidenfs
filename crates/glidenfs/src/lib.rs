@@ -12,7 +12,9 @@
 //! ```compile_fail,E0453
 //! #![warn(unsafe_code)]
 //! ```
-
+// Tests build their trees with std::fs; production code is what `clippy.toml`
+// holds to the disk module.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 // Rustdoc compiles examples as separate crates outside Cargo's lint settings.
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 

@@ -1,6 +1,7 @@
 //! Startup refusals of the server binary's entry point. A refused command line
 //! returns `InvalidInput` before any socket is bound; a preset stop flag ends
 //! a server that wrongly starts, so a regression fails instead of hanging.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
 use std::{

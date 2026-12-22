@@ -4,6 +4,7 @@
 //! legal and one address cannot take the listener. Run under
 //! `verify/kerberos.sh`; without the realm the listener never starts and the
 //! test fails.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "krb5i")]
 
 mod support;

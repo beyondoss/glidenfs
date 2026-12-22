@@ -2,6 +2,7 @@
 //! client (mutation-sweep kills for `Acceptor::establish` and
 //! `Acceptor::complete`). Run under `verify/kerberos.sh`; without the realm no
 //! listener starts and the tests fail.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "krb5i")]
 
 mod support;

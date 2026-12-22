@@ -2,6 +2,7 @@
 //! An attested listener admits the peers the host attests on its own path
 //! and gives every other peer no reply bytes at all. Needs the `fixture`
 //! feature: loopback is the only path an unprivileged test can use.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
 use std::{

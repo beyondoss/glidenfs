@@ -30,7 +30,7 @@ fn extent_fits(offset: u64, len: usize, max: u64) -> bool {
 impl Volume {
     /// The open's descriptor, or one of this request's own.
     fn data_file(
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         pin: &File,
         fd: Option<&data::Descriptor>,
         access: u32,
@@ -47,7 +47,7 @@ impl Volume {
 
     pub(super) fn read_file(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         pin: &File,
         fd: Option<&data::Descriptor>,
         args: &mut Args<'_, '_>,
@@ -66,7 +66,7 @@ impl Volume {
     #[allow(clippy::too_many_arguments, reason = "the fields of Work::Write")]
     pub(super) fn write_file(
         &self,
-        who: &ForCaller<'_>,
+        who: &AsCaller<'_>,
         pin: &File,
         fd: Option<std::sync::Arc<data::Descriptor>>,
         witness: bool,
@@ -100,7 +100,7 @@ impl Volume {
         let opened = (witness && !bytes.is_empty())
             .then(|| {
                 let permit = self.writeback.permit()?;
-                let file = disk::server::witness(&ForServer::new(), pin, fd.as_deref())?;
+                let file = disk::server::witness(&AsServer::server(), pin, fd.as_deref())?;
                 Some(data::Descriptor::witness(file, permit))
             })
             .flatten();
@@ -130,7 +130,7 @@ impl Volume {
             // Nothing is pending. COMMIT has made its access check.
             None => self
                 .writeback
-                .sync(&disk::server::open_to_commit(&ForServer::new(), pin)?)?,
+                .sync(&disk::server::open_to_commit(&AsServer::server(), pin)?)?,
         }
         Ok(Done::Ok)
     }

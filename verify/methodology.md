@@ -1073,7 +1073,7 @@ row.
 ## Fault hooks
 
 Cascading power-loss recordings arm the `fixture` seams in
-`crates/glidenfs/src/volume/durable/fault.rs`. Default builds compile them out.
+`crates/glidenfs/src/volume/disk/durable/fault.rs`. Default builds compile them out.
 
 ### Deep Hegel runs
 

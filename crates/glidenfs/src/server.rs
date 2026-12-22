@@ -6,11 +6,11 @@ pub(crate) mod commands;
 mod confine;
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
-pub(crate) mod revocation;
 mod setup;
 pub(crate) use setup::{Flags, Setup, group, groups};
 #[cfg(test)]
 mod tests;
+pub(crate) use crate::volume::revocation;
 use crate::{
     admission::{self, PreAuthSlot},
     export::Export,

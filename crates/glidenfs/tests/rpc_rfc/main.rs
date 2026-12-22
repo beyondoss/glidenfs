@@ -2,6 +2,7 @@
 //! (tests-lin2c lane): RPC authentication errors (RFC 5531) and the OPEN
 //! result flags (RFC 8881 §18.16). Every expectation comes from the RFC text
 //! quoted at the test, written before the server code was read.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

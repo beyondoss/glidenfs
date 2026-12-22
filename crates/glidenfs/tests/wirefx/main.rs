@@ -5,6 +5,7 @@
 //! the isolation design where the RFC is silent. Rows: `verify/audit/`
 //! io-recovery.md (G-05, G-06, G-10, G-11, G-21, G-23, G-27, SS-03, SS-10)
 //! and locking-isolation.md (LK-51, TI-09, TI-10, TI-19, TI-26, TI-27).
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![allow(
     missing_docs,
     dead_code,

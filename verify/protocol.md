@@ -850,7 +850,7 @@ the recovered bytes with the GlideFS cache disk retained.
    missing condition leaves the open FAILED text. We accept this because the
    RFC, not the reference, defines conformance, and the controls keep a
    GlideNFS failure open.
-4. *Cascading power loss, hooks.* [`fault.rs`](../crates/glidenfs/src/volume/durable/fault.rs)
+4. *Cascading power loss, hooks.* [`fault.rs`](../crates/glidenfs/src/volume/disk/durable/fault.rs)
    has two points, `attach` (the backing store replays its log) and
    `epoch-staged` (between staging and publishing the next epoch).
    They compile to an empty function without the `fixture` cargo feature.
