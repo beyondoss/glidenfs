@@ -542,6 +542,13 @@ impl Core {
         self.lock().grace_refusal(now, client, reclaim).map(wire)
     }
 
+    /// Whether the request's client holds an open of `file` with write access.
+    pub(crate) fn open_for_write(&self, running: &Running, file: ObjectId) -> bool {
+        running
+            .client()
+            .is_some_and(|client| self.lock().open_for_write(client, file))
+    }
+
     /// Whether an open now would first write this client's recovery record.
     pub(crate) fn records_first(&self, running: &Running) -> bool {
         let now = self.now();

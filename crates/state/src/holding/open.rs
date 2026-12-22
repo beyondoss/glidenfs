@@ -24,6 +24,14 @@ impl<T: Types> State<T> {
             .map(|(id, _)| id)
     }
 
+    /// Whether `client` holds an open of `file` with write access.
+    pub fn open_for_write(&self, client: ClientId, file: T::Object) -> bool {
+        self.on_file(file).any(|(_, h)| {
+            h.client == client
+                && matches!(h.held, Held::Open { modes, .. } if modes.access & 2 != 0)
+        })
+    }
+
     /// The opens of `file` that `want` cannot be granted beside (§9.7). `own`
     /// is the asking client, whose opens do not count.
     pub(crate) fn share_holders(

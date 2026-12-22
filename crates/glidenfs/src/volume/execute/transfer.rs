@@ -100,7 +100,8 @@ impl Volume {
         let opened = (witness && !bytes.is_empty())
             .then(|| {
                 let permit = self.writeback.permit()?;
-                let file = disk::server::witness(&ForServer::new(), pin)?;
+                let held = fd.as_deref().map(|fd| &**fd);
+                let file = disk::server::witness(&ForServer::new(), pin, held)?;
                 Some(data::Descriptor::witness(file, permit))
             })
             .flatten();
@@ -127,11 +128,10 @@ impl Volume {
     pub(super) fn flush_file(&self, pin: &File, witness: Option<&data::Descriptor>) -> Outcome {
         match witness {
             Some(witness) => self.writeback.sync(witness)?,
-            // Nothing is pending. Opening is also COMMIT's access check.
-            None => {
-                self.writeback
-                    .sync(&disk::server::open_to_flush(&ForServer::new(), pin, 2)?)?
-            }
+            // Nothing is pending. COMMIT has made its access check.
+            None => self
+                .writeback
+                .sync(&disk::server::open_to_commit(&ForServer::new(), pin)?)?,
         }
         Ok(Done::Ok)
     }

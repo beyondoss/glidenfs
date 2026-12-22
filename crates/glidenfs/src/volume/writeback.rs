@@ -2,7 +2,7 @@
 //! what writes still owe a flush and answers a COMMIT that needs none.
 use super::*;
 use crate::nfs::Budget;
-use crate::status::{ISDIR, SERVERFAULT, WRONG_TYPE};
+use crate::status::{ACCESS, ISDIR, SERVERFAULT, WRONG_TYPE};
 use execute::{Args, Setting};
 use glidenfs_state::Stable;
 
@@ -95,7 +95,13 @@ impl Files<'_> {
         if let Some(errno) = lock(&self.volume.commit_fault)?.take() {
             return Err(storage_error(errno.into()));
         }
-        drop(disk::caller::open(&who, &view.pin, 2).map_err(storage_error)?);
+        match disk::caller::open(&who, &view.pin, 2) {
+            Ok(_) => {}
+            // A file whose mode admits no writer, written through the open
+            // that made it: that open may commit what it wrote.
+            Err(ACCESS) if self.core.open_for_write(self.running, file) => {}
+            Err(e) => return Err(storage_error(e)),
+        }
         // Server side only: the flush finishes before the verifier is appended.
         let mut request = Args::Commit;
         self.run(Op::Commit { file }, |work| {

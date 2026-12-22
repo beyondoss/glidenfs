@@ -4,7 +4,7 @@
 use super::namespace::{named, raw};
 use super::state_rows::{ACCESS_BOTH, CURRENT};
 use super::*;
-use crate::status::{BAD_XDR, IO};
+use crate::status::{ACCESS, BAD_XDR, IO};
 
 const OP_REMOVE: u32 = 28;
 const OP_SAVEFH: u32 = 32;
@@ -273,5 +273,70 @@ fn wb_a_draining_export_flushes_what_is_pending_or_reports_it() -> Result<()> {
         f.export.drain().is_err(),
         "a lost flush is not a clean stop"
     );
+    Ok(())
+}
+
+/// bitmap4 of attribute 33, mode (§5.8.2.15).
+const MODE_ONLY: [u32; 3] = [2, 0, 1 << 1];
+
+// RFC 8881 §18.32.3: UNSTABLE4 asks for no commitment, and §18.3.3 COMMIT
+// "forces or flushes uncommitted, modified data to stable storage". A file
+// created with a mode its creator cannot reopen is written through the open:
+// its writes owe no flush each, and the open that wrote them can commit them.
+// Audit reaudit-7b3490ae finding 4.
+#[test]
+fn wb_a_file_created_read_only_is_not_flushed_on_every_write() -> Result<()> {
+    crate::volume::unprivileged::run(
+        "nfs::tests::volume::writeback_wire::wb_a_file_created_read_only_is_not_flushed_on_every_write",
+        || {
+            for mode in [0o444, 0o000] {
+                read_only_created(mode).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+fn read_only_created(mode: u32) -> Result<()> {
+    let f = Fixture::new()?;
+    let (mut a, mut other) = (f.caller(true)?, f.caller(true)?);
+    // OPEN4_CREATE, GUARDED4, mode, CLAIM_NULL.
+    let mut how = vec![1, 1];
+    how.extend(MODE_ONLY);
+    how.extend([4, mode, 0]);
+    let create = open_named(ACCESS_BOTH, 0, b"writer", &how, b"pack")?;
+    let opened = f.at(&mut a, Place::Root, &create)?;
+    assert_eq!(opened.status, 0, "OPEN create {mode:o}");
+    let open = opened.stateid()?;
+    let flushes = || f.export.volume.barriers_for_test().0;
+    let mut offset = 0;
+    for batch in 0..2 {
+        let before = flushes();
+        for _ in 0..3 {
+            let reply = f.on(&mut a, b"pack", &write(open, offset, UNSTABLE, b"data")?)?;
+            assert_eq!(reply.status, 0, "WRITE {mode:o}");
+            assert_eq!(reply.words().get(1), Some(&UNSTABLE), "committed {mode:o}");
+            offset += 4;
+        }
+        assert_eq!(
+            flushes(),
+            before,
+            "WRITE flushed, mode {mode:o} batch {batch}"
+        );
+        // Another client, with no open that could write it, may not commit.
+        let refused = f.on(&mut other, b"pack", &commit())?;
+        assert_eq!(refused.status, ACCESS.0, "COMMIT without an open {mode:o}");
+        assert_eq!(
+            f.on(&mut a, b"pack", &commit())?.status,
+            0,
+            "COMMIT {mode:o}"
+        );
+        assert_eq!(flushes(), before + 1, "COMMIT, mode {mode:o} batch {batch}");
+    }
+    assert_eq!(f.on(&mut a, b"pack", &close(open))?.status, 0, "CLOSE");
+    let path = f.root.join("pack");
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    assert_eq!(fs::read(path)?, b"data".repeat(6));
     Ok(())
 }
