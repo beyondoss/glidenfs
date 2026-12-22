@@ -239,11 +239,19 @@ impl Supervisor {
     fn hear(&mut self) -> io::Result<()> {
         let now = self.now();
         for index in 0..self.tenants.len() {
-            let Some(process) = self.tenants.get_mut(index).and_then(|t| t.process.as_mut()) else {
+            let Some(tenant) = self.tenants.get_mut(index) else {
                 continue;
             };
-            for line in process.lines()? {
-                self.line(index, &line, now)?;
+            let Some(process) = &mut tenant.process else {
+                continue;
+            };
+            match process.lines() {
+                Ok(lines) => {
+                    for line in lines {
+                        self.line(index, &line, now)?;
+                    }
+                }
+                Err(e) => tenant.lost("reading from its process", &e, now)?,
             }
         }
         Ok(())
@@ -270,10 +278,8 @@ impl Supervisor {
                     "export {}: duplicate export identity",
                     tenant.port
                 ));
-                tenant
-                    .process
-                    .as_ref()
-                    .map_or(Ok(()), |p| p.signal(rustix::process::Signal::KILL))
+                tenant.signal(rustix::process::Signal::KILL);
+                Ok(())
             }
             "READY" => {
                 tenant.identity = Some(rest.to_owned()).filter(|id| id != "-");

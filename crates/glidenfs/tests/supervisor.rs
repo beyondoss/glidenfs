@@ -359,6 +359,36 @@ fn exports_that_share_a_port_have_their_own_cgroups() -> Result<()> {
     Ok(())
 }
 
+// Failure table, "one export's cgroup is gone": what fails concerns that export
+// alone, so it is reported, retried and given up, and the neighbour serves
+// (audit 7b3490ae finding 13).
+#[test]
+fn an_export_whose_cgroup_is_removed_ends_alone() -> Result<()> {
+    let cgroup = Cgroup::new("removed")?;
+    let mut t = tenants("removed", Some(&cgroup))?;
+    let (port, _, a) = &mut t.a;
+    let pid = t.server.process(*port)?;
+    // Move the process out so the directory can go, then end it.
+    let script = format!(
+        "echo {pid} > {0}/supervisor/cgroup.procs && rmdir {0}/export-{LO}-{port}",
+        cgroup.0.display()
+    );
+    let removed = Command::new("sudo")
+        .args(["-n", "sh", "-c", &script])
+        .status()?;
+    assert!(removed.success(), "removing the cgroup");
+    Server::signal(pid, rustix::process::Signal::KILL)?;
+    a.gone()?;
+    // Its restarts find no cgroup: each is reported, and the kernel's backoff
+    // and giving up apply as to any export that cannot start.
+    t.server
+        .says(&format!("export {port}: starting its process"))?;
+    t.b.null()?;
+    assert!(t.server.child.try_wait()?.is_none(), "the server ended");
+    t.server.stop()?;
+    Ok(())
+}
+
 // Failure table and isolation: a tenant spinning on more threads than the
 // host has cores takes its own CPU weight only; the neighbour is answered.
 #[test]

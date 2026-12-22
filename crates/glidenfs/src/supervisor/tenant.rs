@@ -64,7 +64,8 @@ impl Tenant {
         self.process.is_none() && self.persisting.is_none()
     }
 
-    /// Give the kernel one event and do what it says.
+    /// Give the kernel one event and do what it says. An error is the
+    /// launcher's pipe: what concerns this export alone is handled here.
     pub(super) fn handle(&mut self, event: Event, now: u64) -> io::Result<()> {
         let (next, action) = step(self.state, event, now);
         self.state = next;
@@ -76,14 +77,18 @@ impl Tenant {
         match action {
             Action::Nothing => Ok(()),
             Action::Spawn => self.spawn(now),
-            Action::Terminate => self.signal(Signal::TERM),
+            Action::Terminate => {
+                self.signal(Signal::TERM);
+                Ok(())
+            }
             Action::Kill => {
                 report(format_args!(
                     "export {}: its process stopped answering; killing it",
                     self.port
                 ));
                 self.failed |= self.state.stopping;
-                self.signal(Signal::KILL)
+                self.signal(Signal::KILL);
+                Ok(())
             }
             Action::Persist => self.persist(now),
             Action::GiveUp => {
@@ -122,8 +127,23 @@ impl Tenant {
         self.answered == Some(true)
     }
 
-    fn signal(&self, signal: Signal) -> io::Result<()> {
-        self.process.as_ref().map_or(Ok(()), |p| p.signal(signal))
+    pub(super) fn signal(&self, signal: Signal) {
+        if let Some(Err(e)) = self.process.as_ref().map(|p| p.signal(signal)) {
+            report(format_args!(
+                "export {}: signalling its process: {e}",
+                self.port
+            ));
+        }
+    }
+
+    /// Its process can no longer be watched: end it, and count an exit like
+    /// any other. The other exports are untouched.
+    pub(super) fn lost(&mut self, what: &str, e: &io::Error, now: u64) -> io::Result<()> {
+        report(format_args!("export {}: {what}: {e}", self.port));
+        // Dropping the process kills and reaps it.
+        self.process = None;
+        self.failed |= self.state.stopping;
+        self.handle(Event::Exited, now)
     }
 
     fn spawn(&mut self, now: u64) -> io::Result<()> {
@@ -189,14 +209,16 @@ impl Tenant {
         let Some(process) = self.process.as_mut().filter(|p| p.closed) else {
             return Ok(());
         };
-        let Some(status) = process.reap()? else {
-            return Ok(());
+        let status = match process.reap() {
+            Ok(Some(status)) => status,
+            Ok(None) => return Ok(()),
+            Err(e) => return self.lost("reaping its process", &e, now),
         };
         let ready = process.ready;
         self.process = None;
         self.failed |= self.state.stopping && ready && !status.success();
         let expected = self.state.stopping && status.success();
-        let out_of_memory = self.killed_for_memory()?;
+        let out_of_memory = self.killed_for_memory();
         self.handle(Event::Exited, now)?;
         if !expected {
             let why = if out_of_memory {
@@ -218,11 +240,17 @@ impl Tenant {
         Ok(())
     }
 
-    fn killed_for_memory(&mut self) -> io::Result<bool> {
+    /// Only what the report of an exit says: unreadable is reported, and no.
+    fn killed_for_memory(&mut self) -> bool {
         let Some(cell) = &self.cell else {
-            return Ok(false);
+            return false;
         };
-        let kills = cell.memory_kills()?;
-        Ok(std::mem::replace(&mut self.memory_kills, kills) < kills)
+        match cell.memory_kills() {
+            Ok(kills) => std::mem::replace(&mut self.memory_kills, kills) < kills,
+            Err(e) => {
+                report(format_args!("export {}: {e}", self.port));
+                false
+            }
+        }
     }
 }
