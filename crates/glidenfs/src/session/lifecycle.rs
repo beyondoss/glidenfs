@@ -698,6 +698,12 @@ fn overdue_pin_sweep_cost() -> Result<()> {
 }
 
 // Kept: fails the socket write from inside it and inspects the lease pin, internal state with no wire path.
+//
+// The last pass is RFC 8881 §18.50.3: "If there are sessions (both idle and
+// non-idle), opens, locks, delegations, layouts, and/or wants (Section 18.49)
+// associated with the unexpired lease of the client ID, the server MUST return
+// NFS4ERR_CLIENTID_BUSY." A reply still being written is none of these: once
+// its session is destroyed, so can the client ID be.
 #[test]
 fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<()> {
     use std::time::{Duration, Instant};
@@ -706,6 +712,26 @@ fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<(
         export: &'a crate::server::Export,
         id: SessionId,
         attempted: bool,
+        /// The client to destroy, with its session, under the write.
+        leaving: Option<ClientId>,
+    }
+    impl Broken<'_> {
+        fn leave(&self, client: ClientId) -> Result<()> {
+            let s = &self.export.sessions;
+            let mut bindings = Bindings::default();
+            // The binding is weak: the reference found here is gone again.
+            bindings.attach(&s.find(self.id)?);
+            let who = crate::session::test_principal();
+            s.destroy_session(
+                self.id,
+                None,
+                true,
+                Budget::UNLIMITED,
+                &bindings,
+                Some(&who),
+            )?;
+            s.destroy_client_for(client, &self.export.volume, Budget::UNLIMITED, &who)
+        }
     }
     impl io::Write for Broken<'_> {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -720,6 +746,9 @@ fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<(
                 .is_ok()
             );
             assert!(s.find(self.id).is_ok());
+            if let Some(client) = self.leaving {
+                assert_eq!(self.leave(client), Ok(()));
+            }
             Err(io::ErrorKind::BrokenPipe.into())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -747,11 +776,12 @@ fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<(
         // discard: TryFromIntError carries no information; the size is the caller's
         0x8000_0000 | u32::try_from(req.0.len() - 4).map_err(|_| BAD_XDR)?,
     )?;
-    for _ in 0..2 {
+    for leaving in [None, None, Some(client)] {
         let mut broken = Broken {
             export: &export,
             id,
             attempted: false,
+            leaving,
         };
         let before = Instant::now();
         let result = crate::rpc::connection(
@@ -765,6 +795,10 @@ fn failed_writes_and_cached_replies_renew_through_the_socket_write() -> Result<(
             Some(io::ErrorKind::BrokenPipe)
         );
         assert!(broken.attempted);
+        if leaving.is_some() {
+            assert_eq!(s.census()?, (0, 0));
+            continue;
+        }
         let table = lock(&s.table)?;
         let state = table.clients.get(&client).ok_or(STALE_CLIENT)?;
         assert!(!state.pinned());

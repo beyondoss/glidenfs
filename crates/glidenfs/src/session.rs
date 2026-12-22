@@ -841,10 +841,9 @@ impl Sessions {
         {
             return Err(WRONG_CRED);
         }
-        if t.clients.get(&id).is_some_and(Client::pinned)
-            || t.sessions.values().any(|s| s.client == id)
-            || volume.has_state(id)?
-        {
+        // A request in progress keeps its session here (DESTROY_SESSION answers
+        // DELAY), so a lease pin without one is only a reply being written.
+        if t.sessions.values().any(|s| s.client == id) || volume.has_state(id)? {
             return Err(CLIENTID_BUSY);
         }
         if t.clients.get(&id).is_some_and(|c| c.confirmed) {
