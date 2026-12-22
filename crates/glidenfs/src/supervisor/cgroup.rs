@@ -1,0 +1,84 @@
+//! One cgroup per export under a directory the launcher delegated (cgroup v2):
+//! a memory limit that kills only that export's process, a thread limit, and
+//! an equal CPU weight, so a spinning export gets one export's share.
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+/// What the launcher asks for every export.
+pub(super) struct Limits {
+    pub(super) dir: PathBuf,
+    /// `memory.max`, bytes.
+    pub(super) memory: u64,
+    /// `pids.max`: threads of one export's process.
+    pub(super) threads: u32,
+}
+
+/// One export's cgroup.
+pub(super) struct Cell(PathBuf);
+
+impl Limits {
+    /// Enable the controllers below the directory. A directory that holds
+    /// processes cannot do that, so this process moves to a child of it first.
+    pub(super) fn prepare(&self) -> io::Result<()> {
+        let own = std::process::id().to_string();
+        if read(&self.dir, "cgroup.procs")?.lines().any(|p| p == own) {
+            let leaf = self.dir.join("supervisor");
+            create(&leaf)?;
+            write(&leaf, "cgroup.procs", &own)?;
+        }
+        write(&self.dir, "cgroup.subtree_control", "+cpu +memory +pids")
+    }
+
+    pub(super) fn cell(&self, port: u16) -> io::Result<Cell> {
+        let cell = self.dir.join(format!("export-{port}"));
+        create(&cell)?;
+        write(&cell, "memory.max", &self.memory.to_string())?;
+        // Kill the whole process, not one thread of it.
+        write(&cell, "memory.oom.group", "1")?;
+        write(&cell, "pids.max", &self.threads.to_string())?;
+        // Absent where the kernel has no swap accounting.
+        if cell.join("memory.swap.max").exists() {
+            write(&cell, "memory.swap.max", "0")?;
+        }
+        Ok(Cell(cell))
+    }
+}
+
+impl Cell {
+    /// The error keeps its errno: a process that already ended is `ESRCH`.
+    pub(super) fn add(&self, pid: u32) -> io::Result<()> {
+        fs::write(self.0.join("cgroup.procs"), pid.to_string())
+    }
+
+    /// Processes the memory limit has killed here, ever.
+    pub(super) fn memory_kills(&self) -> io::Result<u64> {
+        read(&self.0, "memory.events")?
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill "))
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| crate::invalid("memory.events"))
+    }
+}
+
+fn create(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(named(dir, &e)),
+        _ => Ok(()),
+    }
+}
+
+fn read(dir: &Path, file: &str) -> io::Result<String> {
+    let path = dir.join(file);
+    fs::read_to_string(&path).map_err(|e| named(&path, &e))
+}
+
+fn write(dir: &Path, file: &str, value: &str) -> io::Result<()> {
+    let path = dir.join(file);
+    fs::write(&path, value).map_err(|e| named(&path, &e))
+}
+
+fn named(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("cgroup {}: {e}", path.display()))
+}

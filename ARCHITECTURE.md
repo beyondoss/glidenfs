@@ -1,5 +1,68 @@
 # GlideNFS architecture
 
+## One process per export
+
+The binary is a supervisor. It checks the whole command line (grammar,
+grants, tenant addresses, roots that do not nest), binds every listener, and
+starts the same binary once per export. A group that does not check out, or a
+listener without a grant, starts nothing. Each process serves one export
+exactly as the sections below describe. It gets its listener over stdin
+(`SCM_RIGHTS`), which then carries the controller's lines, and reports
+`READY`, a heartbeat and revocation answers on stdout. The supervisor keeps
+its own copy of the listener, so a connection made while no process runs waits
+in the backlog instead of being refused.
+
+One tenant's panic, deadlock, memory exhaustion or spin is its own process's:
+nothing in memory is shared between exports. What is still shared is the host:
+the kernel, the disk and filesystem under the roots (a `syncfs` stalls every
+export on that filesystem), the page cache outside the limits, and the one
+user every process runs as.
+
+### Starting it
+
+```text
+glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] (--krb5i SERVICE | --attested) ADDRESS PORT ROOT GRANT ...
+```
+
+`DIR` is a cgroup v2 directory the launcher delegated to the server's user
+(systemd: `Delegate=yes`), with the `cpu`, `memory` and `pids` controllers.
+The server must be inside it, as the launcher's cgroup of it or a descendant.
+It creates `DIR/export-PORT` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
+no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
+not start without `--cgroup`. If it starts in `DIR` itself it moves to
+`DIR/supervisor`. A process joins its cgroup before it is given its listener,
+so it never serves without its limits. Use `--recovery`: without it (fixture
+builds only) a restarted export is a new server and its clients' handles go
+stale.
+
+stdout carries `READY` once every export serves or has been given up,
+`DOWN PORT` for one given up, and the revocation answers. stderr carries
+every process's diagnostics, each prefixed `export PORT:`.
+
+### What happens when something fails
+
+[`supervise`](crates/kernels/src/supervise.rs) (Verus, no bound) decides every
+start, restart, kill and give-up; a
+[Stateright model](crates/kernels/tests/supervise_model.rs) drives it, and
+[tests over the real binary](crates/glidenfs/tests/supervisor.rs) cover each row.
+
+| Failure | What happens |
+| --- | --- |
+| Supervisor dies | The kernel kills its processes (`PR_SET_PDEATHSIG`). The launcher starts a new one, which waits up to 5 s for the addresses. |
+| Process exits, panics or is killed | Reported; restarted with recovery, at once if it had been ready for 30 s, else after 0.1 s doubling to 30 s. |
+| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. A deadlock that leaves that loop running is not detected. |
+| Process exceeds its memory | The cgroup kills it; the report says `killed for memory`; then as above. |
+| Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |
+| Partial start | The other exports serve; `READY` follows when each is serving or given up. If none serves, the server exits with an error. |
+| Shutdown during a restart | The pending restart is dropped; running processes drain. |
+| Revoked, process dies before answering | No process starts until the supervisor has written the marker. If it cannot, the export stays down and the answer is `REVOKE_FAILED`. |
+
+A process that has not become ready is never killed for being slow (the
+startup scan grows with the volume); it is reported every 30 s. A restart is a
+server restart to that export's clients: they reclaim in the grace period, and
+a request that ran but lost its reply can run again (see
+[restart](#restart-on-ext4)).
+
 ## Who can access a volume?
 
 The trusted loopback fixture and ephemeral storage exist only in builds with
@@ -7,8 +70,10 @@ the `fixture` cargo feature. A release build has neither: it refuses a
 listener without a grant and refuses storage without recovery mode. Tests, the
 verify scripts and the fixture launchers build with `--features fixture`.
 
-A single process accepts `[--recovery] (--krb5i SERVICE | --attested)` and
-repeated groups of `ADDRESS PORT ROOT GRANT`. Each listener has exactly one
+The server accepts `[--cgroup DIR MEMORY_BYTES THREADS] [--recovery]
+(--krb5i SERVICE | --attested)` and repeated groups of
+`ADDRESS PORT ROOT GRANT`, and runs each export in a
+[process of its own](#one-process-per-export). Each listener has exactly one
 grant, and only [`admission`](crates/kernels/src/admission.rs) (Verus, no
 bound) turns evidence into a principal. Default deny.
 
@@ -112,7 +177,9 @@ This separates protocol state. In default mode anyone able to reach both listene
 both volumes. The fixture maps every request to the server's OS identity.
 AUTH_SYS, source addresses and port numbers alone are insufficient for
 production access control. Production needs a trusted client-to-export grant,
-revocation and containment. A process compromise could affect every export.
+revocation and containment. A compromised export process holds only its own
+export's listener, lock and state, but every process runs as one user, so
+this is fault isolation, not a security boundary between tenants.
 
 ### What ACCESS reports
 
@@ -207,7 +274,10 @@ through reply transmission. Acknowledgment follows permit release and GSS
 context cleanup. The last call's lease renewal can finish after that
 acknowledgment. Transient NFS state expires on the ordinary lease schedule.
 Revocation cannot retract previously transmitted bytes or invalidate
-client caches. The server keeps the listener until shutdown.
+client caches. The server keeps the listener until shutdown. The export's
+own process does all of this; if it dies before it has answered, the
+[supervisor](#one-process-per-export) writes the marker itself before any
+process for that export starts again.
 
 Every controlled listener writes a terminal revocation marker in
 the private export directory, even when open and lock recovery is
@@ -241,17 +311,20 @@ takes the slot there, so a retry that follows is answered DELAY or from the cach
 operations after SEQUENCE run on that reader or on one of the export's workers (below), so
 one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
 the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
-Each server invocation accepts at most 256 exports and 512 simultaneous connections,
-with at most 256 per export. A small [descriptor limit](#descriptors) lowers the 512.
-Each configured export reserves a floor of
-`max(2, 512 / exports)` slots (at most 256): a fore channel, a back channel and
-a spare, whatever its neighbours hold. The `budget` kernel (Verus) grants a
-slot below the floor always, above it only from the shared remainder and never
-past the ceiling; startup refuses floors that do not fit. A short-held mutex
-accounts for the shared slots on connect and disconnect. New connections over either limit close without an RPC
-reply. Transient OS resource failures during poll, accept or connection thread spawn
-pause that listener for 100 ms. Fatal listener failures and worker panics
-still stop the process. A slot reserves neither a descriptor nor OS memory.
+Each server invocation accepts at most 256 exports. An export's process sizes
+its shares as one of that many: a floor of `max(2, 512 / exports)` connection
+slots (at most 256), a fore channel, a back channel and a spare, plus what the
+floors leave of 512, never past 256. A small [descriptor limit](#descriptors)
+lowers the 512. The `budget` kernel (Verus) grants those slots. The pools were
+made for one process shared by every export; with one export in each process
+nothing competes for the shared remainder, so the host-wide total is no longer
+512 but at most `exports` times one export's cap. The same holds for the
+writeback, lock-owner and courtesy pools. New connections over the limit close
+without an RPC reply. Transient OS resource failures during poll, accept or
+connection thread spawn pause that listener for 100 ms. Fatal listener failures
+and worker panics stop that export's process, and the supervisor replaces it. A
+slot reserves neither a descriptor nor OS memory. The supervisor holds two
+descriptors per export and two pipes per running process.
 
 ### Which thread runs a request
 
@@ -321,12 +394,16 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   `64 MiB + connections x 2 x (MAX_RECORD + 4)`, at most about 100 MiB with 256
   connections. Its readers stop at 64 MiB lent; one with nothing outstanding
   still gets a request, so no connection is starved.
-* **Threads** are one reader per connection (at most 512 in the process), one
-  per listener, and `min(64, 1024 / exports)` workers per export, spawned when
-  the listener starts. Workers: at most 1,024 in one server.
-* **Descriptors.** See [Descriptors](#descriptors). A connection that has had a
-  request leave its reader, or carries a callback path, holds an eventfd for
-  each. Without a spare descriptor its reader looks again every 10 ms.
+* **Threads** are one reader per connection (at most 256), one for the
+  listener, and `min(64, 1024 / exports)` workers, spawned when the listener
+  starts. `pids.max` of the export's cgroup caps them all.
+* **Memory** of the whole export process, page cache included, is capped by
+  `memory.max` of its cgroup.
+* **Descriptors.** See [Descriptors](#descriptors). Each export's process has a
+  limit of its own and divides it as one process serving all the exports would.
+  A connection that has had a request leave its reader, or carries a callback
+  path, holds an eventfd for each. Without a spare descriptor its reader looks
+  again every 10 ms.
 
 Not covered: kernel socket buffers, thread stacks, client records and
 filesystem state.
@@ -575,8 +652,11 @@ lease. There is no forced retirement timer or fairness guarantee.
 
 ### Shutdown
 
-The CLI registers SIGTERM and SIGINT with signal-hook. Failure to write
-or flush READY stops startup and requests listener shutdown. Diagnostics
+The supervisor and each export's process register SIGTERM and SIGINT with
+signal-hook. The supervisor closes its listeners, sends SIGTERM to every
+process, waits for them to drain and kills one that has not after 30 seconds. It exits with an error if
+any did not drain cleanly or any export was given up. In a process, failure to
+write or flush READY stops startup and requests listener shutdown. Diagnostics
 are best effort. A stderr write error must not unwind a worker holding a
 filesystem lock. A blocked output stream can still delay progress.
 A storage errno that no rule expects, answered NFS4ERR_IO, is reported as

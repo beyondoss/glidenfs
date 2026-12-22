@@ -177,10 +177,11 @@ fn losing_the_controller_stops_the_server() -> Result<()> {
 
 // server/revocation.rs `persist`: "A previous process may have died before
 // syncing" the marker, so a marker that is exactly what the server writes is
-// acknowledged after a restart. The marker the server leaves when it dies right after
-// creating it is the one it created: owner-only (0600 under the harness
-// umask), empty, one link. Setting the creation mode is what makes the marker
-// acceptable even in that window.
+// acknowledged by the next one. The marker an export's process leaves when it
+// dies right after creating it is the one it created: owner-only (0600 under
+// the harness umask), empty, one link. ARCHITECTURE.md "One process per
+// export": the supervisor then writes the marker itself and answers, before
+// any process for that export starts again.
 #[test]
 fn a_marker_left_by_a_crash_right_after_its_creation_is_acknowledged_on_restart() -> Result<()> {
     let port = free_port()?;
@@ -188,8 +189,11 @@ fn a_marker_left_by_a_crash_right_after_its_creation_is_acknowledged_on_restart(
     let roots = [(port, root.clone())];
     let mut server =
         Controlled::start_env(&[("GLIDENFS_FAULT", "marker-created=kill")], &[], &roots)?;
-    server.send_line(&format!("REVOKE {port}"))?;
-    assert!(server.exited_within(SECS)?, "the fault point never fired");
+    server.revoke(port)?;
+    assert!(
+        Signed::connect(port).is_err(),
+        "the replacement admitted the revoked export"
+    );
     drop(server);
     let left = std::fs::symlink_metadata(marker(&root))?;
     assert!(left.is_file() && left.len() == 0, "marker shape");
@@ -326,4 +330,36 @@ fn revocations_of_two_exports_in_one_write_are_both_acknowledged() -> Result<()>
     assert_eq!(answers, want);
     assert!(marker(&roots[0].1).exists() && marker(&roots[1].1).exists());
     Ok(())
+}
+
+// ARCHITECTURE.md "One process per export": "Revoked, process dies before
+// answering: no process starts until the supervisor has written the marker.
+// If it cannot, the export stays down and the answer is REVOKE_FAILED." Here
+// no process runs at all (every start fails), so the supervisor writes the
+// marker for one export and, on a root it cannot write, fails for the other
+// without ever serving it.
+#[test]
+fn a_revocation_while_no_process_runs_is_written_by_the_supervisor() -> Result<()> {
+    let (pa, pb, pc) = (free_port()?, free_port()?, free_port()?);
+    let roots = [
+        (pa, fresh_root("rev-down-a")?),
+        (pb, fresh_root("rev-down-b")?),
+        (pc, fresh_root("rev-down-c")?),
+    ];
+    for (_, root) in &roots[..2] {
+        std::fs::write(root.join(".glidenfs-fault"), "start")?;
+    }
+    let mut server = Controlled::spawn_on(&roots)?;
+    server.expect(&format!("DOWN {pa}"))?;
+    server.expect(&format!("DOWN {pb}"))?;
+    server.expect("READY")?;
+    server.revoke(pa)?;
+    assert!(marker(&roots[0].1).exists());
+    std::fs::set_permissions(&roots[1].1, std::fs::Permissions::from_mode(0o500))?;
+    server.send_line(&format!("REVOKE {pb}"))?;
+    let answer = server.line();
+    std::fs::set_permissions(&roots[1].1, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(answer?, format!("REVOKE_FAILED {pb}"));
+    assert!(Signed::connect(pa).is_err() && Signed::connect(pb).is_err());
+    eventually(pc, SECS)?.null(3)
 }

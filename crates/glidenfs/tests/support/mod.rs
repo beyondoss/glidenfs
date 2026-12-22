@@ -407,6 +407,19 @@ impl Controlled {
         flags: &[&str],
         roots: &[(u16, PathBuf)],
     ) -> Result<Self> {
+        let mut server = Self::spawn(env, flags, roots)?;
+        // On failure `server` drops here, which kills and reaps the child.
+        server.expect("READY")?;
+        Ok(server)
+    }
+
+    /// As [`Self::start_on`] without waiting for `READY`, for a server whose
+    /// first lines name exports that are down.
+    pub fn spawn_on(roots: &[(u16, PathBuf)]) -> Result<Self> {
+        Self::spawn(&[], &[], roots)
+    }
+
+    fn spawn(env: &[(&str, &str)], flags: &[&str], roots: &[(u16, PathBuf)]) -> Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
         command.envs(env.iter().copied());
         command.args(["--krb5i", SERVICE]).args(flags);
@@ -421,14 +434,11 @@ impl Controlled {
             .spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| Error::other("stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| Error::other("stdout"))?;
-        let mut server = Self {
+        Ok(Self {
             child,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
-        };
-        // On failure `server` drops here, which kills and reaps the child.
-        server.expect("READY")?;
-        Ok(server)
+        })
     }
 
     pub fn expect(&mut self, line: &str) -> Result<()> {

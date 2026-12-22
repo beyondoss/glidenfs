@@ -39,6 +39,11 @@ neighbor_socket() {
     exit 1
 }
 
+# The process of each export, under the supervisor.
+export_processes() {
+    cat /proc/"$server"/task/"$server"/children
+}
+
 neighbor_identity() {
     test "$(readlink "/proc/$server/exe")" = /bin/glidenfs
     start=$(awk '{print $22}' "/proc/$server/stat")
@@ -59,6 +64,7 @@ neighbor_ready() {
         if grep -qx READY /run/fault-ready; then
             neighbor_identity
             identity=$current
+            exports=$(export_processes)
             phase=before
             echo READY
             return
@@ -72,6 +78,8 @@ neighbor_ready() {
 neighbor_observe() {
     neighbor_identity
     test "$identity" = "$current"
+    # Neither export's process was replaced.
+    test "$exports" = "$(export_processes)"
     test "$(stat -c %s "$healthy/data")" = 1048576
     fault-dd if="$healthy/data" iflag=direct bs=4096 count=1 of=/run/healthy status=none
     test "$(stat -c %s /run/healthy)" = 4096
@@ -110,10 +118,15 @@ neighbor_reattach() {
     test -z "$witness"
     test -s /export/.glidenfs-clients
     return_identity before
+    exports=$(export_processes)
     kill -KILL "$server"
     status=0
     wait "$server" || status=$?
     test "$status" -eq 137
+    # The kernel kills the supervisor's processes; they hold the volume until gone.
+    for pid in $exports; do
+        while kill -0 "$pid" 2>/dev/null; do usleep 10000; done
+    done
     # The two one-shot relays also inherited the data directory.
     wait "$fault_relay" || :
     wait "$healthy_relay" || :

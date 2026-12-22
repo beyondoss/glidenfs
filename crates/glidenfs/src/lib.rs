@@ -1,6 +1,7 @@
 //! GlideNFS is a userspace NFSv4.1 server project.
 //!
-//! `server` admits connections, `rpc` carries records, `nfs` runs COMPOUNDs
+//! `supervisor` runs one server process per export. In each, `server` admits
+//! connections, `rpc` carries records, `nfs` runs COMPOUNDs
 //! against `session` (clients, slots, leases) and `volume` (files).
 //!
 //! The local listener is experimental. Only use private test fixtures.
@@ -28,10 +29,12 @@ mod xdr;
 
 mod rpc;
 mod server;
+mod supervisor;
 pub use server::serve_until;
 /// Shorten the lease in this process. Fixture builds only.
 #[cfg(feature = "fixture")]
 pub use session::set_fixture_lease_seconds;
+pub use supervisor::run;
 
 /// A malformed or corrupt input, named by `what`: the one `InvalidData` error
 /// every module that rejects stored or received bytes builds.

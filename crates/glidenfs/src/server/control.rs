@@ -1,5 +1,5 @@
 //! An inherited launcher pipe can permanently revoke a listener grant.
-use super::*;
+use super::{commands::Commands, *};
 use std::sync::atomic::AtomicUsize;
 
 const REVOKED: usize = 1 << (usize::BITS - 1);
@@ -73,9 +73,6 @@ pub(super) fn run(exports: &[Target], stop: &AtomicBool) -> io::Result<()> {
     })
 }
 
-/// The longest `REVOKE <port>` line: seven bytes of verb, five of port.
-const COMMAND_MAX: usize = 12;
-
 /// Revocations in flight and finished, for one controller.
 struct Revocations<'scope, 'env> {
     scope: &'scope thread::Scope<'scope, 'env>,
@@ -104,14 +101,9 @@ impl<'scope> Revocations<'scope, '_> {
         Ok(())
     }
 
-    /// One `REVOKE <port>` line: cut admission off at once, persist in the
-    /// background. A repeated line re-acknowledges or is ignored.
-    fn command(&mut self, line: &[u8]) -> io::Result<()> {
-        let port = line
-            .strip_prefix(b"REVOKE ")
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(usage)?;
+    /// One revocation command: cut admission off at once, persist in the
+    /// background. A repeated command re-acknowledges or is ignored.
+    fn revoke(&mut self, port: u16) -> io::Result<()> {
         if let Some(&success) = self.completed.get(&port) {
             return reply(port, success);
         }
@@ -157,7 +149,7 @@ fn pump<'scope>(
         pending: Vec::new(),
         completed: std::collections::HashMap::new(),
     };
-    let mut line = Vec::with_capacity(COMMAND_MAX);
+    let mut commands = Commands::default();
     while !stop.load(Ordering::Acquire) {
         revocations.settle()?;
         let timeout = Timespec {
@@ -179,17 +171,9 @@ fn pump<'scope>(
         if count == 0 {
             return Err(io::Error::other("grant controller closed"));
         }
-        for &byte in buf.get(..count).ok_or_else(usage)? {
-            if byte != b'\n' {
-                if line.len() >= COMMAND_MAX {
-                    return Err(usage());
-                }
-                line.push(byte);
-                continue;
-            }
-            revocations.command(&line)?;
-            line.clear();
-        }
+        commands.feed(buf.get(..count).ok_or_else(usage)?, |port| {
+            revocations.revoke(port)
+        })?;
     }
     Ok(())
 }

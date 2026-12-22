@@ -27,8 +27,8 @@ impl Directory {
     }
 }
 
-#[cfg(feature = "krb5i")]
 impl Directory {
+    #[cfg(feature = "krb5i")]
     pub(crate) fn require_local_volume(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let metadata = self.0.metadata()?;
@@ -59,7 +59,7 @@ impl Directory {
         );
         let marker = match created {
             Ok(fd) => {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "krb5i"))]
                 crate::nfs::seam::site(crate::nfs::seam::Site::Marker(std::os::fd::AsFd::as_fd(
                     &fd,
                 )));

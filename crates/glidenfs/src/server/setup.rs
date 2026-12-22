@@ -1,0 +1,366 @@
+//! The command line, checked, and the exports built from it.
+#[cfg(feature = "fixture")]
+use super::access::Peers;
+#[cfg(feature = "krb5i")]
+use super::control;
+use super::{
+    Export, Serving,
+    access::{Access, attested, tenant_path},
+    admission, revocation, run_listeners, usage,
+};
+use crate::rpc;
+use std::{
+    ffi::OsString,
+    io,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+/// One `ADDRESS PORT VOLUME_ROOT GRANT` group that has passed every check the
+/// command line alone allows.
+pub(crate) struct Group<'a> {
+    /// The four words, as given: what an export's own process is started with.
+    pub(crate) words: &'a [OsString],
+    pub(crate) port: u16,
+    pub(crate) root: &'a Path,
+    bind: Ipv4Addr,
+    access: Access,
+    scope: Vec<u8>,
+    grant: &'a str,
+}
+
+impl Group<'_> {
+    pub(crate) fn address(&self) -> (Ipv4Addr, u16) {
+        (self.bind, self.port)
+    }
+}
+
+/// Every group of a command line: 1 to 256 of them, each with a grant, a
+/// tenant address and a root that neither nests with nor equals another's.
+pub(crate) fn groups<'a>(flags: &Flags<'_>, args: &'a [OsString]) -> io::Result<Vec<Group<'a>>> {
+    let count = args.len() / 4;
+    if !args.len().is_multiple_of(4) || !(1..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count) {
+        return Err(usage());
+    }
+    let mut groups = Vec::with_capacity(count);
+    let mut roots: Vec<std::path::PathBuf> = Vec::with_capacity(count);
+    for words in args.chunks(4) {
+        let group = group(flags, words, count)?;
+        let data = group.root.join("v000").canonicalize()?;
+        if roots
+            .iter()
+            .any(|other| data.starts_with(other) || other.starts_with(&data))
+        {
+            return Err(usage());
+        }
+        roots.push(data);
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
+/// One group of a command line that names `exports` of them.
+pub(crate) fn group<'a>(
+    flags: &Flags<'_>,
+    words: &'a [OsString],
+    exports: usize,
+) -> io::Result<Group<'a>> {
+    let [address, port, root, grant] = words else {
+        return Err(usage());
+    };
+    let address = address.to_str().ok_or_else(usage)?;
+    let grant = grant.to_str().ok_or_else(usage)?;
+    let (bind, access, scope) = access(flags, exports, address, grant)?;
+    let root = Path::new(root);
+    if !root.join("v000").is_dir() {
+        return Err(usage());
+    }
+    let port = port
+        .to_str()
+        .and_then(|p| p.parse().ok())
+        .filter(|&p| p >= 1024)
+        .ok_or_else(usage)?;
+    Ok(Group {
+        words,
+        port,
+        root,
+        bind,
+        access,
+        scope,
+        grant,
+    })
+}
+
+/// The bind address, admission mode and recovery scope of one group of a
+/// command line that names `exports` of them.
+fn access(
+    flags: &Flags<'_>,
+    #[cfg_attr(not(feature = "fixture"), allow(unused_variables))] exports: usize,
+    address: &str,
+    grant: &str,
+) -> io::Result<(Ipv4Addr, Access, Vec<u8>)> {
+    Ok(match flags.service {
+        Some(name) => (
+            tenant_path(address)?,
+            Access::Principals,
+            [b"krb5i\0", name.as_bytes(), b"\0", grant.as_bytes()].concat(),
+        ),
+        None if flags.attestation => {
+            let bind = tenant_path(address)?;
+            let access = Access::Attested(attested(bind, grant)?);
+            (bind, access, [b"attested\0", grant.as_bytes()].concat())
+        }
+        #[cfg(feature = "fixture")]
+        None => {
+            // Only the disposable, restricted QEMU fixture binds the guest interface.
+            let guest = exports == 1 && Path::new("/run/glidenfs-fixture").is_file();
+            let local = if guest {
+                Ipv4Addr::new(10, 0, 2, 15)
+            } else {
+                Ipv4Addr::LOCALHOST
+            };
+            if tenant_path(address)? != local {
+                return Err(usage());
+            }
+            let peers = Peers::fixture(guest, flags.recovery, grant)?;
+            (local, Access::Fixture(peers), b"trusted fixture".to_vec())
+        }
+        #[cfg(not(feature = "fixture"))]
+        None => return Err(usage()),
+    })
+}
+
+/// The leading flags of the command line, in their fixed order.
+pub(crate) struct Flags<'a> {
+    recovery: bool,
+    service: Option<&'a str>,
+    attestation: bool,
+    #[cfg(feature = "krb5i")]
+    services: glidenfs_kernels::admission::Services,
+    #[cfg(feature = "krb5i")]
+    controlled: bool,
+}
+
+impl<'a> Flags<'a> {
+    /// A launcher owns a pipe on stdin that can revoke exports.
+    pub(crate) fn controlled(&self) -> bool {
+        #[cfg(feature = "krb5i")]
+        return self.controlled;
+        #[cfg(not(feature = "krb5i"))]
+        false
+    }
+
+    /// The flags and the remaining `ADDRESS PORT VOLUME_ROOT GRANT` groups.
+    pub(crate) fn parse(args: &'a [OsString]) -> io::Result<(Self, &'a [OsString])> {
+        let (recovery, args) = match args {
+            [flag, rest @ ..] if flag == "--recovery" => (true, rest),
+            _ => (false, args),
+        };
+        #[cfg(feature = "krb5i")]
+        let (service, args) = match args {
+            [flag, service, rest @ ..] if flag == "--krb5i" => {
+                (Some(service.to_str().ok_or_else(usage)?), rest)
+            }
+            _ => (None, args),
+        };
+        #[cfg(not(feature = "krb5i"))]
+        let service: Option<&str> = None;
+        let (attestation, args) = match args {
+            [flag, rest @ ..] if service.is_none() && flag == "--attested" => (true, rest),
+            _ => (false, args),
+        };
+        // Optional: which Kerberos services every export accepts. Default
+        // krb5i and krb5p (RFC 2203 §5; krb5 answers WRONGSEC).
+        #[cfg(feature = "krb5i")]
+        let (services, args) = match args {
+            [flag, list, rest @ ..] if service.is_some() && flag == "--krb5-services" => {
+                (parse_services(list.to_str().ok_or_else(usage)?)?, rest)
+            }
+            _ => (glidenfs_kernels::admission::Services::standard(), args),
+        };
+        #[cfg(feature = "krb5i")]
+        let (controlled, args) = match args {
+            [control, rest @ ..] if service.is_some() && control == "--control-stdin" => {
+                (true, rest)
+            }
+            _ => (false, args),
+        };
+        let flags = Self {
+            recovery,
+            service,
+            attestation,
+            #[cfg(feature = "krb5i")]
+            services,
+            #[cfg(feature = "krb5i")]
+            controlled,
+        };
+        Ok((flags, args))
+    }
+}
+
+/// The listeners built so far, and the cross-export state each new group is
+/// checked against. A process that serves one export of many sizes its shares
+/// as one of `exports`, exactly as a process serving all of them would.
+pub(crate) struct Setup<'a> {
+    flags: &'a Flags<'a>,
+    exports: usize,
+    /// Connections this export and its neighbours share.
+    connections: usize,
+    pools: crate::volume::Pools,
+    replay: crate::session::Partition,
+    listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
+    #[cfg(feature = "krb5i")]
+    grants: Vec<control::Target>,
+    retired: Vec<crate::volume::LockedRoot>,
+    identities: std::collections::HashSet<[u8; 18]>,
+}
+
+impl<'a> Setup<'a> {
+    pub(crate) fn new(flags: &'a Flags<'a>, exports: usize) -> io::Result<Self> {
+        // The process's own descriptor limit, divided as for `exports`.
+        let plan = crate::descriptors::plan(exports)?;
+        Ok(Self {
+            flags,
+            exports,
+            connections: plan.connections,
+            pools: crate::volume::Pools::new(exports, &plan)?,
+            replay: crate::session::Partition::new(exports)?,
+            listeners: Vec::new(),
+            #[cfg(feature = "krb5i")]
+            grants: Vec::new(),
+            retired: Vec::new(),
+            identities: std::collections::HashSet::new(),
+        })
+    }
+
+    /// The server identity of a recovering export, when this process has one.
+    pub(crate) fn identity(&self) -> Option<[u8; 18]> {
+        self.identities.iter().next().copied()
+    }
+
+    /// Attach one group's export and take its listener from `listen`.
+    pub(crate) fn add(
+        &mut self,
+        group: Group<'_>,
+        listen: impl FnOnce() -> io::Result<TcpListener>,
+    ) -> io::Result<()> {
+        let path = group.root.join("v000");
+        let locked = crate::volume::LockedRoot::open(&path)?;
+        let state = revocation::Directory::open(group.root)?;
+        // Check under the export lock, including unsigned restarts. Retired
+        // volumes never consume catalog space, keys, GSS contexts or sessions.
+        let export = if state.revoked()? {
+            self.retired.push(locked);
+            None
+        } else {
+            Some(self.attach(locked, &path, &group.scope, group.grant)?)
+        };
+        #[cfg(feature = "krb5i")]
+        if self.flags.controlled() {
+            // A controller gets the same durable cutoff regardless of
+            // whether the server also supports reclaiming open files.
+            state.require_local_volume()?;
+            self.grants.push(control::Target {
+                port: group.port,
+                export: export.clone(),
+                directory: state,
+            });
+        }
+        self.listeners.push((listen()?, export, group.access));
+        Ok(())
+    }
+
+    /// Serve every listener until `stop`. `ready` is called once all of them
+    /// run, and `beat` by each accept loop on every turn.
+    pub(crate) fn run(
+        self,
+        stop: &AtomicBool,
+        ready: &dyn Fn() -> io::Result<()>,
+        beat: &(dyn Fn() + Sync),
+    ) -> io::Result<()> {
+        let shape = crate::pool::Shape {
+            total: self.connections,
+            ..admission::CONNECTIONS
+        };
+        let pool = crate::pool::Pool::new(shape, self.exports)?;
+        // Retired volumes keep their export lock until every listener has ended.
+        let Setup {
+            #[cfg(feature = "krb5i")]
+            flags,
+            exports,
+            listeners,
+            #[cfg(feature = "krb5i")]
+            grants,
+            retired,
+            ..
+        } = self;
+        let serving = Serving {
+            stop,
+            pool: &pool,
+            threads: rpc::workers::per_export(exports),
+            beat,
+        };
+        let result = run_listeners(listeners, &serving, &|| {
+            ready()?;
+            #[cfg(feature = "krb5i")]
+            if flags.controlled() {
+                control::run(&grants, stop)?;
+            }
+            Ok(())
+        });
+        drop(retired);
+        result
+    }
+
+    /// Attach the volume and its sessions for the next listener.
+    fn attach(
+        &mut self,
+        locked: crate::volume::LockedRoot,
+        path: &Path,
+        scope: &[u8],
+        grant: &str,
+    ) -> io::Result<Arc<Export>> {
+        let mut sessions = self.replay.sessions()?;
+        let shares = self.pools.share(self.listeners.len())?;
+        let mut volume =
+            crate::volume::Volume::attach(locked, path, self.exports, self.flags.recovery, shares)?;
+        if self.flags.recovery {
+            let owner = volume.configure_recovery(path, scope)?;
+            if !self.identities.insert(owner) {
+                return Err(io::Error::other("duplicate export identity"));
+            }
+            sessions.set_owner(owner);
+        }
+        #[cfg(feature = "krb5i")]
+        if let Some(name) = self.flags.service {
+            sessions.integrity =
+                Some(rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)?);
+        }
+        #[cfg(not(feature = "krb5i"))]
+        let _ = grant;
+        Ok(Arc::new(Export { sessions, volume }))
+    }
+}
+
+/// `krb5`, `krb5i` and `krb5p`, comma separated, each at most once.
+#[cfg(feature = "krb5i")]
+fn parse_services(list: &str) -> io::Result<glidenfs_kernels::admission::Services> {
+    let mut services = glidenfs_kernels::admission::Services {
+        none: false,
+        integrity: false,
+        privacy: false,
+    };
+    for name in list.split(',') {
+        let slot = match name {
+            "krb5" => &mut services.none,
+            "krb5i" => &mut services.integrity,
+            "krb5p" => &mut services.privacy,
+            _ => return Err(usage()),
+        };
+        if std::mem::replace(slot, true) {
+            return Err(usage());
+        }
+    }
+    Ok(services)
+}

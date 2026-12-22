@@ -181,17 +181,25 @@ impl Model for Supervised {
             Property::always("the supervisor never breaks a rule", |_, w: &World| {
                 w.broken.is_none()
             }),
-            Property::always("a process exists exactly while one is believed to", |_, w: &World| {
-                let believed = matches!(
-                    w.kernel.phase,
-                    Phase::Starting | Phase::Serving { .. } | Phase::Draining { .. } | Phase::Killing
-                );
-                believed == (w.process != Process::None)
-            }),
+            Property::always(
+                "a process exists exactly while one is believed to",
+                |_, w: &World| {
+                    let believed = matches!(
+                        w.kernel.phase,
+                        Phase::Starting
+                            | Phase::Serving { .. }
+                            | Phase::Draining { .. }
+                            | Phase::Killing
+                    );
+                    believed == (w.process != Process::None)
+                },
+            ),
             Property::always("the count of unstable exits is bounded", |_, w: &World| {
                 w.kernel.failures <= RESTARTS + 1
             }),
-            Property::sometimes("an export is given up", |_, w: &World| w.kernel.phase == Phase::GaveUp),
+            Property::sometimes("an export is given up", |_, w: &World| {
+                w.kernel.phase == Phase::GaveUp
+            }),
             Property::sometimes("a shutdown completes", |_, w: &World| {
                 w.kernel.phase == Phase::Stopped
             }),
@@ -235,7 +243,7 @@ fn a_crash_loop_backs_off_and_ends() {
             assert!(now < 600_000 && spawns <= 100, "the loop never ended");
         }
         assert_eq!(spawns, if served { 11 } else { 6 });
-        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+        assert!(waits.is_sorted(), "{waits:?}");
     }
 }
 

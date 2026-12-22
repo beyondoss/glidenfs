@@ -53,7 +53,6 @@ pub(crate) use durable::fault;
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) use durable::fault::arm as arm_fault;
 /// The revocation marker's crash window is a fault point of its own.
-#[cfg(feature = "krb5i")]
 pub(crate) use durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]

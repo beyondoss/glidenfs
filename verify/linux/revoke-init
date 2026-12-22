@@ -80,10 +80,12 @@ seed_export() (
     chown -R 1000:1000 "$1"
 )
 attached() {
-    awk -v tracer="$tracer" '
-        $1 == "TracerPid:" { if ($2 != tracer) exit 1; n++ }
-        END { if (n != ARGC - 1) exit 1 }
-    ' /proc/"$server"/task/*/status
+    for pid in $processes; do
+        awk -v tracer="$tracer" '
+            $1 == "TracerPid:" { if ($2 != tracer) exit 1; n++ }
+            END { if (n != ARGC - 1) exit 1 }
+        ' /proc/"$pid"/task/*/status || return 1
+    done
 }
 start() {
     phase=$1
@@ -111,8 +113,13 @@ start() {
     # Startup also fsyncs both export directories to publish their epochs.
     # Attach after READY so only revocation is subject to fault injection.
     # The tracer must not keep the control pipe open during the EOF test.
+    # The supervisor and the process of each export.
+    processes="$server $(cat /proc/"$server"/task/"$server"/children)"
+    attach=
+    for pid in $processes; do attach="$attach -p $pid"; done
+    # $attach is a list of separate arguments.
     /bin/strace -qq -f -yy -T -o /run/revoke-trace -e trace=fsync \
-        -e "inject=fsync:$action" "$@" -p "$server" 3>&- &
+        -e "inject=fsync:$action" "$@" $attach 3>&- &
     tracer=$!
     await 200 attached
     echo "REVOKE 2049" >&3

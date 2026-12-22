@@ -1,9 +1,9 @@
-//! Unprivileged local fixture entry point.
+//! The server binary: a supervisor and, started by it, one process per export.
 use std::{io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // RLIMIT_FSIZE must fail the write with EFBIG, not kill every export.
+    // RLIMIT_FSIZE must fail the write with EFBIG, not kill the export.
     if let Err(e) = glidenfs::ignore_file_size_signal() {
         let _ = writeln!(std::io::stderr(), "register signal: {e}");
         return ExitCode::FAILURE;
@@ -15,7 +15,7 @@ fn main() -> ExitCode {
         }
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match glidenfs::serve_until(&args, &stop) {
+    match glidenfs::run(&args, &stop) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "{e}");

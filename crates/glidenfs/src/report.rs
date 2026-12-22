@@ -2,14 +2,31 @@
 //! imports nothing from the crate.
 use std::{
     io::{self, Write},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// The export this process serves, when it serves one of several: it names
+/// each diagnostic, since every process writes the same stderr.
+static EXPORT: OnceLock<u16> = OnceLock::new();
+
+/// Name every later diagnostic of this process after the export on `port`.
+pub(crate) fn scope(port: u16) {
+    // Set once, at the start of an export's process.
+    EXPORT.get_or_init(|| port);
+}
 
 // A failed diagnostic must not unwind a worker or poison filesystem locks.
 pub(crate) fn report(message: std::fmt::Arguments<'_>) {
     #[cfg(test)]
     REPORTED.with(|said| said.borrow_mut().push(message.to_string()));
-    let _ = writeln!(io::stderr().lock(), "{message}");
+    let mut out = io::stderr().lock();
+    let _ = match EXPORT.get() {
+        Some(port) => writeln!(out, "export {port}: {message}"),
+        None => writeln!(out, "{message}"),
+    };
 }
 
 /// A named count of peer-caused events. A peer can cause one per request, so
