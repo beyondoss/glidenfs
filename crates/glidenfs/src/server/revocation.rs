@@ -8,6 +8,11 @@ const MARKER: &str = ".glidenfs-revoked";
 pub(crate) struct Directory(File);
 
 impl Directory {
+    /// The cutoff in the already open volume root `private`.
+    pub(crate) fn of(private: &File) -> io::Result<Self> {
+        Ok(Self(private.try_clone()?))
+    }
+
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         Ok(Self(File::from(fs::openat2(
             fs::CWD,

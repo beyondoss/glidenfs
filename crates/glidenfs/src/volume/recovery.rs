@@ -8,15 +8,17 @@ use std::{io::Read, time::UNIX_EPOCH};
 type Id = [u8; CHILD_ID_BYTES];
 
 pub(super) struct Index {
+    /// The directory of the server's own files.
+    pub(super) private: File,
     pub(super) key: [u8; 32],
     pub(super) root: Id,
     pub(super) pseudo: Id,
 }
 
-fn read_key(path: &Path) -> io::Result<[u8; 32]> {
-    let path = path.with_file_name(".glidenfs-key");
-    let mut file = File::from(fs::open(
-        path,
+fn read_key(private: &File) -> io::Result<[u8; 32]> {
+    let mut file = File::from(fs::openat(
+        private,
+        ".glidenfs-key",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )?);
@@ -74,7 +76,7 @@ pub(super) fn object_id_at(
 
 impl Index {
     pub(super) fn load(
-        path: &Path,
+        private: File,
         file: &File,
         metadata: &Metadata,
         exports: usize,
@@ -84,14 +86,20 @@ impl Index {
         if fs::fstatfs(file)?.f_type != 0xef53 {
             return Err(io::Error::other("recovery requires an ext4 export"));
         }
-        let key = read_key(path)?;
+        let key = read_key(&private)?;
         let root = object_id(&key, file, metadata)?;
         let pseudo = derive(&key, b"glidenfs/pseudo/v1");
         if root == pseudo {
             return Err(io::Error::other("reserved file handle collision"));
         }
         let catalog = scan(&key, file, &root, &pseudo, exports)?;
-        Ok((Self { key, root, pseudo }, catalog))
+        let index = Self {
+            private,
+            key,
+            root,
+            pseudo,
+        };
+        Ok((index, catalog))
     }
 }
 
@@ -281,18 +289,18 @@ impl Volume {
     /// on timing. The exclusion itself is `LockedRoot::open`'s, used by `attach`.
     #[cfg(test)]
     pub(crate) fn ephemeral(path: &Path, exports: usize) -> io::Result<Self> {
-        Self::scan_ephemeral(LockedRoot(File::open(path)?), path, exports, Shares::solo())
+        Self::scan_ephemeral(LockedRoot(File::open(path)?), exports, Shares::solo())
     }
 
     pub(crate) fn attach(
         locked: LockedRoot,
-        path: &Path,
+        private: &File,
         exports: usize,
         recovery: bool,
         shares: Shares,
     ) -> io::Result<Self> {
         if recovery {
-            return Self::from_root(locked.0, path, exports, true, shares);
+            return Self::from_root(locked.0, Some(private.try_clone()?), exports, shares);
         }
         // Ephemeral storage (random identity, nothing persisted) is a test
         // fixture. A production build has no way to construct it.
@@ -302,17 +310,12 @@ impl Volume {
             "ephemeral storage needs a fixture build; use recovery mode",
         ));
         #[cfg(feature = "fixture")]
-        Self::scan_ephemeral(locked, path, exports, shares)
+        Self::scan_ephemeral(locked, exports, shares)
     }
 
     #[cfg(any(test, feature = "fixture"))]
-    fn scan_ephemeral(
-        locked: LockedRoot,
-        path: &Path,
-        exports: usize,
-        shares: Shares,
-    ) -> io::Result<Self> {
-        let mut volume = Self::from_root(locked.0, path, exports, false, shares)?;
+    fn scan_ephemeral(locked: LockedRoot, exports: usize, shares: Shares) -> io::Result<Self> {
+        let mut volume = Self::from_root(locked.0, None, exports, shares)?;
         let root = &volume.root;
         let catalog = scan(
             &volume.identity_key,
@@ -327,15 +330,15 @@ impl Volume {
 
     /// `scope` names the listener's grant. A changed grant starts a new
     /// recovery epoch, so reclaims never cross grants.
-    pub(crate) fn configure_recovery(&mut self, path: &Path, scope: &[u8]) -> io::Result<[u8; 18]> {
+    pub(crate) fn configure_recovery(&mut self, scope: &[u8]) -> io::Result<[u8; 18]> {
         let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");
         let mut binding = blake3::Hasher::new_keyed(&index.key);
         binding.update(b"glidenfs/reclaims/v1").update(&index.root);
         binding.update(scope);
-        let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let records = records::Records::load(root, binding.finalize().into(), |stamp| {
-            epoch::bind(root, &index.key, &index.root, stamp)
+        let private = &index.private;
+        let records = records::Records::load(private, binding.finalize().into(), |stamp| {
+            epoch::bind(private, &index.key, &index.root, stamp)
         })?;
         self.records = Some(records);
         Ok(owner)

@@ -122,7 +122,8 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let mut setup = Setup::new(&flags, groups.len())?;
     for group in groups {
         let bind = group.address();
-        setup.add(group, || TcpListener::bind(bind))?;
+        let root = crate::volume::VolumeRoot::open(group.root)?;
+        setup.add(group, root, || TcpListener::bind(bind))?;
     }
     let ready = || say(format_args!("READY"));
     setup.run(stop, &ready, &|| {})
@@ -581,10 +582,10 @@ mod production {
     #[test]
     fn ephemeral_storage_is_not_constructible() -> io::Result<()> {
         let dir = root("prod-ephemeral")?;
-        let locked = crate::volume::LockedRoot::open(&dir.join("v000"))?;
+        let root = crate::volume::VolumeRoot::open(&dir)?;
         let attached = crate::volume::Volume::attach(
-            locked,
-            &dir.join("v000"),
+            crate::volume::LockedRoot::lock(root.tree)?,
+            &root.private,
             1,
             false,
             crate::volume::Shares::solo(),

@@ -233,7 +233,9 @@ impl Export {
     /// a server started now would.
     pub(crate) fn recover_from(&mut self, root: &std::path::Path) -> Result<()> {
         let records =
-            crate::volume::records::Records::load(root, [7; 32], |epoch| Ok(epoch.unwrap_or(0)))?;
+            crate::volume::records::Records::load(&std::fs::File::open(root)?, [7; 32], |epoch| {
+                Ok(epoch.unwrap_or(0))
+            })?;
         self.core = Export::core(&self.volume, Some(records), Export::replay_bytes(1))?;
         self.core.tick();
         Ok(())

@@ -9,6 +9,7 @@
 mod fault;
 
 use super::{Flags, Setup, group, say, usage};
+use crate::volume::VolumeRoot;
 use std::{
     ffi::OsString,
     io,
@@ -52,7 +53,8 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     faults.at_start()?;
     let listener = receive()?;
     let mut setup = Setup::new(&flags, exports)?;
-    setup.add(group, || Ok(listener))?;
+    let root = VolumeRoot::open(group.root)?;
+    setup.add(group, root, || Ok(listener))?;
     let identity = setup.identity();
     let ready = || match identity {
         Some(id) => say(format_args!("READY {}", hex(&id))),

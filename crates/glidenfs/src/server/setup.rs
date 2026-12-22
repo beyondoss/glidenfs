@@ -8,9 +8,10 @@ use super::{
     access::{Access, attested, tenant_path},
     admission, revocation, run_listeners, usage,
 };
-use crate::rpc;
+use crate::{rpc, volume::VolumeRoot};
 use std::{
     ffi::OsString,
+    fs::File,
     io,
     net::{Ipv4Addr, TcpListener},
     path::Path,
@@ -49,6 +50,9 @@ pub(crate) fn groups<'a>(flags: &Flags<'_>, args: &'a [OsString]) -> io::Result<
     let mut roots: Vec<std::path::PathBuf> = Vec::with_capacity(count);
     for words in args.chunks(4) {
         let group = group(flags, words, count)?;
+        if !group.root.join("v000").is_dir() {
+            return Err(usage());
+        }
         let data = group.root.join("v000").canonicalize()?;
         if roots
             .iter()
@@ -75,9 +79,6 @@ pub(crate) fn group<'a>(
     let grant = grant.to_str().ok_or_else(usage)?;
     let (bind, access, scope) = access(flags, exports, address, grant)?;
     let root = Path::new(root);
-    if !root.join("v000").is_dir() {
-        return Err(usage());
-    }
     let port = port
         .to_str()
         .and_then(|p| p.parse().ok())
@@ -243,18 +244,18 @@ impl<'a> Setup<'a> {
     pub(crate) fn add(
         &mut self,
         group: Group<'_>,
+        root: VolumeRoot,
         listen: impl FnOnce() -> io::Result<TcpListener>,
     ) -> io::Result<()> {
-        let path = group.root.join("v000");
-        let locked = crate::volume::LockedRoot::open(&path)?;
-        let state = revocation::Directory::open(group.root)?;
+        let locked = crate::volume::LockedRoot::lock(root.tree)?;
+        let state = revocation::Directory::of(&root.private)?;
         // Check under the export lock, including unsigned restarts. Retired
         // volumes never consume catalog space, keys, GSS contexts or sessions.
         let export = if state.revoked()? {
             self.retired.push(locked);
             None
         } else {
-            Some(self.attach(locked, &path, &group.scope, group.grant)?)
+            Some(self.attach(locked, &root.private, &group.scope, group.grant)?)
         };
         #[cfg(feature = "krb5i")]
         if self.flags.controlled() {
@@ -317,15 +318,20 @@ impl<'a> Setup<'a> {
     fn attach(
         &mut self,
         locked: crate::volume::LockedRoot,
-        path: &Path,
+        private: &File,
         scope: &[u8],
         grant: &str,
     ) -> io::Result<Arc<Export>> {
         let shares = self.pools.share(self.listeners.len())?;
-        let mut volume =
-            crate::volume::Volume::attach(locked, path, self.exports, self.flags.recovery, shares)?;
+        let mut volume = crate::volume::Volume::attach(
+            locked,
+            private,
+            self.exports,
+            self.flags.recovery,
+            shares,
+        )?;
         let owner = if self.flags.recovery {
-            let owner = volume.configure_recovery(path, scope)?;
+            let owner = volume.configure_recovery(scope)?;
             if !self.identities.insert(owner) {
                 return Err(io::Error::other("duplicate export identity"));
             }

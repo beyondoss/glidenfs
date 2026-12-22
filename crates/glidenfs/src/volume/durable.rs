@@ -5,7 +5,6 @@ use std::{
     fs::File,
     io::{self, Write},
     os::unix::fs::MetadataExt,
-    path::Path,
 };
 
 pub(crate) mod fault;
@@ -28,17 +27,10 @@ fn private(file: &File) -> io::Result<()> {
 }
 
 impl Directory {
-    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+    pub(crate) fn of(private: &File) -> io::Result<Self> {
         // Test seam: a power loss while the backing store replays its log.
         fault::hit(fault::Point::Attach)?;
-        let dir = File::from(fs::openat2(
-            fs::CWD,
-            root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )?);
-        Ok(Self(dir))
+        Ok(Self(private.try_clone()?))
     }
 
     pub(crate) fn existing(&self, name: &str, flags: OFlags) -> io::Result<Option<File>> {

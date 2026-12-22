@@ -8,8 +8,8 @@ use super::independent_b::{Reply, Request, Wire};
 use super::*;
 use crate::nfs::seam::{self, Site};
 use crate::volume::{
-    DurableDirectory, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, arm_fault, ext4::Ext4,
-    object_id, scan_reserving,
+    DurableDirectory, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot, arm_fault,
+    ext4::Ext4, object_id, scan_reserving,
 };
 use rustix::{
     fs::{OFlags, fcntl_getfl},
@@ -88,11 +88,8 @@ fn the_durable_directory_opens_only_a_directory_and_refuses_links_with_the_kerne
     let scratch = Scratch::new()?;
     let file = scratch.0.join("plain");
     private_file(&file, b"x")?;
-    assert!(
-        DurableDirectory::open(&file).is_err(),
-        "a file is no directory"
-    );
-    let dir = DurableDirectory::open(&scratch.0)?;
+    assert!(VolumeRoot::open(&file).is_err(), "a file is no directory");
+    let dir = DurableDirectory::of(&fs::File::open(&scratch.0)?)?;
     assert!(dir.existing("missing", OFlags::PATH)?.is_none());
     // The flags the caller passes are used, and close-on-exec is added.
     let held = dir
@@ -127,7 +124,7 @@ fn the_durable_directory_opens_only_a_directory_and_refuses_links_with_the_kerne
 #[test]
 fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> Result<()> {
     let scratch = Scratch::new()?;
-    let dir = DurableDirectory::open(&scratch.0)?;
+    let dir = DurableDirectory::of(&fs::File::open(&scratch.0)?)?;
     let seen = Held::default();
     let sink = Rc::clone(&seen);
     let mode = Rc::new(RefCell::new(None));
@@ -322,7 +319,7 @@ fn an_entry_with_the_root_or_pseudo_identity_refuses_the_scan() -> Result<()> {
 fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
     const KEY: [u8; 32] = [3; 32];
     let scratch = Scratch::new()?;
-    let (mut snapshot, _) = Snapshot::load(&scratch.0, &KEY)?;
+    let (mut snapshot, _) = Snapshot::load(&fs::File::open(&scratch.0)?, &KEY)?;
     snapshot.stamp_with(1);
     let full: Records = (0..SNAPSHOT_LIMIT)
         .map(|i| {
@@ -333,7 +330,7 @@ fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
         .collect();
     snapshot.store(&full)?;
     assert_eq!(
-        Snapshot::load(&scratch.0, &KEY)?.1,
+        Snapshot::load(&fs::File::open(&scratch.0)?, &KEY)?.1,
         full,
         "a full snapshot loads"
     );
@@ -341,14 +338,14 @@ fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
     let mut open = std::fs::OpenOptions::new().append(true).open(&file)?;
     std::io::Write::write_all(&mut open, b"x")?;
     assert!(
-        Snapshot::load(&scratch.0, &KEY).is_err(),
+        Snapshot::load(&fs::File::open(&scratch.0)?, &KEY).is_err(),
         "bytes after a full snapshot"
     );
     fs::remove_file(&file)?;
     let made = std::process::Command::new("mkfifo").arg(&file).status()?;
     assert!(made.success(), "mkfifo");
     let (done, result) = std::sync::mpsc::channel();
-    let root = scratch.0.clone();
+    let root = fs::File::open(&scratch.0)?;
     std::thread::spawn(move || {
         done.send(Snapshot::load(&root, &KEY).is_err()).ok();
     });

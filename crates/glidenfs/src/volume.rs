@@ -20,7 +20,7 @@ use std::{
     io,
     os::{
         fd::AsRawFd,
-        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{FileExt, MetadataExt},
     },
     path::Path,
     sync::{
@@ -78,6 +78,7 @@ mod persistent_rows;
 mod readdir;
 pub(crate) mod records;
 mod recovery;
+mod root;
 #[cfg(test)]
 mod seams;
 mod shared;
@@ -93,6 +94,7 @@ pub(crate) mod unprivileged;
 mod wire;
 mod writeback;
 use args::Secinfo;
+pub(crate) use root::VolumeRoot;
 pub(crate) use stateid::StateId;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -117,15 +119,11 @@ struct Root {
 // change value of this instance lies above every earlier one's. An export
 // without recovery state has no earlier instance to repeat. Returns the write
 // verifier and the epoch.
-fn instance_epoch(path: &Path, recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u64)> {
+fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u64)> {
     let Some(index) = recovery else {
         return Ok((random()?, 1));
     };
-    let verifier = epoch::reserve(
-        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-        &index.key,
-        &index.root,
-    )?;
+    let verifier = epoch::reserve(&index.private, &index.key, &index.root)?;
     Ok((verifier, epoch::counter(verifier, &index.key)))
 }
 
@@ -225,20 +223,12 @@ impl Shares {
 pub(crate) struct LockedRoot(File);
 
 impl LockedRoot {
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (OFlags::DIRECTORY | OFlags::NOFOLLOW)
-                    .bits()
-                    .try_into()
-                    .map_err(io::Error::other)?,
-            )
-            .open(path)?;
+    /// Lock the client tree behind `tree` against every other server.
+    pub(crate) fn lock(tree: File) -> io::Result<Self> {
         // Cooperative exclusion on this host only. The launcher must fence
         // other writers before attaching persistent storage on another host.
-        fs::flock(&file, fs::FlockOperation::NonBlockingLockExclusive)?;
-        Ok(Self(file))
+        fs::flock(&tree, fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self(tree))
     }
 }
 
@@ -250,13 +240,18 @@ impl Volume {
     #[cfg(test)]
     fn build(path: &Path, exports: usize, persistent: bool) -> io::Result<Self> {
         // Unit fixtures share a directory without serving it.
-        Self::from_root(File::open(path)?, path, exports, persistent, Shares::solo())
+        let private = match path.parent() {
+            Some(root) if persistent => Some(File::open(root)?),
+            _ => None,
+        };
+        Self::from_root(File::open(path)?, private, exports, Shares::solo())
     }
+    /// `private` is the directory of the server's own files; without one the
+    /// export keeps no recovery state.
     fn from_root(
         file: File,
-        path: &Path,
+        private: Option<File>,
         exports: usize,
-        persistent: bool,
         shares: Shares,
     ) -> io::Result<Self> {
         let metadata = file.metadata()?;
@@ -265,8 +260,8 @@ impl Volume {
         if exports == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let (recovery, catalog) = if persistent {
-            let (index, catalog) = recovery::Index::load(path, &file, &metadata, exports)?;
+        let (recovery, catalog) = if let Some(private) = private {
+            let (index, catalog) = recovery::Index::load(private, &file, &metadata, exports)?;
             (Some(index), catalog)
         } else {
             (None, catalog::Catalog::new(exports))
@@ -276,10 +271,10 @@ impl Volume {
             None => (random::<8>()?.to_vec(), random::<16>()?.to_vec(), random()?),
         };
         // Fail before READY if the filesystem cannot validate cold identities.
-        if !persistent {
+        if recovery.is_none() {
             recovery::object_id(&identity_key, &file, &metadata)?;
         }
-        let (verifier, epoch) = instance_epoch(path, recovery.as_ref())?;
+        let (verifier, epoch) = instance_epoch(recovery.as_ref())?;
         let change_seed = glidenfs_kernels::change::seed(epoch)
             .ok_or_else(|| io::Error::other("change attribute epochs exhausted"))?;
         let root = Root {

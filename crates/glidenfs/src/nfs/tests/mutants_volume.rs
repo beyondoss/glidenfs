@@ -10,7 +10,7 @@ use crate::status::{
     ACCESS, DELAY, EXIST, FBIG, GRACE, INVAL, IO, ISDIR, NAMETOOLONG, NO_SPACE, NOENT, NOTDIR,
     PERM, ROFS, SERVERFAULT, STALE, SYMLINK, XDEV,
 };
-use crate::volume::{LockedRoot, arm_fault};
+use crate::volume::{LockedRoot, Shares, VolumeRoot, arm_fault, ext4::Ext4};
 use rustix::io::Errno;
 use std::path::Path;
 
@@ -73,23 +73,50 @@ fn an_errno_maps_to_the_status_the_rfc_numbers_for_it() {
 }
 
 // RFC 8881 §4.2.2: nothing outside the export is reachable, and a symbolic
-// link is outside by name. An export root is a directory the server opens
-// itself, not through a link: a regular file and a symbolic link to a
-// directory are refused, the directory itself is served.
+// link is outside by name. The volume root and its `v000` are directories the
+// server opens itself, never through a link.
 #[test]
 fn an_export_root_is_a_directory_opened_without_following_a_link() -> Result<()> {
     let base =
         std::env::temp_dir().join(format!("glidenfs-root-{:x}", u64::from_be_bytes(random()?)));
-    fs::create_dir_all(base.join("real"))?;
-    fs::write(base.join("file"), b"")?;
-    std::os::unix::fs::symlink(base.join("real"), base.join("link"))?;
-    let served = LockedRoot::open(&base.join("real")).is_ok();
-    let file = LockedRoot::open(&base.join("file")).is_err();
-    let link = LockedRoot::open(&base.join("link")).is_err();
+    fs::create_dir_all(base.join("real/v000"))?;
+    fs::create_dir(base.join("file"))?;
+    fs::write(base.join("file/v000"), b"")?;
+    fs::create_dir(base.join("tree-link"))?;
+    std::os::unix::fs::symlink(base.join("real/v000"), base.join("tree-link/v000"))?;
+    std::os::unix::fs::symlink(base.join("real"), base.join("root-link"))?;
+    let open = |name: &str| VolumeRoot::open(&base.join(name));
+    let served = open("real").is_ok();
+    let refused = ["file", "tree-link", "root-link"].map(|name| open(name).is_err());
     fs::remove_dir_all(&base)?;
     assert!(served, "a directory");
-    assert!(file, "a regular file");
-    assert!(link, "a symbolic link");
+    assert_eq!(refused, [true; 3], "a file, a linked v000, a linked root");
+    Ok(())
+}
+
+// design-owners.md §4.8 step 8: the export process serves from descriptors, so
+// a volume root it can no longer reach by path still attaches, recovers and
+// keeps its records in the same directory.
+#[test]
+fn an_export_attaches_from_its_descriptors_alone() -> Result<()> {
+    let ext4 = Ext4::new()?;
+    let mount = ext4.export().with_file_name("");
+    let (root, moved) = (mount.join("volume"), mount.join("moved"));
+    fs::create_dir_all(root.join("v000"))?;
+    for name in [".glidenfs-key", ".glidenfs-epoch"] {
+        fs::copy(mount.join(name), root.join(name))?;
+    }
+    let held = VolumeRoot::open(&root)?;
+    fs::rename(&root, &moved)?;
+    let mut volume = Volume::attach(
+        LockedRoot::lock(held.tree)?,
+        &held.private,
+        1,
+        true,
+        Shares::solo(),
+    )?;
+    volume.configure_recovery(b"scope")?;
+    assert!(!root.exists() && moved.join(".glidenfs-epoch").exists());
     Ok(())
 }
 

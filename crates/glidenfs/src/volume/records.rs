@@ -7,7 +7,7 @@
 use super::snapshot::{self, Kind, Snapshot};
 use crate::core::Server;
 use glidenfs_state::{Done, Recovered, Recovery, Work};
-use std::{io, path::Path};
+use std::{fs::File, io};
 
 /// The most records the snapshot holds.
 #[cfg(test)]
@@ -39,14 +39,14 @@ pub(crate) struct Records {
 }
 
 impl Records {
-    /// Read the snapshot under `root`. `bind` checks it against the epoch
+    /// Read the snapshot in `private`. `bind` checks it against the epoch
     /// counter and gives the stamp for later writes; a failure stops startup.
     pub(crate) fn load(
-        root: &Path,
+        private: &File,
         key: Id,
         bind: impl FnOnce(Option<u64>) -> io::Result<u64>,
     ) -> io::Result<Self> {
-        let (mut snapshot, records) = Snapshot::load(root, &key)?;
+        let (mut snapshot, records) = Snapshot::load(private, &key)?;
         let epoch = bind(snapshot.loaded())?;
         snapshot.stamp_with(epoch);
         Ok(Self {
@@ -200,7 +200,7 @@ mod tests {
     fn a_new_incarnation_replaces_the_record_and_a_failed_write_stops_the_book() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("glidenfs-records-{}", std::process::id()));
         std::fs::create_dir(&root)?;
-        let open = || Records::load(&root, [7; 32], |_| Ok(1));
+        let open = || Records::load(&File::open(&root)?, [7; 32], |_| Ok(1));
         let checked = (|| -> io::Result<()> {
             let mut book = open()?;
             let owner = book.owner(b"client");

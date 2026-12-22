@@ -4,8 +4,8 @@ use super::durable::Directory;
 use rustix::fs::OFlags;
 use std::{
     collections::BTreeMap,
+    fs::File,
     io::{self, Read},
-    path::Path,
 };
 
 const FILE: &str = ".glidenfs-clients";
@@ -52,8 +52,8 @@ impl Snapshot {
         self.epoch = epoch;
     }
 
-    pub(crate) fn load(root: &Path, key: &[u8; 32]) -> io::Result<(Self, Records)> {
-        let dir = Directory::open(root)?;
+    pub(crate) fn load(private: &File, key: &[u8; 32]) -> io::Result<(Self, Records)> {
+        let dir = Directory::of(private)?;
         let mut snapshot = Self {
             dir,
             key: *key,
@@ -134,6 +134,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::{
         fs::{self, DirBuilder, OpenOptions},
         io::Write,
@@ -146,7 +147,7 @@ mod tests {
         let id = getrandom::u64().map_err(io::Error::other)?;
         let path = std::env::temp_dir().join(format!("glidenfs-clients-{id:x}"));
         DirBuilder::new().mode(0o700).create(&path)?;
-        let (snapshot, records) = Snapshot::load(&path, &KEY)?;
+        let (snapshot, records) = Snapshot::load(&File::open(&path)?, &KEY)?;
         assert!(records.is_empty());
         let result = test(&path, snapshot);
         fs::remove_dir_all(path)?;
@@ -169,7 +170,7 @@ mod tests {
             let path = root.join(FILE);
             let legacy = tagged([b"GNFSCL01".as_slice(), &[1; 32], &[2; 32]].concat());
             fs::write(&path, &legacy)?;
-            let (restarted, records) = Snapshot::load(root, &KEY)?;
+            let (restarted, records) = Snapshot::load(&File::open(root)?, &KEY)?;
             assert_eq!(records.len(), 2);
             assert_eq!(fs::read(&path)?, legacy);
             restarted.store(&records)?;
@@ -219,11 +220,11 @@ mod tests {
                 .write(true)
                 .open(root.join(TEMP))?
                 .write_all(b"incomplete")?;
-            let (restarted, restored) = Snapshot::load(root, &KEY)?;
+            let (restarted, restored) = Snapshot::load(&File::open(root)?, &KEY)?;
             assert_eq!(restored, records);
             restarted.store(&Records::new())?;
             assert_ne!(fs::metadata(path)?.ino(), old.ino());
-            assert!(Snapshot::load(root, &KEY)?.1.is_empty());
+            assert!(Snapshot::load(&File::open(root)?, &KEY)?.1.is_empty());
             Ok(())
         })
     }
@@ -232,15 +233,15 @@ mod tests {
     fn reject_wrong_identity_damage_and_truncation() -> io::Result<()> {
         fixture(|root, snapshot| {
             snapshot.store(&Records::from([(record(1), Kind::Eligible)]))?;
-            assert!(Snapshot::load(root, &[1; 32]).is_err());
+            assert!(Snapshot::load(&File::open(root)?, &[1; 32]).is_err());
             let path = root.join(FILE);
             let mut bytes = fs::read(&path)?;
             let last = bytes.last_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
             *last ^= 1;
             fs::write(&path, bytes)?;
-            assert!(Snapshot::load(root, &KEY).is_err());
+            assert!(Snapshot::load(&File::open(root)?, &KEY).is_err());
             fs::write(path, [])?;
-            assert!(Snapshot::load(root, &KEY).is_err());
+            assert!(Snapshot::load(&File::open(root)?, &KEY).is_err());
             Ok(())
         })
     }
@@ -259,7 +260,7 @@ mod tests {
             let duplicate =
                 Records::from([(record(0), Kind::Eligible), (other, Kind::Participant)]);
             assert!(snapshot.store(&duplicate).is_err());
-            assert_eq!(Snapshot::load(root, &KEY)?.1, records);
+            assert_eq!(Snapshot::load(&File::open(root)?, &KEY)?.1, records);
             Ok(())
         })
     }
@@ -296,7 +297,7 @@ mod tests {
                     .collect(),
             ] {
                 fs::write(root.join(FILE), tagged(body))?;
-                assert!(Snapshot::load(root, &KEY).is_err());
+                assert!(Snapshot::load(&File::open(root)?, &KEY).is_err());
             }
             Ok(())
         })
@@ -311,7 +312,7 @@ mod tests {
                 symlink(&target, root.join(name))?;
                 assert!(snapshot.store(&Records::new()).is_err());
                 if name == FILE {
-                    assert!(Snapshot::load(root, &KEY).is_err());
+                    assert!(Snapshot::load(&File::open(root)?, &KEY).is_err());
                 }
                 assert_eq!(fs::read(&target)?, b"original");
                 fs::remove_file(root.join(name))?;

@@ -33,7 +33,9 @@ impl Book {
     }
 
     fn on_disk(&self) -> Result<Vec<(Vec<u8>, u64, Kind)>> {
-        let records = Records::load(&self.0.root, KEY, |epoch| Ok(epoch.unwrap_or(0)))?;
+        let records = Records::load(&std::fs::File::open(&self.0.root)?, KEY, |epoch| {
+            Ok(epoch.unwrap_or(0))
+        })?;
         let mut found: Vec<_> = records
             .recovery(0)
             .records
@@ -172,7 +174,9 @@ fn deadline_withdraws_clients_before_new_grants() -> Result<()> {
 }
 
 fn book_owner(book: &Book, co_ownerid: &[u8]) -> Result<Vec<u8>> {
-    let records = Records::load(&book.0.root, KEY, |epoch| Ok(epoch.unwrap_or(0)))?;
+    let records = Records::load(&std::fs::File::open(&book.0.root)?, KEY, |epoch| {
+        Ok(epoch.unwrap_or(0))
+    })?;
     Ok(records.owner(co_ownerid))
 }
 
@@ -235,7 +239,9 @@ fn progress_extends_recovery_but_cannot_hold_it_indefinitely() -> Result<()> {
 fn full_snapshot_delays_new_completions_without_losing_prior_records() -> Result<()> {
     let book = Book::new()?;
     {
-        let mut records = Records::load(&book.0.root, KEY, |epoch| Ok(epoch.unwrap_or(0)))?;
+        let mut records = Records::load(&std::fs::File::open(&book.0.root)?, KEY, |epoch| {
+            Ok(epoch.unwrap_or(0))
+        })?;
         for n in 0..LIMIT {
             let owner = records.owner(&n.to_be_bytes());
             records
