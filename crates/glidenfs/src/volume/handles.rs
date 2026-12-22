@@ -139,6 +139,7 @@ impl Files<'_> {
 
     /// Whether this COMPOUND may not wait and `name` would make it: a test
     /// stands in for the disk.
+    #[cfg_attr(not(test), allow(unused_variables, clippy::unused_self))]
     fn would_wait_for(&self, name: &[u8]) -> Result<()> {
         #[cfg(test)]
         if crate::nfs::seam::slow(
@@ -150,8 +151,6 @@ impl Files<'_> {
             waited.set(true);
             return Err(DELAY);
         }
-        #[cfg(not(test))]
-        let _ = name;
         Ok(())
     }
 

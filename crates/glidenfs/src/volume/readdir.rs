@@ -443,17 +443,10 @@ impl Files<'_> {
             used += 1;
             Ok(true)
         };
+        let (who, anchor) = (self.caller(), anchor.as_deref());
         let eof = match &dir {
             Some((id, pin)) => {
-                let listed = enumerate(
-                    &self.caller(),
-                    pin,
-                    &mut saved,
-                    change,
-                    cookie,
-                    anchor.as_deref(),
-                    visit,
-                );
+                let listed = enumerate(&who, pin, &mut saved, change, cookie, anchor, visit);
                 lock(&self.volume.listings)?.keep(*id, saved);
                 listed?
             }
