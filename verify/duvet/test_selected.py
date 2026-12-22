@@ -9,8 +9,8 @@ ENTRIES = ("/10/040700/1000/1000/.//\n/2/040700/1000/1000/..//\n"
 IMAGE = (0x123456789ABCDEF0).to_bytes(8, "big") * 512 + bytes(1048576 - 4096)
 TRACE = ("EXT4_SELECTED dev 253,16 data 12 item 11\n"
          "# entries-in-buffer/entries-written: 2/2   #P:2\n"
-         " glidenfs-3 [001] ..... 0.123456: ext4_sync_file_enter: dev 253,16 ino 12 parent 10 datasync 0 \n"
-         " glidenfs-3 [000] ..... 0.123463: ext4_sync_file_exit: dev 253,16 ino 12 ret 0\n"
+         " nfs-worker-3 [001] ..... 0.123456: ext4_sync_file_enter: dev 253,16 ino 12 parent 10 datasync 0 \n"
+         " nfs-worker-3 [000] ..... 0.123463: ext4_sync_file_exit: dev 253,16 ino 12 ret 0\n"
          "EXT4_SYNC dev 253,16 ino 12  enter 1 exit 1 failed 0 intact 1\n")
 
 
@@ -61,14 +61,14 @@ class SelectedDisk(unittest.TestCase):
 class SelectedTrace(unittest.TestCase):
     def test_one_sync_on_monitored_data(self):
         sync_trace(TRACE, True, "12", False, "11")
-        sync_trace(TRACE.replace("glidenfs", "nfsd"), False, "12", False, "11")
+        sync_trace(TRACE.replace("nfs-worker", "nfsd"), False, "12", False, "11")
         sync_trace(TRACE, True, "12", False)
 
     def test_selection_identity_and_counts(self):
         for old, new in (("EXT4_SELECTED", "OTHER"), ("253,16 data", "253,17 data"),
                          ("data 12", "data 11"), ("item 11", "item 12"), ("ino 12", "ino 11"),
                          ("2/2", "4/4"), ("2/2", "2/4"), ("ret 0", "ret 5"),
-                         ("glidenfs-3", "nfsd-3")):
+                         ("nfs-worker-3", "nfsd-3")):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 sync_trace(TRACE.replace(old, new), True, "12", False, "11")
         for extra in TRACE.splitlines():

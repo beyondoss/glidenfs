@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import (decode, open_file, pairs, require, sequenced, server_id, stateid,
+from commit_wire import (SERVER_THREAD, decode, open_file, pairs, require, sequenced, server_id, stateid,
                          words, write_attrs)
 from ext4_time import recovered_linked, recovered_mtime
 import commit_linked
@@ -225,7 +225,7 @@ def reconnect(ports):
 
 
 def sync_trace(trace, candidate, inode, held, item_inode=None):
-    actor = "glidenfs" if candidate else "nfsd"
+    actor = SERVER_THREAD if candidate else "nfsd"
     sync = re.findall(r"^EXT4_SYNC (dev \d+,\d+) ino (\d+) +enter 1 exit 1 failed 0 intact 1$",
                       trace, re.M)
     require(len(sync) == 1 and sync[0][1] == inode, "ext4 sync")

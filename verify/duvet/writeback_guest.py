@@ -9,7 +9,12 @@ from commit_wire import require
 SCRIPTS = Path(__file__).resolve().parents[1] / "linux"
 ZERO = sha256(bytes(8192)).hexdigest()
 EIO = "fault-dd: fsync failed for 'standard output': Input/output error"
-FENCE = "export writeback failed, recovery required: Input/output error (os error 5)"
+
+
+def fence(port):
+    # Every export process names its diagnostics after its port (report.rs),
+    # so this also says which export failed.
+    return f"export {port}: export writeback failed, recovery required: Input/output error (os error 5)"
 
 
 def guest(directory: Path, server: str | None, kernel: str, healthy: bytes | None, trial):
@@ -35,7 +40,7 @@ def mapping(trace, server, kernel, trial, scripts, extra=""):
             == expected, "guest scripts")
     # The guest serial log also contains unrelated nfsd startup messages.
     rows = (line.rstrip() for line in body.splitlines() if re.search(
-        r"^ *0: |^\d+ \d+ |/run/(actual|file-bytes)|Buffer I/O error|^fault-dd:|^FAULT |^export writeback" + extra, line))
+        r"^ *0: |^\d+ \d+ |/run/(actual|file-bytes)|Buffer I/O error|^fault-dd:|^FAULT |^export \d+: export writeback" + extra, line))
     extent = re.fullmatch(r" *0: +0\.\. *(\d+): +(\d+)\.\. *(\d+): +(\d+): *(?:last,eof)?",
                           next(rows, ""))
     require(extent and body.startswith("File size of data is 1048576 (256 blocks of 4096 bytes)\n"),
@@ -80,7 +85,8 @@ def observations(stdout, trace, server, kernel, healthy, trial):
         fault, good = (tuple(map(int, value.split(":"))) for value in before.group(6, 7))
         require(min(*fault, *good) > 0 and fault[0] != good[0], "neighbor devices")
         direct(rows)
-        require(next(rows, None) == FENCE, "fault EIO")
+        # fault-neighbor relays the faulted export to 3049.
+        require(next(rows, None) == fence(3049), "fault EIO")
         identity, _, digest = next(rows, "").partition(" sha256=")
         require(identity == before[0].split(" sha256=")[0].replace("phase=before", "phase=after"),
                 "neighbor identity")

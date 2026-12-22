@@ -26,8 +26,8 @@ class ReplyBoundary(unittest.TestCase):
 class GuestTrace(unittest.TestCase):
     def test_seed_and_every_sync_counter_must_match(self):
         record = ("# entries-in-buffer/entries-written: 2/2   #P:2\n"
-                  " glidenfs-3 [001] ..... 0.123456: ext4_sync_file_enter: dev 253,16 ino 14 parent 11 datasync 0 \n"
-                  " glidenfs-3 [000] ..... 0.123463: ext4_sync_file_exit: dev 253,16 ino 14 ret 0\n"
+                  " nfs-worker-3 [001] ..... 0.123456: ext4_sync_file_enter: dev 253,16 ino 14 parent 11 datasync 0 \n"
+                  " nfs-worker-3 [000] ..... 0.123463: ext4_sync_file_exit: dev 253,16 ino 14 ret 0\n"
                   "EXT4_SYNC dev 253,16 ino 14  enter 1 exit 1 failed 0 intact 1\n"
                   "EXT4_TIME total_us 7 max_us 7 p50_us 7 p95_us 7 p99_us 7\n")
         trace = "BUDGET SEED 42 dev 253,16 ino 14\n"
@@ -39,10 +39,10 @@ class GuestTrace(unittest.TestCase):
         status = "READY\n" + "OBSERVED BUDGET 1\n" * 91 + "OBSERVED BUDGET END\n"
         self.assertEqual(snapshots(status, trace, 42, True), [1] * 91)
         for start, wrong in (("SEED 42", "SEED 43"), (digest, "0"*64),
-                             ("BUDGET EVENT glidenfs-3", "BUDGET EVENT nfsd-3"),
+                             ("BUDGET EVENT nfs-worker-3", "BUDGET EVENT nfsd-3"),
                              ("ino 14  enter", "ino 13  enter"), ("total_us 7", "total_us 6"),
                              ("BUDGET END", "BUDGET STOP"),
-                             ("ret 0", "ret 5"), ("glidenfs-3", "nfsd-3"),
+                             ("ret 0", "ret 5"), ("nfs-worker-3", "nfsd-3"),
                              ("exit 1", "exit 0"), ("failed 0", "failed 1"), ("2/2", "2/3"),
                              ("intact 1", "intact 0"), ("BUDGET 1", "BUDGET 2"), (record, "")):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "budget"):

@@ -3,8 +3,8 @@ from hashlib import sha256
 import re
 
 from commit_limits import images
-from commit_wire import require
-from writeback_guest import FENCE
+from commit_wire import SERVER_THREAD, require
+from writeback_guest import fence
 
 
 def check(stdout: str, stderr: str, kernel: str, server: str | None):
@@ -65,7 +65,7 @@ def check(stdout: str, stderr: str, kernel: str, server: str | None):
     sample = take("COMMIT_IO held" + progress, "held device")
     device = f"{sample[2]},16"
     take(r"# entries-in-buffer/entries-written: 1/1 +#P:2", "held count")
-    task = "glidenfs" if server else "nfsd"
+    task = SERVER_THREAD if server else "nfsd"
     held = take(rf"HELD_ENTRY ({task}-[1-9]\d*) (\d+\.\d{{6}}): dev {device} ino ([1-9]\d*)", "held entry")
     key = f"dev {device} ino {held[3]}"
     # The vdb journal WRITE failed separately from the cache guest's
@@ -77,7 +77,7 @@ def check(stdout: str, stderr: str, kernel: str, server: str | None):
     require(0 < sector < 131072 and not first <= sector <= last
             and float(error[1]) <= float(abort[1]), "cache journal sector or ordering")
     if server:
-        take(re.escape(FENCE), "export failure")
+        take(re.escape(fence(2049)), "export failure")
     selected = take(rf"EXT4_SELECTED dev {device} data {held[3]} item ([1-9]\d*)", "selected data")
     completed = take("COMMIT_IO sync" + progress, "sync device")
     require(selected[1] != held[3] and completed[2] == sample[2]

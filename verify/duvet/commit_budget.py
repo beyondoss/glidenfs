@@ -7,7 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import decode, open_file, pairs, require, sequenced, stateid, words
+from commit_wire import SERVER_THREAD, decode, open_file, pairs, require, sequenced, stateid, words
 
 
 def boundary(cached, response, cache, tail, overflow):
@@ -250,7 +250,7 @@ def snapshots(stdout, stderr, nonce, candidate):
     require(len(final) == 2 * counts[-1] > 0 and all(s.startswith("BUDGET EVENT ") for s in final),
             "budget full trace")
     raw = [s.removeprefix("BUDGET EVENT ").strip() for s in final]
-    totals = events(raw, "glidenfs" if candidate else "nfsd", seed[1])
+    totals = events(raw, SERVER_THREAD if candidate else "nfsd", seed[1])
     require(all(n < len(totals) and totals[n] == t for n, t in zip(counts, times, strict=True)),
             "budget event totals")
     # sync.awk reprints the first completed pair at every snapshot.

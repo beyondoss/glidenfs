@@ -6,8 +6,8 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from commit_wire import require
-from writeback_guest import EIO, FENCE, direct, mapping
+from commit_wire import SERVER_THREAD, require
+from writeback_guest import EIO, direct, fence, mapping
 from writeback_overlap import controls, wire
 
 
@@ -25,7 +25,7 @@ def guest(stdout, log, server, kernel, trial, same):
         require(re.fullmatch(rf"# entries-in-buffer/entries-written: {n}/{n} +#P:2", next(rows, "")),
                 "overlap trace count")
 
-    task = "glidenfs" if server else "nfsd"
+    task = SERVER_THREAD if server else "nfsd"
     count(1)
     line = next(rows, "")
     held = re.fullmatch(rf"HELD_ENTRY ({task}-[1-9]\d*) (\d+\.\d{{6}}): {key}", line)
@@ -35,7 +35,7 @@ def guest(stdout, log, server, kernel, trial, same):
     require(re.fullmatch(rf"(?:\[ *\d+\.\d+\] )?Buffer I/O error on device dm-0, logical block {block}",
                          next(rows, "")), "overlap failed block")
     if server:
-        require(next(rows, None) == FENCE, "overlap export failure")
+        require(next(rows, None) == fence(2049), "overlap export failure")
     count(2)
     prefix = rf" *{held[1]} +\[00[01]\] +\S+ +"
     require(re.fullmatch(prefix + re.escape(held[2]) + rf": ext4_sync_file_enter: {key} parent \d+ datasync 0",
@@ -65,7 +65,7 @@ def guest_controls(stdout, log, server, kernel, trial, same):
         ("missing sample", r"^HELD_ENTRY [^\n]+\n", "", "overlap entry"),
         ("trace loss", r"1/1 +#P", "1/2 #P", "overlap trace count"),
         ("device error", r"logical block \d+", "logical block 0", "overlap failed block"),
-        ("failed export", re.escape(FENCE), "", "overlap export failure"),
+        ("failed export", re.escape(fence(2049)), "", "overlap export failure"),
         ("successful sync", "ret -5", "ret 0", "overlap sync exit"),
         ("witness success", re.escape(EIO), "", "overlap independent EIO"),
         ("changed data", r"^\w+  /run/actual$", "changed  /run/actual", "direct reads"),
