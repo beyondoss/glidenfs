@@ -293,7 +293,7 @@ fn execute(
         out.words(&[code.wire(), OK.0]);
         let following = count - index - 1;
         let budget = Budget::new(room(out, limit), following, too_big.0)
-        .before(ops.code(index + 1), ops.code(index + 2));
+            .before(ops.code(index + 1), ops.code(index + 2));
         // Earlier operations in this COMPOUND may have blocked past another
         // client's deadline. Recheck before granting a lock or share.
         if code.grants_state() {
