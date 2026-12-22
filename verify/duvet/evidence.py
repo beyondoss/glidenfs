@@ -525,6 +525,10 @@ STEP_NEEDS = {
     "overlap": (OVERLAP, "writeback", "upstream"),
     "ranges": ("upstream",),
     "cache_writeback": (CACHE_WRITEBACK, "ranges"),
+    # These decode their captures with the XDR bindings `upstream` copies into the run.
+    "restart": ("upstream",),
+    "resend": ("upstream",),
+    "ranges": ("upstream",),
     "reclaim": ("ranges",),
     **{p: ("live_ext4_commit_" + p, "upstream") for p in BOUNDARY_STEPS},
     **{"rows_" + name: (*table.live_steps(), *(("upstream",) if table.needs_pynfs() else ()))
