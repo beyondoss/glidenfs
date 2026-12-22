@@ -292,6 +292,20 @@ impl<T: Transport> Serving<'_, T> {
         Ok(())
     }
 
+    /// Read the next record, waiting for a large buffer if it needs one.
+    fn receive(&self, input: &mut impl Inbound, record: &mut Buffer) -> io::Result<()> {
+        // RFC 2203 context tokens fit a small record, so a peer that has yet
+        // to authenticate never gets a large buffer.
+        let max = if input.unauthenticated()? {
+            SMALL_RECORD
+        } else {
+            MAX_RECORD
+        };
+        read_record(input, record, max, |record| {
+            self.replies.wait_for_large(record, self.stop)
+        })
+    }
+
     /// Post the reply in `out`, leaving a fresh frame there.
     fn send(&self, out: &mut ReplyFrame) -> io::Result<()> {
         self.replies.post(std::mem::replace(out, self.frame()));
@@ -439,16 +453,7 @@ fn drive<T: Transport>(
         if !input.next_record(bindings)? {
             continue;
         }
-        // RFC 2203 context tokens fit a small record, so a peer that has yet
-        // to authenticate never gets a large buffer.
-        let max = if input.unauthenticated()? {
-            SMALL_RECORD
-        } else {
-            MAX_RECORD
-        };
-        read_record(&mut input, &mut request, max, |record| {
-            serving.replies.wait_for_large(record, serving.stop)
-        })?;
+        serving.receive(&mut input, &mut request)?;
         // Admission point. A stop after this check lets this RPC finish,
         // including its send, but never dispatches another buffered record.
         if serving.stop.load(Ordering::Acquire) {

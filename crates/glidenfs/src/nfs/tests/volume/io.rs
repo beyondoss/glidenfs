@@ -109,7 +109,7 @@ fn w_24_a_write_above_the_advertised_maximum_is_a_short_write() -> Result<()> {
     const WIRE_MAX: usize = 1 << 20;
     let f = Fixture::new()?;
     fs::write(f.root.join("file"), b"")?;
-    let data: Vec<u8> = (0..(WIRE_MAX as u32 + 2_000))
+    let data: Vec<u8> = (0..WIRE_MAX + 2_000)
         .map(|i| u8::try_from(i % 251).unwrap_or(0))
         .collect();
     let mut p = f.caller_sized(true, 1_052_672, 8192)?;

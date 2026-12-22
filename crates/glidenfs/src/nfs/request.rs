@@ -219,6 +219,14 @@ fn refuse_wrongsec(
     }
 }
 
+// The bytes left for results: under the channel's limit (the TCP record mark
+// is not part of it), and within the buffer, which no reply grows: a small one
+// that could not be made large bounds the results too.
+fn room(out: &Output, limit: usize) -> usize {
+    let buffered = out.0.capacity().max(crate::limits::BUFFER);
+    (limit + 4).min(buffered).saturating_sub(out.0.len())
+}
+
 // Write a failed operation's status into its header; the status, if any.
 fn record_error(
     op: OpCode,
@@ -284,15 +292,7 @@ fn execute(
         let offset = out.0.len();
         out.words(&[code.wire(), OK.0]);
         let following = count - index - 1;
-        // Skip the TCP record marker in the negotiated response size.
-        // No reply grows its buffer: a small one that could not be made large
-        // bounds the results too.
-        let buffered = out.0.capacity().max(crate::limits::BUFFER);
-        let budget = Budget::new(
-            (limit + 4).min(buffered).saturating_sub(out.0.len()),
-            following,
-            too_big.0,
-        )
+        let budget = Budget::new(room(out, limit), following, too_big.0)
         .before(ops.code(index + 1), ops.code(index + 2));
         // Earlier operations in this COMPOUND may have blocked past another
         // client's deadline. Recheck before granting a lock or share.

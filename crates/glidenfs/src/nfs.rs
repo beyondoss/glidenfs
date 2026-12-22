@@ -140,8 +140,7 @@ pub(crate) fn compound(
             reply_start,
             limit,
             too_big,
-            needs,
-            read_bytes,
+            costs,
         } => {
             let admitted = Admitted {
                 running,
@@ -152,8 +151,8 @@ pub(crate) fn compound(
                 reply_start,
                 count,
                 wrongsec: call.wrongsec,
-                needs,
-                read_bytes,
+                needs: costs.needs,
+                read_bytes: costs.read_bytes,
             };
             if call.defer {
                 call.deferred = Some(admitted);
@@ -181,9 +180,28 @@ enum Decoded {
         /// says it would not fit (RFC 8881 §2.10.6.4).
         limit: usize,
         too_big: Status,
-        needs: Needs,
-        read_bytes: usize,
+        costs: Costs,
     },
+}
+
+/// What running the operations after SEQUENCE may take.
+struct Costs {
+    /// What they may wait for.
+    needs: Needs,
+    /// The READ data they may return, under the channel's limit.
+    read_bytes: usize,
+}
+
+impl Costs {
+    fn of(ops: &Ops<'_, '_>, count: u32, limit: usize) -> Self {
+        let rest = || (1..count).filter_map(|i| ops.get(i));
+        Self {
+            needs: rest().map(Needs::of).max().unwrap_or(Needs::Memory),
+            read_bytes: rest()
+                .fold(0_usize, |sum, op| sum.saturating_add(op.read_count()))
+                .min(limit),
+        }
+    }
 }
 
 // Decode a COMPOUND of at most `N` operations into the stack, then answer it.
@@ -458,15 +476,7 @@ fn sequenced(
             reply_start: out.0.len(),
             limit,
             too_big,
-            needs: (1..count)
-                .filter_map(|i| ops.get(i))
-                .map(Needs::of)
-                .max()
-                .unwrap_or(Needs::Memory),
-            read_bytes: (1..count)
-                .filter_map(|i| ops.get(i))
-                .fold(0_usize, |sum, op| sum.saturating_add(op.read_count()))
-                .min(limit),
+            costs: Costs::of(ops, count, limit),
         },
         Admission::Refused(status) => return Err(status),
     })

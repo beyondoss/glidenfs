@@ -1,7 +1,7 @@
 //! The decoded arguments of EXCHANGE_ID, CREATE_SESSION and SEQUENCE, and
 //! who sent the request (RFC 8881 §18.35, §18.36, §18.46).
-use super::{Offer, StateProtection, read_channel};
-use crate::limits::{MAX_REQUEST, SMALL_REQUEST};
+use super::{Offer, StateProtection, capped, read_channel};
+use crate::limits::SMALL_REQUEST;
 use crate::nfs::error_size;
 use crate::xdr::{Input, Result, refusable};
 use glidenfs_kernels::admission::Principal;
@@ -73,8 +73,8 @@ impl CreateSessionArgs {
         //# send or process (ca_maxrequestsize), the maximum-sized reply they
         //# will return or process (ca_maxresponsesize), and the maximum-sized
         //# reply they will store in the reply cache (ca_maxresponsesize_cached).
-        let fore = read_channel(x, MAX_REQUEST)?;
-        let back = read_channel(x, SMALL_REQUEST)?;
+        let fore = read_channel(x)?;
+        let back = capped(read_channel(x)?, SMALL_REQUEST);
         let offer = refusable(Offer::read(x))?;
         Ok(Self {
             client,
