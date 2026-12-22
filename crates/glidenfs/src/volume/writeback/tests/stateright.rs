@@ -130,18 +130,23 @@ fn replay(volume: &Served, id: ObjectId, path: &Path, steps: &[Step]) -> Result<
                     gate.release(bad)?;
                     let answer = join(leader.take().ok_or(IO)?);
                     require(answer == if failed { Err(IO) } else { Ok(volume.verifier) })?;
+                    // The step that ended the flush decided every COMMIT parked
+                    // behind it, and one may now flush on its own thread. Let
+                    // them finish before the next step: its flush takes exactly
+                    // the writes made so far, and LINK's count holds no flush
+                    // but its own.
+                    for thread in follower.iter().map(|f| &f.0).chain(&overtaker) {
+                        while !thread.is_finished() {
+                            std::thread::yield_now();
+                        }
+                    }
                     if !failed {
                         synced = synced.max(start);
-                        // A follower with something to flush runs now: let it
-                        // finish before the next step, so it takes exactly the
-                        // writes made so far.
-                        if let Some((thread, observed, linked)) = &follower
+                        // A follower with something to flush has flushed.
+                        if let Some((_, observed, linked)) = &follower
                             && (*observed > start || *linked)
                             && end != Overtake
                         {
-                            while !thread.is_finished() {
-                                std::thread::yield_now();
-                            }
                             synced = revision;
                         }
                     }
