@@ -63,6 +63,19 @@ impl Admitted {
         self.read_bytes > SMALL_DATA
     }
 
+    /// The most data one of its READs returns in `out`. A small buffer serving
+    /// a request that wanted a large one: its READs share a small buffer's
+    /// data, so what follows them still fits.
+    fn most_read(&self, ops: &Ops<'_, '_>, out: &Output) -> usize {
+        if !self.wants_large_reply() || out.0.capacity() > crate::limits::BUFFER {
+            return usize::MAX;
+        }
+        let reads = (1..self.count)
+            .filter(|&i| ops.get(i).is_some_and(|op| op.read_count() > 0))
+            .count();
+        (SMALL_DATA / reads.max(1)) & !3
+    }
+
     /// What running it may wait for ([`super::placement`] decides where).
     pub(crate) fn needs(&self) -> Needs {
         self.needs
@@ -274,14 +287,7 @@ fn execute(
     let mut files = export.volume.compound(&export.core, running);
     files.services = export.services();
     files.must_not_wait = (!wait).then(Default::default);
-    // A small buffer serving a request that wanted a large one: its READs
-    // share a small buffer's data, so what follows them still fits.
-    if admitted.wants_large_reply() && out.0.capacity() <= crate::limits::BUFFER {
-        let reads = (1..count)
-            .filter(|&i| ops.get(i).is_some_and(|op| op.read_count() > 0))
-            .count();
-        files.most_read = (SMALL_DATA / reads.max(1)) & !3;
-    }
+    files.most_read = admitted.most_read(ops, out);
     let mut run = Execution {
         export,
         running,

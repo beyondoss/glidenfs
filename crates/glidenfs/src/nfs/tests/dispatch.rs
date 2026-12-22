@@ -1300,3 +1300,44 @@ fn a_large_record_before_authentication_closes_the_connection() -> Result<()> {
         })
     })
 }
+
+// A peer that reads a little at a time keeps restarting the send timeout; a
+// reply in a large buffer still has a total deadline (audit 7b3490ae finding
+// 15). Unit: the server's deadline is 30 s, longer than a test should wait.
+#[test]
+fn a_large_reply_read_in_drips_ends_at_its_deadline() -> std::io::Result<()> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096)?;
+    let (peer, _) = listener.accept()?;
+    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
+    let socket = Arc::new(Socket::new(peer, false));
+    socket.configure(std::time::Duration::from_secs(60))?;
+    let (_reader, replies) = crate::rpc::stream::split_with_large_deadline(
+        socket,
+        std::time::Duration::from_millis(500),
+    );
+    let pool = Arc::<crate::buffers::Buffers>::default();
+    let mut reply = crate::rpc::ReplyFrame::new(pool.take());
+    assert!(reply.enlarge(replies.share()), "no large buffer");
+    reply.0.resize(1 << 20, 0);
+    client.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let began = Instant::now();
+    let dripper = std::thread::spawn(move || {
+        let mut some = [0; 2048];
+        while matches!(Read::read(&mut client, &mut some), Ok(1..)) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    replies.post(reply);
+    replies.finish()?;
+    let ended = replies.failure();
+    let took = began.elapsed();
+    replies.close();
+    dripper
+        .join()
+        .map_err(|_| std::io::Error::other("dripper"))?;
+    assert!(ended.is_err(), "sent whole, after {took:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    Ok(())
+}

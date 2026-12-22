@@ -84,6 +84,13 @@ impl<K: Hash + Eq> Drop for Slot<K> {
 /// The connections each source address holds on one listener.
 pub(super) type Sources = Counted<IpAddr>;
 
+pub(super) fn sources() -> Sources {
+    Counted::new(
+        "source_connections_refused",
+        glidenfs_kernels::admission::may_connect,
+    )
+}
+
 /// Connections per listener that have not yet made an authenticated RPC.
 /// They hold a thread and a descriptor, so they get their own small pool
 /// (verify/isolation-design.md 3.3, M4): a flood of silent peers on one

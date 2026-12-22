@@ -345,6 +345,8 @@ fn krb5_krb5i_and_krb5p_calls_are_answered_under_their_own_service() -> io::Resu
 /// AUTH_ERROR (RFC 5531 §9).
 fn dead_contexts_are_refused() -> io::Result<()> {
     contexts_are_recycled_at_the_instant_they_end()?;
+    an_expired_context_leaves_the_table_whoever_holds_it()?;
+    a_principal_at_its_context_cap_is_reported_as_that()?;
     let idle = IDLE_CONTEXT + Duration::from_secs(1);
     type Age = fn(&mut Context, Duration);
     let cases: [(Age, u32); 3] = [
@@ -1041,7 +1043,6 @@ fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
 // context for the session's life; expiry must still take it out of the table
 // and give its principal's place back (audit 7b3490ae finding 12). An idle one
 // that is held stays.
-#[test]
 fn an_expired_context_leaves_the_table_whoever_holds_it() -> io::Result<()> {
     let base = Instant::now();
     for (expired, kept) in [(true, false), (false, true)] {
@@ -1065,7 +1066,6 @@ fn an_expired_context_leaves_the_table_whoever_holds_it() -> io::Result<()> {
 
 // The refusal of a principal's ninth context names that limit, not the
 // connection cap (audit 7b3490ae finding 18).
-#[test]
 fn a_principal_at_its_context_cap_is_reported_as_that() -> io::Result<()> {
     let p = peer()?;
     let name = b"mallory".to_vec();
