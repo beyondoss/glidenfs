@@ -1,84 +1,29 @@
-//! A single owner reads and writes each TCP stream, even when another
-//! transport changes its callback parameters via BACKCHANNEL_CTL.
+//! The callback state of one connection. Only its reader builds callbacks and
+//! matches their replies, even when another transport changes its callback
+//! parameters via BACKCHANNEL_CTL; other threads only mark it and wake it.
 use super::*;
-use crate::status::DELAY;
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use rustix::io::Errno;
-use std::{net::TcpStream, os::fd::OwnedFd};
+use crate::{status::DELAY, wake::Wake};
 
-pub(super) struct Wake {
-    fd: Option<OwnedFd>,
+/// What a session's callback state holds of a connection that carries it: a
+/// mark that there is something to send, and the connection's wakeup.
+pub(super) struct Signal {
+    wake: Arc<Wake>,
     dirty: AtomicBool,
 }
 
-impl Wake {
-    // A retransmitted CREATE_SESSION must still return its original
-    // grant when no spare eventfd is available. Poll only in that case.
-    fn wait_without_fd(&self, stream: &TcpStream) -> io::Result<bool> {
-        let deadline = Instant::now() + crate::rpc::BACK_WAIT;
-        let mut fds = [PollFd::new(stream, PollFlags::IN)];
-        while !self.dirty.load(Ordering::Acquire) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            let slice = remaining.min(std::time::Duration::from_millis(100));
-            // discard: TryFromIntError carries no information; the size is the caller's
-            let timeout = Timespec::try_from(slice).map_err(|_| io::ErrorKind::InvalidInput)?;
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(0) | Err(Errno::INTR) => continue,
-                Err(e) => return Err(e.into()),
-                Ok(_) => return Ok(true),
-            }
-        }
-        Ok(false)
-    }
-
+impl Signal {
     pub(super) fn notify(&self) {
-        if !self.dirty.swap(true, Ordering::AcqRel)
-            && let Some(fd) = &self.fd
-        {
-            // EAGAIN means the counter is already readable.
-            while rustix::io::write(fd, &1u64.to_ne_bytes()) == Err(Errno::INTR) {}
-        }
-    }
-
-    fn wait(&self, stream: &TcpStream) -> io::Result<bool> {
-        if self.dirty.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let Some(fd) = &self.fd else {
-            return self.wait_without_fd(stream);
-        };
-        let mut fds = [
-            PollFd::new(stream, PollFlags::IN),
-            PollFd::new(fd, PollFlags::IN),
-        ];
-        let timeout =
-            // discard: TryFromIntError carries no information; the size is the caller's
-            Timespec::try_from(crate::rpc::BACK_WAIT).map_err(|_| io::ErrorKind::InvalidInput)?;
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(0) => Err(io::ErrorKind::TimedOut.into()),
-            Err(Errno::INTR) => Ok(false),
-            Err(e) => Err(e.into()),
-            Ok(_) => {
-                let [_, event] = fds;
-                if event.revents().is_empty() {
-                    return Ok(true);
-                }
-                // Drain even when a buffered RPC has already processed the update.
-                match rustix::io::read(fd, &mut [0; 8]) {
-                    Ok(_) | Err(Errno::INTR | Errno::AGAIN) => Ok(false),
-                    Err(e) => Err(e.into()),
-                }
-            }
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.wake.notify();
         }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Links {
-    wake: Option<Arc<Wake>>,
+    /// The reader's wakeup, shared with the connection's reply stream.
+    wake: Arc<Wake>,
+    signal: Option<Arc<Signal>>,
     peers: Vec<Link>,
     xid: u32,
 }
@@ -87,7 +32,7 @@ struct Link {
     // A callback must never acquire a session reference during replacement.
     // That would race the registry's check for outstanding replay charges.
     channel: Weak<Backchannel>,
-    wake: Weak<Wake>,
+    signal: Weak<Signal>,
     epoch: Option<u64>,
     state: Probe,
     recall: Option<recall::Outstanding>,
@@ -111,7 +56,7 @@ impl Drop for Link {
         if routes.retired {
             return;
         }
-        routes.peers.retain(|peer| !peer.ptr_eq(&self.wake));
+        routes.peers.retain(|peer| !peer.ptr_eq(&self.signal));
         if self.recall.is_some() {
             routes.disconnected();
         }
@@ -127,10 +72,21 @@ impl Drop for Link {
 }
 
 impl Links {
-    pub(crate) fn wait(&self, stream: &TcpStream) -> io::Result<bool> {
-        self.wake
+    /// Wake `wake`'s waiter for callbacks. Before the first session attaches.
+    pub(crate) fn share_wake(&mut self, wake: Arc<Wake>) {
+        self.wake = wake;
+    }
+
+    /// Whether a callback waits to be sent.
+    pub(crate) fn pending(&self) -> bool {
+        self.signal
             .as_ref()
-            .map_or(Ok(true), |wake| wake.wait(stream))
+            .is_some_and(|signal| signal.dirty.load(Ordering::Acquire))
+    }
+
+    /// Whether another thread can give this connection a callback to send.
+    pub(crate) fn carries(&self) -> bool {
+        !self.peers.is_empty()
     }
 
     pub(in crate::session) fn contains(&self, session: &Arc<Session>) -> bool {
@@ -139,23 +95,10 @@ impl Links {
             .any(|link| link.channel.as_ptr() == Arc::as_ptr(&session.callback))
     }
 
-    /// A transport whose wakeup descriptor could not be made, as under
-    /// descriptor pressure.
-    #[cfg(test)]
-    pub(crate) fn without_eventfd() -> Self {
-        Self {
-            wake: Some(Arc::new(Wake {
-                fd: None,
-                dirty: AtomicBool::new(false),
-            })),
-            ..Self::default()
-        }
-    }
-
     /// The wakeup descriptor of this transport, if it has one.
     #[cfg(test)]
-    pub(crate) fn wake_descriptor(&self) -> Option<&OwnedFd> {
-        self.wake.as_ref()?.fd.as_ref()
+    pub(crate) fn wake_descriptor(&self) -> Option<&std::os::fd::OwnedFd> {
+        self.wake.fd()
     }
 
     /// How many sessions this transport carries callbacks for.
@@ -168,24 +111,24 @@ impl Links {
         if self.contains(session) {
             return Ok(());
         }
-        let wake = self.wake.get_or_insert_with(|| {
-            Arc::new(Wake {
-                fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok(),
+        let signal = self.signal.get_or_insert_with(|| {
+            Arc::new(Signal {
+                wake: Arc::clone(&self.wake),
                 dirty: AtomicBool::new(false),
             })
         });
         self.peers.retain(|link| link.channel.strong_count() != 0);
         let mut routes = lock(&session.callback.routes)?;
-        routes.peers.push(Arc::downgrade(wake));
+        routes.peers.push(Arc::downgrade(signal));
         session.callback.update_loss(&routes);
         self.peers.push(Link {
             channel: Arc::downgrade(&session.callback),
-            wake: Arc::downgrade(wake),
+            signal: Arc::downgrade(signal),
             epoch: None,
             state: Probe::Down,
             recall: None,
         });
-        wake.dirty.store(true, Ordering::Release);
+        signal.dirty.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -195,9 +138,9 @@ impl Links {
         socket: &mut impl io::Write,
     ) -> io::Result<()> {
         if !self
-            .wake
+            .signal
             .as_ref()
-            .is_some_and(|wake| wake.dirty.swap(false, Ordering::AcqRel))
+            .is_some_and(|signal| signal.dirty.swap(false, Ordering::AcqRel))
         {
             return Ok(());
         }
@@ -276,9 +219,9 @@ impl Links {
                 link.state = Probe::Up;
                 channel.update_loss(&routes);
                 if routes.recall.stage == recall::Stage::Ready
-                    && let Some(wake) = link.wake.upgrade()
+                    && let Some(signal) = link.signal.upgrade()
                 {
-                    wake.dirty.store(true, Ordering::Release);
+                    signal.dirty.store(true, Ordering::Release);
                 }
             }
         }
@@ -317,28 +260,5 @@ impl Link {
         }
         self.state = Probe::Pending(*xid, reply);
         Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{io::Write, net::TcpListener};
-
-    #[test]
-    fn descriptor_pressure_preserves_wakeups_and_socket_progress() -> io::Result<()> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let mut peer = TcpStream::connect(listener.local_addr()?)?;
-        let (stream, _) = listener.accept()?;
-        let wake = Wake {
-            fd: None,
-            dirty: AtomicBool::new(false),
-        };
-        peer.write_all(&[1])?;
-        wake.notify();
-        assert!(!wake.wait(&stream)?);
-        assert!(wake.dirty.swap(false, Ordering::AcqRel));
-        assert!(wake.wait(&stream)?);
-        Ok(())
     }
 }

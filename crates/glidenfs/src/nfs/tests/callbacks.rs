@@ -1060,19 +1060,24 @@ fn stream_pair() -> Result<(std::net::TcpStream, std::net::TcpStream)> {
 // back connection.
 #[test]
 fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> {
+    use crate::rpc::stream::{Inbound, socket::Socket};
     for with_fd in [true, false] {
         let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
-        if !with_fd {
-            bindings = crate::session::callback_client::without_eventfd();
-        }
+        let (server, mut client) = stream_pair()?;
+        let socket = std::sync::Arc::new(Socket::new(server, false));
+        // A wakeup that never arrives ends the wait with an error.
+        socket.configure(std::time::Duration::from_secs(10))?;
+        let (read, _replies) = if with_fd {
+            crate::rpc::stream::split(socket)
+        } else {
+            crate::rpc::stream::split_without_wake_descriptor(socket)
+        };
+        let mut reader = std::io::BufReader::new(read);
+        bindings.back.share_wake(reader.get_ref().wake());
         bindings.bind(&export.sessions.find(id)?, 2)?;
         flush(&mut bindings)?;
-        let (server, mut client) = stream_pair()?;
-        let began = std::time::Instant::now();
-        // The wake call is awaited for a bounded time: one that never returns
-        // fails this test in ten seconds.
         let returned = wake_after(&export, id, std::time::Duration::from_millis(300))?;
-        let woken = bindings.back.wait(&server)?;
+        let readable = reader.next_record(&bindings)?;
         assert!(
             matches!(
                 returned.recv_timeout(std::time::Duration::from_secs(10)),
@@ -1080,16 +1085,12 @@ fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> 
             ),
             "the wakeup call did not return (eventfd {with_fd})"
         );
-        assert!(!woken, "a wakeup is not the socket (eventfd {with_fd})");
-        assert!(
-            began.elapsed() < std::time::Duration::from_secs(30),
-            "{with_fd}"
-        );
+        assert!(!readable, "a wakeup is not the socket (eventfd {with_fd})");
         // The owner flushes what the wakeup was for, then sleeps again.
         flush(&mut bindings)?;
         std::io::Write::write_all(&mut client, &[1])?;
         assert!(
-            bindings.back.wait(&server)?,
+            reader.next_record(&bindings)?,
             "data is the socket ({with_fd})"
         );
     }

@@ -5,7 +5,7 @@
 //! §2.10.6.2, `session_replay::decide`). What is left is an [`Admitted`]
 //! value that owns everything it needs: the reader runs it at once, or moves
 //! it to a worker with its record.
-use super::{Budget, Op, decode, decode::Ops, decode::Slot};
+use super::{Budget, Op, RunsOn, decode, decode::Ops, decode::Slot};
 use crate::status::{NO_FH, SERVERFAULT, WRONGSEC};
 use crate::{
     session::{Bindings, MAX_OPS, Reservation, Session},
@@ -44,14 +44,13 @@ pub(crate) struct Admitted {
     pub(super) reply_start: usize,
     pub(super) count: u32,
     pub(super) wrongsec: bool,
-    pub(super) needs_connection: bool,
+    pub(super) runs_on: RunsOn,
 }
 
 impl Admitted {
-    /// Whether an operation reads or changes the connection's own state, so
-    /// the request cannot leave its reader.
-    pub(crate) fn needs_connection(&self) -> bool {
-        self.needs_connection
+    /// Which thread may run it (rule: [`Op::runs_on`]).
+    pub(crate) fn runs_on(&self) -> RunsOn {
+        self.runs_on
     }
 
     /// Execute the operations after SEQUENCE, record the reply in the slot and

@@ -108,22 +108,22 @@ Ranked riskiest ten (tested; the R-labels used in the first version of this map 
 
 ## Concurrent execution on one connection (12-21)
 
-One connection now runs its SEQUENCE'd COMPOUNDs on parked workers (`rpc/exec.rs`,
-`nfs/request.rs`); `Session::begin` stays on the reader. Tests:
+One connection runs its SEQUENCE'd COMPOUNDs on its export's workers
+(`rpc/workers.rs`, `nfs/request.rs`); `Session::begin` stays on the reader. Tests:
 `crates/glidenfs/src/nfs/tests/dispatch.rs` (real loopback TCP),
 `tests/concurrency/races.rs::one_connection_with_every_slot_in_flight_applies_each_write_once`,
 `volume/writeback/tests.rs::concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed`.
 
 | # | State | Guard | Status |
 |---|-------|-------|--------|
-| I1 | Slot Running/Done of one session, now driven by two threads | per-slot `Mutex`; `Detached` carries the reservation to the worker, `arm` re-borrows it | `a_retry_behind_its_original_on_one_connection_is_delayed_not_run_twice` |
-| I2 | Reply order | requests complete in any order (RFC 8881 §2.10.6.2); `Wire` writes each record whole under one lock | `two_slots_of_one_connection_execute_at_once_and_answer_in_completion_order` |
-| I3 | `Bindings` | never leave the reader: connection ops (41-44, 57) run inline, workers get `Connection{bindings: None}` | `a_connection_operation_runs_on_the_reader_beside_a_held_request` |
+| I1 | Slot Running/Done of one session, driven by two threads | per-slot `Mutex`; the owned `Reservation` moves with the request and records the abort if dropped | `a_retry_behind_its_original_on_one_connection_is_delayed_not_run_twice`, `an_execution_that_never_finishes_leaves_an_uncached_retryable_slot` |
+| I2 | Reply order and framing | requests complete in any order (RFC 8881 §2.10.6.2); one writer at a time per `ReplyStream`, and the first failed send ends it | `two_slots_of_one_connection_execute_at_once_and_answer_in_completion_order`, `a_reply_that_fails_part_way_is_the_last_bytes_of_the_connection`, `after_a_torn_record_nothing_more_reaches_the_socket` |
+| I3 | `Bindings` | never leave the reader: `RunsOn::Reader` operations run there, workers get no `Connection` | `a_connection_operation_runs_on_the_reader_beside_a_held_request` |
 | I4 | Principal | snapshotted per request (`Call.principal`), not read from `Bindings` | step A, existing principal tests |
-| I5 | Executor permits | non-blocking `Share::acquire`, dropped before the reply write | `executing_requests_are_bounded_by_the_permits_plus_the_reader` |
-| I6 | A client that never reads | permit released before the write, so a stuck socket pins no permit | `a_client_that_never_reads_pins_no_executor_permit` |
-| I7 | Queue | bounded by parked workers (`queue.len() < parked`); else spawn (<=32) else run inline | in-flight bound test (I5) |
-| I8 | Write failure on a worker | `Lane.failed`, checked by the reader each loop; the slot is aborted by `Parked::drop` | `Closing` guard, scope join |
+| I5 | Worker threads | fixed per export, no queue (`jobs + busy < size`); else the reader runs it | `executing_requests_are_bounded_by_the_workers_plus_the_reader`, `stalled_clients_do_not_multiply_threads` |
+| I6 | A client that never reads | no thread waits to send; its reader stops reading at 32 outstanding | `a_client_that_never_reads_holds_no_worker`, `a_connection_stops_being_read_at_its_budget` |
+| I7 | Buffers | one size, pooled per export with a byte limit; larger records refused from the mark | `an_oversized_record_is_refused_before_its_body`, `oversized_records_between_small_requests_do_not_stay_in_memory` |
+| I8 | Write failure | `ReplyStream` marks itself dead and shuts the socket; the reader finishes what it admitted | `teardown_of_a_stalled_connection_waits_one_send_timeout_and_unpins` |
 | I9 | fsync errseq | `failed` set inside `sync()` under `node.sync`, before release | `concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed` |
 | I10 | One connection, every slot in flight | stable WRITEs, then retries with fresh XIDs: each applied once | `one_connection_with_every_slot_in_flight_applies_each_write_once` |
-| I14 | krb5i integrity records | serial in v1: the branch returns before `defer`, never submits | `krb5i/tests.rs` asserts `submitted() == 0`; concurrent krb5i OPEN follow-up |
+| I14 | krb5i integrity records | serial: the branch returns before `defer`, never offered to a worker | `krb5i/tests.rs` asserts `offered() == 0`; concurrent krb5i OPEN follow-up |

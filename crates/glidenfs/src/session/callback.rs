@@ -293,7 +293,7 @@ pub(super) struct Routes {
     pub(super) config: Callback,
     confirmed: usize,
     retired: bool,
-    peers: Vec<Weak<transport::Wake>>,
+    peers: Vec<Weak<transport::Signal>>,
 }
 
 impl Routes {

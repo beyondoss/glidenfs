@@ -16,7 +16,7 @@ pub(crate) use budget::{Budget, error_size};
 pub(crate) use decode::rest as decode_operation;
 use decode::{Ops, Slot};
 use glidenfs_kernels::admission::Principal;
-pub(crate) use op::Op;
+pub(crate) use op::{Op, RunsOn};
 use request::Header;
 pub(crate) use request::{Admitted, Connection};
 
@@ -137,7 +137,7 @@ pub(crate) fn compound(
         Decoded::Admitted {
             reservation,
             reply_start,
-            needs_connection,
+            runs_on,
         } => {
             let admitted = Admitted {
                 reservation,
@@ -146,7 +146,7 @@ pub(crate) fn compound(
                 reply_start,
                 count,
                 wrongsec: call.wrongsec,
-                needs_connection,
+                runs_on,
             };
             if call.defer {
                 call.deferred = Some(admitted);
@@ -171,7 +171,7 @@ enum Decoded {
     Admitted {
         reservation: Box<Reservation>,
         reply_start: usize,
-        needs_connection: bool,
+        runs_on: RunsOn,
     },
 }
 
@@ -354,7 +354,11 @@ fn sequenced(
         Action::Execute(reservation) => Decoded::Admitted {
             reservation,
             reply_start: out.0.len(),
-            needs_connection: (1..count).any(|i| ops.get(i).is_some_and(Op::needs_connection)),
+            runs_on: (1..count)
+                .filter_map(|i| ops.get(i))
+                .map(Op::runs_on)
+                .max()
+                .unwrap_or(RunsOn::Either),
         },
     })
 }

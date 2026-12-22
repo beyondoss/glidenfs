@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2] / "crates/glidenfs/src"
-LEAVES = {"ids", "limits", "random", "report", "status", "sync", "wake", "xdr"}
+LEAVES = {"buffers", "ids", "limits", "random", "report", "status", "sync", "wake", "xdr"}
 # `crate::name`, and each first segment inside `crate::{...}`.
 DIRECT = re.compile(r"\bcrate::(\w+)")
 GROUPED = re.compile(r"\bcrate::\{")

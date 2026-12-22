@@ -1,18 +1,19 @@
 //! One reply, from its header to its send.
-use crate::{session::Pin, xdr::Output};
+use crate::{buffers::Buffer, session::Pin, xdr::Output};
 use std::ops::{Deref, DerefMut};
 
 /// RFC 5531 §9 `accept_stat` GARBAGE_ARGS.
 const GARBAGE_ARGS: u32 = 4;
+/// The record mark's last-fragment bit (RFC 5531 §11).
+const LAST: u32 = 1 << 31;
 /// Record mark, xid and message type: what every reply starts with.
 const HEADER: usize = 12;
 
 /// The reply to one call: the record being built, what turns it into
 /// GARBAGE_ARGS, the lease it keeps alive until it has been sent, and the
 /// protection applied last.
-#[derive(Default)]
 pub(crate) struct ReplyFrame {
-    out: Output,
+    out: Buffer,
     /// Where `accept_stat` is, once the accepted header has been written.
     accept_at: Option<usize>,
     /// RFC 8881 §8.3: renewal is by completed requests, so the lease stays
@@ -23,6 +24,16 @@ pub(crate) struct ReplyFrame {
 }
 
 impl ReplyFrame {
+    pub(crate) fn new(out: Buffer) -> Self {
+        Self {
+            out,
+            accept_at: None,
+            pin: None,
+            #[cfg(feature = "krb5i")]
+            seal: None,
+        }
+    }
+
     /// Start the reply to `xid`, with room for the record mark.
     pub(crate) fn begin(&mut self, xid: u32) {
         self.out.0.clear();
@@ -67,6 +78,15 @@ impl ReplyFrame {
         self.seal = Some(seal);
     }
 
+    /// Fill in the record mark: one fragment, all of it.
+    pub(super) fn mark(&mut self) {
+        // A record is at most a buffer, far below the 31 bits of a mark.
+        let length = u32::try_from(self.out.0.len().saturating_sub(4)).unwrap_or(LAST);
+        if let Some(mark) = self.out.0.first_chunk_mut::<4>() {
+            *mark = (LAST | length).to_be_bytes();
+        }
+    }
+
     /// Protect the results, the last step before the send. `false`: the reply
     /// cannot be protected as negotiated and must not be sent.
     #[cfg(feature = "krb5i")]
@@ -75,6 +95,14 @@ impl ReplyFrame {
             return seal.apply(&mut self.out);
         }
         true
+    }
+}
+
+/// A frame outside any export's pool, for tests.
+#[cfg(test)]
+impl Default for ReplyFrame {
+    fn default() -> Self {
+        Self::new(std::sync::Arc::<crate::buffers::Buffers>::default().take())
     }
 }
 

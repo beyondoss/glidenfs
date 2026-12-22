@@ -1,0 +1,552 @@
+//! One connection's two directions.
+//!
+//! The reader holds a [`ReadHalf`], which cannot write. Everything that goes
+//! out goes through the one [`ReplyStream`]: replies from the reader and the
+//! workers, and callbacks.
+//!
+//! **No thread waits to send.** [`ReplyStream::post`] queues a record. If
+//! nobody is writing, the poster writes all that is queued in one vectored
+//! write that never waits (`MSG_DONTWAIT`); posts that arrive meanwhile are
+//! taken by the same writer. When the socket is full the stream is *stalled*,
+//! and only the connection's own reader finishes it, in the `poll(2)` where
+//! it also waits for requests. A client that does not read holds its reader
+//! and its queued replies, never a worker.
+//!
+//! **The first failed send ends the connection** (RFC 5531 §11: a record's
+//! fragments are contiguous). Part of a record may be on the stream, and a
+//! peer would read whatever followed as the rest of it. So the stream is
+//! marked dead, the socket is shut down without waiting for any writer, and
+//! what was queued is dropped.
+pub(crate) mod socket;
+
+use super::ReplyFrame;
+use crate::{
+    buffers::Buffers, limits::CONNECTION_REPLIES, session::Bindings, sync::lock_io, wake::Wake,
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use socket::Socket;
+use std::{
+    collections::VecDeque,
+    io::{self, IoSlice, Read},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+/// Records one vectored write takes.
+const BATCH: usize = 32;
+/// How often a waiter without a wakeup descriptor, or waiting for buffers
+/// other connections hold, looks again.
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
+/// What a [`ReplyStream`] writes to.
+pub(crate) trait Transport: Send + Sync {
+    /// Write what is taken without waiting; `WouldBlock` if nothing is.
+    fn write_now(&self, records: &[IoSlice<'_>]) -> io::Result<usize>;
+    /// Close both directions.
+    fn shutdown(&self);
+    /// The socket to wait on; none for an in-memory transport, which never
+    /// stalls.
+    fn socket(&self) -> Option<&Socket> {
+        None
+    }
+}
+
+struct Outbox {
+    /// Posted and not yet taken by the writer.
+    posted: Vec<ReplyFrame>,
+    /// The writer's part, here while no thread has it. Taking it is how a
+    /// thread becomes the one writer.
+    idle: Option<Batch>,
+    /// The socket was full since this instant. Only the reader writes now.
+    stalled: Option<Instant>,
+    /// Records queued and requests running: the connection's charge.
+    queued: usize,
+    running: usize,
+    /// The reader waits for the charge to fall.
+    reader_waits: bool,
+}
+
+/// What the writer holds: the records being sent, and how far.
+#[derive(Default)]
+struct Batch {
+    records: VecDeque<ReplyFrame>,
+    /// Bytes of the first record already sent.
+    sent: usize,
+}
+
+impl Outbox {
+    /// Drop everything queued: the leases unpin and the buffers return.
+    fn discard(&mut self, batch: &mut Batch) {
+        *batch = Batch::default();
+        self.posted.clear();
+        self.queued = 0;
+        self.stalled = None;
+    }
+}
+
+pub(crate) struct ReplyStream<T> {
+    transport: T,
+    outbox: Mutex<Outbox>,
+    /// The failure that ended the sends.
+    failed: OnceLock<io::ErrorKind>,
+    wake: Arc<Wake>,
+}
+
+/// A request running away from the reader, charged to its connection until
+/// this drops.
+pub(crate) struct Running<T: Transport>(Arc<ReplyStream<T>>);
+
+impl<T: Transport> Running<T> {
+    pub(crate) fn replies(&self) -> &ReplyStream<T> {
+        &self.0
+    }
+}
+
+impl<T: Transport> Drop for Running<T> {
+    fn drop(&mut self) {
+        // A poisoned outbox is reported by `lock_io` and fails the reader too.
+        if let Ok(mut outbox) = lock_io(&self.0.outbox) {
+            outbox.running -= 1;
+            if outbox.reader_waits {
+                self.0.wake.notify();
+            }
+        }
+    }
+}
+
+impl<T: Transport> ReplyStream<T> {
+    pub(crate) fn new(transport: T) -> Self {
+        Self {
+            transport,
+            outbox: Mutex::new(Outbox {
+                posted: Vec::new(),
+                idle: Some(Batch::default()),
+                stalled: None,
+                queued: 0,
+                running: 0,
+                reader_waits: false,
+            }),
+            failed: OnceLock::new(),
+            wake: Arc::default(),
+        }
+    }
+
+    /// Close both directions, after the last send.
+    pub(crate) fn close(&self) {
+        self.transport.shutdown();
+    }
+
+    /// What wakes the reader, for callbacks to share.
+    pub(crate) fn wake(&self) -> Arc<Wake> {
+        Arc::clone(&self.wake)
+    }
+
+    /// The failure that ended this connection's sends, if any.
+    pub(crate) fn failure(&self) -> io::Result<()> {
+        self.failed.get().map_or(Ok(()), |&kind| Err(kind.into()))
+    }
+
+    /// Charge one request that is about to run elsewhere.
+    pub(crate) fn start(self: &Arc<Self>) -> io::Result<Running<T>> {
+        lock_io(&self.outbox)?.running += 1;
+        Ok(Running(Arc::clone(self)))
+    }
+
+    /// Hand over one record. Never waits for the peer. A failed send ends
+    /// the connection and is kept for [`ReplyStream::failure`].
+    pub(crate) fn post(&self, mut record: ReplyFrame) {
+        record.mark();
+        let Ok(mut outbox) = lock_io(&self.outbox) else {
+            return self.fail(io::ErrorKind::Other);
+        };
+        if self.failed.get().is_some() {
+            return;
+        }
+        outbox.posted.push(record);
+        outbox.queued += 1;
+        // Behind a full socket the reader takes it; with a writer at work,
+        // the writer does.
+        if outbox.stalled.is_some() {
+            return;
+        }
+        let Some(batch) = outbox.idle.take() else {
+            return;
+        };
+        drop(outbox);
+        self.write(batch);
+    }
+
+    /// Be the writer until the queue is empty or the socket is full, then put
+    /// `batch` back. Returns the bytes sent.
+    fn write(&self, batch: Batch) -> usize {
+        let mut total = 0;
+        if let Err(e) = self.write_queued(batch, &mut total) {
+            // A poisoned lock: the writer's part is gone, so is the stream.
+            self.fail(e.kind());
+        }
+        total
+    }
+
+    fn write_queued(&self, mut batch: Batch, total: &mut usize) -> io::Result<()> {
+        loop {
+            {
+                let mut outbox = lock_io(&self.outbox)?;
+                batch.records.extend(outbox.posted.drain(..));
+                if self.failed.get().is_some() {
+                    outbox.discard(&mut batch);
+                }
+                if batch.records.is_empty() {
+                    outbox.idle = Some(batch);
+                    return Ok(());
+                }
+            }
+            match self.write_once(&batch) {
+                Ok(0) => self.fail(io::ErrorKind::WriteZero),
+                Ok(sent) => {
+                    *total += sent;
+                    self.sent(&mut batch, sent)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut outbox = lock_io(&self.outbox)?;
+                    outbox.stalled = Some(Instant::now());
+                    outbox.idle = Some(batch);
+                    drop(outbox);
+                    self.wake.notify();
+                    return Ok(());
+                }
+                Err(e) => self.fail(e.kind()),
+            }
+        }
+    }
+
+    fn write_once(&self, batch: &Batch) -> io::Result<usize> {
+        let mut slices: [IoSlice<'_>; BATCH] = std::array::from_fn(|_| IoSlice::new(&[]));
+        let mut skip = batch.sent;
+        let mut used = 0;
+        for (slice, record) in slices.iter_mut().zip(&batch.records) {
+            *slice = IoSlice::new(record.0.get(skip..).ok_or(io::ErrorKind::InvalidData)?);
+            skip = 0;
+            used += 1;
+        }
+        self.transport
+            .write_now(slices.get(..used).ok_or(io::ErrorKind::InvalidData)?)
+    }
+
+    /// Drop the records `bytes` more bytes completed: their leases unpin and
+    /// their buffers return.
+    fn sent(&self, batch: &mut Batch, bytes: usize) -> io::Result<()> {
+        batch.sent += bytes;
+        let mut done = 0;
+        while let Some(length) = batch.records.front().map(|r| r.0.len())
+            && batch.sent >= length
+        {
+            batch.sent -= length;
+            batch.records.pop_front();
+            done += 1;
+        }
+        let mut outbox = lock_io(&self.outbox)?;
+        outbox.queued -= done;
+        if done != 0 && outbox.reader_waits {
+            self.wake.notify();
+        }
+        Ok(())
+    }
+
+    /// The first error: dead, socket shut down, queue dropped. Waits for no
+    /// writer: one at work finds the stream dead and drops what it holds.
+    fn fail(&self, kind: io::ErrorKind) {
+        let _first = self.failed.get_or_init(|| kind);
+        self.transport.shutdown();
+        if let Ok(mut outbox) = lock_io(&self.outbox)
+            && let Some(mut batch) = outbox.idle.take()
+        {
+            outbox.discard(&mut batch);
+            outbox.idle = Some(batch);
+        }
+        self.wake.notify();
+    }
+
+    /// Nothing runs and nothing is queued: no other thread will touch the
+    /// stream until the reader hands one something.
+    fn quiet(&self) -> io::Result<bool> {
+        let outbox = lock_io(&self.outbox)?;
+        Ok(outbox.queued == 0 && outbox.running == 0)
+    }
+
+    fn charge(&self) -> io::Result<usize> {
+        let outbox = lock_io(&self.outbox)?;
+        Ok(outbox.queued + outbox.running)
+    }
+
+    /// One wait of the reader: for a request if `input`, and always for room
+    /// in a stalled socket and for wakeups. `true` if the socket can be read.
+    /// Fails once a stall outlasts the send timeout, at the
+    /// pre-authentication deadline, and at `deadline`.
+    fn wait(&self, input: bool, deadline: Option<Instant>) -> io::Result<bool> {
+        self.resume()?;
+        self.failure()?;
+        let Some(socket) = self.transport.socket() else {
+            return Ok(input);
+        };
+        let now = Instant::now();
+        let stall = match (lock_io(&self.outbox)?.stalled, socket.timeouts()?.1) {
+            (Some(since), Some(limit)) => Some(since + limit),
+            _ => None,
+        };
+        let preauth = socket.preauth_left()?.map(|left| now + left);
+        let until = [deadline, stall, preauth].into_iter().flatten().min();
+        let mut timeout = until.map(|until| until.saturating_duration_since(now));
+        let mut events = PollFlags::empty();
+        events.set(PollFlags::IN, input);
+        events.set(PollFlags::OUT, stall.is_some());
+        // A hung-up socket is always "ready": leave it out when nothing is
+        // asked of it.
+        let skip = usize::from(events.is_empty());
+        let ready = match self.wake.fd() {
+            Some(wake) => {
+                let mut fds = [
+                    PollFd::from_borrowed_fd(socket.descriptor(), events),
+                    PollFd::new(wake, PollFlags::IN),
+                ];
+                wait_for(fds.get_mut(skip..).ok_or(io::ErrorKind::Other)?, timeout)?;
+                let [stream, wake] = fds;
+                if !wake.revents().is_empty() {
+                    self.wake.drain()?;
+                }
+                stream.revents()
+            }
+            None => {
+                timeout = Some(timeout.map_or(LOOK_AGAIN, |t| t.min(LOOK_AGAIN)));
+                let mut fds = [PollFd::from_borrowed_fd(socket.descriptor(), events)];
+                wait_for(fds.get_mut(skip..).ok_or(io::ErrorKind::Other)?, timeout)?;
+                let [stream] = fds;
+                stream.revents()
+            }
+        };
+        let readable = input && ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+        if !readable && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.expire_stall(socket)?;
+        Ok(readable)
+    }
+
+    /// Try a stalled socket again. Only the reader comes here.
+    fn resume(&self) -> io::Result<()> {
+        let mut outbox = lock_io(&self.outbox)?;
+        let Some(since) = outbox.stalled else {
+            return Ok(());
+        };
+        let Some(batch) = outbox.idle.take() else {
+            return Ok(());
+        };
+        outbox.stalled = None;
+        drop(outbox);
+        // A socket that took nothing has been stalled all along.
+        if self.write(batch) == 0 {
+            let mut outbox = lock_io(&self.outbox)?;
+            if outbox.stalled.is_some() {
+                outbox.stalled = Some(since);
+            }
+        }
+        Ok(())
+    }
+
+    fn expire_stall(&self, socket: &Socket) -> io::Result<()> {
+        self.resume()?;
+        let stalled = lock_io(&self.outbox)?.stalled;
+        if let (Some(since), Some(limit)) = (stalled, socket.timeouts()?.1)
+            && since.elapsed() >= limit
+        {
+            self.fail(io::ErrorKind::WouldBlock);
+        }
+        self.failure()
+    }
+
+    /// Wait until nothing runs and everything posted has gone out, or the
+    /// stream is dead and nothing runs.
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        loop {
+            {
+                let mut outbox = lock_io(&self.outbox)?;
+                if outbox.queued == 0 && outbox.running == 0 {
+                    return Ok(());
+                }
+                outbox.reader_waits = true;
+            }
+            if self.failure().is_ok() {
+                // Whatever ends the wait ends the sends; running requests
+                // still finish.
+                if let Err(e) = self.wait(false, None) {
+                    self.fail(e.kind());
+                }
+            } else {
+                std::thread::sleep(LOOK_AGAIN);
+            }
+        }
+    }
+
+    /// Wait until every posted record has gone out. A Kerberos reply is
+    /// inside its revocation permit until then.
+    #[cfg(feature = "krb5i")]
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        while lock_io(&self.outbox)?.queued != 0 {
+            lock_io(&self.outbox)?.reader_waits = true;
+            self.wait(false, None)?;
+        }
+        self.failure()
+    }
+
+    /// The connection's budget (R5): wait while it has its limit of requests
+    /// and replies outstanding, or the export has lent its buffers.
+    pub(crate) fn wait_for_room(&self, buffers: &Buffers) -> io::Result<()> {
+        loop {
+            let charge = self.charge()?;
+            let starved = charge != 0 && buffers.exhausted();
+            if charge < CONNECTION_REPLIES && !starved {
+                lock_io(&self.outbox)?.reader_waits = false;
+                return Ok(());
+            }
+            lock_io(&self.outbox)?.reader_waits = true;
+            // Other connections return buffers without waking this one.
+            let deadline = starved.then(|| Instant::now() + LOOK_AGAIN);
+            match self.wait(false, deadline) {
+                Err(e) if starved && e.kind() == io::ErrorKind::WouldBlock => self.failure()?,
+                other => drop(other?),
+            }
+        }
+    }
+}
+
+fn wait_for(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<()> {
+    let timeout = timeout
+        .map(Timespec::try_from)
+        .transpose()
+        // discard: TryFromIntError carries no information; the size is the caller's
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    match poll(fds, timeout.as_ref()) {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What the RPC layer reads records from.
+pub(crate) trait Inbound: Read {
+    /// Wait until a record can be read; `false` to send callbacks first.
+    fn next_record(&mut self, bindings: &Bindings) -> io::Result<bool>;
+    /// Whether more of the stream has already arrived.
+    fn more_waiting(&self) -> bool;
+}
+
+/// The reading side of a connection. It has no way to write.
+pub(crate) struct ReadHalf {
+    socket: Arc<Socket>,
+    replies: Arc<ReplyStream<Arc<Socket>>>,
+}
+
+/// The one socket of a connection, split into what reads it and what writes it.
+pub(crate) fn split(socket: Arc<Socket>) -> (ReadHalf, Arc<ReplyStream<Arc<Socket>>>) {
+    let replies = ReplyStream::new(Arc::clone(&socket));
+    join(socket, replies)
+}
+
+/// [`split`] under descriptor pressure: no eventfd can be made.
+#[cfg(test)]
+pub(crate) fn split_without_wake_descriptor(
+    socket: Arc<Socket>,
+) -> (ReadHalf, Arc<ReplyStream<Arc<Socket>>>) {
+    let mut replies = ReplyStream::new(Arc::clone(&socket));
+    replies.wake = Arc::new(Wake::without_descriptor());
+    join(socket, replies)
+}
+
+fn join(
+    socket: Arc<Socket>,
+    replies: ReplyStream<Arc<Socket>>,
+) -> (ReadHalf, Arc<ReplyStream<Arc<Socket>>>) {
+    let replies = Arc::new(replies);
+    let read = ReadHalf {
+        socket,
+        replies: Arc::clone(&replies),
+    };
+    (read, replies)
+}
+
+impl ReadHalf {
+    /// What wakes this reader.
+    #[cfg(test)]
+    pub(crate) fn wake(&self) -> Arc<Wake> {
+        self.replies.wake()
+    }
+
+    fn idle_deadline(&self) -> io::Result<Option<Instant>> {
+        Ok(self.socket.timeouts()?.0.map(|idle| Instant::now() + idle))
+    }
+}
+
+impl Read for ReadHalf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.replies.quiet()? {
+            return self.socket.read_blocking(buf);
+        }
+        let deadline = self.idle_deadline()?;
+        loop {
+            match self.socket.read_now(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                done => return done,
+            }
+            self.replies.wait(true, deadline)?;
+        }
+    }
+}
+
+impl Inbound for io::BufReader<ReadHalf> {
+    fn next_record(&mut self, bindings: &Bindings) -> io::Result<bool> {
+        if !self.buffer().is_empty() {
+            return Ok(true);
+        }
+        let half = self.get_ref();
+        // With nothing else to watch, the read itself does the waiting.
+        if half.replies.quiet()? && !bindings.back.carries() {
+            return Ok(true);
+        }
+        let deadline = half.idle_deadline()?;
+        while !bindings.back.pending() {
+            if half.replies.wait(true, deadline)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn more_waiting(&self) -> bool {
+        !self.buffer().is_empty() || self.get_ref().socket.has_input()
+    }
+}
+
+#[cfg(test)]
+impl Inbound for &[u8] {
+    fn next_record(&mut self, _: &Bindings) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn more_waiting(&self) -> bool {
+        !self.is_empty()
+    }
+}
+
+/// An in-memory transport: it takes all it is given, or fails.
+#[cfg(test)]
+pub(crate) struct Memory<W>(pub(crate) Mutex<W>);
+
+#[cfg(test)]
+impl<W: io::Write + Send> Transport for Memory<W> {
+    fn write_now(&self, records: &[IoSlice<'_>]) -> io::Result<usize> {
+        let first = records.first().ok_or(io::ErrorKind::InvalidInput)?;
+        lock_io(&self.0)?.write(first)
+    }
+
+    fn shutdown(&self) {}
+}

@@ -1,5 +1,5 @@
 //! Local A/B comparison on the production record reader.
-use super::read_record;
+use super::super::read_record;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -42,7 +42,7 @@ fn trial(buffered: bool, n: usize) -> io::Result<()> {
         .first_chunk_mut::<4>()
         .ok_or(io::ErrorKind::InvalidInput)?
         .copy_from_slice(
-            &(super::LAST | u32::try_from(n).map_err(io::Error::other)?).to_be_bytes(),
+            &(super::super::LAST | u32::try_from(n).map_err(io::Error::other)?).to_be_bytes(),
         );
     let mut samples = Vec::with_capacity(N);
     for i in 0..WARMUP + N {

@@ -1,15 +1,47 @@
 //! RFC 5531 record marking and the two RFC 8881 procedures.
-mod exec;
-#[cfg(test)]
-pub(crate) use exec::WORKER_NAME;
+//!
+//! # The path of one request, socket to reply
+//!
+//! 1. [`tcp_connection`] splits the socket ([`stream::split`]) into the reader
+//!    and the one [`stream::ReplyStream`], which alone can write.
+//! 2. `drive`, the reader's loop, waits for room in the connection's budget,
+//!    then for a record, and reads it into a pooled buffer (`read_record`).
+//! 3. `call_record` checks the RPC header (`dispatch`; `krb5i` under
+//!    RPCSEC_GSS) and hands the arguments to `nfs::compound`.
+//! 4. `nfs::compound` decodes the operations. SEQUENCE takes the slot
+//!    (`Session::begin`); a replay is answered from it.
+//! 5. What SEQUENCE admitted is one value, `nfs::Admitted`. It runs here, or
+//!    on one of the export's [`workers`] (`Serving::runs_elsewhere`).
+//! 6. `Admitted::run` executes the operations in order (`nfs/request.rs`,
+//!    `volume`), records the reply in the slot and releases the session.
+//! 7. The reply, a [`ReplyFrame`], is posted to the `ReplyStream`, which
+//!    writes it and then drops it: the lease unpins and the buffer returns.
 mod frame;
 #[cfg(feature = "krb5i")]
 pub(crate) mod krb5i;
-use crate::xdr::{BAD_XDR, Input, Output, Result};
-pub(crate) use frame::ReplyFrame;
-use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+pub(crate) mod stream;
+pub(crate) mod workers;
 
+use crate::{
+    buffers::{Buffer, Buffers},
+    limits::MAX_RECORD,
+    nfs::RunsOn,
+    server::Export,
+    xdr::{BAD_XDR, Input, Output, Result},
+};
+pub(crate) use frame::ReplyFrame;
+use std::{
+    io::{self, Read, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+use stream::{Inbound, ReplyStream, Running, Transport, socket::Socket};
+use workers::Workers;
+
+/// The record mark's last-fragment bit (RFC 5531 §11).
 const LAST: u32 = 1 << 31;
 /// RFC 8881 §2.6: the NFS program number and the minor-version-bearing RPC
 /// version it is served at.
@@ -19,17 +51,22 @@ const NFS_VERSION: u32 = 4;
 const AUTH_BODY_MAX: usize = 400;
 /// RFC 5531 §9: `accept_stat` PROC_UNAVAIL.
 const PROC_UNAVAIL: u32 = 3;
-const MAX_RECORD: usize = 1024 * 1024;
+/// Fragments one record may arrive in.
+const MAX_FRAGMENTS: usize = 256;
 const BAD_RECORD: &str = "malformed RPC record";
+
+pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// A malformed record, keeping the decoder's reason.
 fn malformed(reason: impl std::fmt::Debug) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}"))
 }
 
+/// Read one record. A record above [`MAX_RECORD`] is refused from its mark,
+/// before its body is read or stored.
 fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
     buf.clear();
-    for _ in 0..256 {
+    for _ in 0..MAX_FRAGMENTS {
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
         let mark = u32::from_be_bytes(header);
@@ -48,162 +85,127 @@ fn read_record(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
     Err(crate::invalid(BAD_RECORD))
 }
 
-pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// How long the owner of a back connection sleeps for a wakeup or the
-/// client's data: [`IDLE`]. The library's own tests bound it to ten seconds,
-/// so a wakeup that never arrives fails the test with a timeout error where
-/// it would otherwise hold the test for the whole idle limit.
-pub(crate) const BACK_WAIT: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_secs(10)
-} else {
-    IDLE
-};
-
-/// A connection with no authenticated RPC yet gets this long to make one
-/// (RFC 2203 negotiation included), then the normal idle timeout applies.
-pub(crate) const PRE_AUTH: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// What the transport tells the RPC layer about its peer.
 pub(crate) struct Link<'a> {
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) source: Option<std::net::IpAddr>,
     /// The attested peer, for listeners that admit at accept.
-    pub(crate) principal: Option<std::sync::Arc<glidenfs_kernels::admission::Principal>>,
+    pub(crate) principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     /// Called once, after the first authenticated RPC. A failure ends the
     /// connection: it must not stay on the pre-authentication limits.
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) on_auth: &'a mut dyn FnMut() -> io::Result<()>,
 }
 
-/// The total pre-authentication deadline of a connection: it ends at the
-/// first authenticated RPC (see [`Link::on_auth`]) and never returns. Read by
-/// the reader and by every thread that writes a reply.
-struct PreAuth {
-    until: Option<std::time::Instant>,
-    cleared: AtomicBool,
+/// One export's buffers and worker threads (R5): made when its listener
+/// starts, shared by its connections.
+pub(crate) struct Capacity {
+    buffers: Arc<Buffers>,
+    workers: Workers<Job<Arc<Socket>>>,
 }
 
-impl PreAuth {
-    fn new(armed: bool) -> Self {
+impl Capacity {
+    pub(crate) fn new(threads: usize) -> Self {
         Self {
-            until: armed.then(|| std::time::Instant::now() + PRE_AUTH),
-            cleared: AtomicBool::new(false),
+            buffers: Arc::default(),
+            workers: Workers::new(threads),
         }
     }
 
-    fn clear(&self) {
-        self.cleared.store(true, Ordering::Release);
+    /// Spawn the export's workers; they leave when the guard drops.
+    pub(crate) fn start<'scope, 'env>(
+        &'env self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        export: &'env Export,
+        stop: &'env AtomicBool,
+    ) -> io::Result<workers::Closing<'env, Job<Arc<Socket>>>> {
+        self.workers
+            .start(scope, stop, move |job: Job<Arc<Socket>>| job.run(export))
     }
 
-    /// The time left before the deadline, or `TimedOut` once it has passed.
-    fn left(&self) -> io::Result<Option<std::time::Duration>> {
-        if self.cleared.load(Ordering::Acquire) {
-            return Ok(None);
+    /// Worker threads with a request now.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> usize {
+        self.workers.busy()
+    }
+}
+
+/// An admitted request away from its reader: everything it needs to run and
+/// be answered.
+pub(crate) struct Job<T: Transport> {
+    admitted: crate::nfs::Admitted,
+    record: Buffer,
+    reply: ReplyFrame,
+    /// The connection's charge for it, and the way to answer.
+    running: Running<T>,
+}
+
+impl<T: Transport> Job<T> {
+    fn run(self, export: &Export) {
+        let Job {
+            admitted,
+            record,
+            mut reply,
+            running,
+        } = self;
+        if admitted.run(&record.0, &mut reply, export, None).is_err() {
+            reply.garbage_args();
         }
-        self.until
-            .map(|until| {
-                until
-                    .checked_duration_since(std::time::Instant::now())
-                    .filter(|left| !left.is_zero())
-                    .ok_or_else(|| io::ErrorKind::TimedOut.into())
-            })
-            .transpose()
+        drop(record);
+        running.replies().post(reply);
     }
 }
 
-/// Reads and writes fail with `TimedOut` once the total pre-authentication
-/// deadline has passed, however slowly the peer sends or reads. A drip of
-/// bytes, or a peer that never reads its replies, cannot keep a connection
-/// (and its thread) alive.
-struct Deadline<'a> {
-    stream: &'a std::net::TcpStream,
-    until: &'a PreAuth,
+/// What the reader of one connection works with.
+struct Serving<'a, T: Transport> {
+    export: &'a Export,
+    stop: &'a AtomicBool,
+    replies: &'a Arc<ReplyStream<T>>,
+    buffers: &'a Arc<Buffers>,
+    /// None: every request runs on the reader.
+    workers: Option<&'a Workers<Job<T>>>,
 }
 
-impl Read for Deadline<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(left) = self.until.left()? {
-            self.stream.set_read_timeout(Some(left))?;
-        }
-        let mut stream = self.stream;
-        stream.read(buf)
-    }
-}
-
-impl Write for Deadline<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(left) = self.until.left()? {
-            self.stream.set_write_timeout(Some(left))?;
-        }
-        let mut stream = self.stream;
-        stream.write(buf)
+impl<T: Transport> Serving<'_, T> {
+    fn frame(&self) -> ReplyFrame {
+        ReplyFrame::new(self.buffers.take())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    /// Post the reply in `out`, leaving a fresh frame there.
+    fn send(&self, out: &mut ReplyFrame) -> io::Result<()> {
+        self.replies.post(std::mem::replace(out, self.frame()));
+        self.replies.failure()
     }
-}
 
-/// The socket's write side, shared by the reader, the workers and callbacks.
-/// Each record is written whole under the lock (RFC 5531 §11: a record's
-/// fragments are contiguous), and no other lock is held across the write.
-///
-/// The first failed write ends the connection. It may have left part of a
-/// record on the stream, and a peer would read whatever followed as the rest of
-/// that record, so before the lock is released the socket is shut down in both
-/// directions and no later write reaches it. The shutdown wakes the reader.
-pub(crate) struct Wire<'a, W> {
-    socket: std::sync::Mutex<W>,
-    /// What failed. Set under `socket`; read without it, so the reader never
-    /// waits behind a write.
-    failed: std::sync::OnceLock<io::ErrorKind>,
-    /// The connection to shut down; none for an in-memory transport.
-    link: Option<&'a std::net::TcpStream>,
-}
+    /// [`Serving::send`], then wait until it is on the wire.
+    #[cfg(feature = "krb5i")]
+    fn send_now(&self, out: &mut ReplyFrame) -> io::Result<()> {
+        self.send(out)?;
+        self.replies.flush()
+    }
 
-impl<'a, W: Write> Wire<'a, W> {
-    pub(crate) fn new(socket: W, link: Option<&'a std::net::TcpStream>) -> Self {
-        Self {
-            socket: std::sync::Mutex::new(socket),
-            failed: std::sync::OnceLock::new(),
-            link,
+    /// Rule: the reader runs what only it can run, and what cannot block when
+    /// nothing else has arrived for it to read.
+    fn runs_elsewhere(&self, runs_on: RunsOn, input: &impl Inbound) -> bool {
+        match runs_on {
+            RunsOn::Reader => false,
+            RunsOn::Worker => true,
+            RunsOn::Either => input.more_waiting(),
         }
     }
-
-    /// The failure that ended this connection's writes, if any.
-    pub(crate) fn failure(&self) -> io::Result<()> {
-        self.failed.get().map_or(Ok(()), |&kind| Err(kind.into()))
-    }
-
-    pub(crate) fn send(&self, out: &mut Output) -> io::Result<()> {
-        self.write_with(|socket| send(out, socket))
-    }
-
-    fn write_with<T>(&self, write: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
-        let mut socket = crate::sync::lock_io(&self.socket)?;
-        self.failure()?;
-        write(&mut socket).inspect_err(|e| {
-            if e.kind() == io::ErrorKind::Interrupted {
-                return;
-            }
-            let _first = self.failed.get_or_init(|| e.kind());
-            if let Some(link) = self.link {
-                // Fails only when the connection is already gone.
-                drop(link.shutdown(std::net::Shutdown::Both));
-            }
-        })
-    }
 }
 
-/// For callbacks: `write_all` of one record is atomic with the replies.
-impl<W: Write> Write for &Wire<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_with(|socket| socket.write(buf))
-    }
+/// Callback records join the replies' stream (RFC 8881 §2.10.3.1).
+struct Records<'a, 'b, T: Transport>(&'a Serving<'b, T>);
 
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.write_with(|socket| socket.write_all(buf))
+impl<T: Transport> Write for Records<'_, '_, T> {
+    fn write(&mut self, record: &[u8]) -> io::Result<usize> {
+        let mut frame = self.0.frame();
+        frame.0.clear();
+        frame.0.extend_from_slice(record);
+        self.0.replies.post(frame);
+        self.0.replies.failure()?;
+        Ok(record.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -212,111 +214,79 @@ impl<W: Write> Write for &Wire<'_, W> {
 }
 
 pub(crate) fn tcp_connection(
-    stream: &std::net::TcpStream,
-    sessions: &crate::server::Export,
+    socket: &Arc<Socket>,
+    export: &Export,
     stop: &AtomicBool,
     preauth: Option<crate::server::PreAuthSlot>,
-    principal: Option<std::sync::Arc<glidenfs_kernels::admission::Principal>>,
-    executors: Option<&crate::pool::Share>,
+    principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
+    capacity: &Capacity,
 ) -> io::Result<()> {
     let mut bindings = crate::session::Bindings::default();
-    let until = PreAuth::new(preauth.is_some());
     let mut slot = preauth;
     let mut authenticated = || -> io::Result<()> {
         if slot.take().is_some() {
-            until.clear();
-            stream.set_read_timeout(Some(IDLE))?;
-            stream.set_write_timeout(Some(IDLE))?;
+            socket.authenticated(IDLE)?;
         }
         Ok(())
     };
-    let wire = Wire::new(
-        Deadline {
-            stream,
-            until: &until,
+    let (reader, replies) = stream::split(Arc::clone(socket));
+    bindings.back.share_wake(replies.wake());
+    let result = drive(
+        io::BufReader::with_capacity(8192, reader),
+        &Serving {
+            export,
+            stop,
+            replies: &replies,
+            buffers: &capacity.buffers,
+            workers: Some(&capacity.workers),
         },
-        Some(stream),
+        &mut bindings,
+        &mut Link {
+            source: socket.peer(),
+            principal,
+            on_auth: &mut authenticated,
+        },
     );
-    let workers = exec::Workers::new();
-    let result = std::thread::scope(|scope| {
-        let _closing = exec::Closing(&workers);
-        drive(
-            io::BufReader::with_capacity(
-                8192,
-                Deadline {
-                    stream,
-                    until: &until,
-                },
-            ),
-            &exec::Exec::new(scope, &workers, sessions, &wire, stop, executors),
-            &mut bindings,
-            |reader, bindings| {
-                if reader.buffer().is_empty() {
-                    bindings.back.wait(stream)
-                } else {
-                    Ok(true)
-                }
-            },
-            &mut Link {
-                source: stream.peer_addr().ok().map(|a| a.ip()),
-                principal,
-                on_auth: &mut authenticated,
-            },
-        )
-    });
+    // Whatever ended the reader, what it admitted still finishes and is sent,
+    // and only then do the connection's bindings drop.
+    let finished = replies.finish();
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    // A reply that failed to go out is why the connection ended, whatever the
-    // reader saw after the shutdown.
-    wire.failure().and(result)
+    replies.close();
+    // A send that failed is why the connection ended, whatever the reader saw
+    // after the shutdown.
+    replies.failure().and(finished).and(result)
 }
 
+/// A connection over an in-memory transport: every request runs on the
+/// calling thread.
 #[cfg(test)]
 pub(crate) fn connection(
-    input: impl Read,
+    input: &[u8],
     socket: impl Write + Send,
-    sessions: &crate::server::Export,
+    export: &Export,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    drive_serial(
-        input,
+    let replies = Arc::new(ReplyStream::new(stream::Memory(std::sync::Mutex::new(
         socket,
-        sessions,
-        stop,
+    ))));
+    let result = drive(
+        input,
+        &Serving {
+            export,
+            stop,
+            replies: &replies,
+            buffers: &Arc::default(),
+            workers: None,
+        },
         &mut crate::session::Bindings::default(),
-        |_, _| Ok(true),
         &mut Link {
             source: None,
-            principal: Some(std::sync::Arc::new(crate::session::test_principal())),
+            principal: Some(Arc::new(crate::session::test_principal())),
             on_auth: &mut || Ok(()),
         },
-    )
-}
-
-/// [`drive`] on the calling thread alone: no executor, every request runs on
-/// the reader.
-#[cfg(test)]
-pub(crate) fn drive_serial<R: Read>(
-    input: R,
-    socket: impl Write + Send,
-    sessions: &crate::server::Export,
-    stop: &AtomicBool,
-    bindings: &mut crate::session::Bindings,
-    ready: impl FnMut(&R, &crate::session::Bindings) -> io::Result<bool>,
-    link: &mut Link<'_>,
-) -> io::Result<()> {
-    let wire = Wire::new(socket, None);
-    let workers = exec::Workers::new();
-    std::thread::scope(|scope| {
-        drive(
-            input,
-            &exec::Exec::new(scope, &workers, sessions, &wire, stop, None),
-            bindings,
-            ready,
-            link,
-        )
-    })
+    );
+    replies.failure().and(result)
 }
 
 pub(crate) fn send(out: &mut Output, socket: &mut impl Write) -> io::Result<()> {
@@ -336,63 +306,68 @@ enum Step {
     Admitted(crate::nfs::Admitted),
 }
 
-fn drive<R: Read, W: Write + Send>(
-    mut input: R,
-    exec: &exec::Exec<'_, '_, W>,
+fn drive<T: Transport>(
+    mut input: impl Inbound,
+    serving: &Serving<'_, T>,
     bindings: &mut crate::session::Bindings,
-    mut ready: impl FnMut(&R, &crate::session::Bindings) -> io::Result<bool>,
     link: &mut Link<'_>,
 ) -> io::Result<()> {
-    let (mut request, mut out) = (Vec::new(), ReplyFrame::default());
-    while !exec.stop().load(Ordering::Acquire) {
-        exec.failure()?;
-        bindings.back.flush(&mut out, &mut exec.wire())?;
-        if !ready(&input, bindings)? {
+    let mut request = serving.buffers.take();
+    let mut out = serving.frame();
+    let mut callback = Output::default();
+    while !serving.stop.load(Ordering::Acquire) {
+        serving.replies.failure()?;
+        bindings.back.flush(&mut callback, &mut Records(serving))?;
+        serving.replies.wait_for_room(serving.buffers)?;
+        if !input.next_record(bindings)? {
             continue;
         }
-        read_record(&mut input, &mut request)?;
+        read_record(&mut input, &mut request.0)?;
         // Admission point. A stop after this check lets this RPC finish,
-        // including write_all, but never dispatches another buffered record.
-        if exec.stop().load(Ordering::Acquire) {
+        // including its send, but never dispatches another buffered record.
+        if serving.stop.load(Ordering::Acquire) {
             break;
         }
-        let mut x = Input(&request);
+        let mut x = Input(&request.0);
         let xid = x.word().map_err(malformed)?;
         match x.word().map_err(malformed)? {
             0 => {}
             1 => {
-                backchannel_reply(xid, x.0, exec.export(), bindings)?;
+                backchannel_reply(xid, x.0, serving.export, bindings)?;
                 continue;
             }
             _ => return Err(crate::invalid(BAD_RECORD)),
         }
-        match call_record(&request, xid, &mut out, exec, bindings, link)? {
+        match call_record(&request.0, xid, &mut out, serving, bindings, link)? {
             Step::Sent => {}
-            Step::Reply => exec.send(&mut out)?,
-            Step::Admitted(admitted) if admitted.needs_connection() => {
-                let conn = crate::nfs::Connection {
-                    bindings,
-                    principal: link.principal.clone(),
-                };
-                if admitted
-                    .run(&request, &mut out, exec.export(), Some(conn))
-                    .is_err()
-                {
-                    out.garbage_args();
-                }
-                exec.send(&mut out)?;
-            }
+            Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
-                let job = Box::new(exec::Job::new(
-                    admitted,
-                    std::mem::take(&mut request),
-                    std::mem::take(&mut out),
-                ));
-                (request, out) = match exec.submit(job) {
-                    Ok(()) => exec.spare(),
-                    // No worker to take it: this thread runs it.
-                    Err(job) => exec.run(*job),
-                };
+                if let Some(workers) = serving.workers
+                    && serving.runs_elsewhere(admitted.runs_on(), &input)
+                {
+                    let job = Job {
+                        admitted,
+                        record: std::mem::replace(&mut request, serving.buffers.take()),
+                        reply: std::mem::replace(&mut out, serving.frame()),
+                        running: serving.replies.start()?,
+                    };
+                    // No worker is free: this thread runs it.
+                    if let Err(job) = workers.offer(job) {
+                        job.run(serving.export);
+                    }
+                } else {
+                    let conn = crate::nfs::Connection {
+                        bindings,
+                        principal: link.principal.clone(),
+                    };
+                    if admitted
+                        .run(&request.0, &mut out, serving.export, Some(conn))
+                        .is_err()
+                    {
+                        out.garbage_args();
+                    }
+                    serving.send(&mut out)?;
+                }
             }
         }
     }
@@ -401,15 +376,15 @@ fn drive<R: Read, W: Write + Send>(
 
 /// Answer one call record, as far as the reader goes: the whole reply, or the
 /// admitted COMPOUND whose operations are left to run.
-fn call_record<W: Write + Send>(
+fn call_record<T: Transport>(
     request: &[u8],
     xid: u32,
     out: &mut ReplyFrame,
-    exec: &exec::Exec<'_, '_, W>,
+    serving: &Serving<'_, T>,
     bindings: &mut crate::session::Bindings,
     link: &mut Link<'_>,
 ) -> io::Result<Step> {
-    let sessions = exec.export();
+    let sessions = serving.export;
     let mut x = Input(request);
     // The call header words, read once for the xid and the message type.
     x.take(8).map_err(malformed)?;
@@ -431,7 +406,7 @@ fn call_record<W: Write + Send>(
         // a replay. Idle readers and partial records never hold it.
         let Some(_permit) = acceptor.grant.enter() else {
             out.words(&[1, 1, 1]);
-            exec.send(out)?;
+            serving.send_now(out)?;
             return Ok(Step::Sent);
         };
         let reply = acceptor.dispatch(request, out, sessions, &mut call);
@@ -440,7 +415,7 @@ fn call_record<W: Write + Send>(
         }
         out.hold(call.take_pin());
         if reply && out.seal() {
-            exec.send(out)?;
+            serving.send_now(out)?;
         }
         return Ok(Step::Sent);
     }
@@ -557,95 +532,4 @@ fn dispatch(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    struct Writer<'a>(&'a AtomicBool, Vec<u8>);
-    impl Write for Writer<'_> {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.store(true, Ordering::Release);
-            let prefix = data.get(..3).unwrap_or(data);
-            self.1.extend_from_slice(prefix);
-            Ok(prefix.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn stop_during_reply_finishes_one_record_and_excludes_the_pipeline() -> io::Result<()> {
-        let export = crate::server::Export {
-            sessions: crate::session::Sessions::new()?,
-            volume: crate::volume::Volume::new(std::path::Path::new("."))?,
-        };
-        let mut requests = Output::default();
-        for xid in [2, 3] {
-            requests.words(&[LAST | 40, xid, 0, 2, 100003, 4, 0, 0, 0, 0, 0]);
-        }
-        let stop = AtomicBool::new(false);
-        let mut writer = Writer(&stop, Vec::new());
-        connection(requests.0.as_slice(), &mut writer, &export, &stop)?;
-        let mut expected = Output::default();
-        expected.words(&[LAST | 24, 2, 1, 0, 0, 0, 0]);
-        assert_eq!(writer.1, expected.0);
-        Ok(())
-    }
-
-    #[test]
-    fn record_limits_precede_allocation() {
-        let mut buf = Vec::new();
-        assert!(read_record(&mut [0xff; 4].as_slice(), &mut buf).is_err());
-        assert_eq!(buf.capacity(), 0);
-        assert!(read_record(&mut [0; 1024].as_slice(), &mut buf).is_err());
-    }
-}
-
-#[cfg(test)]
-mod timing;
-
-#[cfg(test)]
-mod null_procedure {
-    use super::*;
-
-    fn call(records: &[u32]) -> io::Result<Vec<u8>> {
-        let export = crate::server::Export {
-            sessions: crate::session::Sessions::new()?,
-            volume: crate::volume::Volume::new(std::path::Path::new("."))?,
-        };
-        let mut input = Output::default();
-        input.words(records);
-        let mut sent = Vec::new();
-        // The input ends after the last record: the only legal failure.
-        let end = connection(
-            input.0.as_slice(),
-            &mut sent,
-            &export,
-            &AtomicBool::new(false),
-        );
-        assert_eq!(end.map_err(|e| e.kind()), Err(io::ErrorKind::UnexpectedEof));
-        Ok(sent)
-    }
-
-    // RFC 8881 §16.1: NULL has a void argument and a void result, and the
-    // server should do no unnecessary work: the reply is the bare accepted
-    // header (RC01, RC02). Trailing argument bytes are not void.
-    // Kept: already RPC-record in, record out through `connection`; no COMPOUND is involved.
-    #[test]
-    fn null_takes_and_returns_nothing() -> io::Result<()> {
-        let mut expected = Output::default();
-        expected.words(&[LAST | 24, 2, 1, 0, 0, 0, 0]);
-        // AUTH_NONE, then AUTH_SYS with a minimal credential.
-        assert_eq!(
-            call(&[LAST | 40, 2, 0, 2, 100003, 4, 0, 0, 0, 0, 0])?,
-            expected.0
-        );
-        let sys = [LAST | 60, 2, 0, 2, 100003, 4, 0, 1, 20, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(call(&sys)?, expected.0);
-        // One word of arguments: GARBAGE_ARGS (RPC accept_stat 4).
-        let reply = call(&[LAST | 44, 2, 0, 2, 100003, 4, 0, 0, 0, 0, 0, 7])?;
-        let mut garbage = Output::default();
-        garbage.words(&[LAST | 24, 2, 1, 0, 0, 0, 4]);
-        assert_eq!(reply, garbage.0);
-        Ok(())
-    }
-}
+mod tests;

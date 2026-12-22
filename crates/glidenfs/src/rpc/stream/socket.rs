@@ -1,0 +1,138 @@
+//! The connection's `TcpStream`. It is private to this file: the rest of the
+//! server can read it, wait for it and close it, and only a
+//! [`super::ReplyStream`] can write it.
+use super::Transport;
+use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, recv, sendmsg};
+use std::{
+    io::{self, IoSlice, Read},
+    net::{IpAddr, Shutdown, TcpStream},
+    os::fd::{AsFd, BorrowedFd},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+/// A connection with no authenticated RPC yet gets this long to make one
+/// (RFC 2203 negotiation included), then the normal idle timeout applies.
+pub(crate) const PRE_AUTH: Duration = Duration::from_secs(5);
+
+/// The total pre-authentication deadline of a connection: it ends at the
+/// first authenticated RPC and never returns.
+struct PreAuth {
+    until: Option<Instant>,
+    cleared: AtomicBool,
+}
+
+pub(crate) struct Socket {
+    stream: TcpStream,
+    preauth: PreAuth,
+}
+
+impl Socket {
+    /// Takes the stream by value. `preauth` starts the deadline of a peer
+    /// that has still to authenticate.
+    pub(crate) fn new(stream: TcpStream, preauth: bool) -> Self {
+        Self {
+            stream,
+            preauth: PreAuth {
+                until: preauth.then(|| Instant::now() + PRE_AUTH),
+                cleared: AtomicBool::new(false),
+            },
+        }
+    }
+
+    /// Send small replies at once, and end a peer idle for `idle` in either
+    /// direction.
+    pub(crate) fn configure(&self, idle: Duration) -> io::Result<()> {
+        self.stream.set_nodelay(true)?;
+        self.stream.set_read_timeout(Some(idle))?;
+        self.stream.set_write_timeout(Some(idle))
+    }
+
+    /// The peer authenticated: the deadline ends and `idle` applies.
+    pub(crate) fn authenticated(&self, idle: Duration) -> io::Result<()> {
+        self.preauth.cleared.store(true, Ordering::Release);
+        self.stream.set_read_timeout(Some(idle))?;
+        self.stream.set_write_timeout(Some(idle))
+    }
+
+    /// The time left before the pre-authentication deadline, or `TimedOut`
+    /// once it has passed.
+    pub(super) fn preauth_left(&self) -> io::Result<Option<Duration>> {
+        if self.preauth.cleared.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.preauth
+            .until
+            .map(|until| {
+                until
+                    .checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| io::ErrorKind::TimedOut.into())
+            })
+            .transpose()
+    }
+
+    /// How long a read may see nothing, and a write make no progress.
+    pub(super) fn timeouts(&self) -> io::Result<(Option<Duration>, Option<Duration>)> {
+        Ok((self.stream.read_timeout()?, self.stream.write_timeout()?))
+    }
+
+    /// Read, waiting for at most the idle timeout. A drip of bytes cannot
+    /// carry a peer past the pre-authentication deadline.
+    pub(super) fn read_blocking(&self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(left) = self.preauth_left()? {
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        (&self.stream).read(buf)
+    }
+
+    /// Read what has arrived; `WouldBlock` if nothing has.
+    pub(super) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.preauth_left()?;
+        Ok(recv(&self.stream, buf, RecvFlags::DONTWAIT)?.0)
+    }
+
+    /// Whether bytes, or the end of the stream, wait to be read.
+    pub(super) fn has_input(&self) -> bool {
+        recv(
+            &self.stream,
+            &mut [0_u8; 1],
+            RecvFlags::PEEK | RecvFlags::DONTWAIT,
+        )
+        .is_ok()
+    }
+
+    pub(crate) fn peer(&self) -> Option<IpAddr> {
+        self.stream.peer_addr().ok().map(|a| a.ip())
+    }
+
+    /// Wake the reader with end of stream; replies still go out.
+    pub(crate) fn stop_reading(&self) {
+        // Fails only when the connection is already gone.
+        drop(self.stream.shutdown(Shutdown::Read));
+    }
+
+    pub(super) fn descriptor(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+impl Transport for std::sync::Arc<Socket> {
+    fn write_now(&self, records: &[IoSlice<'_>]) -> io::Result<usize> {
+        Ok(sendmsg(
+            &self.stream,
+            records,
+            &mut SendAncillaryBuffer::default(),
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        )?)
+    }
+
+    fn shutdown(&self) {
+        // Fails only when the connection is already gone.
+        drop(self.stream.shutdown(Shutdown::Both));
+    }
+
+    fn socket(&self) -> Option<&Socket> {
+        Some(self)
+    }
+}

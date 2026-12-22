@@ -1,5 +1,8 @@
 //! GlideNFS is a userspace NFSv4.1 server project.
 //!
+//! `server` admits connections, `rpc` carries records, `nfs` runs COMPOUNDs
+//! against `session` (clients, slots, leases) and `volume` (files).
+//!
 //! The local listener is experimental. Only use private test fixtures.
 //!
 //! Even documentation examples must fail to compile if they try to weaken
@@ -13,11 +16,14 @@
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 
 // Leaves: they import only each other (verify/duvet/test_layering.py).
+mod buffers;
 mod ids;
+mod limits;
 mod random;
 mod report;
 mod status;
 mod sync;
+mod wake;
 mod xdr;
 
 mod rpc;

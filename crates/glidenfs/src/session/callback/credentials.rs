@@ -432,15 +432,6 @@ pub(crate) fn wake_after(
     Ok(returned)
 }
 
-/// Bindings whose back connection has no wakeup descriptor, as under
-/// descriptor pressure.
-pub(crate) fn without_eventfd() -> Bindings {
-    Bindings {
-        back: Links::without_eventfd(),
-        ..Bindings::default()
-    }
-}
-
 /// Run `work` on another thread while `session`'s callback routes mutex is
 /// held here, and say whether it finished within two seconds of that (the
 /// lock is released afterwards either way, and `work` is waited for).

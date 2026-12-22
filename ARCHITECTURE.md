@@ -227,9 +227,9 @@ The [restart witnesses](verify/kerberos.md#revocation-across-restart)
 cover process loss and storage VM death with the cache disk intact.
 They leave loss of that disk unproven.
 
-Only the integrity service is implemented. The launcher, its inherited
+The launcher, its inherited
 pipe, the kernel, MIT GSS and server process are trusted. Traffic contents
-are visible. There is no protected callback support, client UID mapping,
+are visible to anyone on the path under krb5 and krb5i. There is no client UID mapping,
 grant replacement, production key management or proven tenant containment.
 Rust's unsafe-code prohibition covers workspace code. GSS uses native code
 through a third-party library.
@@ -238,8 +238,9 @@ through a third-party library.
 
 A blocking reader thread per admitted connection reads each record and admits it: SEQUENCE
 takes the slot there, so a retry that follows is answered DELAY or from the cache. The
-operations after SEQUENCE may then run on a worker of the same connection (below), so one
-connection executes many COMPOUNDs at once.
+operations after SEQUENCE run on that reader or on one of the export's workers (below), so
+one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
+the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 Each server invocation accepts at most 256 exports and 512 simultaneous connections,
 with at most 256 per export. Each configured export reserves a floor of
 `max(2, 512 / exports)` slots (at most 256): a fore channel, a back channel and
@@ -247,67 +248,85 @@ a spare, whatever its neighbours hold. The `budget` kernel (Verus) grants a
 slot below the floor always, above it only from the shared remainder and never
 past the ceiling; startup refuses floors that do not fit. A short-held mutex
 accounts for the shared slots on connect and disconnect. New connections over either limit close without an RPC
-reply. Transient OS resource failures during poll, accept or worker spawn
+reply. Transient OS resource failures during poll, accept or connection thread spawn
 pause that listener for 100 ms. Fatal listener failures and worker panics
 still stop the process. A slot reserves neither a descriptor nor OS memory.
 256 listeners, their roots, 512 sockets and standard streams alone use
 1,027 descriptors. Raise the soft descriptor limit for local scale tests.
 
-### Concurrent execution on one connection
-
-`rpc/exec.rs`. The reader offers each admitted COMPOUND to the connection's
-workers: a worker that is parked waiting takes it, else a new worker is
-spawned (at most `PER_CONNECTION` = 32, the largest slot grant), else the
-reader runs it itself, as it always did. There is no queue: a job is handed
-over only when a worker is already parked for it, so the records held in
-flight beyond the executing ones are at most the parked workers. Workers are
-scoped to the connection, leave after one idle second and are joined before
-the connection's bindings drop (DESTROY_SESSION answers DELAY while any
-request of its session runs).
-
-Each handoff needs a permit from the export's share of the process executor
-pool (`pool::Pool`, `server::admission::EXECUTORS`: 1,024 in the process, 128
-per export, floor 4). Without a permit the reader executes. A permit is held
-while the operations run and is returned before the reply is written, so a
-client that stops reading holds up its own connection's threads, never
-another export's executors. The bound: requests executing at once per export
-are at most its connections (each reader runs one itself) plus 128; threads per
-connection are at most 33 whether they execute or write. The write side is
-one `Wire` mutex, taken for one whole record (replies and callbacks).
-
-The first failed write ends the connection, whether a reply or a callback met
-it: part of a record may be on the stream, and a client would read whatever
-followed as the rest of it. Still under its lock, `Wire` records the failure
-and shuts the socket down in both directions, so writers waiting behind it fail
-at once instead of each waiting out the send timeout, the reader wakes, and the
-connection is reported as ended by that write. Requests already admitted still
-execute and record their replies in their slots for a retry.
-
-What stays on the reader: record framing and the admission point; SEQUENCE
-(slot Running before the handoff); everything that reads or changes the
-connection's `Bindings` (BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION,
-DESTROY_SESSION, DESTROY_CLIENTID); callbacks (flush and replies); the
-pre-authentication deadline and `on_auth`; and the whole RPCSEC_GSS
-integrity path, which verifies and seals in order per context and never
-submits. The caller is a field of the request (`Call::principal`), not of the
-connection.
+### Which thread runs a request
 
 SEQUENCE's admission leaves one value, `nfs::Admitted` (`nfs/request.rs`), and
-running it is the only way the operations after SEQUENCE execute, on the reader
-or on a worker. It owns its slot reservation (`session::Reservation`, which
+running it is the only way the operations after SEQUENCE execute. Where it runs
+is decided per operation by `Op::runs_on` (`nfs/op.rs`), an exhaustive match; a
+COMPOUND takes the strictest of its operations:
+
+| `RunsOn` | Operations | Thread |
+| --- | --- | --- |
+| `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, LOOKUP, PUTFH, VERIFY and the like; SEQUENCE alone) | the reader, unless more of the stream has already arrived |
+| `Worker` | anything that reads or writes data, flushes, or takes the open and lock tables | a worker |
+| `Reader` | BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID | the reader |
+
+`Either` means no I/O of the request's own. It can still wait for a lock that
+another request holds across a flush. A request no worker is free for runs on
+the reader. RPCSEC_GSS requests always run there: verification and sealing are
+ordered per context.
+
+An admitted request owns its slot reservation (`session::Reservation`, which
 holds the session and a copy of the request identity), so dropping it unrun
 records that the sequence ID was spent. Recording the reply releases the
 session reference before the reply is sent, so a DESTROY_SESSION that follows
-the reply is not told DELAY. The reply is one `rpc::ReplyFrame`
-(`rpc/frame.rs`): the record, where GARBAGE_ARGS goes, the lease pin, which
-drops when the send is over, and under Kerberos the protection applied last.
+the reply is not told DELAY. A reader finishes what it admitted, and sends it,
+before its connection's bindings drop.
+
+### How a reply is sent
+
+The reply is one `rpc::ReplyFrame` (`rpc/frame.rs`): a pooled buffer, where
+GARBAGE_ARGS goes, the lease pin, which drops when the send is over, and under
+Kerberos the protection applied last. It is posted to the connection's
+`ReplyStream` (`rpc/stream.rs`), the only thing that can write the socket: the
+`TcpStream` is private to `rpc/stream/socket.rs`, and the reader's `ReadHalf`
+has no write.
+
+A poster that finds nobody writing sends everything queued in one vectored
+`MSG_DONTWAIT` write. No thread waits for a peer to take a reply: a full socket
+is finished by the connection's own reader, in the `poll(2)` where it also
+waits for requests and for callbacks to send (an eventfd wakes it). A send that
+makes no progress for the socket's send timeout, or any failed send, ends the
+connection: part of a record may be on the stream, and a client would read
+whatever followed as the rest of it. The stream is marked dead, the socket is
+shut down in both directions and the queue is dropped. Admitted requests still
+execute and record their replies in their slots for a retry.
 
 fsync of one inode stays serialized under `node.sync`, and a failed barrier
 sets `failed` before that lock is released, so no later stable WRITE of the
 inode answers success.
 
+### What one tenant can make the server hold
+
+The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
+
+* **Record size.** A record above `MAX_REQUEST` (69,632 bytes, the largest a
+  session negotiates) plus 4,096 is refused from its record mark, before its
+  body is read. Every buffer has that capacity; none larger is kept.
+* **A connection** has at most `CONNECTION_REPLIES` = 32 requests running or
+  waiting to be sent. Its reader then stops reading, and TCP pushes back.
+* **An export's buffers** are bounded by
+  `64 MiB + connections x 2 x (MAX_RECORD + 4)`, at most about 100 MiB with 256
+  connections. Its readers stop at 64 MiB lent; one with nothing outstanding
+  still gets a request, so no connection is starved.
+* **Threads** are one reader per connection (at most 512 in the process), one
+  per listener, and `min(64, 1024 / exports)` workers per export, spawned when
+  the listener starts. Workers: at most 1,024 in one server.
+* **Descriptors.** A connection that has had a request leave its reader, or
+  carries a callback path, holds one eventfd. Without a spare descriptor its
+  reader looks again every 10 ms.
+
+Not covered: kernel socket buffers, thread stacks, client records and
+filesystem state.
+
 The record reader caps bytes and
-fragment count, reuses buffers, borrows XDR fields and reads file data into
+fragment count, reads into pooled buffers, borrows XDR fields and reads file data into
 the reply buffer. The [timings](verify/results.md) cover framing and one
 active session. They do not establish that this scheduler scales best.
 
@@ -472,14 +491,14 @@ The transitions are `glidenfs_kernels::courtesy` (Verus), called by
 ### Callback probes
 
 CREATE_SESSION and BIND_CONN_TO_SESSION can establish a return path on
-the client's existing TCP connection. The same worker frames outgoing
+the client's existing TCP connection. The connection's reader frames outgoing
 CB_NULL and CB_COMPOUND calls and matches replies by direction and XID. One
 probe may be pending per session and transport for the current callback
 configuration. Old XIDs never confirm a replacement. BACKCHANNEL_CTL
 revokes the session's confirmed paths and wakes its workers, including
 idle backchannel-only connections. Each participating socket uses at
-most one extra eventfd. Without a spare descriptor the worker checks for
-updates every 100 ms while idle. A partial incoming record or blocked
+most one extra eventfd. Without a spare descriptor its reader checks for
+updates every 10 ms while idle. A partial incoming record or blocked
 socket write can delay delivery. There is no independent probe deadline.
 
 A callback holds only the session's separate callback state while
@@ -634,8 +653,8 @@ acquisition during replacement leaves the incumbent state intact.
 Under the exclusive-writer assumption, each pinned inode has a generation
 (the `change` attribute) seeded from the instance's change seed, `epoch << 40`.
 Successful mutations advance it by one before sync.
-An error during a potentially partial write conservatively invalidates
-the previous value. Metadata and generation are sampled together. Multi-inode
+An operation that fails leaves it: a write that moved some bytes reports them
+as a short write. Metadata and generation are sampled together. Multi-inode
 changes lock generations in handle order after namespace and state locks.
 The same object appears at most once in that lock set. READDIR uses this
 generation for known children even when filehandles were not requested.
@@ -894,7 +913,7 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   remaining slots over available session positions with a minimum of
   one if it fits. Existing grants are unchanged. The replay
   reservation covers retained payloads and slot state only. Allocator
-  overhead, connection buffers, stacks, client records, CREATE_SESSION
+  overhead, stacks, client records, CREATE_SESSION
   results and filesystem state still need separate resource budgets.
 - The [delayed writeback test](verify/linux/README.md#delayed-writeback)
   uses disposable ext4 images. Successful calls and matching readback do not establish end-to-end crash

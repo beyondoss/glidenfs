@@ -17,6 +17,7 @@ use crate::status::{
 };
 use crate::{
     ids::ClientId,
+    limits::MAX_REQUEST,
     nfs::{Budget, error_size},
     random::random,
     sync::lock,
@@ -212,8 +213,8 @@ struct Channel {
 impl Channel {
     fn read(x: &mut Input<'_>) -> Result<Self> {
         x.word()?;
-        let request = x.word()?.min(69632);
-        let response = x.word()?.min(69632);
+        let request = x.word()?.min(MAX_REQUEST);
+        let response = x.word()?.min(MAX_REQUEST);
         //= rfc8881.txt#section-18.36.3
         //# ca_maxresponsesize_cached:
         //# Like ca_maxresponsesize, but the maximum size of a reply that

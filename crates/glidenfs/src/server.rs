@@ -1,4 +1,5 @@
-//! Trusted loopback test fixture with bounded connection admission.
+//! Listeners: one per export, each with its grant, its bounded connection
+//! admission, its workers and buffers, and a reader thread per connection.
 mod admission;
 pub(crate) use admission::PreAuthSlot;
 #[cfg(feature = "krb5i")]
@@ -10,14 +11,14 @@ pub(crate) mod revocation;
 mod tests;
 use crate::{
     report::{Counter, report},
-    rpc,
+    rpc::{self, stream::socket::Socket},
     session::Sessions,
 };
 use glidenfs_kernels::admission::{Decision, Evidence, Flavor, Grant, Principal, admit};
 use std::{
     ffi::OsString,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
         Arc, Weak,
@@ -187,7 +188,6 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     }
     let exports = args.len() / 4;
     let pool = crate::pool::Pool::new(admission::CONNECTIONS, exports)?;
-    let executors = crate::pool::Pool::new(admission::EXECUTORS, exports)?;
     let mut setup = Setup {
         flags: &flags,
         exports,
@@ -224,7 +224,6 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         flags.controlled,
         stop,
         &pool,
-        &executors,
     );
     drop(retired);
     result
@@ -440,8 +439,8 @@ fn run_listeners(
     #[cfg(feature = "krb5i")] controlled: bool,
     stop: &AtomicBool,
     pool: &Arc<crate::pool::Pool>,
-    executors: &Arc<crate::pool::Pool>,
 ) -> io::Result<()> {
+    let threads = rpc::workers::per_export(listeners.len());
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
         let _stop = StopOnExit(stop);
@@ -452,13 +451,12 @@ fn run_listeners(
             }
             workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                 let _stop = StopOnExit(stop);
-                let share = executors.share(index);
-                let result = accept(
+                let result = listen(
                     listener,
                     export.as_deref(),
                     &access,
                     stop,
-                    (pool, share.as_ref()),
+                    (pool, threads),
                     index,
                 );
                 stop.store(true, Ordering::Release);
@@ -527,14 +525,14 @@ impl Drop for StopOnExit<'_> {
 // Retain neither a second descriptor nor a live socket after disconnect.
 // Dropping the registry wakes all readers before the thread scope joins.
 struct Readers<'a> {
-    sockets: Vec<Weak<TcpStream>>,
+    sockets: Vec<Weak<Socket>>,
     stop: &'a AtomicBool,
 }
 impl Drop for Readers<'_> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         for socket in self.sockets.iter().filter_map(Weak::upgrade) {
-            let _ = socket.shutdown(Shutdown::Read);
+            socket.stop_reading();
         }
     }
 }
@@ -688,12 +686,32 @@ fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Run one listener with its export's workers. The workers' scope holds the
+/// connections' one: the guard ends them once every connection is gone, and
+/// before the export drains.
+fn listen(
+    listener: TcpListener,
+    export: Option<&Export>,
+    access: &Access,
+    stop: &AtomicBool,
+    (pool, threads): (&Arc<crate::pool::Pool>, usize),
+    index: usize,
+) -> io::Result<()> {
+    let capacity = &rpc::Capacity::new(threads);
+    thread::scope(|workers| {
+        let _workers = export
+            .map(|export| capacity.start(workers, export, stop))
+            .transpose()?;
+        accept(listener, export, access, stop, (pool, capacity), index)
+    })
+}
+
 fn accept(
     listener: TcpListener,
     export: Option<&Export>,
     access: &Access,
     stop: &AtomicBool,
-    (pool, executors): (&Arc<crate::pool::Pool>, Option<&crate::pool::Share>),
+    (pool, capacity): (&Arc<crate::pool::Pool>, &rpc::Capacity),
     index: usize,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags};
@@ -729,8 +747,8 @@ fn accept(
             let Some(admitted) = gate.admit(&stream, peer, &mut readers) else {
                 continue;
             };
-            let stream = Arc::new(stream);
-            readers.sockets.push(Arc::downgrade(&stream));
+            let socket = Arc::new(Socket::new(stream, admitted.preauth.is_some()));
+            readers.sockets.push(Arc::downgrade(&socket));
             let result = thread::Builder::new().spawn_scoped(scope, move || {
                 let Admission {
                     principal,
@@ -739,12 +757,12 @@ fn accept(
                     source,
                 } = admitted;
                 let held = Held {
-                    stream,
+                    socket,
                     _source: source,
                     _permit: permit,
                 };
                 let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&held.stream, export, stop, preauth, principal, executors)
+                if let Err(e) = handle(&held.socket, export, stop, preauth, principal, capacity)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
                     report(format_args!("connection: {e}"));
@@ -768,7 +786,7 @@ fn accept(
 /// permit frees the slot. The other order leaves a window with a free permit
 /// and a live entry, in which [`Gate::admit`] refuses a client it has room for.
 struct Held {
-    stream: Arc<TcpStream>,
+    socket: Arc<Socket>,
     _source: admission::Slot<IpAddr>,
     _permit: crate::pool::Permit,
 }
@@ -783,20 +801,17 @@ impl Drop for StopOnPanic<'_> {
 }
 
 fn handle(
-    stream: &TcpStream,
+    socket: &Arc<Socket>,
     export: &Export,
     stop: &AtomicBool,
     preauth: Option<PreAuthSlot>,
     principal: Option<Arc<Principal>>,
-    executors: Option<&crate::pool::Share>,
+    capacity: &rpc::Capacity,
 ) -> io::Result<()> {
     // Until the first signed RPC the connection runs on the pre-authentication
     // deadline, for writes as for reads; `rpc::tcp_connection` enforces it.
-    let timeout = Some(rpc::IDLE);
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    rpc::tcp_connection(stream, export, stop, preauth, principal, executors)
+    socket.configure(rpc::IDLE)?;
+    rpc::tcp_connection(socket, export, stop, preauth, principal, capacity)
 }
 
 #[cfg(feature = "fixture")]
@@ -916,10 +931,13 @@ mod admit_tests {
     use std::net::TcpListener;
     use std::rc::Rc;
 
-    fn one_stream() -> io::Result<Arc<TcpStream>> {
+    fn one_stream() -> io::Result<TcpStream> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
-        let stream = TcpStream::connect(listener.local_addr()?)?;
-        Ok(Arc::new(stream))
+        TcpStream::connect(listener.local_addr()?)
+    }
+
+    fn one_socket() -> io::Result<Arc<Socket>> {
+        Ok(Arc::new(Socket::new(one_stream()?, false)))
     }
 
     /// The registry is a hard bound on a listener's connection records, apart
@@ -929,7 +947,7 @@ mod admit_tests {
     /// Kept as a unit test: neither state can be held open by a wire client.
     #[test]
     fn the_registry_bounds_a_listener_and_a_socket_drops_before_its_permit() -> io::Result<()> {
-        let live = one_stream()?;
+        let (live, peer_stream) = (one_socket()?, one_stream()?);
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
         let (unauthenticated, sources) = (
             admission::PreAuth::default(),
@@ -951,13 +969,13 @@ mod admit_tests {
             stop: &stop,
         };
         let peer: SocketAddr = ([10, 9, 9, 9], 4000).into();
-        assert!(gate.admit(&live, peer, &mut readers).is_none());
+        assert!(gate.admit(&peer_stream, peer, &mut readers).is_none());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT);
-        let gone = one_stream()?;
+        let gone = one_socket()?;
         readers.sockets.truncate(admission::PER_EXPORT - 1);
         readers.sockets.push(Arc::downgrade(&gone));
         drop(gone);
-        assert!(gate.admit(&live, peer, &mut readers).is_some());
+        assert!(gate.admit(&peer_stream, peer, &mut readers).is_some());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT - 1);
         drop(readers.sockets.drain(..));
 
@@ -965,8 +983,8 @@ mod admit_tests {
         // client never meets a free permit and a live record of a finished
         // connection (the window is a few instructions wide: only a hook at
         // the permit's release can observe it).
-        let stream = one_stream()?;
-        let record = Arc::downgrade(&stream);
+        let socket = one_socket()?;
+        let record = Arc::downgrade(&socket);
         let seen = Rc::new(RefCell::new(None));
         let seen_in = Rc::clone(&seen);
         crate::pool::RELEASED.with(|hook| {
@@ -975,7 +993,7 @@ mod admit_tests {
             }));
         });
         let held = Held {
-            stream,
+            socket,
             _source: sources
                 .acquire(&IpAddr::from([10, 9, 9, 9]))
                 .ok_or(io::ErrorKind::Other)?,

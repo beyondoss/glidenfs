@@ -1,7 +1,8 @@
 //! One connection's requests execute concurrently. The reader admits each
 //! request itself (SEQUENCE takes the slot), so a retry that follows on the
-//! same connection already finds it Running; the operations run on a worker,
-//! and only they hold an executor permit. Real loopback TCP, the production
+//! same connection already finds it Running; the operations run on one of the
+//! export's workers, and no worker ever waits to send. Real loopback TCP, the
+//! production
 //! `tcp_connection`; a hook (`seam::arm_before_operations`) holds a request
 //! mid-flight so the order is exact and nothing sleeps for a race.
 //! Rows: verify/audit/concurrency.md.
@@ -12,8 +13,13 @@
 use super::*;
 use crate::{
     ids::ClientId,
+    limits::CONNECTION_REPLIES,
     nfs::seam::Gate,
-    pool::{Shape, Share},
+    rpc::{
+        Capacity, ReplyFrame,
+        stream::{Memory, ReplyStream, socket::Socket},
+        workers::WORKER_NAME,
+    },
     session::{SessionId, test_principal},
 };
 use std::{
@@ -109,12 +115,29 @@ fn read_reply(stream: &mut TcpStream) -> Result<(u32, Vec<u32>)> {
     Ok((words[0], words))
 }
 
-/// Serve one connection of `f`'s export through `tcp_connection` with the
-/// given executor share, run `client` against it, and end the connection.
+/// An operation that can block, so a worker takes it: TEST_STATEID of nothing.
+const ON_A_WORKER: &[u32] = &[55, 0];
+
+/// Run `body` with the workers of one export started.
+fn with_workers<T>(
+    f: &Fixture,
+    threads: usize,
+    body: impl FnOnce(&Capacity, &AtomicBool) -> Result<T>,
+) -> Result<T> {
+    let capacity = Capacity::new(threads);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _workers = capacity.start(scope, &f.export, &stop)?;
+        body(&capacity, &stop)
+    })
+}
+
+/// Serve one connection of `f`'s export through `tcp_connection`, run `client`
+/// against it, and end the connection.
 fn serve<T>(
     f: &Fixture,
-    share: Option<&Share>,
-    client: impl FnOnce(&mut TcpStream, &TcpStream) -> Result<T>,
+    threads: usize,
+    client: impl FnOnce(&mut TcpStream, &TcpStream, &Capacity) -> Result<T>,
 ) -> Result<T> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let mut stream = TcpStream::connect(listener.local_addr()?)?;
@@ -122,25 +145,25 @@ fn serve<T>(
     peer.set_nodelay(true)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(WAIT))?;
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let server = scope.spawn(|| {
-            crate::rpc::tcp_connection(
-                &peer,
-                &f.export,
-                &stop,
-                None,
-                Some(Arc::new(test_principal())),
-                share,
-            )
-        });
-        // However the client ends, a failed assertion included, the server
-        // must see the connection close or the scope would wait for it.
-        let _close = Close(stream.try_clone()?);
-        let result = client(&mut stream, &peer);
-        drop(_close);
-        let _ = server.join();
-        result
+    let socket = Arc::new(Socket::new(peer.try_clone()?, false));
+    with_workers(f, threads, |capacity, stop| {
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                crate::rpc::tcp_connection(
+                    &socket,
+                    &f.export,
+                    stop,
+                    None,
+                    Some(Arc::new(test_principal())),
+                    capacity,
+                )
+            });
+            let _close = Close(stream.try_clone()?);
+            let result = client(&mut stream, &peer, capacity);
+            drop(_close);
+            let _ = server.join();
+            result
+        })
     })
 }
 
@@ -149,15 +172,6 @@ impl Drop for Close {
     fn drop(&mut self) {
         let _ = self.0.shutdown(std::net::Shutdown::Both);
     }
-}
-
-fn executors(total: usize) -> Share {
-    Share::solo(Shape {
-        name: "executors_refused",
-        total,
-        ceiling: total,
-        min_floor: 1,
-    })
 }
 
 /// RFC 8881 §2.10.6.1 ("RPC requests can be executed by the replier in any
@@ -179,10 +193,9 @@ fn two_slots_of_one_connection_execute_at_once_and_answer_in_completion_order() 
         })
     };
     let _release = gate.opens_on_drop();
-    let share = executors(4);
-    serve(&f, Some(&share), |client, _| {
-        let mut wire = call(&f, session, (1, 0, 1), &[&[24]])?;
-        wire.extend(call(&f, session, (2, 1, 1), &[&[24]])?);
+    serve(&f, 4, |client, _, _| {
+        let mut wire = call(&f, session, (1, 0, 1), &[ON_A_WORKER])?;
+        wire.extend(call(&f, session, (2, 1, 1), &[ON_A_WORKER])?);
         client.write_all(&wire)?;
         let (xid, second) = read_reply(client)?;
         assert_eq!(
@@ -194,6 +207,34 @@ fn two_slots_of_one_connection_execute_at_once_and_answer_in_completion_order() 
         let (xid, first) = read_reply(client)?;
         assert_eq!(xid, 1);
         assert_eq!((first[REPLY_STATUS], first[SEQUENCE_STATUS]), (0, 0));
+        Ok(())
+    })
+}
+
+/// A request never waits for a worker: with the only one held, the next is
+/// run by its reader, and answers first.
+#[test]
+fn with_no_free_worker_the_reader_runs_the_request() -> Result<()> {
+    let f = Fixture::new()?;
+    let session = session_with(&f, 4, 8192)?;
+    let gate = Arc::new(Gate::default());
+    let _hold = {
+        let gate = Arc::clone(&gate);
+        seam::arm_before_operations(session, move |slot, _| {
+            if slot == 0 {
+                gate.wait(WAIT);
+            }
+            Box::new(())
+        })
+    };
+    let _release = gate.opens_on_drop();
+    serve(&f, 1, |client, _, _| {
+        let mut wire = call(&f, session, (1, 0, 1), &[ON_A_WORKER])?;
+        wire.extend(call(&f, session, (2, 1, 1), &[ON_A_WORKER])?);
+        client.write_all(&wire)?;
+        assert_eq!(read_reply(client)?.0, 2);
+        gate.open();
+        assert_eq!(read_reply(client)?.0, 1);
         Ok(())
     })
 }
@@ -219,10 +260,9 @@ fn a_retry_behind_its_original_on_one_connection_is_delayed_not_run_twice() -> R
         })
     };
     let _release = gate.opens_on_drop();
-    let share = executors(4);
-    serve(&f, Some(&share), |client, _| {
-        let mut wire = call(&f, session, (1, 0, 1), &[&[24]])?;
-        wire.extend(call(&f, session, (2, 0, 1), &[&[24]])?);
+    serve(&f, 4, |client, _, _| {
+        let mut wire = call(&f, session, (1, 0, 1), &[ON_A_WORKER])?;
+        wire.extend(call(&f, session, (2, 0, 1), &[ON_A_WORKER])?);
         client.write_all(&wire)?;
         let (xid, retry) = read_reply(client)?;
         assert_eq!((xid, retry[SEQUENCE_STATUS]), (2, DELAY));
@@ -250,7 +290,7 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
         let (gate, slots) = (Arc::clone(&gate), Arc::clone(&slots));
         seam::arm_before_operations(session, move |slot, _| {
             if let Ok(mut seen) = slots.lock() {
-                let worker = std::thread::current().name() == Some(crate::rpc::WORKER_NAME);
+                let worker = std::thread::current().name() == Some(WORKER_NAME);
                 seen.push((slot, worker));
             }
             if slot == 0 {
@@ -260,15 +300,14 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
         })
     };
     let _release = gate.opens_on_drop();
-    let share = executors(4);
-    serve(&f, Some(&share), |client, _| {
+    serve(&f, 4, |client, _, _| {
         let mut destroy = vec![44];
         destroy.extend(
             session
                 .chunks_exact(4)
                 .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]])),
         );
-        let mut wire = call(&f, session, (1, 0, 1), &[&[24]])?;
+        let mut wire = call(&f, session, (1, 0, 1), &[ON_A_WORKER])?;
         wire.extend(call(&f, session, (2, 1, 1), &[&destroy])?);
         client.write_all(&wire)?;
         let (xid, destroyed) = read_reply(client)?;
@@ -286,13 +325,13 @@ fn a_connection_operation_runs_on_the_reader_beside_a_held_request() -> Result<(
     })
 }
 
-/// Executions at once never exceed the executor permits plus the reader that
-/// runs one itself, and a connection with free permits does overlap: two
+/// Executions at once never exceed the workers plus the reader that
+/// runs one itself, and a connection with free workers does overlap: two
 /// requests are held until both are inside their operations (a connection
 /// that ran them one by one never gets there and the wait times out).
 #[test]
-fn executing_requests_are_bounded_by_the_permits_plus_the_reader() -> Result<()> {
-    const PERMITS: usize = 3;
+fn executing_requests_are_bounded_by_the_workers_plus_the_reader() -> Result<()> {
+    const WORKERS: usize = 3;
     let f = Fixture::new()?;
     let session = session_with(&f, 12, 8192)?;
     let (running, widest, arrived) = (
@@ -325,22 +364,21 @@ fn executing_requests_are_bounded_by_the_permits_plus_the_reader() -> Result<()>
             Box::new(Leave(Arc::clone(&running)))
         })
     };
-    let share = executors(PERMITS);
-    serve(&f, Some(&share), |client, _| {
+    serve(&f, WORKERS, |client, _, capacity| {
         let mut wire = Vec::new();
         for slot in 0..12 {
-            wire.extend(call(&f, session, (slot + 1, slot, 1), &[&[24]])?);
+            wire.extend(call(&f, session, (slot + 1, slot, 1), &[ON_A_WORKER])?);
         }
         client.write_all(&wire)?;
         for _ in 0..12 {
             let (_, reply) = read_reply(client)?;
             assert_eq!((reply[REPLY_STATUS], reply[SEQUENCE_STATUS]), (0, 0));
         }
+        assert!(capacity.busy() <= WORKERS);
         Ok(())
     })?;
     assert!(met.load(Ordering::SeqCst), "two requests never overlapped");
-    assert!(widest.load(Ordering::SeqCst) <= PERMITS + 1);
-    assert_eq!(share.held(), 0);
+    assert!(widest.load(Ordering::SeqCst) <= WORKERS + 1);
     Ok(())
 }
 
@@ -351,12 +389,12 @@ impl Drop for Leave {
     }
 }
 
-/// A client that stops reading holds up its own connection, not the export's
-/// executors: its requests finished executing, so every permit is back while
-/// their replies sit unwritten in a full socket. The replies are not lost:
-/// the client reads all of them afterwards.
+/// A client that stops reading holds up its own connection, never a worker:
+/// with far fewer workers than requests, every request still executes and
+/// every worker is free again while the replies sit unwritten behind a full
+/// socket. The replies are not lost: the client reads all of them afterwards.
 #[test]
-fn a_client_that_never_reads_pins_no_executor_permit() -> Result<()> {
+fn a_client_that_never_reads_holds_no_worker() -> Result<()> {
     const REQUESTS: u32 = 16;
     const SIZE: usize = 65536;
     let f = Fixture::new()?;
@@ -370,11 +408,7 @@ fn a_client_that_never_reads_pins_no_executor_permit() -> Result<()> {
             Box::new(())
         })
     };
-    // As many permits as requests: each takes one, so a writer that kept its
-    // permit would show as a held one. (With fewer, the reader runs the
-    // surplus itself and blocks on its own socket: the client's own problem.)
-    let share = executors(REQUESTS as usize);
-    serve(&f, Some(&share), |client, server| {
+    serve(&f, 2, |client, server, capacity| {
         rustix::net::sockopt::set_socket_send_buffer_size(server, 4096)?;
         rustix::net::sockopt::set_socket_recv_buffer_size(&*client, 4096)?;
         let [root, v000, name] = file(b"big");
@@ -401,12 +435,12 @@ fn a_client_that_never_reads_pins_no_executor_permit() -> Result<()> {
         client.set_nonblocking(false)?;
         assert_eq!(sent, wire.len());
         let deadline = Instant::now() + WAIT;
-        while (started.load(Ordering::SeqCst) < REQUESTS as usize || share.held() != 0)
+        while (started.load(Ordering::SeqCst) < REQUESTS as usize || capacity.busy() != 0)
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (began, held) = (started.load(Ordering::SeqCst), share.held());
+        let (began, held) = (started.load(Ordering::SeqCst), capacity.busy());
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..REQUESTS {
             let (xid, reply) = read_reply(client)?;
@@ -417,8 +451,171 @@ fn a_client_that_never_reads_pins_no_executor_permit() -> Result<()> {
             seen.insert(xid);
         }
         assert_eq!(began, REQUESTS as usize, "held {held}");
-        assert_eq!(held, 0, "a writer holds a permit");
+        assert_eq!(held, 0, "a worker is waiting to send");
         assert_eq!(seen.len(), REQUESTS as usize);
+        Ok(())
+    })
+}
+
+/// Start counting the requests of `session` whose operations run.
+fn count_runs(session: SessionId, runs: &Arc<AtomicUsize>) -> impl Drop {
+    let runs = Arc::clone(runs);
+    seam::arm_before_operations(session, move |_, _| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Box::new(())
+    })
+}
+
+/// Shrink both socket buffers, so a reply the client does not read stays in
+/// the server.
+fn narrow(client: &TcpStream, server: &TcpStream) -> Result<()> {
+    rustix::net::sockopt::set_socket_send_buffer_size(server, 4096)?;
+    rustix::net::sockopt::set_socket_recv_buffer_size(client, 4096)?;
+    Ok(())
+}
+
+/// Room again, so what was held back arrives without small-window stalls.
+fn widen(client: &TcpStream, server: &TcpStream) -> Result<()> {
+    rustix::net::sockopt::set_socket_send_buffer_size(server, 1 << 20)?;
+    rustix::net::sockopt::set_socket_recv_buffer_size(client, 1 << 20)?;
+    Ok(())
+}
+
+/// READ, with the anonymous stateid from offset 0, the whole of `big`.
+fn read_big(f: &Fixture, session: SessionId, id: (u32, u32, u32)) -> Result<Vec<u8>> {
+    let [root, v000, name] = file(b"big");
+    call(
+        f,
+        session,
+        id,
+        &[&root, &v000, &name, &[25, 0, 0, 0, 0, 0, 0, 65536]],
+    )
+}
+
+/// Wait until `value` is `at_least` and has then not moved for a while.
+fn settled(value: &AtomicUsize, at_least: usize) -> usize {
+    let deadline = Instant::now() + WAIT;
+    let (mut last, mut since) = (0, Instant::now());
+    while Instant::now() < deadline
+        && (last < at_least || since.elapsed() < Duration::from_millis(500))
+    {
+        let now = value.load(Ordering::SeqCst);
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    last
+}
+
+/// R5: a connection's reader stops at `CONNECTION_REPLIES` requests running
+/// or waiting to be sent. Two sessions give one connection 64 slots of READs
+/// while its client reads nothing: half stay unread until it reads.
+#[test]
+fn a_connection_stops_being_read_at_its_budget() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; 65536])?;
+    let sessions = [session_with(&f, 32, 69632)?, session_with(&f, 32, 69632)?];
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _count = sessions.map(|session| count_runs(session, &runs));
+    serve(&f, 4, |client, server, _| {
+        narrow(client, server)?;
+        let mut xid = 0;
+        for session in sessions {
+            for slot in 0..32 {
+                xid += 1;
+                client.write_all(&read_big(&f, session, (xid, slot, 1))?)?;
+            }
+        }
+        let ran = settled(&runs, CONNECTION_REPLIES);
+        assert!(
+            (CONNECTION_REPLIES..=CONNECTION_REPLIES + 1).contains(&ran),
+            "{ran} of 64 requests ran while the client read nothing"
+        );
+        widen(client, server)?;
+        for _ in 0..64 {
+            let (_, reply) = read_reply(client)?;
+            assert_eq!(reply[SEQUENCE_STATUS], 0);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 64);
+        Ok(())
+    })
+}
+
+/// R5: a record above the largest the server reads is refused from its record
+/// mark. No body is ever sent, so a server that waited for it would not close.
+#[test]
+fn an_oversized_record_is_refused_before_its_body() -> Result<()> {
+    let f = Fixture::new()?;
+    serve(&f, 1, |client, _, _| {
+        // The largest negotiable request (69,632) and its margin (4,096), plus
+        // one byte: written out, so raising the constant has to be meant.
+        client.write_all(&(0x8000_0000_u32 | (69_632 + 4096 + 1)).to_be_bytes())?;
+        assert_eq!(client.read(&mut [0; 1])?, 0, "the connection stayed open");
+        Ok(())
+    })
+}
+
+/// With nothing else waiting on the socket, a request that cannot block runs
+/// on the reader, and one that can goes to a worker, which keeps the reader
+/// free for what arrives meanwhile.
+#[test]
+fn only_a_request_that_cannot_block_runs_on_the_reader() -> Result<()> {
+    let f = Fixture::new()?;
+    let session = session_with(&f, 4, 8192)?;
+    let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _record = {
+        let workers = Arc::clone(&workers);
+        seam::arm_before_operations(session, move |_, _| {
+            if let Ok(mut seen) = workers.lock() {
+                seen.push(std::thread::current().name() == Some(WORKER_NAME));
+            }
+            Box::new(())
+        })
+    };
+    serve(&f, 4, |client, _, _| {
+        for (serial, op) in [(1, &[24][..]), (2, ON_A_WORKER), (3, &[24])] {
+            client.write_all(&call(&f, session, (serial, 0, serial), &[op])?)?;
+            assert_eq!(read_reply(client)?.1[SEQUENCE_STATUS], 0);
+        }
+        Ok(())
+    })?;
+    assert_eq!(
+        workers.lock().map(|seen| seen.clone()).unwrap_or_default(),
+        [false, true, false]
+    );
+    Ok(())
+}
+
+/// The request's hold on its session ends when its reply is recorded, not when
+/// the reply has been sent: a client that has a reply in hand, or about to be,
+/// is not told DELAY by DESTROY_SESSION (RFC 8881 §18.37.3).
+#[test]
+fn a_reply_still_unsent_does_not_delay_destroy_session() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; 65536])?;
+    let session = session_with(&f, 4, 69632)?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _count = count_runs(session, &runs);
+    serve(&f, 2, |client, server, capacity| {
+        narrow(client, server)?;
+        client.write_all(&read_big(&f, session, (1, 0, 1))?)?;
+        settled(&runs, 1);
+        while capacity.busy() != 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut destroy = vec![44];
+        destroy.extend(
+            session
+                .chunks_exact(4)
+                .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]])),
+        );
+        client.write_all(&call(&f, session, (2, 1, 1), &[&destroy])?)?;
+        assert_eq!(settled(&runs, 2), 2, "the unsent reply stopped the reader");
+        widen(client, server)?;
+        assert_eq!(read_reply(client)?.0, 1);
+        let (xid, destroyed) = read_reply(client)?;
+        assert_eq!((xid, destroyed[REPLY_STATUS]), (2, 0));
         Ok(())
     })
 }
@@ -446,7 +643,6 @@ struct Stalled {
 /// server has given up sending, or four timeouts have passed. `half_close`
 /// ends the request stream at once, so the reader's side ends by itself.
 fn stalled_reader(f: &Fixture, session: SessionId, half_close: bool) -> Result<Stalled> {
-    let share = executors(STALLED_READS as usize);
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let mut client = TcpStream::connect(listener.local_addr()?)?;
     let (peer, _) = listener.accept()?;
@@ -454,17 +650,20 @@ fn stalled_reader(f: &Fixture, session: SessionId, half_close: bool) -> Result<S
     rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096)?;
     peer.set_write_timeout(Some(SEND_TIMEOUT))?;
     client.set_read_timeout(Some(WAIT))?;
+    let socket = Arc::new(Socket::new(peer, false));
+    let capacity = Capacity::new(STALLED_READS as usize);
     let stop = AtomicBool::new(false);
     let began = Instant::now();
     std::thread::scope(|scope| {
+        let _workers = capacity.start(scope, &f.export, &stop)?;
         let server = scope.spawn(|| {
             let result = crate::rpc::tcp_connection(
-                &peer,
+                &socket,
                 &f.export,
                 &stop,
                 None,
                 Some(Arc::new(test_principal())),
-                Some(&share),
+                &capacity,
             );
             (began.elapsed(), result.map_err(|e| e.kind()))
         });
@@ -580,17 +779,15 @@ fn teardown_of_a_stalled_connection_waits_one_send_timeout_and_unpins() -> Resul
     Ok(())
 }
 
-/// Takes three bytes of the first write, then fails as a send timeout does.
-struct Torn<'a>(&'a AtomicUsize, Vec<u8>);
+/// Takes three bytes of the first write, then fails as a reset does.
+struct Torn<'a>(&'a AtomicUsize);
 
 impl Write for Torn<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
-            return Err(std::io::ErrorKind::WouldBlock.into());
+            return Err(std::io::ErrorKind::ConnectionReset.into());
         }
-        let prefix = data.get(..3).unwrap_or(data);
-        self.1.extend_from_slice(prefix);
-        Ok(prefix.len())
+        Ok(data.len().min(3))
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -602,19 +799,21 @@ impl Write for Torn<'_> {
 /// Kept beside the socket tests: which writer meets the failure first is not
 /// something a client can choose.
 #[test]
-fn after_a_torn_record_neither_replies_nor_callbacks_reach_the_socket() -> Result<()> {
+fn after_a_torn_record_nothing_more_reaches_the_socket() -> Result<()> {
     let calls = AtomicUsize::new(0);
-    let wire = crate::rpc::Wire::new(Torn(&calls, Vec::new()), None);
-    let mut record = Output::default();
-    record.words(&[0x8000_0004, 9]);
-    let kind = |r: std::io::Result<()>| r.map_err(|e| e.kind());
-    let torn = Err(std::io::ErrorKind::WouldBlock);
-    assert_eq!(kind((&wire).write_all(&record.0)), torn);
+    let replies = ReplyStream::new(Memory(std::sync::Mutex::new(Torn(&calls))));
+    let record = || {
+        let mut frame = ReplyFrame::default();
+        frame.words(&[0x8000_0004, 9]);
+        frame
+    };
+    let torn = Err(std::io::ErrorKind::ConnectionReset);
+    replies.post(record());
+    assert_eq!(replies.failure().map_err(|e| e.kind()), torn);
     let written = calls.load(Ordering::SeqCst);
-    assert_eq!(kind(wire.send(&mut record)), torn);
-    assert_eq!(kind((&wire).write_all(&record.0)), torn);
-    assert_eq!(kind((&wire).write(&record.0).map(drop)), torn);
-    assert_eq!(kind(wire.failure()), torn);
+    replies.post(record());
+    replies.post(record());
+    assert_eq!(replies.failure().map_err(|e| e.kind()), torn);
     assert_eq!(calls.load(Ordering::SeqCst), written);
     Ok(())
 }

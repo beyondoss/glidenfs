@@ -827,7 +827,7 @@ fn pending_commit_rejects_duplicate_and_next_serial_until_completion() -> Result
         reply_start: out.0.len(),
         count,
         wrongsec: false,
-        needs_connection: false,
+        runs_on: super::RunsOn::Worker,
     };
     let start = admitted.reply_start;
     drop(session);

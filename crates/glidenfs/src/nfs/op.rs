@@ -15,6 +15,18 @@ use crate::{
     xdr::{Result, Status},
 };
 
+/// Which thread may run an operation; a COMPOUND takes the greatest of its
+/// operations'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RunsOn {
+    /// It cannot block: the reader may run it when nothing else is waiting.
+    Either,
+    /// It can block: a worker runs it if one is free.
+    Worker,
+    /// Only the connection's reader has what it needs.
+    Reader,
+}
+
 pub(crate) enum Op<'a> {
     /// An operation the server answers with `status` without looking at its
     /// arguments. Nothing after it is decoded. `code` is the opcode its reply
@@ -119,18 +131,57 @@ impl Op<'_> {
         }
     }
 
-    /// Whether the operation reads or changes the state of the connection it
-    /// came on (RFC 8881 §18.34 to §18.37 and §18.50), so only that
-    /// connection's reader may run it.
-    pub(crate) fn needs_connection(&self) -> bool {
-        matches!(
-            self,
+    /// Where the operation may run. Every operation is named here: a new one
+    /// does not compile until it is placed.
+    pub(crate) fn runs_on(&self) -> RunsOn {
+        match self {
+            // RFC 8881 §18.34 to §18.37 and §18.50: these read or change the
+            // state of the connection they came on.
             Self::BindConn { .. }
-                | Self::ExchangeId(_)
-                | Self::CreateSession(_)
-                | Self::DestroySession(_)
-                | Self::DestroyClientid(_)
-        )
+            | Self::ExchangeId(_)
+            | Self::CreateSession(_)
+            | Self::DestroySession(_)
+            | Self::DestroyClientid(_) => RunsOn::Reader,
+            // They read what the server or the kernel already holds: nothing
+            // is written, flushed or granted.
+            Self::Refused { .. }
+            | Self::Misplaced(_)
+            | Self::Sequence(_)
+            | Self::Access(_)
+            | Self::Getattr(_)
+            | Self::GetFh
+            | Self::Lookup(_)
+            | Self::LookupP
+            | Self::PutFh(_)
+            | Self::PutPubFh
+            | Self::PutRootFh
+            | Self::ReadLink
+            | Self::RestoreFh
+            | Self::SaveFh
+            | Self::Secinfo(_)
+            | Self::Verify(_) => RunsOn::Either,
+            // Data and metadata I/O, flushes, and the open and lock tables,
+            // which are held across flushes.
+            Self::BackchannelCtl(_)
+            | Self::ReclaimComplete(_)
+            | Self::Close(_)
+            | Self::Commit
+            | Self::Create(_)
+            | Self::FreeStateid(_)
+            | Self::Link(_)
+            | Self::Lock(_)
+            | Self::Lockt(_)
+            | Self::Locku(_)
+            | Self::Open(_)
+            | Self::OpenDowngrade(_)
+            | Self::Read(_)
+            | Self::Readdir(_)
+            | Self::Remove(_)
+            | Self::Rename { .. }
+            | Self::Setattr(_)
+            | Self::TestStateid(_)
+            | Self::Write(_) => RunsOn::Worker,
+        }
     }
 
     /// Whether the operations after this one are left undecoded: its own

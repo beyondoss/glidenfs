@@ -1,5 +1,6 @@
-//! One guaranteed admission slot per listener. Remaining slots are shared.
-//! The lock covers counter updates only, never thread creation or RPCs.
+//! Caps on connections per source address and before authentication, and the
+//! shape of the connection pool exports share. The locks cover counter updates
+//! only, never thread creation or RPCs.
 use crate::{pool::Shape, sync::lock};
 use glidenfs_kernels::admission::{may_preauth_from, may_preauth_pool};
 use std::{
@@ -148,17 +149,6 @@ pub(super) const CONNECTIONS: Shape = Shape {
     total: 512,
     ceiling: PER_EXPORT,
     min_floor: 2,
-};
-
-/// The shape of the executor pool: requests that execute away from their
-/// connection's reader. An export always has `min_floor` of them, whatever
-/// the others hold, and never more than `ceiling`; one that has none runs a
-/// request on its reader, so this bounds concurrency, never admission.
-pub(super) const EXECUTORS: Shape = Shape {
-    name: "executors_refused",
-    total: 1024,
-    ceiling: 128,
-    min_floor: 4,
 };
 
 #[cfg(test)]
