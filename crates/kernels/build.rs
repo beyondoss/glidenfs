@@ -2,7 +2,8 @@
 //! proofs and tests must catch. `--all-features` turns them all on, so a
 //! release build with any of them fails here instead of producing a server
 //! that, for one, admits any principal.
-fn main() {
+/// The build script of this crate and of `glidenfs-state`, which includes it.
+pub(crate) fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let release = std::env::var("PROFILE").is_ok_and(|profile| profile == "release");
     let faults: Vec<String> = std::env::vars_os()

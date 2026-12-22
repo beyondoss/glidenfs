@@ -46,8 +46,10 @@ duplicate that survives 2^32 operations on one slot.
 ## Negative controls
 
 A `mut_*` feature is a deliberate fault. A release build with any of them,
-`--all-features` included, fails in `crates/kernels/build.rs`; build a faulty
-server with the dev profile.
+`--all-features` included, fails in `crates/kernels/build.rs`, which
+`crates/state/build.rs` includes for the state core's faults; build a faulty
+server with the dev profile, and run the state model's faults with the `mutant`
+profile (`crates/state/mutants.sh`).
 
 `mut_replay_executes_twice` makes a finished request's retry run again.
 
