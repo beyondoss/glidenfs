@@ -90,6 +90,13 @@ class Derivation(unittest.TestCase):
         plan = ev.steps_module.select("live_ext4_operations", ev.STEPS, ev.FAMILIES, ev.STEP_NEEDS, ev.ALWAYS)
         self.assertEqual(plan, {"live_ext4_operations", "build", "seal"})
 
+    def test_a_writeback_step_brings_what_its_check_reads(self):
+        for step, needs in (("ranges", {"upstream"}), ("cache_writeback", {"upstream", "ranges"}),
+                            ("writeback", {"upstream"}), ("overlap", {"upstream", "writeback"})):
+            with self.subTest(step=step):
+                plan = ev.steps_module.select(step, ev.STEPS, ev.FAMILIES, ev.STEP_NEEDS, ev.ALWAYS)
+                self.assertLessEqual(needs, plan)
+
 
 class Readback(unittest.TestCase):
     def record(self, **states):

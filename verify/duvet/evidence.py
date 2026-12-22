@@ -521,7 +521,8 @@ STEP_NEEDS = {
     "commit": ("upstream", "conformance", "live_ext4_operations", "live_ext4_commit_access"),
     # These readers decode their captures with the XDR modules "upstream" builds.
     "writeback": (*WRITEBACK.values(), "upstream"),
-    "overlap": (OVERLAP, "upstream"),
+    # overlap_checks also requires its guests to differ from writeback's.
+    "overlap": (OVERLAP, "writeback", "upstream"),
     "ranges": ("upstream",),
     "cache_writeback": (CACHE_WRITEBACK, "ranges"),
     "reclaim": ("ranges",),
