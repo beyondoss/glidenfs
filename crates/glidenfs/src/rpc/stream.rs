@@ -355,7 +355,7 @@ impl<T: Transport> ReplyStream<T> {
             return Ok(input);
         };
         let now = Instant::now();
-        let limit = socket.timeouts()?.1;
+        let limit = socket.timeouts().1;
         let stall = lock_io(&self.outbox)?.expiry(limit);
         let preauth = socket.preauth_left()?.map(|left| now + left);
         let until = [deadline, stall, preauth].into_iter().flatten().min();
@@ -418,7 +418,7 @@ impl<T: Transport> ReplyStream<T> {
 
     fn expire_stall(&self, socket: &Socket) -> io::Result<()> {
         self.resume()?;
-        let limit = socket.timeouts()?.1;
+        let limit = socket.timeouts().1;
         let expiry = lock_io(&self.outbox)?.expiry(limit);
         if expiry.is_some_and(|at| Instant::now() >= at) {
             self.fail(io::ErrorKind::WouldBlock);
@@ -579,8 +579,8 @@ impl ReadHalf {
         self.replies.wake()
     }
 
-    fn idle_deadline(&self) -> io::Result<Option<Instant>> {
-        Ok(self.socket.timeouts()?.0.map(|idle| Instant::now() + idle))
+    fn idle_deadline(&self) -> Option<Instant> {
+        self.socket.timeouts().0.map(|idle| Instant::now() + idle)
     }
 }
 
@@ -589,7 +589,7 @@ impl Read for ReadHalf {
         if self.replies.quiet()? {
             return self.socket.read_blocking(buf);
         }
-        let deadline = self.idle_deadline()?;
+        let deadline = self.idle_deadline();
         loop {
             match self.socket.read_now(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -610,7 +610,7 @@ impl Inbound for io::BufReader<ReadHalf> {
         if half.replies.quiet()? && !bindings.back.carries() {
             return Ok(true);
         }
-        let deadline = half.idle_deadline()?;
+        let deadline = half.idle_deadline();
         while !bindings.back.pending() {
             if half.replies.wait(true, deadline)? {
                 return Ok(true);
