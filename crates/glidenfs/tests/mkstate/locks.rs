@@ -1,8 +1,8 @@
 //! LOCKT denial ranges (RFC 8881 §18.11).
 use crate::{
     ops::{
-        LOCK_RANGE, MAX, Out, READ_LT, WRITE_LT, free_byte, granted, lock_new, lock_old,
-        lockt, locku, open_fh,
+        LOCK_RANGE, MAX, Out, READ_LT, WRITE_LT, free_byte, granted, lock_new, lock_old, lockt,
+        locku, open_fh,
     },
     server::{Server, Who},
     wire::{Client, Dec, Enc, How, Res, StateId, nfs},
