@@ -130,8 +130,8 @@ fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u6
 }
 
 /// The files of one export. Its opens, locks, handles, sessions and recovery
-/// are State's (`core`). The locks here are leaves: nothing else is locked
-/// under them and none is held across a call into `core`.
+/// are State's (`core`). The locks here are leaves (ARCHITECTURE.md, "Lock
+/// order") and none is held across a call into `core`.
 pub(crate) struct Volume {
     root: Root,
     max_file_size: u64,

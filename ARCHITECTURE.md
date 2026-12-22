@@ -476,10 +476,6 @@ whatever followed as the rest of it. The stream is marked dead, the socket is
 shut down in both directions and the queue is dropped. Admitted requests still
 execute and record their replies in their slots for a retry.
 
-fsync of one inode stays serialized under `node.sync`, and a failed barrier
-sets `failed` before that lock is released, so no later stable WRITE of the
-inode answers success.
-
 ### What one tenant can make the server hold
 
 The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
@@ -578,9 +574,9 @@ first three are exact; a request that differs only past 1,024 bytes is missed
 with probability about 2^-128, stated as an assumption of the replay kernel.
 
 A request is decoded before any operation runs (RFC 8881 §16.2.3, the
-second pass), up to the first operation whose arguments do not decode, and
-decoded once on the thread that executes it (a COMPOUND that moves to a worker
-is decoded again there, from the same bytes). After the header, `nfs/decode.rs` reads each
+second pass), up to the first operation whose arguments do not decode. It is
+decoded again from the same bytes by the thread that runs it, whether that is
+the reader or a worker. After the header, `nfs/decode.rs` reads each
 operation into an `Op` (`nfs/op.rs`): a typed enum whose variants borrow the
 request buffer. The decoded operations live in a fixed array on the stack, one
 slot per `MAX_OPS`, so decoding allocates nothing per operation. Decoding then
@@ -707,8 +703,8 @@ socket write can delay delivery. There is no independent probe deadline.
 Callback state is not protocol state. `session::callback::Backchannels`
 keeps one channel per session, outside State's lock: State says when a
 session begins, changes its callback or ends, and `Core` opens, reconfigures
-and closes the channel. Closing runs under State's lock, so the channel's
-locks are leaves and none is held over a call into `Core`. Whether a path
+and closes the channel. Closing runs under State's lock, so no channel lock is
+held over a call into `Core` ([lock order](#lock-order)). Whether a path
 works is known only from the CB_NULL each connection sends. A channel is
 never held by socket I/O, so it cannot pin replay memory. Destroying a session revokes all its paths, even if a
 callback reply is in flight. A successful CB_SEQUENCE renews the client's
@@ -863,17 +859,89 @@ expiry. The limit is the machine's, so memory is a bound too: each open file
 costs kernel inode and file objects besides the server's own records, and
 nothing here measures it against free memory.
 
+## Locks
+
+Protocol state has one lock. Everything the server decides about opens, locks,
+stateids, sessions, leases, reservations, handles and change values is a field
+of one [`State`](crates/state/src/lib.rs), behind one mutex in
+[`core.rs`](crates/glidenfs/src/core.rs). State does no I/O, so that mutex is
+never held across a system call that touches the disk or a socket. A panic
+while it is held aborts the process: State may be half updated.
+
+### Reservations are not locks
+
+A decision that needs disk work returns a plan, which runs with State's mutex
+released. What keeps a conflicting request out meanwhile is a reservation held
+inside State ([`reserve.rs`](crates/state/src/reserve.rs)): a shared or
+exclusive claim on a file or directory, an OPEN's share access and deny, or a
+wait for a file's running flush or a client's record write. A request takes all
+the claims of one operation in one step or none, keeps its place in each queue,
+and holds nothing between operations, so reservations cannot deadlock. A
+request that must wait parks until another step wakes it, and is told DELAY
+after 10 seconds.
+
+| Operation | Claims |
+| --- | --- |
+| OPEN by name | the directory, exclusive when it may create; the file, shared with its share bits |
+| CREATE | the directory, exclusive |
+| LINK | the directory exclusive, the object shared |
+| REMOVE | the directory and the victim, exclusive |
+| RENAME | both directories and the replaced file exclusive, the moved object shared |
+| READ | the file, shared |
+| WRITE | the file, shared; exclusive when stable or first of an unstable batch |
+| SETATTR | the object, exclusive |
+| COMMIT | the file, exclusive, only while it takes its batch |
+
+OPEN by name, REMOVE and RENAME learn which file they affect only from the
+disk. They look it up, reserve, and look again; a different answer releases
+everything and starts over, a bounded number of times. A CREATE or LINK still
+running in a directory makes a LOOKUP that found its name answer DELAY, and a
+name removed since a directory was read makes what the read found be read
+again.
+
+### Lock order
+
+This is the only list. A thread that holds a lock takes only locks further
+down. Code comments refer here instead of restating it, and a new lock is added
+here.
+
+1. `Core::state`, State's mutex ([`core.rs`](crates/glidenfs/src/core.rs)).
+2. `Backchannels::table`
+   ([`table.rs`](crates/glidenfs/src/session/callback/table.rs)). Taken under
+   State's mutex to open or close a session's channel.
+3. `Backchannel::routes`, one per session. Taken under the table's lock when a
+   channel is closed or chosen for a slot recall. Never held over a call into
+   `Core`.
+4. `Acceptor::contexts`, the table of RPCSEC_GSS contexts
+   ([`krb5i.rs`](crates/glidenfs/src/rpc/krb5i.rs)). Under it a context is only
+   tried (`try_lock`), never waited for.
+5. One GSS context. Taken under a channel's `routes` to sign a callback. Never
+   held over file system work.
+6. A connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)).
+   Dropping queued replies returns their buffers and may drop the last holder of
+   a context, so it sits above the buffer pool and the admission counts.
+7. Leaves. Nothing is locked under one of these.
+   * The buffer pool (`buffers.rs`) and the export pools' counts (`pool.rs`).
+   * The admission counts (`Counted::held` in `server/admission.rs`), reached
+     under a context or the context table.
+   * The handle catalog (`volume/catalog.rs`), held over one `statat` when a
+     LOOKUP records a name it has not seen.
+   * The READDIR checkpoints (`volume/readdir.rs`) and the shared data
+     descriptors (`volume/data.rs`).
+   * The recovery records (`volume/records.rs`), held over their own fsync.
+   * The mail of parked requests (`core.rs`, with its condition variable) and
+     the worker list (`rpc/workers.rs`).
+
+A poisoned lock is reported and fails the request; a poisoned state mutex aborts.
+
 ## Files and locks
 
 CREATE supports directories, symlinks, FIFOs and unbound Unix socket
 inodes. Block and character device creation is disabled. For FIFOs and
 sockets the server checks the new inode through its pinned `O_PATH`
 descriptor. If umask removed requested permission bits, the server
-corrects them via that descriptor's procfs entry. It syncs the filesystem
-after such a correction because the metadata descriptor cannot be
-fsynced. This can stall unrelated work on the same filesystem. Use
-separate filesystems when measuring containment between volumes.
-The ordinary creation path syncs the parent directory.
+corrects them via that descriptor's procfs entry, before the object is
+published.
 
 The server operates on a mounted filesystem. A separate owner provisions
 GlideFS and mounts ext4 once for all clients of a volume. A filehandle
@@ -890,9 +958,9 @@ that would remove owner read or search permission. This limits POSIX
 compatibility. READDIR without a requested filehandle and
 SECINFO use transient descriptors for name inspection. Component lookup uses Linux openat2 beneath a
 directory descriptor with mount traversal disabled. The server opens regular
-files through its own live descriptors in /proc/self/fd. Directory changes
-take per-directory locks, ordered by handle for rename. Byte-range locks
-coordinate clients of this server. External writers bypass those locks.
+files through its own live descriptors in /proc/self/fd. Changes to a directory
+are serialized by their [reservations](#reservations-are-not-locks). Byte-range
+locks coordinate clients of this server. External writers bypass them.
 
 An export never crosses a mount point. LOOKUP, REMOVE and OPEN of a name that
 is a mount point return ACCESS (XDEV is not in their RFC 8881 §15.2 lists),
@@ -916,23 +984,22 @@ walks may displace each other's checkpoints and force repeated scans.
 If a page requests filehandles, a new child descriptor becomes a pinned
 handle only after the encoded entry fits both page and channel limits.
 
-Unlink and overwrite check the victim's link count while its change counter
-is locked. Successful removal of the last name marks the inode detached.
-The last open holds the handle live: when it ends, State names the file and its
-handle is forgotten before State's lock is released. Client replacement and
+REMOVE and RENAME read the victim's link count while they hold it exclusively.
+Successful removal of the last name marks the handle detached. The last open
+holds it live: when it ends, State forgets the handle. Client replacement and
 expiry release opens and locks without querying storage again.
 
-Under the exclusive-writer assumption, each pinned inode has a generation
-(the `change` attribute) seeded from the instance's change seed, `epoch << 40`.
-Successful mutations advance it by one before sync.
-An operation that fails leaves it: a write that moved some bytes reports them
-as a short write. Metadata and generation are sampled together. Multi-inode
-changes lock generations in handle order after namespace and state locks.
-The same object appears at most once in that lock set. READDIR uses this
-generation for known children even when filehandles were not requested.
-The [handle cache](crates/glidenfs/src/volume/cache.rs) saves the
-generation before evicting an idle object. A cold READDIR rechecks the
-generation across stat. Entries never issued use the instance seed.
+Under the exclusive-writer assumption, State gives each object a change value
+(the `change` attribute), seeded from the instance's change seed, `epoch << 40`.
+A successful change advances it by one in the step that records how the disk
+work ended. A plan that says nothing changed leaves it; a write that moved some
+bytes advances it and reports them as a short write. A reader of attributes
+asks State for the value before it reads them and checks it after, so no two
+states of an object are reported under one value
+([`handles.rs`](crates/state/src/files/handles.rs)). READDIR uses the same value
+for known children even when filehandles were not requested. State keeps the
+value of an idle object whose descriptor it gives up, and a cold READDIR
+rechecks it across the stat. Objects never changed use the instance seed.
 
 The change attribute never repeats for different contents of an object, across
 a restart, a crash or an eviction (RFC 8881 §5.8.1.4, §10.2). A value is
@@ -944,7 +1011,7 @@ one that died mid-write. Within an instance an object starts at sequence 0 and
 gains one per mutation, so its values strictly increase and stay inside the
 instance's epoch. Two values of different epochs differ, and two of one epoch
 differ by sequence, so no value of any earlier instance is issued again.
-Eviction keeps the generation in the catalog, and a cold object resumes from it
+Eviction keeps the value in State, and a cold object resumes from it
 (same epoch, no repeat). The cost is one fsync per start, none per write. After
 a restart an unchanged object reports a new value, one cache revalidation.
 Nothing reads a clock, so a clock stepping back cannot repeat a value. Limits:
@@ -983,22 +1050,9 @@ Older binaries cannot recognize the new records on downgrade. Verify
 
 ## Opens, locks and anonymous I/O
 
-One [`State`](crates/state/src/lib.rs) per export holds every open, byte-range
-lock and stateid, with the sessions, leases and grace book, and decides one
-operation at a time under one lock ([`core.rs`](crates/glidenfs/src/core.rs)).
-It does no I/O. An operation that needs the disk is given a plan; the volume
-code runs it with nothing locked in State and reports how it ended. Meanwhile the
-request holds a reservation on the file or directory, so a request that conflicts
-waits for the outcome. A request holds nothing between two operations and takes
-all its reservations in one step, so reservations cannot deadlock. The volume's
-own locks (a directory's `namespace`, the writeback locks, the handle table) are
-taken inside a plan or under State's lock, and none is held across a call into
-State except the handle table's two hooks, which take no other lock.
-
-OPEN by name, REMOVE and RENAME over a file learn which file they affect only
-from the disk. They look it up, reserve the directories and the file, and look
-again. A CREATE or LINK is not yet run by State, so an OPEN or RENAME that finds
-a name one of them made since the look answers DELAY.
+One State per export holds every open, byte-range lock and stateid, with the
+sessions, leases and grace book, and decides one operation at a time under
+[its lock](#locks).
 
 Anonymous READ, WRITE and size SETATTR have no OPEN granting access. They are
 checked against every deny mode, the all-ones READ stateid too, and reserve the
@@ -1013,52 +1067,79 @@ over a file another client opened with deny WRITE or BOTH answer FILE_OPEN
 (§18.25.4). Truncating counts as writing in the share check of §9.7, and needs
 write access: an OPEN without it fails with INVAL and leaves the bytes.
 
+## What is durable when
+
+The server replies only after the barrier in this table has succeeded. It
+relies on the mounted file system and the device to honour it
+([storage contract](#restart-on-ext4)).
+
+| Reply | Barrier before it |
+| --- | --- |
+| WRITE, UNSTABLE4 | none; the batch's witness was opened before its first byte |
+| WRITE, FILE_SYNC4 (also answers DATA_SYNC4) | fsync of the file, and of the witness when a batch was pending |
+| COMMIT | fsync of the whole file |
+| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private) |
+| Replay of an exclusive create | fsync of the parent directory |
+| OPEN that truncates | fsync of the file |
+| LINK, REMOVE | fsync of the directory |
+| RENAME | fsync of each parent directory it changed |
+| SETATTR | fsync of the object, through the open's descriptor or a new one; `syncfs` of the export when the object cannot be opened for one (an `O_PATH` descriptor has no fsync) |
+| Write verifier and epoch at start | file fsync, rename, directory fsync |
+| A client's first state, its confirmation and its removal | the recovery snapshot, written the same way |
+
+Sessions, slots, stateids, opens and byte-range locks are memory. A restart
+loses them, and clients [reclaim](#restart-on-ext4).
+
+The publication order for a new file is in [exclusive creation](#exclusive-creation):
+it is built under no name (`O_TMPFILE`), then linked, then its directory is
+synced. A directory, symlink or special file is built under a private name and
+renamed into place without replacing.
+
 ## Writeback and COMMIT
 
 [Linux tracks writeback errors per open file description](https://docs.kernel.org/filesystems/vfs.html#handling-errors-during-writeback).
-A descriptor opened only at COMMIT can miss a prior failure that another
-description has already reported. A duplicated descriptor shares its error
-cursor. Before the first nonempty UNSTABLE write, [writeback](crates/glidenfs/src/volume/writeback.rs)
-opens one independent descriptor on the pinned inode. It survives hard links,
-renames, CLOSE and lease expiry. COMMIT takes that descriptor and flushes
-the entire file, including metadata. Subsequent UNSTABLE writes may
-proceed during the flush using a second independent descriptor. The
-first COMMIT cannot clear the second descriptor. Both count against
-the same permit budgets. Another COMMIT, a stable write or a destructive
-metadata change waits for the first sync and checks its outcome before
-proceeding. A COMMIT that observed a pending batch can share a
-successful flush that took that batch while it waited. A per-inode
-counter advances on each such take under the pending lock. Comparing
-it only after acquiring the sync lock and checking for errors keeps a
-later write with its own batch. If the flush had already started, an
-observer may share it only if the inode generation still matches the
-start of the flush and no newer batch exists at observation time.
-Every fresh COMMIT checks the export and reopens the pinned file for
-writing while holding the sync and pending locks. This checks current
-OS access before consuming a batch, even when sharing a completed sync.
-A clean sync uses that descriptor. A dirty sync keeps the original
-error cursor. A denial leaves the batch intact. Replay can return the
-original cached result. See [permission changes](verify/protocol.md#commit-permissions).
+A descriptor opened only at COMMIT can miss a failure that another description
+has already reported. So before the first nonempty UNSTABLE write of a batch,
+the server opens one independent descriptor on the pinned inode, the *witness*,
+and State keeps it ([`io.rs`](crates/state/src/files/io.rs)). That first write
+runs alone, so the witness is open before every write it speaks for. The witness
+survives hard links, renames, CLOSE and lease expiry.
 
-Stable requests get FILE_SYNC.
-A positive short write reports its actual byte count.
+One flush of a file runs at a time. A COMMIT takes the batch (the witness and
+the pending mark) while no write runs, gives its claim back, and flushes the
+whole file through the witness with nothing held. Writes go on beside the flush
+and start a new batch with a new witness, which the running flush cannot clear.
+Both witnesses count against the same permits. Another COMMIT, and a stable
+WRITE, wait for the running flush. A counter per file advances on every take, so
+a COMMIT that observed a pending batch shares the successful flush that took it
+while it waited. A COMMIT that arrived during a flush shares it only if the
+file's change value is still the one the flush started at and no newer batch
+exists. Every COMMIT first opens the file for writing, which checks the current
+OS access before anything is taken, so a refusal leaves the batch intact. A
+COMMIT with nothing pending and nothing to share flushes through that kind of
+descriptor. A replay returns the cached result. See
+[permission changes](verify/protocol.md#commit-permissions)
+([server side](crates/glidenfs/src/volume/writeback.rs)).
 
-A process can retain 1,024 such descriptors, at most 128 per export; a small
-[descriptor limit](#descriptors) lowers both.
-If a permit or separate descriptor is unavailable, the writer flushes
-synchronously before reporting FILE_SYNC. A client that never commits
-can hold permits until another sync or shutdown. This can slow other
-writers. Before unlink, overwrite or size changes the server drains the
-affected inode. Writes to a detached inode always use synchronous storage.
+A stable WRITE flushes the file, then the pending batch through its witness.
+Stable requests get FILE_SYNC. A positive short write reports its actual byte
+count.
 
-A failed sync marks this export failed for the rest of its lifetime.
-Fresh OPEN, READ, WRITE, COMMIT and namespace mutations fail with IO.
-State cleanup and exact cached replies remain possible. This fence does
-not cancel concurrent operations already executing on other inodes.
-Other exports keep their own failure state and verifier. The failure flag
-is volatile. Stop the old writer and independently validate storage before
-restarting. A new verifier signals a new instance and does not establish
-that cached data matches durable data.
+A process can retain 1,024 witnesses, at most 128 per export; a small
+[descriptor limit](#descriptors) lowers both. If a permit or a separate
+descriptor is unavailable, the writer flushes before reporting FILE_SYNC. A
+client that never commits can hold permits until another flush or shutdown. This
+can slow other writers. Writes to a detached file are always stable.
+
+A failed flush fences the export for the rest of its lifetime, in the step that
+ends it, and wakes every parked request. Fresh OPEN, READ, WRITE, COMMIT and
+namespace changes fail with IO. State cleanup and exact cached replies remain
+possible. The fence does not cancel operations already executing on other
+files. Other exports keep their own state and verifier. The fence is volatile.
+Stop the old writer and independently validate storage before restarting. A new
+verifier signals a new instance and does not establish that cached data matches
+durable data. At shutdown every witness left is flushed
+([`flush.rs`](crates/glidenfs/src/volume/execute/flush.rs)).
 
 ## Restart on ext4
 
@@ -1095,11 +1176,11 @@ guarantees that the device honors FLUSH and FUA.
 At recovery startup, walk the tree under exclusive control. Retain all
 parent IDs and byte names per object. The ordinary fixture learns names
 on demand with a per-boot key. Both modes update the catalog on LINK,
-RENAME and REMOVE while holding the relevant directory locks. Reserve
+RENAME and REMOVE while the request holds its directory reservations. Reserve
 name capacity before publication. A failed sync after publication still
 leaves the name charged. Cold PUTFH descends from the nearest resident
-ancestor, rechecking each edge under the directory lock and each child
-identity before use. A changed route can restart descent up to three
+ancestor, rechecking each edge in the catalog, each child's identity, and that no
+name left the directory since it was read. A changed route can restart descent up to three
 times. LOOKUPP verifies the observed parent against the resident table
 or a trusted descent. The catalog allows at most 131,072 names including
 hard links per export and divides a budget
@@ -1140,7 +1221,7 @@ grants a client may reclaim. This limits the fixture to trusted clients.
 ## How is request cost measured?
 
 `cargo bench -p glidenfs --bench compound` (release; run it on E2B with
-`gnfs-e2b.sh`, never in main-check) starts a real in-process server and drives
+a disposable machine, never in the push check) starts a real in-process server and drives
 one loopback connection. Each case is 32 samples of 2,000 requests; it prints
 the p50 and p95 of the per-sample mean. Cases: an RPC NULL (the floor: loopback
 and RPC framing, no COMPOUND), SEQUENCE+PUTROOTFH+GETATTR, a 5-op OPEN, a

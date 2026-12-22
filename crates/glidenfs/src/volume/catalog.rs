@@ -1,7 +1,7 @@
 //! The names that lead back to an object whose handle is not resident: a
 //! handle outlives the descriptor State keeps for it. A lock over this map is
-//! a leaf: nothing is locked and nothing blocks under it but the one `statat`
-//! a LOOKUP's registration verifies its name with.
+//! a leaf (ARCHITECTURE.md, "Lock order"): nothing blocks under it but the one
+//! `statat` a LOOKUP's registration verifies its name with.
 use super::*;
 use crate::status::{DELAY, NO_SPACE, SERVERFAULT, STALE};
 use glidenfs_kernels::descriptors;

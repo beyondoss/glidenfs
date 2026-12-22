@@ -3,9 +3,8 @@
 //! begins, changes its callback or ends; nothing here is protocol state it
 //! keeps.
 //!
-//! The table's lock is above each channel's `routes`. Both are leaves to
-//! State's lock: [`Backchannels::close`] runs under it. No lock here is held
-//! over a call into `Core`.
+//! [`Backchannels::close`] runs under State's lock. No lock here is held over
+//! a call into `Core`; the order is in ARCHITECTURE.md, "Lock order".
 use super::{
     recall::{self, Recall},
     *,

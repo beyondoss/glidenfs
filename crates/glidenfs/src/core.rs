@@ -5,7 +5,7 @@
 //! A request's path: [`Core::admit`], [`Core::run`] for each operation that
 //! touches shared state, then [`Core::complete`] before the reply is sent.
 //!
-//! No lock is taken under the state lock but a leaf the callback channels use.
+//! What may be locked under the state lock: ARCHITECTURE.md, "Lock order".
 
 use crate::{
     report::report,

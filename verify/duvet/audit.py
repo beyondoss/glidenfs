@@ -14,6 +14,7 @@ import tomllib
 from xml.etree import ElementTree
 
 import commit_pilot
+import doc_links
 import evidence
 from evidence import check_commit_pairs
 
@@ -501,6 +502,7 @@ def main(argv=None):
 
 
 def update(args):
+    doc_links.check(ROOT)
     current = OUT / "worklist.md"
     current.unlink(missing_ok=True)
     if args.record:

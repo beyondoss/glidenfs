@@ -225,9 +225,8 @@ impl<T: Types> State<T> {
     }
 
     /// Room for everything the grant adds, then the change: it cannot fail
-    /// half way. A lock state at its own range bound answers DELAY: its
-    /// owner's unlocks make the room. A full table of the export answers
-    /// SERVERFAULT, as for OPEN (§15.1.1.6: "An error occurred on the server
+    /// half way. A lock state at its own range bound and a full table of the
+    /// export both answer SERVERFAULT, as for OPEN (§15.1.1.6: "An error occurred on the server
     /// that does not map to any of the specific legal NFSv4.1 protocol error
     /// values").
     fn grant_lock(

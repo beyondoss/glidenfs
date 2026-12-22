@@ -138,7 +138,7 @@ struct Execution<'a> {
 
 /// What the operations after SEQUENCE may use of the connection they came on.
 /// A COMPOUND that runs away from its reader has none: no operation that needs
-/// it leaves the reader (`Op::needs_connection`).
+/// it leaves the reader (`OpCode::runs_on`).
 pub(crate) struct Connection<'a> {
     pub(crate) bindings: &'a mut Bindings,
 }
