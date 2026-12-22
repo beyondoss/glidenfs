@@ -15,6 +15,13 @@ fn last_link(dir: &File, name: &[u8]) -> Result<bool> {
     Ok(stat.st_nlink == 1 || fs::FileType::from_raw_mode(stat.st_mode).is_dir())
 }
 
+/// The directories a change to the names at `a` and `b` must flush: one when
+/// both are in the same directory.
+fn parents(a: &At<Server>, b: &At<Server>) -> Result<[Option<File>; 2]> {
+    let other = (a.dir != b.dir).then(|| readable(&b.pin)).transpose()?;
+    Ok([Some(readable(&a.pin)?), other])
+}
+
 fn route(at: &At<Server>) -> Route {
     Route::new(&at.dir, &at.name)
 }
@@ -118,7 +125,7 @@ impl Volume {
                 self.writeback.sync(&flushable)?;
             }
             Undo::RenameBack { now, was } => {
-                let flushable = [readable(&now.pin)?, readable(&was.pin)?];
+                let flushable = parents(now, was)?;
                 let moved = self.pin_name(&now.pin, &now.name)?;
                 let (id, inode) = (moved.id, moved.metadata.ino());
                 fs::renameat_with(
@@ -137,7 +144,7 @@ impl Volume {
                     },
                     None,
                 );
-                for dir in &flushable {
+                for dir in flushable.iter().flatten() {
                     self.writeback.sync(dir)?;
                 }
             }
@@ -219,7 +226,7 @@ impl Volume {
         };
         let (moved, inode) = seen.0[0].ok_or(SERVERFAULT)?;
         let victim = seen.0[1].map(|(id, _)| id);
-        let flushable = [readable(&to.pin)?, readable(&from.pin)?];
+        let flushable = parents(to, from)?;
         let replaced = match victim {
             Some(_) => Some(last_link(&to.pin, &to.name)?),
             None => None,
@@ -247,7 +254,7 @@ impl Volume {
             },
             Some(durable::fault::Point::Renamed),
         );
-        for dir in &flushable {
+        for dir in flushable.iter().flatten() {
             self.writeback.sync(dir)?;
         }
         Ok(replaced.map_or(Done::Ok, |last| Done::Gone { last }))

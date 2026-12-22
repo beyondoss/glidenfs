@@ -12,6 +12,8 @@ const OP_SETATTR: u32 = 34;
 const STATUS_IO: u32 = 5;
 const STATUS_DELAY: u32 = 10008;
 const V: &[u8] = b"v000";
+const OP_SAVEFH: u32 = 32;
+const OP_RENAME: u32 = 29;
 /// RFC 8881 §5.6 Table 4: attribute numbers, as bits of the second bitmap word.
 const TIME_ACCESS_SET: u32 = 1 << (48 - 32);
 const TIME_MODIFY_SET: u32 = 1 << (54 - 32);
@@ -84,6 +86,28 @@ fn every_attribute_a_setattr_changes_is_made_durable_before_the_reply() -> Resul
             after.0 + after.1 > before.0 + before.1,
             "SETATTR {what} returned with no durability barrier"
         );
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.26.3: RENAME's target and source directories may be the same
+// directory, and the change is stable before the reply. One directory needs
+// one barrier, two need one each (audit 7b3490ae finding 11).
+#[test]
+fn a_rename_flushes_each_directory_it_changed_once() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("a"), b"")?;
+    fs::create_dir(f.root.join("sub"))?;
+    let mut w = Wire::new(&f)?;
+    for (within, old, new, flushes) in [(true, b"a", b"b", 1), (false, b"b", b"c", 2)] {
+        let to: &[&[u8]] = if within { &[V] } else { &[V, b"sub"] };
+        let before = barriers(&f);
+        let mut req = Request::default();
+        req.at(&[V])?.op(OP_SAVEFH);
+        req.at(to)?.op(OP_RENAME).body.opaque(old)?;
+        req.body.opaque(new)?;
+        assert_eq!(w.send(&req)?.status, 0, "RENAME to {new:?}");
+        assert_eq!(barriers(&f).0 - before.0, flushes, "RENAME to {new:?}");
     }
     Ok(())
 }
