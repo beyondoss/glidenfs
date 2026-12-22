@@ -108,6 +108,7 @@ mkdir -p /mnt/noac /srv/owners/e1/v000/outer/inner
 echo inside >/srv/owners/e1/v000/outer/file
 mount -t nfs4 -o vers=4.1,port=20491,proto=tcp,sec=sys,hard,noac,nosharecache "$ip:/v000" /mnt/noac
 check moved-out-is-stale timeout 60 python3 "$here/client.py" moved /mnt/noac /srv/owners/e1
+check deep-inside-and-moved-out timeout 120 python3 "$here/client.py" deep /mnt/noac /srv/owners/e1
 umount /mnt/noac
 check private-not-served bash -c '! ls -A /mnt/e1 | grep -q glidenfs'
 umount /mnt/e1

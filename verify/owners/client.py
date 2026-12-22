@@ -80,4 +80,39 @@ elif mode == "moved":
             assert e.errno == errno.ESTALE, e
         else:
             raise AssertionError("an object outside the export was served")
+elif mode == "deep":
+    # Past PATH_MAX the kernel prints no path and the server climbs `..`. Through
+    # a detached mount too: deep inside is served, deep and moved out is stale.
+    host = sys.argv[3]
+    name = "d" * 250
+
+    def stale(fd, what):
+        try:
+            os.fstat(fd)
+        except OSError as e:
+            assert e.errno == errno.ESTALE, (what, e)
+        else:
+            raise AssertionError(f"{what}: an object outside the export was served")
+
+    dirs = [os.open(top, os.O_PATH)]
+    for _ in range(20):
+        os.mkdir(name, dir_fd=dirs[-1])
+        dirs.append(os.open(name, os.O_PATH, dir_fd=dirs[-1]))
+    for leaf in ("leaf", "stays"):
+        os.close(os.open(leaf, os.O_CREAT | os.O_WRONLY, 0o644, dir_fd=dirs[-1]))
+    leaf, stays = (os.open(n, os.O_PATH, dir_fd=dirs[-1]) for n in ("leaf", "stays"))
+    for fd in (*dirs[1:], leaf, stays):
+        os.fstat(fd)
+    # One deep file alone, then the whole deep tree, both on the host.
+    held = os.open(f"{host}/v000", os.O_PATH)
+    for _ in range(20):
+        held = os.open(name, os.O_PATH, dir_fd=held)
+    os.mkdir(f"{host}/outside-deep", 0o755)
+    os.rename("leaf", f"{host}/outside-deep/leaf", src_dir_fd=held)
+    stale(leaf, "a deep file moved out")
+    os.fstat(stays)
+    os.rename(f"{host}/v000/{name}", f"{host}/outside-deep/tree")
+    for depth, fd in enumerate(dirs[1:]):
+        stale(fd, f"a directory moved out, depth {depth}")
+    stale(stays, "a deep file whose tree moved out")
 print(f"client {mode}: ok")
