@@ -255,8 +255,7 @@ impl<T: Types> State<T> {
         }
         let weight = Holding::<T>::weight_of(&target.owner);
         let states = !new
-            || (cfg!(feature = "mut_no_lock_cap")
-                || !self.at_cap(self.limits.lock_states, |h| matches!(h, Held::Lock { .. })))
+            || (cfg!(feature = "mut_no_lock_cap") || self.tally.locks < self.limits.lock_states)
                 && self.states.fits(&who, 1, weight);
         let ranges = change.fits(self, &who);
         if !states || !ranges {
@@ -292,6 +291,7 @@ impl<T: Types> State<T> {
                 if self.states.insert(stateid.other, &who, holding).is_err() {
                     return Next::fail(Status::ServerFault);
                 }
+                self.count(&Held::Lock { open: target.open });
                 stateid
             }
         };

@@ -74,11 +74,11 @@ impl<T: Types> State<T> {
                     if let Some(holding) = self.states.get_mut(id) {
                         retire(&holding.held, &mut ctx.out.retired);
                         let file = holding.file;
-                        let counted = !cfg!(feature = "mut_revoked_uncounted");
-                        if counted && !matches!(holding.held, Held::Revoked) {
-                            self.revoked = self.revoked.saturating_add(1);
+                        let was = core::mem::replace(&mut holding.held, Held::Revoked);
+                        self.uncount(&was);
+                        if !cfg!(feature = "mut_revoked_uncounted") {
+                            self.count(&Held::Revoked);
                         }
-                        holding.held = Held::Revoked;
                         self.reap(&mut ctx.out, file);
                     }
                 }

@@ -7,7 +7,7 @@
 
 use super::Flush;
 use crate::bounded::{Full, Weigh};
-use crate::holding::Held;
+use crate::holding::{By, Held};
 use crate::op::Op;
 use crate::plan::{Entry, ObjectKind, Outcome};
 use crate::reply::{Change, Status};
@@ -245,13 +245,17 @@ impl<T: Types> State<T> {
         if self.nodes.charge(who, bytes).is_ok() {
             return Ok(());
         }
-        let victim = self
-            .idle
-            .values()
-            .copied()
-            .find(|object| self.evictable(*object));
-        if let Some(victim) = victim {
-            self.evict(out, victim);
+        // One that cannot go moves behind the rest, so the next search does
+        // not pass it again.
+        for _ in 0..self.idle.len() {
+            let Some((_, &oldest)) = self.idle.first_key_value() else {
+                break;
+            };
+            if self.evictable(oldest) {
+                self.evict(out, oldest);
+                break;
+            }
+            self.touch(oldest);
         }
         let full = if cfg!(feature = "mut_full_table_delays") {
             Status::Delay
@@ -304,8 +308,11 @@ impl<T: Types> State<T> {
 
     /// Whether any open of `object` is live.
     pub(crate) fn open_somewhere(&self, object: T::Object) -> bool {
-        self.on_file(object)
-            .any(|(_, h)| matches!(h.held, Held::Open { .. }))
+        self.states.by(&By::File(object)).any(|id| {
+            self.states
+                .get(id)
+                .is_some_and(|h| matches!(h.held, Held::Open { .. }))
+        })
     }
 
     /// Whether nothing depends on the handle staying, and its change value can
@@ -314,10 +321,14 @@ impl<T: Types> State<T> {
         let Some(node) = self.nodes.get(object).filter(|n| !n.root) else {
             return false;
         };
-        let owes = self.open_somewhere(object)
-            || node.witness.is_some()
+        // Cheapest first: this is asked of every entry a search passes.
+        let owes = node.witness.is_some()
             || node.flush.dirty
-            || node.flush.flushing.is_some();
+            || node.flush.flushing.is_some()
+            || self.open_somewhere(object);
+        if owes && !cfg!(feature = "mut_evict_in_use") {
+            return false;
+        }
         let named = self.reserved.wanted(Resource::Object(object))
             || self
                 .requests
@@ -328,7 +339,7 @@ impl<T: Types> State<T> {
                 .nodes
                 .owner(object)
                 .is_some_and(|who| self.cold.fits(who, 1, size_of::<Cold>()));
-        cfg!(feature = "mut_evict_in_use") || !owes && !named && kept
+        cfg!(feature = "mut_evict_in_use") || !named && kept
     }
 
     /// Give up an idle handle, remembering its change value.

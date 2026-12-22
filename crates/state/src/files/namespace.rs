@@ -3,7 +3,7 @@
 //! shows them, then published. What a finished effect cannot take back
 //! disables the export.
 
-use crate::holding::{Claimants, Held, Holding};
+use crate::holding::{Claimants, Holding};
 use crate::op::{How, MAX_OWNER, Op, Share};
 use crate::plan::{At, Done, Entry, ObjectKind, Undo, Work};
 use crate::reply::{Change, Res, Status};
@@ -195,7 +195,7 @@ impl<T: Types> State<T> {
             .is_some_and(|(client, file)| self.open_of(client, owner, file).is_some());
         let upgrade = upgrade && !cfg!(feature = "mut_upgrade_charged");
         let cap = !cfg!(feature = "mut_no_open_cap");
-        if cap && !upgrade && self.at_cap(self.limits.opens, |h| matches!(h, Held::Open { .. })) {
+        if cap && !upgrade && self.tally.opens >= self.limits.opens {
             return false;
         }
         let Some(req) = self.requests.get_mut(key) else {

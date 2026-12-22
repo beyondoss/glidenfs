@@ -131,10 +131,15 @@ impl<T: Types> State<T> {
             .filter_map(|id| Some((id, self.states.get(id)?)))
     }
 
-    /// Whether the table already holds `cap` stateids of one kind.
-    pub(crate) fn at_cap(&self, cap: usize, kind: impl Fn(&Held<T>) -> bool) -> bool {
-        // Fewer entries than the cap cannot be `cap` of anything.
-        self.states.len() >= cap && self.states.iter().filter(|(_, h)| kind(&h.held)).count() >= cap
+    /// An entry of `held`'s kind entered the table.
+    pub(crate) fn count(&mut self, held: &Held<T>) {
+        *self.tally.of(held) += 1;
+    }
+
+    /// An entry of `held`'s kind left the table, or is no longer of it.
+    pub(crate) fn uncount(&mut self, held: &Held<T>) {
+        let n = self.tally.of(held);
+        *n = n.saturating_sub(1);
     }
 
     pub(crate) fn of_client(&self, client: ClientId) -> Vec<u64> {
@@ -143,7 +148,7 @@ impl<T: Types> State<T> {
 
     /// Whether the client holds an open or a lock state nothing revoked.
     pub(crate) fn has_state(&self, client: ClientId) -> bool {
-        self.of_client(client).into_iter().any(|id| {
+        self.states.by(&By::Client(client)).any(|id| {
             self.states
                 .get(id)
                 .is_some_and(|h| !matches!(h.held, Held::Revoked))
@@ -153,7 +158,7 @@ impl<T: Types> State<T> {
     /// Asked on every SEQUENCE, so the table is only searched while some
     /// stateid in it is revoked.
     pub(crate) fn has_revoked(&self, client: ClientId) -> bool {
-        self.revoked > 0
+        self.tally.revoked > 0
             && self.states.by(&By::Client(client)).any(|id| {
                 self.states
                     .get(id)
@@ -165,11 +170,19 @@ impl<T: Types> State<T> {
     pub(crate) fn discard(&mut self, id: u64, out: &mut Outcome<T>) {
         self.unlock_all(id);
         if let Some(holding) = self.states.remove(id) {
-            if matches!(holding.held, Held::Revoked) {
-                self.revoked = self.revoked.saturating_sub(1);
-            }
+            self.uncount(&holding.held);
             retire(&holding.held, &mut out.retired);
             self.reap(out, holding.file);
+        }
+    }
+}
+
+impl crate::state::Tally {
+    fn of<T: Types>(&mut self, held: &Held<T>) -> &mut usize {
+        match held {
+            Held::Open { .. } => &mut self.opens,
+            Held::Lock { .. } => &mut self.locks,
+            Held::Revoked => &mut self.revoked,
         }
     }
 }

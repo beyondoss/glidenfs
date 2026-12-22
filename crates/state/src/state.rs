@@ -118,8 +118,8 @@ pub struct State<T: Types> {
     pub(crate) unnamings: u64,
     pub(crate) book: Book,
     pub(crate) reserved: Reservations<T>,
-    /// Revoked stateids in `states`.
-    pub(crate) revoked: usize,
+    /// How many of `states` are of each kind, so that no step counts them.
+    pub(crate) tally: Tally,
     /// The last `other` given out. Never reused (RFC 8881 §8.2.4).
     pub(crate) issued: u64,
     /// A flush or an undo failed: nothing may report success again.
@@ -127,6 +127,14 @@ pub struct State<T: Types> {
     /// A step did not end.
     #[cfg(test)]
     pub(crate) spun: bool,
+}
+
+/// The entries of the stateid table by kind.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct Tally {
+    pub opens: usize,
+    pub locks: usize,
+    pub revoked: usize,
 }
 
 /// What one step is building.
@@ -195,7 +203,7 @@ impl<T: Types> State<T> {
             unnamings: 0,
             book: Book::new(recovery, limits.lease),
             reserved: Reservations::default(),
-            revoked: 0,
+            tally: Tally::default(),
             issued: 0,
             failed: false,
             #[cfg(test)]

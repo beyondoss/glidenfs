@@ -2,6 +2,7 @@
 
 use super::disk::{ROOT, STAGED};
 use super::server::{Cont, Conts, Event, Out};
+use super::wire::M;
 use super::wire::{Op, Res};
 use super::world::{Action, Content, Scenario, Witness, World, bit, index_of};
 use crate::holding::Held;
@@ -594,13 +595,15 @@ fn quiet(w: &World) -> bool {
 /// The caps of one export, and a request's hold on its slot.
 fn cap_properties() -> [Property<Scenario>; 3] {
     [
-        // `has_revoked` trusts the count, and the judges ask `has_revoked`.
-        always("the revoked count matches the table", |_, w| {
-            let table = w.state.states.iter();
-            w.state.revoked
-                == table
-                    .filter(|(_, h)| matches!(h.held, Held::Revoked))
-                    .count()
+        // The caps and `has_revoked` trust the tally.
+        always("the tally matches the table", |_, w| {
+            let count = |kind: fn(&Held<M>) -> bool| {
+                w.state.states.iter().filter(|(_, h)| kind(&h.held)).count()
+            };
+            let tally = w.state.tally;
+            tally.opens == count(|h| matches!(h, Held::Open { .. }))
+                && tally.locks == count(|h| matches!(h, Held::Lock { .. }))
+                && tally.revoked == count(|h| matches!(h, Held::Revoked))
         }),
         always("opens, lock states and ranges inside their caps", |_, w| {
             let s = &w.state;

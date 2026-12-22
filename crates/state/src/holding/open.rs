@@ -110,8 +110,13 @@ impl<T: Types> State<T> {
             owner,
             held: Held::Open { modes, grants, fds },
         };
+        let held = holding.held.clone();
         if self.states.insert(stateid.other, &who, holding).is_err() {
             return Next::fail(Status::ServerFault);
+        }
+        // An upgrade replaces the entry it had.
+        if prior.is_none() {
+            self.count(&held);
         }
         Next::Done(Res::Opened { file, stateid, dir })
     }
