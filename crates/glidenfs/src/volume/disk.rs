@@ -1,0 +1,122 @@
+//! The entry to the export's disk for a request (design: real file owners,
+//! steps 2 and 7). Two sets of functions, told apart by the authority they
+//! take:
+//!
+//! - [`caller`], with [`ForCaller`]: work a request's user asked for, which
+//!   the file system checks against that user. Only [`Credentials`] make one,
+//!   so startup, shutdown and recovery cannot call it.
+//! - [`server`], with [`ForServer`]: what the server opens and does for itself
+//!   (flushes, the writeback witness, cold handles, undo, staged names, the
+//!   create verifier). A caller's authority does not fit these.
+//!
+//! Today both are the process's own identity. The primitives that open an
+//! existing object are private to this module.
+use super::*;
+use glidenfs_kernels::identity::Credentials;
+use std::{cell::Cell, fs::File};
+
+pub(super) mod caller;
+pub(super) mod server;
+
+/// Authority for work done for one request's user.
+pub(super) struct ForCaller<'a> {
+    #[allow(dead_code, reason = "entered by the identity switch of step 10")]
+    who: &'a Credentials,
+}
+
+impl<'a> ForCaller<'a> {
+    pub(super) fn new(who: &'a Credentials) -> Self {
+        Self { who }
+    }
+}
+
+/// The server's own authority. Each use of it is written out.
+pub(super) struct ForServer(());
+
+impl ForServer {
+    pub(super) const fn new() -> Self {
+        Self(())
+    }
+}
+
+/// How `..` is followed: never across a mount or through a link.
+const PARENT: ResolveFlags = ResolveFlags::NO_XDEV.union(ResolveFlags::NO_SYMLINKS);
+
+/// `openat2`, or with `uncached` only from what the kernel holds: a walk
+/// that would read the disk marks `uncached` and answers DELAY, which the
+/// caller discards.
+fn open_at(
+    dir: &File,
+    path: impl rustix::path::Arg,
+    flags: OFlags,
+    resolve: ResolveFlags,
+    uncached: Option<&Cell<bool>>,
+) -> Result<File> {
+    let cached = uncached.map_or(ResolveFlags::empty(), |_| ResolveFlags::CACHED);
+    match fs::openat2(dir, path, flags, Mode::empty(), resolve | cached) {
+        Ok(fd) => Ok(fd.into()),
+        // EAGAIN: it would have had to wait. EINVAL: a kernel without
+        // RESOLVE_CACHED; a worker reports any other cause.
+        Err(e) => match uncached {
+            Some(waited) if matches!(e, Errno::AGAIN | Errno::INVAL) => {
+                waited.set(true);
+                Err(DELAY)
+            }
+            _ => Err(Volume::not_across_mounts(Status::from(e))),
+        },
+    }
+}
+
+/// Pin what `name` shows in `dir`: no access to its data.
+fn pin_child(dir: &File, name: &[u8], uncached: Option<&Cell<bool>>) -> Result<File> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    open_at(dir, name, flags, RESOLVE, uncached)
+}
+
+/// Pin the directory `..` of `dir` names, on the same mount.
+fn pin_parent(dir: &File, uncached: Option<&Cell<bool>>) -> Result<File> {
+    open_at(
+        dir,
+        c"..",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        PARENT,
+        uncached,
+    )
+}
+
+/// The path of a held descriptor. Reopening it preserves identity across
+/// renames.
+fn proc_path(file: &File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
+}
+
+/// Open the object behind a descriptor again, with `access` (1 reads, 2
+/// writes).
+fn reopen(file: &File, access: u32) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(access & 1 != 0)
+        .write(access & 2 != 0)
+        .open(proc_path(file))?)
+}
+
+/// As [`reopen`], of a regular file only: a FIFO or device open can block or
+/// act.
+fn regular(pin: &File, access: u32) -> Result<File> {
+    match fs::FileType::from_raw_mode(pin.metadata()?.mode()) {
+        fs::FileType::RegularFile => reopen(pin, access),
+        fs::FileType::Directory => Err(ISDIR),
+        fs::FileType::Symlink => Err(SYMLINK),
+        _ => Err(WRONG_TYPE),
+    }
+}
+
+/// A directory opened for reading: a pin can be neither listed nor flushed.
+fn open_dir(dir: &File) -> Result<File> {
+    Ok(File::from(fs::openat2(
+        dir,
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        RESOLVE,
+    )?))
+}

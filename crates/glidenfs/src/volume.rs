@@ -48,6 +48,7 @@ mod catalog;
 mod creation;
 mod credentials;
 pub(crate) mod data;
+mod disk;
 mod durable;
 mod errors;
 mod execute;
@@ -71,6 +72,7 @@ mod snapshot;
 mod stat;
 use attribute_table::Attribute;
 use creation::Creation;
+use disk::{ForCaller, ForServer};
 use handles::directory_or;
 #[cfg(test)]
 pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot};
@@ -358,40 +360,8 @@ impl Volume {
     fn not_across_mounts(status: Status) -> Status {
         if status == XDEV { ACCESS } else { status }
     }
-    /// With `uncached`, only from what the kernel holds ([`Volume::open_at`]).
-    fn child_descriptor(
-        parent: &File,
-        name: &[u8],
-        uncached: Option<&std::cell::Cell<bool>>,
-    ) -> Result<File> {
-        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Self::open_at(parent, name, flags, RESOLVE, uncached)
-    }
-    /// `openat2`, or with `uncached` only from what the kernel holds: a walk
-    /// that would read the disk marks `uncached` and answers DELAY, which the
-    /// caller discards.
-    fn open_at(
-        dir: &File,
-        path: impl rustix::path::Arg,
-        flags: OFlags,
-        resolve: ResolveFlags,
-        uncached: Option<&std::cell::Cell<bool>>,
-    ) -> Result<File> {
-        let cached = uncached.map_or(ResolveFlags::empty(), |_| ResolveFlags::CACHED);
-        match fs::openat2(dir, path, flags, Mode::empty(), resolve | cached) {
-            Ok(fd) => Ok(fd.into()),
-            // EAGAIN: it would have had to wait. EINVAL: a kernel without
-            // RESOLVE_CACHED; a worker reports any other cause.
-            Err(e) => match uncached {
-                Some(waited) if matches!(e, Errno::AGAIN | Errno::INVAL) => {
-                    waited.set(true);
-                    Err(DELAY)
-                }
-                _ => Err(Self::not_across_mounts(Status::from(e))),
-            },
-        }
-    }
 }
+
 #[derive(Clone, Copy)]
 enum Handle {
     Pseudo,
@@ -444,21 +414,16 @@ fn component(name: &[u8]) -> Result<&[u8]> {
 fn private(name: &[u8]) -> bool {
     name.starts_with(glidenfs_state::STAGED_PREFIX)
 }
-fn reopen_file(file: &File, access: u32) -> Result<File> {
-    // The path is formed solely from our still-live descriptor to a regular
-    // file. Reopening this descriptor preserves identity across renames.
-    let name = format!("/proc/self/fd/{}", file.as_raw_fd());
-    Ok(OpenOptions::new()
-        .read(access & 1 != 0)
-        .write(access & 2 != 0)
-        .open(name)?)
-}
 fn change_info(out: &mut Output, before: u64, after: u64) {
     out.word(1);
     out.quad(before);
     out.quad(after);
 }
-impl Files<'_> {
+impl<'a> Files<'a> {
+    /// The authority of this request's user.
+    fn caller(&self) -> ForCaller<'a> {
+        ForCaller::new(self.credentials)
+    }
     pub(crate) fn has_handle(&self) -> bool {
         self.current.is_some()
     }
@@ -512,7 +477,8 @@ impl Files<'_> {
                     Handle::Real(dir) => {
                         let view = self.view(dir)?;
                         let uncached = self.must_not_wait.as_ref();
-                        Volume::metadata(&Volume::child_descriptor(&view.pin, name, uncached)?)?;
+                        let who = self.caller();
+                        Volume::metadata(&disk::caller::lookup(&who, &view.pin, name, uncached)?)?;
                     }
                     Handle::Pseudo if name == b"v000" => {}
                     Handle::Pseudo => return Err(NOENT),

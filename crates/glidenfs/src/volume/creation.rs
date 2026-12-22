@@ -25,7 +25,7 @@ impl Record {
         )
     }
 
-    pub(super) fn read(file: &File) -> Result<Self> {
+    pub(super) fn read(_: &ForServer, file: &File) -> Result<Self> {
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let mut small = [0; 256];
         let mut large;
@@ -135,7 +135,7 @@ impl Creation {
                 if !found.metadata.is_file() {
                     return Err(EXIST);
                 }
-                let record = Record::read(&found.file)?;
+                let record = Record::read(&ForServer::new(), &found.file)?;
                 if record.verifier != *verifier {
                     return Err(EXIST);
                 }
@@ -173,7 +173,7 @@ mod tests {
         fs::fsetxattr(&file, padding, &[], fs::XattrFlags::CREATE)?;
         assert!(fs::flistxattr_query(&file)? > 256);
         fs::fchmod(&file, Mode::empty())?;
-        let decoded = Record::read(&file)?;
+        let decoded = Record::read(&ForServer::new(), &file)?;
         assert_eq!(decoded.verifier, record.verifier);
         assert_eq!(decoded.bits, record.bits);
         Ok(())
@@ -182,21 +182,21 @@ mod tests {
     #[test]
     fn exclusive_legacy_and_ambiguous_records() -> Result<()> {
         let file = temporary_inode()?;
-        assert_eq!(Record::read(&file).err(), Some(EXIST));
+        assert_eq!(Record::read(&ForServer::new(), &file).err(), Some(EXIST));
         let mut legacy = Vec::from(88u64.to_be_bytes());
         legacy.extend_from_slice(&EXCLUSIVE_ATTRS.to_be_bytes());
         fs::fsetxattr(&file, VERIFIER, &legacy, fs::XattrFlags::CREATE)?;
-        let record = Record::read(&file)?;
+        let record = Record::read(&ForServer::new(), &file)?;
         assert_eq!(
             (record.verifier, record.bits),
             (88u64.to_be_bytes(), EXCLUSIVE_ATTRS)
         );
         fs::fsetxattr(&file, record.name(), &[], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&file).err(), Some(IO));
+        assert_eq!(Record::read(&ForServer::new(), &file).err(), Some(IO));
         fs::fremovexattr(&file, VERIFIER)?;
         let other = Record { bits: 0, ..record };
         fs::fsetxattr(&file, other.name(), &[], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&file).err(), Some(IO));
+        assert_eq!(Record::read(&ForServer::new(), &file).err(), Some(IO));
         Ok(())
     }
 
@@ -211,11 +211,11 @@ mod tests {
         ] {
             let name = format!("{VERIFIER}{suffix}");
             fs::fsetxattr(&file, &name, &[], fs::XattrFlags::CREATE)?;
-            assert_eq!(Record::read(&file).err(), Some(IO));
+            assert_eq!(Record::read(&ForServer::new(), &file).err(), Some(IO));
             fs::fremovexattr(&file, &name)?;
         }
         fs::fsetxattr(&file, VERIFIER, &[0; 23], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&file).err(), Some(IO));
+        assert_eq!(Record::read(&ForServer::new(), &file).err(), Some(IO));
         Ok(())
     }
 

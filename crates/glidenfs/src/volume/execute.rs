@@ -20,7 +20,7 @@ mod transfer;
 pub(super) use flush::PER_EXPORT;
 pub(crate) use flush::SHAPE;
 pub(super) use flush::Writeback;
-pub(super) use objects::{Make, New, Opening, Setting, readable};
+pub(super) use objects::{Make, New, Opening, Setting};
 pub(super) use transfer::Reading;
 
 /// What a request asks of the disk beyond what State decides.
@@ -105,23 +105,12 @@ pub(super) fn object_kind(metadata: &Metadata) -> ObjectKind {
     }
 }
 
-/// A descriptor of a regular file only: a FIFO or device open can block or
-/// act.
-pub(super) fn regular(pin: &File, access: u32) -> Result<File> {
-    match fs::FileType::from_raw_mode(pin.metadata()?.mode()) {
-        fs::FileType::RegularFile => reopen_file(pin, access),
-        fs::FileType::Directory => Err(ISDIR),
-        fs::FileType::Symlink => Err(SYMLINK),
-        _ => Err(WRONG_TYPE),
-    }
-}
-
 impl Volume {
     /// Pin what `name` shows in the directory behind `dir`: the descriptor,
     /// identity and inode State is told of.
+    #[cfg(test)]
     pub(super) fn pin_name(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
-        let file = Self::child_descriptor(dir, name, None)?;
-        self.identify(file)
+        self.identify(disk::server::lookup(&ForServer::new(), dir, name, None)?)
     }
 
     /// The identity of what `file` pins.
@@ -136,28 +125,37 @@ impl Volume {
         Ok(Pinned { file, id, metadata })
     }
 
-    /// Perform one plan of an operation whose other arguments are `args`.
-    pub(super) fn execute(&self, work: Work<Server>, args: &mut Args<'_, '_>) -> Outcome {
+    /// Perform one plan of an operation whose other arguments are `args`, for
+    /// the user `who`.
+    pub(super) fn execute(
+        &self,
+        who: &ForCaller<'_>,
+        work: Work<Server>,
+        args: &mut Args<'_, '_>,
+    ) -> Outcome {
+        let server = ForServer::new();
         match work {
-            Work::Lookup { first, second } => self.lookup_names(&first, second.as_ref(), args),
-            Work::Build { dir } => self.build_object(&dir, args),
+            Work::Lookup { first, second } => self.lookup_names(who, &first, second.as_ref(), args),
+            Work::Build { dir } => self.build_object(who, &dir, args),
             Work::Publish { at, staged, data } => {
-                self.publish(&at, staged.as_deref(), data.as_deref(), args)
+                self.publish(who, &at, staged.as_deref(), data.as_deref(), args)
             }
-            Work::Discard { at, directory } => self.discard(&at, directory),
-            Work::Undo(undo) => self.undo(&undo),
+            Work::Discard { at, directory } => self.discard(&server, &at, directory),
+            Work::Undo(undo) => self.undo(&server, &undo),
             Work::OpenData {
                 object,
                 parent,
                 access,
                 truncate,
-            } => self.open_data(&object, &parent, access, truncate, args),
-            Work::OpenFile { pin, access, .. } => self.open_file(&pin, access),
-            Work::Link { object, at } => self.link(&object, &at, args),
-            Work::Remove { at, directory } => self.remove(&at, directory, args),
-            Work::Rename { from, to } => self.rename(&from, &to, args),
-            Work::SetAttr { pin, fd, size, .. } => self.set_attr(&pin, fd.as_deref(), size, args),
-            Work::Read { pin, fd, .. } => self.read_file(&pin, fd.as_deref(), args),
+            } => self.open_data(who, &object, &parent, access, truncate, args),
+            Work::OpenFile { pin, access, .. } => self.open_file(who, &pin, access),
+            Work::Link { object, at } => self.link(who, &object, &at, args),
+            Work::Remove { at, directory } => self.remove(who, &at, directory, args),
+            Work::Rename { from, to } => self.rename(who, &from, &to, args),
+            Work::SetAttr { pin, fd, size, .. } => {
+                self.set_attr(who, &pin, fd.as_deref(), size, args)
+            }
+            Work::Read { pin, fd, .. } => self.read_file(who, &pin, fd.as_deref(), args),
             Work::Write {
                 pin,
                 fd,
@@ -165,7 +163,7 @@ impl Volume {
                 sync,
                 drain,
                 ..
-            } => self.write_file(&pin, fd, witness, sync, drain.as_deref(), args),
+            } => self.write_file(who, &pin, fd, witness, sync, drain.as_deref(), args),
             Work::Flush { pin, witness, .. } => self.flush_file(&pin, witness.as_deref()),
             // READDIR lists in its own closure (volume/readdir.rs).
             Work::List { .. }
@@ -179,12 +177,14 @@ impl Volume {
     /// here, before State reserves or changes anything for it.
     fn lookup_names(
         &self,
+        who: &ForCaller<'_>,
         first: &At<Server>,
         second: Option<&At<Server>>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
         let find = |at: &At<Server>| -> Result<Option<Pinned>> {
-            match self.pin_name(&at.pin, &at.name) {
+            let looked = disk::caller::lookup(who, &at.pin, &at.name, None);
+            match looked.and_then(|file| self.identify(file)) {
                 Ok(pinned) => Ok(Some(pinned)),
                 Err(NOENT) => Ok(None),
                 Err(e) => Err(e),
@@ -199,7 +199,7 @@ impl Volume {
             }
             Args::Open(opening) => {
                 if let Some(refused) =
-                    opening.look(&first.pin, found[0].as_ref(), self.max_file_size)?
+                    opening.look(who, &first.pin, found[0].as_ref(), self.max_file_size)?
                 {
                     return Ok(Done::Refused(refused));
                 }

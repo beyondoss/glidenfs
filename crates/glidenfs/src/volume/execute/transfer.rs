@@ -29,19 +29,25 @@ fn extent_fits(offset: u64, len: usize, max: u64) -> bool {
 
 impl Volume {
     /// The open's descriptor, or one of this request's own.
-    fn data_file(pin: &File, fd: Option<&data::Descriptor>, access: u32) -> Result<Option<File>> {
+    fn data_file(
+        who: &ForCaller<'_>,
+        pin: &File,
+        fd: Option<&data::Descriptor>,
+        access: u32,
+    ) -> Result<Option<File>> {
         Ok(match fd {
             Some(_) => None,
             None => {
                 #[cfg(test)]
                 crate::nfs::seam::mid_anonymous_io();
-                Some(regular(pin, access)?)
+                Some(disk::caller::open(who, pin, access)?)
             }
         })
     }
 
     pub(super) fn read_file(
         &self,
+        who: &ForCaller<'_>,
         pin: &File,
         fd: Option<&data::Descriptor>,
         args: &mut Args<'_, '_>,
@@ -49,7 +55,7 @@ impl Volume {
         let Args::Read(request) = args else {
             return Err(SERVERFAULT.into());
         };
-        let own = Self::data_file(pin, fd, 1)?;
+        let own = Self::data_file(who, pin, fd, 1)?;
         let file = fd.map(|fd| &**fd).or(own.as_ref()).ok_or(SERVERFAULT)?;
         encode_read(file, request)?;
         Ok(Done::Ok)
@@ -57,8 +63,10 @@ impl Volume {
 
     /// Write the request's bytes, with the witness that will hear of a failed
     /// writeback opened first. Without one the write is made stable.
+    #[allow(clippy::too_many_arguments, reason = "the fields of Work::Write")]
     pub(super) fn write_file(
         &self,
+        who: &ForCaller<'_>,
         pin: &File,
         fd: Option<std::sync::Arc<data::Descriptor>>,
         witness: bool,
@@ -84,7 +92,7 @@ impl Volume {
             return Err(FBIG.into());
         }
         self.writeback.ready()?;
-        let own = Self::data_file(pin, fd.as_deref(), 2)?;
+        let own = Self::data_file(who, pin, fd.as_deref(), 2)?;
         let file = fd.as_deref().map(|fd| &**fd).or(own.as_ref());
         let file = file.ok_or(SERVERFAULT)?;
         // The writer can already hold a valid OPEN despite a later chmod. An
@@ -92,7 +100,7 @@ impl Volume {
         let opened = (witness && !bytes.is_empty())
             .then(|| {
                 let permit = self.writeback.permit()?;
-                let file = regular(pin, 2).ok()?;
+                let file = disk::server::witness(&ForServer::new(), pin)?;
                 Some(data::Descriptor::witness(file, permit))
             })
             .flatten();
@@ -120,7 +128,10 @@ impl Volume {
         match witness {
             Some(witness) => self.writeback.sync(witness)?,
             // Nothing is pending. Opening is also COMMIT's access check.
-            None => self.writeback.sync(&regular(pin, 2)?)?,
+            None => {
+                self.writeback
+                    .sync(&disk::server::open_to_flush(&ForServer::new(), pin, 2)?)?
+            }
         }
         Ok(Done::Ok)
     }

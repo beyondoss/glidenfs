@@ -30,16 +30,19 @@ impl Files<'_> {
         if supported == 0 {
             return Ok([0, 0]);
         }
-        pinned_access(&view.pin, view.kind, supported)
+        pinned_access(&self.caller(), &view.pin, view.kind, supported)
     }
 }
 
 /// What the effective identity may do with what `pin` names, of `supported`.
-fn pinned_access(pin: &File, kind: ObjectKind, supported: u32) -> Result<[u32; 2]> {
-    // The pinned descriptor identifies the object across renames. rustix
-    // accessat rejects EMPTY_PATH. Follow only our own procfs magic link.
-    let path = format!("/proc/self/fd/{}", pin.as_raw_fd());
-    let allowed = |mode| match fs::accessat(fs::CWD, path.as_str(), mode, AtFlags::EACCESS) {
+fn pinned_access(
+    who: &ForCaller<'_>,
+    pin: &File,
+    kind: ObjectKind,
+    supported: u32,
+) -> Result<[u32; 2]> {
+    // The pinned descriptor identifies the object across renames.
+    let allowed = |mode| match disk::caller::may(who, pin, mode) {
         Ok(()) => Ok(true),
         Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
         Err(Errno::STALE) => Err(STALE),
@@ -93,6 +96,7 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         let run = || -> Result<()> {
             let volume = Volume::new(&path)?;
+            let who = ForCaller::new(volume.own());
             let original = path.join("file");
             let moved = path.join("moved");
             std::fs::write(&original, [])?;
@@ -106,14 +110,14 @@ mod tests {
                 let mask = READ | MODIFY | EXTEND;
                 let expected = (u32::from(read) * READ) | (u32::from(write) * (MODIFY | EXTEND));
                 assert_eq!(
-                    pinned_access(&pin, ObjectKind::File, mask)?,
+                    pinned_access(&who, &pin, ObjectKind::File, mask)?,
                     [mask, expected]
                 );
             }
             std::os::unix::fs::symlink("missing", path.join("link"))?;
             let link = volume.pin_name(&volume.root.file, b"link")?.file;
             assert_eq!(
-                pinned_access(&link, ObjectKind::Symlink, READ)?,
+                pinned_access(&who, &link, ObjectKind::Symlink, READ)?,
                 [READ, READ]
             );
             Ok(())

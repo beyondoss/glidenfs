@@ -66,8 +66,8 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
-    fn resume(&self, dir: &File) -> Option<(fs::Dir, fs::DirEntry)> {
-        let file = execute::readable(dir).ok()?;
+    fn resume(&self, who: &ForCaller<'_>, dir: &File) -> Option<(fs::Dir, fs::DirEntry)> {
+        let file = disk::caller::list(who, dir).ok()?;
         fs::seek(&file, fs::SeekFrom::Start(self.position)).ok()?;
         let mut dir = fs::Dir::new(file).ok()?;
         let entry = dir.next()?.ok()?;
@@ -140,6 +140,7 @@ pub(crate) mod zero_offsets {
 }
 
 fn enumerate(
+    who: &ForCaller<'_>,
     parent: &File,
     saved: &mut Option<Box<Checkpoint>>,
     change: u64,
@@ -151,7 +152,7 @@ fn enumerate(
     let (entries, pending, mut ordinal, mut position, mut prev) = if let Some(point) = saved.take()
         && point.change == change
         && point.cookie == cookie
-        && let Some((dir, next)) = point.resume(parent)
+        && let Some((dir, next)) = point.resume(who, parent)
     {
         resumed = true;
         (
@@ -164,7 +165,7 @@ fn enumerate(
     } else {
         resumed = false;
         (
-            fs::Dir::new(execute::readable(parent)?)?,
+            fs::Dir::new(disk::caller::list(who, parent)?)?,
             None,
             2,
             None,
@@ -238,7 +239,8 @@ impl Files<'_> {
                 if attrs & FILEHANDLE == 0 {
                     Ok((None, self.named_snapshot(dir, name, attrs & CHANGE != 0)?))
                 } else {
-                    let pinned = self.volume.pin_name(dir.pin, name)?;
+                    let looked = disk::caller::lookup(&self.caller(), dir.pin, name, None)?;
+                    let pinned = self.volume.identify(looked)?;
                     let snapshot = self.pinned_snapshot(&pinned, attrs & CHANGE != 0)?;
                     Ok((Some(pinned), snapshot))
                 }
@@ -268,7 +270,8 @@ impl Files<'_> {
     /// before asking is its own; any other is read again under its value.
     fn named_snapshot(&self, dir: &Listed<'_>, name: &[u8], change: bool) -> Result<(Stat, u64)> {
         let seed = self.volume.change_seed;
-        let first = stat::named(dir.pin, dir.mount, name)?;
+        let who = self.caller();
+        let first = stat::named(&who, dir.pin, dir.mount, name)?;
         if !change {
             return Ok((first.stat, seed));
         }
@@ -279,7 +282,7 @@ impl Files<'_> {
         let mut first = Some(first.stat);
         let (value, stat) = self.core.settled_from(id, seed, || match first.take() {
             Some(stat) => Ok(stat),
-            None => Ok(stat::named(dir.pin, dir.mount, name)?.stat),
+            None => Ok(stat::named(&who, dir.pin, dir.mount, name)?.stat),
         })?;
         Ok((stat, value))
     }
@@ -442,7 +445,15 @@ impl Files<'_> {
         };
         let eof = match &dir {
             Some((id, pin)) => {
-                let listed = enumerate(pin, &mut saved, change, cookie, anchor.as_deref(), visit);
+                let listed = enumerate(
+                    &self.caller(),
+                    pin,
+                    &mut saved,
+                    change,
+                    cookie,
+                    anchor.as_deref(),
+                    visit,
+                );
                 lock(&self.volume.listings)?.keep(*id, saved);
                 listed?
             }
@@ -662,7 +673,9 @@ mod tests {
             let root = &volume.export.volume.root.file;
             let mut point = None;
             let mut names = Vec::new();
+            let who = ForCaller::new(volume.own());
             assert!(enumerate(
+                &who,
                 root,
                 &mut point,
                 change,
@@ -688,6 +701,7 @@ mod tests {
                 }));
                 let mut actual = Vec::new();
                 assert!(enumerate(
+                    &who,
                     root,
                     &mut point,
                     change,

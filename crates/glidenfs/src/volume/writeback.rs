@@ -3,7 +3,7 @@
 use super::*;
 use crate::nfs::Budget;
 use crate::status::{ISDIR, SERVERFAULT, WRONG_TYPE};
-use execute::{Args, Setting, regular};
+use execute::{Args, Setting};
 use glidenfs_state::Stable;
 
 /// A storage failure as COMMIT answers it.
@@ -79,6 +79,7 @@ impl Files<'_> {
     //# The current stateid may only be changed by an
     //# operation that modifies the current filehandle or returns a stateid.
     pub(super) fn commit(&self, out: &mut Output, budget: Budget) -> Result<()> {
+        let who = self.caller();
         budget.check(8)?;
         // The pseudo-root is a directory. COMMIT has no ROFS error arm.
         //= rfc8881.txt#section-18.3.3
@@ -94,11 +95,11 @@ impl Files<'_> {
         if let Some(errno) = lock(&self.volume.commit_fault)?.take() {
             return Err(storage_error(errno.into()));
         }
-        drop(regular(&view.pin, 2).map_err(storage_error)?);
+        drop(disk::caller::open(&who, &view.pin, 2).map_err(storage_error)?);
         // Server side only: the flush finishes before the verifier is appended.
         let mut request = Args::Commit;
         self.run(Op::Commit { file }, |work| {
-            self.volume.execute(work, &mut request)
+            self.volume.execute(&who, work, &mut request)
         })
         .map_err(storage_error)?;
         //= rfc8881.txt#section-18.3.2
@@ -115,6 +116,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let file = self.io_object()?;
         self.view(file)?;
         let op = Op::Write {
@@ -133,7 +135,7 @@ impl Files<'_> {
             count: 0,
         };
         let Res::Written { committed } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };
@@ -157,6 +159,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let object = self.object()?;
         let attrs = args.attrs.as_ref().map_err(|e| *e)?;
         budget.setattr(attrs.bits)?;
@@ -187,7 +190,7 @@ impl Files<'_> {
         let mut ran = false;
         let result = self.run(op, |work| {
             ran = true;
-            self.volume.execute(work, &mut request)
+            self.volume.execute(&who, work, &mut request)
         });
         let Args::SetAttr(Setting {
             applied, failed, ..

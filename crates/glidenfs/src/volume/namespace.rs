@@ -14,6 +14,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let new = match args.kind {
             2 => New::Directory,
             5 => New::Link(args.link),
@@ -44,7 +45,7 @@ impl Files<'_> {
             made: None,
         });
         let Res::Changed { object, dir } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };
@@ -65,6 +66,7 @@ impl Files<'_> {
     }
 
     pub(super) fn remove(&mut self, name: &[u8], out: &mut Output, budget: Budget) -> Result<()> {
+        let who = self.caller();
         let name = component(name)?;
         budget.check(20)?;
         let dir = self.object()?;
@@ -75,7 +77,7 @@ impl Files<'_> {
         };
         let mut request = Args::Names(Default::default());
         let Res::Changed { dir, .. } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };
@@ -89,6 +91,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let old = component(old)?;
         let new = component(new)?;
         budget.check(40)?;
@@ -103,7 +106,7 @@ impl Files<'_> {
         };
         let mut request = Args::Names(Default::default());
         let Res::Renamed { from, to } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };
@@ -113,6 +116,7 @@ impl Files<'_> {
     }
 
     pub(super) fn link(&self, name: &[u8], out: &mut Output, budget: Budget) -> Result<()> {
+        let who = self.caller();
         let name = component(name)?;
         budget.check(20)?;
         let (object, dir) = self.namespace_pair()?;
@@ -131,7 +135,7 @@ impl Files<'_> {
         };
         let mut request = Args::Link(object);
         let Res::Changed { dir, .. } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };

@@ -102,7 +102,7 @@ impl Files<'_> {
                     continue 'again;
                 }
                 let pinned = self
-                    .pin(&dir.pin, &edge.name)
+                    .pin_cold(&dir.pin, &edge.name)
                     .map_err(|e| if e == NOENT { STALE } else { e })?;
                 if pinned.id != expected {
                     return Err(STALE);
@@ -137,8 +137,9 @@ impl Files<'_> {
             .found(self.running, dir, view.token, pinned.entry())
     }
 
-    /// [`Volume::pin_name`] for this COMPOUND.
-    fn pin(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
+    /// Whether this COMPOUND may not wait and `name` would make it: a test
+    /// stands in for the disk.
+    fn would_wait_for(&self, name: &[u8]) -> Result<()> {
         #[cfg(test)]
         if crate::nfs::seam::slow(
             self.running.client(),
@@ -149,8 +150,25 @@ impl Files<'_> {
             waited.set(true);
             return Err(DELAY);
         }
-        let file = Volume::child_descriptor(dir, name, self.must_not_wait.as_ref())?;
-        // What it pinned is in memory, and so is its identity.
+        #[cfg(not(test))]
+        let _ = name;
+        Ok(())
+    }
+
+    /// LOOKUP's pin of what `name` shows in `dir`, for this COMPOUND. What it
+    /// pinned is in memory, and so is its identity.
+    fn pin(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
+        self.would_wait_for(name)?;
+        let uncached = self.must_not_wait.as_ref();
+        let file = disk::caller::lookup(&self.caller(), dir, name, uncached)?;
+        self.volume.identify(file)
+    }
+
+    /// The same, of what a recorded route leads to now, for a cold handle.
+    fn pin_cold(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
+        self.would_wait_for(name)?;
+        let uncached = self.must_not_wait.as_ref();
+        let file = disk::server::lookup(&ForServer::new(), dir, name, uncached)?;
         self.volume.identify(file)
     }
 
@@ -189,13 +207,8 @@ impl Files<'_> {
         self.volume.contained(&view.pin)?;
         // Never add authority via "..": only match the observed parent against
         // the root or a verified descent through the catalog.
-        let up = Volume::open_at(
-            &view.pin,
-            c"..",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
-            self.must_not_wait.as_ref(),
-        )?;
+        let uncached = self.must_not_wait.as_ref();
+        let up = disk::caller::parent(&self.caller(), &view.pin, uncached)?;
         let key = Key::from(&up.metadata()?);
         if key == self.volume.root.key {
             return Ok(Handle::Real(self.volume.root.id));
@@ -273,23 +286,16 @@ impl Volume {
     /// the file system's (moved out). Each step is the kernel's own view of
     /// the dentry chain, one system call, with no path.
     fn climb(&self, dir: &File) -> Result<()> {
+        let server = ForServer::new();
         let mut here = dir.try_clone()?;
         let mut key = Key::from(&here.metadata()?);
         while key != self.root.key {
-            here = fs::openat2(
-                &here,
-                c"..",
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
-            )
-            .map_err(|e| match e {
+            here = disk::server::parent(&server, &here).map_err(|e| match e {
                 // Above a mount point there is no export, and from a directory
                 // moved out of a mount the kernel has no `..` to give.
                 Errno::XDEV | Errno::NOENT => STALE,
                 other => other.into(),
-            })?
-            .into();
+            })?;
             let up = Key::from(&here.metadata()?);
             if up == key {
                 return Err(STALE);

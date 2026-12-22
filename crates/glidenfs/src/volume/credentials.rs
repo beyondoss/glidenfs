@@ -34,6 +34,7 @@ impl Volume {
     /// The server's own identity, for a test that runs operations without a
     /// wire credential.
     #[cfg(test)]
+    #[allow(clippy::unreachable, reason = "a test helper")]
     pub(super) fn own(&self) -> &Credentials {
         self.identity
             .forced

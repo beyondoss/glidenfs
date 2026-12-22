@@ -3,7 +3,7 @@
 use super::{
     args::{self, Claim},
     attributes::Attributes,
-    execute::{self, Args, Opening, Reading},
+    execute::{Args, Opening, Reading},
     *,
 };
 use crate::status::{BAD_STATE, INVAL, ISDIR, NO_GRACE, RECLAIM_BAD, SERVERFAULT};
@@ -116,6 +116,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let dir = self.object()?;
         let name = component(name)?;
         self.view(dir)?;
@@ -147,7 +148,7 @@ impl Files<'_> {
             made: None,
         });
         let Res::Opened { file, stateid, dir } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };
@@ -165,13 +166,18 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let file = self.object()?;
         // A COMPOUND can hold the handle past its last name and open.
         self.view(file)?;
         let before = self.core.change_of(file);
         budget.open(args.attrs.bits, args.requested)?;
         if self.core.records_first(self.running) {
-            drop(execute::regular(&self.view(file)?.pin, args.share.access)?);
+            drop(disk::caller::open(
+                &who,
+                &self.view(file)?.pin,
+                args.share.access,
+            )?);
         }
         let op = Op::OpenFh {
             file,
@@ -181,7 +187,7 @@ impl Files<'_> {
         };
         let mut request = Args::Names(Default::default());
         let Res::Opened { stateid, .. } =
-            self.run(op, |work| self.volume.execute(work, &mut request))?
+            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
             return Err(SERVERFAULT);
         };
@@ -265,6 +271,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let who = self.caller();
         let file = self.io_object()?;
         self.view(file)?;
         let op = Op::Read {
@@ -280,7 +287,7 @@ impl Files<'_> {
             #[cfg(test)]
             client: self.running.client(),
         });
-        self.run(op, |work| self.volume.execute(work, &mut request))?;
+        self.run(op, |work| self.volume.execute(&who, work, &mut request))?;
         Ok(())
     }
 }

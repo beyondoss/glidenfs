@@ -377,8 +377,14 @@ mod tests {
                 nfs_type(fs::FileType::from_raw_mode(pin.metadata()?.mode()))?,
                 kind
             );
-            assert_eq!(execute::regular(&pin, 1).err(), Some(WRONG_TYPE));
-            assert_eq!(execute::regular(&pin, 2).err(), Some(WRONG_TYPE));
+            assert_eq!(
+                disk::caller::open(&ForCaller::new(volume.own()), &pin, 1).err(),
+                Some(WRONG_TYPE)
+            );
+            assert_eq!(
+                disk::caller::open(&ForCaller::new(volume.own()), &pin, 2).err(),
+                Some(WRONG_TYPE)
+            );
             assert_eq!(create(&mut ops, kind, name), Err(EXIST));
         }
         std::fs::remove_dir_all(root)?;
@@ -407,8 +413,14 @@ mod tests {
         for (name, kind) in [(b"pipe", 7), (b"sock", 6)] {
             let id = volume.child(volume.root_id(), name)?;
             let pin = ops.view(id)?.pin;
-            assert_eq!(execute::regular(&pin, 1).err(), Some(WRONG_TYPE));
-            assert_eq!(execute::regular(&pin, 2).err(), Some(WRONG_TYPE));
+            assert_eq!(
+                disk::caller::open(&ForCaller::new(volume.own()), &pin, 1).err(),
+                Some(WRONG_TYPE)
+            );
+            assert_eq!(
+                disk::caller::open(&ForCaller::new(volume.own()), &pin, 2).err(),
+                Some(WRONG_TYPE)
+            );
             ops.set(Handle::Real(id));
             let run = |ops: &mut Files<'_>, op, words: &[u32]| -> Result<Vec<u8>> {
                 let mut request = Output::default();

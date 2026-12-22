@@ -4,11 +4,7 @@
 
 use crate::core::ObjectId;
 use crate::status::{ACCESS, BAD_STATE, DELAY, IO};
-use crate::volume::{
-    execute::{self, PER_EXPORT},
-    tests::Served,
-    *,
-};
+use crate::volume::{execute::PER_EXPORT, tests::Served, *};
 use crate::{ids::ClientId, nfs::seam};
 use std::{
     path::PathBuf,
@@ -576,7 +572,7 @@ fn stable_write_reports_an_older_witness_failure_before_commit() -> Result<()> {
             File::open(path)?.read_exact_at(&mut bytes, 4096)?;
             assert_eq!(&bytes, b"next");
             let pinned = volume.export.core.view(id).ok_or(IO)?.pin;
-            execute::regular(&pinned, 2)?.sync_all()?;
+            disk::caller::open(&ForCaller::new(volume.own()), &pinned, 2)?.sync_all()?;
             assert_eq!(commit(volume, id), Err(IO));
             // State keeps the witness of a fenced export until it is dropped
             // (the replaced server released it in the failing drain).
@@ -727,7 +723,7 @@ fn admitted_commit_observes_a_later_fence_on_another_inode() -> Result<()> {
             // A late completion must not clear the fence for fresh calls,
             // even when the original inode can sync again on a fresh fd.
             let pinned = volume.export.core.view(first).ok_or(IO)?.pin;
-            execute::regular(&pinned, 2)?.sync_all()?;
+            disk::caller::open(&ForCaller::new(volume.own()), &pinned, 2)?.sync_all()?;
             assert_eq!(volume.writeback.ready(), Err(IO));
             let before = std::fs::read(path)?;
             for requested in 0..=2 {

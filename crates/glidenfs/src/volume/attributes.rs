@@ -11,13 +11,6 @@ pub(super) fn check_directory_mode(mode: u32) -> Result<()> {
     Ok(())
 }
 
-// Only for pinned non-symlinks. O_PATH cannot be passed to fchmod, and
-// opening a FIFO or socket for data is never part of a metadata update.
-pub(super) fn chmod_pinned(file: &File, mode: Mode) -> std::io::Result<()> {
-    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    fs::chmodat(fs::CWD, path, mode, AtFlags::empty()).map_err(Into::into)
-}
-
 #[derive(Default, Clone)]
 pub(super) struct Attributes {
     pub(super) mode: Option<u32>,

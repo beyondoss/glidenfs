@@ -59,7 +59,7 @@ impl Volume {
     /// Open the export root as a directory descriptor the way the namespace
     /// operations do: (is a directory, close-on-exec).
     pub(crate) fn root_directory_descriptor(&self) -> Result<(bool, bool)> {
-        let dir = execute::readable(&self.root.file)?;
+        let dir = disk::server::flushable(&ForServer::new(), &self.root.file)?;
         let flags = rustix::io::fcntl_getfd(&dir)?;
         Ok((
             dir.metadata()?.is_dir(),

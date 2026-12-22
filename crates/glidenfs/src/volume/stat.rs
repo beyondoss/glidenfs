@@ -51,7 +51,7 @@ pub(super) fn mount_of(dir: &File) -> Result<u64> {
 
 /// The status of what `name` shows in `dir`, on the export's own mount: an
 /// entry on another is refused as LOOKUP refuses it.
-pub(super) fn named(dir: &File, mount: u64, name: &[u8]) -> Result<Named> {
+pub(super) fn named(_: &ForCaller<'_>, dir: &File, mount: u64, name: &[u8]) -> Result<Named> {
     let want = fs::StatxFlags::BASIC_STATS | fs::StatxFlags::BTIME | fs::StatxFlags::MNT_ID;
     let x = fs::statx(dir, name, AtFlags::SYMLINK_NOFOLLOW, want)?;
     if x.stx_mnt_id != mount {
