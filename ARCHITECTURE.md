@@ -63,6 +63,26 @@ server restart to that export's clients: they reclaim in the grace period, and
 a request that ran but lost its reply can run again (see
 [restart](#restart-on-ext4)).
 
+**Programs can see that.** A REMOVE or RENAME that ran, lost its reply to the
+crash and is sent again in the new session is a new request there, and answers
+NFS4ERR_NOENT: `unlink` or `rename` fails with "no such file" although it
+happened. RFC 8881 allows this for a server that does not persist its reply
+cache, which this one says it does not (CREATE_SESSION clears
+`CREATE_SESSION4_FLAG_PERSIST`): "true and complete EOS is not possible unless
+the server persists the reply cache" (§2.10.6.1.3, §2.10.6.5). Under a
+create, rename, unlink load on Linux 6.12 clients, 8 exports:
+
+| Restart | Calls that failed |
+| --- | --- |
+| Planned (SIGTERM, drain), 30 whole-server restarts | none |
+| Linux nfsd, 30 planned restarts | none |
+| One export's process killed, 100 kills | 20 `unlink`, 14 `rename` |
+| Linux nfsd server crashed and rebooted, 8 times | 3 `unlink` |
+
+Ending this needs a persistent reply cache: each non-idempotent reply made
+durable atomically with its change, at the price of a journal write per such
+request.
+
 ## Who can access a volume?
 
 The trusted loopback fixture and ephemeral storage exist only in builds with
