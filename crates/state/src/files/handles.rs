@@ -171,10 +171,7 @@ impl<T: Types> State<T> {
         entry: Entry<T>,
     ) -> (Result<(), Status>, Outcome<T>) {
         let mut out = Outcome::default();
-        let who = self
-            .requests
-            .get(handle.0.key)
-            .map(|r| r.caller.principal.clone());
+        let who = self.payer(handle.0.key);
         let steady = self
             .nodes
             .get(dir)

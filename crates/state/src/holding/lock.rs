@@ -237,7 +237,7 @@ impl<T: Types> State<T> {
         target: Target,
         want: Range,
     ) -> Next<T> {
-        let Some(who) = self.requests.get(key).map(|r| r.caller.principal.clone()) else {
+        let Some(who) = self.payer(key) else {
             return Next::Wait;
         };
         let mut siblings = self.siblings(client, &target.owner, file);
@@ -396,7 +396,7 @@ impl<T: Types> State<T> {
         let Some(cut) = range(offset, length, false) else {
             return Next::fail(Status::Inval);
         };
-        let Some(who) = self.requests.get(key).map(|r| r.caller.principal.clone()) else {
+        let Some(who) = self.payer(key) else {
             return Next::Wait;
         };
         let siblings = self.siblings(client, &owner, file);

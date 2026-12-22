@@ -198,11 +198,12 @@ impl<T: Types> State<T> {
         if cap && !upgrade && self.tally.opens >= self.limits.opens {
             return false;
         }
-        let Some(req) = self.requests.get_mut(key) else {
+        let payer = self.payer(key);
+        let (Some(req), Some(payer)) = (self.requests.get_mut(key), payer) else {
             return false;
         };
         let bytes = Holding::<T>::weight_of(owner);
-        let charged = self.states.charge(&req.caller.principal, bytes).is_ok();
+        let charged = self.states.charge(&payer, bytes).is_ok();
         req.charged = charged.then_some(bytes);
         charged
     }
@@ -260,7 +261,7 @@ impl<T: Types> State<T> {
 
     /// Run the effect, now that the reservation is held and the look is true.
     fn decide(&mut self, ctx: &mut Ctx<T>, key: Key, looked: Looked<T>) -> Next<T> {
-        let who = self.requests.get(key).map(|r| r.caller.principal.clone());
+        let who = self.payer(key);
         let (Some(op), Some(me), Some(who)) = (self.op(key), self.client_of(key), who) else {
             unused(ctx, looked);
             return Next::fail(Status::Inval);
@@ -619,7 +620,7 @@ impl<T: Types> State<T> {
         };
         // Faulty: take the room only when the object already exists.
         if !cfg!(feature = "mut_node_charge_late") {
-            let Some(who) = self.requests.get(key).map(|r| r.caller.principal.clone()) else {
+            let Some(who) = self.payer(key) else {
                 return Next::Wait;
             };
             if let Err(status) = self.charge_node(&mut ctx.out, &who) {
@@ -674,7 +675,7 @@ impl<T: Types> State<T> {
         built: Built<T>,
         done: Done<T>,
     ) -> Next<T> {
-        let who = self.requests.get(key).map(|r| r.caller.principal.clone());
+        let who = self.payer(key);
         let (Some(op), Some(who)) = (self.op(key), who) else {
             return Next::fail(Status::Io);
         };

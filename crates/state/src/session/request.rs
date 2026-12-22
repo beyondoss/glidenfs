@@ -14,6 +14,7 @@ use crate::reserve::{Claim, Resource};
 use crate::state::{Ctx, State};
 use crate::types::{Caller, ClientId, Conn, Key, RequestId, SessionId, Types};
 use alloc::vec::Vec;
+use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::commit::Target;
 
 /// Where the current operation is.
@@ -135,6 +136,13 @@ impl<T: Types> State<T> {
     /// The client of the request's session.
     pub(crate) fn client_of(&self, key: Key) -> Option<ClientId> {
         self.requests.get(key)?.pinned
+    }
+
+    /// Who the tables are charged for what this request takes: its client's
+    /// principal, whichever principal sent it. Fixed at admission, so that a
+    /// charge and its refund name one principal.
+    pub(crate) fn payer(&self, key: Key) -> Option<Principal> {
+        self.requests.owner(key).cloned()
     }
 
     pub(crate) fn current(&self, key: Key) -> Option<T::Object> {
@@ -415,6 +423,7 @@ impl<T: Types> State<T> {
 
     /// Give back everything the current operation holds or waits for.
     pub(crate) fn release(&mut self, ctx: &mut Ctx<T>, key: Key) {
+        let payer = self.payer(key);
         let Some(req) = self.requests.get_mut(key) else {
             return;
         };
@@ -422,12 +431,13 @@ impl<T: Types> State<T> {
         let queued = core::mem::take(&mut req.queued);
         let charged = core::mem::take(&mut req.charged);
         let node = core::mem::take(&mut req.node_charged);
-        let principal = req.caller.principal.clone();
-        if let Some(bytes) = charged {
-            self.states.refund(&principal, bytes);
-        }
-        if node {
-            self.refund_node(&principal);
+        if let Some(principal) = payer {
+            if let Some(bytes) = charged {
+                self.states.refund(&principal, bytes);
+            }
+            if node {
+                self.refund_node(&principal);
+            }
         }
         ctx.wake(self.reserved.release(key, &holds));
         for claim in &holds {

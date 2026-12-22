@@ -57,10 +57,11 @@ impl<T: Types> State<T> {
         want: Share,
         dir: Change,
     ) -> Next<T> {
-        let Some(req) = self.requests.get_mut(key) else {
+        let payer = self.payer(key);
+        let (Some(req), Some(who)) = (self.requests.get_mut(key), payer) else {
             return Next::Wait;
         };
-        let (Some(client), who) = (req.pinned, req.caller.principal.clone()) else {
+        let Some(client) = req.pinned else {
             return Next::fail(Status::Inval);
         };
         if let Some(bytes) = core::mem::take(&mut req.charged) {

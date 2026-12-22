@@ -5,7 +5,8 @@ use super::wire::M;
 use crate::session::{Admission, Arrival, Sequence, Slot};
 use crate::{
     Caller, Channel, ClientId, Conn, Done, Handle, Host, Limits, Op, Outcome, RECORD_BYTES,
-    RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS, SessionId, State, Status, Turn, Work, drive,
+    RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS, SessionId, Share, State, Status, Turn, Work,
+    drive,
 };
 use crate::{Entry, ObjectKind};
 use glidenfs_kernels::{admission::Principal, session_replay::identity};
@@ -95,6 +96,7 @@ impl Host<M> for Server {
                 staged: Some(100),
                 data: None,
             },
+            Work::OpenFile { .. } => Done::Opened(3),
             _ => Done::Ok,
         }
     }
@@ -244,4 +246,53 @@ fn one_principal_cannot_grow_the_client_table() {
         }
         assert!(server.state.clients.iter().count() <= share);
     }
+}
+
+/// A client's tables are charged to the principal that established it, so one
+/// that sends from several (SP4_NONE lets any admitted principal use the
+/// session, RFC 8881 §2.10.8.3) holds one share, not one per principal.
+#[test]
+fn a_clients_state_is_charged_to_its_principal_whoever_sends() {
+    let (mine, other) = (Principal::Peer(1), Principal::Peer(2));
+    let mut server = Server::new();
+    server.alone(1, exchange(1));
+    server.alone(1, create_session(1, 2, 1));
+    let on = |serial| {
+        Some(Sequence {
+            session: SessionId(2),
+            slot: 0,
+            serial,
+            cache: false,
+            highest_granted: u32::MAX,
+            refuse_run: None,
+        })
+    };
+    let complete = server.admit(1, on(1), 2);
+    server.run(&complete, Op::ReclaimComplete);
+    server.complete(complete);
+
+    // The other principal finds a file, then opens it.
+    let handle = server.admit(2, on(2), 2);
+    assert_eq!(server.state.requests.held(&other), 0);
+    let token = server.state.view(0).map(|v| v.token).unwrap_or_default();
+    let entry = Entry {
+        object: 7,
+        kind: ObjectKind::File,
+        fd: 4,
+    };
+    let (found, _) = server.state.found(&handle, 0, token, entry);
+    assert_eq!(found, Ok(()));
+    let open = Op::OpenFh {
+        file: 7,
+        owner: Vec::from([1]),
+        share: Share { access: 1, deny: 0 },
+        reclaim: false,
+    };
+    let res = server.run(&handle, open);
+    assert!(matches!(res, Some(Res::Opened { .. })), "{res:?}");
+    server.complete(handle);
+    assert_eq!(server.state.states.held(&mine), 1);
+    assert_eq!(server.state.states.held(&other), 0);
+    assert_eq!(server.state.nodes.held(&other), 0);
+    assert_eq!(server.state.nodes.owner(7), Some(&mine));
 }

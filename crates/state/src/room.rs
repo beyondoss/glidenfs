@@ -54,7 +54,11 @@ impl<T: Types> State<T> {
         if cfg!(feature = "mut_dead_stay") {
             return None;
         }
-        let who = self.requests.get(key)?.caller.principal.clone();
+        // A record of the client, or one the sender asks for itself.
+        let who = match room {
+            Room::Clients | Room::Sessions => self.requests.get(key)?.caller.principal.clone(),
+            Room::States | Room::Ranges => self.payer(key)?,
+        };
         let own_only = self.at_share(room, &who);
         let (victim, confirmed) = self
             .clients

@@ -358,7 +358,11 @@ impl<T: Types> State<T> {
         if let Some(c) = pinned.and_then(|id| self.clients.get_mut(id)) {
             c.running = c.running.saturating_add(1);
         }
-        let principal = arrival.caller.principal.clone();
+        // Everything a request takes is charged to the principal of the
+        // client it acts for; a request without SEQUENCE, to its own.
+        let payer = pinned
+            .and_then(|id| self.clients.get(id))
+            .map_or_else(|| arrival.caller.principal.clone(), |c| c.principal.clone());
         let req = Request {
             conn: arrival.conn,
             caller: arrival.caller,
@@ -376,7 +380,7 @@ impl<T: Types> State<T> {
         };
         // Bounded by the slots of the sessions and `Limits::bare`: the table
         // cannot be full here.
-        if self.requests.insert(key, &principal, req).is_err() {
+        if self.requests.insert(key, &payer, req).is_err() {
             return (Admission::Refused(Status::Delay), released);
         }
         let handle = Handle(RequestId { key, serial });
