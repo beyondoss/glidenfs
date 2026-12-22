@@ -45,7 +45,20 @@ pub(crate) fn well_formed(reply: &[u8], xid: Option<u32>) -> Res<()> {
     if xid.is_some_and(|x| x != got) {
         return Err(format!("reply xid {got:#x}, call {xid:#x?}"));
     }
-    if d.word()? != 1 {
+    let kind = d.word()?;
+    // A damaged BIND_CONN_TO_SESSION or CREATE_SESSION can bind this very
+    // connection as a back channel (RFC 8881 §18.34, §18.36), and the server
+    // then calls on it: a CALL of RPC version 2, callback version 1 and
+    // procedure CB_NULL or CB_COMPOUND (§20.1, §20.2).
+    if kind == 0 && xid.is_none() {
+        let (rpcvers, _prog, vers, proc_) = (d.word()?, d.word()?, d.word()?, d.word()?);
+        return if rpcvers == 2 && vers == 1 && proc_ <= 1 {
+            Ok(())
+        } else {
+            Err(format!("a call from the server: rpc {rpcvers} version {vers} procedure {proc_}"))
+        };
+    }
+    if kind != 1 {
         return Err("a reply that is not a REPLY".into());
     }
     match d.word()? {
