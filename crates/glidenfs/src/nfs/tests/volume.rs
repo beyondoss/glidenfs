@@ -6,6 +6,7 @@
 use super::*;
 
 mod attrs;
+mod deep;
 mod escape;
 mod faults;
 mod free;

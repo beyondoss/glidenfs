@@ -6,6 +6,7 @@ use super::*;
 use crate::status::{DELAY, NOENT, NOTDIR, STALE, SYMLINK};
 use execute::Pinned;
 use glidenfs_state::{ObjectKind, View};
+use rustix::io::Errno;
 use std::collections::HashSet;
 
 /// Lookups made again because a name went away underneath, before DELAY.
@@ -31,23 +32,46 @@ impl Files<'_> {
         }
     }
 
-    /// The object a wire handle names (PUTFH).
+    /// The object a wire handle names (PUTFH), proved to lie in the export.
     pub(super) fn open_handle(&self, bytes: &[u8]) -> Result<ObjectId> {
         // An impossible encoding differs from a valid handle whose object disappeared.
         if bytes.len() != CHILD_ID_BYTES && bytes.len() != self.volume.root.id.len() {
             return Err(BADHANDLE);
         }
         let id = ObjectId::new(bytes).ok_or(BADHANDLE)?;
-        match self.core.view(id) {
-            Some(view) => {
-                if id != self.volume.root.id {
-                    self.volume.contained(&view.pin)?;
-                }
-            }
-            // Found by descending from the root, so contained.
-            None => drop(self.resolve(id)?),
+        // A resolved handle is proved too: the descent starts at the nearest
+        // resident directory, which the host may have moved out.
+        let view = self.view(id)?;
+        if id != self.volume.root.id {
+            self.contained(id, &view)?;
         }
         Ok(id)
+    }
+
+    /// [`Volume::contained`] for any object: a path too long to print is
+    /// climbed from a directory, and anything else is found again by the name
+    /// it was recorded under, in a directory proved the same way.
+    fn contained(&self, id: ObjectId, view: &View<Server>) -> Result<()> {
+        if view.kind == ObjectKind::Directory || self.volume.printed(&view.pin)?.is_some() {
+            return self.volume.contained(&view.pin);
+        }
+        let edge = lock(&self.volume.catalog)?
+            .route(&id)
+            .cloned()
+            .ok_or(STALE)?;
+        let parent = ObjectId::new(&edge.parent).ok_or(STALE)?;
+        let dir = self.view(parent)?;
+        self.volume.contained(&dir.pin)?;
+        let named = fs::statat(&**dir.pin, &edge.name[..], AtFlags::SYMLINK_NOFOLLOW).map_err(
+            |e| match e {
+                Errno::NOENT => STALE,
+                other => other.into(),
+            },
+        )?;
+        if Key(named.st_dev, named.st_ino) != Key::from(&view.pin.metadata()?) {
+            return Err(STALE);
+        }
+        Ok(())
     }
 
     fn resolve(&self, id: ObjectId) -> Result<View<Server>> {
@@ -183,35 +207,77 @@ impl Volume {
     // resolved: the object's current path (the kernel's live view of the
     // dentry chain, so a rename anywhere above it shows) must lie under the
     // export root's current path. A moved-out object is STALE (RFC 8881 4.2.2,
-    // 15.1.6.2). Objects found by descending from the root need no check. An
-    // unlinked-but-open object keeps its last path.
+    // 15.1.6.2). An unlinked-but-open object keeps its last path.
+    //
+    /// Whether the directory (or any object with a printable path) lies in the
+    /// export. A path too long to print is climbed, so depth has no limit.
     pub(super) fn contained(&self, pin: &File) -> Result<()> {
+        match self.printed(pin)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(STALE),
+            None => self.climb(pin),
+        }
+    }
+
+    /// Whether the kernel's path of `pin` lies under the root's; `None` when
+    /// either is too long to print. Anything else that fails is STALE.
+    fn printed(&self, pin: &File) -> Result<Option<bool>> {
         use std::{ffi::CStr, io::Write, mem::MaybeUninit};
         // Stack buffers: no allocation on the PUTFH path. A path that fills
-        // the buffer is treated as not contained (fail closed).
-        fn live<'b>(file: &File, buf: &'b mut [MaybeUninit<u8>; 4096]) -> Option<&'b [u8]> {
+        // the buffer may be cut short, so it counts as unprintable.
+        fn live<'b>(file: &File, buf: &'b mut [MaybeUninit<u8>; 4096]) -> Result<Option<&'b [u8]>> {
             let mut path = [0u8; 40];
             let mut w = &mut path[..39];
-            write!(w, "/proc/self/fd/{}", file.as_raw_fd()).ok()?;
-            let path = CStr::from_bytes_until_nul(&path).ok()?;
-            let (got, _) = fs::readlinkat_raw(fs::CWD, path, buf).ok()?;
-            (got.len() < 4096).then_some(&*got)
+            write!(w, "/proc/self/fd/{}", file.as_raw_fd()).or(Err(STALE))?;
+            let path = CStr::from_bytes_until_nul(&path).or(Err(STALE))?;
+            match fs::readlinkat_raw(fs::CWD, path, buf) {
+                Ok((got, _)) => Ok((got.len() < 4096).then_some(&*got)),
+                Err(Errno::NAMETOOLONG) => Ok(None),
+                Err(_) => Err(STALE),
+            }
         }
         let (mut a, mut b) = ([MaybeUninit::uninit(); 4096], [MaybeUninit::uninit(); 4096]);
-        let (Some(here), Some(root)) = (live(pin, &mut a), live(&self.root.file, &mut b)) else {
-            return Err(STALE);
+        let (Some(here), Some(root)) = (live(pin, &mut a)?, live(&self.root.file, &mut b)?) else {
+            return Ok(None);
         };
         let root = root.strip_suffix(b"/").unwrap_or(root);
         // A name must follow the slash: an export served through a detached
         // mount reads as `/`, and so does everything outside that mount.
-        if here.len() > root.len() + 1
-            && here.starts_with(root)
-            && here.get(root.len()) == Some(&b'/')
-        {
-            Ok(())
-        } else {
-            Err(STALE)
+        Ok(Some(
+            here.len() > root.len() + 1
+                && here.starts_with(root)
+                && here.get(root.len()) == Some(&b'/'),
+        ))
+    }
+
+    /// `..` by `..` from a directory until it is the export root (inside) or
+    /// the file system's (moved out). Each step is the kernel's own view of
+    /// the dentry chain, one system call, with no path.
+    fn climb(&self, dir: &File) -> Result<()> {
+        let mut here = dir.try_clone()?;
+        let mut key = Key::from(&here.metadata()?);
+        while key != self.root.key {
+            here = fs::openat2(
+                &here,
+                c"..",
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(|e| match e {
+                // Above a mount point there is no export, and from a directory
+                // moved out of a mount the kernel has no `..` to give.
+                Errno::XDEV | Errno::NOENT => STALE,
+                other => other.into(),
+            })?
+            .into();
+            let up = Key::from(&here.metadata()?);
+            if up == key {
+                return Err(STALE);
+            }
+            key = up;
         }
+        Ok(())
     }
 
     /// The root's entry, which State is given once and keeps.
