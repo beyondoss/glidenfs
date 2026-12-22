@@ -21,6 +21,10 @@ server crash and independently check file handles and lock recovery.
 
 The question this loop answers is whether one executable matched a fresh Linux nfsd on **these operations, data and client observations**. A pass cannot guarantee all possible behavior. The protocol authority is [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html). A Linux profile difference can be a valid implementation choice. A Linux behavior that conflicts with the RFC needs investigation before copying it.
 
+## Real-client filesystem suites
+
+`verify/fstests.sh` runs xfstests and Connectathon from a Linux client against a running GlideNFS or Linux nfsd (two exports) and `verify/fstests-diff.py` lists the tests whose verdicts differ. Setup, revisions and the latest table are in [results.md](results.md#real-client-filesystem-suites-xfstests-and-connectathon-at-18371d6).
+
 ## Run locally
 
 Use a trusted Linux development machine and run unprivileged from the workspace root. Read the [KVM prerequisites](linux/README.md) and [one-time upstream client setup](suite.md). Review mise.toml before trusting it with `mise trust` if Mise prompts. The regular `mise run check` stays offline with an installed toolchain and does not launch guests.

@@ -6256,3 +6256,25 @@ No GlideNFS durability bug was found. Two harness bugs surfaced first and were f
 **What this proves.** At every FLUSH, FUA and acknowledgement boundary of these workloads, every acknowledged FILE_SYNC4 and DATA_SYNC4 write, every COMMITed range, and every acknowledged namespace operation is present after a lost-cache cut; no torn namespace state (the filesystem check passes and the names match a legal world); an UNSTABLE write with no COMMIT is absent or whole pages and the verifier differs after the restart; the exclusive-create verifier is stable; and the same holds after a second cut. Each of thirteen deliberate regressions turns the harness red: ten drop or reorder a flush in production code, three (`filesync-lie`, `verifier-static`, `excl-verifier-lost`) are durability claims that do not involve a flush.
 
 **What it does not prove.** A drive that acknowledges FLUSH or FUA without persisting (D-02 stays a decision: `volume/storage.rs` refuses `nobarrier` mounts and the block device contract is GlideFS's); a write torn below one logged bio; bit rot; cuts inside a single bio; power loss with the process alive (D-05 in-place loss, a decision); workloads beyond the fixed 85 operations and the ten seeds run; stable writes that overlap pending UNSTABLE data only at the byte granularity the model's page candidates express; byte-range locks, delegations and multi-client interleavings (one client, one slot).
+
+## Real-client filesystem suites: xfstests and Connectathon at 18371d6
+
+First run of the standard filesystem suites against GlideNFS. The same Linux 6.12.74+deb13+1-amd64 NFSv4.1 client (`mount -t nfs4 -o vers=4.1,proto=tcp,hard`) mounted GlideNFS and Linux nfsd in turn, on separate AWS spot instances (server c8id.4xlarge, client c8i.2xlarge or c8id.4xlarge, same AZ). The server box and its local ext4 (default options) are the same for both. nfsd: `rw,sync,no_root_squash`, 128 threads. GlideNFS: the production build of `18371d6` (no `fixture`), `--recovery --attested`, two exports on two server IPs, `RLIMIT_NOFILE` 1,024 for generic/001 to generic/475 and 65,536 for the rest (see the table). xfstests is `71641219a506` (fstests, `FSTYP=nfs`, TEST_DEV and SCRATCH_DEV the two exports). Connectathon is cthon04 `86a4501a`. Runner: [fstests.sh](fstests.sh), diff: [fstests-diff.py](fstests-diff.py), per-test verdicts: [fstests-results/](fstests-results/).
+
+| Suite | Linux nfsd | GlideNFS |
+| --- | --- | --- |
+| Connectathon basic, general, special, lock | 4 of 4 pass | 4 of 4 pass |
+| xfstests `-g quick` (643 tests with a verdict) | 115 pass, 1 fail, 527 not run | 96 pass, 5 fail, 542 not run |
+| xfstests `-g auto` (794 tests with a verdict) | 153 pass, 2 fail, 639 not run | 134 pass, 6 fail, 654 not run |
+
+Tests failing on both: generic/169, generic/363. Tests that pass on nfsd and fail on GlideNFS, all [design limits](../ARCHITECTURE.md#limits-of-this-implementation) reproduced on a live server:
+
+| Tests | Cause |
+| --- | --- |
+| generic/123, 128, 378 | One OS identity per export. The AUTH_SYS uid is ignored: user `fsgqa` removes a root-owned file in a 0755 directory and reads a mode 0600 file. |
+| generic/696 | `mkdir -m 000` (and 100, 300) and `chmod 000` on a directory return PERM: directory CREATE and SETATTR that would remove owner read or search are rejected. |
+
+Tests that pass on nfsd and are not run on GlideNFS because the suite's probe fails (all design limits): `chown 4242:4242` returns PERM (generic/087, 088, 126, 193, 314, 317, 355, 597, 598) and `mknod c 1 3` returns NOTSUPP, as device nodes are disabled (generic/184, 306, 401, 423, 434, 564).
+
+Open finding. generic/476 (fsstress, 4 processes) hangs for good when the server's soft `RLIMIT_NOFILE` is 1,024, the systemd default: the resident handle budget is 1,024 / 4 / 2 exports = 128, all 128 nodes are pinned by OPEN state, and every OPEN or LOOKUP of a new node gets DELAY (`handle_table_refused`). The client does not recover: the state is freed only after it unmounts and its lease expires. Raising the limit to 65,536 gives 1,024 handles and the same fsstress run finishes in 95 s with no refusals; generic/476 to generic/811 then ran clean. The server does not raise its own soft limit.
+
