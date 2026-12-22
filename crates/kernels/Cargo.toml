@@ -76,6 +76,25 @@ mut_supervise_reopens_revoked = []
 mut_supervise_never_gives_up = []
 mut_supervise_restarts_in_shutdown = []
 
+# Negative controls for the identity kernels: squash keeps group 0; an in-window group is dropped; an
+# out-of-window uid is accepted; the wire beats a forced identity. Verus and tests/identity.rs must go red.
+mut_squash_keeps_group_zero = []
+mut_drop_window_group = []
+mut_window_uid_accepted = []
+mut_forced_loses = []
+# An approval survives a changed mode, or changed groups.
+mut_approval_ignores_mode = []
+mut_approval_ignores_groups = []
+# A switch sets the uid before the groups; records after a failed step; keeps the old record while
+# switching; a new thread trusts an inherited record.
+mut_switch_uid_first = []
+mut_record_after_failure = []
+mut_switch_keeps_old_record = []
+mut_thread_trusts_record = []
+# Port 1024 counts as privileged; two exports' ranges overlap.
+mut_port_boundary = []
+mut_claims_overlap = []
+
 [dependencies]
 vstd = { version = "=0.0.0-2026-11-01-0251", default-features = false, features = ["alloc"] }
 

@@ -140,6 +140,14 @@ mutants (`mut_principal_ignored`, `mut_replace_live`, `mut_admit_any_name`,
 BIND_CONN_TO_SESSION, SEQUENCE and DESTROY_SESSION by a principal other than the
 owner (decision D2).
 
+The kernels for real file owners are proven and not yet called:
+[`identity`](crates/kernels/src/identity.rs) (who a request acts as),
+[`switch`](crates/kernels/src/switch.rs) (how a thread changes identity),
+[`io_check`](crates/kernels/src/io_check.rs) (when an I/O asks the kernel
+again) and [`claim`](crates/kernels/src/claim.rs) (source ports and host id
+ranges). Each module says which step will call it. Every export still has one
+identity.
+
 An export holds at most 1024 unconfirmed client records (RFC 8881 18.35.4:
 they have no state and SHOULD be dropped when not confirmed within a lease). A
 full table drops the oldest record of the principal holding the most
