@@ -621,10 +621,7 @@ mod admit_tests {
     fn the_registry_bounds_a_listener_and_a_socket_drops_before_its_permit() -> io::Result<()> {
         let (live, peer_stream) = (one_socket()?, one_stream()?);
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
-        let (unauthenticated, sources) = (
-            admission::PreAuth::default(),
-            admission::sources(),
-        );
+        let (unauthenticated, sources) = (admission::PreAuth::default(), admission::sources());
         let gate = Gate {
             access: &Access::Principals,
             unauthenticated: &unauthenticated,
