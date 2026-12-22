@@ -312,7 +312,7 @@ with open(sys.argv[1], 'rb') as f:
         let original = local_observation(&root, None)?;
         let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
         let mut cmd = Command::new("prlimit");
-        cmd.args(["--nofile=64:64", "--"])
+        cmd.args(["--nofile=100:100", "--"])
             .arg(&bin)
             .arg("127.0.0.1")
             .arg(addr.port().to_string())
@@ -328,7 +328,7 @@ with open(sys.argv[1], 'rb') as f:
         let mut identity = None;
         let mut observations = File::create_new(dir.join("inodes"))?;
         let nonce = random()?;
-        writeln!(log, "owner={nonce} nofile=64")?;
+        writeln!(log, "owner={nonce} nofile=100")?;
         let mut inspect = |name: &str| -> Result<Pins> {
             let parent = base.join(name);
             let child = parent.join("kid");

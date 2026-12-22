@@ -187,13 +187,18 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         return Err(usage());
     }
     let exports = args.len() / 4;
-    let pool = crate::pool::Pool::new(admission::CONNECTIONS, exports)?;
+    let plan = crate::descriptors::plan(exports)?;
+    let connections = crate::pool::Shape {
+        total: plan.connections,
+        ..admission::CONNECTIONS
+    };
+    let pool = crate::pool::Pool::new(connections, exports)?;
     let mut setup = Setup {
         flags: &flags,
         exports,
         #[cfg(feature = "fixture")]
         single: args.len() == 4,
-        pools: crate::volume::Pools::new(exports)?,
+        pools: crate::volume::Pools::new(exports, &plan)?,
         replay: crate::session::Partition::new(exports)?,
         listeners: Vec::new(),
         #[cfg(feature = "krb5i")]

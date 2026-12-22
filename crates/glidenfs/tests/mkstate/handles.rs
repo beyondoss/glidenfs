@@ -2,15 +2,16 @@
 //! persistent filehandles): a handle keeps naming its object after the
 //! server dropped its descriptor, and names nothing once the object is gone.
 use crate::{
-    server::Server,
+    limited::Limited,
     util::{MODE, getattr, lookup_fh, mkdir, setattr},
     wire::{Client, Dec, Enc, How, Res, nfs},
 };
 
 const STALE: u32 = 70;
 const CHANGE: u32 = 3;
-/// More directories than any export keeps descriptors for (the resident
-/// limit is at most 1,024), so the first ones have all been dropped.
+/// The descriptor limit of these servers, and more directories than it keeps
+/// resident, so the first ones have all been dropped.
+const LIMIT: usize = 1024;
 const FLOOD: u32 = 1100;
 const NAME: &[u8] = b"cold";
 
@@ -63,7 +64,7 @@ fn remove(c: &mut Client, name: &[u8]) -> Res<u32> {
 // removed, or removed and replaced under the same name, is stale.
 #[test]
 fn h1_a_dropped_handle_names_its_object_until_it_is_removed_or_replaced() -> Res<()> {
-    let server = Server::single("mkstate-cold-handles", false)?;
+    let server = Limited::start("mkstate-cold-handles", 1, (LIMIT, LIMIT))?;
     let mut c = server.client(0, NAME)?;
     let kept = mkdir(&mut c, b"kept")?;
     let gone = mkdir(&mut c, b"gone")?;
@@ -76,7 +77,6 @@ fn h1_a_dropped_handle_names_its_object_until_it_is_removed_or_replaced() -> Res
     assert_eq!(change_of(&mut c, &kept)?.0, nfs::OK, "a live object");
     assert_eq!(change_of(&mut c, &gone)?.0, STALE, "a removed object");
     assert_eq!(change_of(&mut c, &swapped)?.0, STALE, "a replaced object");
-    server.stop()?;
     Ok(())
 }
 
@@ -86,7 +86,7 @@ fn h1_a_dropped_handle_names_its_object_until_it_is_removed_or_replaced() -> Res
 // same after the server reopens it.
 #[test]
 fn h2_a_dropped_objects_change_is_the_one_it_had() -> Res<()> {
-    let server = Server::single("mkstate-cold-change", false)?;
+    let server = Limited::start("mkstate-cold-change", 1, (LIMIT, LIMIT))?;
     let mut c = server.client(0, NAME)?;
     let fh = mkdir(&mut c, b"changed")?;
     let before = change_of(&mut c, &fh)?.1;
@@ -99,7 +99,6 @@ fn h2_a_dropped_objects_change_is_the_one_it_had() -> Res<()> {
     assert_eq!(change_of(&mut c, &fh)?.1, after, "cold");
     let again = lookup_fh(&mut c, b"changed")?;
     assert_eq!(change_of(&mut c, &again)?.1, after, "reopened");
-    server.stop()?;
     Ok(())
 }
 
@@ -108,7 +107,7 @@ fn h2_a_dropped_objects_change_is_the_one_it_had() -> Res<()> {
 // looked up by is removed, even after the server dropped its descriptor.
 #[test]
 fn h3_a_dropped_handle_survives_the_removal_of_the_name_it_was_found_by() -> Res<()> {
-    let server = Server::single("mkstate-cold-names", false)?;
+    let server = Limited::start("mkstate-cold-names", 1, (LIMIT, LIMIT))?;
     let mut c = server.client(0, NAME)?;
     let host = c.host_dir();
     io(std::fs::write(host.join("first"), b""))?;
@@ -122,6 +121,5 @@ fn h3_a_dropped_handle_survives_the_removal_of_the_name_it_was_found_by() -> Res
     flood(&mut c)?;
     assert_eq!(change_of(&mut c, &by_first)?.0, nfs::OK);
     assert!(getattr(&mut c, &by_first, &[crate::util::NUMLINKS]).is_ok());
-    server.stop()?;
     Ok(())
 }

@@ -3,12 +3,6 @@ use super::*;
 use crate::status::DELAY;
 use std::sync::atomic::AtomicUsize;
 
-// State occupies memory even when every owner shares the same descriptor.
-// Bound the per-export share scan and cap the invocation at 65,536 owners.
-pub(super) fn state_limit(exports: usize) -> usize {
-    (65_536 / exports).min(1024)
-}
-
 /// Free descriptor slots, and how many opens were refused for want of one.
 pub(super) struct Slots(Arc<AtomicUsize>, crate::report::Counter);
 
@@ -75,7 +69,7 @@ impl Slots {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{BAD_STATE, DELAY, OPENMODE};
+    use crate::status::{BAD_STATE, DELAY, OPENMODE, SERVERFAULT};
 
     fn fixture(test: impl FnOnce(&mut Volume, Arc<Node>) -> Result<()>) -> Result<()> {
         let path =
@@ -86,6 +80,7 @@ mod tests {
             let mut volume = Volume::build(&path, 256, false)?;
             lock(&volume.handles)?.limit = 4;
             volume.data_slots = Slots::new(4);
+            volume.open_limit = 256;
             let node = volume.open_child(&volume.root, b"item")?;
             test(&mut volume, node)
         };
@@ -224,7 +219,7 @@ mod tests {
             for owner in 0..=u8::MAX {
                 open(&mut first, owner, 1)?;
             }
-            assert_eq!(open(&mut second, 0, 1), Err(DELAY));
+            assert_eq!(open(&mut second, 0, 1), Err(SERVERFAULT));
             assert_eq!(volume.data_slots.0.load(Ordering::Relaxed), 3);
             let renewed = open(&mut first, 0, 1)?;
             close(&mut first, renewed)?;

@@ -601,11 +601,20 @@ def shared_opens(pid, sock, handle, leaf):
     print("PASS eight clients, one data descriptor, independent READ and CLOSE")
 
 
+# The server raises its soft descriptor limit to the hard one at start, so a
+# test that limits it sets both. DEEP_LIMIT is below the tree's depth.
+DEPTH, DEEP_LIMIT = 256, 200
+
+
+def limited(command, limit):
+    return ["prlimit", f"--nofile={limit}:{limit}", "--", *command]
+
+
 def deep(base, command):
     """Walk a tree deeper than the inherited descriptor limit."""
     ports = prepare(base, command)
     parent = base / "first/v000"
-    for _ in range(128):
+    for _ in range(DEPTH):
         (parent / "side").mkdir()
         parent /= "down"
         parent.mkdir()
@@ -616,7 +625,7 @@ def deep(base, command):
     verifier = os.urandom(8)
     for boot in range(2):
         with instance(command, ports, crash=boot == 0) as (pid, (sock, _)):
-            require(resource.prlimit(pid, resource.RLIMIT_NOFILE)[0] == 32, "unexpected FD limit")
+            require(resource.prlimit(pid, resource.RLIMIT_NOFILE)[0] == DEEP_LIMIT, "unexpected FD limit")
             actor = Session(sock, verifier)
             actor.complete()
             if saved is not None:
@@ -625,7 +634,7 @@ def deep(base, command):
                 else:
                     actor.stale(saved)
             handle = actor.lookup(b"v000")
-            for component in [b"down"] * 128 + [b"leaf"]:
+            for component in [b"down"] * DEPTH + [b"leaf"]:
                 result = actor.request(put(handle), words(15) + opaque(component), words(10))
                 result.expect(22, 0, 15, 0, 10, 0)
                 handle = result.opaque()
@@ -636,7 +645,7 @@ def deep(base, command):
             if boot == 1:
                 shared_opens(pid, sock, handle, leaf)
             saved = handle
-    print("PASS 128 levels, 32 FDs, SIGKILL, cold handle and repeat walk")
+    print(f"PASS {DEPTH} levels, {DEEP_LIMIT} FDs, SIGKILL, cold handle and repeat walk")
 
 
 def churn(base, command):
@@ -1017,7 +1026,7 @@ if __name__ == "__main__":
     mode.add_argument("--expiry", action="store_true", help="test an actual missed grace period and second crash")
     mode.add_argument("--namespace", action="store_true", help="exercise cold file handles after directory rename")
     mode.add_argument("--churn", action="store_true", help="exercise handle eviction under a 4096 FD limit")
-    mode.add_argument("--deep", action="store_true", help="restart a 128-level tree under a 32 FD limit")
+    mode.add_argument("--deep", action="store_true", help="restart a 256-level tree under a 200 FD limit")
     args = parser.parse_args()
     if args.record_unstable and (not args.unstable or args.krb5i or args.ephemeral):
         parser.error("--record-unstable requires --unstable with AUTH_SYS and recovery")
@@ -1036,18 +1045,11 @@ if __name__ == "__main__":
         scratch = None if (args.churn or args.deep) and args.ephemeral else "target"
         with tempfile.TemporaryDirectory(prefix="restart.", dir=scratch) as private:
             if args.deep:
-                limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-                try:
-                    resource.setrlimit(resource.RLIMIT_NOFILE, (32, limits[1]))
-                    deep(Path(private), command)
-                finally:
-                    # Recursive cleanup can need one descriptor per level.
-                    resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+                # Recursive cleanup can need one descriptor per level: only
+                # the server is limited.
+                deep(Path(private), limited(command, DEEP_LIMIT))
             elif args.churn:
-                # Set the inherited soft limit before the server sizes its descriptor budget.
-                _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-                resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
-                churn(Path(private), command)
+                churn(Path(private), limited(command, 4096))
             elif args.namespace:
                 namespace(Path(private), command)
             elif args.expiry:

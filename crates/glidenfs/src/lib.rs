@@ -39,6 +39,7 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, what)
 }
 
+mod descriptors;
 mod nfs;
 mod pool;
 mod session;

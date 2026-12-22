@@ -168,7 +168,11 @@ fn lk_57_exports_that_fill_the_lock_pool_leave_another_its_floor() -> Result<()>
     std::fs::create_dir(&path)?;
     std::fs::write(path.join("item"), b"")?;
     let work = || -> Result<()> {
-        let pools = Pools::new(5)?;
+        let pools = Pools::new(
+            5,
+            &glidenfs_kernels::descriptors::plan(65_536, 5)
+                .ok_or(std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+        )?;
         let volumes = (0..5)
             .map(|i| Volume::with_shares(&path, pools.share(i)?))
             .collect::<io::Result<Vec<_>>>()?;

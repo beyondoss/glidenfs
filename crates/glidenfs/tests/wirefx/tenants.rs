@@ -222,25 +222,6 @@ fn ti_19_two_exports_share_no_filehandle_and_no_write_verifier() -> Res<()> {
     Ok(())
 }
 
-/// The file cache of an export holds at most `RLIMIT_NOFILE / 4 / exports`
-/// files (the design's "Descriptors" row), and a file with unstable data
-/// stays cached. At the default soft limit that is 28 files with nine
-/// exports, fewer than the 113 permits under test, so this test raises the
-/// soft limit to the hard limit (at most 64 Ki) before the server starts.
-fn raise_descriptor_limit() -> Res<()> {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    let now = getrlimit(Resource::Nofile);
-    let want = now.maximum.map_or(65_536, |m| m.min(65_536));
-    setrlimit(
-        Resource::Nofile,
-        Rlimit {
-            current: Some(want),
-            maximum: now.maximum,
-        },
-    )
-    .map_err(|e| format!("raise RLIMIT_NOFILE to {want}: {e}"))
-}
-
 /// A file `index` of `c` that has been created and closed, so the client
 /// holds no OPEN on it.
 fn closed_file(c: &mut Client, index: usize) -> Res<Open> {
@@ -310,7 +291,6 @@ fn ti_26_eight_exports_hammering_writeback_leave_the_ninth_its_floor() -> Res<()
     const EXPORTS: usize = 9;
     const FLOOR: usize = PROCESS / EXPORTS;
     let _turn = Turn::real_lease();
-    raise_descriptor_limit()?;
     let server = exports("wirefx-ti26", EXPORTS)?;
     let mut clients = (0..EXPORTS)
         .map(|i| server.client(i, b"ti26"))

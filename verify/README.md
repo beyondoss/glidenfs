@@ -619,7 +619,7 @@ additional check. Only the disposable candidate guest runs the tracer.
 GLIDENFS_TRACE_MOVES=1 CANDIDATE="$PWD/target/release/glidenfs" cargo test --locked -p glidenfs-verify --bin glidenfs-verify live_ext4_directory_moves -- --ignored --nocapture
 ```
 
-The guest limits GlideNFS to 64 descriptors and uses
+The guest limits GlideNFS to 100 descriptors and uses
 [`delay_exit`](https://man7.org/linux/man-pages/man1/strace.1.html)
 to hold the writer for 150 ms after each successful rename. The
 [trace check](linux/moves.awk) requires all 16 interleavings. Inspect

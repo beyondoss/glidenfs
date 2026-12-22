@@ -8,6 +8,7 @@ pub mod callback_security;
 pub mod change;
 pub mod commit;
 pub mod courtesy;
+pub mod descriptors;
 pub mod grace;
 pub mod opcode;
 pub mod principal;

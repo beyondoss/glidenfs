@@ -23,7 +23,7 @@ python3 -B verify/unstable.py "$server" --probe target/debug/mount-probe --disco
 python3 -B verify/restart_mount.py "$server"
 ```
 
-The deep test gives the server 32 descriptors and a 128-level tree
+The deep test gives the server 200 descriptors and a 256-level tree
 with a sibling at each level. It checks the leaf inode, kills the server
 and presents the saved handle before walking the tree again. Recovery
 must preserve the handle. Ephemeral mode must return STALE for it.
@@ -250,8 +250,8 @@ python3 -B verify/restart.py "$server" --churn
 
 Both commands require success within a single server lifetime. The first
 uses temporary storage and the second uses recovery-enabled ext4 under
-`target/`. The driver sets a soft limit of 4,096 file descriptors before
-launching the server. The hard limit must allow this. It samples the
+`target/`. The driver launches the server with a limit of 4,096 file
+descriptors. The hard limit must allow this. It samples the
 server's descriptor count via Linux procfs every 512 files. The reported
 peak covers those samples only.
 

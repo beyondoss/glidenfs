@@ -1,8 +1,9 @@
 //! Stable identities and names outlive resident descriptors. All catalog
 //! updates occur under handles, inside the relevant directory locks.
 use super::*;
-use crate::status::{DELAY, NO_SPACE, NOENT, STALE};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use crate::status::{DELAY, NO_SPACE, NOENT, SERVERFAULT, STALE};
+use glidenfs_kernels::descriptors;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Route {
@@ -46,7 +47,7 @@ impl Catalog {
         Self {
             entries: HashMap::new(),
             reserved: HashSet::new(),
-            free: (1 << 17).min((1 << 20) / exports),
+            free: descriptors::names(exports),
             refused: crate::report::Counter::new(),
         }
     }
@@ -74,7 +75,7 @@ impl Catalog {
             }
         }
         if !self.reserved.remove(&route) {
-            self.free = self.free.checked_sub(1).ok_or(DELAY)?;
+            self.free = self.free.checked_sub(1).ok_or(SERVERFAULT)?;
         }
         if let Some(entry) = self.entries.get_mut(id) {
             entry.aliases.insert(route);
@@ -168,9 +169,44 @@ impl Source<'_> {
             catalog
                 .refused
                 .bump("handle_catalog_refused", &"no route slots free");
-            return Err(DELAY);
+            // Only a removal frees a name, so a retry would not end.
+            return Err(SERVERFAULT);
         }
         Ok(Some(route))
+    }
+}
+
+/// Resident children, oldest first. A key is removed by its age, so dropping
+/// one of a hundred thousand costs no scan.
+#[derive(Default)]
+pub(super) struct Queue {
+    next: u64,
+    by_age: BTreeMap<u64, Key>,
+    ages: HashMap<Key, u64>,
+}
+
+impl Queue {
+    pub(super) fn len(&self) -> usize {
+        self.by_age.len()
+    }
+
+    fn push(&mut self, key: Key) {
+        self.remove(&key);
+        self.next += 1;
+        self.by_age.insert(self.next, key);
+        self.ages.insert(key, self.next);
+    }
+
+    fn pop(&mut self) -> Option<Key> {
+        let (_, key) = self.by_age.pop_first()?;
+        self.ages.remove(&key);
+        Some(key)
+    }
+
+    pub(super) fn remove(&mut self, key: &Key) {
+        if let Some(age) = self.ages.remove(key) {
+            self.by_age.remove(&age);
+        }
     }
 }
 
@@ -194,7 +230,7 @@ impl Handles {
             return Ok(None);
         }
         for _ in 0..self.order.len() {
-            let key = self.order.pop_front().ok_or(DELAY)?;
+            let key = self.order.pop().ok_or(DELAY)?;
             let Some(node) = self.objects.get(&key) else {
                 return Ok(None);
             };
@@ -209,7 +245,7 @@ impl Handles {
                 self.by_id.remove(&node.id);
                 return Ok(self.objects.remove(&key));
             }
-            self.order.push_back(key);
+            self.order.push(key);
         }
         self.catalog
             .refused
@@ -217,19 +253,15 @@ impl Handles {
         Err(DELAY)
     }
 
-    pub(super) fn new(exports: usize, catalog: Catalog) -> Self {
-        let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-        let available = soft
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(usize::MAX);
+    pub(super) fn new(limit: usize, catalog: Catalog) -> Self {
         Self {
             objects: HashMap::new(),
             by_id: HashMap::new(),
             catalog,
-            order: VecDeque::new(),
+            order: Queue::default(),
             reservations: 0,
             evicted: false,
-            limit: (available / 4 / exports).clamp(4, 1024),
+            limit,
         }
     }
 
@@ -246,7 +278,7 @@ impl Handles {
         if let Some(route) = registration {
             self.catalog.remember(&node.id, node.key.1, route)?;
         }
-        self.order.push_back(node.key);
+        self.order.push(node.key);
         self.by_id.insert(node.id.clone(), node.clone());
         self.objects.insert(node.key, node.clone());
         Ok(old)

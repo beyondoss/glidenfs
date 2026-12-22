@@ -242,7 +242,8 @@ operations after SEQUENCE run on that reader or on one of the export's workers (
 one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
 the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 Each server invocation accepts at most 256 exports and 512 simultaneous connections,
-with at most 256 per export. Each configured export reserves a floor of
+with at most 256 per export. A small [descriptor limit](#descriptors) lowers the 512.
+Each configured export reserves a floor of
 `max(2, 512 / exports)` slots (at most 256): a fore channel, a back channel and
 a spare, whatever its neighbours hold. The `budget` kernel (Verus) grants a
 slot below the floor always, above it only from the shared remainder and never
@@ -251,8 +252,6 @@ accounts for the shared slots on connect and disconnect. New connections over ei
 reply. Transient OS resource failures during poll, accept or connection thread spawn
 pause that listener for 100 ms. Fatal listener failures and worker panics
 still stop the process. A slot reserves neither a descriptor nor OS memory.
-256 listeners, their roots, 512 sockets and standard streams alone use
-1,027 descriptors. Raise the soft descriptor limit for local scale tests.
 
 ### Which thread runs a request
 
@@ -325,9 +324,9 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 * **Threads** are one reader per connection (at most 512 in the process), one
   per listener, and `min(64, 1024 / exports)` workers per export, spawned when
   the listener starts. Workers: at most 1,024 in one server.
-* **Descriptors.** A connection that has had a request leave its reader, or
-  carries a callback path, holds one eventfd. Without a spare descriptor its
-  reader looks again every 10 ms.
+* **Descriptors.** See [Descriptors](#descriptors). A connection that has had a
+  request leave its reader, or carries a callback path, holds an eventfd for
+  each. Without a spare descriptor its reader looks again every 10 ms.
 
 Not covered: kernel socket buffers, thread stacks, client records and
 filesystem state.
@@ -598,6 +597,55 @@ during service or shutdown makes the exit unsuccessful. This flushes files
 to the mounted filesystem. Draining GlideFS to object storage remains the
 storage owner's responsibility.
 
+## Descriptors
+
+At start the server raises its soft `RLIMIT_NOFILE` to the hard limit and
+divides it (`glidenfs_kernels::descriptors`, Verus). It refuses to start below
+`16 + 62 * exports` for four exports or more (96 for one, 152 for two, 208 for
+three), and
+names the number. The plan proves that everything below, held at once, fits the
+limit.
+
+| Consumer | Descriptors | At most |
+| --- | --- | --- |
+| Standard streams, control pipe, startup files | 8 | 8 |
+| Listener, export root, revocation marker directory | 3 per export | 768 |
+| Connections: socket, reader's eventfd, callback eventfd | 3 each | 512 connections |
+| Writeback witnesses | 1 each | 1,024, 128 per export |
+| Running requests (lookups, reopens, directory handles, staged files) | set aside | 9,216: six for each of 512 readers and 1,024 workers |
+| Resident objects, one pinned descriptor each | per export | 131,073 |
+| OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
+
+Above the minimum, connections, writeback and running requests grow with the
+limit until they reach their maximum; the exports divide the rest equally
+between their two tables. An export holds as many OPEN records as its table,
+less its writeback ceiling and four objects that one request holds. Under
+systemd's default hard limit of 524,288, one export holds 130,941 open files
+and each of two about 128,000.
+
+A limit below about 147,000 sets aside less than every request could need at
+once. A request that then finds no descriptor is answered DELAY, and another
+request's end cures it.
+
+**A full table.** OPEN past the export's records is answered
+NFS4ERR_SERVERFAULT, and counted as `open_table_refused`. Only a CLOSE frees a
+record, and the program that holds them may be the one asking, so DELAY, which a
+client retries without end, is wrong. NFS4ERR_RESOURCE is not part of NFSv4.1,
+and RFC 8881 §15.1.1.6 gives SERVERFAULT for an error that maps to no specific
+value; §15.2 lists it for every operation. A Linux client reports
+`EREMOTEIO` ("Remote I/O error") from `open`. A catalog with no name left
+answers the same to the LOOKUP or PUTFH that needs one. Open files never fill
+the resident table, so CLOSE, PUTFH and LOOKUP keep working, and DELAY from that
+table means an entry is busy: in use by a request, or holding unstable writes.
+
+FIFO eviction skips active references, detached nodes, entries without a known
+path and outstanding unstable writes. After a fresh permission check, owners of
+one inode with the same access mode share a data descriptor. Each retains
+independent OPEN state, and in-flight I/O retains the slot after CLOSE or
+expiry. The limit is the machine's, so memory is a bound too: each open file
+costs kernel inode and file objects besides the server's own records, and
+nothing here measures it against free memory.
+
 ## Files and locks
 
 CREATE supports directories, symlinks, FIFOs and unbound Unix socket
@@ -767,7 +815,8 @@ original cached result. See [permission changes](verify/protocol.md#commit-permi
 Stable requests get FILE_SYNC.
 A positive short write reports its actual byte count.
 
-A process can retain 1,024 such descriptors, at most 128 per export.
+A process can retain 1,024 such descriptors, at most 128 per export; a small
+[descriptor limit](#descriptors) lowers both.
 If a permit or separate descriptor is unavailable, the writer flushes
 synchronously before reporting FILE_SYNC. A client that never commits
 can hold permits until another sync or shutdown. This can slow other
@@ -891,24 +940,11 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 - Test fixtures use one effective identity. POSIX permission translation,
   delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
-- Each export budgets one quarter of the soft descriptor limit divided
-  by the number of exports, clamped to 4–1,024 resident children. A
-  separate pool of the same size holds OPEN data descriptors. After
-  a fresh permission check, owners of one inode with the same access
-  mode can share a descriptor. Each retains independent OPEN state.
-  In-flight I/O retains the slot after CLOSE or expiry. The OPEN state
-  limit is 65,536 divided by the export count, capped at 1,024 per export.
-  FIFO eviction skips
-  active references, detached nodes, entries without a known path and
-  outstanding unstable writes. Temporary exhaustion returns DELAY.
-  [RFC 5662](https://www.rfc-editor.org/rfc/rfc5662.html#page-7) excludes
-  RESOURCE from v4.1. This budget alone cannot bound total descriptor
-  demand from sockets, writes and temporary opens.
-  At 256 exports and a 4,096 descriptor limit each export gets only
-  four resident children, four data descriptors, 256 OPEN records and
-  4,096 catalog names. The catalog allows 1,048,576 names divided by
-  the export count, capped at 131,072 per export. Aliases count separately.
-  Conflict checks scan the export's opens. See the [churn test](verify/restart.md#descriptor-churn).
+- One export holds at most 131,072 open files and 131,072 catalog names, and
+  fewer as [Descriptors](#descriptors) says. The catalog allows 1,048,576 names
+  divided by the export count, capped at 131,072 per export. Aliases count
+  separately. OPEN conflict checks scan the export's opens, so their cost grows
+  with the files held open. See the [churn test](verify/restart.md#descriptor-churn).
 - Namespace changes can hold directory locks over I/O. Open upgrades and
   truncation, downgrade and create publication can hold the per-export
   open table lock during I/O. There is no cross-export

@@ -251,7 +251,7 @@ EOF
     echo "SIGNED LOAD sec=$security state=ext4 data=ext4"
 fi
 # Inherit the same soft descriptor limit in each reboot guest's daemons.
-if [ -f /suite-reboot ]; then ulimit -Sn 4096; fi
+if [ -f /suite-reboot ]; then ulimit -n 4096; fi
 if [ -x /bin/glidenfs ]; then
     # The private image builder uses umask 077. Let the unprivileged server reach its dynamic loader.
     chmod 755 / /bin /run /export
@@ -295,7 +295,7 @@ if [ -x /bin/glidenfs ]; then
         fi
         set -- /bin/glidenfs "$@"
         if [ -x /bin/strace ]; then
-            ulimit -Sn 64
+            ulimit -n 100
             touch /run/moves
             chown 1000:1000 /run/moves
             set -- /bin/strace -qq -f -y -ttt -z -e trace=renameat,openat2,close,fsync \

@@ -12,6 +12,7 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use glidenfs_kernels::{
+    descriptors::Plan,
     opcode::{Gate, OpCode},
     shares::{Modes, Scan},
 };
@@ -254,7 +255,7 @@ struct Handles {
     limit: usize,
     reservations: usize,
     evicted: bool,
-    order: std::collections::VecDeque<Key>,
+    order: cache::Queue,
     objects: HashMap<Key, Arc<Node>>,
     by_id: HashMap<Vec<u8>, Arc<Node>>,
 }
@@ -265,7 +266,7 @@ impl Handles {
             .get(&node.key)
             .is_some_and(|current| Arc::ptr_eq(current, node))
         {
-            self.order.retain(|k| *k != node.key);
+            self.order.remove(&node.key);
             self.objects.remove(&node.key);
             self.by_id.remove(&node.id);
         }
@@ -317,7 +318,10 @@ pub(crate) struct Volume {
     max_file_size: u64,
     recovery: Option<recovery::Index>,
     identity_key: [u8; 32],
+    /// OPEN records, and so open files, this export may hold (`descriptors`).
     open_limit: usize,
+    /// OPENs refused at `open_limit`.
+    open_refused: crate::report::Counter,
     data_slots: data::Slots,
     grace: Option<grace::Grace>,
     // Clients that sent a global RECLAIM_COMPLETE. The only copy of that
@@ -352,6 +356,9 @@ pub(crate) struct Pools {
     writeback: Arc<crate::pool::Pool>,
     locks: Arc<crate::pool::Pool>,
     courtesy: Arc<crate::pool::Pool>,
+    /// Each export's resident objects and OPEN records.
+    table: usize,
+    opens: usize,
 }
 
 /// One export's handles on [`Pools`].
@@ -359,12 +366,23 @@ pub(crate) struct Shares {
     writeback: crate::pool::Share,
     locks: crate::pool::Share,
     courtesy: crate::pool::Share,
+    table: usize,
+    opens: usize,
 }
 
 impl Pools {
-    pub(crate) fn new(exports: usize) -> io::Result<Self> {
+    pub(crate) fn new(exports: usize, plan: &Plan) -> io::Result<Self> {
         Ok(Self {
-            writeback: crate::pool::Pool::new(writeback::SHAPE, exports)?,
+            table: plan.table,
+            opens: plan.opens,
+            writeback: crate::pool::Pool::new(
+                crate::pool::Shape {
+                    total: plan.writeback,
+                    ceiling: plan.writeback_ceiling,
+                    ..writeback::SHAPE
+                },
+                exports,
+            )?,
             locks: crate::pool::Pool::new(locks::SHAPE, exports)?,
             courtesy: crate::pool::Pool::new(courtesy::SHAPE, exports)?,
         })
@@ -372,6 +390,8 @@ impl Pools {
     pub(crate) fn share(&self, export: usize) -> io::Result<Shares> {
         let unknown = || io::Error::from(io::ErrorKind::InvalidInput);
         Ok(Shares {
+            table: self.table,
+            opens: self.opens,
             writeback: self.writeback.share(export).ok_or_else(unknown)?,
             locks: self.locks.share(export).ok_or_else(unknown)?,
             courtesy: self.courtesy.share(export).ok_or_else(unknown)?,
@@ -383,7 +403,12 @@ impl Shares {
     /// Pools for one export that serves nothing else, as fixtures need.
     #[cfg(test)]
     pub(crate) fn solo() -> Self {
+        // What a 1,024 descriptor limit gives one export.
+        let (table, opens) = glidenfs_kernels::descriptors::plan(1024, 1)
+            .map_or((0, 0), |plan| (plan.table, plan.opens));
         Self {
+            table,
+            opens,
             writeback: crate::pool::Share::solo(writeback::SHAPE),
             locks: crate::pool::Share::solo(locks::SHAPE),
             courtesy: crate::pool::Share::solo(courtesy::SHAPE),
@@ -482,15 +507,16 @@ impl Volume {
             namespace: Mutex::new(None),
             generation: Mutex::new(change_seed),
         });
-        let mut handles = Handles::new(exports, catalog);
+        let mut handles = Handles::new(shares.table, catalog);
         handles.by_id.insert(root.id.clone(), root.clone());
         handles.objects.insert(key, root.clone());
         Ok(Self {
             root,
             max_file_size,
             identity_key,
-            open_limit: data::state_limit(exports),
-            data_slots: data::Slots::new(handles.limit),
+            open_limit: shares.opens,
+            open_refused: crate::report::Counter::new(),
+            data_slots: data::Slots::new(shares.table),
             grace: None,
             reclaimed: Mutex::default(),
             pseudo,

@@ -45,6 +45,8 @@ mut_machine_permits_all = []
 mut_machine_credential_refused = []
 # Negative control: a tenant below its floor is refused when nothing is shared.
 mut_budget_ignores_floor = []
+# Negative control: the resident tables take what connections and writeback were promised.
+mut_descriptors_overcommit = []
 # Negative control: a released unit above the floor never returns to the shared remainder.
 mut_budget_leaks_shared = []
 mut_replace_live = []

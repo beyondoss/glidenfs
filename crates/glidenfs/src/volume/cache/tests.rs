@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::{ACCESS, DELAY, EXIST, NO_SPACE, STALE};
+use crate::status::{ACCESS, DELAY, EXIST, NO_SPACE, SERVERFAULT, STALE};
 
 fn fixture(limit: usize, test: impl FnOnce(&Volume, &Path) -> Result<()>) -> Result<()> {
     let root = std::env::temp_dir().join(format!(
@@ -157,7 +157,7 @@ fn full_catalog_rejects_a_new_name_before_evicting_an_idle_node() -> Result<()> 
         let second = Key::from(&std::fs::metadata(root.join("second"))?);
         assert!(matches!(
             volume.open_child(&volume.root, b"second"),
-            Err(DELAY)
+            Err(SERVERFAULT)
         ));
         assert!(volume.pinned(&first)?.is_some());
         {

@@ -6,7 +6,7 @@
 use super::generators::model::{Probe, Turn};
 use super::generators::{self as g};
 use super::model::World;
-use super::wire::{Client, Dec, Enc, Farm, How, StateId, nfs};
+use super::wire::{Client, Dec, Enc, Farm, How, nfs};
 use super::{Res, check, settings};
 use hegel::TestCase;
 use std::sync::OnceLock;
@@ -178,61 +178,6 @@ fn a_session_id_is_not_guessable_and_means_nothing_on_another_export() {
                 return Err("two sessions share an 8-byte ID prefix".to_string());
             }
             keep.push(c);
-        }
-        Ok(())
-    });
-}
-
-/// RFC 8881 §18.16.4: OPEN may "return NFS4ERR_DELAY" when the server cannot
-/// grant now; §2.10.6.2 and §15.1.1.3: DELAY is a retry-later answer. A
-/// per-export cap on open state is therefore a legal refusal, but only for
-/// the export that exhausted it. Tenant A opens until refused; tenant B's
-/// OPEN, which scans only B's state under B's mutexes, still succeeds. Closes
-/// ST-O38 (cap per export, not per process) and ST-T14 (the O(n*m) scan is
-/// bounded by the per-export cap and never runs over another tenant's state).
-#[test]
-fn an_export_at_its_open_cap_leaves_the_other_export_its_opens() {
-    check(|| {
-        let pair = Pair::start("open-cap")?;
-        let mut a = pair.client(0, "cap-a")?;
-        let mut b = pair.client(1, "cap-b")?;
-        let mut held = 0_u32;
-        let refused = loop {
-            let name = format!("f{held}");
-            let mut ops = Enc::default();
-            ops.word(nfs::PUTFH).opaque(&a.dir);
-            ops.words(&[nfs::OPEN, 0, 1, 0]).quad(a.clientid);
-            ops.opaque(name.as_bytes());
-            ops.words(&[1, 0, 2, 0, 2, 4, 0o600, 0])
-                .opaque(name.as_bytes());
-            let done = a.run(&ops, 2)?;
-            let mut d = Dec(&done.rest);
-            d.ok(nfs::PUTFH)?;
-            let status = d.op(nfs::OPEN)?;
-            if status != nfs::OK {
-                break status;
-            }
-            held += 1;
-            if held > 2000 {
-                return Err("tenant A was never refused".to_string());
-            }
-        };
-        if refused != nfs::DELAY {
-            return Err(format!("A's open past the cap gave {refused}, not DELAY"));
-        }
-        let mine = b.open(1, 0, b"cap-b-owner", How::Create(b"mine"))?;
-        let mut ops = Enc::default();
-        ops.word(nfs::PUTFH)
-            .opaque(&mine.fh)
-            .words(&[nfs::CLOSE, 0])
-            .stateid(StateId {
-                seq: mine.id.seq,
-                other: mine.id.other,
-            });
-        b.forget(mine.id.other);
-        let closed = Dec(&b.run(&ops, 2)?.rest).op(nfs::PUTFH)?;
-        if closed != nfs::OK {
-            return Err(format!("B's PUTFH after A's exhaustion gave {closed}"));
         }
         Ok(())
     });

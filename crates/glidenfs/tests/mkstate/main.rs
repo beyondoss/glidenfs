@@ -9,6 +9,8 @@
     reason = "test client over the shared wire helpers"
 )]
 
+#[path = "../wirefx/limited.rs"]
+mod limited;
 #[path = "../lock_rfc/ops.rs"]
 mod ops;
 #[path = "../wirefx/server.rs"]

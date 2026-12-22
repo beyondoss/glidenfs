@@ -8,7 +8,7 @@ use super::volume::{
 use super::*;
 use crate::status::{
     ACCESS, DELAY, EXIST, FBIG, GRACE, INVAL, IO, ISDIR, NAMETOOLONG, NO_SPACE, NOENT, NOTDIR,
-    PERM, ROFS, STALE, SYMLINK, XDEV,
+    PERM, ROFS, SERVERFAULT, STALE, SYMLINK, XDEV,
 };
 use crate::volume::{LockedRoot, arm_fault};
 use rustix::io::Errno;
@@ -274,8 +274,10 @@ fn an_evicted_objects_change_is_the_one_it_had() -> Result<()> {
 // Every name the catalog of routes takes is given back when the object is
 // forgotten: a change that took effect but whose catalog update failed drops
 // the object, with all of its names. A catalog with room for three names
-// holds the three names of one object, refuses a fourth name (DELAY, RFC 8881
-// §15.1.1.3: retry), and after the object is dropped holds three others.
+// holds the three names of one object, refuses a fourth name, and after the
+// object is dropped holds three others. Only a removal frees a name, so the
+// refusal is not DELAY (RFC 8881 §15.1.1.3: "wait and then try the request")
+// but SERVERFAULT (§15.1.1.6: an error that maps to no specific value).
 #[test]
 fn forgetting_an_object_returns_every_name_it_held() -> Result<()> {
     let f = Fixture::new()?;
@@ -294,7 +296,7 @@ fn forgetting_an_object_returns_every_name_it_held() -> Result<()> {
     getfh.word(OP_GETFH);
     assert_eq!(
         f.at(&mut p, Place::Child(b"x"), &getfh)?.status,
-        DELAY.0,
+        SERVERFAULT.0,
         "full"
     );
     {
@@ -308,7 +310,7 @@ fn forgetting_an_object_returns_every_name_it_held() -> Result<()> {
     }
     assert_eq!(
         f.at(&mut p, Place::Child(b"w"), &getfh)?.status,
-        DELAY.0,
+        SERVERFAULT.0,
         "no more than the three that came back"
     );
     Ok(())
@@ -416,8 +418,8 @@ fn a_name_made_by_link_finds_the_object_when_the_first_is_gone() -> Result<()> {
 }
 
 // Removing one of an object's names gives its place in the catalog of routes
-// back (the catalog holds a bounded number of names, DELAY when full, RFC
-// 8881 §15.1.1.3): a catalog with room for two names holds the object's two,
+// back (the catalog holds a bounded number of names, SERVERFAULT when full,
+// RFC 8881 §15.1.1.6): a catalog with room for two names holds the object's two,
 // and after one is removed holds one more; the object keeps the name that
 // remains (§4.2.2), so its evicted handle still finds it.
 #[test]
@@ -435,7 +437,7 @@ fn removing_one_of_two_names_gives_its_place_back() -> Result<()> {
     getfh.word(OP_GETFH);
     assert_eq!(
         f.at(&mut p, Place::Child(b"other"), &getfh)?.status,
-        DELAY.0,
+        SERVERFAULT.0,
         "full"
     );
     let removed = f.at(&mut p, Place::Root, &named(OP_REMOVE, b"alias")?)?;
@@ -449,7 +451,7 @@ fn removing_one_of_two_names_gives_its_place_back() -> Result<()> {
     assert_eq!(found.status, 0, "the object keeps the name that remains");
     assert_eq!(
         f.at(&mut p, Place::Child(b"another"), &getfh)?.status,
-        DELAY.0,
+        SERVERFAULT.0,
         "only one"
     );
     Ok(())

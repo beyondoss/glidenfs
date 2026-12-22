@@ -332,8 +332,16 @@ impl Files<'_> {
             return Ok((next, Some(old)));
         }
         let fresh = self.volume.fresh_stateid()?;
+        // Only a CLOSE frees a record, and the program that holds these may
+        // be the one asking: DELAY would be retried for ever. §15.1.1.6:
+        // SERVERFAULT is "an error ... that does not map to any of the
+        // specific legal NFSv4.1 protocol error values".
         if held >= self.volume.open_limit {
-            return Err(DELAY);
+            self.volume.open_refused.bump(
+                "open_table_refused",
+                &format_args!("{held} files open, the most this export holds"),
+            );
+            return Err(SERVERFAULT);
         }
         Ok((fresh, None))
     }
