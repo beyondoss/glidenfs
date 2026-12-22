@@ -1299,6 +1299,53 @@ fn a_large_record_before_authentication_closes_the_connection() -> Result<()> {
     })
 }
 
+/// A socket that counts the sends tried on it.
+struct Counted(Arc<Socket>, Arc<AtomicUsize>);
+
+impl crate::rpc::stream::Transport for Counted {
+    fn write_now(&self, records: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.write_now(records)
+    }
+
+    fn shutdown(&self) {
+        self.0.shutdown();
+    }
+
+    fn socket(&self) -> Option<&Socket> {
+        Some(&self.0)
+    }
+}
+
+// The reader of a connection whose socket is full sleeps until the socket has
+// room: a peer that reads nothing costs a few sends, not a core. Unit: the
+// system calls are what is asked about, and no reply shows them.
+#[test]
+fn a_full_socket_is_waited_for_not_polled_in_a_loop() -> std::io::Result<()> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    rustix::net::sockopt::set_socket_recv_buffer_size(&client, 4096)?;
+    let (peer, _) = listener.accept()?;
+    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
+    let socket = Arc::new(Socket::new(peer, false));
+    socket.configure(Duration::from_millis(500))?;
+    let sends = Arc::new(AtomicUsize::new(0));
+    let replies = crate::rpc::stream::ReplyStream::new(Counted(socket, Arc::clone(&sends)));
+    let mut reply = crate::rpc::ReplyFrame::new(Arc::<crate::buffers::Buffers>::default().take());
+    reply.0.resize(1 << 16, 0);
+    let pool = Arc::<crate::buffers::Buffers>::default();
+    let mut second = crate::rpc::ReplyFrame::new(pool.take());
+    second.0.resize(1 << 16, 0);
+    replies.post(reply);
+    replies.post(second);
+    replies.finish()?;
+    assert!(replies.failure().is_err(), "the peer read nothing");
+    let sends = sends.load(Ordering::Relaxed);
+    assert!(sends < 20, "{sends} sends to a full socket");
+    drop(client);
+    Ok(())
+}
+
 // A peer that reads a little at a time keeps restarting the send timeout; a
 // reply in a large buffer still has a total deadline (audit 7b3490ae finding
 // 15). Unit: the server's deadline is 30 s, longer than a test should wait.
