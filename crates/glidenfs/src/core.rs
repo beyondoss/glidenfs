@@ -132,12 +132,8 @@ pub(crate) struct Core {
     start: OnceLock<Instant>,
     /// The last second [`Core::tick`] ran.
     ticked: AtomicU64,
-    /// Seconds a test has moved the clock on.
-    #[cfg(test)]
-    skew: AtomicU64,
-    /// Whether the clock stands still but for what a test moves it.
-    #[cfg(test)]
-    frozen: std::sync::atomic::AtomicBool,
+    /// What a test does to State's clock.
+    clock: crate::seam::Clock,
     /// Keys the request digests of this instance.
     digest_key: [u8; 32],
     /// OPENs answered SERVERFAULT: the export's open table was full.
@@ -205,10 +201,7 @@ impl Core {
             arrived: Condvar::new(),
             start: OnceLock::new(),
             ticked: AtomicU64::new(0),
-            #[cfg(test)]
-            skew: AtomicU64::new(0),
-            #[cfg(test)]
-            frozen: false.into(),
+            clock: Default::default(),
             digest_key,
             open_refused: crate::report::Counter::new(),
         })
@@ -235,13 +228,7 @@ impl Core {
 
     fn now(&self) -> u64 {
         let now = self.start.get_or_init(Instant::now).elapsed().as_secs();
-        #[cfg(test)]
-        let now = if self.frozen.load(Ordering::Relaxed) {
-            self.skew.load(Ordering::Relaxed)
-        } else {
-            now + self.skew.load(Ordering::Relaxed)
-        };
-        now
+        self.clock.read(now)
     }
 
     /// State is half updated if a holder panicked, and every request depends
@@ -584,7 +571,7 @@ impl Core {
     /// Stop State's clock at 0: a test then moves it, and nothing else does.
     /// Before the first request.
     pub(crate) fn freeze_for_test(&self) {
-        self.frozen.store(true, Ordering::Relaxed);
+        self.clock.freeze();
     }
 
     /// The lease, which is also how long grace lasts from the start.
@@ -595,13 +582,13 @@ impl Core {
     /// Move the clock on to `second`, if it is not there yet, and look at the
     /// leases.
     pub(crate) fn run_to_for_test(&self, second: u64) {
-        self.skew.fetch_max(second, Ordering::Relaxed);
+        self.clock.run_to(second);
         self.tick();
     }
 
     /// Move the clock on by `seconds` without looking at anything.
     pub(crate) fn step_clock_for_test(&self, seconds: u64) {
-        self.skew.fetch_add(seconds, Ordering::Relaxed);
+        self.clock.step(seconds);
     }
 
     /// Drop `client`'s state, as its expiry does.
@@ -611,7 +598,7 @@ impl Core {
 
     /// Move State's clock on by `seconds` and look at the leases.
     pub(crate) fn advance_for_test(&self, seconds: u64) {
-        self.skew.fetch_add(seconds, Ordering::Relaxed);
+        self.clock.step(seconds);
         self.tick();
     }
 
@@ -634,7 +621,6 @@ impl Run<'_, '_, '_> {
                 let Some(records) = &self.core.records else {
                     return Done::Ok;
                 };
-                #[cfg(test)]
                 crate::seam::before_record();
                 // A poisoned book may or may not match the disk.
                 crate::sync::lock(records)

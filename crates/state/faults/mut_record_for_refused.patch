@@ -1,0 +1,24 @@
+model: refused-unrecorded
+red: a refused client is never put on record
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -425,6 +425,9 @@
+         if let Some(next) = self.refused_by_grace(ctx.now, me, false) {
+             return next;
+         }
++        if let Some(next) = self.record_eligible(ctx, key, me, false) {
++            return next;
++        }
+         let Some(file) = file else {
+             if how == How::Existing {
+                 return Next::fail(Status::NoEnt);
+@@ -547,6 +550,9 @@
+         if !self.charge_open(key, owner, Some(file)) {
+             return self.states_full(ctx, key);
+         }
++        if let Some(next) = self.record_eligible(ctx, key, me, reclaim) {
++            return next;
++        }
+         let want = Modes {
+             access: share.access,
+             deny: share.deny,

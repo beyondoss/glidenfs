@@ -146,9 +146,7 @@ impl<T: Types> State<T> {
             Ok(open) => open,
             Err(status) => return Next::fail(status),
         };
-        if !cfg!(feature = "mut_close_beside_io")
-            && !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))])
-        {
+        if !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
             return Next::Wait;
         }
         let under: Vec<u64> = self

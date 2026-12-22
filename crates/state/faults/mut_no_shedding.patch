@@ -1,0 +1,21 @@
+model: client-churn
+unreached: reaches: record shed
+--- a/crates/state/src/session/client.rs
++++ b/crates/state/src/session/client.rs
+@@ -177,7 +177,7 @@
+     ) -> Next<T> {
+         // §18.35.4: at most `PENDING_TOTAL` records wait to be confirmed,
+         // however much room the table has.
+-        if let Some(victim) = self.pending_victim() {
++        if let Some(victim) = self.pending_victim().filter(|_| false) {
+             self.drop_state(ctx, victim);
+         }
+         let who = client.principal.clone();
+@@ -204,6 +204,7 @@
+         if let Some(next) = self.make_room(ctx, key, Room::Clients) {
+             return next;
+         }
++        return Next::fail(Status::Delay);
+         let idle = |id: ClientId, c: &Client<T>| {
+             c.busy.is_none()
+                 && c.running == 0

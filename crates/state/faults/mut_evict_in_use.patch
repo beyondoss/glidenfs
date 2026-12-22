@@ -1,0 +1,25 @@
+model: handles-full
+red: DELAY only while something is under way
+red: an open object keeps its handle, an unlinked one leaves with its last open
+red: every descriptor has an owner
+red: no private name outlives its request
+--- a/crates/state/src/files/handles.rs
++++ b/crates/state/src/files/handles.rs
+@@ -312,7 +312,7 @@
+             || node.flush.dirty
+             || node.flush.flushing.is_some()
+             || self.open_somewhere(object);
+-        if owes {
++        if owes && false {
+             return false;
+         }
+         let named = self.reserved.wanted(Resource::Object(object))
+@@ -325,7 +325,7 @@
+                 .nodes
+                 .owner(object)
+                 .is_some_and(|who| self.cold.fits(who, 1, size_of::<Cold>()));
+-        !named && kept
++        true || !named && kept
+     }
+ 
+     /// Give up an idle handle, remembering its change value.

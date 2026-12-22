@@ -1,0 +1,16 @@
+model: undo
+red: no private name outlives its request
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -702,7 +702,10 @@
+                     Done::Refused(status) => status,
+                     _ => Status::Io,
+                 };
+-                match staged.and_then(|staged| self.at(dir, staged).ok()) {
++                match staged
++                    .filter(|_| false)
++                    .and_then(|staged| self.at(dir, staged).ok())
++                {
+                     Some(at) => {
+                         Next::Run(Stage::Discarding(status), Work::Discard { at, directory })
+                     }

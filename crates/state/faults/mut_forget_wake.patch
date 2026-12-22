@@ -1,0 +1,13 @@
+model: open-truncate
+red: no orphaned waiter
+--- a/crates/state/src/state.rs
++++ b/crates/state/src/state.rs
+@@ -166,7 +166,7 @@
+     }
+ 
+     pub(crate) fn wake(&mut self, keys: impl IntoIterator<Item = Key>) {
+-        self.woken.extend(keys);
++        drop(keys.into_iter());
+     }
+ }
+ 

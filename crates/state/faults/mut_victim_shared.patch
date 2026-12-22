@@ -1,0 +1,13 @@
+model: rename-across
+red: an effect changes only what its operation claimed
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -71,7 +71,7 @@
+             claim(from, true),
+             claim(to, true),
+             first.and_then(|moved| claim(moved, false)),
+-            second.and_then(|victim| claim(victim, true)),
++            second.and_then(|victim| claim(victim, false)),
+         ],
+         _ => [None, None, None, None],
+     };

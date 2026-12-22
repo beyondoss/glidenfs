@@ -284,8 +284,7 @@ impl Files<'_> {
             budget,
             most: self.most_read,
             uncached: self.must_not_wait.as_ref(),
-            #[cfg(test)]
-            client: self.running.client(),
+            seam: crate::seam::Reader::new(self.running.client()),
         });
         self.run(op, |work| self.volume.execute(&who, work, &mut request))?;
         Ok(())

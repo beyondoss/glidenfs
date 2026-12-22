@@ -35,8 +35,8 @@ overflow-checks = true
 lto = "thin"
 codegen-units = 1
 
-# The state model's faults (crates/state/mutants.sh): optimised like a release,
-# with its overflow checks, but not one (the release guard refuses faults).
+# The state model's faults (verify/faults.sh): optimised like a release, with
+# its overflow checks.
 [profile.mutant]
 inherits = "dev"
 opt-level = 3

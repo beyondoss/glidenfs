@@ -1,0 +1,17 @@
+model: commit
+red: success only when durable
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -368,6 +368,12 @@
+         // COMMIT cannot share it.
+         let generations = flush.flushing.map(|active| (active, node.change));
+         let target = observe(flush.dirty, flush.taken, generations);
++        // Faulty: take the running flush as covering, whenever it began.
++        let target = if flush.flushing.is_some() {
++            Target::InFlight
++        } else {
++            target
++        };
+         Next::Again(Stage::CommitWait(target))
+     }
+ 

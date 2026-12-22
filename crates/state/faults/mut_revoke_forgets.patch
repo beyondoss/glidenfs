@@ -1,0 +1,13 @@
+model: lock-courtesy
+red: a held stateid is never BAD_STATEID
+--- a/crates/state/src/holding/conflict.rs
++++ b/crates/state/src/holding/conflict.rs
+@@ -63,6 +63,8 @@
+                 })
+                 .collect();
+             for id in under.into_iter().chain([id]) {
++                self.discard(id, &mut ctx.out);
++                continue;
+                 self.unlock_all(id);
+                 if let Some(holding) = self.states.get_mut(id) {
+                     retire(&holding.held, &mut ctx.out.retired);

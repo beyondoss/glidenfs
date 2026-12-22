@@ -1,0 +1,12 @@
+model: stale-of-another
+red: only a stateid of the right type and file is old
+--- a/crates/state/src/holding/stateid.rs
++++ b/crates/state/src/holding/stateid.rs
+@@ -71,6 +71,7 @@
+             Wants::Lock => matches!(holding.held, Held::Lock { .. }),
+             Wants::Either => true,
+         };
++        current(id, holding)?;
+         if holding.file != file || !typed {
+             return Err(Status::BadStateid);
+         }

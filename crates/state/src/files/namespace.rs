@@ -59,12 +59,7 @@ fn needs<T: Types>(op: &Op<T>, found: [Option<T::Object>; 2]) -> Vec<Claim<T>> {
             None,
             None,
         ],
-        Op::Create { dir, .. } => [
-            claim(dir, !cfg!(feature = "mut_create_shares_dir")),
-            None,
-            None,
-            None,
-        ],
+        Op::Create { dir, .. } => [claim(dir, true), None, None, None],
         Op::Link { object, dir, .. } => [claim(dir, true), claim(object, false), None, None],
         Op::Remove { dir, .. } => [
             claim(dir, true),
@@ -76,7 +71,7 @@ fn needs<T: Types>(op: &Op<T>, found: [Option<T::Object>; 2]) -> Vec<Claim<T>> {
             claim(from, true),
             claim(to, true),
             first.and_then(|moved| claim(moved, false)),
-            second.and_then(|victim| claim(victim, !cfg!(feature = "mut_victim_shared"))),
+            second.and_then(|victim| claim(victim, true)),
         ],
         _ => [None, None, None, None],
     };
@@ -93,7 +88,7 @@ fn needs<T: Types>(op: &Op<T>, found: [Option<T::Object>; 2]) -> Vec<Claim<T>> {
 /// The share modes an OPEN will hold. Truncating is writing.
 fn wanted(share: Share, truncate: bool) -> Share {
     Share {
-        access: if truncate && !cfg!(feature = "mut_truncate_unwidened") {
+        access: if truncate {
             share.access | 2
         } else {
             share.access
@@ -174,7 +169,6 @@ impl<T: Types> State<T> {
         }
         // Table space an OPEN will need is taken with its reservations, so
         // that recording a finished OPEN cannot be refused.
-        #[cfg(not(feature = "mut_charge_late"))]
         if let Op::Open { owner, .. } = &op
             && !self.charge_open(key, owner, found[0])
         {
@@ -193,9 +187,7 @@ impl<T: Types> State<T> {
             .client_of(key)
             .zip(file)
             .is_some_and(|(client, file)| self.open_of(client, owner, file).is_some());
-        let upgrade = upgrade && !cfg!(feature = "mut_upgrade_charged");
-        let cap = !cfg!(feature = "mut_no_open_cap");
-        if cap && !upgrade && self.tally.opens >= self.limits.opens {
+        if !upgrade && self.tally.opens >= self.limits.opens {
             return false;
         }
         let payer = self.payer(key);
@@ -214,11 +206,7 @@ impl<T: Types> State<T> {
     /// server that does not map to any of the specific legal NFSv4.1 protocol
     /// error values"), as Linux nfsd answers a full file table.
     fn states_full(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
-        let answer = if cfg!(feature = "mut_full_table_delays") {
-            Status::Delay
-        } else {
-            Status::ServerFault
-        };
+        let answer = Status::ServerFault;
         self.make_room(ctx, key, Room::States)
             .unwrap_or(Next::fail(answer))
     }
@@ -242,8 +230,7 @@ impl<T: Types> State<T> {
         let by_name = matches!(op, Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. });
         let [a, b] = &looked;
         let now = [a.as_ref().map(|e| e.object), b.as_ref().map(|e| e.object)];
-        // Faulty: carry on with claims taken for what the first look saw.
-        if by_name && first != now && !cfg!(feature = "mut_skip_relook") {
+        if by_name && first != now {
             unused(ctx, looked);
             self.release(ctx, key);
             let Some(req) = self.requests.get_mut(key) else {
@@ -408,11 +395,7 @@ impl<T: Types> State<T> {
         victim: T::Object,
         me: ClientId,
     ) -> Option<Next<T>> {
-        let want = if cfg!(feature = "mut_remove_ignores_deny") {
-            Modes { access: 1, deny: 0 }
-        } else {
-            REMOVAL
-        };
+        let want = REMOVAL;
         let holders = self.share_holders(victim, want, Some(me));
         self.clear(ctx, key, holders, Status::FileOpen, None)
     }
@@ -442,10 +425,6 @@ impl<T: Types> State<T> {
         if let Some(next) = self.refused_by_grace(ctx.now, me, false) {
             return next;
         }
-        #[cfg(feature = "mut_record_for_refused")]
-        if let Some(next) = self.record_eligible(ctx, key, me, false) {
-            return next;
-        }
         let Some(file) = file else {
             if how == How::Existing {
                 return Next::fail(Status::NoEnt);
@@ -461,8 +440,7 @@ impl<T: Types> State<T> {
             Some(ObjectKind::Symlink) => return Next::fail(Status::Symlink),
             _ => return Next::fail(Status::WrongType),
         }
-        // Faulty: ask the holders first, and open what GUARDED refuses.
-        if how == How::Guarded && !cfg!(feature = "mut_refused_lookup_lost") {
+        if how == How::Guarded {
             return Next::fail(Status::Exist);
         }
         let share = wanted(share, truncate);
@@ -505,14 +483,6 @@ impl<T: Types> State<T> {
         if let Claimants::Refuse(_) = claimants {
             return Some(Next::fail(refusal));
         }
-        #[cfg(feature = "mut_take_before_record")]
-        let claimants = match claimants {
-            Claimants::Revoke(ids) => {
-                self.revoke(ctx, ids);
-                Claimants::Revoke(Vec::new())
-            }
-            other => other,
-        };
         if let Some((client, reclaim)) = grant
             && let Some(next) = self.record_eligible(ctx, key, client, reclaim)
         {
@@ -533,7 +503,7 @@ impl<T: Types> State<T> {
     /// value is never listed with two contents (RFC 8881 §5.8.1.4).
     pub(crate) fn list(&mut self, ctx: &mut Ctx<T>, key: Key, dir: T::Object) -> Next<T> {
         let claim = Claim::shared(Resource::Object(dir));
-        if !cfg!(feature = "mut_list_unreserved") && !self.acquire(ctx, key, &[claim]) {
+        if !self.acquire(ctx, key, &[claim]) {
             return Next::Wait;
         }
         let Some(pin) = self.nodes.get(dir).map(|n| n.pin.clone()) else {
@@ -558,10 +528,7 @@ impl<T: Types> State<T> {
         if owner.len() > MAX_OWNER || !(1..=3).contains(&share.access) || share.deny > 3 {
             return Next::fail(Status::Inval);
         }
-        #[cfg(not(feature = "mut_two_lock_orders"))]
         let claim = share_claim::<T>(file, false, share);
-        #[cfg(feature = "mut_two_lock_orders")]
-        let claim = Claim::exclusive(Resource::Book);
         if !self.acquire(ctx, key, &[claim]) {
             return Next::Wait;
         }
@@ -579,10 +546,6 @@ impl<T: Types> State<T> {
         }
         if !self.charge_open(key, owner, Some(file)) {
             return self.states_full(ctx, key);
-        }
-        #[cfg(feature = "mut_record_for_refused")]
-        if let Some(next) = self.record_eligible(ctx, key, me, reclaim) {
-            return next;
         }
         let want = Modes {
             access: share.access,
@@ -618,17 +581,14 @@ impl<T: Types> State<T> {
             Ok(at) => at,
             Err(status) => return Next::fail(status),
         };
-        // Faulty: take the room only when the object already exists.
-        if !cfg!(feature = "mut_node_charge_late") {
-            let Some(who) = self.payer(key) else {
-                return Next::Wait;
-            };
-            if let Err(status) = self.charge_node(&mut ctx.out, &who) {
-                return Next::fail(status);
-            }
-            if let Some(req) = self.requests.get_mut(key) {
-                req.node_charged = true;
-            }
+        let Some(who) = self.payer(key) else {
+            return Next::Wait;
+        };
+        if let Err(status) = self.charge_node(&mut ctx.out, &who) {
+            return Next::fail(status);
+        }
+        if let Some(req) = self.requests.get_mut(key) {
+            req.node_charged = true;
         }
         Next::Run(Stage::Building, Work::Build { dir: at.pin })
     }
@@ -742,8 +702,6 @@ impl<T: Types> State<T> {
                     Done::Refused(status) => status,
                     _ => Status::Io,
                 };
-                // Faulty: forget the private name.
-                let staged = staged.filter(|_| !cfg!(feature = "mut_skip_discard"));
                 match staged.and_then(|staged| self.at(dir, staged).ok()) {
                     Some(at) => {
                         Next::Run(Stage::Discarding(status), Work::Discard { at, directory })
@@ -752,24 +710,15 @@ impl<T: Types> State<T> {
                 }
             }
             // Published, and something that was not a flush failed.
-            Done::Late if !self.failed => {
-                // Faulty: let others in while the object is still there.
-                if cfg!(feature = "mut_release_before_undo") {
-                    self.release(ctx, key);
-                }
-                if cfg!(feature = "mut_skip_undo") {
-                    return Next::fail(Status::Io);
-                }
-                match self.at(dir, name) {
-                    Ok(at) => Next::Run(
-                        Stage::Undoing {
-                            made: Some(entry.object),
-                        },
-                        Work::Undo(Undo::Unlink { at, directory }),
-                    ),
-                    Err(status) => Next::fail(status),
-                }
-            }
+            Done::Late if !self.failed => match self.at(dir, name) {
+                Ok(at) => Next::Run(
+                    Stage::Undoing {
+                        made: Some(entry.object),
+                    },
+                    Work::Undo(Undo::Unlink { at, directory }),
+                ),
+                Err(status) => Next::fail(status),
+            },
             _ => Next::fail(Status::Io),
         }
     }

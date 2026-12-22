@@ -1,0 +1,13 @@
+model: commits-behind-a-flush
+red: every step ends
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -48,7 +48,7 @@
+             .requests
+             .get(key)
+             .is_some_and(|req| req.holds.is_empty() && req.queued == [claim]);
+-        if !waiting {
++        if !waiting || true {
+             self.release(ctx, key);
+             self.wait_for(key, claim);
+         }

@@ -1,0 +1,29 @@
+model: open-truncate
+red: a lease is pinned once per request
+red: a running slot has its request
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -469,16 +469,18 @@
+         let Some(req) = self.requests.remove(key) else {
+             return;
+         };
+-        if let Some(c) = req.pinned.and_then(|id| self.clients.get_mut(id)) {
++        if false && let Some(c) = req.pinned.and_then(|id| self.clients.get_mut(id)) {
+             c.running = c.running.saturating_sub(1);
+             c.renewed = ctx.now;
+         }
+         // The session is gone when this request destroyed it.
+         let unkept = match (key, req.sequence) {
+-            (Key::Slot(session, slot), Some(seq)) => match self.sessions.get_mut(session) {
+-                Some(s) => s.record(slot, seq.serial, seq.cache, req.count, reply),
+-                None => reply,
+-            },
++            (Key::Slot(session, slot), Some(seq)) if false => {
++                match self.sessions.get_mut(session) {
++                    Some(s) => s.record(slot, seq.serial, seq.cache, req.count, reply),
++                    None => reply,
++                }
++            }
+             _ => reply,
+         };
+         ctx.out.replies.extend(unkept);

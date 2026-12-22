@@ -1,0 +1,20 @@
+model: handles-full
+red: reply and disk agree, or undo, or fenced
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -581,15 +581,6 @@
+             Ok(at) => at,
+             Err(status) => return Next::fail(status),
+         };
+-        let Some(who) = self.payer(key) else {
+-            return Next::Wait;
+-        };
+-        if let Err(status) = self.charge_node(&mut ctx.out, &who) {
+-            return Next::fail(status);
+-        }
+-        if let Some(req) = self.requests.get_mut(key) {
+-            req.node_charged = true;
+-        }
+         Next::Run(Stage::Building, Work::Build { dir: at.pin })
+     }
+ 

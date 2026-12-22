@@ -1,0 +1,13 @@
+model: flush-error-seen
+red: success only when durable
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -264,7 +264,7 @@
+         if opens {
+             self.witnesses += 1;
+         }
+-        let drain = witness.filter(|_| sync);
++        let drain = witness.filter(|_| sync && false);
+         Next::Run(
+             Stage::Writing { sync, opens },
+             Work::Write {

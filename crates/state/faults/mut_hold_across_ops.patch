@@ -1,0 +1,12 @@
+model: remove-open
+red: no orphaned waiter
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -443,7 +443,6 @@
+ 
+     /// The current operation has its result.
+     pub(crate) fn settle(&mut self, ctx: &mut Ctx<T>, key: Key, res: Res<T>) {
+-        self.release(ctx, key);
+         let id = self.id_of(key);
+         let Some(req) = self.requests.get_mut(key) else {
+             return;

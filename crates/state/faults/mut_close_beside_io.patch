@@ -1,0 +1,13 @@
+model: remove-open
+red: no descriptor closed in use
+--- a/crates/state/src/holding/open.rs
++++ b/crates/state/src/holding/open.rs
+@@ -146,7 +146,7 @@
+             Ok(open) => open,
+             Err(status) => return Next::fail(status),
+         };
+-        if !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
++        if false && !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
+             return Next::Wait;
+         }
+         let under: Vec<u64> = self

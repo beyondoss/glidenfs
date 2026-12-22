@@ -33,7 +33,7 @@ impl<T: Types> State<T> {
             let work = Work::Record {
                 client,
                 owner: c.owner.clone(),
-                verifier: c.verifier ^ u64::from(cfg!(feature = "mut_record_misnamed")),
+                verifier: c.verifier,
                 kind,
             };
             ctx.plan(work, Owner::Client(client));

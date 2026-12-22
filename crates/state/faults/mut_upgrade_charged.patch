@@ -1,0 +1,12 @@
+model: opens-capped
+unreached: reaches: open granted
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -187,6 +187,7 @@
+             .client_of(key)
+             .zip(file)
+             .is_some_and(|(client, file)| self.open_of(client, owner, file).is_some());
++        let upgrade = false;
+         if !upgrade && self.tally.opens >= self.limits.opens {
+             return false;
+         }

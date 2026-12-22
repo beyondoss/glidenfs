@@ -166,10 +166,7 @@ impl<T: Types> Ctx<T> {
     }
 
     pub(crate) fn wake(&mut self, keys: impl IntoIterator<Item = Key>) {
-        #[cfg(not(feature = "mut_forget_wake"))]
         self.woken.extend(keys);
-        #[cfg(feature = "mut_forget_wake")]
-        drop(keys.into_iter());
     }
 }
 
@@ -278,8 +275,7 @@ impl<T: Types> State<T> {
         };
         let lease = self.limits.lease;
         if let Some(c) = self.clients.get_mut(client)
-            && (cfg!(feature = "mut_callback_revives")
-                || c.standing == Standing::Active && now < c.renewed.saturating_add(lease))
+            && (c.standing == Standing::Active && now < c.renewed.saturating_add(lease))
         {
             c.renewed = now;
         }

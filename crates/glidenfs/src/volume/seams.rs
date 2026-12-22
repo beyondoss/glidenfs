@@ -36,9 +36,7 @@ impl Export {
 impl Volume {
     /// The access check of the next COMMIT on this export fails with `errno`.
     pub(crate) fn fail_next_commit_reopen(&self, errno: rustix::io::Errno) -> Result<()> {
-        let replaced = lock(&self.commit_fault)?.replace(errno);
-        assert!(replaced.is_none(), "a fault is already armed");
-        Ok(())
+        self.commit_fault.arm(errno)
     }
 
     /// Dirty one page of the export's file system and flush the whole of it,

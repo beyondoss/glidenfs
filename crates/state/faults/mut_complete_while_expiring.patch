@@ -1,0 +1,14 @@
+model: reclaim-locks
+red: success only when durable
+--- a/crates/state/src/recovery.rs
++++ b/crates/state/src/recovery.rs
+@@ -115,6 +115,9 @@
+ 
+     /// Whether `owner`'s record is on its way out.
+     fn expiring(&self, owner: &Vec<u8>) -> bool {
++        if true {
++            return false;
++        }
+         self.at(owner)
+             .is_some_and(|(at, _)| self.expiring == Some(at))
+     }

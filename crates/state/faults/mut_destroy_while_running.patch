@@ -1,0 +1,15 @@
+model: destroy-session
+red: a request keeps its client and session
+red: no session destroyed under a request
+--- a/crates/state/src/session/destroy.rs
++++ b/crates/state/src/session/destroy.rs
+@@ -93,9 +93,6 @@
+         if !session.bound(req.conn) {
+             return Next::fail(Status::ConnNotBound);
+         }
+-        if session.running() > usize::from(own) {
+-            return Next::fail(Status::Delay);
+-        }
+         self.remove_session(ctx, target);
+         Next::Done(Res::Ok)
+     }

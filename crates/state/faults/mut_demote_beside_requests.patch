@@ -1,0 +1,21 @@
+model: failed-first-open-beside
+red: success only when durable
+red: what a client holds it may reclaim
+--- a/crates/state/src/recovery.rs
++++ b/crates/state/src/recovery.rs
+@@ -250,11 +250,10 @@
+             .requests
+             .iter()
+             .any(|(other, r)| other != key && r.pinned == Some(client) && r.promoted);
+-        let alone = !granting
+-            && self
+-                .clients
+-                .get(client)
+-                .is_some_and(|c| c.record == Some(Kind::Eligible));
++        let alone = self
++            .clients
++            .get(client)
++            .is_some_and(|c| c.record == Some(Kind::Eligible));
+         let holds = self.has_state(client);
+         if alone && self.book.enabled() && !self.failed && !holds {
+             self.write_record(ctx, client, Some(Kind::Participant));

@@ -51,9 +51,6 @@ impl<T: Types> State<T> {
     /// run the request again. `None` when nobody is dead. The scan runs only
     /// when a table refuses.
     pub(crate) fn make_room(&mut self, ctx: &mut Ctx<T>, key: Key, room: Room) -> Option<Next<T>> {
-        if cfg!(feature = "mut_dead_stay") {
-            return None;
-        }
         // A record of the client, or one the sender asks for itself.
         let who = match room {
             Room::Clients | Room::Sessions => self.requests.get(key)?.caller.principal.clone(),

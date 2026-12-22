@@ -91,8 +91,7 @@ impl Files<'_> {
         let storage_error = |status| commit_error(status, self.core.fenced());
         // COMMIT has no open stateid: its access check comes before the flush
         // takes anything, so a refusal leaves the pending errors observable.
-        #[cfg(test)]
-        if let Some(errno) = lock(&self.volume.commit_fault)?.take() {
+        if let Some(errno) = self.volume.commit_fault.take()? {
             return Err(storage_error(errno.into()));
         }
         match disk::caller::open(&who, &view.pin, 2) {

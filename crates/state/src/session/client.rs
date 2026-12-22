@@ -177,9 +177,7 @@ impl<T: Types> State<T> {
     ) -> Next<T> {
         // §18.35.4: at most `PENDING_TOTAL` records wait to be confirmed,
         // however much room the table has.
-        if !cfg!(feature = "mut_no_shedding")
-            && let Some(victim) = self.pending_victim()
-        {
+        if let Some(victim) = self.pending_victim() {
             self.drop_state(ctx, victim);
         }
         let who = client.principal.clone();
@@ -206,36 +204,26 @@ impl<T: Types> State<T> {
         if let Some(next) = self.make_room(ctx, key, Room::Clients) {
             return next;
         }
-        #[cfg(feature = "mut_no_shedding")]
-        return Next::fail(Status::Delay);
-        #[allow(unreachable_code)]
-        {
-            let idle = |id: ClientId, c: &Client<T>| {
-                #[cfg(feature = "mut_shed_in_use")]
-                return c.busy.is_none() && same_principal(&c.principal, who);
-                #[allow(unreachable_code)]
-                {
-                    c.busy.is_none()
-                        && c.running == 0
-                        && same_principal(&c.principal, who)
-                        && !self.has_session(id)
-                        && !self.has_state(id)
-                }
-            };
-            let victim = self
-                .clients
-                .iter()
-                .filter(|(id, c)| idle(*id, c))
-                .min_by_key(|(_, c)| (c.confirmed, c.renewed))
-                .map(|(id, c)| (id, c.confirmed));
-            match victim {
-                Some((id, true)) => self.forget(id),
-                Some((id, false)) => {
-                    self.drop_state(ctx, id);
-                    Next::Again(Stage::Start)
-                }
-                None => Next::fail(Status::Delay),
+        let idle = |id: ClientId, c: &Client<T>| {
+            c.busy.is_none()
+                && c.running == 0
+                && same_principal(&c.principal, who)
+                && !self.has_session(id)
+                && !self.has_state(id)
+        };
+        let victim = self
+            .clients
+            .iter()
+            .filter(|(id, c)| idle(*id, c))
+            .min_by_key(|(_, c)| (c.confirmed, c.renewed))
+            .map(|(id, c)| (id, c.confirmed));
+        match victim {
+            Some((id, true)) => self.forget(id),
+            Some((id, false)) => {
+                self.drop_state(ctx, id);
+                Next::Again(Stage::Start)
             }
+            None => Next::fail(Status::Delay),
         }
     }
 

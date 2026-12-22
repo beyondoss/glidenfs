@@ -18,8 +18,8 @@ pub(crate) struct Reading<'r> {
     /// Set when the READ may take only what is cached; made true if the disk
     /// would have had to be read.
     pub(crate) uncached: Option<&'r std::cell::Cell<bool>>,
-    #[cfg(test)]
-    pub(crate) client: Option<crate::ids::ClientId>,
+    /// Whose READ this is, for a test hook.
+    pub(crate) seam: crate::seam::Reader,
 }
 
 /// Whether `offset + len` fits under the export's maximum file size.
@@ -38,7 +38,6 @@ impl Volume {
         Ok(match fd {
             Some(_) => None,
             None => {
-                #[cfg(test)]
                 crate::seam::mid_anonymous_io();
                 Some(disk::caller::open(who, pin, access)?)
             }
@@ -144,8 +143,7 @@ fn read_data(fd: &File, request: &mut Reading<'_>, start: usize, offset: u64) ->
     let Some(waited) = request.uncached else {
         return Ok(fd.read_at(into, offset)?);
     };
-    #[cfg(test)]
-    if request.client.is_some_and(crate::seam::uncached) {
+    if request.seam.uncached() {
         waited.set(true);
         return Err(DELAY);
     }

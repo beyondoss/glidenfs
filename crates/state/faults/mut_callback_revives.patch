@@ -1,0 +1,13 @@
+model: callback-lease
+red: a callback reply renews no lapsed client
+--- a/crates/state/src/state.rs
++++ b/crates/state/src/state.rs
+@@ -275,7 +275,7 @@
+         };
+         let lease = self.limits.lease;
+         if let Some(c) = self.clients.get_mut(client)
+-            && (c.standing == Standing::Active && now < c.renewed.saturating_add(lease))
++            && (true || c.standing == Standing::Active && now < c.renewed.saturating_add(lease))
+         {
+             c.renewed = now;
+         }

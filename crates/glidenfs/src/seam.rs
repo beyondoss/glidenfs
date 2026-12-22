@@ -6,6 +6,113 @@
 //! inside one operation, where a concurrent request can be made to interleave
 //! deterministically ([`arm_during_rename`]).
 use std::cell::RefCell;
+use std::fs::File;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// State's clock as a test moves it.
+#[derive(Default)]
+pub(crate) struct Clock {
+    /// Seconds a test has moved it on.
+    skew: AtomicU64,
+    /// Whether it stands still but for what a test moves it.
+    frozen: AtomicBool,
+}
+
+impl Clock {
+    /// The second State sees when `now` have passed.
+    pub(crate) fn read(&self, now: u64) -> u64 {
+        let skew = self.skew.load(Ordering::Relaxed);
+        if self.frozen.load(Ordering::Relaxed) {
+            skew
+        } else {
+            now + skew
+        }
+    }
+
+    pub(crate) fn freeze(&self) {
+        self.frozen.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn run_to(&self, second: u64) {
+        self.skew.fetch_max(second, Ordering::Relaxed);
+    }
+
+    pub(crate) fn step(&self, seconds: u64) {
+        self.skew.fetch_add(seconds, Ordering::Relaxed);
+    }
+}
+
+/// Runs before an fsync, which then flushes the file it returns, if any: a
+/// test holds a flush here, or makes it fail on a descriptor of its own.
+pub(crate) type SyncHook = Box<dyn FnOnce(&File) -> Option<File> + Send>;
+
+/// One export's durability barriers: how many of each a test saw taken, and
+/// what it does with the next fsync's descriptor.
+#[derive(Default)]
+pub(crate) struct Barriers {
+    file: AtomicUsize,
+    filesystem: AtomicUsize,
+    next_sync: std::sync::Mutex<Option<SyncHook>>,
+}
+
+impl Barriers {
+    /// Called before an fsync of `file`: the descriptor to flush instead.
+    pub(crate) fn before_fsync(&self, file: &File) -> Option<File> {
+        self.file.fetch_add(1, Ordering::Relaxed);
+        crate::sync::lock(&self.next_sync)
+            .ok()
+            .and_then(|mut armed| armed.take())
+            .and_then(|hook| hook(file))
+    }
+
+    /// Called before a syncfs of the export.
+    pub(crate) fn before_syncfs(&self) {
+        self.filesystem.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn arm(&self, hook: SyncHook) {
+        let Ok(mut armed) = crate::sync::lock(&self.next_sync) else {
+            return;
+        };
+        assert!(armed.replace(hook).is_none(), "a hook is already armed");
+    }
+
+    /// (fsyncs of one file, syncfs of the export) taken so far.
+    pub(crate) fn taken(&self) -> (usize, usize) {
+        let load = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+        (load(&self.file), load(&self.filesystem))
+    }
+}
+
+/// The failure of the next access check of a COMMIT, when a test arms one.
+#[derive(Default)]
+pub(crate) struct CommitFault(std::sync::Mutex<Option<rustix::io::Errno>>);
+
+impl CommitFault {
+    pub(crate) fn take(&self) -> crate::xdr::Result<Option<rustix::io::Errno>> {
+        Ok(crate::sync::lock(&self.0)?.take())
+    }
+
+    pub(crate) fn arm(&self, errno: rustix::io::Errno) -> crate::xdr::Result<()> {
+        let replaced = crate::sync::lock(&self.0)?.replace(errno);
+        assert!(replaced.is_none(), "a fault is already armed");
+        Ok(())
+    }
+}
+
+/// Whose READ this is.
+pub(crate) struct Reader(Option<crate::ids::ClientId>);
+
+impl Reader {
+    pub(crate) fn new(client: Option<crate::ids::ClientId>) -> Self {
+        Self(client)
+    }
+
+    /// Whether this READ finds nothing cached ([`arm_uncached`]).
+    pub(crate) fn uncached(&self) -> bool {
+        self.0.is_some_and(uncached)
+    }
+}
 
 type Hook = Box<dyn FnOnce()>;
 
@@ -322,7 +429,7 @@ pub(crate) fn arm_uncached(client: crate::ids::ClientId) -> impl Drop {
     Disarm(client)
 }
 
-pub(crate) fn uncached(client: crate::ids::ClientId) -> bool {
+fn uncached(client: crate::ids::ClientId) -> bool {
     UNCACHED.lock().is_ok_and(|u| u.contains(&client))
 }
 

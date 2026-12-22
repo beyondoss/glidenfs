@@ -6,6 +6,7 @@
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::cast_possible_truncation, clippy::panic)]
 
+mod canonical;
 mod disk;
 mod effects;
 mod judge;
@@ -92,10 +93,16 @@ fn every_scenario() {
         let witnesses = scenario.witnesses;
         let started = std::time::Instant::now();
         // A deliberate fault needs one red: stop each scenario at its first.
-        let finish = if first {
-            HasDiscoveries::AnyFailures
-        } else {
-            HasDiscoveries::All
+        // `RED` names properties, `;` between them: explore until all are
+        // broken, so that a fault's run does not depend on thread order.
+        let finish = match std::env::var("RED") {
+            Ok(red) => HasDiscoveries::AllOf(
+                red.split(';')
+                    .map(|p| &*std::string::String::from(p).leak())
+                    .collect(),
+            ),
+            Err(_) if first => HasDiscoveries::AnyFailures,
+            Err(_) => HasDiscoveries::All,
         };
         let checker = scenario
             .clone()

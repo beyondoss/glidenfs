@@ -1,0 +1,13 @@
+model: guarded-create
+unreached: reaches: lookup refused the target
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -440,7 +440,7 @@
+             Some(ObjectKind::Symlink) => return Next::fail(Status::Symlink),
+             _ => return Next::fail(Status::WrongType),
+         }
+-        if how == How::Guarded {
++        if how == How::Guarded && false {
+             return Next::fail(Status::Exist);
+         }
+         let share = wanted(share, truncate);

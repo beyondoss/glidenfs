@@ -1,0 +1,15 @@
+model: reboot
+red: a request keeps its client and session
+red: no descriptor closed in use
+red: no session destroyed under a request
+--- a/crates/state/src/session/create.rs
++++ b/crates/state/src/session/create.rs
+@@ -177,7 +177,7 @@
+             .filter(|id| *id != client);
+         let pinned = replaces
+             .and_then(|id| self.clients.get(id))
+-            .is_some_and(|c| c.busy.is_some() || c.running > u32::from(own == replaces));
++            .is_some_and(|c| c.busy.is_some());
+         if pinned {
+             return Err(Status::Delay);
+         }

@@ -1,0 +1,16 @@
+model: commit
+red: success only when durable
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -393,11 +393,6 @@
+         if batch == Batch::Covered {
+             return Next::Done(Res::Ok);
+         }
+-        // The batch is taken while no write runs, then the claim is given
+-        // back: the flush itself holds nothing, and writes go on beside it.
+-        if !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
+-            return Next::Wait;
+-        }
+         let mut witness = None;
+         if let Some(node) = self.nodes.get_mut(file) {
+             if let Batch::Detach(next) = batch {

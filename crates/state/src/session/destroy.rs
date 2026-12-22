@@ -23,9 +23,7 @@ impl<T: Types> State<T> {
     /// `drop_state` for a client whose record was deleted: nothing of it is
     /// left to reclaim (§8.4.2.1).
     pub(crate) fn withdraw(&mut self, ctx: &mut Ctx<T>, client: ClientId) {
-        if let Some(c) = self.clients.get(client)
-            && !cfg!(feature = "mut_grace_waits_for_deleted")
-        {
+        if let Some(c) = self.clients.get(client) {
             self.book.withdraw(&c.owner, c.verifier);
         }
         self.drop_state(ctx, client);
@@ -95,7 +93,6 @@ impl<T: Types> State<T> {
         if !session.bound(req.conn) {
             return Next::fail(Status::ConnNotBound);
         }
-        #[cfg(not(feature = "mut_destroy_while_running"))]
         if session.running() > usize::from(own) {
             return Next::fail(Status::Delay);
         }

@@ -1,0 +1,18 @@
+model: open-truncate
+red: an open object keeps its handle, an unlinked one leaves with its last open
+--- a/crates/state/src/files/handles.rs
++++ b/crates/state/src/files/handles.rs
+@@ -355,9 +355,10 @@
+ 
+     /// Drop an unlinked object once nothing holds or opens it.
+     pub(crate) fn reap(&mut self, out: &mut Outcome<T>, object: T::Object) {
+-        let gone = self.nodes.get(object).is_some_and(|n| {
+-            n.detached && n.flush.flushing.is_none() && !self.open_somewhere(object)
+-        });
++        let gone = self
++            .nodes
++            .get(object)
++            .is_some_and(|n| n.detached && n.flush.flushing.is_none());
+         if gone
+             && self
+                 .reserved

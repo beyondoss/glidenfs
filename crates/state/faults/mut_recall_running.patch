@@ -1,0 +1,12 @@
+model: slot-recall
+red: a running request keeps its slot
+--- a/crates/state/src/session/sequence.rs
++++ b/crates/state/src/session/sequence.rs
+@@ -485,6 +485,7 @@
+                 .skip(keep)
+                 .any(|slot| matches!(slot.phase, Phase::Running { .. }))
+         });
++        let idle = true;
+         if idle && release {
+             self.sessions.shrink(session, |s| {
+                 if keep < s.slots.len() {

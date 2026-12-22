@@ -1,0 +1,16 @@
+model: deadline
+red: DELAY only while something is under way
+red: no orphaned waiter
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -492,6 +492,10 @@
+             .live_request(id)
+             .is_some_and(|r| r.op.is_some() && r.stage.waiting())
+         {
++            // Faulty: give up the operation and keep its place in the queues.
++            if let Some(req) = self.requests.get_mut(id.key) {
++                req.queued.clear();
++            }
+             self.settle(ctx, id.key, Res::Failed(Status::Delay));
+         }
+     }

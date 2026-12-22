@@ -48,7 +48,7 @@ impl<T: Types> State<T> {
             .requests
             .get(key)
             .is_some_and(|req| req.holds.is_empty() && req.queued == [claim]);
-        if !waiting || cfg!(feature = "mut_wait_again_wakes") {
+        if !waiting {
             self.release(ctx, key);
             self.wait_for(key, claim);
         }
@@ -96,7 +96,7 @@ impl<T: Types> State<T> {
     ) -> Result<Option<T::Fd>, Next<T>> {
         // §8.4.2.1: until every reclaim is in, a lock or share not yet
         // reclaimed could forbid this I/O, whatever stateid it carries.
-        if self.book.waiting() && !cfg!(feature = "mut_grace_open_only") {
+        if self.book.waiting() {
             return Err(Next::fail(Status::Grace));
         }
         let named = match self.resolve(key, want.stateid, file, Wants::Either) {
@@ -260,12 +260,11 @@ impl<T: Types> State<T> {
         if !self.can_change([file]) {
             return Next::fail(Status::Io);
         }
-        // Faulty: write first, and open the witness for a later one.
-        let opens = !sync && witness.is_none() && !cfg!(feature = "mut_witness_after_write");
+        let opens = !sync && witness.is_none();
         if opens {
             self.witnesses += 1;
         }
-        let drain = witness.filter(|_| sync && !cfg!(feature = "mut_stable_skips_drain"));
+        let drain = witness.filter(|_| sync);
         Next::Run(
             Stage::Writing { sync, opens },
             Work::Write {
@@ -314,7 +313,7 @@ impl<T: Types> State<T> {
         // A witness nobody asked for, or one that speaks for no byte, is not
         // kept.
         let witness = match witness {
-            Some(fd) if !opens || !changed && !cfg!(feature = "mut_empty_write_keeps_witness") => {
+            Some(fd) if !opens || !changed => {
                 ctx.out.retired.push(fd);
                 None
             }
@@ -369,13 +368,6 @@ impl<T: Types> State<T> {
         // COMMIT cannot share it.
         let generations = flush.flushing.map(|active| (active, node.change));
         let target = observe(flush.dirty, flush.taken, generations);
-        // Faulty: take the running flush as covering, whenever it began.
-        #[cfg(feature = "mut_commit_stale_flush")]
-        let target = if flush.flushing.is_some() {
-            Target::InFlight
-        } else {
-            target
-        };
         Next::Again(Stage::CommitWait(target))
     }
 
@@ -403,7 +395,6 @@ impl<T: Types> State<T> {
         }
         // The batch is taken while no write runs, then the claim is given
         // back: the flush itself holds nothing, and writes go on beside it.
-        #[cfg(not(feature = "mut_detach_beside_writes"))]
         if !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
             return Next::Wait;
         }
@@ -416,10 +407,7 @@ impl<T: Types> State<T> {
             }
             node.flush.flushing = Some(node.change);
         }
-        // Faulty: flush through a descriptor opened now.
-        let through = witness
-            .clone()
-            .filter(|_| !cfg!(feature = "mut_flush_fresh_descriptor"));
+        let through = witness.clone();
         // The node names the flush before the claim goes, so whoever it wakes
         // sees one running.
         self.release(ctx, key);
@@ -456,7 +444,7 @@ impl<T: Types> State<T> {
             self.witnesses = self.witnesses.saturating_sub(1);
         }
         // The batch is detached and its witness spent: there is no second try.
-        if !ok && !refused && !cfg!(feature = "mut_success_after_failed_flush") {
+        if !ok && !refused {
             self.fence(ctx);
         }
         self.wake(ctx, Resource::Flush(file));

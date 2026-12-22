@@ -43,7 +43,7 @@ impl<T: Types> State<T> {
             }
         }
         match record {
-            Some(client) if !cfg!(feature = "mut_give_before_record") => Claimants::Record(client),
+            Some(client) => Claimants::Record(client),
             _ => Claimants::Revoke(holders),
         }
     }
@@ -63,24 +63,14 @@ impl<T: Types> State<T> {
                 })
                 .collect();
             for id in under.into_iter().chain([id]) {
-                #[cfg(feature = "mut_revoke_forgets")]
-                {
-                    self.discard(id, &mut ctx.out);
-                    continue;
-                }
-                #[allow(unreachable_code)]
-                {
-                    self.unlock_all(id);
-                    if let Some(holding) = self.states.get_mut(id) {
-                        retire(&holding.held, &mut ctx.out.retired);
-                        let file = holding.file;
-                        let was = core::mem::replace(&mut holding.held, Held::Revoked);
-                        self.uncount(&was);
-                        if !cfg!(feature = "mut_revoked_uncounted") {
-                            self.count(&Held::Revoked);
-                        }
-                        self.reap(&mut ctx.out, file);
-                    }
+                self.unlock_all(id);
+                if let Some(holding) = self.states.get_mut(id) {
+                    retire(&holding.held, &mut ctx.out.retired);
+                    let file = holding.file;
+                    let was = core::mem::replace(&mut holding.held, Held::Revoked);
+                    self.uncount(&was);
+                    self.count(&Held::Revoked);
+                    self.reap(&mut ctx.out, file);
                 }
             }
         }

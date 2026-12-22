@@ -260,20 +260,13 @@ impl<R: Clone> Slot<R> {
             },
             |r| Retry {
                 request: r.identity == arrival.identity,
-                caller: cfg!(feature = "mut_cache_ignores_caller") || r.caller == arrival.caller,
+                caller: r.caller == arrival.caller,
             },
         );
         //= rfc8881.txt#section-2.10.6.1.3
         //# Whether or not the requester requests the reply to be cached has no effect
         //# on the slot processing.
-        let verdict = decide(self.phase, serial, same);
-        #[cfg(feature = "mut_retry_runs_again")]
-        let verdict = if verdict == Verdict::Delay {
-            Verdict::Run
-        } else {
-            verdict
-        };
-        verdict
+        decide(self.phase, serial, same)
     }
 
     /// Give the slot to the request that is about to run.
@@ -294,11 +287,10 @@ impl<T: Types> State<T> {
     /// its way to disk: its requests run, and one that needs the record
     /// waits for it (§15.1.1.3 DELAY makes a Linux client sleep 15 s here).
     fn busy_refuses(&self, client: ClientId, now: u64) -> bool {
-        !cfg!(feature = "mut_resume_while_recording")
-            && self.clients.get(client).is_some_and(|c| {
-                let own = matches!(c.busy, Some(Busy::Writing(Some(_))));
-                c.busy.is_some() && (!own || self.lapsed(c, now))
-            })
+        self.clients.get(client).is_some_and(|c| {
+            let own = matches!(c.busy, Some(Busy::Writing(Some(_))));
+            c.busy.is_some() && (!own || self.lapsed(c, now))
+        })
     }
 
     /// Why a new request may not run, if it may not. One above the window
@@ -308,8 +300,7 @@ impl<T: Types> State<T> {
         sequence: Sequence,
         replies: &mut Vec<T::Reply>,
     ) -> Option<Status> {
-        let retires =
-            sequence.slot > sequence.highest_granted && !cfg!(feature = "mut_window_ignored");
+        let retires = sequence.slot > sequence.highest_granted;
         let held = self
             .sessions
             .get_mut(sequence.session)
@@ -320,12 +311,6 @@ impl<T: Types> State<T> {
                 replies.extend(held.record.take().and_then(|r| r.reply));
             }
             return Some(Status::BadSlot);
-        }
-        #[cfg(feature = "mut_refusal_spends_serial")]
-        if sequence.refuse_run.is_some()
-            && let Some(held) = held
-        {
-            held.phase = finished(sequence.serial, false, 2);
         }
         sequence.refuse_run
     }
@@ -500,7 +485,6 @@ impl<T: Types> State<T> {
                 .skip(keep)
                 .any(|slot| matches!(slot.phase, Phase::Running { .. }))
         });
-        let idle = idle || cfg!(feature = "mut_recall_running");
         if idle && release {
             self.sessions.shrink(session, |s| {
                 if keep < s.slots.len() {

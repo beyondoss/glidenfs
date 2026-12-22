@@ -1,0 +1,14 @@
+model: lock-states-capped
+red: opens, lock states and ranges inside their caps
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -246,8 +246,7 @@
+             return Next::fail(Status::ServerFault);
+         }
+         let weight = Holding::<T>::weight_of(&target.owner);
+-        let states =
+-            !new || self.tally.locks < self.limits.lock_states && self.states.fits(&who, 1, weight);
++        let states = !new || self.states.fits(&who, 1, weight);
+         let ranges = change.fits(self, &who);
+         if !states || !ranges {
+             let room = if states { Room::Ranges } else { Room::States };

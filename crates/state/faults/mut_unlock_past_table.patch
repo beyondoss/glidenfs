@@ -1,0 +1,13 @@
+model: ranges-full
+unreached: reaches: an unlock that would split past the bound
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -389,7 +389,7 @@
+         let siblings = self.siblings(client, &owner, file);
+         let change = self.change(&siblings, cut, None);
+         let over = change.over(self, &siblings);
+-        let full = !change.fits(self, &who);
++        let full = !change.fits(self, &who) && false;
+         if over || full {
+             // §18.12.4: the client keeps every lock and can release a whole one.
+             return Next::fail(Status::LockRange);

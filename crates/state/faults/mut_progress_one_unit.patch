@@ -1,0 +1,13 @@
+model: reclaim-locks
+red: a reclaim leaves the next one a unit
+--- a/crates/state/src/recovery.rs
++++ b/crates/state/src/recovery.rs
+@@ -96,7 +96,7 @@
+     /// whole time units, and a reclaim is admitted only before the deadline,
+     /// so two units are the least that leaves one whole unit more.
+     pub(crate) fn progress(&mut self, now: u64) {
+-        self.deadline = self.deadline.max(now.saturating_add(2).min(self.latest));
++        self.deadline = self.deadline.max(now.saturating_add(1).min(self.latest));
+     }
+ 
+     /// A client confirmed. Returns its durable record; one of an earlier

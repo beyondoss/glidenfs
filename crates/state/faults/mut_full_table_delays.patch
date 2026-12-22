@@ -1,0 +1,32 @@
+model: opens-full
+red: DELAY only while something is under way
+--- a/crates/state/src/files/handles.rs
++++ b/crates/state/src/files/handles.rs
+@@ -247,7 +247,11 @@
+             }
+             self.touch(oldest);
+         }
+-        let full = Status::ServerFault;
++        let full = if true {
++            Status::Delay
++        } else {
++            Status::ServerFault
++        };
+         match self.nodes.charge(who, bytes) {
+             Ok(()) => Ok(()),
+             Err(Full) => Err(full),
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -206,7 +206,11 @@
+     /// server that does not map to any of the specific legal NFSv4.1 protocol
+     /// error values"), as Linux nfsd answers a full file table.
+     fn states_full(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
+-        let answer = Status::ServerFault;
++        let answer = if true {
++            Status::Delay
++        } else {
++            Status::ServerFault
++        };
+         self.make_room(ctx, key, Room::States)
+             .unwrap_or(Next::fail(answer))
+     }

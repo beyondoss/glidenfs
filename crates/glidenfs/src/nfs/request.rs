@@ -95,7 +95,6 @@ impl Admitted {
         conn: Option<Connection<'_>>,
         wait: bool,
     ) -> Result<Option<Self>> {
-        #[cfg(test)]
         let _during = self
             .running
             .sequence()
@@ -302,7 +301,6 @@ fn execute(
     //# and the status of that operation is NFS4_OK, then the next operation
     //# in the COMPOUND procedure is executed.
     for index in 1..count {
-        #[cfg(test)]
         crate::seam::before(index);
         let op = ops.get(index).ok_or(SERVERFAULT)?;
         let code = op.code();

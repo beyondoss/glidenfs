@@ -80,7 +80,6 @@ impl<T: Types> State<T> {
             Err(Status::Delay) => return Next::fail(Status::Delay),
             Err(status) => {
                 let res = Res::Failed(status);
-                #[cfg(not(feature = "mut_callback_refusal_uncached"))]
                 self.finish_create(client, serial, res.clone());
                 return Next::Done(res);
             }
@@ -144,7 +143,6 @@ impl<T: Types> State<T> {
                 // §2.10.3.1: the connection that carried the request is
                 // associated with the session, a retransmission's too.
                 if let Some(Res::Session { session, .. }) = &cached
-                    && !cfg!(feature = "mut_replay_unbound")
                     && let Some(session) = self.sessions.get_mut(*session)
                 {
                     session.bind(conn);
@@ -179,14 +177,7 @@ impl<T: Types> State<T> {
             .filter(|id| *id != client);
         let pinned = replaces
             .and_then(|id| self.clients.get(id))
-            .is_some_and(|c| {
-                #[cfg(feature = "mut_replace_while_running")]
-                return c.busy.is_some();
-                #[allow(unreachable_code)]
-                {
-                    c.busy.is_some() || c.running > u32::from(own == replaces)
-                }
-            });
+            .is_some_and(|c| c.busy.is_some() || c.running > u32::from(own == replaces));
         if pinned {
             return Err(Status::Delay);
         }
@@ -211,9 +202,7 @@ impl<T: Types> State<T> {
         // A restarted client's new session takes the room of the old one's.
         // They go before the record is written, not after: the write can only
         // succeed or leave the disk unknown, and that fences the export.
-        if let Some(old) = replaces
-            && !cfg!(feature = "mut_no_replaced_room")
-        {
+        if let Some(old) = replaces {
             let held: Vec<SessionId> = self.sessions.by(&old).collect();
             if !self.sessions.fits(who, 1, session.bytes())
                 && self

@@ -1,0 +1,13 @@
+model: opens-capped
+red: opens, lock states and ranges inside their caps
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -187,7 +187,7 @@
+             .client_of(key)
+             .zip(file)
+             .is_some_and(|(client, file)| self.open_of(client, owner, file).is_some());
+-        if !upgrade && self.tally.opens >= self.limits.opens {
++        if false && !upgrade && self.tally.opens >= self.limits.opens {
+             return false;
+         }
+         let payer = self.payer(key);

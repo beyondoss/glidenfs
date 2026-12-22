@@ -1,0 +1,14 @@
+model: undo
+red: an effect changes only what its operation claimed
+red: an open object keeps its handle, an unlinked one leaves with its last open
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -59,7 +59,7 @@
+             None,
+             None,
+         ],
+-        Op::Create { dir, .. } => [claim(dir, true), None, None, None],
++        Op::Create { dir, .. } => [claim(dir, false), None, None, None],
+         Op::Link { object, dir, .. } => [claim(dir, true), claim(object, false), None, None],
+         Op::Remove { dir, .. } => [
+             claim(dir, true),

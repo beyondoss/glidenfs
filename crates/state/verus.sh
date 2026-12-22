@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The kernels, proven. That the prover refuses each deliberate fault is
-# crates/kernels/faults.sh.
+# verify/faults.sh.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 verify() { CARGO_TARGET_DIR=${VERUS_TARGET:-/work/verus-target} RUSTFLAGS= RUSTUP_TOOLCHAIN=1.99.1 cargo verus verify --locked -p glidenfs-kernels "$@" 2>&1; }

@@ -14,9 +14,6 @@ pub(crate) enum Resource<T: Types> {
     Flush(T::Object),
     /// The client's record being written. Waited for, never held.
     Record(ClientId),
-    /// A second lock, which the design does not have.
-    #[cfg(feature = "mut_two_lock_orders")]
-    Book,
 }
 
 /// How one request wants one resource.
@@ -49,7 +46,6 @@ impl<T: Types> Claim<T> {
     /// bits that reflect all current opens". An OPEN that is running counts.
     pub(crate) fn clashes(self, other: Claim<T>) -> bool {
         let shares = match (self.share, other.share) {
-            #[cfg(not(feature = "mut_no_pending_share"))]
             (Some((a, d)), Some((oa, od))) => a & od != 0 || d & oa != 0,
             _ => false,
         };
@@ -110,24 +106,12 @@ impl<T: Types> Reservations<T> {
             for claim in claims {
                 self.wait(key, *claim);
             }
-            // Faulty: keep what can be had and wait for the rest.
-            #[cfg(feature = "mut_reserve_two_steps")]
-            for claim in claims {
-                if self.free(key, *claim) {
-                    let held = self.held.entry(claim.resource).or_default();
-                    if !held.iter().any(|(k, _)| *k == key) {
-                        held.push((key, *claim));
-                    }
-                }
-            }
             return None;
         }
         let mut woken = Vec::new();
         for claim in claims {
             drop_key(&mut self.queued, claim.resource, key);
             woken.extend(self.waiters(claim.resource));
-            #[cfg(feature = "mut_reserve_two_steps")]
-            drop_key(&mut self.held, claim.resource, key);
             self.held
                 .entry(claim.resource)
                 .or_default()

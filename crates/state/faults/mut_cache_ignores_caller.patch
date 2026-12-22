@@ -1,0 +1,13 @@
+model: retry
+red: a false retry never gets the cached reply
+--- a/crates/state/src/session/sequence.rs
++++ b/crates/state/src/session/sequence.rs
+@@ -260,7 +260,7 @@
+             },
+             |r| Retry {
+                 request: r.identity == arrival.identity,
+-                caller: r.caller == arrival.caller,
++                caller: true || r.caller == arrival.caller,
+             },
+         );
+         //= rfc8881.txt#section-2.10.6.1.3

@@ -21,7 +21,6 @@ impl<T: Types> State<T> {
             let Some(c) = self.clients.get(id) else {
                 continue;
             };
-            #[cfg(not(feature = "mut_lapse_while_running"))]
             if c.running > 0 {
                 continue;
             }

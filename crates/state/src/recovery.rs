@@ -96,17 +96,7 @@ impl Book {
     /// whole time units, and a reclaim is admitted only before the deadline,
     /// so two units are the least that leaves one whole unit more.
     pub(crate) fn progress(&mut self, now: u64) {
-        let units = if cfg!(feature = "mut_progress_one_unit") {
-            1
-        } else {
-            2
-        };
-        let latest = if cfg!(feature = "mut_grace_unbounded") {
-            u64::MAX
-        } else {
-            self.latest
-        };
-        self.deadline = self.deadline.max(now.saturating_add(units).min(latest));
+        self.deadline = self.deadline.max(now.saturating_add(2).min(self.latest));
     }
 
     /// A client confirmed. Returns its durable record; one of an earlier
@@ -125,9 +115,6 @@ impl Book {
 
     /// Whether `owner`'s record is on its way out.
     fn expiring(&self, owner: &Vec<u8>) -> bool {
-        if cfg!(feature = "mut_complete_while_expiring") {
-            return false;
-        }
         self.at(owner)
             .is_some_and(|(at, _)| self.expiring == Some(at))
     }
@@ -177,10 +164,7 @@ impl<T: Types> State<T> {
             Admission::Inconsistent => Ok(true),
             // §18.38.3: it may reclaim again only once every revoked stateid
             // is acknowledged.
-            Admission::First if cfg!(feature = "mut_skip_promote") => Ok(false),
-            Admission::First => {
-                Ok(cfg!(feature = "mut_promote_unacked") || !self.has_revoked(client))
-            }
+            Admission::First => Ok(!self.has_revoked(client)),
             Admission::Reclaim | Admission::Ordinary => Ok(false),
         }
     }
@@ -197,8 +181,7 @@ impl<T: Types> State<T> {
     pub fn records_first(&self, now: u64, client: ClientId) -> bool {
         // `record_eligible` writes again while a record is on its way to disk.
         let writing = self.clients.get(client).is_some_and(|c| c.busy.is_some());
-        let first = writing || matches!(self.grace_verdict(client, false, now), Ok(true));
-        first && !cfg!(feature = "mut_records_first_never")
+        writing || matches!(self.grace_verdict(client, false, now), Ok(true))
     }
 
     /// What grace alone answers this request (§8.4.2.1), before anything else
@@ -267,12 +250,12 @@ impl<T: Types> State<T> {
             .requests
             .iter()
             .any(|(other, r)| other != key && r.pinned == Some(client) && r.promoted);
-        let alone = (!granting || cfg!(feature = "mut_demote_beside_requests"))
+        let alone = !granting
             && self
                 .clients
                 .get(client)
                 .is_some_and(|c| c.record == Some(Kind::Eligible));
-        let holds = self.has_state(client) && !cfg!(feature = "mut_demote_beside_state");
+        let holds = self.has_state(client);
         if alone && self.book.enabled() && !self.failed && !holds {
             self.write_record(ctx, client, Some(Kind::Participant));
         }

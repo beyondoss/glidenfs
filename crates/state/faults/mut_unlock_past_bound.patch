@@ -1,0 +1,13 @@
+model: range-bound
+red: opens, lock states and ranges inside their caps
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -388,7 +388,7 @@
+         };
+         let siblings = self.siblings(client, &owner, file);
+         let change = self.change(&siblings, cut, None);
+-        let over = change.over(self, &siblings);
++        let over = change.over(self, &siblings) && false;
+         let full = !change.fits(self, &who);
+         if over || full {
+             // §18.12.4: the client keeps every lock and can release a whole one.

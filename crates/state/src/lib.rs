@@ -23,8 +23,6 @@ extern crate std;
 
 mod bounded;
 mod drive;
-#[cfg(feature = "mut_two_lock_orders")]
-mod fault;
 mod files;
 mod holding;
 #[cfg(test)]

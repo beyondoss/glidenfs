@@ -176,9 +176,8 @@ pub(crate) struct Volume {
     /// The unexpected storage errnos of this export's operations.
     pub(crate) errors: errors::Unexpected,
     writeback: execute::Writeback,
-    /// The errno the next COMMIT's access check meets.
-    #[cfg(test)]
-    commit_fault: Mutex<Option<Errno>>,
+    /// What a test makes the next COMMIT's access check meet.
+    commit_fault: crate::seam::CommitFault,
 }
 /// The process-wide pools every export's volume draws on
 /// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
@@ -321,8 +320,7 @@ impl Volume {
             change_seed,
             recovery,
             writeback: execute::Writeback::new(shares.writeback),
-            #[cfg(test)]
-            commit_fault: Mutex::default(),
+            commit_fault: Default::default(),
         })
     }
     pub(crate) fn compound<'a>(

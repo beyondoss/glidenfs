@@ -1,0 +1,13 @@
+model: remove-open
+red: a witness speaks for unflushed writes, inside its limit
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -313,7 +313,7 @@
+         // A witness nobody asked for, or one that speaks for no byte, is not
+         // kept.
+         let witness = match witness {
+-            Some(fd) if !opens || !changed => {
++            Some(fd) if !opens || !changed && false => {
+                 ctx.out.retired.push(fd);
+                 None
+             }

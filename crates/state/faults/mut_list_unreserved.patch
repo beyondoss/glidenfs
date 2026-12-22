@@ -1,0 +1,13 @@
+model: list-beside-names
+red: an effect changes only what its operation claimed
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -503,7 +503,7 @@
+     /// value is never listed with two contents (RFC 8881 §5.8.1.4).
+     pub(crate) fn list(&mut self, ctx: &mut Ctx<T>, key: Key, dir: T::Object) -> Next<T> {
+         let claim = Claim::shared(Resource::Object(dir));
+-        if !self.acquire(ctx, key, &[claim]) {
++        if false && !self.acquire(ctx, key, &[claim]) {
+             return Next::Wait;
+         }
+         let Some(pin) = self.nodes.get(dir).map(|n| n.pin.clone()) else {

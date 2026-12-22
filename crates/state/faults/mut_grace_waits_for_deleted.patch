@@ -1,0 +1,15 @@
+model: reclaim-locks
+red: grace waits only for a client on record
+--- a/crates/state/src/session/destroy.rs
++++ b/crates/state/src/session/destroy.rs
+@@ -23,7 +23,9 @@
+     /// `drop_state` for a client whose record was deleted: nothing of it is
+     /// left to reclaim (§8.4.2.1).
+     pub(crate) fn withdraw(&mut self, ctx: &mut Ctx<T>, client: ClientId) {
+-        if let Some(c) = self.clients.get(client) {
++        if let Some(c) = self.clients.get(client)
++            && false
++        {
+             self.book.withdraw(&c.owner, c.verifier);
+         }
+         self.drop_state(ctx, client);

@@ -22,26 +22,8 @@ pub(crate) struct Writeback {
     /// The witnesses this export may hold, out of the process's.
     share: Share,
     failed: AtomicBool,
-    /// Barriers taken so far, per kind (a test reads how a change was made durable).
-    #[cfg(test)]
-    pub(super) barriers: Barriers,
-    /// What a test does with the descriptor of the next fsync.
-    #[cfg(test)]
-    next_sync: Mutex<Option<SyncHook>>,
-}
-
-/// Runs before an fsync, which then flushes the file it returns, if any: a
-/// test holds a flush here, or makes it fail on a descriptor of its own.
-#[cfg(test)]
-pub(super) type SyncHook = Box<dyn FnOnce(&File) -> Option<File> + Send>;
-
-/// Durability barriers a test counts: `file` is an fsync of one descriptor,
-/// `filesystem` a syncfs of the whole export.
-#[cfg(test)]
-#[derive(Default)]
-pub(super) struct Barriers {
-    file: std::sync::atomic::AtomicUsize,
-    filesystem: std::sync::atomic::AtomicUsize,
+    /// What a test counts and breaks at each barrier.
+    seam: crate::seam::Barriers,
 }
 
 impl Writeback {
@@ -49,10 +31,7 @@ impl Writeback {
         Self {
             share,
             failed: AtomicBool::new(false),
-            #[cfg(test)]
-            barriers: Barriers::default(),
-            #[cfg(test)]
-            next_sync: Mutex::default(),
+            seam: Default::default(),
         }
     }
 
@@ -73,22 +52,13 @@ impl Writeback {
     /// The data and metadata barrier for whole-file and range requests
     /// (RFC 8881 §18.3.4; quoted at COMMIT).
     pub(super) fn sync(&self, file: &File) -> std::result::Result<(), Failure> {
-        #[cfg(test)]
-        self.barriers.file.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        let other = match crate::sync::lock(&self.next_sync) {
-            Ok(mut armed) => armed.take(),
-            Err(_) => None,
-        }
-        .and_then(|hook| hook(file));
-        #[cfg(test)]
+        let other = self.seam.before_fsync(file);
         let file = other.as_ref().unwrap_or(file);
         self.finish(file.sync_all())
     }
 
     pub(crate) fn sync_filesystem(&self, on: &File) -> std::result::Result<(), Failure> {
-        #[cfg(test)]
-        self.barriers.filesystem.fetch_add(1, Ordering::Relaxed);
+        self.seam.before_syncfs();
         self.finish(fs::syncfs(on).map_err(Into::into))
     }
 
@@ -117,11 +87,8 @@ impl Writeback {
 #[cfg(test)]
 impl Writeback {
     /// Arm `hook` for the next fsync of one file.
-    pub(in crate::volume) fn hook_next_sync(&self, hook: SyncHook) {
-        let Ok(mut armed) = crate::sync::lock(&self.next_sync) else {
-            return;
-        };
-        assert!(armed.replace(hook).is_none(), "a hook is already armed");
+    pub(in crate::volume) fn hook_next_sync(&self, hook: crate::seam::SyncHook) {
+        self.seam.arm(hook);
     }
 
     /// Permits this export may still take, below its ceiling.
@@ -134,11 +101,7 @@ impl Writeback {
 impl Volume {
     /// (fsyncs of one file, syncfs of the export) taken so far.
     pub(crate) fn barriers_for_test(&self) -> (usize, usize) {
-        let load = |n: &std::sync::atomic::AtomicUsize| n.load(Ordering::Relaxed);
-        (
-            load(&self.writeback.barriers.file),
-            load(&self.writeback.barriers.filesystem),
-        )
+        self.writeback.seam.taken()
     }
 }
 

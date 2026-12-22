@@ -1,0 +1,13 @@
+model: denied-truncate
+red: deny modes respected on disk
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -88,7 +88,7 @@
+ /// The share modes an OPEN will hold. Truncating is writing.
+ fn wanted(share: Share, truncate: bool) -> Share {
+     Share {
+-        access: if truncate {
++        access: if truncate && false {
+             share.access | 2
+         } else {
+             share.access

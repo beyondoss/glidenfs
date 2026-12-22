@@ -1,0 +1,12 @@
+model: offer-refused
+red: a refused CREATE_SESSION stays refused
+--- a/crates/state/src/session/create.rs
++++ b/crates/state/src/session/create.rs
+@@ -80,7 +80,6 @@
+             Err(Status::Delay) => return Next::fail(Status::Delay),
+             Err(status) => {
+                 let res = Res::Failed(status);
+-                self.finish_create(client, serial, res.clone());
+                 return Next::Done(res);
+             }
+         };

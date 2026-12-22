@@ -1,0 +1,29 @@
+model: open-truncate
+red: an open object keeps its handle, an unlinked one leaves with its last open
+red: no success after a failed flush
+red: reply and disk agree, or undo, or fenced
+red: success only when durable
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -444,7 +444,7 @@
+             self.witnesses = self.witnesses.saturating_sub(1);
+         }
+         // The batch is detached and its witness spent: there is no second try.
+-        if !ok && !refused {
++        if !ok && !refused && false {
+             self.fence(ctx);
+         }
+         self.wake(ctx, Resource::Flush(file));
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -534,10 +534,6 @@
+     }
+ 
+     pub(crate) fn settle_plan(&mut self, ctx: &mut Ctx<T>, owner: Owner, done: Done<T>) {
+-        // Whatever ran it, a failed flush fences the export in this step.
+-        if matches!(done, Done::FlushFailed) {
+-            self.fence(ctx);
+-        }
+         let id = match owner {
+             Owner::Client(client) => return self.client_finished(ctx, client, done),
+             Owner::Grace(record) => return self.expired(ctx, record, done),

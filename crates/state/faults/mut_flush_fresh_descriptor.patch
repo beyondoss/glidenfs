@@ -1,0 +1,13 @@
+model: remove-open
+red: success only when durable
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -407,7 +407,7 @@
+             }
+             node.flush.flushing = Some(node.change);
+         }
+-        let through = witness.clone();
++        let through = witness.clone().filter(|_| false);
+         // The node names the flush before the claim goes, so whoever it wakes
+         // sees one running.
+         self.release(ctx, key);

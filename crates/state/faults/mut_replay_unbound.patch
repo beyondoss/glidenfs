@@ -1,0 +1,12 @@
+model: create-session
+red: a CREATE_SESSION's connection is the session's
+--- a/crates/state/src/session/create.rs
++++ b/crates/state/src/session/create.rs
+@@ -143,6 +143,7 @@
+                 // §2.10.3.1: the connection that carried the request is
+                 // associated with the session, a retransmission's too.
+                 if let Some(Res::Session { session, .. }) = &cached
++                    && false
+                     && let Some(session) = self.sessions.get_mut(*session)
+                 {
+                     session.bind(conn);

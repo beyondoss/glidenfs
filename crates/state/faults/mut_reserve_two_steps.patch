@@ -1,0 +1,27 @@
+model: open-truncate
+red: no orphaned waiter
+--- a/crates/state/src/reserve.rs
++++ b/crates/state/src/reserve.rs
+@@ -106,12 +106,22 @@
+             for claim in claims {
+                 self.wait(key, *claim);
+             }
++            // Faulty: keep what can be had and wait for the rest.
++            for claim in claims {
++                if self.free(key, *claim) {
++                    let held = self.held.entry(claim.resource).or_default();
++                    if !held.iter().any(|(k, _)| *k == key) {
++                        held.push((key, *claim));
++                    }
++                }
++            }
+             return None;
+         }
+         let mut woken = Vec::new();
+         for claim in claims {
+             drop_key(&mut self.queued, claim.resource, key);
+             woken.extend(self.waiters(claim.resource));
++            drop_key(&mut self.held, claim.resource, key);
+             self.held
+                 .entry(claim.resource)
+                 .or_default()

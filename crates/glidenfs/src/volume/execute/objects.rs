@@ -200,7 +200,6 @@ impl Volume {
         attrs: &Attributes,
         mode: Mode,
     ) -> Result<Pinned> {
-        #[cfg(test)]
         crate::seam::before_settle();
         let pinned = disk::caller::lookup(who, dir, name, None)?;
         attrs.check_ownership(&pinned)?;
@@ -324,14 +323,12 @@ impl Volume {
         // The open's descriptor, or one of this request's own.
         let anonymous = match (size, fd) {
             (true, None) => {
-                #[cfg(test)]
                 crate::seam::mid_anonymous_io();
                 Some(disk::caller::open(who, pin, 2)?)
             }
             _ => None,
         };
         let data = fd.map(|fd| &**fd).or(anonymous.as_ref());
-        #[cfg(test)]
         crate::seam::under_setattr_lock();
         let mutation = apply(
             who,

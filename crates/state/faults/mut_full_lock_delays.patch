@@ -1,0 +1,17 @@
+model: lock-states-capped
+red: DELAY only while something is under way
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -253,7 +253,11 @@
+             let room = if states { Room::Ranges } else { Room::States };
+             return self
+                 .make_room(ctx, key, room)
+-                .unwrap_or(Next::fail(Status::ServerFault));
++                .unwrap_or(Next::fail(if true {
++                    Status::Delay
++                } else {
++                    Status::ServerFault
++                }));
+         }
+         let stateid = match target.state {
+             Some(id) => {

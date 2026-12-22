@@ -58,18 +58,11 @@ pub(crate) enum Stage<T: Types> {
         replaces: Option<ClientId>,
     },
     Forgetting(ClientId),
-    /// Its plan ran and it waits for the other lock.
-    #[cfg(feature = "mut_two_lock_orders")]
-    SecondLock,
 }
 
 impl<T: Types> Stage<T> {
     /// No plan is running for it.
     pub(crate) fn waiting(&self) -> bool {
-        #[cfg(feature = "mut_two_lock_orders")]
-        if matches!(self, Stage::SecondLock) {
-            return true;
-        }
         matches!(
             self,
             Stage::Start | Stage::Found(_) | Stage::AwaitRecord | Stage::CommitWait(_)
@@ -192,8 +185,6 @@ impl<T: Types> State<T> {
                     Stage::Found(found) => self.reserve(ctx, key, found),
                     Stage::AwaitRecord => self.awaited(key),
                     Stage::CommitWait(target) => self.commit(ctx, key, target),
-                    #[cfg(feature = "mut_two_lock_orders")]
-                    Stage::SecondLock if self.second_lock(ctx, key) => Next::fail(Status::Delay),
                     _ => return,
                 }
             };
@@ -253,14 +244,10 @@ impl<T: Types> State<T> {
             | Op::BackchannelCtl { .. }
             | Op::DestroyClientId { .. }) => self.start_session(ctx, key, op, bare && alone),
             // §8.4.2.1: an open not yet reclaimed could forbid these.
-            Op::Remove { .. } | Op::Rename { .. }
-                if self.book.waiting() && !cfg!(feature = "mut_grace_open_only") =>
-            {
+            Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() => {
                 Next::fail(Status::Grace)
             }
-            Op::Link { .. } | Op::SetAttr { size: false, .. }
-                if self.book.waiting() && !cfg!(feature = "mut_attrs_in_grace") =>
-            {
+            Op::Link { .. } | Op::SetAttr { size: false, .. } if self.book.waiting() => {
                 Next::fail(Status::Grace)
             }
             op @ (Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. }) => {
@@ -456,7 +443,6 @@ impl<T: Types> State<T> {
 
     /// The current operation has its result.
     pub(crate) fn settle(&mut self, ctx: &mut Ctx<T>, key: Key, res: Res<T>) {
-        #[cfg(not(feature = "mut_hold_across_ops"))]
         self.release(ctx, key);
         let id = self.id_of(key);
         let Some(req) = self.requests.get_mut(key) else {
@@ -466,7 +452,7 @@ impl<T: Types> State<T> {
         req.op = None;
         req.stage = Stage::Start;
         req.restarts = 0;
-        if promoted && res.failed() && !cfg!(feature = "mut_no_demote") {
+        if promoted && res.failed() {
             self.demote(ctx, key);
         }
         ctx.turn(id, Turn::Done(res));
@@ -483,21 +469,16 @@ impl<T: Types> State<T> {
         let Some(req) = self.requests.remove(key) else {
             return;
         };
-        // Faulty: keep the slot and the lease, as a server does that sends
-        // before it releases.
-        let held = cfg!(feature = "mut_answer_before_release");
-        if !held && let Some(c) = req.pinned.and_then(|id| self.clients.get_mut(id)) {
+        if let Some(c) = req.pinned.and_then(|id| self.clients.get_mut(id)) {
             c.running = c.running.saturating_sub(1);
             c.renewed = ctx.now;
         }
         // The session is gone when this request destroyed it.
         let unkept = match (key, req.sequence) {
-            (Key::Slot(session, slot), Some(seq)) if !held => {
-                match self.sessions.get_mut(session) {
-                    Some(s) => s.record(slot, seq.serial, seq.cache, req.count, reply),
-                    None => reply,
-                }
-            }
+            (Key::Slot(session, slot), Some(seq)) => match self.sessions.get_mut(session) {
+                Some(s) => s.record(slot, seq.serial, seq.cache, req.count, reply),
+                None => reply,
+            },
             _ => reply,
         };
         ctx.out.replies.extend(unkept);
@@ -507,14 +488,10 @@ impl<T: Types> State<T> {
     /// with a new slot and sequence value." Only an operation with no plan
     /// running can be given up.
     pub(crate) fn expire_wait(&mut self, ctx: &mut Ctx<T>, id: RequestId) {
-        if self.live_request(id).is_some_and(|r| {
-            r.op.is_some() && (r.stage.waiting() || cfg!(feature = "mut_timeout_takes_running"))
-        }) {
-            // Faulty: give up the operation and keep its place in the queues.
-            #[cfg(feature = "mut_withdraw_keeps_place")]
-            if let Some(req) = self.requests.get_mut(id.key) {
-                req.queued.clear();
-            }
+        if self
+            .live_request(id)
+            .is_some_and(|r| r.op.is_some() && r.stage.waiting())
+        {
             self.settle(ctx, id.key, Res::Failed(Status::Delay));
         }
     }
@@ -527,12 +504,6 @@ impl<T: Types> State<T> {
         found: [Option<T::Object>; 2],
         done: Done<T>,
     ) -> Next<T> {
-        #[cfg(feature = "mut_two_lock_orders")]
-        if matches!(self.op(key), Some(Op::OpenFh { .. } | Op::SetAttr { .. }))
-            && !self.second_lock(ctx, key)
-        {
-            return Next::Wait;
-        }
         match self.op(key) {
             // A listing changes nothing, so a fenced export still serves it.
             Some(Op::List { .. }) => {
@@ -564,7 +535,6 @@ impl<T: Types> State<T> {
 
     pub(crate) fn settle_plan(&mut self, ctx: &mut Ctx<T>, owner: Owner, done: Done<T>) {
         // Whatever ran it, a failed flush fences the export in this step.
-        #[cfg(not(feature = "mut_success_after_failed_flush"))]
         if matches!(done, Done::FlushFailed) {
             self.fence(ctx);
         }
@@ -615,8 +585,6 @@ impl<T: Types> State<T> {
             (Stage::Start | Stage::Found(_) | Stage::AwaitRecord | Stage::CommitWait(_), _) => {
                 return;
             }
-            #[cfg(feature = "mut_two_lock_orders")]
-            (Stage::SecondLock, _) => return,
         };
         if self.apply(ctx, key, next) {
             self.advance(ctx, key);

@@ -71,8 +71,6 @@ impl<T: Types> State<T> {
             Wants::Lock => matches!(holding.held, Held::Lock { .. }),
             Wants::Either => true,
         };
-        #[cfg(feature = "mut_seqid_before_type")]
-        current(id, holding)?;
         if holding.file != file || !typed {
             return Err(Status::BadStateid);
         }

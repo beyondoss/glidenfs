@@ -1,0 +1,13 @@
+model: read-beside-changes
+red: a change's before is the value its directory had when it ran
+--- a/crates/state/src/files/handles.rs
++++ b/crates/state/src/files/handles.rs
+@@ -401,7 +401,7 @@
+         // What was reported while the change ran is neither before it nor
+         // after: `change_info4.before` is the value the client had (§10.8.1).
+         let observed = self.nodes.get_mut(dir).and_then(|n| n.before.take());
+-        let before = observed.unwrap_or_else(|| self.change_of(dir));
++        let before = self.change_of(dir);
+         self.bump(ctx, dir);
+         Change {
+             before,

@@ -1,0 +1,15 @@
+model: handles-full
+red: a handle given up keeps its change value
+--- a/crates/state/src/files/handles.rs
++++ b/crates/state/src/files/handles.rs
+@@ -335,7 +335,9 @@
+         };
+         let change = self.nodes.get(object).map(|n| n.change);
+         self.drop_node(out, object);
+-        if let Some(change) = change.filter(|c| *c != self.seed) {
++        if let Some(change) = change.filter(|c| *c != self.seed)
++            && false
++        {
+             // `evictable` saw room for it.
+             let _kept = self.cold.insert(object, &who, Cold(change));
+         }

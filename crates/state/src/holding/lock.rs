@@ -49,10 +49,7 @@ impl Change {
         state: &State<T>,
         who: &glidenfs_kernels::admission::Principal,
     ) -> bool {
-        let mut more = self.add.len().saturating_sub(self.remove.len());
-        if cfg!(feature = "mut_ranges_worst_case") && !self.add.is_empty() {
-            more = 2;
-        }
+        let more = self.add.len().saturating_sub(self.remove.len());
         state.ranges.fits(who, more, more * size_of::<Range>())
     }
 }
@@ -197,11 +194,6 @@ impl<T: Types> State<T> {
         let holders = self.lock_holders((client, &target.owner), file, want);
         let ids = holders.iter().map(|(id, _)| *id).collect();
         let claimants = self.claimants(ids, ctx.now);
-        // Faulty: put the client on record before knowing it gets anything.
-        #[cfg(feature = "mut_record_for_refused_lock")]
-        if let Some(next) = self.record_eligible(ctx, key, client, wanted.reclaim) {
-            return next;
-        }
         if let Claimants::Refuse(id) = claimants {
             if wanted.reclaim {
                 return Next::fail(Status::ReclaimConflict);
@@ -250,23 +242,18 @@ impl<T: Types> State<T> {
         // One owner's next range never frees one by waiting, so DELAY would be
         // answered for ever. §15.1.1.6: SERVERFAULT is for an error "that does
         // not map to any of the specific legal NFSv4.1 protocol error values".
-        if change.over(self, &siblings) && !cfg!(feature = "mut_no_range_bound") {
+        if change.over(self, &siblings) {
             return Next::fail(Status::ServerFault);
         }
         let weight = Holding::<T>::weight_of(&target.owner);
-        let states = !new
-            || (cfg!(feature = "mut_no_lock_cap") || self.tally.locks < self.limits.lock_states)
-                && self.states.fits(&who, 1, weight);
+        let states =
+            !new || self.tally.locks < self.limits.lock_states && self.states.fits(&who, 1, weight);
         let ranges = change.fits(self, &who);
         if !states || !ranges {
             let room = if states { Room::Ranges } else { Room::States };
-            return self.make_room(ctx, key, room).unwrap_or(Next::fail(
-                if cfg!(feature = "mut_full_lock_delays") {
-                    Status::Delay
-                } else {
-                    Status::ServerFault
-                },
-            ));
+            return self
+                .make_room(ctx, key, room)
+                .unwrap_or(Next::fail(Status::ServerFault));
         }
         let stateid = match target.state {
             Some(id) => {
@@ -401,8 +388,8 @@ impl<T: Types> State<T> {
         };
         let siblings = self.siblings(client, &owner, file);
         let change = self.change(&siblings, cut, None);
-        let over = change.over(self, &siblings) && !cfg!(feature = "mut_unlock_past_bound");
-        let full = !change.fits(self, &who) && !cfg!(feature = "mut_unlock_past_table");
+        let over = change.over(self, &siblings);
+        let full = !change.fits(self, &who);
         if over || full {
             // §18.12.4: the client keeps every lock and can release a whole one.
             return Next::fail(Status::LockRange);

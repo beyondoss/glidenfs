@@ -1,0 +1,17 @@
+model: open-truncate
+red: deny modes respected on disk
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -395,7 +395,11 @@
+         victim: T::Object,
+         me: ClientId,
+     ) -> Option<Next<T>> {
+-        let want = REMOVAL;
++        let want = if true {
++            Modes { access: 1, deny: 0 }
++        } else {
++            REMOVAL
++        };
+         let holders = self.share_holders(victim, want, Some(me));
+         self.clear(ctx, key, holders, Status::FileOpen, None)
+     }

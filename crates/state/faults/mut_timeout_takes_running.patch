@@ -1,0 +1,20 @@
+model: deadline
+red: an effect changes only what its operation claimed
+red: an effect runs once
+red: every descriptor has an owner
+red: reply and disk agree, or undo, or fenced
+red: success only when durable
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -488,10 +488,7 @@
+     /// with a new slot and sequence value." Only an operation with no plan
+     /// running can be given up.
+     pub(crate) fn expire_wait(&mut self, ctx: &mut Ctx<T>, id: RequestId) {
+-        if self
+-            .live_request(id)
+-            .is_some_and(|r| r.op.is_some() && r.stage.waiting())
+-        {
++        if self.live_request(id).is_some_and(|r| r.op.is_some()) {
+             self.settle(ctx, id.key, Res::Failed(Status::Delay));
+         }
+     }

@@ -1,0 +1,19 @@
+model: opens-full
+red: every descriptor has an owner
+red: reply and disk agree, or undo, or fenced
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -167,13 +167,6 @@
+         if !self.acquire(ctx, key, &needs(&op, found)) {
+             return Next::Wait;
+         }
+-        // Table space an OPEN will need is taken with its reservations, so
+-        // that recording a finished OPEN cannot be refused.
+-        if let Op::Open { owner, .. } = &op
+-            && !self.charge_open(key, owner, found[0])
+-        {
+-            return self.states_full(ctx, key);
+-        }
+         match self.look(&op) {
+             Ok(work) => Next::Run(Stage::Relooking(found), work),
+             Err(status) => Next::fail(status),

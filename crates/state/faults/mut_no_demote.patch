@@ -1,0 +1,13 @@
+model: failed-first-open
+red: a client granted nothing may not reclaim
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -452,7 +452,7 @@
+         req.op = None;
+         req.stage = Stage::Start;
+         req.restarts = 0;
+-        if promoted && res.failed() {
++        if promoted && res.failed() && false {
+             self.demote(ctx, key);
+         }
+         ctx.turn(id, Turn::Done(res));

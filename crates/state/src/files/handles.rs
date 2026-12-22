@@ -31,9 +31,9 @@ pub(crate) struct Node<T: Types> {
     pub detached: bool,
     /// The export's root, which stays.
     pub root: bool,
-    used: u64,
+    pub(crate) used: u64,
     /// The count of names removed when one last went from this directory.
-    unnamed_at: u64,
+    pub(crate) unnamed_at: u64,
     pub flush: Flush,
     /// Opened before the first write no flush has taken, so a failed
     /// writeback of those writes is reported to it.
@@ -102,7 +102,6 @@ impl<T: Types> State<T> {
     pub fn report_change(&mut self, object: T::Object) -> (u64, bool) {
         let busy = self.changing(object);
         if busy
-            && !cfg!(feature = "mut_observe_shares_change")
             && let Some(node) = self.nodes.get_mut(object)
             && let Some(next) = advance(node.change)
         {
@@ -172,10 +171,7 @@ impl<T: Types> State<T> {
     ) -> (Result<(), Status>, Outcome<T>) {
         let mut out = Outcome::default();
         let who = self.payer(handle.0.key);
-        let steady = self
-            .nodes
-            .get(dir)
-            .is_some_and(|n| n.unnamed_at <= token || cfg!(feature = "mut_found_stale"));
+        let steady = self.nodes.get(dir).is_some_and(|n| n.unnamed_at <= token);
         let refusal = if self.failed {
             Some(Status::Io)
         } else if !steady || self.unfinished(dir, entry.object) {
@@ -196,9 +192,6 @@ impl<T: Types> State<T> {
     /// Whether `object` is one a create in `dir` has made and may still take
     /// back.
     fn unfinished(&self, dir: T::Object, object: T::Object) -> bool {
-        if cfg!(feature = "mut_found_unfinished") {
-            return false;
-        }
         self.reserved
             .holders(Resource::Object(dir))
             .any(|(key, _)| {
@@ -254,11 +247,7 @@ impl<T: Types> State<T> {
             }
             self.touch(oldest);
         }
-        let full = if cfg!(feature = "mut_full_table_delays") {
-            Status::Delay
-        } else {
-            Status::ServerFault
-        };
+        let full = Status::ServerFault;
         match self.nodes.charge(who, bytes) {
             Ok(()) => Ok(()),
             Err(Full) => Err(full),
@@ -323,7 +312,7 @@ impl<T: Types> State<T> {
             || node.flush.dirty
             || node.flush.flushing.is_some()
             || self.open_somewhere(object);
-        if owes && !cfg!(feature = "mut_evict_in_use") {
+        if owes {
             return false;
         }
         let named = self.reserved.wanted(Resource::Object(object))
@@ -336,7 +325,7 @@ impl<T: Types> State<T> {
                 .nodes
                 .owner(object)
                 .is_some_and(|who| self.cold.fits(who, 1, size_of::<Cold>()));
-        cfg!(feature = "mut_evict_in_use") || !named && kept
+        !named && kept
     }
 
     /// Give up an idle handle, remembering its change value.
@@ -346,9 +335,7 @@ impl<T: Types> State<T> {
         };
         let change = self.nodes.get(object).map(|n| n.change);
         self.drop_node(out, object);
-        if let Some(change) = change.filter(|c| *c != self.seed)
-            && !cfg!(feature = "mut_evict_loses_change")
-        {
+        if let Some(change) = change.filter(|c| *c != self.seed) {
             // `evictable` saw room for it.
             let _kept = self.cold.insert(object, &who, Cold(change));
         }
@@ -368,13 +355,8 @@ impl<T: Types> State<T> {
 
     /// Drop an unlinked object once nothing holds or opens it.
     pub(crate) fn reap(&mut self, out: &mut Outcome<T>, object: T::Object) {
-        if cfg!(feature = "mut_never_reap") {
-            return;
-        }
         let gone = self.nodes.get(object).is_some_and(|n| {
-            n.detached
-                && n.flush.flushing.is_none()
-                && (cfg!(feature = "mut_reap_open") || !self.open_somewhere(object))
+            n.detached && n.flush.flushing.is_none() && !self.open_somewhere(object)
         });
         if gone
             && self
@@ -396,9 +378,6 @@ impl<T: Types> State<T> {
     /// Give an object a new change value. When this instance has none left the
     /// export stops.
     pub(crate) fn bump(&mut self, ctx: &mut Ctx<T>, object: T::Object) {
-        if cfg!(feature = "mut_change_not_bumped") {
-            return;
-        }
         let Some(node) = self.nodes.get_mut(object) else {
             return;
         };
@@ -422,7 +401,6 @@ impl<T: Types> State<T> {
         // What was reported while the change ran is neither before it nor
         // after: `change_info4.before` is the value the client had (§10.8.1).
         let observed = self.nodes.get_mut(dir).and_then(|n| n.before.take());
-        let observed = observed.filter(|_| !cfg!(feature = "mut_before_observed"));
         let before = observed.unwrap_or_else(|| self.change_of(dir));
         self.bump(ctx, dir);
         Change {
@@ -449,54 +427,5 @@ impl<T: Types> State<T> {
             node.detached |= last;
         }
         self.reap(&mut ctx.out, object);
-    }
-}
-
-/// A model table smaller than this can fill.
-#[cfg(test)]
-const FULL_POSSIBLE: usize = 12;
-
-/// For the model: drop from the state what no later step can tell apart, so
-/// that two worlds that behave alike are one.
-#[cfg(test)]
-impl<T: Types> State<T> {
-    /// The order of use matters only to a table that can fill.
-    pub(crate) fn canonical_use(&mut self) {
-        let ids: std::vec::Vec<T::Object> = if self.limits.handles.count < FULL_POSSIBLE {
-            self.idle.values().copied().collect()
-        } else {
-            self.nodes.iter().map(|(id, _)| id).collect()
-        };
-        self.idle.clear();
-        self.uses = 0;
-        for id in ids {
-            if let Some(node) = self.nodes.get_mut(id) {
-                self.uses += 1;
-                node.used = self.uses;
-                self.idle.insert(self.uses, id);
-            }
-        }
-    }
-
-    /// With no lookup under way, no token is left to compare against.
-    pub(crate) fn canonical_tokens(&mut self) {
-        self.unnamings = 0;
-        let ids: std::vec::Vec<T::Object> = self.nodes.iter().map(|(id, _)| id).collect();
-        for id in ids {
-            if let Some(node) = self.nodes.get_mut(id) {
-                node.unnamed_at = 0;
-            }
-        }
-    }
-
-    /// Where no property reads change values.
-    pub(crate) fn canonical_values(&mut self) {
-        let seed = self.seed;
-        let ids: std::vec::Vec<T::Object> = self.nodes.iter().map(|(id, _)| id).collect();
-        for id in ids {
-            if let Some(node) = self.nodes.get_mut(id) {
-                node.change = seed;
-            }
-        }
     }
 }

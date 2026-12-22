@@ -1,0 +1,13 @@
+model: ranges-full
+unreached: reaches: an unlock that would split past the bound
+unreached: reaches: lock granted
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -50,6 +50,7 @@
+         who: &glidenfs_kernels::admission::Principal,
+     ) -> bool {
+         let more = self.add.len().saturating_sub(self.remove.len());
++        let more = if self.add.is_empty() { more } else { 2 };
+         state.ranges.fits(who, more, more * size_of::<Range>())
+     }
+ }

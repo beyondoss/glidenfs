@@ -1,0 +1,37 @@
+model: open-truncate
+red: an open object keeps its handle, an unlinked one leaves with its last open
+red: nothing undone was ever seen
+red: success only when durable
+--- a/crates/state/src/files/namespace.rs
++++ b/crates/state/src/files/namespace.rs
+@@ -710,15 +710,21 @@
+                 }
+             }
+             // Published, and something that was not a flush failed.
+-            Done::Late if !self.failed => match self.at(dir, name) {
+-                Ok(at) => Next::Run(
+-                    Stage::Undoing {
+-                        made: Some(entry.object),
+-                    },
+-                    Work::Undo(Undo::Unlink { at, directory }),
+-                ),
+-                Err(status) => Next::fail(status),
+-            },
++            Done::Late if !self.failed => {
++                // Faulty: let others in while the object is still there.
++                if true {
++                    self.release(ctx, key);
++                }
++                match self.at(dir, name) {
++                    Ok(at) => Next::Run(
++                        Stage::Undoing {
++                            made: Some(entry.object),
++                        },
++                        Work::Undo(Undo::Unlink { at, directory }),
++                    ),
++                    Err(status) => Next::fail(status),
++                }
++            }
+             _ => Next::fail(Status::Io),
+         }
+     }

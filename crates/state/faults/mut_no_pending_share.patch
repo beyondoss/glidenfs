@@ -1,0 +1,12 @@
+model: open-share
+red: no conflicting reservations, opens or locks
+--- a/crates/state/src/reserve.rs
++++ b/crates/state/src/reserve.rs
+@@ -46,7 +46,6 @@
+     /// bits that reflect all current opens". An OPEN that is running counts.
+     pub(crate) fn clashes(self, other: Claim<T>) -> bool {
+         let shares = match (self.share, other.share) {
+-            (Some((a, d)), Some((oa, od))) => a & od != 0 || d & oa != 0,
+             _ => false,
+         };
+         self.resource == other.resource && (self.exclusive || other.exclusive || shares)

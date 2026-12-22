@@ -45,19 +45,16 @@ duplicate that survives 2^32 operations on one slot.
 
 ## Negative controls
 
-A deliberate fault in the kernels is a patch, `crates/kernels/faults/<name>.patch`,
-named in `crates/kernels/faults.list`; production source holds none. The
-runner applies each to a copy of the tree and requires what its header names to
-go red: the prover, kernel tests, the state model.
+A deliberate fault is a patch, `crates/<crate>/faults/<name>.patch`, named in
+that crate's `faults.list`; production source holds none. The runner applies
+each to a copy of the tree and requires what its header names to go red: the
+prover, kernel tests, or a scenario of the state model with the properties and
+witnesses it names.
 
 ```sh
-crates/kernels/faults.sh                              # every fault
-crates/kernels/faults.sh mut_replay_executes_twice    # one
+verify/faults.sh                              # every fault
+verify/faults.sh mut_replay_executes_twice    # one
 ```
-
-The state core's faults are still `mut_*` features, run by
-`crates/state/mutants.sh` with the `mutant` profile. A release build with any of
-them, `--all-features` included, fails in `crates/state/build.rs`.
 
 `mut_replay_executes_twice` makes a finished request's retry run again.
 

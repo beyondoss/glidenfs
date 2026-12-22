@@ -1,0 +1,13 @@
+model: slot-window
+red: nothing new runs above the granted slot window
+--- a/crates/state/src/session/sequence.rs
++++ b/crates/state/src/session/sequence.rs
+@@ -300,7 +300,7 @@
+         sequence: Sequence,
+         replies: &mut Vec<T::Reply>,
+     ) -> Option<Status> {
+-        let retires = sequence.slot > sequence.highest_granted;
++        let retires = sequence.slot > sequence.highest_granted && false;
+         let held = self
+             .sessions
+             .get_mut(sequence.session)

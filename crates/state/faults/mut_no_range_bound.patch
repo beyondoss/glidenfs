@@ -1,0 +1,13 @@
+model: range-bound
+red: opens, lock states and ranges inside their caps
+--- a/crates/state/src/holding/lock.rs
++++ b/crates/state/src/holding/lock.rs
+@@ -242,7 +242,7 @@
+         // One owner's next range never frees one by waiting, so DELAY would be
+         // answered for ever. §15.1.1.6: SERVERFAULT is for an error "that does
+         // not map to any of the specific legal NFSv4.1 protocol error values".
+-        if change.over(self, &siblings) {
++        if change.over(self, &siblings) && false {
+             return Next::fail(Status::ServerFault);
+         }
+         let weight = Holding::<T>::weight_of(&target.owner);

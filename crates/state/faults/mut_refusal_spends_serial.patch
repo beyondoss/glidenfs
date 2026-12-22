@@ -1,0 +1,16 @@
+model: reply-refused
+red: one reply per request
+--- a/crates/state/src/session/sequence.rs
++++ b/crates/state/src/session/sequence.rs
+@@ -312,6 +312,11 @@
+             }
+             return Some(Status::BadSlot);
+         }
++        if sequence.refuse_run.is_some()
++            && let Some(held) = held
++        {
++            held.phase = finished(sequence.serial, false, 2);
++        }
+         sequence.refuse_run
+     }
+ 

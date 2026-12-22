@@ -1,0 +1,18 @@
+model: retry
+red: an effect runs once
+red: a false retry never gets the cached reply
+red: a lease is pinned once per request
+--- a/crates/state/src/session/sequence.rs
++++ b/crates/state/src/session/sequence.rs
+@@ -266,7 +266,10 @@
+         //= rfc8881.txt#section-2.10.6.1.3
+         //# Whether or not the requester requests the reply to be cached has no effect
+         //# on the slot processing.
+-        decide(self.phase, serial, same)
++        match decide(self.phase, serial, same) {
++            Verdict::Delay => Verdict::Run,
++            verdict => verdict,
++        }
+     }
+ 
+     /// Give the slot to the request that is about to run.

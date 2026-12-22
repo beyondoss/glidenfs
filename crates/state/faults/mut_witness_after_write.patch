@@ -1,0 +1,13 @@
+model: remove-open
+red: success only when durable
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -260,7 +260,7 @@
+         if !self.can_change([file]) {
+             return Next::fail(Status::Io);
+         }
+-        let opens = !sync && witness.is_none();
++        let opens = false;
+         if opens {
+             self.witnesses += 1;
+         }

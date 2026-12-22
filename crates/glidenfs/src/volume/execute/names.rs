@@ -224,7 +224,6 @@ impl Volume {
                 other => other.into(),
             },
         )?;
-        #[cfg(test)]
         crate::seam::during_rename();
         let affected = [moved, victim.unwrap_or(moved)];
         self.after_effect(

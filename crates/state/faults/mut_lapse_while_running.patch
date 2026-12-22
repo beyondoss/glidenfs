@@ -1,0 +1,17 @@
+model: courtesy-pool
+red: a held stateid is never BAD_STATEID
+red: a request keeps its client and session
+red: no descriptor closed in use
+red: no session destroyed under a request
+--- a/crates/state/src/session/lease.rs
++++ b/crates/state/src/session/lease.rs
+@@ -21,9 +21,6 @@
+             let Some(c) = self.clients.get(id) else {
+                 continue;
+             };
+-            if c.running > 0 {
+-                continue;
+-            }
+             if c.busy.is_some() {
+                 continue;
+             }

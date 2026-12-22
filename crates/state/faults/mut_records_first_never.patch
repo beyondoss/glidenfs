@@ -1,0 +1,13 @@
+model: forfeit-restart
+red: a grant that writes its record said it would
+--- a/crates/state/src/recovery.rs
++++ b/crates/state/src/recovery.rs
+@@ -181,7 +181,7 @@
+     pub fn records_first(&self, now: u64, client: ClientId) -> bool {
+         // `record_eligible` writes again while a record is on its way to disk.
+         let writing = self.clients.get(client).is_some_and(|c| c.busy.is_some());
+-        writing || matches!(self.grace_verdict(client, false, now), Ok(true))
++        false && (writing || matches!(self.grace_verdict(client, false, now), Ok(true)))
+     }
+ 
+     /// What grace alone answers this request (§8.4.2.1), before anything else
