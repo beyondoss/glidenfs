@@ -1,3 +1,4 @@
+sweep: write on a read-only open
 --- a/crates/state/src/files/io.rs
 +++ b/crates/state/src/files/io.rs
 @@ -131,6 +131,9 @@

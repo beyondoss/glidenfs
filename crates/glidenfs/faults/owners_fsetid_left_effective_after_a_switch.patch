@@ -1,3 +1,4 @@
+sweep: no thread keeps CAP_FSETID effective
 --- a/crates/glidenfs/src/volume/disk/identity.rs
 +++ b/crates/glidenfs/src/volume/disk/identity.rs
 @@ -255,8 +255,7 @@

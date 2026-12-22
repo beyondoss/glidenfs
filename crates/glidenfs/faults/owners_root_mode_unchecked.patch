@@ -1,3 +1,4 @@
+gate: root-mode
 --- a/crates/prepare/src/checks.rs
 +++ b/crates/prepare/src/checks.rs
 @@ -73,7 +73,7 @@

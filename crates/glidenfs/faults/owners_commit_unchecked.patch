@@ -1,3 +1,4 @@
+sweep: commit
 --- a/crates/glidenfs/src/volume/permission.rs
 +++ b/crates/glidenfs/src/volume/permission.rs
 @@ -169,6 +169,7 @@

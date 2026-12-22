@@ -1,3 +1,4 @@
+gate: private-not-the-private-id
 --- a/crates/prepare/src/checks.rs
 +++ b/crates/prepare/src/checks.rs
 @@ -82,7 +82,7 @@

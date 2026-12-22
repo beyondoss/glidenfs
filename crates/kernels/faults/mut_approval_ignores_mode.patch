@@ -1,5 +1,5 @@
 verus: refused
-tests: an_approval_lasts_while_nothing_changed
+tests: an_approval_lasts_while_nothing_changed two_users_and_root
 --- a/crates/kernels/src/io_check.rs
 +++ b/crates/kernels/src/io_check.rs
 @@ -93,9 +93,9 @@

@@ -1,3 +1,4 @@
+sweep: read with the owner's stateid
 --- a/crates/glidenfs/src/volume/permission.rs
 +++ b/crates/glidenfs/src/volume/permission.rs
 @@ -133,7 +133,7 @@

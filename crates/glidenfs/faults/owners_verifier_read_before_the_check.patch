@@ -1,3 +1,4 @@
+sweep: exclusive create over a file, its verifier unread
 --- a/crates/glidenfs/src/volume/execute/objects.rs
 +++ b/crates/glidenfs/src/volume/execute/objects.rs
 @@ -63,14 +63,6 @@

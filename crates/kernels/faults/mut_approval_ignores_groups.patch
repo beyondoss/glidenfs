@@ -1,19 +1,16 @@
 verus: refused
-tests: an_approval_lasts_while_nothing_changed
+tests: an_approval_lasts_while_nothing_changed two_users_and_root
 --- a/crates/kernels/src/io_check.rs
 +++ b/crates/kernels/src/io_check.rs
-@@ -10,9 +10,8 @@
- //! Nothing calls this yet. Step 10 will.
+@@ -13,7 +13,6 @@
  // Verus generates undocumented accessors for variants that carry fields.
  #![allow(missing_docs)]
  use crate::identity::Credentials;
 -use crate::switch::same_identity;
+ use alloc::vec::Vec;
  
  use vstd::prelude::*;
- 
- verus! {
-@@ -92,9 +91,9 @@
-         return Check::Allow;
+@@ -96,7 +95,7 @@
      }
      let approved = match approval {
          Some(a) => {
@@ -22,4 +19,3 @@ tests: an_approval_lasts_while_nothing_changed
              let unchanged = a.file.uid == file.uid && a.file.gid == file.gid && a.file.mode == file.mode;
              who && a.access.covers(access) && unchanged
          },
-         None => false,

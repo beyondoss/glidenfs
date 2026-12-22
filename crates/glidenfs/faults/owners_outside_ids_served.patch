@@ -1,3 +1,4 @@
+gate: outside-owner-refused
 --- a/crates/glidenfs/src/volume/disk/recovery.rs
 +++ b/crates/glidenfs/src/volume/disk/recovery.rs
 @@ -159,7 +159,7 @@

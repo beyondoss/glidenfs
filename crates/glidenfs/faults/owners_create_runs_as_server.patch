@@ -1,3 +1,4 @@
+sweep: reclaim of a read-only file
 --- a/crates/glidenfs/src/volume/disk/caller.rs
 +++ b/crates/glidenfs/src/volume/disk/caller.rs
 @@ -79,7 +79,7 @@

@@ -1,3 +1,4 @@
+sweep: access of a file with no rights
 --- a/crates/glidenfs/src/volume/disk/caller.rs
 +++ b/crates/glidenfs/src/volume/disk/caller.rs
 @@ -74,7 +74,7 @@

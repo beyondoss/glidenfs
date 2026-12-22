@@ -1,3 +1,4 @@
+gate: writable-parent
 --- a/crates/prepare/src/checks.rs
 +++ b/crates/prepare/src/checks.rs
 @@ -64,7 +64,7 @@

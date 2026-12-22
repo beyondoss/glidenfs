@@ -1,8 +1,9 @@
+sweep: anonymous read
 --- a/crates/glidenfs/src/volume/execute/transfer.rs
 +++ b/crates/glidenfs/src/volume/execute/transfer.rs
-@@ -42,7 +42,8 @@
+@@ -41,7 +41,8 @@
+             Some(_) => None,
              None => {
-                 #[cfg(test)]
                  crate::seam::mid_anonymous_io();
 -                Some(self.open_for(who, pin, access, true)?)
 +                let _ = who;

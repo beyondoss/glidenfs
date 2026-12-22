@@ -184,7 +184,7 @@ chmod drops it; and a write clears set-ID bits, root's too.
 [The gate](verify/owners/gate.sh) runs on a disposable root machine: the
 refusals, attempts to escape from inside the confined process, a Linux mount,
 and [the two-user sweep](verify/owners/sweep.py) with
-[reclaim](verify/owners/reclaim.py). [`faults.sh`](verify/owners/faults.sh)
+[reclaim](verify/owners/reclaim.py). [`verify/faults.sh`](verify/faults.sh)
 plants each fault and requires the sweep or the gate to fail. [`setgid-compare.sh`](verify/owners/setgid-compare.sh)
 compares what root's `tar` and a package install leave against nfsd. The
 [model](crates/kernels/tests/owners_model.rs) runs the switch and approval

@@ -1,3 +1,4 @@
+sweep: reclaim of a read-only file
 --- a/crates/glidenfs/src/volume/execute/objects.rs
 +++ b/crates/glidenfs/src/volume/execute/objects.rs
 @@ -336,7 +336,7 @@

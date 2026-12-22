@@ -1,5 +1,5 @@
 verus: refused
-tests: a_failed_step_leaves_the_record_unknown a_switch_arrives_from_any_identity
+tests: a_failed_step_leaves_the_record_unknown a_switch_arrives_from_any_identity two_users_and_root
 --- a/crates/kernels/src/switch.rs
 +++ b/crates/kernels/src/switch.rs
 @@ -37,9 +37,10 @@

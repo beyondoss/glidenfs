@@ -1,3 +1,4 @@
+sweep: lookup in a closed directory
 --- a/crates/glidenfs/src/volume/disk/caller.rs
 +++ b/crates/glidenfs/src/volume/disk/caller.rs
 @@ -10,7 +10,7 @@

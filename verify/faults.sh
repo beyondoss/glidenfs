@@ -8,13 +8,18 @@
 #   model: retry       the state model fails in this scenario
 #   red: <property>    ... with this property broken (one line each)
 #   unreached: <name>  ... without ever reaching this witness (one line each)
+#   sweep: <check>     this check of the owners sweep fails (verify/owners/sweep.sh)
+#   gate: <check>      this check of the owners gate fails (verify/owners/gate.sh)
+# The sweep and the gate run as root and write /srv and /usr/local/bin: only
+# with GNFS_THROWAWAY=1, on a machine that is thrown away. Without it their
+# faults fail, never pass.
 # A patch that does not apply, a build that fails or a run that does not finish
 # is a failure, never a red.
 # Usage: faults.sh [name ...]
 set -uo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
-names=${*:-$(cat crates/kernels/faults.list crates/state/faults.list)}
+names=${*:-$(cat crates/kernels/faults.list crates/state/faults.list crates/glidenfs/faults.list)}
 work=$root/target/faults
 rm -rf "$work/tree" && mkdir -p "$work/tree" || exit 1
 tar -c --exclude=./target --exclude=./.git . | tar -x -C "$work/tree" || exit 1
@@ -54,6 +59,22 @@ model() {
         [ -z "$want" ] || grep -qF "\"$want\"" <<<"$got" || why+=" '$want' was reached;"
     done <<<"$unreached"
 }
+# One named check of the owners sweep or gate must fail on binaries built from
+# the faulted tree. A check that never ran is not red.
+owners() {
+    local script=$1 want=$2
+    if [ "${GNFS_THROWAWAY:-}" != 1 ]; then
+        why+=" needs root on a machine that is thrown away (GNFS_THROWAWAY=1);"
+        return
+    fi
+    if ! out=$(cargo build --locked -p glidenfs --features fixture,krb5i 2>&1 &&
+        cargo build --locked -p glidenfs-prepare 2>&1); then
+        why+=" it does not build;"
+        return
+    fi
+    out=$(timeout 900 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug" 2>&1)
+    grep -qF "FAIL $want" <<<"$out" || why+=" '$want' did not fail;"
+}
 bad=0
 for name in $names; do
     patch=$(ls "$root"/crates/*/faults/"$name".patch 2>/dev/null)
@@ -79,6 +100,10 @@ for name in $names; do
     fi
     scenario=$(sed -n 's/^model: //p' "$patch")
     [ -z "$scenario" ] || model "$scenario" "$patch"
+    for script in sweep gate; do
+        want=$(sed -n "s/^$script: //p" "$patch")
+        [ -z "$want" ] || owners "$script" "$want"
+    done
     if [ -z "$why" ]; then
         echo "RED  $name"
     else
