@@ -350,8 +350,12 @@ fn a_revocation_while_no_process_runs_is_written_by_the_supervisor() -> Result<(
         std::fs::write(root.join(".glidenfs-fault"), "start")?;
     }
     let mut server = Controlled::spawn_on(&roots)?;
-    server.expect(&format!("DOWN {pa}"))?;
-    server.expect(&format!("DOWN {pb}"))?;
+    // The two give up in either order.
+    let mut down = [server.line()?, server.line()?];
+    down.sort();
+    let mut want = [format!("DOWN {pa}"), format!("DOWN {pb}")];
+    want.sort();
+    assert_eq!(down, want);
     server.expect("READY")?;
     server.revoke(pa)?;
     assert!(marker(&roots[0].1).exists());

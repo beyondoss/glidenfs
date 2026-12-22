@@ -40,7 +40,9 @@ impl Group<'_> {
 /// tenant address and a root that neither nests with nor equals another's.
 pub(crate) fn groups<'a>(flags: &Flags<'_>, args: &'a [OsString]) -> io::Result<Vec<Group<'a>>> {
     let count = args.len() / 4;
-    if !args.len().is_multiple_of(4) || !(1..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count) {
+    if !args.len().is_multiple_of(4)
+        || !(1..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count)
+    {
         return Err(usage());
     }
     let mut groups = Vec::with_capacity(count);
