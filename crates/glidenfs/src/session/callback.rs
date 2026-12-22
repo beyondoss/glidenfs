@@ -9,7 +9,7 @@ mod transport;
 #[cfg(test)]
 mod updates;
 use crate::{
-    server::Export,
+    export::Export,
     status::{DELAY, INVAL, NOENT},
     xdr::{BAD_XDR, Input, Output, Result},
 };

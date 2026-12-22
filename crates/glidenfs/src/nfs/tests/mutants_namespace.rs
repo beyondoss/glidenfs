@@ -176,7 +176,7 @@ fn create_never_changes_the_mode_of_what_took_the_new_name() -> Result<()> {
         let swap = name.clone();
         let swapped = std::rc::Rc::new(std::cell::RefCell::new(None));
         let record = std::rc::Rc::clone(&swapped);
-        let _armed = crate::nfs::seam::arm_before_settle(move || {
+        let _armed = crate::seam::arm_before_settle(move || {
             let result = (|| -> std::io::Result<()> {
                 if kind == "file" {
                     fs::write(&swap, b"not a directory")?;

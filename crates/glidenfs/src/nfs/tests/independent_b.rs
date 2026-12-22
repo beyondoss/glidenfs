@@ -486,7 +486,7 @@ fn nl_28_link_of_another_exports_file_creates_nothing_in_either_export() -> Resu
     Ok(())
 }
 
-use crate::nfs::seam;
+use crate::seam;
 use crate::status::{NOENT, STALE};
 
 const OP_LOOKUPP: u32 = 16;
@@ -517,7 +517,7 @@ impl Drop for Beside {
 // SECINFO_NO_NAME(PARENT) then have no parent inside the export and must
 // answer NOENT or STALE, the COMPOUND must stop there (no later GETFH runs),
 // and nothing outside the export is touched. The move happens between
-// operations through the `nfs::seam` hook, the only way to hit this window.
+// operations through the `crate::seam` hook, the only way to hit this window.
 #[test]
 fn nl_25_parent_of_a_directory_moved_out_mid_compound_is_noent_or_stale() -> Result<()> {
     let tag = u64::from_be_bytes(random()?);

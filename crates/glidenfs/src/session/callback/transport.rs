@@ -175,7 +175,7 @@ impl Links {
         &mut self,
         xid: u32,
         payload: &[u8],
-        export: &crate::server::Export,
+        export: &crate::export::Export,
     ) -> Result<()> {
         if let Some(link) = self
             .peers

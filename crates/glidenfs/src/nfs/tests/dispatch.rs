@@ -14,15 +14,13 @@ use super::*;
 use crate::{
     ids::ClientId,
     limits::CONNECTION_REPLIES,
-    nfs::{
-        placement::{CALM_REQUESTS, READ_BACKLOG},
-        seam::Gate,
-    },
+    nfs::placement::{CALM_REQUESTS, READ_BACKLOG},
     rpc::{
         Capacity, ReplyFrame, Staff,
         stream::{Memory, ReplyStream, socket::Socket},
         workers::WORKER_NAME,
     },
+    seam::{self, Gate},
     session::test_principal,
 };
 use std::{

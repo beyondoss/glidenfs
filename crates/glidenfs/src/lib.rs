@@ -16,13 +16,21 @@
 // Rustdoc compiles examples as separate crates outside Cargo's lint settings.
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 
-// Leaves: they import only each other (verify/duvet/test_layering.py).
+// What each module may import: verify/duvet/test_layering.py.
+mod admission;
+mod budget;
 mod buffers;
 mod core;
+mod export;
+#[cfg(feature = "krb5i")]
+mod grant;
 mod ids;
+mod lease;
 mod limits;
 mod random;
 mod report;
+#[cfg(test)]
+mod seam;
 mod status;
 mod sync;
 #[cfg(test)]
@@ -36,9 +44,9 @@ mod supervisor;
 /// Shorten the lease in this process. Fixture builds only.
 #[cfg(feature = "fixture")]
 pub use core::fixture_parked_requests;
-pub use server::serve_until;
 #[cfg(feature = "fixture")]
-pub use session::set_fixture_lease_seconds;
+pub use lease::set_fixture_lease_seconds;
+pub use server::serve_until;
 pub use supervisor::run;
 
 /// A malformed or corrupt input, named by `what`: the one `InvalidData` error

@@ -1,7 +1,7 @@
 //! WRITE, COMMIT and SETATTR: what State is asked, and the reply. State keeps
 //! what writes still owe a flush and answers a COMMIT that needs none.
 use super::*;
-use crate::nfs::Budget;
+use crate::budget::Budget;
 use crate::status::{ACCESS, ISDIR, SERVERFAULT, WRONG_TYPE};
 use execute::{Args, Setting};
 use glidenfs_state::Stable;

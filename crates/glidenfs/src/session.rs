@@ -7,16 +7,15 @@ pub(crate) use callback::credentials as callback_client;
 #[cfg(all(test, feature = "krb5i"))]
 pub(crate) use callback::gss as callback_gss;
 mod args;
-mod lease;
 use crate::status::{
     BAD_SESSION, INVAL, NO_SPACE, NOENT, NOTSUPP, SERVERFAULT, TOOSMALL, WRONG_CRED,
 };
 use crate::{
+    budget::Budget,
     core::{Running, Server},
+    export::Export,
     limits::{MAX_REQUEST, SMALL_REQUEST},
-    nfs::Budget,
     random::random,
-    server::Export,
     xdr::{BAD_XDR, Input, Output, Result},
 };
 pub(crate) use args::{
@@ -26,9 +25,6 @@ pub(crate) use callback::Offer;
 use glidenfs_kernels::{admission::Principal, session_replay as replay};
 use glidenfs_state::{Channel, ClientId, Conn, Done, Op, Res};
 pub(crate) use glidenfs_state::{MAX_OPS, SessionId};
-#[cfg(feature = "fixture")]
-pub use lease::set_fixture_lease_seconds;
-pub(crate) use lease::{LEASE_SECONDS, lease_units};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

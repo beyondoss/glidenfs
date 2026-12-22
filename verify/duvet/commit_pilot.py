@@ -715,7 +715,7 @@ def render(facts=None, *, verified=None, persistence=None):
         "and storage status mapping to [the kernel functions](../../crates/kernels/src/commit.rs). "
         "The [compound encoder](../../crates/glidenfs/src/nfs/request.rs) handles operation errors. "
         "See [session admission](../../crates/glidenfs/src/session.rs), "
-        "[reply space](../../crates/glidenfs/src/nfs/budget.rs) and "
+        "[reply space](../../crates/glidenfs/src/budget.rs) and "
         "[reply tests](../../verify/methodology.md#commit-reply-limits) for the channel rules.", "",
         "| RFC byte | Server behavior | Rechecked observation | Decision or remaining check |",
         "| --- | --- | --- | --- |",

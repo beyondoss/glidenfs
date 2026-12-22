@@ -142,7 +142,7 @@ impl Files<'_> {
     #[cfg_attr(not(test), allow(unused_variables, clippy::unused_self))]
     fn would_wait_for(&self, name: &[u8]) -> Result<()> {
         #[cfg(test)]
-        if crate::nfs::seam::slow(
+        if crate::seam::slow(
             self.running.client(),
             Some(name),
             self.must_not_wait.is_none(),

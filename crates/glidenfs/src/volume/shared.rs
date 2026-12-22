@@ -24,7 +24,7 @@ impl Files<'_> {
         let result = self.core.run(self.running, op, uncached, &mut |work| {
             #[cfg(test)]
             if matches!(work, Work::Write { sync: true, .. }) {
-                crate::nfs::seam::slow(self.running.client(), None, true);
+                crate::seam::slow(self.running.client(), None, true);
             }
             disk(work).unwrap_or_else(|failure| {
                 own.get_or_insert(failure.status);

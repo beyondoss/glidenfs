@@ -439,7 +439,7 @@ impl Core {
         self.drive(None, None, |state, now| {
             // A wire test shortens the lease of a running server.
             #[cfg(feature = "fixture")]
-            state.set_lease(crate::session::lease_units());
+            state.set_lease(crate::lease::lease_units());
             state.tick(now)
         });
     }
@@ -587,7 +587,7 @@ impl Core {
 
     /// The lease, which is also how long grace lasts from the start.
     pub(crate) fn lease_for_test(&self) -> u64 {
-        crate::session::lease_units()
+        crate::lease::lease_units()
     }
 
     /// Move the clock on to `second`, if it is not there yet, and look at the
@@ -633,7 +633,7 @@ impl Run<'_, '_, '_> {
                     return Done::Ok;
                 };
                 #[cfg(test)]
-                crate::nfs::seam::before_record();
+                crate::seam::before_record();
                 // A poisoned book may or may not match the disk.
                 crate::sync::lock(records)
                     .map_or(Done::FlushFailed, |mut records| records.execute(work))

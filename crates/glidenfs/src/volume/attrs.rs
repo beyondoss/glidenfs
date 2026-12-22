@@ -257,7 +257,7 @@ impl Files<'_> {
                     out.quad(u64::from(!pseudo));
                     out.quad(0);
                 }
-                Get::LeaseTime => out.word(crate::session::LEASE_SECONDS),
+                Get::LeaseTime => out.word(crate::lease::LEASE_SECONDS),
                 Get::Filehandle => match id {
                     Some(id) => out.opaque(id)?,
                     None => {

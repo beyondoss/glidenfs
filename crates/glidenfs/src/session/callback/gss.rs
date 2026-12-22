@@ -32,7 +32,7 @@ const CB_PROGRAM: u32 = 0x4000_0000;
 const _: () = assert!(CtxFlags::GSS_C_INTEG_FLAG.bits() & CtxFlags::GSS_C_MUTUAL_FLAG.bits() == 0);
 
 pub(crate) struct Fixture {
-    pub(crate) export: crate::server::Export,
+    pub(crate) export: crate::export::Export,
     pub(crate) client: ClientCtx,
     pub(crate) handle: [u8; 16],
 }

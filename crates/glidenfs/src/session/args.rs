@@ -1,8 +1,8 @@
 //! The decoded arguments of EXCHANGE_ID, CREATE_SESSION and SEQUENCE, and
 //! who sent the request (RFC 8881 §18.35, §18.36, §18.46).
 use super::{Offer, StateProtection, capped, read_channel};
+use crate::budget::error_size;
 use crate::limits::SMALL_REQUEST;
-use crate::nfs::error_size;
 use crate::xdr::{Input, Result, refusable};
 use glidenfs_kernels::admission::Principal;
 use glidenfs_state::{Caller, Channel, ClientId, SessionId, User};

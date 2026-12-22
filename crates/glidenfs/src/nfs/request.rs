@@ -91,7 +91,7 @@ impl Admitted {
         self,
         record: &[u8],
         out: &mut Output,
-        export: &crate::server::Export,
+        export: &crate::export::Export,
         conn: Option<Connection<'_>>,
         wait: bool,
     ) -> Result<Option<Self>> {
@@ -99,7 +99,7 @@ impl Admitted {
         let _during = self
             .running
             .sequence()
-            .map(|s| super::seam::before_operations(&s.session, s.slot, s.serial));
+            .map(|s| crate::seam::before_operations(&s.session, s.slot, s.serial));
         let start = record.len().checked_sub(self.ops_tail).ok_or(SERVERFAULT)?;
         let ops = record.get(start..).ok_or(SERVERFAULT)?;
         match decode::tier(self.count) {
@@ -116,7 +116,7 @@ impl Admitted {
         self,
         ops: &[u8],
         out: &mut Output,
-        export: &crate::server::Export,
+        export: &crate::export::Export,
         conn: Option<Connection<'_>>,
         wait: bool,
     ) -> Result<Option<Self>> {
@@ -145,7 +145,7 @@ impl Admitted {
 
 // The operations of one COMPOUND after SEQUENCE, in order.
 struct Execution<'a> {
-    export: &'a crate::server::Export,
+    export: &'a crate::export::Export,
     running: &'a Running,
     files: Files<'a>,
     conn: Option<Connection<'a>>,
@@ -274,7 +274,7 @@ fn execute(
     ops: &Ops<'_, '_>,
     out: &mut Output,
     admitted: &Admitted,
-    export: &crate::server::Export,
+    export: &crate::export::Export,
     conn: Option<Connection<'_>>,
     wait: bool,
 ) -> Result<Option<(u32, u32)>> {
@@ -303,7 +303,7 @@ fn execute(
     //# in the COMPOUND procedure is executed.
     for index in 1..count {
         #[cfg(test)]
-        super::seam::before(index);
+        crate::seam::before(index);
         let op = ops.get(index).ok_or(SERVERFAULT)?;
         let code = op.code();
         let offset = out.0.len();

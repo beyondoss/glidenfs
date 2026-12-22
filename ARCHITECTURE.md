@@ -958,7 +958,7 @@ here.
    a context, so it sits above the buffer pool and the admission counts.
 7. Leaves. Nothing is locked under one of these.
    * The buffer pool (`buffers.rs`) and the export pools' counts (`pool.rs`).
-   * The admission counts (`Counted::held` in `server/admission.rs`), reached
+   * The admission counts (`Counted::held` in `admission.rs`), reached
      under a context or the context table.
    * The handle catalog (`volume/catalog.rs`), held over one `statat` when a
      LOOKUP records a name it has not seen.

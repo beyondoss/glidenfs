@@ -3,7 +3,7 @@
 //! Wire cookies are ordinals; where the last page stopped is kept so that the
 //! next one need not scan from the start.
 use super::*;
-use crate::nfs::Budget;
+use crate::budget::Budget;
 use crate::status::{BAD_COOKIE, DELAY, NOENT, NOT_SAME, SERVERFAULT, STALE, TOOSMALL};
 use attrs::{RDATTR_ERROR, bitmap};
 use execute::Pinned;

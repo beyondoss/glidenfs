@@ -1,11 +1,39 @@
-"""The leaf modules of the server import only each other, so the module graph
-points one way. A leaf that reaches up makes a cycle again."""
+"""The module graph of the server points one way, except inside one named knot.
+
+The leaves import only each other. Every other module lists what it may import.
+A new import that is not listed fails here: add it only if it points down, and
+move the code otherwise."""
 import re
 import unittest
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2] / "crates/glidenfs/src"
-LEAVES = {"buffers", "ids", "limits", "random", "report", "status", "sync", "wake", "xdr"}
+# `invalid` is the one function lib.rs defines; `seam` holds the test hooks.
+LEAVES = {
+    "budget", "buffers", "grant", "ids", "invalid", "lease", "limits", "random", "report", "seam",
+    "status", "sync", "wake", "xdr",
+}
+# Still a cycle: state is reached through `core`, whose files and callback
+# channels call back into it, and a Kerberos export's acceptor runs COMPOUNDs.
+KNOT = {"core", "export", "nfs", "rpc", "session", "volume"}
+# Bottom up: a module may name the leaves and what is listed for it.
+ALLOWED = {
+    "descriptors": set(),
+    "handover": set(),
+    "pool": set(),
+    "admission": {"pool"},
+    "core": {"session", "volume"},
+    "volume": {"core", "pool"},
+    "session": {"core", "export", "rpc"},
+    "nfs": {"core", "export", "session", "volume"},
+    "rpc": {"admission", "export", "nfs", "session"},
+    "export": {"core", "rpc", "volume"},
+    "server": {"admission", "descriptors", "export", "handover", "pool", "rpc", "volume"},
+    "supervisor": {"descriptors", "handover", "server"},
+}
+TEST_MODULE = re.compile(
+    r"#\[cfg\((?:test|all\(test[^\]]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+)\s*;"
+)
 # `crate::name`, and each first segment inside `crate::{...}`.
 DIRECT = re.compile(r"\bcrate::(\w+)")
 GROUPED = re.compile(r"\bcrate::\{")
@@ -29,13 +57,41 @@ def imports(source):
     return found
 
 
+def production():
+    """(module, path) of every source file outside test modules."""
+    tests = set()
+    for path in SOURCE.rglob("*.rs"):
+        for name in TEST_MODULE.findall(path.read_text()):
+            parent = path.parent if path.name in ("lib.rs", "mod.rs", "main.rs") else path.with_suffix("")
+            tests |= {parent / f"{name}.rs", parent / name}
+    for path in SOURCE.rglob("*.rs"):
+        parts = path.relative_to(SOURCE).parts
+        if path in tests or any(p in tests for p in path.parents) or parts[-1] == "tests.rs" or "tests" in parts:
+            continue
+        if parts[0] not in ("lib.rs", "main.rs", "testing.rs"):
+            yield parts[0].removesuffix(".rs"), path
+
+
 class Layering(unittest.TestCase):
-    def test_leaves_import_only_leaves(self):
-        present = [leaf for leaf in sorted(LEAVES) if (SOURCE / f"{leaf}.rs").exists()]
-        self.assertIn("sync", present)
-        for leaf in present:
-            upward = imports((SOURCE / f"{leaf}.rs").read_text()) - LEAVES
-            self.assertEqual(upward, set(), f"{leaf}.rs reaches out of the leaves")
+    def test_each_module_imports_only_what_is_listed(self):
+        seen = set()
+        for module, path in production():
+            seen.add(module)
+            allowed = LEAVES if module in LEAVES else LEAVES | ALLOWED.get(module, set()) | {module}
+            upward = imports(path.read_text()) - allowed
+            self.assertEqual(upward, set(), f"{path.relative_to(SOURCE)} reaches {upward}")
+        self.assertEqual(seen - LEAVES, set(ALLOWED), "every module has a layer, and only those")
+
+    def test_the_only_cycle_is_the_knot(self):
+        def reach(module):
+            found, open_ = set(), list(ALLOWED[module])
+            while open_:
+                for name in {open_.pop()} - found:
+                    found.add(name)
+                    open_ += ALLOWED[name]
+            return found
+
+        self.assertEqual({m for m in ALLOWED if m in reach(m)}, KNOT)
 
     def test_the_check_sees_every_form_of_import(self):
         self.assertEqual(

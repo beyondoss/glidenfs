@@ -6,6 +6,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
 };
 
 /// The export this process serves, when it serves one of several: it names
@@ -69,4 +70,17 @@ pub(crate) fn reported() -> usize {
 #[cfg(test)]
 pub(crate) fn reports_since(from: usize) -> Vec<String> {
     REPORTED.with(|said| said.borrow().iter().skip(from).cloned().collect())
+}
+
+/// A worker thread's result, or its panic reported and mapped to an error.
+pub(crate) fn joined<T>(what: &str, result: thread::Result<T>) -> io::Result<T> {
+    result.map_err(|panic| {
+        let detail = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic");
+        report(format_args!("{what} thread panicked: {detail}"));
+        io::Error::other(format!("{what} stopped"))
+    })
 }

@@ -74,9 +74,7 @@ impl Directory {
         let marker = match created {
             Ok(fd) => {
                 #[cfg(all(test, feature = "krb5i"))]
-                crate::nfs::seam::site(crate::nfs::seam::Site::Marker(std::os::fd::AsFd::as_fd(
-                    &fd,
-                )));
+                crate::seam::site(crate::seam::Site::Marker(std::os::fd::AsFd::as_fd(&fd)));
                 // Test seam: a crash here leaves a marker with the creation mode.
                 crate::volume::hit_fault(crate::volume::FaultPoint::MarkerCreated)?;
                 fs::fchmod(&fd, Mode::RUSR | Mode::WUSR)?;

@@ -8,7 +8,7 @@
 //! the test, never from the server's encoder.
 use super::*;
 use crate::{
-    server::Export,
+    export::Export,
     session::Bindings,
     sync::lock,
     testing::{AsSession, BACK},

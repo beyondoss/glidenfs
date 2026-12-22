@@ -5,7 +5,7 @@
 use crate::core::ObjectId;
 use crate::status::{ACCESS, BAD_STATE, DELAY, IO};
 use crate::volume::{execute::PER_EXPORT, tests::Served, *};
-use crate::{ids::ClientId, nfs::seam};
+use crate::{ids::ClientId, seam};
 use std::{
     path::PathBuf,
     sync::mpsc,

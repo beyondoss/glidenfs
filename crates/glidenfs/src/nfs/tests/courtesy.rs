@@ -418,7 +418,7 @@ fn a_courtesy_client_is_expired_after_the_hold_time() -> Result<()> {
     assert!(f.export.has_state(a.client), "kept as a courtesy client");
     // The hold ends a day after the lease lapsed (give or take the seconds it
     // is counted in): no sooner, and no later, which would hold it longer.
-    let lapsed = now - PAUSED + u64::from(crate::session::LEASE_SECONDS);
+    let lapsed = now - PAUSED + u64::from(crate::lease::LEASE_SECONDS);
     let hold = 24 * 3600;
     f.scan(lapsed + hold - 3);
     assert!(f.export.has_state(a.client), "still inside the hold time");
@@ -898,7 +898,7 @@ fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -
     let (done, outcome) = std::sync::mpsc::channel();
     let (server, finished) = (f.clone(), done.clone());
     std::thread::spawn(move || {
-        let _armed = crate::nfs::seam::arm_under_setattr_lock(move || {
+        let _armed = crate::seam::arm_under_setattr_lock(move || {
             let _ = at_lock.send(());
             let _ = grant_taken.recv_timeout(STEP);
         });
@@ -912,7 +912,7 @@ fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -
     });
     let server = f.clone();
     std::thread::spawn(move || {
-        let _armed = crate::nfs::seam::arm_after_open_grant(move || {
+        let _armed = crate::seam::arm_after_open_grant(move || {
             let _ = at_grant.send(());
             let _ = lock_taken.recv_timeout(STEP);
         });
@@ -997,8 +997,8 @@ fn close_against_revocation(during_the_record: bool) -> Result<Vec<u32>> {
     };
     let _armed = during_the_record.then(|| {
         let mut during = Some(send.clone());
-        crate::nfs::seam::arm_site(move |at| {
-            if matches!(at, crate::nfs::seam::Site::StageBefore)
+        crate::seam::arm_site(move |at| {
+            if matches!(at, crate::seam::Site::StageBefore)
                 && let Some(send) = during.take()
             {
                 // It is answered while the record is still being written.

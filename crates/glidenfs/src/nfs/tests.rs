@@ -1,7 +1,7 @@
 //! Drive COMPOUND against a real disposable export. Check the backing path
 //! independently of both the reply decoder and the slot cache.
 use super::*;
-use crate::{random::random, server::Export, volume::Volume};
+use crate::{export::Export, random::random, volume::Volume};
 use std::{fs, path::PathBuf};
 
 mod callbacks;

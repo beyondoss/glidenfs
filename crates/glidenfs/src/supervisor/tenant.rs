@@ -199,7 +199,7 @@ impl Tenant {
     /// Collect a finished marker write and a finished process.
     pub(super) fn settle(&mut self, now: u64) -> io::Result<()> {
         if let Some(writer) = self.persisting.take_if(|w| w.is_finished()) {
-            let written = crate::server::joined("revocation", writer.join()).and_then(|r| r);
+            let written = crate::report::joined("revocation", writer.join()).and_then(|r| r);
             if let Err(e) = &written {
                 report(format_args!("export {}: revoking: {e}", self.port));
             }

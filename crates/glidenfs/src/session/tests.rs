@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     core::{Admission, Running},
-    server::Export,
+    export::Export,
     status::{DELAY, FALSE_RETRY, MISORDERED},
     testing,
     volume::Volume,

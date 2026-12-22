@@ -199,7 +199,7 @@ impl Volume {
         mode: Mode,
     ) -> Result<Pinned> {
         #[cfg(test)]
-        crate::nfs::seam::before_settle();
+        crate::seam::before_settle();
         let pinned = disk::caller::lookup(who, dir, name, None)?;
         attrs.check_ownership(&pinned)?;
         if let New::Special(kind) = new
@@ -327,14 +327,14 @@ impl Volume {
         let anonymous = match (size, fd) {
             (true, None) => {
                 #[cfg(test)]
-                crate::nfs::seam::mid_anonymous_io();
+                crate::seam::mid_anonymous_io();
                 Some(disk::caller::open(who, pin, 2)?)
             }
             _ => None,
         };
         let data = fd.map(|fd| &**fd).or(anonymous.as_ref());
         #[cfg(test)]
-        crate::nfs::seam::under_setattr_lock();
+        crate::seam::under_setattr_lock();
         let mutation = apply(
             who,
             pin,

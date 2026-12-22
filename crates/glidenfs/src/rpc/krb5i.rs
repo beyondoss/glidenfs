@@ -8,8 +8,9 @@
 mod context;
 use super::{AUTH_BODY_MAX, NFS_PROGRAM, NFS_VERSION, PROC_UNAVAIL, ReplyFrame};
 use crate::{
+    admission::{Counted, Slot},
+    export::Export,
     nfs::Call,
-    server::{Counted, Export, Slot},
     xdr::{Input, Output, Status},
 };
 pub(crate) use context::Peer;
@@ -161,7 +162,7 @@ fn fault<E: std::fmt::Display>(what: &'static str, failure: Failure) -> impl FnO
 }
 
 pub(crate) struct Acceptor {
-    pub(crate) grant: crate::server::control::Grant,
+    pub(crate) grant: crate::grant::Grant,
     service: Cred,
     target: Vec<u8>,
     admission: Grant,
@@ -284,7 +285,7 @@ impl Acceptor {
         let service = Cred::acquire(Some(&target), None, CredUsage::Accept, Some(&mechs))
             .map_err(io::Error::other)?;
         Ok(Self {
-            grant: crate::server::control::Grant::default(),
+            grant: crate::grant::Grant::default(),
             service,
             target: target.export().map_err(io::Error::other)?.to_vec(),
             admission: Grant::Krb5i {

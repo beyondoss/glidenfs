@@ -1,5 +1,5 @@
 //! Tests written to kill mutants that an earlier sweep wrongly called
-//! equivalent. Each one forces, with a test-only seam (`nfs::seam`), the
+//! equivalent. Each one forces, with a test-only seam (`crate::seam`), the
 //! interleaving the mutant changes. Expectations come from the quoted text,
 //! not from the code under test.
 use super::independent_b::{Request, Wire};
@@ -55,7 +55,7 @@ fn an_ordinary_request_without_a_courtesy_client_does_not_hold_the_recovery_book
     f.at(&mut first, Place::Child(b"a"), &open_fh(1, 0, b"o1")?)?;
     let (done, outcome) = mpsc::channel();
     let server = Arc::clone(&f);
-    let _armed = crate::nfs::seam::arm_after_open_grant(move || {
+    let _armed = crate::seam::arm_after_open_grant(move || {
         let (finished, wait) = mpsc::channel();
         thread::spawn(move || {
             // A new client's CREATE_SESSION confirms it in the book.
@@ -103,7 +103,7 @@ fn renames_in_opposite_directions_both_finish() -> Result<()> {
                 req.at(&[V, to.as_bytes()])?.op(OP_RENAME);
                 req.body.opaque(old.as_bytes())?;
                 req.body.opaque(new.as_bytes())?;
-                let _armed = crate::nfs::seam::arm_during_rename(move || {
+                let _armed = crate::seam::arm_during_rename(move || {
                     let (held, changed) = &*rendezvous;
                     let Ok(mut held) = held.lock() else { return };
                     *held += 1;
@@ -353,7 +353,7 @@ fn a_read_with_the_current_stateid_does_not_check_the_seqid_the_open_returned() 
     let open = open_fh(1, 0, b"o1")?;
     let again = Arc::clone(&f);
     let seam_open = open_fh(1, 0, b"o1")?;
-    let _armed = crate::nfs::seam::arm(4, move || {
+    let _armed = crate::seam::arm(4, move || {
         let reopened = again.at(&mut second, Place::Child(b"a"), &seam_open);
         assert_eq!(reopened.map(|r| r.status).ok(), Some(0), "the second OPEN");
     });

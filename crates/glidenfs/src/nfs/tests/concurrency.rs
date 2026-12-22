@@ -1,12 +1,12 @@
 //! Interleavings of two clients at points a COMPOUND holds no lock, driven
-//! through the dispatcher with the `nfs::seam` hooks: a hook runs a second
+//! through the dispatcher with the `crate::seam` hooks: a hook runs a second
 //! request on this thread between two operations of the first, so the order
 //! is exact and nothing sleeps. Each test asserts the RFC outcome and that
 //! the operation happened exactly once. Wire-level races with real threads
 //! are in `tests/concurrency/`. Rows: verify/audit/concurrency.md.
 use super::volume::*;
 use super::*;
-use crate::nfs::seam;
+use crate::seam;
 use std::{cell::RefCell, rc::Rc};
 
 const OK: u32 = 0;

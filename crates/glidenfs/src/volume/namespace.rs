@@ -2,7 +2,7 @@
 //! call, and the reply. State decides what each may do (`files/namespace.rs`)
 //! and `execute` does it.
 use super::*;
-use crate::nfs::Budget;
+use crate::budget::Budget;
 use crate::status::{BADTYPE, INVAL, ISDIR, NO_FH, NOTDIR, NOTSUPP, ROFS, SERVERFAULT, XDEV};
 use attributes::Attributes;
 use execute::{Args, Make, New};

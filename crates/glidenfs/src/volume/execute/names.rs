@@ -225,7 +225,7 @@ impl Volume {
             },
         )?;
         #[cfg(test)]
-        crate::nfs::seam::during_rename();
+        crate::seam::during_rename();
         let affected = [moved, victim.unwrap_or(moved)];
         self.after_effect(
             "RENAME",

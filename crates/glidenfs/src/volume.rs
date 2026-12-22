@@ -5,8 +5,8 @@ use crate::status::{
     NOTDIR, ROFS, SYMLINK, WRONG_TYPE, XDEV,
 };
 use crate::{
+    budget::Budget,
     core::{Core, ObjectId, Running, Server},
-    nfs::{Budget, FileOp},
     random::random,
     sync::lock,
     xdr::{BAD_XDR, Input, Output, Result, Status},
@@ -52,6 +52,8 @@ mod disk;
 mod durable;
 mod errors;
 mod execute;
+mod fileop;
+pub(crate) use fileop::FileOp;
 mod handles;
 #[cfg(test)]
 pub(crate) use durable::Directory as DurableDirectory;

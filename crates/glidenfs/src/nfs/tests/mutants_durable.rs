@@ -6,7 +6,7 @@
 //! the quoted text, not from the code under test.
 use super::independent_b::{Reply, Request, Wire};
 use super::*;
-use crate::nfs::seam::{self, Site};
+use crate::seam::{self, Site};
 use crate::volume::{
     DurableDirectory, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot, arm_fault,
     ext4::Ext4, object_id, scan_reserving,

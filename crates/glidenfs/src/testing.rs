@@ -3,8 +3,8 @@
 //! request can read or set go through `glidenfs-state`'s `test-util`.
 use crate::{
     core::{Admission, Running},
+    export::Export,
     nfs::{Call, compound},
-    server::Export,
     session::{Bindings, SessionId, caller, test_principal},
     volume::Volume,
     xdr::{BAD_XDR, Input, Output, Result, Status},
@@ -49,7 +49,7 @@ pub(crate) fn export_with_courtesy_cap(volume: Volume, cap: usize) -> Result<Exp
     let mut limits = export.volume.limits();
     limits.courtesy = cap;
     limits.sessions.bytes = Export::replay_bytes(1);
-    limits.lease = crate::session::lease_units();
+    limits.lease = crate::lease::lease_units();
     export.core = crate::core::Core::new(limits, None, export.volume.change_seed(), [0; 32]);
     export.core.root(export.volume.root_entry()?)?;
     Ok(export)
@@ -249,7 +249,7 @@ impl Export {
         &self,
         args: &[u8],
         out: &mut Output,
-        budget: crate::nfs::Budget,
+        budget: crate::budget::Budget,
     ) -> Result<()> {
         let arrival = glidenfs_state::Arrival {
             conn: Bindings::default().conn(),

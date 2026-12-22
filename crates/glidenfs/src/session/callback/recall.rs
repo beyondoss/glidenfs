@@ -115,7 +115,7 @@ impl Backchannel {
         slots: impl Fn(u32, bool) -> bool,
     ) -> Window {
         #[cfg(test)]
-        crate::nfs::seam::after_window_snapshot();
+        crate::seam::after_window_snapshot();
         let Some(granted) = usize::try_from(slot)
             .ok()
             .and_then(|at| self.granted.get(at))

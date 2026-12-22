@@ -1,6 +1,6 @@
 use super::*;
 use crate::status::{BADNAME, COMPLETE_ALREADY, INVAL, NAMETOOLONG};
-use crate::{ids::ClientId, server::Export, testing};
+use crate::{export::Export, ids::ClientId, testing};
 use std::sync::OnceLock;
 
 /// A volume served by an export, for the tests that call `Files` directly:

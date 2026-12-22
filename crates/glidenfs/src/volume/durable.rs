@@ -64,7 +64,7 @@ impl Directory {
             fs::unlinkat(&self.0, temp, AtFlags::empty())?;
         }
         #[cfg(test)]
-        crate::nfs::seam::site(crate::nfs::seam::Site::StageBefore);
+        crate::seam::site(crate::seam::Site::StageBefore);
         let mut file = File::from(fs::openat(
             &self.0,
             temp,
@@ -72,9 +72,7 @@ impl Directory {
             Mode::RUSR | Mode::WUSR,
         )?);
         #[cfg(test)]
-        crate::nfs::seam::site(crate::nfs::seam::Site::Staged(std::os::fd::AsFd::as_fd(
-            &file,
-        )));
+        crate::seam::site(crate::seam::Site::Staged(std::os::fd::AsFd::as_fd(&file)));
         // A restrictive umask can remove owner access. Set the exact mode
         // only on the new exclusive descriptor, never on preexisting state.
         fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;

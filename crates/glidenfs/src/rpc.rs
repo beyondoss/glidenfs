@@ -24,9 +24,9 @@ pub(crate) mod workers;
 
 use crate::{
     buffers::{Buffer, Buffers, Share},
+    export::Export,
     limits::{LARGE_RECORD_DEADLINE, MAX_RECORD, SMALL_RECORD},
     nfs::placement::{Placement, Thread},
-    server::Export,
     xdr::{BAD_XDR, Input, Output, Result},
 };
 pub(crate) use frame::ReplyFrame;
@@ -340,7 +340,7 @@ impl<T: Transport> Write for Records<'_, '_, T> {
 
 pub(crate) fn tcp_connection(
     socket: &Arc<Socket>,
-    preauth: Option<crate::server::PreAuthSlot>,
+    preauth: Option<crate::admission::PreAuthSlot>,
     principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     staff: &Staff<'_, '_>,
 ) -> io::Result<()> {
@@ -574,7 +574,7 @@ fn call_record<T: Transport>(
 fn backchannel_reply(
     xid: u32,
     payload: &[u8],
-    sessions: &crate::server::Export,
+    sessions: &crate::export::Export,
     bindings: &mut crate::session::Bindings,
 ) -> io::Result<()> {
     #[cfg(feature = "krb5i")]
@@ -597,7 +597,7 @@ fn backchannel_reply(
 fn dispatch(
     input: &mut Input<'_>,
     out: &mut ReplyFrame,
-    sessions: &crate::server::Export,
+    sessions: &crate::export::Export,
     call: &mut crate::nfs::Call<'_>,
 ) -> Result<()> {
     if input.word()? != 2 {

@@ -1,5 +1,5 @@
 //! RFC 8881 §2.10.6.4. Before committing any change, fit its success
-//! result and at least the next operation's failure into the same reply.
+//! result and at least the next operation's failure into the same reply. A leaf.
 use crate::status::REP_TOO_BIG;
 use crate::xdr::{Input, Result, Status};
 use glidenfs_kernels::{opcode::OpCode, reply};
@@ -36,7 +36,7 @@ impl Budget {
         then: None,
     };
 
-    pub(super) fn new(room: usize, following: u32, overflow: u32) -> Self {
+    pub(crate) fn new(room: usize, following: u32, overflow: u32) -> Self {
         Self {
             room,
             following,
@@ -47,7 +47,7 @@ impl Budget {
     }
 
     /// The opcodes of the operations after this one.
-    pub(super) fn before(self, next: Option<OpCode>, then: Option<OpCode>) -> Self {
+    pub(crate) fn before(self, next: Option<OpCode>, then: Option<OpCode>) -> Self {
         Self { next, then, ..self }
     }
 

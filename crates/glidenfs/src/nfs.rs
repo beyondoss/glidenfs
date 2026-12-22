@@ -1,19 +1,18 @@
 //! COMPOUND stops at the first failed operation. An accepted slot is completed
 //! before writing the reply, even if the peer has already disconnected.
-mod budget;
 mod decode;
 mod op;
 pub(crate) mod placement;
 mod request;
-#[cfg(test)]
-pub(crate) mod seam;
 use crate::status::{INVAL, MINOR_VERS_MISMATCH, NOT_ONLY_OP, OK, OP_NOT_IN_SESSION, SERVERFAULT};
 use crate::{
+    budget::Budget,
     core::{Admission, Running},
+    export::Export,
     session::{self, Bindings, MAX_OPS, Sequence},
+    volume::FileOp,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
-pub(crate) use budget::{Budget, error_size};
 #[cfg(test)]
 pub(crate) use decode::rest as decode_operation;
 use decode::{Ops, Slot};
@@ -22,7 +21,7 @@ use glidenfs_kernels::identity::Credentials;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_kernels::{session_replay::replayable, status as nfsstat};
 use glidenfs_state::{Arrival, Channel, Flags};
-pub(crate) use op::{FileOp, Op};
+pub(crate) use op::Op;
 use placement::Needs;
 use request::Header;
 pub(crate) use request::{Admitted, Connection};
@@ -138,7 +137,7 @@ fn preamble<'a>(x: &mut Input<'a>, out: &mut Output) -> Result<Option<Preamble<'
 pub(crate) fn compound(
     x: &mut Input<'_>,
     out: &mut Output,
-    export: &crate::server::Export,
+    export: &Export,
     call: &mut Call<'_>,
 ) -> Result<()> {
     let Some(Preamble {
@@ -243,7 +242,7 @@ fn decoded<const N: usize>(
     x: &mut Input<'_>,
     count: u32,
     out: &mut Output,
-    export: &crate::server::Export,
+    export: &Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Decoded> {
@@ -261,7 +260,7 @@ fn answer(
     ops: &Ops<'_, '_>,
     count: u32,
     out: &mut Output,
-    export: &crate::server::Export,
+    export: &Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Decoded> {
@@ -299,7 +298,7 @@ fn first(
     ops: &Ops<'_, '_>,
     count: u32,
     out: &mut Output,
-    export: &crate::server::Export,
+    export: &Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Decoded> {
@@ -338,12 +337,7 @@ fn first(
 
 // A session operation alone in its COMPOUND, without SEQUENCE.
 #[deny(clippy::wildcard_enum_match_arm)]
-fn bare(
-    op: &Op<'_>,
-    out: &mut Output,
-    export: &crate::server::Export,
-    call: &mut Call<'_>,
-) -> Result<()> {
+fn bare(op: &Op<'_>, out: &mut Output, export: &Export, call: &mut Call<'_>) -> Result<()> {
     let principal = call.principal.clone().ok_or(SERVERFAULT)?;
     let arrival = Arrival {
         conn: call.bindings.conn(),
@@ -449,7 +443,7 @@ fn sequenced(
     ops: &Ops<'_, '_>,
     count: u32,
     out: &mut Output,
-    export: &crate::server::Export,
+    export: &Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Decoded> {
@@ -525,7 +519,7 @@ fn arrival(
     seq: &Sequence,
     highest_granted: u32,
     count: u32,
-    export: &crate::server::Export,
+    export: &Export,
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Arrival> {

@@ -65,7 +65,7 @@ fn trial(buffered: bool, n: usize) -> io::Result<()> {
             samples.push(elapsed);
         }
     }
-    let reads = crate::server::joined("reader", reader.join())??;
+    let reads = crate::report::joined("reader", reader.join())??;
     let total = samples.iter().sum::<u128>();
     samples.sort_unstable();
     let q = |percent| {

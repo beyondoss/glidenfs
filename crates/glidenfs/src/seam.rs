@@ -219,12 +219,12 @@ pub(super) fn before(next: u32) {
 type During = Box<dyn Send>;
 type Worker = std::sync::Arc<dyn Fn(u32, u32) -> During + Send + Sync>;
 
-static WORKER: std::sync::Mutex<Vec<(crate::session::SessionId, Worker)>> =
+static WORKER: std::sync::Mutex<Vec<(glidenfs_state::SessionId, Worker)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Disarms the hook of one session when dropped.
 #[must_use]
-pub(crate) struct WorkerArmed(crate::session::SessionId);
+pub(crate) struct WorkerArmed(glidenfs_state::SessionId);
 
 impl Drop for WorkerArmed {
     fn drop(&mut self) {
@@ -241,7 +241,7 @@ impl Drop for WorkerArmed {
 /// blocks one request there to hold it in flight while it sends others on
 /// the same connection, and counts how many run at once.
 pub(crate) fn arm_before_operations(
-    session: crate::session::SessionId,
+    session: glidenfs_state::SessionId,
     hook: impl Fn(u32, u32) -> During + Send + Sync + 'static,
 ) -> WorkerArmed {
     if let Ok(mut hooks) = WORKER.lock() {
@@ -252,7 +252,7 @@ pub(crate) fn arm_before_operations(
 
 /// Called by `Admitted::run` before the operations after SEQUENCE.
 pub(super) fn before_operations(
-    session: &crate::session::SessionId,
+    session: &glidenfs_state::SessionId,
     slot: u32,
     serial: u32,
 ) -> Option<During> {

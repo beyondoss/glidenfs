@@ -1,6 +1,6 @@
 //! What a dispatcher test reads and breaks in an export that no request can.
 use super::*;
-use crate::server::Export;
+use crate::export::Export;
 use crate::status::{IO, SERVERFAULT};
 
 impl Export {

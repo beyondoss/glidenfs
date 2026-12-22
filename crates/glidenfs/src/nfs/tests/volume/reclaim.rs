@@ -303,7 +303,7 @@ fn grace_lasts_at_least_one_lease_period() -> Result<()> {
     let r = recovery(&[(b"first", Before::Published)])?;
     // State's clock starts with this instance, so it is at 0.
     r.after.export.core.freeze_for_test();
-    let lease = u64::from(crate::session::LEASE_SECONDS);
+    let lease = u64::from(crate::lease::LEASE_SECONDS);
     let mut stranger = r.client(b"stranger")?;
     r.complete(&mut stranger)?;
     let open = open_fh(READ_ACCESS, 0, b"stranger")?;

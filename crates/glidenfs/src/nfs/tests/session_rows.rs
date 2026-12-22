@@ -209,7 +209,7 @@ fn a_reply_reports_the_slot_limit_its_request_was_admitted_under() -> Result<()>
     let session = crate::testing::AsSession::id(id);
     core.backchannels
         .lower_enforced_highest_for_test(session, 3)?;
-    let _armed = crate::nfs::seam::arm_after_window_snapshot(move || {
+    let _armed = crate::seam::arm_after_window_snapshot(move || {
         let _ = core
             .backchannels
             .lower_enforced_highest_for_test(session, 1);

@@ -39,7 +39,7 @@ impl Volume {
             Some(_) => None,
             None => {
                 #[cfg(test)]
-                crate::nfs::seam::mid_anonymous_io();
+                crate::seam::mid_anonymous_io();
                 Some(disk::caller::open(who, pin, access)?)
             }
         })
@@ -146,7 +146,7 @@ fn read_data(fd: &File, request: &mut Reading<'_>, start: usize, offset: u64) ->
         return Ok(fd.read_at(into, offset)?);
     };
     #[cfg(test)]
-    if request.client.is_some_and(crate::nfs::seam::uncached) {
+    if request.client.is_some_and(crate::seam::uncached) {
         waited.set(true);
         return Err(DELAY);
     }

@@ -164,7 +164,7 @@ fn deadline_withdraws_clients_before_new_grants() -> Result<()> {
     assert_eq!(open(&f, &mut new, b"new")?, GRACE.0);
     f.export
         .core
-        .run_to_for_test(u64::from(crate::session::LEASE_SECONDS) + 1);
+        .run_to_for_test(u64::from(crate::lease::LEASE_SECONDS) + 1);
     let mut late = client(&f, b"late")?;
     assert_eq!(complete(&f, &mut late)?, 0);
     let gone = book_owner(&book, b"first")?;
@@ -195,7 +195,7 @@ fn failed_publication_stops_grants_and_preserves_last_snapshot() -> Result<()> {
     // Grace gives up on the absent client, and cannot say so on disk.
     f.export
         .core
-        .run_to_for_test(u64::from(crate::session::LEASE_SECONDS) + 1);
+        .run_to_for_test(u64::from(crate::lease::LEASE_SECONDS) + 1);
     book.clear()?;
     assert_ne!(open(&f, &mut next, b"next")?, 0);
     assert_eq!(book.on_disk()?, before);
@@ -206,7 +206,7 @@ fn failed_publication_stops_grants_and_preserves_last_snapshot() -> Result<()> {
 // ends at the latest two leases after the start.
 #[test]
 fn progress_extends_recovery_but_cannot_hold_it_indefinitely() -> Result<()> {
-    let lease = u64::from(crate::session::LEASE_SECONDS) + 1;
+    let lease = u64::from(crate::lease::LEASE_SECONDS) + 1;
     let book = Book::new()?;
     {
         let f = book.boot()?;
@@ -259,7 +259,7 @@ fn full_snapshot_delays_new_completions_without_losing_prior_records() -> Result
     for second in 0..=LIMIT as u64 {
         f.export
             .core
-            .run_to_for_test(u64::from(crate::session::LEASE_SECONDS) + 1 + second);
+            .run_to_for_test(u64::from(crate::lease::LEASE_SECONDS) + 1 + second);
     }
     let mut after = client(&f, b"after")?;
     assert_eq!(complete(&f, &mut after)?, 0);
@@ -322,7 +322,7 @@ fn requests_beside_a_first_opens_record_write_are_not_delayed() -> Result<()> {
             release.send(()).map_err(|_| BAD_XDR)?;
             statuses
         });
-        let _armed = crate::nfs::seam::arm_before_record(move || {
+        let _armed = crate::seam::arm_before_record(move || {
             writing.send(()).ok();
             released.recv_timeout(DEADLINE).ok();
         });

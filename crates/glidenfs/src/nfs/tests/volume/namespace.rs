@@ -576,7 +576,7 @@ fn a_rename_read_while_it_runs_reports_the_change_it_started_from() -> Result<()
     let before = read(&f, &mut p)?;
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
     let (server, saw) = (std::sync::Arc::clone(&f), std::sync::Arc::clone(&seen));
-    let _armed = crate::nfs::seam::arm_during_rename(move || {
+    let _armed = crate::seam::arm_during_rename(move || {
         let mut look = || -> Result<_> {
             let opened = read(&server, &mut observer)?;
             let moved = finds(&server, &mut observer, b"moved")?;

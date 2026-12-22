@@ -9,13 +9,12 @@
 use crate::{
     limits::{EXPORT_WORKERS, PROCESS_WORKERS, WORKER_QUIET},
     report::report,
-    server::StopOnPanic,
     sync::lock_io,
 };
 use std::{
     sync::{
         Mutex,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     thread,
@@ -35,6 +34,16 @@ pub(crate) fn per_export(exports: usize) -> usize {
 struct Free<J> {
     thread: usize,
     jobs: SyncSender<(J, Free<J>)>,
+}
+
+/// Raises the stop flag if its thread unwinds.
+pub(crate) struct StopOnPanic<'a>(pub(crate) &'a AtomicBool);
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct State<J> {

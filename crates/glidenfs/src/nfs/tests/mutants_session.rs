@@ -43,7 +43,7 @@ mod machine {
 
     /// The smallest reply room an EXCHANGE_ID with spa_how `how` is granted,
     /// and the number of bytes its result takes.
-    fn smallest_room(export: &crate::server::Export, how: &[u32]) -> Result<(usize, usize)> {
+    fn smallest_room(export: &crate::export::Export, how: &[u32]) -> Result<(usize, usize)> {
         for room in 0..1024 {
             let mut arg = Output::default();
             arg.quad(7);
