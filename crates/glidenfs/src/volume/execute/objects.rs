@@ -209,7 +209,7 @@ impl Volume {
     ) -> Result<Pinned> {
         #[cfg(test)]
         crate::nfs::seam::before_settle();
-        let pinned = Self::child_descriptor(dir, name)?;
+        let pinned = Self::child_descriptor(dir, name, None)?;
         attrs.check_ownership(&pinned)?;
         if let New::Special(kind) = new
             && fs::FileType::from_raw_mode(fs::fstat(&pinned)?.st_mode) != kind

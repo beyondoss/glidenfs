@@ -20,7 +20,8 @@ impl Files<'_> {
         mut disk: impl FnMut(Work<Server>) -> execute::Outcome,
     ) -> Result<Res<Server>> {
         let mut own = None;
-        let result = self.core.run(self.running, op, &mut |work| {
+        let uncached = self.must_not_wait.as_ref();
+        let result = self.core.run(self.running, op, uncached, &mut |work| {
             #[cfg(test)]
             if matches!(work, Work::Write { sync: true, .. }) {
                 crate::nfs::seam::slow(self.running.client(), None, true);

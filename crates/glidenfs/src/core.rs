@@ -333,10 +333,14 @@ impl Core {
 
     /// One operation on shared state. `Err` is the status State decided for a
     /// failed operation; `Ok` carries a success or LOCK's `Res::Denied`.
+    /// With `no_wait`, a request State parks is withdrawn instead, `no_wait`
+    /// marked and DELAY answered, which the caller discards: it holds and
+    /// waits for nothing, and its COMPOUND runs again on a thread that may.
     pub(crate) fn run(
         &self,
         running: &Running,
         op: Op<Server>,
+        no_wait: Option<&std::cell::Cell<bool>>,
         disk: &mut Disk<'_>,
     ) -> Result<Res<Server>> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
@@ -349,6 +353,19 @@ impl Core {
         #[cfg(feature = "fixture")]
         if res.is_none() {
             PARKED.fetch_add(1, Ordering::Relaxed);
+        }
+        // `timeout` ends only a request that still waits. One another step
+        // has moved since answers nothing here: its turn is in the mail.
+        if res.is_none()
+            && let Some(no_wait) = no_wait
+            && self
+                .drive(Some(&mut *disk), Some(id), |state, now| {
+                    state.timeout(now, id)
+                })
+                .is_some()
+        {
+            no_wait.set(true);
+            return Err(status::DELAY);
         }
         loop {
             match res {

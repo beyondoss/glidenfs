@@ -1,8 +1,8 @@
 //! Each authority holds a pinned volume directory. No client-supplied absolute
 //! paths, process working-directory changes or path concatenation during lookup.
 use crate::status::{
-    ACCESS, BAD_STATE, BADHANDLE, BADNAME, INVAL, IO, ISDIR, NAMETOOLONG, NO_FH, NOENT, NOTDIR,
-    ROFS, SYMLINK, WRONG_TYPE, XDEV,
+    ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, IO, ISDIR, NAMETOOLONG, NO_FH, NOENT,
+    NOTDIR, ROFS, SYMLINK, WRONG_TYPE, XDEV,
 };
 use crate::{
     core::{Core, ObjectId, Running, Server},
@@ -13,7 +13,10 @@ use crate::{
 };
 use glidenfs_kernels::{descriptors::Plan, opcode::OpCode};
 use glidenfs_state::{self as state, Done, Locker, ObjectKind, Op, Res, Share, Work};
-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::{
+    fs::{self, AtFlags, Mode, OFlags, ResolveFlags},
+    io::Errno,
+};
 use std::{
     collections::HashMap,
     fs::{File, Metadata, OpenOptions},
@@ -163,7 +166,7 @@ pub(crate) struct Volume {
     writeback: execute::Writeback,
     /// The errno the next COMMIT's access check meets.
     #[cfg(test)]
-    commit_fault: Mutex<Option<rustix::io::Errno>>,
+    commit_fault: Mutex<Option<Errno>>,
 }
 /// The process-wide pools every export's volume draws on
 /// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
@@ -341,16 +344,38 @@ impl Volume {
     fn not_across_mounts(status: Status) -> Status {
         if status == XDEV { ACCESS } else { status }
     }
-    fn child_descriptor(parent: &File, name: &[u8]) -> Result<File> {
-        let fd = fs::openat2(
-            parent,
-            name,
-            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-            RESOLVE,
-        )
-        .map_err(|e| Self::not_across_mounts(Status::from(e)))?;
-        Ok(fd.into())
+    /// With `uncached`, only from what the kernel holds ([`Volume::open_at`]).
+    fn child_descriptor(
+        parent: &File,
+        name: &[u8],
+        uncached: Option<&std::cell::Cell<bool>>,
+    ) -> Result<File> {
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Self::open_at(parent, name, flags, RESOLVE, uncached)
+    }
+    /// `openat2`, or with `uncached` only from what the kernel holds: a walk
+    /// that would read the disk marks `uncached` and answers DELAY, which the
+    /// caller discards.
+    fn open_at(
+        dir: &File,
+        path: impl rustix::path::Arg,
+        flags: OFlags,
+        resolve: ResolveFlags,
+        uncached: Option<&std::cell::Cell<bool>>,
+    ) -> Result<File> {
+        let cached = uncached.map_or(ResolveFlags::empty(), |_| ResolveFlags::CACHED);
+        match fs::openat2(dir, path, flags, Mode::empty(), resolve | cached) {
+            Ok(fd) => Ok(fd.into()),
+            // EAGAIN: it would have had to wait. EINVAL: a kernel without
+            // RESOLVE_CACHED; a worker reports any other cause.
+            Err(e) => match uncached {
+                Some(waited) if matches!(e, Errno::AGAIN | Errno::INVAL) => {
+                    waited.set(true);
+                    Err(DELAY)
+                }
+                _ => Err(Self::not_across_mounts(Status::from(e))),
+            },
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -367,8 +392,8 @@ pub(crate) struct Files<'a> {
     current: Option<Handle>,
     state: Option<state::StateId>,
     saved: Option<(Handle, Option<state::StateId>)>,
-    /// Set when this COMPOUND may not wait for the disk; true once a READ
-    /// would have had to.
+    /// Set when this COMPOUND may not wait, for the disk or for another
+    /// request; true once it would have had to.
     pub(crate) must_not_wait: Option<std::cell::Cell<bool>>,
     /// The most data one READ returns: less than asked when the reply's buffer
     /// is smaller than the request wanted.
@@ -469,7 +494,8 @@ impl Files<'_> {
                 match *self.handle()? {
                     Handle::Real(dir) => {
                         let view = self.view(dir)?;
-                        Volume::metadata(&Volume::child_descriptor(&view.pin, name)?)?;
+                        let uncached = self.must_not_wait.as_ref();
+                        Volume::metadata(&Volume::child_descriptor(&view.pin, name, uncached)?)?;
                     }
                     Handle::Pseudo if name == b"v000" => {}
                     Handle::Pseudo => return Err(NOENT),

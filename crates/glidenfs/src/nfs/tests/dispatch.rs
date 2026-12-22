@@ -1358,7 +1358,7 @@ fn answers_past(
     let _release = release.opens_on_drop();
     serve(f, 4, |client, _, _| {
         client.write_all(&first(session)?)?;
-        assert!(entered.wait(WAIT) || name.is_some(), "the slow work never ran");
+        assert!(entered.wait(WAIT), "the slow work never ran");
         client.write_all(&then(session)?)?;
         let [root, v000, other] = file(b"oth");
         client.write_all(&call(f, session, (9, 2, 1), &[&root, &v000, &other])?)?;
@@ -1421,6 +1421,9 @@ fn a_parked_read_does_not_delay_the_request_behind_it() -> Result<()> {
         .find(|(xid, _)| *xid == 2)
         .map(|(_, reply)| reply.as_slice())
         .unwrap_or_default();
-    assert!(read.ends_with(&[8, 0x6166_7465, 0x722e_2e2e]), "{read:08x?}");
+    assert!(
+        read.ends_with(&[8, 0x6166_7465, 0x722e_2e2e]),
+        "{read:08x?}"
+    );
     Ok(())
 }

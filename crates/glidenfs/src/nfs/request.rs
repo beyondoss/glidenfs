@@ -83,8 +83,8 @@ impl Admitted {
 
     /// Execute the operations after SEQUENCE, record the reply in the slot and
     /// complete the COMPOUND header. `record` is any slice that ends where the
-    /// RPC record ends. Without `wait`, a READ that would have to go to the
-    /// disk gives the request back, its slot still held, to be run again.
+    /// RPC record ends. Without `wait`, an operation that would block gives
+    /// the request back, its slot still held, to be run again.
     pub(crate) fn run(
         self,
         record: &[u8],
@@ -202,7 +202,7 @@ impl Execution<'_> {
                 } else {
                     export
                         .core
-                        .run(running, StateOp::ReclaimComplete, &mut |_| {
+                        .run(running, StateOp::ReclaimComplete, None, &mut |_| {
                             glidenfs_state::Done::Err
                         })
                         .map(drop)

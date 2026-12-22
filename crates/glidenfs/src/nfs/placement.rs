@@ -5,8 +5,10 @@
 //! request will block:
 //!
 //! * what never touches the disk stays on the reader;
-//! * a READ stays unless it would block (`RWF_NOWAIT` asks the kernel) or many
-//!   requests are already waiting behind it;
+//! * a READ, a lookup and a put of a filehandle stay unless they would block
+//!   (`RWF_NOWAIT` and `RESOLVE_CACHED` ask the kernel, State says whether
+//!   another request is in the way) or many requests are already waiting
+//!   behind them;
 //! * what may flush stays only on a connection that has lately had one request
 //!   at a time.
 use super::Op;
@@ -16,7 +18,7 @@ use glidenfs_kernels::opcode::{OpCode, RunsOn};
 /// reader.
 pub(crate) const CALM_REQUESTS: u32 = 8;
 
-/// Bytes waiting behind a READ above which it goes to a worker even if it is
+/// Bytes waiting behind a READ or lookup above which it goes to a worker even if it is
 /// cached. Measured with one session (at most 32 requests, about 6 KiB),
 /// handing cached READs over bought nothing at 1 to 64 jobs and cost 4% at 16,
 /// so this sits above what one session can have waiting: only a connection
@@ -29,9 +31,10 @@ pub(crate) const READ_BACKLOG: usize = 8192;
 pub(crate) enum Needs {
     /// Nothing is read from or written to the disk.
     Memory,
-    /// File data, which may or may not be cached. Every other operation of the
-    /// COMPOUND only reads, so it can be run again if this one would block.
-    Data,
+    /// File data or names, which may or may not be cached. Every other
+    /// operation of the COMPOUND only reads, so it can be run again if this
+    /// one would block.
+    Cached,
     /// It may flush, or read the disk with no way to ask first.
     Disk,
     /// Only the connection's reader has what it needs.
@@ -40,14 +43,19 @@ pub(crate) enum Needs {
 
 impl Needs {
     /// What `op` may wait for. The operations are placed by
-    /// [`OpCode::runs_on`], whose match names every one; a READ's data is the
-    /// one thing the kernel can be asked about first.
+    /// [`OpCode::runs_on`], whose match names every one; a READ's data and a
+    /// name walk are what the kernel can be asked about first.
     pub(crate) fn of(op: &Op<'_>) -> Self {
         if let Op::Refused { .. } | Op::Misplaced(_) = op {
             return Self::Memory;
         }
         match op.code() {
-            OpCode::Read => Self::Data,
+            OpCode::Read
+            | OpCode::Lookup
+            | OpCode::Lookupp
+            | OpCode::Putfh
+            | OpCode::Secinfo
+            | OpCode::SecinfoNoName => Self::Cached,
             code => match code.runs_on() {
                 RunsOn::Either => Self::Memory,
                 RunsOn::Worker => Self::Disk,
@@ -85,9 +93,9 @@ impl Placement {
         }
         match needs {
             Needs::Memory | Needs::Connection => Thread::Reader,
-            Needs::Data if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
+            Needs::Cached if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
             Needs::Disk if backlog == 0 && !running && calm >= CALM_REQUESTS => Thread::Reader,
-            Needs::Data | Needs::Disk => Thread::Worker,
+            Needs::Cached | Needs::Disk => Thread::Worker,
         }
     }
 

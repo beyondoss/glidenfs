@@ -149,7 +149,9 @@ impl Files<'_> {
             waited.set(true);
             return Err(DELAY);
         }
-        self.volume.pin_name(dir, name)
+        let file = Volume::child_descriptor(dir, name, self.must_not_wait.as_ref())?;
+        // What it pinned is in memory, and so is its identity.
+        self.volume.identify(file)
     }
 
     /// LOOKUP of `name` in the directory `dir`.
@@ -187,13 +189,13 @@ impl Files<'_> {
         self.volume.contained(&view.pin)?;
         // Never add authority via "..": only match the observed parent against
         // the root or a verified descent through the catalog.
-        let up = File::from(fs::openat2(
-            &**view.pin,
+        let up = Volume::open_at(
+            &view.pin,
             c"..",
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
             ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
-        )?);
+            self.must_not_wait.as_ref(),
+        )?;
         let key = Key::from(&up.metadata()?);
         if key == self.volume.root.key {
             return Ok(Handle::Real(self.volume.root.id));

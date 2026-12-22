@@ -131,7 +131,7 @@ fn no_disk(_: glidenfs_state::Work<Server>) -> Done<Server> {
 }
 
 fn operate(export: &Export, running: &Running, op: Op<Server>) -> Result<Res<Server>> {
-    export.core.run(running, op, &mut no_disk)
+    export.core.run(running, op, None, &mut no_disk)
 }
 
 /// EXCHANGE_ID (RFC 8881 §18.35).

@@ -120,7 +120,7 @@ impl Volume {
     /// Pin what `name` shows in the directory behind `dir`: the descriptor,
     /// identity and inode State is told of.
     pub(super) fn pin_name(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
-        let file = Self::child_descriptor(dir, name)?;
+        let file = Self::child_descriptor(dir, name, None)?;
         self.identify(file)
     }
 
