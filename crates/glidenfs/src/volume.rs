@@ -321,6 +321,7 @@ impl Volume {
             state: None,
             saved: None,
             must_not_wait: None,
+            most_read: usize::MAX,
         }
     }
     /// The first change value of this instance.
@@ -369,6 +370,9 @@ pub(crate) struct Files<'a> {
     /// Set when this COMPOUND may not wait for the disk; true once a READ
     /// would have had to.
     pub(crate) must_not_wait: Option<std::cell::Cell<bool>>,
+    /// The most data one READ returns: less than asked when the reply's buffer
+    /// is smaller than the request wanted.
+    pub(crate) most_read: usize,
 }
 
 impl Files<'_> {

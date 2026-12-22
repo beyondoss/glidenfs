@@ -1194,7 +1194,19 @@ fn with_no_large_buffer_reads_are_short_writes_wait_and_small_requests_run() -> 
                 }
                 assert!(Instant::now() < deadline, "the buffers never ran out");
             }
+            // A shortened READ leaves room for what follows it (audit
+            // 7b3490ae finding 7): GETATTR, and more large READs.
             let [root, v000, name] = file(b"big");
+            let read: &[u32] = &[25, 0, 0, 0, 0, 0, 0, MIB];
+            let after: [&[&[u32]]; 2] = [&[read, &[9, 1, 1 << 3]], &[read, read, read]];
+            for rest in after {
+                serial += 1;
+                let mut ops: Vec<&[u32]> = vec![&root, &v000, &name];
+                ops.extend_from_slice(rest);
+                client.write_all(&call(&f, session, (serial, 0, serial), &ops)?)?;
+                let (_, reply) = read_reply(&mut client)?;
+                assert_eq!(reply[REPLY_STATUS], 0, "{} operations", ops.len());
+            }
             let mut writer = connect(scope, staff)?;
             let _closing = Close(writer.try_clone()?);
             writer.write_all(&call(

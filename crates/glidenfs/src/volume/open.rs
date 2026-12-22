@@ -275,6 +275,7 @@ impl Files<'_> {
             args,
             out,
             budget,
+            most: self.most_read,
             uncached: self.must_not_wait.as_ref(),
             #[cfg(test)]
             client: self.running.client(),

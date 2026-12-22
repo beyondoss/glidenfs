@@ -16,8 +16,8 @@ use crate::{
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_state::Op as StateOp;
 
-/// The most READ data a small buffer's reply takes, leaving a page for the
-/// results around it.
+/// The most READ data a small buffer's reply takes, all its READs together,
+/// leaving a page for the results around it.
 const SMALL_DATA: usize = crate::limits::BUFFER - 4096;
 
 /// Where the COMPOUND header's status and result count go in the reply.
@@ -274,6 +274,14 @@ fn execute(
     let mut files = export.volume.compound(&export.core, running);
     files.services = export.services();
     files.must_not_wait = (!wait).then(Default::default);
+    // A small buffer serving a request that wanted a large one: its READs
+    // share a small buffer's data, so what follows them still fits.
+    if admitted.wants_large_reply() && out.0.capacity() <= crate::limits::BUFFER {
+        let reads = (1..count)
+            .filter(|&i| ops.get(i).is_some_and(|op| op.read_count() > 0))
+            .count();
+        files.most_read = (SMALL_DATA / reads.max(1)) & !3;
+    }
     let mut run = Execution {
         export,
         running,

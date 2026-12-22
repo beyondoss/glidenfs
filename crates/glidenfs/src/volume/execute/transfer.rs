@@ -13,6 +13,8 @@ pub(crate) struct Reading<'r> {
     pub(crate) args: &'r args::ReadArgs,
     pub(crate) out: &'r mut Output,
     pub(crate) budget: Budget,
+    /// The most data this READ returns, whatever it asks for.
+    pub(crate) most: usize,
     /// Set when the READ may take only what is cached; made true if the disk
     /// would have had to be read.
     pub(crate) uncached: Option<&'r std::cell::Cell<bool>>,
@@ -162,6 +164,7 @@ fn encode_read(fd: &File, reading: &mut Reading<'_>) -> Result<()> {
     let request = args.count as usize;
     let count = request
         .min(MAX_TRANSFER)
+        .min(reading.most)
         .min(budget.available().saturating_sub(8) & !3);
     // An empty read at EOF is valid. A short read before EOF must
     // leave enough space to make progress on the next request.
