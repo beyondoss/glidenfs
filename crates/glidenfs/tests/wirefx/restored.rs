@@ -61,7 +61,7 @@ impl Copy {
 fn copied(name: &str) -> Res<(Vec<PathBuf>, Copy)> {
     let root = crate::server::fresh_root(name, true)?;
     std::fs::write(root.join("v000/f"), b"old bytes").map_err(|e| e.to_string())?;
-    let roots = Server::start(&[root.clone()], true)?.stop()?;
+    let roots = Server::start(std::slice::from_ref(&root), true)?.stop()?;
     Ok((roots, Copy::take(&root)?))
 }
 

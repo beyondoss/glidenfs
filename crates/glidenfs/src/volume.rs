@@ -128,15 +128,18 @@ struct Root {
 }
 
 // The epoch is durable before this export serves (epoch::reserve), so every
-// change value of this instance lies above every earlier one's. An export
-// without recovery state has no earlier instance to repeat. Returns the write
-// verifier and the epoch.
+// change value of this instance lies above every earlier one's, and the nonce
+// drawn here keeps it from repeating one after a restore. An export without
+// recovery state has no earlier instance to repeat. Returns the write verifier
+// and the first change value.
 fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u64)> {
+    let nonce = u64::from_be_bytes(random()?);
     let Some(index) = recovery else {
-        return Ok((random()?, 1));
+        let first = glidenfs_kernels::change::seed(1, nonce).ok_or(io::ErrorKind::InvalidInput)?;
+        return Ok((random()?, first));
     };
-    let verifier = epoch::reserve(&index.private, &index.key, &index.root)?;
-    Ok((verifier, epoch::counter(verifier, &index.key)))
+    let verifier = epoch::reserve(&index.private, &index.key, &index.root, nonce)?;
+    Ok((verifier, epoch::first_change(verifier, &index.key)))
 }
 
 /// The files of one export. Its opens, locks, handles, sessions and recovery
@@ -288,9 +291,7 @@ impl Volume {
         if recovery.is_none() {
             recovery::object_id(&identity_key, &file, &metadata)?;
         }
-        let (verifier, epoch) = instance_epoch(recovery.as_ref())?;
-        let change_seed = glidenfs_kernels::change::seed(epoch)
-            .ok_or_else(|| io::Error::other("change attribute epochs exhausted"))?;
+        let (verifier, change_seed) = instance_epoch(recovery.as_ref())?;
         let root = Root {
             id: ObjectId::new(&root_id).ok_or_else(|| io::Error::other("root handle"))?,
             key,

@@ -16,10 +16,13 @@ are source rows. Several can describe one rule, and one can describe many.
 a restart and a re-attach each begin one. Recovery mode reserves exactly one
 epoch per instance. [`epoch::reserve`](../crates/glidenfs/src/volume/epoch.rs)
 publishes `epoch+1` (keyed record, both syncs) before the first request, and
-the verifier is `epoch ^ mask`. Verus proves checked advance, injectivity
+the verifier is `(epoch << 40 | random start) ^ mask`. The random bits cover a
+volume restored from an older copy, where the epoch repeats; that case is
+chance (2^-39 per pair), tested by wirefx `restored`, not proved. Verus proves
+checked advance, injectivity
 and `later_instance_has_a_new_verifier` (any later epoch encodes differently,
 no bound). Test `every_attachment_reserves_a_distinct_decodable_verifier`
-decodes 64 consecutive attachments. Default (ephemeral) mode draws 64 random
+decodes 64 consecutive attachments (with a zero start). Default (ephemeral) mode draws 64 random
 bits per instance, so uniqueness there is probabilistic (n^2/2^65), not
 proved. Do not close the row for ephemeral exports. Recommendation to the
 lead: close it for recovery mode and record ephemeral mode as the stated

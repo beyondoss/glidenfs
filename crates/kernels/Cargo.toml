@@ -69,6 +69,8 @@ mut_pending_smallest = []
 
 # Negative controls: every epoch seeds the same value; a mutation can step into the next epoch's values.
 mut_change_seed_ignores_epoch = []
+# Negative control: every instance of an epoch starts at the same value, as a restored copy would repeat. Verus, the kernel test and the restored-copy wire tests must go red.
+mut_change_seed_ignores_nonce = []
 mut_change_advance_leaks_epoch = []
 
 # Negative controls: a revoked export restarts before its marker is durable; a crash loop restarts forever; a pending restart survives shutdown.

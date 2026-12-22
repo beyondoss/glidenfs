@@ -5,10 +5,15 @@
 //! (`epoch.rs` in the server), incremented and fsynced before the export
 //! serves, so a later server instance always has a larger epoch than every
 //! earlier one, whatever the earlier one did before it died. Within one
-//! instance an object starts at sequence 0 and each mutation adds one, so its
-//! values strictly increase and never leave the instance's epoch. Two values
-//! of different epochs differ, and two of one epoch differ by sequence.
-//! Nothing here reads a clock.
+//! instance every object starts at the same sequence and each mutation adds
+//! one, so its values strictly increase and never leave the instance's epoch.
+//! Two values of different epochs differ, and two of one epoch differ by
+//! sequence.
+//!
+//! A volume started from an older copy of itself counts the same epochs
+//! again. So the sequence starts at 39 random bits drawn for each start: two
+//! instances of one epoch share a given pair of values with probability
+//! 2^-39. That part is chance, not proof. Nothing here reads a clock.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 use vstd::prelude::*;
@@ -18,25 +23,38 @@ verus! {
 /// Bits of a value that count one object's mutations in one instance.
 pub const SEQUENCE_BITS: u32 = 40;
 
+/// The random bits of a start. One bit of the sequence stays clear, so every
+/// object has at least 2^39 mutations before `advance` refuses.
+pub const START_MASK: u64 = 0x7F_FFFF_FFFF;
+
 /// The largest epoch a value can carry: 2^24 - 1 (about 16.7 million starts).
 pub const MAX_EPOCH: u64 = 0xFF_FFFF;
 
-/// The first value of every object in `epoch`, or `None` when the export has
-/// no epoch yet (0) or has run out of them; the caller then refuses to serve.
-pub fn seed(epoch: u64) -> (v: Option<u64>)
+/// The first value of every object in the instance of `epoch` that drew
+/// `nonce`, or `None` when the export has no epoch yet (0) or has run out of
+/// them; the caller then refuses to serve.
+pub fn seed(epoch: u64, nonce: u64) -> (v: Option<u64>)
     ensures
         v is Some <==> (1 <= epoch && epoch <= 0xFF_FFFF),
-        v matches Some(x) ==> (x >> 40u64) == epoch && (x & 0xFF_FFFF_FFFFu64) == 0,
+        v matches Some(x) ==> (x >> 40u64) == epoch
+            && (x & 0xFF_FFFF_FFFFu64) == (nonce & 0x7F_FFFF_FFFFu64),
 {
     if epoch == 0 || epoch > MAX_EPOCH {
         return None;
     }
     #[cfg(feature = "mut_change_seed_ignores_epoch")]
     return Some(0);
-    assert(((epoch << 40u64) >> 40u64) == epoch && ((epoch << 40u64) & 0xFF_FFFF_FFFFu64) == 0)
-        by (bit_vector)
-        requires epoch <= 0xFF_FFFFu64;
-    Some(epoch << 40u64)
+    #[cfg(feature = "mut_change_seed_ignores_nonce")]
+    return Some(epoch << 40u64);
+    let start = nonce & START_MASK;
+    assert(
+        (((epoch << 40u64) | start) >> 40u64) == epoch
+            && (((epoch << 40u64) | start) & 0xFF_FFFF_FFFFu64) == start
+    ) by (bit_vector)
+        requires
+            epoch <= 0xFF_FFFFu64,
+            start == nonce & 0x7F_FFFF_FFFFu64;
+    Some((epoch << 40u64) | start)
 }
 
 /// The value after one more mutation, or `None` when this instance has made

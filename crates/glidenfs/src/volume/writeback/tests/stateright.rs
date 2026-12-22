@@ -469,7 +469,9 @@ fn delayed_sync_failure_fences_overlapping_writes_and_commits() {
     assert_eq!(histories.len(), 60);
 }
 
-// One exclusive writer, one fixed mask, no rollback after directory sync.
+// One exclusive writer, one fixed mask, no rollback after directory sync. Every
+// start draws the same nonce, so only the counter tells words apart. A restore
+// is not modelled: the drawn nonce covers it (wirefx `restored`).
 // Assume file sync precedes rename. Until directory sync completes, the
 // committed name can recover either the old or new contents.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -514,14 +516,20 @@ impl Model for Epochs {
         vec![Property::<Self>::always(
             "a restart cannot reuse an issued verifier or wrap the durable epoch",
             |_, history| {
-                epochs_unique(0, history, false) && epochs_unique(u64::MAX - 4, history, false)
+                epochs_unique(0, history, false) && epochs_unique(MAX_EPOCH - 4, history, false)
             },
         )]
     }
 }
 
+use glidenfs_kernels::change::MAX_EPOCH;
+
 fn epochs_unique(mut durable: u64, history: &[Cut], publish_at_rename: bool) -> bool {
-    use glidenfs_kernels::commit::{encode_epoch, next_epoch};
+    use glidenfs_kernels::{
+        change::seed,
+        commit::{encode_epoch, next_epoch},
+    };
+    const NONCE: u64 = 0x1234_5678;
     const MASK: u64 = 0x8000_1234_5678_ffff;
     let mut issued = HashSet::new();
     // Publish once before the cuts, then try serving again after the last.
@@ -530,18 +538,21 @@ fn epochs_unique(mut durable: u64, history: &[Cut], publish_at_rename: bool) -> 
         .chain(history.iter().copied())
         .chain([Cut::Published])
     {
-        let Some(next) = next_epoch(durable) else {
-            return durable == u64::MAX;
+        // As `epoch::reserve`: refused before anything is written.
+        let Some((next, start)) =
+            next_epoch(durable).and_then(|next| Some((next, seed(next, NONCE)?)))
+        else {
+            return durable == MAX_EPOCH;
         };
-        if durable == u64::MAX || next != durable + 1 {
+        if durable >= MAX_EPOCH || next != durable + 1 {
             return false;
         }
         if matches!(cut, Cut::RenamedNew | Cut::DirectorySynced | Cut::Published) {
             durable = next;
         }
         if cut == Cut::Published || (publish_at_rename && cut != Cut::BeforeRename) {
-            let verifier = encode_epoch(next, MASK);
-            if verifier ^ MASK != next || !issued.insert(verifier) {
+            let verifier = encode_epoch(start, MASK);
+            if verifier ^ MASK != start || !issued.insert(verifier) {
                 return false;
             }
         }

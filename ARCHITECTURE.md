@@ -1047,17 +1047,20 @@ a restart, a crash or an eviction (RFC 8881 §5.8.1.4, §10.2). A value is
 Verus). The epoch is the write-verifier counter of the export, which
 [`epoch::reserve`](crates/glidenfs/src/volume/epoch.rs) increments and fsyncs
 before the export serves, so it is larger than every earlier instance's, even
-one that died mid-write. Within an instance an object starts at sequence 0 and
-gains one per mutation, so its values strictly increase and stay inside the
-instance's epoch. Two values of different epochs differ, and two of one epoch
-differ by sequence, so no value of any earlier instance is issued again.
+one that died mid-write. Within an instance every object starts at the same
+sequence, 39 random bits drawn at start, and gains one per mutation, so its
+values strictly increase and stay inside the instance's epoch. Two values of
+different epochs differ, and two of one epoch differ by sequence, so no value of
+any earlier instance is issued again. A volume
+[started from an older copy](#starting-from-an-older-copy) counts an epoch a
+second time; there only the random start tells the values apart.
 Eviction keeps the value in State, and a cold object resumes from it
 (same epoch, no repeat). The cost is one fsync per start, none per write. After
 a restart an unchanged object reports a new value, one cache revalidation.
 Nothing reads a clock, so a clock stepping back cannot repeat a value. Limits:
-2^24 - 1 starts per export (startup refuses beyond) and 2^40 - 1 mutations of
-one object per instance (the 2^40th fails with SERVERFAULT before it takes
-effect). `change_attr_type` is not advertised, so no ordering is promised.
+2^24 - 1 starts per export (startup refuses beyond) and at least 2^39 mutations
+of one object per instance (past the last value a mutation fails with
+SERVERFAULT before it takes effect). `change_attr_type` is not advertised, so no ordering is promised.
 
 ### Exclusive creation
 
@@ -1202,7 +1205,9 @@ attachment [reserves a write verifier](crates/glidenfs/src/volume/epoch.rs)
 under the export lock before serving. Persist the next counter with the
 same file sync, rename and directory sync used by client snapshots.
 A failed barrier aborts startup. A crash can skip a value. An exhausted
-counter stops new attachments. WRITE and COMMIT read the same immutable
+counter stops new attachments. The verifier is the instance's first
+[change value](#how-do-file-timestamps-change), counter and random start, under
+a fixed export mask. WRITE and COMMIT read the same immutable
 eight bytes without touching the counter file. This requires the
 [provisioning and fencing contract](verify/restart.md#server-contract).
 Ephemeral exports still draw a random verifier.
@@ -1210,9 +1215,27 @@ Ephemeral exports still draw a random verifier.
 The epoch record also keeps a snapshot floor. Each client snapshot is
 stamped with the epoch that wrote it, and startup refuses a snapshot older
 than the floor or not older than the counter with a typed rollback error,
-so restoring only one of the two files is detected. Restoring the whole
-volume directory is not detectable by the server and needs a counter held
-outside the volume (operator action).
+so restoring only one of the two files is detected.
+
+### Starting from an older copy
+
+Restoring the whole volume (a snapshot, a lost machine) takes the counter, the
+key and the client records back together, and the server cannot detect it.
+
+| What a client holds from the lost instances | After the restore |
+| --- | --- |
+| Write verifier of an UNSTABLE write | differs (2^-39 per pair), so COMMIT makes the client send the data again |
+| Change value, READDIR cookie verifier | differs (2^-39 per pair), so caches are read again |
+| Client ID, session, stateid | random per instance: refused as stale or bad |
+| Filehandle | an object the copy does not hold is STALE |
+| Right to reclaim | **not safe by itself**: an older record can name a client that has since lost its state, which [§8.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.3) says must be refused |
+| Revocation marker made after the copy | gone |
+
+So whoever restores removes `.glidenfs-clients` before the next start: every
+reclaim is then NFS4ERR_NO_GRACE and clients learn they lost their locks. A
+client that connected only after the copy has no record and is refused either
+way. It does not serve a revoked export again. Data that was reported stable and
+is not in the copy is lost; no verifier brings it back.
 
 **Storage contract.** A FILE_SYNC4 or DATA_SYNC4 reply, and COMMIT, rely on
 `fsync` and the mount's flush meaning what they say. The server refuses

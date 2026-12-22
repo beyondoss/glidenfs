@@ -1,7 +1,14 @@
 //! A recovery export holds its root lock from before reservation until
 //! the last worker exits. Only the launcher provisions a new lineage.
+//!
+//! The counter lives in the volume, so a volume started from an older copy
+//! counts the same values again. Each start therefore also draws a nonce,
+//! which the write verifier and the change values carry beside the counter.
 use super::durable::Directory;
-use glidenfs_kernels::commit::{encode_epoch, next_epoch};
+use glidenfs_kernels::{
+    change::seed,
+    commit::{encode_epoch, next_epoch},
+};
 use rustix::fs::OFlags;
 use std::{
     fs::File,
@@ -105,7 +112,8 @@ fn read(dir: &Directory, key: &[u8; 32], handle: &[u8]) -> io::Result<(u64, u64,
 /// later snapshot. A snapshot older than the one the previous instance
 /// loaded, or not older than this instance, is a partial restore.
 /// Restoring the whole directory (snapshot, counter and key together) is
-/// invisible here: that needs a counter held outside the volume.
+/// invisible here, and its client records may name clients that have since
+/// lost their state: whoever restores removes the snapshot.
 pub(super) fn bind(
     private: &File,
     key: &[u8; 32],
@@ -134,7 +142,12 @@ pub(super) fn bind(
     Ok(epoch)
 }
 
-pub(super) fn reserve(private: &File, key: &[u8; 32], handle: &[u8]) -> io::Result<[u8; 8]> {
+pub(super) fn reserve(
+    private: &File,
+    key: &[u8; 32],
+    handle: &[u8],
+    nonce: u64,
+) -> io::Result<[u8; 8]> {
     let dir = Directory::of(private)?;
     let (last, floor, binding) = read(&dir, key, handle)?;
     //= rfc8881.txt#section-18.3.3
@@ -148,7 +161,8 @@ pub(super) fn reserve(private: &File, key: &[u8; 32], handle: &[u8]) -> io::Resu
     //# loss of uncommitted data.  Most commonly this occurs when the server
     //# is restarted; however, other events at the server may result in
     //# uncommitted data loss as well.
-    let Some(next) = next_epoch(last) else {
+    let Some((next, start)) = next_epoch(last).and_then(|next| Some((next, seed(next, nonce)?)))
+    else {
         return Err(io::Error::other("write verifier epoch exhausted"));
     };
     // A crash can skip an unused epoch. Publish only after both syncs.
@@ -159,7 +173,7 @@ pub(super) fn reserve(private: &File, key: &[u8; 32], handle: &[u8]) -> io::Resu
     //# the data and metadata at a level less than that requested by the
     //# client.
     dir.replace(FILE, TEMP, &record(next, floor, binding.as_bytes()))?;
-    Ok(encode_epoch(next, mask(key)).to_be_bytes())
+    Ok(encode_epoch(start, mask(key)).to_be_bytes())
 }
 
 fn mask(key: &[u8; 32]) -> u64 {
@@ -171,16 +185,16 @@ fn mask(key: &[u8; 32]) -> u64 {
     u64::from_be_bytes(mask)
 }
 
-/// The counter a verifier from `reserve` carries. The change attribute folds
-/// it into every value (`glidenfs_kernels::change`), so a later instance never
-/// repeats an earlier one's value.
-pub(super) fn counter(verifier: [u8; 8], key: &[u8; 32]) -> u64 {
+/// The first change value of the instance, which its verifier from `reserve`
+/// carries under the mask (`glidenfs_kernels::change`).
+pub(super) fn first_change(verifier: [u8; 8], key: &[u8; 32]) -> u64 {
     u64::from_be_bytes(verifier) ^ mask(key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glidenfs_kernels::change::MAX_EPOCH;
     use std::path::Path;
     use std::{
         fs::{self, DirBuilder, OpenOptions},
@@ -219,20 +233,20 @@ mod tests {
     fn every_attachment_reserves_a_distinct_decodable_verifier() -> io::Result<()> {
         fixture(|dir| {
             create(&dir.join(FILE), NEW)?;
-            let first = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT)?);
-            let mask = first ^ 1;
+            let first = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT, 0)?);
+            let mask = first ^ (1 << 40);
             let mut seen = std::collections::HashSet::from([first]);
             for epoch in 2..=64u64 {
-                let verifier = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT)?);
-                assert_eq!(verifier ^ mask, epoch);
+                let verifier = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT, 0)?);
+                assert_eq!(verifier ^ mask, epoch << 40);
                 assert!(seen.insert(verifier));
             }
             // A different export identity has its own counter, never this one.
             let other = dir.join("other");
             DirBuilder::new().mode(0o700).create(&other)?;
             create(&other.join(FILE), NEW)?;
-            let theirs = u64::from_be_bytes(reserve(&File::open(other)?, &KEY, b"other root")?);
-            assert_eq!(theirs ^ mask, 1);
+            let theirs = u64::from_be_bytes(reserve(&File::open(other)?, &KEY, b"other root", 0)?);
+            assert_eq!(theirs ^ mask, 1 << 40);
             Ok(())
         })
     }
@@ -243,16 +257,16 @@ mod tests {
         fixture(|dir| {
             let file = dir.join(FILE);
             create(&file, NEW)?;
-            let first = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT)?);
+            let first = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT, 0)?);
             let before = fs::read(&file)?;
             assert_eq!(before.len(), WIDTH);
             let temp = dir.join(TEMP);
             fs::create_dir(&temp)?;
-            assert!(reserve(&File::open(dir)?, &KEY, ROOT).is_err());
+            assert!(reserve(&File::open(dir)?, &KEY, ROOT, 0).is_err());
             assert_eq!(fs::read(&file)?, before);
             fs::remove_dir(&temp)?;
             create(&temp, b"interrupted")?;
-            let second = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT)?);
+            let second = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT, 0)?);
             //= rfc8881.txt#section-18.3.3
             //= type=test
             //# The server returns a write verifier upon successful completion of the
@@ -265,9 +279,9 @@ mod tests {
             //# loss of uncommitted data.  Most commonly this occurs when the server
             //# is restarted; however, other events at the server may result in
             //# uncommitted data loss as well.
-            assert_eq!(first ^ second, 1 ^ 2);
+            assert_eq!(first ^ second, (1 ^ 2) << 40);
             assert!(!temp.try_exists()?);
-            let third = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT)?);
+            let third = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT, 0)?);
             //= rfc8881.txt#section-18.32.3
             //= type=test
             //# The only
@@ -275,7 +289,7 @@ mod tests {
             //# without changing the value of writeverf and that it will not commit
             //# the data and metadata at a level less than that requested by the
             //# client.
-            assert_eq!(second ^ third, 2 ^ 3);
+            assert_eq!(second ^ third, (2 ^ 3) << 40);
             assert_ne!(third, first);
             assert_eq!(fs::metadata(file)?.permissions().mode() & 0o7777, 0o600);
             Ok(())
@@ -287,13 +301,13 @@ mod tests {
     fn missing_damaged_foreign_and_exhausted_epochs_stop_startup() -> io::Result<()> {
         fixture(|dir| {
             let file = dir.join(FILE);
-            let attempt = || reserve(&File::open(dir)?, &KEY, ROOT);
+            let attempt = || reserve(&File::open(dir)?, &KEY, ROOT, 0);
             assert!(attempt().is_err());
             create(&file, NEW)?;
             attempt()?;
             let good = fs::read(&file)?;
-            assert!(reserve(&File::open(dir)?, &[42; 32], ROOT).is_err());
-            assert!(reserve(&File::open(dir)?, &KEY, b"replacement").is_err());
+            assert!(reserve(&File::open(dir)?, &[42; 32], ROOT, 0).is_err());
+            assert!(reserve(&File::open(dir)?, &KEY, b"replacement", 0).is_err());
             assert_eq!(fs::read(&file)?, good);
             for len in 0..WIDTH {
                 fs::write(
@@ -322,10 +336,10 @@ mod tests {
                 fs::write(&file, record(epoch, floor, binding.as_bytes()))?;
                 assert!(attempt().is_err(), "epoch {epoch} floor {floor}");
             }
-            fs::write(&file, record(u64::MAX - 1, 0, binding.as_bytes()))?;
+            fs::write(&file, record(MAX_EPOCH - 1, 0, binding.as_bytes()))?;
             attempt()?;
             assert!(attempt().is_err());
-            assert_eq!(fs::read(&file)?, record(u64::MAX, 0, binding.as_bytes()));
+            assert_eq!(fs::read(&file)?, record(MAX_EPOCH, 0, binding.as_bytes()));
             Ok(())
         })
     }
@@ -344,17 +358,17 @@ mod tests {
         fixture(|dir| {
             create(&dir.join(FILE), NEW)?;
             // Boot 1 (epoch 1): no snapshot yet.
-            reserve(&File::open(dir)?, &KEY, ROOT)?;
+            reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             assert_eq!(bind(&File::open(dir)?, &KEY, ROOT, None)?, 1);
             // Boot 2 (epoch 2): the snapshot written in boot 1 is stamp 1.
-            reserve(&File::open(dir)?, &KEY, ROOT)?;
+            reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             assert_eq!(bind(&File::open(dir)?, &KEY, ROOT, Some(1))?, 2);
             // Boot 3 loads a snapshot rewritten in boot 2 (stamp 2).
-            reserve(&File::open(dir)?, &KEY, ROOT)?;
+            reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             assert_eq!(bind(&File::open(dir)?, &KEY, ROOT, Some(2))?, 3);
             // Boot 4: an operator restored the stamp-1 snapshot with the
             // newer counter. Floor is 2.
-            reserve(&File::open(dir)?, &KEY, ROOT)?;
+            reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             let before = fs::read(dir.join(FILE))?;
             assert_eq!(
                 rolled_back(bind(&File::open(dir)?, &KEY, ROOT, Some(1))),
@@ -385,7 +399,7 @@ mod tests {
                 rolled_back(bind(&File::open(dir)?, &KEY, ROOT, Some(2))),
                 Some((2, 3, 4))
             );
-            reserve(&File::open(dir)?, &KEY, ROOT)?;
+            reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             assert_eq!(
                 rolled_back(bind(&File::open(dir)?, &KEY, ROOT, Some(2))),
                 Some((2, 3, 5))
@@ -403,7 +417,7 @@ mod tests {
         fixture(|dir| {
             create(&dir.join(FILE), NEW)?;
             let boot = || -> io::Result<(Snapshot, Records)> {
-                reserve(&File::open(dir)?, &KEY, ROOT)?;
+                reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
                 let (mut snapshot, records) = Snapshot::load(&File::open(dir)?, &KEY)?;
                 let epoch = bind(&File::open(dir)?, &KEY, ROOT, snapshot.loaded())?;
                 snapshot.stamp_with(epoch);
@@ -463,14 +477,14 @@ mod tests {
                 }
                 let path = dir.join(name);
                 symlink(&other, &path)?;
-                assert!(reserve(&File::open(dir)?, &KEY, ROOT).is_err());
+                assert!(reserve(&File::open(dir)?, &KEY, ROOT, 0).is_err());
                 fs::remove_file(&path)?;
                 fs::hard_link(&other, &path)?;
-                assert!(reserve(&File::open(dir)?, &KEY, ROOT).is_err());
+                assert!(reserve(&File::open(dir)?, &KEY, ROOT, 0).is_err());
                 fs::remove_file(&path)?;
                 create(&path, NEW)?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-                assert!(reserve(&File::open(dir)?, &KEY, ROOT).is_err());
+                assert!(reserve(&File::open(dir)?, &KEY, ROOT, 0).is_err());
                 fs::remove_file(path)?;
             }
             assert_eq!(fs::read(other)?, NEW);
@@ -504,7 +518,7 @@ mod tests {
         let Some(dir) = std::env::var_os(DIR) else {
             return Ok(());
         };
-        reserve(&File::open(Path::new(&dir))?, &KEY, ROOT)?;
+        reserve(&File::open(Path::new(&dir))?, &KEY, ROOT, 0)?;
         Err(io::Error::other("the fault did not fire"))
     }
 
@@ -515,7 +529,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         fixture(|dir| {
             create(&dir.join(FILE), NEW)?;
-            let first = reserve(&File::open(dir)?, &KEY, ROOT)?;
+            let first = reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             let before = fs::read(dir.join(FILE))?;
             let status = child(dir, "epoch-staged=kill")?.wait()?;
             assert_eq!(status.signal(), Some(9));
@@ -533,7 +547,7 @@ mod tests {
             assert_eq!(stalled.wait()?.signal(), Some(9));
             assert_eq!(fs::read(dir.join(FILE))?, before);
             // Recovery: the next instance publishes, and differs from every earlier one.
-            let next = reserve(&File::open(dir)?, &KEY, ROOT)?;
+            let next = reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
             assert_ne!(next, first);
             assert_ne!(fs::read(dir.join(FILE))?, before);
             Ok(())
