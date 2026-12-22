@@ -2,16 +2,19 @@
 //! paths, process working-directory changes or path concatenation during lookup.
 use crate::status::{
     ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, ISDIR, NAMETOOLONG, NO_FH, NOENT, NOTDIR,
-    NOTSUPP, ROFS, SERVERFAULT, STALE, SYMLINK, WRONG_TYPE, XDEV,
+    ROFS, SERVERFAULT, STALE, SYMLINK, WRONG_TYPE, XDEV,
 };
 use crate::{
     ids::ClientId,
-    nfs::{Budget, Op},
+    nfs::{Budget, FileOp},
     random::random,
     sync::lock,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
-use glidenfs_kernels::shares::{Modes, Scan};
+use glidenfs_kernels::{
+    opcode::{Gate, OpCode},
+    shares::{Modes, Scan},
+};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
 use std::{
     collections::{HashMap, HashSet},
@@ -855,55 +858,60 @@ impl Files<'_> {
         Ok(())
     }
     /// Run one decoded operation on the current filehandle.
-    pub(crate) fn execute(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget) -> Result<()> {
-        let code = op.code();
-        // Leave state release and exact replay available after storage loss.
-        if matches!(code, 11 | 13 | 25 | 28 | 29 | 34 | 38) {
-            self.volume.ordinary_io()?;
-        } else if code == 6 {
-            self.volume.recovery_ready()?;
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn execute(
+        &mut self,
+        op: &FileOp<'_>,
+        out: &mut Output,
+        budget: Budget,
+    ) -> Result<()> {
+        let storage = op.code().storage();
+        match storage.gate {
+            Gate::Open => {}
+            Gate::Io => self.volume.ordinary_io()?,
+            Gate::Recovery => self.volume.recovery_ready()?,
         }
-        if matches!(code, 5 | 6 | 11 | 25 | 28 | 29 | 34 | 38) {
+        if storage.writeback {
             self.volume.writeback.ready()?;
         }
         match op {
-            Op::PutPubFh | Op::PutRootFh => self.set(Handle::Pseudo),
-            Op::PutFh(id) => {
+            FileOp::PutPubFh | FileOp::PutRootFh => self.set(Handle::Pseudo),
+            FileOp::PutFh(id) => {
                 self.set(if *id == self.volume.pseudo {
                     Handle::Pseudo
                 } else {
                     Handle::Real(self.volume.lookup(id)?)
                 });
             }
-            Op::SaveFh => self.saved = Some((self.handle()?.clone(), self.state)),
-            Op::RestoreFh => self.restore_fh()?,
-            Op::Lookup(name) => self.set(Handle::Real(self.child(component(name)?)?)),
-            Op::LookupP => self.set(self.parent()?),
-            Op::Secinfo(secinfo) => self.secinfo(secinfo, out, budget)?,
-            Op::GetFh => out.opaque(match self.handle()? {
+            FileOp::SaveFh => self.saved = Some((self.handle()?.clone(), self.state)),
+            FileOp::RestoreFh => self.restore_fh()?,
+            FileOp::Lookup(name) => self.set(Handle::Real(self.child(component(name)?)?)),
+            FileOp::LookupP => self.set(self.parent()?),
+            FileOp::Secinfo(secinfo) => self.secinfo(secinfo, out, budget)?,
+            FileOp::GetFh => out.opaque(match self.handle()? {
                 Handle::Pseudo => &self.volume.pseudo,
                 Handle::Real(n) => &n.id,
             })?,
-            Op::Create(args) => self.create(args, out, budget)?,
-            Op::Link(name) => self.link(name, out, budget)?,
-            Op::ReadLink => self.readlink(out)?,
-            Op::Rename { old, new } => self.rename((old, new), out, budget)?,
-            Op::Setattr(args) => self.setattrs(args, out, budget)?,
-            Op::Lock(args) | Op::Lockt(args) => self.locks(args, out, budget)?,
-            Op::Locku(args) => self.unlock(args, out, budget)?,
-            Op::FreeStateid(id) => self.free_lock_stateid(*id, budget)?,
-            Op::Getattr(bits) => self.attrs(*bits, out)?,
-            Op::Verify(args) => self.verify(args, out)?,
-            Op::Readdir(args) => self.list(args, out, budget)?,
-            Op::Access(requested) => out.words(&self.handle()?.access(*requested)?),
-            Op::OpenDowngrade(args) => self.downgrade(args, out, budget)?,
-            Op::TestStateid(ids) => self.test_stateids(ids, out)?,
-            Op::Close(id) => self.close(*id, out, budget)?,
-            Op::Write(args) => self.write(args, out, budget)?,
-            Op::Read(args) => self.read(args, out, budget)?,
-            Op::Commit => self.commit(out, budget)?,
-            Op::Remove(name) => self.remove(name, out, budget)?,
-            _ => return Err(NOTSUPP),
+            FileOp::Create(args) => self.create(args, out, budget)?,
+            FileOp::Link(name) => self.link(name, out, budget)?,
+            FileOp::ReadLink => self.readlink(out)?,
+            FileOp::Rename { old, new } => self.rename((old, new), out, budget)?,
+            FileOp::Setattr(args) => self.setattrs(args, out, budget)?,
+            FileOp::Lock(args) | FileOp::Lockt(args) => self.locks(args, out, budget)?,
+            FileOp::Locku(args) => self.unlock(args, out, budget)?,
+            FileOp::FreeStateid(id) => self.free_lock_stateid(*id, budget)?,
+            FileOp::Getattr(bits) => self.attrs(*bits, out)?,
+            FileOp::Verify(args) => self.verify(args, out)?,
+            FileOp::Readdir(args) => self.list(args, out, budget)?,
+            FileOp::Access(requested) => out.words(&self.handle()?.access(*requested)?),
+            FileOp::OpenDowngrade(args) => self.downgrade(args, out, budget)?,
+            FileOp::TestStateid(ids) => self.test_stateids(ids, out)?,
+            FileOp::Close(id) => self.close(*id, out, budget)?,
+            FileOp::Write(args) => self.write(args, out, budget)?,
+            FileOp::Read(args) => self.read(args, out, budget)?,
+            FileOp::Commit => self.commit(out, budget)?,
+            FileOp::Remove(name) => self.remove(name, out, budget)?,
+            FileOp::Open(request) => self.open_request(request, out, budget)?,
         }
         Ok(())
     }

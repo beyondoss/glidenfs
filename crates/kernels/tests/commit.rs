@@ -68,7 +68,7 @@ fn success_preserves_the_prefix_and_appends_one_opaque_verifier() {
 
 #[test]
 fn commit_finishes_on_each_error_without_an_error_payload() {
-    use glidenfs_kernels::reply::finish_operation;
+    use glidenfs_kernels::{opcode::OpCode, reply::finish_operation};
 
     for index in [0, 1, 6, u32::MAX - 1] {
         for status in ALLOWED {
@@ -78,20 +78,25 @@ fn commit_finishes_on_each_error_without_an_error_payload() {
             let header = out.clone();
             out.extend_from_slice(b"leftover");
             assert_eq!(
-                finish_operation(&mut out, header.len(), 5, index, Some(status)),
+                finish_operation(&mut out, header.len(), OpCode::Commit, index, Some(status)),
                 Some((status, index + 1))
             );
             assert_eq!(out, header);
         }
     }
     let mut out = b"prefixverifier".to_vec();
-    assert_eq!(finish_operation(&mut out, 6, 5, 2, None), None);
+    assert_eq!(finish_operation(&mut out, 6, OpCode::Commit, 2, None), None);
     assert_eq!(out, b"prefixverifier");
 }
 
 #[test]
 fn result_cleanup_preserves_setattr_and_denied_lock_payloads() {
-    for (opcode, status) in [(34, 5), (12, 10010), (13, 10010)] {
+    use glidenfs_kernels::opcode::OpCode;
+    for (opcode, status) in [
+        (OpCode::Setattr, 5),
+        (OpCode::Lock, 10010),
+        (OpCode::Lockt, 10010),
+    ] {
         let mut out = b"headerbody".to_vec();
         assert_eq!(
             glidenfs_kernels::reply::finish_operation(&mut out, 6, opcode, 3, Some(status)),

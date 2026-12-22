@@ -338,8 +338,8 @@ impl Files<'_> {
         })();
         out.0.truncate(start);
         match (args.op, result?) {
-            (17, true) => Err(SAME),
-            (37, false) => Err(NOT_SAME),
+            (OpCode::Nverify, true) => Err(SAME),
+            (OpCode::Verify, false) => Err(NOT_SAME),
             _ => Ok(()),
         }
     }

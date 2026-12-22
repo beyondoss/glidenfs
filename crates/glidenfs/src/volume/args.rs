@@ -14,6 +14,7 @@ use super::{
     state::StateId,
 };
 use crate::xdr::{BAD_XDR, Input, Result, refusable};
+use glidenfs_kernels::opcode::OpCode;
 
 /// NFS4_OPAQUE_LIMIT as this server applies it to lock and open owners
 /// (RFC 8881 §18.10.1).
@@ -104,17 +105,17 @@ impl DowngradeArgs {
 
 /// VERIFY4args and NVERIFY4args (RFC 8881 §§18.31.1, 18.15.1). `op` says which.
 pub(crate) struct VerifyArgs<'a> {
-    pub(super) op: u32,
+    pub(super) op: OpCode,
     pub(super) mask: Bitmap<'a>,
     pub(super) expected: &'a [u8],
 }
 
 impl<'a> VerifyArgs<'a> {
     /// The opcode: NVERIFY or VERIFY.
-    pub(crate) fn code(&self) -> u32 {
+    pub(crate) fn code(&self) -> OpCode {
         self.op
     }
-    pub(crate) fn decode(op: u32, x: &mut Input<'a>) -> Result<Self> {
+    pub(crate) fn decode(op: OpCode, x: &mut Input<'a>) -> Result<Self> {
         Ok(Self {
             op,
             mask: Bitmap::read(x)?,
@@ -235,11 +236,11 @@ pub(crate) enum Secinfo<'a> {
 
 impl<'a> Secinfo<'a> {
     /// The opcode: SECINFO for a name, else SECINFO_NO_NAME.
-    pub(crate) fn code(&self) -> u32 {
+    pub(crate) fn code(&self) -> OpCode {
         if matches!(self, Self::Name(_)) {
-            33
+            OpCode::Secinfo
         } else {
-            52
+            OpCode::SecinfoNoName
         }
     }
     /// SECINFO: a name.
@@ -322,13 +323,13 @@ fn lock_type(x: &mut Input<'_>) -> Result<u32> {
 }
 
 impl<'a> LockArgs<'a> {
-    /// LOCK (`op` 12) or LOCKT (13).
-    pub(crate) fn decode(op: u32, x: &mut Input<'a>) -> Result<Self> {
+    /// LOCK or LOCKT, as `op` says.
+    pub(crate) fn decode(op: OpCode, x: &mut Input<'a>) -> Result<Self> {
         let kind = lock_type(x)?;
-        let reclaim = op == 12 && x.boolean()?;
+        let reclaim = op == OpCode::Lock && x.boolean()?;
         let offset = x.quad()?;
         let length = x.quad()?;
-        let owner = if op == 13 {
+        let owner = if op == OpCode::Lockt {
             x.quad()?; // clientid
             LockOwner::Named(x.opaque(OWNER_LIMIT)?)
         } else if x.boolean()? {

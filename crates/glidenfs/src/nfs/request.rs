@@ -6,13 +6,14 @@
 //! value that owns everything it needs: the reader runs it at once, or moves
 //! it to a worker with its record.
 use super::{Budget, Op, RunsOn, decode, decode::Ops, decode::Slot};
-use crate::status::{NO_FH, SERVERFAULT, WRONGSEC};
+use crate::status::{NO_FH, OK, SERVERFAULT, WRONGSEC};
 use crate::{
     session::{Bindings, MAX_OPS, Reservation, Session},
     volume::Files,
     xdr::{BAD_XDR, Input, Output, Result},
 };
 use glidenfs_kernels::admission::Principal;
+use glidenfs_kernels::opcode::OpCode;
 
 /// Where the COMPOUND header's status and result count go in the reply.
 #[derive(Clone, Copy)]
@@ -117,12 +118,14 @@ impl Execution<'_> {
     // One operation, after SEQUENCE.
     fn run(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget, following: u32) -> Result<()> {
         let export = self.export;
-        export
-            .volume
-            .errors
-            .during(op.code(), || self.dispatch(op, out, budget, following))
+        export.volume.errors.during(op.code().wire(), || {
+            self.dispatch(op, out, budget, following)
+        })
     }
 
+    // Runs every operation after SEQUENCE; `Files::execute` takes the
+    // filehandle's. Neither match has a catch-all.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn dispatch(
         &mut self,
         op: &Op<'_>,
@@ -135,7 +138,6 @@ impl Execution<'_> {
         let principal = &self.conn.as_ref().and_then(|c| c.principal.clone());
         match op {
             Op::Refused { status, .. } => Err(*status),
-            Op::Open(request) => files.open_request(request, out, budget),
             Op::BackchannelCtl(offer) => session.backchannel_ctl(offer, budget, &export.sessions),
             Op::ExchangeId(args) => principal.clone().ok_or(SERVERFAULT).and_then(|who| {
                 export
@@ -178,7 +180,10 @@ impl Execution<'_> {
                     export.volume.complete(session.client)
                 }
             }
-            _ => files.execute(op, out, budget),
+            Op::File(op) => files.execute(op, out, budget),
+            // Decoding answers these as refusals anywhere after the first
+            // operation, and only the first is SEQUENCE.
+            Op::Misplaced(_) | Op::Sequence(_) | Op::BindConn { .. } => Err(SERVERFAULT),
         }
     }
 }
@@ -186,8 +191,13 @@ impl Execution<'_> {
 // RFC 8881 §2.6.3.1.1.5: a put-filehandle operation made under a service the
 // export refuses fails WRONGSEC, except when SECINFO or SECINFO_NO_NAME follows
 // so the client can learn the accepted ones.
-fn refuse_wrongsec(wrongsec: bool, op: u32, next: u32, result: Result<()>) -> Result<()> {
-    if wrongsec && matches!(op, 22 | 23 | 24 | 31) && result.is_ok() && !matches!(next, 33 | 52) {
+fn refuse_wrongsec(
+    wrongsec: bool,
+    op: OpCode,
+    next: Option<OpCode>,
+    result: Result<()>,
+) -> Result<()> {
+    if wrongsec && op.puts_filehandle() && result.is_ok() && !next.is_some_and(OpCode::is_secinfo) {
         Err(WRONGSEC)
     } else {
         result
@@ -196,7 +206,7 @@ fn refuse_wrongsec(wrongsec: bool, op: u32, next: u32, result: Result<()>) -> Re
 
 // Write a failed operation's status into its header; the status, if any.
 fn record_error(
-    op: u32,
+    op: OpCode,
     offset: usize,
     result: Result<()>,
     out: &mut Output,
@@ -210,8 +220,8 @@ fn record_error(
     //# };
     let error = if let Err(e) = result {
         #[cfg(debug_assertions)]
-        crate::report::report(format_args!("operation={op} status={}", e.0));
-        if op == 34 && out.0.len() == offset + 8 {
+        crate::report::report(format_args!("operation={} status={}", op.wire(), e.0));
+        if op == OpCode::Setattr && out.0.len() == offset + 8 {
             out.word(0);
         }
         out.patch(offset + 4, e.0)?;
@@ -255,7 +265,7 @@ fn execute(
         let op = ops.get(index).ok_or(SERVERFAULT)?;
         let code = op.code();
         let offset = out.0.len();
-        out.words(&[code, 0]);
+        out.words(&[code.wire(), OK.0]);
         let following = count - index - 1;
         // Skip the TCP record marker in the negotiated response size.
         let budget = Budget::new(
@@ -266,7 +276,7 @@ fn execute(
         .before(ops.code(index + 1), ops.code(index + 2));
         // Earlier operations in this COMPOUND may have blocked past another
         // client's deadline. Recheck before granting a lock or share.
-        let result = if matches!(code, 12 | 13 | 18) {
+        let result = if code.grants_state() {
             export
                 .sessions
                 .expire(&export.volume, std::time::Instant::now())
@@ -297,5 +307,5 @@ fn execute(
             return Ok(stop);
         }
     }
-    Ok((0, count))
+    Ok((OK.0, count))
 }

@@ -1,16 +1,18 @@
 //! RFC 8881 §2.10.6.4. Before committing any change, fit its success
 //! result and at least the next operation's failure into the same reply.
+use crate::status::REP_TOO_BIG;
 use crate::xdr::{Input, Result, Status};
-use glidenfs_kernels::reply;
+use glidenfs_kernels::{opcode::OpCode, reply};
 
 /// The bytes a failure of the operation that follows `x` takes in the reply.
 pub(crate) fn error_size(x: &Input<'_>) -> usize {
     // A truncated opcode takes the status-only error path.
-    reply::error_size(Input(x.0).word().unwrap_or(0))
+    reply::error_size(peek(&mut Input(x.0)))
 }
 
-/// GETFH's opcode, which OPEN and CREATE reserve room for (RFC 8881 §18.8).
-const GETFH: u32 = 10;
+fn peek(x: &mut Input<'_>) -> Option<OpCode> {
+    x.word().ok().and_then(OpCode::from_wire)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
@@ -18,10 +20,10 @@ pub(crate) struct Budget {
     room: usize,
     following: u32,
     overflow: u32,
-    // The opcodes of the next two operations of the COMPOUND, 0 where there
-    // is none: the reserve for the next failure depends on them.
-    next: u32,
-    then: u32,
+    // The opcodes of the next two operations of the COMPOUND, where there are
+    // any: the reserve for the next failure depends on them.
+    next: Option<OpCode>,
+    then: Option<OpCode>,
 }
 
 impl Budget {
@@ -29,9 +31,9 @@ impl Budget {
     pub(crate) const UNLIMITED: Self = Self {
         room: usize::MAX,
         following: 0,
-        overflow: 10066,
-        next: 0,
-        then: 0,
+        overflow: REP_TOO_BIG.0,
+        next: None,
+        then: None,
     };
 
     pub(super) fn new(room: usize, following: u32, overflow: u32) -> Self {
@@ -39,13 +41,13 @@ impl Budget {
             room,
             following,
             overflow,
-            next: 0,
-            then: 0,
+            next: None,
+            then: None,
         }
     }
 
     /// The opcodes of the operations after this one.
-    pub(super) fn before(self, next: u32, then: u32) -> Self {
+    pub(super) fn before(self, next: Option<OpCode>, then: Option<OpCode>) -> Self {
         Self { next, then, ..self }
     }
 
@@ -54,8 +56,8 @@ impl Budget {
     #[cfg(test)]
     pub(crate) fn peeking(self, rest: &Input<'_>) -> Self {
         let mut x = Input(rest.0);
-        let next = x.word().unwrap_or(0);
-        let then = x.word().unwrap_or(0);
+        let next = peek(&mut x);
+        let then = peek(&mut x);
         self.before(next, then)
     }
 
@@ -81,7 +83,8 @@ impl Budget {
     }
 
     fn with_handle(self, bytes: usize) -> Result<()> {
-        if self.following != 0 && self.next == GETFH {
+        // OPEN and CREATE reserve room for the GETFH after them (RFC 8881 §18.8).
+        if self.following != 0 && self.next == Some(OpCode::Getfh) {
             // OPEN and CREATE always return a pinned child with a 16-byte FH.
             // GETFH needs opcode, status, length and that handle.
             return Self {

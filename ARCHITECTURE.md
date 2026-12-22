@@ -258,8 +258,15 @@ still stop the process. A slot reserves neither a descriptor nor OS memory.
 
 SEQUENCE's admission leaves one value, `nfs::Admitted` (`nfs/request.rs`), and
 running it is the only way the operations after SEQUENCE execute. Where it runs
-is decided per operation by `Op::runs_on` (`nfs/op.rs`), an exhaustive match; a
-COMPOUND takes the strictest of its operations:
+is decided per operation by `OpCode::runs_on`, an exhaustive match; a COMPOUND
+takes the strictest of its operations (a refused one is `Either`):
+
+Every operation number of RFC 8881 is a variant of
+[`OpCode`](crates/kernels/src/opcode.rs), which also says which are not served
+and what storage each needs. `Execution::dispatch` (`nfs/request.rs`) runs what
+follows SEQUENCE and hands the filehandle's operations (`FileOp`) to
+`Files::execute`. Those matches have no catch-all, so a new operation does not
+compile until each handles it.
 
 | `RunsOn` | Operations | Thread |
 | --- | --- | --- |

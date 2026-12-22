@@ -14,30 +14,19 @@ use crate::{
     },
     xdr::{Result, Status},
 };
-
-/// Which thread may run an operation; a COMPOUND takes the greatest of its
-/// operations'.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RunsOn {
-    /// It cannot block: the reader may run it when nothing else is waiting.
-    Either,
-    /// It can block: a worker runs it if one is free.
-    Worker,
-    /// Only the connection's reader has what it needs.
-    Reader,
-}
+use glidenfs_kernels::opcode::{OpCode, RunsOn};
 
 pub(crate) enum Op<'a> {
     /// An operation the server answers with `status` without looking at its
     /// arguments. Nothing after it is decoded. `code` is the opcode its reply
     /// carries.
     Refused {
-        code: u32,
+        code: OpCode,
         status: Status,
     },
     /// A first operation that is not SEQUENCE or a lone session operation
     /// (RFC 8881 §2.10.6.2, §18.34.3). Nothing after it is decoded.
-    Misplaced(u32),
+    Misplaced(OpCode),
     Sequence(Sequence),
     BindConn {
         id: SessionId,
@@ -50,6 +39,12 @@ pub(crate) enum Op<'a> {
     /// A refusal in the callback offer is the operation's own answer.
     BackchannelCtl(Result<Offer>),
     ReclaimComplete(bool),
+    File(FileOp<'a>),
+}
+
+/// An operation on the current filehandle and its client's opens and locks,
+/// which [`Files::execute`](crate::volume::Files::execute) runs.
+pub(crate) enum FileOp<'a> {
     Access(u32),
     Close(StateId),
     Commit,
@@ -72,10 +67,7 @@ pub(crate) enum Op<'a> {
     Readdir(ReaddirArgs<'a>),
     ReadLink,
     Remove(&'a [u8]),
-    Rename {
-        old: &'a [u8],
-        new: &'a [u8],
-    },
+    Rename { old: &'a [u8], new: &'a [u8] },
     RestoreFh,
     SaveFh,
     Secinfo(Secinfo<'a>),
@@ -87,100 +79,34 @@ pub(crate) enum Op<'a> {
 
 impl Op<'_> {
     /// The opcode of this operation in the request and its reply (§18, §16.2.3).
-    pub(crate) fn code(&self) -> u32 {
+    pub(crate) fn code(&self) -> OpCode {
         match self {
             Self::Refused { code, .. } | Self::Misplaced(code) => *code,
-            Self::Access(_) => 3,
-            Self::Close(_) => 4,
-            Self::Commit => 5,
-            Self::Create(_) => 6,
-            Self::Getattr(_) => 9,
-            Self::GetFh => 10,
-            Self::Link(_) => 11,
-            Self::Lock(_) => 12,
-            Self::Lockt(_) => 13,
-            Self::Locku(_) => 14,
-            Self::Lookup(_) => 15,
-            Self::LookupP => 16,
-            Self::Verify(args) => args.code(),
-            Self::Open(_) => 18,
-            Self::OpenDowngrade(_) => 21,
-            Self::PutFh(_) => 22,
-            Self::PutPubFh => 23,
-            Self::PutRootFh => 24,
-            Self::Read(_) => 25,
-            Self::Readdir(_) => 26,
-            Self::ReadLink => 27,
-            Self::Remove(_) => 28,
-            Self::Rename { .. } => 29,
-            Self::RestoreFh => 31,
-            Self::SaveFh => 32,
-            Self::Secinfo(secinfo) => secinfo.code(),
-            Self::Setattr(_) => 34,
-            Self::Write(_) => 38,
-            Self::BackchannelCtl(_) => 40,
-            Self::BindConn { .. } => 41,
-            Self::ExchangeId(_) => 42,
-            Self::CreateSession(_) => 43,
-            Self::DestroySession(_) => 44,
-            Self::FreeStateid(_) => 45,
-            Self::Sequence(_) => 53,
-            Self::TestStateid(_) => 55,
-            Self::DestroyClientid(_) => 57,
-            Self::ReclaimComplete(_) => 58,
+            Self::Sequence(_) => OpCode::Sequence,
+            Self::BindConn { .. } => OpCode::BindConnToSession,
+            Self::ExchangeId(_) => OpCode::ExchangeId,
+            Self::CreateSession(_) => OpCode::CreateSession,
+            Self::DestroySession(_) => OpCode::DestroySession,
+            Self::DestroyClientid(_) => OpCode::DestroyClientid,
+            Self::BackchannelCtl(_) => OpCode::BackchannelCtl,
+            Self::ReclaimComplete(_) => OpCode::ReclaimComplete,
+            Self::File(op) => op.code(),
         }
     }
 
-    /// Where the operation may run. Every operation is named here: a new one
-    /// does not compile until it is placed.
+    /// Where the operation may run: nothing blocks to refuse one.
     pub(crate) fn runs_on(&self) -> RunsOn {
         match self {
-            // RFC 8881 §18.34 to §18.37 and §18.50: these read or change the
-            // state of the connection they came on.
-            Self::BindConn { .. }
+            Self::Refused { .. } | Self::Misplaced(_) => RunsOn::Either,
+            Self::Sequence(_)
+            | Self::BindConn { .. }
             | Self::ExchangeId(_)
             | Self::CreateSession(_)
             | Self::DestroySession(_)
-            | Self::DestroyClientid(_) => RunsOn::Reader,
-            // They read what the server or the kernel already holds: nothing
-            // is written, flushed or granted.
-            Self::Refused { .. }
-            | Self::Misplaced(_)
-            | Self::Sequence(_)
-            | Self::Access(_)
-            | Self::Getattr(_)
-            | Self::GetFh
-            | Self::Lookup(_)
-            | Self::LookupP
-            | Self::PutFh(_)
-            | Self::PutPubFh
-            | Self::PutRootFh
-            | Self::ReadLink
-            | Self::RestoreFh
-            | Self::SaveFh
-            | Self::Secinfo(_)
-            | Self::Verify(_) => RunsOn::Either,
-            // Data and metadata I/O, flushes, and the open and lock tables,
-            // which are held across flushes.
-            Self::BackchannelCtl(_)
+            | Self::DestroyClientid(_)
+            | Self::BackchannelCtl(_)
             | Self::ReclaimComplete(_)
-            | Self::Close(_)
-            | Self::Commit
-            | Self::Create(_)
-            | Self::FreeStateid(_)
-            | Self::Link(_)
-            | Self::Lock(_)
-            | Self::Lockt(_)
-            | Self::Locku(_)
-            | Self::Open(_)
-            | Self::OpenDowngrade(_)
-            | Self::Read(_)
-            | Self::Readdir(_)
-            | Self::Remove(_)
-            | Self::Rename { .. }
-            | Self::Setattr(_)
-            | Self::TestStateid(_)
-            | Self::Write(_) => RunsOn::Worker,
+            | Self::File(_) => self.code().runs_on(),
         }
     }
 
@@ -189,12 +115,50 @@ impl Op<'_> {
     pub(super) fn ends_decode(&self) -> bool {
         match self {
             Self::Refused { .. } | Self::Misplaced(_) => true,
-            Self::Create(args) => args.refused(),
-            Self::Setattr(args) => args.refused(),
-            Self::Open(args) => args.refused(),
+            Self::File(FileOp::Create(args)) => args.refused(),
+            Self::File(FileOp::Setattr(args)) => args.refused(),
+            Self::File(FileOp::Open(args)) => args.refused(),
             Self::BackchannelCtl(offer) => offer.is_err(),
             Self::CreateSession(args) => args.refused(),
             _ => false,
+        }
+    }
+}
+
+impl FileOp<'_> {
+    /// The opcode of this operation.
+    pub(crate) fn code(&self) -> OpCode {
+        match self {
+            Self::Access(_) => OpCode::Access,
+            Self::Close(_) => OpCode::Close,
+            Self::Commit => OpCode::Commit,
+            Self::Create(_) => OpCode::Create,
+            Self::FreeStateid(_) => OpCode::FreeStateid,
+            Self::Getattr(_) => OpCode::Getattr,
+            Self::GetFh => OpCode::Getfh,
+            Self::Link(_) => OpCode::Link,
+            Self::Lock(_) => OpCode::Lock,
+            Self::Lockt(_) => OpCode::Lockt,
+            Self::Locku(_) => OpCode::Locku,
+            Self::Lookup(_) => OpCode::Lookup,
+            Self::LookupP => OpCode::Lookupp,
+            Self::Open(_) => OpCode::Open,
+            Self::OpenDowngrade(_) => OpCode::OpenDowngrade,
+            Self::PutFh(_) => OpCode::Putfh,
+            Self::PutPubFh => OpCode::Putpubfh,
+            Self::PutRootFh => OpCode::Putrootfh,
+            Self::Read(_) => OpCode::Read,
+            Self::Readdir(_) => OpCode::Readdir,
+            Self::ReadLink => OpCode::Readlink,
+            Self::Remove(_) => OpCode::Remove,
+            Self::Rename { .. } => OpCode::Rename,
+            Self::RestoreFh => OpCode::Restorefh,
+            Self::SaveFh => OpCode::Savefh,
+            Self::Secinfo(secinfo) => secinfo.code(),
+            Self::Setattr(_) => OpCode::Setattr,
+            Self::TestStateid(_) => OpCode::TestStateid,
+            Self::Verify(args) => args.code(),
+            Self::Write(_) => OpCode::Write,
         }
     }
 }

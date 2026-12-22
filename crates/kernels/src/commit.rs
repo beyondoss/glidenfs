@@ -1,6 +1,7 @@
 //! NFSv4.1 COMMIT batches, storage failures and WRITE verifiers (RFC 8881 §§15, 18.3, 18.32).
 // Verus generates undocumented accessors for variants with fields.
 #![allow(missing_docs)]
+use crate::status as nfsstat;
 use vstd::prelude::*;
 
 verus! {
@@ -140,9 +141,9 @@ pub fn select(target: Target, taken: u64, dirty: bool) -> (choice: Batch)
 /// Only the storage path uses this subset of the operation's valid errors.
 /// Decoding, session, filehandle selection and reply budgets are separate.
 pub open spec fn storage_status(code: u32) -> bool {
-    // IO, ACCESS, ISDIR, STALE, SERVERFAULT, DELAY, SYMLINK, WRONG_TYPE
-    code == 5 || code == 13 || code == 21 || code == 70 || code == 10006
-        || code == 10008 || code == 10029 || code == 10083
+    code == nfsstat::IO || code == nfsstat::ACCESS || code == nfsstat::ISDIR
+        || code == nfsstat::STALE || code == nfsstat::SERVERFAULT || code == nfsstat::DELAY
+        || code == nfsstat::SYMLINK || code == nfsstat::WRONG_TYPE
 }
 
 /// Normalize a storage failure after checking the export fence.
@@ -151,18 +152,19 @@ pub fn storage_error(code: u32, fenced: bool) -> (status: u32)
     ensures
         storage_status(status),
         status != 0,
-        fenced ==> status == 5,
+        fenced ==> status == nfsstat::IO,
         !fenced && storage_status(code) ==> status == code,
-        !fenced && code == 1 ==> status == 13,
-        !fenced && !storage_status(code) && code != 1 ==> status == 10006,
+        !fenced && code == nfsstat::PERM ==> status == nfsstat::ACCESS,
+        !fenced && !storage_status(code) && code != nfsstat::PERM ==> status == nfsstat::SERVERFAULT,
 {
     if fenced {
-        return 5;
+        return nfsstat::IO;
     }
     match code {
-        1 => 13,
-        5 | 13 | 21 | 70 | 10006 | 10008 | 10029 | 10083 => code,
-        _ => 10006,
+        nfsstat::PERM => nfsstat::ACCESS,
+        nfsstat::IO | nfsstat::ACCESS | nfsstat::ISDIR | nfsstat::STALE | nfsstat::SERVERFAULT
+        | nfsstat::DELAY | nfsstat::SYMLINK | nfsstat::WRONG_TYPE => code,
+        _ => nfsstat::SERVERFAULT,
     }
 }
 

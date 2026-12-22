@@ -1,7 +1,8 @@
 //! Unit tests hand one operation's arguments over as XDR bytes. These run it
 //! the way a COMPOUND does: decode once, then execute the decoded operation.
 use super::*;
-use crate::nfs::decode_operation;
+use crate::nfs::{Op, decode_operation};
+use glidenfs_kernels::opcode::OpCode;
 
 impl Files<'_> {
     pub(crate) fn operation(
@@ -12,12 +13,16 @@ impl Files<'_> {
         budget: Budget,
     ) -> Result<()> {
         let mut slot = None;
-        decode_operation(code, x, &mut slot)?;
-        let op = slot.ok_or(BAD_XDR)?;
+        decode_operation(
+            OpCode::from_wire(code).unwrap_or(OpCode::Illegal),
+            x,
+            &mut slot,
+        )?;
         let budget = budget.peeking(x);
-        match &op {
-            Op::Open(request) => self.open_request(request, out, budget),
-            _ => self.execute(&op, out, budget),
+        match slot.ok_or(BAD_XDR)? {
+            Op::File(op) => self.execute(&op, out, budget),
+            Op::Refused { status, .. } => Err(status),
+            _ => Err(crate::status::SERVERFAULT),
         }
     }
 
@@ -27,7 +32,7 @@ impl Files<'_> {
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
-        self.operation(18, x, out, budget)
+        self.operation(OpCode::Open.wire(), x, out, budget)
     }
 
     pub(super) fn fd_wire(&self, x: &mut Input<'_>, access: u32) -> Result<IoFile<'_>> {

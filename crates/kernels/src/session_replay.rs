@@ -6,6 +6,7 @@
 //! request bytes only when `needs_identity` says they matter.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
+use crate::status::{REQ_TOO_BIG, TOO_MANY_OPS};
 use vstd::prelude::*;
 
 verus! {
@@ -56,8 +57,8 @@ pub fn admit_request(ops: u32, bytes: usize, identity: usize, max_ops: u32, max_
     -> (result: Result<(), u32>)
     ensures
         result == Ok(()) <==> ops <= max_ops && bytes <= max_bytes && identity <= bytes,
-        result == Err(10070u32) <==> ops > max_ops,
-        result == Err(10065u32) <==> ops <= max_ops && (bytes > max_bytes || identity > bytes),
+        result == Err(TOO_MANY_OPS) <==> ops > max_ops,
+        result == Err(REQ_TOO_BIG) <==> ops <= max_ops && (bytes > max_bytes || identity > bytes),
 {
     if ops > max_ops {
         //= rfc8881.txt#section-18.36.3
@@ -65,12 +66,12 @@ pub fn admit_request(ops: u32, bytes: usize, identity: usize, max_ops: u32, max_
         //# is created, if a requester sends a COMPOUND or CB_COMPOUND with
         //# more operations than ca_maxoperations, the replier MUST return
         //# NFS4ERR_TOO_MANY_OPS.
-        Err(10070)
+        Err(TOO_MANY_OPS)
     } else if bytes > max_bytes as usize || identity > bytes {
         //= rfc8881.txt#section-2.10.6.4
         //# If a request exceeds ca_maxrequestsize, the reply will have the
         //# status NFS4ERR_REQ_TOO_BIG.
-        Err(10065)
+        Err(REQ_TOO_BIG)
     } else {
         Ok(())
     }

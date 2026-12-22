@@ -6,9 +6,11 @@ mod op;
 mod request;
 #[cfg(test)]
 pub(crate) mod seam;
-use crate::status::{BAD_SESSION, NOT_ONLY_OP, OP_NOT_IN_SESSION, SERVERFAULT};
+use crate::status::{
+    BAD_SESSION, INVAL, MINOR_VERS_MISMATCH, NOT_ONLY_OP, OK, OP_NOT_IN_SESSION, SERVERFAULT,
+};
 use crate::{
-    session::{self, Action, Bindings, Caller, MAX_OPS, Reservation, Sequence},
+    session::{self, Action, Bindings, Caller, MAX_OPS, Reservation, Sequence, SessionId},
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 pub(crate) use budget::{Budget, error_size};
@@ -16,7 +18,9 @@ pub(crate) use budget::{Budget, error_size};
 pub(crate) use decode::rest as decode_operation;
 use decode::{Ops, Slot};
 use glidenfs_kernels::admission::Principal;
-pub(crate) use op::{Op, RunsOn};
+use glidenfs_kernels::opcode::OpCode;
+pub(crate) use glidenfs_kernels::opcode::RunsOn;
+pub(crate) use op::{FileOp, Op};
 use request::Header;
 pub(crate) use request::{Admitted, Connection};
 
@@ -103,7 +107,7 @@ pub(crate) fn compound(
     };
     out.word(0);
     if minor != 1 {
-        return out.patch(status_at, 10021);
+        return out.patch(status_at, MINOR_VERS_MISMATCH.0);
     }
     if tag.len() > 1024 {
         return Err(BAD_XDR);
@@ -112,7 +116,7 @@ pub(crate) fn compound(
     let count = x.word()?;
     // RFC 8881 §§16.2.3–4. Reject the tag before SEQUENCE admission.
     if std::str::from_utf8(tag).is_err() {
-        return out.patch(status_at, 22);
+        return out.patch(status_at, INVAL.0);
     }
     if count == 0 {
         return x.end();
@@ -203,7 +207,7 @@ fn answer(
     identity: &[u8],
 ) -> Result<Decoded> {
     let op = ops.get(0).ok_or(SERVERFAULT)?;
-    out.words(&[op.code(), 0]);
+    out.words(&[op.code().wire(), OK.0]);
     let start = out.0.len();
     let answered = match first(op, ops, count, out, export, call, identity) {
         Ok(answered) => answered,
@@ -218,11 +222,11 @@ fn answer(
     };
     #[cfg(debug_assertions)]
     if let Decoded::Answered { status, done } = answered
-        && status != 0
+        && status != OK.0
     {
         crate::report::report(format_args!(
             "first={} completed={done}/{count} status={status}",
-            op.code()
+            op.code().wire()
         ));
     }
     Ok(answered)
@@ -230,6 +234,7 @@ fn answer(
 
 // The first operation of a decoded COMPOUND: SEQUENCE, or a lone session
 // operation.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn first(
     op: &Op<'_>,
     ops: &Ops<'_, '_>,
@@ -239,30 +244,16 @@ fn first(
     call: &mut Call<'_>,
     identity: &[u8],
 ) -> Result<Decoded> {
-    match op {
-        Op::Refused { status, .. } => return Err(*status),
-        Op::Sequence(seq) => return sequenced(seq, ops, count, out, export, call, identity),
-        _ => {}
+    if let Op::Refused { status, .. } = op {
+        return Err(*status);
+    }
+    if let Op::Sequence(seq) = op {
+        return sequenced(seq, ops, count, out, export, call, identity);
     }
     let sessions = &export.sessions;
     sessions.expire(&export.volume, std::time::Instant::now())?;
     match op {
-        Op::BindConn { id, direction } => {
-            let session = sessions.find(*id)?;
-            // RFC 8881 §18.35.3: a connection of another principal does not
-            // bind where BIND_CONN_TO_SESSION is enforced. The session is
-            // reported as unknown, so it is not told apart from one that is.
-            if !sessions.machine_permits(
-                session.client,
-                session::BIND_CONN_TO_SESSION,
-                call.principal.as_deref(),
-            )? {
-                return Err(BAD_SESSION);
-            }
-            let granted = call.bindings.bind(&session, *direction)?;
-            out.0.extend_from_slice(id);
-            out.words(&[granted, 0]);
-        }
+        Op::BindConn { id, direction } => bind_connection(*id, *direction, out, sessions, call)?,
         Op::ExchangeId(args) => sessions.exchange_for(
             args,
             out,
@@ -293,10 +284,50 @@ fn first(
             let who = call.principal.as_deref().ok_or(SERVERFAULT)?;
             sessions.destroy_client_for(*id, &export.volume, Budget::UNLIMITED, who)?
         }
-        Op::Misplaced(41..=44 | 57) if count != 1 => return Err(NOT_ONLY_OP),
-        _ => return Err(OP_NOT_IN_SESSION),
+        Op::Misplaced(
+            OpCode::BindConnToSession
+            | OpCode::ExchangeId
+            | OpCode::CreateSession
+            | OpCode::DestroySession
+            | OpCode::DestroyClientid,
+        ) if count != 1 => return Err(NOT_ONLY_OP),
+        // Refused and SEQUENCE were answered above.
+        Op::Refused { .. }
+        | Op::Sequence(_)
+        | Op::Misplaced(_)
+        | Op::BackchannelCtl(_)
+        | Op::ReclaimComplete(_)
+        | Op::File(_) => return Err(OP_NOT_IN_SESSION),
     }
-    Ok(Decoded::Answered { status: 0, done: 1 })
+    Ok(Decoded::Answered {
+        status: OK.0,
+        done: 1,
+    })
+}
+
+// BIND_CONN_TO_SESSION, alone in its COMPOUND (RFC 8881 §18.34).
+fn bind_connection(
+    id: SessionId,
+    direction: u32,
+    out: &mut Output,
+    sessions: &session::Sessions,
+    call: &mut Call<'_>,
+) -> Result<()> {
+    let session = sessions.find(id)?;
+    // RFC 8881 §18.35.3: a connection of another principal does not bind
+    // where BIND_CONN_TO_SESSION is enforced. The session is reported as
+    // unknown, so it is not told apart from one that is.
+    if !sessions.machine_permits(
+        session.client,
+        session::BIND_CONN_TO_SESSION,
+        call.principal.as_deref(),
+    )? {
+        return Err(BAD_SESSION);
+    }
+    let granted = call.bindings.bind(&session, direction)?;
+    out.0.extend_from_slice(&id);
+    out.words(&[granted, OK.0]);
+    Ok(())
 }
 
 // A COMPOUND that opens with SEQUENCE: admit it, then replay it or leave its
@@ -340,14 +371,17 @@ fn sequenced(
             done: count,
         },
         Action::Uncached => {
-            let (op, status) = ops.get(1).map_or((decode::ILLEGAL, BAD_XDR.0), |op| {
+            let (op, status) = ops.get(1).map_or((OpCode::Illegal, BAD_XDR), |op| {
                 (op.code(), decode::opcode_status(op.code()))
             });
-            out.words(&[op, status]);
-            if op == 34 {
+            out.words(&[op.wire(), status.0]);
+            if op == OpCode::Setattr {
                 out.word(0);
             }
-            Decoded::Answered { status, done: 2 }
+            Decoded::Answered {
+                status: status.0,
+                done: 2,
+            }
         }
         // `session` ends here: the reservation holds the only reference this
         // request adds, which DESTROY_SESSION counts.
