@@ -3,7 +3,7 @@
 //! Each test quotes the RFC text its expectation comes from.
 use super::state_rows::ACCESS_BOTH;
 use super::*;
-use crate::status::{BAD_STATE, BAD_XDR, DELAY, DENIED, LOCK_RANGE, STALE};
+use crate::status::{BAD_STATE, BAD_XDR, DENIED, LOCK_RANGE, SERVERFAULT, STALE};
 
 const ITEM: &[u8] = b"item";
 const READ_LT: u32 = 1;
@@ -108,7 +108,8 @@ fn lk_last_change_wins_across_open_owners() -> Result<()> {
     Ok(())
 }
 
-// RFC 8881 §18.10.4: "NFS4ERR_DELAY" asks the client to retry later, and
+// A LOCK past the bound is NFS4ERR_SERVERFAULT (RFC 8881 §15.1.1.6): waiting
+// frees no range of the owner's own, so NFS4ERR_DELAY would never end.
 // §18.12.4: an unlock that "does not correspond exactly to a lock actually
 // held" may be NFS4ERR_LOCK_RANGE. A lock state with 4096 ranges cannot grow:
 // the refused LOCK and LOCKU change nothing (the stateid does not advance and
@@ -130,8 +131,11 @@ fn lk_a_rejected_range_split_preserves_every_range_and_stateid() -> Result<()> {
     }
     // Transferring the middle byte to the other open would split a range.
     let split = lock_under(&f, &mut p, b, WRITE_LT, 1, 1)?;
-    assert_eq!(split.status, DELAY.0, "a transfer that splits a range");
-    // So would unlocking it; waiting cannot help a single owner.
+    assert_eq!(
+        split.status, SERVERFAULT.0,
+        "a transfer that splits a range"
+    );
+    // So would unlocking it.
     let cut = f.at(&mut p, Place::Child(ITEM), &locku(state, 1, 1))?;
     assert_eq!(cut.status, LOCK_RANGE.0, "an unlock that splits a range");
     for byte in [0, 1, 2, 4 * (RANGES_PER_STATE - 1)] {
@@ -438,8 +442,8 @@ fn lk_lock_owners_of_one_client_and_names_of_two_clients_conflict() -> Result<()
     Ok(())
 }
 
-// RFC 8881 §18.10.4: a LOCK that "would exceed a server-defined limit" is
-// NFS4ERR_DELAY here; one that stays within it is granted. A lock-owner whose
+// A LOCK that would pass a lock state's bound is NFS4ERR_SERVERFAULT (RFC 8881
+// §15.1.1.6); one that stays within it is granted. A lock-owner whose
 // bytes are held under two opens keeps up to 4096 ranges under either: the
 // lock that leaves 4096 ranges under the other open is granted, one more is
 // refused.
@@ -461,7 +465,7 @@ fn lk_a_sibling_may_hold_exactly_the_range_limit() -> Result<()> {
     let split = lock_under(&f, &mut p, b, WRITE_LT, 1, 1)?;
     assert_eq!(split.status, 0, "4096 ranges are allowed");
     let more = lock_under(&f, &mut p, b, WRITE_LT, 5, 1)?;
-    assert_eq!(more.status, DELAY.0, "4097 are not");
+    assert_eq!(more.status, SERVERFAULT.0, "4097 are not");
     Ok(())
 }
 
@@ -504,6 +508,6 @@ fn lk_all_ranges_together_stop_at_the_limit() -> Result<()> {
     assert_eq!(exactly.status, 0, "exactly the limit");
     // One more split: 4096 here and 2 there: 65,538.
     let over = lock_under(&f, &mut p, b, WRITE_LT, 5, 1)?;
-    assert_eq!(over.status, crate::status::SERVERFAULT.0, "over the limit");
+    assert_eq!(over.status, SERVERFAULT.0, "over the limit");
     Ok(())
 }
