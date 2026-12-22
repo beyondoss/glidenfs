@@ -158,7 +158,7 @@ REPLY_SOURCES = {
     1333677: ("AUTO", "glidenfs/src/nfs"),
     1334446: ("MUST", "glidenfs/src/session"),
     148720: ("AUTO", "kernels/src/reply"),
-    148815: ("MAY", "glidenfs/src/nfs/budget"),
+    148815: ("MAY", "glidenfs/src/budget"),
     149379: ("MUST", "kernels/src/reply"),
     1334208: ("AUTO", "glidenfs/src/nfs"),
     1335400: ("AUTO", "glidenfs/src/nfs"),
@@ -2120,7 +2120,7 @@ def commit_decisions(run, functions, passed):
              "and requires IO on the next serial. Concurrent slots use synthetic replies. "
              "COMMIT reply limits are exercised separately. Caller locking, request identity, "
              "physical sync counts and persistence remain open.")
-    decision("Reply space and the pending write · §2.10.6.4 · 1123244", "reply", "nfs/budget",
+    decision("Reply space and the pending write · §2.10.6.4 · 1123244", "reply", "budget",
              BUDGET_PROOFS, BUDGET_TESTS,
              "For supplied inputs the proof covers the effective [channel limit]"
              "(../../crates/glidenfs/src/session.rs), the prefix and trailer, the next size error and exact fit "

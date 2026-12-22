@@ -1859,7 +1859,7 @@ limit. On the fitting side, each cache mode reached 659 GETFH errors,
 659 SETATTR errors and 682 final COMMIT successes. Each draw included
 a retry of each original request. Sampling can repeat inputs.
 
-In a disposable copy, make `nfs/budget.rs::error_size` reserve eight
+In a disposable copy, make `budget.rs::error_size` reserve eight
 bytes for SETATTR in place of twelve. Hegel found a reply over the
 limit and reduced the example to a 256-byte cache, 336-byte response,
 no READ padding and a SETATTR suffix. Restore the production function
