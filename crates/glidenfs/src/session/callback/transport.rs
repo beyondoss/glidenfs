@@ -67,20 +67,14 @@ impl Drop for Link {
         if self.recall.is_some() {
             routes.disconnected();
         }
-        let mut unanswered = None;
         if routes.peers.is_empty() {
             channel.lost.store(true, Ordering::Release);
-            unanswered = routes.probe.take();
         }
         if matches!(self.state, Probe::Up) && self.epoch == Some(routes.epoch) {
             routes.confirmed -= 1;
             channel.paths.fetch_sub(1, Ordering::AcqRel);
         }
         channel.update_loss(&routes);
-        drop(routes);
-        if let Some(probe) = unanswered {
-            probe.answer(false);
-        }
     }
 }
 
@@ -232,8 +226,7 @@ impl Links {
             if routes.retired || link.epoch != Some(routes.epoch) {
                 return Ok(());
             }
-            let up = check.check_null(payload).is_ok();
-            if up {
+            if check.check_null(payload).is_ok() {
                 routes.confirmed += 1;
                 channel.paths.fetch_add(1, Ordering::AcqRel);
                 link.state = Probe::Up;
@@ -243,11 +236,6 @@ impl Links {
                 {
                     signal.dirty.store(true, Ordering::Release);
                 }
-            }
-            let probe = routes.probe.take();
-            drop(routes);
-            if let Some(probe) = probe {
-                probe.answer(up);
             }
         }
         Ok(())

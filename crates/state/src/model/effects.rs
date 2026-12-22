@@ -436,7 +436,6 @@ impl Scenario {
                 }
                 ended(Done::Ok)
             }
-            Work::Probe { .. } => ended(Done::Ok),
         }
     }
 }

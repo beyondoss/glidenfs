@@ -1,7 +1,7 @@
 //! What `step` takes in and hands out around the disk and the network.
 
 use crate::reply::{Res, Status};
-use crate::types::{ClientId, Conn, RequestId, SessionId, Types};
+use crate::types::{ClientId, RequestId, SessionId, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::grace::Kind;
 
@@ -12,8 +12,6 @@ pub(crate) enum Owner {
     Client(ClientId),
     /// The deletion of one record grace gave up on. At most one at a time.
     Grace(usize),
-    /// A backchannel probe. At most one per session.
-    Session(SessionId, Conn),
 }
 
 /// Names who a plan is for. It cannot be built or copied outside this crate,
@@ -235,15 +233,6 @@ pub enum Work<T: Types> {
     Expire {
         /// Its place in `Recovery::records`.
         record: usize,
-    },
-    /// Send CB_NULL on a session's backchannel.
-    Probe {
-        /// Session.
-        session: SessionId,
-        /// The backchannel connection.
-        conn: Conn,
-        /// Its program and credential.
-        callback: T::Callback,
     },
 }
 

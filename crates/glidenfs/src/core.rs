@@ -17,14 +17,14 @@ use crate::{
 use glidenfs_kernels::session_replay::{self as replay, IDENTITY_BYTES, Identity};
 use glidenfs_state::{
     self as state, Channel, ClientId, Conn, Done, Entry, Flags, Handle, Host, Limits, Op, Outcome,
-    Plan, RequestId, Res, SessionId, State, Ticket, Turn, View, Work,
+    Plan, RequestId, Res, SessionId, State, Turn, View, Work,
 };
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     ops::Deref,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -107,13 +107,11 @@ by_address!(Descriptor, Callback);
 /// The disk work behind one operation's plans (`Work::Lookup`, `OpenFile`,
 /// `Read`, `Write` and so on): the caller of [`Core::run`] captures the
 /// operation's arguments and reply buffer in it, and keeps its own errno. The
-/// recovery records and `Probe` never reach it.
+/// recovery records never reach it.
 pub(crate) type Disk<'a> = dyn FnMut(Work<Server>) -> Done<Server> + 'a;
 
 /// One export's protocol state, and the only way to it.
 pub(crate) struct Core {
-    /// For what outlives the call that starts it (a callback probe).
-    this: Weak<Core>,
     state: Mutex<State<Server>>,
     /// The recovery records on disk; `None` without recovery.
     records: Option<Mutex<Records>>,
@@ -191,8 +189,7 @@ impl Core {
         digest_key: [u8; 32],
     ) -> Arc<Self> {
         let recovery = records.as_ref().map(|r| r.recovery(limits.lease));
-        Arc::new_cyclic(|this| Self {
-            this: this.clone(),
+        Arc::new(Self {
             state: Mutex::new(State::new(limits, recovery, seed)),
             records: records.map(Mutex::new),
             backchannels: Backchannels::default(),
@@ -530,12 +527,6 @@ impl Core {
     pub(crate) fn closed(&self, conn: Conn) {
         self.lock().closed(conn);
     }
-
-    /// The result of the CB_NULL `Backchannels::probe` was given `ticket` for.
-    pub(crate) fn probed(&self, ticket: Ticket, ok: bool) {
-        let done = if ok { Done::Ok } else { Done::Err };
-        self.drive(None, None, |state, now| state.finished(now, ticket, done));
-    }
 }
 
 #[cfg(test)]
@@ -622,24 +613,6 @@ impl Host<Server> for Run<'_, '_, '_> {
             self.core.backchannels.close(session);
         }
         drop(state);
-        // A probe's answer comes later, so `drive` never sees its plan.
-        let (probes, plans) = std::mem::take(&mut outcome.plans)
-            .into_iter()
-            .partition::<Vec<_>, _>(|p| matches!(p.work, Work::Probe { .. }));
-        outcome.plans = plans;
-        for Plan { ticket, work } in probes {
-            // Every caller of a `Core` method holds it.
-            if let Some(core) = self.core.this.upgrade()
-                && let Work::Probe {
-                    session,
-                    conn,
-                    callback,
-                } = work
-            {
-                core.backchannels
-                    .probe(&core, session, conn, callback, ticket);
-            }
-        }
         outcome
     }
 

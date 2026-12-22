@@ -541,7 +541,7 @@ fn uncached(ops: &Ops<'_, '_>, out: &mut Output) -> Decoded {
 
 /// The SEQUENCE result (RFC 8881 §18.46.1). Its flags are recomputed on a
 /// replay (§2.10.6.1.1). The callback path bits are the backchannel's, which
-/// sees every connection of the session; State's `callback_down` knows one.
+/// sees every connection of the session.
 fn sequence_result(
     seq: &Sequence,
     highest: u32,

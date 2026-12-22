@@ -51,12 +51,7 @@ impl<T: Types> State<T> {
     }
 
     /// RFC 8881 §18.33.3.
-    pub(super) fn backchannel_ctl(
-        &mut self,
-        ctx: &mut Ctx<T>,
-        key: Key,
-        callback: T::Callback,
-    ) -> Next<T> {
+    pub(super) fn backchannel_ctl(&mut self, key: Key, callback: T::Callback) -> Next<T> {
         let Key::Slot(id, _) = key else {
             return Next::fail(Status::OpNotInSession);
         };
@@ -64,7 +59,6 @@ impl<T: Types> State<T> {
             return Next::fail(Status::BadSession);
         };
         session.callback = callback;
-        self.probe(ctx, id);
         Next::Done(Res::Ok)
     }
 
@@ -110,13 +104,7 @@ impl<T: Types> State<T> {
     }
 
     /// RFC 8881 §18.34.3.
-    pub(super) fn bind_conn(
-        &mut self,
-        ctx: &mut Ctx<T>,
-        key: Key,
-        target: SessionId,
-        backchannel: bool,
-    ) -> Next<T> {
+    pub(super) fn bind_conn(&mut self, key: Key, target: SessionId, backchannel: bool) -> Next<T> {
         let Some(req) = self.requests.get(key) else {
             return Next::fail(Status::Inval);
         };
@@ -133,7 +121,6 @@ impl<T: Types> State<T> {
                 session.back = Some(conn);
             }
         }
-        self.probe(ctx, target);
         Next::Done(Res::Ok)
     }
 

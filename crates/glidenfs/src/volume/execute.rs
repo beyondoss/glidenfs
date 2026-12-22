@@ -171,8 +171,7 @@ impl Volume {
             Work::List { .. }
             | Work::Confirm { .. }
             | Work::Record { .. }
-            | Work::Expire { .. }
-            | Work::Probe { .. } => Err(SERVERFAULT.into()),
+            | Work::Expire { .. } => Err(SERVERFAULT.into()),
         }
     }
 

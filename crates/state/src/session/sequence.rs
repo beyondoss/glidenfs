@@ -4,9 +4,9 @@
 use super::{Busy, Request, Stage};
 use crate::bounded::Weigh;
 use crate::op::MAX_OPS;
-use crate::plan::{Done, Outcome, Owner, Work};
+use crate::plan::Outcome;
 use crate::reply::{Flags, Status};
-use crate::state::{Ctx, SESSION_BYTES, SLOT_BYTES, State};
+use crate::state::{SESSION_BYTES, SLOT_BYTES, State};
 use crate::types::{Caller, Channel, ClientId, Conn, Handle, Key, RequestId, SessionId, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
@@ -128,10 +128,6 @@ pub(crate) struct Session<T: Types> {
     conns: Vec<Conn>,
     /// The connection callbacks go out on.
     pub back: Option<Conn>,
-    /// A CB_NULL is on its way.
-    probing: bool,
-    /// SEQ4_STATUS_CB_PATH_DOWN_SESSION.
-    pub callback_down: bool,
 }
 
 impl<T: Types> Session<T> {
@@ -155,8 +151,6 @@ impl<T: Types> Session<T> {
             callback,
             conns: Vec::from([conn]),
             back: backchannel.then_some(conn),
-            probing: false,
-            callback_down: false,
         }
     }
 
@@ -214,7 +208,6 @@ impl<T: Types> Session<T> {
         self.conns.retain(|c| *c != conn);
         if self.back == Some(conn) {
             self.back = None;
-            self.callback_down = true;
         }
     }
 
@@ -437,7 +430,7 @@ impl<T: Types> State<T> {
         if run {
             return Ok(Admitted { client, fore });
         }
-        let flags = self.flags(client, session);
+        let flags = self.flags(client);
         Err(match cached {
             Some(reply) => Admission::Replay { reply, flags },
             None => Admission::Uncached(flags),
@@ -493,16 +486,15 @@ impl<T: Types> State<T> {
     pub fn status_flags(&self, handle: &Handle) -> Flags {
         let client = self.client_of(handle.0.key);
         match (client, handle.0.key) {
-            (Some(client), Key::Slot(session, _)) => self.flags(client, session),
+            (Some(client), Key::Slot(..)) => self.flags(client),
             _ => Flags::default(),
         }
     }
 
-    fn flags(&self, client: ClientId, session: SessionId) -> Flags {
+    fn flags(&self, client: ClientId) -> Flags {
         Flags {
             revoked: self.has_revoked(client),
             reclaim_needed: self.reclaim_needed(client),
-            callback_down: self.sessions.get(session).is_some_and(|s| s.callback_down),
         }
     }
 
@@ -512,36 +504,6 @@ impl<T: Types> State<T> {
             if let Some(s) = self.sessions.get_mut(id) {
                 s.unbind(conn);
             }
-        }
-    }
-
-    /// Test the backchannel. No request waits for the answer: it, or its
-    /// timeout, arrives as an event.
-    pub(super) fn probe(&mut self, ctx: &mut Ctx<T>, id: SessionId) {
-        if let Some(s) = self.sessions.get_mut(id)
-            && let Some(conn) = s.back
-            && !s.probing
-        {
-            s.probing = true;
-            let work = Work::Probe {
-                session: id,
-                conn,
-                callback: s.callback.clone(),
-            };
-            ctx.plan(work, Owner::Session(id, conn));
-        }
-    }
-
-    pub(crate) fn probed(&mut self, ctx: &mut Ctx<T>, id: SessionId, conn: Conn, done: Done<T>) {
-        let Some(s) = self.sessions.get_mut(id) else {
-            return;
-        };
-        s.probing = false;
-        if s.back == Some(conn) {
-            s.callback_down = !matches!(done, Done::Ok);
-        } else {
-            // Moved while the probe ran: try the new one.
-            self.probe(ctx, id);
         }
     }
 }

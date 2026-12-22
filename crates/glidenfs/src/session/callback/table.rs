@@ -10,11 +10,8 @@ use super::{
     recall::{self, Recall},
     *,
 };
-use crate::{
-    core::Core,
-    sync::{lock, poisoned},
-};
-use glidenfs_state::{Channel, ClientId, Conn, SessionId, Ticket};
+use crate::sync::{lock, poisoned};
+use glidenfs_state::{Channel, ClientId, SessionId};
 use std::{
     collections::HashMap,
     sync::{
@@ -22,20 +19,6 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
-
-/// A `Work::Probe` State waits for the answer to.
-pub(super) struct Pending {
-    ticket: Ticket,
-    core: Weak<Core>,
-}
-
-impl Pending {
-    pub(super) fn answer(self, up: bool) {
-        if let Some(core) = self.core.upgrade() {
-            core.probed(self.ticket, up);
-        }
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Backchannels {
@@ -46,8 +29,6 @@ pub(crate) struct Backchannels {
 #[derive(Default)]
 struct Table {
     open: HashMap<SessionId, Arc<Backchannel>>,
-    /// Probes of sessions State made and `open` has not seen yet.
-    early: HashMap<SessionId, Pending>,
     /// Confirmed connections of each client, over all its sessions
     /// (SEQ4_STATUS_CB_PATH_DOWN).
     paths: HashMap<ClientId, Arc<AtomicUsize>>,
@@ -92,11 +73,7 @@ impl Backchannels {
             return;
         }
         let paths = Arc::clone(table.paths.entry(client).or_default());
-        let probe = table.early.remove(&session);
         let channel = Backchannel::new(config, paths, (session, client), back, highest_slot);
-        if let Ok(mut routes) = lock(&channel.routes) {
-            routes.probe = probe;
-        }
         table.open.insert(session, Arc::new(channel));
     }
 
@@ -123,7 +100,6 @@ impl Backchannels {
         let Ok(mut table) = self.table.write().map_err(|e| poisoned(&e)) else {
             return;
         };
-        table.early.remove(&session);
         let Some(channel) = table.open.remove(&session) else {
             return;
         };
@@ -131,41 +107,6 @@ impl Backchannels {
             table.paths.remove(&channel.client);
         }
         channel.retire();
-    }
-
-    /// State asks whether `session`'s backchannel answers. The connections
-    /// send CB_NULL themselves, so this is answered from what they know, or
-    /// when the next of those calls ends.
-    pub(crate) fn probe(
-        &self,
-        core: &Arc<Core>,
-        session: SessionId,
-        _conn: Conn,
-        callback: Arc<Callback>,
-        ticket: Ticket,
-    ) {
-        let probe = Pending {
-            ticket,
-            core: Arc::downgrade(core),
-        };
-        if !callback.usable() {
-            return probe.answer(false);
-        }
-        let up = {
-            let Ok(mut table) = self.table.write().map_err(|e| poisoned(&e)) else {
-                return;
-            };
-            match table.open.get(&session) {
-                Some(channel) => channel.hold(&callback, probe),
-                None => {
-                    table.early.insert(session, probe);
-                    None
-                }
-            }
-        };
-        if let Some(probe) = up {
-            probe.answer(true);
-        }
     }
 
     /// Ask the session that would give back the most slots to use fewer (CB_RECALL_SLOT, RFC 8881 §20.8).
@@ -234,7 +175,6 @@ pub(super) struct Routes {
     pub(super) confirmed: usize,
     pub(super) retired: bool,
     pub(super) peers: Vec<Weak<transport::Signal>>,
-    pub(super) probe: Option<Pending>,
 }
 
 impl Routes {
@@ -290,23 +230,12 @@ impl Backchannel {
         client | session | fault
     }
 
-    /// The probe, if it can be answered "up" at once; else it is kept.
-    fn hold(&self, callback: &Arc<Callback>, probe: Pending) -> Option<Pending> {
-        let mut routes = lock(&self.routes).ok()?;
-        if routes.confirmed != 0 && Arc::ptr_eq(&routes.config, callback) {
-            return Some(probe);
-        }
-        routes.probe = Some(probe);
-        None
-    }
-
     /// A connection can still be finishing an RPC after the session ended.
     fn retire(&self) {
         let Ok(mut routes) = lock(&self.routes) else {
             return;
         };
         routes.retired = true;
-        routes.probe = None;
         self.paths
             .fetch_sub(std::mem::take(&mut routes.confirmed), Ordering::AcqRel);
     }

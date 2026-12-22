@@ -278,9 +278,9 @@ impl<T: Types> State<T> {
             Op::BindConn {
                 session,
                 backchannel,
-            } if bare && alone => self.bind_conn(ctx, key, session, backchannel),
+            } if bare && alone => self.bind_conn(key, session, backchannel),
             Op::BindConn { .. } => Next::fail(Status::NotOnlyOp),
-            Op::BackchannelCtl { callback } => self.backchannel_ctl(ctx, key, callback),
+            Op::BackchannelCtl { callback } => self.backchannel_ctl(key, callback),
             Op::DestroyClientId { client } => self.destroy_client(ctx, key, client),
             // §8.4.2.1: an open not yet reclaimed could forbid these.
             Op::Remove { .. } | Op::Rename { .. }
@@ -535,7 +535,6 @@ impl<T: Types> State<T> {
         let id = match owner {
             Owner::Client(client) => return self.client_finished(ctx, client, done),
             Owner::Grace(record) => return self.expired(ctx, record, done),
-            Owner::Session(session, conn) => return self.probed(ctx, session, conn, done),
             Owner::Request(id) => id,
         };
         // A ticket from before a restart names no request.

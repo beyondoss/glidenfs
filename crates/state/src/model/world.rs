@@ -78,7 +78,6 @@ witnesses! {
     NoGrace = "reaches: reclaim refused",
     InGrace = "reaches: new state refused in grace",
     GraceOver = "reaches: grace ends",
-    CallbackDown = "reaches: callback path reported down",
     CallbackRenewed = "reaches: a callback renews a lease",
     SlotRetired = "reaches: slot retired",
     RefusedRan = "reaches: a refused request runs when sent again",

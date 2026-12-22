@@ -665,10 +665,8 @@ Callback state is not protocol state. `session::callback::Backchannels`
 keeps one channel per session, outside State's lock: State says when a
 session begins, changes its callback or ends, and `Core` opens, reconfigures
 and closes the channel. Closing runs under State's lock, so the channel's
-locks are leaves and none is held over a call into `Core`. State's
-`Work::Probe` is answered from what the connections know: at once when a
-path is already confirmed or the credential cannot be used, otherwise when
-the next CB_NULL ends. A channel is never held by socket I/O, so it cannot
+locks are leaves and none is held over a call into `Core`. Whether a path
+works is known only from the CB_NULL each connection sends. A channel is never held by socket I/O, so it cannot
 pin replay memory. Destroying a session revokes all its paths, even if a
 callback reply is in flight. A successful CB_SEQUENCE renews the client's
 lease through `Core`. SEQUENCE samples path status on both new and replayed

@@ -146,9 +146,6 @@ impl Scenario {
             let full = answer.reply.results == [Res::Failed(Status::Delay)] && !w.conts.is_empty();
             let early = matches!(answer.key, Key::Bare(_)) && (answer.ran || full);
             if !(early || retry == Some(index) && n == 0) {
-                if answer.reply.flags.callback_down {
-                    w.witness(Witness::CallbackDown);
-                }
                 self.judge(w, index, &answer.reply);
             }
         }

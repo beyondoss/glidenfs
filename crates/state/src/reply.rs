@@ -161,6 +161,4 @@ pub struct Flags {
     pub revoked: bool,
     /// SEQ4_STATUS_RESTART_RECLAIM_NEEDED.
     pub reclaim_needed: bool,
-    /// SEQ4_STATUS_CB_PATH_DOWN_SESSION.
-    pub callback_down: bool,
 }

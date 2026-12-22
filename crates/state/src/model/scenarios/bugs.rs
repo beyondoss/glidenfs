@@ -3,8 +3,8 @@
 
 use super::*;
 use Witness::{
-    CallbackDown, ClientGone, Courtesy, Destroyed, Expired, Freed, IoDenied, NewClient, Opened,
-    Revoked, Shed, Tested,
+    ClientGone, Courtesy, Destroyed, Expired, Freed, IoDenied, NewClient, Opened, Revoked, Shed,
+    Tested,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -132,8 +132,7 @@ pub fn scenarios() -> Vec<Scenario> {
     s.errors = 1;
     all.push(s);
 
-    // The backchannel: its probe and the connection closing are events, and
-    // SEQUENCE reports the path.
+    // A backchannel is bound while requests run and its connection closes.
     let mut s = base(
         "callbacks",
         1,
@@ -148,7 +147,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 },
             ),
         ],
-        &[CallbackDown],
+        &[],
     );
     s.backchannel = true;
     s.closes = 1;

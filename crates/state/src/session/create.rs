@@ -171,7 +171,7 @@ impl<T: Types> State<T> {
             return Next::Done(res);
         }
         if confirmed {
-            return Next::Done(self.open_session(ctx, client, serial, fresh));
+            return Next::Done(self.open_session(client, serial, fresh));
         }
         if let Some(c) = self.clients.get_mut(client) {
             c.busy = Some(Busy::Confirming);
@@ -201,13 +201,7 @@ impl<T: Types> State<T> {
         }
     }
 
-    fn open_session(
-        &mut self,
-        ctx: &mut Ctx<T>,
-        client: ClientId,
-        serial: u32,
-        id: SessionId,
-    ) -> Res<T> {
+    fn open_session(&mut self, client: ClientId, serial: u32, id: SessionId) -> Res<T> {
         let (mut fore, mut back) = (Channel::default(), Channel::default());
         let mut backchannel = false;
         if let Some(session) = self.sessions.get_mut(id) {
@@ -215,7 +209,6 @@ impl<T: Types> State<T> {
             (fore, back) = (session.fore, session.back_channel);
             backchannel = session.back.is_some();
         }
-        self.probe(ctx, id);
         let res = Res::Session {
             session: id,
             fore,
@@ -268,7 +261,7 @@ impl<T: Types> State<T> {
             self.unpin(key);
             self.drop_state(ctx, old);
         }
-        Next::Done(self.open_session(ctx, client, serial, session))
+        Next::Done(self.open_session(client, serial, session))
     }
 
     /// The request's own SEQUENCE client is being removed by it.

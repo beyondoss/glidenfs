@@ -283,11 +283,9 @@ impl Disk {
         use Fate::{Empty, Err, FlushFailed, Late, Lost};
         fates.extend_from_slice(match work {
             Work::Lookup { .. } => &[],
-            Work::Build { .. }
-            | Work::OpenFile { .. }
-            | Work::Read { .. }
-            | Work::List { .. }
-            | Work::Probe { .. } => &[Err],
+            Work::Build { .. } | Work::OpenFile { .. } | Work::Read { .. } | Work::List { .. } => {
+                &[Err]
+            }
             Work::Publish { .. } | Work::Link { .. } | Work::Rename { .. } => {
                 &[Err, Late, FlushFailed]
             }
