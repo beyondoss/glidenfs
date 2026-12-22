@@ -158,7 +158,9 @@ impl Tenant {
         let write = move || match &*volume {
             Volume::Path(directory) => directory.persist(),
             Volume::Handed(handed) => {
-                report(format_args!("export {port}: a confined process writes its marker"));
+                report(format_args!(
+                    "export {port}: a confined process writes its marker"
+                ));
                 persist_confined(handed)
             }
         };
