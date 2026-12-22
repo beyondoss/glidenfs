@@ -335,6 +335,22 @@ fn read_only_created(mode: u32) -> Result<()> {
         assert_eq!(flushes(), before + 1, "COMMIT, mode {mode:o} batch {batch}");
     }
     assert_eq!(f.on(&mut a, b"pack", &close(open))?.status, 0, "CLOSE");
+    // A file made writable and then changed is as before: the open may not
+    // commit, so its writes are made stable.
+    let mut how = vec![1, 1];
+    how.extend(MODE_ONLY);
+    how.extend([4, 0o644, 0]);
+    let create = open_named(ACCESS_BOTH, 0, b"writer", &how, b"plain")?;
+    let plain = f.at(&mut a, Place::Root, &create)?;
+    assert_eq!(plain.status, 0, "OPEN create 644");
+    let plain = plain.stateid()?;
+    fs::set_permissions(
+        f.root.join("plain"),
+        std::os::unix::fs::PermissionsExt::from_mode(mode),
+    )?;
+    let reply = f.on(&mut a, b"plain", &write(plain, 0, UNSTABLE, b"data")?)?;
+    assert_eq!(reply.words().get(1), Some(&FILE_SYNC), "chmod {mode:o}");
+    assert_eq!(f.on(&mut a, b"plain", &commit())?.status, ACCESS.0);
     let path = f.root.join("pack");
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     assert_eq!(fs::read(path)?, b"data".repeat(6));

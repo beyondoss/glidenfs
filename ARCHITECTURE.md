@@ -1145,9 +1145,9 @@ A descriptor opened only at COMMIT can miss a failure that another description
 has already reported. So before the first nonempty UNSTABLE write of a batch,
 the server opens one independent descriptor on the pinned inode, the *witness*,
 and State keeps it ([`io.rs`](crates/state/src/files/io.rs)). It cannot open a
-file whose mode admits no writer (one created read-only and written through its
-OPEN); the witness is then a second descriptor of that open's own description,
-which likewise predates the write. That first write
+file made with a mode that admits no writer; for the OPEN that made it, the
+witness is a second descriptor of that open's own description, which likewise
+predates the write. That first write
 runs alone, so the witness is open before every write it speaks for. The witness
 survives hard links, renames, CLOSE and lease expiry.
 
@@ -1161,9 +1161,9 @@ a COMMIT that observed a pending batch shares the successful flush that took it
 while it waited. A COMMIT that arrived during a flush shares it only if the
 file's change value is still the one the flush started at and no newer batch
 exists. Every COMMIT first opens the file for writing, which checks the current
-OS access before anything is taken, so a refusal leaves the batch intact. Where
-the file's mode refuses that, a client holding a write open of the file may
-still COMMIT; any other gets ACCESS. A COMMIT with nothing pending and nothing
+OS access before anything is taken, so a refusal leaves the batch intact. The one
+exception is the client holding the write OPEN that made a file read-only,
+which may COMMIT it. A COMMIT with nothing pending and nothing
 to share flushes through a descriptor opened for writing, or for reading where
 the mode admits no writer. A file created read-only cannot be reopened for
 writing after a restart either, so UNSTABLE data not yet committed when the

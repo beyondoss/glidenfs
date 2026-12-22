@@ -31,6 +31,10 @@ enum Charge {
 pub(crate) struct Descriptor {
     // Field order closes the descriptor before returning its charge.
     file: File,
+    /// The open that made the file with a mode that admits no writer: the
+    /// server cannot open such a file again, so this description stands in
+    /// for the writeback witness and carries the right to COMMIT.
+    made_read_only: bool,
     _charge: Charge,
 }
 
@@ -38,6 +42,7 @@ impl Descriptor {
     pub(super) fn pin(file: File) -> Arc<Self> {
         Arc::new(Self {
             file,
+            made_read_only: false,
             _charge: Charge::Pin,
         })
     }
@@ -45,8 +50,15 @@ impl Descriptor {
     pub(super) fn witness(file: File, permit: crate::pool::Permit) -> Arc<Self> {
         Arc::new(Self {
             file,
+            made_read_only: false,
             _charge: Charge::Witness(permit),
         })
+    }
+}
+
+impl Descriptor {
+    pub(crate) fn made_read_only(&self) -> bool {
+        self.made_read_only
     }
 }
 
@@ -71,6 +83,17 @@ impl Slots {
     /// charged to a free slot. Even a shared one is asked for with a fresh,
     /// authorized open of that access.
     pub(super) fn retain(&self, file: File, key: Key, access: u32) -> Result<Arc<Descriptor>> {
+        self.retain_as(file, key, access, false)
+    }
+
+    /// [`Slots::retain`], for the descriptor of an OPEN that made its file.
+    pub(super) fn retain_as(
+        &self,
+        file: File,
+        key: Key,
+        access: u32,
+        made_read_only: bool,
+    ) -> Result<Arc<Descriptor>> {
         let mut shared = lock(&self.shared)?;
         if let Some(held) = shared.get(&(key, access)).and_then(Weak::upgrade) {
             return Ok(held);
@@ -84,6 +107,7 @@ impl Slots {
             })?;
         let descriptor = Arc::new(Descriptor {
             file,
+            made_read_only,
             _charge: Charge::Open(Slot(self.free.clone())),
         });
         // Closed descriptors leave their entries: at most `limit` are live.

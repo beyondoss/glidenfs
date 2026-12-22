@@ -24,11 +24,17 @@ impl<T: Types> State<T> {
             .map(|(id, _)| id)
     }
 
-    /// Whether `client` holds an open of `file` with write access.
-    pub fn open_for_write(&self, client: ClientId, file: T::Object) -> bool {
+    /// Whether `client` holds an open of `file` whose write descriptor `is`
+    /// accepts.
+    pub fn open_for_write(
+        &self,
+        client: ClientId,
+        file: T::Object,
+        is: impl Fn(&T::Fd) -> bool,
+    ) -> bool {
         self.on_file(file).any(|(_, h)| {
             h.client == client
-                && matches!(h.held, Held::Open { modes, .. } if modes.access & 2 != 0)
+                && matches!(&h.held, Held::Open { fds: [_, write], .. } if write.as_ref().is_some_and(&is))
         })
     }
 

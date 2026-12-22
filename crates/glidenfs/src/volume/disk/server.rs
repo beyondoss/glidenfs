@@ -38,16 +38,20 @@ pub(in crate::volume) fn open_to_flush(_: &ForServer, pin: &File, access: u32) -
 }
 
 /// The writeback witness: a description of the file, open before the write it
-/// speaks for. The server cannot open a file whose mode admits no writer
-/// (created read-only), so it then shares the description of `held`, the open
-/// the write goes through: Linux reports a writeback error once to each
-/// description, to every one opened before the failure, and any fsync that
-/// hears one fences the export. `None` when none can be had, and the write is
-/// made stable.
-pub(in crate::volume) fn witness(_: &ForServer, pin: &File, held: Option<&File>) -> Option<File> {
+/// speaks for. The server cannot open a file made with a mode that admits no
+/// writer, so it then shares the description of `held`, the open that made it:
+/// Linux reports a writeback error once to each description opened before the
+/// failure, and any fsync that hears one fences the export. `None` when none
+/// can be had, and the write is made stable.
+pub(in crate::volume) fn witness(
+    _: &ForServer,
+    pin: &File,
+    held: Option<&data::Descriptor>,
+) -> Option<File> {
     match regular(pin, 2) {
         Ok(file) => Some(file),
-        Err(ACCESS) => held?
+        Err(ACCESS) => held
+            .filter(|held| held.made_read_only())?
             .try_clone()
             .map_err(|e| {
                 crate::report::report(format_args!("no writeback witness, writing stably: {e}"));

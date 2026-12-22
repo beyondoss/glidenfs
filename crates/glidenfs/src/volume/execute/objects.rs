@@ -8,6 +8,8 @@ use glidenfs_state::STAGED_PREFIX;
 
 /// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
 const CREATE_MODE_BITS: u32 = 0o1777;
+/// The owner's write permission bit.
+const OWNER_WRITE: u32 = 0o200;
 /// The mode of an object whose creator named none.
 const DEFAULT_MODE: u32 = 0o700;
 
@@ -252,10 +254,11 @@ impl Volume {
         )?);
         let pinned = self.identify(pin)?;
         request.made = Some((pinned.id, pinned.metadata.ino()));
-        let data = self.data_slots.retain(
+        let data = self.data_slots.retain_as(
             narrow.unwrap_or(staged),
             Key::from(&pinned.metadata),
             request.access,
+            attrs.mode.is_some_and(|mode| mode & OWNER_WRITE == 0),
         )?;
         Ok(Done::Built {
             entry: pinned.entry(),

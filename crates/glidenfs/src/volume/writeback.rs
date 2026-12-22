@@ -97,9 +97,9 @@ impl Files<'_> {
         }
         match disk::caller::open(&who, &view.pin, 2) {
             Ok(_) => {}
-            // A file whose mode admits no writer, written through the open
-            // that made it: that open may commit what it wrote.
-            Err(ACCESS) if self.core.open_for_write(self.running, file) => {}
+            // A file made with a mode that admits no writer: the open that
+            // made it may commit what it wrote through it.
+            Err(ACCESS) if self.core.wrote_read_only(self.running, file) => {}
             Err(e) => return Err(storage_error(e)),
         }
         // Server side only: the flush finishes before the verifier is appended.

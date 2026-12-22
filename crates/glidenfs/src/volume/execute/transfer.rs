@@ -100,8 +100,7 @@ impl Volume {
         let opened = (witness && !bytes.is_empty())
             .then(|| {
                 let permit = self.writeback.permit()?;
-                let held = fd.as_deref().map(|fd| &**fd);
-                let file = disk::server::witness(&ForServer::new(), pin, held)?;
+                let file = disk::server::witness(&ForServer::new(), pin, fd.as_deref())?;
                 Some(data::Descriptor::witness(file, permit))
             })
             .flatten();

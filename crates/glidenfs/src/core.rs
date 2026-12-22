@@ -542,11 +542,13 @@ impl Core {
         self.lock().grace_refusal(now, client, reclaim).map(wire)
     }
 
-    /// Whether the request's client holds an open of `file` with write access.
-    pub(crate) fn open_for_write(&self, running: &Running, file: ObjectId) -> bool {
-        running
-            .client()
-            .is_some_and(|client| self.lock().open_for_write(client, file))
+    /// Whether the request's client holds the write open that made `file`
+    /// read-only.
+    pub(crate) fn wrote_read_only(&self, running: &Running, file: ObjectId) -> bool {
+        running.client().is_some_and(|client| {
+            self.lock()
+                .open_for_write(client, file, |fd| fd.made_read_only())
+        })
     }
 
     /// Whether an open now would first write this client's recovery record.
