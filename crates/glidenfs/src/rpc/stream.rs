@@ -9,8 +9,10 @@
 //! write that never waits (`MSG_DONTWAIT`); posts that arrive meanwhile are
 //! taken by the same writer. When the socket is full the stream is *stalled*,
 //! and only the connection's own reader finishes it, in the `poll(2)` where
-//! it also waits for requests. A client that does not read holds its reader
-//! and its queued replies, never a worker.
+//! it also waits for requests. It writes again only when `poll` says the
+//! socket has room (on Linux, a third of the send buffer), so a slow peer
+//! costs a write per wakeup and no spinning. A client that does not read
+//! holds its reader and its queued replies, never a worker.
 //!
 //! **The first failed send ends the connection** (RFC 5531 §11: a record's
 //! fragments are contiguous). Part of a record may be on the stream, and a
@@ -72,6 +74,13 @@ struct Outbox {
     running: usize,
     /// The reader waits for the charge to fall.
     reader_waits: bool,
+}
+
+/// What one turn as the writer did.
+struct Written {
+    bytes: usize,
+    /// It stopped at a full socket, so the reader has to finish.
+    full: bool,
 }
 
 /// What the writer holds: the records being sent, and how far.
@@ -238,21 +247,28 @@ impl<T: Transport> ReplyStream<T> {
             return;
         };
         drop(outbox);
-        self.write(batch);
+        // The reader may be waiting for requests only: it has to start
+        // waiting for room too.
+        if self.write(batch).full {
+            self.wake.notify();
+        }
     }
 
     /// Be the writer until the queue is empty or the socket is full, then put
-    /// `batch` back. Returns the bytes sent.
-    fn write(&self, batch: Batch) -> usize {
-        let mut total = 0;
-        if let Err(e) = self.write_queued(batch, &mut total) {
+    /// `batch` back.
+    fn write(&self, batch: Batch) -> Written {
+        let mut written = Written {
+            bytes: 0,
+            full: false,
+        };
+        if let Err(e) = self.write_queued(batch, &mut written) {
             // A poisoned lock: the writer's part is gone, so is the stream.
             self.fail(e.kind());
         }
-        total
+        written
     }
 
-    fn write_queued(&self, mut batch: Batch, total: &mut usize) -> io::Result<()> {
+    fn write_queued(&self, mut batch: Batch, written: &mut Written) -> io::Result<()> {
         loop {
             {
                 let mut outbox = lock_io(&self.outbox)?;
@@ -268,7 +284,7 @@ impl<T: Transport> ReplyStream<T> {
             match self.write_once(&batch) {
                 Ok(0) => self.fail(io::ErrorKind::WriteZero),
                 Ok(sent) => {
-                    *total += sent;
+                    written.bytes += sent;
                     self.sent(&mut batch, sent)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -276,8 +292,7 @@ impl<T: Transport> ReplyStream<T> {
                     let mut outbox = lock_io(&self.outbox)?;
                     outbox.stalled = Some(Instant::now());
                     outbox.idle = Some(batch);
-                    drop(outbox);
-                    self.wake.notify();
+                    written.full = true;
                     return Ok(());
                 }
                 Err(e) => self.fail(e.kind()),
@@ -349,20 +364,22 @@ impl<T: Transport> ReplyStream<T> {
     /// Fails once a stall outlasts the send timeout or a large reply's
     /// deadline, at the pre-authentication deadline, and at `deadline`.
     fn wait(&self, input: bool, deadline: Option<Instant>) -> io::Result<bool> {
-        self.resume()?;
         self.failure()?;
         let Some(socket) = self.transport.socket() else {
             return Ok(input);
         };
         let now = Instant::now();
         let limit = socket.timeouts().1;
-        let stall = lock_io(&self.outbox)?.expiry(limit);
+        let (stalled, stall) = {
+            let outbox = lock_io(&self.outbox)?;
+            (outbox.stalled.is_some(), outbox.expiry(limit))
+        };
         let preauth = socket.preauth_left()?.map(|left| now + left);
         let until = [deadline, stall, preauth].into_iter().flatten().min();
         let mut timeout = until.map(|until| until.saturating_duration_since(now));
         let mut events = PollFlags::empty();
         events.set(PollFlags::IN, input);
-        events.set(PollFlags::OUT, stall.is_some());
+        events.set(PollFlags::OUT, stalled);
         // A hung-up socket is always "ready": leave it out when nothing is
         // asked of it.
         let skip = usize::from(events.is_empty());
@@ -387,6 +404,9 @@ impl<T: Transport> ReplyStream<T> {
                 stream.revents()
             }
         };
+        if ready.intersects(PollFlags::OUT | PollFlags::HUP | PollFlags::ERR) {
+            self.resume()?;
+        }
         let readable = input && ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
         if !readable && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -395,7 +415,9 @@ impl<T: Transport> ReplyStream<T> {
         Ok(readable)
     }
 
-    /// Try a stalled socket again. Only the reader comes here.
+    /// Try a stalled socket again. Only the reader comes here, so it wakes
+    /// nobody: a wakeup of its own would end its next `poll` at once, and
+    /// with the socket still full it would write and wake itself forever.
     fn resume(&self) -> io::Result<()> {
         let mut outbox = lock_io(&self.outbox)?;
         let Some(since) = outbox.stalled else {
@@ -407,7 +429,7 @@ impl<T: Transport> ReplyStream<T> {
         outbox.stalled = None;
         drop(outbox);
         // A socket that took nothing has been stalled all along.
-        if self.write(batch) == 0 {
+        if self.write(batch).bytes == 0 {
             let mut outbox = lock_io(&self.outbox)?;
             if outbox.stalled.is_some() {
                 outbox.stalled = Some(since);
@@ -417,11 +439,18 @@ impl<T: Transport> ReplyStream<T> {
     }
 
     fn expire_stall(&self, socket: &Socket) -> io::Result<()> {
-        self.resume()?;
         let limit = socket.timeouts().1;
-        let expiry = lock_io(&self.outbox)?.expiry(limit);
-        if expiry.is_some_and(|at| Instant::now() >= at) {
-            self.fail(io::ErrorKind::WouldBlock);
+        let expired = || -> io::Result<bool> {
+            let expiry = lock_io(&self.outbox)?.expiry(limit);
+            Ok(expiry.is_some_and(|at| Instant::now() >= at))
+        };
+        if expired()? {
+            // One last try: the peer may have made room, less than `poll`
+            // reports, which is progress all the same.
+            self.resume()?;
+            if expired()? {
+                self.fail(io::ErrorKind::WouldBlock);
+            }
         }
         self.failure()
     }

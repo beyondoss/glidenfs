@@ -509,7 +509,9 @@ has no write.
 A poster that finds nobody writing sends everything queued in one vectored
 `MSG_DONTWAIT` write. No thread waits for a peer to take a reply: a full socket
 is finished by the connection's own reader, in the `poll(2)` where it also
-waits for requests and for callbacks to send (an eventfd wakes it). A send that
+waits for requests and for callbacks to send (an eventfd wakes it). The reader
+writes again only when `poll` reports room, and waking itself is not part of
+that, so a full socket costs no system calls until it drains. A send that
 makes no progress for the socket's send timeout, a reply in a large buffer that
 has not left `LARGE_RECORD_DEADLINE` after it was queued, or any failed send,
 ends the connection: part of a record may be on the stream, and a client would read
