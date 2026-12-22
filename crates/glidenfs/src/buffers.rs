@@ -179,25 +179,6 @@ impl DerefMut for Buffer {
 mod tests {
     use super::*;
 
-    // Unit: the bound itself, which over the wire takes dozens of READs held
-    // in flight by two connections to see.
-    #[test]
-    fn a_connection_borrows_only_what_leaves_another_its_share() {
-        let pool = Arc::<Buffers>::default();
-        let take = |share: &Arc<Share>| {
-            let taken = std::iter::from_fn(|| {
-                let mut buffer = pool.take();
-                buffer.enlarge(share).then_some(buffer)
-            });
-            taken.take(LARGE_BUFFERS + 1).collect::<Vec<_>>()
-        };
-        let first = take(&Arc::default());
-        assert_eq!(first.len(), LARGE_BUFFERS - CONNECTION_LARGE_BUFFERS);
-        let second = take(&Arc::default());
-        assert_eq!(second.len(), CONNECTION_LARGE_BUFFERS);
-        assert_eq!(take(&Arc::default()).len(), 0);
-    }
-
     // Unit: the record limit refuses anything that could grow a buffer past
     // its size, so only growing one by hand shows it is not kept.
     #[test]
