@@ -997,6 +997,8 @@ def commit_links(report, data, files):
         "WRITE stability", "empty WRITE metadata", "single-byte WRITE data",
         "reconnect log", "reconnect transport", "reconnect retry roster",
         "reconnect verifier", "reconnect entry", "reconnect revision",
+        "reconnect observer order", "reconnect observer range",
+        "reconnect observer move", "reconnect observer contents",
         *INSTANCE_CONTROLS, "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier",
         "error payload", "invalid WRITE roster", "invalid WRITE status", "missing COMMIT pairs", "access roster", "access COMMIT", "access READ", "terminal status"]), "missing COMMIT control")
     captures = {}

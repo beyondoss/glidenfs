@@ -1,6 +1,7 @@
 //! Same-directory RENAME and reconnect checks.
 use super::*;
 
+use std::collections::BTreeMap;
 use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,60 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 // TYPE, CHANGE, SIZE, FSID and LEASE_TIME. Forty bytes of attribute values.
 const ATTRS: u32 = (1 << 1) | (1 << 3) | (1 << 4) | (1 << 8) | (1 << 10);
 const TOO_BIG_TO_CACHE: u32 = 10067;
+
+/// One look at the watched directory: its change value, what LOOKUP found of
+/// the two names, and the change value again. As for any client cache (RFC 8881
+/// §10.8.1), the names belong to a value only when both reads gave it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sighting {
+    opened: u64,
+    names: Names,
+    closed: u64,
+}
+
+/// Which of RENAME's two names resolve to the renamed file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Names {
+    item: bool,
+    moved: bool,
+}
+
+const UNMOVED: Names = Names {
+    item: true,
+    moved: false,
+};
+const MOVED: Names = Names {
+    item: false,
+    moved: true,
+};
+
+/// What a watcher may see of a directory while one RENAME changes it from
+/// `before` to `after`. A read that runs beside the RENAME cannot know which
+/// names it saw, so it may report a value of its own between the two (RFC 8881
+/// §5.8.1.4). Values never go down or leave that range, and no value is seen
+/// with two different contents, counting the renaming client's own reads:
+/// the old names under `before`, the new names under `after`.
+fn judge_watch(before: u64, after: u64, seen: &[Sighting]) -> Result<()> {
+    ensure(before < after, "RENAME did not advance the directory")?;
+    let values = || seen.iter().flat_map(|s| [s.opened, s.closed]);
+    ensure(values().is_sorted(), "watched change value went down")?;
+    ensure(
+        values().all(|v| (before..=after).contains(&v)),
+        "watched change value outside the RENAME",
+    )?;
+    ensure(
+        seen.last().is_some_and(|s| s.names == MOVED),
+        "watcher never saw the move",
+    )?;
+    let mut contents = BTreeMap::from([(before, UNMOVED), (after, MOVED)]);
+    for s in seen.iter().filter(|s| s.opened == s.closed) {
+        ensure(
+            *contents.entry(s.opened).or_insert(s.names) == s.names,
+            "one change value, two directory contents",
+        )?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Scenario<'a> {
@@ -122,26 +177,59 @@ impl Trace<'_> {
         Ok(())
     }
 
-    // A separate client must observe the transition before the first retry.
-    // Its own slot cannot evict the missing reply from the original session.
-    fn observe_move(&mut self, item: &[u8], before: u64) -> Result<u64> {
+    /// Whether `name` resolves in `dir`; when it does it must be `item`.
+    fn finds(&mut self, dir: &[u8], name: &str, item: &[u8]) -> Result<bool> {
+        let mut req = self.sequence(&format!("LOOKUP {name} GETFH"), 4, true)?;
+        req.args.putfh(dir)?;
+        req.args.words(&[15]);
+        req.args.opaque(name.as_bytes())?;
+        req.args.words(&[10]);
+        let reply = self.exchange(&mut req, false)?;
+        // The COMPOUND status follows the accepted RPC reply's five words.
+        let mut status = Xdr(&reply);
+        status.take(20)?;
+        req.miss = status.word()? == NOENT;
+        let mut res = Xdr(self.envelope(&reply, &req)?);
+        res.op(22)?;
+        if req.miss {
+            res.expect("LOOKUP", 15)?;
+            res.expect("missing entry", NOENT)?;
+            res.end()?;
+        } else {
+            res.op(15)?;
+            self.handle(res, Some(item))?;
+        }
+        Ok(!req.miss)
+    }
+
+    // A separate client must watch the move become visible before the first
+    // retry. Its own slot cannot evict the missing reply from the original
+    // session.
+    fn watch_move(&mut self, item: &[u8]) -> Result<Vec<Sighting>> {
         let (client, _, dir) = self.setup()?;
         let start = Instant::now();
-        let after = loop {
-            let change = self.object_change(&dir)?;
-            if change != before {
-                break change;
+        let mut seen = Vec::new();
+        loop {
+            let opened = self.object_change(&dir)?;
+            let moved = self.finds(&dir, "moved", item)?;
+            let names = Names {
+                item: self.finds(&dir, "item", item)?,
+                moved,
+            };
+            let closed = self.object_change(&dir)?;
+            seen.push(Sighting {
+                opened,
+                names,
+                closed,
+            });
+            if names == MOVED {
+                break;
             }
-            ensure(
-                start.elapsed() < TIMEOUT,
-                "no directory change before retry",
-            )?;
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        self.entry(&dir, "moved", Some(item))?;
-        self.entry(&dir, "item", None)?;
+            ensure(start.elapsed() < TIMEOUT, "no directory move before retry")?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.destroy(client)?;
-        Ok(after)
+        Ok(seen)
     }
 
     pub(super) fn lost_rename(
@@ -192,8 +280,8 @@ impl Trace<'_> {
             !self.report.nonce,
             "observer".into(),
         );
-        let after = witness
-            .observe_move(item, before)
+        let seen = witness
+            .watch_move(item)
             .map_err(|e| format!("observer {}: {e}", witness.step))?;
         ensure(
             witness.session != self.session,
@@ -201,7 +289,7 @@ impl Trace<'_> {
         )?;
         writeln!(
             log,
-            "RENAME witnessed item absent, moved original FH, directory {before} -> {after}"
+            "RENAME witnessed item absent, moved original FH, directory before {before}"
         )
         .map_err(io)?;
 
@@ -251,7 +339,8 @@ impl Trace<'_> {
             Scenario::OversizedGetattr => (TOO_BIG_TO_CACHE, 5),
         };
         let result = self.response(&first, &req, status, count)?;
-        self.cached_rename_result(result, after, scenario)?;
+        let after = self.cached_rename_result(result, scenario)?;
+        judge_watch(before, after, &seen)?;
         // §2.10.6.2 limits client retries to a lost connection. The older
         // RENAME cases separately probe unsolicited duplicates for robustness.
         let observed = if commit {
@@ -282,12 +371,9 @@ impl Trace<'_> {
         self.rename_result(&reply, None)
     }
 
-    fn cached_rename_result(
-        &mut self,
-        reply: &[u8],
-        after: u64,
-        scenario: Scenario<'_>,
-    ) -> Result<()> {
+    /// The `change_info4.after` of a RENAME reply whose `before` is the value
+    /// this client held.
+    fn cached_rename_result(&mut self, reply: &[u8], scenario: Scenario<'_>) -> Result<u64> {
         let mut res = Xdr(reply);
         if let Scenario::AfterCommit(handle) = scenario {
             res.op(22)?;
@@ -300,12 +386,14 @@ impl Trace<'_> {
             ensure(res.opaque(128)? == handle, "replayed COMMIT filehandle")?;
         }
         // PUTFH and SAVEFH are 8 bytes each. RENAME includes two change_info4.
-        self.rename_result(res.take(8 + 8 + 48)?, Some(after))?;
+        self.rename_result(res.take(8 + 8 + 48)?, None)?;
+        let after = self.last_change.ok_or("RENAME without a change value")?;
         if let Scenario::OversizedGetattr = scenario {
             res.expect("GETATTR", 9)?;
             res.expect("GETATTR cache overflow", TOO_BIG_TO_CACHE)?;
         }
-        res.end()
+        res.end()?;
+        Ok(after)
     }
 
     pub(super) fn rename_result(&mut self, reply: &[u8], observed: Option<u64>) -> Result<()> {
@@ -356,13 +444,72 @@ mod tests {
                 reply.words(&[1, 0, 10, 0, 17]);
             }
             reply.words(tail);
-            trace.cached_rename_result(&reply.0, 17, Scenario::OversizedGetattr)
+            trace.cached_rename_result(&reply.0, Scenario::OversizedGetattr)
         };
-        check(&[9, 10067])?;
+        assert_eq!(check(&[9, 10067])?, 17);
         for bad in [&[][..], &[9], &[9, 10066], &[10, 10067], &[9, 10067, 10, 0]] {
             assert!(check(bad).is_err());
         }
         Ok(())
+    }
+
+    /// A unit test: a live run cannot produce the broken sightings. RFC 8881
+    /// §5.8.1.4 and §10.8.1; each row breaks one rule of `judge_watch`.
+    #[test]
+    fn watched_directory_values_follow_the_rename() {
+        const EMPTY: Names = Names {
+            item: false,
+            moved: false,
+        };
+        let see = |opened, names, closed| Sighting {
+            opened,
+            names,
+            closed,
+        };
+        let judge = |seen: &[Sighting]| judge_watch(10, 20, seen).err();
+        for good in [
+            vec![see(10, UNMOVED, 10), see(13, EMPTY, 14), see(17, MOVED, 20)],
+            vec![see(20, MOVED, 20)],
+        ] {
+            assert_eq!(judge(&good), None);
+        }
+        for (why, bad) in [
+            (
+                "watched change value went down",
+                vec![see(14, UNMOVED, 13), see(20, MOVED, 20)],
+            ),
+            (
+                "watched change value outside the RENAME",
+                vec![see(9, UNMOVED, 10), see(20, MOVED, 20)],
+            ),
+            (
+                "watched change value outside the RENAME",
+                vec![see(20, MOVED, 21)],
+            ),
+            ("watcher never saw the move", vec![see(10, UNMOVED, 10)]),
+            ("watcher never saw the move", vec![]),
+            // The new names under the value the renaming client held.
+            (
+                "one change value, two directory contents",
+                vec![see(10, MOVED, 10)],
+            ),
+            // The old names under the reply's after.
+            (
+                "one change value, two directory contents",
+                vec![see(20, UNMOVED, 20), see(20, MOVED, 20)],
+            ),
+            // Between the two, among the watcher's own reads.
+            (
+                "one change value, two directory contents",
+                vec![see(15, UNMOVED, 15), see(15, MOVED, 15)],
+            ),
+        ] {
+            assert_eq!(judge(&bad).as_deref(), Some(why), "{bad:?}");
+        }
+        assert_eq!(
+            judge_watch(10, 10, &[see(10, MOVED, 10)]).err().as_deref(),
+            Some("RENAME did not advance the directory")
+        );
     }
 
     #[test]

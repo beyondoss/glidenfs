@@ -556,23 +556,36 @@ fn ns_setattr_mode_grants_set_id_and_ignores_the_stateid_without_size() -> Resul
 }
 
 // RFC 8881 §10.8.1: a client keeps its cache of a directory when
-// change_info4.before is the change attribute it holds. Attributes read while
-// a RENAME runs carry values of their own (§5.8.1.4), and none of them is the
-// value the directory had before it.
+// change_info4.before is the change attribute it holds, and what it looked up
+// belongs to a value only when GETATTR gave that value before and after. A read
+// that runs beside a RENAME cannot know which names it saw, so it has a value
+// of its own (§5.8.1.4): never one reported with the old names, and none above
+// change_info4.after. The read here runs after the names moved.
 #[test]
 fn a_rename_read_while_it_runs_reports_the_change_it_started_from() -> Result<()> {
     let f = std::sync::Arc::new(Fixture::new()?);
     fs::write(f.root.join("item"), b"")?;
     let (mut p, mut observer) = (f.caller(true)?, f.caller(true)?);
     let read = |f: &Fixture, p: &mut Peer| change_of(&f.at(p, Place::Root, &getattr_change())?);
+    let finds = |f: &Fixture, p: &mut Peer, name: &[u8]| -> Result<u32> {
+        let mut lookup = Output::default();
+        lookup.word(15); // LOOKUP
+        lookup.opaque(name)?;
+        Ok(f.at(p, Place::Root, &lookup)?.status)
+    };
     let before = read(&f, &mut p)?;
-    let server = std::sync::Arc::clone(&f);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (server, saw) = (std::sync::Arc::clone(&f), std::sync::Arc::clone(&seen));
     let _armed = crate::nfs::seam::arm_during_rename(move || {
-        let during = read(&server, &mut observer);
-        assert!(
-            during.is_ok_and(|during| during != before),
-            "read while it runs"
-        );
+        let mut look = || -> Result<_> {
+            let opened = read(&server, &mut observer)?;
+            let moved = finds(&server, &mut observer, b"moved")?;
+            let item = finds(&server, &mut observer, b"item")?;
+            Ok((opened, [moved, item], read(&server, &mut observer)?))
+        };
+        if let (Ok(mut saw), Ok(look)) = (saw.lock(), look()) {
+            *saw = Some(look);
+        }
     });
     let mut save = Output::default();
     save.word(32); // SAVEFH
@@ -586,6 +599,17 @@ fn a_rename_read_while_it_runs_reports_the_change_it_started_from() -> Result<()
     let mut x = Input(&reply.body);
     x.take(12)?;
     assert_eq!(x.quad()?, before, "change_info4.before");
-    assert!(x.quad()? > before);
+    let after = x.quad()?;
+    let saw = seen.lock().ok().and_then(|mut s| s.take());
+    let (opened, names, closed) = saw.ok_or(crate::status::SERVERFAULT)?;
+    assert_eq!(names, [0, NOENT.0], "moved is found and item is not");
+    assert!(before <= opened && opened <= closed && closed <= after);
+    assert!(
+        opened != closed || opened != before,
+        "one change value, two directory contents"
+    );
+    assert!(before < after);
+    let now = read(&f, &mut p)?;
+    assert_eq!(now, after, "the directory once the reply is out");
     Ok(())
 }

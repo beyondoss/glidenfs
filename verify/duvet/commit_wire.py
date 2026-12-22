@@ -1098,24 +1098,54 @@ def access_controls(directory, reader, writer):
             raise ValueError(f"accepted mutation: {reason}")
 
 
+# What LOOKUP finds of RENAME's (item, moved) before and after it.
+UNMOVED, MOVED = (True, False), (False, True)
+
+
+def judge_watch(before, after, sightings):
+    """What a watcher may see of a directory while one RENAME changes it from
+    `before` to `after`. A read beside the RENAME cannot know which names it
+    saw, so it may report a value of its own between the two (RFC 8881
+    5.8.1.4). Each sighting is (change, names, change); the names belong to a
+    value only when both reads gave it (10.8.1). Values never go down or leave
+    the range, and no value is seen with two different contents, counting the
+    renaming client's own reads."""
+    values = [v for opened, _, closed in sightings for v in (opened, closed)]
+    require(values == sorted(values), "reconnect observer order")
+    require(all(before <= v <= after for v in values), "reconnect observer range")
+    require(sightings and sightings[-1][1] == MOVED, "reconnect observer move")
+    contents = {before: UNMOVED, after: MOVED}
+    for opened, names, closed in sightings:
+        require(opened != closed or contents.setdefault(opened, names) == names,
+                "reconnect observer contents")
+
+
+def observer_start(stream, start, end):
+    """The watcher's EXCHANGE_ID. After its five setup calls come rounds of
+    GETATTR, LOOKUP moved, LOOKUP item, GETATTR, then two teardown calls."""
+    grants = [i for i in range(start, end) if stream[i][0][76:84] == words(1, 42)]
+    require(len(grants) == 1 and grants[0] >= start+4 and end >= grants[0]+11
+            and (end - grants[0] - 7) % 4 == 0, "reconnect observer roster")
+    return grants[0]
+
+
 def reconnect(stream, manifest, candidate):
     # Only the fixture can report when it closed its first socket. The
     # original request is recorded without a response. Match it byte for
     # byte except for the XID against the reply-bearing stream.
     pattern = (r"^RENAME sent unread seq=(\d+) slot=0 call=\[([0-9a-f, ]+)\]\n"
-               r"RENAME witnessed item absent, moved original FH, directory (\d+) -> (\d+)\n"
+               r"RENAME witnessed item absent, moved original FH, directory before (\d+)\n"
                r"RENAME disconnected after witness without reading\n"
                r"COMMIT reconnect ports (\d+) (\d+)\n"
                r"((?:RENAME SEQUENCE DELAY xid=\d+\n)*)"
                r"RENAME reconnected, COMMIT replay, status=0 completed=7 directory unchanged at (\d+)$")
     entries = re.findall(pattern, manifest, re.M)
     require(len(entries) == 1, "reconnect log")
-    seq, raw, before, after, old, new, waits, final = entries[0]
+    seq, raw, before, old, new, waits, after = entries[0]
     require(0 < int(old) <= 65535 and 0 < int(new) <= 65535 and int(old) != int(new),
             "reconnect transport")
     seq, before, after = int(seq), int(before), int(after)
-    require(0 <= before < 2**64 and 0 <= after < 2**64 and before != after == int(final),
-            "reconnect directory")
+    require(0 <= before < after < 2**64, "reconnect directory")
     original = bytes.fromhex(raw.replace(",", ""))
     require(original[:4] == words(0) and original[76:84] == words(7, 53), "unanswered call")
     positions = [i for i, (q, _) in enumerate(stream) if q[4:] == original[4:]]
@@ -1143,13 +1173,11 @@ def reconnect(stream, manifest, candidate):
         require((change.before, change.after) == (before, after), "reconnect change info")
 
     # The second client is created after dispatch and destroyed before
-    # disconnect. It can poll GETATTR while RENAME is still in progress.
+    # disconnect. It watches the directory until the move is visible, which
+    # may be while RENAME is still in progress.
     end = positions[0]
-    grants = [i for i in range(start, end) if stream[i][0][76:84] == words(1, 42)]
-    require(len(grants) == 1 and grants[0] >= start+4 and end >= grants[0]+10,
-            "reconnect observer roster")
-    begin = grants[0]
-    observer = decode(stream[end-4])[0][0].opsequence.sa_sessionid
+    begin = observer_start(stream, start, end)
+    observer = decode(stream[end-3])[0][0].opsequence.sa_sessionid
     other, *_ = setup(stream[begin:end], observer, False, candidate)
     require(other != client and sid != observer, "reconnect observer identity")
     checked(stream[begin+2], [53, 58], observer, 1, candidate, [])
@@ -1165,12 +1193,15 @@ def reconnect(stream, manifest, candidate):
             and done.count == 4096, "reconnect WRITE")
     require(done.writeverf == r[2].opcommit.resok4.writeverf, "reconnect verifier")
 
-    def revision(i, session, number, expected):
+    def value(i, session, number):
         args, res = checked(stream[i], [53, 22, 9], session, number, candidate, [])
         attrs = res[2].opgetattr.resok4.obj_attributes
         require(args[1].opputfh.object == directory and args[2].opgetattr.attr_request ==
-                attrs.attrmask == [8] and attrs.attr_vals == struct.pack(">Q", expected),
-                "reconnect revision")
+                attrs.attrmask == [8] and len(attrs.attr_vals) == 8, "reconnect revision")
+        return int.from_bytes(attrs.attr_vals, "big")
+
+    def revision(i, session, number, expected):
+        require(value(i, session, number) == expected, "reconnect revision")
 
     def entry(i, session, number, name, expected):
         args, res = checked(stream[i], [53, 22, 15, 10], session, number, candidate, [],
@@ -1178,14 +1209,24 @@ def reconnect(stream, manifest, candidate):
         require(args[1].opputfh.object == directory and args[2].oplookup.objname == name
                 and (not expected or res[-1].opgetfh.resok4.object == item), "reconnect entry")
 
+    def found(i, session, number, name):
+        hit = stream[i][1][24:28] == words(0)
+        entry(i, session, number, name, hit)
+        return hit
+
     revision(begin-3, sid, seq-3, before)
     entry(begin-2, sid, seq-2, b"moved", False)
     revision(begin-1, sid, seq-1, before)
-    for index in range(begin+5, end-4):
-        revision(index, observer, index-begin-1, after if index == end-5 else before)
-    for i, session, number in [(end-4, observer, end-begin-5), (retry+1, sid, seq+1)]:
-        entry(i, session, number, b"moved", True)
-        entry(i+1, session, number+1, b"item", False)
+    sightings = []
+    for first in range(begin+5, end-2, 4):
+        number = first - begin - 1
+        opened = value(first, observer, number)
+        moved = found(first+1, observer, number+1, b"moved")
+        names = found(first+2, observer, number+2, b"item"), moved
+        sightings.append((opened, names, value(first+3, observer, number+3)))
+    judge_watch(before, after, sightings)
+    entry(retry+1, sid, seq+1, b"moved", True)
+    entry(retry+2, sid, seq+2, b"item", False)
     for index, op, field, expected in [(end-2, 44, "dsa_sessionid", observer),
                                        (end-1, 57, "dca_clientid", other)]:
         args, res = decode(stream[index])
@@ -1263,6 +1304,55 @@ def reconnect_controls(stream, manifest):
             bad[index] = req, bytes(changed)
         try:
             reconnect(bad, log, True)
+        except ValueError as error:
+            require(str(error) == reason, f"unexpected control failure for {reason}: {error}")
+            yield reason
+        else:
+            raise ValueError(f"accepted mutation: {reason}")
+
+
+def observer_controls(stream, manifest):
+    """Break each rule of `judge_watch` in the captured bytes."""
+    retry, = [i for i, (q, r) in enumerate(stream)
+              if q[76:84] == words(7, 53) and q[116:120] == words(22)
+              and q.endswith(words(5) + b"moved\0\0\0") and r[24:28] == words(0)]
+    end = retry - manifest.split("COMMIT reconnect ports ")[1].split("RENAME reconnected")[0].count("DELAY")
+    # The watcher's EXCHANGE_ID is the last one before the retries.
+    begin = max(i for i in range(end) if stream[i][0][76:84] == words(1, 42))
+    before = int(manifest.split("directory before ")[1].split()[0])
+    after = int(manifest.split("directory unchanged at ")[1].split()[0])
+    rounds = range(begin+5, end-2, 4)
+    last = rounds[-1]
+
+    def put(bad, index, change):
+        # The change value is the reply's last eight bytes.
+        req, res = bad[index]
+        bad[index] = req, res[:-8] + change.to_bytes(8, "big")
+
+    def lose(bad, index):
+        # The last round's LOOKUP item found nothing. Give LOOKUP moved the
+        # same result behind its own XID and SEQUENCE result.
+        req, res = bad[index]
+        miss = bad[index+1][1]
+        bad[index] = req, res[:4] + miss[4:36] + res[36:80] + miss[80:]
+
+    for rule in ("order", "range", "move", "contents"):
+        bad = stream.copy()
+        if rule == "order":
+            put(bad, begin+5, after)
+            put(bad, begin+8, before)
+        elif rule == "range":
+            put(bad, last+3, after+1)
+        elif rule == "move":
+            lose(bad, last+1)
+        else:
+            # The new names under the value the renaming client held.
+            for first in rounds:
+                put(bad, first, before)
+                put(bad, first+3, before)
+        reason = "reconnect observer " + rule
+        try:
+            reconnect(bad, manifest, True)
         except ValueError as error:
             require(str(error) == reason, f"unexpected control failure for {reason}: {error}")
             yield reason
@@ -1353,6 +1443,7 @@ def main(run):
                 rejected.extend(first_controls(streams[0]))
                 rejected.extend(termination_controls(streams, raw.decode()))
                 rejected.extend(reconnect_controls(streams[0], raw.decode()))
+                rejected.extend(observer_controls(streams[0], raw.decode()))
     for peer in ("linux", "candidate"):
         directory = f"live_ext4_commit_access-capture/{peer}"
         for name in ("reader.wire", "writer.wire", "manifest", "stdout"):

@@ -220,8 +220,6 @@ impl Volume {
         let (moved, inode) = seen.0[0].ok_or(SERVERFAULT)?;
         let victim = seen.0[1].map(|(id, _)| id);
         let flushable = [readable(&to.pin)?, readable(&from.pin)?];
-        #[cfg(test)]
-        crate::nfs::seam::during_rename();
         let replaced = match victim {
             Some(_) => Some(last_link(&to.pin, &to.name)?),
             None => None,
@@ -234,6 +232,8 @@ impl Volume {
                 other => other.into(),
             },
         )?;
+        #[cfg(test)]
+        crate::nfs::seam::during_rename();
         let affected = [moved, victim.unwrap_or(moved)];
         self.after_effect(
             "RENAME",

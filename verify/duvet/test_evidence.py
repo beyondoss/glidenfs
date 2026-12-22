@@ -273,6 +273,8 @@ class Evidence(unittest.TestCase):
         result["controls"] += ["reconnect log", "reconnect transport", "reconnect retry roster",
                                "reconnect verifier", "reconnect entry", "reconnect revision",
                                "reconnect fresh WRITE verifier", "reconnect fresh COMMIT verifier"]
+        result["controls"] += ["reconnect observer order", "reconnect observer range",
+                               "reconnect observer move", "reconnect observer contents"]
         result["controls"] += ["stable WRITE verifier", "stable WRITE result", "single instance verifier",
                                "verifier result counts"]
         result["reconnect"] = dict.fromkeys(result["checks"], 1)
