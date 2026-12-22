@@ -62,6 +62,11 @@ mut_pending_smallest = []
 mut_change_seed_ignores_epoch = []
 mut_change_advance_leaks_epoch = []
 
+# Negative controls: a revoked export restarts before its marker is durable; a crash loop restarts forever; a pending restart survives shutdown.
+mut_supervise_reopens_revoked = []
+mut_supervise_never_gives_up = []
+mut_supervise_restarts_in_shutdown = []
+
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"
 

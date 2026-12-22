@@ -1,0 +1,260 @@
+//! Stateright drives `supervise::step` against one export's process, its
+//! marker on disk and a controller.
+//!
+//! The world is modelled apart from what the supervisor believes: whether a
+//! process exists, whether it serves without the marker having been read,
+//! and whether the marker is durable. The supervisor does to the world only
+//! what an [`Action`] says. The environment may at any time: let a ready
+//! process beat or die, let a starting one become ready or die, end a marker
+//! write either way, revoke, shut down, and let time pass in one of the steps
+//! the kernel's deadlines distinguish.
+//!
+//! Histories are unbounded: the kernel only compares times with each other,
+//! so each state is rebased to one instant ([`rebase`]) and the state space
+//! closes. Bounds: one export, one revocation request, and time passing in the
+//! steps of [`STEPS`]. Exports do not interact in the kernel. Not covered:
+//! heartbeat and pipe transport, cgroups, and a supervisor that itself dies.
+use glidenfs_kernels::supervise::{
+    Action, DRAIN_MS, Event, Export, HANG_MS, MAX_DELAY_MS, Phase, RESTARTS, STABLE_MS, new, step,
+};
+use stateright::{Checker, Model, Property};
+
+/// Time passing before a tick: none, short of a deadline, past any.
+const STEPS: [u64; 3] = [0, HANG_MS / 2, MAX_DELAY_MS];
+/// The instant every state is rebased to.
+const NOW: u64 = STABLE_MS + HANG_MS;
+
+/// The same export seen at [`NOW`]: a time already reached is now, and an age
+/// past its threshold is the threshold.
+fn rebase(mut e: Export, now: u64) -> Export {
+    let due = |at: u64| NOW + at.saturating_sub(now);
+    let since_then = |at: u64, cap: u64| NOW - now.saturating_sub(at).min(cap);
+    e.phase = match e.phase {
+        Phase::Waiting { due: at } => Phase::Waiting { due: due(at) },
+        Phase::Draining { deadline } => Phase::Draining {
+            deadline: due(deadline),
+        },
+        Phase::Serving { since, beat } => Phase::Serving {
+            since: since_then(since, STABLE_MS),
+            beat: since_then(beat, HANG_MS),
+        },
+        phase => phase,
+    };
+    e
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Process {
+    None,
+    Running,
+    /// Killed or told to stop; its exit is still to be seen.
+    Ending,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct World {
+    kernel: Export,
+    now: u64,
+    process: Process,
+    marker: bool,
+    /// The controller asked to revoke.
+    asked: bool,
+    /// Set when the supervisor did something no state should allow.
+    broken: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Step {
+    Wait(u64),
+    Ready,
+    Beat,
+    Die,
+    Revoke,
+    /// The process persists the marker and acknowledges.
+    Acknowledge,
+    /// The supervisor's marker write ends.
+    Persisted(bool),
+    Stop,
+}
+
+struct Supervised;
+
+fn apply(world: &mut World, event: Event) {
+    let (next, action) = step(world.kernel, event, world.now);
+    world.kernel = next;
+    match action {
+        Action::Spawn => {
+            if world.process != Process::None {
+                world.broken = Some("a second process");
+            } else if world.asked && !world.marker {
+                world.broken = Some("a process started before the revocation was durable");
+            } else if next.stopping {
+                world.broken = Some("a process started during shutdown");
+            }
+            world.process = Process::Running;
+        }
+        Action::Terminate | Action::Kill => world.process = Process::Ending,
+        Action::Answer { revoked } => {
+            if revoked && !world.marker {
+                world.broken = Some("acknowledged without a marker");
+            }
+        }
+        Action::Persist if world.process != Process::None => {
+            world.broken = Some("marker written beside a live process");
+        }
+        Action::Nothing | Action::Persist | Action::GiveUp => {}
+    }
+}
+
+impl Model for Supervised {
+    type State = World;
+    type Action = Step;
+
+    fn init_states(&self) -> Vec<World> {
+        vec![World {
+            kernel: rebase(new(), 0),
+            now: NOW,
+            process: Process::None,
+            marker: false,
+            asked: false,
+            broken: None,
+        }]
+    }
+
+    fn actions(&self, world: &World, actions: &mut Vec<Step>) {
+        actions.extend(STEPS.map(Step::Wait));
+        match world.process {
+            Process::Running => {
+                actions.extend([Step::Ready, Step::Beat, Step::Die]);
+                if world.asked && !world.marker {
+                    actions.push(Step::Acknowledge);
+                }
+            }
+            Process::Ending => actions.push(Step::Die),
+            Process::None => {}
+        }
+        if !world.asked {
+            actions.push(Step::Revoke);
+        }
+        if matches!(world.kernel.phase, Phase::Persisting { .. }) {
+            actions.extend([Step::Persisted(true), Step::Persisted(false)]);
+        }
+        if !world.kernel.stopping {
+            actions.push(Step::Stop);
+        }
+    }
+
+    fn next_state(&self, world: &World, action: Step) -> Option<World> {
+        let mut world = *world;
+        match action {
+            Step::Wait(ms) => {
+                world.now += ms;
+                apply(&mut world, Event::Tick);
+            }
+            Step::Ready => apply(&mut world, Event::Ready),
+            Step::Beat => apply(&mut world, Event::Beat),
+            Step::Die => {
+                world.process = Process::None;
+                apply(&mut world, Event::Exited);
+            }
+            Step::Revoke => {
+                world.asked = true;
+                apply(&mut world, Event::Revoke);
+            }
+            Step::Acknowledge => {
+                world.marker = true;
+                apply(&mut world, Event::Revoked);
+            }
+            Step::Persisted(durable) => {
+                world.marker |= durable;
+                apply(&mut world, Event::Persisted { durable });
+            }
+            Step::Stop => apply(&mut world, Event::Stop),
+        }
+        world.kernel = rebase(world.kernel, world.now);
+        world.now = NOW;
+        Some(world)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("the supervisor never breaks a rule", |_, w: &World| {
+                w.broken.is_none()
+            }),
+            Property::always("a process exists exactly while one is believed to", |_, w: &World| {
+                let believed = matches!(
+                    w.kernel.phase,
+                    Phase::Starting | Phase::Serving { .. } | Phase::Draining { .. } | Phase::Killing
+                );
+                believed == (w.process != Process::None)
+            }),
+            Property::always("the count of unstable exits is bounded", |_, w: &World| {
+                w.kernel.failures <= RESTARTS + 1
+            }),
+            Property::sometimes("an export is given up", |_, w: &World| w.kernel.phase == Phase::GaveUp),
+            Property::sometimes("a shutdown completes", |_, w: &World| {
+                w.kernel.phase == Phase::Stopped
+            }),
+            Property::sometimes("a revoked export restarts closed", |_, w: &World| {
+                w.marker && w.kernel.phase == Phase::Starting
+            }),
+        ]
+    }
+}
+
+#[test]
+fn the_supervisor_kernel_holds_under_every_interleaving() {
+    Supervised
+        .checker()
+        .threads(std::thread::available_parallelism().map_or(1, usize::from))
+        .spawn_bfs()
+        .join()
+        .assert_properties();
+}
+
+/// A crash loop, driven by the clock alone: the export is restarted with
+/// growing delays, then given up.
+#[test]
+fn a_crash_loop_backs_off_and_ends() {
+    for served in [false, true] {
+        let (mut export, mut now, mut spawns, mut waits) = (new(), 0, 0, Vec::new());
+        let mut exited_at = 0;
+        while export.phase != Phase::GaveUp {
+            let (next, action) = step(export, Event::Tick, now);
+            export = next;
+            if action == Action::Spawn {
+                waits.push(now - exited_at);
+                spawns += 1;
+                if served && spawns == 1 {
+                    export = step(export, Event::Ready, now).0;
+                }
+                export = step(export, Event::Exited, now).0;
+                exited_at = now;
+            }
+            now += 100;
+            assert!(now < 600_000 && spawns <= 100, "the loop never ended");
+        }
+        assert_eq!(spawns, if served { 11 } else { 6 });
+        assert!(waits.windows(2).all(|w| w[0] <= w[1]), "{waits:?}");
+    }
+}
+
+/// An export that served for the stable time starts a new count, so it
+/// restarts at once however often it has crashed before.
+#[test]
+fn a_stable_export_restarts_at_once() {
+    let mut export = new();
+    let mut now = 0;
+    for _ in 0..3 * RESTARTS {
+        let (next, action) = step(export, Event::Tick, now);
+        assert_eq!(action, Action::Spawn, "not restarted at once");
+        export = step(next, Event::Ready, now).0;
+        now += glidenfs_kernels::supervise::STABLE_MS;
+        export = step(export, Event::Exited, now).0;
+        assert_eq!(export.failures, 1);
+    }
+    // A process that never drains is killed at the deadline.
+    export = step(export, Event::Tick, now).0;
+    export = step(export, Event::Stop, now).0;
+    assert_eq!(step(export, Event::Tick, now + DRAIN_MS).1, Action::Kill);
+}

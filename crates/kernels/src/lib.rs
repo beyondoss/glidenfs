@@ -16,3 +16,4 @@ pub mod reply;
 pub mod session_replay;
 pub mod shares;
 pub mod status;
+pub mod supervise;
