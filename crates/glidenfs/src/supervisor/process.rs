@@ -1,14 +1,10 @@
 //! One export's server process, as the supervisor holds it.
-use super::cgroup::Cell;
-use crate::server::child::FLAG;
-use rustix::{
-    net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
-    process::{Pid, Signal, kill_process},
-};
+use super::{cgroup::Cell, handed::Handed};
+use crate::server::child::{FLAG, OWNED, PERSIST_FLAG};
+use rustix::process::{Pid, Signal, kill_process};
 use std::{
     ffi::OsString,
-    io::{self, IoSlice, Read, Write},
-    mem::MaybeUninit,
+    io::{self, Read, Write},
     net::TcpListener,
     os::{
         fd::{AsFd, OwnedFd},
@@ -34,16 +30,26 @@ pub(super) struct Process {
 
 impl Process {
     /// Start a server for one export. It gets the listener only once it is
-    /// inside its cgroup, so it serves nothing without its limits.
+    /// inside its cgroup, so it serves nothing without its limits. A
+    /// `handed` export's process also gets its namespace and mounts.
     pub(super) fn spawn(
         args: &[OsString],
         cell: Option<&Cell>,
         listener: &TcpListener,
+        handed: Option<&Handed>,
     ) -> io::Result<Self> {
         let (control, theirs) = UnixStream::pair()?;
-        let mut child = Command::new("/proc/self/exe")
-            .arg0("glidenfs")
-            .arg(FLAG)
+        let mut command = own_program(FLAG);
+        if handed.is_some() {
+            // A Kerberos export's keytab and replay cache are in the private
+            // directory, which its process makes its working directory.
+            command
+                .arg(OWNED)
+                .arg(std::process::id().to_string())
+                .env("KRB5_KTNAME", "FILE:keytab")
+                .env("KRB5RCACHEDIR", ".");
+        }
+        let mut child = command
             .args(args)
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::piped())
@@ -56,7 +62,7 @@ impl Process {
                 rustix::io::ioctl_fionbio(&output, true)?;
                 let given = cell
                     .map_or(Ok(()), |cell| cell.add(child.id()))
-                    .and_then(|()| send(&control, listener));
+                    .and_then(|()| send(&control, listener, handed));
                 match given {
                     // It already ended: reaped like any other exit, with its
                     // status, and it never had the listener.
@@ -145,19 +151,39 @@ fn already_ended(e: &io::Error) -> bool {
         || rustix::io::Errno::from_io_error(e) == Some(rustix::io::Errno::SRCH)
 }
 
-/// Send one byte carrying the listener.
-fn send(control: &UnixStream, listener: &TcpListener) -> io::Result<()> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    let fds = [listener.as_fd()];
-    if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
-        return Err(io::Error::other("no room for the listener"));
+fn own_program(flag: &str) -> Command {
+    let mut command = Command::new("/proc/self/exe");
+    command.arg0("glidenfs").arg(flag);
+    command
+}
+
+/// Send one byte carrying the listener and what was handed over for it.
+fn send(control: &UnixStream, listener: &TcpListener, handed: Option<&Handed>) -> io::Result<()> {
+    let mut fds = vec![listener.as_fd()];
+    if let Some(h) = handed {
+        fds.extend([h.namespace.as_fd(), h.tree.as_fd(), h.private.as_fd()]);
     }
-    sendmsg(
-        control,
-        &[IoSlice::new(b"L")],
-        &mut ancillary,
-        SendFlags::NOSIGNAL,
-    )?;
-    Ok(())
+    crate::handover::send(control, b"L", &fds)
+}
+
+/// Write a handed-over export's revocation marker in a confined process of its
+/// own. `Ok` only if it reports the marker durable.
+pub(super) fn persist_confined(handed: &Handed) -> io::Result<()> {
+    let (control, theirs) = UnixStream::pair()?;
+    // Its stdout is not the launcher's pipe: the answer is its exit status.
+    let mut child = own_program(PERSIST_FLAG)
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::null())
+        .spawn()?;
+    let fds = [handed.namespace.as_fd(), handed.private.as_fd()];
+    let sent = crate::handover::send(&control, b"P", &fds);
+    drop(control);
+    let status = child.wait()?;
+    sent?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("the marker's writer: {status}")))
+    }
 }

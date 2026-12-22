@@ -114,6 +114,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
 name = "choice"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -243,9 +249,11 @@ dependencies = [
  "glidenfs-kernels",
  "glidenfs-state",
  "hegeltest",
+ "libc",
  "libgssapi",
  "name-to-handle-at",
  "rustix",
+ "seccompiler",
  "signal-hook",
  "stateright",
 ]
@@ -256,6 +264,15 @@ version = "0.1.0"
 dependencies = [
  "stateright",
  "vstd",
+]
+
+[[package]]
+name = "glidenfs-prepare"
+version = "0.1.0"
+dependencies = [
+ "glidenfs-kernels",
+ "nix",
+ "rustix",
 ]
 
 [[package]]
@@ -436,6 +453,18 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e13544470bcbc798dc9f927b418e85f44d9e72d8e1456f884107e9850dfb22d"
 dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
  "libc",
 ]
 
@@ -636,6 +665,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "serde"

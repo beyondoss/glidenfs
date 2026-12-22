@@ -33,13 +33,22 @@ impl Directory {
 }
 
 impl Directory {
+    /// The cutoff directory is this server's and no one else may write it.
+    /// For a confined process this is all: the preparation program checked
+    /// that it lies on the volume's own filesystem.
     #[cfg(feature = "krb5i")]
-    pub(crate) fn require_local_volume(&self) -> io::Result<()> {
+    pub(crate) fn require_private(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let metadata = self.0.metadata()?;
         if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
             return Err(io::Error::other("unsafe recovery directory permissions"));
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "krb5i")]
+    pub(crate) fn require_local_volume(&self) -> io::Result<()> {
+        self.require_private()?;
         // Do not acknowledge a persistent cutoff on a disposable parent mount.
         fs::openat2(
             &self.0,

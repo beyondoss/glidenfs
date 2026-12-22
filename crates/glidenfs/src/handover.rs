@@ -1,0 +1,60 @@
+//! Descriptors passed between processes over a socket (`SCM_RIGHTS`): the
+//! preparation program to the supervisor, and the supervisor to the processes
+//! of one export.
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
+use std::{
+    io::{self, IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+};
+
+/// The most descriptors one message carries: a listener, a namespace and two
+/// mounts.
+const MOST: usize = 4;
+
+/// One message: `payload` with `fds`.
+pub(crate) fn send(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    if !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
+        return Err(io::Error::other("too many descriptors for one message"));
+    }
+    sendmsg(
+        socket,
+        &[IoSlice::new(payload)],
+        &mut ancillary,
+        SendFlags::NOSIGNAL,
+    )?;
+    Ok(())
+}
+
+/// One message: how much of `payload` it filled, and its `N` descriptors,
+/// close-on-exec. Any other number of them is an error.
+pub(crate) fn receive<const N: usize>(
+    socket: impl AsFd,
+    payload: &mut [u8],
+) -> io::Result<(usize, [OwnedFd; N])> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let message = recvmsg(
+        socket,
+        &mut [IoSliceMut::new(payload)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    let fds: Vec<OwnedFd> = ancillary
+        .drain()
+        .filter_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let fds = fds.try_into().map_err(|got: Vec<OwnedFd>| {
+        io::Error::other(format!("expected {N} descriptors, got {}", got.len()))
+    })?;
+    Ok((message.bytes, fds))
+}

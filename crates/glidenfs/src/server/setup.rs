@@ -39,7 +39,14 @@ impl Group<'_> {
 
 /// Every group of a command line: 1 to 256 of them, each with a grant, a
 /// tenant address and a root that neither nests with nor equals another's.
-pub(crate) fn groups<'a>(flags: &Flags<'_>, args: &'a [OsString]) -> io::Result<Vec<Group<'a>>> {
+///
+/// `handed` names the groups whose volume root another program checked and
+/// handed over as descriptors: their paths are not looked at here.
+pub(crate) fn groups<'a>(
+    flags: &Flags<'_>,
+    args: &'a [OsString],
+    handed: &dyn Fn((Ipv4Addr, u16)) -> bool,
+) -> io::Result<Vec<Group<'a>>> {
     let count = args.len() / 4;
     if !args.len().is_multiple_of(4)
         || !(1..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count)
@@ -50,6 +57,10 @@ pub(crate) fn groups<'a>(flags: &Flags<'_>, args: &'a [OsString]) -> io::Result<
     let mut roots: Vec<std::path::PathBuf> = Vec::with_capacity(count);
     for words in args.chunks(4) {
         let group = group(flags, words, count)?;
+        if handed(group.address()) {
+            groups.push(group);
+            continue;
+        }
         if !group.root.join("v000").is_dir() {
             return Err(usage());
         }
@@ -261,7 +272,11 @@ impl<'a> Setup<'a> {
         if self.flags.controlled() {
             // A controller gets the same durable cutoff regardless of
             // whether the server also supports reclaiming open files.
-            state.require_local_volume()?;
+            if root.confined {
+                state.require_private()?;
+            } else {
+                state.require_local_volume()?;
+            }
             self.grants.push(control::Target {
                 port: group.port,
                 export: export.clone(),

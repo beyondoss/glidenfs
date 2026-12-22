@@ -202,7 +202,11 @@ impl Volume {
             return Err(STALE);
         };
         let root = root.strip_suffix(b"/").unwrap_or(root);
-        if here.len() > root.len() && here.starts_with(root) && here.get(root.len()) == Some(&b'/')
+        // A name must follow the slash: an export served through a detached
+        // mount reads as `/`, and so does everything outside that mount.
+        if here.len() > root.len() + 1
+            && here.starts_with(root)
+            && here.get(root.len()) == Some(&b'/')
         {
             Ok(())
         } else {

@@ -4,6 +4,7 @@ mod access;
 mod admission;
 pub(crate) mod child;
 pub(crate) mod commands;
+mod confine;
 pub(crate) use admission::PreAuthSlot;
 #[cfg(feature = "krb5i")]
 pub(crate) use admission::{Counted, Slot};
@@ -118,7 +119,7 @@ pub(crate) fn usage() -> io::Error {
 /// ([`crate::supervise`]); this is the in-process form tests embed.
 pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (flags, args) = Flags::parse(args)?;
-    let groups = groups(&flags, args)?;
+    let groups = groups(&flags, args, &|_| false)?;
     let mut setup = Setup::new(&flags, groups.len())?;
     for group in groups {
         let bind = group.address();

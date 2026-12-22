@@ -1,10 +1,11 @@
 //! One export under supervision: the kernel's state for it and the things its
 //! actions are done to. Every event goes through [`Tenant::handle`].
-use super::{cgroup::Cell, process::Process};
-use crate::{
-    report::report,
-    server::{revocation::Directory, say},
+use super::{
+    cgroup::Cell,
+    handed::Volume,
+    process::{Process, persist_confined},
 };
+use crate::{report::report, server::say};
 use glidenfs_kernels::supervise::{Action, Event, Export, Phase, delay_ms, new, step};
 use rustix::process::Signal;
 use std::{ffi::OsString, io, net::TcpListener, sync::Arc, thread};
@@ -15,7 +16,7 @@ pub(super) struct Tenant {
     args: Vec<OsString>,
     /// Held until shutdown or giving up, so a restart never refuses a client.
     listener: Option<TcpListener>,
-    directory: Arc<Directory>,
+    volume: Arc<Volume>,
     cell: Option<Cell>,
     pub(super) state: Export,
     pub(super) process: Option<Process>,
@@ -37,7 +38,7 @@ impl Tenant {
         port: u16,
         args: Vec<OsString>,
         listener: TcpListener,
-        directory: Directory,
+        volume: Volume,
         cell: Option<Cell>,
     ) -> io::Result<Self> {
         let memory_kills = cell.as_ref().map(Cell::memory_kills).transpose()?;
@@ -45,7 +46,7 @@ impl Tenant {
             port,
             args,
             listener: Some(listener),
-            directory: Arc::new(directory),
+            volume: Arc::new(volume),
             cell,
             state: new(),
             process: None,
@@ -127,7 +128,12 @@ impl Tenant {
 
     fn spawn(&mut self, now: u64) -> io::Result<()> {
         let started = match &self.listener {
-            Some(listener) => Process::spawn(&self.args, self.cell.as_ref(), listener),
+            Some(listener) => Process::spawn(
+                &self.args,
+                self.cell.as_ref(),
+                listener,
+                self.volume.handed(),
+            ),
             None => Err(io::Error::other("no listener")),
         };
         match started {
@@ -146,9 +152,17 @@ impl Tenant {
     }
 
     fn persist(&mut self, now: u64) -> io::Result<()> {
-        let directory = Arc::clone(&self.directory);
+        let volume = Arc::clone(&self.volume);
         // A slow sync must not hold up the other exports.
-        match thread::Builder::new().spawn(move || directory.persist()) {
+        let port = self.port;
+        let write = move || match &*volume {
+            Volume::Path(directory) => directory.persist(),
+            Volume::Handed(handed) => {
+                report(format_args!("export {port}: a confined process writes its marker"));
+                persist_confined(handed)
+            }
+        };
+        match thread::Builder::new().spawn(write) {
             Ok(writer) => {
                 self.persisting = Some(writer);
                 Ok(())

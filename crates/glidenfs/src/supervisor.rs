@@ -4,6 +4,7 @@
 //! itself. What to do about each event is decided by
 //! [`glidenfs_kernels::supervise`].
 mod cgroup;
+mod handed;
 mod process;
 mod tenant;
 
@@ -13,11 +14,13 @@ use crate::{
 };
 use cgroup::Limits;
 use glidenfs_kernels::supervise::{Event, Phase};
+use handed::{Handover, Volume};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     ffi::OsString,
     io,
     net::{Ipv4Addr, TcpListener},
+    os::fd::{AsFd, OwnedFd},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -39,6 +42,7 @@ const SLOW_START: Duration = Duration::from_secs(30);
 pub fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     match args {
         [first, rest @ ..] if first == child::FLAG => child::serve(rest, stop),
+        [first, rest @ ..] if first == child::PERSIST_FLAG => child::persist(rest),
         _ => Supervisor::start(args)?.run(stop),
     }
 }
@@ -83,7 +87,7 @@ fn bind(address: (Ipv4Addr, u16)) -> io::Result<TcpListener> {
 struct Supervisor {
     tenants: Vec<Tenant>,
     /// The launcher's pipe, under `--control-stdin`.
-    controller: Option<Commands>,
+    controller: Option<(OwnedFd, Commands)>,
     started: Instant,
     /// `READY` has been said.
     ready: bool,
@@ -94,10 +98,11 @@ impl Supervisor {
     /// Check the whole command line and bind every listener. A group that
     /// does not check out starts nothing.
     fn start(args: &[OsString]) -> io::Result<Self> {
+        let (mut handover, args) = Handover::take(args)?;
         let (limits, args) = limits(args)?;
         let (flags, words) = Flags::parse(args)?;
         let flag_words = args.get(..args.len() - words.len()).unwrap_or_default();
-        let groups = server::groups(&flags, words)?;
+        let groups = server::groups(&flags, words, &|address| handover.has(address))?;
         // Raises the descriptor limit, which every process inherits, and
         // refuses one too small to serve before anything starts.
         crate::descriptors::plan(groups.len())?;
@@ -118,13 +123,22 @@ impl Supervisor {
                 group.port,
                 argv,
                 bind(group.address())?,
-                Directory::open(group.root)?,
+                match handover.claim(group.address()) {
+                    Some(handed) => Volume::Handed(handed),
+                    None => Volume::Path(Directory::open(group.root)?),
+                },
                 cell,
             )?);
         }
+        let controller = flags
+            .controlled()
+            .then(|| handover.controller())
+            .transpose()?
+            .map(|pipe| (pipe, Commands::default()));
+        handover.finish()?;
         Ok(Self {
             tenants,
-            controller: flags.controlled().then(Commands::default),
+            controller,
             started: Instant::now(),
             ready: false,
             slow_reported: Instant::now(),
@@ -195,11 +209,11 @@ impl Supervisor {
     /// Sleep until a process writes or ends, the controller writes, or a
     /// timer may be due. Returns whether the controller wrote.
     fn wait(&self, stopping: bool) -> io::Result<bool> {
-        let stdin = io::stdin();
         // Once shutting down, the controller has nothing left to say.
-        let controlled = self.controller.is_some() && !stopping;
-        let mut fds: Vec<_> = controlled
-            .then(|| PollFd::new(&stdin, PollFlags::IN))
+        let pipe = self.controller.as_ref().filter(|_| !stopping);
+        let controlled = pipe.is_some();
+        let mut fds: Vec<_> = pipe
+            .map(|(pipe, _)| PollFd::new(pipe, PollFlags::IN))
             .into_iter()
             .collect();
         let mut turn = TURN;
@@ -289,14 +303,14 @@ impl Supervisor {
     /// is a broken controller.
     fn command(&mut self) -> io::Result<()> {
         let mut buffer = [0; 1024];
-        let count = rustix::io::read(io::stdin(), &mut buffer)?;
+        let now = self.now();
+        let Some((pipe, commands)) = &mut self.controller else {
+            return Ok(());
+        };
+        let count = rustix::io::read(pipe.as_fd(), &mut buffer)?;
         if count == 0 {
             return Err(io::Error::other("grant controller closed"));
         }
-        let now = self.now();
-        let Some(commands) = &mut self.controller else {
-            return Ok(());
-        };
         let tenants = &mut self.tenants;
         commands.feed(buffer.get(..count).unwrap_or_default(), |port| {
             let tenant = tenants

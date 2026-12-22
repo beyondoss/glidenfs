@@ -94,7 +94,7 @@ pub(crate) mod unprivileged;
 mod wire;
 mod writeback;
 use args::Secinfo;
-pub(crate) use root::VolumeRoot;
+pub(crate) use root::{VolumeRoot, reopen};
 pub(crate) use stateid::StateId;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)

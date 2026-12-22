@@ -2,7 +2,7 @@
 //! below works from these descriptors and never from the volume root's path, so
 //! a process can serve an export whose path it cannot reach.
 use rustix::fs::{self, Mode, OFlags, ResolveFlags};
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, os::fd::AsFd, path::Path};
 
 /// One export's volume root, as descriptors.
 pub(crate) struct VolumeRoot {
@@ -11,6 +11,10 @@ pub(crate) struct VolumeRoot {
     /// The server's own files: the key, the recovery records and the
     /// revocation marker.
     pub(crate) private: File,
+    /// Handed to a confined process as two mounts: `private` is then
+    /// `ROOT/private`, and `v000` is not below it.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    pub(crate) confined: bool,
 }
 
 impl VolumeRoot {
@@ -28,6 +32,24 @@ impl VolumeRoot {
         Ok(Self {
             tree: tree.into(),
             private: private.into(),
+            confined: false,
         })
     }
+
+    /// Open both directories again through the two mounts the preparation
+    /// program handed over, as this process's own identity, so the lock taken
+    /// on the tree is this process's alone.
+    pub(crate) fn within(tree: impl AsFd, private: impl AsFd) -> io::Result<Self> {
+        Ok(Self {
+            tree: reopen(tree)?,
+            private: reopen(private)?,
+            confined: true,
+        })
+    }
+}
+
+/// The directory behind `mount`, opened for reading.
+pub(crate) fn reopen(mount: impl AsFd) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(fs::openat(mount, ".", flags, Mode::empty())?.into())
 }

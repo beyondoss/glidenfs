@@ -48,6 +48,7 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
 }
 
 mod descriptors;
+mod handover;
 mod nfs;
 mod pool;
 mod session;
