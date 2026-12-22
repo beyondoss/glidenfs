@@ -497,10 +497,14 @@ impl<T: Types> State<T> {
     /// with a new slot and sequence value." Only an operation with no plan
     /// running can be given up.
     pub(crate) fn expire_wait(&mut self, ctx: &mut Ctx<T>, id: RequestId) {
-        if self
-            .live_request(id)
-            .is_some_and(|r| r.op.is_some() && r.stage.waiting())
-        {
+        if self.live_request(id).is_some_and(|r| {
+            r.op.is_some() && (r.stage.waiting() || cfg!(feature = "mut_timeout_takes_running"))
+        }) {
+            // Faulty: give up the operation and keep its place in the queues.
+            #[cfg(feature = "mut_withdraw_keeps_place")]
+            if let Some(req) = self.requests.get_mut(id.key) {
+                req.queued.clear();
+            }
             self.settle(ctx, id.key, Res::Failed(Status::Delay));
         }
     }

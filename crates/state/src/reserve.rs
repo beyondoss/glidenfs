@@ -136,6 +136,13 @@ impl<T: Types> Reservations<T> {
         Some(woken)
     }
 
+    /// Whether `key` holds or waits for anything.
+    #[cfg(test)]
+    pub(crate) fn mentions(&self, key: Key) -> bool {
+        let entries = self.held.values().chain(self.queued.values());
+        entries.flatten().any(|(k, _)| *k == key)
+    }
+
     /// Who holds `resource`.
     pub(crate) fn holders(&self, resource: Resource<T>) -> impl Iterator<Item = (Key, Claim<T>)> {
         self.held.get(&resource).into_iter().flatten().copied()

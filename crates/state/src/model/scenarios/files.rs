@@ -2,7 +2,8 @@
 
 use super::*;
 use Witness::{
-    Committed, Fenced, Removed, Renamed, Restarted, Revoked, TableFull, TimedOut, Truncated, Undone,
+    Committed, Fenced, Removed, Renamed, Restarted, Revoked, TableFull, TimedOut, TooLate,
+    Truncated, Undone, Withdrawn, Written,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -111,6 +112,22 @@ pub fn scenarios() -> Vec<Scenario> {
     );
     s.setup = vec![call(0, 0, 1, &[open(A, 2, 0)])];
     s.timeouts = 2;
+    all.push(s);
+
+    // The connection's reader withdraws a READ another request is in the way
+    // of (`Core::run`), and the COMPOUND runs again on a worker.
+    let mut s = base(
+        "withdraw",
+        2,
+        vec![
+            call(0, 1, 1, &[PF0, read(held(1))]),
+            call(0, 0, 2, &[PF0, write_sync(held(1))]),
+            call(1, 0, 1, &[PF0, set_size(StateId::ANONYMOUS)]),
+        ],
+        &[Withdrawn, TooLate, Written],
+    );
+    s.setup = vec![call(0, 0, 1, &[open(A, 3, 0)])];
+    s.readers = 1;
     all.push(s);
 
     // A full open table refuses before any effect.

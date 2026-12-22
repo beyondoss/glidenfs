@@ -289,6 +289,7 @@ fn base(
         retries: 0,
         false_retries: 0,
         timeouts: 0,
+        readers: 0,
         closes: 0,
         ticks: &[],
         window: u32::MAX,

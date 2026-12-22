@@ -443,10 +443,22 @@ handles it.
 
 | `RunsOn` | Operations | Thread |
 | --- | --- | --- |
-| `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, LOOKUP, PUTFH, VERIFY and the like; SEQUENCE alone) | always the reader |
-| `Worker`, READ | file data | the reader, unless `preadv2(RWF_NOWAIT)` says it would block or more than `READ_BACKLOG` bytes wait behind it: then a worker |
+| `Either` | reads of what the server or kernel holds (GETATTR, ACCESS, VERIFY and the like; SEQUENCE alone) | always the reader |
+| `Either`, a name walk | LOOKUP, LOOKUPP, PUTFH, SECINFO, SECINFO_NO_NAME | the reader, unless it would block (below) or more than `READ_BACKLOG` bytes wait behind it: then a worker |
+| `Worker`, READ | file data | the same as a name walk |
 | `Worker`, the rest | anything that may flush, or takes the open and lock tables | a worker; the reader on a calm connection |
 | `Reader` | BIND_CONN_TO_SESSION, EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID | the reader |
+
+The reader never waits for a name walk or a READ. A walk opens with
+`openat2(RESOLVE_CACHED)` (LOOKUP, LOOKUPP, SECINFO, and a PUTFH whose handle
+State gave up), a READ reads with `preadv2(RWF_NOWAIT)`, and a READ State parks
+behind another request's claim is withdrawn with `State::timeout` in
+`Core::run`: it then holds and waits for nothing. In each case the COMPOUND,
+which only reads, is given back with its slot still held and runs again from its
+first operation on a worker, which may wait. With no free worker the reader runs
+it and does wait. A kernel without `RESOLVE_CACHED` (before 5.12) sends every
+walk to a worker. The model plays the withdrawal (`Action::Withdraw`, scenario
+`withdraw`; `mut_withdraw_keeps_place` and `mut_timeout_takes_running` are red).
 
 A connection is calm after `CALM_REQUESTS` = 8 requests in a row with no
 overlap: nothing more had arrived and none was on a worker. A client with one

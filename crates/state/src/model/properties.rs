@@ -64,6 +64,7 @@ broken! {
     UNBOUND = 36, "a CREATE_SESSION's connection is the session's";
     SPUN = 37, "every step ends";
     BEFORE_OBSERVED = 38, "a change's before is the value its directory had when it ran";
+    WITHDRAWN = 39, "a withdrawal takes only a waiting request and leaves nothing of it";
 }
 
 /// What has to be read before a step to judge it.
@@ -474,7 +475,7 @@ fn broken_properties() -> impl Iterator<Item = Property<Scenario>> {
     }
     // The length is checked: a new bit without its property does not compile.
     let holds: [fn(&Scenario, &World) -> bool; BROKEN.len()] = table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
-            32 33 34 35 36 37 38);
+            32 33 34 35 36 37 38 39);
     BROKEN
         .iter()
         .zip(holds)

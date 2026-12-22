@@ -2,9 +2,9 @@
 
 use super::disk::{D0, D1, Disk, F0, F1, Fate, ROOT};
 use super::judge::{Told, Track};
-use super::server::{self, Conts, Event};
+use super::server::{self, Cont, Conts, Event};
 use super::wire::{Answer, Call, Header, M, Op, Res};
-use crate::plan::Entry;
+use crate::plan::{Entry, Owner};
 use crate::reply::Status;
 use crate::{
     Caller, ClientId, Conn, Done, Key, Limits, Plan, Recovered, Recovery, SessionId, State, User,
@@ -50,6 +50,8 @@ witnesses! {
     Uncached = "reaches: uncached retry",
     FalseRetry = "reaches: false retry refused",
     TimedOut = "reaches: deadline",
+    Withdrawn = "reaches: the reader withdraws a parked request",
+    TooLate = "reaches: a withdrawal of a request that has moved since",
     Restarted = "reaches: second look differed",
     Fenced = "reaches: export fenced",
     Destroyed = "reaches: session destroyed",
@@ -145,6 +147,9 @@ pub struct Scenario {
     pub retries: u8,
     pub false_retries: u8,
     pub timeouts: u8,
+    /// Calls the connection's reader runs without waiting, as a bit set. It
+    /// withdraws one it finds parked, once.
+    pub readers: u32,
     /// Times a client's connection may close.
     pub closes: u8,
     /// Time passing, one step per entry, each followed by the scan.
@@ -223,6 +228,9 @@ pub struct World {
     pub retries: u8,
     pub false_retries: u8,
     pub timeouts: u8,
+    /// Calls of `readers` that parked, and those whose reader then acted.
+    pub parked: u32,
+    pub withdrawn: u32,
     pub closes: u8,
     pub callbacks: u8,
     pub recalls: u8,
@@ -266,6 +274,7 @@ pub enum Action {
     Retry(usize),
     FalseRetry(usize, Forgery),
     Timeout(usize),
+    Withdraw(usize),
     /// The connection of a client closes.
     Close(u8),
     /// A client answers a callback.
@@ -546,6 +555,8 @@ impl Scenario {
             retries: self.retries,
             false_retries: self.false_retries,
             timeouts: self.timeouts,
+            parked: 0,
+            withdrawn: 0,
             closes: self.closes,
             callbacks: self.callbacks,
             recalls: self.recalls,
@@ -619,6 +630,9 @@ impl Scenario {
             if w.timeouts > 0 && track.answered.is_none() {
                 actions.push(Action::Timeout(index));
             }
+            if w.parked & !w.withdrawn & (1 << index) != 0 && track.answered.is_none() {
+                actions.push(Action::Withdraw(index));
+            }
         }
         if w.closes > 0 {
             actions.extend((0..self.clients).map(Action::Close));
@@ -669,7 +683,7 @@ impl Scenario {
             w.flush_failed = true;
         }
         let key = match plan.ticket.0 {
-            crate::plan::Owner::Request(id) => Some(id.key),
+            Owner::Request(id) => Some(id.key),
             _ => None,
         };
         let restarts = |w: &World| {
@@ -727,13 +741,61 @@ impl Scenario {
         }
     }
 
-    fn time_out(&self, w: &mut World, index: usize) {
-        w.timeouts -= 1;
+    fn key_of(&self, index: usize) -> Key {
         let call = self.call(index, false);
-        let key = match call.header {
+        match call.header {
             Header::Sequence { session, slot, .. } => Key::Slot(session, slot),
             Header::Bare => Key::Bare(call.conn),
-        };
+        }
+    }
+
+    /// A plan of the request in `key` is running.
+    fn running(w: &World, key: Key) -> bool {
+        w.pending
+            .iter()
+            .any(|(plan, _)| matches!(plan.ticket.0, Owner::Request(id) if id.key == key))
+    }
+
+    /// Which of the reader's requests State has parked: an operation is out
+    /// and nothing of it runs.
+    fn note_parked(&self, w: &mut World) {
+        for index in self.setup.len()..w.calls.len() {
+            let key = self.key_of(index);
+            if self.readers & (1 << (index - self.setup.len())) != 0
+                && w.calls[index].issued
+                && w.conts.get(&key).is_some_and(|c| !c.ready())
+                && !Self::running(w, key)
+            {
+                w.parked |= 1 << index;
+            }
+        }
+    }
+
+    /// The reader's `timeout` of a request it found parked, at any later
+    /// moment: other requests run in between.
+    fn withdraw(&self, w: &mut World, index: usize) {
+        w.withdrawn |= 1 << index;
+        let key = self.key_of(index);
+        let running = Self::running(w, key);
+        self.step(w, Event::Withdraw(key), None);
+        if !w.conts.get(&key).is_some_and(Cont::untouched) {
+            w.witness(Witness::TooLate);
+            return;
+        }
+        w.witness(Witness::Withdrawn);
+        let left = w
+            .state
+            .requests
+            .get(key)
+            .is_none_or(|r| r.op.is_some() || !r.holds.is_empty() || !r.queued.is_empty());
+        if running || left || w.state.reserved.mentions(key) {
+            w.broke |= super::properties::WITHDRAWN;
+        }
+    }
+
+    fn time_out(&self, w: &mut World, index: usize) {
+        w.timeouts -= 1;
+        let key = self.key_of(index);
         let results = |w: &World| w.conts.get(&key).map_or(0, |c| c.results.len());
         let before = results(w);
         self.step(w, Event::Timeout(key), None);
@@ -824,6 +886,7 @@ impl Scenario {
             Action::Retry(index) => self.retry(&mut w, index),
             Action::FalseRetry(index, forgery) => self.forge(&mut w, index, forgery),
             Action::Timeout(index) => self.time_out(&mut w, index),
+            Action::Withdraw(index) => self.withdraw(&mut w, index),
             Action::Close(client) => {
                 w.closes -= 1;
                 self.step(&mut w, Event::Closed(Conn(u64::from(client))), None);
@@ -847,6 +910,7 @@ impl Scenario {
                 w.witness(Witness::Courtesy);
             }
         }
+        self.note_parked(&mut w);
         self.observe(&mut w);
         w.disk.normalize();
         w.state.canonical_use();

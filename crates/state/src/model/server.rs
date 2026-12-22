@@ -52,6 +52,23 @@ impl Cont {
         !self.out
     }
 
+    /// Nothing of it has run, or what did is to run again.
+    pub fn untouched(&self) -> bool {
+        !self.out && self.results.is_empty()
+    }
+
+    /// The COMPOUND from its first operation, on the same slot: what
+    /// `Admitted::run` does with a request its reader gave back.
+    fn run_again(&mut self) {
+        self.results.clear();
+        self.current = None;
+        self.current_state = None;
+        self.looked = None;
+        self.looks = 0;
+        self.reading = None;
+        self.out = false;
+    }
+
     fn done(&mut self, res: Res) {
         match res {
             Res::Opened { file, stateid, .. } => {
@@ -97,6 +114,8 @@ pub struct Out {
 
 /// An input to the server.
 pub enum Event {
+    /// The connection's reader gives up a request it found parked.
+    Withdraw(Key),
     Call(Call),
     Finished(Ticket, crate::Done<M>),
     /// Call a request that is ready into State once.
@@ -595,6 +614,23 @@ pub fn step(
                 return out;
             };
             state.timeout(now, id)
+        }
+        Event::Withdraw(key) => {
+            let Some(cont) = conts.get_mut(&key) else {
+                return out;
+            };
+            let id = cont.handle.id();
+            // `Core::run` without waiting: an answer of `timeout` says the
+            // request still waited and is withdrawn. It is not a result.
+            let mut outcome = state.timeout(now, id);
+            let turns = outcome.turns.len();
+            outcome
+                .turns
+                .retain(|(of, turn)| *of != id || !matches!(turn, Turn::Done(_)));
+            if outcome.turns.len() < turns {
+                cont.run_again();
+            }
+            outcome
         }
         Event::Tick => state.tick(now),
         Event::Closed(conn) => {
