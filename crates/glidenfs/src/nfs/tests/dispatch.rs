@@ -1303,8 +1303,10 @@ fn a_lone_connections_large_reads_in_flight_are_not_short() -> Result<()> {
             for _ in 0..ASKED {
                 let (_, reply) = read_reply(&mut client)?;
                 assert_eq!(reply[REPLY_STATUS], 0);
-                let at = reply.len() - (MIB / 4) as usize;
-                assert_eq!(reply[at - 2..at], [1, MIB], "a short READ");
+                // Short of a whole transfer, the reply is shorter than one.
+                let at = reply.len().checked_sub((MIB / 4) as usize);
+                let header = at.and_then(|at| reply.get(at - 2..at));
+                assert_eq!(header, Some([1, MIB].as_slice()), "a short READ");
             }
             Ok(())
         })
