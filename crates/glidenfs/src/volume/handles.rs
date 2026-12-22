@@ -225,11 +225,14 @@ impl Volume {
         use std::{ffi::CStr, io::Write, mem::MaybeUninit};
         // Stack buffers: no allocation on the PUTFH path. A path that fills
         // the buffer may be cut short, so it counts as unprintable.
+        fn proc_path<'b>(file: &File, path: &'b mut [u8; 40]) -> Option<&'b CStr> {
+            let mut w = &mut path[..39];
+            write!(w, "/proc/self/fd/{}", file.as_raw_fd()).ok()?;
+            CStr::from_bytes_until_nul(path).ok()
+        }
         fn live<'b>(file: &File, buf: &'b mut [MaybeUninit<u8>; 4096]) -> Result<Option<&'b [u8]>> {
             let mut path = [0u8; 40];
-            let mut w = &mut path[..39];
-            write!(w, "/proc/self/fd/{}", file.as_raw_fd()).or(Err(STALE))?;
-            let path = CStr::from_bytes_until_nul(&path).or(Err(STALE))?;
+            let path = proc_path(file, &mut path).ok_or(STALE)?;
             match fs::readlinkat_raw(fs::CWD, path, buf) {
                 Ok((got, _)) => Ok((got.len() < 4096).then_some(&*got)),
                 Err(Errno::NAMETOOLONG) => Ok(None),
