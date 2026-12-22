@@ -2,10 +2,10 @@
 //! with the inode, independently of the volatile session reply cache.
 use super::*;
 use crate::status::{EXIST, INVAL, IO};
+use attribute_table::EXCLUSIVE_ATTRS;
 use attributes::Attributes;
 use execute::Pinned;
 
-pub(super) const EXCLUSIVE_ATTRS: u128 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37);
 const VERIFIER: &str = "user.glidenfs.create_verifier";
 
 // Reading a user xattr value requires file read permission. The supported
@@ -129,7 +129,7 @@ impl Creation {
             Self::Existing => a.bits,
             Self::Guarded => return Err(EXIST),
             // Only a size of zero applies to a file already there.
-            Self::Unchecked if a.size == Some(0) => 1 << 4,
+            Self::Unchecked if a.size == Some(0) => Attribute::Size.bit(),
             Self::Unchecked => 0,
             Self::Exclusive(verifier) => {
                 if !found.metadata.is_file() {

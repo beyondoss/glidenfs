@@ -451,13 +451,13 @@ fn apply(
 ) -> Result<()> {
     if let (Some(len), Some(fd)) = (attrs.size, data) {
         fd.set_len(len)?;
-        *applied |= 1 << 4;
+        *applied |= Attribute::Size.bit();
     }
     if let Some(mode) = attrs.mode {
         if !apply_mode(pin, mode, metadata_fd)? {
             return Err(PERM);
         }
-        *applied |= 1 << 33;
+        *applied |= Attribute::Mode.bit();
     }
     if let Some(times) = &attrs.times {
         // Truncation changes mtime, so apply explicit times last. The pinned

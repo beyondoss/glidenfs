@@ -2,6 +2,7 @@
 //! 18.30), and what the export refuses of them.
 use super::*;
 use crate::status::{ACCESS, ATTRNOTSUPP, BADOWNER, FBIG, INVAL, PERM};
+use attribute_table::{SETATTR_ONLY, Set};
 // Both startup scans need to list and traverse every directory as its owner.
 pub(super) fn check_directory_mode(mode: u32) -> Result<()> {
     if mode & 0o500 != 0o500 {
@@ -27,7 +28,7 @@ pub(super) struct Attributes {
     pub(super) times: Option<fs::Timestamps>,
 }
 
-pub(super) const SET_TIMES: u128 = (1 << 48) | (1 << 54);
+pub(super) const SET_TIMES: u128 = Attribute::TimeAccessSet.bit() | Attribute::TimeModifySet.bit();
 const OMIT: fs::Timespec = fs::Timespec {
     tv_sec: 0,
     tv_nsec: fs::UTIME_OMIT,
@@ -116,7 +117,7 @@ impl Attributes {
         // RFC 8881 §18.4.3: createattrs may carry any writable attribute, and
         // time_access_set/time_modify_set are writable (Table 5). Only
         // mode_set_masked (§5.8.2.46 / 6.2.5) is SETATTR-only.
-        if bits & (1 << 74) != 0 {
+        if bits & SETATTR_ONLY != 0 {
             return Err(INVAL);
         }
         Self::parse(bits, x)
@@ -124,7 +125,8 @@ impl Attributes {
 
     pub(super) fn for_setattr(x: &mut Input<'_>) -> Result<Self> {
         let bits = attrs::mask(x)?;
-        if bits & (1 << 74) != 0 && bits & (1 << 33) != 0 {
+        let both = Attribute::ModeSetMasked.bit() | Attribute::Mode.bit();
+        if bits & both == both {
             return Err(INVAL);
         }
         Self::parse(bits, x)
@@ -136,71 +138,68 @@ impl Attributes {
             bits,
             ..Default::default()
         };
-        let mut left = bits;
-        while left != 0 {
-            let bit = left.trailing_zeros();
-            left &= left - 1;
-            match bit {
-                // RFC 8881 §§5.5-5.7. A get-only attribute is invalid even
-                // when this export does not advertise the attribute.
-                0..=3
-                | 5..=11
-                | 13
-                | 15..=24
-                | 26..=31
-                | 34
-                | 35
-                | 38..=45
-                | 47
-                | 51..=53
-                | 55..=57
-                | 60..=62
-                | 64..=69
-                | 71
-                | 75
-                | 76 => return Err(INVAL),
-                4 => result.size = Some(a.quad()?),
-                33 => {
-                    let mode = a.word()?;
-                    if mode & !0o7777 != 0 {
-                        return Err(INVAL);
-                    }
-                    // RFC 8881 §6.2.4 defines MODE4_SUID and MODE4_SGID; the apply
-                    // step reads the mode back (see `apply_mode`).
-                    result.mode = Some(mode);
-                }
-                36 => result.owner = Some(local_id(a.opaque(usize::MAX)?)?),
-                37 => result.group = Some(local_id(a.opaque(usize::MAX)?)?),
-                48 | 54 => {
-                    let times = result.times.get_or_insert(fs::Timestamps {
-                        last_access: OMIT,
-                        last_modification: OMIT,
-                    });
-                    if bit == 48 {
-                        times.last_access = set_time(&mut a)?;
-                    } else {
-                        times.last_modification = set_time(&mut a)?;
-                    }
-                }
-                74 => {
-                    // Validate both words even where the mask selects no bits.
-                    let value = a.word()?;
-                    let mask = a.word()?;
-                    if (value | mask) & !0o7777 != 0 {
-                        return Err(INVAL);
-                    }
-                    return Err(ATTRNOTSUPP); // valid but not advertised
-                }
-                _ => {
-                    #[cfg(debug_assertions)]
-                    crate::report::report(format_args!("unsupported attribute {bit}"));
-                    return Err(ATTRNOTSUPP);
-                }
+        for bit in set_bits(bits) {
+            let attr = Attribute::from_number(bit);
+            // RFC 8881 §§5.5-5.7. A get-only attribute is invalid even
+            // when this export does not advertise the attribute.
+            if attr.is_some_and(Attribute::get_only) {
+                return Err(INVAL);
             }
+            let Some((decoder, _)) = attr.and_then(Attribute::set) else {
+                #[cfg(debug_assertions)]
+                crate::report::report(format_args!("unsupported attribute {bit}"));
+                return Err(ATTRNOTSUPP);
+            };
+            result.decode(decoder, &mut a)?;
         }
         a.end()?;
         Ok(result)
     }
+
+    fn decode(&mut self, decoder: Set, a: &mut Input<'_>) -> Result<()> {
+        match decoder {
+            Set::Size => self.size = Some(a.quad()?),
+            Set::Mode => {
+                let mode = a.word()?;
+                if mode & !0o7777 != 0 {
+                    return Err(INVAL);
+                }
+                // RFC 8881 §6.2.4 defines MODE4_SUID and MODE4_SGID; the apply
+                // step reads the mode back (see `apply_mode`).
+                self.mode = Some(mode);
+            }
+            Set::Owner => self.owner = Some(local_id(a.opaque(usize::MAX)?)?),
+            Set::OwnerGroup => self.group = Some(local_id(a.opaque(usize::MAX)?)?),
+            Set::TimeAccess => self.times().last_access = set_time(a)?,
+            Set::TimeModify => self.times().last_modification = set_time(a)?,
+            Set::ModeSetMasked => {
+                // Validate both words even where the mask selects no bits.
+                let value = a.word()?;
+                let mask = a.word()?;
+                if (value | mask) & !0o7777 != 0 {
+                    return Err(INVAL);
+                }
+                return Err(ATTRNOTSUPP); // valid but not advertised
+            }
+        }
+        Ok(())
+    }
+
+    fn times(&mut self) -> &mut fs::Timestamps {
+        self.times.get_or_insert(fs::Timestamps {
+            last_access: OMIT,
+            last_modification: OMIT,
+        })
+    }
+}
+
+/// The attribute numbers a bitmap names, ascending.
+fn set_bits(mut bits: u128) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        let bit = (bits != 0).then(|| bits.trailing_zeros())?;
+        bits &= bits - 1;
+        Some(bit)
+    })
 }
 #[cfg(test)]
 mod tests {

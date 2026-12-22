@@ -31,6 +31,7 @@ use std::{
 
 mod access;
 pub(crate) mod args;
+mod attribute_table;
 mod attrs;
 pub(crate) use attrs::Bitmap;
 #[cfg(test)]
@@ -60,6 +61,7 @@ pub(crate) use recovery::{object_id, scan_reserving};
 pub(crate) mod ext4;
 mod snapshot;
 mod stat;
+use attribute_table::Attribute;
 use creation::Creation;
 use handles::directory_or;
 #[cfg(test)]

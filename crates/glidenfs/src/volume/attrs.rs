@@ -1,6 +1,7 @@
 //! NFS attribute bitmaps, fattr4 and directory enumeration.
 use super::*;
 use crate::status::{ATTRNOTSUPP, INVAL, NOT_SAME, NOTSUPP, SAME, WRONG_TYPE};
+use attribute_table::{EXCLUSIVE_ATTRS, Get, SET_ONLY, SUPPORTED, Space, Wire};
 use stat::Stat;
 
 // Linux ext4_max_size on the extent + huge_file format used by the
@@ -29,10 +30,6 @@ fn nfs_type(kind: fs::FileType) -> Result<u32> {
         fs::FileType::Unknown => Err(WRONG_TYPE),
     }
 }
-
-// RFC 8881 §§5.5-5.7. These are set-only even on an export that
-// does not implement them.
-const SET_ONLY: u128 = (1 << 48) | (1 << 54) | (1 << 63) | (1 << 70) | (1 << 72) | (1 << 74);
 
 // bitmap4 is unbounded on the wire. Only GETATTR and READDIR may
 // discard unknown requested bits. Never truncate an update or comparison.
@@ -76,7 +73,7 @@ pub(super) fn mask(x: &mut Input<'_>) -> Result<u128> {
 pub(super) fn exclusive_mask(x: &mut Input<'_>) -> Result<u128> {
     Bitmap::read(x)?
         .exact()
-        .filter(|bits| bits & !creation::EXCLUSIVE_ATTRS == 0)
+        .filter(|bits| bits & !EXCLUSIVE_ATTRS == 0)
         .ok_or(INVAL)
 }
 pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
@@ -92,24 +89,18 @@ pub(super) fn bitmap(out: &mut Output, mut bits: u128) -> Result<()> {
 // RFC 8881 §4.2. Only a recovery export reproduces every handle after a
 // restart (§4.2.2). A default export draws a fresh identity key per boot, and
 // its cache may evict a handle, so a handle can stop resolving at any time.
-pub(super) const RDATTR_ERROR: u128 = 1 << 11;
+pub(super) const RDATTR_ERROR: u128 = Attribute::RdattrError.bit();
 
 // RFC 8881 §5.8.2.7: the fileid of the pseudo-fs root directory.
 const PSEUDO_FILEID: u64 = 1;
+// RFC 8881 §5.8.2.29: maxlink, the most names one object can have (ext4).
+const MAX_LINK: u32 = 65000;
 pub(super) const fn fh_expire_type(recovery: bool) -> u32 {
     if recovery {
         0 // FH4_PERSISTENT
     } else {
         2 // FH4_VOLATILE_ANY
     }
-}
-pub(super) fn supported() -> u128 {
-    [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 19, 20, 21, 22, 23, 26, 27, 28, 29, 30, 31, 33,
-        34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 48, 51, 52, 53, 54, 55, 75, 76,
-    ]
-    .into_iter()
-    .fold(0, |bits, i| bits | (1u128 << i))
 }
 fn time(out: &mut Output, secs: i64, nanos: i64) -> Result<()> {
     out.0.extend_from_slice(&secs.to_be_bytes());
@@ -119,6 +110,32 @@ fn time(out: &mut Output, secs: i64, nanos: i64) -> Result<()> {
 }
 // Compare the values in fattr4 order. Both lists must be consumed even if
 // an earlier value differed, so an invalid mode cannot authorize NVERIFY.
+fn equal_value(wire: Wire, a: &mut Input<'_>, b: &mut Input<'_>) -> Result<bool> {
+    Ok(match wire {
+        Wire::Bitmap => Some(mask(a)?) == Bitmap::read(b)?.exact(),
+        Wire::Bool => a.boolean()? == b.boolean()?,
+        Wire::Word => a.word()? == b.word()?,
+        Wire::Quad => a.quad()? == b.quad()?,
+        Wire::Fsid => a.take(16)? == b.take(16)?,
+        Wire::Handle => a.opaque(128)? == b.opaque(128)?,
+        Wire::Mode => {
+            let mode = b.word()?;
+            if mode & !0o7777 != 0 {
+                return Err(INVAL);
+            }
+            a.word()? == mode
+        }
+        Wire::Text => a.opaque(usize::MAX)? == b.opaque(usize::MAX)?,
+        Wire::Time => {
+            let seconds = b.quad()?;
+            let nanos = b.word()?;
+            if nanos >= 1_000_000_000 {
+                return Err(INVAL);
+            }
+            (a.quad()?, a.word()?) == (seconds, nanos)
+        }
+    })
+}
 fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
     let mut a = Input(current);
     let mut b = Input(expected);
@@ -126,31 +143,10 @@ fn equal(mut bits: u128, current: &[u8], expected: &[u8]) -> Result<bool> {
     while bits != 0 {
         let attr = bits.trailing_zeros();
         bits &= bits - 1;
-        same &= match attr {
-            0 | 75 => Some(mask(&mut a)?) == Bitmap::read(&mut b)?.exact(),
-            5..=7 | 9 | 15 | 26 | 34 => a.boolean()? == b.boolean()?,
-            1 | 2 | 10 | 28 | 29 | 35 | 76 => a.word()? == b.word()?,
-            3 | 4 | 20..=23 | 27 | 30 | 31 | 41..=45 | 55 => a.quad()? == b.quad()?,
-            8 => a.take(16)? == b.take(16)?,
-            19 => a.opaque(128)? == b.opaque(128)?,
-            33 => {
-                let mode = b.word()?;
-                if mode & !0o7777 != 0 {
-                    return Err(INVAL);
-                }
-                a.word()? == mode
-            }
-            36 | 37 => a.opaque(usize::MAX)? == b.opaque(usize::MAX)?,
-            47 | 51..=53 => {
-                let seconds = b.quad()?;
-                let nanos = b.word()?;
-                if nanos >= 1_000_000_000 {
-                    return Err(INVAL);
-                }
-                (a.quad()?, a.word()?) == (seconds, nanos)
-            }
-            _ => return Err(ATTRNOTSUPP),
-        };
+        let (_, wire) = Attribute::from_number(attr)
+            .and_then(Attribute::get)
+            .ok_or(ATTRNOTSUPP)?;
+        same &= equal_value(wire, &mut a, &mut b)?;
     }
     a.end()?;
     b.end()?;
@@ -162,10 +158,10 @@ impl Files<'_> {
         let bits = args.mask.exact().ok_or(ATTRNOTSUPP)?;
         let expected = args.expected;
         let handle = *self.handle()?;
-        if bits & ((1 << 11) | SET_ONLY) != 0 {
+        if bits & (RDATTR_ERROR | SET_ONLY) != 0 {
             return Err(INVAL);
         }
-        if bits & !supported() != 0 {
+        if bits & !SUPPORTED != 0 {
             return Err(ATTRNOTSUPP);
         }
         // Reuse GETATTR's snapshot and the connection buffer. No attribute
@@ -210,7 +206,7 @@ impl Files<'_> {
     /// §5.8.2.30-32). One `statvfs` serves every such attribute of a reply.
     fn encode_space(
         &self,
-        attr: u32,
+        which: Space,
         stats: &mut Option<fs::StatVfs>,
         out: &mut Output,
     ) -> Result<()> {
@@ -219,13 +215,13 @@ impl Files<'_> {
             *stats = Some(fs::fstatvfs(&self.volume.root.file)?)
         }
         let st = stats.as_ref().ok_or(BAD_XDR)?;
-        out.quad(match attr {
-            21 => st.f_favail,
-            22 => st.f_ffree,
-            23 => st.f_files,
-            42 => st.f_bavail.saturating_mul(st.f_frsize),
-            43 => st.f_bfree.saturating_mul(st.f_frsize),
-            _ => st.f_blocks.saturating_mul(st.f_frsize),
+        out.quad(match which {
+            Space::FilesAvailable => st.f_favail,
+            Space::FilesFree => st.f_ffree,
+            Space::FilesTotal => st.f_files,
+            Space::Available => st.f_bavail.saturating_mul(st.f_frsize),
+            Space::Free => st.f_bfree.saturating_mul(st.f_frsize),
+            Space::Total => st.f_blocks.saturating_mul(st.f_frsize),
         });
         Ok(())
     }
@@ -238,7 +234,7 @@ impl Files<'_> {
         out: &mut Output,
     ) -> Result<Option<std::ops::Range<usize>>> {
         let mut deferred = None;
-        let mut bits = supported() & requested;
+        let mut bits = SUPPORTED & requested;
         bitmap(out, bits)?;
         let size = out.0.len();
         out.word(0);
@@ -246,56 +242,60 @@ impl Files<'_> {
         while bits != 0 {
             let attr = bits.trailing_zeros();
             bits &= bits - 1;
-            match attr {
-                0 => bitmap(out, supported())?,
-                1 => out.word(nfs_type(fs::FileType::from_raw_mode(m.mode))?),
-                2 => out.word(fh_expire_type(self.volume.recovery.is_some())),
-                3 => out.quad(generation),
-                4 => out.quad(m.len),
-                5 | 6 | 9 | 15 | 17 | 18 | 26 | 34 => out.word(1),
-                7 | 11 => out.word(0),
-                8 => {
+            let (get, _) = Attribute::from_number(attr)
+                .and_then(Attribute::get)
+                .ok_or(NOTSUPP)?;
+            match get {
+                Get::Supported => bitmap(out, SUPPORTED)?,
+                Get::Type => out.word(nfs_type(fs::FileType::from_raw_mode(m.mode))?),
+                Get::FhExpireType => out.word(fh_expire_type(self.volume.recovery.is_some())),
+                Get::Change => out.quad(generation),
+                Get::Size => out.quad(m.len),
+                Get::True => out.word(1),
+                Get::False | Get::NoError => out.word(0),
+                Get::Fsid => {
                     out.quad(u64::from(!pseudo));
                     out.quad(0);
                 }
-                10 => out.word(crate::session::LEASE_SECONDS),
-                19 => match id {
+                Get::LeaseTime => out.word(crate::session::LEASE_SECONDS),
+                Get::Filehandle => match id {
                     Some(id) => out.opaque(id)?,
                     None => {
                         out.opaque(&[0; CHILD_ID_BYTES])?;
                         deferred = Some(out.0.len() - CHILD_ID_BYTES..out.0.len());
                     }
                 },
-                20 => out.quad(if pseudo { PSEUDO_FILEID } else { m.ino }),
+                Get::Fileid => out.quad(if pseudo { PSEUDO_FILEID } else { m.ino }),
                 // RFC 8881 §5.8.2.23: the root of a file system reports the
                 // fileid of the directory it is mounted on, which for the
                 // export root is the pseudo-fs directory that names it.
-                55 => out.quad(if pseudo || id == Some(&self.volume.root.id[..]) {
-                    PSEUDO_FILEID
-                } else {
-                    m.ino
-                }),
-                21..=23 | 42..=44 => self.encode_space(attr, &mut stats, out)?,
-                27 => out.quad(self.volume.max_file_size),
-                28 => out.word(65000),
-                29 => out.word(MAX_NAME),
-                30 | 31 => out.quad(crate::limits::MAX_TRANSFER as u64),
-                33 => out.word(if pseudo { 0o555 } else { m.mode & 0o7777 }),
-                35 => out.word(u32::try_from(m.nlink).unwrap_or(u32::MAX)),
+                Get::MountedOnFileid => {
+                    out.quad(if pseudo || id == Some(&self.volume.root.id[..]) {
+                        PSEUDO_FILEID
+                    } else {
+                        m.ino
+                    })
+                }
+                Get::Space(which) => self.encode_space(which, &mut stats, out)?,
+                Get::MaxFileSize => out.quad(self.volume.max_file_size),
+                Get::MaxLink => out.word(MAX_LINK),
+                Get::MaxName => out.word(MAX_NAME),
+                Get::MaxTransfer => out.quad(crate::limits::MAX_TRANSFER as u64),
+                Get::Mode => out.word(if pseudo { 0o555 } else { m.mode & 0o7777 }),
+                Get::NumLinks => out.word(u32::try_from(m.nlink).unwrap_or(u32::MAX)),
                 // RFC 8881 §5.9. Report the same numeric IDs used by the
                 // filesystem for permission checks, including foreign inodes.
-                36 => out.opaque(rustix::path::DecInt::new(m.uid).as_bytes())?,
-                37 => out.opaque(rustix::path::DecInt::new(m.gid).as_bytes())?,
-                41 => out.words(&[m.rdev.0, m.rdev.1]),
-                45 => out.quad(m.blocks.saturating_mul(512)),
-                47 => time(out, m.atime.0, m.atime.1)?,
-                51 => time(out, 0, 1)?,
-                52 => time(out, m.ctime.0, m.ctime.1)?,
-                53 => time(out, m.mtime.0, m.mtime.1)?,
-                75 => bitmap(out, creation::EXCLUSIVE_ATTRS)?,
+                Get::Owner => out.opaque(rustix::path::DecInt::new(m.uid).as_bytes())?,
+                Get::OwnerGroup => out.opaque(rustix::path::DecInt::new(m.gid).as_bytes())?,
+                Get::RawDevice => out.words(&[m.rdev.0, m.rdev.1]),
+                Get::SpaceUsed => out.quad(m.blocks.saturating_mul(512)),
+                Get::TimeAccess => time(out, m.atime.0, m.atime.1)?,
+                Get::TimeDelta => time(out, 0, 1)?,
+                Get::TimeMetadata => time(out, m.ctime.0, m.ctime.1)?,
+                Get::TimeModify => time(out, m.mtime.0, m.mtime.1)?,
+                Get::ExclusiveCreate => bitmap(out, EXCLUSIVE_ATTRS)?,
                 // §14.4: names are bytes; FSCHARSET_CAP4_CONTAINS_NON_UTF8.
-                76 => out.word(1),
-                _ => return Err(NOTSUPP),
+                Get::Charset => out.word(1),
             }
         }
         out.patch(

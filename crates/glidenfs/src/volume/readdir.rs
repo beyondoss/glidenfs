@@ -11,8 +11,8 @@ use stat::Stat;
 use std::os::unix::ffi::OsStrExt;
 
 /// The attributes READDIR treats on its own (RFC 8881 Table 4).
-const CHANGE: u128 = 1 << 3;
-const FILEHANDLE: u128 = 1 << 19;
+const CHANGE: u128 = Attribute::Change.bit();
+const FILEHANDLE: u128 = Attribute::Filehandle.bit();
 
 /// The directory being listed.
 struct Listed<'a> {

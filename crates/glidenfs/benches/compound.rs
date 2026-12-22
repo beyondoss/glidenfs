@@ -20,6 +20,10 @@ const SAMPLES: usize = 32;
 const ITERATIONS: usize = 2_000;
 const WARMUP: usize = 200;
 const WRITE_BYTES: usize = 64 * 1024;
+/// The attributes a Linux client asks for on a plain GETATTR (stat): type,
+/// change, size, fsid, fileid; then mode, numlinks, owner, owner_group,
+/// rawdev, space_used, the three times and mounted_on_fileid.
+const STAT_ATTRS: [u32; 2] = [0x0010_011a, 0x00b0_a23a];
 /// Channel size that carries a 64 KiB WRITE plus its headers.
 const CHANNEL_BYTES: u32 = 69_632;
 const PUTROOTFH: u32 = 24;
@@ -177,6 +181,7 @@ fn run(stream: &mut TcpStream) -> Result<()> {
     // The open names the case's own client, so it is built per case.
     for (label, count) in [
         ("SEQUENCE+PUTROOTFH+GETATTR", 3),
+        ("stat GETATTR", 4),
         ("5-op OPEN", 5),
         ("WRITE 64 KiB", 5),
     ] {
@@ -200,6 +205,12 @@ fn run(stream: &mut TcpStream) -> Result<()> {
                 lookup.clone(),
                 open,
                 op(WRITE, &[0, 0, 0, 0, 0, 0, 0], &[&data]),
+            ]
+            .concat(),
+            "stat GETATTR" => [
+                root,
+                lookup.clone(),
+                op(GETATTR, &[2, STAT_ATTRS[0], STAT_ATTRS[1]], &[]),
             ]
             .concat(),
             _ => [root, op(GETATTR, &[1, 0x1a], &[])].concat(),
