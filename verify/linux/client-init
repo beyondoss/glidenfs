@@ -105,6 +105,8 @@ case "$profile" in
     *) exit 1 ;;
 esac
 if [ -f /timeo ]; then extra="$extra,timeo=$(cat /timeo)"; fi
+# A test about how a client splits its I/O pins the transfer size.
+if [ -f /iosize ]; then extra="$extra,rsize=$(cat /iosize),wsize=$(cat /iosize)"; fi
 mount.nfs -n -o vers=4.1,proto=tcp,hard,sec="$security",local_lock=none,port=2049,retry=0,nodev,nosuid,noexec"$extra" "$server_ip:/v000" /mnt
 line=$(grep -F "$server_ip:/v000 /mnt nfs4 " /proc/mounts)
 case "$line" in "$server_ip:/v000 /mnt nfs4 "*) ;; *) exit 1 ;; esac

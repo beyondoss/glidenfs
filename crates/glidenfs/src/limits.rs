@@ -48,6 +48,11 @@ pub(crate) const EXPORT_BUFFER_BYTES: usize = 64 << 20;
 /// keep the rest, however many large transfers are in flight.
 pub(crate) const EXPORT_LARGE_BYTES: usize = 32 << 20;
 
+/// Large buffers one connection holds at most, so that a peer that stops
+/// reading cannot keep the export's from the others. Eight MiB in flight is
+/// more than one connection needs to fill a 10 Gbit/s link.
+pub(crate) const CONNECTION_LARGE_BUFFERS: usize = 8;
+
 /// Worker threads of one export, at most.
 pub(crate) const EXPORT_WORKERS: usize = 64;
 

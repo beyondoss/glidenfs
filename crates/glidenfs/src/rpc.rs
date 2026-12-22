@@ -23,7 +23,7 @@ pub(crate) mod stream;
 pub(crate) mod workers;
 
 use crate::{
-    buffers::{Buffer, Buffers},
+    buffers::{Buffer, Buffers, Share},
     limits::{LARGE_RECORD_DEADLINE, MAX_RECORD, SMALL_RECORD},
     nfs::placement::{Placement, Thread},
     server::Export,
@@ -229,7 +229,7 @@ impl<T: Transport> Job<T> {
             mut reply,
             running,
         } = self;
-        make_room(&admitted, &mut reply);
+        make_room(&admitted, &mut reply, running.share());
         if admitted
             .run(&record.0, &mut reply, export, None, true)
             .is_err()
@@ -247,8 +247,8 @@ static SHORT_FOR_BUFFERS: crate::report::Counter = crate::report::Counter::new()
 /// Give a reply that will carry more than a small buffer's READ data a large
 /// buffer. Nothing waits here: the request holds its slot, so without one the
 /// READ is answered short (RFC 8881 §18.22.3) and counted.
-fn make_room(admitted: &crate::nfs::Admitted, reply: &mut ReplyFrame) {
-    if admitted.wants_large_reply() && !reply.enlarge() {
+fn make_room(admitted: &crate::nfs::Admitted, reply: &mut ReplyFrame, share: &Arc<Share>) {
+    if admitted.wants_large_reply() && !reply.enlarge(share) {
         SHORT_FOR_BUFFERS.bump(
             "read_shortened_for_buffers",
             &"no large buffer for the reply",
@@ -482,7 +482,7 @@ fn drive<T: Transport>(
                     (Thread::Worker, Some(_)) => Some(admitted),
                     (thread, _) => {
                         let conn = crate::nfs::Connection { bindings };
-                        make_room(&admitted, &mut out);
+                        make_room(&admitted, &mut out, serving.replies.share());
                         let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
                         match admitted.run(&request.0, &mut out, serving.export, Some(conn), wait) {
                             Ok(unrun) => {

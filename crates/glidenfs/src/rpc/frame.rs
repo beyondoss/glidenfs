@@ -1,6 +1,12 @@
 //! One reply, from its header to its send.
-use crate::{buffers::Buffer, xdr::Output};
-use std::ops::{Deref, DerefMut};
+use crate::{
+    buffers::{Buffer, Share},
+    xdr::Output,
+};
+use std::{
+    ops::{Deref, DerefMut},
+    sync::Arc,
+};
 
 /// RFC 5531 §9 `accept_stat` GARBAGE_ARGS.
 const GARBAGE_ARGS: u32 = 4;
@@ -64,9 +70,9 @@ impl ReplyFrame {
     }
 
     /// Room for a reply larger than a small buffer; `false` if no large
-    /// buffer can be lent now.
-    pub(crate) fn enlarge(&mut self) -> bool {
-        self.out.enlarge()
+    /// buffer can be lent to the connection now.
+    pub(crate) fn enlarge(&mut self, share: &Arc<Share>) -> bool {
+        self.out.enlarge(share)
     }
 
     #[cfg(feature = "krb5i")]

@@ -27,6 +27,10 @@ if [[ -n ${GLIDENFS_CLIENT_TIMEO:-} ]]; then
     [[ $GLIDENFS_CLIENT_TIMEO =~ ^[1-9][0-9]{0,2}$ ]] && ((GLIDENFS_CLIENT_TIMEO <= 600)) || exit 2
     echo "$GLIDENFS_CLIENT_TIMEO" >"$root/timeo"
 fi
+if [[ -n ${GLIDENFS_CLIENT_IOSIZE:-} ]]; then
+    [[ $GLIDENFS_CLIENT_IOSIZE =~ ^[1-9][0-9]{3,6}$ ]] || exit 2
+    echo "$GLIDENFS_CLIENT_IOSIZE" >"$root/iosize"
+fi
 case "${CACHE_PROFILE:-normal}" in
     normal|positive|lookup|revalidate) echo "${CACHE_PROFILE:-normal}" >"$root/cache-profile" ;;
     *) exit 2 ;;

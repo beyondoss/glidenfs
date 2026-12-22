@@ -37,20 +37,15 @@ fn record_limits_precede_allocation() {
     assert!(read(&[0xff; 4]).is_err());
     assert!(read(&[0; 1024]).is_err());
     assert_eq!(record.0.capacity(), crate::limits::BUFFER);
-}
-
-// Unit: ARCHITECTURE "What one tenant can make the server hold": a large
-// record that trickles in ends at its deadline, which a test cannot wait for.
-#[test]
-fn a_large_record_past_its_deadline_is_abandoned() {
+    // A large record that trickles in ends at its deadline, which a test
+    // cannot wait for on the wire.
     struct Trickle;
     impl io::Read for Trickle {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             Ok(1.min(buf.len()))
         }
     }
-    let past = Instant::now();
-    let got = read_body(&mut Trickle, &mut [0; 8], Some(past));
+    let got = read_body(&mut Trickle, &mut [0; 8], Some(Instant::now()));
     assert_eq!(got.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
 }
 

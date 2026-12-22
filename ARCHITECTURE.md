@@ -453,9 +453,10 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   `read_shortened_for_buffers`); it holds its slot, so it never waits. A large
   record must arrive within `LARGE_RECORD_DEADLINE` = 30 s (plus at most one
   idle timeout) or the connection ends. The reply's room is also bounded by
-  its buffer's capacity, so no reply grows a buffer. Not bounded per
-  connection: one peer that stops reading can hold all 31 until the send
-  timeout, delaying other peers' large transfers, not their small ones.
+  its buffer's capacity, so no reply grows a buffer. One connection holds at
+  most `CONNECTION_LARGE_BUFFERS` = 8, so a peer that stops reading keeps 8
+  until its send timeout, not 31; four such connections can still hold them
+  all, delaying others' large transfers, never their small ones.
 * **A connection** has at most `CONNECTION_REPLIES` = 32 requests running or
   waiting to be sent. Its reader then stops reading, and TCP pushes back.
 * **An export's buffers** are bounded by

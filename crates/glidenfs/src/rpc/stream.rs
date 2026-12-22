@@ -21,7 +21,7 @@ pub(crate) mod socket;
 
 use super::ReplyFrame;
 use crate::{
-    buffers::{Buffer, Buffers},
+    buffers::{Buffer, Buffers, Share},
     limits::CONNECTION_REPLIES,
     session::Bindings,
     sync::lock_io,
@@ -98,6 +98,8 @@ pub(crate) struct ReplyStream<T> {
     /// The failure that ended the sends.
     failed: OnceLock<io::ErrorKind>,
     wake: Arc<Wake>,
+    /// The large buffers this connection holds.
+    share: Arc<Share>,
 }
 
 /// A request running away from the reader, charged to its connection until
@@ -109,6 +111,11 @@ pub(crate) struct Running<T: Transport> {
 }
 
 impl<T: Transport> Running<T> {
+    /// What the connection's large buffers are charged to.
+    pub(crate) fn share(&self) -> &Arc<Share> {
+        self.replies.share()
+    }
+
     /// The request is done: post its reply. It stops counting as running
     /// before any of the reply can reach the client, so a request the client
     /// sends on receiving it does not look like an overlap.
@@ -146,6 +153,7 @@ impl<T: Transport> ReplyStream<T> {
             }),
             failed: OnceLock::new(),
             wake: Arc::default(),
+            share: Arc::default(),
         }
     }
 
@@ -436,11 +444,16 @@ impl<T: Transport> ReplyStream<T> {
         self.failure()
     }
 
-    /// Make `record` a large buffer, waiting while the export's are all
-    /// lent: the reader takes no more of the stream meanwhile. It holds only
-    /// its own queued replies, which this keeps sending.
+    /// What this connection's large buffers are charged to.
+    pub(crate) fn share(&self) -> &Arc<Share> {
+        &self.share
+    }
+
+    /// Make `record` a large buffer, waiting while the connection holds its
+    /// share or the export's are all lent: the reader takes no more of the
+    /// stream meanwhile, and keeps sending its queued replies.
     pub(crate) fn wait_for_large(&self, record: &mut Buffer, stop: &AtomicBool) -> io::Result<()> {
-        while !record.enlarge() {
+        while !record.enlarge(&self.share) {
             if stop.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::Interrupted.into());
             }

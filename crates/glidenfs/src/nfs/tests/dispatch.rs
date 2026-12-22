@@ -1008,6 +1008,11 @@ const REQ_TOO_BIG: u32 = 10065;
 /// A confirmed client whose session offers `size` for both fore channel
 /// limits.
 fn session_of_size(f: &Fixture, size: u32) -> Result<SessionId> {
+    session_of(f, size, 8)
+}
+
+/// [`session_of_size`] with `slots` slots.
+fn session_of(f: &Fixture, size: u32, slots: u32) -> Result<SessionId> {
     let mut arg = Output::default();
     arg.quad(1);
     arg.opaque(&random::<8>()?)?;
@@ -1019,7 +1024,7 @@ fn session_of_size(f: &Fixture, size: u32) -> Result<SessionId> {
     arg.quad(client.0);
     arg.words(&[1, 0]);
     for _ in 0..2 {
-        arg.words(&[0, size, size, 0, 16, 8, 0]);
+        arg.words(&[0, size, size, 0, 16, slots, 0]);
     }
     arg.words(&[0, 0]);
     let mut reply = Output::default();
@@ -1137,6 +1142,8 @@ fn connect<'scope, 'env>(
     let (peer, _) = listener.accept()?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(WAIT))?;
+    // So that a reply the client does not read stays in the server.
+    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
     let socket = Arc::new(Socket::new(peer, false));
     scope.spawn(move || {
         crate::rpc::tcp_connection(&socket, None, Some(Arc::new(test_principal())), staff)
@@ -1210,6 +1217,53 @@ fn with_no_large_buffer_reads_are_short_writes_wait_and_small_requests_run() -> 
             let (_, reply) = read_reply(&mut writer)?;
             assert_eq!(reply[REPLY_STATUS], 0, "the WRITE, once a buffer is free");
             assert_eq!(reply[reply.len() - 4], MIB);
+            Ok(())
+        })
+    })
+}
+
+/// ARCHITECTURE "What one tenant can make the server hold": a peer that asks
+/// for more large READs than the export has large buffers and reads none of
+/// the replies holds only its connection's share, so another connection's
+/// 1 MiB WRITE and READ still go through whole.
+#[test]
+fn a_peer_that_stops_reading_keeps_only_its_share_of_large_buffers() -> Result<()> {
+    const ASKED: u32 = 48;
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; MIB as usize])?;
+    let hoarded = session_of(&f, LARGE, ASKED)?;
+    let session = session_of_size(&f, LARGE)?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _count = count_runs(hoarded, &runs);
+    let data = vec![9; (MIB / 4) as usize];
+    with_workers(&f, 2, |staff| {
+        std::thread::scope(|scope| {
+            let mut hoarder = connect(scope, staff)?;
+            let _close = Close(hoarder.try_clone()?);
+            rustix::net::sockopt::set_socket_recv_buffer_size(&hoarder, 4096)?;
+            for slot in 0..ASKED {
+                hoarder.write_all(&read_of(&f, hoarded, (slot + 1, slot, 1), MIB)?)?;
+            }
+            // The reader stops at its connection's budget of replies.
+            let ran = settled(&runs, CONNECTION_REPLIES);
+            assert!(ran >= CONNECTION_REPLIES, "{ran} ran");
+            let mut client = connect(scope, staff)?;
+            let _closing = Close(client.try_clone()?);
+            let [root, v000, name] = file(b"big");
+            client.write_all(&call(
+                &f,
+                session,
+                (100, 0, 1),
+                &[&root, &v000, &name, &write_words(&data)],
+            )?)?;
+            let (_, reply) = read_reply(&mut client)?;
+            assert_eq!(reply[REPLY_STATUS], 0, "WRITE");
+            assert_eq!(reply[reply.len() - 4], MIB);
+            client.write_all(&read_of(&f, session, (101, 0, 2), MIB)?)?;
+            let (_, reply) = read_reply(&mut client)?;
+            assert_eq!(reply[REPLY_STATUS], 0, "READ");
+            let at = reply.len() - data.len();
+            assert_eq!(reply[at - 2..at], [1, MIB], "a short READ");
             Ok(())
         })
     })

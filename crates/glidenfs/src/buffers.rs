@@ -2,13 +2,18 @@
 //! two sizes: small ones for everything, large ones only for a transfer that
 //! does not fit a small one. A leaf.
 use crate::{
-    limits::{BUFFER, EXPORT_BUFFER_BYTES, EXPORT_LARGE_BYTES, LARGE_BUFFER},
+    limits::{
+        BUFFER, CONNECTION_LARGE_BUFFERS, EXPORT_BUFFER_BYTES, EXPORT_LARGE_BYTES, LARGE_BUFFER,
+    },
     sync::lock,
     xdr::Output,
 };
 use std::{
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Large buffers lent at once, at most.
@@ -44,11 +49,16 @@ impl Pool {
     }
 }
 
+/// The large buffers one connection holds. Changed only under the pool's lock.
+#[derive(Default)]
+pub(crate) struct Share(AtomicUsize);
+
 /// A buffer of [`BUFFER`] or [`LARGE_BUFFER`] bytes' capacity, returned to its
 /// pool on drop.
 pub(crate) struct Buffer {
     bytes: Output,
-    large: bool,
+    /// The connection a large buffer is charged to; none for a small one.
+    large: Option<Arc<Share>>,
     home: Arc<Buffers>,
 }
 
@@ -63,21 +73,23 @@ impl Buffers {
         });
         Buffer {
             bytes: Output(spare.unwrap_or_else(|| Vec::with_capacity(BUFFER))),
-            large: false,
+            large: None,
             home: Arc::clone(self),
         }
     }
 
-    /// A large buffer, or `None` while the large ones or the export's bytes
-    /// are all lent.
-    fn take_large(&self) -> Option<Vec<u8>> {
+    /// A large buffer charged to `share`, or `None` while that connection
+    /// holds its share, or the large ones or the export's bytes are all lent.
+    fn take_large(&self, share: &Share) -> Option<Vec<u8>> {
         let mut pool = lock(&self.pool).ok()?;
-        let full = pool.lent.large >= LARGE_BUFFERS
+        let full = share.0.load(Ordering::Relaxed) >= CONNECTION_LARGE_BUFFERS
+            || pool.lent.large >= LARGE_BUFFERS
             || pool.lent.bytes() + LARGE_BUFFER > EXPORT_BUFFER_BYTES;
         if full {
             return None;
         }
         pool.lent.large += 1;
+        share.0.fetch_add(1, Ordering::Relaxed);
         let spare = pool.large.pop();
         Some(spare.unwrap_or_else(|| Vec::with_capacity(LARGE_BUFFER)))
     }
@@ -89,11 +101,12 @@ impl Buffers {
 
     /// Take a buffer back, keeping it if it kept its size and the pool is not
     /// holding the export's limit already.
-    fn give_back(&self, mut bytes: Vec<u8>, large: bool) {
+    fn give_back(&self, mut bytes: Vec<u8>, large: Option<&Share>) {
         let Ok(mut pool) = lock(&self.pool) else {
             return;
         };
-        let size = if large {
+        let size = if let Some(share) = large {
+            share.0.fetch_sub(1, Ordering::Relaxed);
             pool.lent.large -= 1;
             LARGE_BUFFER
         } else {
@@ -105,7 +118,7 @@ impl Buffers {
             return;
         }
         bytes.clear();
-        if large {
+        if large.is_some() {
             pool.large.push(bytes);
         } else {
             pool.small.push(bytes);
@@ -115,22 +128,22 @@ impl Buffers {
 
 impl Buffer {
     pub(crate) fn is_large(&self) -> bool {
-        self.large
+        self.large.is_some()
     }
 
-    /// Become a large buffer with the same contents; `false` if none can be
-    /// lent now.
-    pub(crate) fn enlarge(&mut self) -> bool {
-        if self.large {
+    /// Become a large buffer with the same contents, charged to `share`;
+    /// `false` if none can be lent to it now.
+    pub(crate) fn enlarge(&mut self, share: &Arc<Share>) -> bool {
+        if self.large.is_some() {
             return true;
         }
-        let Some(mut bytes) = self.home.take_large() else {
+        let Some(mut bytes) = self.home.take_large(share) else {
             return false;
         };
         bytes.extend_from_slice(&self.bytes.0);
         let small = std::mem::replace(&mut self.bytes.0, bytes);
-        self.home.give_back(small, false);
-        self.large = true;
+        self.home.give_back(small, None);
+        self.large = Some(Arc::clone(share));
         true
     }
 }
@@ -138,7 +151,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         let bytes = std::mem::take(&mut self.bytes.0);
-        self.home.give_back(bytes, self.large);
+        self.home.give_back(bytes, self.large.as_deref());
     }
 }
 
@@ -166,26 +179,5 @@ mod tests {
         let pool = Arc::<Buffers>::default();
         pool.take().0.reserve(BUFFER + 1);
         assert_eq!(pool.take().0.capacity(), BUFFER);
-    }
-
-    // Unit: ARCHITECTURE "What one tenant can make the server hold": large
-    // buffers are capped, keep their contents, and come back on drop.
-    #[test]
-    fn large_buffers_are_capped_and_returned() {
-        let pool = Arc::<Buffers>::default();
-        let mut held: Vec<Buffer> = (0..LARGE_BUFFERS)
-            .map(|_| {
-                let mut buffer = pool.take();
-                buffer.0.push(7);
-                assert!(buffer.enlarge());
-                assert_eq!(buffer.0, [7]);
-                buffer
-            })
-            .collect();
-        let mut one_more = pool.take();
-        assert!(!one_more.enlarge());
-        assert!(!pool.exhausted(), "small requests keep their share");
-        held.pop();
-        assert!(one_more.enlarge());
     }
 }

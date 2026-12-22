@@ -206,7 +206,8 @@ def verify(base, binary, probe, disconnect, record=None):
             (record / step).write_bytes(data)
         return data
 
-    os.environ.update(GLIDENFS_TRACE_RESTART="1",
+    # The probe writes two 64 KiB blocks, and each must be a WRITE of its own.
+    os.environ.update(GLIDENFS_TRACE_RESTART="1", GLIDENFS_CLIENT_IOSIZE="65536",
                       GLIDENFS_VERIFY_RESEND="disconnect" if disconnect else "hold")
     command = [binary, "--recovery"]
     ports = prepare(base, command)
