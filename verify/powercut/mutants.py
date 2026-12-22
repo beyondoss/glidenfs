@@ -45,7 +45,7 @@ MUTANTS = {
                       "            Some(durable::fault::Point::Unlinked),\n        );\n        let _ = &flushable;\n",
                       "REMOVE replies before the directory is durable (policy)"),
     "rename-nosync": (X + "names.rs",
-                      "            Some(durable::fault::Point::Renamed),\n        );\n        for dir in &flushable {\n            self.writeback.sync(dir)?;\n        }\n",
+                      "            Some(durable::fault::Point::Renamed),\n        );\n        for dir in flushable.iter().flatten() {\n            self.writeback.sync(dir)?;\n        }\n",
                       "            Some(durable::fault::Point::Renamed),\n        );\n        let _ = &flushable;\n",
                       "RENAME replies before either directory is durable (policy; atomicity 18.26.3 must still hold)"),
     "open-create-nosync": (X + "names.rs",
