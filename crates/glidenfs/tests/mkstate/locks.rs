@@ -1,7 +1,7 @@
 //! LOCKT denial ranges (RFC 8881 §18.11).
 use crate::{
     ops::{
-        DELAY, LOCK_RANGE, MAX, Out, READ_LT, WRITE_LT, free_byte, granted, lock_new, lock_old,
+        LOCK_RANGE, MAX, Out, READ_LT, WRITE_LT, free_byte, granted, lock_new, lock_old,
         lockt, locku, open_fh,
     },
     server::{Server, Who},
@@ -91,10 +91,10 @@ fn fill(
 // lock owners and 65,536 ranges, with up to 4,096 ranges per lock state.
 // Splitting a range on partial LOCKU can require another entry. If that would
 // exceed either range limit, the server preserves the old state and returns
-// LOCK_RANGE", a LOCK past one state's bound answers DELAY and past the
-// export's SERVERFAULT (RFC 8881 §15.1.1.6). So sixteen states of exactly
+// LOCK_RANGE", a LOCK past one state's bound or past the
+// export's answers SERVERFAULT (RFC 8881 §15.1.1.6). So sixteen states of exactly
 // 4,096 ranges are all granted, the 4,097th range of one state is refused with
-// DELAY, a seventeenth state's first range with SERVERFAULT, a LOCKU that would split a range into a
+// SERVERFAULT, a seventeenth state's first range with SERVERFAULT, a LOCKU that would split a range into a
 // 4,097th is refused with LOCK_RANGE and leaves the byte locked, and once one
 // range is released the same split succeeds.
 #[test]
@@ -123,7 +123,7 @@ fn l2_the_range_limits_are_exact_per_state_and_per_export() -> Res<()> {
     let last = states.len() as u64 * stride;
     assert_eq!(
         lock_old(&mut c, &file.fh, states[0], (WRITE_LT, stride - 2, 1))?,
-        Out::Status(DELAY),
+        Out::Status(SERVERFAULT),
         "the 4,097th range of one lock state"
     );
     assert_eq!(
@@ -194,7 +194,7 @@ fn l3_adjacent_locks_of_one_owner_and_mode_are_one_range() -> Res<()> {
     }
     assert_eq!(
         lock_old(&mut c, &file.fh, id, (READ_LT, 10_000 + PER_STATE, 1))?,
-        Out::Status(DELAY),
+        Out::Status(SERVERFAULT),
         "the 4,097th range of alternating modes"
     );
     Ok(())
@@ -404,7 +404,7 @@ fn l8_unlocking_or_overlocking_the_middle_of_a_range_leaves_exactly_its_ends() -
 }
 
 // ARCHITECTURE.md bounds a lock state at 4,096 ranges, a refused LOCK
-// answering DELAY and changing nothing (RFC 8881 §15.2). A state of 4,096
+// answering SERVERFAULT and changing nothing (RFC 8881 §15.2). A state of 4,096
 // ranges whose first range is split by the same owner's LOCK through another
 // open would hold 4,097, so that LOCK is refused and the state keeps its
 // ranges.
@@ -418,7 +418,7 @@ fn l9_a_split_of_a_sibling_state_past_the_per_state_bound_is_refused() -> Res<()
     fill(&mut c, &file, b"same", 0, PER_STATE, 3)?;
     assert_eq!(
         lock_new(&mut c, &file.fh, second, (WRITE_LT, 1, 1), b"same")?,
-        Out::Status(DELAY),
+        Out::Status(SERVERFAULT),
         "a 4,097th range"
     );
     for byte in [0, 1, 2] {

@@ -1089,9 +1089,9 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 ## Limits of this implementation
 
 - An export can hold 4,096 lock owners and 65,536 ranges, with up to
-  4,096 ranges per lock state. A LOCK that would pass a lock state's bound
-  answers DELAY, one that the export has no room for SERVERFAULT (§15.1.1.6),
-  and neither changes anything. Splitting a range on partial LOCKU can require
+  4,096 ranges per lock state. A LOCK that would pass a lock state's bound, or
+  that the export has no room for, answers SERVERFAULT (§15.1.1.6) and changes
+  nothing: waiting frees neither. Splitting a range on partial LOCKU can require
   another entry; past either range limit the server preserves the old state and
   returns LOCK_RANGE. Check client behavior under saturation before relying on
   partial unlocks. An OPEN past the export's opens answers SERVERFAULT

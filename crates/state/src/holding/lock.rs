@@ -248,8 +248,11 @@ impl<T: Types> State<T> {
         }
         let held = target.state.unwrap_or(NEW);
         let change = self.change(&siblings, want, Some(held));
+        // One owner's next range never frees one by waiting, so DELAY would be
+        // answered for ever. §15.1.1.6: SERVERFAULT is for an error "that does
+        // not map to any of the specific legal NFSv4.1 protocol error values".
         if change.over(self, &siblings) && !cfg!(feature = "mut_no_range_bound") {
-            return Next::fail(Status::Delay);
+            return Next::fail(Status::ServerFault);
         }
         let weight = Holding::<T>::weight_of(&target.owner);
         let states = !new

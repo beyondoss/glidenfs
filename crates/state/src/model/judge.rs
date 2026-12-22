@@ -382,8 +382,10 @@ impl Scenario {
             (_, Status::NoGrace) => Witness::NoGrace,
             (_, Status::Grace) => Witness::InGrace,
             (_, Status::Quota | Status::NoSpace) => Witness::TableFull,
+            // A client that holds a lock and is told SERVERFAULT by LOCK met a
+            // bound, its state's or the table's.
+            (Op::Lock { .. }, Status::ServerFault) if locked => Witness::RangeBound,
             (Op::Lock { .. }, Status::ServerFault) => Witness::TableFull,
-            (Op::Lock { .. }, Status::Delay) if locked => Witness::RangeBound,
             (Op::Unlock { .. }, Status::LockRange) => Witness::LockRange,
             (Op::Remove { .. } | Op::Rename { .. }, Status::FileOpen) => Witness::FileOpen,
             (Op::Open { .. } | Op::OpenFh { .. }, Status::Io) => Witness::OpenFailed,
