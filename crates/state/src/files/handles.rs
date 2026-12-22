@@ -6,7 +6,7 @@
 //! name went away in between, so nothing removed or undone enters the table.
 
 use super::Flush;
-use crate::bounded::Weigh;
+use crate::bounded::{Full, Weigh};
 use crate::holding::Held;
 use crate::op::Op;
 use crate::plan::{Entry, ObjectKind, Outcome};
@@ -258,7 +258,10 @@ impl<T: Types> State<T> {
         } else {
             Status::ServerFault
         };
-        self.nodes.charge(who, bytes).map_err(|_| full)
+        match self.nodes.charge(who, bytes) {
+            Ok(()) => Ok(()),
+            Err(Full) => Err(full),
+        }
     }
 
     /// Give back a charge no handle used.

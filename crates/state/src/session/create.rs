@@ -6,10 +6,10 @@ use crate::plan::{Done, Work};
 use crate::reply::{Res, Status};
 use crate::room::Room;
 use crate::state::{CACHED_REPLY, Ctx, SLOTS, State};
-use crate::types::{Channel, ClientId, Key, SessionId, Types};
+use crate::types::{Channel, ClientId, Conn, Key, SessionId, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
-    admission::same_principal,
+    admission::{Principal, same_principal},
     principal as binding,
     session_replay::{Phase, Retry, Verdict, decide, finished, started},
 };
@@ -23,6 +23,15 @@ pub(crate) struct NewSession<T: Types> {
     pub backchannel: bool,
     pub callback: Result<T::Callback, Status>,
     pub fresh: SessionId,
+}
+
+/// What [`State::confirmable`] found of the client's record.
+struct Confirming {
+    client: ClientId,
+    confirmed: bool,
+    owner: Vec<u8>,
+    verifier: u64,
+    replaces: Option<ClientId>,
 }
 
 /// The cache as it was before `serial` began.
@@ -59,34 +68,8 @@ impl<T: Types> State<T> {
         };
         let (who, conn) = (req.caller.principal.clone(), req.conn);
         let own = req.pinned;
-        let Some(record) = self.clients.get(client) else {
-            return Next::fail(Status::StaleClientId);
-        };
-        // §18.36.4 phase 3: decided before the reply cache, so another
-        // principal can neither confirm the record nor read a session ID.
-        if !binding::create_session(same_principal(&record.principal, &who)) {
-            return Next::fail(Status::ClidInUse);
-        }
-        let same = Retry {
-            request: true,
-            caller: true,
-        };
-        match decide(record.create, serial, same) {
-            Verdict::Run => {}
-            Verdict::Replay => {
-                let cached = record.created.clone();
-                // §2.10.3.1: the connection that carried the request is
-                // associated with the session, a retransmission's too.
-                if let Some(Res::Session { session, .. }) = &cached
-                    && !cfg!(feature = "mut_replay_unbound")
-                    && let Some(session) = self.sessions.get_mut(*session)
-                {
-                    session.bind(conn);
-                }
-                return Next::Done(cached.unwrap_or(Res::Failed(Status::SeqMisordered)));
-            }
-            Verdict::Delay => return Next::fail(Status::Delay),
-            _ => return Next::fail(Status::SeqMisordered),
+        if let Some(answer) = self.create_replay(client, serial, &who, conn) {
+            return answer;
         }
         if self.failed {
             return Next::fail(Status::Io);
@@ -102,19 +85,95 @@ impl<T: Types> State<T> {
                 return Next::Done(res);
             }
         };
-        let Some(record) = self.clients.get(client) else {
-            return Next::fail(Status::StaleClientId);
+        let confirming = match self.confirmable(client, own, fore.slots) {
+            Ok(confirming) => confirming,
+            Err(status) => return Next::fail(status),
         };
-        if record.busy.is_some() || fore.slots == 0 {
-            let status = if fore.slots == 0 {
-                Status::Inval
-            } else {
-                Status::Delay
-            };
-            return Next::fail(status);
+        let replaces = confirming.replaces;
+        if self.sessions.get(fresh).is_some() {
+            return Next::fail(Status::Delay);
         }
-        let confirmed = record.confirmed;
-        let (owner, verifier) = (record.owner.clone(), record.verifier);
+        // Room first: the session is charged before the disk changes.
+        // §18.36.3: only downwards.
+        let fore = Channel {
+            slots: fore.slots.min(SLOTS),
+            ops: fore.ops.min(MAX_OPS),
+            cached: fore.cached.min(CACHED_REPLY),
+            ..fore
+        };
+        let session = Session::new(client, (fore, back), callback, conn, backchannel);
+        if let Some(next) = self.room_for_session(ctx, key, &who, &session, replaces) {
+            return next;
+        }
+        if self.sessions.insert(fresh, &who, session).is_err() {
+            let res = Res::Failed(Status::NoSpace);
+            self.finish_create(client, serial, res.clone());
+            return Next::Done(res);
+        }
+        if confirming.confirmed {
+            return Next::Done(self.open_session(client, serial, fresh));
+        }
+        self.write_confirmation(serial, fresh, confirming)
+    }
+
+    /// The principal check and the reply cache. `None` when the request is
+    /// new and is to run.
+    fn create_replay(
+        &mut self,
+        client: ClientId,
+        serial: u32,
+        who: &Principal,
+        conn: Conn,
+    ) -> Option<Next<T>> {
+        let Some(record) = self.clients.get(client) else {
+            return Some(Next::fail(Status::StaleClientId));
+        };
+        // §18.36.4 phase 3: decided before the reply cache, so another
+        // principal can neither confirm the record nor read a session ID.
+        if !binding::create_session(same_principal(&record.principal, who)) {
+            return Some(Next::fail(Status::ClidInUse));
+        }
+        let same = Retry {
+            request: true,
+            caller: true,
+        };
+        Some(match decide(record.create, serial, same) {
+            Verdict::Run => return None,
+            Verdict::Replay => {
+                let cached = record.created.clone();
+                // §2.10.3.1: the connection that carried the request is
+                // associated with the session, a retransmission's too.
+                if let Some(Res::Session { session, .. }) = &cached
+                    && !cfg!(feature = "mut_replay_unbound")
+                    && let Some(session) = self.sessions.get_mut(*session)
+                {
+                    session.bind(conn);
+                }
+                Next::Done(cached.unwrap_or(Res::Failed(Status::SeqMisordered)))
+            }
+            Verdict::Delay => Next::fail(Status::Delay),
+            _ => Next::fail(Status::SeqMisordered),
+        })
+    }
+
+    /// Whether `client` can take a session now, and which confirmed record of
+    /// the same owner confirming it would replace. `own` is the client of the
+    /// request's SEQUENCE.
+    fn confirmable(
+        &self,
+        client: ClientId,
+        own: Option<ClientId>,
+        slots: u32,
+    ) -> Result<Confirming, Status> {
+        let Some(record) = self.clients.get(client) else {
+            return Err(Status::StaleClientId);
+        };
+        if slots == 0 {
+            return Err(Status::Inval);
+        }
+        if record.busy.is_some() {
+            return Err(Status::Delay);
+        }
         let replaces = self
             .record_of(&record.owner, true)
             .filter(|id| *id != client);
@@ -129,20 +188,26 @@ impl<T: Types> State<T> {
                 }
             });
         if pinned {
-            return Next::fail(Status::Delay);
+            return Err(Status::Delay);
         }
-        if self.sessions.get(fresh).is_some() {
-            return Next::fail(Status::Delay);
-        }
-        // Room first: the session is charged before the disk changes.
-        // §18.36.3: only downwards.
-        let fore = Channel {
-            slots: fore.slots.min(SLOTS),
-            ops: fore.ops.min(MAX_OPS),
-            cached: fore.cached.min(CACHED_REPLY),
-            ..fore
-        };
-        let session = Session::new(client, (fore, back), callback, conn, backchannel);
+        Ok(Confirming {
+            client,
+            confirmed: record.confirmed,
+            owner: record.owner.clone(),
+            verifier: record.verifier,
+            replaces,
+        })
+    }
+
+    /// Room for `session` in the table, or what to do before trying again.
+    fn room_for_session(
+        &mut self,
+        ctx: &mut Ctx<T>,
+        key: Key,
+        who: &Principal,
+        session: &Session<T>,
+        replaces: Option<ClientId>,
+    ) -> Option<Next<T>> {
         // A restarted client's new session takes the room of the old one's.
         // They go before the record is written, not after: the write can only
         // succeed or leave the disk unknown, and that fences the export.
@@ -150,29 +215,36 @@ impl<T: Types> State<T> {
             && !cfg!(feature = "mut_no_replaced_room")
         {
             let held: Vec<SessionId> = self.sessions.by(&old).collect();
-            if !self.sessions.fits(&who, 1, session.bytes())
+            if !self.sessions.fits(who, 1, session.bytes())
                 && self
                     .sessions
-                    .fits_without(&who, session.bytes(), held.iter().copied())
+                    .fits_without(who, session.bytes(), held.iter().copied())
             {
                 for id in held {
                     self.remove_session(ctx, id);
                 }
             }
         }
-        if !self.sessions.fits(&who, 1, session.bytes())
-            && let Some(next) = self.make_room(ctx, key, Room::Sessions)
-        {
-            return next;
+        if self.sessions.fits(who, 1, session.bytes()) {
+            return None;
         }
-        if self.sessions.insert(fresh, &who, session).is_err() {
-            let res = Res::Failed(Status::NoSpace);
-            self.finish_create(client, serial, res.clone());
-            return Next::Done(res);
-        }
-        if confirmed {
-            return Next::Done(self.open_session(client, serial, fresh));
-        }
+        self.make_room(ctx, key, Room::Sessions)
+    }
+
+    /// The first session of a record confirms it, which goes on disk first.
+    fn write_confirmation(
+        &mut self,
+        serial: u32,
+        session: SessionId,
+        confirming: Confirming,
+    ) -> Next<T> {
+        let Confirming {
+            client,
+            owner,
+            verifier,
+            replaces,
+            ..
+        } = confirming;
         if let Some(c) = self.clients.get_mut(client) {
             c.busy = Some(Busy::Confirming);
             c.create = started(serial);
@@ -182,7 +254,7 @@ impl<T: Types> State<T> {
         }
         let stage = Stage::Confirming {
             client,
-            session: fresh,
+            session,
             replaces,
         };
         let work = Work::Confirm {

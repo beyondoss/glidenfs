@@ -389,7 +389,7 @@ the only module that locks it, one lock per export:
 2. `Core::run` decides one operation. A decision that needs disk work returns a
    plan; the server runs it with the lock released and feeds the result back, so
    each effect is finished exactly once. The recovery records are written by
-   `Core` itself; a callback probe is answered later by the callback channel.
+   `Core` itself.
 3. `Core::complete` records the reply in the slot, before it is sent.
 
 A request holds nothing between two operations, and gets every reservation one
@@ -709,8 +709,8 @@ keeps one channel per session, outside State's lock: State says when a
 session begins, changes its callback or ends, and `Core` opens, reconfigures
 and closes the channel. Closing runs under State's lock, so the channel's
 locks are leaves and none is held over a call into `Core`. Whether a path
-works is known only from the CB_NULL each connection sends. A channel is never held by socket I/O, so it cannot
-pin replay memory. Destroying a session revokes all its paths, even if a
+works is known only from the CB_NULL each connection sends. A channel is
+never held by socket I/O, so it cannot pin replay memory. Destroying a session revokes all its paths, even if a
 callback reply is in flight. A successful CB_SEQUENCE renews the client's
 lease through `Core`. SEQUENCE samples path status on both new and replayed
 requests. CB_PATH_DOWN reports no confirmed path for the client.

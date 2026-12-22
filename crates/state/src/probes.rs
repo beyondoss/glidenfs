@@ -5,6 +5,6 @@
 extern crate std;
 
 /// Opens a file.
-pub fn file() {
-    let _ = std::fs::File::open("x");
+pub fn file() -> std::io::Result<std::fs::File> {
+    std::fs::File::open("x")
 }

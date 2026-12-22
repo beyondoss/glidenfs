@@ -82,12 +82,18 @@ impl<'a> Call<'a> {
     }
 }
 
-pub(crate) fn compound(
-    x: &mut Input<'_>,
-    out: &mut Output,
-    export: &crate::server::Export,
-    call: &mut Call<'_>,
-) -> Result<()> {
+/// What precedes the operations of a COMPOUND.
+struct Preamble<'a> {
+    header: Header,
+    /// The bytes from the operation count on: what a retry must repeat.
+    identity: &'a [u8],
+    count: u32,
+}
+
+/// Read the COMPOUND header and begin the reply. `None` when that reply is
+/// already complete: a wrong minor version, a tag that is not UTF-8 or no
+/// operation.
+fn preamble<'a>(x: &mut Input<'a>, out: &mut Output) -> Result<Option<Preamble<'a>>> {
     // RFC 8881 §16.2.3: MINOR_VERS_MISMATCH takes precedence over all other
     // errors. Without a supported minor version the rest of the request has
     // no known encoding, so the 1024-byte tag limit (an implementation
@@ -104,7 +110,8 @@ pub(crate) fn compound(
     };
     out.word(0);
     if minor != 1 {
-        return out.patch(status_at, MINOR_VERS_MISMATCH.0);
+        out.patch(status_at, MINOR_VERS_MISMATCH.0)?;
+        return Ok(None);
     }
     if tag.len() > 1024 {
         return Err(BAD_XDR);
@@ -113,11 +120,34 @@ pub(crate) fn compound(
     let count = x.word()?;
     // RFC 8881 §§16.2.3–4. Reject the tag before SEQUENCE admission.
     if std::str::from_utf8(tag).is_err() {
-        return out.patch(status_at, INVAL.0);
+        out.patch(status_at, INVAL.0)?;
+        return Ok(None);
     }
     if count == 0 {
-        return x.end();
+        x.end()?;
+        return Ok(None);
     }
+    Ok(Some(Preamble {
+        header,
+        identity,
+        count,
+    }))
+}
+
+pub(crate) fn compound(
+    x: &mut Input<'_>,
+    out: &mut Output,
+    export: &crate::server::Export,
+    call: &mut Call<'_>,
+) -> Result<()> {
+    let Some(Preamble {
+        header,
+        identity,
+        count,
+    }) = preamble(x, out)?
+    else {
+        return Ok(());
+    };
     let ops_tail = x.0.len();
     // RFC 8881 §16.2.3, the second pass: an operation whose arguments do not
     // decode answers NFS4ERR_BADXDR in its own slot after the operations
@@ -133,7 +163,7 @@ pub(crate) fn compound(
     };
     match decoded {
         // No operation ran: the results array stays empty.
-        Decoded::Malformed(e) => out.patch(status_at, e.0),
+        Decoded::Malformed(e) => out.patch(header.status_at, e.0),
         Decoded::Answered { status, done } => header.patch(out, status, done),
         Decoded::Admitted {
             running,

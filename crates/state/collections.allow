@@ -13,7 +13,7 @@ op.rs stateids | bounded by the size of the record it was read from
 plan.rs answers | what one step answers: at most the requests in the table
 plan.rs ended | the sessions one step ended: at most the session table
 plan.rs owner | a copy of a weighed co_ownerid
-plan.rs plans | what one step starts: at most one per request, client, session, and one for grace
+plan.rs plans | what one step starts: at most one per request and client, and one for grace
 plan.rs replies | the cached replies of the slots one step dropped
 plan.rs retired | the descriptors of the entries one step removed
 plan.rs turns | at most one per request in the table
@@ -27,6 +27,7 @@ reserve.rs held | one claim per running request and resource; requests are bound
 reserve.rs queued | one claim per waiting request and resource
 room.rs By | at most MAX_OWNER, charged twice for the index
 session/client.rs owner | at most MAX_OWNER, weighed by the client table
+session/create.rs owner | a copy of a weighed co_ownerid, held for one step
 session/request.rs holds | at most 3 claims per operation
 session/request.rs ops | at most MAX_OPS, checked at arrival
 session/request.rs queued | at most 3 claims per operation

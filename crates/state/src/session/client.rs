@@ -92,39 +92,8 @@ impl<T: Types> State<T> {
             return Next::fail(Status::Inval);
         }
         let owner = owner.to_vec();
-        let confirmed = self.record_of(&owner, true);
-        let record = confirmed.and_then(|id| self.clients.get(id).map(|c| (id, c)));
-        if record.is_some_and(|(_, c)| c.busy.is_some()) {
-            return Next::fail(Status::Delay);
-        }
-        let held = record.map(|(id, c)| {
-            let same = same_principal(&c.principal, &who);
-            Held {
-                same_principal: same,
-                same_verifier: c.verifier == verifier,
-                live: !same && self.in_use(id, c, ctx.now),
-            }
-        });
-        match (binding::exchange(held, update), record) {
-            (Exchange::NoEnt, _) => return Next::fail(Status::NoEnt),
-            (Exchange::NotSame, _) => return Next::fail(Status::NotSame),
-            (Exchange::Perm, _) => return Next::fail(Status::Perm),
-            (Exchange::InUse, _) => return Next::fail(Status::ClidInUse),
-            (Exchange::Reuse | Exchange::Update, Some((id, c))) => {
-                return Next::Done(Res::Client {
-                    client: id,
-                    serial: serial_after(c.create),
-                    confirmed: true,
-                    machine: c.machine,
-                });
-            }
-            // A record without a live lease may still have opens, as a
-            // courtesy client: its loss goes on disk before it goes.
-            (Exchange::Replace, Some((id, _))) if self.has_state(id) => {
-                return self.record_first_forget(ctx, key, id);
-            }
-            (Exchange::Replace, Some((id, _))) => return self.forget(id),
-            _ => {}
+        if let Some(next) = self.confirmed_record(ctx, key, &owner, &who, (verifier, update)) {
+            return next;
         }
         let pending = self.record_of(&owner, false);
         if let Some(old) = pending {
@@ -139,7 +108,7 @@ impl<T: Types> State<T> {
         let client = Client {
             owner,
             verifier,
-            principal: who.clone(),
+            principal: who,
             machine: machine.map(binding::machine_enforced),
             confirmed: false,
             create: Phase::New,
@@ -151,6 +120,61 @@ impl<T: Types> State<T> {
             record: None,
             complete: false,
         };
+        self.add_unconfirmed(ctx, key, fresh, client)
+    }
+
+    /// The cases of §18.35.4 that the confirmed record of `owner` answers.
+    /// `None` when a new unconfirmed record is to be made.
+    fn confirmed_record(
+        &mut self,
+        ctx: &mut Ctx<T>,
+        key: Key,
+        owner: &Vec<u8>,
+        who: &Principal,
+        (verifier, update): (u64, bool),
+    ) -> Option<Next<T>> {
+        let confirmed = self.record_of(owner, true);
+        let record = confirmed.and_then(|id| self.clients.get(id).map(|c| (id, c)));
+        if record.is_some_and(|(_, c)| c.busy.is_some()) {
+            return Some(Next::fail(Status::Delay));
+        }
+        let held = record.map(|(id, c)| {
+            let same = same_principal(&c.principal, who);
+            Held {
+                same_principal: same,
+                same_verifier: c.verifier == verifier,
+                live: !same && self.in_use(id, c, ctx.now),
+            }
+        });
+        let next = match (binding::exchange(held, update), record) {
+            (Exchange::NoEnt, _) => Next::fail(Status::NoEnt),
+            (Exchange::NotSame, _) => Next::fail(Status::NotSame),
+            (Exchange::Perm, _) => Next::fail(Status::Perm),
+            (Exchange::InUse, _) => Next::fail(Status::ClidInUse),
+            (Exchange::Reuse | Exchange::Update, Some((id, c))) => Next::Done(Res::Client {
+                client: id,
+                serial: serial_after(c.create),
+                confirmed: true,
+                machine: c.machine,
+            }),
+            // A record without a live lease may still have opens, as a
+            // courtesy client: its loss goes on disk before it goes.
+            (Exchange::Replace, Some((id, _))) if self.has_state(id) => {
+                self.record_first_forget(ctx, key, id)
+            }
+            (Exchange::Replace, Some((id, _))) => self.forget(id),
+            _ => return None,
+        };
+        Some(next)
+    }
+
+    fn add_unconfirmed(
+        &mut self,
+        ctx: &mut Ctx<T>,
+        key: Key,
+        fresh: ClientId,
+        client: Client<T>,
+    ) -> Next<T> {
         // §18.35.4: at most `PENDING_TOTAL` records wait to be confirmed,
         // however much room the table has.
         if !cfg!(feature = "mut_no_shedding")
@@ -158,6 +182,7 @@ impl<T: Types> State<T> {
         {
             self.drop_state(ctx, victim);
         }
+        let who = client.principal.clone();
         if !self.clients.fits(&who, 1, client_bytes::<T>(&client.owner)) {
             return self.shed(ctx, key, &who);
         }

@@ -288,7 +288,7 @@ impl<T: Types> State<T> {
         if !self.can_change(dirs.into_iter().chain(found).flatten()) {
             return Next::fail(Status::Io);
         }
-        let [first, second] = found;
+        let [first, _] = found;
         let apply = Stage::Applying(found);
         match op {
             Op::Open { .. } => self.open_named(ctx, key, me, (first, kind)),
@@ -304,41 +304,64 @@ impl<T: Types> State<T> {
                 let Some(victim) = first else {
                     return Next::fail(Status::NoEnt);
                 };
-                if let Some(next) = self.clear_removal(ctx, key, victim, me) {
-                    return next;
-                }
                 let directory = kind == Some(ObjectKind::Directory);
-                match self.at(dir, name) {
-                    Ok(at) => Next::Run(apply, Work::Remove { at, directory }),
-                    Err(status) => Next::fail(status),
-                }
+                self.remove_named(ctx, key, me, (dir, name), (victim, directory), apply)
             }
             Op::Rename {
                 from,
                 name,
                 to,
                 newname,
-            } => {
-                if first.is_none() {
-                    return Next::fail(Status::NoEnt);
-                }
-                // RFC 8881 18.26.3: "If oldname and newname both refer to the
-                // same file ... RENAME MUST perform no action and return
-                // NFS4_OK."
-                if first == second {
-                    return Next::Done(self.unmoved(from, to));
-                }
-                if let Some(victim) = second
-                    && let Some(next) = self.clear_removal(ctx, key, victim, me)
-                {
-                    return next;
-                }
-                match (self.at(from, name), self.at(to, newname)) {
-                    (Ok(from), Ok(to)) => Next::Run(apply, Work::Rename { from, to }),
-                    (Err(status), _) | (_, Err(status)) => Next::fail(status),
-                }
-            }
+            } => self.rename_named(ctx, key, me, [(from, name), (to, newname)], found),
             _ => Next::fail(Status::Inval),
+        }
+    }
+
+    fn remove_named(
+        &mut self,
+        ctx: &mut Ctx<T>,
+        key: Key,
+        me: ClientId,
+        (dir, name): (T::Object, T::Name),
+        (victim, directory): (T::Object, bool),
+        apply: Stage<T>,
+    ) -> Next<T> {
+        if let Some(next) = self.clear_removal(ctx, key, victim, me) {
+            return next;
+        }
+        match self.at(dir, name) {
+            Ok(at) => Next::Run(apply, Work::Remove { at, directory }),
+            Err(status) => Next::fail(status),
+        }
+    }
+
+    /// `found` is what the old and the new name named.
+    fn rename_named(
+        &mut self,
+        ctx: &mut Ctx<T>,
+        key: Key,
+        me: ClientId,
+        [(from, name), (to, newname)]: [(T::Object, T::Name); 2],
+        found: [Option<T::Object>; 2],
+    ) -> Next<T> {
+        let [first, second] = found;
+        if first.is_none() {
+            return Next::fail(Status::NoEnt);
+        }
+        // RFC 8881 18.26.3: "If oldname and newname both refer to the
+        // same file ... RENAME MUST perform no action and return
+        // NFS4_OK."
+        if first == second {
+            return Next::Done(self.unmoved(from, to));
+        }
+        if let Some(victim) = second
+            && let Some(next) = self.clear_removal(ctx, key, victim, me)
+        {
+            return next;
+        }
+        match (self.at(from, name), self.at(to, newname)) {
+            (Ok(from), Ok(to)) => Next::Run(Stage::Applying(found), Work::Rename { from, to }),
+            (Err(status), _) | (_, Err(status)) => Next::fail(status),
         }
     }
 
@@ -534,12 +557,10 @@ impl<T: Types> State<T> {
         if owner.len() > MAX_OWNER || !(1..=3).contains(&share.access) || share.deny > 3 {
             return Next::fail(Status::Inval);
         }
+        #[cfg(not(feature = "mut_two_lock_orders"))]
         let claim = share_claim::<T>(file, false, share);
         #[cfg(feature = "mut_two_lock_orders")]
-        let claim = {
-            let _ = claim;
-            Claim::exclusive(Resource::Book)
-        };
+        let claim = Claim::exclusive(Resource::Book);
         if !self.acquire(ctx, key, &[claim]) {
             return Next::Wait;
         }
