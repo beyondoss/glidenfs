@@ -276,6 +276,21 @@ The kernel's effective-access check can also deny execute on a
 `noexec` mount. These cases and append-only inodes still need live
 comparisons before claiming parity.
 
+### Where identity and disk work meet
+
+At admission the [`identity`](crates/kernels/src/identity.rs) kernel makes one
+`Credentials` per COMPOUND, carried in `nfs::Admitted` to the operations
+([`credentials.rs`](crates/glidenfs/src/volume/credentials.rs)). Every export
+forces the server's own identity, so the wire ids still choose nothing.
+
+A request's disk work goes through [`volume/disk`](crates/glidenfs/src/volume/disk.rs),
+in two sets of functions. `caller` takes `ForCaller`, which only `Credentials`
+make: lookups, opens, listings, ACCESS and every change the user asked for.
+`server` takes `ForServer`: flushes, the writeback witness, cold handles, undo,
+staged names and the exclusive-create verifier. Startup, recovery and the
+server's private files have no caller and use neither token's caller side.
+Both sets are the process's own identity today; no thread switches.
+
 ### Whose files are these?
 
 The [ownership attributes](crates/glidenfs/src/volume/attrs.rs) expose
@@ -402,7 +417,9 @@ replies, files whose last open ended) is released after the lock is dropped,
 except that a removed file's handle is forgotten under it, so that no new open
 comes in between. A panic while the state is half changed ends the process and
 recovery takes over. Every table has a count limit, a byte limit and a
-per-principal share (`bounded.rs`).
+per-principal share (`bounded.rs`). What a request takes (its slot record,
+stateids, ranges and handles) is charged to the principal of the client it acts
+for, whichever granted principal sent it.
 
 ## Requests and replay
 
@@ -1124,7 +1141,10 @@ renamed into place without replacing.
 A descriptor opened only at COMMIT can miss a failure that another description
 has already reported. So before the first nonempty UNSTABLE write of a batch,
 the server opens one independent descriptor on the pinned inode, the *witness*,
-and State keeps it ([`io.rs`](crates/state/src/files/io.rs)). That first write
+and State keeps it ([`io.rs`](crates/state/src/files/io.rs)). It cannot open a
+file whose mode admits no writer (one created read-only and written through its
+OPEN); the witness is then a second descriptor of that open's own description,
+which likewise predates the write. That first write
 runs alone, so the witness is open before every write it speaks for. The witness
 survives hard links, renames, CLOSE and lease expiry.
 
@@ -1138,9 +1158,13 @@ a COMMIT that observed a pending batch shares the successful flush that took it
 while it waited. A COMMIT that arrived during a flush shares it only if the
 file's change value is still the one the flush started at and no newer batch
 exists. Every COMMIT first opens the file for writing, which checks the current
-OS access before anything is taken, so a refusal leaves the batch intact. A
-COMMIT with nothing pending and nothing to share flushes through that kind of
-descriptor. A replay returns the cached result. See
+OS access before anything is taken, so a refusal leaves the batch intact. Where
+the file's mode refuses that, a client holding a write open of the file may
+still COMMIT; any other gets ACCESS. A COMMIT with nothing pending and nothing
+to share flushes through a descriptor opened for writing, or for reading where
+the mode admits no writer. A file created read-only cannot be reopened for
+writing after a restart either, so UNSTABLE data not yet committed when the
+server restarts is reported lost to the client (the reclaim is ACCESS). A replay returns the cached result. See
 [permission changes](verify/protocol.md#commit-permissions)
 ([server side](crates/glidenfs/src/volume/writeback.rs)).
 
