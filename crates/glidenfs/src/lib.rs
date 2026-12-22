@@ -32,7 +32,10 @@ mod limits;
 mod random;
 mod report;
 /// Test hooks. Outside tests every call is empty.
-#[cfg_attr(not(test), path = "seam_off.rs")]
+#[cfg(test)]
+mod seam;
+#[cfg(not(test))]
+#[path = "seam/off.rs"]
 mod seam;
 mod status;
 mod sync;
