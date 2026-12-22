@@ -18,6 +18,7 @@ pub(crate) use budget::{Budget, error_size};
 pub(crate) use decode::rest as decode_operation;
 use decode::{Ops, Slot};
 use glidenfs_kernels::admission::Principal;
+use glidenfs_kernels::identity::Credentials;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_kernels::{session_replay::replayable, status as nfsstat};
 use glidenfs_state::{Arrival, Channel, Flags};
@@ -167,6 +168,7 @@ pub(crate) fn compound(
         Decoded::Answered { status, done } => header.patch(out, status, done),
         Decoded::Admitted {
             running,
+            credentials,
             reply_start,
             limit,
             too_big,
@@ -174,6 +176,7 @@ pub(crate) fn compound(
         } => {
             let admitted = Admitted {
                 running,
+                credentials,
                 limit,
                 too_big,
                 header,
@@ -205,6 +208,7 @@ enum Decoded {
     /// SEQUENCE admitted the request and its operations are left to run.
     Admitted {
         running: Box<Running>,
+        credentials: Credentials,
         reply_start: usize,
         /// The largest reply the operations may build, and the status that
         /// says it would not fit (RFC 8881 §2.10.6.4).
@@ -453,6 +457,9 @@ fn sequenced(
     let window = channel.as_ref().map(|c| c.window());
     let highest = window.map_or(u32::MAX, |w| w.highest);
     let arrival = arrival(seq, highest, count, export, call, identity)?;
+    let credentials = export
+        .volume
+        .credentials(&arrival.caller.principal, call.sys.as_ref())?;
     let written = out.0.len() + SEQUENCE_RESULT;
     let trailer = call.trailer;
     let mut room = None;
@@ -503,6 +510,7 @@ fn sequenced(
         Admission::Uncached(_) => uncached(ops, out),
         Admission::Run(running, _) => Decoded::Admitted {
             running: Box::new(running),
+            credentials,
             reply_start: out.0.len(),
             limit,
             too_big,

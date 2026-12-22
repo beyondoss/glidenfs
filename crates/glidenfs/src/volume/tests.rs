@@ -60,7 +60,8 @@ impl Served {
             .get(at)
             .expect("a client below 8")
             .get_or_init(|| self.session(client).expect("a test session"));
-        self.export.volume.compound(&self.export.core, running)
+        let volume = &self.export.volume;
+        volume.compound(&self.export.core, running, volume.own())
     }
 }
 

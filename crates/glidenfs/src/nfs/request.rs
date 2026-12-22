@@ -13,7 +13,7 @@ use crate::{
     volume::Files,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
-use glidenfs_kernels::opcode::OpCode;
+use glidenfs_kernels::{identity::Credentials, opcode::OpCode};
 use glidenfs_state::Op as StateOp;
 
 /// The most READ data a small buffer's reply takes, all its READs together,
@@ -43,6 +43,8 @@ impl Header {
 /// the sequence ID was spent.
 pub(crate) struct Admitted {
     pub(super) running: Box<Running>,
+    /// Who it acts as, made once when it was admitted.
+    pub(super) credentials: Credentials,
     pub(super) limit: usize,
     pub(super) too_big: Status,
     pub(super) header: Header,
@@ -278,13 +280,14 @@ fn execute(
 ) -> Result<Option<(u32, u32)>> {
     let Admitted {
         ref running,
+        ref credentials,
         count,
         wrongsec,
         limit,
         too_big,
         ..
     } = *admitted;
-    let mut files = export.volume.compound(&export.core, running);
+    let mut files = export.volume.compound(&export.core, running, credentials);
     files.services = export.services();
     files.must_not_wait = (!wait).then(Default::default);
     files.most_read = admitted.most_read(ops, out);

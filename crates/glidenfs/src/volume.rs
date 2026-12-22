@@ -11,7 +11,11 @@ use crate::{
     sync::lock,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
-use glidenfs_kernels::{descriptors::Plan, opcode::OpCode};
+use glidenfs_kernels::{
+    descriptors::Plan,
+    identity::{Credentials, Policy},
+    opcode::OpCode,
+};
 use glidenfs_state::{self as state, Done, Locker, ObjectKind, Op, Res, Share, Work};
 use rustix::{
     fs::{self, AtFlags, Mode, OFlags, ResolveFlags},
@@ -42,6 +46,7 @@ pub(crate) use readdir::zero_offsets;
 mod attributes;
 mod catalog;
 mod creation;
+mod credentials;
 pub(crate) mod data;
 mod durable;
 mod errors;
@@ -140,6 +145,8 @@ pub(crate) struct Volume {
     max_file_size: u64,
     recovery: Option<recovery::Index>,
     identity_key: [u8; 32],
+    /// Who the requests of this export act as.
+    identity: Policy,
     /// OPEN records, and so open files, this export may hold (`descriptors`).
     open_limit: usize,
     /// Resident handles State may pin.
@@ -291,6 +298,7 @@ impl Volume {
             root,
             max_file_size,
             identity_key,
+            identity: credentials::own_identity()?,
             open_limit: shares.opens,
             table: shares.table,
             names: glidenfs_kernels::descriptors::names(exports),
@@ -314,11 +322,17 @@ impl Volume {
             commit_fault: Mutex::default(),
         })
     }
-    pub(crate) fn compound<'a>(&'a self, core: &'a Core, running: &'a Running) -> Files<'a> {
+    pub(crate) fn compound<'a>(
+        &'a self,
+        core: &'a Core,
+        running: &'a Running,
+        credentials: &'a Credentials,
+    ) -> Files<'a> {
         Files {
             volume: self,
             core,
             running,
+            credentials,
             services: None,
             current: None,
             state: None,
@@ -389,6 +403,9 @@ pub(crate) struct Files<'a> {
     volume: &'a Volume,
     core: &'a Core,
     running: &'a Running,
+    /// Who this request acts as; its disk work for the caller is checked
+    /// against it.
+    credentials: &'a Credentials,
     current: Option<Handle>,
     state: Option<state::StateId>,
     saved: Option<(Handle, Option<state::StateId>)>,

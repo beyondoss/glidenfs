@@ -183,10 +183,11 @@ impl Peer {
     }
 
     fn files<'a>(&'a self, server: &'a Served) -> Result<Files<'a>> {
-        Ok(server
-            .export
-            .volume
-            .compound(&server.export.core, self.running()?))
+        Ok(server.export.volume.compound(
+            &server.export.core,
+            self.running()?,
+            server.export.volume.own(),
+        ))
     }
 
     fn complete(&self, server: &Served) -> Result<()> {
