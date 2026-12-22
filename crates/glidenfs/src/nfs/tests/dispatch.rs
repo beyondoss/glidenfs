@@ -1341,3 +1341,86 @@ fn a_large_reply_read_in_drips_ends_at_its_deadline() -> std::io::Result<()> {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     Ok(())
 }
+
+/// Send `slow`, wait until its disk work has started if `hold` says so, then
+/// send `held` and a request that needs no disk: that one must answer while
+/// the slow disk work is still held.
+fn answers_past(
+    f: &Fixture,
+    name: Option<&'static [u8]>,
+    first: impl FnOnce(SessionId) -> Result<Vec<u8>>,
+    then: impl FnOnce(SessionId) -> Result<Vec<u8>>,
+    replies: usize,
+) -> Result<Vec<(u32, Vec<u32>)>> {
+    let session = session_with(f, 4, 8192)?;
+    let (entered, release) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let _slow = seam::arm_slow(f.export.client_of(session)?, name, &entered, &release);
+    let _release = release.opens_on_drop();
+    serve(f, 4, |client, _, _| {
+        client.write_all(&first(session)?)?;
+        assert!(entered.wait(WAIT) || name.is_some(), "the slow work never ran");
+        client.write_all(&then(session)?)?;
+        let [root, v000, other] = file(b"oth");
+        client.write_all(&call(f, session, (9, 2, 1), &[&root, &v000, &other])?)?;
+        let (xid, reply) = read_reply(client)?;
+        assert_eq!(xid, 9, "a request behind the slow one waited for it");
+        assert_eq!((reply[REPLY_STATUS], reply[SEQUENCE_STATUS]), (0, 0));
+        release.open();
+        let mut held = Vec::new();
+        for _ in 0..replies {
+            let (xid, reply) = read_reply(client)?;
+            assert_eq!(reply[REPLY_STATUS], 0, "request {xid}: {reply:08x?}");
+            held.push((xid, reply));
+        }
+        Ok(held)
+    })
+}
+
+/// Audit finding 1. RFC 8881 §2.10.6.1: "RPC requests can be executed by the
+/// replier in any order". A LOOKUP the kernel cannot answer from what it holds
+/// must not stop its connection's reader: the request behind it answers first.
+#[test]
+fn a_cold_lookup_does_not_delay_the_request_behind_it() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("cld"), b"cold")?;
+    fs::write(f.root.join("oth"), b"other")?;
+    answers_past(
+        &f,
+        Some(b"cld"),
+        |session| {
+            let [root, v000, cold] = file(b"cld");
+            call(&f, session, (1, 0, 1), &[&root, &v000, &cold])
+        },
+        |_| Ok(Vec::new()),
+        1,
+    )?;
+    Ok(())
+}
+
+/// Audit finding 3. A READ parked behind a FILE_SYNC WRITE of the same file
+/// leaves its connection's reader: the request behind it answers first, and the
+/// READ answers with the written bytes once the WRITE is done.
+#[test]
+fn a_parked_read_does_not_delay_the_request_behind_it() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), b"before..")?;
+    fs::write(f.root.join("oth"), b"other")?;
+    let held = answers_past(
+        &f,
+        None,
+        |session| {
+            let [root, v000, name] = file(b"big");
+            let write = write_words(&[0x6166_7465, 0x722e_2e2e]);
+            call(&f, session, (1, 0, 1), &[&root, &v000, &name, &write])
+        },
+        |session| read_of(&f, session, (2, 1, 1), 8),
+        2,
+    )?;
+    let read = held
+        .iter()
+        .find(|(xid, _)| *xid == 2)
+        .map(|(_, reply)| reply.as_slice())
+        .unwrap_or_default();
+    assert!(read.ends_with(&[8, 0x6166_7465, 0x722e_2e2e]), "{read:08x?}");
+    Ok(())
+}

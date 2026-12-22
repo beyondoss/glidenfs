@@ -325,3 +325,64 @@ pub(crate) fn arm_uncached(client: crate::ids::ClientId) -> impl Drop {
 pub(crate) fn uncached(client: crate::ids::ClientId) -> bool {
     UNCACHED.lock().is_ok_and(|u| u.contains(&client))
 }
+
+/// What [`arm_slow`] holds back, for one client.
+struct Slow {
+    client: crate::ids::ClientId,
+    /// The name whose LOOKUP is slow; `None`: the client's FILE_SYNC WRITE is.
+    name: Option<&'static [u8]>,
+    entered: std::sync::Arc<Gate>,
+    release: std::sync::Arc<Gate>,
+}
+
+static SLOW: std::sync::Mutex<Vec<Slow>> = std::sync::Mutex::new(Vec::new());
+
+/// Until dropped, `client`'s lookup of `name` is not cached, and its disk read
+/// (or, for `name` `None`, its FILE_SYNC WRITE) lasts until `release` opens.
+/// `entered` opens when the disk work starts.
+pub(crate) fn arm_slow(
+    client: crate::ids::ClientId,
+    name: Option<&'static [u8]>,
+    entered: &std::sync::Arc<Gate>,
+    release: &std::sync::Arc<Gate>,
+) -> impl Drop {
+    struct Disarm(crate::ids::ClientId);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            if let Ok(mut slow) = SLOW.lock() {
+                slow.retain(|s| s.client != self.0);
+            }
+        }
+    }
+    if let Ok(mut slow) = SLOW.lock() {
+        slow.push(Slow {
+            client,
+            name,
+            entered: std::sync::Arc::clone(entered),
+            release: std::sync::Arc::clone(release),
+        });
+    }
+    Disarm(client)
+}
+
+/// The disk work of `client` on `name`, if armed: true when it is, after
+/// waiting for the release if `may_wait`.
+pub(crate) fn slow(
+    client: Option<crate::ids::ClientId>,
+    name: Option<&[u8]>,
+    may_wait: bool,
+) -> bool {
+    let armed = SLOW.lock().ok().and_then(|slow| {
+        slow.iter()
+            .find(|s| Some(s.client) == client && s.name == name)
+            .map(|s| (s.entered.clone(), s.release.clone()))
+    });
+    let Some((entered, release)) = armed else {
+        return false;
+    };
+    if may_wait {
+        entered.open();
+        release.wait(std::time::Duration::from_secs(60));
+    }
+    true
+}

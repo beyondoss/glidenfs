@@ -102,8 +102,7 @@ impl Files<'_> {
                     continue 'again;
                 }
                 let pinned = self
-                    .volume
-                    .pin_name(&dir.pin, &edge.name)
+                    .pin(&dir.pin, &edge.name)
                     .map_err(|e| if e == NOENT { STALE } else { e })?;
                 if pinned.id != expected {
                     return Err(STALE);
@@ -138,12 +137,27 @@ impl Files<'_> {
             .found(self.running, dir, view.token, pinned.entry())
     }
 
+    /// [`Volume::pin_name`] for this COMPOUND.
+    fn pin(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
+        #[cfg(test)]
+        if crate::nfs::seam::slow(
+            self.running.client(),
+            Some(name),
+            self.must_not_wait.is_none(),
+        ) && let Some(waited) = &self.must_not_wait
+        {
+            waited.set(true);
+            return Err(DELAY);
+        }
+        self.volume.pin_name(dir, name)
+    }
+
     /// LOOKUP of `name` in the directory `dir`.
     pub(super) fn child(&self, dir: ObjectId, name: &[u8]) -> Result<ObjectId> {
         for _ in 0..TRIES {
             let view = self.view(dir)?;
             directory_or(view.kind, NOTDIR)?;
-            let pinned = self.volume.pin_name(&view.pin, name)?;
+            let pinned = self.pin(&view.pin, name)?;
             let id = pinned.id;
             match self.admit(dir, &view, name, pinned) {
                 Ok(()) => return Ok(id),
