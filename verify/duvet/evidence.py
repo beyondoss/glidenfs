@@ -519,8 +519,10 @@ STEPS = ("build", "rust", "verus", "two_restarts", *LIVE_STEPS, "replay", *PROFI
 # Steps whose output another step decodes. Rows never appear here; their needs are derived.
 STEP_NEEDS = {
     "commit": ("upstream", "conformance", "live_ext4_operations", "live_ext4_commit_access"),
-    "writeback": tuple(WRITEBACK.values()),
-    "overlap": (OVERLAP,),
+    # These readers decode their captures with the XDR modules "upstream" builds.
+    "writeback": (*WRITEBACK.values(), "upstream"),
+    "overlap": (OVERLAP, "upstream"),
+    "ranges": ("upstream",),
     "cache_writeback": (CACHE_WRITEBACK, "ranges"),
     "reclaim": ("ranges",),
     **{p: ("live_ext4_commit_" + p, "upstream") for p in BOUNDARY_STEPS},
