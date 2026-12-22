@@ -5,7 +5,11 @@ use super::{Result, ensure};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-const MAX: usize = 1 << 20;
+/// The largest record the server can grant a session (`ca_maxrequestsize`,
+/// `ca_maxresponsesize`, RFC 8881 §18.36.3): one 1 MiB transfer and 4 KiB of
+/// headers, the record mark aside. Nothing larger is sent or captured. A case
+/// that draws REQ_TOO_BIG offers 1 MiB and sends one word over that grant.
+const MAX: usize = (1 << 20) + 4096;
 const LAST: u32 = 1 << 31;
 
 fn io(e: std::io::Error) -> String {
@@ -75,7 +79,7 @@ pub(super) fn record_or_closed(reader: &mut dyn Read, capture: &mut dyn Write) -
                 .ok_or("marker")?,
         );
         let n = usize::try_from(marker & !LAST).map_err(|_| "invalid fragment length")?;
-        ensure(n <= MAX - bytes.len(), "RPC exceeds 1 MiB")?;
+        ensure(n <= MAX - bytes.len(), "RPC exceeds the largest grant")?;
         if let Err(e) = take(reader, n, &mut raw) {
             return cut(&raw, &e, capture);
         }
@@ -96,7 +100,7 @@ fn read_word(reader: &mut dyn Read) -> Result<u32> {
 fn append(reader: &mut dyn Read, bytes: &mut Vec<u8>, length: u32) -> Result<()> {
     let n = usize::try_from(length).map_err(|_| "invalid fragment length")?;
     let start = bytes.len();
-    ensure(n <= MAX - start, "RPC exceeds 1 MiB")?;
+    ensure(n <= MAX - start, "RPC exceeds the largest grant")?;
     bytes.resize(start + n, 0);
     reader
         .read_exact(bytes.get_mut(start..).ok_or("bad fragment offset")?)
@@ -123,7 +127,7 @@ fn read_frame(reader: &mut dyn Read) -> Result<Vec<u8>> {
 }
 
 pub(super) fn write_frame(writer: &mut dyn Write, bytes: &[u8], mask: u32) -> Result<()> {
-    ensure(bytes.len() <= MAX, "RPC exceeds 1 MiB")?;
+    ensure(bytes.len() <= MAX, "RPC exceeds the largest grant")?;
     let len = u32::try_from(bytes.len()).map_err(|_| "invalid frame length")?;
     writer.write_all(&(mask | len).to_be_bytes()).map_err(io)?;
     writer.write_all(bytes).map_err(io)
@@ -271,5 +275,17 @@ mod tests {
             assert_eq!(read_frame(&mut kept)?, cut);
         }
         Ok(())
+    }
+
+    // RFC 8881 §18.36.3: a record of the largest grant is within what the
+    // server granted; one byte more is not, sending or reading.
+    #[test]
+    fn a_record_of_the_largest_grant_passes_and_one_byte_more_does_not() {
+        let mut sent = Vec::new();
+        assert!(write_frame(&mut sent, &vec![0; MAX], LAST).is_ok());
+        assert_eq!(record(&mut sent.as_slice()).map(|r| r.len()), Ok(MAX));
+        assert!(write_frame(&mut Vec::new(), &vec![0; MAX + 1], LAST).is_err());
+        let over = (LAST | (u32::try_from(MAX + 1).unwrap_or(0))).to_be_bytes();
+        assert!(record(&mut over.as_slice()).is_err());
     }
 }
