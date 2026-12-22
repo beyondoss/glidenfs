@@ -1279,6 +1279,38 @@ fn a_peer_that_stops_reading_keeps_only_its_share_of_large_buffers() -> Result<(
     })
 }
 
+/// ARCHITECTURE "What one tenant can make the server hold": a connection
+/// takes more than its own share of large buffers while the export has them
+/// free, so sixteen large READs in flight on one connection all come back
+/// whole.
+#[test]
+fn a_lone_connections_large_reads_in_flight_are_not_short() -> Result<()> {
+    const ASKED: u32 = 16;
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; MIB as usize])?;
+    let session = session_of(&f, LARGE, ASKED)?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let _count = count_runs(session, &runs);
+    with_workers(&f, 2, |staff| {
+        std::thread::scope(|scope| {
+            let mut client = connect(scope, staff)?;
+            let _close = Close(client.try_clone()?);
+            for slot in 0..ASKED {
+                client.write_all(&read_of(&f, session, (slot + 1, slot, 1), MIB)?)?;
+            }
+            // Every reply is built before the client reads the first.
+            assert_eq!(settled(&runs, ASKED as usize), ASKED as usize);
+            for _ in 0..ASKED {
+                let (_, reply) = read_reply(&mut client)?;
+                assert_eq!(reply[REPLY_STATUS], 0);
+                let at = reply.len() - (MIB / 4) as usize;
+                assert_eq!(reply[at - 2..at], [1, MIB], "a short READ");
+            }
+            Ok(())
+        })
+    })
+}
+
 /// A peer that has not authenticated never gets a large buffer: its large
 /// record mark closes the connection.
 #[test]
