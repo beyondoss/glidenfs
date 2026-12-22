@@ -438,6 +438,26 @@ fn a_server_whose_every_export_is_down_exits_with_an_error() -> Result<()> {
     server.says("every export is down")
 }
 
+// An operator finds a tenant's process and threads by name in ps and in the
+// kernel's out-of-memory and hung-task reports, which give only the thread
+// name. A process exec'd through /proc/self/exe is called "exe" until it says
+// otherwise.
+#[test]
+fn every_thread_of_an_export_process_is_named_for_the_server() -> Result<()> {
+    let mut t = tenants("named", None)?;
+    let pid = t.server.process(t.a.0)?;
+    t.a.2.null()?;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+        let name = std::fs::read_to_string(task?.path().join("comm"))?;
+        assert!(
+            matches!(name.as_str(), "glidenfs\n" | "nfs-worker\n"),
+            "a thread of an export process is called {name:?}"
+        );
+    }
+    assert!(t.server.stop()?.success());
+    Ok(())
+}
+
 // The listener stays with the supervisor: a connection made while no process
 // serves waits for the next one instead of being refused.
 #[test]

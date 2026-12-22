@@ -33,6 +33,9 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     // lock and listener against the next one. A supervisor that died before
     // this call is seen as a failed receive or heartbeat.
     rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+    // Exec'd through /proc/self/exe, this process and every thread it starts
+    // unnamed would be called "exe" in ps and in the kernel's reports.
+    rustix::thread::set_name(c"glidenfs")?;
     let [exports, rest @ ..] = args else {
         return Err(usage());
     };

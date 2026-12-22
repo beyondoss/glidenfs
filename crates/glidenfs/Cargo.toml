@@ -24,7 +24,7 @@ name-to-handle-at = "0.1.0"
 libgssapi = { version = "0.11.0", optional = true }
 getrandom = "0.4.3"
 signal-hook = { version = "0.4.4", default-features = false }
-rustix = { version = "1.1.6", features = ["fs", "event", "net", "process"] }
+rustix = { version = "1.1.6", features = ["fs", "event", "net", "process", "thread"] }
 
 [dev-dependencies]
 # The integration targets drive the trusted loopback fixture (D6), so tests

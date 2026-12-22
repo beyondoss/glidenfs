@@ -6,7 +6,8 @@ The binary is a supervisor. It checks the whole command line (grammar,
 grants, tenant addresses, roots that do not nest), binds every listener, and
 starts the same binary once per export. A group that does not check out, or a
 listener without a grant, starts nothing. Each process serves one export
-exactly as the sections below describe. It gets its listener over stdin
+exactly as the sections below describe. It names itself `glidenfs`, which its
+connection readers keep and its `nfs-worker` threads replace. It gets its listener over stdin
 (`SCM_RIGHTS`), which then carries the controller's lines, and reports
 `READY`, a heartbeat and revocation answers on stdout. The supervisor keeps
 its own copy of the listener, so a connection made while no process runs waits
