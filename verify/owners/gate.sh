@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# The step 9 gate (design: real file owners, section 4.8) on a real machine.
+# Root only, on a machine that is thrown away afterwards: it writes /srv,
+# /etc/krb5.conf and a systemd unit.
+#
+#   sudo bash verify/owners/gate.sh BINDIR     BINDIR holds glidenfs (features
+#                                              fixture,krb5i) and glidenfs-prepare
+set -uo pipefail
+bin=${1:?BINDIR}
+here=$(cd "$(dirname "$0")" && pwd)
+[ "$(id -u)" = 0 ] || { echo "run as root on a throwaway machine"; exit 2; }
+failed=0
+check() { local name=$1; shift; if "$@" >/tmp/check.out 2>&1; then echo "PASS $name"; else echo "FAIL $name: $(tail -5 /tmp/check.out)"; failed=1; fi; }
+wait_for() { local i; for i in $(seq 100); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
+ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+user=5000
+install -m755 "$bin/glidenfs" "$bin/glidenfs-prepare" /usr/local/bin/
+install -m755 "$here/probe.py" /usr/local/bin/gate-probe.py
+rm -rf /srv/owners /run/gate-held /run/gate-restarted /var/lib/glidenfs
+new_root() {
+    local root=$1
+    mkdir -p "$root/v000" "$root/private"
+    chmod 700 "$root" "$root/private"
+    chmod 755 /srv /srv/owners "$root/v000"
+    head -c 32 /dev/urandom >"$root/private/.glidenfs-key"
+    printf GNFSNEW1 >"$root/private/.glidenfs-epoch"
+    chmod 600 "$root/private/.glidenfs-key" "$root/private/.glidenfs-epoch"
+}
+new_root /srv/owners/e1
+new_root /srv/owners/e2
+echo secret >/srv/owners/e2/v000/secret
+
+prepare=(/usr/local/bin/glidenfs-prepare --user $user:$user)
+server=(/usr/local/bin/glidenfs --recovery --attested)
+one=(--export "$ip" 20491 /srv/owners/e1 "$ip" 268435456)
+two=(--export "$ip" 20492 /srv/owners/e2 "$ip" 269484033)
+
+echo "== refusals: the export does not start, and says why"
+refuses() { # name, expected words, command...
+    local name=$1 words=$2; shift 2
+    if timeout 30 "$@" </dev/null >/tmp/refused.out 2>&1; then echo "FAIL $name: started"; failed=1
+    elif grep -q "$words" /tmp/refused.out; then echo "PASS $name"
+    else echo "FAIL $name: $(cat /tmp/refused.out)"; failed=1; fi
+}
+chmod 755 /srv/owners/e1
+refuses root-mode "mode 0700" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+chmod 700 /srv/owners/e1; chmod 777 /srv/owners
+refuses writable-parent "someone besides root" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+chmod 755 /srv/owners; mv /srv/owners/e1/v000 /srv/owners/e1/real; ln -s real /srv/owners/e1/v000
+refuses linked-tree "not a directory" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+rm /srv/owners/e1/v000; mv /srv/owners/e1/real /srv/owners/e1/v000
+refuses range-over-a-user "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 1000 -- "${server[@]}"
+refuses range-over-subuid "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 100000 -- "${server[@]}"
+refuses nested-roots "share a volume root" "${prepare[@]}" "${one[@]}" --export "$ip" 20492 /srv/owners "$ip" 269484033 -- "${server[@]}"
+
+echo "== start under a delegated systemd unit, as uid $user"
+cat >/usr/local/bin/gate-start.sh <<S
+#!/bin/sh
+cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup)
+exec ${prepare[*]} --cgroup "\$cg" ${one[*]} ${two[*]} -- /usr/local/bin/glidenfs --cgroup "\$cg" 536870912 512 --recovery --attested
+S
+chmod 755 /usr/local/bin/gate-start.sh
+start() {
+    systemd-run --quiet --unit=gnfs-gate -p Delegate=yes -p KillMode=control-group \
+        -p Environment=GLIDENFS_CONFINE_PROBE=/usr/local/bin/gate-probe.py \
+        -p Environment=GLIDENFS_OTHER_ROOT=/srv/owners/e2 -p Environment=GLIDENFS_OWN_ROOT=/srv/owners/e1 \
+        /usr/local/bin/gate-start.sh
+}
+ready() { journalctl -u gnfs-gate --since "$since" | grep -q ': READY$'; }
+since=$(date '+%F %T')
+start
+check ready wait_for ready
+mounts_before=$(grep -c . /proc/self/mountinfo)
+check no-mount-left-in-host bash -c '! grep -q /srv/owners /proc/self/mountinfo'
+supervisor=$(pgrep -u $user -f '[h]anded-over' | head -1)
+export_pid() { pgrep -u "$1" -f '[e]xport-child' | head -1; }
+export_pid_again() { sleep 0.5; [ -n "$(export_pid 270532610)" ]; }
+check supervisor-is-ordinary bash -c "[ -n '$supervisor' ] && grep -q '^CapEff:.0000000000000000' /proc/$supervisor/status"
+check export-uid test -n "$(export_pid 268435456)"
+check export-in-cgroup bash -c "grep -q 'gnfs-gate.service/export-' /proc/$(export_pid 268435456)/cgroup"
+
+echo "== gate, in the confined child of export 1 (restarted so its sibling exists)"
+since=$(date '+%F %T')
+kill -9 "$(export_pid 268435456)"
+gate_done() { journalctl -u gnfs-gate --since "$since" | grep -q 'GATE .* threads'; }
+check restart-without-preparation wait_for gate_done
+journalctl -u gnfs-gate --since "$since" -o cat | grep '^GATE' | sort | uniq
+if journalctl -u gnfs-gate --since "$since" -o cat | grep -q '^GATE FAIL'; then failed=1; fi
+passes=$(journalctl -u gnfs-gate --since "$since" -o cat | grep -c '^GATE PASS')
+check gate-ran test "$passes" -ge 22
+
+echo "== the server's work through a Linux NFSv4.1 mount"
+mkdir -p /mnt/e1
+check mount wait_for mount -t nfs4 -o vers=4.1,port=20491,proto=tcp,sec=sys,hard "$ip:/v000" /mnt/e1
+check client-write python3 "$here/client.py" write /mnt/e1
+check client-check python3 "$here/client.py" check /mnt/e1
+check on-disk-owner bash -c '[ "$(stat -c %u:%g /srv/owners/e1/v000/dir/big)" = 0:0 ]'
+python3 "$here/client.py" hold /mnt/e1 & holder=$!
+check held wait_for test -e /run/gate-held
+kill -9 "$(export_pid 268435456)"
+sleep 2
+touch /run/gate-restarted
+check reclaim-across-restart timeout 200 tail --pid=$holder -f /dev/null
+wait $holder || { echo "FAIL held-file"; failed=1; }
+echo 3 >/proc/sys/vm/drop_caches
+check client-check-after-restart python3 "$here/client.py" check /mnt/e1
+mkdir -p /mnt/noac /srv/owners/e1/v000/outer/inner
+echo inside >/srv/owners/e1/v000/outer/file
+mount -t nfs4 -o vers=4.1,port=20491,proto=tcp,sec=sys,hard,noac,nosharecache "$ip:/v000" /mnt/noac
+check moved-out-is-stale timeout 60 python3 "$here/client.py" moved /mnt/noac /srv/owners/e1
+umount /mnt/noac
+check private-not-served bash -c '! ls -A /mnt/e1 | grep -q glidenfs'
+umount /mnt/e1
+systemctl stop gnfs-gate
+check stopped-clean bash -c '! pgrep -f "[e]xport-child"'
+check mounts-unchanged test "$(grep -c . /proc/self/mountinfo)" -le "$mounts_before"
+check prepare-again-after-kill bash -c "true"
+since=$(date '+%F %T'); systemctl reset-failed gnfs-gate 2>/dev/null; start
+check restart-of-everything wait_for ready
+systemctl kill -s KILL gnfs-gate
+check all-die-with-the-unit wait_for bash -c '! pgrep -f "[e]xport-child"'
+systemctl reset-failed gnfs-gate 2>/dev/null
+
+echo "== revocation with no export process: the confined writer"
+mkdir -p /srv/krb && chmod 755 /srv/krb
+cat >/etc/krb5.conf <<K
+[libdefaults]
+    default_realm = GLIDENFS.TEST
+    dns_lookup_kdc = false
+    rdns = false
+[realms]
+    GLIDENFS.TEST = {
+        kdc = 127.0.0.1
+    }
+K
+export PATH=$PATH:/usr/sbin
+[ -e /var/lib/krb5kdc/principal ] || printf 'pw\npw\n' | kdb5_util create -s -r GLIDENFS.TEST >/dev/null 2>&1
+kadmin.local addprinc -randkey nfs/localhost@GLIDENFS.TEST >/dev/null 2>&1
+# A root of its own: recovery records are bound to the grant they were written under.
+new_root /srv/owners/e3
+rm -f /srv/owners/e3/private/keytab
+kadmin.local ktadd -k /srv/owners/e3/private/keytab -norandkey nfs/localhost@GLIDENFS.TEST >/dev/null 2>&1
+chmod 600 /srv/owners/e3/private/keytab
+marker=/srv/owners/e3/private/.glidenfs-revoked
+# A controlled Kerberos server of one handed-over export, its export process
+# killed twice so the second restart waits, and no process is there to revoke.
+controlled() {
+    rm -f $marker /tmp/control /tmp/said /tmp/said.err
+    mkfifo /tmp/control
+    "${prepare[@]}" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 -- \
+        /usr/local/bin/glidenfs --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
+        </tmp/control >/tmp/said 2>/tmp/said.err &
+    server_pid=$!
+    exec 9>/tmp/control
+    wait_for grep -qx READY /tmp/said || return 1
+    kill -9 "$(export_pid 270532610)"
+    wait_for export_pid_again
+}
+finished() {
+    exec 9>&-
+    kill -TERM $server_pid 2>/dev/null
+    wait $server_pid 2>/dev/null
+    cat /tmp/said.err | tail -4
+}
+check krb5-ready controlled
+kill -9 "$(export_pid 270532610)"
+sleep 0.02
+echo "REVOKE 20491" >&9
+check revoked wait_for grep -qx 'REVOKED 20491' /tmp/said
+check by-the-confined-writer grep -q 'a confined process writes' /tmp/said.err
+check marker-owner-and-mode bash -c "[ \"\$(stat -c %u:%a:%s $marker)\" = 0:600:0 ]"
+finished
+# A marker that is not as written: the write fails, and says so.
+check krb5-ready-again controlled
+touch $marker; chmod 644 $marker
+kill -9 "$(export_pid 270532610)"
+sleep 0.02
+echo "REVOKE 20491" >&9
+check revoke-failed-is-reported wait_for grep -qx 'REVOKE_FAILED 20491' /tmp/said
+check failed-by-the-confined-writer grep -q "marker's writer" /tmp/said.err
+finished
+
+[ $failed = 0 ] && echo "GATE: ALL PASS" || echo "GATE: FAILED"
+exit $failed

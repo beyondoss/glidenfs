@@ -1,0 +1,107 @@
+//! The command line, which only the launcher writes.
+use std::{ffi::OsString, io, net::Ipv4Addr, path::PathBuf};
+
+/// Ids one export's clients may use unless the launcher says otherwise:
+/// `0..1,048,575`, which holds 65534 and the range containers use.
+const WINDOW: u32 = 1 << 20;
+/// Where the claims on host id ranges are kept.
+const CLAIMS: &str = "/var/lib/glidenfs/ranges";
+const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
+    (--export ADDRESS PORT VOLUME_ROOT GRANT BASE)... -- /PATH/glidenfs [SERVER FLAGS]";
+
+/// One export to prepare.
+pub(crate) struct Request {
+    pub(crate) address: Ipv4Addr,
+    pub(crate) port: u16,
+    pub(crate) root: PathBuf,
+    pub(crate) grant: OsString,
+    /// The first host id of its range.
+    pub(crate) base: u32,
+}
+
+pub(crate) struct Arguments {
+    pub(crate) user: u32,
+    pub(crate) group: u32,
+    pub(crate) claims: PathBuf,
+    pub(crate) window: u32,
+    pub(crate) cgroup: Option<PathBuf>,
+    pub(crate) exports: Vec<Request>,
+    pub(crate) server: PathBuf,
+    pub(crate) server_args: Vec<OsString>,
+}
+
+fn usage() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, USAGE)
+}
+
+pub(crate) fn word<T: std::str::FromStr>(word: &OsString) -> io::Result<T> {
+    word.to_str().and_then(|w| w.parse().ok()).ok_or_else(usage)
+}
+
+impl Arguments {
+    pub(crate) fn parse(mut args: &[OsString]) -> io::Result<Self> {
+        let (mut user, mut claims, mut window, mut cgroup) =
+            (None, PathBuf::from(CLAIMS), WINDOW, None);
+        let mut exports = Vec::new();
+        loop {
+            args = match args {
+                [flag, value, rest @ ..] if flag == "--user" => {
+                    let (uid, gid) = value
+                        .to_str()
+                        .and_then(|v| v.split_once(':'))
+                        .ok_or_else(usage)?;
+                    let ids: (u32, u32) = (
+                        uid.parse().map_err(io::Error::other)?,
+                        gid.parse().map_err(io::Error::other)?,
+                    );
+                    // Never root, and never the "no change" id.
+                    if [ids.0, ids.1].iter().any(|&id| id == 0 || id == u32::MAX) {
+                        return Err(usage());
+                    }
+                    user = Some(ids);
+                    rest
+                }
+                [flag, value, rest @ ..] if flag == "--claims" => {
+                    claims = value.into();
+                    rest
+                }
+                [flag, value, rest @ ..] if flag == "--window" => {
+                    window = word(value)?;
+                    rest
+                }
+                [flag, value, rest @ ..] if flag == "--cgroup" => {
+                    cgroup = Some(value.into());
+                    rest
+                }
+                [flag, address, port, root, grant, base, rest @ ..] if flag == "--export" => {
+                    exports.push(Request {
+                        address: word(address)?,
+                        port: word(port)?,
+                        root: root.into(),
+                        grant: grant.clone(),
+                        base: word(base)?,
+                    });
+                    rest
+                }
+                [flag, server, rest @ ..] if flag == "--" => {
+                    let server = PathBuf::from(server);
+                    let (user, group) = user.ok_or_else(usage)?;
+                    if exports.is_empty() || !server.is_absolute() {
+                        return Err(usage());
+                    }
+                    return Ok(Self {
+                        user,
+                        group,
+                        claims,
+                        window,
+                        cgroup,
+                        exports,
+                        server,
+                        server_args: rest.to_vec(),
+                    });
+                }
+                _ => return Err(usage()),
+            };
+        }
+    }
+}

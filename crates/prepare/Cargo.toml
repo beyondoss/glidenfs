@@ -1,0 +1,17 @@
+[package]
+name = "glidenfs-prepare"
+version = "0.1.0"
+description = "Hands a GlideNFS supervisor each export's user namespace and idmapped mounts, then leaves"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glidenfs-kernels = { path = "../kernels" }
+# `unshare` only: rustix has no safe one. The server never links this crate.
+nix = { version = "0.31.4", default-features = false, features = ["sched"] }
+rustix = { version = "1.1.6", features = ["fs", "mount", "net", "process", "thread"] }

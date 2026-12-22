@@ -84,6 +84,49 @@ Ending this needs a persistent reply cache: each non-idempotent reply made
 durable atomically with its change, at the price of a journal write per such
 request.
 
+## Exports with `owners` on (in progress, off by default)
+
+Step 9 of the real-file-owners design: an export can be served by a process
+confined to its own user namespace and two mounts. Nothing uses it unless a
+launcher starts the server through `glidenfs-prepare`, and it is not released:
+clients still act as one identity.
+
+| Program | Runs as | Does |
+|---|---|---|
+| `glidenfs-prepare` ([crates/prepare](crates/prepare/src/main.rs)) | root, once, then becomes the supervisor | checks the volume root and the host id range, makes the user namespace and two idmapped mounts, hands them over on stdin |
+| Supervisor | one ordinary user | as above; it never opens such an export's volume root |
+| Export process | the range's first host id | [confines itself](crates/glidenfs/src/server/confine.rs), then serves from the two mounts |
+
+```
+glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
+    --export ADDRESS PORT VOLUME_ROOT GRANT BASE... -- /PATH/glidenfs [SERVER FLAGS]
+```
+
+- **Volume root.** Owned by root, mode 0700, every parent root's and writable
+  by no one else, no symbolic link on the way. It holds `v000` and `private`
+  (root, mode 0700) on its own mount. The key, epoch, recovery records,
+  revocation marker and Kerberos `keytab` live in `private`. A new volume's
+  owner creates them; nothing migrates an existing one yet.
+- **Host ids.** An export takes `BASE ..= BASE + IDS` (default 2^20). The range
+  must hold no user or group of the host and no subordinate id, and overlap no
+  other export's claim (`/var/lib/glidenfs/ranges`).
+- **Mounts.** util-linux 2.39 or later sets the id maps inside a mount
+  namespace of a helper process, so nothing reaches the host's mount table. An
+  object the host moves out of such a mount reads back as `/`: a wire handle to
+  it is `STALE`.
+- **Confinement**, while the process has one thread: enter the namespace; limit
+  it to no further namespaces; keep six capabilities; `no_new_privs`; seccomp
+  (the table in `confine.rs`); then the parent-death signal.
+- **Failure.** An export that fails preparation is not started and the reason is
+  printed; the others are. A revocation with no export process running is
+  written by a short confined process, and answers `REVOKED` only once that one
+  reports the marker durable.
+- **Restart.** The descriptors live in the supervisor: it restarts export
+  processes alone, and a restart of the supervisor runs preparation again.
+
+[The gate](verify/owners/gate.sh) runs all of this on a disposable root
+machine, with the attempts to escape made from inside the confined process.
+
 ## Who can access a volume?
 
 The trusted loopback fixture and ephemeral storage exist only in builds with

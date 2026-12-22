@@ -1,0 +1,89 @@
+//! What a volume root must be before an export of it starts. Every path below
+//! it that root later acts on is then fixed: no one else can change a name on
+//! the way.
+use crate::arguments::Request;
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Statx, StatxFlags};
+use std::{
+    io,
+    os::fd::{AsFd, OwnedFd},
+    path::{Component, Path},
+};
+
+const MODE: u16 = 0o7777;
+/// Group and other write.
+const OTHERS_WRITE: u16 = 0o022;
+/// Any access by group or other.
+const OTHERS: u16 = 0o077;
+const ROOT_MODE: u16 = 0o700;
+
+fn refused(path: &Path, why: &str) -> io::Error {
+    io::Error::other(format!("{}: {why}", path.display()))
+}
+
+/// No two roots are one inside the other: a root's tree would hold another
+/// export.
+pub(crate) fn apart(exports: &[Request]) -> io::Result<()> {
+    for (index, one) in exports.iter().enumerate() {
+        for other in exports.iter().skip(index + 1) {
+            if one.root.starts_with(&other.root) || other.root.starts_with(&one.root) {
+                return Err(refused(&one.root, "two exports share a volume root"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The directory `name` in `parent`, never through a link.
+fn directory(parent: impl AsFd, name: &Path, shown: &Path) -> io::Result<(OwnedFd, Statx)> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = fs::openat(parent, name, flags, Mode::empty())
+        .map_err(|e| refused(shown, &e.to_string()))?;
+    let want = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
+    let stat = fs::statx(&fd, c"", AtFlags::EMPTY_PATH, want)?;
+    if FileType::from_raw_mode(stat.stx_mode.into()) != FileType::Directory {
+        return Err(refused(
+            shown,
+            "not a directory (a symbolic link is not followed)",
+        ));
+    }
+    Ok((fd, stat))
+}
+
+/// `root` is root's, mode 0700, below directories only root can write, and
+/// holds `v000` and a `private` directory only root can enter, both on its
+/// own mount.
+pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
+    let mut components = root.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(refused(root, "not an absolute path"));
+    }
+    let (mut here, mut stat) = directory(fs::CWD, Path::new("/"), Path::new("/"))?;
+    let mut shown = Path::new("/").to_path_buf();
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(refused(root, "not a plain path"));
+        };
+        if stat.stx_uid != 0 || stat.stx_mode & OTHERS_WRITE != 0 {
+            return Err(refused(
+                &shown,
+                "a parent that someone besides root can write",
+            ));
+        }
+        shown.push(name);
+        (here, stat) = directory(&here, Path::new(name), &shown)?;
+    }
+    if stat.stx_uid != 0 || stat.stx_mode & MODE != ROOT_MODE {
+        return Err(refused(root, "a volume root is owned by root, mode 0700"));
+    }
+    for (name, private) in [("v000", false), ("private", true)] {
+        let path = root.join(name);
+        let (_, inner) = directory(&here, Path::new(name), &path)?;
+        if inner.stx_mnt_id != stat.stx_mnt_id {
+            return Err(refused(&path, "not on the volume root's own mount"));
+        }
+        if private && (inner.stx_uid != 0 || inner.stx_mode & OTHERS != 0) {
+            return Err(refused(&path, "owned by root, closed to everyone else"));
+        }
+    }
+    Ok(())
+}
