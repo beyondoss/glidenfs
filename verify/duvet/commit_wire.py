@@ -1294,7 +1294,7 @@ def reconnect_controls(stream, manifest):
         elif reason == "reconnect retry roster":
             del bad[retry]
         else:
-            index, offset = {"reconnect verifier": (retry, 96), "reconnect entry": (first-4, -1),
+            index, offset = {"reconnect verifier": (retry, 96), "reconnect entry": (first-5, -1),
                              "reconnect revision": (retry+3, -1),
                              "reconnect fresh WRITE verifier": (retry+7, -1),
                              "reconnect fresh COMMIT verifier": (current_position(stream)-2, -1)}[reason]

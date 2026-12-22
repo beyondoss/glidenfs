@@ -156,12 +156,17 @@ impl Trace<'_> {
         Ok(change)
     }
 
-    pub(super) fn entry(&mut self, dir: &[u8], name: &str, expected: Option<&[u8]>) -> Result<()> {
+    fn lookup_request(&mut self, dir: &[u8], name: &str) -> Result<Request> {
         let mut req = self.sequence(&format!("LOOKUP {name} GETFH"), 4, true)?;
         req.args.putfh(dir)?;
         req.args.words(&[15]);
         req.args.opaque(name.as_bytes())?;
         req.args.words(&[10]);
+        Ok(req)
+    }
+
+    pub(super) fn entry(&mut self, dir: &[u8], name: &str, expected: Option<&[u8]>) -> Result<()> {
+        let mut req = self.lookup_request(dir, name)?;
         req.miss = expected.is_none();
         let reply = self.rpc(req)?;
         let mut res = Xdr(&reply);
@@ -179,11 +184,7 @@ impl Trace<'_> {
 
     /// Whether `name` resolves in `dir`; when it does it must be `item`.
     fn finds(&mut self, dir: &[u8], name: &str, item: &[u8]) -> Result<bool> {
-        let mut req = self.sequence(&format!("LOOKUP {name} GETFH"), 4, true)?;
-        req.args.putfh(dir)?;
-        req.args.words(&[15]);
-        req.args.opaque(name.as_bytes())?;
-        req.args.words(&[10]);
+        let mut req = self.lookup_request(dir, name)?;
         let reply = self.exchange(&mut req, false)?;
         // The COMPOUND status follows the accepted RPC reply's five words.
         let mut status = Xdr(&reply);
