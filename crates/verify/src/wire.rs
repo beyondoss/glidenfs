@@ -234,7 +234,26 @@ struct Request {
     replay: bool,
 }
 
+/// Where a [`Request`]'s AUTH_SYS uid and gid start: after nine header words
+/// and the machine name.
+#[cfg(test)]
+const CREDENTIAL_AT: usize = 48;
+
 impl Request {
+    #[cfg(test)]
+    /// Send it as `user`, uid and gid, in place of the recorder's 1000.
+    fn run_as(&mut self, user: u32) -> Result<()> {
+        let ids = self
+            .args
+            .0
+            .get_mut(CREDENTIAL_AT..CREDENTIAL_AT + 8)
+            .ok_or("no credential")?;
+        ensure(ids == [0, 0, 3, 232, 0, 0, 3, 232], "the credential moved")?;
+        let user = user.to_be_bytes();
+        ids.copy_from_slice(&[user, user].concat());
+        Ok(())
+    }
+
     fn new(label: &str, count: u32) -> Result<Self> {
         Self::with_tag(label, count, b"")
     }

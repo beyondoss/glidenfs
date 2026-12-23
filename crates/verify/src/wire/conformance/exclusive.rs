@@ -190,7 +190,7 @@ impl Trace<'_> {
             "changed verifier reset mode zero",
         )?;
         let req = case.request(self, "mode zero fresh exclusive write", attrs)?;
-        if peer == Peer::Linux {
+        if backing.owner_retries(peer) {
             let reopened = self.accept_exclusive(req, mask, Some(fh))?;
             self.close(&reopened, false)?;
             observer.exclusive_inode(fh, 0, 0, name, backing)?;
@@ -212,7 +212,7 @@ impl Trace<'_> {
         )?;
         let read = Exclusive { access: 1, ..case };
         let req = read.request(self, "write-only matching verifier read", attrs)?;
-        if peer == Peer::Linux {
+        if backing.owner_retries(peer) {
             let reopened = self.accept_exclusive(req, mask, Some(fh))?;
             self.close(&reopened, false)?;
         } else {
@@ -236,7 +236,7 @@ impl Trace<'_> {
         writeln!(
             log,
             "EXCLUSIVE4_1 cached replay preserved mode 000, changed verifier EXIST, fresh WRITE at 000 and READ at 200 returned {}, WRITE at 200 wrote {} bytes",
-            if peer==Peer::Linux {"OK"} else {"ACCESS"}, block.len()
+            if backing.owner_retries(peer) {"OK"} else {"ACCESS"}, block.len()
         )
         .map_err(|e| e.to_string())
     }

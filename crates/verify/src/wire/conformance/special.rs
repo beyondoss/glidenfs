@@ -189,6 +189,12 @@ impl Trace<'_> {
             .check(1, mode, None, "exclusive file")
     }
 
+    #[cfg(test)]
+    pub(super) fn set_directory_mode(&mut self, fh: &[u8], mode: u32) -> Result<()> {
+        self.mode_metadata(fh, Some(mode))?
+            .check(2, mode, None, "exclusive directory")
+    }
+
     fn mode_metadata(&mut self, fh: &[u8], mode: Option<u32>) -> Result<Metadata> {
         let req = self.mode_request(fh, mode)?;
         let reply = self.rpc(req)?;

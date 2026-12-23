@@ -37,6 +37,16 @@ pub(crate) enum Backing<'a> {
     Guest(&'a mut dyn FnMut(&str) -> Result<()>),
 }
 
+impl Backing<'_> {
+    /// Whether `peer` lets the file's owner retry an exclusive create whatever
+    /// the mode now says (design: real file owners, section 4.3). Linux nfsd
+    /// does, and so does the server as it ships, which is what a guest runs.
+    /// The unconfined fixture, on a local tree, answers ACCESS.
+    fn owner_retries(&self, peer: Peer) -> bool {
+        peer == Peer::Linux || matches!(self, Self::Guest(_))
+    }
+}
+
 pub(crate) fn conformance(
     mut clients: [(TcpStream, impl Write); 2],
     nonce: u64,

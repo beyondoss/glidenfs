@@ -41,12 +41,12 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn status(self, peer: Peer) -> u32 {
+    fn status(self, owner_retries: bool) -> u32 {
         match self {
-            // The Linux reference allows the owner to reopen a matching
-            // exclusive creation even when ACCESS denies the requested bit.
+            // The owner reopens a matching exclusive creation even when ACCESS
+            // denies the requested bit ([`Backing::owner_retries`]).
             Self::Open => 0,
-            Self::AccessDenied if peer == Peer::Linux => 0,
+            Self::AccessDenied if owner_retries => 0,
             Self::AccessDenied => 13,
             Self::Exists => 17,
         }
@@ -262,8 +262,69 @@ pub(crate) fn check(
         )
         .map_err(|e| e.to_string())?;
     }
+    // The other half of the owner's allowance, where there is one to limit.
+    if peer == Peer::GlideNfs && backing.owner_retries(peer) {
+        let case = Exclusive {
+            dir: &dir,
+            client,
+            owner: &owner,
+            name: "exclusive-write",
+            verifier: nonce ^ (u64::from(size(paths.len())?) << 1),
+            access: 2,
+        };
+        only_the_owner(case, &mut a, &mut b, &mut backing, log)?;
+    }
     a.destroy(client)?;
     b.destroy(second)
+}
+
+/// A user who does not own the file.
+const OTHER_USER: u32 = 1001;
+
+/// A retry that carries the creator's verifier from another user gets ACCESS
+/// and changes nothing: the allowance is the file owner's alone.
+fn only_the_owner(
+    case: Exclusive<'_>,
+    a: &mut Trace<'_>,
+    b: &mut Trace<'_>,
+    backing: &mut Backing<'_>,
+    log: &mut impl Write,
+) -> Result<()> {
+    let attrs = Some(&[2, 0, 2, 4, 0o200][..]);
+    let mut req = case.request(a, "creation by the owner", attrs)?;
+    let reply = a.exchange(&mut req, false)?;
+    let body = a.response(&reply, &req, 0, 4)?;
+    let first = a.open_with_attrs(body, true, None, 1 << 33)?;
+    let fh = &first.handle;
+    a.close(&first, false)?;
+    b.set_regular_mode(fh, 0)?;
+    let before = b.exclusive_inode(fh, 0, 0, case.name, backing)?;
+    // The other user may search the directory, so the refusal is the file's.
+    b.set_directory_mode(case.dir, 0o711)?;
+    let mut found = a.sequence("LOOKUP by another user", 3, true)?;
+    found.args.putfh(case.dir)?;
+    found.args.words(&[15]);
+    found.args.opaque(case.name.as_bytes())?;
+    found.run_as(OTHER_USER)?;
+    a.rpc(found)?;
+    let mut other = case.request(a, "the same verifier from another user", attrs)?;
+    other.run_as(OTHER_USER)?;
+    a.reject_exclusive(other, 13)?;
+    ensure(
+        b.exclusive_inode(fh, 0, 0, case.name, backing)? == before,
+        "another user's refused OPEN changed the file",
+    )?;
+    let own = case.request(a, "the same verifier from the owner", attrs)?;
+    let reopened = a.accept_exclusive(own, 1 << 33, Some(fh))?;
+    a.close(&reopened, false)?;
+    b.set_directory_mode(case.dir, 0o700)?;
+    a.remove(case.dir, case.name)?;
+    b.entry(case.dir, case.name, None)?;
+    writeln!(
+        log,
+        "uid {OTHER_USER} with the owner's verifier: ACCESS, file unchanged; the owner: OK"
+    )
+    .map_err(|e| e.to_string())
 }
 
 impl Schedule {
@@ -293,7 +354,7 @@ impl Schedule {
         let mut reopened = None;
         for step in &self.0 {
             let (mode, granted) = step.mode.bits();
-            let status = step.cached.status(peer);
+            let status = step.cached.status(backing.owner_retries(peer));
             let count = if status == 0 { 4 } else { 3 };
             match step.action {
                 Action::Chmod(_) => b.set_regular_mode(fh, mode)?,
