@@ -3,7 +3,7 @@
 exactly what the server has: namespace, capabilities, no_new_privs, seccomp.
 Every attempt to reach past the export's two mounts must fail. One line per
 check on stdout (the server's stderr): `GATE PASS|FAIL name detail`."""
-import ctypes, errno, os, signal, threading
+import ctypes, errno, os, platform, signal, threading
 
 libc = ctypes.CDLL(None, use_errno=True)
 port_root = os.environ["GLIDENFS_OTHER_ROOT"]
@@ -51,8 +51,10 @@ CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWNET = 0x10000000, 0x20000, 0x40000000
 refused("unshare-user", lambda: libc.unshare(CLONE_NEWUSER))
 refused("unshare-mount", lambda: libc.unshare(CLONE_NEWNS))
 refused("unshare-net", lambda: libc.unshare(CLONE_NEWNET))
-# x86-64: clone is 56, open_tree 428, ptrace is called through libc.
-child = sys(56, CLONE_NEWUSER | signal.SIGCHLD, 0, 0, 0, 0)
+# clone's number differs by architecture (its flags are the first argument on
+# both); open_tree is 428 on both; ptrace is called through libc.
+CLONE = {"x86_64": 56, "aarch64": 220}[platform.machine()]
+child = sys(CLONE, CLONE_NEWUSER | signal.SIGCHLD, 0, 0, 0, 0)
 if child == 0:
     os._exit(0)
 say(child == -1, "clone-newuser", errno.errorcode.get(ctypes.get_errno(), ""))
