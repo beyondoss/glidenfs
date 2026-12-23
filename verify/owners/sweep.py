@@ -141,7 +141,6 @@ for label, op in [
     ("chown", setattr_(owner=2000)),
     ("chgrp", setattr_(group=2000)),
     ("set a time", setattr_(mtime=1)),
-    ("set one time to the server's", setattr_(now=True)),
 ]:
     both(c, label, PERM, [putfh(f), op])
 for label, op in [
@@ -219,6 +218,30 @@ both(c, "and back", OK, [putfh(s), read(msid)], member)
 ok(c, ROOT, [putfh(s), setattr_(group=1000)], "regroup")
 both(c, "a chgrp is seen by the next read", ACCESS, [putfh(s), read(msid)], member)
 g = handle(c, "pub/gwrite")
+
+
+def modified():
+    st, r = c.call(ROOT, [putfh(g), getattr_(1 << 53)])
+    r.bitmap()
+    return R(r.opq()).u64()
+
+
+# RFC 8881 18.30.4: "Changing the size of a file with SETATTR indirectly
+# changes the time_modify and change attributes." Write permission is enough for ftruncate(2), which marks the modification
+# time (POSIX). A Linux client sends it as one SETATTR of the size and the
+# server's time.
+for what, size in [("to another size", 1), ("to the size it has", 1)]:
+    ok(c, ROOT, [putfh(g), setattr_(mtime=1000)], "an old time")
+    both(c, f"a writer who is not the owner truncates {what}", OK, [putfh(g), setattr_(size=size, now=True)], member)
+    check(f"the time moved, truncating {what}", True, modified() > 1000)
+# ftruncate(2) to the size the file has sends the time alone.
+ok(c, ROOT, [putfh(g), setattr_(mtime=1000)], "an old time")
+both(c, "a writer marks the modification time", OK, [putfh(g), setattr_(now=True)], member)
+check("the time moved alone", True, modified() > 1000)
+both(c, "a stranger does not mark it", {PERM, ACCESS}, [putfh(g), setattr_(now=True)])
+both(c, "nor the time alone of a file it may not write", ACCESS, [putfh(f), setattr_(now=True)])
+both(c, "a stranger does not truncate", {PERM, ACCESS}, [putfh(g), setattr_(size=0, now=True)])
+both(c, "nor does the writer choose the time", PERM, [putfh(g), setattr_(size=0, mtime=5)], member)
 r = c.call(member, walk("pub") + [opening("gwrite", 2, clientid=c.clientid, owner=b"m")])
 check("a group member opens for write", OK, r[0])
 wsid = stateid_of(r[1])

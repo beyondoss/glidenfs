@@ -148,18 +148,37 @@ pub(in crate::volume) fn fchmod(
 }
 
 /// Set the times of what `pin` names, the symlink itself for one.
+///
+/// A Linux client's ftruncate(2) asks for the modification time alone, by the
+/// server's clock, with the size or, when the size does not change, without
+/// it. Write permission is enough for that over NFS (RFC 8881 §18.30.4:
+/// "Changing the size of a file with SETATTR indirectly changes the
+/// time_modify and change attributes"), but utimensat(2) asks for ownership
+/// unless both times are "now". So a writer who does not own the file asks for
+/// both, which the kernel checks against write permission; the access time
+/// moves too.
 pub(in crate::volume) fn set_times(
     who: &AsCaller<'_>,
     pin: &File,
     times: &fs::Timestamps,
 ) -> rustix::io::Result<()> {
-    who.run(|| {
+    let set = |times: &fs::Timestamps| {
         fs::utimensat(
             pin,
             c"",
             times,
             AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
         )
+    };
+    let now = times.last_modification;
+    let modification_only =
+        times.last_access.tv_nsec == fs::UTIME_OMIT && now.tv_nsec == fs::UTIME_NOW;
+    who.run(|| match set(times) {
+        Err(Errno::PERM) if modification_only => set(&fs::Timestamps {
+            last_access: now,
+            last_modification: now,
+        }),
+        done => done,
     })
 }
 
