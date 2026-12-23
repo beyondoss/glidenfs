@@ -185,7 +185,10 @@ fn compare_lines(
                 right.map_or("<missing>", String::as_str)
             );
             if exact {
-                let _ = writeln!(out, "fore channel grant differs: {line} (RFC 8881 §18.36.3)");
+                let _ = writeln!(
+                    out,
+                    "fore channel grant differs: {line} (RFC 8881 §18.36.3)"
+                );
             } else {
                 diff += 1;
                 let _ = writeln!(out, "{what}[{i}] wrong fore channel grant: {line}");
