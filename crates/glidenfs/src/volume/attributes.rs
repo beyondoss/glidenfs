@@ -72,12 +72,11 @@ impl Attributes {
         if !self.sets_ownership() {
             return Ok(());
         }
-        match disk::caller::chown(who, pin, self.owner, self.group) {
-            // RFC 8881 §18.30.4: succeed when the value equals the current
-            // one, which the kernel refuses a user who owns neither.
-            Err(rustix::io::Errno::PERM) => Ok(self.check_ownership(pin)?),
-            done => Ok(done?),
-        }
+        // RFC 8881 §18.30.4 says a server SHOULD let a matching value succeed
+        // and that some require privilege. The kernel lets the owner keep its
+        // own ids and refuses anyone else, as nfsd does (xfstests
+        // generic/193).
+        Ok(disk::caller::chown(who, pin, self.owner, self.group)?)
     }
 
     // The export permits keeping assigned identities, never transferring

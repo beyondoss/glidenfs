@@ -145,6 +145,9 @@ for label, op in [
 ]:
     both(c, label, ACCESS, walk("pub") + [op])
 both(c, "guarded create over a file", EXIST, walk("pub") + [opening("secret", 2, create=1, clientid=c.clientid, owner=b"s")])
+# Keeping the values is still a chown: the owner may, nobody else (generic/193).
+for label, op in [("chown to the current owner", setattr_(owner=1000)), ("chgrp to the current group", setattr_(group=1000))]:
+    both(c, label, PERM, [putfh(f), op])
 check("nothing was changed", (0o600, "1000", "1000", 16), attributes(c, "pub/secret"))
 check("nothing was changed in home", (0o600, "1000", "1000", 16), attributes(c, "home/f"))
 

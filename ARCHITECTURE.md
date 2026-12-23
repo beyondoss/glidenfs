@@ -185,7 +185,9 @@ A filehandle keeps working after search permission on its directory is removed
 LOOKUP, not when a handle is used.
 
 chown follows the kernel: only root changes an owner; an owner gives a file
-only to its own groups. SETATTR applies size, owner, mode, then times.
+only to its own groups; anyone else is refused even a chown that keeps the
+current values, as nfsd refuses it (RFC 8881 §18.30.4 allows either). SETATTR
+applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
 chmod drops it; and a write clears set-ID bits, root's too.
