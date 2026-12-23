@@ -237,6 +237,7 @@ impl Tenant {
         let volume = Arc::clone(&self.volume);
         // A slow sync must not hold up the other exports.
         let port = self.port;
+        let cell = self.cell.clone();
         let write = move || match &*volume {
             #[cfg(any(test, feature = "fixture"))]
             Volume::Path(directory) => directory.persist(),
@@ -244,7 +245,7 @@ impl Tenant {
                 report(format_args!(
                     "export {port}: a confined process writes its marker"
                 ));
-                persist_confined(handed)
+                persist_confined(handed, cell.as_ref())
             }
         };
         match thread::Builder::new().spawn(write) {

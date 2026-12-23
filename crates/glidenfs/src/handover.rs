@@ -11,9 +11,17 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-/// The most descriptors one message carries: a listener, a namespace and two
-/// mounts.
+/// The most descriptors one message carries: a listener or a claim, a
+/// namespace and two mounts.
 const MOST: usize = 4;
+
+/// The length, the cgroup and the volume root of a claim on host ids, as the
+/// preparation program writes them into the file whose locked descriptor it
+/// hands over, a newline after each of the first two.
+pub(crate) fn claim_fields(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut fields = bytes.splitn(3, |&b| b == b'\n');
+    Some((fields.next()?, fields.next()?, fields.next()?))
+}
 
 /// One message: `payload` with `fds`.
 pub(crate) fn send(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {

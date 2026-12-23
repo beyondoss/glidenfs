@@ -9,7 +9,8 @@ sh("umount -f -l /mnt/d")  # a hard mount an earlier failed run left would hang 
 a, _ = volume(1)
 b, _ = volume(2)
 sh("rm -rf /var/lib/glidenfs /srv/kill/copy")
-prepare = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000"]
+os.makedirs("/sys/fs/cgroup/gnfs-discard", exist_ok=True)
+prepare = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", "/sys/fs/cgroup/gnfs-discard"]
 serve = prepare + ["--export", ip, "20491", a, ip, "268435456", "--", "/usr/local/bin/glidenfs", "--launcher", "2", "--recovery", "--attested"]
 add = prepare + ["--add", "--export", ip, "20493", b, ip, "271581187"]
 ready_b = f"READY {ip} 20493"

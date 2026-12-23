@@ -14,12 +14,12 @@ start_at, stride = (nums + [1, 1])[0], (nums + [1, 1])[1] if len(nums) > 1 else 
 root, img = volume(1)
 sh("mkdir -p /sys/fs/cgroup/oo")
 export = ["--export", ip, "20491", root, ip, "268435456"]
-prepare = ["/usr/local/bin/glidenfs-prepare", "--user", f"{USER}:{USER}"]
+prepare = ["/usr/local/bin/glidenfs-prepare", "--user", f"{USER}:{USER}", "--cgroup", "/sys/fs/cgroup/oo"]
 outcomes = {}
 err = open(f"/tmp/kill-{mode}{''.join(tree)}.err", "w+")
 
 if mode == "start":
-    command = prepare + ["--cgroup", "/sys/fs/cgroup/oo"] + export + ["--", "/usr/local/bin/glidenfs", "--recovery", "--attested"]
+    command = prepare + export + ["--", "/usr/local/bin/glidenfs", "--recovery", "--attested"]
     baseline = mounts()
     n = start_at
     while True:

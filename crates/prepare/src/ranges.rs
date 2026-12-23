@@ -2,9 +2,19 @@
 //! subordinate ids and every other export's claim, and then claimed, by a
 //! file only root can write. Whether a range is free is decided by
 //! [`range_claim`].
-use glidenfs_kernels::claim::{Claim, Holder, range_claim};
-use rustix::fs::{FlockOperation, flock};
+//!
+//! A claim is held while its file is locked (by a preparation or the
+//! supervisor it was handed to, never by an export's process) or the cgroup it
+//! records holds a process. Otherwise [`claim_free`] gives it up, and the next
+//! preparation removes it.
+use crate::handover;
+use glidenfs_kernels::claim::{Claim, Holder, claim_free, range_claim};
+use rustix::{
+    fs::{FlockOperation, FsWord, flock, statfs},
+    io::Errno,
+};
 use std::{
+    ffi::OsStr,
     fs::{self, DirBuilder, File},
     io::{self, Write},
     os::unix::{
@@ -18,9 +28,25 @@ use std::{
 const GETENT: &str = "/usr/bin/getent";
 /// A claim being written; never read.
 const TEMP: &str = ".claim.tmp";
+/// Where the cgroups are.
+pub(crate) const CGROUPS: &str = "/sys/fs/cgroup";
+/// `statfs` of a cgroup v2 mount (linux/magic.h).
+const CGROUP2_MAGIC: FsWord = 0x6367_7270;
 
 fn invalid(what: &Path) -> io::Error {
     io::Error::other(format!("{}: not as expected", what.display()))
+}
+
+/// What one export asks to claim.
+pub(crate) struct Wanted<'a> {
+    pub(crate) root: &'a Path,
+    /// Where its processes will run.
+    pub(crate) cgroup: &'a Path,
+    pub(crate) base: u32,
+    pub(crate) window: u32,
+    /// The supervisor's own ids.
+    pub(crate) user: u32,
+    pub(crate) group: u32,
 }
 
 /// The claims directory, locked against every other preparation until dropped.
@@ -31,6 +57,10 @@ pub(crate) struct Claims {
 
 impl Claims {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        // A cgroup that is not there counts as empty: only where they would be.
+        if statfs(CGROUPS)?.f_type != CGROUP2_MAGIC {
+            return Err(invalid(Path::new(CGROUPS)));
+        }
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
         let directory = File::open(path)?;
         let metadata = directory.metadata()?;
@@ -44,30 +74,56 @@ impl Claims {
         })
     }
 
-    /// Claim host ids `base ..= base + window` for the export at `root`.
-    pub(crate) fn claim(&self, root: &Path, base: u32, window: u32) -> io::Result<()> {
+    /// Claim host ids `wanted.base ..= wanted.base + wanted.window` for one
+    /// export. The claim is held while the returned file, or a copy of it, is
+    /// open, and while its cgroup holds a process.
+    pub(crate) fn claim(&self, wanted: &Wanted<'_>) -> io::Result<File> {
+        let &Wanted {
+            root,
+            cgroup,
+            base,
+            window,
+            user,
+            group,
+        } = wanted;
         let mut claims = host()?;
+        // Ids of the supervisor's own would let an export write its cgroups.
+        claims.extend([user, group].map(one));
         self.exports(&mut claims)?;
         let root = root.as_os_str().as_bytes();
-        if !range_claim(&claims, root, base, window) {
+        let cgroup = cgroup.as_os_str().as_bytes();
+        if !range_claim(&claims, root, cgroup, base, window) {
             return Err(io::Error::other(format!(
                 "host ids {base}..={} are not free",
                 u64::from(base) + u64::from(window)
             )));
         }
-        let len = window.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
-        let temp = self.path.join(TEMP);
-        let mut file = File::create(&temp)?;
-        file.write_all(format!("{len}\n").as_bytes())?;
-        file.write_all(root)?;
-        file.sync_all()?;
-        fs::rename(&temp, self.path.join(base.to_string()))?;
-        self.directory.sync_all()
+        let path = self.path.join(base.to_string());
+        // A claim still here at this base is this export's own, as any other
+        // would share an id. Its file stays: the holders' locks are on it.
+        if !path.try_exists()? {
+            let len = window.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
+            let temp = self.path.join(TEMP);
+            let mut file = File::create(&temp)?;
+            file.write_all(format!("{len}\n").as_bytes())?;
+            file.write_all(cgroup)?;
+            file.write_all(b"\n")?;
+            file.write_all(root)?;
+            file.sync_all()?;
+            fs::rename(&temp, &path)?;
+            self.directory.sync_all()?;
+        }
+        // Read only: the supervisor that gets it changes nothing.
+        let held = File::open(&path)?;
+        // Shared, as a restart overlaps what is left of the last one.
+        flock(&held, FlockOperation::NonBlockingLockShared)?;
+        Ok(held)
     }
 
-    /// Every export's claim: a file named by its base, holding its length and
-    /// its volume root.
+    /// Every claim still held, removing those that are not: a file named by
+    /// its base, holding its length, its cgroup and its volume root.
     fn exports(&self, claims: &mut Vec<Claim>) -> io::Result<()> {
+        let mut removed = false;
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             if entry.file_name() == TEMP {
@@ -76,21 +132,59 @@ impl Claims {
             let path = entry.path();
             let base = entry.file_name().to_str().and_then(|n| n.parse().ok());
             let bytes = fs::read(&path)?;
-            let split = bytes.iter().position(|&b| b == b'\n');
-            let (len, root) = split
-                .and_then(|at| bytes.split_at_checked(at))
-                .ok_or_else(|| invalid(&path))?;
+            let (len, cgroup, root) =
+                handover::claim_fields(&bytes).ok_or_else(|| invalid(&path))?;
             let len = std::str::from_utf8(len).ok().and_then(|n| n.parse().ok());
-            let (Some(base), Some(len), Some(root)) = (base, len, root.get(1..)) else {
+            let (Some(base), Some(len)) = (base, len) else {
                 return Err(invalid(&path));
             };
-            claims.push(Claim {
+            // The lock first: only its holder can start a process in the
+            // cgroup, so an empty one stays empty once the lock is free.
+            let file = File::open(&path)?;
+            let locked = match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => false,
+                Err(Errno::WOULDBLOCK) => true,
+                Err(e) => return Err(e.into()),
+            };
+            let claim = Claim {
                 base,
                 len,
-                holder: Holder::Export(root.to_vec()),
-            });
+                holder: Holder::Export {
+                    root: root.to_vec(),
+                    cgroup: cgroup.to_vec(),
+                    locked,
+                    populated: populated(Path::new(OsStr::from_bytes(cgroup)))?,
+                },
+            };
+            if claim_free(&claim) {
+                fs::remove_file(&path)?;
+                removed = true;
+            } else {
+                claims.push(claim);
+            }
+        }
+        if removed {
+            self.directory.sync_all()?;
         }
         Ok(())
+    }
+}
+
+/// Whether any process is in `cgroup`: the kernel's own count, so one that
+/// forks faster than `/proc` can be read is seen too.
+fn populated(cgroup: &Path) -> io::Result<bool> {
+    let path = cgroup.join("cgroup.events");
+    let events = match fs::read_to_string(&path) {
+        Ok(events) => events,
+        // Removed, which the kernel allows only once it is empty.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if Errno::from_io_error(&e) == Some(Errno::NODEV) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match events.lines().find_map(|l| l.strip_prefix("populated ")) {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(invalid(&path)),
     }
 }
 

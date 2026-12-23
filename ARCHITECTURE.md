@@ -25,11 +25,11 @@ Root runs `glidenfs-prepare` ([crates/prepare](crates/prepare/src/main.rs))
 once. It checks each volume root, hands over each export's user namespace and
 two mounts, and becomes the server as an ordinary user. A release build serves
 nothing else: an `ADDRESS PORT ROOT GRANT` of its own command line, an `ADD`
-without its three descriptors and an export process started by hand are all
+without its four descriptors and an export process started by hand are all
 refused ([`release.sh`](verify/owners/release.sh)).
 
 ```text
-glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
+glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] --cgroup DIR \
     --export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
         [--identity UID:GID[:GID,...]]... \
     -- /PATH/glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] (--krb5i SERVICE | --attested)
@@ -61,7 +61,10 @@ A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 `DIR` is a cgroup v2 directory the launcher delegated to the server's user
 (systemd: `Delegate=yes`), with the `cpu`, `memory` and `pids` controllers.
 The server must be inside it, as the launcher's cgroup of it or a descendant.
-It creates `DIR/export-ADDRESS-PORT` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
+`glidenfs-prepare`
+names the same `DIR` (with `--add` too): it records `DIR/export-BASE` in the
+claim on the export's host ids, and a server given another `DIR` does not start
+that export. The server creates `DIR/export-BASE` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
 no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
 not start without `--cgroup`. If it starts in `DIR` itself it moves to
 `DIR/supervisor`. A process joins its cgroup before it is given its listener,
@@ -126,7 +129,7 @@ Without it nothing below is read or written. An export is named
 
 | Line | Meaning |
 | --- | --- |
-| `ADD A P ROOT GRANT [restored] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its three descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
+| `ADD A P ROOT GRANT [restored] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its four descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
 | `STOP A P` (in) | End this export alone. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make an export busy. |
@@ -180,8 +183,23 @@ its own user namespace and two mounts.
 | Export process | the range's first host id | [confines itself](crates/glidenfs/src/server/confine.rs), then serves from the two mounts |
 
 - **Host ids.** An export takes `BASE ..= BASE + IDS` (default 2^20). The range
-  must hold no user or group of the host and no subordinate id, and overlap no
-  other export's claim (`/var/lib/glidenfs/ranges`).
+  must hold no user or group of the host (the supervisor's own included) and no
+  subordinate id, and overlap no claim still held. A claim
+  (`/var/lib/glidenfs/ranges/BASE`: length, cgroup, ROOT) is held while either:
+  its file is locked, by the preparation that made it or the supervisor that
+  was handed the descriptor, which no export process ever gets; or its cgroup
+  holds a process (`cgroup.events`), which covers whatever an export left
+  running, since a confined process cannot leave it. Each export process and
+  marker writer checks that it is in that cgroup before it takes the ids.
+  Otherwise the claim is free and the next preparation removes it: a reboot, or
+  the last process gone, needs no cleaner.
+  [`range_claim`](crates/kernels/src/claim.rs) decides. The same ROOT, BASE,
+  IDS and cgroup share a claim, so a restart never waits for what is left of
+  the last one; with another `--cgroup` it waits until that is gone. Every
+  preparation that shares a claims directory must see one `/sys/fs/cgroup`.
+  Not reclaimed with a range: files in `/tmp` or `/dev/shm` and System V IPC
+  objects that a compromised export made stay owned by its host ids and pass to
+  the range's next holder (accepted: the export shares both with the host).
 - **Mounts.** util-linux 2.39 or later sets the id maps inside a mount
   namespace of a helper process, so nothing reaches the host's mount table. An
   object the host moves out of such a mount reads back as `/`: a wire handle to

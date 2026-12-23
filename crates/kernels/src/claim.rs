@@ -1,9 +1,9 @@
 //! What an export may take from the host: connections by source port, and a
 //! range of host ids (design: real file owners, sections 4.2 and 4.4).
 //!
-//! Nothing calls these yet. Step 9's preparation program will call
-//! [`range_claim`], holding one lock over the claim files from reading them to
-//! writing its own; step 10 calls [`port_admission`].
+//! The preparation program calls [`claim_free`] and [`range_claim`], holding
+//! one lock over the claim files from reading them to writing its own; the
+//! server calls [`port_admission`].
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 // Verus proves every index below is in bounds (loop invariants).
@@ -41,8 +41,17 @@ pub fn port_admission(policy: PortPolicy, flavor: Flavor, port: u16) -> (admitte
 pub enum Holder {
     /// A user or group of the host, or an `/etc/subuid` or `/etc/subgid` entry.
     Host,
-    /// The export whose ROOT is this path.
-    Export(Vec<u8>),
+    /// An export's claim.
+    Export {
+        /// Its ROOT.
+        root: Vec<u8>,
+        /// The cgroup its processes run in.
+        cgroup: Vec<u8>,
+        /// Somebody holds the lock on the claim: a preparation or a supervisor.
+        locked: bool,
+        /// The cgroup holds a process.
+        populated: bool,
+    },
 }
 
 /// Host ids `base .. base + len` already taken.
@@ -61,9 +70,28 @@ pub open spec fn overlaps(a: int, a_len: int, b: int, b_len: int) -> bool {
     a_len > 0 && b_len > 0 && a < b + b_len && b < a + a_len
 }
 
-/// This export's own claim at this base, which a restart replaces.
-pub open spec fn own(claim: Claim, root: Seq<u8>, base: u32) -> bool {
-    claim.holder matches Holder::Export(holder) && holder@ == root && claim.base == base
+/// No process can still use the ids of this claim: nobody who could start one
+/// holds its lock, and none it started is left. A host's ids are never free.
+pub open spec fn free(claim: Claim) -> bool {
+    claim.holder matches Holder::Export { locked, populated, .. } && !locked && !populated
+}
+
+/// Whether `claim` may be given up (see [`free`]).
+pub fn claim_free(claim: &Claim) -> (r: bool)
+    ensures r == free(*claim),
+{
+    match &claim.holder {
+        Holder::Export { locked, populated, .. } => !*locked && !*populated,
+        Holder::Host => false,
+    }
+}
+
+/// This export's own claim, which a restart shares: the same ROOT, the same ids
+/// and the same cgroup, so that what is recorded of the old processes stays
+/// true.
+pub open spec fn own(claim: Claim, root: Seq<u8>, cgroup: Seq<u8>, base: u32, window: u32) -> bool {
+    &&& claim.holder matches Holder::Export { root: r, cgroup: c, .. } && r@ == root && c@ == cgroup
+    &&& claim.base == base && claim.len == window + 1
 }
 
 /// An export takes `window + 1` host ids: its window, and one for its private
@@ -72,7 +100,7 @@ pub open spec fn valid_range(base: u32, window: u32) -> bool {
     base > 0 && window > 0 && base + window < u32::MAX
 }
 
-fn same_root(a: &[u8], b: &[u8]) -> (r: bool)
+fn same_bytes(a: &[u8], b: &[u8]) -> (r: bool)
     ensures r == (a@ == b@),
 {
     if a.len() != b.len() {
@@ -95,14 +123,15 @@ fn same_root(a: &[u8], b: &[u8]) -> (r: bool)
     true
 }
 
-/// Whether the export at `root` may claim host ids `base ..= base + window`.
-/// Granted exactly when the range is valid and no claim but its own at this
-/// base shares an id with it: so claims that did not overlap still do not, and
-/// a free range is granted.
-pub fn range_claim(claims: &[Claim], root: &[u8], base: u32, window: u32) -> (granted: bool)
+/// Whether the export at `root`, whose processes run in `cgroup`, may claim
+/// host ids `base ..= base + window`. Granted exactly when the range is valid
+/// and every claim that shares an id with it is [`free`] or the export's
+/// [`own`]: so two claims that are not free never overlap, and a range nobody
+/// else can use is granted.
+pub fn range_claim(claims: &[Claim], root: &[u8], cgroup: &[u8], base: u32, window: u32) -> (granted: bool)
     ensures
         granted <==> valid_range(base, window) && forall|i: int| 0 <= i < claims@.len()
-            && !own(#[trigger] claims@[i], root@, base)
+            && !free(#[trigger] claims@[i]) && !own(claims@[i], root@, cgroup@, base, window)
             ==> !overlaps(claims@[i].base as int, claims@[i].len as int, base as int, window + 1),
 {
     if base == 0 || window == 0 || base as u64 + window as u64 >= u32::MAX as u64 {
@@ -115,19 +144,22 @@ pub fn range_claim(claims: &[Claim], root: &[u8], base: u32, window: u32) -> (gr
             i <= claims.len(),
             valid_range(base, window),
             end == base + window + 1,
-            forall|j: int| 0 <= j < i && !own(#[trigger] claims@[j], root@, base)
+            forall|j: int| 0 <= j < i && !free(#[trigger] claims@[j])
+                && !own(claims@[j], root@, cgroup@, base, window)
                 ==> !overlaps(claims@[j].base as int, claims@[j].len as int, base as int, window + 1),
         decreases claims.len() - i,
     {
         let claim = &claims[i];
         let mine = match &claim.holder {
-            Holder::Export(holder) => claim.base == base && same_root(holder.as_slice(), root),
+            Holder::Export { root: r, cgroup: c, .. } => claim.base == base
+                && claim.len == window + 1
+                && same_bytes(r.as_slice(), root) && same_bytes(c.as_slice(), cgroup),
             Holder::Host => false,
         };
         let shared = claim.len > 0 && (claim.base as u64) < end
             && (base as u64) < claim.base as u64 + claim.len as u64;
-        if !mine && shared {
-            assert(!own(claims@[i as int], root@, base));
+        if !claim_free(claim) && !mine && shared {
+            assert(!own(claims@[i as int], root@, cgroup@, base, window));
             return false;
         }
         i += 1;

@@ -1,9 +1,12 @@
 //! One export's server process, as the supervisor holds it.
-use super::{cgroup::Cell, handed::Handed};
+use super::{
+    cgroup::{Cell, NO_CELL},
+    handed::Handed,
+};
 use crate::server::child::{FLAG, OWNED, PERSIST_FLAG, RESTORED};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Read, Write},
     net::TcpListener,
     os::{
@@ -49,6 +52,7 @@ impl Process {
                 .arg(OWNED)
                 .arg(std::process::id().to_string())
                 .arg(&handed.settings)
+                .arg(cell_word(cell))
                 .env("KRB5_KTNAME", "FILE:keytab")
                 .env("KRB5RCACHEDIR", ".");
         }
@@ -172,18 +176,26 @@ fn send(control: &UnixStream, listener: &TcpListener, handed: Option<&Handed>) -
     crate::handover::send(control, b"L", &fds)
 }
 
+fn cell_word(cell: Option<&Cell>) -> &OsStr {
+    cell.map_or(OsStr::new(NO_CELL), |cell| cell.path().as_os_str())
+}
+
 /// Write a handed-over export's revocation marker in a confined process of its
-/// own. `Ok` only if it reports the marker durable.
-pub(super) fn persist_confined(handed: &Handed) -> io::Result<()> {
+/// own, in the export's cgroup. `Ok` only if it reports the marker durable.
+pub(super) fn persist_confined(handed: &Handed, cell: Option<&Cell>) -> io::Result<()> {
     let (control, theirs) = UnixStream::pair()?;
     // Its stdout is not the launcher's pipe: the answer is its exit status.
     let mut child = own_program(PERSIST_FLAG)
         .arg(std::process::id().to_string())
+        .arg(cell_word(cell))
         .stdin(Stdio::from(OwnedFd::from(theirs)))
         .stdout(Stdio::null())
         .spawn()?;
     let fds = [handed.namespace.as_fd(), handed.private.as_fd()];
-    let sent = crate::handover::send(&control, b"P", &fds);
+    // In the cgroup first: without the descriptors it never takes the ids.
+    let sent = cell
+        .map_or(Ok(()), |cell| cell.add(child.id()))
+        .and_then(|()| crate::handover::send(&control, b"P", &fds));
     drop(control);
     let status = child.wait()?;
     sent?;

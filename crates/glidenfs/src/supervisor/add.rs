@@ -79,7 +79,10 @@ impl Terms {
         let cell = self
             .limits
             .as_ref()
-            .map(|l| l.cell(group.address()))
+            .map(|limits| match volume.handed() {
+                Some(handed) => limits.claimed(&handed.cgroup),
+                None => limits.cell(group.address()),
+            })
             .transpose()?;
         let identity = Identity {
             name: group.address(),
@@ -151,7 +154,7 @@ impl Supervisor {
     ) -> Result<Tenant, (Refusal, io::Error)> {
         let invalid = |e| (Refusal::Invalid, e);
         let handed = settings
-            .map(|settings| Handed::of(fds, settings).ok_or_else(|| invalid(server::handed_only())))
+            .map(|settings| Handed::of(fds, settings).map_err(invalid))
             .transpose()?;
         let (flags, _) = Flags::parse(&self.terms.flags).map_err(invalid)?;
         let (address, port) = add.name;

@@ -1,0 +1,13 @@
+verus: refused
+tests: a_claim_is_free_only_when_nothing_can_use_it
+--- a/crates/kernels/src/claim.rs
++++ b/crates/kernels/src/claim.rs
+@@ -81,7 +81,7 @@
+     ensures r == free(*claim),
+ {
+     match &claim.holder {
+-        Holder::Export { locked, populated, .. } => !*locked && !*populated,
++        Holder::Export { locked, populated: _, .. } => !*locked,
+         Holder::Host => false,
+     }
+ }

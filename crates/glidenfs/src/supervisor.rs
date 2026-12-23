@@ -10,6 +10,8 @@ mod launcher;
 mod process;
 mod tenant;
 
+pub(crate) use cgroup::member;
+
 use crate::{
     report::report,
     server::{self, Flags, child, commands::Commands, say},

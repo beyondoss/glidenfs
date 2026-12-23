@@ -44,6 +44,7 @@ pub(crate) fn usage() -> io::Error {
 }
 
 /// A release build serves only what `glidenfs-prepare` hands over.
+#[cfg(not(any(test, feature = "fixture")))]
 pub(crate) fn handed_only() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,

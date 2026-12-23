@@ -54,5 +54,9 @@ mut_switch_keeps_old_record
 mut_thread_trusts_record
 mut_port_boundary
 mut_claims_overlap
+mut_own_ignores_len
+mut_own_ignores_cgroup
+mut_free_ignores_cgroup
+mut_free_ignores_lock
 mut_owner_allowance_for_anyone
 mut_no_owner_allowance

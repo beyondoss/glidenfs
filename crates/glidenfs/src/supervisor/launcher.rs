@@ -13,8 +13,9 @@ use std::{
 
 /// The longest line a launcher writes: a path, 64 peers and the settings.
 pub(super) const LINE_MAX: usize = 8192;
-/// The descriptors of one folder with owners: namespace, tree and private.
-pub(super) const HANDED: usize = 3;
+/// The descriptors of one folder with owners: namespace, tree, private and the
+/// claim on its host ids.
+pub(super) const HANDED: usize = 4;
 /// How many stopped exports are remembered, to repeat their answer to a
 /// repeated `STOP`: the most that can be served at once.
 const REMEMBERED: usize = glidenfs_kernels::descriptors::MAX_EXPORTS;
@@ -33,7 +34,7 @@ pub(super) enum Line {
 
 /// How the folder of an `ADD` reaches the server.
 pub(super) enum Folder {
-    /// As three descriptors sent with the line, with these identity settings.
+    /// As four descriptors sent with the line, with these identity settings.
     Handed(String),
     /// By its path, unconfined: the fixture alone.
     #[cfg(any(test, feature = "fixture"))]

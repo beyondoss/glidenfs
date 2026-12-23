@@ -46,7 +46,8 @@ echo secret >$root/v000/rootonly; chmod 600 $root/v000/rootonly
 rm -rf /run/systemd/system/rpc-gssd.service.d; systemctl daemon-reload; systemctl restart rpc-gssd
 id -u u1000 >/dev/null 2>&1 || useradd -M -u 1000 u1000 2>/dev/null
 U=$(id -nu 1000)
-/usr/local/bin/glidenfs-prepare --user 5000:5000 --export "$ip" 20491 $root nfs/krbhost.test@$R,alice@$R 270532610 --identity 1000:1000 -- \
+mkdir -p /sys/fs/cgroup/gnfs-krb
+/usr/local/bin/glidenfs-prepare --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-krb --export "$ip" 20491 $root nfs/krbhost.test@$R,alice@$R 270532610 --identity 1000:1000 -- \
     /usr/local/bin/glidenfs --recovery --krb5i nfs/krbsrv.test@$R </dev/null >/tmp/krb.said 2>/tmp/krb.err &
 server=$!
 trap 'umount -f -l /mnt/k 2>/dev/null; kill $server 2>/dev/null' EXIT

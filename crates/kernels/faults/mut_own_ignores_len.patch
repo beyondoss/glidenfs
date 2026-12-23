@@ -1,0 +1,12 @@
+verus: refused
+tests: claimed_ranges_never_overlap
+--- a/crates/kernels/src/claim.rs
++++ b/crates/kernels/src/claim.rs
+@@ -152,7 +152,6 @@
+         let claim = &claims[i];
+         let mine = match &claim.holder {
+             Holder::Export { root: r, cgroup: c, .. } => claim.base == base
+-                && claim.len == window + 1
+                 && same_bytes(r.as_slice(), root) && same_bytes(c.as_slice(), cgroup),
+             Holder::Host => false,
+         };

@@ -3,7 +3,7 @@
 //! Unit tests because nothing calls these kernels yet.
 use glidenfs_kernels::admission::Flavor;
 use glidenfs_kernels::admission::Principal;
-use glidenfs_kernels::claim::{Claim, Holder, PortPolicy, port_admission, range_claim};
+use glidenfs_kernels::claim::{Claim, Holder, PortPolicy, claim_free, port_admission, range_claim};
 use glidenfs_kernels::identity::{
     Credentials, NOBODY, PRIVATE, Policy, Refusal, Wire, credentials,
 };
@@ -224,8 +224,22 @@ fn source_ports_below_1024() {
     }
 }
 
-/// Section 4.2 "Startup checks": the range overlaps nothing; the same ROOT
-/// again is fine. `mut_claims_overlap`.
+fn export(root: &[u8], locked: bool, populated: bool) -> Claim {
+    Claim {
+        base: 100_000,
+        len: 11,
+        holder: Holder::Export {
+            root: root.to_vec(),
+            cgroup: b"/c".to_vec(),
+            locked,
+            populated,
+        },
+    }
+}
+
+/// Section 4.2 "Startup checks": the range overlaps no claim that is still
+/// held; the same ROOT again, with the same ids and cgroup, is fine.
+/// `mut_claims_overlap`, `mut_own_ignores_cgroup`, `mut_own_ignores_len`.
 #[test]
 fn claimed_ranges_never_overlap() {
     let held = [
@@ -234,33 +248,58 @@ fn claimed_ranges_never_overlap() {
             len: 1,
             holder: Holder::Host,
         },
-        Claim {
-            base: 100_000,
-            len: 11,
-            holder: Holder::Export(b"/a".to_vec()),
-        },
+        export(b"/a", true, true),
     ];
-    for (root, base, window, granted) in [
-        (&b"/a"[..], 100_000, 10, true),
-        (b"/b", 100_000, 10, false),
-        (b"/b", 100_010, 10, false),
-        (b"/b", 100_011, 10, true),
-        (b"/b", 99_990, 10, false),
-        (b"/b", 99_989, 10, true),
-        (b"/b", 990, 10, false),
-        (b"/b", 1001, 10, true),
-        (b"/a", 99_995, 10, false),
-        (b"/b", 0, 10, false),
-        (b"/b", 5, 0, false),
-        (b"/b", u32::MAX - 11, 10, true),
-        (b"/b", u32::MAX - 10, 10, false),
+    for (root, cgroup, base, window, granted) in [
+        (&b"/a"[..], &b"/c"[..], 100_000, 10, true),
+        (b"/a", b"/d", 100_000, 10, false),
+        (b"/a", b"/c", 100_000, 9, false),
+        (b"/a", b"/c", 100_000, 11, false),
+        (b"/b", b"/c", 100_000, 10, false),
+        (b"/b", b"/c", 100_010, 10, false),
+        (b"/b", b"/c", 100_011, 10, true),
+        (b"/b", b"/c", 99_990, 10, false),
+        (b"/b", b"/c", 99_989, 10, true),
+        (b"/b", b"/c", 990, 10, false),
+        (b"/b", b"/c", 1001, 10, true),
+        (b"/a", b"/c", 99_995, 10, false),
+        (b"/b", b"/c", 0, 10, false),
+        (b"/b", b"/c", 5, 0, false),
+        (b"/b", b"/c", u32::MAX - 11, 10, true),
+        (b"/b", b"/c", u32::MAX - 10, 10, false),
     ] {
         assert_eq!(
-            range_claim(&held, root, base, window),
+            range_claim(&held, root, cgroup, base, window),
             granted,
-            "{base} {window}"
+            "{root:?} {cgroup:?} {base} {window}"
         );
     }
+}
+
+/// A claim is given up only when its lock is free and its cgroup is empty:
+/// either alone holds it. `mut_free_ignores_lock`, `mut_free_ignores_cgroup`.
+#[test]
+fn a_claim_is_free_only_when_nothing_can_use_it() {
+    for (locked, populated, free) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        let claim = export(b"/a", locked, populated);
+        assert_eq!(claim_free(&claim), free, "{locked} {populated}");
+        assert_eq!(
+            range_claim(&[claim], b"/b", b"/c", 100_000, 10),
+            free,
+            "{locked} {populated}"
+        );
+    }
+    let host = Claim {
+        base: 7,
+        len: 1,
+        holder: Holder::Host,
+    };
+    assert!(!claim_free(&host));
 }
 
 /// Unit: a kernel table. The owner's allowance is the file owner's alone, and

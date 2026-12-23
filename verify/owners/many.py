@@ -156,7 +156,8 @@ s = Server(list(range(255)))
 s.ready(255)
 time.sleep(3)
 measure("255 running")
-add = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--add", *exports([255]).split()]
+CG = "/sys/fs/cgroup/system.slice/gnfs-many.service"
+add = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([255]).split()]
 ready_ms, stop_ms = [], []
 for n in range(CYCLES):
     t = time.time()
@@ -176,7 +177,7 @@ print(f"add->READY n={CYCLES} p50 {pct(ready_ms, .5):.1f} ms p95 {pct(ready_ms, 
 # the 257th
 p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
 assert s.line() == f"READY {ip} {PORT + 255}"
-p = subprocess.run(["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--add", *exports([256]).split()], stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
+p = subprocess.run(["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([256]).split()], stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
 got = s.line()
 print(f"the 257th: {got} (prepare rc {p.returncode})", flush=True)
 assert got and got.startswith("REFUSED ADD ") and got.endswith(" full")

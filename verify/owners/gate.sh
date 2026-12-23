@@ -32,7 +32,9 @@ new_root /srv/owners/e1
 new_root /srv/owners/e2
 echo secret >/srv/owners/e2/v000/secret
 
-prepare=(/usr/local/bin/glidenfs-prepare --user $user:$user)
+# The server without --cgroup needs a directory only for the claims to name.
+mkdir -p /sys/fs/cgroup/gnfs-gate
+prepare=(/usr/local/bin/glidenfs-prepare --user $user:$user --cgroup /sys/fs/cgroup/gnfs-gate)
 server=(/usr/local/bin/glidenfs --recovery --attested)
 one=(--export "$ip" 20491 /srv/owners/e1 "$ip" 268435456)
 two=(--export "$ip" 20492 /srv/owners/e2 "$ip" 269484033)
@@ -170,9 +172,11 @@ refuses kerberos-without-identity "needs identity=" "${prepare[@]}" \
 controlled() {
     rm -f $marker /tmp/control /tmp/said /tmp/said.err
     mkfifo /tmp/control
-    "${prepare[@]}" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 \
+    # With limits, so the marker's writer has to join the export's cgroup.
+    local cg; cg=$(mktemp -d /sys/fs/cgroup/gnfs-gate-XXXXXX) || return 1
+    sh -c 'echo $$ >"$0/cgroup.procs" && exec "$@"' "$cg" "${prepare[@]}" --cgroup "$cg" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 \
         --identity 1000:1000 -- \
-        /usr/local/bin/glidenfs --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
+        /usr/local/bin/glidenfs --cgroup "$cg" 536870912 512 --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
         </tmp/control >/tmp/said 2>/tmp/said.err &
     server_pid=$!
     exec 9>/tmp/control

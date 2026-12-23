@@ -1,12 +1,13 @@
 //! The command line, which only the launcher writes.
-use std::{ffi::OsString, io, net::Ipv4Addr, path::PathBuf};
+use crate::ranges;
+use std::{ffi::OsString, io, net::Ipv4Addr, os::unix::ffi::OsStrExt, path::PathBuf};
 
 /// Ids one export's clients may use unless the launcher says otherwise:
 /// `0..1,048,575`, which holds 65534 and the range containers use.
 const WINDOW: u32 = 1 << 20;
 /// Where the claims on host id ranges are kept.
 const CLAIMS: &str = "/var/lib/glidenfs/ranges";
-const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
+const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] --cgroup DIR \
     (--export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
     [--identity UID:GID[:GID,...]])... -- /PATH/glidenfs [SERVER FLAGS]\n\
     or, to add to a running `glidenfs --launcher` whose socket is stdin: --add ... \
@@ -31,7 +32,8 @@ pub(crate) struct Arguments {
     pub(crate) group: u32,
     pub(crate) claims: PathBuf,
     pub(crate) window: u32,
-    pub(crate) cgroup: Option<PathBuf>,
+    /// The server's `--cgroup`: each export's claim records its own below it.
+    pub(crate) cgroup: PathBuf,
     pub(crate) exports: Vec<Request>,
     pub(crate) then: Then,
 }
@@ -162,6 +164,15 @@ impl Arguments {
         then: Then,
     ) -> io::Result<Self> {
         let (user, group) = user.ok_or_else(usage)?;
+        let cgroup = cgroup.ok_or_else(usage)?;
+        let below =
+            cgroup.starts_with(ranges::CGROUPS) && !cgroup.as_os_str().as_bytes().contains(&b'\n');
+        if !below {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--cgroup is not below /sys/fs/cgroup",
+            ));
+        }
         if exports.is_empty() {
             return Err(usage());
         }

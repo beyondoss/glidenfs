@@ -14,7 +14,8 @@ import subprocess
 import sys
 
 ip, user, first, second = sys.argv[1:]
-PREPARE = ["/usr/local/bin/glidenfs-prepare", "--user", f"{user}:{user}"]
+os.makedirs("/sys/fs/cgroup/gnfs-launcher", exist_ok=True)
+PREPARE = ["/usr/local/bin/glidenfs-prepare", "--user", f"{user}:{user}", "--cgroup", "/sys/fs/cgroup/gnfs-launcher"]
 SERVER = ["/usr/local/bin/glidenfs", "--launcher", "2", "--recovery", "--attested"]
 failed = False
 

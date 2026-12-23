@@ -39,7 +39,8 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
     # Or the last run's READY is read before this one's server has written.
     rm -f /var/tmp/glide.out
     ulimit -n 65536
-    nohup "$bin/glidenfs-prepare" --user 5000:5000 "${args[@]}" -- "$bin/glidenfs" --recovery --attested \
+    mkdir -p /sys/fs/cgroup/gnfs-real
+    nohup "$bin/glidenfs-prepare" --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-real "${args[@]}" -- "$bin/glidenfs" --recovery --attested \
         </dev/null >/var/tmp/glide.out 2>/var/tmp/glide.err &
     for _ in $(seq 100); do grep -qx READY /var/tmp/glide.out && return 0; sleep 0.2; done
     cat /var/tmp/glide.err

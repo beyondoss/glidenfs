@@ -63,7 +63,8 @@ head -c 32 /dev/urandom >/srv/port/e/private/.glidenfs-key
 printf GNFSNEW1 >/srv/port/e/private/.glidenfs-epoch
 chmod 600 /srv/port/e/private/.glidenfs-key /srv/port/e/private/.glidenfs-epoch
 chown -R 4294967294:4294967294 /srv/port/e/private
-/usr/local/bin/glidenfs-prepare --user 5000:5000 --export "$ip" 20491 /srv/port/e "$ip" 288000000 -- \
+mkdir -p /sys/fs/cgroup/gnfs-port
+/usr/local/bin/glidenfs-prepare --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-port --export "$ip" 20491 /srv/port/e "$ip" 288000000 -- \
     /usr/local/bin/glidenfs --recovery --attested </dev/null >/tmp/port.said 2>/tmp/port.err &
 server=$!
 trap 'kill $server 2>/dev/null' EXIT

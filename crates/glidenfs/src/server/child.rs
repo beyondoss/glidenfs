@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     export::Export,
+    supervisor::member,
     volume::{VolumeRoot, reopen},
 };
 use rustix::process::Pid;
@@ -42,14 +43,20 @@ pub(crate) const PERSIST_FLAG: &str = "--persist-child";
 const BEAT_EVERY: Duration = Duration::from_millis(500);
 
 /// Serve one export. `args` is, for an export handed over as descriptors,
-/// `--owned PID` of the supervisor; `--restored` until the client records of a
+/// `--owned PID SETTINGS CELL`: the supervisor, the identity settings and the
+/// export's cgroup; `--restored` until the client records of a
 /// restored copy are reported gone; then the number of exports the supervisor
 /// serves, the server's flags and this export's four words.
 pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
-    let (supervisor, args) = match args {
-        [flag, pid, settings, rest @ ..] if flag == OWNED => {
+    let (owner, args) = match args {
+        [flag, pid, settings, cell, rest @ ..] if flag == OWNED => {
             let settings = Settings::parse(settings.to_str().ok_or_else(usage)?)?;
-            (Some((process_id(pid)?, settings)), rest)
+            let owner = Owner {
+                supervisor: process_id(pid)?,
+                settings,
+                cell: cell.clone(),
+            };
+            (Some(owner), rest)
         }
         _ => (None, args),
     };
@@ -57,7 +64,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     // lock and listener against the next one. A supervisor that died before
     // this call is seen as a failed receive or heartbeat. A confined process
     // arms this after its credentials change, which would clear it.
-    if supervisor.is_none() {
+    if owner.is_none() {
         rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
     }
     name()?;
@@ -81,7 +88,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let faults = fault::Faults::new(group.root);
     #[cfg(feature = "fixture")]
     faults.at_start()?;
-    let (listener, root) = opened(supervisor, group.root)?;
+    let (listener, root) = opened(owner, group.root)?;
     // All of it on a thread of its own: the main thread never does the
     // export's disk work, so it never switches identity, and keeps the
     // parent-death signal.
@@ -117,10 +124,18 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     })
 }
 
+/// What a handed-over export's process is confined by.
+struct Owner {
+    supervisor: Pid,
+    settings: Settings,
+    /// Its cgroup.
+    cell: OsString,
+}
+
 /// The listener and the volume, confined first when it was handed over.
 #[cfg_attr(not(any(test, feature = "fixture")), allow(unused_variables))]
-fn opened(supervisor: Option<(Pid, Settings)>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)> {
-    let Some((supervisor, settings)) = supervisor else {
+fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)> {
+    let Some(owner) = owner else {
         #[cfg(not(any(test, feature = "fixture")))]
         return Err(super::handed_only());
         #[cfg(any(test, feature = "fixture"))]
@@ -130,7 +145,8 @@ fn opened(supervisor: Option<(Pid, Settings)>, path: &Path) -> io::Result<(Owned
         }
     };
     let [listener, namespace, tree, private] = receive()?;
-    confine(namespace, supervisor, settings)?;
+    member(&owner.cell)?;
+    confine(namespace, owner.supervisor, owner.settings)?;
     let root = VolumeRoot::within(tree, private)?;
     // Where a Kerberos export keeps its keytab and replay cache.
     rustix::process::fchdir(&root.private)?;
@@ -173,11 +189,12 @@ fn termination() -> io::Result<OwnedFd> {
 /// is, for a supervisor that has no process serving it. Success means the
 /// marker is durable.
 pub(crate) fn persist(args: &[OsString]) -> io::Result<()> {
-    let [supervisor] = args else {
+    let [supervisor, cell] = args else {
         return Err(usage());
     };
     name()?;
     let [namespace, private] = receive()?;
+    member(cell)?;
     confine(namespace, process_id(supervisor)?, Settings::default())?;
     let private = reopen(private)?;
     std::thread::scope(|scope| {

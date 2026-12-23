@@ -1,0 +1,13 @@
+verus: refused
+tests: claimed_ranges_never_overlap
+--- a/crates/kernels/src/claim.rs
++++ b/crates/kernels/src/claim.rs
+@@ -153,7 +153,7 @@
+         let mine = match &claim.holder {
+             Holder::Export { root: r, cgroup: c, .. } => claim.base == base
+                 && claim.len == window + 1
+-                && same_bytes(r.as_slice(), root) && same_bytes(c.as_slice(), cgroup),
++                && same_bytes(r.as_slice(), root),
+             Holder::Host => false,
+         };
+         let shared = claim.len > 0 && (claim.base as u64) < end

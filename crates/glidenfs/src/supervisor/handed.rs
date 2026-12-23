@@ -6,10 +6,15 @@ use crate::server::revocation::Directory;
 use crate::server::usage;
 use std::{
     collections::HashMap,
-    ffi::OsString,
-    io,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, Read},
     net::Ipv4Addr,
-    os::fd::{AsFd, OwnedFd},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::PathBuf,
 };
 
 /// The first words of a supervisor started by the preparation program:
@@ -26,17 +31,37 @@ pub(super) struct Handed {
     pub(super) private: OwnedFd,
     /// The export's identity settings ([`crate::server::owned::Settings`]).
     pub(super) settings: OsString,
+    /// The cgroup the claim on the export's host ids records: its processes
+    /// run there.
+    pub(super) cgroup: PathBuf,
+    /// The locked claim. It holds the range while this process lives, and no
+    /// export's process is ever given it.
+    _claim: File,
 }
 
 impl Handed {
     /// A folder handed over later, with the line that adds it.
-    pub(super) fn of(fds: Vec<OwnedFd>, settings: OsString) -> Option<Self> {
-        let [namespace, tree, private] = fds.try_into().ok()?;
-        Some(Self {
+    pub(super) fn of(fds: Vec<OwnedFd>, settings: OsString) -> io::Result<Self> {
+        let fds: [OwnedFd; 4] = fds.try_into().map_err(|_: Vec<OwnedFd>| usage())?;
+        Self::new(fds, settings)
+    }
+
+    fn new(
+        [namespace, tree, private, claim]: [OwnedFd; 4],
+        settings: OsString,
+    ) -> io::Result<Self> {
+        let mut claim = File::from(claim);
+        let mut bytes = Vec::new();
+        claim.read_to_end(&mut bytes)?;
+        let (_, cgroup, _) = crate::handover::claim_fields(&bytes)
+            .ok_or_else(|| crate::invalid("a claim on host ids"))?;
+        Ok(Self {
             namespace,
             tree,
             private,
             settings,
+            cgroup: OsStr::from_bytes(cgroup).into(),
+            _claim: claim,
         })
     }
 }
@@ -85,15 +110,10 @@ impl Handover {
         let stdin = io::stdin();
         for _ in 0..count {
             let mut name = [0; NAME_MAX];
-            let (length, [namespace, tree, private]) = crate::handover::receive(&stdin, &mut name)?;
+            let (length, fds) = crate::handover::receive(&stdin, &mut name)?;
             let (address, settings) = export(name.get(..length).unwrap_or_default())
                 .ok_or_else(|| crate::invalid("a handed-over export's address"))?;
-            let handed = Handed {
-                namespace,
-                tree,
-                private,
-                settings,
-            };
+            let handed = Handed::new(fds, settings)?;
             if handover.exports.insert(address, handed).is_some() {
                 return Err(crate::invalid("an export handed over twice"));
             }

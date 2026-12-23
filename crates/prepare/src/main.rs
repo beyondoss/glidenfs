@@ -11,7 +11,8 @@
 //!
 //! An export that fails any step is not started, and says why. Every step can
 //! be repeated after a crash at any point: the namespace and mounts die with
-//! the process, and the one thing kept, the claim on the id range, is replaced.
+//! the process, and the claim on the id range it leaves is free once nothing
+//! holds it (see `ranges`).
 mod arguments;
 mod checks;
 #[path = "../../glidenfs/src/handover.rs"]
@@ -30,7 +31,7 @@ use std::{
     fs::File,
     io::{self, Write},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::process::CommandExt,
     },
     path::Path,
@@ -46,6 +47,20 @@ struct Prepared<'a> {
     namespace: File,
     tree: OwnedFd,
     private: OwnedFd,
+    /// The locked claim on its range, which the supervisor keeps.
+    claim: File,
+}
+
+impl Prepared<'_> {
+    /// What the supervisor gets, in this order.
+    fn descriptors(&self) -> [BorrowedFd<'_>; 4] {
+        [
+            self.namespace.as_fd(),
+            self.tree.as_fd(),
+            self.private.as_fd(),
+            self.claim.as_fd(),
+        ]
+    }
 }
 
 fn main() -> ExitCode {
@@ -95,9 +110,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
     match &args.then {
         Then::Add => hand_to_running(&ready, args.exports.len()),
         Then::Serve { server, args: rest } => {
-            if let Some(cgroup) = &args.cgroup {
-                delegate(cgroup, args.user, args.group)?;
-            }
+            delegate(&args.cgroup, args.user, args.group)?;
             become_supervisor(&args, &ready, server, rest)
         }
     }
@@ -126,8 +139,7 @@ fn hand_to_running(ready: &[Prepared<'_>], asked: usize) -> io::Result<()> {
             line.push_str(setting);
         }
         line.push('\n');
-        let fds = [p.namespace.as_fd(), p.tree.as_fd(), p.private.as_fd()];
-        handover::send(io::stdin(), line.as_bytes(), &fds)?;
+        handover::send(io::stdin(), line.as_bytes(), &p.descriptors())?;
     }
     if ready.len() == asked {
         Ok(())
@@ -146,7 +158,14 @@ fn prepare<'a>(
     if matches!(args.then, Then::Add) {
         checks::not_revoked(&request.root)?;
     }
-    claims.claim(&request.root, request.base, args.window)?;
+    let claim = claims.claim(&ranges::Wanted {
+        root: &request.root,
+        cgroup: &args.cgroup.join(format!("export-{}", request.base)),
+        base: request.base,
+        window: args.window,
+        user: args.user,
+        group: args.group,
+    })?;
     let held = namespace::Held::make(args.user, request.base, args.window)?;
     let [tree, private] = mounts::idmapped(
         &held.path(),
@@ -157,15 +176,13 @@ fn prepare<'a>(
         namespace: held.finish()?,
         tree,
         private,
+        claim,
     })
 }
 
 /// Give the supervisor's user the files of a delegated cgroup subtree, as a
 /// service manager does for the unit's own user.
 fn delegate(cgroup: &Path, user: u32, group: u32) -> io::Result<()> {
-    if !cgroup.starts_with("/sys/fs/cgroup/") {
-        return Err(io::Error::other("--cgroup is not below /sys/fs/cgroup"));
-    }
     let files = ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"];
     let owned = files.iter().map(|f| cgroup.join(f));
     for path in std::iter::once(cgroup.to_path_buf()).chain(owned) {
@@ -196,8 +213,7 @@ fn become_supervisor(
             p.request.port,
             p.request.settings.join(" ")
         );
-        let fds = [p.namespace.as_fd(), p.tree.as_fd(), p.private.as_fd()];
-        handover::send(&ours, name.as_bytes(), &fds)?;
+        handover::send(&ours, name.as_bytes(), &p.descriptors())?;
     }
     handover::send(&ours, b"C", &[io::stdin().as_fd()])?;
     drop(ours);

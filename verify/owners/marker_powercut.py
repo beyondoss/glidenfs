@@ -32,7 +32,8 @@ data = sh(f"losetup --find --show {W}/live")
 log = sh(f"losetup --find --show {W}/log")
 sh(f"modprobe dm-log-writes; dmsetup create mk --table \"0 $(blockdev --getsz {data}) log-writes {data} {log}\" && mount /dev/mapper/mk {ROOT}")
 
-cmd = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--export", ip, "20491", ROOT, "alice@GLIDENFS.TEST", str(OUT),
+os.makedirs("/sys/fs/cgroup/gnfs-marker", exist_ok=True)
+cmd = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", "/sys/fs/cgroup/gnfs-marker", "--export", ip, "20491", ROOT, "alice@GLIDENFS.TEST", str(OUT),
        "--identity", "1000:1000", "--", "/usr/local/bin/glidenfs", "--recovery", "--krb5i", "nfs/krbsrv.test@GLIDENFS.TEST", "--control-stdin"]
 errs = open(f"{W}/err", "w+")
 server = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errs, text=True)

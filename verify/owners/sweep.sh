@@ -25,7 +25,8 @@ done
 # Root's group may write the squashed export's root: squash must take it away.
 chmod 775 /srv/sweep/e2/v000
 chown 1000:1000 /srv/sweep/e3/v000
-/usr/local/bin/glidenfs-prepare --user 5000:5000 \
+mkdir -p /sys/fs/cgroup/gnfs-sweep
+/usr/local/bin/glidenfs-prepare --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-sweep \
     --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 \
     --export "$ip" 20502 /srv/sweep/e2 "$ip" 282000000 --root-squash \
     --export "$ip" 20503 /srv/sweep/e3 "$ip" 284000000 --identity 1000:1000 \
