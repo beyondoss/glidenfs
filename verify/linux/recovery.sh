@@ -148,14 +148,18 @@ else
 fi
 sha256sum -c hashes
 check_ext4 replay.img
-timeout 10 debugfs -R 'ls -p /d000' replay.img >entries
+# A confined server's volume root is the disk's, with its tree at v000; the
+# Linux reference and the storage clients keep their tree at the disk's root.
+tree=/d000
+if timeout 10 debugfs -R 'ls -p /' replay.img | grep -q '/v000/'; then tree=/v000/d000; fi
+timeout 10 debugfs -R "ls -p $tree" replay.img >entries
 names=(data)
 for marker in item moved; do
     if grep -q "/$marker/" entries; then names+=("$marker"); fi
 done
 for name in "${names[@]}"; do
     # Bound offline extraction like the preceding filesystem check.
-    timeout 30 debugfs -R "cat /d000/$name" replay.img >"$name"
+    timeout 30 debugfs -R "cat $tree/$name" replay.img >"$name"
 done
 sha256sum replay.img entries "${names[@]}" >>hashes
 

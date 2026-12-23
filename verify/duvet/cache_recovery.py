@@ -5,7 +5,7 @@ import re
 import sys
 
 from commit_wire import require
-from reclaim_disk import debugfs, ITEM, SIZE, REPLAY, manifest
+from reclaim_disk import debugfs, tree, ITEM, SIZE, REPLAY, manifest
 from ext4_time import recovered_mtime
 
 
@@ -41,21 +41,22 @@ def disk(store, inode, item):
     require(re.findall(rb"(?m)^Filesystem state: +(.+)$", stats) == [b"clean with errors"]
             and not re.search(rb"needs_recovery|orphan_present", stats), "expected recorded filesystem error")
     uuid, = re.findall(rb"(?m)^Filesystem UUID: +([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", stats)
-    entries = debugfs(image, "ls -p /d000")
+    root = tree(image)
+    entries = debugfs(image, f"ls -p {root}")
     rows = re.fullmatch(rb"/([1-9][0-9]*)/040700/1000/1000/\.//\n/([1-9][0-9]*)/040700/1000/1000/\.\.//\n"
                         rb"/([1-9][0-9]*)/100644/1000/1000/item/31/\n"
                         rb"/([1-9][0-9]*)/100644/1000/1000/data/1048576/\n+", entries)
     require(rows and len(set(rows.groups())) == 4 and (int(rows[3]), int(rows[4])) == (item, inode),
             "writeback recovered directory")
     stamp = recovered_mtime(image, str(inode))
-    require(debugfs(image, "cat /d000/item") == ITEM, "writeback sibling")
-    data = debugfs(image, "cat /d000/data")
+    require(debugfs(image, f"cat {root}/item") == ITEM, "writeback sibling")
+    data = debugfs(image, f"cat {root}/data")
     require(data == bytes(SIZE) and (store / "data").read_bytes() == data
             and (store / "entries").read_bytes() == entries and (store / "item").read_bytes() == ITEM,
             "writeback recovered files")
     raw = store / "replay/read.img"
     require(recovered_mtime(raw, str(inode)) == stamp
-            and debugfs(raw, "cat /d000/data") == data, "writeback before journal replay")
+            and debugfs(raw, f"cat {root}/data") == data, "writeback before journal replay")
     return dict(volume=uuid.decode(), sha256=sha256(data).hexdigest(), recovered_mtime=stamp,
                 mode="100644", uid=1000, gid=1000, size=SIZE, inode=inode, lost_overwrite_bytes=4096, hashes=hashes,
                 state="clean with errors")

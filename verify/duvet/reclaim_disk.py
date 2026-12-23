@@ -44,12 +44,18 @@ def debugfs(image, command):
     return output.stdout
 
 
+def tree(image):
+    """Where the test files are: under v000 on a confined server's volume."""
+    return "/v000/d000" if b"/v000/" in debugfs(image, "ls -p /") else "/d000"
+
+
 def inspect(image, observation):
     stats = debugfs(image, "stats")
     uuid, = re.findall(rb"(?m)^Filesystem UUID: +([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", stats)
     require(re.findall(rb"(?m)^Filesystem state: +(.+)$", stats) == [b"clean"]
             and not re.search(rb"needs_recovery|orphan_present", stats), "unclean reclaim image")
-    entries = debugfs(image, "ls -p /d000")
+    root = tree(image)
+    entries = debugfs(image, f"ls -p {root}")
     rows = re.fullmatch(rb"/([1-9][0-9]*)/040700/1000/1000/\.//\n/([1-9][0-9]*)/040700/1000/1000/\.\.//\n"
                         rb"/([1-9][0-9]*)/100644/1000/1000/item/31/\n"
                         rb"/([1-9][0-9]*)/100644/1000/1000/data/1048576/\n+", entries)
@@ -57,8 +63,8 @@ def inspect(image, observation):
             "reclaim metadata")
     stamp = recovered_mtime(image, observation["inode"])
     require(stamp[0] == observation["mtime_seconds"], "reclaim mtime")
-    require(debugfs(image, "cat /d000/item") == ITEM, "reclaim item")
-    data = debugfs(image, "cat /d000/data")
+    require(debugfs(image, f"cat {root}/item") == ITEM, "reclaim item")
+    data = debugfs(image, f"cat {root}/data")
     require(data[BLOCK:] == TAIL and sha256(data).hexdigest() == observation["sha256"], "reclaim data")
     return uuid.decode(), entries, list(stamp), data[:BLOCK]
 

@@ -85,8 +85,8 @@ def observations(stdout, trace, server, kernel, healthy, trial):
         fault, good = (tuple(map(int, value.split(":"))) for value in before.group(6, 7))
         require(min(*fault, *good) > 0 and fault[0] != good[0], "neighbor devices")
         direct(rows)
-        # fault-neighbor relays the faulted export to 3049.
-        require(next(rows, None) == fence(3049), "fault EIO")
+        # The faulted export is served on its own port: no relay.
+        require(next(rows, None) == fence(2049), "fault EIO")
         identity, _, digest = next(rows, "").partition(" sha256=")
         require(identity == before[0].split(" sha256=")[0].replace("phase=before", "phase=after"),
                 "neighbor identity")

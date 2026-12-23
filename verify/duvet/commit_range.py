@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from commit_wire import (SERVER_THREAD, decode, open_file, pairs, require, sequenced, server_id, stateid,
                          words, write_attrs)
 from ext4_time import recovered_linked, recovered_mtime
+from reclaim_disk import tree
 import commit_linked
 
 SIZE, BLOCK = 1 << 20, 4096
@@ -211,9 +212,10 @@ def disk(store, payload, cut):
         require(sha256(raw).hexdigest() == hashes[name], f"image differs from {name}")
         return raw
 
-    entries = extract("entries", "ls -p /d000").decode()
-    inode, attributes = recovered(entries, extract("data", "cat /d000/data"),
-                                  extract("item", "cat /d000/item"), payload, cut)
+    root = tree(store / "replay.img")
+    entries = extract("entries", f"ls -p {root}").decode()
+    inode, attributes = recovered(entries, extract("data", f"cat {root}/data"),
+                                  extract("item", f"cat {root}/item"), payload, cut)
     item_inode = entries.splitlines()[2].split("/")[1]
     return inode, item_inode, attributes, hashes
 

@@ -33,7 +33,7 @@ class ReclaimDisk(unittest.TestCase):
         for name in ("fsck.log", "restored/fsck.log"):
             (self.root / name).write_text("Pass 5: Checking group summary information\n")
         self.diagnostic = b"debugfs 1.47.2 (1-Jan-2025)\n"
-        self.replay = {"ls -p /d000": ENTRIES, "cat /d000/item": b"x" * 31, "stats": STATS}
+        self.replay = {"ls -p /": b"/2/040700/1000/1000/d000//\n", "ls -p /d000": ENTRIES, "cat /d000/item": b"x" * 31, "stats": STATS}
         self.final = {**self.replay, "cat /d000/data": NEW + TAIL}
         self.images = {"replay.img": self.replay, "restored.img": self.final}
         self.times = {"replay.img": (202, 19), "restored.img": (203, 22)}
@@ -147,3 +147,12 @@ class ReclaimDisk(unittest.TestCase):
         self.diagnostic += b"Short read\n"
         with self.assertRaises(ValueError):
             self.check()
+
+
+class Layout(unittest.TestCase):
+    def test_the_files_are_under_v000_on_a_confined_volume(self):
+        for listing, root in ((b"/12/040700/1000/1000/d000//\n", "/d000"),
+                              (b"/12/040755/0/0/v000//\n/13/040700/0/0/private//\n", "/v000/d000")):
+            with self.subTest(root=root), patch("reclaim_disk.debugfs", return_value=listing):
+                self.assertEqual(reclaim_disk.tree("image"), root)
+
