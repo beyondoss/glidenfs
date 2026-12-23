@@ -67,7 +67,7 @@ class Server:
             self.group = CGROUP / f"gnfs-pc-{port}"
             self.group.mkdir(exist_ok=True)
             base = 268435456 + (port % 4000) * 1048577
-            claims = f"/var/lib/glidenfs-pc/{port}"
+            claims = f"{log}.claims"  # below --work, one per server
             command = ["sh", "-c", 'echo $$ >"$0/cgroup.procs" && exec "$@"', str(self.group),
                        PREPARE, "--user", "5000:5000", "--claims", claims, "--cgroup", str(self.group),
                        "--export", nfs4.HOST, str(port), str(root), nfs4.HOST, str(base), "--any-port", "--",
