@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const UNSTABLE: u32 = 0;
 /// The all-zero stateid (RFC 8881 §8.2.3): I/O under no OPEN, so no client
 /// state and no grace period follows from it.
-const ANONYMOUS: StateId = StateId {
+pub(crate) const ANONYMOUS: StateId = StateId {
     seq: 0,
     other: [0; 12],
 };
@@ -83,7 +83,7 @@ fn handle_of_f(c: &mut Client) -> Res<Vec<u8>> {
 }
 
 /// An UNSTABLE4 WRITE at offset 0: the reply's write verifier.
-fn write_unstable(c: &mut Client, fh: &[u8], data: &[u8]) -> Res<[u8; 8]> {
+pub(crate) fn write_unstable(c: &mut Client, fh: &[u8], data: &[u8]) -> Res<[u8; 8]> {
     let mut args = Enc::default();
     args.stateid(ANONYMOUS).quad(0).word(UNSTABLE).opaque(data);
     let (status, body) = exec(c, fh, nfs::WRITE, &args)?;
@@ -94,7 +94,7 @@ fn write_unstable(c: &mut Client, fh: &[u8], data: &[u8]) -> Res<[u8; 8]> {
     d.fixed::<8>()
 }
 
-fn commit(c: &mut Client, fh: &[u8]) -> Res<[u8; 8]> {
+pub(crate) fn commit(c: &mut Client, fh: &[u8]) -> Res<[u8; 8]> {
     let mut args = Enc::default();
     args.quad(0).word(0);
     let (status, body) = exec(c, fh, nfs::COMMIT, &args)?;

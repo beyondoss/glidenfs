@@ -37,6 +37,8 @@ mut_change_advance_leaks_epoch
 mut_supervise_reopens_revoked
 mut_supervise_never_gives_up
 mut_supervise_restarts_in_shutdown
+mut_supervise_crash_is_clean
+mut_supervise_killed_is_clean
 mut_squash_keeps_group_zero
 mut_drop_window_group
 mut_window_uid_accepted

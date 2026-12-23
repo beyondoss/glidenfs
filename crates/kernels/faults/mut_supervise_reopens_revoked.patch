@@ -2,14 +2,12 @@ verus: refused
 tests: the_supervisor_kernel_holds_under_every_interleaving
 --- a/crates/kernels/src/supervise.rs
 +++ b/crates/kernels/src/supervise.rs
-@@ -211,9 +211,9 @@
-     let failures = match e.phase {
-         Phase::Serving { since, .. } if now >= since && now - since >= STABLE_MS => 1,
-         _ => if e.failures <= RESTARTS { e.failures + 1 } else { e.failures },
+@@ -283,7 +283,7 @@ fn exited(e: Export, success: bool, now: u64) -> (out: (Export, Action))
+         _ => e.end,
      };
+     let e = Export { end, ..e };
 -    let revoking = e.revoking;
 +    let revoking = false;
      if revoking {
          // The dead process may not have written the marker: nothing starts
          // until the supervisor has.
-         (

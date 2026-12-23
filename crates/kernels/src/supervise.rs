@@ -7,6 +7,8 @@
 //! * a process is started only when none is alive, no shutdown was asked and
 //!   no revocation is waiting to be made durable;
 //! * consecutive unstable exits end in [`Phase::GaveUp`];
+//! * a stopped export is reported [`End::Clean`] only if no process of it ever
+//!   served, or one drained and exited with success after the last that did;
 //! * a due restart happens at the next tick, and a child that ignores a
 //!   termination request is killed.
 // Verus generates undocumented accessors for variants that carry fields.
@@ -50,6 +52,22 @@ pub enum Phase {
     Stopped,
 }
 
+/// How the export's data was left when nothing serves it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum End {
+    /// No process ever served, or the last one drained and exited with
+    /// success.
+    Clean,
+    /// A process was killed: it did not drain in time, or stopped beating.
+    Killed,
+    /// A process asked to drain exited with an error.
+    Failed,
+    /// A process that served ended unasked, and none has drained since.
+    Crashed,
+    /// The export was given up.
+    Down,
+}
+
 /// One export under supervision.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Export {
@@ -60,8 +78,10 @@ pub struct Export {
     pub served: bool,
     /// A revocation was asked for and is not yet known to be durable.
     pub revoking: bool,
-    /// Shutdown was asked for.
+    /// A stop was asked for: of this export, or of the whole server.
     pub stopping: bool,
+    /// What a stop finds once no process runs.
+    pub end: End,
 }
 
 /// What happened.
@@ -73,15 +93,16 @@ pub enum Event {
     Ready,
     /// The process sent a heartbeat.
     Beat,
-    /// The process was reaped.
-    Exited,
+    /// The process was reaped; whether it exited with success.
+    Exited { success: bool },
     /// The controller revoked the export.
     Revoke,
     /// The process acknowledged the revocation as durable.
     Revoked,
     /// The supervisor's own marker write ended.
     Persisted { durable: bool },
-    /// The supervisor is shutting down.
+    /// The export is to stop: its launcher said so, or the server is
+    /// shutting down.
     Stop,
 }
 
@@ -89,6 +110,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Action {
     Nothing,
+    /// The export serves for the first time: tell the launcher.
+    Announce,
     /// Start a process.
     Spawn,
     /// Ask the process to drain and exit.
@@ -107,6 +130,38 @@ pub open spec fn alive(phase: Phase) -> bool {
     phase is Starting || phase is Serving || phase is Draining || phase is Killing
 }
 
+/// What a stopped export is reported as; `None` while it has not stopped.
+pub open spec fn report_of(e: Export) -> Option<End> {
+    if e.phase is Stopped {
+        Some(e.end)
+    } else if e.phase is GaveUp && e.stopping {
+        Some(End::Down)
+    } else {
+        None
+    }
+}
+
+/// [`report_of`], for the caller.
+pub fn stopped(e: Export) -> (end: Option<End>)
+    ensures end == report_of(e),
+{
+    match e.phase {
+        Phase::Stopped => Some(e.end),
+        Phase::GaveUp if e.stopping => Some(End::Down),
+        _ => None,
+    }
+}
+
+/// The end the exit of a live process leaves behind.
+pub open spec fn ended(e: Export, success: bool) -> End {
+    match e.phase {
+        Phase::Draining { .. } => if success { End::Clean } else { End::Failed },
+        Phase::Killing => End::Killed,
+        Phase::Serving { .. } => End::Crashed,
+        _ => e.end,
+    }
+}
+
 pub open spec fn limit(served: bool) -> u32 {
     if served { RESTARTS } else { START_RESTARTS }
 }
@@ -118,6 +173,11 @@ pub open spec fn inv(e: Export) -> bool {
     &&& (e.phase is Waiting ==> !e.revoking && !e.stopping)
     &&& (e.phase is Persisting ==> e.revoking)
     &&& (e.phase is Stopped ==> e.stopping)
+    // A process that serves is owed a drain before its data counts as whole.
+    &&& (e.phase is Serving ==> e.end != End::Clean)
+    &&& (e.phase is Serving ==> e.served)
+    // A stopping export never goes on starting or serving.
+    &&& (e.stopping ==> !(e.phase is Starting) && !(e.phase is Serving))
 }
 
 /// A new export, started at the first tick.
@@ -130,6 +190,7 @@ pub fn new() -> (e: Export)
         served: false,
         revoking: false,
         stopping: false,
+        end: End::Clean,
     }
 }
 
@@ -166,6 +227,7 @@ fn restart(e: Export, failures: u32, now: u64) -> (out: (Export, Action))
         inv(out.0),
         out.0.failures == failures,
         out.0.served == e.served,
+        out.0.end == e.end,
         !out.0.revoking && !out.0.stopping,
         over_limit(failures, e.served) ==> out.0.phase is GaveUp && out.1 is GiveUp,
         !over_limit(failures, e.served) ==> out.0.phase is Waiting && out.1 is Nothing,
@@ -191,7 +253,7 @@ pub open spec fn counted(e: Export, now: u64) -> u32 {
     }
 }
 
-fn exited(e: Export, now: u64) -> (out: (Export, Action))
+fn exited(e: Export, success: bool, now: u64) -> (out: (Export, Action))
     requires inv(e), alive(e.phase),
     ensures
         inv(out.0),
@@ -199,7 +261,9 @@ fn exited(e: Export, now: u64) -> (out: (Export, Action))
         out.0.failures == counted(e, now),
         out.0.stopping == e.stopping,
         out.0.served == e.served,
+        out.0.end == ended(e, success),
         !(out.1 is Spawn),
+        !(out.1 is Announce),
         e.revoking ==>
             out.1 is Persist && out.0.phase is Persisting && out.0.revoking,
         !e.revoking && e.stopping ==> out.0.phase is Stopped,
@@ -212,6 +276,13 @@ fn exited(e: Export, now: u64) -> (out: (Export, Action))
         Phase::Serving { since, .. } if now >= since && now - since >= STABLE_MS => 1,
         _ => if e.failures <= RESTARTS { e.failures + 1 } else { e.failures },
     };
+    let end = match e.phase {
+        Phase::Draining { .. } => if success { End::Clean } else { End::Failed },
+        Phase::Killing => End::Killed,
+        Phase::Serving { .. } => End::Crashed,
+        _ => e.end,
+    };
+    let e = Export { end, ..e };
     let revoking = e.revoking;
     if revoking {
         // The dead process may not have written the marker: nothing starts
@@ -248,6 +319,17 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
         // A failed marker write abandons the export.
         e.phase is Persisting && event == (Event::Persisted { durable: false })
             ==> out.0.phase is GaveUp,
+        // Clean is earned: only a drain that succeeded restores it, and a
+        // process that served takes it away.
+        e.end != End::Clean && out.0.end == End::Clean ==>
+            e.phase is Draining && event == (Event::Exited { success: true }),
+        event is Ready && e.phase is Starting ==> out.0.end != End::Clean,
+        // Every end of a drain is recorded as what it was.
+        e.phase is Draining && event is Exited ==>
+            out.0.end == (if event->success { End::Clean } else { End::Failed }),
+        e.phase is Killing && event is Exited ==> out.0.end == End::Killed,
+        // The first time it serves, and only then, is announced.
+        out.1 is Announce <==> event is Ready && e.phase is Starting && !e.served,
         // Exits: an unstable one is counted, and past the limit ends it.
         alive(e.phase) && event is Exited ==> out.0.failures == counted(e, now),
         alive(e.phase) && event is Exited && !e.revoking && !e.stopping
@@ -265,6 +347,14 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
         event is Stop && !e.stopping && (e.phase is Starting || e.phase is Serving)
             ==> out.1 is Terminate && out.0.phase is Draining,
         event is Stop && e.phase is Waiting ==> out.0.phase is Stopped,
+        // A stopped export is reported, whatever it was doing: its process
+        // is draining, being killed or gone, or the marker is being written.
+        event is Stop && !(e.phase is Stopped) ==>
+            (out.0.phase is Draining || out.0.phase is Killing
+                || out.0.phase is Persisting || report_of(out.0) is Some),
+        // And once stopping, an exit reaches the report.
+        e.stopping && alive(e.phase) && event is Exited && !e.revoking
+            ==> report_of(out.0) is Some,
 {
     match (event, e.phase) {
         (Event::Tick, Phase::Waiting { due }) if now >= due => {
@@ -277,17 +367,22 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
             (Export { phase: Phase::Killing, ..e }, Action::Kill)
         },
         (Event::Ready, Phase::Starting) => (
-            Export { phase: Phase::Serving { since: now, beat: now }, served: true, ..e },
-            Action::Nothing,
+            Export {
+                phase: Phase::Serving { since: now, beat: now },
+                served: true,
+                end: End::Crashed,
+                ..e
+            },
+            if e.served { Action::Nothing } else { Action::Announce },
         ),
         (Event::Beat, Phase::Serving { since, .. }) => (
             Export { phase: Phase::Serving { since, beat: now }, ..e },
             Action::Nothing,
         ),
-        (Event::Exited, Phase::Starting)
-        | (Event::Exited, Phase::Serving { .. })
-        | (Event::Exited, Phase::Draining { .. })
-        | (Event::Exited, Phase::Killing) => exited(e, now),
+        (Event::Exited { success }, Phase::Starting)
+        | (Event::Exited { success }, Phase::Serving { .. })
+        | (Event::Exited { success }, Phase::Draining { .. })
+        | (Event::Exited { success }, Phase::Killing) => exited(e, success, now),
         (Event::Revoke, Phase::Waiting { .. }) => (
             Export { phase: Phase::Persisting { gave_up: false }, revoking: true, ..e },
             Action::Persist,
@@ -345,6 +440,25 @@ pub proof fn unstable_exits_rank_down(e: Export, now: u64)
     ensures
         counted(e, now) == e.failures + 1,
         limit(e.served) + 1 - counted(e, now) < limit(e.served) + 1 - e.failures,
+{
+}
+
+/// Liveness (a stop ends): after [`Event::Stop`] a live process is draining or
+/// being killed, a tick at the deadline kills it (`step`'s contract), and its
+/// reaping reports the export. Fairness: the clock advances, and the host
+/// reaps a killed process. The ranking is this; zero means reported.
+pub open spec fn stop_rank(e: Export) -> int {
+    match e.phase {
+        Phase::Draining { .. } => 3,
+        Phase::Killing => 2,
+        Phase::Persisting { .. } => 1,
+        _ => 0,
+    }
+}
+
+pub proof fn a_stop_with_nothing_left_is_reported(e: Export)
+    requires inv(e), e.stopping, stop_rank(e) == 0,
+    ensures report_of(e) is Some,
 {
 }
 

@@ -244,6 +244,11 @@ impl Shares {
 pub(crate) struct LockedRoot(File);
 
 impl LockedRoot {
+    /// Write the filesystem under this tree to disk.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        rustix::fs::syncfs(&self.0).map_err(Into::into)
+    }
+
     /// Lock the client tree behind `tree` against every other server.
     pub(crate) fn lock(tree: File) -> io::Result<Self> {
         // Cooperative exclusion on this host only. The launcher must fence

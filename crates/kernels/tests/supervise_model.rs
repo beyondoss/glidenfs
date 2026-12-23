@@ -15,7 +15,8 @@
 //! steps of [`STEPS`]. Exports do not interact in the kernel. Not covered:
 //! heartbeat and pipe transport, cgroups, and a supervisor that itself dies.
 use glidenfs_kernels::supervise::{
-    Action, DRAIN_MS, Event, Export, HANG_MS, MAX_DELAY_MS, Phase, RESTARTS, STABLE_MS, new, step,
+    Action, DRAIN_MS, End, Event, Export, HANG_MS, MAX_DELAY_MS, Phase, RESTARTS, STABLE_MS, new,
+    step, stopped,
 };
 use stateright::{Checker, Model, Property};
 
@@ -47,8 +48,10 @@ fn rebase(mut e: Export, now: u64) -> Export {
 enum Process {
     None,
     Running,
-    /// Killed or told to stop; its exit is still to be seen.
-    Ending,
+    /// Told to stop; it drains, and its exit is still to be seen.
+    Draining,
+    /// Killed; its exit is still to be seen.
+    Killed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -57,6 +60,10 @@ struct World {
     now: u64,
     process: Process,
     marker: bool,
+    /// A process has served and no drain has synced the data since.
+    unsynced: bool,
+    /// Times the launcher was told the export serves.
+    announced: u8,
     /// The controller asked to revoke.
     asked: bool,
     /// Set when the supervisor did something no state should allow.
@@ -68,7 +75,10 @@ enum Step {
     Wait(u64),
     Ready,
     Beat,
-    Die,
+    /// The process is reaped; whether it ran its drain to the end.
+    Die {
+        drained: bool,
+    },
     Revoke,
     /// The process persists the marker and acknowledges.
     Acknowledge,
@@ -93,7 +103,9 @@ fn apply(world: &mut World, event: Event) {
             }
             world.process = Process::Running;
         }
-        Action::Terminate | Action::Kill => world.process = Process::Ending,
+        Action::Terminate => world.process = Process::Draining,
+        Action::Kill => world.process = Process::Killed,
+        Action::Announce => world.announced += 1,
         Action::Answer { revoked } => {
             if revoked && !world.marker {
                 world.broken = Some("acknowledged without a marker");
@@ -116,6 +128,8 @@ impl Model for Supervised {
             now: NOW,
             process: Process::None,
             marker: false,
+            unsynced: false,
+            announced: 0,
             asked: false,
             broken: None,
         }]
@@ -125,12 +139,17 @@ impl Model for Supervised {
         actions.extend(STEPS.map(Step::Wait));
         match world.process {
             Process::Running => {
-                actions.extend([Step::Ready, Step::Beat, Step::Die]);
+                actions.extend([Step::Ready, Step::Beat]);
+                actions.extend([true, false].map(|drained| Step::Die { drained }));
                 if world.asked && !world.marker {
                     actions.push(Step::Acknowledge);
                 }
             }
-            Process::Ending => actions.push(Step::Die),
+            Process::Draining => {
+                actions.push(Step::Ready);
+                actions.extend([true, false].map(|drained| Step::Die { drained }));
+            }
+            Process::Killed => actions.push(Step::Die { drained: false }),
             Process::None => {}
         }
         if !world.asked {
@@ -151,11 +170,18 @@ impl Model for Supervised {
                 world.now += ms;
                 apply(&mut world, Event::Tick);
             }
-            Step::Ready => apply(&mut world, Event::Ready),
+            Step::Ready => {
+                world.unsynced = true;
+                apply(&mut world, Event::Ready);
+            }
             Step::Beat => apply(&mut world, Event::Beat),
-            Step::Die => {
+            Step::Die { drained } => {
+                // Only a drain it was asked for is one the supervisor counts.
+                if drained && world.process == Process::Draining {
+                    world.unsynced = false;
+                }
                 world.process = Process::None;
-                apply(&mut world, Event::Exited);
+                apply(&mut world, Event::Exited { success: drained });
             }
             Step::Revoke => {
                 world.asked = true;
@@ -197,6 +223,19 @@ impl Model for Supervised {
             Property::always("the count of unstable exits is bounded", |_, w: &World| {
                 w.kernel.failures <= RESTARTS + 1
             }),
+            Property::always("clean is reported only of synced data", |_, w: &World| {
+                stopped(w.kernel) != Some(End::Clean) || !w.unsynced
+            }),
+            Property::always("a report is made of no live process", |_, w: &World| {
+                stopped(w.kernel).is_none() || w.process == Process::None
+            }),
+            Property::always("serving is announced once", |_, w: &World| w.announced <= 1),
+            Property::sometimes("a drained export is clean", |_, w: &World| {
+                w.announced == 1 && stopped(w.kernel) == Some(End::Clean)
+            }),
+            Property::sometimes("a killed drain is said", |_, w: &World| {
+                stopped(w.kernel) == Some(End::Killed)
+            }),
             Property::sometimes("an export is given up", |_, w: &World| {
                 w.kernel.phase == Phase::GaveUp
             }),
@@ -236,7 +275,7 @@ fn a_crash_loop_backs_off_and_ends() {
                 if served && spawns == 1 {
                     export = step(export, Event::Ready, now).0;
                 }
-                export = step(export, Event::Exited, now).0;
+                export = step(export, Event::Exited { success: false }, now).0;
                 exited_at = now;
             }
             now += 100;
@@ -258,11 +297,14 @@ fn a_stable_export_restarts_at_once() {
         assert_eq!(action, Action::Spawn, "not restarted at once");
         export = step(next, Event::Ready, now).0;
         now += glidenfs_kernels::supervise::STABLE_MS;
-        export = step(export, Event::Exited, now).0;
+        export = step(export, Event::Exited { success: false }, now).0;
         assert_eq!(export.failures, 1);
     }
     // A process that never drains is killed at the deadline.
     export = step(export, Event::Tick, now).0;
     export = step(export, Event::Stop, now).0;
-    assert_eq!(step(export, Event::Tick, now + DRAIN_MS).1, Action::Kill);
+    let (killing, action) = step(export, Event::Tick, now + DRAIN_MS);
+    assert_eq!(action, Action::Kill);
+    let gone = step(killing, Event::Exited { success: false }, now + DRAIN_MS).0;
+    assert_eq!(stopped(gone), Some(End::Killed));
 }

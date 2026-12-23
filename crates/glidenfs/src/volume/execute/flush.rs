@@ -106,12 +106,15 @@ impl Volume {
 }
 
 impl Volume {
-    /// Flush what the witnesses still speak for. All workers have joined.
+    /// Flush what the witnesses still speak for, then the filesystem: what
+    /// an earlier process of this export left in the page cache is on disk
+    /// too. All workers have joined.
     pub(crate) fn drain(&self, witnesses: Vec<Arc<data::Descriptor>>) -> io::Result<()> {
         let mut failed = false;
         for witness in witnesses {
             failed |= self.writeback.sync(&witness).is_err();
         }
+        failed |= self.writeback.sync_filesystem(&self.root.file).is_err();
         if failed || self.writeback.ready().is_err() {
             return Err(io::Error::other(
                 "export writeback failed during service or shutdown",

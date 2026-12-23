@@ -5,6 +5,7 @@
 //! [`glidenfs_kernels::supervise`].
 mod cgroup;
 mod handed;
+mod launcher;
 mod process;
 mod tenant;
 
@@ -15,6 +16,7 @@ use crate::{
 use cgroup::Limits;
 use glidenfs_kernels::supervise::{Event, Phase};
 use handed::{Handover, Volume};
+use launcher::{Launcher, Line};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     ffi::OsString,
@@ -86,8 +88,12 @@ fn bind(address: (Ipv4Addr, u16)) -> io::Result<TcpListener> {
 
 struct Supervisor {
     tenants: Vec<Tenant>,
-    /// The launcher's pipe, under `--control-stdin`.
+    /// The launcher's pipe, under `--control-stdin` or `--launcher`.
     controller: Option<(OwnedFd, Commands)>,
+    /// Under `--launcher`: exports are stopped one by one and reported.
+    launcher: Option<Launcher>,
+    /// An export failed or was down when the server stopped it.
+    failed: bool,
     started: Instant,
     /// `READY` has been said.
     ready: bool,
@@ -100,12 +106,17 @@ impl Supervisor {
     fn start(args: &[OsString]) -> io::Result<Self> {
         let (mut handover, args) = Handover::take(args)?;
         let (limits, args) = limits(args)?;
+        let (launcher, args) = Launcher::take(args)?;
         let (flags, words) = Flags::parse(args)?;
         let flag_words = args.get(..args.len() - words.len()).unwrap_or_default();
         let groups = server::groups(&flags, words, &|address| handover.has(address))?;
         // Raises the descriptor limit, which every process inherits, and
         // refuses one too small to serve before anything starts.
-        crate::descriptors::plan(groups.len())?;
+        let slots = match &launcher {
+            Some(launcher) => launcher.slots(groups.len())?,
+            None => groups.len(),
+        };
+        crate::descriptors::plan(slots)?;
         if let Some(limits) = &limits {
             limits.prepare()?;
         }
@@ -121,7 +132,7 @@ impl Supervisor {
                 ));
             }
         }
-        let exports = OsString::from(groups.len().to_string());
+        let exports = OsString::from(slots.to_string());
         let mut tenants = Vec::with_capacity(groups.len());
         for group in &groups {
             let mut argv = vec![exports.clone()];
@@ -132,7 +143,8 @@ impl Supervisor {
                 .map(|l| l.cell(group.address()))
                 .transpose()?;
             tenants.push(Tenant::new(
-                group.port,
+                group.address(),
+                launcher.is_some(),
                 argv,
                 bind(group.address())?,
                 match handover.claim(group.address()) {
@@ -142,15 +154,21 @@ impl Supervisor {
                 cell,
             )?);
         }
-        let controller = flags
-            .controlled()
+        let commands = if launcher.is_some() {
+            Commands::longest(launcher::LINE_MAX)
+        } else {
+            Commands::default()
+        };
+        let controller = (flags.controlled() || launcher.is_some())
             .then(|| handover.controller())
             .transpose()?
-            .map(|pipe| (pipe, Commands::default()));
+            .map(|pipe| (pipe, commands));
         handover.finish()?;
         Ok(Self {
             tenants,
             controller,
+            launcher,
+            failed: false,
             started: Instant::now(),
             ready: false,
             slow_reported: Instant::now(),
@@ -177,7 +195,9 @@ impl Supervisor {
             {
                 break;
             }
-            let all_down = self.tenants.iter().all(|t| t.state.phase == Phase::GaveUp);
+            // A launcher may still add or stop exports, so theirs runs on.
+            let all_down = self.launcher.is_none()
+                && self.tenants.iter().all(|t| t.state.phase == Phase::GaveUp);
             if self.tenants.iter().all(Tenant::idle) && (stopping || all_down) {
                 if all_down && broken.is_none() {
                     broken = Some(io::Error::other("every export is down"));
@@ -185,10 +205,11 @@ impl Supervisor {
                 break;
             }
         }
-        let failed = self
-            .tenants
-            .iter()
-            .any(|t| t.failed || t.state.phase == Phase::GaveUp);
+        let failed = self.failed
+            || self
+                .tenants
+                .iter()
+                .any(|t| t.failed || t.state.phase == Phase::GaveUp);
         match broken {
             Some(e) => Err(e),
             None if failed => Err(io::Error::other("an export did not end cleanly")),
@@ -215,6 +236,10 @@ impl Supervisor {
             self.command()?;
         }
         self.each(Event::Tick)?;
+        self.retire(stopping)?;
+        if stopping && self.launcher.is_some() {
+            return Ok(());
+        }
         self.announce()
     }
 
@@ -329,14 +354,64 @@ impl Supervisor {
         if count == 0 {
             return Err(io::Error::other("grant controller closed"));
         }
-        let tenants = &mut self.tenants;
-        commands.feed(buffer.get(..count).unwrap_or_default(), |port| {
-            let tenant = tenants
-                .iter_mut()
-                .find(|t| t.port == port)
-                .ok_or_else(server::usage)?;
-            revoke(tenant, now)
-        })
+        let launched = self.launcher.is_some();
+        let mut lines = Vec::new();
+        let read = commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
+            lines.push(Line::parse(line, launched)?);
+            Ok(())
+        });
+        for line in lines {
+            match line {
+                Line::Revoke(port) => match self.tenants.iter_mut().find(|t| t.port == port) {
+                    Some(tenant) => revoke(tenant, now)?,
+                    // A launcher's export may be gone by now.
+                    None if launched => say(format_args!("REVOKE_FAILED {port}"))?,
+                    None => return Err(server::usage()),
+                },
+                Line::Stop(name) => self.stop(name, now)?,
+            }
+        }
+        read
+    }
+
+    /// `STOP`: the export alone drains and is reported by [`Self::retire`].
+    /// For one already gone the answer it had is repeated.
+    fn stop(&mut self, name: launcher::Name, now: u64) -> io::Result<()> {
+        if let Some(tenant) = self.tenants.iter_mut().find(|t| t.name == name) {
+            return tenant.handle(Event::Stop, now);
+        }
+        match &self.launcher {
+            Some(launcher) => launcher.again(name),
+            None => Ok(()),
+        }
+    }
+
+    /// Under a launcher, forget every export that has stopped, then say so.
+    /// The server's own shutdown goes on whether or not anybody hears it.
+    fn retire(&mut self, stopping: bool) -> io::Result<()> {
+        let Some(launcher) = &mut self.launcher else {
+            return Ok(());
+        };
+        let mut heard = Ok(());
+        while let Some((index, end)) = self
+            .tenants
+            .iter()
+            .enumerate()
+            .find_map(|(index, t)| Some((index, t.ended()?)))
+        {
+            let tenant = self.tenants.remove(index);
+            self.failed |= stopping && (tenant.failed || tenant.state.phase == Phase::GaveUp);
+            let name = tenant.name;
+            // Released first: the launcher may unmount as soon as it reads.
+            tenant.release();
+            if let Err(e) = launcher.stopped(name, end) {
+                report(format_args!("export {}: saying it stopped: {e}", name.1));
+                if !stopping {
+                    heard = Err(e);
+                }
+            }
+        }
+        heard
     }
 
     /// Say `READY` once every export is serving or given up, and name the
@@ -353,7 +428,7 @@ impl Supervisor {
         let settled = |t: &Tenant| t.state.served || t.state.phase == Phase::GaveUp;
         if self.ready
             || !self.tenants.iter().all(settled)
-            || !self.tenants.iter().any(|t| t.state.served)
+            || (self.launcher.is_none() && !self.tenants.iter().any(|t| t.state.served))
         {
             return Ok(());
         }

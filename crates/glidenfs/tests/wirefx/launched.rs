@@ -1,0 +1,246 @@
+//! The server binary as a launcher drives it: its stdin and stdout, what it
+//! says on stderr, and what its processes hold open.
+use crate::wire::{Boot, Client, Res, fail};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    time::{Duration, Instant},
+};
+
+pub(crate) const LO: &str = "127.0.0.1";
+/// Longer than the drain deadline a stop may take.
+pub(crate) const WAIT: Duration = Duration::from_secs(60);
+
+/// One export a launcher asks for.
+pub(crate) struct Folder {
+    pub(crate) port: u16,
+    pub(crate) root: PathBuf,
+}
+
+impl Folder {
+    /// A client of this export that says nothing to it when dropped.
+    pub(crate) fn client(&self, owner: &[u8], reclaiming: bool) -> Res<Client> {
+        let boot = Boot {
+            at: Some((self.port, self.root.clone())),
+            verifier: Some(1),
+            reclaiming,
+            abandon: true,
+            ..Boot::default()
+        };
+        Client::join(2, owner, &boot)
+    }
+
+    pub(crate) fn listening(&self) -> bool {
+        TcpStream::connect((LO, self.port)).is_ok()
+    }
+}
+
+pub(crate) struct Launched {
+    pub(crate) child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<String>,
+    said: Arc<Mutex<String>>,
+}
+
+impl Launched {
+    /// `--launcher SLOTS --recovery` with `folders` on the command line.
+    pub(crate) fn start(slots: usize, folders: &[&Folder]) -> Res<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+        command.args(["--launcher", &slots.to_string(), "--recovery"]);
+        for folder in folders {
+            command.arg(LO).arg(folder.port.to_string());
+            command.arg(&folder.root).arg(LO);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let stderr = child.stderr.take().ok_or("no stderr")?;
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+        let said = Arc::new(Mutex::new(String::new()));
+        let log = Arc::clone(&said);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                log.push_str(&line);
+                log.push('\n');
+            }
+        });
+        Ok(Self {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            said,
+        })
+    }
+
+    pub(crate) fn tell(&mut self, line: &str) -> Res<()> {
+        let stdin = self.stdin.as_mut().ok_or("the pipe is closed")?;
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The launcher goes away.
+    pub(crate) fn hang_up(&mut self) {
+        self.stdin = None;
+    }
+
+    pub(crate) fn line(&self) -> Res<String> {
+        self.lines
+            .recv_timeout(WAIT)
+            .map_err(|e| format!("no line: {e}; {}", self.stderr()))
+    }
+
+    pub(crate) fn expect(&self, line: &str) -> Res<()> {
+        match self.line()? {
+            got if got == line => Ok(()),
+            got => fail(format!("expected {line:?}, got {got:?}; {}", self.stderr())),
+        }
+    }
+
+    /// The next lines are `wanted`, in any order.
+    pub(crate) fn expect_all(&self, wanted: &[String]) -> Res<()> {
+        let mut got = (0..wanted.len())
+            .map(|_| self.line())
+            .collect::<Res<Vec<_>>>()?;
+        let mut wanted = wanted.to_vec();
+        got.sort();
+        wanted.sort();
+        if got == wanted {
+            Ok(())
+        } else {
+            fail(format!("expected {wanted:?}, got {got:?}"))
+        }
+    }
+
+    /// The `READY` of each export, then the server's.
+    pub(crate) fn ready(&self, folders: &[&Folder]) -> Res<()> {
+        let each: Vec<_> = folders
+            .iter()
+            .map(|f| format!("READY {LO} {}", f.port))
+            .collect();
+        self.expect_all(&each)?;
+        self.expect("READY")
+    }
+
+    pub(crate) fn stop(&mut self, folder: &Folder) -> Res<String> {
+        self.tell(&format!("STOP {LO} {}", folder.port))?;
+        let line = self.line()?;
+        let prefix = format!("STOPPED {LO} {} ", folder.port);
+        match line.strip_prefix(&prefix) {
+            Some(outcome) => Ok(outcome.to_owned()),
+            None => fail(format!("expected STOPPED, got {line:?}")),
+        }
+    }
+
+    pub(crate) fn stderr(&self) -> String {
+        self.said
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn says(&self, what: &str) -> Res<()> {
+        let end = Instant::now() + WAIT;
+        while !self.stderr().contains(what) {
+            if Instant::now() >= end {
+                return fail(format!("never said {what:?}: {}", self.stderr()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// The processes this server has started and not reaped.
+    pub(crate) fn processes(&self) -> Vec<u32> {
+        let pid = self.child.id();
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    }
+
+    /// The process serving `folder`.
+    pub(crate) fn process(&self, folder: &Folder) -> Res<u32> {
+        let port = format!("\0{}\0", folder.port);
+        self.processes()
+            .into_iter()
+            .find(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|line| line.contains(&port))
+            })
+            .ok_or_else(|| "no process serves the port".to_owned())
+    }
+
+    /// Whether the server or a process of it has anything under `root` open:
+    /// a launcher could then not unmount it.
+    pub(crate) fn holds(&self, root: &Path) -> Res<bool> {
+        let mut pids = self.processes();
+        pids.push(self.child.id());
+        for pid in pids {
+            let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+                continue;
+            };
+            let mut links = open.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+            if links.any(|to| to.starts_with(root)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn exit(&mut self) -> Res<ExitStatus> {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            if Instant::now() >= end {
+                return fail("the server did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn terminate(&self) -> Res<()> {
+        signal(self.child.id(), rustix::process::Signal::TERM)
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        // Only the process this test started; its processes die with it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(crate) fn signal(pid: u32, signal: rustix::process::Signal) -> Res<()> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or("pid")?;
+    rustix::process::kill_process(pid, signal).map_err(|e| e.to_string())
+}
+
+/// A name written to the fixture's fault file, whole: the process never reads
+/// half of one.
+pub(crate) fn fault(root: &Path, name: &str) -> Res<()> {
+    let next = root.join(".glidenfs-fault.next");
+    std::fs::write(&next, name)
+        .and_then(|()| std::fs::rename(&next, root.join(".glidenfs-fault")))
+        .map_err(|e| e.to_string())
+}

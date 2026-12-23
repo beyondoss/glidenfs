@@ -3,15 +3,21 @@
 use super::{
     cgroup::Cell,
     handed::Volume,
+    launcher::Name,
     process::{Process, persist_confined},
 };
 use crate::{report::report, server::say};
-use glidenfs_kernels::supervise::{Action, Event, Export, Phase, delay_ms, new, step};
+use glidenfs_kernels::supervise::{
+    Action, End, Event, Export, Phase, delay_ms, new, step, stopped,
+};
 use rustix::process::Signal;
 use std::{ffi::OsString, io, net::TcpListener, sync::Arc, thread};
 
 pub(super) struct Tenant {
     pub(super) port: u16,
+    pub(super) name: Name,
+    /// A launcher is told when this export first serves.
+    announce: bool,
     /// What its process is started with.
     args: Vec<OsString>,
     /// Held until shutdown or giving up, so a restart never refuses a client.
@@ -35,7 +41,8 @@ pub(super) struct Tenant {
 
 impl Tenant {
     pub(super) fn new(
-        port: u16,
+        name: Name,
+        announce: bool,
         args: Vec<OsString>,
         listener: TcpListener,
         volume: Volume,
@@ -43,7 +50,9 @@ impl Tenant {
     ) -> io::Result<Self> {
         let memory_kills = cell.as_ref().map(Cell::memory_kills).transpose()?;
         Ok(Self {
-            port,
+            port: name.1,
+            name,
+            announce,
             args,
             listener: Some(listener),
             volume: Arc::new(volume),
@@ -64,6 +73,19 @@ impl Tenant {
         self.process.is_none() && self.persisting.is_none()
     }
 
+    /// How the export was left, once it has stopped and nothing runs for it.
+    pub(super) fn ended(&self) -> Option<End> {
+        stopped(self.state).filter(|_| self.idle())
+    }
+
+    /// Give up everything held for a stopped export: with it go the last
+    /// descriptors of its volume and its cgroup.
+    pub(super) fn release(self) {
+        if let Some(Err(e)) = self.cell.as_ref().map(Cell::remove) {
+            report(format_args!("export {}: {e}", self.port));
+        }
+    }
+
     /// Give the kernel one event and do what it says. An error is the
     /// launcher's pipe: what concerns this export alone is handled here.
     pub(super) fn handle(&mut self, event: Event, now: u64) -> io::Result<()> {
@@ -76,6 +98,10 @@ impl Tenant {
         }
         match action {
             Action::Nothing => Ok(()),
+            Action::Announce if self.announce => {
+                say(format_args!("READY {} {}", self.name.0, self.name.1))
+            }
+            Action::Announce => Ok(()),
             Action::Spawn => self.spawn(now),
             Action::Terminate => {
                 self.signal(Signal::TERM);
@@ -143,7 +169,7 @@ impl Tenant {
         // Dropping the process kills and reaps it.
         self.process = None;
         self.failed |= self.state.stopping;
-        self.handle(Event::Exited, now)
+        self.handle(Event::Exited { success: false }, now)
     }
 
     fn spawn(&mut self, now: u64) -> io::Result<()> {
@@ -166,7 +192,7 @@ impl Tenant {
                     "export {}: starting its process: {e}",
                     self.port
                 ));
-                self.handle(Event::Exited, now)
+                self.handle(Event::Exited { success: false }, now)
             }
         }
     }
@@ -219,7 +245,12 @@ impl Tenant {
         self.failed |= self.state.stopping && ready && !status.success();
         let expected = self.state.stopping && status.success();
         let out_of_memory = self.killed_for_memory();
-        self.handle(Event::Exited, now)?;
+        self.handle(
+            Event::Exited {
+                success: status.success(),
+            },
+            now,
+        )?;
         if !expected {
             let why = if out_of_memory {
                 " (killed for memory)"

@@ -55,6 +55,14 @@ impl Cell {
         fs::write(self.0.join("cgroup.procs"), pid.to_string())
     }
 
+    /// The export is gone: so is its cgroup, which holds no process now.
+    pub(super) fn remove(&self) -> io::Result<()> {
+        match fs::remove_dir(&self.0) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(named(&self.0, &e)),
+            _ => Ok(()),
+        }
+    }
+
     /// Processes the memory limit has killed here, ever.
     pub(super) fn memory_kills(&self) -> io::Result<u64> {
         read(&self.0, "memory.events")?

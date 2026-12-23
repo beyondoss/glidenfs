@@ -85,6 +85,33 @@ Ending this needs a persistent reply cache: each non-idempotent reply made
 durable atomically with its change, at the price of a journal write per such
 request.
 
+### A launcher: one export at a time
+
+`--launcher SLOTS`, before the server's flags, hands stdin to the launcher
+and serves at most `SLOTS` exports, each process sized as one of `SLOTS`.
+Without it nothing below is read or written. An export is named
+`ADDRESS PORT`, as two may share a port.
+
+| Line | Meaning |
+| --- | --- |
+| `STOP A P` (in) | End this export alone. |
+| `READY A P` (out) | It has served; once, not per restart. The plain `READY` follows when every command-line export is ready or down. |
+| `STOPPED A P clean` (out) | No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
+| `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |
+
+A stop closes the listener, lets running requests finish or fail, syncs what
+writeback still owes and then the filesystem (`syncfs`), and only then lets go.
+A repeated `STOP` is ignored while the export drains and answered again
+afterwards. A process in uninterruptible IO is not reaped by its kill, and no
+`STOPPED` is said until it is. A clean stop is decided by
+[`supervise`](crates/kernels/src/supervise.rs): only a drain that succeeded
+restores it after a process has served. To a client a stop is a server
+restart. `REVOKE PORT` still needs `--krb5i ... --control-stdin`; for a port no
+export has it answers `REVOKE_FAILED`. The end of stdin, or a line that is no
+command, drains every export and ends the server. Once the server is stopping
+it reads no more lines. [The tests](crates/glidenfs/tests/wirefx/launcher.rs)
+drive the binary.
+
 ## Exports with `owners` on (in progress, off by default)
 
 An export with `owners` on has real file owners: each request acts as the
@@ -927,7 +954,9 @@ admission. A started request attempts to finish the reply, including
 short writes. A blocked syscall can delay
 exit. No fixed upper bound or delivery guarantee follows from the idle
 shutdown test. After joining its workers each listener drains outstanding
-writeback descriptors, continuing past individual errors. A failed sync
+writeback descriptors, continuing past individual errors, and then syncs the
+filesystem, so what an earlier process of the export left in the page cache is
+on disk too. A failed sync
 during service or shutdown makes the exit unsuccessful. This flushes files
 to the mounted filesystem. Draining GlideFS to object storage remains the
 storage owner's responsibility.

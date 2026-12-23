@@ -321,7 +321,7 @@ impl<'a> Setup<'a> {
             threads: rpc::workers::per_export(exports),
             beat,
         };
-        let result = run_listeners(listeners, &serving, &|| {
+        let served = run_listeners(listeners, &serving, &|| {
             ready()?;
             #[cfg(feature = "krb5i")]
             if flags.controlled() {
@@ -329,8 +329,9 @@ impl<'a> Setup<'a> {
             }
             Ok(())
         });
-        drop(retired);
-        result
+        // A revoked export is drained too: its stop promises synced data.
+        let result = retired.iter().try_for_each(crate::volume::LockedRoot::sync);
+        served.and(result)
     }
 
     /// Attach the volume and its sessions for the next listener.

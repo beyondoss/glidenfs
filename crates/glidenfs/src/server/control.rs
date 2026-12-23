@@ -1,5 +1,8 @@
 //! An inherited launcher pipe can permanently revoke a listener grant.
-use super::{commands::Commands, *};
+use super::{
+    commands::{Commands, revoked_port},
+    *,
+};
 
 pub(super) struct Target {
     pub port: u16,
@@ -141,8 +144,8 @@ fn pump<'scope>(
         if count == 0 {
             return Err(io::Error::other("grant controller closed"));
         }
-        commands.feed(buf.get(..count).ok_or_else(usage)?, |port| {
-            revocations.revoke(port)
+        commands.feed(buf.get(..count).ok_or_else(usage)?, |line| {
+            revocations.revoke(revoked_port(line)?)
         })?;
     }
     Ok(())
