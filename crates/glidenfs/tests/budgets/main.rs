@@ -18,12 +18,12 @@ mod wire;
 use std::{
     ffi::OsString,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::PathBuf,
     sync::{Mutex, atomic::AtomicBool},
     time::Duration,
 };
-use wire::{Client, Enc, Res, call_record, compound_args, fail, nfs};
+use wire::{Client, Enc, Res, call_record, compound_args, fail, free_port, nfs};
 
 const SLOTS: u32 = 32;
 /// Rounds of one request per slot: 8 MiB of READ replies a connection, more
@@ -55,10 +55,7 @@ fn server(name: &str) -> Res<(u16, PathBuf)> {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("glidenfs-budgets-{name}-{}", std::process::id()));
     std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map_err(|e| e.to_string())?
-        .port();
+    let port = free_port().map_err(|e| e.to_string())?;
     let args: Vec<OsString> = vec![
         "127.0.0.1".into(),
         port.to_string().into(),
