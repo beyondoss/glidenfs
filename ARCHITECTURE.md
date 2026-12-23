@@ -173,6 +173,17 @@ chmod between the two asks again, unless it is undone before the next I/O;
 State orders chmod against I/O, so only an OPEN can see that, and it grants no
 more than a local process's open file would keep.
 
+A file a user may execute and not read is read for that user all the same: the
+server cannot tell reading from executing, and RFC 8881 §6.2.1.3.1 says
+"Servers SHOULD allow a user the ability to read the data of the file when only
+the ACE4_EXECUTE access mask bit is allowed". ACCESS still answers READ no and
+EXECUTE yes, as the same section requires, so the client kernel enforces the
+difference.
+
+A filehandle keeps working after search permission on its directory is removed
+(nfsd's `no_subtree_check` default): permission on the parents is asked by
+LOOKUP, not when a handle is used.
+
 chown follows the kernel: only root changes an owner; an owner gives a file
 only to its own groups. SETATTR applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root

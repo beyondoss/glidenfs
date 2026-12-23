@@ -163,6 +163,10 @@ if r[0] == OK:
     sid = stateid_of(r[1])
     both(c, "read it", OK, [putfh(e), read(sid)])
 both(c, "write it", ACCESS, walk("pub") + [opening("exec", 2, clientid=c.clientid, owner=b"x2")])
+# RFC 8881 §6.2.1.3.1: servers SHOULD allow reading a file a user may only
+# execute, and MUST distinguish the two "when replying to ACCESS operations".
+st, r = c.call(STRANGER, [putfh(e), access()])
+check("ACCESS still says execute and not read", (OK, 0x20), (st, (r.u32(), r.u32())[1]))
 both(c, "read it without a stateid", OK, [putfh(e), read(ANON)])
 
 # ---- read permission on every READDIR page; search for entry attributes
@@ -251,6 +255,29 @@ ok(c, ROOT, [putfh(f), setattr_(owner=1000, mode=0o6755)], "set-ID again")
 ok(c, ROOT, [putfh(f), write(ANON)], "root writes after switching back")
 check("root's write still clears set-ID", 0o755, attributes(c, "home/f")[0])
 ok(c, ROOT, [putfh(f), setattr_(group=1000, mode=0o600)], "as it was")
+
+# ---- root's chown of a set-ID file drops the bits, as a local chown does
+for mode, left in [(0o4755, 0o755), (0o2755, 0o755), (0o6755, 0o755), (0o2644, 0o2644)]:
+    ok(c, ROOT, [putfh(f), setattr_(mode=mode)], "set-ID")
+    ok(c, ROOT, [putfh(f), setattr_(owner=1001, group=1001)], "chown")
+    check(f"root's chown of {mode:o}", left, attributes(c, "home/f")[0])
+# A refusal while CAP_FSETID is raised leaves it lowered, and the next write
+# clears set-ID bits.
+ok(c, ROOT, [putfh(f), setattr_(owner=1000, group=1000, mode=0o6755)], "set-ID again")
+both(c, "a chown the kernel refuses root", INVAL, [putfh(f), setattr_(owner=5_000_000)], ROOT)
+ok(c, ROOT, [putfh(f), write(ANON)], "write after the refusal")
+check("the write after it still clears set-ID", 0o755, attributes(c, "home/f")[0])
+ok(c, ROOT, [putfh(f), setattr_(mode=0o600)], "as it was")
+
+# ---- a filehandle reaches its object after its directory is closed (as
+# nfsd with no_subtree_check)
+ok(c, ROOT, root_fh() + [mkdir("shut", 0o755)], "shut")
+make(c, ROOT, "shut", "kept", 0o644)
+kept = handle(c, "shut/kept")
+both(c, "read by handle before", OK, [putfh(kept), read(ANON)])
+ok(c, ROOT, walk("shut") + [setattr_(mode=0o700)], "close shut")
+both(c, "no lookup afterwards", ACCESS, walk("shut") + [lookup("kept")])
+both(c, "the handle still reads", OK, [putfh(kept), read(ANON)])
 
 # ---- ids the export does not have
 st, _ = c.call(cred(5_000_000, 1000), ROOTFH)

@@ -279,3 +279,55 @@ fn die(cause: &dyn std::fmt::Display) -> ! {
     crate::report::report(format_args!("stopping: {cause}"));
     std::process::abort()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::thread::capabilities;
+
+    /// Marks the child process, which has every capability in a user
+    /// namespace of its own.
+    const CHILD: &str = "GLIDENFS_RAISED_CHILD";
+
+    fn effective() -> io::Result<bool> {
+        Ok(capabilities(None)?.effective.contains(RAISED))
+    }
+
+    /// A unit test because nothing a client sends can return early or panic
+    /// inside a chmod: CAP_FSETID is lowered on both ways out of the scope
+    /// that raised it (design 4.2).
+    #[test]
+    fn raised_is_lowered_however_its_scope_ends() -> io::Result<()> {
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user"])
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "identity::tests::raised_is_lowered_however_its_scope_ends",
+                ])
+                .env(CHILD, "1")
+                .status()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("child: {status}")))
+            };
+        }
+        set_fsetid(false)?;
+        let returned = || -> io::Result<()> {
+            let _raised = Raised::new();
+            assert!(effective()?, "not raised");
+            Err(io::Error::other("early"))
+        };
+        assert!(returned().is_err());
+        assert!(!effective()?, "raised after an early return");
+        let unwound = std::panic::catch_unwind(|| {
+            let _raised = Raised::new();
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(unwound.is_err());
+        assert!(!effective()?, "raised after a panic");
+        Ok(())
+    }
+}

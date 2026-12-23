@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # What root makes on the mount, against Linux nfsd with no_root_squash: unpack
 # an archive with mixed owners, set-ID files, setgid directories and symlinks,
-# and install a package with such files; `stat` of every entry must match.
+# install a package with such files, and chown set-ID files; `stat` of every
+# entry must match, and the chown also a local ext4 root's. A file another
+# user may only execute must answer the same too (execonly.py).
 # Root only, on a machine that is thrown away.
 #
 #   sudo bash verify/owners/setgid-compare.sh BINDIR
 set -uo pipefail
 bin=${1:?BINDIR}
+here=$(cd "$(dirname "$0")" && pwd)
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 w=/srv/compare
 rm -rf $w /var/lib/glidenfs && mkdir -p $w/src $w/pkg/DEBIAN $w/pkg/opt/app/shared /mnt/n /mnt/g
@@ -45,7 +48,17 @@ work() { # mount
     mkdir -p $1/root/var/lib/dpkg/info $1/root/var/lib/dpkg/updates
     : >$1/root/var/lib/dpkg/status
     dpkg --root=$1/root --log=/dev/null -i $w/compare.deb >/tmp/dpkg.out 2>&1 || { tail -5 /tmp/dpkg.out; return 1; }
-    (cd $1 && find tar root/opt | sort | xargs stat -c '%a %u:%g %F %n')
+    chowns $1
+    (cd $1 && find tar root/opt chown | sort | xargs stat -c '%a %u:%g %F %n')
+}
+
+chowns() { # dir: chown(2) after the set-ID bits are in place
+    mkdir $1/chown
+    for mode in 4755 2755 6755 2644 4644; do
+        : >$1/chown/$mode
+        chmod $mode $1/chown/$mode
+        chown 1000:1000 $1/chown/$mode
+    done
 }
 
 mkdir -p /srv/nfsd-compare && chmod 755 /srv/nfsd-compare
@@ -53,7 +66,10 @@ echo '/srv/nfsd-compare *(rw,sync,fsid=0,no_root_squash,no_subtree_check,insecur
 systemctl restart nfs-server
 mount -t nfs4 -o vers=4.1,sec=sys "$ip:/" /mnt/n || exit 1
 work /mnt/n >$w/nfsd.stat || { echo "FAIL on nfsd"; exit 1; }
-umount /mnt/n && systemctl stop nfs-server
+umount /mnt/n
+python3 "$here/execonly.py" "$ip" 2049 "" >$w/nfsd.exec || { echo "FAIL execonly on nfsd"; exit 1; }
+systemctl stop nfs-server
+mkdir $w/local && chowns $w/local && (cd $w/local && find chown -type f | sort | xargs stat -c '%a %u:%g %F %n') >$w/local.stat
 
 mkdir -p $w/e/v000 $w/e/private && chmod 700 $w/e $w/e/private && chmod 755 $w/e/v000
 head -c 32 /dev/urandom >$w/e/private/.glidenfs-key
@@ -68,9 +84,13 @@ mount -t nfs4 -o vers=4.1,port=20801,proto=tcp,sec=sys "$ip:/v000" /mnt/g || { t
 work /mnt/g >$w/ours.stat
 rc=$?
 umount /mnt/g
+python3 "$here/execonly.py" "$ip" 20801 v000 >$w/ours.exec || rc=1
 kill -TERM $server
 wait $server 2>/dev/null
-if [ $rc = 0 ] && diff $w/nfsd.stat $w/ours.stat; then
+cat $w/nfsd.exec | sed 's/^/nfsd: /'
+cat $w/ours.exec | sed 's/^/ours: /'
+if [ $rc = 0 ] && diff $w/nfsd.stat $w/ours.stat && diff $w/nfsd.exec $w/ours.exec &&
+    diff <(grep ' chown/[0-9]' $w/ours.stat) $w/local.stat; then
     echo "PASS setgid compare: $(wc -l <$w/ours.stat) entries as nfsd has them"
     grep -E '^[2467][0-7]{3} ' $w/ours.stat
 else
