@@ -8,6 +8,7 @@
 //! What may be locked under the state lock: ARCHITECTURE.md, "Lock order".
 
 use crate::{
+    digest::Digest,
     report::report,
     session::callback::{Backchannels, Callback},
     status,
@@ -134,8 +135,8 @@ pub(crate) struct Core {
     ticked: AtomicU64,
     /// What a test does to State's clock.
     clock: crate::seam::Clock,
-    /// Keys the request digests of this instance.
-    digest_key: [u8; 32],
+    /// Digests the tails of this instance's requests.
+    digest: Digest,
     /// OPENs answered SERVERFAULT: the export's open table was full.
     open_refused: crate::report::Counter,
 }
@@ -202,7 +203,7 @@ impl Core {
             start: OnceLock::new(),
             ticked: AtomicU64::new(0),
             clock: Default::default(),
-            digest_key,
+            digest: Digest::new(digest_key),
             open_refused: crate::report::Counter::new(),
         })
     }
@@ -216,14 +217,21 @@ impl Core {
     }
 
     /// What a slot keeps of a request to tell a retry from a new one.
-    pub(crate) fn identity(&self, request: &[u8]) -> Identity {
-        let rest = request.get(IDENTITY_BYTES..).map_or(0, |tail| {
-            let hash = blake3::keyed_hash(&self.digest_key, tail);
-            let mut half = [0; 16];
-            half.copy_from_slice(&hash.as_bytes()[..16]);
-            u128::from_be_bytes(half)
-        });
-        replay::identity(request, rest)
+    pub(crate) fn identity(&self, request: &[u8]) -> Result<Identity> {
+        let rest = match request.get(IDENTITY_BYTES..) {
+            Some(tail) => self.digest.of(tail).ok_or(status::SERVERFAULT)?,
+            None => 0,
+        };
+        Ok(replay::identity(request, rest))
+    }
+
+    /// Digest as a CPU without carry-less multiplication would; `false` if
+    /// the core is already shared.
+    #[cfg(test)]
+    pub(crate) fn use_fallback_digest_for_test(self: &mut Arc<Self>) -> bool {
+        let core = Arc::get_mut(self);
+        core.map(|core| core.digest = Digest::Blake3([0; 32]))
+            .is_some()
     }
 
     fn now(&self) -> u64 {

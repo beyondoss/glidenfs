@@ -343,7 +343,7 @@ fn bare(op: &Op<'_>, out: &mut Output, export: &Export, call: &mut Call<'_>) -> 
         conn: call.bindings.conn(),
         caller: session::caller(&principal, call.sys),
         // Only a slot compares requests.
-        identity: export.core.identity(&[]),
+        identity: export.core.identity(&[])?,
         bytes: call.len,
         ops: 1,
         sequence: None,
@@ -527,7 +527,7 @@ fn arrival(
     Ok(Arrival {
         conn: call.bindings.conn(),
         caller: session::caller(&principal, call.sys),
-        identity: export.core.identity(identity),
+        identity: export.core.identity(identity)?,
         bytes: call.len,
         ops: count,
         sequence: Some(glidenfs_state::Sequence {

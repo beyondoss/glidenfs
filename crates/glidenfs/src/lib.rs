@@ -23,6 +23,7 @@ mod admission;
 mod budget;
 mod buffers;
 mod core;
+mod digest;
 mod export;
 #[cfg(feature = "krb5i")]
 mod grant;

@@ -384,6 +384,42 @@ fn only_a_successful_sequence_renews_the_lease() -> Result<()> {
     Ok(())
 }
 
+// RFC 8881 §2.10.6.1.3.1: "If the replier determines the users are different
+// between the original request and a retry, then the replier MUST return
+// NFS4ERR_SEQ_FALSE_RETRY"; for one user's differing request it MAY, and this
+// server does. The two requests differ only in the last word of a long LOOKUP
+// name, past the 1,024 bytes a slot keeps, so only the digest of the tail can
+// tell them apart.
+#[test]
+fn a_request_differing_only_past_the_kept_bytes_is_a_false_retry() -> Result<()> {
+    const LOOKUP: u32 = 15;
+    // Both digests: the CPU's choice, then the one without carry-less multiply.
+    for fallback in [false, true] {
+        let mut f = Fixture::new()?;
+        assert!(!fallback || f.export.core.use_fallback_digest_for_test());
+        let session = f.slotted(1)?;
+        let send = |last: u32| -> Result<u32> {
+            let mut x = Output::default();
+            x.words(&[0, 1, 3, 53]);
+            x.0.extend_from_slice(&session);
+            x.words(&[1, 0, 0, 1]);
+            x.words(PUTROOTFH);
+            x.words(&[LOOKUP, 2048]);
+            x.words(&[u32::from_be_bytes(*b"aaaa"); 511]);
+            x.words(&[last]);
+            let out = f.dispatch(&x)?;
+            let mut reply = Input(&out.0);
+            reply.take(28)?;
+            reply.word()
+        };
+        let first = send(u32::from_be_bytes(*b"aaaa"))?;
+        assert_ne!(first, FALSE_RETRY.0);
+        assert_eq!(send(u32::from_be_bytes(*b"aaaa"))?, first, "the retry");
+        assert_eq!(send(u32::from_be_bytes(*b"aaab"))?, FALSE_RETRY.0);
+    }
+    Ok(())
+}
+
 // RFC 8881 §18.35.3: the server MAY return EXCHGID4_FLAG_BIND_PRINC_STATEID
 // and MUST set exactly one of the three pNFS role flags. Only defined bits
 // may appear.

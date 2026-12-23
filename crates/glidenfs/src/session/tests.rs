@@ -52,10 +52,14 @@ fn admit(
     (slot, serial, cache): (u32, u32, bool),
     (bytes, ops): (&[u8], u32),
 ) -> Admission {
+    let identity = match export.core.identity(bytes) {
+        Ok(identity) => identity,
+        Err(status) => return Admission::Refused(status),
+    };
     let arrival = glidenfs_state::Arrival {
         conn: Bindings::default().conn(),
         caller: caller(&test_principal(), None),
-        identity: export.core.identity(bytes),
+        identity,
         bytes: bytes.len(),
         ops,
         sequence: Some(glidenfs_state::Sequence {

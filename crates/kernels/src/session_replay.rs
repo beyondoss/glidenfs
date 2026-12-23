@@ -305,10 +305,11 @@ pub const IDENTITY_BYTES: usize = 1024;
 /// of the rest.
 ///
 /// **Assumption, not proven.** The caller computes `rest` outside this crate:
-/// a 128-bit keyed digest of the bytes from `IDENTITY_BYTES` on, under a key
-/// drawn at random at each server start. Two requests that differ only there
-/// are taken to have different digests; they collide with probability about
-/// 2^-128, and a client does not know the key. Length and prefix are exact.
+/// a 128-bit digest of the bytes from `IDENTITY_BYTES` on, from a universal
+/// hash or a pseudorandom function under a key drawn at random at each server
+/// start and never shown. Two requests that differ only there are taken to
+/// have different digests: for any two chosen without the key they collide
+/// with probability at most 2^-111. Length and prefix are exact.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Identity {
     /// The whole request's length.

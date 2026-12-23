@@ -102,11 +102,15 @@ fn alive(export: &Export, session: Sid) -> bool {
 
 /// SEQUENCE `serial` on `slot` of `session`, admitted and left to the caller.
 fn arrive(export: &Export, session: Sid, slot: u32, serial: u32, request: &[u8]) -> Admission {
+    let identity = match export.core.identity(request) {
+        Ok(identity) => identity,
+        Err(status) => return Admission::Refused(status),
+    };
     export.core.admit(
         glidenfs_state::Arrival {
             conn: Bindings::default().conn(),
             caller: caller(&test_principal(), None),
-            identity: export.core.identity(request),
+            identity,
             bytes: request.len() + 80,
             ops: 2,
             sequence: Some(glidenfs_state::Sequence {

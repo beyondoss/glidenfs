@@ -52,8 +52,13 @@ impl Files<'_> {
     /// climbed from a directory, and anything else is found again by the name
     /// it was recorded under, in a directory proved the same way.
     fn contained(&self, id: ObjectId, view: &View<Server>) -> Result<()> {
-        if view.kind == ObjectKind::Directory || self.volume.printed(&view.pin)?.is_some() {
-            return self.volume.contained(&view.pin);
+        // One look at the path: this runs for every WRITE, and each look is
+        // two system calls.
+        match self.volume.printed(&view.pin)? {
+            Some(true) => return Ok(()),
+            Some(false) => return Err(STALE),
+            None if view.kind == ObjectKind::Directory => return self.volume.climb(&view.pin),
+            None => {}
         }
         let edge = lock(&self.volume.catalog)?
             .route(&id)

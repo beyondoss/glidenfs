@@ -183,7 +183,7 @@ impl Export {
         let arrival = glidenfs_state::Arrival {
             conn: Bindings::default().conn(),
             caller: caller(&test_principal(), None),
-            identity: self.core.identity(b"held"),
+            identity: self.core.identity(b"held")?,
             bytes: 100,
             ops: 1,
             sequence: Some(glidenfs_state::Sequence {
@@ -254,7 +254,7 @@ impl Export {
         let arrival = glidenfs_state::Arrival {
             conn: Bindings::default().conn(),
             caller: caller(&test_principal(), None),
-            identity: self.core.identity(&[]),
+            identity: self.core.identity(&[])?,
             bytes: args.len(),
             ops: 1,
             sequence: None,

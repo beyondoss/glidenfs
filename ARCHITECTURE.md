@@ -773,9 +773,23 @@ written. A COMPOUND stops at the first error. Earlier effects can remain
 visible. State and replies are in memory only.
 
 A retry is recognised by the caller, the request's length, its first 1,024
-bytes and a keyed digest of the rest (the key is random per server start). The
-first three are exact; a request that differs only past 1,024 bytes is missed
-with probability about 2^-128, stated as an assumption of the replay kernel.
+bytes and a 128-bit digest of the rest, the tail. The first three are exact.
+A collision can only make the server treat a differing request as the retry it
+is not, and only among requests that already match in session, slot, sequence
+ID, length, first 1,024 bytes and caller (principal and AUTH_SYS credential,
+compared exactly), so the only victim is a client that reused a sequence ID
+against itself. The digest therefore has to keep apart two tails chosen without
+knowledge of its key, which a keyed universal hash does with a proven bound.
+
+The digest is GMAC (AES-256, `digest.rs`): GHASH of the tail under a key drawn
+when the export starts. For two different tails of at most L bytes it collides
+with probability at most (ceil(L/16)+1)/2^128, under 2^-111 for any record the
+server reads (AES under an unknown key taken as a random function). No tag is
+ever sent, so one fixed nonce is safe. A client learns only whether a retry of
+its own was accepted: q such guesses at the key succeed with probability at
+most q/2^111. On a CPU without carry-less multiplication the digest is keyed
+BLAKE3, which is faster there. The replay kernel states the bound as an
+assumption.
 
 A request is decoded before any operation runs (RFC 8881 §16.2.3, the
 second pass), up to the first operation whose arguments do not decode. It is
