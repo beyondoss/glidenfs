@@ -6,6 +6,7 @@
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
+#   server: a b        these server tests fail, under the disposable Kerberos realm
 #   model: retry       the state model fails in this scenario
 #   red: <property>    ... with this property broken (one line each)
 #   unreached: <name>  ... without ever reaching this witness (one line each)
@@ -103,6 +104,14 @@ for name in $names; do
     if [ -n "$tests" ]; then
         out=$(cargo test --locked -p glidenfs --test surface --no-fail-fast 2>&1)
         for test in $tests; do
+            grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
+        done
+    fi
+    server=$(sed -n 's/^server: //p' "$patch")
+    if [ -n "$server" ]; then
+        out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
+            --lib --no-fail-fast -- --exact $server 2>&1)
+        for test in $server; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi

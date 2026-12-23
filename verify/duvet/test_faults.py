@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs"]
-RED = ("verus: refused", "tests: ", "surface: ", "model: ", "sweep: ", "gate: ")
+RED = ("verus: refused", "tests: ", "surface: ", "server: ", "model: ", "sweep: ", "gate: ")
 
 
 def patches():

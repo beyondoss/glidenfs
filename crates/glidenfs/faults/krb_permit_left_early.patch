@@ -1,0 +1,12 @@
+server: nfs::tests::dispatch::gss::a_revoked_grant_drains_only_after_the_queued_replies_have_left
+--- a/crates/glidenfs/src/rpc/frame.rs
++++ b/crates/glidenfs/src/rpc/frame.rs
+@@ -129,6 +129,8 @@
+     /// and must not be sent.
+     pub(crate) fn protect(&mut self) -> bool {
+         #[cfg(feature = "krb5i")]
++        drop(self.permit.take());
++        #[cfg(feature = "krb5i")]
+         if let Some(seal) = self.seal.take() {
+             return seal.apply(&mut self.out);
+         }

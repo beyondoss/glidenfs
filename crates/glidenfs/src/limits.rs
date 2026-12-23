@@ -12,8 +12,15 @@ const TRANSFER: u32 = 1 << 20;
 /// transfer and 4 KiB for the headers around it.
 pub(crate) const MAX_REQUEST: u32 = TRANSFER + 4096;
 
-/// The largest request or reply that fits a small buffer: what a back channel,
-/// and an RPCSEC_GSS export's fore channel, are granted at most.
+/// The fore channel size an RPCSEC_GSS export grants at most. A context's
+/// cryptography takes one core, one message at a time, so one transfer in one
+/// request leaves client and server idle in turns; a quarter lets them
+/// overlap. Measured with a Linux client (krb5i, one 1 MiB job): 268 MB/s at
+/// 1 MiB, 398 at this size, 380 at 68 KiB; sixteen jobs: 576, 573, 456.
+pub(crate) const PROTECTED_REQUEST: u32 = 256 * 1024 + 4096;
+
+/// The largest request or reply that fits a small buffer: what a back channel
+/// is granted at most.
 pub(crate) const SMALL_REQUEST: u32 = 69_632;
 
 /// The largest RPC record the server reads. A record above `MAX_REQUEST` is

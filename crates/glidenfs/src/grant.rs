@@ -1,21 +1,25 @@
 //! A listener's grant: entered by each request, revoked once and for good. A
 //! leaf.
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 const REVOKED: usize = 1 << (usize::BITS - 1);
 
 #[derive(Default)]
-pub(crate) struct Grant(AtomicUsize);
-pub(crate) struct Permit<'a>(&'a AtomicUsize);
+pub(crate) struct Grant(Arc<AtomicUsize>);
+/// One request inside the grant. Its reply takes it along until it has left.
+pub(crate) struct Permit(Arc<AtomicUsize>);
 
 impl Grant {
-    pub(crate) fn enter(&self) -> Option<Permit<'_>> {
+    pub(crate) fn enter(&self) -> Option<Permit> {
         self.0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < REVOKED - 1).then(|| state + 1)
             })
             .ok()
-            .map(|_| Permit(&self.0))
+            .map(|_| Permit(Arc::clone(&self.0)))
     }
     pub(crate) fn revoke(&self) {
         self.0.fetch_or(REVOKED, Ordering::AcqRel);
@@ -25,7 +29,7 @@ impl Grant {
     }
 }
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }

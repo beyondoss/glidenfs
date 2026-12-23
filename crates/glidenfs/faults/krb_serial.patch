@@ -1,0 +1,12 @@
+server: nfs::tests::dispatch::gss::two_requests_of_one_kerberos_connection_overlap_and_a_replay_is_dropped
+--- a/crates/glidenfs/src/rpc.rs
++++ b/crates/glidenfs/src/rpc.rs
+@@ -554,7 +554,7 @@
+     //# framing headers.
+     let mut call = crate::nfs::Call::unauthenticated(record.0.len(), bindings);
+     call.source = link.source;
+-    call.defer = true;
++    call.defer = export.integrity.is_none();
+     #[cfg(feature = "krb5i")]
+     let checked = match &export.integrity {
+         Some(acceptor) => {

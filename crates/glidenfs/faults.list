@@ -1,3 +1,8 @@
+krb_serial
+krb_replay_accepted
+krb_ended_context_answers
+krb_permit_left_early
+krb_signed_read_on_reader
 owners_access_uses_real_ids
 owners_anonymous_read_runs_as_server
 owners_commit_unchecked

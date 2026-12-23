@@ -5,40 +5,28 @@
     clippy::unwrap_used
 )]
 use super::*;
-use crate::rpc::stream::{Memory, ReplyStream, Transport};
+use crate::rpc::stream::{Memory, ReplyStream};
 
-/// Workers that only count what they are offered.
-#[derive(Default)]
-struct Counting(std::sync::atomic::AtomicUsize);
-
-impl<T: Transport> crate::rpc::Hands<T> for Counting {
-    fn offer(
-        &self,
-        job: Box<crate::rpc::Job<T>>,
-    ) -> std::result::Result<(), Box<crate::rpc::Job<T>>> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Err(job)
-    }
-}
-
-fn negotiating(source: Option<IpAddr>) -> Arc<Mutex<Context>> {
+fn negotiating(source: Option<IpAddr>) -> Arc<Context> {
     let now = Instant::now();
-    Arc::new(Mutex::new(Context {
-        source,
-        principal: None,
-        gss: ServerCtx::new(None),
-        phase: Phase::Negotiating,
-        until: now + Duration::from_secs(30),
-        last_use: now,
-        back_seq: 0,
-        conf: false,
-        established: None,
-    }))
+    Arc::new(Context {
+        state: Mutex::new(State {
+            source,
+            principal: None,
+            phase: Phase::Negotiating,
+            until: now + Duration::from_secs(30),
+            last_use: now,
+            back_seq: 0,
+            conf: false,
+            established: None,
+        }),
+        gss: Mutex::new(ServerCtx::new(None)),
+    })
 }
 
-fn established(source: Option<IpAddr>) -> Arc<Mutex<Context>> {
+fn established(source: Option<IpAddr>) -> Arc<Context> {
     let ctx = negotiating(source);
-    if let Ok(mut c) = ctx.lock() {
+    if let Ok(mut c) = ctx.state.lock() {
         c.phase = Phase::Active(Window::default());
     }
     ctx
@@ -50,9 +38,9 @@ fn established(source: Option<IpAddr>) -> Arc<Mutex<Context>> {
 #[test]
 fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::Result<()> {
     let ip = |n: u8| Some(IpAddr::from([10, 0, 0, n]));
-    let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
+    let mut table: HashMap<Handle, Arc<Context>> = HashMap::new();
     let mut next = 0u8;
-    let mut add = |table: &mut HashMap<Handle, Arc<Mutex<Context>>>, ctx| {
+    let mut add = |table: &mut HashMap<Handle, Arc<Context>>, ctx| {
         next += 1;
         table.insert([next; 16], ctx);
     };
@@ -82,7 +70,7 @@ fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::R
     // A context whose lock is held is mid-step: it counts against the
     // export and against no source, so sixteen close the export to all.
     {
-        let mut table: HashMap<Handle, Arc<Mutex<Context>>> = HashMap::new();
+        let mut table: HashMap<Handle, Arc<Context>> = HashMap::new();
         let contexts: Vec<_> = (0..16u8)
             .map(|n| negotiating(Some(IpAddr::from([10, 0, 1, n]))))
             .collect();
@@ -90,7 +78,7 @@ fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::R
         for (n, ctx) in (0u8..).zip(&contexts) {
             assert!(negotiation_room(&table, None), "{n} mid-step contexts");
             table.insert([n; 16], Arc::clone(ctx));
-            held.extend(ctx.lock());
+            held.extend(ctx.state.lock());
         }
         assert!(!negotiation_room(&table, None), "the export cap of 16");
     }
@@ -104,10 +92,10 @@ fn negotiation_is_capped_per_source_and_per_export_not_by_established() -> io::R
         Err(_) => Err(io::Error::other("create")),
     };
     let (unused, context) = make()?;
-    crate::sync::lock_io(&context)?.close();
+    crate::sync::lock_io(&context.state)?.close();
     drop(context);
     let (owned, owned_context) = make()?;
-    crate::sync::lock_io(&owned_context)?.close();
+    crate::sync::lock_io(&owned_context.state)?.close();
     let (live, _) = make()?;
     let (fresh, _) = make()?;
     let table = crate::sync::lock_io(&acceptor.contexts)?;
@@ -159,7 +147,7 @@ fn a_continue_from_another_source_is_an_unknown_handle() -> io::Result<()> {
     let result = acceptor.establish(CONTINUE, &id, b"token", other, &mut out);
     assert!(matches!(result, Err(Failure::Credential)));
     assert!(out.0.is_empty(), "the foreign peer got a GSS reply");
-    let ctx = crate::sync::lock_io(&context)?;
+    let ctx = crate::sync::lock_io(&context.state)?;
     assert!(
         matches!(ctx.phase, Phase::Negotiating),
         "the foreign CONTINUE ended the owner's negotiation"
@@ -179,7 +167,7 @@ fn only_explicit_realms_are_accepted() {
 
 // The client half is written from RFC 2203 §5.3 against libgssapi. It
 // shares no encoder with the server.
-use crate::session::Bindings;
+use crate::{export::Export, session::Bindings};
 use libgssapi::{
     context::{ClientCtx, CtxInfo, SecurityContext},
     name::Name,
@@ -266,7 +254,7 @@ fn call(p: &mut Peer2, seq: u32, service: u32, proc: u32, args: &[u8]) -> io::Re
     assert!(
         (p.acceptor
             .dispatch(&request, &mut out, &p.export, &mut call)
-            && out.seal())
+            && out.protect())
     );
     let mut x = Input(&out.0);
     x.take(12).map_err(|_| io::Error::other("short"))?;
@@ -348,7 +336,7 @@ fn dead_contexts_are_refused() -> io::Result<()> {
     an_expired_context_leaves_the_table_whoever_holds_it()?;
     a_principal_at_its_context_cap_is_reported_as_that()?;
     let idle = IDLE_CONTEXT + Duration::from_secs(1);
-    type Age = fn(&mut Context, Duration);
+    type Age = fn(&mut State, Duration);
     let cases: [(Age, u32); 3] = [
         (|c, _| c.phase = Phase::Closed, 13),
         (|c, idle| c.last_use = Instant::now() - idle, 13),
@@ -360,7 +348,7 @@ fn dead_contexts_are_refused() -> io::Result<()> {
             .get(&p.handle)
             .cloned()
             .ok_or_else(|| io::Error::other("no context"))?;
-        age(&mut *crate::sync::lock_io(&context)?, idle);
+        age(&mut *crate::sync::lock_io(&context.state)?, idle);
         let mut cred = Vec::new();
         put(&mut cred, &[1, DATA, 5, INTEGRITY]);
         put_opaque(&mut cred, &p.handle);
@@ -406,7 +394,7 @@ fn answer(p: &mut Peer2, f: &Fields<'_>) -> io::Result<Vec<u32>> {
     if !(p
         .acceptor
         .dispatch(&request, &mut out, &p.export, &mut call)
-        && out.seal())
+        && out.protect())
     {
         return Ok(vec![u32::MAX]);
     }
@@ -825,7 +813,7 @@ fn privacy_arguments_that_are_not_encrypted_are_refused() -> io::Result<()> {
         assert!(
             (p.acceptor
                 .dispatch(&request, &mut out, &p.export, &mut call)
-                && out.seal())
+                && out.protect())
         );
         // A refused argument body is the peer's doing: counted, not silent.
         assert_eq!(
@@ -855,7 +843,11 @@ fn privacy_needs_a_confidential_context() -> io::Result<()> {
         let entry = table
             .get(&p.handle)
             .ok_or_else(|| io::Error::other("handle"))?;
-        entry.lock().map_err(|_| io::Error::other("lock"))?.conf = false;
+        entry
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("lock"))?
+            .conf = false;
     }
     assert_eq!(call(&mut p, 1, 2, 0, &[])?, b"");
     let error = call(&mut p, 2, 3, 0, &[]).err().map(|e| e.to_string());
@@ -924,7 +916,7 @@ fn clear_closes_every_context_even_past_a_poisoned_one() {
     for (i, h) in healthy.iter().enumerate() {
         table.insert([i as u8 + 1; 16], h.clone());
     }
-    assert!(close_all(&mut table, |c| *c = true).is_err());
+    assert!(close_all(&mut table, |m| m, |c| *c = true).is_err());
     assert!(table.is_empty());
     assert!(healthy.iter().all(|h| *h.lock().unwrap()));
 }
@@ -935,7 +927,7 @@ fn serve(p: &mut Peer2, request: &[u8]) -> (bool, crate::rpc::ReplyFrame) {
     out.words(&[0, 7, 1]);
     let mut bindings = Bindings::default();
     let mut call = Call::new(request.len(), &mut bindings);
-    let replied = p.acceptor.dispatch(request, &mut out, &p.export, &mut call) && out.seal();
+    let replied = p.acceptor.dispatch(request, &mut out, &p.export, &mut call) && out.protect();
     (replied, out)
 }
 
@@ -998,7 +990,7 @@ fn verifiers_are_sent_up_to_400_bytes() -> io::Result<()> {
 fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
     let base = Instant::now();
     let epsilon = Duration::from_nanos(1);
-    type Age = fn(&mut Context, Instant);
+    type Age = fn(&mut State, Instant);
     let cases: [(&str, Age, Instant); 2] = [
         (
             "lifetime",
@@ -1021,7 +1013,7 @@ fn contexts_are_recycled_at_the_instant_they_end() -> io::Result<()> {
                     .get(&handle)
                     .ok_or_else(|| io::Error::other("no context"))?;
                 let start = if name == "idle" { base } else { end };
-                age(&mut *crate::sync::lock_io(context)?, start);
+                age(&mut *crate::sync::lock_io(&context.state)?, start);
             }
             p.acceptor
                 .create_at(None, now)
@@ -1052,13 +1044,13 @@ fn an_expired_context_leaves_the_table_whoever_holds_it() -> io::Result<()> {
             .cloned()
             .ok_or_else(|| io::Error::other("no context"))?;
         let now = base + IDLE_CONTEXT * 2;
-        crate::sync::lock_io(&held)?.until = if expired { now } else { now + IDLE_CONTEXT };
+        crate::sync::lock_io(&held.state)?.until = if expired { now } else { now + IDLE_CONTEXT };
         p.acceptor
             .create_at(None, now)
             .map_err(|_| io::Error::other("create"))?;
         let present = crate::sync::lock_io(&p.acceptor.contexts)?.contains_key(&p.handle);
         assert_eq!(present, kept, "expired {expired}");
-        let ctx = crate::sync::lock_io(&held)?;
+        let ctx = crate::sync::lock_io(&held.state)?;
         assert_eq!(ctx.established.is_some(), kept, "expired {expired}");
     }
     Ok(())
@@ -1107,11 +1099,6 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
         hooks += 1;
         Err(io::Error::other("cannot set the idle timeout"))
     };
-    // There are workers: the integrity branch must still never offer a call
-    // to them, whatever it is (RFC 2203 §5.3.3.1: the sequence window and the
-    // MIC are per context and ordered, so verification and sealing stay on
-    // the reader).
-    let hands = Counting::default();
     let replies = Arc::new(ReplyStream::new(Memory(std::sync::Mutex::new(&mut sent))));
     let buffers = Arc::default();
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1122,7 +1109,7 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
             stop: &stop,
             replies: &replies,
             buffers: &buffers,
-            workers: Some(&hands),
+            workers: None,
         },
         &mut Bindings::default(),
         &mut crate::rpc::Link {
@@ -1131,8 +1118,6 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
             on_auth: &mut on_auth,
         },
     );
-    let submitted = hands.0.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(submitted, 0, "an integrity call was handed to a worker");
     drop(replies);
     let error = result.err().map(|e| e.to_string());
     assert_eq!(error.as_deref(), Some("cannot set the idle timeout"));

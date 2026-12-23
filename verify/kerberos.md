@@ -83,7 +83,7 @@ and a new connection after revocation while the second user continues
 to write. The file checks cover visibility, without simulating loss of
 the host or storage.
 
-The server accepts integrity protection only. Each export holds up to
+Each export holds up to
 64 contexts. Negotiation expires after 30 seconds. Active contexts
 expire after 180 idle seconds, one hour or their shorter GSS lifetime.
 Unused contexts are collected on subsequent initialization. A client

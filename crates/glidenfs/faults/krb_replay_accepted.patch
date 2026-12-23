@@ -1,0 +1,13 @@
+server: nfs::tests::dispatch::gss::two_requests_of_one_kerberos_connection_overlap_and_a_replay_is_dropped
+--- a/crates/glidenfs/src/rpc/krb5i/context.rs
++++ b/crates/glidenfs/src/rpc/krb5i/context.rs
+@@ -21,9 +21,6 @@
+             self.high = seq;
+         }
+         let bit = 1_u64.checked_shl(self.high - seq).ok_or(Failure::Silent)?;
+-        if self.seen & bit != 0 {
+-            return Err(Failure::Silent);
+-        }
+         self.seen |= bit;
+         Ok(())
+     }

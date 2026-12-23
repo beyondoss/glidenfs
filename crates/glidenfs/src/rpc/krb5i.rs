@@ -1,24 +1,26 @@
 //! RFC 2203 v1. A listener permits a set of 1 to 64 machine principals;
 //! [`admission::admit`] decides when a context completes. Contexts belong to
 //! that export, independently of TCP connections.
+//! A call is authenticated on its connection's reader, in arrival order; it
+//! then runs where any call runs, and its reply is protected by the thread
+//! that posts it.
 //! All three Kerberos services are implemented: krb5 (authentication, RFC
 //! 2203 §5.3.2.1), krb5i (integrity, §5.3.2.2) and krb5p (privacy, §5.3.2.3).
 //! Which of them an export accepts is the grant's `Services`, judged per call by
 //! `admission::judge` (glidenfs_kernels::admission).
 mod context;
-use super::{AUTH_BODY_MAX, NFS_PROGRAM, NFS_VERSION, PROC_UNAVAIL, ReplyFrame};
+use super::{AUTH_BODY_MAX, Checked, NFS_PROGRAM, NFS_VERSION, ReplyFrame, Verified};
 use crate::{
     admission::{Counted, Slot},
-    export::Export,
     nfs::Call,
     xdr::{Input, Output, Status},
 };
 pub(crate) use context::Peer;
-use context::{Context, Phase, Window};
+use context::{Arguments, Context, Phase, State, Window};
 use glidenfs_kernels::admission::{self, Decision, Evidence, Flavor, Grant, Principal};
 use glidenfs_kernels::admission::{INTEGRITY, NONE, PRIVACY, Services, Verdict};
 use libgssapi::{
-    context::{CtxFlags, SecurityContext, ServerCtx},
+    context::{CtxFlags, CtxInfo, SecurityContext, ServerCtx},
     credential::{Cred, CredUsage},
     name::Name,
     oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL, OidSet},
@@ -166,7 +168,7 @@ pub(crate) struct Acceptor {
     service: Cred,
     target: Vec<u8>,
     admission: Grant,
-    contexts: Mutex<HashMap<Handle, Arc<Mutex<Context>>>>,
+    contexts: Mutex<HashMap<Handle, Arc<Context>>>,
     /// Established contexts per principal, capped by the admission kernel.
     established: Counted<Vec<u8>>,
     /// Calls refused for their credential, verifier or context, whoever sent
@@ -191,16 +193,16 @@ fn principal(name: &str) -> io::Result<Name> {
 }
 
 /// Whether another context may start negotiating (before authentication).
-/// A context whose lock is held is mid-step: it counts against the export,
-/// not against any one source. Established contexts never count, so an INIT
-/// cannot displace or starve them.
-fn negotiation_room(table: &HashMap<Handle, Arc<Mutex<Context>>>, source: Option<IpAddr>) -> bool {
+/// A context whose state is locked may be mid-step: it counts against the
+/// export, not against any one source. Established contexts never count, so
+/// an INIT cannot displace or starve them.
+fn negotiation_room(table: &HashMap<Handle, Arc<Context>>, source: Option<IpAddr>) -> bool {
     let (mut export, mut mine) = (0, 0);
     for entry in table.values() {
-        match entry.try_lock() {
-            Ok(ctx) if matches!(ctx.phase, Phase::Negotiating) => {
+        match entry.state.try_lock() {
+            Ok(state) if matches!(state.phase, Phase::Negotiating) => {
                 export += 1;
-                mine += usize::from(ctx.source == source);
+                mine += usize::from(state.source == source);
             }
             Err(TryLockError::WouldBlock) => export += 1,
             // A poisoned context still counts, so the table fails closed.
@@ -217,14 +219,15 @@ fn negotiation_room(table: &HashMap<Handle, Arc<Mutex<Context>>>, source: Option
 /// Close every entry, then empty the table, even when an entry is poisoned.
 /// A poisoned context still reaches a callback `Peer`, so skipping it would
 /// leave it `Active`. The first failure is returned after the sweep.
-fn close_all<C>(
-    table: &mut HashMap<Handle, Arc<Mutex<C>>>,
-    close: impl Fn(&mut C),
+fn close_all<C, S>(
+    table: &mut HashMap<Handle, Arc<C>>,
+    state: impl Fn(&C) -> &Mutex<S>,
+    close: impl Fn(&mut S),
 ) -> io::Result<()> {
     let mut first = None;
     for entry in table.values() {
-        match crate::sync::lock_io(entry) {
-            Ok(mut ctx) => close(&mut ctx),
+        match crate::sync::lock_io(state(entry)) {
+            Ok(mut state) => close(&mut state),
             Err(e) => {
                 first.get_or_insert(e);
             }
@@ -238,7 +241,7 @@ impl Acceptor {
     pub(crate) fn clear(&self) -> io::Result<()> {
         let mut table = crate::sync::lock_io(&self.contexts)?;
         // A callback holds its context beyond this table. Close it too.
-        close_all(&mut table, Context::close)
+        close_all(&mut table, |context| &context.state, State::close)
     }
 
     /// The live context a client's `gcbp_handle_from_server` names (RFC 8881 §18.33.3).
@@ -310,36 +313,32 @@ impl Acceptor {
             Verdict::Deny => Err(Failure::Rejected),
         }
     }
-    fn lookup(&self, handle: &[u8]) -> Result<Arc<Mutex<Context>>> {
+    fn lookup(&self, handle: &[u8]) -> Result<Arc<Context>> {
         // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
         let table = crate::sync::lock(&self.contexts).or(Err(Failure::Context))?;
         table.get(handle).cloned().ok_or(Failure::Credential)
     }
-    fn create(&self, source: Option<IpAddr>) -> Result<(Handle, Arc<Mutex<Context>>)> {
+    fn create(&self, source: Option<IpAddr>) -> Result<(Handle, Arc<Context>)> {
         self.create_at(source, Instant::now())
     }
     /// `create` at the instant `now`: the contexts that are no longer usable
     /// then are recycled first.
-    fn create_at(
-        &self,
-        source: Option<IpAddr>,
-        now: Instant,
-    ) -> Result<(Handle, Arc<Mutex<Context>>)> {
+    fn create_at(&self, source: Option<IpAddr>, now: Instant) -> Result<(Handle, Arc<Context>)> {
         // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
         let mut table = crate::sync::lock(&self.contexts).or(Err(Failure::Context))?;
-        table.retain(|_, entry| match entry.try_lock() {
+        table.retain(|_, entry| match entry.state.try_lock() {
             // Expired: it goes, whoever else holds it, and gives its
             // principal's place back. A callback finds it closed (`Peer`).
-            Ok(mut ctx) if now >= ctx.until => {
-                ctx.close();
+            Ok(mut state) if now >= state.until => {
+                state.close();
                 false
             }
-            // Closed or idle: only unused handles. A request can release the
-            // GSS mutex while retaining an Arc through reply signing.
-            Ok(ctx) => {
+            // Closed or idle: only unused handles. A running request holds
+            // one until its reply is protected.
+            Ok(state) => {
                 Arc::strong_count(entry) > 1
-                    || !matches!(ctx.phase, Phase::Closed)
-                        && now.saturating_duration_since(ctx.last_use) < IDLE_CONTEXT
+                    || !matches!(state.phase, Phase::Closed)
+                        && now.saturating_duration_since(state.last_use) < IDLE_CONTEXT
             }
             // Mid-step, or poisoned and still held.
             Err(TryLockError::WouldBlock) => true,
@@ -352,17 +351,19 @@ impl Acceptor {
         if table.len() >= MAX_CONTEXTS || !negotiation_room(&table, source) {
             return Err(Failure::Rejected);
         }
-        let ctx = Arc::new(Mutex::new(Context {
-            source,
-            principal: None,
-            gss: ServerCtx::new(Some(self.service.clone())),
-            phase: Phase::Negotiating,
-            until: now + Duration::from_secs(30),
-            last_use: now,
-            back_seq: 0,
-            conf: false,
-            established: None,
-        }));
+        let ctx = Arc::new(Context {
+            state: Mutex::new(State {
+                source,
+                principal: None,
+                phase: Phase::Negotiating,
+                until: now + Duration::from_secs(30),
+                last_use: now,
+                back_seq: 0,
+                conf: false,
+                established: None,
+            }),
+            gss: Mutex::new(ServerCtx::new(Some(self.service.clone()))),
+        });
         table.insert(id, Arc::clone(&ctx));
         Ok((id, ctx))
     }
@@ -384,20 +385,22 @@ impl Acceptor {
             ),
             _ => return Err(Failure::BadCred),
         };
-        // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
-        let mut ctx = crate::sync::lock(&context).or(Err(Failure::Context))?;
+        // Held over the whole step: `negotiation_room` reads a locked state
+        // as a negotiation under way.
+        let mut state = context.state()?;
         // A negotiation belongs to the address that began it. Anyone else's
         // CONTINUE is an unknown handle and leaves the context untouched.
-        if ctx.source != source
-            || !matches!(ctx.phase, Phase::Negotiating)
-            || Instant::now() >= ctx.until
+        if state.source != source
+            || !matches!(state.phase, Phase::Negotiating)
+            || Instant::now() >= state.until
         {
             return Err(Failure::Credential);
         }
         // Fail closed even when a completed context fails a subsequent
         // identity check. Preserve the final mutual authentication token.
-        ctx.close();
-        let reply = match crate::identity::as_server(|| ctx.gss.step(token, None)) {
+        state.close();
+        let mut gss = context.gss()?;
+        let reply = match crate::identity::as_server(|| gss.step(token, None)) {
             Ok(token) => token,
             Err(error) => {
                 // RFC 2203 §5.2.3.1. GSS negotiation failure is a result
@@ -412,12 +415,15 @@ impl Acceptor {
         if reply.len() > MAX_TOKEN {
             return Err(Failure::Context);
         }
-        let complete = ctx.gss.is_complete();
-        if complete {
-            self.complete(&mut ctx, out)?;
+        let complete = gss.is_complete();
+        let info = complete.then(|| gss.info());
+        drop(gss);
+        if let Some(info) = info {
+            let info = info.map_err(fault("context info", Failure::Context))?;
+            self.complete(&context, &mut state, info, out)?;
         } else {
             out.words(&[0, 0, 0, 0]);
-            ctx.phase = Phase::Negotiating;
+            state.phase = Phase::Negotiating;
         }
         out.opaque(&id)?;
         out.words(&[u32::from(!complete), 0, WINDOW]);
@@ -427,11 +433,13 @@ impl Acceptor {
 
     /// The last step of a negotiation: the established context must meet the
     /// grant's requirements and its principal must be in the grant.
-    fn complete(&self, ctx: &mut Context, out: &mut Output) -> Result<()> {
-        let info = ctx
-            .gss
-            .info()
-            .map_err(fault("context info", Failure::Context))?;
+    fn complete(
+        &self,
+        context: &Context,
+        state: &mut State,
+        info: CtxInfo,
+        out: &mut Output,
+    ) -> Result<()> {
         #[cfg(test)]
         let info = seam::alter(info);
         if !info.open
@@ -462,66 +470,70 @@ impl Acceptor {
         let Decision::Admit(who) = who else {
             return Err(Failure::Rejected);
         };
-        ctx.principal = Some(Arc::new(who));
-        ctx.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
-        ctx.verifier(WINDOW, out)?;
-        ctx.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
+        state.principal = Some(Arc::new(who));
+        state.conf = info.flags.contains(CtxFlags::GSS_C_CONF_FLAG);
+        context.verifier(WINDOW, out)?;
+        // accept_stat SUCCESS: the response follows.
+        out.word(0);
+        state.until = Instant::now() + info.lifetime.min(Duration::from_secs(3600));
         // One principal cannot hold every context of the export. The
         // place is the last thing taken: nothing after it can fail.
-        ctx.established = Some(
+        state.established = Some(
             self.established
                 .acquire(&source.to_vec())
                 .ok_or(Failure::Rejected)?,
         );
-        ctx.phase = Phase::Active(Window::default());
+        state.phase = Phase::Active(Window::default());
         Ok(())
     }
 
-    pub(super) fn dispatch(
+    /// Authenticate the call in `record` (RFC 2203 §5.3.3.1), leaving only
+    /// its arguments at the end of it, or answer it.
+    pub(super) fn authenticate_record(
         &self,
-        request: &[u8],
+        record: &mut Vec<u8>,
         out: &mut ReplyFrame,
-        export: &Export,
         call: &mut Call<'_>,
-    ) -> bool {
-        let Err(failure) = self.authenticate(request, out, export, call) else {
-            return true;
+    ) -> Checked {
+        let failure = match self.authenticate(record, out, call) {
+            Ok(checked) => return checked,
+            Err(failure) => failure,
         };
         let Some(reason) = failure.reason() else {
-            return false;
+            return Checked::Silent;
         };
         // The peer caused this, so it is counted, not logged per event.
         self.credential_failures
             .bump("credential_failures", &failure);
         out.0.truncate(12);
         out.words(&[1, 1, reason]);
-        true
+        Checked::Answered
     }
 
     fn authenticate(
         &self,
-        request: &[u8],
+        record: &mut Vec<u8>,
         out: &mut ReplyFrame,
-        export: &Export,
         call: &mut Call<'_>,
-    ) -> Result<()> {
-        let mut x = Input(request);
+    ) -> Result<Checked> {
+        let mut x = Input(record);
         x.take(8)?;
         if x.word()? != 2 {
             out.words(&[1, 0, 2, 2]);
-            return Ok(());
+            return Ok(Checked::Answered);
         }
-        let head = CallHeader::parse(request, x)?;
+        let head = CallHeader::parse(record, x)?;
         if head.is_null_call() {
             head.answer_null(out);
-            return Ok(());
+            return Ok(Checked::Answered);
         }
         if head.flavor != GSS {
             return Err(Failure::Weak);
         }
         let cred = Credential::parse(Input(head.cred))?;
         if matches!(cred.control, INIT | CONTINUE) {
-            return self.negotiate(&head, &cred, call, out);
+            self.negotiate(&head, &cred, call, out)?;
+            return Ok(Checked::Answered);
         }
         if !matches!(cred.control, DATA | DESTROY)
             || (cred.control == DESTROY && head.procedure != 0)
@@ -532,7 +544,39 @@ impl Acceptor {
         if head.verifier != GSS {
             return Err(Failure::BadVerifier);
         }
-        self.serve(&head, &cred, export, call, out)
+        let (program, version, procedure) = (head.program, head.version, head.procedure);
+        let Some((context, verifier, arguments)) = self.data_call(&head, &cred, call, out)? else {
+            return Ok(Checked::Answered);
+        };
+        // The credential borrows the record, which is rewritten next.
+        let (service, seq) = (cred.service, cred.seq);
+        let (args, trailer) = match arguments {
+            Arguments::Within(args) => {
+                record.truncate(args.end);
+                let trailer = if service == INTEGRITY { verifier } else { 0 };
+                (args.start, trailer)
+            }
+            Arguments::Unwrapped { plain, trailer } => {
+                record.clear();
+                record.extend_from_slice(&plain);
+                // The arguments follow seq_num.
+                (4, trailer)
+            }
+        };
+        call.trailer = trailer;
+        Ok(Checked::Run(Verified {
+            program,
+            version,
+            procedure,
+            args,
+            seal: Some(Seal {
+                context,
+                service,
+                seq,
+                body: 0,
+                trailer,
+            }),
+        }))
     }
 
     /// RFC 2203 §5.2.2: INIT and CONTINUE carry a NULL call whose verifier
@@ -560,132 +604,114 @@ impl Acceptor {
             })
     }
 
-    /// A DATA or DESTROY call on an established context.
-    fn serve(
+    /// A DATA or DESTROY call on an established context: its verifier is
+    /// written and its arguments decoded. `None`: it is answered.
+    fn data_call(
         &self,
         head: &CallHeader<'_>,
         cred: &Credential<'_>,
-        export: &Export,
         call: &mut Call<'_>,
         out: &mut ReplyFrame,
-    ) -> Result<()> {
+    ) -> Result<Option<(Arc<Context>, usize, Arguments)>> {
         let (seq, service) = (cred.seq, cred.service);
-        let entry = self.lookup(cred.handle)?;
-        // discard: the poisoned lock is reported by sync::lock; a context fault is counted by dispatch
-        let mut ctx = crate::sync::lock(&entry).or(Err(Failure::Context))?;
-        let now = Instant::now();
-        ctx.check_usable(now)?;
-        ctx.accept_call(head, seq, service)?;
+        let context = self.lookup(cred.handle)?;
+        let principal = context.accept_call(head, seq, service)?;
         // One kernel decision for who may call and under which service.
-        let wrongsec = self.wrongsec(ctx.principal.as_deref(), service)?;
-        ctx.last_use = now;
+        let wrongsec = self.wrongsec(principal.as_deref(), service)?;
         call.authenticated = true;
-        call.admit(ctx.principal.clone());
+        call.admit(principal);
         // RFC 8881 §2.6.3.1: a refused service is not an RPC error. The call
         // runs and each put-filehandle operation answers WRONGSEC.
         call.wrongsec = wrongsec;
-        let verifier_size = ctx.verifier(seq, out)?;
-        call.trailer = if service == INTEGRITY {
-            verifier_size
-        } else {
-            0
-        };
-        let status = out.0.len() - 4;
-        out.accepted_at(status);
+        let verifier = context.verifier(seq, out)?;
+        out.accepted_at(out.0.len());
+        // Another program or version is answered before anything is decoded.
         if head.program != NFS_PROGRAM || head.version != NFS_VERSION {
-            out.0.truncate(status);
-            if head.program != NFS_PROGRAM {
-                out.word(1)
-            } else {
-                out.words(&[2, 4, 4])
-            }
-            return Ok(());
+            let none = head.record.len()..head.record.len();
+            return Ok(Some((context, verifier, Arguments::Within(none))));
         }
         if cred.control == DESTROY {
             Input(head.body).end()?;
-            ctx.close();
-            return Ok(());
+            context.state()?.close();
+            out.word(0);
+            return Ok(None);
         }
-        let arguments = match ctx.arguments(Input(head.body), seq, service) {
-            Ok(arguments) => arguments,
+        match context.arguments(
+            head.record,
+            head.record.len() - head.body.len(),
+            seq,
+            service,
+        ) {
+            Ok(arguments) => Ok(Some((context, verifier, arguments))),
             Err(failure) => {
                 // The peer caused this: counted like any refused credential.
                 self.credential_failures
                     .bump("credential_failures", &failure);
                 out.garbage_args();
-                return Ok(());
+                Ok(None)
             }
-        };
-        // The reply token has the request token's overhead.
-        call.trailer = arguments.trailer.unwrap_or(call.trailer);
-        // Avoid holding either GSS mutex during filesystem work.
-        drop(ctx);
-        if service != NONE {
-            out.words(&[0, seq]);
         }
-        let body = status + if service == NONE { 4 } else { 8 };
-        if !run_procedure(head.procedure, arguments.input(), out, export, call, status) {
-            return Ok(());
-        }
-        if service != NONE {
-            out.seal_with(Seal {
-                context: entry,
-                service,
-                body,
-                trailer: call.trailer,
-            });
-        }
-        Ok(())
     }
 }
 
-/// RFC 2203 §5.3.2: what the Kerberos services add to a reply, applied to the
-/// finished results just before the send.
+/// RFC 2203 §5.3.2: what the Kerberos services add to one call's reply,
+/// applied to the finished results just before the send, on whichever thread
+/// sends it.
 pub(crate) struct Seal {
-    context: Arc<Mutex<Context>>,
+    context: Arc<Context>,
     service: u32,
+    seq: u32,
     /// Where the protected results start, and the bytes protection adds.
     body: usize,
     trailer: usize,
 }
 
 impl Seal {
+    /// The results start here: under integrity and privacy they follow their
+    /// length and the sequence number (§5.3.3.4.2, §5.3.3.4.3).
+    pub(super) fn begin(&mut self, out: &mut Output) {
+        if self.service != NONE {
+            out.words(&[0, self.seq]);
+            self.body = out.0.len() - 4;
+        }
+    }
+
+    pub(super) fn protects_results(&self) -> bool {
+        self.service != NONE
+    }
+
     /// `false`: a reply that cannot be protected exactly as negotiated is
     /// dropped. `sync::lock` and `protect_results` have reported why.
+    ///
+    /// A context destroyed or expired while the call ran denies it instead
+    /// (§5.3.3.3): the client makes a new one and retries, and the slot
+    /// answers the retry.
     pub(super) fn apply(self, out: &mut Output) -> bool {
-        let Ok(mut ctx) = crate::sync::lock(&self.context) else {
+        let Ok(mut state) = self.context.state() else {
             return false;
         };
-        ctx.protect_results(self.service, out, self.body, self.trailer)
-            .is_ok()
-    }
-}
-
-fn run_procedure(
-    procedure: u32,
-    mut args: Input<'_>,
-    out: &mut ReplyFrame,
-    export: &Export,
-    call: &mut Call<'_>,
-    status: usize,
-) -> bool {
-    let result = match procedure {
-        0 => args.end(),
-        1 => crate::nfs::compound(&mut args, out, export, call),
-        _ => {
-            out.0.truncate(status);
-            out.word(PROC_UNAVAIL);
-            return false;
+        let ended = state.ended(Instant::now());
+        drop(state);
+        if let Some(failure) = ended {
+            let Some(reason) = failure.reason() else {
+                return false;
+            };
+            // Record mark, xid, REPLY; then MSG_DENIED, AUTH_ERROR.
+            out.0.truncate(12);
+            out.words(&[1, 1, reason]);
+            return true;
         }
-    };
-    if result.is_err() {
-        out.garbage_args();
-        return false;
+        self.service == NONE
+            || self
+                .context
+                .protect_results(self.service, out, self.body, self.trailer)
+                .is_ok()
     }
-    true
 }
 
 struct CallHeader<'a> {
+    /// The whole call record.
+    record: &'a [u8],
     program: u32,
     version: u32,
     procedure: u32,
@@ -712,6 +738,7 @@ impl<'a> CallHeader<'a> {
         let verifier = x.word()?;
         let mic = x.opaque(AUTH_BODY_MAX)?;
         Ok(Self {
+            record: request,
             program,
             version,
             procedure,
@@ -787,6 +814,34 @@ impl Acceptor {
             .map_err(|failure| io::Error::other(failure.to_string()))
     }
 
+    /// One record as the reader serves it, the COMPOUND run in place.
+    pub(super) fn dispatch(
+        &self,
+        request: &[u8],
+        out: &mut ReplyFrame,
+        export: &crate::export::Export,
+        call: &mut Call<'_>,
+    ) -> bool {
+        let mut record = request.to_vec();
+        match self.authenticate_record(&mut record, out, call) {
+            Checked::Answered => true,
+            Checked::Silent => false,
+            Checked::Run(verified) => {
+                super::procedure(&record, verified, out, export, call);
+                true
+            }
+        }
+    }
+
+    /// The context `handle` names reaches the end of its lifetime now.
+    pub(crate) fn expire_for_test(&self, handle: &[u8]) -> io::Result<()> {
+        let context = self
+            .lookup(handle)
+            .map_err(|f| io::Error::other(f.to_string()))?;
+        crate::sync::lock_io(&context.state)?.until = Instant::now();
+        Ok(())
+    }
+
     /// Run the handshake in process and register the result as an established context.
     pub(crate) fn adopt_for_test(
         &self,
@@ -806,11 +861,12 @@ impl Acceptor {
         let (id, context) = self
             .create(None)
             .map_err(|f| io::Error::other(format!("no context table place: {f}")))?;
-        let mut ctx = crate::sync::lock_io(&context)?;
-        ctx.gss = server;
+        let info = server.info().map_err(io::Error::other)?;
+        *crate::sync::lock_io(&context.gss)? = server;
         // The same requirements and admission the handshake's last step
         // applies: the flags, the target, the lifetime and a granted principal.
-        self.complete(&mut ctx, &mut Output::default())
+        let mut state = crate::sync::lock_io(&context.state)?;
+        self.complete(&context, &mut state, info, &mut Output::default())
             .map_err(|f| io::Error::other(format!("context refused by the grant: {f}")))?;
         Ok(id)
     }

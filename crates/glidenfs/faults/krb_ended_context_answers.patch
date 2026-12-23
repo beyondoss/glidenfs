@@ -1,0 +1,12 @@
+server: nfs::tests::dispatch::gss::a_context_that_ends_while_a_request_runs_denies_it_and_the_retry_replays
+--- a/crates/glidenfs/src/rpc/krb5i.rs
++++ b/crates/glidenfs/src/rpc/krb5i.rs
+@@ -693,7 +693,7 @@
+         };
+         let ended = state.ended(Instant::now());
+         drop(state);
+-        if let Some(failure) = ended {
++        if let Some(failure) = ended.filter(|_| false) {
+             let Some(reason) = failure.reason() else {
+                 return false;
+             };

@@ -26,6 +26,9 @@ pub(crate) struct ReplyFrame {
     accept_at: Option<usize>,
     #[cfg(feature = "krb5i")]
     seal: Option<super::krb5i::Seal>,
+    /// The revocation barrier holds until this reply has left or is dropped.
+    #[cfg(feature = "krb5i")]
+    permit: Option<crate::grant::Permit>,
 }
 
 impl ReplyFrame {
@@ -36,7 +39,15 @@ impl ReplyFrame {
             accept_at: None,
             #[cfg(feature = "krb5i")]
             seal: None,
+            #[cfg(feature = "krb5i")]
+            permit: None,
         }
+    }
+
+    /// The call this answers entered its listener's grant.
+    #[cfg(feature = "krb5i")]
+    pub(crate) fn hold(&mut self, permit: crate::grant::Permit) {
+        self.permit = Some(permit);
     }
 
     /// Start the reply to `xid`, with room for the record mark.
@@ -46,6 +57,7 @@ impl ReplyFrame {
         self.accept_at = None;
         #[cfg(feature = "krb5i")]
         {
+            self.permit = None;
             self.seal = None;
         }
     }
@@ -64,6 +76,10 @@ impl ReplyFrame {
 
     /// Replace whatever was encoded with an accepted GARBAGE_ARGS.
     pub(crate) fn garbage_args(&mut self) {
+        #[cfg(feature = "krb5i")]
+        {
+            self.seal = None;
+        }
         if let Some(at) = self.accept_at {
             self.out.0.truncate(at);
         } else {
@@ -79,9 +95,20 @@ impl ReplyFrame {
         self.out.enlarge(share)
     }
 
+    /// The results that follow are protected as `seal` says, last of all.
     #[cfg(feature = "krb5i")]
-    pub(crate) fn seal_with(&mut self, seal: super::krb5i::Seal) {
+    pub(crate) fn seal_with(&mut self, mut seal: super::krb5i::Seal) {
+        seal.begin(&mut self.out);
         self.seal = Some(seal);
+    }
+
+    /// Whether protecting this reply costs work over its results.
+    pub(super) fn protects_results(&self) -> bool {
+        #[cfg(feature = "krb5i")]
+        if let Some(seal) = &self.seal {
+            return seal.protects_results();
+        }
+        false
     }
 
     pub(super) fn is_large(&self) -> bool {
@@ -97,10 +124,11 @@ impl ReplyFrame {
         }
     }
 
-    /// Protect the results, the last step before the send. `false`: the reply
-    /// cannot be protected as negotiated and must not be sent.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn seal(&mut self) -> bool {
+    /// Protect the results, the last step before the send, on the thread that
+    /// posts the reply. `false`: the reply cannot be protected as negotiated
+    /// and must not be sent.
+    pub(crate) fn protect(&mut self) -> bool {
+        #[cfg(feature = "krb5i")]
         if let Some(seal) = self.seal.take() {
             return seal.apply(&mut self.out);
         }

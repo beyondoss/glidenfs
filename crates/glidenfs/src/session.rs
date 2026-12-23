@@ -14,7 +14,7 @@ use crate::{
     budget::Budget,
     core::{Running, Server},
     export::Export,
-    limits::{MAX_REQUEST, SMALL_REQUEST},
+    limits::{MAX_REQUEST, PROTECTED_REQUEST},
     random::random,
     xdr::{BAD_XDR, Input, Output, Result},
 };
@@ -213,6 +213,15 @@ fn offered(
     }))
 }
 
+/// The fore channel granted for `offer` (see [`PROTECTED_REQUEST`]).
+fn fore_for(export: &Export, offer: Channel) -> Channel {
+    if export.protected() {
+        capped(offer, PROTECTED_REQUEST)
+    } else {
+        offer
+    }
+}
+
 /// CREATE_SESSION (RFC 8881 §18.36).
 pub(crate) fn create_session(
     export: &Export,
@@ -355,16 +364,6 @@ pub(crate) fn backchannel_ctl(
     operate(export, running, op)?;
     export.core.backchannels.reconfigure(session, callback);
     Ok(())
-}
-
-/// An RPCSEC_GSS export verifies and seals on the reader, one request at a
-/// time, so its fore channel stays within a small buffer.
-fn fore_for(export: &Export, fore: Channel) -> Channel {
-    if export.protected() {
-        capped(fore, SMALL_REQUEST)
-    } else {
-        fore
-    }
 }
 
 /// `channel` with its request and reply sizes at most `largest`.

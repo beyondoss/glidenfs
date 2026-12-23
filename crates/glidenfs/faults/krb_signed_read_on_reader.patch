@@ -1,0 +1,12 @@
+server: nfs::tests::dispatch::gss::a_read_to_be_signed_leaves_the_reader_when_another_waits
+--- a/crates/glidenfs/src/nfs/placement.rs
++++ b/crates/glidenfs/src/nfs/placement.rs
+@@ -112,7 +112,7 @@
+             }
+             // Signing or encrypting file data costs more than the hand-off,
+             // and would delay whatever waits behind it.
+-            Needs::Data if protects && (backlog != 0 || running) => Thread::Worker,
++            Needs::Data if protects && running && backlog == usize::MAX => Thread::Worker,
+             Needs::Names | Needs::Data if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
+             Needs::Names | Needs::Data | Needs::Disk => Thread::Worker,
+         }

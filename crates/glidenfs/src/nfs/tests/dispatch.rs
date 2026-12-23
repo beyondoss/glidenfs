@@ -11,6 +11,8 @@
     reason = "reply words at fixed offsets of a reply the test just read"
 )]
 use super::*;
+#[cfg(feature = "krb5i")]
+mod gss;
 use crate::{
     ids::ClientId,
     limits::CONNECTION_REPLIES,
@@ -46,6 +48,11 @@ const SEQUENCE_STATUS: usize = 10;
 type SessionId = [u8; 16];
 
 fn session_with(f: &Fixture, slots: u32, response: u32) -> Result<SessionId> {
+    session_caching(f, slots, response, 0)
+}
+
+/// [`session_with`] whose slots cache replies up to `cached` bytes.
+fn session_caching(f: &Fixture, slots: u32, response: u32, cached: u32) -> Result<SessionId> {
     let mut arg = Output::default();
     arg.quad(1);
     arg.opaque(&random::<8>()?)?;
@@ -57,7 +64,7 @@ fn session_with(f: &Fixture, slots: u32, response: u32) -> Result<SessionId> {
     arg.quad(client.0);
     arg.words(&[1, 0]);
     for _ in 0..2 {
-        arg.words(&[0, 8192, response, 0, 16, slots, 0]);
+        arg.words(&[0, 8192, response, cached, 16, slots, 0]);
     }
     arg.words(&[0, 0]);
     let mut reply = Output::default();

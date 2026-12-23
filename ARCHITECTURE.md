@@ -474,13 +474,30 @@ export retains its own bounded context table. The NFS slot cache belongs
 to the sole granted identity. Supporting multiple principals on one export
 requires binding client and replay state to the translated user.
 
-The [RPC layer](crates/glidenfs/src/rpc/krb5i.rs) verifies the received
-header, advances a 64-entry RPC sequence window, verifies the signed
-arguments and checks their sequence number. It releases the context lock
-before filesystem work. Every reply to an accepted NFS retry receives
-fresh protection. Session admission reserves space for the trailing
-integrity checksum before executing any mutations. This relies on the
-fixed MIC length of the tested MIT Kerberos mechanism.
+A Kerberos call takes the same path as any other. The
+[RPC layer](crates/glidenfs/src/rpc/krb5i.rs) authenticates it on the
+connection's reader, in arrival order: the header MIC, the 64-entry RPC
+sequence window (RFC 2203 §5.3.3.1: a number already seen or below the window
+is silently discarded), and the arguments, which it leaves at the end of the
+record, in the clear. The COMPOUND then runs on the reader or on a worker
+[like any other](#which-thread-runs-a-request), requests of one context side
+by side, and replies leave in the order they finish (RFC 2203 §5.2.3.1). The
+thread that posts a reply signs or encrypts it. A reply to an accepted retry
+of a slot is protected afresh. A context destroyed or cleared while a request
+ran under it denies that request RPCSEC_GSS_CREDPROBLEM, and one whose
+lifetime ended RPCSEC_GSS_CTXPROBLEM (§5.3.3.3): the client makes a context
+and retries, and the slot answers. Session admission reserves space for the
+trailing checksum before executing any mutations. This relies on the fixed
+MIC length of the tested MIT Kerberos mechanism.
+
+The mechanism's context is not thread safe, so each context takes one GSS call
+at a time: the cryptography of one context (one user of one client) runs on
+one core, while its file system work overlaps with it. Nothing else waits
+behind a GSS call: the context table, a context's phase and window, expiry,
+destroy and revocation use a second lock. Separate contexts are independent.
+A privacy call holds one more copy of its plaintext while it is decoded or
+encrypted. An export is one process in its own cgroup with equal CPU weight,
+so one tenant's cryptography takes no other tenant's share.
 
 All three Kerberos services are implemented (RFC 2203 §5.3.2): krb5 passes
 arguments and results unprotected under a signed header, krb5i signs them
@@ -502,7 +519,8 @@ The [trusted controller](crates/glidenfs/src/server/control.rs) can revoke
 an export. A completed RPC record must acquire a permit before admission.
 The grant's revoked bit and permit count share one atomic word. A revoke
 prevents new permits immediately. Existing calls retain their permits
-through reply transmission. Acknowledgment follows permit release and GSS
+through reply transmission: the reply carries its call's permit until it has
+been written to the socket or dropped. Acknowledgment follows permit release and GSS
 context cleanup. The last call's lease renewal can finish after that
 acknowledgment. Transient NFS state expires on the ordinary lease schedule.
 Revocation cannot retract previously transmitted bytes or invalidate
@@ -630,14 +648,14 @@ bytes found waiting after the reader ran a request itself, sends what may flush
 back to the workers. The cost: a request that arrives while the reader runs one
 waits for it, once. A request for which no worker is free and none may be
 started runs on the reader. Among the free workers the one that finished last is
-taken. RPCSEC_GSS requests always run on the reader: verification and sealing
-are ordered per context.
+taken. A READ whose reply is to be signed or encrypted also goes to a worker
+whenever anything overlaps it: that costs more than the hand-off.
 
 ### How a reply is sent
 
 The reply is one `rpc::ReplyFrame` (`rpc/frame.rs`): a pooled buffer, where
 GARBAGE_ARGS goes and under
-Kerberos the protection applied last. It is posted to the connection's
+Kerberos the protection applied last, by the posting thread. It is posted to the connection's
 `ReplyStream` (`rpc/stream.rs`), the only thing that can write the socket: the
 `TcpStream` is private to `rpc/stream/socket.rs`, and the reader's `ReadHalf`
 has no write.
@@ -661,9 +679,10 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 
 * **Transfer size.** `maxread` and `maxwrite` are 1 MiB (`MAX_TRANSFER`).
   A fore channel is granted at most 1 MiB + 4 KiB (`MAX_REQUEST`) for requests
-  and replies; a back channel, and the fore channel of an RPCSEC_GSS export
-  (verified and sealed on the reader, one at a time), at most 69,632 bytes
-  (`SMALL_REQUEST`). A request above its grant is REQ_TOO_BIG, never cut. A
+  and replies, an RPCSEC_GSS export's at most 256 KiB + 4 KiB
+  (`PROTECTED_REQUEST`: one context's cryptography is one message at a time, so
+  smaller ones let client and server overlap), and a back channel at most
+  69,632 bytes (`SMALL_REQUEST`). A request above its grant is REQ_TOO_BIG, never cut. A
   grant costs no replay memory: a slot keeps a digest, not the request, so
   large channels take no sessions or slots from anyone.
 * **Record size.** A record above `MAX_REQUEST` plus 4,096 is refused from its
@@ -1108,8 +1127,10 @@ here.
 4. `Acceptor::contexts`, the table of RPCSEC_GSS contexts
    ([`krb5i.rs`](crates/glidenfs/src/rpc/krb5i.rs)). Under it a context is only
    tried (`try_lock`), never waited for.
-5. One GSS context. Taken under a channel's `routes` to sign a callback. Never
-   held over file system work.
+5. One GSS context: its `state` (phase, window, lifetime), taken under a
+   channel's `routes` to sign a callback, then `gss`, the mechanism's own,
+   held over one GSS call. Only a negotiation holds both. Neither is held over
+   file system work or a send.
 6. A connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)).
    Dropping queued replies returns their buffers and may drop the last holder of
    a context, so it sits above the buffer pool and the admission counts.

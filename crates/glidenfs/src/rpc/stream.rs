@@ -151,14 +151,8 @@ impl<T: Transport> Running<T> {
 
 impl<T: Transport> Drop for Running<T> {
     fn drop(&mut self) {
-        // A poisoned outbox is reported by `lock_io` and fails the reader too.
-        if self.counted
-            && let Ok(mut outbox) = lock_io(&self.replies.outbox)
-        {
-            outbox.running -= 1;
-            if outbox.reader_waits {
-                self.replies.wake.notify();
-            }
+        if self.counted {
+            self.replies.uncount();
         }
     }
 }
@@ -211,6 +205,17 @@ impl<T: Transport> ReplyStream<T> {
         Ok(lock_io(&self.outbox)?.running)
     }
 
+    /// A running request ended with nothing to send.
+    fn uncount(&self) {
+        // A poisoned outbox is reported by `lock_io` and fails the reader too.
+        if let Ok(mut outbox) = lock_io(&self.outbox) {
+            outbox.running -= 1;
+            if outbox.reader_waits {
+                self.wake.notify();
+            }
+        }
+    }
+
     /// Hand over one record. Never waits for the peer. A failed send ends
     /// the connection and is kept for [`ReplyStream::failure`].
     pub(crate) fn post(&self, record: ReplyFrame) {
@@ -220,6 +225,16 @@ impl<T: Transport> ReplyStream<T> {
     /// [`ReplyStream::post`], and with `finishes` the running request whose
     /// reply this is stops being counted, in the same step.
     fn queue(&self, mut record: ReplyFrame, finishes: bool) {
+        // Under no lock of this stream: protecting a reply costs what it
+        // carries. One that cannot be protected is dropped (RFC 2203
+        // §5.3.3.4.1).
+        if !record.protect() {
+            drop(record);
+            if finishes {
+                self.uncount();
+            }
+            return;
+        }
         record.mark();
         record.send_by = record
             .is_large()
@@ -476,17 +491,6 @@ impl<T: Transport> ReplyStream<T> {
                 std::thread::sleep(LOOK_AGAIN);
             }
         }
-    }
-
-    /// Wait until every posted record has gone out. A Kerberos reply is
-    /// inside its revocation permit until then.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn flush(&self) -> io::Result<()> {
-        while lock_io(&self.outbox)?.queued != 0 {
-            lock_io(&self.outbox)?.reader_waits = true;
-            self.wait(false, None)?;
-        }
-        self.failure()
     }
 
     /// What this connection's large buffers are charged to.

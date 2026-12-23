@@ -6,16 +6,20 @@
 //!    and the one [`stream::ReplyStream`], which alone can write.
 //! 2. `drive`, the reader's loop, waits for room in the connection's budget,
 //!    then for a record, and reads it into a pooled buffer (`read_record`).
-//! 3. `call_record` checks the RPC header (`dispatch`; `krb5i` under
-//!    RPCSEC_GSS) and hands the arguments to `nfs::compound`.
+//! 3. `call_record` authenticates the call by the listener's flavor
+//!    (`plain`, or `krb5i` under RPCSEC_GSS, which also leaves only the
+//!    arguments in the record), then `procedure` hands them to
+//!    `nfs::compound`. Everything below is one path for every flavor.
 //! 4. `nfs::compound` decodes the operations. SEQUENCE takes the slot
 //!    (`Session::begin`); a replay is answered from it.
 //! 5. What SEQUENCE admitted is one value, `nfs::Admitted`. It runs here, or
 //!    on one of the export's [`workers`] (`nfs::placement` decides).
 //! 6. `Admitted::run` executes the operations in order (`nfs/request.rs`,
 //!    `volume`), records the reply in the slot and releases the session.
-//! 7. The reply, a [`ReplyFrame`], is posted to the `ReplyStream`, which
-//!    writes it and then drops it: the lease unpins and the buffer returns.
+//! 7. The reply, a [`ReplyFrame`], is posted to the `ReplyStream`: the
+//!    posting thread signs or encrypts it, if its flavor says so, and the
+//!    stream writes it and then drops it: the lease unpins, the buffer
+//!    returns and the revocation barrier opens.
 mod frame;
 #[cfg(feature = "krb5i")]
 pub(crate) mod krb5i;
@@ -316,13 +320,6 @@ impl<T: Transport> Serving<'_, T> {
         self.replies.post(std::mem::replace(out, self.frame()));
         self.replies.failure()
     }
-
-    /// [`Serving::send`], then wait until it is on the wire.
-    #[cfg(feature = "krb5i")]
-    fn send_now(&self, out: &mut ReplyFrame) -> io::Result<()> {
-        self.send(out)?;
-        self.replies.flush()
-    }
 }
 
 /// Callback records join the replies' stream (RFC 8881 §2.10.3.1).
@@ -465,9 +462,9 @@ pub(crate) fn send(out: &mut Output, socket: &mut impl Write) -> io::Result<()> 
 enum Step {
     /// The reply is in the frame, for the reader to send.
     Reply,
-    /// Sent, or not owed (an RPCSEC_GSS call that gets no reply).
+    /// None is owed (RFC 2203 §5.3.3.1 discards a replayed call silently).
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    Sent,
+    Silent,
     /// SEQUENCE admitted it and the rest is left to run.
     Admitted(crate::nfs::Admitted),
 }
@@ -509,14 +506,16 @@ fn drive<T: Transport>(
             }
             _ => return Err(crate::invalid(BAD_RECORD)),
         }
-        match call_record(&request.0, xid, &mut out, serving, bindings, link)? {
-            Step::Sent => {}
+        match call_record(&mut request, xid, &mut out, serving, bindings, link)? {
+            // Nothing keeps the grant entered for a reply that never comes.
+            Step::Silent => out = serving.frame(),
             Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
                 let thread = placement.place(
                     admitted.needs(),
                     input.backlog(),
                     serving.replies.running()? != 0,
+                    out.protects_results(),
                 );
                 let elsewhere = match (thread, serving.workers) {
                     (Thread::Worker, Some(_)) => Some(admitted),
@@ -551,20 +550,41 @@ fn drive<T: Transport>(
     Ok(())
 }
 
+/// What the listener's flavor made of one call.
+pub(crate) enum Checked {
+    /// The reply is complete.
+    Answered,
+    /// The call is discarded: no reply.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    Silent,
+    /// Authenticated: run its procedure.
+    Run(Verified),
+}
+
+/// A call its flavor has authenticated. What is left is the same for all.
+pub(crate) struct Verified {
+    pub(crate) program: u32,
+    pub(crate) version: u32,
+    pub(crate) procedure: u32,
+    /// Where the arguments start in the record; they end with it.
+    pub(crate) args: usize,
+    /// What protects the results (RPCSEC_GSS).
+    #[cfg(feature = "krb5i")]
+    pub(crate) seal: Option<krb5i::Seal>,
+}
+
 /// Answer one call record, as far as the reader goes: the whole reply, or the
-/// admitted COMPOUND whose operations are left to run.
+/// admitted COMPOUND whose operations are left to run. Calls are
+/// authenticated here, in the order they arrive (RFC 2203 §5.3.3.1's window).
 fn call_record<T: Transport>(
-    request: &[u8],
+    record: &mut Buffer,
     xid: u32,
     out: &mut ReplyFrame,
     serving: &Serving<'_, T>,
     bindings: &mut crate::session::Bindings,
     link: &mut Link<'_>,
 ) -> io::Result<Step> {
-    let sessions = serving.export;
-    let mut x = Input(request);
-    // The call header words, read once for the xid and the message type.
-    x.take(8).map_err(malformed)?;
+    let export = serving.export;
     out.begin(xid);
     bindings.principal.clone_from(&link.principal);
     //= rfc8881.txt#section-18.36.3
@@ -572,40 +592,81 @@ fn call_record<T: Transport>(
     //# request, including the RPC headers (including security flavor
     //# credentials and verifiers) but excludes any RPC transport
     //# framing headers.
-    let mut call = crate::nfs::Call::unauthenticated(request.len(), bindings);
+    let mut call = crate::nfs::Call::unauthenticated(record.0.len(), bindings);
     call.source = link.source;
-    #[cfg(feature = "krb5i")]
-    if let Some(acceptor) = &sessions.integrity {
-        // The integrity branch stays serial: RPCSEC_GSS verification and
-        // sealing are per-context and ordered, and it never parks a call.
-        //
-        // Include the entire send in the revocation barrier, even for
-        // a replay. Idle readers and partial records never hold it.
-        let Some(_permit) = acceptor.grant.enter() else {
-            out.words(&[1, 1, 1]);
-            serving.send_now(out)?;
-            return Ok(Step::Sent);
-        };
-        let reply = acceptor.dispatch(request, out, sessions, &mut call);
-        if call.authenticated {
-            (link.on_auth)()?;
-        }
-        if reply && out.seal() {
-            serving.send_now(out)?;
-        }
-        return Ok(Step::Sent);
-    }
     call.defer = true;
-    let failed = dispatch(&mut x, out, sessions, &mut call).is_err();
-    let admitted = call.deferred.take();
+    #[cfg(feature = "krb5i")]
+    let checked = match &export.integrity {
+        Some(acceptor) => {
+            // The reply carries the permit, so the revocation barrier holds
+            // until it has left, a replayed one too. Idle readers and partial
+            // records never hold it.
+            let Some(permit) = acceptor.grant.enter() else {
+                out.words(&[1, 1, 1]);
+                return Ok(Step::Reply);
+            };
+            out.hold(permit);
+            acceptor.authenticate_record(&mut record.0, out, &mut call)
+        }
+        None => plain(&record.0, out, &mut call),
+    };
+    #[cfg(not(feature = "krb5i"))]
+    let checked = plain(&record.0, out, &mut call);
+    if call.authenticated {
+        (link.on_auth)()?;
+    }
+    Ok(match checked {
+        Checked::Answered => Step::Reply,
+        Checked::Silent => Step::Silent,
+        Checked::Run(verified) => procedure(&record.0, verified, out, export, &mut call),
+    })
+}
+
+/// The accepted reply to an authenticated call, up to where its COMPOUND is
+/// admitted.
+fn procedure(
+    record: &[u8],
+    verified: Verified,
+    out: &mut ReplyFrame,
+    export: &crate::export::Export,
+    call: &mut crate::nfs::Call<'_>,
+) -> Step {
+    match (verified.program, verified.version, verified.procedure) {
+        (NFS_PROGRAM, NFS_VERSION, 0 | 1) => {}
+        (NFS_PROGRAM, NFS_VERSION, _) => {
+            out.word(PROC_UNAVAIL);
+            return Step::Reply;
+        }
+        (NFS_PROGRAM, _, _) => {
+            out.words(&[2, 4, 4]);
+            return Step::Reply;
+        }
+        _ => {
+            out.word(1);
+            return Step::Reply;
+        }
+    }
+    out.word(0);
+    #[cfg(feature = "krb5i")]
+    if let Some(seal) = verified.seal {
+        out.seal_with(seal);
+    }
+    let mut args = Input(record.get(verified.args..).unwrap_or_default());
+    let result = match verified.procedure {
+        0 => args.end(),
+        _ => crate::nfs::compound(&mut args, out, export, call),
+    };
     // Dropping an admitted request with a failed reply records that its
     // sequence ID was spent.
-    if failed {
-        out.garbage_args();
-    } else if let Some(admitted) = admitted {
-        return Ok(Step::Admitted(admitted));
+    let admitted = call.deferred.take();
+    match (result, admitted) {
+        (Err(_), _) => {
+            out.garbage_args();
+            Step::Reply
+        }
+        (Ok(()), Some(admitted)) => Step::Admitted(admitted),
+        (Ok(()), None) => Step::Reply,
     }
-    Ok(Step::Reply)
 }
 
 /// A reply carries no call, so it never meets the revocation barrier in
@@ -634,75 +695,81 @@ fn backchannel_reply(
         .map_err(malformed)
 }
 
-fn dispatch(
-    input: &mut Input<'_>,
-    out: &mut ReplyFrame,
-    sessions: &crate::export::Export,
-    call: &mut crate::nfs::Call<'_>,
-) -> Result<()> {
+/// AUTH_NONE (NULL only) and AUTH_SYS, on a listener whose peers were
+/// admitted at accept.
+fn plain(record: &[u8], out: &mut ReplyFrame, call: &mut crate::nfs::Call<'_>) -> Checked {
+    match header(record, out, call) {
+        Ok(checked) => checked,
+        Err(_) => {
+            out.garbage_args();
+            Checked::Answered
+        }
+    }
+}
+
+fn header(record: &[u8], out: &mut ReplyFrame, call: &mut crate::nfs::Call<'_>) -> Result<Checked> {
+    let mut input = Input(record);
+    // The xid and the message type, already read.
+    input.take(8)?;
     if input.word()? != 2 {
         out.words(&[1, 0, 2, 2]);
-        return Ok(());
+        return Ok(Checked::Answered);
     }
-    let prog = input.word()?;
-    let vers = input.word()?;
-    let proc = input.word()?;
+    let program = input.word()?;
+    let version = input.word()?;
+    let procedure = input.word()?;
     let flavor = input.word()?;
     let cred = input.opaque(AUTH_BODY_MAX)?;
     let verifier = input.word()?;
     let mac = input.opaque(AUTH_BODY_MAX)?;
     if verifier != 0 || !mac.is_empty() {
         out.words(&[1, 1, 3]);
-        return Ok(());
+        return Ok(Checked::Answered);
     }
     match flavor {
-        0 if cred.is_empty() && proc == 0 => {}
-        1 => {
-            let mut auth = Input(cred);
-            auth.word()?;
-            auth.opaque(255)?;
-            let (uid, gid) = (auth.word()?, auth.word()?);
-            let count = auth.word()?;
-            let Ok(words) = usize::try_from(count) else {
-                return Err(BAD_XDR);
-            };
-            if words > crate::session::AUTH_SYS_MAX_GIDS {
-                return Err(BAD_XDR);
-            }
-            let mut gids = [0; crate::session::AUTH_SYS_MAX_GIDS];
-            for gid in gids.iter_mut().take(words) {
-                *gid = auth.word()?;
-            }
-            auth.end()?;
-            // Only the replay check reads it (RFC 8881 §2.10.6.1.3.1); the
-            // body never selects a principal (verify/isolation-design.md §3.1).
-            call.sys = Some(crate::session::SysCred {
-                uid,
-                gid,
-                gids,
-                count: words,
-            });
-        }
+        0 if cred.is_empty() && procedure == 0 => {}
+        1 => call.sys = Some(auth_sys(cred)?),
         _ => {
             out.words(&[1, 1, 1]);
-            return Ok(());
+            return Ok(Checked::Answered);
         }
     }
     out.accept();
-    match (prog, vers, proc) {
-        (NFS_PROGRAM, NFS_VERSION, 0) => {
-            input.end()?;
-            out.word(0);
-        }
-        (NFS_PROGRAM, NFS_VERSION, 1) => {
-            out.word(0);
-            crate::nfs::compound(input, out, sessions, call)?;
-        }
-        (NFS_PROGRAM, NFS_VERSION, _) => out.word(PROC_UNAVAIL),
-        (NFS_PROGRAM, _, _) => out.words(&[2, 4, 4]),
-        _ => out.word(1),
+    Ok(Checked::Run(Verified {
+        program,
+        version,
+        procedure,
+        args: record.len() - input.0.len(),
+        #[cfg(feature = "krb5i")]
+        seal: None,
+    }))
+}
+
+/// Only the replay check reads it (RFC 8881 §2.10.6.1.3.1); the body never
+/// selects a principal (verify/isolation-design.md §3.1).
+fn auth_sys(cred: &[u8]) -> Result<crate::session::SysCred> {
+    let mut auth = Input(cred);
+    auth.word()?;
+    auth.opaque(255)?;
+    let (uid, gid) = (auth.word()?, auth.word()?);
+    let count = auth.word()?;
+    let Ok(words) = usize::try_from(count) else {
+        return Err(BAD_XDR);
+    };
+    if words > crate::session::AUTH_SYS_MAX_GIDS {
+        return Err(BAD_XDR);
     }
-    Ok(())
+    let mut gids = [0; crate::session::AUTH_SYS_MAX_GIDS];
+    for gid in gids.iter_mut().take(words) {
+        *gid = auth.word()?;
+    }
+    auth.end()?;
+    Ok(crate::session::SysCred {
+        uid,
+        gid,
+        gids,
+        count: words,
+    })
 }
 
 #[cfg(test)]

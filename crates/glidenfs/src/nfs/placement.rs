@@ -88,7 +88,14 @@ pub(crate) struct Placement {
 impl Placement {
     /// `backlog`: bytes of the stream that have already arrived behind this
     /// request. `running`: a request of this connection is on a worker.
-    pub(crate) fn place(&mut self, needs: Needs, backlog: usize, running: bool) -> Thread {
+    /// `protects`: its reply's results are signed or encrypted after it runs.
+    pub(crate) fn place(
+        &mut self,
+        needs: Needs,
+        backlog: usize,
+        running: bool,
+        protects: bool,
+    ) -> Thread {
         let calm = self.calm;
         if backlog != 0 || running {
             self.overlapped();
@@ -103,6 +110,9 @@ impl Placement {
             Needs::Names | Needs::Disk if backlog == 0 && !running && calm >= CALM_REQUESTS => {
                 Thread::Reader
             }
+            // Signing or encrypting file data costs more than the hand-off,
+            // and would delay whatever waits behind it.
+            Needs::Data if protects && (backlog != 0 || running) => Thread::Worker,
             Needs::Names | Needs::Data if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
             Needs::Names | Needs::Data | Needs::Disk => Thread::Worker,
         }
