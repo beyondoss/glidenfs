@@ -190,6 +190,13 @@ or group outside the window, `chgrp` to one is EINVAL and setgid directories
 only copy existing groups. A Kerberos export must force an identity or the
 server does not start. Source ports of 1024 and above are refused unless the
 export says `--any-port`: root inside a client can still claim any user.
+Such a peer is accepted and every call it makes is answered MSG_DENIED,
+AUTH_ERROR, AUTH_TOOWEAK, from a pool of its own (16 per listener, 4 per
+address, 5 seconds each) that uses none of the export's connections: closing at
+accept makes a Linux client connect again thousands of times a second. Linux
+nfsd (`secure`) instead grants the session and answers NFS4ERR_PERM at the
+first filehandle; that would give an unprivileged process client and session
+state here.
 
 ### How a thread acts
 

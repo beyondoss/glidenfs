@@ -100,17 +100,14 @@ pub(super) fn sources() -> Sources {
 pub(super) struct PreAuth {
     in_pool: Arc<AtomicUsize>,
     /// Attempts refused because the whole pool was full.
+    full: &'static str,
     refused: crate::report::Counter,
     sources: Counted<IpAddr>,
 }
 
 impl Default for PreAuth {
     fn default() -> Self {
-        Self {
-            in_pool: Arc::default(),
-            refused: crate::report::Counter::new(),
-            sources: Counted::new("pre_auth_source_refused", may_preauth_from),
-        }
+        Self::named("pre_auth_pool_refused", "pre_auth_source_refused")
     }
 }
 
@@ -121,6 +118,16 @@ pub(crate) struct PreAuthSlot {
 }
 
 impl PreAuth {
+    /// An empty pool whose refusals are counted under these names.
+    pub(super) fn named(full: &'static str, source: &'static str) -> Self {
+        Self {
+            in_pool: Arc::default(),
+            full,
+            refused: crate::report::Counter::new(),
+            sources: Counted::new(source, may_preauth_from),
+        }
+    }
+
     /// Refuse, rather than queue, once the source or the pool is full. The
     /// source's own cap is taken first: a refused source never touches the pool.
     pub(super) fn acquire(&self, ip: IpAddr) -> Option<PreAuthSlot> {
@@ -130,8 +137,7 @@ impl PreAuth {
                 may_preauth_pool(n).then_some(n + 1)
             })
             .map_err(|n| {
-                self.refused
-                    .bump("pre_auth_pool_refused", &format_args!("{n} held"));
+                self.refused.bump(self.full, &format_args!("{n} held"));
             })
             .ok()?;
         Some(PreAuthSlot {

@@ -1,9 +1,9 @@
 sweep: an unprivileged port
 --- a/crates/glidenfs/src/server.rs
 +++ b/crates/glidenfs/src/server.rs
-@@ -178,7 +178,7 @@
-         // Real owners: a source port below 1024, which only a privileged
+@@ -191,7 +191,7 @@
          // process on the peer can bind, unless the export switches it off.
+         // Asked after the grant: a stranger is told nothing.
          if let Some(owned) = identity::owned()
 -            && !port_admission(owned.ports, peer.port())
 +            && !port_admission(owned.ports, peer.port().min(1))

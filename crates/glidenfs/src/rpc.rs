@@ -52,6 +52,11 @@ const NFS_VERSION: u32 = 4;
 const AUTH_BODY_MAX: usize = 400;
 /// RFC 5531 §9: `accept_stat` PROC_UNAVAIL.
 const PROC_UNAVAIL: u32 = 3;
+/// RFC 5531 §9: the `reply_stat`, `reject_stat` and `auth_stat` of a call
+/// whose caller is refused "for security reasons".
+const MSG_DENIED: u32 = 1;
+const AUTH_ERROR: u32 = 1;
+const AUTH_TOOWEAK: u32 = 5;
 /// Fragments one record may arrive in.
 const MAX_FRAGMENTS: usize = 256;
 const BAD_RECORD: &str = "malformed RPC record";
@@ -336,6 +341,41 @@ impl<T: Transport> Write for Records<'_, '_, T> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// A peer this export does not take: answer every call it makes with
+/// MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK, so that its mount fails with a
+/// reason instead of connecting again and again. Only the xid of a call is
+/// read. Returns when the peer closes or the socket's deadline passes.
+pub(crate) fn turn_away(socket: &Arc<Socket>) -> io::Result<()> {
+    let buffers: Arc<Buffers> = Arc::default();
+    let (reader, replies) = stream::split(Arc::clone(socket));
+    let mut input = io::BufReader::new(reader);
+    let mut request = buffers.take();
+    let result = loop {
+        let call = read_record(&mut input, &mut request, SMALL_RECORD, |_| Ok(())).and_then(|()| {
+            let mut x = Input(&request.0);
+            let xid = x.word().map_err(malformed)?;
+            match x.word().map_err(malformed)? {
+                0 => Ok(xid),
+                _ => Err(crate::invalid(BAD_RECORD)),
+            }
+        });
+        let xid = match call {
+            Ok(xid) => xid,
+            Err(e) => break Err(e),
+        };
+        let mut out = ReplyFrame::new(buffers.take());
+        out.begin(xid);
+        out.words(&[MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK]);
+        replies.post(out);
+        if let Err(e) = replies.failure() {
+            break Err(e);
+        }
+    };
+    let finished = replies.finish();
+    replies.close();
+    finished.and(result)
 }
 
 pub(crate) fn tcp_connection(

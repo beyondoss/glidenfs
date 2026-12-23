@@ -301,9 +301,9 @@ check("above the root is the pseudo root alone", NOENT, st)
 # ---- source ports
 try:
     Client(MAIN, privileged=False)
-    check("an unprivileged port", "refused", "served")
-except (ConnectionError, OSError):
-    check("an unprivileged port", "refused", "refused")
+    check("an unprivileged port", "rpc denied 1 5", "served")
+except OSError as e:
+    check("an unprivileged port", "rpc denied 1 5", str(e))  # AUTH_ERROR, AUTH_TOOWEAK
 try:
     Client(ANY, privileged=False)
     check("an unprivileged port where switched off", "served", "served")

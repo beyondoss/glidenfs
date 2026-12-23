@@ -152,15 +152,27 @@ struct Refusals {
     unprivileged: Counter,
 }
 
-/// The admission state of one listener. The checks run in a fixed order;
-/// each refusal closes the connection without a reply.
+/// The admission state of one listener. The checks run in a fixed order. A
+/// refusal closes the connection without a reply, except a source port's,
+/// whose calls are answered with the reason.
 struct Gate<'a> {
     access: &'a Access,
     unauthenticated: &'a admission::PreAuth,
     sources: &'a admission::Sources,
     pool: &'a Arc<crate::pool::Pool>,
     index: usize,
+    /// Peers being told their source port is not taken: a small pool of
+    /// their own, so they use none of the export's connections.
+    denials: &'a admission::PreAuth,
     refused: Refusals,
+}
+
+/// What becomes of an accepted connection.
+enum Entry {
+    Serve(Admission),
+    /// Answer its calls with the refusal, then close.
+    Deny(PreAuthSlot),
+    Close,
 }
 
 /// What an admitted connection holds until its handler ends.
@@ -172,14 +184,15 @@ struct Admission {
 }
 
 impl Gate<'_> {
-    fn admit(
-        &self,
-        stream: &TcpStream,
-        peer: SocketAddr,
-        readers: &mut Readers<'_>,
-    ) -> Option<Admission> {
+    fn admit(&self, stream: &TcpStream, peer: SocketAddr, readers: &mut Readers<'_>) -> Entry {
+        let principal = match self.access.admit(stream, peer) {
+            Admitted::Refused => return Entry::Close,
+            Admitted::Pending => None,
+            Admitted::As(who) => Some(who),
+        };
         // Real owners: a source port below 1024, which only a privileged
         // process on the peer can bind, unless the export switches it off.
+        // Asked after the grant: a stranger is told nothing.
         if let Some(owned) = identity::owned()
             && !port_admission(owned.ports, peer.port())
         {
@@ -187,13 +200,22 @@ impl Gate<'_> {
                 "unprivileged_source_ports_refused",
                 &format_args!("port {}", peer.port()),
             );
-            return None;
+            return self
+                .denials
+                .acquire(peer.ip())
+                .map_or(Entry::Close, Entry::Deny);
         }
-        let principal = match self.access.admit(stream, peer) {
-            Admitted::Refused => return None,
-            Admitted::Pending => None,
-            Admitted::As(who) => Some(who),
-        };
+        self.take(peer, principal, readers)
+            .map_or(Entry::Close, Entry::Serve)
+    }
+
+    /// The connection's places, if the listener has them.
+    fn take(
+        &self,
+        peer: SocketAddr,
+        principal: Option<Arc<Principal>>,
+        readers: &mut Readers<'_>,
+    ) -> Option<Admission> {
         if readers.sockets.len() == admission::PER_EXPORT {
             readers.sockets.retain(|s| s.strong_count() != 0);
             if readers.sockets.len() == admission::PER_EXPORT {
@@ -327,16 +349,23 @@ fn accept(
     listener.set_nonblocking(true)?;
     let unauthenticated = admission::PreAuth::default();
     let sources = admission::sources();
+    let denials = admission::PreAuth::named("port_denial_pool_full", "port_denial_source_full");
     let gate = Gate {
         access,
         unauthenticated: &unauthenticated,
         sources: &sources,
         pool,
         index,
+        denials: &denials,
         refused: Refusals::default(),
     };
     thread::scope(|scope| {
         let mut readers = Readers {
+            sockets: Vec::new(),
+            stop,
+        };
+        // Kept apart: a peer being turned away holds no connection place.
+        let mut denied = Readers {
             sockets: Vec::new(),
             stop,
         };
@@ -358,20 +387,20 @@ fn accept(
             let Some(staff) = staff else {
                 continue;
             };
-            let Some(admitted) = gate.admit(&stream, peer, &mut readers) else {
-                continue;
+            let admitted = match gate.admit(&stream, peer, &mut readers) {
+                Entry::Serve(admitted) => admitted,
+                Entry::Deny(slot) => {
+                    turn_away(scope, stream, slot, &mut denied)?;
+                    continue;
+                }
+                Entry::Close => continue,
             };
             let socket = Arc::new(Socket::new(stream, admitted.preauth.is_some()));
             readers.sockets.push(Arc::downgrade(&socket));
-            let result = thread::Builder::new()
-                .spawn_scoped(scope, move || connection(admitted, socket, staff, stop));
-            if let Err(e) = result {
-                // The failed spawn has already dropped its socket and permit.
-                if !resource_pressure(&e) {
-                    return Err(e);
-                }
-                thread::sleep(RETRY);
-            }
+            spawned(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || connection(admitted, socket, staff, stop)),
+            )?;
         }
         drop(listener);
         Ok(())
@@ -401,6 +430,53 @@ fn connection(
         && e.kind() != io::ErrorKind::UnexpectedEof
     {
         report(format_args!("connection: {e}"));
+    }
+}
+
+/// Answer a refused connection on a thread of its own.
+fn turn_away<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    stream: TcpStream,
+    slot: PreAuthSlot,
+    denied: &mut Readers<'env>,
+) -> io::Result<()> {
+    denied.sockets.retain(|s| s.strong_count() != 0);
+    let socket = Arc::new(Socket::new(stream, true));
+    denied.sockets.push(Arc::downgrade(&socket));
+    let stop = denied.stop;
+    spawned(thread::Builder::new().spawn_scoped(scope, move || {
+        let _slot = slot;
+        let _panic = StopOnPanic(stop);
+        deny(&socket);
+    }))
+}
+
+/// A connection's thread started, or the machine is short and it did not:
+/// the failed spawn has already dropped its socket and places.
+fn spawned<T>(result: io::Result<T>) -> io::Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) if resource_pressure(&e) => {
+            report(format_args!("connection thread: {e}"));
+            thread::sleep(RETRY);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Tell a refused peer why, until it closes or the deadline of a peer that
+/// never authenticated passes: either is how this ends.
+fn deny(socket: &Arc<Socket>) {
+    if let Err(e) = socket
+        .configure(rpc::stream::socket::PRE_AUTH)
+        .and_then(|()| rpc::turn_away(socket))
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        )
+    {
+        report(format_args!("refused connection: {e}"));
     }
 }
 
@@ -563,15 +639,17 @@ mod admit_tests {
     /// Kept as a unit test: neither state can be held open by a wire client.
     #[test]
     fn the_registry_bounds_a_listener_and_a_socket_drops_before_its_permit() -> io::Result<()> {
-        let (live, peer_stream) = (one_socket()?, one_stream()?);
+        let live = one_socket()?;
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
         let (unauthenticated, sources) = (admission::PreAuth::default(), admission::sources());
+        let denials = admission::PreAuth::default();
         let gate = Gate {
             access: &Access::Principals,
             unauthenticated: &unauthenticated,
             sources: &sources,
             pool: &pool,
             index: 0,
+            denials: &denials,
             refused: Refusals::default(),
         };
         let stop = AtomicBool::new(false);
@@ -582,13 +660,13 @@ mod admit_tests {
             stop: &stop,
         };
         let peer: SocketAddr = ([10, 9, 9, 9], 4000).into();
-        assert!(gate.admit(&peer_stream, peer, &mut readers).is_none());
+        assert!(gate.take(peer, None, &mut readers).is_none());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT);
         let gone = one_socket()?;
         readers.sockets.truncate(admission::PER_EXPORT - 1);
         readers.sockets.push(Arc::downgrade(&gone));
         drop(gone);
-        assert!(gate.admit(&peer_stream, peer, &mut readers).is_some());
+        assert!(gate.take(peer, None, &mut readers).is_some());
         assert_eq!(readers.sockets.len(), admission::PER_EXPORT - 1);
         drop(readers.sockets.drain(..));
 

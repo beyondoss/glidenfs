@@ -201,6 +201,9 @@ finished
 echo "== the two-user sweep and the escape test"
 bash "$here/sweep.sh" "$bin" || failed=1
 
+echo "== a refused source port, with a real client"
+bash "$here/port.sh" "$bin" || failed=1
+
 echo "== a file of an id the export does not have: it does not start"
 refused_start() {
     "${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}" \
