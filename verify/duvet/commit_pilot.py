@@ -490,14 +490,14 @@ def stale_observations(trials):
     allowed = {(31, 70, "RESTOREFH", None), (5, 70, "COMMIT", 70),
                (10, 70, "GETFH", 0), (10, 0, None, 0)}
     notes, direct = [], []
-    for peer, label, expiry in (("candidate", "GlideNFS", 2), ("linux", "Linux", 0)):
+    for peer, label in (("candidate", "GlideNFS"), ("linux", "Linux")):
         row = trials[peer]
         require((row["terminal"], row["status"], row["stale_at"], row["commit_status"]) in allowed
-                and (row["fh_expire_type"], row["putfh"], row["lookup"]) == (expiry, 70, 2),
+                and (row["fh_expire_type"], row["putfh"], row["lookup"]) == (0, 70, 2),
                 "stale saved lifetime evidence")
         if row["commit_status"] == 70:
             direct.append(label)
-        notes.append(f"{label} fh_expire_type {expiry} · " +
+        notes.append(f"{label} fh_expire_type 0 · " +
                      (f"STALE at {row['stale_at']}" if row["stale_at"] else "success through GETFH"))
     facts = {"saved_lifetime": ". ".join(notes) + ". Both peers returned STALE on fresh PUTFH and NOENT on LOOKUP."}
     if direct:

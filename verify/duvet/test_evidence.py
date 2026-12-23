@@ -171,9 +171,9 @@ class Evidence(unittest.TestCase):
                            (rows[12], dict(result="BADXDR")), (rows[1], dict(bytes=2))]
             elif profile == "stale":
                 rows = dict(terminal=10, status=0, stale_at=None, commit_status=0,
-                            fh_expire_type=2, putfh=70, lookup=2)
+                            fh_expire_type=0, putfh=70, lookup=2)
                 invalid = [(rows, dict(commit_status=70)), (rows, dict(terminal=5)),
-                           (rows, dict(putfh=0)), (rows, dict(fh_expire_type=0))]
+                           (rows, dict(putfh=0)), (rows, dict(fh_expire_type=2))]
             elif profile == "uncached":
                 rows = dict(ports=[40000, 40001], original=10020, retry=10068, next=6)
                 invalid = [(rows, dict(ports=[40000, 40000])), (rows, dict(original=10068)),

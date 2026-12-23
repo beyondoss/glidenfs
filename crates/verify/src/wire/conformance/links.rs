@@ -59,27 +59,35 @@ impl Trace<'_> {
             res.end()?;
             writeln!(log, "{peer:?} {name} status={expected}").map_err(|e| e.to_string())?;
         }
-        let before = self.describe(peer, item)?;
+        // RFC 8881 section 4.2.3: the server as it ships keeps recovery state and
+        // hands out persistent filehandles, as nfsd does. The unconfined
+        // fixture, on a local tree, keeps none and says FH4_VOLATILE_ANY.
+        let expire = if peer == Peer::GlideNfs && backing.is_some() {
+            2
+        } else {
+            0
+        };
+        let before = self.describe(peer, expire, item)?;
         before.witness(backing, 1)?;
-        self.list_links(peer, dir, item, &before)?;
+        self.list_links(peer, expire, dir, item, &before)?;
         self.entry(dir, "alias", None)?;
         self.link_item(dir, item, 0)?;
         self.entry(dir, "alias", Some(item))?;
-        let linked = self.describe(peer, item)?;
+        let linked = self.describe(peer, expire, item)?;
         linked.witness(backing, 2)?;
-        self.list_links(peer, dir, item, &linked)?;
+        self.list_links(peer, expire, dir, item, &linked)?;
         let link = before.transition(&linked, peer)?;
         self.link_item(dir, item, 17)?;
         ensure(
-            self.describe(peer, item)? == linked,
+            self.describe(peer, expire, item)? == linked,
             "duplicate LINK changed metadata",
         )?;
         self.remove(dir, "alias")?;
         self.entry(dir, "alias", None)?;
         self.entry(dir, "item", Some(item))?;
-        let after = self.describe(peer, item)?;
+        let after = self.describe(peer, expire, item)?;
         after.witness(backing, 1)?;
-        self.list_links(peer, dir, item, &after)?;
+        self.list_links(peer, expire, dir, item, &after)?;
         writeln!(
             log,
             "{peer:?} LINK and REMOVE fileid={} numlinks 1/2/1 change={}/{}/{} backing={}",
@@ -102,7 +110,14 @@ impl Trace<'_> {
         Ok(finding)
     }
 
-    fn list_links(&mut self, peer: Peer, dir: &[u8], item: &[u8], expected: &Object) -> Result<()> {
+    fn list_links(
+        &mut self,
+        peer: Peer,
+        expire: u32,
+        dir: &[u8],
+        item: &[u8],
+        expected: &Object,
+    ) -> Result<()> {
         let mut req = self.sequence("READDIR linked attributes", 3, false)?;
         req.args.putfh(dir)?;
         req.args.words(&[26, 0, 0, 0, 0, 2048, 4096, 3]);
@@ -130,7 +145,7 @@ impl Trace<'_> {
                 res.opaque(2048)?;
             } else {
                 ensure(
-                    Object::read(peer, &mut res, item)? == *expected,
+                    Object::read(peer, expire, &mut res, item)? == *expected,
                     "READDIR metadata disagrees with GETATTR",
                 )?;
             }
@@ -177,7 +192,7 @@ impl Trace<'_> {
         }
     }
 
-    fn describe(&mut self, peer: Peer, item: &[u8]) -> Result<Object> {
+    fn describe(&mut self, peer: Peer, expire: u32, item: &[u8]) -> Result<Object> {
         let mut req = self.sequence("GETATTR linked file", 4, false)?;
         req.args.putfh(item)?;
         req.args.words(&[9, 3]);
@@ -187,7 +202,7 @@ impl Trace<'_> {
         let mut res = Xdr(&reply);
         res.op(22)?;
         res.op(9)?;
-        let object = Object::read(peer, &mut res, item)?;
+        let object = Object::read(peer, expire, &mut res, item)?;
         self.handle(res, Some(item))?;
         Ok(object)
     }
@@ -246,7 +261,7 @@ struct Object {
 }
 
 impl Object {
-    fn read(peer: Peer, res: &mut Xdr<'_>, handle: &[u8]) -> Result<Self> {
+    fn read(peer: Peer, expire: u32, res: &mut Xdr<'_>, handle: &[u8]) -> Result<Self> {
         let requested = optional::bitmap(res)?;
         let m = mask(peer);
         let expected = u128::from(m[0]) | (u128::from(m[1]) << 32) | (u128::from(m[2]) << 64);
@@ -263,7 +278,7 @@ impl Object {
             ensure(supported == expected, "new attribute requires coverage")?;
         }
         x.expect("regular file", 1)?;
-        x.expect("fh_expire_type", if local { 2 } else { 0 })?;
+        x.expect("fh_expire_type", expire)?;
         let change = x.quad()?;
         ensure(x.quad()? == 31, "size mismatch")?;
         ensure(

@@ -8,7 +8,6 @@ const STALE: u32 = 70;
 pub(crate) fn check(
     (mut stream, mut capture): (TcpStream, std::fs::File),
     nonce: u64,
-    peer: Peer,
     log: &mut impl Write,
 ) -> Result<()> {
     let mut t = Trace::new(
@@ -39,7 +38,7 @@ pub(crate) fn check(
     let file = t.open_result(&reply, true, None)?;
     t.close(&file, true)?;
 
-    let (expire, verifier) = baseline(&mut t, peer, &file.handle)?;
+    let (expire, verifier) = baseline(&mut t, &file.handle)?;
     let (terminal, status) = remove_and_commit(&mut t, &dir, &file.handle, verifier)?;
 
     // A fresh presentation must resolve the opaque handle independently.
@@ -60,7 +59,7 @@ pub(crate) fn check(
     t.destroy(client)
 }
 
-fn baseline(t: &mut Trace<'_>, peer: Peer, fh: &[u8]) -> Result<(u32, u64)> {
+fn baseline(t: &mut Trace<'_>, fh: &[u8]) -> Result<(u32, u64)> {
     let mut req = t.sequence("GETATTR COMMIT GETFH before REMOVE", 5, true)?;
     req.args.putfh(fh)?;
     req.args.words(&[9, 2, 6, 8, 5, 0, 0, 0, 10]);
@@ -74,10 +73,8 @@ fn baseline(t: &mut Trace<'_>, peer: Peer, fh: &[u8]) -> Result<(u32, u64)> {
     res.expect("attribute length", 12)?;
     res.expect("NF4REG", 1)?;
     let expire = res.word()?;
-    ensure(
-        expire == if peer == Peer::Linux { 0 } else { 2 },
-        "unexpected fh_expire_type",
-    )?;
+    // RFC 8881 section 4.2.3, FH4_PERSISTENT: both servers keep recovery state.
+    ensure(expire == 0, "unexpected fh_expire_type")?;
     res.expect("one link before REMOVE", 1)?;
     res.op(5)?;
     let verifier = res.quad()?;

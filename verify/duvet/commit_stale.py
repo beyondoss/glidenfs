@@ -20,11 +20,11 @@ def placement(codes, status):
     return where, codes[6][1] if n >= 7 else None
 
 
-def expiration(request, returned, raw, candidate):
-    # type, fh_expire_type, numlinks before removing the only name.
-    expected = 2 if candidate else 0
-    require(request == returned == [6, 8] and raw == words(1, expected, 1), "stale attributes")
-    return expected
+def expiration(request, returned, raw):
+    # type, fh_expire_type, numlinks before removing the only name. Both servers
+    # keep recovery state, so both handles are persistent (RFC 8881 section 4.2.3).
+    require(request == returned == [6, 8] and raw == words(1, 0, 1), "stale attributes")
+    return 0
 
 
 def session(stream, candidate, nonce):
@@ -96,7 +96,7 @@ def check(stream, candidate, nonce, log):
             "stale CLOSE")
     args, res = call(8, [22, 9, 5, 10])
     attrs = res[2].opgetattr.resok4.obj_attributes
-    expiry = expiration(args[2].opgetattr.attr_request, attrs.attrmask, attrs.attr_vals, candidate)
+    expiry = expiration(args[2].opgetattr.attr_request, attrs.attrmask, attrs.attr_vals)
     require(args[1].opputfh.object == res[4].opgetfh.resok4.object == handle
             and args[3].opcommit.offset == args[3].opcommit.count == 0, "stale baseline")
     verifier = res[3].opcommit.resok4.writeverf

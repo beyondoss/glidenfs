@@ -32,21 +32,20 @@ class SavedHandle(unittest.TestCase):
             stale.placement(PREFIX[:-1] + [(28, 70)], 70)
 
     def test_expiry_and_single_link(self):
-        for candidate, expiry in ((False, 0), (True, 2)):
-            attrs = words(1, expiry, 1)
-            self.assertEqual(stale.expiration([6, 8], [6, 8], attrs, candidate), expiry)
-            for request, result, body in (([6], [6, 8], attrs), ([6, 8], [6], attrs),
-                                          ([6, 8], [6, 8], attrs + words(0)),
-                                          ([6, 8], [6, 8], words(1, expiry ^ 2, 1)),
-                                          ([6, 8], [6, 8], words(1, expiry, 2)),
-                                          ([6, 8], [6, 8], words(2, expiry, 1))):
-                with self.subTest(body=body), self.assertRaisesRegex(ValueError, "stale attributes"):
-                    stale.expiration(request, result, body, candidate)
+        self.assertEqual(stale.expiration([6, 8], [6, 8], words(1, 0, 1)), 0)
+        attrs = words(1, 0, 1)
+        for request, result, body in (([6], [6, 8], attrs), ([6, 8], [6], attrs),
+                                      ([6, 8], [6, 8], attrs + words(0)),
+                                      ([6, 8], [6, 8], words(1, 2, 1)),
+                                      ([6, 8], [6, 8], words(1, 0, 2)),
+                                      ([6, 8], [6, 8], words(2, 0, 1))):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "stale attributes"):
+                stale.expiration(request, result, body)
 
 
 class PlacementEvidence(unittest.TestCase):
     def test_no_direct_credit_for_other_operations(self):
-        rows = dict(linux=dict(fh_expire_type=0), candidate=dict(fh_expire_type=2))
+        rows = dict(linux=dict(fh_expire_type=0), candidate=dict(fh_expire_type=0))
         outcomes = [(31, 70, "RESTOREFH", None), (10, 0, None, 0),
                     (10, 70, "GETFH", 0), (5, 70, "COMMIT", 70)]
         for op, status, where, commit in outcomes:
@@ -57,6 +56,6 @@ class PlacementEvidence(unittest.TestCase):
             self.assertIn("fresh PUTFH", facts["saved_lifetime"])
             self.assertIn(where or "success", facts["saved_lifetime"])
             for key, bad in [("terminal", 22), ("putfh", 0), ("lookup", 0), ("status", 5),
-                             ("fh_expire_type", 0), ("commit_status", 10020)]:
+                             ("fh_expire_type", 2), ("commit_status", 10020)]:
                 with patch.dict(rows["candidate"], {key: bad}), self.assertRaisesRegex(ValueError, "saved lifetime"):
                     commit_pilot.stale_observations(rows)

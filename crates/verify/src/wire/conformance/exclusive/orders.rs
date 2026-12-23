@@ -301,6 +301,8 @@ fn only_the_owner(
     let before = b.exclusive_inode(fh, 0, 0, case.name, backing)?;
     // The other user may search the directory, so the refusal is the file's.
     b.set_directory_mode(case.dir, 0o711)?;
+    // The chmod is ours: `a` expects the change value it left.
+    a.last_change = Some(a.object_change(case.dir)?);
     let mut found = a.sequence("LOOKUP by another user", 3, true)?;
     found.args.putfh(case.dir)?;
     found.args.words(&[15]);
@@ -318,6 +320,8 @@ fn only_the_owner(
     let reopened = a.accept_exclusive(own, 1 << 33, Some(fh))?;
     a.close(&reopened, false)?;
     b.set_directory_mode(case.dir, 0o700)?;
+    // The chmod is ours: `a` expects the change value it left.
+    a.last_change = Some(a.object_change(case.dir)?);
     a.remove(case.dir, case.name)?;
     b.entry(case.dir, case.name, None)?;
     writeln!(
