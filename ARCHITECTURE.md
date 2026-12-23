@@ -1605,6 +1605,17 @@ lock and every request of a non-holder through the server; the folders above
 every file handle; room on the volume for one cap per holder; and an owner
 identity that a copy of a running sandbox does not share.
 
+## Client FUSE transport (not wired)
+
+`crates/client` mounts `/dev/fuse` in one process and serves it from another,
+so the serving process can be killed at any instant and no program on the mount
+sees it. The parent keeps the device and a memory file; each request is read
+straight into a slot of that file, where a successor finds it. It has no file
+system behind it yet. `src/fuse/mod.rs` states the three conditions the kernel
+needs (pre-faulted, locked, not moved by compaction) and what a file system
+must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
+compaction (needs root).
+
 ## What would qualify a release?
 
 Use the same identified release executable and storage configuration throughout.

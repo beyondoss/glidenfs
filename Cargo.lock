@@ -299,6 +299,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glidenfs-client"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "glidenfs-kernels"
 version = "0.1.0"
 dependencies = [
