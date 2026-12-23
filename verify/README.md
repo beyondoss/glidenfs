@@ -151,6 +151,12 @@ per [§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3).
 The comparison reports these replay differences and rejects a missing flag
 on the fixture. The exact byte comparison still reports a mismatch.
 
+The client offers 1 MiB requests and replies. Linux grants 69,632 bytes and
+GlideNFS grants the offer (its limit is 1 MiB + 4 KiB,
+[§18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)). Only
+exactly those two grants are accepted, and an accepted candidate capture altered
+to Linux's size is rejected.
+
 The scripted client uses one TCP connection, AUTH_SYS, one session and slot zero. It starts from a 31-byte marker and a 1 MiB zero file. Each iteration exercises lookup hit and miss, OPEN, two 4 KiB writes to existing data with an intervening COMMIT, 4 KiB and 64 KiB reads, and creating, writing, reading, closing and removing another file. It repeats five requests with a new RPC XID but the same slot and sequence. The default four iterations produce 87 RPC pairs, including 20 repeats. The optional count ranges from 1 to 256. Increasing it changes offsets and names, without expanding protocol coverage.
 
 Each server supplies its own opaque values. The client binds later requests to that server's results. It checks relationships such as handle reuse for the same file, state transitions, write verifier continuity and directory change continuity. It compares observations including lengths, flags, channel limits, returned attribute masks, write stability and change indicators. It does not require independent servers to allocate the same opaque IDs or return identical implementation strings and timestamps. On replay it validates the RPC and SEQUENCE results independently, records slot limits and flags, and requires the rest of the cached operation results to match byte for byte. See [RFC 8881 section 2.10.6.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.1).

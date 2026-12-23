@@ -50,11 +50,21 @@ def writer_lock(client, opened, owner, locked):
     return stateid(locked)
 
 
+# The random bits each start draws (glidenfs_kernels::change::START_MASK).
+START_MASK = (1 << 39) - 1
+
+
 def check_epochs(*verifiers):
-    # These fixtures start with fresh recovery state and no warm-up process.
-    # Removing each big-endian start number must leave the same export mask.
-    masks = {int.from_bytes(value, "big") ^ start for start, value in enumerate(verifiers, 1)}
-    require(len(masks) == 1 and all(len(value) == 8 for value in verifiers), "verifier epoch")
+    # A verifier is (epoch << 40 | random 39 bits) under one export mask
+    # (change::seed, commit::encode_epoch). These fixtures start with fresh recovery
+    # state and no warm-up process, so the nth start has epoch n. Removing it must
+    # leave one mask over the 25 bits above the random part, bit 39 included.
+    require(all(len(value) == 8 for value in verifiers), "verifier epoch")
+    values = [int.from_bytes(value, "big") for value in verifiers]
+    masks = {(value >> 39) ^ (start << 1) for start, value in enumerate(values, 1)}
+    require(len(masks) == 1, "verifier epoch")
+    # Each start draws its own random part.
+    require(len({value & START_MASK for value in values}) == len(values), "verifier start")
 
 
 def drift(stream, positions):
@@ -66,6 +76,19 @@ def drift(stream, positions):
         reply = bytearray(response)
         reply[offset] ^= 0x80
         changed[index] = request, bytes(reply)
+    return changed
+
+
+def same_start(stream, positions, earlier):
+    # Give one later start the earlier verifier's random part and keep its counter,
+    # as a server that drew the part once would answer.
+    changed = list(stream)
+    kept = int.from_bytes(earlier, "big") & START_MASK
+    for index, offset in positions:
+        request, response = stream[index]
+        at = offset % len(response)
+        value = int.from_bytes(response[at:at + 8], "big") & ~START_MASK | kept
+        changed[index] = request, response[:at] + value.to_bytes(8, "big") + response[at + 8:]
     return changed
 
 
@@ -206,7 +229,9 @@ def controls(stream, backing):
     bad[21] = request, response[:-8] + stream[7][1][-8:]
     yield reject("verifier reuse", bad)
     # Both COMMIT replies and the FILE_SYNC resend end in the second verifier.
-    yield reject("verifier epoch", drift(stream, ((13, -8), (14, -8), (15, -8))))
+    second = (13, -8), (14, -8), (15, -8)
+    yield reject("verifier epoch", drift(stream, second))
+    yield reject("verifier start", same_start(stream, second, stream[7][1][-8:]))
     for stage in ("rollback", "before_commit", "before_resend"):
         yield reject("backing observations", stream, {**backing, stage: backing["pending"]})
 

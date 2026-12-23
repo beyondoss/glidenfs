@@ -109,6 +109,24 @@ fn open_flags(left: Option<&String>, right: Option<&String>) -> OpenFlags {
     }
 }
 
+/// The channel sizes the baseline client's `ca_maxrequestsize` and
+/// `ca_maxresponsesize` offer of 1 MiB gets (RFC 8881 §18.36.3). GlideNFS grants
+/// up to 1 MiB + 4 KiB, so exactly the offer; the reference stops at its own limit.
+const GRANTS: [(&str, u32, u32); 2] = [
+    (".fore.max_request", 69_632, 1 << 20),
+    (".fore.max_response", 69_632, 1 << 20),
+];
+
+/// Whether the candidate's run shows exactly the two grants, when `line` is one.
+fn grant(left: Option<&String>, right: Option<&String>) -> Option<bool> {
+    let (key, _) = left.or(right)?.split_once('=')?;
+    let (_, reference, candidate) = GRANTS.iter().find(|(name, ..)| key.ends_with(name))?;
+    Some(
+        left.is_some_and(|s| *s == format!("{key}={reference}"))
+            && right.is_some_and(|s| *s == format!("{key}={candidate}")),
+    )
+}
+
 fn compare_lines(
     what: &str,
     a: &[String],
@@ -159,6 +177,20 @@ fn compare_lines(
                 let _ = writeln!(out, "{key} lost CB_PATH_DOWN on replay");
                 continue;
             }
+        }
+        if local && let Some(exact) = grant(left, right) {
+            let line = format!(
+                "linux={} other={}",
+                left.map_or("<missing>", String::as_str),
+                right.map_or("<missing>", String::as_str)
+            );
+            if exact {
+                let _ = writeln!(out, "fore channel grant differs: {line} (RFC 8881 §18.36.3)");
+            } else {
+                diff += 1;
+                let _ = writeln!(out, "{what}[{i}] wrong fore channel grant: {line}");
+            }
+            continue;
         }
         // Only the candidate run lacks the sender. The Linux repeat control
         // legitimately sets MAY_NOTIFY_LOCK on both sides, so it compares ordinarily.
@@ -285,6 +317,46 @@ pub(crate) fn files(a: &Path, b: &Path, iterations: u32, exact: bool) -> Result<
     println!("MATCH recorded wire profile only. No live server or backing files verified.");
     Ok(())
 }
+// Offline only. Alter each grant in an accepted candidate capture to the
+// reference's size: it then equals Linux and must still be refused.
+pub(crate) fn grant_controls(
+    reference: &Evidence,
+    candidate: &Evidence,
+    iterations: u32,
+) -> Result<(), String> {
+    let reply = candidate.replies.get(1).ok_or("missing CREATE_SESSION")?;
+    let offered = (1_u32 << 20).to_be_bytes();
+    let sizes: Vec<usize> = candidate
+        .bytes
+        .get(reply.clone())
+        .ok_or("invalid CREATE_SESSION range")?
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, word)| (word == offered).then_some(reply.start + at))
+        .collect();
+    if sizes.len() != GRANTS.len() {
+        return Err("control expects two granted sizes".into());
+    }
+    for at in sizes {
+        let mut bytes = candidate.bytes.clone();
+        bytes
+            .get_mut(at..at + 4)
+            .ok_or("control outside trace")?
+            .copy_from_slice(&69_632_u32.to_be_bytes());
+        let report = wire::replay(&mut Cursor::new(&bytes), iterations)?;
+        let altered = Evidence {
+            report,
+            bytes,
+            replies: candidate.replies.clone(),
+        };
+        if judge(reference, &altered, &mut String::new())
+            != Err("profile mismatch: 0 events, 1 fields, data_equal=true".into())
+        {
+            return Err("verifier accepted an altered grant".into());
+        }
+    }
+    Ok(())
+}
 // Offline only. Deliberately damage a previously accepted trace.
 pub(crate) fn controls(good: &Evidence, iterations: u32) -> Result<(), String> {
     let mut copy = good.bytes.clone();
@@ -358,6 +430,24 @@ mod tests {
             let other = [format!("pair.1.exchange.flags={flag}")];
             assert_eq!(compare_lines("field", &reference, &other, &mut log, &[]), 1);
         }
+        // The candidate's fore channel grant is exactly the client's offer.
+        let grants = |role: &str, size: u32| {
+            [
+                format!("pair.1.exchange.flags={role}"),
+                format!("pair.2.fore.max_request={size}"),
+                format!("pair.2.fore.max_response={size}"),
+            ]
+        };
+        let linux = grants("0x20001", 69_632);
+        let judged = |other: &[String]| compare_lines("field", &linux, other, &mut String::new(), &[]);
+        assert_eq!(judged(&grants("0x10000", 1 << 20)), 0);
+        for size in [69_632, (1 << 20) - 1, (1 << 20) + 4096] {
+            assert_eq!(judged(&grants("0x10000", size)), 2, "{size}");
+        }
+        assert_eq!(judged(&grants("0x10000", 1 << 20)[..2]), 1);
+        // The Linux repeat control is compared as it is.
+        assert_eq!(judged(&linux), 0);
+        assert_eq!(judged(&grants("0x20001", 1 << 20)), 2);
     }
 
     #[test]

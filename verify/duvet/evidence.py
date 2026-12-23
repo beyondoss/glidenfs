@@ -1386,8 +1386,8 @@ def restart_summary(root, run, data):
     require(result == data.get("restart") and result["server"] == files["server"]
             and result["bindings"] == data["commit"]["bindings"]
             and result["exchanges"] == 23 and len(set(result["verifiers"])) == 3
-            and len(result["controls"]) == 19
-            and {"verifier epoch", "verifier reuse", "lost WRITE verifier", "empty COMMIT verifier", "pre-resend READ",
+            and len(result["controls"]) == 20
+            and {"verifier epoch", "verifier start", "verifier reuse", "lost WRITE verifier", "empty COMMIT verifier", "pre-resend READ",
                  "operation results"} <= set(result["controls"])
             and result["captures"] == {name: files[name] for name in
                                        ("restart.wire", "restart-observations.json", "restart.log")},
@@ -1457,7 +1457,7 @@ def reclaim_summary(root, run, data, glide):
     for peer, row in trials.items():
         expected = RECLAIM_CONTROLS.copy()
         if peer == "candidate":
-            expected.append("verifier epoch")
+            expected += ["verifier epoch", "verifier start"]
         if peer == "linux" and row["returned"] is True:
             expected.insert(1, "DELEGRETURN")
         else:

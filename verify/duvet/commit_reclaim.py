@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import reclaim_disk
 
-from commit_restart import channel, check_epochs, drift
+from commit_restart import channel, check_epochs, drift, same_start
 from commit_wire import checked, decode, pairs, require, server_id, stateid, words
 
 
@@ -186,8 +186,9 @@ def controls(first, second, candidate, owner):
     yield reject("unchanged verifier", (first, changed))
     if candidate:
         # Both COMMIT replies have GETFH after the verifier. WRITE ends with it.
-        changed = drift(second, ((4, 96), (6, -8), (7, 96)))
-        yield reject("verifier epoch", (first, changed))
+        positions = (4, 96), (6, -8), (7, 96)
+        yield reject("verifier epoch", (first, drift(second, positions)))
+        yield reject("verifier start", (first, same_start(second, positions, first[6][1][-8:])))
 
 
 def digest(path):

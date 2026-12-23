@@ -369,6 +369,8 @@ fn campaign(dir: &Path, candidate: Option<&Path>, iterations: u32) -> Result<()>
     if let Some(bin) = candidate {
         let evidence = exercise(dir, "candidate", Some(bin), iterations)?;
         compare_pair(dir, "candidate", &reference, &evidence)?;
+        compare::grant_controls(&reference, &evidence, iterations)?;
+        println!("Rejected two altered grants");
     }
     Ok(())
 }
