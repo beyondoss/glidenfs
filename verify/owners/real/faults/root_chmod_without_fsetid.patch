@@ -1,0 +1,12 @@
+Root's chmod and chown drop setgid on a file whose group root is not in
+(CAP_FSETID is never raised). Red: archive.sh untar-is-source, packages.sh apt-install.
+--- a/crates/glidenfs/src/volume/disk/identity.rs
++++ b/crates/glidenfs/src/volume/disk/identity.rs
+@@ -133,5 +133,5 @@
+     /// effective at no other time: a write always clears set-ID bits.
+     pub(super) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
+-        let root = OWNED.get().is_some() && self.who().uid == 0;
++        let root = false;
+         self.run(|| {
+             let _raised = root.then(Raised::new);
+             work()
