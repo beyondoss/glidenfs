@@ -65,6 +65,10 @@ elif [[ $3 == krb5i ]]; then
         libs=$prefix/usr/lib/x86_64-linux-gnu
         LD_LIBRARY_PATH=$libs add_tool "$prefix/usr/sbin/gssproxy" gssproxy
         LD_LIBRARY_PATH=$libs add_tool "$libs/libverto-libev.so.1" libverto-libev.so.1
+        # libverto finds its backend in the directory of libverto.so.1 itself.
+        verto=$(find "$root" -name libverto.so.1 -print -quit)
+        [[ -n $verto ]] || exit 1
+        install -m755 "$libs/libverto-libev.so.1" "$(dirname "$verto")/libverto-libev.so.1"
         LD_LIBRARY_PATH=$libs add_tool "$libs/gssproxy/proxymech.so" proxymech.so
         mkdir -p "$root/etc/gss/mech.d"
         sed 's|/usr/lib/x86_64-linux-gnu/gssproxy/proxymech.so|/bin/proxymech.so|' \

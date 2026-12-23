@@ -6288,3 +6288,14 @@ xfstests' owner tests (generic/087, 088, 123, 126, 128, 193, 314, 317, 355, 378,
 | generic/696 | `mknod` of a character device is refused. | Device nodes are disabled, as on Amazon EFS. |
 
 The third failure of that run, generic/193 (a non-owner's chown that changes nothing succeeded), is fixed in 93d6b882. Later groups found generic/125 (a writer who does not own a file got EPERM from `ftruncate`), which [the sweep](owners/sweep.py) now covers.
+
+## A stock Linux client mounts with Kerberos
+
+Debian 13, Linux 6.12.122, nfs-utils 2.8.3, client and server on one machine.
+Plain `rpc.gssd` and, as a second case, GSS Proxy; `krb5`, `krb5i` and
+`krb5p`; GlideNFS with owners off and on, and Linux nfsd. Each mount without a
+size option wrote 64 MiB and read the same bytes back, on the wire and on the
+server's disk: 18 of 18. GlideNFS advertised 256 KiB, nfsd 1 MiB. The server
+before this change (462af846) refused every plain `rpc.gssd` mount and every
+GSS Proxy mount with owners on, and failed the GSS Proxy write with owners off
+with EIO.
