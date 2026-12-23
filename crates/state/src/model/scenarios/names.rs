@@ -5,8 +5,8 @@
 use super::*;
 use Witness::{
     Committed, DirVictim, Discarded, Evicted, Exists, Fenced, Held, InGrace, Linked, Listed,
-    Looked, Made, Opened, ReadBusy, ReadStill, Removed, Renamed, Returned, Set, ShareDenied,
-    Shared, Synced, TableFull, TimedOut, Undone, Unstable,
+    Looked, Made, Opened, ReadBusy, ReadStill, Removed, Renamed, ReopenRaced, Reopened, Returned,
+    Set, ShareDenied, Shared, Synced, TableFull, TimedOut, Undone, Unstable,
 };
 use glidenfs_kernels::grace::Kind;
 
@@ -392,6 +392,41 @@ fn table() -> Vec<Scenario> {
     s.limits.handles = limit(5, 5);
     s.errors = 0;
     s.crashes = 0;
+    all.push(s);
+
+    // A handle of a file whose name goes between the open and its admission:
+    // nothing with no name and no open enters the table.
+    // A file only its handle knows, opened while its name goes.
+    let file = |name, other: &[Op], witnesses| {
+        let mut s = scripts(name, &[&[PF0], other], witnesses);
+        s.cold = &[F0];
+        // The race, not a failing disk.
+        s.errors = 0;
+        s
+    };
+    all.push(file(
+        "handle-removed",
+        &[Op::PutFh { file: D0 }, Op::Remove { dir: D0, name: 0 }],
+        &[Reopened, ReopenRaced, Removed],
+    ));
+    all.push(file(
+        "handle-renamed-over",
+        &[Op::Rename {
+            from: D1,
+            name: 1,
+            to: D0,
+            newname: 0,
+        }],
+        &[Reopened, ReopenRaced, Renamed],
+    ));
+    // The same with a table that gives handles up while another request runs.
+    let mut s = scripts(
+        "handle-evicted",
+        &[&[PF0], &[PF1, Op::Remove { dir: D0, name: 0 }]],
+        &[Reopened, ReopenRaced, Evicted],
+    );
+    s.errors = 0;
+    s.limits.handles = limit(3, 3);
     all.push(s);
 
     // A file that was never changed, in the bucket of one that was and was

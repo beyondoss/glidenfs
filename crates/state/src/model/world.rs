@@ -116,6 +116,8 @@ witnesses! {
     RecallWaits = "reaches: a recall waits for a running slot",
     OpenFailed = "reaches: a first open that the disk fails",
     BadStateid = "reaches: a stateid refused",
+    Reopened = "reaches: an object admitted by its handle",
+    ReopenRaced = "reaches: a name gone before an object opened by handle is admitted",
 }
 
 /// One request a client sends.
@@ -149,6 +151,8 @@ pub struct Scenario {
     pub backchannel: bool,
     /// Run to completion, through `drive`, before exploring.
     pub setup: Vec<Spec>,
+    /// Objects State does not hold at the start: only their handles are out.
+    pub cold: &'static [u8],
     pub calls: Vec<Spec>,
     pub errors: u8,
     pub crashes: u8,
@@ -460,7 +464,7 @@ impl Scenario {
         w.state = State::new(self.limits, recovery, 1);
         let who = principal(0);
         for object in [ROOT, D0, D1, F0, F1] {
-            if object != ROOT && w.disk.links(object) == 0 {
+            if object != ROOT && w.disk.links(object) == 0 || self.cold.contains(&object) {
                 continue;
             }
             let entry = Entry {
@@ -945,7 +949,10 @@ impl Scenario {
         self.observe(&mut w);
         w.disk.normalize();
         w.state.canonical_use();
-        if w.conts.values().all(|c| c.looked.is_none()) {
+        if w.conts
+            .values()
+            .all(|c| c.looked.is_none() && c.opened.is_none())
+        {
             w.state.canonical_tokens();
         }
         if !self.watch {

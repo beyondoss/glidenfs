@@ -27,12 +27,16 @@ pub(crate) struct Forgotten {
     /// The highest change value anything given up from each bucket had; 0 is
     /// none, so a bucket nothing reached is never written and costs no memory.
     floors: Vec<u64>,
+    /// When a name last went from anything in each bucket, as State counts
+    /// names removed; 0 is never, and as cheap as an unwritten floor.
+    unnamed: Vec<u64>,
 }
 
 impl Forgotten {
     pub fn new(buckets: usize) -> Self {
         Self {
             floors: vec![0; buckets.max(1)],
+            unnamed: vec![0; buckets.max(1)],
         }
     }
 
@@ -58,6 +62,27 @@ impl Forgotten {
         {
             *floor = later(*floor, change);
         }
+    }
+
+    /// A name of `object` went, at `now`.
+    pub fn unnamed_at<O: Hash>(&mut self, object: &O, now: u64) {
+        let at = self.bucket(object);
+        if let Some(stamp) = self.unnamed.get_mut(at) {
+            *stamp = later(*stamp, now);
+        }
+    }
+
+    /// Whether a name of `object`, or of another in its bucket, may have gone
+    /// after `stamp` was taken.
+    pub fn unnamed_since<O: Hash>(&self, object: &O, stamp: u64) -> bool {
+        let at = self.bucket(object);
+        self.unnamed.get(at).is_some_and(|went| *went > stamp)
+    }
+
+    /// With no stamp under way, none is left to compare against.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.unnamed.fill(0);
     }
 
     /// Where no property reads change values.

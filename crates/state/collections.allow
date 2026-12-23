@@ -4,6 +4,7 @@ bounded.rs held | one count per principal that holds an entry
 bounded.rs index | at most two keys per entry of the table it belongs to
 drive.rs events | one per plan of the steps this call ran
 files/forgotten.rs floors | the number of buckets fixed at construction
+files/forgotten.rs unnamed | the number of buckets fixed at construction
 holding/lock.rs add | the ranges one LOCK leaves: at most what it merges and one more
 holding/lock.rs owner | at most MAX_OWNER, weighed by the stateid table
 holding/lock.rs remove | the ranges one LOCK or LOCKU replaces, each already in the range table
