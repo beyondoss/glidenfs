@@ -3,7 +3,6 @@
 //! an equal CPU weight, so a spinning export gets one export's share.
 #![allow(clippy::disallowed_methods, reason = "cgroupfs, not an export")]
 use std::{
-    ffi::OsStr,
     fs, io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -93,28 +92,6 @@ impl Cell {
             .ok_or_else(|| crate::invalid("memory.events"))
     }
 }
-
-/// Refuse unless this process is in `cell`. What it and anything it starts
-/// does there keeps the export's host ids claimed, so it asks before it takes
-/// them. `-` is an export of a test build that nothing limits.
-pub(crate) fn member(cell: &OsStr) -> io::Result<()> {
-    #[cfg(any(test, feature = "fixture"))]
-    if cell == NO_CELL {
-        return Ok(());
-    }
-    let own = std::process::id().to_string();
-    if read(Path::new(cell), "cgroup.procs")?
-        .lines()
-        .any(|p| p == own)
-    {
-        Ok(())
-    } else {
-        Err(crate::invalid("not in the export's cgroup"))
-    }
-}
-
-/// What stands for no cgroup on a process's command line.
-pub(super) const NO_CELL: &str = "-";
 
 fn create(dir: &Path) -> io::Result<()> {
     match fs::create_dir(dir) {

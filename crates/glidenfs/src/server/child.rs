@@ -14,12 +14,11 @@ use super::{
 };
 use crate::{
     export::Export,
-    supervisor::member,
     volume::{VolumeRoot, reopen},
 };
 use rustix::process::Pid;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     net::TcpListener,
     os::fd::OwnedFd,
@@ -39,6 +38,8 @@ pub(crate) const OWNED: &str = "--owned";
 pub(crate) const RESTORED: &str = "--restored";
 /// The first word of the command line of a revocation marker's writer.
 pub(crate) const PERSIST_FLAG: &str = "--persist-child";
+/// What stands for no cgroup on a process's command line.
+pub(crate) const NO_CELL: &str = "-";
 /// Heartbeats closer together than this are dropped.
 const BEAT_EVERY: Duration = Duration::from_millis(500);
 
@@ -201,6 +202,24 @@ pub(crate) fn persist(args: &[OsString]) -> io::Result<()> {
         let write = scope.spawn(|| Directory::of(&private)?.persist());
         crate::report::joined("marker writer", write.join())?
     })
+}
+
+/// Refuse unless this process is in `cell`. What it and anything it starts
+/// does there keeps the export's host ids claimed, so it asks before it takes
+/// them. [`NO_CELL`] is an export of a test build that nothing limits.
+fn member(cell: &OsStr) -> io::Result<()> {
+    #[cfg(any(test, feature = "fixture"))]
+    if cell == NO_CELL {
+        return Ok(());
+    }
+    let own = std::process::id().to_string();
+    #[allow(clippy::disallowed_methods, reason = "cgroupfs, not an export")]
+    let procs = std::fs::read_to_string(Path::new(cell).join("cgroup.procs"))?;
+    if procs.lines().any(|p| p == own) {
+        Ok(())
+    } else {
+        Err(crate::invalid("not in the export's cgroup"))
+    }
 }
 
 /// Exec'd through /proc/self/exe, this process and every thread it starts

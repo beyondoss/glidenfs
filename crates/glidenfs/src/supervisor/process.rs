@@ -1,9 +1,6 @@
 //! One export's server process, as the supervisor holds it.
-use super::{
-    cgroup::{Cell, NO_CELL},
-    handed::Handed,
-};
-use crate::server::child::{FLAG, OWNED, PERSIST_FLAG, RESTORED};
+use super::{cgroup::Cell, handed::Handed};
+use crate::server::child::{FLAG, NO_CELL, OWNED, PERSIST_FLAG, RESTORED};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     ffi::{OsStr, OsString},
