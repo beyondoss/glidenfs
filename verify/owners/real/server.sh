@@ -26,6 +26,7 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
     shift 2
     for ip in "$@"; do
         local root=$data/e$n
+        sh "$(dirname "$0")/../ext4root.sh" $root 4G || return 1
         mkdir -p $root/v000 $root/private
         chmod 700 $root $root/private
         chmod 755 $root/v000
@@ -73,6 +74,7 @@ case ${1:?command} in
 start)
     kind=${2:?nfsd|owners}
     stop
+    sh "$(dirname "$0")/../ext4root.sh" -u $data
     rm -rf $data /var/lib/glidenfs
     mkdir -p $data
     chmod 755 /data $data

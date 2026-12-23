@@ -31,6 +31,7 @@ cleanup() {
     umount -fl /mnt/readdir 2>/dev/null
     stop
     exportfs -ua 2>/dev/null
+    sh "$(dirname "$0")/../owners/ext4root.sh" -u "$w"
     rm -rf "$w"
 }
 trap cleanup EXIT
@@ -50,7 +51,9 @@ run() { # label spec port
 for bin in "$@"; do
     # A group a server has divided takes no process again: one per server.
     group=$(mktemp -d /sys/fs/cgroup/gnfs-readdir.XXXXXX)
-    rm -rf "${w:?}/e"
+    sh "$(dirname "$0")/../owners/ext4root.sh" -u "$w/e"
+    rm -rf "${w:?}/e" "${w:?}/e.img"
+    sh "$(dirname "$0")/../owners/ext4root.sh" "$w/e" || exit 1
     mkdir -p "$w/e/v000" "$w/e/private"
     chmod 700 "$w/e" "$w/e/private"
     chmod 755 "$w/e/v000"

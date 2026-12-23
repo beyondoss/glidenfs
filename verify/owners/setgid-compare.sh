@@ -71,6 +71,7 @@ python3 "$here/execonly.py" "$ip" 2049 "" >$w/nfsd.exec || { echo "FAIL execonly
 systemctl stop nfs-server
 mkdir $w/local && chowns $w/local && (cd $w/local && find chown -type f | sort | xargs stat -c '%a %u:%g %F %n') >$w/local.stat
 
+sh "$(dirname "$0")/ext4root.sh" $w/e || exit 1
 mkdir -p $w/e/v000 $w/e/private && chmod 700 $w/e $w/e/private && chmod 755 $w/e/v000
 head -c 32 /dev/urandom >$w/e/private/.glidenfs-key
 printf GNFSNEW1 >$w/e/private/.glidenfs-epoch

@@ -9,6 +9,8 @@ set -uo pipefail
 bin=${1:?BINDIR}
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root on a throwaway machine"; exit 2; }
+# Without these the Kerberos section fails as if the server did.
+PATH=$PATH:/usr/sbin command -v kdb5_util kadmin.local >/dev/null || { echo "install krb5-kdc, krb5-admin-server and krb5-user first"; exit 2; }
 failed=0
 check() { local name=$1; shift; if "$@" >/tmp/check.out 2>&1; then echo "PASS $name"; else echo "FAIL $name: $(tail -5 /tmp/check.out)"; failed=1; fi; }
 wait_for() { local i; for i in $(seq 100); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
@@ -16,10 +18,11 @@ ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 user=5000
 install -m755 "$bin/glidenfs" "$bin/glidenfs-prepare" /usr/local/bin/
 install -m755 "$here/probe.py" /usr/local/bin/gate-probe.py
-umount /srv/owners/e4 2>/dev/null
+sh "$here/ext4root.sh" -u /srv/owners
 rm -rf /srv/owners /run/gate-held /run/gate-restarted /var/lib/glidenfs
 new_root() {
     local root=$1
+    sh "$here/ext4root.sh" "$root" || exit 1
     mkdir -p "$root/v000" "$root/private"
     chmod 700 "$root" "$root/private"
     chmod 755 /srv /srv/owners "$root/v000"
@@ -50,15 +53,20 @@ chmod 755 /srv/owners/e1
 refuses root-mode "mode 0700" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
 chmod 700 /srv/owners/e1; chmod 777 /srv/owners
 refuses writable-parent "someone besides root" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
-chmod 755 /srv/owners; mv /srv/owners/e1/v000 /srv/owners/e1/real; ln -s real /srv/owners/e1/v000
+chmod 755 /srv/owners
+# A directory of a shared file system is no volume root.
+mkdir -p /srv/owners/plain/v000 /srv/owners/plain/private; chmod 700 /srv/owners/plain
+chown 4294967294:4294967294 /srv/owners/plain/private; chmod 700 /srv/owners/plain/private
+refuses not-a-file-system-of-its-own "root directory of an ext4" "${prepare[@]}" --export "$ip" 20491 /srv/owners/plain "$ip" 268435456 -- "${server[@]}"
+mv /srv/owners/e1/v000 /srv/owners/e1/real; ln -s real /srv/owners/e1/v000
 refuses linked-tree "not a volume" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
 rm /srv/owners/e1/v000; mv /srv/owners/e1/real /srv/owners/e1/v000
 # The layout without private/, with the server's files in the root itself.
-mv /srv/owners/e1/private /srv/owners/kept
+mv /srv/owners/e1/private /srv/owners/e1/kept
 touch /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
 refuses old-layout "no other layout is converted" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
 rm /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
-mv /srv/owners/kept /srv/owners/e1/private
+mv /srv/owners/e1/kept /srv/owners/e1/private
 refuses range-over-a-user "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 1000 -- "${server[@]}"
 refuses range-over-subuid "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 100000 -- "${server[@]}"
 refuses nested-roots "share a volume root" "${prepare[@]}" "${one[@]}" --export "$ip" 20492 /srv/owners "$ip" 269484033 -- "${server[@]}"
@@ -78,10 +86,10 @@ start() {
 }
 ready() { journalctl -u gnfs-gate --since "$since" | grep -q ': READY$'; }
 since=$(date '+%F %T')
+mounts_before=$(grep -c . /proc/self/mountinfo)
 start
 check ready wait_for ready
-mounts_before=$(grep -c . /proc/self/mountinfo)
-check no-mount-left-in-host bash -c '! grep -q /srv/owners /proc/self/mountinfo'
+check no-mount-left-in-host test "$(grep -c . /proc/self/mountinfo)" -eq "$mounts_before"
 supervisor=$(pgrep -u $user -f '[h]anded-over' | head -1)
 export_pid() { pgrep -u "$1" -f '[e]xport-child' | head -1; }
 export_pid_again() { sleep 0.5; [ -n "$(export_pid 270532610)" ]; }

@@ -41,14 +41,16 @@ it without root.
 
 ### A volume
 
-`VOLUME_ROOT` is owned by root, mode 0700, every parent root's and writable by
-no one else, no symbolic link on the way. It holds, on its own mount, `v000`
+`VOLUME_ROOT` is the root directory of an ext4 file system of its own, owned by
+root, mode 0700, every parent root's and writable by no one else, no symbolic
+link on the way. It holds, on its own mount, `v000`
 (the files clients see) and `private` (the private id 4294967294, closed to
 everyone else: the key, epoch, recovery records, revocation marker and Kerberos
 `keytab`). Any other layout is refused with one message; nothing converts one.
 The volume's owner makes a new one, as root:
 
 ```sh
+mkfs.ext4 DEVICE && mount DEVICE ROOT
 mkdir -p ROOT/v000 ROOT/private && chmod 700 ROOT ROOT/private && chmod 755 ROOT/v000
 head -c 32 /dev/urandom >ROOT/private/.glidenfs-key
 printf GNFSNEW1 >ROOT/private/.glidenfs-epoch

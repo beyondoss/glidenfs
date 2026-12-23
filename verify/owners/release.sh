@@ -7,7 +7,8 @@
 set -uo pipefail
 bin=$(realpath "${1:?RELEASE binary}")
 dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
+trap 'sh "$(dirname "$0")/ext4root.sh" -u "$dir"; rm -rf "$dir"' EXIT
+sh "$(dirname "$0")/ext4root.sh" "$dir/root" || exit 1
 mkdir -p "$dir/root/v000" "$dir/root/private"
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 failed=0
