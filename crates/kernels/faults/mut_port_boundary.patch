@@ -2,14 +2,12 @@ verus: refused
 tests: source_ports_below_1024
 --- a/crates/kernels/src/claim.rs
 +++ b/crates/kernels/src/claim.rs
-@@ -28,9 +28,9 @@
- /// Whether a connection from `port` is admitted.
- pub fn port_admission(policy: PortPolicy, port: u16) -> (admitted: bool)
-     ensures admitted == (policy is Any || port < PRIVILEGED_PORTS),
+@@ -32,7 +32,7 @@ pub enum PortPolicy {
+ pub fn port_admission(policy: PortPolicy, flavor: Flavor, port: u16) -> (admitted: bool)
+     ensures admitted == (policy is Any || flavor is Gss || port < PRIVILEGED_PORTS),
  {
 -    let privileged = port < PRIVILEGED_PORTS;
 +    let privileged = port <= PRIVILEGED_PORTS;
-     matches!(policy, PortPolicy::Any) || privileged
+     matches!(policy, PortPolicy::Any) || matches!(flavor, Flavor::Gss) || privileged
  }
  
- /// Who holds a range of host ids.

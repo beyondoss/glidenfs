@@ -65,6 +65,17 @@ pub(super) enum Admitted {
 }
 
 impl Access {
+    /// The one flavor this listener's calls may carry: an RPCSEC_GSS listener
+    /// answers every AUTH_SYS call AUTH_TOOWEAK, and the others know no GSS.
+    pub(super) fn flavor(&self) -> Flavor {
+        match self {
+            Self::Principals => Flavor::Gss,
+            Self::Attested(_) => Flavor::Sys,
+            #[cfg(feature = "fixture")]
+            Self::Fixture(_) => Flavor::Sys,
+        }
+    }
+
     /// Admission before any byte is read. A refused peer gets no reply.
     pub(super) fn admit(&self, stream: &TcpStream, peer: SocketAddr) -> Admitted {
         let grant = match self {

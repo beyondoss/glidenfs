@@ -1,0 +1,12 @@
+gate: kerberos-from-any-port
+--- a/crates/glidenfs/src/server/access.rs
++++ b/crates/glidenfs/src/server/access.rs
+@@ -69,7 +69,7 @@ impl Access {
+     /// answers every AUTH_SYS call AUTH_TOOWEAK, and the others know no GSS.
+     pub(super) fn flavor(&self) -> Flavor {
+         match self {
+-            Self::Principals => Flavor::Gss,
++            Self::Principals => Flavor::Sys,
+             Self::Attested(_) => Flavor::Sys,
+             #[cfg(feature = "fixture")]
+             Self::Fixture(_) => Flavor::Sys,

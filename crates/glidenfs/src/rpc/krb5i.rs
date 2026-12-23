@@ -397,7 +397,8 @@ impl Acceptor {
             return Err(Failure::Credential);
         }
         // Fail closed even when a completed context fails a subsequent
-        // identity check. Preserve the final mutual authentication token.
+        // identity check. Preserve the final token (empty without mutual
+        // authentication).
         state.close();
         let mut gss = context.gss()?;
         let reply = match crate::identity::as_server(|| gss.step(token, None)) {
@@ -433,6 +434,11 @@ impl Acceptor {
 
     /// The last step of a negotiation: the established context must meet the
     /// grant's requirements and its principal must be in the grant.
+    ///
+    /// Mutual authentication is not required. It is the initiator's
+    /// protection, RFC 2203 does not ask for it and a stock rpc.gssd does not
+    /// either; the verifier over the window and over every reply still
+    /// authenticates the server to it.
     fn complete(
         &self,
         context: &Context,
@@ -445,9 +451,7 @@ impl Acceptor {
         if !info.open
             || info.local
             || info.mechanism != GSS_MECH_KRB5
-            || !info
-                .flags
-                .contains(CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG)
+            || !info.flags.contains(CtxFlags::GSS_C_INTEG_FLAG)
             || info
                 .flags
                 .intersects(CtxFlags::GSS_C_ANON_FLAG | CtxFlags::GSS_C_DELEG_FLAG)

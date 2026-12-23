@@ -12,15 +12,15 @@ use libgssapi::{
     name::Name,
     oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
 };
+use std::net::Ipv4Addr;
 use std::{
     io::{Error, Result},
     net::TcpStream,
     sync::atomic::Ordering,
     time::Duration,
 };
-use std::net::Ipv4Addr;
 use support::{
-    INIT, Reply, SERVICE, STOP, Signed, call_header, eventually, free_port, opaque, record, send,
+    INIT, OP_NOT_IN_SESSION, Reply, SERVICE, STOP, Signed, call_header, eventually, free_port, opaque, record, send,
     serial, start, words,
 };
 
@@ -92,11 +92,12 @@ fn a_creation_request_needs_a_null_handle_and_no_delegation() -> Result<()> {
         }
         // Without mutual authentication the context carries both protected
         // services (RFC 2203 §5.3.2), and the client has checked the server's
-        // verifier before it uses either (`connect_asking`).
+        // verifier before it uses either (`connect_asking`). Each call is run:
+        // the answer is the COMPOUND's own.
         let want = CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_CONF_FLAG;
         let mut client = Signed::connect_asking(port, Ipv4Addr::LOCALHOST, None, want)?;
         let (status, _) = client.compound_ops(3, 1, &[PUTROOTFH])?;
-        if status != 0 {
+        if status != OP_NOT_IN_SESSION {
             return Err(Error::other(format!("krb5i PUTROOTFH: {status}")));
         }
         client.private_putrootfh(4)

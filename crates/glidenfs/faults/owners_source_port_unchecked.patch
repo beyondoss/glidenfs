@@ -1,12 +1,12 @@
 sweep: an unprivileged port
 --- a/crates/glidenfs/src/server.rs
 +++ b/crates/glidenfs/src/server.rs
-@@ -191,7 +191,7 @@
-         // process on the peer can bind, unless the export switches it off.
-         // Asked after the grant: a stranger is told nothing.
+@@ -197,7 +197,7 @@ impl Gate<'_> {
+         // told nothing. A listener speaks one flavor, so once per connection
+         // is once per call.
          if let Some(owned) = identity::owned()
--            && !port_admission(owned.ports, peer.port())
-+            && !port_admission(owned.ports, peer.port().min(1))
+-            && !port_admission(owned.ports, self.access.flavor(), peer.port())
++            && !port_admission(owned.ports, self.access.flavor(), peer.port().min(1))
          {
              self.refused.unprivileged.bump(
                  "unprivileged_source_ports_refused",

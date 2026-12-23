@@ -1,0 +1,12 @@
+server: rpc::krb5i::tests::a_context_that_is_not_open_remote_and_krb5_is_not_completed session::callback::gss::a_context_without_mutual_authentication_carries_callbacks
+--- a/crates/glidenfs/src/rpc/krb5i.rs
++++ b/crates/glidenfs/src/rpc/krb5i.rs
+@@ -451,7 +451,7 @@ impl Acceptor {
+         if !info.open
+             || info.local
+             || info.mechanism != GSS_MECH_KRB5
+-            || !info.flags.contains(CtxFlags::GSS_C_INTEG_FLAG)
++            || !info.flags.contains(CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG)
+             || info
+                 .flags
+                 .intersects(CtxFlags::GSS_C_ANON_FLAG | CtxFlags::GSS_C_DELEG_FLAG)

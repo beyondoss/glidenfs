@@ -1,6 +1,7 @@
 krb_serial
 krb_replay_accepted
 krb_ended_context_answers
+krb_mutual_authentication_required
 krb_permit_left_early
 krb_signed_read_on_reader
 owners_access_uses_real_ids
@@ -9,7 +10,9 @@ owners_commit_unchecked
 owners_create_runs_as_server
 owners_fsetid_left_effective_after_a_switch
 owners_fsetid_raised_for_a_non_root_caller
+owners_kerberos_port_asked
 owners_outside_ids_served
+owners_port_refusal_denies_probe
 owners_parent_unchecked
 owners_private_owner_unchecked
 owners_root_mode_unchecked

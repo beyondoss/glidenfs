@@ -1,0 +1,12 @@
+sweep: an unprivileged NULL probe
+--- a/crates/glidenfs/src/rpc.rs
++++ b/crates/glidenfs/src/rpc.rs
+@@ -376,7 +376,7 @@ pub(crate) fn turn_away(socket: &Arc<Socket>) -> io::Result<()> {
+         };
+         let mut out = ReplyFrame::new(buffers.take());
+         out.begin(xid);
+-        if probe {
++        if probe && false {
+             out.accept();
+             out.word(0);
+         } else {

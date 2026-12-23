@@ -340,10 +340,25 @@ impl<T: Transport> Write for Records<'_, '_, T> {
     }
 }
 
-/// A peer this export does not take: answer every call it makes with
-/// MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK, so that its mount fails with a
-/// reason instead of connecting again and again. Only the xid of a call is
-/// read. Returns when the peer closes or the socket's deadline passes.
+/// Whether a call, read from after its message type, is RFC 5531 §7.2.1's
+/// NULL probe of this program: it names no one and does nothing.
+fn is_probe(mut x: Input<'_>) -> Result<bool> {
+    let head = [x.word()?, x.word()?, x.word()?, x.word()?, x.word()?];
+    let credential = (
+        x.opaque(AUTH_BODY_MAX)?,
+        x.word()?,
+        x.opaque(AUTH_BODY_MAX)?,
+    );
+    Ok(head == [2, NFS_PROGRAM, NFS_VERSION, 0, 0]
+        && credential == (&[][..], 0, &[][..])
+        && x.0.is_empty())
+}
+
+/// A peer this export does not take AUTH_SYS calls from: answer every call it
+/// makes with MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK, so that its mount fails
+/// with a reason instead of connecting again and again. The NULL probe without
+/// a credential is answered, as from any peer. Returns when the peer closes or
+/// the socket's deadline passes.
 pub(crate) fn turn_away(socket: &Arc<Socket>) -> io::Result<()> {
     let buffers: Arc<Buffers> = Arc::default();
     let (reader, replies) = stream::split(Arc::clone(socket));
@@ -354,17 +369,23 @@ pub(crate) fn turn_away(socket: &Arc<Socket>) -> io::Result<()> {
             let mut x = Input(&request.0);
             let xid = x.word().map_err(malformed)?;
             match x.word().map_err(malformed)? {
-                0 => Ok(xid),
+                // A call cut short is no probe: it is denied like any other.
+                0 => Ok((xid, matches!(is_probe(x), Ok(true)))),
                 _ => Err(crate::invalid(BAD_RECORD)),
             }
         });
-        let xid = match call {
-            Ok(xid) => xid,
+        let (xid, probe) = match call {
+            Ok(call) => call,
             Err(e) => break Err(e),
         };
         let mut out = ReplyFrame::new(buffers.take());
         out.begin(xid);
-        out.words(&[MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK]);
+        if probe {
+            out.accept();
+            out.word(0);
+        } else {
+            out.words(&[MSG_DENIED, AUTH_ERROR, AUTH_TOOWEAK]);
+        }
         replies.post(out);
         if let Err(e) = replies.failure() {
             break Err(e);

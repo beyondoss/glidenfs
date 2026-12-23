@@ -1,6 +1,7 @@
 //! The identity kernels on the cases their faults break (design: real file
 //! owners, section 4.7). Each `mut_*` feature named on a test turns it red.
 //! Unit tests because nothing calls these kernels yet.
+use glidenfs_kernels::admission::Flavor;
 use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::claim::{Claim, Holder, PortPolicy, port_admission, range_claim};
 use glidenfs_kernels::identity::{
@@ -209,12 +210,17 @@ fn an_approval_lasts_while_nothing_changed() {
 /// Section 4.4 "Source port". `mut_port_boundary`.
 #[test]
 fn source_ports_below_1024() {
-    for (policy, port, admitted) in [
-        (PortPolicy::Privileged, 1023, true),
-        (PortPolicy::Privileged, 1024, false),
-        (PortPolicy::Any, 40_000, true),
+    for (policy, flavor, port, admitted) in [
+        (PortPolicy::Privileged, Flavor::Sys, 1023, true),
+        (PortPolicy::Privileged, Flavor::Sys, 1024, false),
+        (PortPolicy::Privileged, Flavor::Gss, 40_000, true),
+        (PortPolicy::Any, Flavor::Sys, 40_000, true),
     ] {
-        assert_eq!(port_admission(policy, port), admitted, "{policy:?} {port}");
+        assert_eq!(
+            port_admission(policy, flavor, port),
+            admitted,
+            "{policy:?} {flavor:?} {port}"
+        );
     }
 }
 

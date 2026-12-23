@@ -8,6 +8,7 @@
 #![allow(missing_docs)]
 // Verus proves every index below is in bounds (loop invariants).
 #![allow(clippy::indexing_slicing)]
+use crate::admission::Flavor;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -25,12 +26,14 @@ pub enum PortPolicy {
     Any,
 }
 
-/// Whether a connection from `port` is admitted.
-pub fn port_admission(policy: PortPolicy, port: u16) -> (admitted: bool)
-    ensures admitted == (policy is Any || port < PRIVILEGED_PORTS),
+/// Whether calls of `flavor` from `port` are admitted. The port vouches only
+/// for the uid an AUTH_SYS body claims: a privileged one says a privileged
+/// process on the peer wrote it. RPCSEC_GSS proves who calls by itself.
+pub fn port_admission(policy: PortPolicy, flavor: Flavor, port: u16) -> (admitted: bool)
+    ensures admitted == (policy is Any || flavor is Gss || port < PRIVILEGED_PORTS),
 {
     let privileged = port < PRIVILEGED_PORTS;
-    matches!(policy, PortPolicy::Any) || privileged
+    matches!(policy, PortPolicy::Any) || matches!(flavor, Flavor::Gss) || privileged
 }
 
 /// Who holds a range of host ids.

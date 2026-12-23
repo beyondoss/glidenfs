@@ -36,6 +36,8 @@ pub const INTEGRITY: u32 = 2;
 pub const PRIVACY: u32 = 3;
 /// RFC 8881 §18.21: PUTROOTFH.
 const PUTROOTFH: u32 = 24;
+/// RFC 8881 §15.1.10.4: a COMPOUND that needs a session and names none.
+pub const OP_NOT_IN_SESSION: u32 = 10071;
 pub static STOP: AtomicBool = AtomicBool::new(false);
 /// The longest a test waits for one line from a [`Controlled`] server.
 pub const LINE_WAIT: Duration = Duration::from_secs(30);
@@ -301,8 +303,9 @@ impl Signed {
         Ok((status, rest))
     }
 
-    /// PUTROOTFH under privacy (RFC 2203 §5.3.2.3), as call `seq`: the
-    /// decrypted reply must carry its sequence number and NFS4_OK.
+    /// PUTROOTFH without SEQUENCE under privacy (RFC 2203 §5.3.2.3), as call
+    /// `seq`: the decrypted reply must carry its sequence number and the
+    /// COMPOUND's answer.
     pub fn private_putrootfh(&mut self, seq: u32) -> Result<()> {
         let mut cred = Vec::new();
         words(&mut cred, &[1, DATA, seq, PRIVACY]);
@@ -322,7 +325,7 @@ impl Signed {
         let plain = self.ctx.unwrap(reply.opaque()?).map_err(Error::other)?;
         let mut data = Reply(&plain);
         let head = [data.word()?, data.word()?];
-        if head != [seq, 0] {
+        if head != [seq, OP_NOT_IN_SESSION] {
             return Err(Error::other(format!("private reply {head:?}")));
         }
         Ok(())

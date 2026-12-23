@@ -170,7 +170,8 @@ struct Gate<'a> {
 /// What becomes of an accepted connection.
 enum Entry {
     Serve(Admission),
-    /// Answer its calls with the refusal, then close.
+    /// Answer its calls with the refusal (a NULL probe without a credential
+    /// is answered as usual), then close.
     Deny(PreAuthSlot),
     Close,
 }
@@ -190,11 +191,13 @@ impl Gate<'_> {
             Admitted::Pending => None,
             Admitted::As(who) => Some(who),
         };
-        // Real owners: a source port below 1024, which only a privileged
-        // process on the peer can bind, unless the export switches it off.
-        // Asked after the grant: a stranger is told nothing.
+        // Real owners: AUTH_SYS calls are taken only from a source port below
+        // 1024, which only a privileged process on the peer can bind, unless
+        // the export switches it off. Asked after the grant: a stranger is
+        // told nothing. A listener speaks one flavor, so once per connection
+        // is once per call.
         if let Some(owned) = identity::owned()
-            && !port_admission(owned.ports, peer.port())
+            && !port_admission(owned.ports, self.access.flavor(), peer.port())
         {
             self.refused.unprivileged.bump(
                 "unprivileged_source_ports_refused",
