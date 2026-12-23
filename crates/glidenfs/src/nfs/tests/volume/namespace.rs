@@ -346,24 +346,37 @@ fn ns_mounted_on_fileid_of_the_export_root_is_the_pseudo_fs_directory_fileid() -
     Ok(())
 }
 
-// RFC 8881 §18.9.4: LINK "NFS4ERR_NOTSUPP: Direct linking of a symbolic link
-// is not supported" is a status a server may answer (§15.2); the refused LINK
-// makes no name. Linking a symlink is not offered here: linkat through the
-// pinned descriptor would follow the link (NB-3).
+// RFC 8881 §18.9.3: "The LINK operation creates an additional newname for the
+// file represented by the saved filehandle, as set by the SAVEFH operation,
+// in the directory represented by the current filehandle." The saved
+// filehandle of a symbolic link represents the link, so the new name is that
+// link: it is not followed, whether or not its target exists (tar and cp -a
+// make such names).
 #[test]
-fn ns_link_of_a_symlink_is_not_supported_and_makes_no_name() -> Result<()> {
+fn ns_link_of_a_symlink_names_the_link_itself() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, symlink};
     let f = Fixture::new()?;
-    std::os::unix::fs::symlink("target", f.root.join("s"))?;
+    std::fs::write(f.root.join("there"), b"x")?;
     let mut p = f.caller(true)?;
-    let ops = [
-        raw(32, &[]),
-        raw(24, &[]),
-        raw(15, &[0, 0, 0, 4, 0x76, 0x30, 0x30, 0x30]),
-        named(11, b"s2")?,
-    ];
-    let reply = f.at_all(&mut p, Place::Child(b"s"), &ops.iter().collect::<Vec<_>>())?;
-    assert_eq!(reply.status, NOTSUPP.0);
-    assert!(std::fs::symlink_metadata(f.root.join("s2")).is_err());
+    for (link, target) in [("dangling", "nowhere"), ("live", "there")] {
+        symlink(target, f.root.join(link))?;
+        let name = format!("{link}2");
+        let ops = [
+            raw(32, &[]),
+            raw(24, &[]),
+            raw(15, &[0, 0, 0, 4, 0x76, 0x30, 0x30, 0x30]),
+            named(11, name.as_bytes())?,
+        ];
+        let at = Place::Child(link.as_bytes());
+        let reply = f.at_all(&mut p, at, &ops.iter().collect::<Vec<_>>())?;
+        assert_eq!(reply.status, 0, "{link}");
+        let made = std::fs::symlink_metadata(f.root.join(&name))?;
+        let source = std::fs::symlink_metadata(f.root.join(link))?;
+        assert!(made.is_symlink(), "{link}");
+        assert_eq!((made.ino(), made.nlink()), (source.ino(), 2), "{link}");
+        assert_eq!(std::fs::read_link(f.root.join(&name))?.as_os_str(), target);
+    }
+    assert_eq!(std::fs::metadata(f.root.join("there"))?.nlink(), 1);
     Ok(())
 }
 

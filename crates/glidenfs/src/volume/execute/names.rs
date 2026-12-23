@@ -4,7 +4,7 @@
 
 use super::objects::unstage_flags;
 use super::*;
-use crate::status::{EXIST, NOTSUPP};
+use crate::status::EXIST;
 use catalog::Route;
 use glidenfs_state::Undo;
 use rustix::io::Errno;
@@ -146,12 +146,7 @@ impl Volume {
         let Args::Link(id) = *args else {
             return Err(SERVERFAULT.into());
         };
-        // linkat through a pin follows a symlink, so a link to the symlink
-        // itself cannot be made without CAP_DAC_READ_SEARCH.
         let metadata = object.metadata()?;
-        if metadata.is_symlink() {
-            return Err(NOTSUPP.into());
-        }
         let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
         let name = route(at);
         lock(&self.catalog)?.reserve(name.clone())?;

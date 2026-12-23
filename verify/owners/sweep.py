@@ -109,6 +109,14 @@ both(c, "link a file the stranger may not use", {PERM, ACCESS}, walk("pub/secret
 both(c, "remove another user's file from a sticky directory", {PERM, ACCESS}, walk("tmp") + [remove("mine")])
 both(c, "rename it there", {PERM, ACCESS}, walk("tmp") + [u32(32)] + walk("tmp") + [rename("mine", "theirs")])
 
+# A second name for a symbolic link is made as the caller, on the link itself:
+# protected_hardlinks lets only its owner (and root) do it.
+ok(c, OWNER, walk("tmp") + [symlink("ownl", "nowhere")], "tmp/ownl")
+both(c, "link another user's symlink", {PERM, ACCESS}, walk("tmp/ownl") + [u32(32)] + walk("tmp") + [link("stolenl")])
+both(c, "link one's own symlink", OK, walk("tmp/ownl") + [u32(32)] + walk("tmp") + [link("ownl2")], OWNER, slot=2)
+both(c, "root links a user's symlink", OK, walk("tmp/ownl") + [u32(32)] + walk("tmp") + [link("ownl3")], ROOT, slot=3)
+check("each is the link itself", 0, c.call(ROOT, walk("tmp/ownl3") + [u32(27)])[0])
+
 # ---- a filehandle reaches the object, not its data or attributes
 st, r = c.call(STRANGER, [putfh(f), access()])
 check("access of a file with no rights", (OK, 0), (st, (r.u32(), r.u32())[1]))

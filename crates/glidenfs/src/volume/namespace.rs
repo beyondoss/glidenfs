@@ -3,7 +3,7 @@
 //! and `execute` does it.
 use super::*;
 use crate::budget::Budget;
-use crate::status::{BADTYPE, INVAL, ISDIR, NO_FH, NOTDIR, NOTSUPP, ROFS, SERVERFAULT, XDEV};
+use crate::status::{BADTYPE, INVAL, ISDIR, NO_FH, NOTDIR, ROFS, SERVERFAULT, XDEV};
 use attributes::Attributes;
 use execute::{Args, Make, New};
 
@@ -123,10 +123,8 @@ impl Files<'_> {
         directory_or(self.view(dir)?.kind, NOTDIR)?;
         match self.view(object)?.kind {
             ObjectKind::Directory => return Err(ISDIR),
-            // linkat through a pin follows a symlink, so a link to the
-            // symlink itself cannot be made.
-            ObjectKind::Symlink => return Err(NOTSUPP),
-            ObjectKind::File | ObjectKind::Special => {}
+            // A symbolic link takes another name as itself: nothing follows it.
+            ObjectKind::File | ObjectKind::Symlink | ObjectKind::Special => {}
         }
         let op = Op::Link {
             object,

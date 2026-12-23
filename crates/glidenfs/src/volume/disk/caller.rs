@@ -164,7 +164,8 @@ pub(in crate::volume) fn set_times(
 }
 
 /// Give `object` the name `name` in `dir`: LINK, and the publication of a
-/// file made by [`tmpfile`].
+/// file made by [`tmpfile`]. Following the `/proc` link stops at the object
+/// `object` holds, so a pinned symbolic link is linked itself, not its target.
 pub(in crate::volume) fn link(
     who: &AsCaller<'_>,
     object: &File,

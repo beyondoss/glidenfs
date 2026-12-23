@@ -93,6 +93,8 @@ def workload():
     op("remove", path="d2/d1")
     op("remove", path="d2")
     op("symlink", path="sl", target="fs")
+    op("link", old="sl", new="sl.lnk")  # a second name of the link itself
+    op("remove", path="sl")
     op("link", old="fs", new="fs.lnk")
     op("write", path="fs.lnk", off=65536, len=4096, stable=FILE_SYNC)
     op("remove", path="fs.lnk")
