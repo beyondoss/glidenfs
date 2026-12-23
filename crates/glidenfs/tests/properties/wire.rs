@@ -232,14 +232,15 @@ fn properties_root() -> PathBuf {
 }
 
 /// The target directory's scratch space, unless that is memory-backed (a
-/// recorder builds under `/dev/shm`) and the export needs recovery, which the
-/// server refuses there; then `/var/tmp`.
+/// recorder builds under `/dev/shm`), then `/var/tmp`: a server refuses to
+/// export a tmpfs with recovery on, and no served volume lives on one, so
+/// listing order and cookies are tested on the kind of filesystem that does.
 fn durable_base() -> PathBuf {
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     // statfs f_type: tmpfs, ramfs.
     let in_memory = rustix::fs::statfs(&target)
         .is_ok_and(|fs| [0x0102_1994, 0x8584_58f6].contains(&fs.f_type.cast_unsigned()));
-    if recovery() && in_memory {
+    if in_memory {
         PathBuf::from("/var/tmp")
     } else {
         target
@@ -1330,8 +1331,8 @@ impl Farm {
         let ports = free_ports(exports).map_err(|e| e.to_string())?;
         let mut served = Vec::new();
         for (side, port) in ports.into_iter().enumerate() {
-            let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-                .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
+            let root =
+                durable_base().join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
             served.push((port, root));
