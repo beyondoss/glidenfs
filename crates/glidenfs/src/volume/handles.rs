@@ -34,11 +34,7 @@ impl Files<'_> {
 
     /// The object a wire handle names (PUTFH), proved to lie in the export.
     pub(super) fn open_handle(&self, bytes: &[u8]) -> Result<ObjectId> {
-        // An impossible encoding differs from a valid handle whose object disappeared.
-        if bytes.len() != CHILD_ID_BYTES && bytes.len() != self.volume.root.id.len() {
-            return Err(BADHANDLE);
-        }
-        let id = ObjectId::new(bytes).ok_or(BADHANDLE)?;
+        let id = object::parse(bytes, &self.volume.root.id)?;
         // A resolved handle is proved too: the descent starts at the nearest
         // resident directory, which the host may have moved out.
         let view = self.view(id)?;

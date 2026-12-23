@@ -2,18 +2,16 @@
 //! file handle is an identity input only. Never open a client-provided ID
 //! with open_by_handle_at or interpret it as a pathname.
 use super::*;
+use crate::volume::object;
 use glidenfs_kernels::identity::NOBODY;
-use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
-use std::{io::Read, time::UNIX_EPOCH};
-
-type Id = [u8; CHILD_ID_BYTES];
+use std::io::Read;
 
 pub(in crate::volume) struct Index {
     /// The directory of the server's own files.
     pub(in crate::volume) private: File,
     pub(in crate::volume) key: [u8; 32],
-    pub(in crate::volume) root: Id,
-    pub(in crate::volume) pseudo: Id,
+    pub(in crate::volume) root: ObjectId,
+    pub(in crate::volume) pseudo: [u8; object::HANDLE_BYTES],
 }
 
 fn read_key(on: &AsPrivate, private: &File) -> io::Result<[u8; 32]> {
@@ -45,33 +43,6 @@ fn derive<const N: usize>(key: &[u8; 32], domain: &[u8]) -> [u8; N] {
     bytes
 }
 
-pub(crate) fn object_id(key: &[u8; 32], file: &File, m: &Metadata) -> io::Result<Id> {
-    object_id_at(key, file, Path::new(""), AT_EMPTY_PATH, m.created()?)
-}
-
-/// The identity of what `name` shows in `dir`, born at `created`.
-pub(in crate::volume) fn object_id_at(
-    key: &[u8; 32],
-    dir: &File,
-    name: &Path,
-    flags: i32,
-    created: std::time::SystemTime,
-) -> io::Result<Id> {
-    let (native, _) = name_to_handle_at(dir, name, flags)?;
-    let created = created
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let mut id = [0; CHILD_ID_BYTES];
-    blake3::Hasher::new_keyed(key)
-        .update(b"glidenfs/object/v1")
-        .update(&created.as_nanos().to_be_bytes())
-        .update(&native.handle_type.to_be_bytes())
-        .update(&native.handle)
-        .finalize_xof()
-        .fill(&mut id);
-    Ok(id)
-}
-
 impl Index {
     pub(in crate::volume) fn load(
         private: File,
@@ -85,9 +56,9 @@ impl Index {
             return Err(io::Error::other("recovery requires an ext4 export"));
         }
         let key = read_key(&AsPrivate::private(), &private)?;
-        let root = object_id(&key, file, metadata)?;
+        let root = object::of(&key, file, metadata)?;
         let pseudo = derive(&key, b"glidenfs/pseudo/v1");
-        if root == pseudo {
+        if *root == pseudo {
             return Err(io::Error::other("reserved file handle collision"));
         }
         let catalog = scan(&key, file, &root, &pseudo, exports)?;
@@ -105,7 +76,7 @@ impl Index {
 // one open directory per level, especially when starting many exports.
 struct Directory {
     id: Vec<u8>,
-    children: Vec<(Id, Vec<u8>)>,
+    children: Vec<(ObjectId, Vec<u8>)>,
 }
 
 /// The state of one export scan: the identities seen so far, and the link
@@ -116,7 +87,7 @@ struct Scan<'a> {
     root: &'a [u8],
     pseudo: &'a [u8],
     catalog: catalog::Catalog,
-    missing: HashMap<Id, u64>,
+    missing: HashMap<ObjectId, u64>,
 }
 
 /// Remove what a crash left under private names: no client ever saw them. A
@@ -198,8 +169,8 @@ impl Scan<'_> {
             )?);
             let m = child.metadata()?;
             owned_ids(&child, &m)?;
-            let id = object_id(self.key, &child, &m)?;
-            if id == self.root || id == self.pseudo {
+            let id = object::of(self.key, &child, &m)?;
+            if *id == *self.root || *id == *self.pseudo {
                 return Err(io::Error::other("reserved file handle collision"));
             }
             if m.is_dir() {
@@ -232,16 +203,16 @@ impl Scan<'_> {
             Mode::empty(),
             ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
         )?);
-        if object_id(self.key, &up, &up.metadata()?)? != parent.id.as_slice() {
+        if *object::of(self.key, &up, &up.metadata()?)? != *parent.id {
             return Err(io::Error::other("directory moved during export scan"));
         }
         Ok(up)
     }
 
     /// Open the subdirectory `name` of `here` and check it is still `id`.
-    fn descend(&self, here: &File, name: &[u8], id: &Id) -> io::Result<File> {
+    fn descend(&self, here: &File, name: &[u8], id: &ObjectId) -> io::Result<File> {
         let down = File::from(fs::openat2(here, name, SCAN_FLAGS, Mode::empty(), RESOLVE)?);
-        if object_id(self.key, &down, &down.metadata()?)? != *id {
+        if object::of(self.key, &down, &down.metadata()?)? != *id {
             return Err(io::Error::other("directory changed during export scan"));
         }
         Ok(down)

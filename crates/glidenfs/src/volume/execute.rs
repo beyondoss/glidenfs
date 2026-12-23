@@ -118,8 +118,7 @@ impl Volume {
     /// The identity of what `file` pins.
     pub(super) fn identify(&self, file: File) -> Result<Pinned> {
         let metadata = Self::metadata(&file)?;
-        let id = recovery::object_id(&self.identity_key, &file, &metadata)?;
-        let id = ObjectId::new(&id).ok_or(SERVERFAULT)?;
+        let id = object::of(&self.identity_key, &file, &metadata)?;
         // The pseudo-root and the root are never a child.
         if *id == *self.pseudo || id == self.root.id {
             return Err(DELAY);

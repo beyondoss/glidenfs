@@ -52,6 +52,7 @@ mod execute;
 mod fileop;
 pub(crate) use fileop::FileOp;
 mod handles;
+mod object;
 #[cfg(test)]
 pub(crate) use disk::durable::Directory as DurableDirectory;
 /// The fault points, armed by dispatcher tests (`nfs/tests`).
@@ -64,7 +65,9 @@ pub(crate) use disk::durable::fault::arm as arm_fault;
 pub(crate) use disk::durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]
-pub(crate) use recovery::{object_id, scan_reserving};
+pub(crate) use object::of as object_id;
+#[cfg(test)]
+pub(crate) use recovery::scan_reserving;
 #[cfg(test)]
 pub(crate) mod ext4;
 mod snapshot;
@@ -118,7 +121,6 @@ impl From<&Metadata> for Key {
         Key(m.dev(), m.ino())
     }
 }
-const CHILD_ID_BYTES: usize = 16;
 
 /// The export's root directory: the one object State never gives up.
 struct Root {
@@ -297,16 +299,20 @@ impl Volume {
             (None, catalog::Catalog::new(exports))
         };
         let (root_id, pseudo, identity_key) = match &recovery {
-            Some(index) => (index.root.to_vec(), index.pseudo.to_vec(), index.key),
-            None => (random::<8>()?.to_vec(), random::<16>()?.to_vec(), random()?),
+            Some(index) => (index.root, index.pseudo.to_vec(), index.key),
+            None => (
+                ObjectId::new(&random::<8>()?).ok_or_else(|| io::Error::other("root handle"))?,
+                random::<16>()?.to_vec(),
+                random()?,
+            ),
         };
         // Fail before READY if the filesystem cannot validate cold identities.
         if recovery.is_none() {
-            recovery::object_id(&identity_key, &file, &metadata)?;
+            object::of(&identity_key, &file, &metadata)?;
         }
         let (verifier, change_seed) = instance_epoch(recovery.as_ref())?;
         let root = Root {
-            id: ObjectId::new(&root_id).ok_or_else(|| io::Error::other("root handle"))?,
+            id: root_id,
             key,
             file,
         };

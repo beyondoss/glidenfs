@@ -165,9 +165,7 @@ impl Files<'_> {
             return Ok((first.stat, seed));
         }
         let path = Path::new(std::ffi::OsStr::from_bytes(name));
-        let id =
-            recovery::object_id_at(&self.volume.identity_key, dir.pin, path, 0, first.created)?;
-        let id = ObjectId::new(&id).ok_or(SERVERFAULT)?;
+        let id = object::of_name(&self.volume.identity_key, dir.pin, path, 0, first.created)?;
         let mut first = Some(first.stat);
         let (value, stat) = self.core.settled_from(id, seed, || match first.take() {
             Some(stat) => Ok(stat),

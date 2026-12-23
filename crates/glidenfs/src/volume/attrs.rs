@@ -261,8 +261,8 @@ impl Files<'_> {
                 Get::Filehandle => match id {
                     Some(id) => out.opaque(id)?,
                     None => {
-                        out.opaque(&[0; CHILD_ID_BYTES])?;
-                        deferred = Some(out.0.len() - CHILD_ID_BYTES..out.0.len());
+                        out.opaque(&[0; object::HANDLE_BYTES])?;
+                        deferred = Some(out.0.len() - object::HANDLE_BYTES..out.0.len());
                     }
                 },
                 Get::Fileid => out.quad(if pseudo { PSEUDO_FILEID } else { m.ino }),
