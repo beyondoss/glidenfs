@@ -36,14 +36,13 @@ pub(in crate::volume) fn reopen_for(who: &AsCaller<'_>, file: &File, access: u32
 /// so a directory the user may not search is opened by its own descriptor,
 /// not as its `.`.
 pub(in crate::volume) fn list(who: &AsCaller<'_>, dir: &File) -> Result<File> {
-    who.run(|| match super::identity::owned() {
-        None => open_dir(dir),
-        Some(_) => Ok(File::from(fs::openat(
+    who.run(|| {
+        Ok(File::from(fs::openat(
             fs::CWD,
             proc_path(dir),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
-        )?)),
+        )?))
     })
 }
 

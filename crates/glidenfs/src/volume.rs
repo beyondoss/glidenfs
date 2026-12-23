@@ -154,8 +154,6 @@ pub(crate) struct Volume {
     identity_key: [u8; 32],
     /// Who the requests of this export act as.
     identity: Policy,
-    /// The files have real owners and the kernel is asked as the caller.
-    owners: bool,
     /// Requests refused because their ids are not the export's.
     unmapped: crate::report::Counter,
     /// OPEN records, and so open files, this export may hold (`descriptors`).
@@ -319,9 +317,12 @@ impl Volume {
             identity_key,
             identity: match disk::identity::owned() {
                 Some(owned) => owned.policy.clone(),
+                // An unconfined fixture server acts as itself.
+                #[cfg(any(test, feature = "fixture"))]
                 None => credentials::own_identity()?,
+                #[cfg(not(any(test, feature = "fixture")))]
+                None => return Err(io::Error::other("a volume is served only confined")),
             },
-            owners: disk::identity::owned().is_some(),
             unmapped: crate::report::Counter::new(),
             open_limit: shares.opens,
             table: shares.table,

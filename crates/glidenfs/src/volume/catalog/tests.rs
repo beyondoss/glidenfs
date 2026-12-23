@@ -1,5 +1,5 @@
 use super::*;
-use crate::status::{ACCESS, EXIST, NO_SPACE, SERVERFAULT, STALE};
+use crate::status::{EXIST, NO_SPACE, SERVERFAULT, STALE};
 use crate::{ids::ClientId, volume::tests::Served};
 
 fn fixture(limit: usize, test: impl FnOnce(&Served, &Path) -> Result<()>) -> Result<()> {
@@ -169,41 +169,6 @@ fn create_reserves_before_publication_and_refunds_failed_syscalls() -> Result<()
         call(&mut files, 28, &remove.0)?;
         assert_eq!(volume.resolve(id), Err(STALE));
         call(&mut files, 6, &mkdir(b"again")?)?;
-        Ok(())
-    })
-}
-
-#[test]
-fn directory_changes_keep_export_scannable() -> Result<()> {
-    fixture(4, |_, root| {
-        let dir = root.join("existing");
-        std::fs::create_dir(&dir)?;
-        let volume = Served::over(Volume::ephemeral(root, 1)?)?;
-        let mut files = volume.compound(ClientId(1));
-        files.set(Handle::Real(volume.root_id()));
-        let mut args = Output::default();
-        args.word(2);
-        args.opaque(b"new")?;
-        args.words(&[2, 0, 2, 4, 0o600]);
-        let create = call(&mut files, 6, &args.0);
-        assert!(!root.join("new").try_exists()?);
-        assert_eq!(create, Err(ACCESS));
-
-        let id = volume.child(volume.root_id(), b"existing")?;
-        let before = volume.change(id);
-        files.set(Handle::Real(id));
-        let mut args = Output::default();
-        args.words(&[0, 0, 0, 0, 2, 0, 2, 4, 0o300]);
-        assert_eq!(call(&mut files, 34, &args.0), Err(ACCESS));
-        assert_eq!(volume.change(id), before);
-        // Another test's fork inherits every open descriptor until its exec,
-        // and a flock outlives the closed descriptor while any copy is open.
-        // Hold such a copy across the restart: the rescan must not depend on
-        // when other threads' children exec.
-        let forked_copy = volume.export.volume.root.file.try_clone()?;
-        drop(volume);
-        Volume::ephemeral(root, 1)?;
-        drop(forked_copy);
         Ok(())
     })
 }

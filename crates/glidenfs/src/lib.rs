@@ -53,6 +53,7 @@ mod supervisor;
 pub use core::fixture_parked_requests;
 #[cfg(feature = "fixture")]
 pub use lease::set_fixture_lease_seconds;
+#[cfg(any(test, feature = "fixture"))]
 pub use server::serve_until;
 pub use supervisor::run;
 

@@ -1,7 +1,7 @@
 sweep: reclaim of a read-only file
 --- a/crates/glidenfs/src/volume/execute/objects.rs
 +++ b/crates/glidenfs/src/volume/execute/objects.rs
-@@ -336,7 +336,7 @@
+@@ -319,7 +319,7 @@ impl Volume {
          access: u32,
          reclaim: bool,
      ) -> Outcome {
@@ -12,12 +12,12 @@ sweep: reclaim of a read-only file
      pub(super) fn set_attr(
 --- a/crates/glidenfs/src/volume/open.rs
 +++ b/crates/glidenfs/src/volume/open.rs
-@@ -178,7 +178,7 @@
-         if self.volume.owners || self.core.records_first(self.running) {
-             drop(
-                 self.volume
--                    .open_for(&who, &self.view(file)?.pin, args.share.access, reclaim)?,
-+                    .open_for(&who, &self.view(file)?.pin, args.share.access, false && reclaim)?,
-             );
-         }
+@@ -177,7 +177,7 @@ impl Files<'_> {
+         // this user.
+         drop(
+             self.volume
+-                .open_for(&who, &self.view(file)?.pin, args.share.access, reclaim)?,
++                .open_for(&who, &self.view(file)?.pin, args.share.access, false && reclaim)?,
+         );
          let op = Op::OpenFh {
+             file,

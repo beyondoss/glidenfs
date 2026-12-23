@@ -1,10 +1,11 @@
 Root's chmod and chown drop setgid on a file whose group root is not in
 (CAP_FSETID is never raised). Red: archive.sh untar-is-source, packages.sh apt-install.
---- a/crates/glidenfs/src/volume/disk/identity.rs
-+++ b/crates/glidenfs/src/volume/disk/identity.rs
-@@ -133,5 +133,5 @@
+--- a/crates/glidenfs/src/identity.rs
++++ b/crates/glidenfs/src/identity.rs
+@@ -132,7 +132,7 @@ impl<'a> AsCaller<'a> {
+     /// file whose group root is not in, as on a local file system. It is
      /// effective at no other time: a write always clears set-ID bits.
-     pub(super) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
+     pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
 -        let root = OWNED.get().is_some() && self.who().uid == 0;
 +        let root = false;
          self.run(|| {

@@ -49,8 +49,14 @@ refuses root-mode "mode 0700" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
 chmod 700 /srv/owners/e1; chmod 777 /srv/owners
 refuses writable-parent "someone besides root" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
 chmod 755 /srv/owners; mv /srv/owners/e1/v000 /srv/owners/e1/real; ln -s real /srv/owners/e1/v000
-refuses linked-tree "not a directory" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+refuses linked-tree "not a volume" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
 rm /srv/owners/e1/v000; mv /srv/owners/e1/real /srv/owners/e1/v000
+# The layout without private/, with the server's files in the root itself.
+mv /srv/owners/e1/private /srv/owners/kept
+touch /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
+refuses old-layout "no other layout is converted" "${prepare[@]}" "${one[@]}" -- "${server[@]}"
+rm /srv/owners/e1/.glidenfs-key /srv/owners/e1/.glidenfs-epoch
+mv /srv/owners/kept /srv/owners/e1/private
 refuses range-over-a-user "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 1000 -- "${server[@]}"
 refuses range-over-subuid "not free" "${prepare[@]}" --export "$ip" 20491 /srv/owners/e1 "$ip" 100000 -- "${server[@]}"
 refuses nested-roots "share a volume root" "${prepare[@]}" "${one[@]}" --export "$ip" 20492 /srv/owners "$ip" 269484033 -- "${server[@]}"

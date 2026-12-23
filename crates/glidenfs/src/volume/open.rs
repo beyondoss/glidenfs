@@ -173,14 +173,12 @@ impl Files<'_> {
         self.view(file)?;
         let before = self.core.change_of(file);
         budget.open(args.attrs.bits, args.requested)?;
-        // With real owners the check comes before State takes anything from
-        // another holder for this user.
-        if self.volume.owners || self.core.records_first(self.running) {
-            drop(
-                self.volume
-                    .open_for(&who, &self.view(file)?.pin, args.share.access, reclaim)?,
-            );
-        }
+        // The check comes before State takes anything from another holder for
+        // this user.
+        drop(
+            self.volume
+                .open_for(&who, &self.view(file)?.pin, args.share.access, reclaim)?,
+        );
         let op = Op::OpenFh {
             file,
             owner: args.owner.to_vec(),

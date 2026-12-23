@@ -142,7 +142,7 @@ fn remove_private(here: &File, names: &[Vec<u8>]) -> io::Result<()> {
     }
 }
 
-/// With real owners every file in the export belongs to ids of its window:
+/// In a confined process every file in the export belongs to ids of its window:
 /// no other id can be a caller's, and the dropped groups of a request can then
 /// own nothing here. An id the namespace does not map shows as 65534, like a
 /// real one, but even the server may not write its file.

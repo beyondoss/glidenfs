@@ -85,7 +85,7 @@ fn require(valid: bool) -> Result<()> {
 }
 
 fn link(volume: &Served, id: ObjectId) -> Result<()> {
-    let mut files = volume.compound(ClientId(7));
+    let mut files = volume.stranger(ClientId(7));
     files.set(Handle::Real(id));
     io_status(&mut files, 32, &Output::default())?; // SAVEFH
     files.set(Handle::Real(volume.root_id()));

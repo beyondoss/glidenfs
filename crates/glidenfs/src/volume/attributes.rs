@@ -1,17 +1,8 @@
 //! The settable attributes of createattrs and obj_attributes (RFC 8881 §§5,
 //! 18.30), and what the export refuses of them.
 use super::*;
-use crate::status::{ACCESS, ATTRNOTSUPP, BADOWNER, FBIG, INVAL, PERM};
+use crate::status::{ATTRNOTSUPP, BADOWNER, FBIG, INVAL};
 use attribute_table::{SETATTR_ONLY, Set};
-// Without real owners both startup scans list and traverse every directory as
-// its owner. With them the server's scans override the mode.
-pub(super) fn check_directory_mode(mode: u32) -> Result<()> {
-    if super::disk::identity::owned().is_none() && mode & 0o500 != 0o500 {
-        return Err(ACCESS);
-    }
-    Ok(())
-}
-
 #[derive(Default, Clone)]
 pub(super) struct Attributes {
     pub(super) mode: Option<u32>,
@@ -77,44 +68,6 @@ impl Attributes {
         // own ids and refuses anyone else, as nfsd does (xfstests
         // generic/193).
         Ok(disk::caller::chown(who, pin, self.owner, self.group)?)
-    }
-
-    // The export permits keeping assigned identities, never transferring
-    // ownership. Check the pinned inode before any size or mode mutation.
-    pub(super) fn check_ownership(&self, file: &File) -> Result<()> {
-        if self.owner.is_none() && self.group.is_none() {
-            return Ok(());
-        }
-        // RFC 8881 §18.30.4: succeed when the value equals the current one.
-        let m = file.metadata()?;
-        if self.owner.is_some_and(|id| id != m.uid()) || self.group.is_some_and(|id| id != m.gid())
-        {
-            return Err(PERM); // PERM
-        }
-        Ok(())
-    }
-
-    // CREATE publishes immediately. Reject unauthorized requests first.
-    // A setgid directory passes its group to newly created children.
-    pub(super) fn check_parent(&self, dir: &File) -> Result<()> {
-        if self
-            .owner
-            .is_some_and(|id| id != rustix::process::geteuid().as_raw())
-        {
-            return Err(PERM);
-        }
-        if let Some(group) = self.group {
-            let m = dir.metadata()?;
-            let inherited = if m.mode() & 0o2000 != 0 {
-                m.gid()
-            } else {
-                rustix::process::getegid().as_raw()
-            };
-            if group != inherited {
-                return Err(PERM);
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn check_size(&self, maximum: u64) -> Result<()> {

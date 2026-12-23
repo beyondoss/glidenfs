@@ -1,6 +1,7 @@
 use super::*;
 use crate::status::{BADNAME, COMPLETE_ALREADY, INVAL, NAMETOOLONG};
 use crate::{export::Export, ids::ClientId, testing};
+use glidenfs_kernels::identity::Credentials;
 use std::sync::OnceLock;
 
 /// A volume served by an export, for the tests that call `Files` directly:
@@ -65,7 +66,22 @@ impl Served {
     }
 }
 
+/// A user who owns nothing here, so that a permission check rests on the
+/// kernel's answer and not on the owner's allowance.
+static STRANGER: Credentials = Credentials {
+    uid: u32::MAX - 2,
+    gid: u32::MAX - 2,
+    groups: Vec::new(),
+};
+
 impl Served {
+    /// [`Served::compound`] for a user who owns none of the files.
+    pub(super) fn stranger(&self, client: ClientId) -> Files<'_> {
+        let mut files = self.compound(client);
+        files.credentials = &STRANGER;
+        files
+    }
+
     pub(super) fn root_id(&self) -> ObjectId {
         self.export.volume.root.id
     }

@@ -1,8 +1,8 @@
 //! The two directories an export is served from, opened once. Everything
 //! below works from these descriptors and never from the volume root's path, so
 //! a process can serve an export whose path it cannot reach.
-use rustix::fs::{self, Mode, OFlags, ResolveFlags};
-use std::{fs::File, io, os::fd::AsFd, path::Path};
+use rustix::fs::{self, Mode, OFlags};
+use std::{fs::File, io, os::fd::AsFd};
 
 /// One export's volume root, as descriptors.
 pub(crate) struct VolumeRoot {
@@ -18,8 +18,11 @@ pub(crate) struct VolumeRoot {
 }
 
 impl VolumeRoot {
-    /// Open both under `root`, a directory reached without any symlink.
-    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+    /// Open both under `root`, a directory reached without any symlink, as the
+    /// fixture's unconfined server does.
+    #[cfg(any(test, feature = "fixture"))]
+    pub(crate) fn open(root: &std::path::Path) -> io::Result<Self> {
+        use rustix::fs::ResolveFlags;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let private = fs::openat2(
             fs::CWD,

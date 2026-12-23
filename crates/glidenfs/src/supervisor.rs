@@ -357,7 +357,7 @@ impl Supervisor {
             return Err(io::Error::other("grant controller closed"));
         }
         controller.handed.append(&mut fds);
-        // One owners `ADD` is read at a time, so more is nobody's.
+        // One `ADD` is read at a time, so more is nobody's.
         if controller.handed.len() > launcher::HANDED {
             return Err(server::usage());
         }
@@ -376,7 +376,7 @@ impl Supervisor {
                     let handed = self
                         .controller
                         .as_mut()
-                        .filter(|_| add.owners.is_some())
+                        .filter(|_| matches!(add.folder, launcher::Folder::Handed(_)))
                         .map(|c| std::mem::take(&mut c.handed))
                         .unwrap_or_default();
                     self.add(*add, handed)?;

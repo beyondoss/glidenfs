@@ -3,11 +3,11 @@
 //! calls inside [`As::run`], which holds the thread's identity mutably: one at
 //! a time, so no call runs under an identity it did not name.
 //!
-//! Without real owners every token is the process's own identity and `run`
-//! makes no system call. With them ([`act_as_owners`], only from a confined
-//! process) `run` makes the thread the token's identity first, through
-//! [`switch_plan`](glidenfs_kernels::switch), and keeps it until a token names
-//! another. A switch that fails part way ends the process.
+//! In a confined process ([`act_as_owners`]) `run` makes the thread the
+//! token's identity first, through [`switch_plan`](glidenfs_kernels::switch),
+//! and keeps it until a token names another. A switch that fails part way ends
+//! the process. In the unconfined fixture server (never a release build) every
+//! token is the process's own identity and `run` makes no system call.
 use glidenfs_kernels::{
     claim::PortPolicy,
     identity::{Credentials, PRIVATE, Policy},
@@ -34,8 +34,8 @@ pub(crate) const RAISED: CapabilitySet = CapabilitySet::FSETID;
 /// Supplementary groups an identity may hold (RFC 5531 §14, AUTH_SYS).
 pub(crate) const MAX_GROUPS: usize = 16;
 
-/// What an export with real owners was told about identity. A process that
-/// acts as owners serves this one export.
+/// What this export was told about identity. A process that acts as owners
+/// serves this one export.
 pub(crate) struct Owned {
     pub(crate) policy: Policy,
     pub(crate) ports: PortPolicy,
@@ -52,7 +52,7 @@ pub(crate) fn act_as_owners(owned: Owned) -> io::Result<()> {
     Ok(())
 }
 
-/// The export's identity settings, when it has real owners.
+/// The export's identity settings, in a confined process.
 pub(crate) fn owned() -> Option<&'static Owned> {
     OWNED.get()
 }

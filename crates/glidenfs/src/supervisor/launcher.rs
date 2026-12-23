@@ -31,14 +31,23 @@ pub(super) enum Line {
     Add(Box<Add>),
 }
 
-/// `ADD ADDRESS PORT ROOT GRANT [restored] [owners [SETTING]...]`.
+/// How the folder of an `ADD` reaches the server.
+pub(super) enum Folder {
+    /// As three descriptors sent with the line, with these identity settings.
+    Handed(String),
+    /// By its path, unconfined: the fixture alone.
+    #[cfg(any(test, feature = "fixture"))]
+    Direct,
+}
+
+/// `ADD ADDRESS PORT ROOT GRANT [restored] [SETTING]...`; a fixture build
+/// also takes `direct` in place of the settings.
 pub(super) struct Add {
     pub(super) name: Name,
     pub(super) root: String,
     pub(super) grant: String,
     pub(super) restored: bool,
-    /// The identity settings of a folder with owners.
-    pub(super) owners: Option<String>,
+    pub(super) folder: Folder,
 }
 
 impl Add {
@@ -48,17 +57,17 @@ impl Add {
         let root = words.next().filter(|w| !w.is_empty())?.to_owned();
         let grant = words.next().filter(|w| !w.is_empty())?.to_owned();
         let restored = words.next_if_eq(&"restored").is_some();
-        let owners = match words.next() {
-            None => None,
-            Some("owners") => Some(words.collect::<Vec<_>>().join(" ")),
-            Some(_) => return None,
+        let folder = match words.collect::<Vec<_>>().as_slice() {
+            #[cfg(any(test, feature = "fixture"))]
+            ["direct"] => Folder::Direct,
+            settings => Folder::Handed(settings.join(" ")),
         };
         Some(Self {
             name,
             root,
             grant,
             restored,
-            owners,
+            folder,
         })
     }
 }
@@ -117,6 +126,7 @@ pub(super) enum Refusal {
     Stopping,
     /// As many exports run as `SLOTS`.
     Full,
+    #[cfg(any(test, feature = "fixture"))]
     Revoked,
     /// stderr says what is wrong.
     Invalid,
@@ -130,6 +140,7 @@ impl Refusal {
             Self::Exists => "exists",
             Self::Stopping => "stopping",
             Self::Full => "full",
+            #[cfg(any(test, feature = "fixture"))]
             Self::Revoked => "revoked",
             Self::Invalid => "invalid",
             Self::Listen => "listen",

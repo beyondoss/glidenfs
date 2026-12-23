@@ -14,6 +14,11 @@ handles, opens and byte-range locks on ext4. Production authentication,
 delegations and recovery after storage loss remain unfinished.
 See [architecture and limits](ARCHITECTURE.md).
 
+The server is started through `glidenfs-prepare`, run once as root, and serves
+each volume in a process confined to it, with real file owners.
+[Starting it](ARCHITECTURE.md#starting-it) has the command and how to make
+[a volume](ARCHITECTURE.md#a-volume).
+
 **Do not share a live SQLite database across ordinary NFS mounts.**
 After a writer died, another client read an uncommitted row on both
 GlideNFS and Linux nfsd. SQLite's integrity check passed in that state.

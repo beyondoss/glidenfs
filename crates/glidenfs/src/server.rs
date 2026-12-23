@@ -21,8 +21,9 @@ use crate::{
 };
 use access::{Access, Admitted};
 use glidenfs_kernels::{admission::Principal, claim::port_admission};
+#[cfg(any(test, feature = "fixture"))]
+use std::ffi::OsString;
 use std::{
-    ffi::OsString,
     io::{self, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::fd::OwnedFd,
@@ -42,10 +43,20 @@ pub(crate) fn usage() -> io::Error {
     )
 }
 
-/// Run local listeners until cancellation, all in this process. Each admitted
+/// A release build serves only what `glidenfs-prepare` hands over.
+pub(crate) fn handed_only() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "this server serves only volumes glidenfs-prepare hands over: start it, or add to it, through glidenfs-prepare",
+    )
+}
+
+/// Fixture builds only: run local listeners until cancellation, all in this
+/// process and unconfined. Each admitted
 /// RPC gets a reply attempt. A slow write or filesystem call can delay
 /// termination. The server binary runs each export in a process of its own
 /// ([`crate::supervise`]); this is the in-process form tests embed.
+#[cfg(any(test, feature = "fixture"))]
 pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (flags, args) = Flags::parse(args)?;
     let groups = groups(&flags, args, &|_| false, 1)?;
@@ -191,7 +202,7 @@ impl Gate<'_> {
             Admitted::Pending => None,
             Admitted::As(who) => Some(who),
         };
-        // Real owners: AUTH_SYS calls are taken only from a source port below
+        // AUTH_SYS calls are taken only from a source port below
         // 1024, which only a privileged process on the peer can bind, unless
         // the export switches it off. Asked after the grant: a stranger is
         // told nothing. A listener speaks one flavor, so once per connection

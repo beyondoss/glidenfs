@@ -277,15 +277,16 @@ fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
     server.tell(&format!("REVOKE {LO} {}", a.port))?;
     server.expect(&format!("REVOKE_FAILED {LO} {}", a.port))?;
     let root = a.root.display().to_string();
-    server.tell(&format!("ADD {LO} {} {root} 127.0.0.2", a.port))?;
+    server.tell(&format!("ADD {LO} {} {root} 127.0.0.2 direct", a.port))?;
     refused(&mut server, a, "exists")?;
     // The folder of an export that runs, at another address.
-    server.tell(&format!("ADD {LO} {} {root} {LO}", b.port))?;
+    server.tell(&format!("ADD {LO} {} {root} {LO} direct", b.port))?;
     refused(&mut server, b, "exists")?;
-    server.tell(&format!("ADD {LO} {} /nowhere {LO}", b.port))?;
+    server.tell(&format!("ADD {LO} {} /nowhere {LO} direct", b.port))?;
     refused(&mut server, b, "invalid")?;
     server.tell(&format!(
-        "ADD {LO} {} {} {LO} owners",
+        // No descriptors came with it.
+        "ADD {LO} {} {} {LO}",
         b.port,
         b.root.display()
     ))?;
@@ -368,7 +369,10 @@ fn a_peer_left_off_the_add_is_refused_whatever_the_folder_says() -> Res<()> {
     let mut server = Launched::with_flags(1, &["--recovery", "--attested"], &[])?;
     server.expect("READY")?;
     let root = folder.root.display();
-    server.tell(&format!("ADD 127.0.0.2 {} {root} 127.0.0.9", folder.port))?;
+    server.tell(&format!(
+        "ADD 127.0.0.2 {} {root} 127.0.0.9 direct",
+        folder.port
+    ))?;
     server.expect(&format!("READY 127.0.0.2 {}", folder.port))?;
     let mut peer =
         std::net::TcpStream::connect(("127.0.0.2", folder.port)).map_err(|e| e.to_string())?;

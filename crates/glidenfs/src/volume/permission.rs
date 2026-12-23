@@ -1,7 +1,7 @@
 //! What this server adds to the kernel's permission checks on an export with
 //! real owners (design: real file owners, section 4.3): the owner's
 //! allowance, execute counting as read, and the kernel's earlier yes for I/O
-//! under a stateid. Without real owners every check is the kernel's own.
+//! under a stateid. Every other check is the kernel's own.
 use super::*;
 use crate::status::ACCESS;
 use glidenfs_kernels::io_check::{Access, Approval, Check, File as Observed, owner_allowance};
@@ -70,7 +70,7 @@ impl Volume {
         owner: bool,
     ) -> Result<File> {
         match disk::caller::open(who, pin, access) {
-            Err(ACCESS) if self.owners => {
+            Err(ACCESS) => {
                 self.may_open(who, pin, access, owner)?;
                 disk::server::open_allowed(&AsServer::server(), pin, access)
             }
@@ -93,13 +93,11 @@ impl Volume {
         let fd = self
             .data_slots
             .retain(opened, Key::from(&pin.metadata()?), access)?;
-        if self.owners {
-            lock(&fd.approved)?.remember(Approval {
-                who: who.who().clone(),
-                access: share(access),
-                file,
-            });
-        }
+        lock(&fd.approved)?.remember(Approval {
+            who: who.who().clone(),
+            access: share(access),
+            file,
+        });
         Ok(fd)
     }
 
@@ -113,9 +111,6 @@ impl Volume {
         fd: &data::Descriptor,
         access: Access,
     ) -> Result<()> {
-        if !self.owners {
-            return Ok(());
-        }
         let file = observe(pin)?;
         let check = lock(&fd.approved)?.check(who.who(), access, file);
         match check {
@@ -132,7 +127,7 @@ impl Volume {
         }
     }
 
-    /// COMMIT with real owners: the owner, or write permission now.
+    /// COMMIT: the owner, or write permission now.
     pub(super) fn permit_commit(&self, who: &AsCaller<'_>, pin: &File) -> Result<()> {
         if owner_allowance(true, who.who().uid, pin.metadata()?.uid()) == Check::Allow {
             return Ok(());

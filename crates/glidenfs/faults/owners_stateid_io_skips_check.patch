@@ -1,12 +1,13 @@
 sweep: read with the owner's stateid
 --- a/crates/glidenfs/src/volume/permission.rs
 +++ b/crates/glidenfs/src/volume/permission.rs
-@@ -133,7 +133,7 @@
+@@ -111,6 +111,9 @@ impl Volume {
          fd: &data::Descriptor,
          access: Access,
      ) -> Result<()> {
--        if !self.owners {
-+        if self.owners {
-             return Ok(());
-         }
++        if pin.metadata().is_ok() {
++            return Ok(());
++        }
          let file = observe(pin)?;
+         let check = lock(&fd.approved)?.check(who.who(), access, file);
+         match check {

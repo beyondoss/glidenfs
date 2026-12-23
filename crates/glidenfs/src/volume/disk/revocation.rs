@@ -2,7 +2,7 @@
 //! later launcher names, authenticates or addresses the export.
 use super::AsPrivate;
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io};
 
 const MARKER: &str = ".glidenfs-revoked";
 
@@ -20,7 +20,8 @@ impl Directory {
         })
     }
 
-    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+    #[cfg(any(test, feature = "fixture"))]
+    pub(crate) fn open(root: &std::path::Path) -> io::Result<Self> {
         let on = AsPrivate::private();
         let file = on.run(|| {
             fs::openat2(

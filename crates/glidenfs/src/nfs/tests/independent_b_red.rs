@@ -58,14 +58,13 @@ fn na_13_attrsset_agrees_with_the_mode_a_later_getattr_returns() -> Result<()> {
     Ok(())
 }
 
-// RFC 8881 §18.30.3: attrsset represents "what (if any) attributes were
-// successfully set", and §6.2.4 defines MODE4_SGID. The host kernel drops
-// setgid when the caller is not a member of the file's group, so the requested
-// mode cannot be honoured: SETATTR answers NFS4ERR_PERM (listed for SETATTR in
-// §15.2), the old mode is restored (atomic) and mode is not listed as set.
-// The file's group is made root's, of which the test process is no member.
+// RFC 8881 §6.2.4 defines MODE4_SGID. The host kernel drops it on a chmod by a
+// caller who is not a member of the file's group, and the kernel's rules are
+// the export's, as with Linux nfsd: SETATTR succeeds and GETATTR shows the mode
+// without setgid. The file's group is made root's, of which the test process is
+// no member.
 #[test]
-fn na_13_a_setgid_the_host_drops_is_refused_with_perm_and_changes_nothing() -> Result<()> {
+fn na_13_a_setgid_the_host_drops_stays_dropped() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     assert!(
         !rustix::process::geteuid().is_root(),
@@ -84,7 +83,7 @@ fn na_13_a_setgid_the_host_drops_is_refused_with_perm_and_changes_nothing() -> R
     let mut set = Request::default();
     set.at(&[b"v000", b"g"])?.setattr_mode(0o2755)?;
     let reply = w.send(&set)?;
-    assert_eq!(reply.status, 1, "SETATTR of a dropped setgid");
-    assert_eq!(fs::metadata(&path)?.mode() & 0o7777, 0o644);
+    assert_eq!(reply.status, 0, "SETATTR of a dropped setgid");
+    assert_eq!(fs::metadata(&path)?.mode() & 0o7777, 0o755);
     Ok(())
 }

@@ -238,6 +238,7 @@ impl Tenant {
         // A slow sync must not hold up the other exports.
         let port = self.port;
         let write = move || match &*volume {
+            #[cfg(any(test, feature = "fixture"))]
             Volume::Path(directory) => directory.persist(),
             Volume::Handed(handed) => {
                 report(format_args!(

@@ -16,6 +16,10 @@ const OTHERS_WRITE: u16 = 0o022;
 /// Any access by group or other.
 const OTHERS: u16 = 0o077;
 const ROOT_MODE: u16 = 0o700;
+/// The one answer for any other layout: none is converted.
+const NOT_A_VOLUME: &str = "not a volume: it needs a directory v000 and a directory private \
+     (owned by the private id 4294967294, closed to everyone else), both on the root's own mount; \
+     no other layout is converted";
 
 fn refused(path: &Path, why: &str) -> io::Error {
     io::Error::other(format!("{}: {why}", path.display()))
@@ -89,15 +93,13 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
     }
     for (name, private) in [("v000", false), ("private", true)] {
         let path = root.join(name);
-        let (_, inner) = directory(&here, Path::new(name), &path)?;
-        if inner.stx_mnt_id != stat.stx_mnt_id {
-            return Err(refused(&path, "not on the volume root's own mount"));
-        }
-        if private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0) {
-            return Err(refused(
-                &path,
-                "owned by the private id 4294967294, closed to everyone else",
-            ));
+        let Ok((_, inner)) = directory(&here, Path::new(name), &path) else {
+            return Err(refused(root, NOT_A_VOLUME));
+        };
+        if inner.stx_mnt_id != stat.stx_mnt_id
+            || private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0)
+        {
+            return Err(refused(root, NOT_A_VOLUME));
         }
     }
     Ok(())

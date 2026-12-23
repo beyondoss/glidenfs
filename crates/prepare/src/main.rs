@@ -1,5 +1,5 @@
 //! The preparation program (design: real file owners, section 4.2). Root runs
-//! it once before a supervisor: for each export with `owners` on it checks the
+//! it once before a supervisor: for each export it checks the
 //! volume root and the id range, makes a user namespace the supervisor's user
 //! owns, maps it, and clones two idmapped mounts of the volume. It then becomes
 //! the supervisor, as that user, with those descriptors waiting on stdin, so
@@ -121,7 +121,6 @@ fn hand_to_running(ready: &[Prepared<'_>], asked: usize) -> io::Result<()> {
         if request.restored {
             line.push_str(" restored");
         }
-        line.push_str(" owners");
         for setting in &request.settings {
             line.push(' ');
             line.push_str(setting);

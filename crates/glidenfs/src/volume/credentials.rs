@@ -1,9 +1,9 @@
 //! Who a request acts as on this export: one [`Credentials`] per COMPOUND,
 //! from [`glidenfs_kernels::identity`], made at admission and carried in
 //! `nfs::Admitted` to [`Files`]. It names the user; [`Principal`] still names
-//! the tenant. Without real owners every export forces the server's own
-//! identity, so the disk work is done as the server, whatever the wire claims.
-//! With them the export's own policy decides.
+//! the tenant. The export's own policy decides. An unconfined fixture server
+//! (never a release build) forces its own identity instead, whatever the wire
+//! claims.
 use super::Volume;
 use crate::{
     session::SysCred,
@@ -12,11 +12,13 @@ use crate::{
 };
 use glidenfs_kernels::{
     admission::Principal,
-    identity::{Credentials, Policy, Wire, credentials},
+    identity::{Credentials, Wire, credentials},
 };
-use std::io;
+#[cfg(any(test, feature = "fixture"))]
+use {glidenfs_kernels::identity::Policy, std::io};
 
-/// The policy that maps every caller to the server's own identity.
+/// The fixture's policy: every caller is the server's own identity.
+#[cfg(any(test, feature = "fixture"))]
 pub(super) fn own_identity() -> io::Result<Policy> {
     let groups = rustix::process::getgroups()?;
     Ok(Policy {

@@ -56,6 +56,7 @@ pub(crate) fn groups<'a>(
         return Err(usage());
     }
     let mut groups = Vec::with_capacity(count);
+    #[cfg(any(test, feature = "fixture"))]
     let mut roots: Vec<std::path::PathBuf> = Vec::with_capacity(count);
     for words in args.chunks(4) {
         let group = group(flags, words, count)?;
@@ -63,18 +64,23 @@ pub(crate) fn groups<'a>(
             groups.push(group);
             continue;
         }
-        if !group.root.join("v000").is_dir() {
-            return Err(usage());
-        }
-        let data = group.root.join("v000").canonicalize()?;
-        if roots
-            .iter()
-            .any(|other| data.starts_with(other) || other.starts_with(&data))
+        #[cfg(not(any(test, feature = "fixture")))]
+        return Err(super::handed_only());
+        #[cfg(any(test, feature = "fixture"))]
         {
-            return Err(usage());
+            if !group.root.join("v000").is_dir() {
+                return Err(usage());
+            }
+            let data = group.root.join("v000").canonicalize()?;
+            if roots
+                .iter()
+                .any(|other| data.starts_with(other) || other.starts_with(&data))
+            {
+                return Err(usage());
+            }
+            roots.push(data);
+            groups.push(group);
         }
-        roots.push(data);
-        groups.push(group);
     }
     Ok(groups)
 }

@@ -195,7 +195,10 @@ impl Launched {
     /// `ADD` the folder, with `extra` words after its grant.
     pub(crate) fn add(&mut self, folder: &Folder, extra: &str) -> Res<()> {
         let root = folder.root.display();
-        self.tell(&format!("ADD {LO} {} {root} {LO}{extra}", folder.port))
+        self.tell(&format!(
+            "ADD {LO} {} {root} {LO}{extra} direct",
+            folder.port
+        ))
     }
 
     /// `ADD`, then its `READY`.

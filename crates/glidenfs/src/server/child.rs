@@ -118,10 +118,16 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
 }
 
 /// The listener and the volume, confined first when it was handed over.
+#[cfg_attr(not(any(test, feature = "fixture")), allow(unused_variables))]
 fn opened(supervisor: Option<(Pid, Settings)>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)> {
     let Some((supervisor, settings)) = supervisor else {
-        let [listener] = receive()?;
-        return Ok((listener, VolumeRoot::open(path)?));
+        #[cfg(not(any(test, feature = "fixture")))]
+        return Err(super::handed_only());
+        #[cfg(any(test, feature = "fixture"))]
+        {
+            let [listener] = receive()?;
+            return Ok((listener, VolumeRoot::open(path)?));
+        }
     };
     let [listener, namespace, tree, private] = receive()?;
     confine(namespace, supervisor, settings)?;

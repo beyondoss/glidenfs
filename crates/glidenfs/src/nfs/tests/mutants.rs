@@ -204,11 +204,12 @@ fn create_group_follows_the_setgid_bit_of_a_parent_in_another_group() -> io::Res
                 {
                     fs::set_permissions(&f.root, fs::Permissions::from_mode(mode))?;
                     let other = if parent_group == own { MEMBER_OF } else { own };
-                    let refused = create_in_group(&mut w, &[name, b"-no"].concat(), other)?;
-                    assert_eq!(
-                        refused, STATUS_PERM,
-                        "{mode:o}: group {other} cannot be given"
-                    );
+                    // The owner may give a group it is in, whichever the
+                    // parent would pass on, and no other.
+                    let given = create_in_group(&mut w, &[name, b"-other"].concat(), other)?;
+                    assert_eq!(given, 0, "{mode:o}: group {other} of the caller");
+                    let refused = create_in_group(&mut w, &[name, b"-no"].concat(), 4243)?;
+                    assert_eq!(refused, STATUS_PERM, "{mode:o}: a group it is not in");
                     let made = [name, b"-yes"].concat();
                     assert_eq!(create_in_group(&mut w, &made, parent_group)?, 0, "{mode:o}");
                     let name = std::str::from_utf8(&made).map_err(|_| BAD_XDR)?;

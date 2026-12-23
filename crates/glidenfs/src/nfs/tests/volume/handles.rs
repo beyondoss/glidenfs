@@ -704,15 +704,16 @@ fn opaque_value(bytes: &[u8]) -> Result<Vec<u8>> {
 
 // Linux ext4 and tmpfs validate SEEK_SET against the regular file
 // offset limit without growing the inode or allocating any data.
-// RFC 8881 §18.30.4: SETATTR owner equal to the current owner SHOULD
-// succeed even when the server does not own the file; a change is PERM.
+// RFC 8881 §18.30.4 lets a server require privilege even for a value equal to
+// the current one ("some ... may require privilege"): as Linux nfsd does, a user
+// who does not own the file may not set its owner, to any value.
 #[test]
-fn setting_the_current_owner_on_a_foreign_file_is_a_no_op() -> Result<()> {
+fn setting_any_owner_on_a_foreign_file_is_perm() -> Result<()> {
     let f = Fixture::new()?;
     let (uid, _) = foreign_file(&f)?;
     let mut p = f.caller(true)?;
     let same = f.at(&mut p, Place::Child(b"f"), &set_owner(&uid.to_string())?)?;
-    assert_eq!(same.status, 0, "owner set to the current owner");
+    assert_eq!(same.status, PERM.0, "owner set to the current owner");
     let other = f.at(
         &mut p,
         Place::Child(b"f"),

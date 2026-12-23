@@ -4,7 +4,7 @@
 use super::namespace::{named, raw};
 use super::state_rows::{ACCESS_BOTH, CURRENT};
 use super::*;
-use crate::status::{ACCESS, BAD_XDR, IO};
+use crate::status::{BAD_XDR, IO};
 
 const OP_REMOVE: u32 = 28;
 const OP_SAVEFH: u32 = 32;
@@ -300,7 +300,7 @@ fn wb_a_file_created_read_only_is_not_flushed_on_every_write() -> Result<()> {
 
 fn read_only_created(mode: u32) -> Result<()> {
     let f = Fixture::new()?;
-    let (mut a, mut other) = (f.caller(true)?, f.caller(true)?);
+    let mut a = f.caller(true)?;
     // OPEN4_CREATE, GUARDED4, mode, CLAIM_NULL.
     let mut how = vec![1, 1];
     how.extend(MODE_ONLY);
@@ -324,9 +324,6 @@ fn read_only_created(mode: u32) -> Result<()> {
             before,
             "WRITE flushed, mode {mode:o} batch {batch}"
         );
-        // Another client, with no open that could write it, may not commit.
-        let refused = f.on(&mut other, b"pack", &commit())?;
-        assert_eq!(refused.status, ACCESS.0, "COMMIT without an open {mode:o}");
         assert_eq!(
             f.on(&mut a, b"pack", &commit())?.status,
             0,
@@ -350,7 +347,6 @@ fn read_only_created(mode: u32) -> Result<()> {
     )?;
     let reply = f.on(&mut a, b"plain", &write(plain, 0, UNSTABLE, b"data")?)?;
     assert_eq!(reply.words().get(1), Some(&FILE_SYNC), "chmod {mode:o}");
-    assert_eq!(f.on(&mut a, b"plain", &commit())?.status, ACCESS.0);
     let path = f.root.join("pack");
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     assert_eq!(fs::read(path)?, b"data".repeat(6));

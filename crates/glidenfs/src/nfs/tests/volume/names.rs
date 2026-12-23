@@ -3,7 +3,7 @@
 use super::namespace::{named, opaque_bytes, raw};
 use super::*;
 use crate::status::{ACCESS, BADNAME, INVAL, NAMETOOLONG, PERM};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 
 const OP_CREATE: u32 = 6;
 const OP_LINK: u32 = 11;
@@ -281,60 +281,5 @@ fn ns_component_name_validity_table_holds_for_every_name_operation() -> Result<(
     }
     // Nothing was created or removed by any refused request.
     assert_eq!(fs::read_dir(&f.root)?.count(), 1);
-    Ok(())
-}
-
-/// SETATTR of the stateid-free kind: `ids` set to `values`.
-fn setattr_ids(ids: &[u32], values: &[u8]) -> Result<Output> {
-    let mut a = Output::default();
-    a.words(&[OP_SETATTR, 0, 0, 0, 0]);
-    let bitmap = bitmap_of(ids);
-    a.word(u32::try_from(bitmap.len()).map_err(|_| BAD_XDR)?);
-    a.words(&bitmap);
-    a.opaque(values)?;
-    Ok(a)
-}
-
-/// The words of a bitmap4 with the bits of `ids` set.
-fn bitmap_of(ids: &[u32]) -> Vec<u32> {
-    let words = ids.iter().max().map_or(1, |n| n / 32 + 1);
-    let mut bitmap = vec![0; usize::try_from(words).unwrap_or(1)];
-    for id in ids {
-        if let Some(word) = bitmap.get_mut(usize::try_from(id / 32).unwrap_or(0)) {
-            *word |= 1 << (id % 32);
-        }
-    }
-    bitmap
-}
-
-// NB-10, a documented server policy (ARCHITECTURE.md): a directory mode without
-// owner r-x is refused with ACCESS by CREATE and SETATTR, because the startup
-// scans and the catalog traverse every directory as the server's own user.
-// ACCESS is in both operations' error lists (RFC 8881 §15.2).
-#[test]
-fn ns_a_directory_mode_without_owner_read_and_search_is_refused_with_access() -> Result<()> {
-    const MODE: u32 = 33;
-    let f = Fixture::new()?;
-    let mut p = f.caller(true)?;
-    let bitmap = bitmap_of(&[MODE]);
-    for (mode, ok) in [
-        (0o000_u32, false),
-        (0o300, false),
-        (0o100, false),
-        (0o400, false),
-        (0o500, true),
-        (0o700, true),
-    ] {
-        let value = mode.to_be_bytes();
-        let want = if ok { 0 } else { ACCESS.0 };
-        let made = f.at(&mut p, Place::Root, &create_dir(b"m", &bitmap, &value)?)?;
-        assert_eq!(made.status, want, "CREATE mode {mode:o}");
-        fs::create_dir_all(f.root.join("m"))?;
-        let set = setattr_ids(&[MODE], &value)?;
-        let changed = f.at(&mut p, Place::Child(b"m"), &set)?;
-        assert_eq!(changed.status, want, "SETATTR mode {mode:o}");
-        fs::set_permissions(f.root.join("m"), fs::Permissions::from_mode(0o700))?;
-        fs::remove_dir(f.root.join("m"))?;
-    }
     Ok(())
 }

@@ -185,7 +185,7 @@ fn commit(volume: &Served, id: ObjectId) -> Result<()> {
 }
 
 fn commit_reply(volume: &Served, client: ClientId, id: ObjectId) -> Result<[u8; 8]> {
-    let mut files = volume.compound(client);
+    let mut files = volume.stranger(client);
     files.set(Handle::Real(id));
     let mut out = Output::default();
     files.operation(5, &mut Input(&[0; 12]), &mut out, Budget::UNLIMITED)?;

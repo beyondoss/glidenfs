@@ -21,9 +21,42 @@ user every process runs as.
 
 ### Starting it
 
+Root runs `glidenfs-prepare` ([crates/prepare](crates/prepare/src/main.rs))
+once. It checks each volume root, hands over each export's user namespace and
+two mounts, and becomes the server as an ordinary user. A release build serves
+nothing else: an `ADDRESS PORT ROOT GRANT` of its own command line, an `ADD`
+without its three descriptors and an export process started by hand are all
+refused ([`release.sh`](verify/owners/release.sh)).
+
 ```text
-glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] (--krb5i SERVICE | --attested) ADDRESS PORT ROOT GRANT ...
+glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
+    --export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
+        [--identity UID:GID[:GID,...]]... \
+    -- /PATH/glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] (--krb5i SERVICE | --attested)
 ```
+
+A fixture build (never released) also opens a `ROOT` named on its command line
+itself, unconfined, and acts as its own user for every caller: the tests use
+it without root.
+
+### A volume
+
+`VOLUME_ROOT` is owned by root, mode 0700, every parent root's and writable by
+no one else, no symbolic link on the way. It holds, on its own mount, `v000`
+(the files clients see) and `private` (the private id 4294967294, closed to
+everyone else: the key, epoch, recovery records, revocation marker and Kerberos
+`keytab`). Any other layout is refused with one message; nothing converts one.
+The volume's owner makes a new one, as root:
+
+```sh
+mkdir -p ROOT/v000 ROOT/private && chmod 700 ROOT ROOT/private && chmod 755 ROOT/v000
+head -c 32 /dev/urandom >ROOT/private/.glidenfs-key
+printf GNFSNEW1 >ROOT/private/.glidenfs-epoch
+chmod 600 ROOT/private/.glidenfs-key ROOT/private/.glidenfs-epoch
+chown -R 4294967294:4294967294 ROOT/private
+```
+
+A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 
 `DIR` is a cgroup v2 directory the launcher delegated to the server's user
 (systemd: `Delegate=yes`), with the `cpu`, `memory` and `pids` controllers.
@@ -32,9 +65,8 @@ It creates `DIR/export-ADDRESS-PORT` with `memory.max = MEMORY_BYTES`, `memory.o
 no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
 not start without `--cgroup`. If it starts in `DIR` itself it moves to
 `DIR/supervisor`. A process joins its cgroup before it is given its listener,
-so it never serves without its limits. Use `--recovery`: without it (fixture
-builds only) a restarted export is a new server and its clients' handles go
-stale.
+so it never serves without its limits. Use `--recovery`: without it a
+restarted export is a new server and its clients' handles go stale.
 
 stdout carries `READY` once every export serves or has been given up,
 `DOWN PORT` for one given up, and the revocation answers. stderr carries
@@ -94,8 +126,7 @@ Without it nothing below is read or written. An export is named
 
 | Line | Meaning |
 | --- | --- |
-| `ADD A P ROOT GRANT [restored]` (in) | Start one more export. `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
-| `ADD A P ROOT GRANT [restored] owners [squash] [any-port] [identity=..]` (in) | The same with [owners on](#exports-with-owners-on-in-progress-off-by-default), sent in one message with its three descriptors on a Unix socket. |
+| `ADD A P ROOT GRANT [restored] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its three descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
 | `STOP A P` (in) | End this export alone. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make an export busy. |
@@ -136,32 +167,18 @@ command, drains every export and ends the server. Once the server is stopping
 it reads no more lines. [The tests](crates/glidenfs/tests/wirefx/launcher.rs)
 drive the binary.
 
-## Exports with `owners` on (in progress, off by default)
+## Real file owners
 
-An export with `owners` on has real file owners: each request acts as the
-user its AUTH_SYS body names, and the Linux kernel decides what that user may
-do. It is served by a process confined to its own user namespace and two
-mounts. An export has `owners` on when a launcher hands it over through
-`glidenfs-prepare`, and only then. It is not released: without it every client
-acts as one identity, and step 11 removes that path.
+Each request acts as the user its AUTH_SYS body names, and the Linux kernel
+decides what that user may do. Every export is served by a process confined to
+its own user namespace and two mounts.
 
 | Program | Runs as | Does |
 |---|---|---|
-| `glidenfs-prepare` ([crates/prepare](crates/prepare/src/main.rs)) | root, once, then becomes the supervisor | checks the volume root and the host id range, makes the user namespace and two idmapped mounts, hands them over on stdin |
-| Supervisor | one ordinary user | as above; it never opens such an export's volume root |
+| `glidenfs-prepare` | root, once, then becomes the supervisor | checks the volume root and the host id range, makes the user namespace and two idmapped mounts, hands them over on stdin |
+| Supervisor | one ordinary user | as above; it never opens a volume root |
 | Export process | the range's first host id | [confines itself](crates/glidenfs/src/server/confine.rs), then serves from the two mounts |
 
-```
-glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
-    --export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
-        [--identity UID:GID[:GID,...]]... -- /PATH/glidenfs [SERVER FLAGS]
-```
-
-- **Volume root.** Owned by root, mode 0700, every parent root's and writable
-  by no one else, no symbolic link on the way. It holds `v000` and `private`
-  (the private id 4294967294, closed to everyone else) on its own mount. The key, epoch, recovery records,
-  revocation marker and Kerberos `keytab` live in `private`. A new volume's
-  owner creates them; nothing migrates an existing one yet.
 - **Host ids.** An export takes `BASE ..= BASE + IDS` (default 2^20). The range
   must hold no user or group of the host and no subordinate id, and overlap no
   other export's claim (`/var/lib/glidenfs/ranges`).
@@ -178,6 +195,8 @@ glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
   reports the marker durable.
 - **Restart.** The descriptors live in the supervisor: it restarts export
   processes alone, and a restart of the supervisor runs preparation again.
+- **Launchers** pass `--identity` for a Kerberos export, and may `chown` a new
+  volume's `v000` (it is `root:root 0755` otherwise).
 
 ### Who a request is
 
@@ -296,8 +315,8 @@ bound) turns evidence into a principal. Default deny.
   spoofed (reverse-path filtering on the tap or bridge). The grant is exactly
   as strong as that guarantee. A peer not in the set, or a connection on any
   other path, is closed before a byte is read. Loopback is refused outside
-  fixture builds. AUTH_SYS bodies are client-asserted, parsed and ignored:
-  every caller of a grant maps to one OS identity. A vsock CID is the other
+  fixture builds. AUTH_SYS bodies are client-asserted: they select a
+  [user](#real-file-owners) inside the export, never a principal. A vsock CID is the other
   planned evidence (not built).
 
 The old fixed-peer form is the fixture build's trusted loopback fixture.
@@ -327,7 +346,7 @@ mutants (`mut_principal_ignored`, `mut_replace_live`, `mut_admit_any_name`,
 BIND_CONN_TO_SESSION, SEQUENCE and DESTROY_SESSION by a principal other than the
 owner (decision D2).
 
-[Exports with `owners` on](#exports-with-owners-on-in-progress-off-by-default)
+[Real file owners](#real-file-owners)
 give each request its own user within the one tenant its grant admits.
 
 An export holds at most 1024 unconfirmed client records (RFC 8881 18.35.4:
@@ -385,7 +404,7 @@ cannot switch volumes with LOOKUP. Each export has its own server identity,
 random by default and stable in the opt-in [restart mode](verify/restart.md).
 
 This separates protocol state. In default mode anyone able to reach both listeners can mount
-both volumes. The fixture maps every request to the server's OS identity.
+both volumes. The unconfined fixture maps every request to the server's OS identity.
 AUTH_SYS, source addresses and port numbers alone are insufficient for
 production access control. Production needs a trusted client-to-export grant,
 revocation and containment. A compromised export process holds only its own
@@ -407,27 +426,22 @@ The synthetic root grants read and lookup. Special device, socket and
 FIFO handles grant no data access. ACCESS is advisory. Filesystem
 operations still depend on OS checks and the rights of existing opens.
 
-This is the single-identity model in both authentication modes. It
-does not map distinct users to OS credentials. Execute-only files need
-separate work to satisfy the [NFS read rules](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.1.3).
-The kernel's effective-access check can also deny execute on a
-`noexec` mount. These cases and append-only inodes still need live
-comparisons before claiming parity.
+The effective identity is the request's user. The kernel's effective-access
+check can also deny execute on a `noexec` mount. That case and append-only
+inodes still need live comparisons before claiming parity.
 
 ### Where identity and disk work meet
 
 At admission the [`identity`](crates/kernels/src/identity.rs) kernel makes one
 `Credentials` per COMPOUND, carried in `nfs::Admitted` to the operations
-([`credentials.rs`](crates/glidenfs/src/volume/credentials.rs)). Without
-`owners` every export forces the server's own identity, so the wire ids choose
-nothing.
+([`credentials.rs`](crates/glidenfs/src/volume/credentials.rs)).
 
 Every call that resolves a name or asks the file system for permission is in
 [`volume/disk`](crates/glidenfs/src/volume/disk.rs), and
 [`clippy.toml`](crates/glidenfs/clippy.toml) refuses it anywhere else. Each
 function runs under a token from
 [`identity`](crates/glidenfs/src/identity.rs), the only module that
-names (and, with real owners, changes) a thread's identity:
+names and changes a thread's identity:
 
 | Token | Made from | Work |
 |---|---|---|
@@ -435,26 +449,17 @@ names (and, with real owners, changes) a thread's identity:
 | `AsServer` | nothing | `server`: flushes, the writeback witness, cold handles, undo, staged names, the create verifier, the startup scan |
 | `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files |
 
-`held` has the calls on held descriptors that ask no permission. Without
-`owners` all three tokens are the process's own identity and no thread
-switches.
+`held` has the calls on held descriptors that ask no permission. In the
+unconfined fixture server all three tokens are the process's own identity and
+no thread switches.
 
 ### Whose files are these?
 
 The [ownership attributes](crates/glidenfs/src/volume/attrs.rs) expose
-the backing inode's numeric UID and GID using canonical decimal strings.
-The fixture assumes a common numeric ID namespace and has no name service.
-The effective caller can own a file, match only its group or match neither.
-The kernel enforces those distinctions and sticky directory restrictions.
-
-This export disallows ownership transfers. SETATTR can repeat an owned
-inode's existing IDs. A different assignment returns PERM before changing
-size or mode. The server checks a new regular file before publication
-and checks the parent before CREATE. On the tested ext4 mount new objects
-use the effective UID and GID except that a setgid directory supplies the
-group. Directory CREATE preserves the kernel's inherited setgid bit when
-the requested permissions are already present. The caller cannot request
-new set-ID privileges. See the [live tests and limitations](verify/protocol.md#file-ownership-and-sticky-directories).
+the backing inode's numeric UID and GID, as seen in the export's namespace, as
+canonical decimal strings. There is no name service. Ownership changes follow
+[the kernel's rules](#what-is-asked-when). See the
+[live tests and limitations](verify/protocol.md#file-ownership-and-sticky-directories).
 
 ### How do file timestamps change?
 
@@ -1191,10 +1196,7 @@ record all names, including hard links. The walk retains ancestor
 identities and pending child names, checks parent identities on ascent
 and uses a constant number of open directories regardless of depth.
 An unreadable directory, a link outside the export or a tree exceeding
-the name budget prevents startup. Until traversal can run independently
-of the fixture identity, both modes reject directory CREATE and SETATTR
-that would remove owner read or search permission. This limits POSIX
-compatibility. READDIR without a requested filehandle and
+the name budget prevents startup. READDIR without a requested filehandle and
 SECINFO use transient descriptors for name inspection. Component lookup uses Linux openat2 beneath a
 directory descriptor with mount traversal disabled. The server opens regular
 files through its own live descriptors in /proc/self/fd. Changes to a directory
@@ -1530,8 +1532,7 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   returns LOCK_RANGE. Check client behavior under saturation before relying on
   partial unlocks. An OPEN past the export's opens answers SERVERFAULT
   (§15.1.1.6), which a UNIX client reports as EIO.
-- Test fixtures use one effective identity. POSIX permission translation,
-  delegation, complete callback error handling, restart recovery and complete operation
+- Delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
 - One export holds at most 131,072 open files and 131,072 catalog names, and
   fewer as [Descriptors](#descriptors) says. The catalog allows 1,048,576 names

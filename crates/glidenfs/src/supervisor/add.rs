@@ -4,12 +4,14 @@ use super::{
     Supervisor,
     cgroup::Limits,
     handed::{Handed, Volume},
-    launcher::{Add, Refusal},
+    launcher::{Add, Folder, Refusal},
     tenant::{Identity, Tenant},
 };
+#[cfg(any(test, feature = "fixture"))]
+use crate::server::revocation::Directory;
 use crate::{
     report::report,
-    server::{self, Flags, owned::Settings, revocation::Directory, say},
+    server::{self, Flags, owned::Settings, say},
 };
 use std::{
     ffi::OsString,
@@ -38,7 +40,7 @@ pub(super) struct Terms {
 
 impl Terms {
     /// One checked group on its bound `listener`. `handed` is what was passed
-    /// in for a folder with owners.
+    /// in for its folder; without it only a fixture build serves.
     pub(super) fn tenant(
         &self,
         flags: &Flags<'_>,
@@ -57,16 +59,19 @@ impl Terms {
                 if flags.kerberos() && !Settings::parse(settings)?.forces_identity() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "a Kerberos export with owners needs identity=UID:GID[:GID,...]",
+                        "a Kerberos export needs identity=UID:GID[:GID,...]",
                     ));
                 }
                 asked_with.push(handed.settings.clone());
                 (Volume::Handed(handed), group.root.join("v000"))
             }
+            #[cfg(any(test, feature = "fixture"))]
             None => (
                 Volume::Path(Directory::open(group.root)?),
                 group.root.join("v000").canonicalize()?,
             ),
+            #[cfg(not(any(test, feature = "fixture")))]
+            None => return Err(server::handed_only()),
         };
         let mut argv = vec![OsString::from(self.slots.to_string())];
         argv.extend_from_slice(&self.flags);
@@ -104,7 +109,11 @@ impl Supervisor {
     /// repeats its `READY`. An `Err` is the launcher's pipe.
     pub(super) fn add(&mut self, add: Add, fds: Vec<OwnedFd>) -> io::Result<()> {
         let name = add.name;
-        let settings = add.owners.as_deref().map(OsString::from);
+        let settings = match &add.folder {
+            Folder::Handed(settings) => Some(OsString::from(settings)),
+            #[cfg(any(test, feature = "fixture"))]
+            Folder::Direct => None,
+        };
         let mut asked_with: Vec<OsString> = vec![add.root.clone().into(), add.grant.clone().into()];
         asked_with.extend(settings.clone());
         if let Some(tenant) = self.tenants.iter().find(|t| t.name == name) {
@@ -142,10 +151,7 @@ impl Supervisor {
     ) -> Result<Tenant, (Refusal, io::Error)> {
         let invalid = |e| (Refusal::Invalid, e);
         let handed = settings
-            .map(|settings| {
-                Handed::of(fds, settings)
-                    .ok_or_else(|| invalid(crate::invalid("owners without its descriptors")))
-            })
+            .map(|settings| Handed::of(fds, settings).ok_or_else(|| invalid(server::handed_only())))
             .transpose()?;
         let (flags, _) = Flags::parse(&self.terms.flags).map_err(invalid)?;
         let (address, port) = add.name;
@@ -159,7 +165,10 @@ impl Supervisor {
         let root = PathBuf::from(&add.root);
         let data = match handed {
             Some(_) => root.join("v000"),
+            #[cfg(any(test, feature = "fixture"))]
             None => root.join("v000").canonicalize().map_err(invalid)?,
+            #[cfg(not(any(test, feature = "fixture")))]
+            None => return Err(invalid(server::handed_only())),
         };
         if self
             .tenants
@@ -171,6 +180,7 @@ impl Supervisor {
                 crate::invalid("another export serves this folder"),
             ));
         }
+        #[cfg(any(test, feature = "fixture"))]
         if handed.is_none() {
             let marker = Directory::open(&root).map_err(invalid)?;
             if marker.revoked().map_err(invalid)? {
