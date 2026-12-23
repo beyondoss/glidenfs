@@ -63,7 +63,7 @@ filesystem aliasing is a launcher duty (TI-21).
 | Clientid disclosure | Clients ids appear in LOCK4denied (`locks.rs:307`); a clientid plus `serial+1` creates a session on it (`session.rs:476-486`). | SB-T2 | Exploitable with no principal check |
 | Connections | 1 reserved slot per export, 256 per export, 512 per process, first-come above the reserve; idle 180 s; one OS thread per connection. Admission happens before any authentication. | `admission.rs:5-60`, `rpc.rs:34`, `server.rs:300-318` | Reserve only (SB-T4) |
 | Replay memory | Equal partition, 64 MiB per export, 512 MiB per process. | `space.rs:9-45` | Partitioned |
-| Descriptors / catalog | An equal share per export of what the fixed consumers leave of the hard limit. | `kernels/src/descriptors.rs` | Partitioned |
+| Descriptors | An equal share per export of what the fixed consumers leave of the hard limit. | `kernels/src/descriptors.rs` | Partitioned |
 | Writeback permits | 128 per export, 1024 per process, a floor per export of `1024/exports`, the rest first-come (`pool::Pool`). | `writeback.rs:9-11, 94-99` | Floor per export (isolation-3) |
 | Locks | 4096 owners, 65,536 ranges per export; 16,384 owner records per process with a floor per export. | `locks.rs:5-9` | Owner records partitioned (isolation-3); ranges per export |
 | Client records | 1024 per export, unauthenticated EXCHANGE_ID counts. | `session.rs:210` | Intra-tenant flood (S-8) |

@@ -151,6 +151,7 @@ fn dev_with_a_mount() -> Result<Fixture> {
     Ok(Fixture {
         root,
         export: crate::testing::export(Volume::new(std::path::Path::new("/dev"))?)?,
+        disk: None,
     })
 }
 

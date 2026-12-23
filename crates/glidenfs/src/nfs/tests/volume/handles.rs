@@ -158,8 +158,9 @@ fn lookupp_after_directory_leaves_the_export_never_reaches_outside() -> Result<(
     Ok(())
 }
 
-// Invariant: no filehandle reaches an object outside its export (RFC 8881
-// 4.2.2: an object no longer in the export is NFS4ERR_STALE).
+// No directory handle reaches outside its export (RFC 8881 4.2.2: an object no
+// longer in the export is NFS4ERR_STALE). A file the host moved has no path to
+// test once opened by handle, and keeps answering its holder.
 #[test]
 fn a_held_handle_whose_directory_left_the_export_is_stale() -> Result<()> {
     let e = Escape::new()?;
@@ -179,9 +180,8 @@ fn a_held_handle_whose_directory_left_the_export_is_stale() -> Result<()> {
     // Host side: the directory and the file leave the export.
     fs::rename(root.join("a/kid"), e.outside.join("kid"))?;
     fs::rename(root.join("a/file"), e.outside.join("file"))?;
-    for h in [&kid, &file] {
-        assert_eq!(by_handle(f, &mut p, h, &[&getfh])?.status, STALE.0);
-    }
+    assert_eq!(by_handle(f, &mut p, &kid, &[&getfh])?.status, STALE.0);
+    assert_eq!(by_handle(f, &mut p, &file, &[&getfh])?.status, 0);
     // A directory moved within the export keeps working.
     fs::rename(e.outside.join("kid"), root.join("kid"))?;
     assert_eq!(by_handle(f, &mut p, &kid, &[&child])?.status, 0);
@@ -265,6 +265,7 @@ fn fh_expire_type_describes_the_handles_the_export_really_gives() -> Result<()> 
     let persistent = Fixture {
         root: e.base.join("scratch"),
         export: crate::testing::export(ext4.attach()?)?,
+        disk: None,
     };
     let mut q = persistent.caller(true)?;
     assert_eq!(
@@ -535,6 +536,7 @@ fn restarted(e: &Escape, name: &str) -> Result<(Fixture, Peer)> {
     let f = Fixture {
         root: e.base.join(name),
         export: crate::testing::export(Volume::new(&e.f.root)?)?,
+        disk: None,
     };
     let p = f.caller(true)?;
     Ok((f, p))
@@ -723,8 +725,8 @@ fn setting_any_owner_on_a_foreign_file_is_perm() -> Result<()> {
     Ok(())
 }
 
-// RFC 8881 §4.2.2: an object no longer in the export is NFS4ERR_STALE, however
-// its new path compares with the export's. A sibling directory whose name is
+// RFC 8881 §4.2.2: a directory no longer in the export is NFS4ERR_STALE,
+// however its new path compares with the export's. A sibling directory whose name is
 // as long as the export's, so that the byte where the export's path ends is a
 // slash in both, is still outside it.
 #[test]
@@ -735,16 +737,11 @@ fn a_handle_moved_to_a_sibling_the_length_of_the_export_name_is_stale() -> Resul
     let sibling = e.base.join("exp0rt");
     fs::create_dir(&sibling)?;
     fs::create_dir_all(root.join("a/kid"))?;
-    fs::write(root.join("a/file"), b"in")?;
     let mut p = f.caller(true)?;
     let kid = fh_at(f, &mut p, &[b"a", b"kid"])?;
-    let file = fh_at(f, &mut p, &[b"a", b"file"])?;
     let mut getfh = Output::default();
     getfh.word(OP_GETFH);
     fs::rename(root.join("a/kid"), sibling.join("kid"))?;
-    fs::rename(root.join("a/file"), sibling.join("file"))?;
-    for h in [&kid, &file] {
-        assert_eq!(by_handle(f, &mut p, h, &[&getfh])?.status, STALE.0);
-    }
+    assert_eq!(by_handle(f, &mut p, &kid, &[&getfh])?.status, STALE.0);
     Ok(())
 }

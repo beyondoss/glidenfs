@@ -26,8 +26,6 @@ pub(crate) enum New<'a> {
 pub(crate) struct Make<'r, 'a> {
     pub(crate) new: New<'a>,
     pub(crate) attrs: &'r Attributes,
-    /// The object built, for its route.
-    pub(crate) made: Option<(ObjectId, u64)>,
 }
 
 /// OPEN's own arguments, and what its lookups settle.
@@ -45,7 +43,6 @@ pub(crate) struct Opening<'r> {
     pub(crate) first: bool,
     /// The attributes that apply to what was found: the reply's attrset.
     pub(crate) attrset: u128,
-    pub(crate) made: Option<(ObjectId, u64)>,
 }
 
 impl Opening<'_> {
@@ -180,14 +177,11 @@ impl Volume {
             .map_err(Status::from)
             .and_then(|()| self.finish(who, dir, new, &name, attrs, mode));
         match finished {
-            Ok(pinned) => {
-                request.made = Some((pinned.id, pinned.metadata.ino()));
-                Ok(Done::Built {
-                    entry: pinned.entry(),
-                    staged: Some(name),
-                    data: None,
-                })
-            }
+            Ok(pinned) => Ok(Done::Built {
+                entry: pinned.entry(),
+                staged: Some(name),
+                data: None,
+            }),
             Err(status) => {
                 let flags = unstage_flags(matches!(new, New::Directory));
                 if let Err(e) = disk::server::unlink(&AsServer::server(), dir, &name, flags) {
@@ -257,7 +251,6 @@ impl Volume {
         }
         let pin = disk::caller::pin_staged(who, &staged)?;
         let pinned = self.identify(pin)?;
-        request.made = Some((pinned.id, pinned.metadata.ino()));
         let data = self.data_slots.retain_as(
             narrow.unwrap_or(staged),
             Key::from(&pinned.metadata),

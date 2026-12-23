@@ -27,6 +27,35 @@ pub(super) mod root;
 pub(super) mod server;
 
 pub(crate) use crate::identity::{self, AsCaller, AsPrivate, AsServer};
+use glidenfs_kernels::identity::NOBODY;
+
+/// In a confined process every file in the export belongs to ids of its window:
+/// no other id can be a caller's, and the dropped groups of a request can then
+/// own nothing here. An id the namespace does not map shows as 65534, like a
+/// real one, but even the server may not write its file.
+pub(super) fn owned_ids(pin: &File, m: &Metadata) -> io::Result<()> {
+    let Some(owned) = identity::owned() else {
+        return Ok(());
+    };
+    let inside = |id: u32| id < owned.policy.window;
+    let unmapped = (m.uid() == NOBODY || m.gid() == NOBODY)
+        && fs::accessat(
+            fs::CWD,
+            proc_path(pin).as_str(),
+            fs::Access::WRITE_OK,
+            AtFlags::EACCESS,
+        )
+        .is_err();
+    if inside(m.uid()) && inside(m.gid()) && !unmapped {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "inode {} is owned by {}:{}, outside the export's ids",
+        m.ino(),
+        m.uid(),
+        m.gid()
+    )))
+}
 
 /// How `..` is followed: never across a mount or through a link.
 const PARENT: ResolveFlags = ResolveFlags::NO_XDEV.union(ResolveFlags::NO_SYMLINKS);

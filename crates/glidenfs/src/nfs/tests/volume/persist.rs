@@ -27,6 +27,7 @@ fn attach(ext4: &Ext4) -> Result<Fixture> {
     Ok(Fixture {
         root,
         export: crate::testing::export(ext4.attach()?)?,
+        disk: None,
     })
 }
 

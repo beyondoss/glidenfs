@@ -223,22 +223,40 @@ bash "$here/sweep.sh" "$bin" || failed=1
 echo "== a refused source port, with a real client"
 bash "$here/port.sh" "$bin" || failed=1
 
-echo "== a file of an id the export does not have: it does not start"
-refused_start() {
-    "${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}" \
-        </dev/null >/tmp/outside.said 2>/tmp/outside.err &
-    local server_pid=$!
-    wait_for grep -q "$1" /tmp/outside.err; local rc=$?
-    grep -qx READY /tmp/outside.said && rc=1
-    kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
-    return $rc
+echo "== a server that limits its exports limits the open helper too"
+# The controllers are on before the export is made, as they are for every
+# export added to a running server: the helper's limit files start as root's.
+cg=/sys/fs/cgroup/gnfs-limits
+mkdir -p $cg/supervisor && echo "+memory +pids +cpu" >$cg/cgroup.subtree_control
+# The server runs inside the directory, as a unit's does.
+(echo "$BASHPID" >$cg/supervisor/cgroup.procs && exec /usr/local/bin/glidenfs-prepare --user $user:$user \
+    --cgroup $cg --export "$ip" 20502 /srv/sweep/e1 "$ip" 281000000 -- \
+    /usr/local/bin/glidenfs --cgroup $cg 1073741824 256 --recovery --attested) \
+    </dev/null >/tmp/limits.said 2>/tmp/limits.err &
+server_pid=$!
+check limits-starts wait_for grep -qx READY /tmp/limits.said
+check limits-on-the-helper grep -qx 16777216 $cg/export-281000000.open/memory.max
+kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
+
+echo "== a file of an id the export does not have: no client reaches it"
+"${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}" \
+    </dev/null >/tmp/outside.said 2>/tmp/outside.err &
+server_pid=$!
+check outside-starts wait_for grep -qx READY /tmp/outside.said
+mkdir -p /mnt/outside
+check outside-mount wait_for mount -t nfs4 -o vers=4.1,port=20501,proto=tcp,sec=sys,hard,noac,lookupcache=none "$ip:/v000" /mnt/outside
+refused_entry() { # the file is refused, and the server says why
+    { stat /mnt/outside/outside 2>&1 || true; } | grep -q 'Permission denied' && grep -q "outside the export's ids" /tmp/outside.err
 }
 touch /srv/sweep/e1/v000/outside && chown 5000000:0 /srv/sweep/e1/v000/outside
-check outside-owner-refused refused_start "outside the export's ids"
+check outside-owner-refused refused_entry
 chown 0:5000000 /srv/sweep/e1/v000/outside
-check outside-group-refused refused_start "outside the export's ids"
+check outside-group-refused refused_entry
 chown 4294967294:0 /srv/sweep/e1/v000/outside
-check private-id-in-the-tree-refused refused_start "outside the export's ids"
+check private-id-in-the-tree-refused refused_entry
+check outside-still-listed bash -c 'ls /mnt/outside | grep -qx outside'
+umount /mnt/outside
+kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
 rm /srv/sweep/e1/v000/outside
 chown 0:0 /srv/sweep/e1/private
 refuses private-not-the-private-id "private id" "${prepare[@]}" --export "$ip" 20501 /srv/sweep/e1 "$ip" 280000000 -- "${server[@]}"

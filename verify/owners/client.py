@@ -66,23 +66,25 @@ elif mode == "hold":
     fcntl.lockf(fd, fcntl.LOCK_UN)
     os.close(fd)
 elif mode == "moved":
-    # An object the host moves out of the export is stale to its handle
-    # (RFC 8881 §15.1.2.7). `top` is mounted noac: each fstat asks the server.
+    # A directory the host moves out of the export is stale to its handle
+    # (RFC 8881 §15.1.2.7); a file has no path to test and keeps answering its
+    # holder. `top` is mounted noac: each fstat asks the server.
     host = sys.argv[3]
     held = [os.open(f"{top}/{name}", os.O_PATH) for name in ("outer/file", "outer/inner")]
     for fd in held:
         os.fstat(fd)
     os.rename(f"{host}/v000/outer", f"{host}/outside")
-    for fd in held:
-        try:
-            os.fstat(fd)
-        except OSError as e:
-            assert e.errno == errno.ESTALE, e
-        else:
-            raise AssertionError("an object outside the export was served")
+    os.fstat(held[0])
+    try:
+        os.fstat(held[1])
+    except OSError as e:
+        assert e.errno == errno.ESTALE, e
+    else:
+        raise AssertionError("a directory outside the export was served")
 elif mode == "deep":
     # Past PATH_MAX the kernel prints no path and the server climbs `..`. Through
-    # a detached mount too: deep inside is served, deep and moved out is stale.
+    # a detached mount too: deep inside is served, a directory deep and moved
+    # out is stale, and a file moved with it or alone keeps answering.
     host = sys.argv[3]
     name = "d" * 250
 
@@ -109,10 +111,10 @@ elif mode == "deep":
         held = os.open(name, os.O_PATH, dir_fd=held)
     os.mkdir(f"{host}/outside-deep", 0o755)
     os.rename("leaf", f"{host}/outside-deep/leaf", src_dir_fd=held)
-    stale(leaf, "a deep file moved out")
+    os.fstat(leaf)
     os.fstat(stays)
     os.rename(f"{host}/v000/{name}", f"{host}/outside-deep/tree")
     for depth, fd in enumerate(dirs[1:]):
         stale(fd, f"a directory moved out, depth {depth}")
-    stale(stays, "a deep file whose tree moved out")
+    os.fstat(stays)
 print(f"client {mode}: ok")

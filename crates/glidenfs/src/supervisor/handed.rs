@@ -4,7 +4,6 @@
 #[cfg(any(test, feature = "fixture"))]
 use crate::server::revocation::Directory;
 use crate::server::usage;
-use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -79,21 +78,7 @@ impl Handed {
             .opener
             .take()
             .ok_or_else(|| crate::invalid("lanes made twice"))?;
-        let said = u8::try_from(count).map_err(io::Error::other)?;
-        let errors = io::stderr();
-        for lane in 0..count {
-            let (ours, theirs) = socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )?;
-            // The first brings the helper where to report to.
-            let mut fds = vec![theirs.as_fd()];
-            fds.extend((lane == 0).then(|| errors.as_fd()));
-            crate::handover::send(&control, &[said], &fds)?;
-            self.lanes.push(ours);
-        }
+        self.lanes = crate::handover::lanes(&control, count)?;
         Ok(())
     }
 }

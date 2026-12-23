@@ -32,6 +32,9 @@ pub const MAX_WRITEBACK_PER_EXPORT: usize = 128;
 pub const MAX_TRANSIENT: usize = 9216;
 /// Transient descriptors kept however small the limit.
 pub const MIN_TRANSIENT: usize = 8;
+/// Largest resident table of one export: what its State may pin, however high
+/// the limit.
+pub const MAX_TABLE: usize = 131_073;
 /// Smallest resident table of one export.
 pub const MIN_TABLE: usize = 26;
 /// Open files the smallest table serves. Fewer is not a useful server.
@@ -55,29 +58,6 @@ pub struct Plan {
     pub table: usize,
     /// OPEN records of one export, and so its open files.
     pub opens: usize,
-}
-
-/// Names one export's catalog holds.
-pub open spec fn names_of(exports: int) -> int {
-    if 1048576int / exports < 131072 { 1048576int / exports } else { 131072 }
-}
-
-/// Names one export's catalog holds: no table needs to be larger.
-pub fn names(exports: usize) -> (n: usize)
-    requires 1 <= exports,
-    ensures n == names_of(exports as int),
-{
-    let share = 1048576 / exports;
-    if share < 131072 { share } else { 131072 }
-}
-
-/// The smallest share of the catalog still holds the smallest table.
-proof fn names_hold_a_table(exports: int)
-    requires 1 <= exports <= MAX_EXPORTS,
-    ensures names_of(exports) >= 4096,
-{
-    assert(1048576int / exports >= 4096) by (nonlinear_arith)
-        requires 1 <= exports <= 256;
 }
 
 /// Connections the smallest plan reserves.
@@ -156,9 +136,7 @@ pub fn plan(limit: usize, exports: usize) -> (r: Option<Plan>)
                 grown == left as int / pairs as int,
                 left as int % pairs as int >= 0;
     }
-    proof { names_hold_a_table(exports as int); }
-    let cap = names(exports) + 1;
-    let table = if grown < cap - MIN_TABLE { MIN_TABLE + grown } else { cap };
+    let table = if grown < MAX_TABLE - MIN_TABLE { MIN_TABLE + grown } else { MAX_TABLE };
     proof {
         assert(exports * (2 * table) <= exports * (2 * MIN_TABLE) + pairs * grown)
             by (nonlinear_arith)

@@ -1,8 +1,8 @@
 krb5: krb5_context a_write_of_exactly_maxwrite_fits_a_kerberos_channel
 --- a/crates/glidenfs/src/server/setup.rs
 +++ b/crates/glidenfs/src/server/setup.rs
-@@ -381,7 +381,7 @@ impl<'a> Setup<'a> {
-         )?;
+@@ -397,7 +397,7 @@
+         }
          #[cfg(feature = "krb5i")]
          if self.flags.service.is_some() {
 -            volume.advertise_protected();

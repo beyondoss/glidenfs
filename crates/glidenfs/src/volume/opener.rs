@@ -15,6 +15,33 @@ const REPLY: Duration = Duration::from_secs(5);
 /// An ext4 handle: inode and generation, little-endian.
 pub(crate) const NATIVE: usize = 8;
 
+/// Why an object was not opened.
+pub(crate) enum NotOpened {
+    /// The helper asked the file system, which refused.
+    Refused(Errno),
+    /// No reply in [`REPLY`].
+    Slow,
+    /// The helper is gone, or cannot be spoken to: nothing will open again.
+    Gone(io::Error),
+}
+
+impl From<NotOpened> for io::Error {
+    fn from(why: NotOpened) -> Self {
+        match why {
+            NotOpened::Refused(e) => e.into(),
+            NotOpened::Slow => io::ErrorKind::TimedOut.into(),
+            NotOpened::Gone(e) => e,
+        }
+    }
+}
+
+/// End this export's process: it can no longer resolve a handle, and its
+/// supervisor says why when it gives up.
+pub(crate) fn gone(cause: &io::Error) -> ! {
+    crate::report::report(format_args!("stopping: the open helper is gone: {cause}"));
+    std::process::exit(handover::HELPER_GONE)
+}
+
 pub(crate) struct Opener {
     lanes: Vec<Mutex<OwnedFd>>,
     next: AtomicUsize,
@@ -39,7 +66,11 @@ impl Opener {
         let (handle, _) = name_to_handle_at(&root.tree, Path::new(""), AT_EMPTY_PATH)?;
         let asked = <[u8; NATIVE]>::try_from(handle.handle.as_slice())
             .map_err(|e| io::Error::other(format!("a volume that is not ext4: {e}")))?;
-        let opened = self.open(&asked)?;
+        let opened = match self.open(&asked) {
+            Ok(opened) => opened,
+            Err(NotOpened::Gone(e)) => gone(&e),
+            Err(why) => return Err(why.into()),
+        };
         if Key::from(&opened.metadata()?) != Key::from(&root.tree.metadata()?) {
             return Err(io::Error::other("the open helper serves another volume"));
         }
@@ -48,14 +79,14 @@ impl Opener {
 
     /// The object `asked` names, as a descriptor that only names it. The
     /// caller checks that it is the object it asked for.
-    pub(crate) fn open(&self, asked: &[u8; NATIVE]) -> io::Result<File> {
-        let lane = self.lane()?;
-        handover::send(&*lane, asked, &[])?;
+    pub(crate) fn open(&self, asked: &[u8; NATIVE]) -> std::result::Result<File, NotOpened> {
+        let lane = self.lane().map_err(NotOpened::Gone)?;
+        handover::send(&*lane, asked, &[]).map_err(failed)?;
         loop {
             let mut reply = [0; NATIVE + 4];
-            let (length, mut fds) = handover::message(&*lane, &mut reply)?;
+            let (length, mut fds) = handover::message(&*lane, &mut reply).map_err(failed)?;
             if length == 0 {
-                return Err(io::Error::other("the open helper is gone"));
+                return Err(NotOpened::Gone(io::ErrorKind::UnexpectedEof.into()));
             }
             // A reply to a request that was given up on, by this process or an
             // earlier one, is dropped.
@@ -63,14 +94,14 @@ impl Opener {
             if length != reply.len() || echo != asked {
                 continue;
             }
-            let errno = i32::from_le_bytes(errno.try_into().map_err(io::Error::other)?);
-            if errno != 0 {
-                return Err(io::Error::from_raw_os_error(errno));
-            }
-            return fds
-                .pop()
-                .map(File::from)
-                .ok_or_else(|| io::Error::other("no descriptor from the open helper"));
+            let errno = <[u8; 4]>::try_from(errno).map(i32::from_le_bytes);
+            return match (errno, fds.pop()) {
+                (Ok(0), Some(fd)) => Ok(File::from(fd)),
+                (Ok(0), None) | (Err(_), _) => Err(NotOpened::Gone(io::Error::other(
+                    "a reply that is none from the open helper",
+                ))),
+                (Ok(errno), _) => Err(NotOpened::Refused(Errno::from_raw_os_error(errno))),
+            };
         }
     }
 
@@ -94,3 +125,14 @@ impl Opener {
         crate::sync::lock_io(lane)
     }
 }
+
+/// A lane that timed out may be asked again; any other failure is its end.
+fn failed(e: io::Error) -> NotOpened {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => NotOpened::Slow,
+        _ => NotOpened::Gone(e),
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+pub(super) mod fixture;

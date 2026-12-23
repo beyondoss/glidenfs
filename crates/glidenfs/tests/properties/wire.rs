@@ -1275,8 +1275,7 @@ impl Client {
 
 impl Client {
     /// Remove the client's directory through the server, as a client does,
-    /// so the server releases the names it holds for the files (the catalog
-    /// of a volume is bounded, `volume/cache.rs`). Best effort: whatever this
+    /// so that REMOVE is exercised on what this made. Best effort: whatever this
     /// cannot remove (a directory that is not empty) is left to the host
     /// removal in `drop`, which the server cannot see.
     fn remove_directory(&mut self) {

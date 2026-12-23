@@ -188,7 +188,9 @@ impl Drop for Ext4 {
         let mut mounts = vec![self.mount.as_os_str()];
         mounts.extend(self.backing.iter().map(|b| b.as_os_str()));
         for mount in mounts {
-            if let Err(e) = privileged("umount", &[mount]) {
+            // Lazy: a volume's open helper lets go of the mount a moment after
+            // the export that used it is gone.
+            if let Err(e) = privileged("umount", &["-l".as_ref(), mount]) {
                 eprintln!("persistent-mode fixture: {e}");
                 return;
             }

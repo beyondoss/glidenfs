@@ -89,6 +89,7 @@ fn wb_a_new_server_instance_draws_a_new_write_verifier_without_data_loss() -> Re
         let next = Fixture {
             root: PathBuf::from("/nonexistent/glidenfs-second-instance"),
             export: crate::testing::export(Volume::new(&f.root)?)?,
+            disk: None,
         };
         let mut q = next.caller(true)?;
         let before = flush(&next, &mut q, b"item")?;

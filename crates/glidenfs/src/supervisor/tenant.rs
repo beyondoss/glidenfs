@@ -49,6 +49,8 @@ pub(super) struct Tenant {
     /// The last answer the controller got.
     answered: Option<bool>,
     memory_kills: u64,
+    /// Its last process ended because its open helper was gone.
+    helper_gone: bool,
     /// A ready process did not exit cleanly during shutdown.
     pub(super) failed: bool,
 }
@@ -85,6 +87,7 @@ impl Tenant {
             asked: false,
             answered: None,
             memory_kills: memory_kills.unwrap_or(0),
+            helper_gone: false,
             failed: false,
         })
     }
@@ -151,8 +154,14 @@ impl Tenant {
             Action::GiveUp => {
                 self.listener = None;
                 report(format_args!(
-                    "export {}: down after {} failures in a row; not restarting",
-                    self.port, self.state.failures
+                    "export {}: down after {} failures in a row{}; not restarting",
+                    self.port,
+                    self.state.failures,
+                    if self.helper_gone {
+                        ", its open helper gone"
+                    } else {
+                        ""
+                    }
                 ));
                 say(format_args!("DOWN {}", self.shown()))
             }
@@ -288,6 +297,7 @@ impl Tenant {
         self.failed |= self.state.stopping && ready && !status.success();
         let expected = self.state.stopping && status.success();
         let out_of_memory = self.killed_for_memory();
+        self.helper_gone = status.code() == Some(crate::handover::HELPER_GONE);
         self.handle(
             Event::Exited {
                 success: status.success(),
@@ -297,6 +307,8 @@ impl Tenant {
         if !expected {
             let why = if out_of_memory {
                 " (killed for memory)"
+            } else if self.helper_gone {
+                " (its open helper is gone)"
             } else {
                 ""
             };

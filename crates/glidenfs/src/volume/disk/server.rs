@@ -2,10 +2,11 @@
 use super::*;
 use crate::status::ACCESS;
 use rustix::fs::RenameFlags;
+#[cfg(test)]
 use std::cell::Cell;
 
-/// The pin of what `name` shows in `dir`: a cold handle found again by its
-/// route, and undo.
+/// The pin of what `name` shows in `dir`, for a test that names it.
+#[cfg(test)]
 pub(in crate::volume) fn lookup(
     who: &AsServer,
     dir: &File,
@@ -78,6 +79,41 @@ pub(in crate::volume) fn open_to_commit(who: &AsServer, pin: &File) -> Result<Fi
     })
 }
 
+/// Remove what an unfinished create left under private names in the directory
+/// `name` shows in `dir`: no client was ever told of it, and no create runs in
+/// a directory that is being removed or replaced. A directory among them is
+/// empty, since nothing is made inside one before it is published.
+pub(in crate::volume) fn remove_private(
+    who: &AsServer,
+    dir: &File,
+    name: &[u8],
+) -> rustix::io::Result<()> {
+    who.run(|| {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let here = fs::openat2(dir, name, flags, Mode::empty(), RESOLVE)?;
+        let mut left = Vec::new();
+        for entry in fs::Dir::read_from(&here)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if private(name) {
+                left.push((name.to_vec(), entry.file_type() == fs::FileType::Directory));
+            }
+        }
+        for (name, directory) in left {
+            let flags = if directory {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            fs::unlinkat(&here, name.as_slice(), flags)?;
+            crate::report::report(format_args!(
+                "removed a private name left by an unfinished create"
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// Take back a name the server itself made: a staged one, or an undone change.
 pub(in crate::volume) fn unlink(
     who: &AsServer,
@@ -98,7 +134,7 @@ pub(in crate::volume) fn rename_back(
 }
 
 /// A status of what `name` shows in `dir`, the name itself for a symlink: to
-/// keep the catalog and count a last link.
+/// count a last link.
 pub(in crate::volume) fn stat(
     who: &AsServer,
     dir: &File,

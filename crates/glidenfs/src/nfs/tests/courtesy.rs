@@ -61,7 +61,11 @@ impl Fixture {
         fs::create_dir(&root)?;
         let export = crate::testing::export_with_courtesy_cap(Volume::new(&root)?, cap)?;
         export.core.freeze_for_test();
-        Ok(Self { root, export })
+        Ok(Self {
+            root,
+            export,
+            disk: None,
+        })
     }
 
     /// The client last renewed `by` seconds before `Self::clock()`, so by

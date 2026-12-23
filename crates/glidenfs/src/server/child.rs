@@ -155,9 +155,10 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     let opener = Opener::new(fds.collect())?;
     member(&owner.cell)?;
     confine(namespace, owner.supervisor, owner.settings)?;
-    let root = VolumeRoot::within(tree, private)?;
+    let mut root = VolumeRoot::within(tree, private)?;
     // Before READY: a helper that does not open what this serves is no export.
     opener.check(&root)?;
+    root.opener = Some(opener);
     // Where a Kerberos export keeps its keytab and replay cache.
     rustix::process::fchdir(&root.private)?;
     #[cfg(feature = "fixture")]

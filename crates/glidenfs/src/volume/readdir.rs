@@ -162,14 +162,14 @@ impl Files<'_> {
         let who = self.caller();
         let first = stat::named(&who, dir.pin, dir.mount, name)?;
         if !change {
-            return Ok((first.stat, seed));
+            return Ok((first, seed));
         }
         let path = Path::new(std::ffi::OsStr::from_bytes(name));
-        let id = object::of_name(&self.volume.identity_key, dir.pin, path, 0, first.created)?;
-        let mut first = Some(first.stat);
+        let id = object::of_name(&self.volume.identity_key, dir.pin, path, 0)?;
+        let mut first = Some(first);
         let (value, stat) = self.core.settled_from(id, seed, || match first.take() {
             Some(stat) => Ok(stat),
-            None => Ok(stat::named(&who, dir.pin, dir.mount, name)?.stat),
+            None => stat::named(&who, dir.pin, dir.mount, name),
         })?;
         Ok((stat, value))
     }
@@ -195,14 +195,13 @@ impl Files<'_> {
         pinned: Pinned,
         range: std::ops::Range<usize>,
         dir: ObjectId,
-        name: &[u8],
         out: &mut Output,
     ) -> Result<()> {
         let id = pinned.id;
         let view = self.view(dir)?;
-        match self.admit(dir, &view, name, pinned) {
-            // A name went away under the listing: the handle still resolves
-            // by its route if the entry is there.
+        match self.admit(dir, &view, pinned) {
+            // A name went away under the listing: the handle still opens
+            // while the object has a name.
             Ok(()) | Err(DELAY) => {}
             Err(e) => return Err(e),
         }
@@ -314,7 +313,7 @@ impl Files<'_> {
             }
             if let Some((pinned, range)) = issue {
                 let (id, _) = dir.as_ref().ok_or(STALE)?;
-                self.pin_entry(pinned, range, *id, name, out)?;
+                self.pin_entry(pinned, range, *id, out)?;
             }
             used += 1;
             Ok(true)
