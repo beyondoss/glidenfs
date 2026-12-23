@@ -469,6 +469,15 @@ fn a_context_that_is_not_open_remote_and_krb5_is_not_completed() -> io::Result<(
     };
     let acceptor = Acceptor::new(SERVICE_NAME, "alice@GLIDENFS.TEST")?;
     acceptor.negotiate_for_test(&first_token()?)?;
+    // RFC 2203 §5.2.2 turns replay_det_req_flag and sequence_req_flag off and
+    // asks for no mutual authentication; a stock rpc.gssd does not ask either.
+    let target = Name::new(SERVICE_NAME.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL))
+        .map_err(io::Error::other)?;
+    let want = CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_CONF_FLAG;
+    let mut one_way = ClientCtx::new(None, target, want, Some(GSS_MECH_KRB5));
+    let token = one_way.step(None, None).map_err(io::Error::other)?;
+    let token = token.ok_or_else(|| io::Error::other("no first token"))?;
+    acceptor.negotiate_for_test(&token)?;
     for (what, change) in cases {
         seam::arm_info(change);
         let refused = acceptor.negotiate_for_test(&first_token()?);

@@ -85,6 +85,30 @@ def fattr(size=None, mode=None, owner=None, group=None, mtime=None, now=False):
     return bitmap(bits) + opq(body)
 
 
+def bare_call(port, proc, flavor, cred_body=None, args=b""):
+    """One call from an unprivileged source port, without a session. Returns
+    "accepted <accept_stat>" (with the results, for RPCSEC_GSS) or
+    "denied <reject_stat> <auth_stat>"."""
+    if cred_body is None:
+        cred_body = cred(1000, 1000)[8:] if flavor == 1 else b""
+    with socket.create_connection((server[0], port), timeout=60) as sock:
+        assert sock.getsockname()[1] >= 1024, "not an unprivileged port"
+        call = u32(7, 0, 2, 100003, 4, proc, flavor) + opq(cred_body) + u32(0) + opq(b"") + args
+        sock.sendall(u32(0x80000000 | len(call)) + call)
+        data = b""
+        while len(data) < 4 or len(data) < 4 + (R(data).u32() & 0x7FFFFFFF):
+            part = sock.recv(65536)
+            if not part:
+                return "closed"
+            data += part
+    r = R(data[4:])
+    assert (r.u32(), r.u32()) == (7, 1), "not the reply"
+    if r.u32() != 0:
+        return f"denied {r.u32()} {r.u32()}"
+    r.u32(), r.opq()
+    return f"accepted {r.u32()}"
+
+
 class Client:
     """One connection and session: what one mount would be, shared by users."""
 

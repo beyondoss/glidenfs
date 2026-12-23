@@ -38,15 +38,15 @@ pub(crate) struct Fixture {
 }
 
 pub(crate) fn fixture() -> Result<Fixture> {
+    fixture_asking(CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG)
+}
+
+/// `fixture` with a client context that asks for `want`.
+fn fixture_asking(want: CtxFlags) -> Result<Fixture> {
     let acceptor = Acceptor::new(SERVICE, "alice@GLIDENFS.TEST")?;
     // discard: test fixture; the target name is a constant
     let target = Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(|_| INVAL)?;
-    let mut client = ClientCtx::new(
-        None,
-        target,
-        CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_MUTUAL_FLAG,
-        Some(GSS_MECH_KRB5),
-    );
+    let mut client = ClientCtx::new(None, target, want, Some(GSS_MECH_KRB5));
     let handle = acceptor.adopt_for_test(&mut client)?;
     let mut export = crate::testing::export(Volume::new(std::path::Path::new("."))?)?;
     export.integrity = Some(acceptor);
@@ -323,7 +323,12 @@ fn an_unknown_fore_handle_is_noent_even_beside_a_good_offer() -> Result<()> {
 // One back-bound session, with its CB_NULL probe on the wire and unanswered.
 #[allow(clippy::type_complexity)]
 fn probed() -> Result<(Fixture, Bindings, Arc<Backchannel>, SessionId, Vec<u8>)> {
-    let mut f = fixture()?;
+    probed_on(fixture()?)
+}
+
+type Probed = (Fixture, Bindings, Arc<Backchannel>, SessionId, Vec<u8>);
+
+fn probed_on(mut f: Fixture) -> Result<Probed> {
     let mut bindings = Bindings::default();
     let (id, _) = create(&f, &mut bindings, &[gss(2, &f.handle)?])?;
     let session = channel(&f.export, id)?;
@@ -334,6 +339,20 @@ fn probed() -> Result<(Fixture, Bindings, Arc<Backchannel>, SessionId, Vec<u8>)>
     assert_eq!(probe.args, b"");
     assert_eq!(probe.seq, 0);
     Ok((f, bindings, session, id, wire))
+}
+
+// A stock rpc.gssd asks for no mutual authentication (RFC 2203 asks for none
+// either): the server's callbacks under such a context still verify.
+// Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.
+#[test]
+fn a_context_without_mutual_authentication_carries_callbacks() -> Result<()> {
+    let one_way = fixture_asking(CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_CONF_FLAG)?;
+    let (mut f, mut bindings, session, _, wire) = probed_on(one_way)?;
+    let probe = receive(&mut f, &wire, 0)?;
+    let reply = answer(&mut f, &probe, b"")?;
+    bindings.back.reply(probe.xid, &reply, &f.export)?;
+    assert_eq!(session.status(), 0, "a verified reply confirms the path");
+    Ok(())
 }
 
 // Kept: server-initiated callbacks; no client request can cause them, so the in-process back-channel peer is the only driver.

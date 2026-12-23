@@ -335,6 +335,11 @@ try:
     check("an unprivileged port", "rpc denied 1 5", "served")
 except OSError as e:
     check("an unprivileged port", "rpc denied 1 5", str(e))  # AUTH_ERROR, AUTH_TOOWEAK
+# The port vouches for the uid an AUTH_SYS body claims: the NULL probe without
+# a credential claims none and is answered from any port, as nfsd does.
+check("an unprivileged NULL probe", "accepted 0", bare_call(MAIN, proc=0, flavor=0))
+check("an unprivileged AUTH_SYS NULL", "denied 1 5", bare_call(MAIN, proc=0, flavor=1))
+check("an unprivileged AUTH_NONE COMPOUND", "denied 1 5", bare_call(MAIN, proc=1, flavor=0))
 try:
     Client(ANY, privileged=False)
     check("an unprivileged port where switched off", "served", "served")

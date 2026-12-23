@@ -18,10 +18,14 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
+use std::net::Ipv4Addr;
 use support::{
-    INIT, Reply, SERVICE, STOP, call_header, eventually, free_port, opaque, record, send, serial,
-    start, words,
+    INIT, Reply, SERVICE, STOP, Signed, call_header, eventually, free_port, opaque, record, send,
+    serial, start, words,
 };
+
+/// RFC 8881 §18.21.
+const PUTROOTFH: u32 = 24;
 
 /// Whether the server accepts one creation request: the first RPCSEC_GSS
 /// INIT of a fresh Kerberos context that asks for `want`, carrying `handle`
@@ -52,12 +56,12 @@ fn accepted(port: u16, handle: &[u8], want: CtxFlags) -> Result<bool> {
 /// RFC 2203 section 5.2.2: "In the first creation request, the handle field
 /// is NULL (opaque data of zero length)." A first INIT that names a handle is
 /// no creation request, so it creates no context; the same call with the
-/// empty handle does (the control that keeps the refusal honest). The server
-/// also requires mutual authentication (ARCHITECTURE.md: it "requires mutual
-/// authentication and integrity"): a context that asked for integrity only is
-/// refused, one that asked for both is created.
+/// empty handle does (the control that keeps the refusal honest). Mutual
+/// authentication is the initiator's choice and no requirement of RFC 2203
+/// (a stock rpc.gssd does not ask for it): a context without it is created
+/// too. A delegated credential is refused.
 #[test]
-fn a_creation_request_needs_a_null_handle_and_a_mutual_context() -> Result<()> {
+fn a_creation_request_needs_a_null_handle_and_no_delegation() -> Result<()> {
     let _turn = serial();
     let port = free_port()?;
     let server = start("krb5-context-creation", &[port])?;
@@ -72,7 +76,7 @@ fn a_creation_request_needs_a_null_handle_and_a_mutual_context() -> Result<()> {
                 "integrity without mutual",
                 &[],
                 CtxFlags::GSS_C_INTEG_FLAG,
-                false,
+                true,
             ),
             // The client forwards its ticket-granting ticket: a delegated
             // credential is a credential the server must not hold.
@@ -86,7 +90,16 @@ fn a_creation_request_needs_a_null_handle_and_a_mutual_context() -> Result<()> {
                 )));
             }
         }
-        Ok(())
+        // Without mutual authentication the context carries both protected
+        // services (RFC 2203 §5.3.2), and the client has checked the server's
+        // verifier before it uses either (`connect_asking`).
+        let want = CtxFlags::GSS_C_INTEG_FLAG | CtxFlags::GSS_C_CONF_FLAG;
+        let mut client = Signed::connect_asking(port, Ipv4Addr::LOCALHOST, None, want)?;
+        let (status, _) = client.compound_ops(3, 1, &[PUTROOTFH])?;
+        if status != 0 {
+            return Err(Error::other(format!("krb5i PUTROOTFH: {status}")));
+        }
+        client.private_putrootfh(4)
     };
     let result = work();
     STOP.store(true, Ordering::Release);

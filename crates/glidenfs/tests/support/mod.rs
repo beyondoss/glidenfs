@@ -33,6 +33,9 @@ pub const GSS: u32 = 6;
 pub const INIT: u32 = 1;
 pub const DATA: u32 = 0;
 pub const INTEGRITY: u32 = 2;
+pub const PRIVACY: u32 = 3;
+/// RFC 8881 §18.21: PUTROOTFH.
+const PUTROOTFH: u32 = 24;
 pub static STOP: AtomicBool = AtomicBool::new(false);
 /// The longest a test waits for one line from a [`Controlled`] server.
 pub const LINE_WAIT: Duration = Duration::from_secs(30);
@@ -167,11 +170,26 @@ impl Signed {
     }
 
     fn connect_with(port: u16, source: Ipv4Addr, receive_buffer: Option<usize>) -> Result<Self> {
+        let want = CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_INTEG_FLAG;
+        Self::connect_asking(port, source, receive_buffer, want)
+    }
+
+    /// A context that asks for `want`. Without mutual authentication the
+    /// client is complete after its first token, and RFC 2203 §5.2.3.1 has
+    /// the server answer GSS_S_COMPLETE with an empty token, which the client
+    /// does not feed back (§5.2.3.1.1). Either way the verifier over the
+    /// sequence window (§5.2.3.1) is checked: it is what authenticates the
+    /// server.
+    pub fn connect_asking(
+        port: u16,
+        source: Ipv4Addr,
+        receive_buffer: Option<usize>,
+        want: CtxFlags,
+    ) -> Result<Self> {
         let mut stream = connect_from(port, source, receive_buffer)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let target =
             Name::new(SERVICE.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL)).map_err(Error::other)?;
-        let want = CtxFlags::GSS_C_MUTUAL_FLAG | CtxFlags::GSS_C_INTEG_FLAG;
         let mut ctx = ClientCtx::new(None, target, want, Some(GSS_MECH_KRB5));
         let token = ctx
             .step(None, None)
@@ -186,21 +204,32 @@ impl Signed {
         send(&mut stream, &init)?;
         let bytes = record(&mut stream)?;
         let mut reply = Reply(&bytes);
-        reply.accepted(1)?;
+        let head = [reply.word()?, reply.word()?, reply.word()?, reply.word()?];
+        let verifier = reply.opaque()?;
+        if head != [1, 1, 0, GSS] || reply.word()? != 0 {
+            return Err(Error::other(format!("INIT refused: {head:?}")));
+        }
         let handle = reply.opaque()?.to_vec();
         if reply.word()? != 0 {
             return Err(Error::other("INIT not complete"));
         }
         reply.word()?;
-        reply.word()?;
+        let window = reply.word()?;
         let response = reply.opaque()?;
-        if ctx
-            .step(Some(response), None)
-            .map_err(Error::other)?
-            .is_some()
+        let mutual = want.contains(CtxFlags::GSS_C_MUTUAL_FLAG);
+        if response.is_empty() == mutual {
+            return Err(Error::other(format!("a token of {} bytes", response.len())));
+        }
+        if mutual
+            && ctx
+                .step(Some(response), None)
+                .map_err(Error::other)?
+                .is_some()
         {
             return Err(Error::other("context not complete"));
         }
+        ctx.verify_mic(&window.to_be_bytes(), verifier)
+            .map_err(Error::other)?;
         let mut client = Self {
             stream,
             ctx,
@@ -270,6 +299,33 @@ impl Signed {
             rest.push(word);
         }
         Ok((status, rest))
+    }
+
+    /// PUTROOTFH under privacy (RFC 2203 §5.3.2.3), as call `seq`: the
+    /// decrypted reply must carry its sequence number and NFS4_OK.
+    pub fn private_putrootfh(&mut self, seq: u32) -> Result<()> {
+        let mut cred = Vec::new();
+        words(&mut cred, &[1, DATA, seq, PRIVACY]);
+        opaque(&mut cred, &self.handle)?;
+        let mut call = procedure_header(seq, COMPOUND, &cred)?;
+        let mic = self.ctx.get_mic(&call).map_err(Error::other)?;
+        words(&mut call, &[GSS]);
+        opaque(&mut call, &mic)?;
+        let mut body = Vec::new();
+        words(&mut body, &[seq, 0, 1, 1, PUTROOTFH]);
+        let sealed = self.ctx.wrap(true, &body).map_err(Error::other)?;
+        opaque(&mut call, &sealed)?;
+        send(&mut self.stream, &call)?;
+        let bytes = record(&mut self.stream)?;
+        let mut reply = Reply(&bytes);
+        reply.accepted(seq)?;
+        let plain = self.ctx.unwrap(reply.opaque()?).map_err(Error::other)?;
+        let mut data = Reply(&plain);
+        let head = [data.word()?, data.word()?];
+        if head != [seq, 0] {
+            return Err(Error::other(format!("private reply {head:?}")));
+        }
+        Ok(())
     }
 
     /// A COMPOUND of the operations `ops` (their words, `count` of them) under

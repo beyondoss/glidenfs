@@ -181,6 +181,7 @@ finished() {
     cat /tmp/said.err | tail -4
 }
 check krb5-ready controlled
+check kerberos-from-any-port timeout 60 python3 "$here/krbport.py" "$ip" 20491
 kill -9 "$(export_pid 270532610)"
 sleep 0.02
 echo "REVOKE 20491" >&9
