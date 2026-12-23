@@ -123,7 +123,7 @@ impl<'a> AsCaller<'a> {
     }
 
     /// The user this acts for.
-    pub(in crate::volume) fn who(&self) -> &'a Credentials {
+    pub(crate) fn who(&self) -> &'a Credentials {
         self.0.0
     }
 
@@ -131,7 +131,7 @@ impl<'a> AsCaller<'a> {
     /// effective while `work` runs, so that root's change keeps a setgid on a
     /// file whose group root is not in, as on a local file system. It is
     /// effective at no other time: a write always clears set-ID bits.
-    pub(super) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
+    pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
         let root = OWNED.get().is_some() && self.who().uid == 0;
         self.run(|| {
             let _raised = root.then(Raised::new);
@@ -199,7 +199,7 @@ pub(crate) fn as_server<R>(work: impl FnOnce() -> R) -> R {
 
 impl<I: Identity> As<I> {
     /// Make the system calls of `work` as `I`.
-    pub(super) fn run<R>(&self, work: impl FnOnce() -> R) -> R {
+    pub(crate) fn run<R>(&self, work: impl FnOnce() -> R) -> R {
         if OWNED.get().is_none() {
             return work();
         }

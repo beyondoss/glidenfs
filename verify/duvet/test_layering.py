@@ -10,7 +10,7 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[2] / "crates/glidenfs/src"
 # `invalid` is the one function lib.rs defines; `seam` holds the test hooks.
 LEAVES = {
-    "budget", "buffers", "grant", "ids", "invalid", "lease", "limits", "random", "report", "seam",
+    "budget", "buffers", "grant", "identity", "ids", "invalid", "lease", "limits", "random", "report", "seam",
     "status", "sync", "wake", "xdr",
 }
 # Still a cycle: state is reached through `core`, whose files and callback

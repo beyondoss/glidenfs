@@ -1,7 +1,7 @@
 //! Every call that resolves a name or asks the file system for permission
 //! (design: real file owners, steps 2 and 7). `clippy.toml` bans them
 //! elsewhere in this crate. Each takes the authority it runs under
-//! ([`identity`]):
+//! ([`crate::identity`]):
 //!
 //! - [`caller`], with [`AsCaller`]: work a request's user asked for, which
 //!   the file system checks against that user. Only [`Credentials`] make one,
@@ -21,13 +21,12 @@ use std::{cell::Cell, fs::File};
 pub(super) mod caller;
 pub(crate) mod durable;
 pub(super) mod held;
-pub(crate) mod identity;
 pub(crate) mod recovery;
 pub(crate) mod revocation;
 pub(super) mod root;
 pub(super) mod server;
 
-pub(crate) use identity::{AsCaller, AsPrivate, AsServer};
+pub(crate) use crate::identity::{self, AsCaller, AsPrivate, AsServer};
 
 /// How `..` is followed: never across a mount or through a link.
 const PARENT: ResolveFlags = ResolveFlags::NO_XDEV.union(ResolveFlags::NO_SYMLINKS);

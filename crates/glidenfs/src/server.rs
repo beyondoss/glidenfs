@@ -11,7 +11,7 @@ mod setup;
 pub(crate) use setup::{Flags, Setup, group, groups};
 #[cfg(test)]
 mod tests;
-use crate::volume::identity;
+use crate::identity;
 pub(crate) use crate::volume::revocation;
 use crate::{
     admission::{self, PreAuthSlot},

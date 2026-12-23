@@ -365,7 +365,7 @@ impl<'a> Setup<'a> {
         if let Some(name) = self.flags.service {
             // The GSS library reads the keytab itself, and this thread may
             // still be the private files' owner.
-            export.integrity = Some(crate::volume::identity::as_server(|| {
+            export.integrity = Some(crate::identity::as_server(|| {
                 rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)
             })?);
         }

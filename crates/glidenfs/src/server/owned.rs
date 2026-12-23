@@ -2,7 +2,7 @@
 //! sections 4.4 and 4.6), as the preparation program writes them: words
 //! `squash`, `any-port` and `identity=UID:GID[:GID,...]`. The launcher alone
 //! writes them; nothing a client sends changes them.
-use crate::volume::identity::{MAX_GROUPS, Owned};
+use crate::identity::{MAX_GROUPS, Owned};
 use glidenfs_kernels::{
     admission::Principal,
     claim::PortPolicy,

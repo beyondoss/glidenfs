@@ -142,7 +142,7 @@ export says `--any-port`: root inside a client can still claim any user.
 
 ### How a thread acts
 
-[`identity`](crates/glidenfs/src/volume/disk/identity.rs) alone changes a
+[`identity`](crates/glidenfs/src/identity.rs) alone changes a
 thread's identity, through [`switch`](crates/kernels/src/switch.rs): effective
 uid 0, groups, gid, uid, with the real ids left 0. A thread keeps its last
 identity and switches only on change; a new thread trusts nothing; a switch
@@ -346,7 +346,7 @@ Every call that resolves a name or asks the file system for permission is in
 [`volume/disk`](crates/glidenfs/src/volume/disk.rs), and
 [`clippy.toml`](crates/glidenfs/clippy.toml) refuses it anywhere else. Each
 function runs under a token from
-[`identity`](crates/glidenfs/src/volume/disk/identity.rs), the only module that
+[`identity`](crates/glidenfs/src/identity.rs), the only module that
 names (and, with real owners, changes) a thread's identity:
 
 | Token | Made from | Work |

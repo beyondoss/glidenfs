@@ -397,7 +397,7 @@ impl Acceptor {
         // Fail closed even when a completed context fails a subsequent
         // identity check. Preserve the final mutual authentication token.
         ctx.close();
-        let reply = match crate::volume::identity::as_server(|| ctx.gss.step(token, None)) {
+        let reply = match crate::identity::as_server(|| ctx.gss.step(token, None)) {
             Ok(token) => token,
             Err(error) => {
                 // RFC 2203 §5.2.3.1. GSS negotiation failure is a result

@@ -106,8 +106,8 @@ pub(crate) mod unprivileged;
 mod wire;
 mod writeback;
 use args::Secinfo;
+pub(crate) use disk::revocation;
 pub(crate) use disk::root::{VolumeRoot, reopen};
-pub(crate) use disk::{identity, revocation};
 pub(crate) use stateid::StateId;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)

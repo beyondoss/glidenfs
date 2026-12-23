@@ -4,7 +4,7 @@
 //! file owners, section 4.2). It must run while the process has one thread, so
 //! every later thread inherits all of it.
 use super::owned::{Settings, window};
-use crate::volume::identity::{KEPT, RAISED, act_as_owners};
+use crate::identity::{KEPT, RAISED, act_as_owners};
 use rustix::{
     process::{Pid, Signal, getppid, set_parent_process_death_signal},
     thread::{
