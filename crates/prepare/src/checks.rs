@@ -93,13 +93,20 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
     }
     for (name, private) in [("v000", false), ("private", true)] {
         let path = root.join(name);
-        let Ok((_, inner)) = directory(&here, Path::new(name), &path) else {
-            return Err(refused(root, NOT_A_VOLUME));
-        };
-        if inner.stx_mnt_id != stat.stx_mnt_id
-            || private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0)
-        {
-            return Err(refused(root, NOT_A_VOLUME));
+        // The one message, then which directory failed which rule.
+        let not_a_volume =
+            |why: &str| refused(root, &format!("{NOT_A_VOLUME} ({}: {why})", path.display()));
+        let (_, inner) =
+            directory(&here, Path::new(name), &path).map_err(|e| not_a_volume(&e.to_string()))?;
+        if inner.stx_mnt_id != stat.stx_mnt_id {
+            return Err(not_a_volume("not on the volume root's own mount"));
+        }
+        if private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0) {
+            return Err(not_a_volume(&format!(
+                "owned by {} with mode {:o}",
+                inner.stx_uid,
+                inner.stx_mode & MODE
+            )));
         }
     }
     Ok(())
