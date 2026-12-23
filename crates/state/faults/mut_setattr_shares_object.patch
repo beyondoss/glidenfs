@@ -1,0 +1,13 @@
+model: owners-io
+red: an effect changes only what its operation claimed
+--- a/crates/state/src/files/io.rs
++++ b/crates/state/src/files/io.rs
+@@ -200,7 +200,7 @@ impl<T: Types> State<T> {
+                 Err(next) => return next,
+             }
+         } else {
+-            if !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(object))]) {
++            if !self.acquire(ctx, key, &[Claim::shared(Resource::Object(object))]) {
+                 return Next::Wait;
+             }
+             None

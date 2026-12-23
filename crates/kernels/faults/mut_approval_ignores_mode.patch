@@ -1,5 +1,7 @@
 verus: refused
 tests: an_approval_lasts_while_nothing_changed two_users_and_root
+model: owners-io
+red: only a permitted user moves bytes
 --- a/crates/kernels/src/io_check.rs
 +++ b/crates/kernels/src/io_check.rs
 @@ -93,9 +93,9 @@

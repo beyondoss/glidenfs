@@ -83,3 +83,5 @@ mut_records_first_never
 mut_ranges_worst_case
 mut_unlock_past_table
 mut_revoked_uncounted
+mut_replay_any_user
+mut_setattr_shares_object

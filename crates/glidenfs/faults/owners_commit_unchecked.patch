@@ -1,8 +1,8 @@
 sweep: commit
 --- a/crates/glidenfs/src/volume/permission.rs
 +++ b/crates/glidenfs/src/volume/permission.rs
-@@ -169,6 +169,7 @@
-         if pin.metadata()?.uid() == who.who().uid {
+@@ -137,6 +137,7 @@ impl Volume {
+         if owner_allowance(true, who.who().uid, pin.metadata()?.uid()) == Check::Allow {
              return Ok(());
          }
 -        kernel_allows(who, pin, Access::Write)

@@ -1,0 +1,15 @@
+verus: refused
+tests: the_owners_allowance_is_the_owners_alone
+model: owners-reclaim
+unreached: reaches: the owner against the mode
+--- a/crates/kernels/src/io_check.rs
++++ b/crates/kernels/src/io_check.rs
+@@ -84,7 +84,7 @@ pub enum Check {
+ pub fn owner_allowance(given: bool, caller: u32, owner: u32) -> (check: Check)
+     ensures check is Allow <==> given && caller == owner,
+ {
+-    if given && caller == owner { Check::Allow } else { Check::Ask }
++    Check::Ask
+ }
+ 
+ /// The approval is for these credentials, this access and this file as it is.

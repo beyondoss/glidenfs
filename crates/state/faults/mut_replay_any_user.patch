@@ -1,0 +1,13 @@
+model: owners-replay
+red: a false retry never gets the cached reply
+--- a/crates/state/src/session/sequence.rs
++++ b/crates/state/src/session/sequence.rs
+@@ -260,7 +260,7 @@ impl<R: Clone> Slot<R> {
+             },
+             |r| Retry {
+                 request: r.identity == arrival.identity,
+-                caller: r.caller == arrival.caller,
++                caller: r.caller.principal == arrival.caller.principal,
+             },
+         );
+         //= rfc8881.txt#section-2.10.6.1.3

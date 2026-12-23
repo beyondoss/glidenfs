@@ -54,3 +54,5 @@ mut_switch_keeps_old_record
 mut_thread_trusts_record
 mut_port_boundary
 mut_claims_overlap
+mut_owner_allowance_for_anyone
+mut_no_owner_allowance
