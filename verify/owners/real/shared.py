@@ -78,6 +78,22 @@ expect("alice cannot give hers away", "EPERM", ALICE, lambda: os.chown(p("a"), 2
 expect("alice chmod g+w", "OK", ALICE, lambda: os.chmod(p("a"), 0o664))
 expect("bob writes alice's 0664", "OK", BOB, write("a", b"bob", 0))
 expect("alice reads bob's bytes", "OK", ALICE, read("a"))
+
+
+def on_fd(name, work):
+    def op():
+        fd = os.open(p(name), os.O_RDWR)
+        work(fd)
+        os.close(fd)
+
+    return op
+
+
+# Write permission is enough to change the size, owner or not.
+expect("bob truncates alice's 0664 by descriptor", "OK", BOB, on_fd("a", lambda fd: os.ftruncate(fd, 1)))
+expect("bob truncates it by name", "OK", BOB, lambda: os.truncate(p("a"), 2))
+expect("bob opens it with O_TRUNC", "OK", BOB, write("a", b"new", os.O_TRUNC))
+expect("bob sets both its times to now", "OK", BOB, lambda: os.utime(p("a")))
 expect("alice makes it private", "OK", ALICE, lambda: os.chmod(p("a"), 0o600))
 expect("bob cannot read 0600", "EACCES", BOB, read("a"))
 expect("alice 0770 subdirectory", "OK", ALICE, lambda: os.chmod(p("adir"), 0o2770))

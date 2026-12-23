@@ -13,7 +13,8 @@ if [ "$set" = owner ]; then
     # Design 4.7's owner group.
     list=$(printf 'generic/%s ' 087 088 123 126 128 193 314 317 355 378 597 598 696)
 else
-    list=$(cd "$XFSTESTS_DIR" && ./check -n -nfs -g auto 2>/dev/null | grep -oE '^(generic|nfs)/[0-9]+')
+    # The group lists the build made; `check -n` needs a config first.
+    list=$(cd "$XFSTESTS_DIR/tests" && awk '/( |\t)auto( |\t|$)/ {d=FILENAME; sub("/group.list", "", d); print d "/" $1}' generic/group.list nfs/group.list)
 fi
 i=0
 for chunk in $(echo $list | xargs -n 40 | tr ' ' ,); do
