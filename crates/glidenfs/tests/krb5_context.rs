@@ -131,10 +131,8 @@ const OFFER: u32 = (1 << 20) + 4096;
 fn packed(bytes: &[u8]) -> Result<Vec<u32>> {
     let mut wire = Vec::new();
     opaque(&mut wire, bytes)?;
-    Ok(wire
-        .chunks_exact(4)
-        .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
-        .collect())
+    let (words, _) = wire.as_chunks::<4>();
+    Ok(words.iter().copied().map(u32::from_be_bytes).collect())
 }
 
 fn expect(what: &str, got: (u32, Vec<u32>)) -> Result<Vec<u32>> {
