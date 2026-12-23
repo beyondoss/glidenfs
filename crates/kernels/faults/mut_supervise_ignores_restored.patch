@@ -1,0 +1,13 @@
+verus: refused
+tests: the_supervisor_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/supervise.rs
++++ b/crates/kernels/src/supervise.rs
+@@ -196,7 +196,7 @@ pub fn new(restored: bool) -> (e: Export)
+         revoking: false,
+         stopping: false,
+         end: End::Clean,
+-        discard: restored,
++        discard: false,
+     }
+ }
+ 

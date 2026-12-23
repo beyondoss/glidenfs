@@ -3,6 +3,7 @@
 //! or stops beating, passes on revocation and shutdown, and serves nothing
 //! itself. What to do about each event is decided by
 //! [`glidenfs_kernels::supervise`].
+mod add;
 mod cgroup;
 mod handed;
 mod launcher;
@@ -11,27 +12,22 @@ mod tenant;
 
 use crate::{
     report::report,
-    server::{self, Flags, child, commands::Commands, owned::Settings, revocation::Directory, say},
+    server::{self, Flags, child, commands::Commands, say},
 };
 use cgroup::Limits;
 use glidenfs_kernels::supervise::{Event, Phase};
-use handed::{Handover, Volume};
+use handed::Handover;
 use launcher::{Launcher, Line};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     ffi::OsString,
     io,
-    net::{Ipv4Addr, TcpListener},
     os::fd::{AsFd, OwnedFd},
     sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::{Duration, Instant},
 };
 use tenant::Tenant;
 
-/// How long a listener address may stay taken by the processes of a
-/// supervisor that just died.
-const BIND_WAIT: Duration = Duration::from_secs(5);
 /// The longest one turn of the loop waits for something to happen.
 const TURN: Duration = Duration::from_millis(50);
 /// The turn while a process that closed its pipe has no status yet.
@@ -74,22 +70,20 @@ fn number<T: std::str::FromStr>(word: &OsString) -> io::Result<T> {
         .ok_or_else(server::usage)
 }
 
-fn bind(address: (Ipv4Addr, u16)) -> io::Result<TcpListener> {
-    let end = Instant::now() + BIND_WAIT;
-    loop {
-        match TcpListener::bind(address) {
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < end => {
-                thread::sleep(TURN);
-            }
-            bound => return bound,
-        }
-    }
+/// The launcher's pipe and what of it is not yet used.
+struct Controller {
+    pipe: OwnedFd,
+    commands: Commands,
+    /// Descriptors that came, for the `ADD` line they were sent with.
+    handed: Vec<OwnedFd>,
 }
 
 struct Supervisor {
     tenants: Vec<Tenant>,
     /// The launcher's pipe, under `--control-stdin` or `--launcher`.
-    controller: Option<(OwnedFd, Commands)>,
+    controller: Option<Controller>,
+    /// What an export is started with, for one added later.
+    terms: add::Terms,
     /// Under `--launcher`: exports are stopped one by one and reported.
     launcher: Option<Launcher>,
     /// An export failed or was down when the server stopped it.
@@ -109,7 +103,12 @@ impl Supervisor {
         let (launcher, args) = Launcher::take(args)?;
         let (flags, words) = Flags::parse(args)?;
         let flag_words = args.get(..args.len() - words.len()).unwrap_or_default();
-        let groups = server::groups(&flags, words, &|address| handover.has(address))?;
+        let groups = server::groups(
+            &flags,
+            words,
+            &|address| handover.has(address),
+            usize::from(launcher.is_none()),
+        )?;
         // Raises the descriptor limit, which every process inherits, and
         // refuses one too small to serve before anything starts.
         let slots = match &launcher {
@@ -120,39 +119,17 @@ impl Supervisor {
         if let Some(limits) = &limits {
             limits.prepare()?;
         }
-        for group in &groups {
-            let Some(settings) = handover.settings(group.address()) else {
-                continue;
-            };
-            let settings = Settings::parse(settings.to_str().ok_or_else(server::usage)?)?;
-            if flags.kerberos() && !settings.forces_identity() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "a Kerberos export with owners needs identity=UID:GID[:GID,...]",
-                ));
-            }
-        }
-        let exports = OsString::from(slots.to_string());
+        let terms = add::Terms {
+            flags: flag_words.to_vec(),
+            limits,
+            slots,
+            announce: launcher.is_some(),
+        };
         let mut tenants = Vec::with_capacity(groups.len());
         for group in &groups {
-            let mut argv = vec![exports.clone()];
-            argv.extend_from_slice(flag_words);
-            argv.extend_from_slice(group.words);
-            let cell = limits
-                .as_ref()
-                .map(|l| l.cell(group.address()))
-                .transpose()?;
-            tenants.push(Tenant::new(
-                group.address(),
-                launcher.is_some(),
-                argv,
-                bind(group.address())?,
-                match handover.claim(group.address()) {
-                    Some(handed) => Volume::Handed(handed),
-                    None => Volume::Path(Directory::open(group.root)?),
-                },
-                cell,
-            )?);
+            let handed = handover.claim(group.address());
+            let listener = add::bind_at_start(group.address())?;
+            tenants.push(terms.tenant(&flags, group, handed, false, listener)?);
         }
         let commands = if launcher.is_some() {
             Commands::longest(launcher::LINE_MAX)
@@ -162,11 +139,16 @@ impl Supervisor {
         let controller = (flags.controlled() || launcher.is_some())
             .then(|| handover.controller())
             .transpose()?
-            .map(|pipe| (pipe, commands));
+            .map(|pipe| Controller {
+                pipe,
+                commands,
+                handed: Vec::new(),
+            });
         handover.finish()?;
         Ok(Self {
             tenants,
             controller,
+            terms,
             launcher,
             failed: false,
             started: Instant::now(),
@@ -250,7 +232,7 @@ impl Supervisor {
         let pipe = self.controller.as_ref().filter(|_| !stopping);
         let controlled = pipe.is_some();
         let mut fds: Vec<_> = pipe
-            .map(|(pipe, _)| PollFd::new(pipe, PollFlags::IN))
+            .map(|c| PollFd::new(&c.pipe, PollFlags::IN))
             .into_iter()
             .collect();
         let mut turn = TURN;
@@ -326,6 +308,7 @@ impl Supervisor {
                 tenant.handle(Event::Ready, now)
             }
             "BEAT" => tenant.handle(Event::Beat, now),
+            "DISCARDED" => tenant.handle(Event::Discarded, now),
             "REVOKED" => {
                 tenant.handle(Event::Revoked, now)?;
                 tenant.answer(true)
@@ -342,24 +325,31 @@ impl Supervisor {
         }
     }
 
-    /// Read the controller's pipe. Its end, or a line that names no export,
-    /// is a broken controller.
+    /// Read the controller's pipe. Its end, or a line that is no command, is
+    /// a broken controller.
     fn command(&mut self) -> io::Result<()> {
-        let mut buffer = [0; 1024];
+        let mut buffer = [0; launcher::LINE_MAX];
         let now = self.now();
-        let Some((pipe, commands)) = &mut self.controller else {
+        let launched = self.launcher.is_some();
+        let Some(controller) = &mut self.controller else {
             return Ok(());
         };
-        let count = rustix::io::read(pipe.as_fd(), &mut buffer)?;
+        let (count, mut fds) = launcher::read(controller.pipe.as_fd(), &mut buffer)?;
         if count == 0 {
             return Err(io::Error::other("grant controller closed"));
         }
-        let launched = self.launcher.is_some();
+        controller.handed.append(&mut fds);
+        // One owners `ADD` is read at a time, so more is nobody's.
+        if controller.handed.len() > launcher::HANDED {
+            return Err(server::usage());
+        }
         let mut lines = Vec::new();
-        let read = commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
-            lines.push(Line::parse(line, launched)?);
-            Ok(())
-        });
+        let read = controller
+            .commands
+            .feed(buffer.get(..count).unwrap_or_default(), |line| {
+                lines.push(Line::parse(line, launched)?);
+                Ok(())
+            });
         for line in lines {
             match line {
                 Line::Revoke(port) => match self.tenants.iter_mut().find(|t| t.port == port) {
@@ -369,6 +359,15 @@ impl Supervisor {
                     None => return Err(server::usage()),
                 },
                 Line::Stop(name) => self.stop(name, now)?,
+                Line::Add(add) => {
+                    let handed = self
+                        .controller
+                        .as_mut()
+                        .filter(|_| add.owners.is_some())
+                        .map(|c| std::mem::take(&mut c.handed))
+                        .unwrap_or_default();
+                    self.add(*add, handed)?;
+                }
             }
         }
         read

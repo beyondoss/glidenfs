@@ -62,6 +62,12 @@ struct World {
     marker: bool,
     /// A process has served and no drain has synced the data since.
     unsynced: bool,
+    /// The folder is a restored copy and its old client records are there.
+    stale: bool,
+    /// The running process was started to discard them and has not yet.
+    discarding: bool,
+    /// Records this instance's clients wrote are on disk.
+    records: bool,
     /// Times the launcher was told the export serves.
     announced: u8,
     /// The controller asked to revoke.
@@ -74,6 +80,8 @@ struct World {
 enum Step {
     Wait(u64),
     Ready,
+    /// The process discards the client records, before it serves.
+    Discard,
     Beat,
     /// The process is reaped; whether it ran its drain to the end.
     Die {
@@ -102,6 +110,7 @@ fn apply(world: &mut World, event: Event) {
                 world.broken = Some("a process started during shutdown");
             }
             world.process = Process::Running;
+            world.discarding = next.discard;
         }
         Action::Terminate => world.process = Process::Draining,
         Action::Kill => world.process = Process::Killed,
@@ -123,30 +132,46 @@ impl Model for Supervised {
     type Action = Step;
 
     fn init_states(&self) -> Vec<World> {
-        vec![World {
-            kernel: rebase(new(), 0),
-            now: NOW,
-            process: Process::None,
-            marker: false,
-            unsynced: false,
-            announced: 0,
-            asked: false,
-            broken: None,
-        }]
+        [false, true]
+            .into_iter()
+            .map(|restored| World {
+                kernel: rebase(new(restored), 0),
+                stale: restored,
+                discarding: false,
+                records: false,
+                now: NOW,
+                process: Process::None,
+                marker: false,
+                unsynced: false,
+                announced: 0,
+                asked: false,
+                broken: None,
+            })
+            .collect()
     }
 
     fn actions(&self, world: &World, actions: &mut Vec<Step>) {
         actions.extend(STEPS.map(Step::Wait));
         match world.process {
             Process::Running => {
-                actions.extend([Step::Ready, Step::Beat]);
+                // A process started to discard does so before it serves.
+                actions.push(if world.discarding {
+                    Step::Discard
+                } else {
+                    Step::Ready
+                });
+                actions.push(Step::Beat);
                 actions.extend([true, false].map(|drained| Step::Die { drained }));
                 if world.asked && !world.marker {
                     actions.push(Step::Acknowledge);
                 }
             }
             Process::Draining => {
-                actions.push(Step::Ready);
+                actions.push(if world.discarding {
+                    Step::Discard
+                } else {
+                    Step::Ready
+                });
                 actions.extend([true, false].map(|drained| Step::Die { drained }));
             }
             Process::Killed => actions.push(Step::Die { drained: false }),
@@ -170,7 +195,19 @@ impl Model for Supervised {
                 world.now += ms;
                 apply(&mut world, Event::Tick);
             }
+            Step::Discard => {
+                if world.records {
+                    world.broken = Some("this instance's records were discarded");
+                }
+                world.stale = false;
+                world.discarding = false;
+                apply(&mut world, Event::Discarded);
+            }
             Step::Ready => {
+                if world.stale {
+                    world.broken = Some("served beside a restored copy's records");
+                }
+                world.records = true;
                 world.unsynced = true;
                 apply(&mut world, Event::Ready);
             }
@@ -229,6 +266,9 @@ impl Model for Supervised {
             Property::always("a report is made of no live process", |_, w: &World| {
                 stopped(w.kernel).is_none() || w.process == Process::None
             }),
+            Property::sometimes("a restored copy serves", |_, w: &World| {
+                !w.stale && w.records && !w.kernel.discard
+            }),
             Property::always("serving is announced once", |_, w: &World| w.announced <= 1),
             Property::sometimes("a drained export is clean", |_, w: &World| {
                 w.announced == 1 && stopped(w.kernel) == Some(End::Clean)
@@ -264,7 +304,7 @@ fn the_supervisor_kernel_holds_under_every_interleaving() {
 #[test]
 fn a_crash_loop_backs_off_and_ends() {
     for served in [false, true] {
-        let (mut export, mut now, mut spawns, mut waits) = (new(), 0, 0, Vec::new());
+        let (mut export, mut now, mut spawns, mut waits) = (new(false), 0, 0, Vec::new());
         let mut exited_at = 0;
         while export.phase != Phase::GaveUp {
             let (next, action) = step(export, Event::Tick, now);
@@ -290,7 +330,7 @@ fn a_crash_loop_backs_off_and_ends() {
 /// restarts at once however often it has crashed before.
 #[test]
 fn a_stable_export_restarts_at_once() {
-    let mut export = new();
+    let mut export = new(false);
     let mut now = 0;
     for _ in 0..3 * RESTARTS {
         let (next, action) = step(export, Event::Tick, now);

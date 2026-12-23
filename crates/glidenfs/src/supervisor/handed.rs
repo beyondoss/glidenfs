@@ -26,6 +26,19 @@ pub(super) struct Handed {
     pub(super) settings: OsString,
 }
 
+impl Handed {
+    /// A folder handed over later, with the line that adds it.
+    pub(super) fn of(fds: Vec<OwnedFd>, settings: OsString) -> Option<Self> {
+        let [namespace, tree, private] = fds.try_into().ok()?;
+        Some(Self {
+            namespace,
+            tree,
+            private,
+            settings,
+        })
+    }
+}
+
 /// Where the supervisor writes an export's revocation marker.
 pub(super) enum Volume {
     /// Its own process can reach the volume root.
@@ -84,11 +97,6 @@ impl Handover {
         let (_, [controller]) = crate::handover::receive(&stdin, &mut [0])?;
         handover.controller = Some(controller);
         Ok((handover, rest))
-    }
-
-    /// The identity settings of the export at `address`, if handed over.
-    pub(super) fn settings(&self, address: (Ipv4Addr, u16)) -> Option<&OsString> {
-        self.exports.get(&address).map(|handed| &handed.settings)
     }
 
     pub(super) fn has(&self, address: (Ipv4Addr, u16)) -> bool {

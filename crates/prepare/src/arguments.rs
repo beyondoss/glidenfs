@@ -8,7 +8,9 @@ const WINDOW: u32 = 1 << 20;
 const CLAIMS: &str = "/var/lib/glidenfs/ranges";
 const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] [--cgroup DIR] \
     (--export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
-    [--identity UID:GID[:GID,...]])... -- /PATH/glidenfs [SERVER FLAGS]";
+    [--identity UID:GID[:GID,...]])... -- /PATH/glidenfs [SERVER FLAGS]\n\
+    or, to add to a running `glidenfs --launcher` whose socket is stdin: --add ... \
+    (--export ... [--restored])...";
 
 /// One export to prepare.
 pub(crate) struct Request {
@@ -20,6 +22,8 @@ pub(crate) struct Request {
     pub(crate) base: u32,
     /// Its identity settings, as the server reads them.
     pub(crate) settings: Vec<String>,
+    /// Under `--add`: the folder is a restored copy.
+    pub(crate) restored: bool,
 }
 
 pub(crate) struct Arguments {
@@ -29,8 +33,18 @@ pub(crate) struct Arguments {
     pub(crate) window: u32,
     pub(crate) cgroup: Option<PathBuf>,
     pub(crate) exports: Vec<Request>,
-    pub(crate) server: PathBuf,
-    pub(crate) server_args: Vec<OsString>,
+    pub(crate) then: Then,
+}
+
+/// What the prepared exports are for.
+pub(crate) enum Then {
+    /// Become the supervisor of them.
+    Serve {
+        server: PathBuf,
+        args: Vec<OsString>,
+    },
+    /// Hand them to the running server whose socket is stdin.
+    Add,
 }
 
 fn usage() -> io::Error {
@@ -51,8 +65,20 @@ impl Arguments {
         let (mut user, mut claims, mut window, mut cgroup) =
             (None, PathBuf::from(CLAIMS), WINDOW, None);
         let mut exports = Vec::new();
+        let mut add = false;
         loop {
             args = match args {
+                [] if add => {
+                    return Self::checked(user, claims, window, cgroup, exports, Then::Add);
+                }
+                [flag, rest @ ..] if flag == "--add" => {
+                    add = true;
+                    rest
+                }
+                [flag, rest @ ..] if flag == "--restored" && add => {
+                    exports.last_mut().ok_or_else(usage)?.restored = true;
+                    rest
+                }
                 [flag, value, rest @ ..] if flag == "--user" => {
                     let (uid, gid) = value
                         .to_str()
@@ -89,6 +115,7 @@ impl Arguments {
                         grant: grant.clone(),
                         base: word(base)?,
                         settings: Vec::new(),
+                        restored: false,
                     });
                     rest
                 }
@@ -109,25 +136,43 @@ impl Arguments {
                     setting(&mut exports, format!("identity={value}"))?;
                     rest
                 }
-                [flag, server, rest @ ..] if flag == "--" => {
+                [flag, server, rest @ ..] if flag == "--" && !add => {
                     let server = PathBuf::from(server);
-                    let (user, group) = user.ok_or_else(usage)?;
-                    if exports.is_empty() || !server.is_absolute() {
+                    if !server.is_absolute() {
                         return Err(usage());
                     }
-                    return Ok(Self {
-                        user,
-                        group,
-                        claims,
-                        window,
-                        cgroup,
-                        exports,
+                    let then = Then::Serve {
                         server,
-                        server_args: rest.to_vec(),
-                    });
+                        args: rest.to_vec(),
+                    };
+                    return Self::checked(user, claims, window, cgroup, exports, then);
                 }
                 _ => return Err(usage()),
             };
         }
+    }
+
+    /// Every command line names a user and at least one export.
+    fn checked(
+        user: Option<(u32, u32)>,
+        claims: PathBuf,
+        window: u32,
+        cgroup: Option<PathBuf>,
+        exports: Vec<Request>,
+        then: Then,
+    ) -> io::Result<Self> {
+        let (user, group) = user.ok_or_else(usage)?;
+        if exports.is_empty() {
+            return Err(usage());
+        }
+        Ok(Self {
+            user,
+            group,
+            claims,
+            window,
+            cgroup,
+            exports,
+            then,
+        })
     }
 }

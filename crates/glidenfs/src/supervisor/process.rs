@@ -1,6 +1,6 @@
 //! One export's server process, as the supervisor holds it.
 use super::{cgroup::Cell, handed::Handed};
-use crate::server::child::{FLAG, OWNED, PERSIST_FLAG};
+use crate::server::child::{FLAG, OWNED, PERSIST_FLAG, RESTORED};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     ffi::OsString,
@@ -32,8 +32,10 @@ impl Process {
     /// Start a server for one export. It gets the listener only once it is
     /// inside its cgroup, so it serves nothing without its limits. A
     /// `handed` export's process also gets its namespace and mounts.
+    /// `restored` has it discard the client records first.
     pub(super) fn spawn(
         args: &[OsString],
+        restored: bool,
         cell: Option<&Cell>,
         listener: &TcpListener,
         handed: Option<&Handed>,
@@ -49,6 +51,9 @@ impl Process {
                 .arg(&handed.settings)
                 .env("KRB5_KTNAME", "FILE:keytab")
                 .env("KRB5RCACHEDIR", ".");
+        }
+        if restored {
+            command.arg(RESTORED);
         }
         let mut child = command
             .args(args)

@@ -1,12 +1,20 @@
 //! The launcher's lines under `--launcher SLOTS`: one export at a time is
-//! stopped, and every end is reported. An export is named `ADDRESS PORT`,
+//! added or stopped, and every refusal and end is reported. An export is named `ADDRESS PORT`,
 //! as two may share a port.
 use crate::server::{commands::revoked_port, say, usage};
 use glidenfs_kernels::supervise::End;
-use std::{collections::VecDeque, ffi::OsString, io, net::Ipv4Addr};
+use std::{
+    collections::VecDeque,
+    ffi::OsString,
+    io,
+    net::Ipv4Addr,
+    os::fd::{BorrowedFd, OwnedFd},
+};
 
 /// The longest line a launcher writes: a path, 64 peers and the settings.
 pub(super) const LINE_MAX: usize = 8192;
+/// The descriptors of one folder with owners: namespace, tree and private.
+pub(super) const HANDED: usize = 3;
 /// How many stopped exports are remembered, to repeat their answer to a
 /// repeated `STOP`: the most that can be served at once.
 const REMEMBERED: usize = glidenfs_kernels::descriptors::MAX_EXPORTS;
@@ -18,6 +26,39 @@ pub(super) type Name = (Ipv4Addr, u16);
 pub(super) enum Line {
     Revoke(u16),
     Stop(Name),
+    Add(Box<Add>),
+}
+
+/// `ADD ADDRESS PORT ROOT GRANT [restored] [owners [SETTING]...]`.
+pub(super) struct Add {
+    pub(super) name: Name,
+    pub(super) root: String,
+    pub(super) grant: String,
+    pub(super) restored: bool,
+    /// The identity settings of a folder with owners.
+    pub(super) owners: Option<String>,
+}
+
+impl Add {
+    fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split(' ').peekable();
+        let name = name(&mut words)?;
+        let root = words.next().filter(|w| !w.is_empty())?.to_owned();
+        let grant = words.next().filter(|w| !w.is_empty())?.to_owned();
+        let restored = words.next_if_eq(&"restored").is_some();
+        let owners = match words.next() {
+            None => None,
+            Some("owners") => Some(words.collect::<Vec<_>>().join(" ")),
+            Some(_) => return None,
+        };
+        Some(Self {
+            name,
+            root,
+            grant,
+            restored,
+            owners,
+        })
+    }
 }
 
 impl Line {
@@ -31,12 +72,59 @@ impl Line {
                 .map(Self::Stop)
                 .ok_or_else(usage);
         }
+        if let Some(rest) = line.strip_prefix(b"ADD ").filter(|_| launched) {
+            let text = std::str::from_utf8(rest).map_err(io::Error::other)?;
+            return Add::parse(text)
+                .map(|add| Self::Add(Box::new(add)))
+                .ok_or_else(usage);
+        }
         revoked_port(line).map(Self::Revoke)
     }
 }
 
 fn name<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Name> {
     Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+}
+
+/// One read of the controller. A launcher that hands folders over writes to a
+/// socket, any other may use a pipe.
+pub(super) fn read(pipe: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    match crate::handover::message(pipe, buffer) {
+        Err(e) if rustix::io::Errno::from_io_error(&e) == Some(rustix::io::Errno::NOTSOCK) => {
+            Ok((rustix::io::read(pipe, buffer)?, Vec::new()))
+        }
+        read => read,
+    }
+}
+
+/// Why an `ADD` started nothing.
+#[derive(Clone, Copy)]
+pub(super) enum Refusal {
+    /// The name, or the folder, is another export's.
+    Exists,
+    /// The export is still being stopped.
+    Stopping,
+    /// As many exports run as `SLOTS`.
+    Full,
+    Revoked,
+    /// stderr says what is wrong.
+    Invalid,
+    /// The address could not be bound.
+    Listen,
+}
+
+impl Refusal {
+    pub(super) fn say(self, (address, port): Name) -> io::Result<()> {
+        let why = match self {
+            Self::Exists => "exists",
+            Self::Stopping => "stopping",
+            Self::Full => "full",
+            Self::Revoked => "revoked",
+            Self::Invalid => "invalid",
+            Self::Listen => "listen",
+        };
+        say(format_args!("REFUSED ADD {address} {port} {why}"))
+    }
 }
 
 /// What the supervisor keeps for its launcher.

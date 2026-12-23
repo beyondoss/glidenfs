@@ -2,7 +2,7 @@ verus: refused
 tests: the_supervisor_kernel_holds_under_every_interleaving
 --- a/crates/kernels/src/supervise.rs
 +++ b/crates/kernels/src/supervise.rs
-@@ -279,7 +279,7 @@ fn exited(e: Export, success: bool, now: u64) -> (out: (Export, Action))
+@@ -287,7 +287,7 @@ fn exited(e: Export, success: bool, now: u64) -> (out: (Export, Action))
      let end = match e.phase {
          Phase::Draining { .. } => if success { End::Clean } else { End::Failed },
          Phase::Killing => End::Killed,

@@ -8,7 +8,7 @@ mod confine;
 pub(crate) mod control;
 pub(crate) mod owned;
 mod setup;
-pub(crate) use setup::{Flags, Setup, group, groups};
+pub(crate) use setup::{Flags, Group, Setup, group, groups};
 #[cfg(test)]
 mod tests;
 use crate::identity;
@@ -25,6 +25,7 @@ use std::{
     ffi::OsString,
     io::{self, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    os::fd::OwnedFd,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -47,7 +48,7 @@ pub(crate) fn usage() -> io::Error {
 /// ([`crate::supervise`]); this is the in-process form tests embed.
 pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (flags, args) = Flags::parse(args)?;
-    let groups = groups(&flags, args, &|_| false)?;
+    let groups = groups(&flags, args, &|_| false, 1)?;
     let mut setup = Setup::new(&flags, groups.len())?;
     for group in groups {
         let bind = group.address();
@@ -73,6 +74,8 @@ struct Serving<'a> {
     /// Worker threads per export.
     threads: usize,
     beat: &'a (dyn Fn() + Sync),
+    /// Readable once `stop` is being set, so that no listener sleeps on it.
+    woken: Option<&'a OwnedFd>,
 }
 
 /// Run every listener on its own thread until `stop`, then drain each export.
@@ -230,8 +233,8 @@ pub(crate) fn expire_leases(export: Option<&Export>) {
     }
 }
 
-/// Wait up to a second for one connection. `None` means nothing to serve yet:
-/// a timeout, a signal, a transient error or resource pressure (retried
+/// Wait up to a second for one connection, or until woken (`fds` after the
+/// listener's). `None` means nothing to serve yet: a timeout, a signal, a transient error or resource pressure (retried
 /// after [`RETRY`]).
 fn next_connection(
     listener: &TcpListener,
@@ -242,7 +245,8 @@ fn next_connection(
         tv_sec: 1,
         tv_nsec: 0,
     };
-    if !polled(poll(fds, Some(&timeout)))? {
+    let ready = polled(poll(fds, Some(&timeout)))?;
+    if !ready || fds.first().is_none_or(|fd| fd.revents().is_empty()) {
         return Ok(None);
     }
     settled(listener.accept())
@@ -314,7 +318,11 @@ fn accept(
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags};
     let Serving {
-        stop, pool, beat, ..
+        stop,
+        pool,
+        beat,
+        woken,
+        ..
     } = *serving;
     listener.set_nonblocking(true)?;
     let unauthenticated = admission::PreAuth::default();
@@ -332,7 +340,9 @@ fn accept(
             sockets: Vec::new(),
             stop,
         };
-        let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+        let mut fds: Vec<_> = std::iter::once(PollFd::new(&listener, PollFlags::IN))
+            .chain(woken.map(|fd| PollFd::new(fd, PollFlags::IN)))
+            .collect();
         while !stop.load(Ordering::Acquire) {
             expire_leases(export);
             // After the sweep, which takes the export's state locks: a

@@ -75,6 +75,7 @@ use attribute_table::Attribute;
 use creation::Creation;
 use disk::{AsCaller, AsServer, durable, recovery};
 use handles::directory_or;
+pub(crate) use snapshot::discard as discard_records;
 #[cfg(test)]
 pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot};
 #[cfg(all(test, feature = "fixture"))]

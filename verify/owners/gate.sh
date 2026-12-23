@@ -16,6 +16,7 @@ ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 user=5000
 install -m755 "$bin/glidenfs" "$bin/glidenfs-prepare" /usr/local/bin/
 install -m755 "$here/probe.py" /usr/local/bin/gate-probe.py
+umount /srv/owners/e4 2>/dev/null
 rm -rf /srv/owners /run/gate-held /run/gate-restarted /var/lib/glidenfs
 new_root() {
     local root=$1
@@ -122,6 +123,17 @@ check restart-of-everything wait_for ready
 systemctl kill -s KILL gnfs-gate
 check all-die-with-the-unit wait_for bash -c '! pgrep -f "[e]xport-child"'
 systemctl reset-failed gnfs-gate 2>/dev/null
+
+echo "== a launcher: a volume handed over later, stopped and unmounted"
+truncate -s 256M /srv/owners-added.img && mkfs.ext4 -q -F /srv/owners-added.img
+mkdir -p /srv/owners/e4
+sed -i '\#/srv/owners-added.img#d' /etc/fstab
+echo "/srv/owners-added.img /srv/owners/e4 ext4 loop,noauto 0 0" >>/etc/fstab
+mount /srv/owners/e4 && rm -rf /srv/owners/e4/lost+found
+new_root /srv/owners/e4
+timeout 600 python3 "$here/launcher.py" "$ip" $user /srv/owners/e1 /srv/owners/e4 || failed=1
+umount /srv/owners/e4
+sed -i '\#/srv/owners-added.img#d' /etc/fstab
 
 echo "== revocation with no export process: the confined writer"
 mkdir -p /srv/krb && chmod 755 /srv/krb

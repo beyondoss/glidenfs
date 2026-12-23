@@ -82,6 +82,9 @@ pub struct Export {
     pub stopping: bool,
     /// What a stop finds once no process runs.
     pub end: End,
+    /// The folder is a restored copy whose client records are still there:
+    /// the next process discards them before it serves.
+    pub discard: bool,
 }
 
 /// What happened.
@@ -95,6 +98,8 @@ pub enum Event {
     Beat,
     /// The process was reaped; whether it exited with success.
     Exited { success: bool },
+    /// The process removed a restored folder's client records, durably.
+    Discarded,
     /// The controller revoked the export.
     Revoke,
     /// The process acknowledged the revocation as durable.
@@ -181,8 +186,8 @@ pub open spec fn inv(e: Export) -> bool {
 }
 
 /// A new export, started at the first tick.
-pub fn new() -> (e: Export)
-    ensures inv(e), e.phase == (Phase::Waiting { due: 0 }),
+pub fn new(restored: bool) -> (e: Export)
+    ensures inv(e), e.phase == (Phase::Waiting { due: 0 }), e.discard == restored,
 {
     Export {
         phase: Phase::Waiting { due: 0 },
@@ -191,6 +196,7 @@ pub fn new() -> (e: Export)
         revoking: false,
         stopping: false,
         end: End::Clean,
+        discard: restored,
     }
 }
 
@@ -228,6 +234,7 @@ fn restart(e: Export, failures: u32, now: u64) -> (out: (Export, Action))
         out.0.failures == failures,
         out.0.served == e.served,
         out.0.end == e.end,
+        out.0.discard == e.discard,
         !out.0.revoking && !out.0.stopping,
         over_limit(failures, e.served) ==> out.0.phase is GaveUp && out.1 is GiveUp,
         !over_limit(failures, e.served) ==> out.0.phase is Waiting && out.1 is Nothing,
@@ -262,6 +269,7 @@ fn exited(e: Export, success: bool, now: u64) -> (out: (Export, Action))
         out.0.stopping == e.stopping,
         out.0.served == e.served,
         out.0.end == ended(e, success),
+        out.0.discard == e.discard,
         !(out.1 is Spawn),
         !(out.1 is Announce),
         e.revoking ==>
@@ -328,6 +336,9 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
         e.phase is Draining && event is Exited ==>
             out.0.end == (if event->success { End::Clean } else { End::Failed }),
         e.phase is Killing && event is Exited ==> out.0.end == End::Killed,
+        // Restored records are asked to be discarded until a process says
+        // they are gone, and never again.
+        out.0.discard == (e.discard && !(event is Discarded)),
         // The first time it serves, and only then, is announced.
         out.1 is Announce <==> event is Ready && e.phase is Starting && !e.served,
         // Exits: an unstable one is counted, and past the limit ends it.
@@ -383,6 +394,7 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
         | (Event::Exited { success }, Phase::Serving { .. })
         | (Event::Exited { success }, Phase::Draining { .. })
         | (Event::Exited { success }, Phase::Killing) => exited(e, success, now),
+        (Event::Discarded, _) => (Export { discard: false, ..e }, Action::Nothing),
         (Event::Revoke, Phase::Waiting { .. }) => (
             Export { phase: Phase::Persisting { gave_up: false }, revoking: true, ..e },
             Action::Persist,

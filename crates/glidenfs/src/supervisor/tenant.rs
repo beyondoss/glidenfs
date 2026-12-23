@@ -11,13 +11,26 @@ use glidenfs_kernels::supervise::{
     Action, End, Event, Export, Phase, delay_ms, new, step, stopped,
 };
 use rustix::process::Signal;
-use std::{ffi::OsString, io, net::TcpListener, sync::Arc, thread};
+use std::{ffi::OsString, io, net::TcpListener, path::PathBuf, sync::Arc, thread};
+
+/// What one export is, apart from what it is started with.
+pub(super) struct Identity {
+    pub(super) name: Name,
+    pub(super) asked_with: Vec<OsString>,
+    pub(super) data: PathBuf,
+    /// Its folder is a restored copy.
+    pub(super) restored: bool,
+}
 
 pub(super) struct Tenant {
     pub(super) port: u16,
     pub(super) name: Name,
     /// A launcher is told when this export first serves.
     announce: bool,
+    /// The folder and grant it was asked with, to know a repeated `ADD`.
+    pub(super) asked_with: Vec<OsString>,
+    /// Its client tree, which no other export's may contain or lie in.
+    pub(super) data: PathBuf,
     /// What its process is started with.
     args: Vec<OsString>,
     /// Held until shutdown or giving up, so a restart never refuses a client.
@@ -41,7 +54,12 @@ pub(super) struct Tenant {
 
 impl Tenant {
     pub(super) fn new(
-        name: Name,
+        Identity {
+            name,
+            asked_with,
+            data,
+            restored,
+        }: Identity,
         announce: bool,
         args: Vec<OsString>,
         listener: TcpListener,
@@ -53,11 +71,13 @@ impl Tenant {
             port: name.1,
             name,
             announce,
+            asked_with,
+            data,
             args,
             listener: Some(listener),
             volume: Arc::new(volume),
             cell,
-            state: new(),
+            state: new(restored),
             process: None,
             persisting: None,
             identity: None,
@@ -176,6 +196,7 @@ impl Tenant {
         let started = match &self.listener {
             Some(listener) => Process::spawn(
                 &self.args,
+                self.state.discard,
                 self.cell.as_ref(),
                 listener,
                 self.volume.handed(),

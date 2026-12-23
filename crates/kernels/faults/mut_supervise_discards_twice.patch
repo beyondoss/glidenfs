@@ -1,0 +1,13 @@
+verus: refused
+tests: the_supervisor_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/supervise.rs
++++ b/crates/kernels/src/supervise.rs
+@@ -394,7 +394,7 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
+         | (Event::Exited { success }, Phase::Serving { .. })
+         | (Event::Exited { success }, Phase::Draining { .. })
+         | (Event::Exited { success }, Phase::Killing) => exited(e, success, now),
+-        (Event::Discarded, _) => (Export { discard: false, ..e }, Action::Nothing),
++        (Event::Discarded, _) => (Export { ..e }, Action::Nothing),
+         (Event::Revoke, Phase::Waiting { .. }) => (
+             Export { phase: Phase::Persisting { gave_up: false }, revoking: true, ..e },
+             Action::Persist,

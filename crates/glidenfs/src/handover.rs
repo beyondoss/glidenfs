@@ -37,6 +37,16 @@ pub(crate) fn receive<const N: usize>(
     socket: impl AsFd,
     payload: &mut [u8],
 ) -> io::Result<(usize, [OwnedFd; N])> {
+    let (bytes, fds) = message(socket, payload)?;
+    let fds = fds.try_into().map_err(|got: Vec<OwnedFd>| {
+        io::Error::other(format!("expected {N} descriptors, got {}", got.len()))
+    })?;
+    Ok((bytes, fds))
+}
+
+/// What one read of `socket` brings: how much of `payload` it filled and the
+/// descriptors that came with it, close-on-exec.
+pub(crate) fn message(socket: impl AsFd, payload: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let message = recvmsg(
@@ -45,7 +55,7 @@ pub(crate) fn receive<const N: usize>(
         &mut ancillary,
         RecvFlags::CMSG_CLOEXEC,
     )?;
-    let fds: Vec<OwnedFd> = ancillary
+    let fds = ancillary
         .drain()
         .filter_map(|message| match message {
             RecvAncillaryMessage::ScmRights(fds) => Some(fds),
@@ -53,8 +63,5 @@ pub(crate) fn receive<const N: usize>(
         })
         .flatten()
         .collect();
-    let fds = fds.try_into().map_err(|got: Vec<OwnedFd>| {
-        io::Error::other(format!("expected {N} descriptors, got {}", got.len()))
-    })?;
     Ok((message.bytes, fds))
 }

@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io,
     net::{Ipv4Addr, TcpListener},
+    os::fd::OwnedFd,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -37,7 +38,7 @@ impl Group<'_> {
     }
 }
 
-/// Every group of a command line: 1 to 256 of them, each with a grant, a
+/// Every group of a command line: `least` to 256 of them, each with a grant, a
 /// tenant address and a root that neither nests with nor equals another's.
 ///
 /// `handed` names the groups whose volume root another program checked and
@@ -46,10 +47,11 @@ pub(crate) fn groups<'a>(
     flags: &Flags<'_>,
     args: &'a [OsString],
     handed: &dyn Fn((Ipv4Addr, u16)) -> bool,
+    least: usize,
 ) -> io::Result<Vec<Group<'a>>> {
     let count = args.len() / 4;
     if !args.len().is_multiple_of(4)
-        || !(1..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count)
+        || !(least..=glidenfs_kernels::descriptors::MAX_EXPORTS).contains(&count)
     {
         return Err(usage());
     }
@@ -230,6 +232,10 @@ pub(crate) struct Setup<'a> {
     #[cfg(feature = "krb5i")]
     grants: Vec<control::Target>,
     retired: Vec<crate::volume::LockedRoot>,
+    /// The folder is a restored copy: its client records go before it is read.
+    restored: bool,
+    /// Readable once the server is told to stop.
+    woken: Option<OwnedFd>,
     identities: std::collections::HashSet<[u8; 18]>,
 }
 
@@ -246,6 +252,8 @@ impl<'a> Setup<'a> {
             #[cfg(feature = "krb5i")]
             grants: Vec::new(),
             retired: Vec::new(),
+            restored: false,
+            woken: None,
             identities: std::collections::HashSet::new(),
         })
     }
@@ -253,6 +261,16 @@ impl<'a> Setup<'a> {
     /// The server identity of a recovering export, when this process has one.
     pub(crate) fn identity(&self) -> Option<[u8; 18]> {
         self.identities.iter().next().copied()
+    }
+
+    /// Have the listeners wake on `told` instead of at their next turn.
+    pub(crate) fn wake_on(&mut self, told: OwnedFd) {
+        self.woken = Some(told);
+    }
+
+    /// Every folder added from now on is a restored copy.
+    pub(crate) fn restored(&mut self) {
+        self.restored = true;
     }
 
     /// Attach one group's export and take its listener from `listen`.
@@ -263,6 +281,10 @@ impl<'a> Setup<'a> {
         listen: impl FnOnce() -> io::Result<TcpListener>,
     ) -> io::Result<()> {
         let locked = crate::volume::LockedRoot::lock(root.tree)?;
+        if self.restored {
+            // Under the lock: no other server is writing them.
+            crate::volume::discard_records(&root.private)?;
+        }
         let state = revocation::Directory::of(&root.private)?;
         // Check under the export lock, including unsigned restarts. Retired
         // volumes never consume catalog space, keys, GSS contexts or sessions.
@@ -313,6 +335,7 @@ impl<'a> Setup<'a> {
             #[cfg(feature = "krb5i")]
             grants,
             retired,
+            woken,
             ..
         } = self;
         let serving = Serving {
@@ -320,6 +343,7 @@ impl<'a> Setup<'a> {
             pool: &pool,
             threads: rpc::workers::per_export(exports),
             beat,
+            woken: woken.as_ref(),
         };
         let served = run_listeners(listeners, &serving, &|| {
             ready()?;

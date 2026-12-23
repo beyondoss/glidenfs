@@ -5,6 +5,10 @@
 //! the supervisor, as that user, with those descriptors waiting on stdin, so
 //! nothing that ran as root stays.
 //!
+//! Run with `--add`, it prepares the same way and then, instead of becoming
+//! the supervisor, sends each export to the one whose socket is stdin as an
+//! `ADD` line with its descriptors, and exits.
+//!
 //! An export that fails any step is not started, and says why. Every step can
 //! be repeated after a crash at any point: the namespace and mounts die with
 //! the process, and the one thing kept, the claim on the id range, is replaced.
@@ -16,7 +20,7 @@ mod mounts;
 mod namespace;
 mod ranges;
 
-use arguments::{Arguments, Request};
+use arguments::{Arguments, Request, Then};
 use rustix::{
     net::{AddressFamily, SocketFlags, SocketType, socketpair},
     thread::{Gid, Uid, set_thread_groups, set_thread_res_gid, set_thread_res_uid},
@@ -88,10 +92,49 @@ fn run(args: &[OsString]) -> io::Result<()> {
     if ready.is_empty() {
         return Err(io::Error::other("no export could be prepared"));
     }
-    if let Some(cgroup) = &args.cgroup {
-        delegate(cgroup, args.user, args.group)?;
+    match &args.then {
+        Then::Add => hand_to_running(&ready, args.exports.len()),
+        Then::Serve { server, args: rest } => {
+            if let Some(cgroup) = &args.cgroup {
+                delegate(cgroup, args.user, args.group)?;
+            }
+            become_supervisor(&args, &ready, server, rest)
+        }
     }
-    become_supervisor(&args, &ready)
+}
+
+/// Each export is one message: its `ADD` line and its descriptors, which the
+/// server pairs. Fails if any export was not sent.
+fn hand_to_running(ready: &[Prepared<'_>], asked: usize) -> io::Result<()> {
+    for p in ready {
+        let request = p.request;
+        let (Some(root), Some(grant)) = (request.root.to_str(), request.grant.to_str()) else {
+            return Err(io::Error::other("a root or grant that is no text"));
+        };
+        if [root, grant]
+            .iter()
+            .any(|w| w.contains(char::is_whitespace))
+        {
+            return Err(io::Error::other("a root or grant with a space"));
+        }
+        let mut line = format!("ADD {} {} {root} {grant}", request.address, request.port);
+        if request.restored {
+            line.push_str(" restored");
+        }
+        line.push_str(" owners");
+        for setting in &request.settings {
+            line.push(' ');
+            line.push_str(setting);
+        }
+        line.push('\n');
+        let fds = [p.namespace.as_fd(), p.tree.as_fd(), p.private.as_fd()];
+        handover::send(io::stdin(), line.as_bytes(), &fds)?;
+    }
+    if ready.len() == asked {
+        Ok(())
+    } else {
+        Err(io::Error::other("not every export was added"))
+    }
 }
 
 fn prepare<'a>(
@@ -100,6 +143,10 @@ fn prepare<'a>(
     request: &'a Request,
 ) -> io::Result<Prepared<'a>> {
     checks::volume_root(&request.root)?;
+    // A revoked folder is not added to a running server.
+    if matches!(args.then, Then::Add) {
+        checks::not_revoked(&request.root)?;
+    }
     claims.claim(&request.root, request.base, args.window)?;
     let held = namespace::Held::make(args.user, request.base, args.window)?;
     let [tree, private] = mounts::idmapped(
@@ -128,7 +175,12 @@ fn delegate(cgroup: &Path, user: u32, group: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn become_supervisor(args: &Arguments, ready: &[Prepared<'_>]) -> io::Result<()> {
+fn become_supervisor(
+    args: &Arguments,
+    ready: &[Prepared<'_>],
+    server: &Path,
+    server_args: &[OsString],
+) -> io::Result<()> {
     let (ours, theirs) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -157,11 +209,11 @@ fn become_supervisor(args: &Arguments, ready: &[Prepared<'_>]) -> io::Result<()>
     set_thread_res_gid(gid, gid, gid)?;
     set_thread_res_uid(uid, uid, uid)?;
 
-    let mut command = Command::new(&args.server);
+    let mut command = Command::new(server);
     command
         .arg("--handed-over")
         .arg(ready.len().to_string())
-        .args(&args.server_args);
+        .args(server_args);
     for p in ready {
         command
             .arg(p.request.address.to_string())

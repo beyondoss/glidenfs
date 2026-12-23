@@ -40,6 +40,14 @@ fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove the client records of a folder that is a restored copy, durably:
+/// nobody then reclaims what it says they held.
+pub(crate) fn discard(private: &File) -> io::Result<()> {
+    let dir = Directory::of(private)?;
+    dir.remove(TEMP)?;
+    dir.remove(FILE)
+}
+
 impl Snapshot {
     /// The epoch stamp of the snapshot read at startup: 0 for a legacy file,
     /// None when there is no file.

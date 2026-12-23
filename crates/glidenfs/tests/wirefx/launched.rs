@@ -48,8 +48,12 @@ pub(crate) struct Launched {
 impl Launched {
     /// `--launcher SLOTS --recovery` with `folders` on the command line.
     pub(crate) fn start(slots: usize, folders: &[&Folder]) -> Res<Self> {
+        Self::with_flags(slots, &["--recovery"], folders)
+    }
+
+    pub(crate) fn with_flags(slots: usize, flags: &[&str], folders: &[&Folder]) -> Res<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
-        command.args(["--launcher", &slots.to_string(), "--recovery"]);
+        command.args(["--launcher", &slots.to_string()]).args(flags);
         for folder in folders {
             command.arg(LO).arg(folder.port.to_string());
             command.arg(&folder.root).arg(LO);
@@ -133,6 +137,18 @@ impl Launched {
             .collect();
         self.expect_all(&each)?;
         self.expect("READY")
+    }
+
+    /// `ADD` the folder, with `extra` words after its grant.
+    pub(crate) fn add(&mut self, folder: &Folder, extra: &str) -> Res<()> {
+        let root = folder.root.display();
+        self.tell(&format!("ADD {LO} {} {root} {LO}{extra}", folder.port))
+    }
+
+    /// `ADD`, then its `READY`.
+    pub(crate) fn serve(&mut self, folder: &Folder, extra: &str) -> Res<()> {
+        self.add(folder, extra)?;
+        self.expect(&format!("READY {LO} {}", folder.port))
     }
 
     pub(crate) fn stop(&mut self, folder: &Folder) -> Res<String> {

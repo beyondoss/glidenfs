@@ -3,7 +3,7 @@
 //! promise. The expectations are the design's, and RFC 8881 §8.4.2 for what a
 //! client keeps across the server restart a stop is to it.
 use crate::{
-    grace::{BOTH, DENY_NONE},
+    grace::{BOTH, DENY_NONE, reclaim},
     launched::{Folder, LO, Launched, fault, signal},
     restored::{commit, write_unstable},
     server::{Turn, free_ports, fresh_root},
@@ -201,4 +201,280 @@ fn a_lost_or_broken_launcher_drains_every_export() -> Res<()> {
         assert!(folders.iter().all(|f| !f.listening()));
     }
     Ok(())
+}
+
+/// The percentile `p` of `samples`, which it sorts.
+fn percentile(samples: &mut [Duration], p: usize) -> Duration {
+    samples.sort();
+    let at = (samples.len() * p / 100).min(samples.len().saturating_sub(1));
+    samples.get(at).copied().unwrap_or_default()
+}
+
+// RFC 8881 §8.4.2.1: after a server restart a client reclaims what it held.
+// To it a STOP and an ADD are that restart, however often they come, and the
+// exports beside it serve on. Prints the times of both.
+#[test]
+fn one_export_is_stopped_and_added_a_hundred_times_beside_two_that_serve() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-cycle", 3)?;
+    let [a, b, c] = &folders[..] else {
+        return fail("three folders");
+    };
+    let mut server = Launched::start(3, &[a, b, c])?;
+    server.ready(&[a, b, c])?;
+    let loads = [Load::start(a)?, Load::start(b)?];
+    let mut holder = c.client(b"holder", false)?;
+    let open = holder.open(BOTH, DENY_NONE, b"o", How::Create(b"f"))?;
+    drop(holder);
+    let neighbours = (server.process(a)?, server.process(b)?);
+    let (mut stops, mut starts) = (Vec::new(), Vec::new());
+    for round in 0..100 {
+        let asked = Instant::now();
+        assert_eq!(server.stop(c)?, "clean", "round {round}");
+        stops.push(asked.elapsed());
+        assert!(!server.holds(&c.root)?, "round {round}: held");
+        let asked = Instant::now();
+        server.serve(c, "")?;
+        starts.push(asked.elapsed());
+    }
+    let mut back = c.client(b"holder", true)?;
+    let (status, _) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
+    assert_eq!(status, 0, "the open was lost across a hundred clean stops");
+    assert_eq!((server.process(a)?, server.process(b)?), neighbours);
+    for load in loads {
+        assert!(load.finish()? > 0);
+    }
+    for (what, times) in [("stop", &mut stops), ("start", &mut starts)] {
+        println!(
+            "{what}: n={} p50={:?} p95={:?}",
+            times.len(),
+            percentile(times, 50),
+            percentile(times, 95)
+        );
+    }
+    Ok(())
+}
+
+// Every answer an ADD can have. The server starts with no export, and a
+// refused ADD starts nothing.
+#[test]
+fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-add", 3)?;
+    let [a, b, revoked] = &folders[..] else {
+        return fail("three folders");
+    };
+    let mut server = Launched::start(2, &[])?;
+    server.expect("READY")?;
+    server.serve(a, "")?;
+    // Repeated, it is the same export with the same answer.
+    server.serve(a, "")?;
+    let refused = |server: &mut Launched, folder: &Folder, why: &str| -> Res<()> {
+        server.expect(&format!("REFUSED ADD {LO} {} {why}", folder.port))
+    };
+    let root = a.root.display().to_string();
+    server.tell(&format!("ADD {LO} {} {root} 127.0.0.2", a.port))?;
+    refused(&mut server, a, "exists")?;
+    // The folder of an export that runs, at another address.
+    server.tell(&format!("ADD {LO} {} {root} {LO}", b.port))?;
+    refused(&mut server, b, "exists")?;
+    server.tell(&format!("ADD {LO} {} /nowhere {LO}", b.port))?;
+    refused(&mut server, b, "invalid")?;
+    server.tell(&format!(
+        "ADD {LO} {} {} {LO} owners",
+        b.port,
+        b.root.display()
+    ))?;
+    refused(&mut server, b, "invalid")?;
+    let taken = std::net::TcpListener::bind((LO, b.port)).map_err(|e| e.to_string())?;
+    server.add(b, "")?;
+    refused(&mut server, b, "listen")?;
+    drop(taken);
+    std::fs::write(revoked.root.join(".glidenfs-revoked"), "").map_err(|e| e.to_string())?;
+    server.add(revoked, "")?;
+    refused(&mut server, revoked, "revoked")?;
+    server.serve(b, "")?;
+    server.add(revoked, "")?;
+    refused(&mut server, revoked, "full")?;
+    // Held still, so that it is still stopping when it is added again.
+    let pid = server.process(b)?;
+    signal(pid, rustix::process::Signal::STOP)?;
+    server.tell(&format!("STOP {LO} {}", b.port))?;
+    server.add(b, "")?;
+    refused(&mut server, b, "stopping")?;
+    signal(pid, rustix::process::Signal::CONT)?;
+    server.expect(&format!("STOPPED {LO} {} clean", b.port))?;
+    server.serve(b, "")?;
+    // Nothing is left of the server when its last export goes: it waits.
+    assert_eq!(server.stop(a)?, "clean");
+    assert_eq!(server.stop(b)?, "clean");
+    server.serve(a, "")?;
+    server.terminate()?;
+    server.expect(&format!("STOPPED {LO} {} clean", a.port))?;
+    assert!(server.exit()?.success(), "{}", server.stderr());
+    Ok(())
+}
+
+// RFC 8881 §8.4.3: a server must not let a client reclaim state it may no
+// longer hold. `restored` says the folder is an older copy, so its records go
+// before it serves (NFS4ERR_NO_GRACE), and only then: what clients write after
+// that is kept through a crash of the process.
+#[test]
+fn a_restored_folder_forgets_its_clients_once() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-restored", 1)?;
+    let folder = &folders[0];
+    let mut server = Launched::start(1, &[])?;
+    server.expect("READY")?;
+    server.serve(folder, "")?;
+    let mut old = folder.client(b"old", false)?;
+    let open = old.open(BOTH, DENY_NONE, b"o", How::Create(b"f"))?;
+    drop(old);
+    assert_eq!(server.stop(folder)?, "clean");
+
+    server.serve(folder, " restored")?;
+    let mut back = folder.client(b"old", true)?;
+    let (status, _) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
+    assert_eq!(status, crate::rfc::NO_GRACE, "a stale reclaim");
+    drop(back);
+    let mut new = folder.client(b"new", false)?;
+    let open = new.open(BOTH, DENY_NONE, b"n", How::Create(b"g"))?;
+    drop(new);
+
+    let gone = server.process(folder)?;
+    signal(gone, rustix::process::Signal::KILL)?;
+    let end = Instant::now() + Duration::from_secs(20);
+    while server.process(folder).map_or(true, |pid| pid == gone) {
+        assert!(Instant::now() < end, "not restarted: {}", server.stderr());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut new = folder.client(b"new", true)?;
+    let (status, _) = reclaim(&mut new, &open.fh, (BOTH, DENY_NONE), b"n")?;
+    assert_eq!(status, 0, "the crash discarded this instance's records");
+    Ok(())
+}
+
+// The launcher's list is the truth: a folder restored from before a
+// revocation carries no marker, and a peer left off the ADD is still refused.
+#[test]
+fn a_peer_left_off_the_add_is_refused_whatever_the_folder_says() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-list", 1)?;
+    let folder = &folders[0];
+    let mut server = Launched::with_flags(1, &["--recovery", "--attested"], &[])?;
+    server.expect("READY")?;
+    let root = folder.root.display();
+    server.tell(&format!("ADD 127.0.0.2 {} {root} 127.0.0.9", folder.port))?;
+    server.expect(&format!("READY 127.0.0.2 {}", folder.port))?;
+    let mut peer =
+        std::net::TcpStream::connect(("127.0.0.2", folder.port)).map_err(|e| e.to_string())?;
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let read = std::io::Read::read(&mut peer, &mut [0]);
+    assert!(
+        matches!(read, Ok(0))
+            || read.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+        "a peer that is not listed was not turned away"
+    );
+    Ok(())
+}
+
+// The supervisor, or the export's process, is killed as the export starts, as
+// it serves, as it stops and after. Whatever died, the folder is let go, the
+// next ADD serves it, and the client reclaims what it held.
+#[test]
+fn a_kill_at_any_step_leaves_a_folder_that_serves_again() -> Res<()> {
+    let _turn = Turn::real_lease();
+    for (name, step) in [
+        ("starting", 0),
+        ("serving", 1),
+        ("stopping", 2),
+        ("stopped", 3),
+    ] {
+        for supervisor in [true, false] {
+            let folders = folders(&format!("launcher-kill-{name}-{supervisor}"), 1)?;
+            let folder = &folders[0];
+            let mut server = Launched::start(1, &[])?;
+            server.expect("READY")?;
+            server.serve(folder, "")?;
+            let mut holder = folder.client(b"holder", false)?;
+            let open = holder.open(BOTH, DENY_NONE, b"o", How::Create(b"f"))?;
+            drop(holder);
+            match step {
+                0 => {
+                    assert_eq!(server.stop(folder)?, "clean");
+                    server.add(folder, "")?;
+                }
+                2 => server.tell(&format!("STOP {LO} {}", folder.port))?,
+                3 => assert_eq!(server.stop(folder)?, "clean"),
+                _ => {}
+            }
+            let victim = if supervisor {
+                Some(server.child.id())
+            } else {
+                // None left once it has stopped, or not yet started.
+                server.process(folder).ok()
+            };
+            if let Some(pid) = victim {
+                match signal(pid, rustix::process::Signal::KILL) {
+                    Ok(()) => {}
+                    Err(e) if step == 2 => assert!(e.contains("process"), "{e}"),
+                    Err(e) => return Err(e),
+                }
+            }
+            if supervisor {
+                server.exit()?;
+                server = Launched::start(1, &[])?;
+                server.expect("READY")?;
+                server.tell(&format!("STOP {LO} {}", folder.port))?;
+                server.expect(&format!("STOPPED {LO} {} unclean unknown", folder.port))?;
+                add_until_served(&mut server, folder)?;
+            } else {
+                settle(&mut server, folder, step)?;
+            }
+            let mut back = folder.client(b"holder", true)?;
+            let (status, _) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
+            assert_eq!(
+                status, 0,
+                "{name}, supervisor={supervisor}: the open was lost"
+            );
+            assert_eq!(server.stop(folder)?, "clean");
+            assert!(!server.holds(&folder.root)?);
+        }
+    }
+    Ok(())
+}
+
+/// A new supervisor's `ADD`, repeated while the dead one's processes still
+/// hold the address.
+fn add_until_served(server: &mut Launched, folder: &Folder) -> Res<()> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        server.add(folder, "")?;
+        let line = server.line()?;
+        if line == format!("READY {LO} {}", folder.port) {
+            return Ok(());
+        }
+        assert_eq!(line, format!("REFUSED ADD {LO} {} listen", folder.port));
+        assert!(Instant::now() < end, "the address was never let go");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// After a process was killed at `step`, have the export serving again.
+fn settle(server: &mut Launched, folder: &Folder, step: u32) -> Res<()> {
+    let port = folder.port;
+    match step {
+        // Restarted by the supervisor, which says READY if it never had.
+        0 => server.expect(&format!("READY {LO} {port}")),
+        1 => Ok(()),
+        2 => {
+            let line = server.line()?;
+            let said = line.strip_prefix(&format!("STOPPED {LO} {port} "));
+            // The kill raced the drain.
+            assert!(matches!(said, Some("clean" | "unclean failed")), "{line:?}");
+            server.serve(folder, "")
+        }
+        _ => server.serve(folder, ""),
+    }
 }

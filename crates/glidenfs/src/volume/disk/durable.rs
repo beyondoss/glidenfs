@@ -94,6 +94,18 @@ impl Directory {
         })
     }
 
+    /// Remove `name` if it is there, then sync the directory either way: an
+    /// earlier removal may not have reached the disk.
+    pub(crate) fn remove(&self, name: &str) -> io::Result<()> {
+        self.on.run(|| {
+            match fs::unlinkat(&self.file, name, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.file.sync_all()
+        })
+    }
+
     /// Atomically replace `name` with the staged `temp`, then sync the directory.
     pub(crate) fn publish(&self, name: &str, temp: &str) -> io::Result<()> {
         self.on.run(|| {

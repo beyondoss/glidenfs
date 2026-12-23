@@ -30,13 +30,16 @@ use std::{
 pub(crate) const FLAG: &str = "--export-child";
 /// Before the supervisor's process id, for a handed-over export.
 pub(crate) const OWNED: &str = "--owned";
+/// Before the number of exports, for a folder that is a restored copy.
+pub(crate) const RESTORED: &str = "--restored";
 /// The first word of the command line of a revocation marker's writer.
 pub(crate) const PERSIST_FLAG: &str = "--persist-child";
 /// Heartbeats closer together than this are dropped.
 const BEAT_EVERY: Duration = Duration::from_millis(500);
 
 /// Serve one export. `args` is, for an export handed over as descriptors,
-/// `--owned PID` of the supervisor; then the number of exports the supervisor
+/// `--owned PID` of the supervisor; `--restored` until the client records of a
+/// restored copy are reported gone; then the number of exports the supervisor
 /// serves, the server's flags and this export's four words.
 pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (supervisor, args) = match args {
@@ -54,6 +57,12 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
     }
     name()?;
+    // Set up before confinement, which leaves a process no way to make one.
+    let told = termination()?;
+    let (restored, args) = match args {
+        [flag, rest @ ..] if flag == RESTORED => (true, rest),
+        _ => (false, args),
+    };
     let [exports, rest @ ..] = args else {
         return Err(usage());
     };
@@ -89,7 +98,16 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     // parent-death signal.
     let serve = || -> io::Result<()> {
         let mut setup = Setup::new(&flags, exports)?;
+        setup.wake_on(told);
+        if restored {
+            setup.restored();
+        }
         setup.add(group, root, || Ok(TcpListener::from(listener)))?;
+        // Said before anything is served, so a later process keeps what
+        // this one's clients write.
+        if restored {
+            say(format_args!("DISCARDED"))?;
+        }
         let identity = setup.identity();
         let ready = || match identity {
             Some(id) => say(format_args!("READY {}", hex(&id))),
@@ -117,6 +135,17 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         let serving = scope.spawn(serve);
         crate::report::joined("export", serving.join())?
     })
+}
+
+/// A pipe that SIGTERM and SIGINT write to, registered after the flag they
+/// set: whoever wakes on it finds the flag set.
+fn termination() -> io::Result<OwnedFd> {
+    let (told, tell) = io::pipe()?;
+    let (told, tell) = (OwnedFd::from(told), OwnedFd::from(tell));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::low_level::pipe::register(signal, tell.try_clone()?)?;
+    }
+    Ok(told)
 }
 
 /// Write one handed-over export's revocation marker, confined as its server

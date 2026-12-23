@@ -34,6 +34,17 @@ pub(crate) fn apart(exports: &[Request]) -> io::Result<()> {
     Ok(())
 }
 
+/// The volume carries no revocation marker. [`volume_root`] has checked that
+/// only root and the private id can change what is here.
+pub(crate) fn not_revoked(root: &Path) -> io::Result<()> {
+    let marker = root.join("private/.glidenfs-revoked");
+    match fs::lstat(&marker) {
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Ok(_) => Err(refused(root, "revoked")),
+        Err(e) => Err(refused(&marker, &e.to_string())),
+    }
+}
+
 /// The directory `name` in `parent`, never through a link.
 fn directory(parent: impl AsFd, name: &Path, shown: &Path) -> io::Result<(OwnedFd, Statx)> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
