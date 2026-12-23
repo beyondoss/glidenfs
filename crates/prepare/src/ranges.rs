@@ -123,7 +123,6 @@ impl Claims {
     /// Every claim still held, removing those that are not: a file named by
     /// its base, holding its length, its cgroup and its volume root.
     fn exports(&self, claims: &mut Vec<Claim>) -> io::Result<()> {
-        let mut removed = false;
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             if entry.file_name() == TEMP {
@@ -157,14 +156,12 @@ impl Claims {
                 },
             };
             if claim_free(&claim) {
+                // Not synced: one a crash brings back is free again, and the
+                // sync of a new claim takes the removal with it.
                 fs::remove_file(&path)?;
-                removed = true;
             } else {
                 claims.push(claim);
             }
-        }
-        if removed {
-            self.directory.sync_all()?;
         }
         Ok(())
     }
