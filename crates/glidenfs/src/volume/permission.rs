@@ -4,7 +4,7 @@
 //! under a stateid. Without real owners every check is the kernel's own.
 use super::*;
 use crate::status::ACCESS;
-use glidenfs_kernels::io_check::{Access, Approval, Check, File as Observed};
+use glidenfs_kernels::io_check::{Access, Approval, Check, File as Observed, owner_allowance};
 use rustix::fs::Access as Mask;
 
 /// The access a share access of 1, 2 or 3 asks for.
@@ -54,7 +54,7 @@ impl Volume {
         access: u32,
         owner: bool,
     ) -> Result<()> {
-        if owner && pin.metadata()?.uid() == who.who().uid {
+        if owner_allowance(owner, who.who().uid, pin.metadata()?.uid()) == Check::Allow {
             return Ok(());
         }
         kernel_allows(who, pin, share(access))
@@ -134,7 +134,7 @@ impl Volume {
 
     /// COMMIT with real owners: the owner, or write permission now.
     pub(super) fn permit_commit(&self, who: &AsCaller<'_>, pin: &File) -> Result<()> {
-        if pin.metadata()?.uid() == who.who().uid {
+        if owner_allowance(true, who.who().uid, pin.metadata()?.uid()) == Check::Allow {
             return Ok(());
         }
         kernel_allows(who, pin, Access::Write)

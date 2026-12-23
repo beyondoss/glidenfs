@@ -5,6 +5,7 @@
 use crate::ObjectKind;
 use crate::plan::Work;
 use glidenfs_kernels::grace::Kind;
+use glidenfs_kernels::io_check::File;
 use std::{collections::BTreeMap, vec, vec::Vec};
 
 use super::wire::M;
@@ -19,6 +20,8 @@ pub const F0: u8 = 3;
 pub const F1: u8 = 4;
 /// A private name is this plus the object's number.
 pub const STAGED: u8 = 100;
+/// The users of a scenario with real owners (`owners`).
+pub const USERS: usize = 3;
 
 pub type Names = BTreeMap<(u8, u8), u8>;
 
@@ -35,6 +38,9 @@ pub struct Fd {
     pub inode: u8,
     /// When it was opened, against `Disk::clock`.
     opened: u8,
+    /// With real owners, what the kernel last said yes to, by user and for
+    /// reading and writing: the file as it was observed then.
+    pub approved: [[Option<File>; 2]; USERS],
 }
 
 /// A write whose writeback fails.
@@ -51,6 +57,9 @@ pub struct Disk {
     pub live: Names,
     pub durable: Names,
     pub inodes: BTreeMap<u8, Inode>,
+    /// Owner, group and mode of the files a scenario with real owners has. A
+    /// file not here is everyone's.
+    pub attrs: BTreeMap<u8, File>,
     pub fds: BTreeMap<u8, Fd>,
     failing: Vec<Lost>,
     clock: u8,
@@ -105,6 +114,7 @@ impl Disk {
             live: names.clone(),
             durable: names,
             inodes: BTreeMap::from([(ROOT, dir), (D0, dir), (D1, dir), (F0, file), (F1, file)]),
+            attrs: BTreeMap::new(),
             fds: BTreeMap::new(),
             failing: Vec::new(),
             clock: 0,
@@ -129,7 +139,15 @@ impl Disk {
             .find(|f| !self.fds.contains_key(f))
             .unwrap();
         let opened = self.tick();
-        self.fds.insert(fd, Fd { inode, opened });
+        let approved = Default::default();
+        self.fds.insert(
+            fd,
+            Fd {
+                inode,
+                opened,
+                approved,
+            },
+        );
         fd
     }
 
@@ -202,7 +220,7 @@ impl Disk {
     /// one opened later does not hear of it, though the pages are gone.
     pub fn sync(&mut self, fd: u8, fail: bool) -> bool {
         let now = self.tick();
-        let Fd { inode, opened } = self.fds[&fd];
+        let Fd { inode, opened, .. } = self.fds[&fd];
         let heard = self
             .failing
             .iter()

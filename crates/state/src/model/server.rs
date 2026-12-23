@@ -4,6 +4,7 @@
 //! filehandle and stateid.
 
 use super::disk::{Disk, ROOT};
+use super::owners;
 use super::wire::{Answer, Call, Header, M, Op, Reply, Res};
 use crate::op::{Locker, StateId};
 use crate::plan::Entry;
@@ -20,6 +21,8 @@ pub struct Cont {
     pub handle: Handle,
     pub conn: Conn,
     pub serial: u32,
+    /// The user of a scenario with real owners.
+    pub user: Option<u8>,
     fresh: u64,
     pub ops: Vec<Op>,
     pub results: Vec<Res>,
@@ -107,6 +110,8 @@ pub type Conts = BTreeMap<Key, Cont>;
 pub struct Out {
     pub answers: Vec<Answer>,
     pub plans: Vec<Plan<M>>,
+    /// The server refused a user before asking State.
+    pub refused: bool,
     pub retired: Vec<u8>,
     /// Attributes a client was sent: object, change value, contents.
     pub read: Vec<(u8, u64, super::world::Content)>,
@@ -282,6 +287,12 @@ fn resolve(cont: &Cont, op: Op) -> Result<crate::Op<M>, Status> {
             object: file()?,
             stateid: meant(stateid)?,
             size,
+        },
+        // A change of mode or owner is a SETATTR that sets no size.
+        Op::Chmod { .. } | Op::Chown { .. } => S::SetAttr {
+            object: file()?,
+            stateid: StateId::ANONYMOUS,
+            size: false,
         },
         Op::Commit => S::Commit { file: file()? },
         Op::List { dir } => S::List { dir },
@@ -473,6 +484,24 @@ fn advance(
             }
             _ => {}
         }
+        // With real owners, COMMIT and an OPEN by handle are checked before
+        // State takes anything.
+        if let Some(user) = cont.user
+            && let Some(file) = cont.current
+        {
+            let may = match &op {
+                Op::Commit => owners::may_commit(disk, user, file),
+                Op::OpenFh { share, reclaim, .. } => {
+                    owners::may_open(disk, user, file, owners::share(share.access), *reclaim)
+                }
+                _ => true,
+            };
+            if !may {
+                out.refused = true;
+                cont.results.push(Res::Failed(Status::Perm));
+                continue;
+            }
+        }
         // The server resolves every handle an operation names, as PUTFH does.
         for dir in dirs(&op).into_iter().flatten() {
             let _gone = resolve_handle(state, disk, cont, dir, out);
@@ -531,6 +560,7 @@ fn call(
         }),
     };
     let count = u32::try_from(call.ops.len()).unwrap_or(u32::MAX);
+    let user = owners::user_of(call.caller.user);
     let (admission, outcome) = state.admit(
         now,
         Arrival {
@@ -560,6 +590,7 @@ fn call(
                     handle,
                     conn: call.conn,
                     serial,
+                    user,
                     fresh: call.fresh,
                     ops: call.ops,
                     results: Vec::new(),

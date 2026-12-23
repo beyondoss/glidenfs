@@ -6,6 +6,7 @@ use glidenfs_kernels::claim::{Claim, Holder, PortPolicy, port_admission, range_c
 use glidenfs_kernels::identity::{
     Credentials, NOBODY, PRIVATE, Policy, Refusal, Wire, credentials,
 };
+use glidenfs_kernels::io_check::owner_allowance;
 use glidenfs_kernels::io_check::{Access, Approval, Check, File, io_check};
 use glidenfs_kernels::switch::{PLAN, Record, STEPS, Step};
 
@@ -252,6 +253,24 @@ fn claimed_ranges_never_overlap() {
             range_claim(&held, root, base, window),
             granted,
             "{base} {window}"
+        );
+    }
+}
+
+/// Unit: a kernel table. The owner's allowance is the file owner's alone, and
+/// only where the operation gives it.
+#[test]
+fn the_owners_allowance_is_the_owners_alone() {
+    for (given, caller, owner, check) in [
+        (true, 1000, 1000, Check::Allow),
+        (true, 2000, 1000, Check::Ask),
+        (true, 0, 1000, Check::Ask),
+        (false, 1000, 1000, Check::Ask),
+    ] {
+        assert_eq!(
+            owner_allowance(given, caller, owner),
+            check,
+            "{given} {caller} {owner}"
         );
     }
 }

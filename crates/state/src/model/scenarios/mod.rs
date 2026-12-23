@@ -9,6 +9,7 @@ mod clients;
 mod files;
 mod limits;
 mod names;
+mod owners;
 mod recovery;
 mod server;
 mod sessions;
@@ -44,6 +45,7 @@ fn call(client: u8, slot: u32, serial: u32, list: &[Op]) -> Spec {
         after: 0,
         epoch: 0,
         refused: false,
+        user: None,
     }
 }
 
@@ -56,6 +58,15 @@ fn bare(client: u8, op: Op) -> Spec {
         after: 0,
         epoch: 0,
         refused: false,
+        user: None,
+    }
+}
+
+/// Sent with `user`'s AUTH_SYS credential.
+fn by(user: u8, spec: Spec) -> Spec {
+    Spec {
+        user: Some(user),
+        ..spec
     }
 }
 
@@ -315,6 +326,7 @@ fn base(
         ungranted: 0,
         refused_after_loss: 0,
         recalls: 0,
+        mode: None,
     }
 }
 
@@ -328,5 +340,6 @@ pub fn all() -> Vec<Scenario> {
     all.extend(server::scenarios());
     all.extend(names::scenarios());
     all.extend(limits::scenarios());
+    all.extend(owners::scenarios());
     all
 }

@@ -258,9 +258,14 @@ and [the two-user sweep](verify/owners/sweep.py) with
 [reclaim](verify/owners/reclaim.py). [`verify/faults.sh`](verify/faults.sh)
 plants each fault and requires the sweep or the gate to fail. [`setgid-compare.sh`](verify/owners/setgid-compare.sh)
 compares what root's `tar` and a package install leave against nfsd. The
-[model](crates/kernels/tests/owners_model.rs) runs the switch and approval
-kernels with root and two users; it does not model State, COMMIT, replay,
-restart or reclaim. The kernels are proven in Verus.
+[kernels' model](crates/kernels/tests/owners_model.rs) runs the switch and
+approval kernels on two threads with root and two users. The
+[state model](crates/state/src/model/scenarios/owners.rs) runs root and two
+users through `State` with the owner-allowance and approval kernels: chmod and
+chown between OPEN, I/O, COMMIT, replay, restart and reclaim. It assumes the
+kernel's read and write check, and does not model execute counting as read,
+directory permissions or COMMIT's exception for the open that made its file
+read-only. The kernels are proven in Verus.
 
 ## Who can access a volume?
 

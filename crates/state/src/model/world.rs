@@ -2,6 +2,7 @@
 
 use super::disk::{D0, D1, Disk, F0, F1, Fate, ROOT};
 use super::judge::{Told, Track};
+use super::owners;
 use super::server::{self, Cont, Conts, Event};
 use super::wire::{Answer, Call, Header, M, Op, Res};
 use crate::plan::{Entry, Owner};
@@ -9,6 +10,7 @@ use crate::reply::Status;
 use crate::{
     Caller, ClientId, Conn, Done, Key, Limits, Plan, Recovered, Recovery, SessionId, State, User,
 };
+use glidenfs_kernels::io_check::File;
 use glidenfs_kernels::{
     admission::Principal, courtesy::Standing, grace::Kind, session_replay::Phase,
     session_replay::identity,
@@ -101,6 +103,8 @@ witnesses! {
     ReadBusy = "reaches: attributes read while a change runs",
     ReadStill = "reaches: attributes read at rest",
     LookRefused = "reaches: lookup refused the target",
+    Refused = "reaches: a user refused",
+    Allowance = "reaches: the owner against the mode",
     Written = "reaches: write succeeded",
     Crashed = "reaches: restart",
     RangeBound = "reaches: a lock state at its range bound",
@@ -126,6 +130,8 @@ pub struct Spec {
     pub epoch: u8,
     /// The server refuses to run it when it is first sent.
     pub refused: bool,
+    /// Who the AUTH_SYS credential names, in a scenario with real owners.
+    pub user: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +176,9 @@ pub struct Scenario {
     pub recalls: u8,
     /// Clients whose every request for state after a loss is refused.
     pub refused_after_loss: u32,
+    /// With real owners, the mode of `F0` and `F1` at the start; they belong
+    /// to the owner and the group of `owners`.
+    pub mode: Option<u32>,
 }
 
 /// The slots of a session; the last carries the setup's RECLAIM_COMPLETE.
@@ -388,7 +397,7 @@ impl Scenario {
             conn,
             caller: Caller {
                 principal: principal(spec.client),
-                user: None,
+                user: spec.user.map(owners::wire_user),
             },
             fresh: 110 + index as u64,
             header,
@@ -530,11 +539,24 @@ impl Scenario {
         }
     }
 
+    fn disk(&self) -> Disk {
+        let mut disk = Disk::new(self.recovery.unwrap_or_default());
+        if let Some(mode) = self.mode {
+            let file = File {
+                uid: owners::OWNER_UID,
+                gid: owners::GROUP,
+                mode,
+            };
+            disk.attrs.extend([(F0, file), (F1, file)]);
+        }
+        disk
+    }
+
     pub fn seed(&self) -> World {
         let mut w = World {
             state: State::new(self.limits, None, 1),
             conts: Conts::new(),
-            disk: Disk::new(self.recovery.unwrap_or_default()),
+            disk: self.disk(),
             loaded: Vec::new(),
             pending: Vec::new(),
             calls: vec![Track::default(); self.count()],
@@ -728,7 +750,14 @@ impl Scenario {
             Forgery::OtherRequest => {
                 call.identity = identity(&[index as u8 | 0x80], index as u128);
             }
-            Forgery::OtherUser => call.caller.user = Some(User::default()),
+            // Another user than the one who sent it.
+            Forgery::OtherUser => {
+                let other = match call.caller.user {
+                    Some(user) if user == User::default() => owners::wire_user(owners::OWNER),
+                    _ => User::default(),
+                };
+                call.caller.user = Some(other);
+            }
             Forgery::OtherTail => {
                 call.identity = identity(&[index as u8], !(index as u128));
             }

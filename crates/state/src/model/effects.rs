@@ -1,13 +1,16 @@
 //! What each plan does to the disk, and how it can end.
 
 use super::disk::{Fate, STAGED};
+use super::owners;
 use super::properties::*;
 use super::server::request_of;
 use super::wire::{M, Op};
 use super::world::{Scenario, Witness, World, bit, client_id, index_of};
+use crate::How;
 use crate::plan::{At, Done, Entry, Owner, Undo, Work};
 use crate::reserve::Resource;
 use crate::{ClientId, Key, ObjectKind};
+use glidenfs_kernels::io_check::{Access, File};
 use glidenfs_kernels::{courtesy::Standing, grace::Kind};
 
 /// The request a plan is for: its call, client, operation and slot.
@@ -17,6 +20,7 @@ struct Whose {
     at: usize,
     op: Option<Op>,
     key: Option<Key>,
+    user: Option<u8>,
 }
 
 impl Scenario {
@@ -27,6 +31,7 @@ impl Scenario {
             at: 0,
             op: None,
             key: None,
+            user: None,
         };
         let Owner::Request(id) = owner else {
             return nobody;
@@ -41,6 +46,7 @@ impl Scenario {
             at: cont.at(),
             op: cont.ops.get(cont.at()).cloned(),
             key: Some(key),
+            user: cont.user,
         }
     }
 
@@ -119,6 +125,23 @@ impl Scenario {
         }
     }
 
+    /// The kernel's own rules for a change of mode or owner: the owner or
+    /// root, and root alone.
+    fn set_owners(w: &mut World, whose: &Whose, object: u8) -> bool {
+        let (Some(user), Some(&file)) = (whose.user, w.disk.attrs.get(&object)) else {
+            return true;
+        };
+        let uid = owners::credentials(user).uid;
+        let next = match whose.op {
+            Some(Op::Chmod { mode }) if uid == 0 || uid == file.uid => File { mode, ..file },
+            Some(Op::Chown { uid: to }) if uid == 0 => File { uid: to, ..file },
+            Some(Op::Chmod { .. } | Op::Chown { .. }) => return false,
+            _ => return true,
+        };
+        w.disk.attrs.insert(object, next);
+        true
+    }
+
     /// I/O without an open must not pass a deny mode someone was told it has.
     fn passes(w: &mut World, file: u8, access: u32) {
         let denied = w
@@ -139,6 +162,41 @@ impl Scenario {
         if denied {
             w.broke |= DENY_IGNORED;
         }
+    }
+
+    /// The server lets `user` move bytes: it has to be entitled to, whatever
+    /// let it through.
+    fn moved(w: &mut World, user: u8, file: u8, access: Access) {
+        if !owners::entitled(&w.disk, user, file, access) {
+            w.broke |= FORBIDDEN_IO;
+        }
+    }
+
+    /// I/O as `user`: under a stateid the open's approval or a fresh yes,
+    /// else an open of the request's own, with the owner's allowance.
+    fn permitted(
+        w: &mut World,
+        user: Option<u8>,
+        file: u8,
+        fd: Option<u8>,
+        access: Access,
+    ) -> bool {
+        let Some(user) = user else {
+            return true;
+        };
+        let may = match fd {
+            Some(fd) => owners::permit_io(&mut w.disk, user, fd, access),
+            None => owners::may_open(&w.disk, user, file, access, true),
+        };
+        if may {
+            if owners::against_mode(&w.disk, user, file, access) {
+                w.witness(Witness::Allowance);
+            }
+            Self::moved(w, user, file, access);
+        } else {
+            w.witness(Witness::Refused);
+        }
+        may
     }
 
     fn truncate(w: &mut World, file: u8, durable: bool) {
@@ -205,6 +263,18 @@ impl Scenario {
         };
         match work {
             Work::Lookup { first, second } => {
+                // With real owners an OPEN by name asks about what it found
+                // before State can take anything from another holder.
+                if let (Some(user), Some(Op::Open { share, how, .. })) = (whose.user, &whose.op)
+                    && let Some(object) = w.disk.get(first.dir, first.name)
+                {
+                    let access = owners::share(share.access);
+                    let retry = *how == How::Exclusive;
+                    if !owners::may_open(&w.disk, user, object, access, retry) {
+                        w.witness(Witness::Refused);
+                        return Done::Err;
+                    }
+                }
                 let found = [Some(first), second].map(|at| {
                     let object = at.and_then(|at| w.disk.get(at.dir, at.name))?;
                     Some(Self::entry(w, object))
@@ -275,20 +345,63 @@ impl Scenario {
                 ended(Done::Ok)
             }
             Work::OpenData {
-                object, truncate, ..
+                object,
+                truncate,
+                access,
+                ..
             } => {
                 let object = w.disk.inode_of(object);
+                let wanted = owners::share(access);
+                let retry = matches!(
+                    whose.op,
+                    Some(Op::Open {
+                        how: How::Exclusive,
+                        ..
+                    })
+                );
+                if let Some(user) = whose.user
+                    && !owners::may_open(&w.disk, user, object, wanted, retry)
+                {
+                    w.witness(Witness::Refused);
+                    return Done::Err;
+                }
                 if truncate {
+                    if let Some(user) = whose.user {
+                        Self::moved(w, user, object, Access::Write);
+                    }
                     Self::destroys(w, me, object);
                     Self::truncate(w, object, durable);
                     w.calls[index].effect |= 1 << op;
                 }
                 match ended(Done::Ok) {
-                    Done::Ok => Done::Opened(w.disk.open(object)),
+                    Done::Ok => {
+                        let fd = w.disk.open(object);
+                        if let Some(user) = whose.user {
+                            owners::retain(&mut w.disk, user, fd, wanted);
+                        }
+                        Done::Opened(fd)
+                    }
                     failed => failed,
                 }
             }
-            Work::OpenFile { file, .. } => Done::Opened(w.disk.open(file)),
+            Work::OpenFile { file, access, .. } => {
+                let wanted = owners::share(access);
+                let reclaim = matches!(whose.op, Some(Op::OpenFh { reclaim: true, .. }));
+                if let Some(user) = whose.user
+                    && !owners::may_open(&w.disk, user, file, wanted, reclaim)
+                {
+                    w.witness(Witness::Refused);
+                    return Done::Err;
+                }
+                let fd = w.disk.open(file);
+                if let Some(user) = whose.user {
+                    if owners::against_mode(&w.disk, user, file, wanted) {
+                        w.witness(Witness::Allowance);
+                    }
+                    owners::retain(&mut w.disk, user, fd, wanted);
+                }
+                Done::Opened(fd)
+            }
             Work::Link { object, at } => {
                 let object = w.disk.inode_of(object);
                 if w.disk.get(at.dir, at.name).is_some() || w.disk.links(object) == 0 {
@@ -338,11 +451,17 @@ impl Scenario {
                 object, fd, size, ..
             } => {
                 if size {
+                    if !Self::permitted(w, whose.user, object, fd, Access::Write) {
+                        return Done::Err;
+                    }
                     if fd.is_none() {
                         Self::passes(w, object, 2);
                     }
                     Self::truncate(w, object, durable);
                     w.calls[index].effect |= 1 << op;
+                }
+                if !Self::set_owners(w, whose, object) {
+                    return Done::Err;
                 }
                 ended(Done::Ok)
             }
@@ -351,6 +470,9 @@ impl Scenario {
                 ended(Done::Ok)
             }
             Work::Read { file, fd, .. } => {
+                if !Self::permitted(w, whose.user, file, fd, Access::Read) {
+                    return Done::Err;
+                }
                 if fd.is_none() {
                     Self::passes(w, file, 1);
                 }
@@ -364,6 +486,9 @@ impl Scenario {
                 drain,
                 ..
             } => {
+                if !Self::permitted(w, whose.user, file, fd, Access::Write) {
+                    return Done::Err;
+                }
                 let witness = witness.then(|| w.disk.open(file));
                 if fd.is_none() {
                     Self::passes(w, file, 2);

@@ -66,6 +66,16 @@ pub enum Op {
         /// The target.
         client: ClientId,
     },
+    /// SETATTR of the mode or the owner, with real owners.
+    Chmod {
+        /// The new mode.
+        mode: u32,
+    },
+    /// SETATTR of the owner.
+    Chown {
+        /// The new uid.
+        uid: u32,
+    },
     /// PUTFH of an object; the server resolves a handle that was given up.
     PutFh {
         /// The object.

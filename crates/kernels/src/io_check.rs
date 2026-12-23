@@ -78,6 +78,15 @@ pub enum Check {
     Ask,
 }
 
+/// The owner's allowance (nfsd's): where the operation gives it, the file's
+/// owner goes ahead whatever the mode says. Anyone else is the kernel's to
+/// answer.
+pub fn owner_allowance(given: bool, caller: u32, owner: u32) -> (check: Check)
+    ensures check is Allow <==> given && caller == owner,
+{
+    if given && caller == owner { Check::Allow } else { Check::Ask }
+}
+
 /// The approval is for these credentials, this access and this file as it is.
 pub open spec fn still_approves(approval: Approval, caller: crate::switch::Actual, access: Access, file: File) -> bool {
     crate::switch::actual(approval.who) == caller && approval.access.includes(access) && approval.file == file

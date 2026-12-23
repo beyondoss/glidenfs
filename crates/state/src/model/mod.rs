@@ -10,6 +10,7 @@ mod canonical;
 mod disk;
 mod effects;
 mod judge;
+mod owners;
 mod properties;
 mod scenarios;
 mod server;

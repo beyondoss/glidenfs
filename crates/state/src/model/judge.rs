@@ -93,6 +93,9 @@ impl Scenario {
         let now = w.now;
         let out = server::step(&mut w.state, &mut w.conts, &mut w.disk, now, event);
         self.check_step(w, &before, &out);
+        if out.refused {
+            w.witness(super::world::Witness::Refused);
+        }
         // Results of requests still running are judged as they appear.
         let running: Vec<(usize, Vec<Res>)> = w
             .conts
