@@ -82,6 +82,7 @@ witnesses! {
     ReclaimConflict = "reaches: colliding reclaim",
     NoGrace = "reaches: reclaim refused",
     InGrace = "reaches: new state refused in grace",
+    IoInGrace = "reaches: I/O under a reclaimed open in grace",
     GraceOver = "reaches: grace ends",
     CallbackRenewed = "reaches: a callback renews a lease",
     SlotRetired = "reaches: slot retired",

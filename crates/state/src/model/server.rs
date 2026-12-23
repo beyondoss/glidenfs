@@ -283,16 +283,16 @@ fn resolve(cont: &Cont, op: Op) -> Result<crate::Op<M>, Status> {
             stateid: meant(stateid)?,
             stable,
         },
-        Op::SetAttr { stateid, size } => S::SetAttr {
+        Op::SetAttr { stateid, sets } => S::SetAttr {
             object: file()?,
             stateid: meant(stateid)?,
-            size,
+            sets,
         },
         // A change of mode or owner is a SETATTR that sets no size.
         Op::Chmod { .. } | Op::Chown { .. } => S::SetAttr {
             object: file()?,
             stateid: StateId::ANONYMOUS,
-            size: false,
+            sets: crate::op::Sets::Attributes,
         },
         Op::Commit => S::Commit { file: file()? },
         Op::List { dir } => S::List { dir },

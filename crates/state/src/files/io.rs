@@ -16,6 +16,7 @@ use crate::types::{Key, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
     commit::{Batch, Target, observe, select},
+    grace::{self, Io, Under},
     shares::Modes,
 };
 
@@ -94,22 +95,21 @@ impl<T: Types> State<T> {
         file: T::Object,
         want: Access,
     ) -> Result<Option<T::Fd>, Next<T>> {
-        // §8.4.2.1: until every reclaim is in, a lock or share not yet
-        // reclaimed could forbid this I/O, whatever stateid it carries.
-        if self.book.waiting() {
+        let named = self.resolve(key, want.stateid, file, Wants::Either);
+        // §8.4.2.1, asked before the stateid's own errors: one of an earlier
+        // instance is state not yet reclaimed.
+        let under = match named {
+            Ok(Named::Entry(_)) => Under::State,
+            Ok(Named::Anonymous) | Err(_) => Under::NoState,
+        };
+        if grace::io(self.book.waiting(), under) == Io::Wait {
             return Err(Next::fail(Status::Grace));
         }
-        let named = match self.resolve(key, want.stateid, file, Wants::Either) {
-            Ok(named) => named,
-            Err(status) => return Err(Next::fail(status)),
-        };
+        let named = named.map_err(Next::fail)?;
         let resource = Resource::Object(file);
         let exclusive = want.exclusive;
         match named {
             Named::Anonymous => {
-                if self.book.waiting() {
-                    return Err(Next::fail(Status::Grace));
-                }
                 let claim = Claim {
                     resource,
                     exclusive,

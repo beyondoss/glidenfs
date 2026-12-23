@@ -213,7 +213,7 @@ fn hard_cases() -> Vec<Scenario> {
                 PF0,
                 Op::SetAttr {
                     stateid: StateId::ANONYMOUS,
-                    size: false,
+                    sets: crate::op::Sets::Attributes,
                 },
             ],
         ],

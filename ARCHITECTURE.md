@@ -1515,10 +1515,23 @@ release.
 
 After restart, only eligible client incarnations may reclaim. The server
 trusts their description of previous opens and byte ranges and rechecks
-current permissions and conflicts. Ordinary opens, lock requests, reads, writes
-and conflicting namespace changes get GRACE until every prior participant has
-sent its global RECLAIM_COMPLETE or one lease has passed since the server began
-serving. Successful OPEN and LOCK reclaims leave at least one second for further
+current permissions and conflicts. Ordinary opens, lock requests, I/O under no
+held state and conflicting namespace changes get GRACE until every prior
+participant has sent its global RECLAIM_COMPLETE or one lease has passed since
+the server began serving.
+
+READ, WRITE and a size change under an open or lock stateid reclaimed in this
+instance run during grace (`glidenfs_kernels::grace::io`, Verus), as on Linux
+nfsd, so a client that never returns stops no I/O of those that have reclaimed.
+RFC 8881 §8.4.2.1 allows it where no reclaim could conflict: no new state is
+given while anyone is waited for, so every open held then was reclaimed, beside
+every other reclaim. A reclaim that would deny the I/O already conflicts with
+the open (RECLAIM_CONFLICT), byte-range locks do not block I/O here, and a
+client whose state was taken lost its reclaim on disk first. A client that
+misreports its opens could already claim the same access and share modes; it
+now uses them before grace ends instead of after. Special stateids, stateids of
+earlier instances and SETATTR of the mode or owner (which decide who may
+reclaim) still wait. Successful OPEN and LOCK reclaims leave at least one second for further
 requests, capped at one more lease. New clients cannot extend grace by joining.
 At the deadline the server deletes the record of each client that did not
 finish, one write at a time, before granting what it held. Another crash during

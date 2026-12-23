@@ -208,7 +208,7 @@ fn write_sync(stateid: StateId) -> Op {
 fn set_size(stateid: StateId) -> Op {
     Op::SetAttr {
         stateid,
-        size: true,
+        sets: crate::op::Sets::Size,
     }
 }
 

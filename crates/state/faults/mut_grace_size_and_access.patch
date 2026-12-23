@@ -1,0 +1,13 @@
+model: grace-sleeper-mode
+red: nothing a reclaim could forbid succeeds in grace
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -250,7 +250,7 @@
+             }
+             Op::Link { .. }
+             | Op::SetAttr {
+-                sets: Sets::Attributes | Sets::SizeAndAccess,
++                sets: Sets::Attributes,
+                 ..
+             } if self.book.waiting() => Next::fail(Status::Grace),
+             op @ (Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. }) => {

@@ -1,7 +1,9 @@
 //! Restart: the grace period, reclaim and RECLAIM_COMPLETE.
 
 use super::*;
-use Witness::{Crashed, Expired, GraceOver, InGrace, Locked, NoGrace, Opened, Reclaimed, Revoked};
+use Witness::{
+    Crashed, Expired, GraceOver, InGrace, IoInGrace, Locked, NoGrace, Opened, Reclaimed, Revoked,
+};
 use glidenfs_kernels::grace::Kind;
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -69,6 +71,81 @@ pub fn scenarios() -> Vec<Scenario> {
     s.complete = false;
     s.ticks = &[10];
     s.errors = 1;
+    s.crashes = 0;
+    all.push(s);
+
+    // Client 1 sleeps through the restart: client 0's I/O under what it
+    // reclaimed runs, open or lock stateid; I/O under no state and a change
+    // of who may open wait. A client 1 that wakes to claim a deny collides
+    // with the open, whatever was written under it. `mut_grace_held_waits`,
+    // `mut_grace_no_state_runs`, `mut_attrs_in_grace`.
+    let mut s = base(
+        "grace-sleeper",
+        2,
+        vec![
+            call(
+                0,
+                0,
+                1,
+                &[
+                    PF0,
+                    reclaim_open(BOTH, 0),
+                    write_as(StateId::CURRENT),
+                    set_size(StateId::CURRENT),
+                    Op::Lock {
+                        locker: Locker::New {
+                            open: StateId::CURRENT,
+                            owner: owner(),
+                        },
+                        offset: 0,
+                        length: 4,
+                        write: true,
+                        reclaim: true,
+                    },
+                    read(StateId::CURRENT),
+                ],
+            ),
+            call(0, 1, 1, &[PF0, write()]),
+            call(
+                1,
+                0,
+                1,
+                &[PF0, reclaim_open(READ, WRITE), Op::ReclaimComplete],
+            ),
+        ],
+        &[IoInGrace, InGrace, Reclaimed, Witness::ReclaimConflict],
+    );
+    s.recovery = Some(&[(0, Kind::Eligible), (1, Kind::Eligible)]);
+    s.complete = false;
+    s.ticks = &[10];
+    s.errors = 0;
+    s.crashes = 0;
+    all.push(s);
+
+    // With the mode or an owner, a size change under a reclaimed open waits:
+    // a reclaim asks who may open. `mut_grace_size_and_access`.
+    let mut s = base(
+        "grace-sleeper-mode",
+        2,
+        vec![call(
+            0,
+            0,
+            1,
+            &[
+                PF0,
+                reclaim_open(BOTH, 0),
+                Op::SetAttr {
+                    stateid: StateId::CURRENT,
+                    sets: crate::op::Sets::SizeAndAccess,
+                },
+            ],
+        )],
+        &[Reclaimed, InGrace],
+    );
+    s.recovery = Some(&[(0, Kind::Eligible), (1, Kind::Eligible)]);
+    s.complete = false;
+    s.ticks = &[10];
+    s.errors = 0;
     s.crashes = 0;
     all.push(s);
 

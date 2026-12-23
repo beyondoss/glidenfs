@@ -2,8 +2,7 @@ verus: refused
 tests: restart_reclaim_needed_is_exactly_an_eligible_pending_client_before_completing
 --- a/crates/kernels/src/grace.rs
 +++ b/crates/kernels/src/grace.rs
-@@ -152,8 +152,11 @@
-         result <==> (!who.complete && who.pending && who.record == Some(Kind::Eligible)),
+@@ -153,6 +153,9 @@ pub fn reclaim_needed(who: Standing) -> (result: bool)
          who.complete ==> !result,
          who.record != Some(Kind::Eligible) ==> !result,
  {
@@ -13,4 +12,3 @@ tests: restart_reclaim_needed_is_exactly_an_eligible_pending_client_before_compl
      matches!(admit(who, Request::Reclaim), Admission::Reclaim)
  }
  
- /// Decide for a confirmed client after checking the deadline and storage fence.

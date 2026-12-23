@@ -1,0 +1,15 @@
+verus: refused
+tests: io_waits_in_grace_exactly_when_it_runs_under_no_held_state
+model: grace-sleeper
+unreached: reaches: I/O under a reclaimed open in grace
+--- a/crates/kernels/src/grace.rs
++++ b/crates/kernels/src/grace.rs
+@@ -185,7 +185,7 @@
+         result is Wait <==> (waiting && under is NoState),
+ {
+     match under {
+-        Under::NoState if waiting => Io::Wait,
++        _ if waiting => Io::Wait,
+         _ => Io::Run,
+     }
+ }

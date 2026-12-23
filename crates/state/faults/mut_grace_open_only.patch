@@ -2,23 +2,12 @@ model: grace-io
 red: nothing a reclaim could forbid succeeds in grace
 --- a/crates/state/src/files/io.rs
 +++ b/crates/state/src/files/io.rs
-@@ -96,7 +96,7 @@
-     ) -> Result<Option<T::Fd>, Next<T>> {
-         // §8.4.2.1: until every reclaim is in, a lock or share not yet
-         // reclaimed could forbid this I/O, whatever stateid it carries.
--        if self.book.waiting() {
-+        if self.book.waiting() && false {
+@@ -102,7 +102,7 @@
+             Ok(Named::Entry(_)) => Under::State,
+             Ok(Named::Anonymous) | Err(_) => Under::NoState,
+         };
+-        if grace::io(self.book.waiting(), under) == Io::Wait {
++        if grace::io(self.book.waiting(), under) == Io::Wait && false {
              return Err(Next::fail(Status::Grace));
          }
-         let named = match self.resolve(key, want.stateid, file, Wants::Either) {
---- a/crates/state/src/session/request.rs
-+++ b/crates/state/src/session/request.rs
-@@ -244,7 +244,7 @@
-             | Op::BackchannelCtl { .. }
-             | Op::DestroyClientId { .. }) => self.start_session(ctx, key, op, bare && alone),
-             // §8.4.2.1: an open not yet reclaimed could forbid these.
--            Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() => {
-+            Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() && false => {
-                 Next::fail(Status::Grace)
-             }
-             Op::Link { .. } | Op::SetAttr { size: false, .. } if self.book.waiting() => {
+         let named = named.map_err(Next::fail)?;

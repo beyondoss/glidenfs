@@ -178,8 +178,8 @@ pub enum Op {
     SetAttr {
         /// An open, lock or anonymous stateid.
         stateid: StateId,
-        /// The size is among what is set.
-        size: bool,
+        /// What is set.
+        sets: crate::op::Sets,
     },
     /// COMMIT of the current file.
     Commit,

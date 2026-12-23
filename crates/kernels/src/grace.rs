@@ -156,6 +156,40 @@ pub fn reclaim_needed(who: Standing) -> (result: bool)
     matches!(admit(who, Request::Reclaim), Admission::Reclaim)
 }
 
+/// What a READ, WRITE or size change runs under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Under {
+    /// An open or lock stateid that names state held now.
+    State,
+    /// Anything else: a special stateid, or one that names nothing held.
+    NoState,
+}
+
+/// Whether I/O runs, or waits for grace to end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Io {
+    /// Go ahead: the stateid's own rules decide the rest.
+    Run,
+    /// NFS4ERR_GRACE.
+    Wait,
+}
+
+/// RFC 8881 8.4.2.1: "the server must reject READ and WRITE operations ...
+/// with an error of NFS4ERR_GRACE, unless it can guarantee that these may be
+/// done safely". `admit` gives no new state while any client is waited for,
+/// so every open held then was reclaimed in this instance, and granted beside
+/// every other reclaim: a reclaim that would forbid its I/O already conflicts
+/// with the open. Byte-range locks do not block I/O on this server.
+pub fn io(waiting: bool, under: Under) -> (result: Io)
+    ensures
+        result is Wait <==> (waiting && under is NoState),
+{
+    match under {
+        Under::NoState if waiting => Io::Wait,
+        _ => Io::Run,
+    }
+}
+
 /// Decide for a confirmed client after checking the deadline and storage fence.
 pub fn admit(who: Standing, request: Request) -> (result: Admission)
     ensures

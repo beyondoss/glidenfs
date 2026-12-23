@@ -2,12 +2,12 @@ model: grace-attrs
 red: nothing a reclaim could forbid succeeds in grace
 --- a/crates/state/src/session/request.rs
 +++ b/crates/state/src/session/request.rs
-@@ -247,7 +247,7 @@
-             Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() => {
-                 Next::fail(Status::Grace)
-             }
--            Op::Link { .. } | Op::SetAttr { size: false, .. } if self.book.waiting() => {
-+            Op::Link { .. } | Op::SetAttr { size: false, .. } if self.book.waiting() && false => {
-                 Next::fail(Status::Grace)
-             }
+@@ -252,7 +252,7 @@
+             | Op::SetAttr {
+                 sets: Sets::Attributes | Sets::SizeAndAccess,
+                 ..
+-            } if self.book.waiting() => Next::fail(Status::Grace),
++            } if self.book.waiting() && false => Next::fail(Status::Grace),
              op @ (Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. }) => {
+                 match self.look(&op) {
+                     Ok(work) => Next::Run(Stage::Looking, work),

@@ -7,7 +7,7 @@ use super::wire::{Answer, Op, Reply, Res};
 use super::world::{Scenario, Spec, Witness, World, bit, client_id};
 use crate::Key;
 use crate::holding::Held;
-use crate::op::StateId;
+use crate::op::{Sets, StateId};
 use crate::reply::Status;
 use crate::{How, ObjectKind, Stable};
 use glidenfs_kernels::grace::Kind;
@@ -522,17 +522,26 @@ impl Scenario {
         {
             w.broke |= OFFER_FORGOTTEN;
         }
-        let forbidden = matches!(
-            op,
-            Op::Read { .. }
+        if w.state.book.waiting() {
+            // I/O only under what this client reclaimed: `told` is emptied
+            // by a restart, and GRANT_IN_GRACE keeps all else out of it.
+            let reclaimed = w.told.iter().any(|t| {
+                t.client == spec.client && Some(t.id) == walk.stateid && Some(t.file) == walk.file
+            });
+            match op {
+                Op::Read { .. }
+                | Op::Write { .. }
+                | Op::SetAttr {
+                    sets: Sets::Size, ..
+                } if reclaimed => w.witness(Witness::IoInGrace),
+                Op::Read { .. }
                 | Op::Write { .. }
                 | Op::SetAttr { .. }
                 | Op::Link { .. }
                 | Op::Remove { .. }
-                | Op::Rename { .. }
-        );
-        if forbidden && w.state.book.waiting() {
-            w.broke |= GRACE_IO;
+                | Op::Rename { .. } => w.broke |= GRACE_IO,
+                _ => {}
+            }
         }
         if matches!(op, Op::Write { .. }) {
             w.witness(Witness::Written);
@@ -731,7 +740,7 @@ impl Scenario {
                     }
                 }
             }
-            Op::SetAttr { size: true, .. } => {
+            Op::SetAttr { sets, .. } if sets != Sets::Attributes => {
                 w.witness(Witness::Set);
                 file.is_none_or(|f| kept(w, f) == 0)
             }

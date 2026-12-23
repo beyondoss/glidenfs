@@ -57,6 +57,15 @@ impl Attributes {
         self.owner.is_some() || self.group.is_some()
     }
 
+    /// What State needs to know of the change.
+    pub(super) fn sets(&self) -> state::Sets {
+        match self.size {
+            None => state::Sets::Attributes,
+            Some(_) if self.mode.is_some() || self.sets_ownership() => state::Sets::SizeAndAccess,
+            Some(_) => state::Sets::Size,
+        }
+    }
+
     /// Change what `pin` names to the owner and group asked, as the caller:
     /// the kernel decides who may.
     pub(super) fn chown(&self, who: &AsCaller<'_>, pin: &File) -> Result<()> {

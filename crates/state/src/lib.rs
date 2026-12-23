@@ -49,7 +49,7 @@ pub const STAGED_PREFIX: &[u8] = b".glidenfs-new-";
 pub use bounded::{Bounded, Full, Limit, Weigh};
 pub use drive::{Host, drive};
 pub use files::View;
-pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Share, Stable, StateId};
+pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Sets, Share, Stable, StateId};
 pub use plan::{At, Done, Entry, ObjectKind, Outcome, Plan, Ticket, Turn, Undo, Work};
 pub use recovery::{Recovered, Recovery};
 pub use reply::{Change, Flags, Res, Status};

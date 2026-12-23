@@ -7,7 +7,7 @@ use super::{Busy, Sequence};
 use crate::bounded::Weigh;
 use crate::files::Built;
 use crate::holding::Wanted;
-use crate::op::{Op, StateId};
+use crate::op::{Op, Sets, StateId};
 use crate::plan::{Done, Owner, Plan, Ticket, Turn, Work};
 use crate::reply::{Res, Status};
 use crate::reserve::{Claim, Resource};
@@ -243,13 +243,16 @@ impl<T: Types> State<T> {
             | Op::BindConn { .. }
             | Op::BackchannelCtl { .. }
             | Op::DestroyClientId { .. }) => self.start_session(ctx, key, op, bare && alone),
-            // §8.4.2.1: an open not yet reclaimed could forbid these.
+            // §8.4.2.1: an open not yet reclaimed could forbid these, and a
+            // reclaim asks the mode and owners.
             Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() => {
                 Next::fail(Status::Grace)
             }
-            Op::Link { .. } | Op::SetAttr { size: false, .. } if self.book.waiting() => {
-                Next::fail(Status::Grace)
-            }
+            Op::Link { .. }
+            | Op::SetAttr {
+                sets: Sets::Attributes | Sets::SizeAndAccess,
+                ..
+            } if self.book.waiting() => Next::fail(Status::Grace),
             op @ (Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. }) => {
                 match self.look(&op) {
                     Ok(work) => Next::Run(Stage::Looking, work),
@@ -277,7 +280,9 @@ impl<T: Types> State<T> {
             Op::Write {
                 stateid, stable, ..
             } => self.write(ctx, key, stateid, stable),
-            Op::SetAttr { stateid, size, .. } => self.set_attr(ctx, key, stateid, size),
+            Op::SetAttr { stateid, sets, .. } => {
+                self.set_attr(ctx, key, stateid, sets != Sets::Attributes)
+            }
             Op::Commit { .. } => self.observe(key),
         }
     }
@@ -514,13 +519,13 @@ impl<T: Types> State<T> {
                 });
             }
             Some(Op::Read { .. }) => {}
-            Some(Op::SetAttr { object, size, .. }) => {
+            Some(Op::SetAttr { object, sets, .. }) => {
                 // A part may have applied, so the value moves either way.
                 if !matches!(done, Done::Refused(_) | Done::Err) {
                     self.bump(ctx, object);
                 }
                 // A truncate that failed part way destroyed something.
-                if size && matches!(done, Done::Late) {
+                if sets != Sets::Attributes && matches!(done, Done::Late) {
                     self.fence(ctx);
                 }
             }

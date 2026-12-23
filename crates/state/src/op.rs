@@ -74,6 +74,17 @@ pub struct Share {
     pub deny: u32,
 }
 
+/// What a SETATTR sets, as far as State's rules tell apart.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Sets {
+    /// The size, and at most times: a write under the stateid (§18.30.3).
+    Size,
+    /// The size with the mode or an owner, which say who may open the file.
+    SizeAndAccess,
+    /// No size.
+    Attributes,
+}
+
 /// `locker4` (§18.10.3).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Locker {
@@ -262,8 +273,8 @@ pub enum Op<T: Types> {
         object: T::Object,
         /// An open, lock or anonymous stateid.
         stateid: StateId,
-        /// The size is set: the stateid and share modes are checked.
-        size: bool,
+        /// What is set.
+        sets: Sets,
     },
     /// COMMIT.
     Commit {

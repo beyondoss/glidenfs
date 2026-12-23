@@ -175,9 +175,9 @@ impl Files<'_> {
         }
         self.view(object)?;
         attrs.check_size(self.volume.max_file_size)?;
-        let size = attrs.size.is_some();
+        let sets = attrs.sets();
         // Only a size change goes under a stateid (§18.30.3).
-        let stateid = if size {
+        let stateid = if sets != state::Sets::Attributes {
             self.stateid(args.stateid, false)?
         } else {
             state::StateId::ANONYMOUS
@@ -185,7 +185,7 @@ impl Files<'_> {
         let op = Op::SetAttr {
             object,
             stateid,
-            size,
+            sets,
         };
         let mut request = Args::SetAttr(Setting {
             attrs,

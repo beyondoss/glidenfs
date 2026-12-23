@@ -17,6 +17,18 @@ const DENY_BOTH: u32 = 3;
 const DELEGATE_READ: u32 = 1;
 const DELEGATE_WRITE: u32 = 2;
 
+/// SETATTR of the size and the mode together (§5.8, attributes 4 and 33).
+fn truncate_and_mode(id: Stateid, size: u64, mode: u32) -> Result<Output> {
+    let mut a = Output::default();
+    a.word(34);
+    a.words(&id);
+    a.words(&[2, 1 << 4, 1 << 1]);
+    let mut values = size.to_be_bytes().to_vec();
+    values.extend_from_slice(&mode.to_be_bytes());
+    a.opaque(&values)?;
+    Ok(a)
+}
+
 /// What a client of the first server had published when it stopped.
 #[derive(Clone, Copy)]
 enum Before {
@@ -127,6 +139,58 @@ fn read_write_and_size_setattr_wait_for_the_grace_period() -> Result<()> {
         0,
         "SETATTR size"
     );
+    Ok(())
+}
+
+// RFC 8881 8.4.2.1: "the server must reject READ and WRITE operations and
+// non-reclaim locking requests ... with an error of NFS4ERR_GRACE, unless it
+// can guarantee that these may be done safely". Under an open reclaimed in
+// this instance, and a lock reclaimed under it, no other client's reclaim can
+// conflict that the open itself does not refuse, so a client that never comes
+// back ("second") stops nothing already held. A mode change says who may
+// reclaim, so it waits even with a size.
+#[test]
+fn io_under_a_reclaimed_open_runs_while_another_client_has_not_reclaimed() -> Result<()> {
+    let r = recovery(&BOTH_OWNERS)?;
+    let mut first = r.client(b"first")?;
+    // Before its reclaim the old instance's stateid names nothing here.
+    let foreign: Stateid = [1, 2, 3, 4];
+    assert_eq!(
+        r.item(&mut first, &read(foreign, 0, 4))?,
+        GRACE.0,
+        "unreclaimed"
+    );
+    let claim = open_claim(BOTH_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
+    let reply = r.after.at(&mut first, Place::Child(ITEM), &claim)?;
+    assert_eq!(reply.status, 0, "reclaim OPEN");
+    let open = reply.stateid()?;
+    let locked = r.after.at(
+        &mut first,
+        Place::Child(ITEM),
+        &lock_new(open, b"l", WRITE_LT, 1, 0, 4)?,
+    )?;
+    assert_eq!(locked.status, 0, "reclaim LOCK");
+    let lock = locked.stateid()?;
+    for (under, name) in [(open, "open"), (lock, "lock")] {
+        assert_eq!(
+            r.item(&mut first, &write(under, 0, 0, b"x")?)?,
+            0,
+            "WRITE, {name}"
+        );
+        assert_eq!(r.item(&mut first, &read(under, 0, 4))?, 0, "READ, {name}");
+        assert_eq!(r.item(&mut first, &truncate(under, 4)?)?, 0, "size, {name}");
+    }
+    assert_eq!(
+        r.item(&mut first, &truncate_and_mode(open, 1, 0o600)?)?,
+        GRACE.0,
+        "size and mode"
+    );
+    assert_eq!(
+        r.item(&mut first, &read(ANONYMOUS, 0, 4))?,
+        GRACE.0,
+        "anonymous"
+    );
+    assert_eq!(r.item(&mut first, &read(BYPASS, 0, 4))?, GRACE.0, "bypass");
     Ok(())
 }
 
