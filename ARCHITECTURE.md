@@ -620,6 +620,10 @@ takes the slot there, so a retry that follows is answered DELAY or from the cach
 operations after SEQUENCE run on that reader or on one of the export's workers (below), so
 one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
 the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
+
+[`crates/wire`](crates/wire/src/lib.rs) holds what both ends put on the wire: the XDR
+codec, the status codes with their errnos, and the messages of the
+[ownership program](crates/wire/src/owner.rs), which the server does not serve yet.
 Each server invocation accepts at most 256 exports. An export's process sizes
 its shares as one of that many: a floor of `max(2, 512 / exports)` connection
 slots (at most 256), a fore channel, a back channel and a spare, plus what the
