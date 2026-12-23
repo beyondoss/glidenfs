@@ -4,6 +4,7 @@ set -eu
 test "$$" -eq 1
 cd /
 test -x /bin/glidenfs
+. /server
 chmod 755 / /bin /run
 peers=10.0.2.2
 if [ -f /direct ]; then peers=10.0.2.2,10.0.2.3; fi
@@ -23,6 +24,8 @@ if [ -f /server.keytab ]; then
     rdns = false
     default_rcache_name = file2:/run/krb5/replay
 EOF
+    # A confined export keeps its replay cache beside its keytab.
+    if [ -f /confined ]; then sed -i /default_rcache_name/d "$KRB5_CONFIG"; fi
     chmod 644 "$KRB5_CONFIG"
     peers=nfs/client-a.glidenfs.test@GLIDENFS.TEST
 fi
@@ -37,19 +40,19 @@ launch() {
     if [ -n "${KRB5_KTNAME:-}" ]; then
         set -- "$@" --krb5i nfs/server.glidenfs.test@GLIDENFS.TEST
     fi
-    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-        /bin/glidenfs "$@" 10.0.2.15 2049 /storage/export "$peers" </dev/null &
+    launch_server "$@" 10.0.2.15 2049 /storage/export "$peers" </dev/null &
     server=$!
 }
 umask 077
-key=/storage/export/.glidenfs-key
-records=/storage/export/.glidenfs-clients
+private=$(private_dir /storage/export)
+key=$private/.glidenfs-key
+records=$private/.glidenfs-clients
 file=/storage/export/v000/d000/shared/first
 resume=0
 if grep -qw 'glidenfs.resume=1' /proc/cmdline; then resume=1; fi
 snapshot() {
     test ! -L "$key" && test ! -L "$records" || exit 1
-    test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:1000:1:32"
+    test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:$(private_owner):1:32"
     size=$(stat -c %s "$records")
     case "$(head -c 8 "$records")" in
         GNFSCL01) width=32 head=40 ;;
@@ -97,22 +100,26 @@ if [ "$resume" = 1 ]; then
 else
     chmod 755 /storage
     mkdir -p /storage/export/v000/d000
-    (
-        set -C
-        head -c 32 /dev/urandom >"$key"
-        printf GNFSNEW1 >/storage/export/.glidenfs-epoch
-    )
-    chown -R 1000:1000 /storage/export
+    seed_volume /storage/export
+    chown -R 1000:1000 /storage/export/v000
+    if [ -f /confined ] && [ -n "${KRB5_KTNAME:-}" ]; then
+        install -m600 /run/krb5/service "$private/keytab"
+        chown 4294967294:4294967294 "$private/keytab"
+    fi
     sync
 fi
 launch
 while read -r command; do
     case "$command" in
         restart)
+            exports=$(cat /proc/"$server"/task/"$server"/children)
             kill -KILL "$server"
             status=0
             wait "$server" || status=$?
             test "$status" -eq 137
+            for pid in $exports; do
+                while kill -0 "$pid" 2>/dev/null; do usleep 10000; done
+            done
             test "$(stat -c %s "$records")" -ge 72
             cp "$key" /run/key
             cp "$records" /run/clients

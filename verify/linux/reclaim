@@ -13,14 +13,15 @@ boot=$(cat /proc/sys/kernel/random/boot_id)
 state_uuid=$(reclaim_uuid /dev/vda)
 volume_uuid=$(reclaim_uuid /dev/vdb)
 test "$state_uuid" != "$volume_uuid"
-key=/export/.glidenfs-key
-records=/export/.glidenfs-clients
-epoch=/export/.glidenfs-epoch
+private=$(private_dir /export)
+key=$private/.glidenfs-key
+records=$private/.glidenfs-clients
+epoch=$private/.glidenfs-epoch
 file=/export/v000/d000/data
 
 reclaim_epoch() {
     test -f "$epoch" && test ! -L "$epoch" || exit 1
-    test "$(stat -c '%a:%u:%h:%s' "$epoch")" = 600:1000:1:56
+    test "$(stat -c '%a:%u:%h:%s' "$epoch")" = "600:$(private_owner):1:56"
     test "$(head -c 8 "$epoch")" = GNFSEP02
     counter=$(od -An -tx1 -j 8 -N 8 "$epoch" | tr -d ' ')
     echo "RECLAIM_EPOCH $boot $counter"
@@ -29,8 +30,8 @@ reclaim_epoch() {
 reclaim_state() {
     # Hash only durable state. SQLite's shared memory is a transient index.
     if [ -x /bin/glidenfs ]; then
-        test "$(stat -c '%a:%u:%h:%s' "$key")" = 600:1000:1:32
-        test "$(stat -c '%a:%u:%h:%s' "$records")" = 600:1000:1:81
+        test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:$(private_owner):1:32"
+        test "$(stat -c '%a:%u:%h:%s' "$records")" = "600:$(private_owner):1:81"
         test "$(head -c 8 "$records")" = GNFSCL03
         test "$(od -An -tu1 -j 40 -N 1 "$records" | tr -d ' ')" = 1
         reclaim_epoch
@@ -58,14 +59,14 @@ reclaim_image() {
 reclaim_prepare() {
     # Neither service nor PID 1 should pin vdb via its working directory.
     cd /
-    grep -q '^/dev/vdb /export/v000 ext4 rw,' /proc/mounts
+    grep -q "^/dev/vdb $volume ext4 rw," /proc/mounts
     if [ "$resume" = 1 ]; then
         reclaim_state
         read -r command
         test "$command" = resume
         reclaim_image RECOVERED
     elif [ -x /bin/glidenfs ]; then
-        seed_recovery /export
+        seed_volume /export
     fi
 }
 
@@ -96,8 +97,8 @@ reclaim_run() {
         exportfs -ua
         exportfs -f
     fi
-    umount /export/v000
-    if grep -q ' /export/v000 ' /proc/mounts; then exit 1; fi
+    umount "$volume"
+    if grep -q "^/dev/vdb " /proc/mounts; then exit 1; fi
     echo 'OBSERVED STOPPED'
     read -r command
 }

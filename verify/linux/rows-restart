@@ -5,8 +5,7 @@
 # their durable state: GlideNFS its recovery files in /export, Linux nfsd its nfsdcld database.
 test "$$" -eq 1
 launch_glidenfs() {
-    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-        /bin/glidenfs --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
+    launch_server --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
     server=$!
 }
 wait_listening() {
@@ -53,7 +52,7 @@ rows_command() {
 }
 if [ -x /bin/glidenfs ]; then
     umask 077
-    seed_recovery /export
+    seed_volume /export
     chmod 700 /export
     launch_glidenfs
 fi

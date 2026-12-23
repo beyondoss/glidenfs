@@ -1,0 +1,64 @@
+# Sourced by the guest's PID 1: how the candidate server starts. With /confined
+# (verify/linux.sh, the default) it is the server as it ships: glidenfs-prepare,
+# run by root, hands each volume root to an unprivileged, confined server.
+# Without it, the unconfined fixture entry takes each root by its path.
+#
+# The reference's export options are `insecure` and `all_squash,anonuid=1000`,
+# so a confined export takes any source port, and a Kerberos export, which must
+# name an identity, names that one.
+
+# Where a volume root holds the server's own files.
+private_dir() { if [ -f /confined ]; then echo "$1/private"; else echo "$1"; fi; }
+
+# The owner of those files, on disk.
+private_owner() { if [ -f /confined ]; then echo 4294967294; else echo 1000; fi; }
+
+# Seed a fresh export identity in the volume root $1. Never overwrites.
+seed_volume() (
+    set -C
+    umask 077
+    private=$(private_dir "$1")
+    if [ -f /confined ]; then mkdir -p "$private"; fi
+    head -c 32 /dev/urandom >"$private/.glidenfs-key"
+    printf GNFSNEW1 >"$private/.glidenfs-epoch"
+    owner=$(private_owner)
+    if [ -f /confined ]; then
+        chown 0:0 "$1"
+        chmod 700 "$1"
+        chown "$owner:$owner" "$private" "$private/.glidenfs-key" "$private/.glidenfs-epoch"
+    else
+        chown "$owner:$owner" "$1" "$private/.glidenfs-key" "$private/.glidenfs-epoch"
+    fi
+)
+
+# Become the server, under the command in $wrap if set: [--recovery] [--krb5i SERVICE], then groups of
+# ADDRESS PORT VOLUME_ROOT GRANT. Run it in the background; it execs.
+launch_server() {
+    if [ ! -f /confined ]; then
+        exec /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs ${wrap:-} /bin/glidenfs "$@"
+    fi
+    # The shipped server keeps its records: there is no ephemeral storage.
+    if [ "$1" = --recovery ]; then shift; fi
+    flags='--recovery --attested'
+    identity=
+    if [ "$1" = --krb5i ]; then
+        flags="--recovery --krb5i $2"
+        identity='--identity 1000:1000'
+        shift 2
+    fi
+    # The claims on host ids are checked against the host's users.
+    [ -s /etc/passwd ] || echo 'root:x:0:0:root:/:/bin/sh' >/etc/passwd
+    [ -s /etc/group ] || echo 'root:x:0:' >/etc/group
+    groups=$(($# / 4))
+    base=268435456
+    while [ "$groups" -gt 0 ]; do
+        # prepare's options, rotating the server's words to the end.
+        # shellcheck disable=SC2086
+        set -- "$@" --export "$1" "$2" "$3" "$4" "$base" --any-port $identity
+        shift 4
+        base=$((base + 2097152))
+        groups=$((groups - 1))
+    done
+    # shellcheck disable=SC2086
+    exec ${wrap:-} /bin/glidenfs-prepare --user 5000:5000 "$@" -- /bin/glidenfs $flags
+}

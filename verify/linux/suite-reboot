@@ -14,10 +14,9 @@ check_nofile() {
     printf '\nNOFILE %s 4096\n' "$1"
 }
 launch_recovery() {
-    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-        /bin/glidenfs --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
+    launch_server --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null &
     server=$!
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 500); do
         grep -qx glidenfs "/proc/$server/comm" && break
         usleep 10000
     done
@@ -26,7 +25,7 @@ launch_recovery() {
 }
 if [ -x /bin/glidenfs ]; then
     umask 077
-    seed_recovery /export
+    seed_volume /export
     chmod 700 /export
     launch_recovery
 else
@@ -53,7 +52,7 @@ stat -c '%n %d:%i' "$@" >/tmp/reboot-inodes
 round=1
 while :; do
     if [ -x /bin/glidenfs ]; then
-        test "$(stat -c %s /export/.glidenfs-clients)" -ge 72
+        test "$(stat -c %s "$(private_dir /export)/.glidenfs-clients")" -ge 72
         kill -KILL "$server"
         status=0
         wait "$server" || status=$?

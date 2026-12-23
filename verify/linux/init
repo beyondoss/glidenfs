@@ -15,16 +15,14 @@ while read -r module; do insmod "$module"; done </modules
 ip link set lo up
 ip addr add 10.0.2.15/24 dev eth0
 ip link set eth0 up
+. /server
 if [ -x /restart-init ]; then exec /restart-init; fi
 mkdir -p /export /run/rpc_pipefs /var/lib/nfs/nfsdcld /proc/fs/nfsd
-# Only seed fresh export identities. Refuse to overwrite either file.
-seed_recovery() (
-    set -C
-    umask 077
-    head -c 32 /dev/urandom >"$1/.glidenfs-key"
-    printf GNFSNEW1 >"$1/.glidenfs-epoch"
-    chown 1000:1000 "$1" "$1/.glidenfs-key" "$1/.glidenfs-epoch"
-)
+# A confined server's volume root holds its tree and its own files on one
+# mount, so the volume's disk is the root itself. The reference exports the same
+# tree, mounted where it is served.
+volume=/export/v000
+if [ -f /confined ]; then volume=/export; fi
 resume=0
 if [ -f /reclaim ]; then
     # shellcheck source=verify/linux/reclaim
@@ -41,7 +39,7 @@ if [ -f /load.keytab ] || [ -f /reclaim ]; then
 else
     mount -t ext4 /dev/vda /export
 fi
-if [ "$resume" = 0 ]; then mkdir /export/v000; fi
+if [ "$resume" = 0 ] && [ ! -f /confined ]; then mkdir /export/v000; fi
 disk=/dev/vdb
 if [ -f /fault ]; then
     . /fault
@@ -51,11 +49,12 @@ fi
 tree_profile=0
 if [ -f /suite-tree ]; then tree_profile=$(cat /suite-tree); fi
 if [ "$tree_profile" = 3 ] || [ "$tree_profile" = 5 ]; then
-    mount -t ext4 -o nodev "$disk" /export/v000
-    grep -q '^/dev/vdb /export/v000 ext4 [^ ]*nodev' /proc/mounts
+    mount -t ext4 -o nodev "$disk" "$volume"
+    grep -q "^/dev/vdb $volume ext4 [^ ]*nodev" /proc/mounts
 else
-    mount -t ext4 "$disk" /export/v000
+    mount -t ext4 "$disk" "$volume"
 fi
+if [ -f /confined ] && [ "$resume" = 0 ]; then mkdir /export/v000; fi
 # The disposable mkfs may add an empty, root-only recovery directory.
 # Both servers expose a tree fully traversable by the fixture identity.
 if [ "$resume" = 0 ] && { [ -e /export/v000/lost+found ] || [ -L /export/v000/lost+found ]; }; then
@@ -159,13 +158,22 @@ if [ -s /suite-dir ]; then
     fi
 fi
 if [ -f /second ]; then
-    # Export B: its own disk, mounted under a directory of the first export's root, same shape as v000.
-    mkdir -m 755 /export/b /export/b/v000
-    mount -t ext4 /dev/vdc /export/b/v000
-    rmdir /export/b/v000/lost+found
-    mkdir /export/b/v000/d000
+    # Export B: its own disk, same shape as v000. The reference exports it from under the first
+    # export's root; confined roots cannot nest. The disk's recovery directory is outside a confined tree.
+    other=/export/b
+    if [ -f /confined ]; then
+        other=/exportb
+        mkdir -m 755 /exportb
+        mount -t ext4 /dev/vdc /exportb
+        mkdir /exportb/v000
+    else
+        mkdir -m 755 /export/b /export/b/v000
+        mount -t ext4 /dev/vdc /export/b/v000
+        rmdir /export/b/v000/lost+found
+    fi
+    mkdir "$other/v000/d000"
     (
-        cd /export/b/v000/d000
+        cd "$other/v000/d000"
         printf '%031d' 0 | tr 0 x >item
         dd if=/dev/zero of=data bs=1M count=1 2>/dev/null
         chown 1000:1000 . .. item data
@@ -195,7 +203,7 @@ if [ -f /trace-commit ] || [ -f /trace-budget ] || [ -f /fault-overlap ]; then
         device=$(cat /sys/class/block/dm-0/dev)
     fi
     if [ -f /trace-commit ]; then
-        grep -q "^[0-9]* [0-9]* $device / /export/v000 " /proc/self/mountinfo
+        grep -q "^[0-9]* [0-9]* $device / $volume " /proc/self/mountinfo
     fi
     inode=$(stat -c %i data)
     sync_key="dev ${device%:*},${device#*:} ino $inode "
@@ -244,6 +252,8 @@ if [ -f /load.keytab ]; then
     rdns = false
     default_rcache_name = file2:/run/test/replay
 EOF
+    # A confined export keeps its replay cache beside its keytab.
+    if [ -f /confined ]; then sed -i /default_rcache_name/d "$KRB5_CONFIG"; fi
     chmod 644 "$KRB5_CONFIG"
     mkdir -m 700 /run/test
     mv /load.keytab /run/test/service
@@ -254,7 +264,9 @@ fi
 if [ -f /suite-reboot ]; then ulimit -n 4096; fi
 if [ -x /bin/glidenfs ]; then
     # The private image builder uses umask 077. Let the unprivileged server reach its dynamic loader.
-    chmod 755 / /bin /run /export
+    chmod 755 / /bin /run
+    # A confined server's volume root stays closed to everyone but root.
+    if [ ! -f /confined ]; then chmod 755 /export; fi
     touch /run/glidenfs-fixture
     if [ ! -f /suite-reboot ] && [ ! -f /rows-restart ]; then
         set -- 10.0.2.15 2049 /export 10.0.2.2
@@ -270,18 +282,34 @@ if [ -x /bin/glidenfs ]; then
             set -- --recovery "$@"
         elif [ "$security" = krb5i ]; then
             chmod 755 /etc
-            seed_recovery /export
+            seed_volume /export
             chown 1000:1000 /run/test /run/test/service
             set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST 10.0.2.15 2049 /export alice@GLIDENFS.TEST
             if [ -f /second ]; then
                 # Two exports, two principals on each (RFC 2203 contexts of alice and bob share one connection).
-                seed_recovery /export/b
+                seed_volume "$other"
                 grant=alice@GLIDENFS.TEST,bob@GLIDENFS.TEST
                 set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST \
-                       10.0.2.15 2049 /export "$grant" 10.0.2.15 2050 /export/b "$grant"
+                       10.0.2.15 2049 /export "$grant" 10.0.2.15 2050 "$other" "$grant"
+            fi
+            if [ -f /confined ]; then
+                for root in /export ${other:-}; do
+                    install -m600 /run/test/service "$root/private/keytab"
+                    chown 4294967294:4294967294 "$root/private/keytab"
+                done
             fi
         fi
-        if [ -f /second ] && [ "$security" != krb5i ]; then
+        if [ -f /confined ] && [ "$security" != krb5i ]; then
+            # Attested peers on the guest's own address: no relays.
+            if [ -f /second ]; then
+                set -- --recovery 10.0.2.15 2049 /export 10.0.2.2 10.0.2.15 2050 "$other" 10.0.2.2
+                seed_volume "$other"
+            elif [ -f /fault-neighbor ]; then
+                set -- --recovery 10.0.2.15 2049 /export 10.0.2.2 10.0.2.15 2050 /healthy 10.0.2.2
+                [ -d /healthy/private ] || seed_volume /healthy
+            fi
+            [ -d /export/private ] || seed_volume /export
+        elif [ -f /second ] && [ "$security" != krb5i ]; then
             # A server of two exports binds loopback only; relay one connection to each, as the writeback fault guest does.
             set -- 127.0.0.1 3049 /export 127.0.0.1 127.0.0.1 3050 /export/b 127.0.0.1
             relay="/bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs /bin/nc -l -p"
@@ -293,26 +321,23 @@ if [ -x /bin/glidenfs ]; then
                 usleep 10000
             done
         fi
-        set -- /bin/glidenfs "$@"
         if [ -x /bin/strace ]; then
             ulimit -n 100
             touch /run/moves
             chown 1000:1000 /run/moves
-            set -- /bin/strace -qq -f -y -ttt -z -e trace=renameat,openat2,close,fsync \
-                -e inject=renameat:delay_exit=150ms -o /run/moves "$@"
+            wrap='/bin/strace -qq -f -y -ttt -z -e trace=renameat,openat2,close,fsync -e inject=renameat:delay_exit=150ms -o /run/moves'
         fi
-        set -- /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs "$@"
         if [ -f /fault-neighbor ]; then
-            "$@" </dev/null >/run/fault-ready &
+            launch_server "$@" </dev/null >/run/fault-ready &
             server=$!
             neighbor_ready
         elif [ -f /fault-overlap ]; then
             # Device completion and the release marker can arrive together.
             # Keep the server's error writes off the serial control channel.
-            "$@" </dev/null 2>/run/overlap-stderr &
+            launch_server "$@" </dev/null 2>/run/overlap-stderr &
             server=$!
         else
-            "$@" </dev/null &
+            launch_server "$@" </dev/null &
             server=$!
         fi
         if [ -z "${return_trial:-}" ] && [ ! -f /reclaim ]; then

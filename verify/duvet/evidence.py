@@ -610,6 +610,10 @@ def collect(root, out, run, src, data, steps):
         # (the guest would refuse the trusted loopback fixture, D6): name each package.
         execute("build.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-verify", "--features", "krb5i")
         execute("build-server.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs", "--features", "krb5i,fixture")
+        # Live steps run the candidate as it ships: verify/linux.sh boots it behind this.
+        execute("build-prepare.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-prepare")
+        shutil.copy(target / "release/glidenfs-prepare", run / "prepare")
+        env["GLIDENFS_PREPARE"] = str(run / "prepare")
         built["server"], built["verifier"] = run / "server", run / "verifier"
         shutil.copy(target / "release/glidenfs", built["server"])
         shutil.copy(target / "release/glidenfs-verify", built["verifier"])

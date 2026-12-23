@@ -100,6 +100,7 @@ if [[ -n $link_dir ]]; then
     done
 fi
 install -m755 "$(dirname "$0")/linux/init" "$root/init"
+install -m644 "$(dirname "$0")/linux/server" "$root/server"
 if [[ ${GLIDENFS_TRACE_COMMIT:-0} == 1 ]]; then
     [[ $# == 4 && $restart == 0 && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
     install -m644 "$(dirname "$0")/linux/sync.awk" "$root/trace-commit"
@@ -152,6 +153,24 @@ done
 if [[ -n ${2:-} ]]; then
     add_tool "$(realpath -e "$2")" glidenfs
     add_tool "$(command -v setpriv)" setpriv
+    # The candidate runs as it ships, handed over by glidenfs-prepare, unless a
+    # step names the seam that needs the unconfined fixture entry.
+    if [[ -n ${GLIDENFS_GUEST_FIXTURE:-} ]]; then
+        echo "SERVER fixture: $GLIDENFS_GUEST_FIXTURE" >&2
+    else
+        [[ -x ${GLIDENFS_PREPARE:-} ]] ||
+            { echo 'GLIDENFS_PREPARE must name glidenfs-prepare for a confined candidate.' >&2; exit 2; }
+        add_tool "$(realpath -e "$GLIDENFS_PREPARE")" glidenfs-prepare
+        # prepare runs these by their full paths; PID 1 keeps busybox's mount.
+        mkdir -p "$root/usr/bin"
+        for name in mount getent; do
+            add_tool "$(realpath -e "/usr/bin/$name")" "host-$name"
+            mv "$root/bin/host-$name" "$root/usr/bin/$name"
+        done
+        touch "$root/confined"
+        echo 'SERVER confined' >&2
+        sha256sum "$root/server" "$root/usr/bin/"* >&2
+    fi
     if [[ ${GLIDENFS_TRACE_MOVES:-0} == 1 ]]; then
         [[ $# == 2 && $fault == 0 && -z ${SUITE_DIR:-} && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2
         add_tool "$(command -v strace)" strace

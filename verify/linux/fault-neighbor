@@ -1,12 +1,17 @@
 # Sourced only by PID 1 in a fresh disposable writeback guest.
 [ "$$" -eq 1 ] && [ -f /fault ] && [ -x /bin/glidenfs ] || exit 2
 
+# Confined roots cannot nest: the healthy export's disk is its root.
+healthy_root=/export/healthy
+if [ -f /confined ]; then healthy_root=/healthy; fi
+
 neighbor_seed() {
     grep -q '^/dev/vda /export ext4 ' /proc/mounts
-    grep -q '^/dev/dm-0 /export/v000 ext4 ' /proc/mounts
-    healthy=/export/healthy/v000/d000
-    mkdir -m 755 /export/healthy
-    mkdir -m 700 /export/healthy/v000 "$healthy"
+    grep -q "^/dev/dm-0 $volume ext4 " /proc/mounts
+    healthy=$healthy_root/v000/d000
+    mkdir -m 755 "$healthy_root"
+    if [ -f /confined ]; then mount -t ext4 /dev/vda "$healthy_root"; fi
+    mkdir -m 700 "$healthy_root/v000" "$healthy"
     cp item data "$healthy/"
     chown 1000:1000 "$healthy" "$healthy/.." "$healthy/item" "$healthy/data"
     test "$(stat -c %s "$healthy/item")" = 31
@@ -14,6 +19,8 @@ neighbor_seed() {
 }
 
 neighbor_relays() {
+    # A confined server takes its peer on the guest's own address.
+    if [ -f /confined ]; then return; fi
     # One connection each. Inspect LISTEN without consuming either one.
     set -- /bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs /bin/nc -l -p
     "$@" 2049 -e /bin/nc 127.0.0.1 3049 </dev/null &
@@ -31,7 +38,10 @@ neighbor_relays() {
 }
 
 neighbor_socket() {
-    socket=$(awk -v addr="0100007F:$1" '$2 == addr && $4 == "0A" && $8 == 1000 {print $10}' /proc/net/tcp)
+    # 127.0.0.1 as uid 1000, or a confined supervisor on 10.0.2.15.
+    at=0100007F uid=1000
+    if [ -f /confined ]; then at=0F02000A uid=5000; fi
+    socket=$(awk -v addr="$at:$1" -v uid="$uid" '$2 == addr && $4 == "0A" && $8 == uid {print $10}' /proc/net/tcp)
     test "$socket" -gt 0 || exit 1
     for fd in /proc/"$server"/fd/*; do
         if [ "$(readlink "$fd")" = "socket:[$socket]" ]; then echo "$socket"; return; fi
@@ -48,9 +58,10 @@ neighbor_identity() {
     test "$(readlink "/proc/$server/exe")" = /bin/glidenfs
     start=$(awk '{print $22}' "/proc/$server/stat")
     boot=$(cat /proc/sys/kernel/random/boot_id)
-    # 127.0.0.1:3049 and :3050 in /proc/net/tcp on x86_64.
-    first_socket=$(neighbor_socket 0BE9)
-    second_socket=$(neighbor_socket 0BEA)
+    # Ports 3049 and 3050, or a confined server's 2049 and 2050, as /proc/net/tcp writes them on x86_64.
+    if [ -f /confined ]; then ports='0801 0802'; else ports='0BE9 0BEA'; fi
+    first_socket=$(neighbor_socket "${ports% *}")
+    second_socket=$(neighbor_socket "${ports#* }")
     test "$first_socket" != "$second_socket"
     bad_file=$(stat -c '%d:%i' data)
     good_file=$(stat -c '%d:%i' "$healthy/data")
@@ -101,22 +112,22 @@ neighbor_observe() {
 # their client records on vda, outside the data volume being remounted.
 neighbor_recovery() {
     return_trial=1
-    for root in /export /export/healthy; do
-        seed_recovery "$root"
+    for root in /export "$healthy_root"; do
+        seed_volume "$root"
     done
 }
 
 return_identity() {
     test "$(readlink "/proc/$server/exe")" = /bin/glidenfs
     start=$(awk '{print $22}' "/proc/$server/stat")
-    clients=$(sha256sum /export/.glidenfs-clients)
+    clients=$(sha256sum "$(private_dir /export)/.glidenfs-clients")
     echo "FAULT RETURN phase=$1 boot=$(cat /proc/sys/kernel/random/boot_id) pid=$server start=$start fault=$(stat -c '%d:%i' data) block=$block clients=${clients%% *}" >&2
 }
 
 neighbor_reattach() {
     test "$return_trial" = 1 && test "$phase" = done || exit 1
     test -z "$witness"
-    test -s /export/.glidenfs-clients
+    test -s "$(private_dir /export)/.glidenfs-clients"
     return_identity before
     exports=$(export_processes)
     kill -KILL "$server"
@@ -128,21 +139,22 @@ neighbor_reattach() {
         while kill -0 "$pid" 2>/dev/null; do usleep 10000; done
     done
     # The two one-shot relays also inherited the data directory.
-    wait "$fault_relay" || :
-    wait "$healthy_relay" || :
+    if [ ! -f /confined ]; then
+        wait "$fault_relay" || :
+        wait "$healthy_relay" || :
+    fi
     cd /
-    umount /export/v000
-    if grep -q ' /export/v000 ' /proc/mounts; then exit 1; fi
+    umount "$volume"
+    if grep -q "^/dev/dm-0 " /proc/mounts; then exit 1; fi
     echo 'FAULT UNMOUNTED' >&2
-    mount -t ext4 /dev/dm-0 /export/v000
-    grep -q '^/dev/dm-0 /export/v000 ext4 ' /proc/mounts
+    mount -t ext4 /dev/dm-0 "$volume"
+    grep -q "^/dev/dm-0 $volume ext4 " /proc/mounts
     cd /export/v000/d000
     fault_read
     cmp /run/actual /run/zero
     # The primary port is now free. Launch the same logical server
     # directly on it, without opening a second neighbor connection.
-    /bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
-        /bin/glidenfs --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null >/run/returned &
+    launch_server --recovery 10.0.2.15 2049 /export 10.0.2.2 </dev/null >/run/returned &
     server=$!
     for _ in $(seq 1 300); do
         kill -0 "$server"
