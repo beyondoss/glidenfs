@@ -379,7 +379,9 @@ fn a_revocation_on_a_shared_port_names_the_address() -> Result<()> {
     let (first, second) = (fresh_root("rev-shared-a")?, fresh_root("rev-shared-b")?);
     let run = |launcher: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
-        command.args(launcher).args(["--krb5i", SERVICE, "--control-stdin"]);
+        command
+            .args(launcher)
+            .args(["--krb5i", SERVICE, "--control-stdin"]);
         for (address, root) in [("127.0.0.1", &first), ("127.0.0.2", &second)] {
             command.arg(address).arg(port.to_string());
             command.arg(root).arg(PRINCIPAL);

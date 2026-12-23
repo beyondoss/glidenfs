@@ -121,7 +121,8 @@ impl Supervisor {
         crate::descriptors::plan(slots)?;
         // `REVOKE <port>` must mean one export.
         let mut ports = std::collections::HashSet::new();
-        if flags.controlled() && launcher.is_none() && !groups.iter().all(|g| ports.insert(g.port)) {
+        if flags.controlled() && launcher.is_none() && !groups.iter().all(|g| ports.insert(g.port))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "--control-stdin names an export by its port: give each its own, or use --launcher",
