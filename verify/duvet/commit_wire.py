@@ -388,7 +388,8 @@ def check_access(directory, reader, writer, candidate):
         args, _ = next_call([4])
         require(args[1].opputfh.object == data and stateid(args[2].opclose.open_stateid) == state, "access CLOSE")
         rows.append(f"COMMIT {case} restricted={restricted} restored=0")
-    require(manifest[1:] == rows, "access manifest")
+    peer = "GlideNfs" if candidate else "Linux"
+    require(manifest[1:] == [f"peer {peer}", *rows], "access manifest")
     return flags, outcomes
 
 

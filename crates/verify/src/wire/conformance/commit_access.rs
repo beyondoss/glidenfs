@@ -48,6 +48,9 @@ pub(crate) fn check(
     log: &mut impl Write,
     mut observe: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
+    // Both servers now answer alike: the manifest says whose run it was, so
+    // one peer's record can never stand for the other's.
+    writeln!(log, "peer {peer:?}").map_err(|e| e.to_string())?;
     let [mut other, mut writer] = Trace::directory_clients(&mut clients, nonce);
     let (a, _, dir) = other.setup()?;
     let (b, owner, same) = writer.setup()?;
