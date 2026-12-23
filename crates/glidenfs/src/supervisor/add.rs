@@ -53,7 +53,7 @@ impl Terms {
             group.root.into(),
             group.words.last().cloned().unwrap_or_default(),
         ];
-        let (volume, data) = match handed {
+        let (mut volume, data) = match handed {
             Some(handed) => {
                 let settings = handed.settings.to_str().ok_or_else(server::usage)?;
                 if flags.kerberos() && !Settings::parse(settings)?.forces_identity() {
@@ -84,6 +84,14 @@ impl Terms {
                 None => limits.cell(group.address()),
             })
             .transpose()?;
+        if let Some(handed) = volume.handed_mut() {
+            // Each export's process is set up for `slots` exports.
+            let lanes = glidenfs_kernels::handle::lanes_of(self.slots);
+            if let Some(limits) = &self.limits {
+                limits.opener(&handed.cgroup, lanes)?;
+            }
+            handed.start_lanes(lanes)?;
+        }
         let identity = Identity {
             name: group.address(),
             asked_with,

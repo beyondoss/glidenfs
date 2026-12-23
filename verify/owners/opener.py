@@ -39,23 +39,40 @@ class Helper:
     def __init__(self, mount, count=LANES):
         control, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         fd = os.open(mount, os.O_PATH)
-        subprocess.run([PREPARE, "--open-detach", str(USER), str(USER)], stdin=theirs, stdout=fd, check=True)
+        subprocess.run([PREPARE, "--open-detach", str(USER), str(USER), "-"], stdin=theirs, stdout=fd, check=True)
         theirs.close()
         os.close(fd)
         control.settimeout(10)
-        self.pid = struct.unpack("<I", control.recv(16))[0]
         self.lanes = []
         for _ in range(count):
             ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            socket.send_fds(control, [bytes([count])], [theirs.fileno()])
+            socket.send_fds(control, [bytes([count])], [theirs.fileno()] + ([2] if not self.lanes else []))
             theirs.close()
             ours.settimeout(10)
             self.lanes.append(ours)
         control.close()
+        for _ in range(100):
+            if helper_pids():
+                break
+            time.sleep(0.05)
+        [self.pid] = helper_pids()
 
     def close(self):
         for lane in self.lanes:
             lane.close()
+
+
+def status_of(pid):
+    """The wait status of the helper, which this process reaps."""
+    for _ in range(100):
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        time.sleep(0.05)
+
+
+# Orphans come to this process, which can then see how they ended.
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
 
 
 def ended():
@@ -164,7 +181,6 @@ try:
         if count != LANES:
             helper = Helper(served, count)
         check(f"every-lane-answers-{count}", every_lane(helper))
-        check(f"says-its-pid-{count}", helper_pids() == [helper.pid], f"{helper.pid} {helper_pids()}")
         tasks = os.listdir(f"/proc/{helper.pid}/task")
         check(f"threads-{count}", len(tasks) == count, str(len(tasks)))
         for name, want in [("CapEff", "0000000000000004"), ("CapPrm", "0000000000000004"), ("CapBnd", "0" * 16),
@@ -180,7 +196,8 @@ try:
         check(f"not-dumpable-{count}", owner == 0, str(owner))
         check(f"ids-{count}", set(status["Uid"].split()) == {str(USER)} and not status["Groups"].strip(), status["Uid"])
         helper.close()
-        check(f"ends-with-its-peers-{count}", ended())
+        status = status_of(helper.pid)
+        check(f"ends-cleanly-with-its-peers-{count}", status == 0, str(status))
 
     # Never K-1 lanes: one peer gone, or one bad request, ends it whole.
     helper = Helper(served)

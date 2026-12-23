@@ -14,9 +14,9 @@ use std::{
 /// The longest line a launcher writes: a path and the settings, and a grant of
 /// every peer it may name (15 characters and a comma each).
 pub(super) const LINE_MAX: usize = 8192 + 16 * crate::server::MOST_PEERS;
-/// The descriptors of one folder with owners: namespace, tree, private and the
-/// claim on its host ids.
-pub(super) const HANDED: usize = 4;
+/// The descriptors of one folder with owners: namespace, tree, private, the
+/// claim on its host ids and the control socket of its open helper.
+pub(super) const HANDED: usize = 5;
 /// How many stopped exports are remembered, to repeat their answer to a
 /// repeated `STOP`: the most that can be served at once.
 const REMEMBERED: usize = glidenfs_kernels::descriptors::MAX_EXPORTS;

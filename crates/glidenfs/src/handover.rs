@@ -11,9 +11,16 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-/// The most descriptors one message carries: a listener or a claim, a
-/// namespace and two mounts.
-const MOST: usize = 4;
+/// The most descriptors one message carries: a listener, a namespace, two
+/// mounts and the lanes of an open helper.
+const MOST: usize = 4 + glidenfs_kernels::handle::MAX_LANES;
+
+/// The cgroup of the open helper of the export whose cgroup is `cell`.
+pub(crate) fn opener_cell(cell: &std::path::Path) -> std::path::PathBuf {
+    let mut name = cell.as_os_str().to_owned();
+    name.push(".open");
+    name.into()
+}
 
 /// The length, the cgroup and the volume root of a claim on host ids, as the
 /// preparation program writes them into the file whose locked descriptor it

@@ -3,11 +3,11 @@
 //! `CAP_DAC_READ_SEARCH` in the host's user namespace), and gives back a
 //! descriptor that only names the object (`O_PATH`).
 //!
-//! `--open-detach UID GID` starts `--open UID GID` and leaves, so that init
-//! reaps it. Stdin is a `SOCK_SEQPACKET` control socket, stdout the volume's
-//! mount. The helper first says its pid on the control socket, then takes its
-//! lanes from it: K messages of one byte, K, each with one `SOCK_SEQPACKET`
-//! socket. One thread answers each lane, so the process has K threads. A
+//! [`start`] runs `--open-detach UID GID CELL`, which puts itself in the
+//! cgroup CELL (unless it is `-`), starts `--open UID GID` and leaves, so that
+//! init reaps it. Stdin of both is a `SOCK_SEQPACKET` control socket, stdout
+//! the volume's mount. The helper takes its lanes from the control socket: K messages of one byte, K, each with one `SOCK_SEQPACKET`
+//! socket, and with the first one the stderr it reports on. One thread answers each lane, so the process has K threads. A
 //! request on a lane is the eight bytes of an ext4 handle: inode and
 //! generation, little-endian. The reply is the same eight bytes and an errno,
 //! with the descriptor when the errno is 0. It never runs with fewer lanes
@@ -18,7 +18,7 @@ use name_to_handle_at::{FileHandle, open_by_handle_at};
 use rustix::{
     fs::{self, Mode, OFlags},
     io::Errno,
-    net::{RecvFlags, recv},
+    net::{AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair},
     process::{DumpableBehavior, set_dumpable_behavior},
     thread::{
         CapabilitySet, CapabilitySets, Gid, Uid, remove_capability_from_bounding_set,
@@ -34,12 +34,15 @@ use std::{
     ffi::OsString,
     io,
     os::fd::{AsFd, OwnedFd},
-    process::Command,
+    path::Path,
+    process::{Command, Stdio},
     sync::Barrier,
     thread,
 };
 
-/// `--open-detach UID GID`.
+/// A helper in no cgroup of its own, as tests run it.
+const NO_CELL: &str = "-";
+/// `--open-detach UID GID CELL`.
 pub(crate) const DETACH: &str = "--open-detach";
 /// `--open UID GID`.
 pub(crate) const HELPER: &str = "--open";
@@ -50,10 +53,71 @@ const REQUEST: usize = 8;
 /// The only way an object is opened: a name for it, no access to it.
 const FLAGS: i32 = libc::O_PATH | libc::O_CLOEXEC;
 
+/// What the supervisor writes to limit the helper.
+const LIMITS: [&str; 4] = [
+    "memory.max",
+    "memory.oom.group",
+    "memory.swap.max",
+    "pids.max",
+];
+
+/// The supervisor limits the helper's cgroup. A controller turned on before
+/// the cgroup was made left its files root's; one turned on later, by the
+/// supervisor, gives it the files itself.
+fn give_limits(cell: &Path, user: u32, group: u32) -> io::Result<()> {
+    for file in LIMITS {
+        match std::os::unix::fs::chown(cell.join(file), Some(user), Some(group)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Start the helper of the volume mounted at `mount`, in the cgroup `cell`,
+/// and return the control socket its lanes go to.
+pub(crate) fn start(mount: &OwnedFd, cell: &Path, user: u32, group: u32) -> io::Result<OwnedFd> {
+    let (ours, theirs) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let status = Command::new("/proc/self/exe")
+        .arg(DETACH)
+        .args([user.to_string(), group.to_string()])
+        .arg(cell)
+        .stdin(Stdio::from(theirs))
+        .stdout(Stdio::from(mount.try_clone()?))
+        .status()?;
+    if status.success() {
+        Ok(ours)
+    } else {
+        Err(io::Error::other(format!("the open helper: {status}")))
+    }
+}
+
 pub(crate) fn detach(args: &[OsString]) -> io::Result<()> {
+    let [user, group, cell] = args else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if cell != NO_CELL {
+        let cell = Path::new(cell);
+        if let Err(e) = std::fs::create_dir(cell)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        give_limits(cell, word(user)?, word(group)?)?;
+        // What this starts is in the same cgroup.
+        std::fs::write(cell.join("cgroup.procs"), "0")?;
+    }
     Command::new("/proc/self/exe")
         .arg(HELPER)
-        .args(args)
+        .args([user, group])
+        // It outlives its starter, whose caller may wait for this pipe to
+        // close. The first lane brings the server's.
+        .stderr(Stdio::null())
         .spawn()
         .map(drop)
 }
@@ -67,8 +131,6 @@ pub(crate) fn serve(args: &[OsString]) -> io::Result<()> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mount = fs::openat(io::stdout(), c".", flags, Mode::empty())?;
     drop_to(Uid::from_raw(word(user)?), Gid::from_raw(word(group)?))?;
-    let pid = std::process::id().to_le_bytes();
-    crate::handover::send(io::stdin(), &pid, &[])?;
     let (first, rest) = lanes()?;
     serve_lanes(&mount, &first, &rest, &filter().map_err(io::Error::other)?)
 }
@@ -82,7 +144,10 @@ fn lanes() -> io::Result<(OwnedFd, Vec<OwnedFd>)> {
         Ok((usize::from(u8::from_le_bytes(count)), lane))
     };
     let other = || io::Error::other("a lane count that is none");
-    let (count, first) = next()?;
+    let mut count = [0u8];
+    let (_, [first, errors]) = crate::handover::receive::<2>(io::stdin(), &mut count)?;
+    rustix::stdio::dup2_stderr(errors)?;
+    let count = usize::from(u8::from_le_bytes(count));
     if !(1..=MAX_LANES).contains(&count) {
         return Err(other());
     }
@@ -178,6 +243,11 @@ fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
         libc::SYS_close,
         libc::SYS_exit,
         libc::SYS_exit_group,
+        // A thread that calls exit while another is exiting waits here.
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_pause,
+        #[cfg(not(target_arch = "x86_64"))]
+        libc::SYS_ppoll,
         libc::SYS_rt_sigreturn,
         libc::SYS_rt_sigprocmask,
         libc::SYS_sigaltstack,

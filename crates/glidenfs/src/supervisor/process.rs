@@ -169,6 +169,7 @@ fn send(control: &UnixStream, listener: &TcpListener, handed: Option<&Handed>) -
     let mut fds = vec![listener.as_fd()];
     if let Some(h) = handed {
         fds.extend([h.namespace.as_fd(), h.tree.as_fd(), h.private.as_fd()]);
+        fds.extend(h.lanes.iter().map(AsFd::as_fd));
     }
     crate::handover::send(control, b"L", &fds)
 }

@@ -28,6 +28,7 @@ pub const MAX_LANES: usize = 16;
 /// used.
 pub fn lanes(workers: usize) -> (k: usize)
     ensures
+        workers >= 1 ==> k as int == if workers > 16 { 16 } else { workers as int },
         1 <= k <= MAX_LANES,
         1 <= workers ==> k <= workers,
         workers <= MAX_LANES ==> k >= workers,
@@ -39,6 +40,27 @@ pub fn lanes(workers: usize) -> (k: usize)
     } else {
         workers
     }
+}
+
+/// Worker threads of one server process, shared equally by its exports.
+pub const PROCESS_WORKERS: usize = 1024;
+
+/// The lanes of each export of a process set up for `exports`: its share of
+/// the workers, capped.
+pub open spec fn lanes_of_exports(exports: int) -> int {
+    if 1024int / exports > 16 { 16 } else { 1024int / exports }
+}
+
+/// The lanes of each export when `exports` share one process's workers.
+pub fn lanes_of(exports: usize) -> (k: usize)
+    requires 1 <= exports <= 256,
+    ensures
+        k == lanes_of_exports(exports as int),
+        1 <= k <= MAX_LANES,
+{
+    assert(1024int / exports as int >= 4) by (nonlinear_arith)
+        requires 1 <= exports <= 256;
+    lanes(PROCESS_WORKERS / exports)
 }
 
 } // verus!

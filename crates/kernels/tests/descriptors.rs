@@ -17,7 +17,7 @@ fn every_plan_fits_the_limit_and_keeps_room_beside_the_open_files() {
                 continue;
             };
             let held = STANDING
-                + PER_EXPORT * exports
+                + (PER_EXPORT + glidenfs_kernels::handle::lanes_of(exports)) * exports
                 + PER_CONNECTION * p.connections
                 + p.writeback
                 + p.transient
@@ -34,8 +34,8 @@ fn every_plan_fits_the_limit_and_keeps_room_beside_the_open_files() {
 /// systemd's hard limit; 4,096 is the fixture guest's.
 #[test]
 fn a_service_default_serves_over_a_hundred_thousand_open_files() {
-    assert_eq!(minimum(1), 96);
-    assert_eq!(minimum(2), 152);
+    assert_eq!(minimum(1), 112);
+    assert_eq!(minimum(2), 184);
     let opens = |limit, exports| plan(limit, exports).map(|p| p.opens);
     assert_eq!(opens(524_288, 1), Some(130_941));
     assert!(opens(524_288, 2).is_some_and(|n| n > 100_000));

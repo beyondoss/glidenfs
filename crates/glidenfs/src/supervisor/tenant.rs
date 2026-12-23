@@ -102,8 +102,13 @@ impl Tenant {
     /// Give up everything held for a stopped export: with it go the last
     /// descriptors of its volume and its cgroup.
     pub(super) fn release(self) {
-        if let Some(Err(e)) = self.cell.as_ref().map(Cell::remove) {
-            report(format_args!("export {}: {e}", self.port));
+        let Self {
+            volume, cell, port, ..
+        } = self;
+        // The lanes go first: the open helper ends with them.
+        drop(volume);
+        if let Some(Err(e)) = cell.as_ref().map(Cell::remove) {
+            report(format_args!("export {port}: {e}"));
         }
     }
 

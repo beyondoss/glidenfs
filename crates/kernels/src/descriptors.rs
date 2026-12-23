@@ -4,6 +4,7 @@
 //! succeeds exactly for limits of at least [`minimum`].
 // Verus generates undocumented accessors.
 #![allow(missing_docs)]
+use crate::handle::lanes_of;
 use vstd::prelude::*;
 
 verus! {
@@ -12,7 +13,8 @@ verus! {
 pub const MAX_EXPORTS: usize = 256;
 /// Standard streams, the control pipe and files held briefly at startup.
 pub const STANDING: usize = 8;
-/// A listener, the export root and the revocation marker's directory.
+/// A listener, the export root and the revocation marker's directory; an
+/// export also has a socket for each lane of its open helper (`handle`).
 pub const PER_EXPORT: usize = 3;
 /// A socket and the two eventfds that may wake its threads.
 pub const PER_CONNECTION: usize = 3;
@@ -85,7 +87,8 @@ pub open spec fn connections_floor(exports: int) -> int {
 
 /// The least limit that serves `exports`.
 pub open spec fn minimum_of(exports: int) -> int {
-    STANDING + PER_EXPORT * exports + PER_CONNECTION * connections_floor(exports) + exports
+    STANDING + PER_EXPORT * exports + exports * crate::handle::lanes_of_exports(exports)
+        + PER_CONNECTION * connections_floor(exports) + exports
         + MIN_TRANSIENT + exports * (2 * MIN_TABLE)
 }
 
@@ -97,7 +100,11 @@ pub fn minimum(exports: usize) -> (least: usize)
     let connections = if 2 * exports > 8 { 2 * exports } else { 8 };
     assert(exports * (2 * MIN_TABLE) == 52 * exports) by (nonlinear_arith)
         requires MIN_TABLE == 26;
-    STANDING + PER_EXPORT * exports + PER_CONNECTION * connections + exports + MIN_TRANSIENT
+    let lanes = lanes_of(exports);
+    assert(exports * lanes <= 4096) by (nonlinear_arith)
+        requires exports <= 256, lanes <= 16;
+    STANDING + PER_EXPORT * exports + exports * lanes + PER_CONNECTION * connections + exports
+        + MIN_TRANSIENT
         + exports * (2 * MIN_TABLE)
 }
 
@@ -116,7 +123,8 @@ pub fn plan(limit: usize, exports: usize) -> (r: Option<Plan>)
         r matches Some(p) ==> {
             // Everything that can be held at once fits the limit: each export's
             // table is counted twice, for its nodes and its data descriptors.
-            &&& STANDING + PER_EXPORT * exports + PER_CONNECTION * p.connections + p.writeback
+            &&& STANDING + PER_EXPORT * exports + exports * crate::handle::lanes_of_exports(exports as int)
+                + PER_CONNECTION * p.connections + p.writeback
                 + p.transient + exports * (2 * p.table) <= limit
             // Open files and unflushed writes never fill the table, so a full
             // table is one that waiting can help.

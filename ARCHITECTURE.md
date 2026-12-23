@@ -1073,19 +1073,41 @@ during service or shutdown makes the exit unsuccessful. This flushes files
 to the mounted filesystem. Draining GlideFS to object storage remains the
 storage owner's responsibility.
 
+## The open helper
+
+Each volume has one helper (`glidenfs-prepare --open`) that opens an object by
+its ext4 handle, inode and generation. The export's process cannot: the call
+needs `CAP_DAC_READ_SEARCH` in the host's user namespace. The preparation
+program starts it on the export's idmapped `v000` mount, in the cgroup
+`export-BASE.open`, and hands the supervisor its control socket. The supervisor
+gives it one socket pair a lane, `min(16, workers)` of them, and hands every
+process of the export the other ends. One thread answers each lane, one request
+at a time, with a descriptor that only names the object (`O_PATH`). It ends
+when the last copy of any lane closes, never serving with fewer. An export does
+not say `READY` unless the helper opens its `v000`.
+
+The helper runs as the supervisor's user with that one capability, an empty
+bounding set, not dumpable and under a seccomp allowlist. It refuses inodes
+below 11: 2 is the volume root, whose mode a holder could widen, and the rest
+are the file system's own. A compromised export can name anything on its own
+file system from inode 11 up, `private/` and `lost+found` included. That gives
+it nothing new: it holds the `v000` and `private` mounts already, `lost+found`
+holds only that volume's orphans, and `..` leads out of neither mount. It can
+reach no other file system.
+
 ## Descriptors
 
 At start the server raises its soft `RLIMIT_NOFILE` to the hard limit and
 divides it (`glidenfs_kernels::descriptors`, Verus). It refuses to start below
-`16 + 62 * exports` for four exports or more (96 for one, 152 for two, 208 for
-three), and
-names the number. The plan proves that everything below, held at once, fits the
+`16 + (62 + lanes) * exports` for four exports or more (112 for one, 184 for two,
+256 for three), where `lanes` is `min(16, 1024 / exports)`, and names the number. The plan proves that everything below, held at once, fits the
 limit.
 
 | Consumer | Descriptors | At most |
 | --- | --- | --- |
 | Standard streams, control pipe, startup files | 8 | 8 |
 | Listener, export root, revocation marker directory | 3 per export | 768 |
+| Lanes to the volume's open helper | `lanes` per export | 1,024 |
 | Connections: socket, reader's eventfd, callback eventfd | 3 each | 512 connections |
 | Writeback witnesses | 1 each | 1,024, 128 per export |
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 9,216: six for each of 512 readers and 1,024 workers |

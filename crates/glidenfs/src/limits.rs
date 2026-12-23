@@ -97,4 +97,4 @@ pub(crate) const EXPORT_WORKERS: usize = 64;
 pub(crate) const WORKER_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Worker threads of one server process, shared equally by its exports.
-pub(crate) const PROCESS_WORKERS: usize = 1024;
+pub(crate) const PROCESS_WORKERS: usize = glidenfs_kernels::handle::PROCESS_WORKERS;

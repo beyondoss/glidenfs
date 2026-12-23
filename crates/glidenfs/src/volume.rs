@@ -88,6 +88,8 @@ mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
 mod open;
+mod opener;
+pub(crate) use opener::Opener;
 mod permission;
 #[cfg(test)]
 mod persistent_rows;
