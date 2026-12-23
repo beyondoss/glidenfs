@@ -50,11 +50,11 @@ pub use bounded::{Bounded, Full, Limit, Weigh};
 pub use drive::{Host, drive};
 pub use files::View;
 pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Sets, Share, Stable, StateId};
-pub use plan::{At, Done, Entry, ObjectKind, Outcome, Plan, Ticket, Turn, Undo, Work};
+pub use plan::{At, Done, Entry, ObjectKind, Outcome, Plan, Table, Ticket, Turn, Undo, Work};
 pub use recovery::{Recovered, Recovery};
 pub use reply::{Change, Flags, Res, Status};
 pub use session::{Admission, Admitted, Arrival, Sequence, SessionView};
 pub use state::{
-    CACHED_REPLY_BYTES, Limits, RECORD_BYTES, SESSION_BYTES, SLOT_BYTES, SLOTS, State,
+    CACHED_REPLY_BYTES, Limits, RECORD_BYTES, RECORDS, SESSION_BYTES, SLOT_BYTES, SLOTS, State,
 };
 pub use types::{Caller, Channel, ClientId, Conn, Handle, Key, RequestId, SessionId, Types, User};

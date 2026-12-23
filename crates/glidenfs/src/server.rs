@@ -19,6 +19,7 @@ use crate::{
     report::{Counter, joined, report},
     rpc::{self, stream::socket::Socket, workers::StopOnPanic},
 };
+pub(crate) use access::MOST_PEERS;
 use access::{Access, Admitted};
 use glidenfs_kernels::{admission::Principal, claim::port_admission};
 #[cfg(any(test, feature = "fixture"))]
@@ -600,19 +601,19 @@ mod production {
 
     // Kept: startup-argument decoding and the non-fixture build refusal; the integration tests build with the fixture feature, so no wire test reaches this.
     #[test]
-    fn attested_grants_are_one_to_sixty_four_peers_on_a_path() {
+    fn attested_grants_are_one_to_1024_peers_on_a_path() {
         let path = Ipv4Addr::new(10, 1, 0, 1);
         assert!(attested(path, "10.1.0.2").is_ok());
         assert!(attested(path, "").is_err());
         assert!(attested(path, "10.1.0.2,nope").is_err());
         let list = |n: u32| {
             (0..n)
-                .map(|i| format!("10.1.1.{i}"))
+                .map(|i| format!("10.1.{}.{}", i / 256, i % 256))
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        assert!(attested(path, &list(64)).is_ok());
-        assert!(attested(path, &list(65)).is_err());
+        assert!(attested(path, &list(1024)).is_ok());
+        assert!(attested(path, &list(1025)).is_err());
         assert!(tenant_path("0.0.0.0").is_err());
         assert!(tenant_path("255.255.255.255").is_err());
         assert!(tenant_path("::1").is_err());

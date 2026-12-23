@@ -233,10 +233,10 @@ fn progress_extends_recovery_but_cannot_hold_it_indefinitely() -> Result<()> {
     Ok(())
 }
 
-// §8.4.3: a book at its limit delays a new completion without losing a
-// record, and takes it once there is room.
+// §8.4.3: a book full of records grace still waits for delays a new client
+// without losing a record, and takes it once there is room.
 #[test]
-fn full_snapshot_delays_new_completions_without_losing_prior_records() -> Result<()> {
+fn full_snapshot_delays_new_clients_without_losing_prior_records() -> Result<()> {
     let book = Book::new()?;
     {
         let mut records = Records::load(&std::fs::File::open(&book.0.root)?, KEY, |epoch| {
@@ -252,8 +252,7 @@ fn full_snapshot_delays_new_completions_without_losing_prior_records() -> Result
     let before = book.on_disk()?;
     assert_eq!(before.len(), LIMIT);
     let f = book.boot()?;
-    let mut next = client(&f, b"next")?;
-    assert_eq!(complete(&f, &mut next)?, crate::status::DELAY.0);
+    assert_eq!(client(&f, b"next").err(), Some(crate::status::DELAY));
     assert_eq!(book.on_disk()?, before);
     // Grace over, the absent clients' records go and there is room.
     for second in 0..=LIMIT as u64 {

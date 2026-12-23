@@ -3,6 +3,7 @@
 
 use super::{Claimants, Held, Holding, Named, Wants};
 use crate::op::{Locker, MAX_OWNER, StateId};
+use crate::plan::Table;
 use crate::reply::{Res, Status};
 use crate::room::Room;
 use crate::session::Next;
@@ -250,10 +251,15 @@ impl<T: Types> State<T> {
             !new || self.tally.locks < self.limits.lock_states && self.states.fits(&who, 1, weight);
         let ranges = change.fits(self, &who);
         if !states || !ranges {
-            let room = if states { Room::Ranges } else { Room::States };
-            return self
-                .make_room(ctx, key, room)
-                .unwrap_or(Next::fail(Status::ServerFault));
+            let (room, table) = if states {
+                (Room::Ranges, Table::Ranges)
+            } else {
+                (Room::States, Table::LockStates)
+            };
+            return self.make_room(ctx, key, room).unwrap_or_else(|| {
+                ctx.out.full = Some(table);
+                Next::fail(Status::ServerFault)
+            });
         }
         let stateid = match target.state {
             Some(id) => {

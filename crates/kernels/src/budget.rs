@@ -75,4 +75,60 @@ pub proof fn release_then_acquire(used: nat, floor: nat, ceiling: nat, shared: n
 {
 }
 
+/// The fore slots every session is left room for (§18.36.3 lets the server
+/// grant fewer than asked, never more).
+pub const ASSURED_SLOTS: u32 = 16;
+
+/// What a session of `slots` fore slots is charged: `session` bytes and
+/// `slot` bytes for each.
+pub open spec fn charge(slots: u32, session: u64, slot: u64) -> int {
+    session + slots * slot
+}
+
+/// The fore slots to grant a session that asks for `asked`, with `free` bytes
+/// of reply cache left and `others` sessions still to leave room for.
+pub fn grant_slots(asked: u32, free: u64, others: u64, session: u64, slot: u64) -> (slots: u32)
+    requires
+        asked <= 64,
+        others <= 0x10_0000,
+        session <= 0x10_0000,
+        slot <= 0x10_0000,
+    ensures
+        slots == asked || slots == ASSURED_SLOTS,
+        slots <= asked,
+        // Never fewer than the assured number, of what is asked for.
+        slots >= ASSURED_SLOTS || slots == asked,
+        // Liveness: while every other session and this one fit at the assured
+        // size, they still do after the grant, so none is refused for the
+        // slots another was given.
+        free >= (others + 1) * charge(ASSURED_SLOTS, session, slot)
+            ==> free - charge(slots, session, slot)
+                >= others * charge(ASSURED_SLOTS, session, slot),
+{
+    if asked <= ASSURED_SLOTS {
+        proof {
+            assert(asked * slot <= 16 * slot) by (nonlinear_arith)
+                requires asked <= 16;
+            assert((others + 1) * (session + 16 * slot)
+                == others * (session + 16 * slot) + (session + 16 * slot)) by (nonlinear_arith);
+        }
+        return asked;
+    }
+    assert(16 * slot <= 0x100_0000) by (nonlinear_arith)
+        requires slot <= 0x10_0000;
+    let assured = session + 16 * slot;
+    assert(others * assured <= 0x10_0000 * 0x110_0000) by (nonlinear_arith)
+        requires others <= 0x10_0000, assured <= 0x110_0000;
+    assert(asked * slot <= 64 * 0x10_0000) by (nonlinear_arith)
+        requires asked <= 64, slot <= 0x10_0000;
+    proof {
+        assert((others + 1) * assured == others * assured + assured) by (nonlinear_arith);
+    }
+    if others * assured + session + asked as u64 * slot <= free {
+        asked
+    } else {
+        ASSURED_SLOTS
+    }
+}
+
 } // verus!

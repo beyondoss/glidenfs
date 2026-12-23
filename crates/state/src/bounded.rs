@@ -242,4 +242,9 @@ impl<K: Copy + Ord, V: Weigh> Bounded<K, V> {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Bytes still to be had.
+    pub fn free_bytes(&self) -> usize {
+        self.limit.bytes.saturating_sub(self.bytes)
+    }
 }

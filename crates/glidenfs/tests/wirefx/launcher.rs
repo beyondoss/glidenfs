@@ -387,6 +387,46 @@ fn a_peer_left_off_the_add_is_refused_whatever_the_folder_says() -> Res<()> {
     Ok(())
 }
 
+// A volume many sandboxes mount names each of them: 1,024 peers in one ADD.
+#[test]
+fn an_add_names_a_thousand_peers() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-peers", 1)?;
+    let folder = &folders[0];
+    let mut server = Launched::with_flags(1, &["--recovery", "--attested"], &[])?;
+    server.expect("READY")?;
+    let listed = |count: u32| -> String {
+        (0..count)
+            .map(|i| format!("10.200.{}.{},", i / 256, i % 256))
+            .collect()
+    };
+    let others = listed(1023);
+    let root = folder.root.display();
+    // One more than the clients an export records is refused.
+    server.tell(&format!(
+        "ADD 127.0.0.2 {} {root} {}127.0.0.1 direct",
+        folder.port,
+        listed(1024)
+    ))?;
+    server.expect(&format!("REFUSED ADD 127.0.0.2 {} invalid", folder.port))?;
+    server.tell(&format!(
+        "ADD 127.0.0.2 {} {root} {others}127.0.0.1 direct",
+        folder.port
+    ))?;
+    server.expect(&format!("READY 127.0.0.2 {}", folder.port))?;
+    // The last one listed is served: its connection stays open.
+    let mut peer =
+        std::net::TcpStream::connect(("127.0.0.2", folder.port)).map_err(|e| e.to_string())?;
+    peer.set_read_timeout(Some(Duration::from_secs(1)))
+        .map_err(|e| e.to_string())?;
+    let read = std::io::Read::read(&mut peer, &mut [0]);
+    assert!(
+        read.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "the last peer listed was turned away"
+    );
+    Ok(())
+}
+
 // The supervisor, or the export's process, is killed as the export starts, as
 // it serves, as it stops and after. Whatever died, the folder is let go, the
 // next ADD serves it, and the client reclaims what it held.

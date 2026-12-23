@@ -1,0 +1,13 @@
+model: book-dead
+unreached: reaches: session created
+--- a/crates/state/src/room.rs
++++ b/crates/state/src/room.rs
+@@ -42,7 +42,7 @@
+     fn occupies(&self, id: ClientId, room: Room) -> bool {
+         match room {
+             Room::Clients => true,
+-            Room::Records => self.clients.get(id).is_some_and(|c| c.confirmed),
++            Room::Records => false,
+             Room::Sessions => self.sessions.by(&id).next().is_some(),
+             Room::States => !self.of_client(id).is_empty(),
+             Room::Ranges => self

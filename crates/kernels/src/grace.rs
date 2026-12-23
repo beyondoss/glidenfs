@@ -109,6 +109,41 @@ pub fn complete(already: bool) -> (result: Completion)
     }
 }
 
+/// What a client about to be confirmed gets of the recovery book.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Place {
+    /// It has a place, or takes a free one.
+    Take,
+    /// No place is free, and some are held for records grace still waits for,
+    /// which it gives up at its deadline: ask again (NFS4ERR_DELAY).
+    Wait,
+    /// Every place is a live client's (NFS4ERR_NOSPC).
+    Full,
+}
+
+/// A confirmed client holds one place from its CREATE_SESSION on, so that no
+/// later write of its record can find the book full (RFC 8881 §15.2 gives
+/// RECLAIM_COMPLETE no such error). `held` places are taken, `known` says one
+/// of them is this owner's, `unclaimed` that some are records nobody has come
+/// back for, and the book holds `limit`.
+pub fn place(held: usize, known: bool, unclaimed: bool, limit: usize) -> (verdict: Place)
+    ensures
+        verdict is Take <==> (known || held < limit),
+        verdict is Wait <==> (!known && held >= limit && unclaimed),
+        // Taking never overfills: an owner that has a place takes no second.
+        verdict is Take && held <= limit ==> held + (if known { 0int } else { 1int }) <= limit,
+        // Liveness: with a place free, or one's own, the client is admitted.
+        held == 0 && limit > 0 ==> verdict is Take,
+{
+    if known || held < limit {
+        Place::Take
+    } else if unclaimed {
+        Place::Wait
+    } else {
+        Place::Full
+    }
+}
+
 /// Completing removes one record from the set of clients grace waits for, so
 /// grace ends once every pending client completes or is withdrawn at the
 /// deadline: the ranking is the size of that set.

@@ -4,9 +4,9 @@
 use super::*;
 use crate::model::world::bit;
 use Witness::{
-    BadStateid, ClientGone, FileOpen, Freed, LockDenied, LockRange, Locked, OpenFailed, Opened,
-    RangeBound, RecallWaits, Recalled, Reclaimed, Replaced, Revoked, ShareDenied, TableFull,
-    Unlocked, Written,
+    BadStateid, ClientGone, Created, FileOpen, Freed, LockDenied, LockRange, Locked, OpenFailed,
+    Opened, RangeBound, RecallWaits, Recalled, Reclaimed, Replaced, Revoked, ShareDenied,
+    TableFull, Unlocked, Written,
 };
 use glidenfs_kernels::grace::Kind;
 
@@ -130,6 +130,32 @@ fn ranges(all: &mut Vec<Scenario>) {
     ];
     s.limits.ranges_per_state = 1;
     s.errors = 0;
+    all.push(s);
+}
+
+/// The recovery book's places (§18.36): one client records, another asks.
+/// `mut_book_unchecked`, `mut_book_keeps_dead`.
+fn book(all: &mut Vec<Scenario>) {
+    // `id` is what EXCHANGE_ID answers: it follows the setup calls.
+    let second = |id| {
+        vec![
+            bare(1, exchange(1, 1)),
+            after(1, bare(1, create_session(ClientId(id)))),
+        ]
+    };
+    let mut s = base("book-full", 1, second(110), &[TableFull]);
+    s.recovery = Some(&[]);
+    s.limits.records = 1;
+    s.crashes = 0;
+    all.push(s);
+
+    // The one that records is dead, its state kept: its place is given up.
+    let mut s = base("book-dead", 1, second(111), &[Created]);
+    s.recovery = Some(&[]);
+    s.setup = vec![call(0, 0, 1, &[open(A, BOTH, 0)])];
+    s.limits.records = 1;
+    s.ticks = &[10];
+    s.crashes = 0;
     all.push(s);
 }
 
@@ -387,6 +413,7 @@ fn others(all: &mut Vec<Scenario>) {
 pub fn scenarios() -> Vec<Scenario> {
     let mut all = Vec::new();
     caps(&mut all);
+    book(&mut all);
     ranges(&mut all);
     records(&mut all);
     taken_again(&mut all);

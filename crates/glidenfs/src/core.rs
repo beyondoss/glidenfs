@@ -139,6 +139,11 @@ pub(crate) struct Core {
     digest: Digest,
     /// OPENs answered SERVERFAULT: the export's open table was full.
     open_refused: crate::report::Counter,
+    /// Refusals by State's other full tables: client places, lock stateids,
+    /// ranges.
+    places_refused: crate::report::Counter,
+    locks_refused: crate::report::Counter,
+    ranges_refused: crate::report::Counter,
 }
 
 /// What [`Core::admit`] says.
@@ -205,7 +210,32 @@ impl Core {
             clock: Default::default(),
             digest: Digest::new(digest_key),
             open_refused: crate::report::Counter::new(),
+            places_refused: crate::report::Counter::new(),
+            locks_refused: crate::report::Counter::new(),
+            ranges_refused: crate::report::Counter::new(),
         })
+    }
+
+    /// Tell the operator a table of State refused for want of room.
+    fn refused_full(&self, table: state::Table) {
+        let (counter, name, why) = match table {
+            state::Table::ClientPlaces => (
+                &self.places_refused,
+                "client_places_refused",
+                "every client record is a client's",
+            ),
+            state::Table::LockStates => (
+                &self.locks_refused,
+                "lock_table_refused",
+                "no record left for a lock owner",
+            ),
+            state::Table::Ranges => (
+                &self.ranges_refused,
+                "range_table_refused",
+                "no record left for a locked range",
+            ),
+        };
+        counter.bump(name, &why);
     }
 
     /// The name State knows the client of `co_ownerid` by.
@@ -662,6 +692,9 @@ impl Host<Server> for Run<'_, '_, '_> {
             self.core.backchannels.close(session);
         }
         drop(state);
+        if let Some(table) = outcome.full.take() {
+            self.core.refused_full(table);
+        }
         outcome
     }
 

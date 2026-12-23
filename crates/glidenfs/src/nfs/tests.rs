@@ -17,6 +17,7 @@ mod independent_b_red;
 mod independent_c;
 mod lifecycle_rows;
 mod lifecycle_wire;
+mod limits;
 mod mutants;
 mod mutants_durable;
 mod mutants_namespace;

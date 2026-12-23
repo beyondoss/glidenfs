@@ -40,6 +40,8 @@ pub fn drive<T: Types>(
             retired,
             replies,
             ended,
+            // The host took it in `locked`.
+            full: _,
         } = outcome;
         for session in ended {
             host.session_ended(session);

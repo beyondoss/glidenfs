@@ -136,7 +136,10 @@ pub(super) fn tenant_path(addr: &str) -> io::Result<Ipv4Addr> {
     Ok(addr)
 }
 
-/// The peers the host attests on `path`, 1 to 64 addresses.
+/// The most peers a grant attests: as many clients as an export records.
+pub(crate) const MOST_PEERS: usize = glidenfs_state::RECORDS;
+
+/// The peers the host attests on `path`, 1 to [`MOST_PEERS`] addresses.
 pub(super) fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
     #[cfg(not(feature = "fixture"))]
     if path.is_loopback() {
@@ -148,7 +151,7 @@ pub(super) fn attested(path: Ipv4Addr, peers: &str) -> io::Result<Grant> {
         .collect::<Result<Vec<_>, _>>()
         // discard: the usage error names the grammar, not the parse failure
         .map_err(|_| usage())?;
-    if !(1..=64).contains(&peers.len()) {
+    if !(1..=MOST_PEERS).contains(&peers.len()) {
         return Err(usage());
     }
     Ok(Grant::Attested {

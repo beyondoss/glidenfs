@@ -28,6 +28,9 @@ pub const SLOT_BYTES: usize = CACHED_REPLY_BYTES + IDENTITY_BYTES + DIGEST_BYTES
 /// Reserved for a session beside its slots: its record and its connections.
 pub const SESSION_BYTES: usize = 1024;
 
+/// Clients one export records for a restart, and so how many it serves.
+pub const RECORDS: usize = 1024;
+
 /// The limits of one export.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Limits {
@@ -59,6 +62,9 @@ pub struct Limits {
     pub witnesses: usize,
     /// Courtesy clients kept at once.
     pub courtesy: usize,
+    /// Places in the recovery book: confirmed clients and records nobody has
+    /// come back for.
+    pub records: usize,
     /// The lease, in the unit of the time given to `step`.
     pub lease: u64,
 }
@@ -86,6 +92,7 @@ impl Limits {
             forgotten: 1 << 16,
             witnesses: 4096,
             courtesy: 128,
+            records: RECORDS,
             lease: 90,
         }
     }

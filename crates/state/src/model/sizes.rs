@@ -9,7 +9,7 @@ use crate::{
     drive,
 };
 use crate::{Entry, ObjectKind};
-use glidenfs_kernels::{admission::Principal, session_replay::identity};
+use glidenfs_kernels::{admission::Principal, budget::ASSURED_SLOTS, session_replay::identity};
 use std::{println, sync::Arc, vec::Vec};
 
 /// `drive` over a disk that always succeeds.
@@ -137,32 +137,51 @@ fn create_session(client: u64, fresh: u128, slots: u32) -> Op<M> {
     }
 }
 
-/// Session memory: with the production limits an export holds well over 256
-/// sessions of 32 slots, and refuses the rest with NOSPC before it passes
-/// 64 MiB.
+/// Session memory: with the production limits every client the book can hold
+/// gets a session inside 64 MiB. The first get the 64 slots they ask for, as
+/// many as leave the rest 16 each, and past the budget is refused with NOSPC.
 #[test]
-fn an_export_holds_hundreds_of_full_sessions() {
+fn an_export_holds_a_session_for_every_recorded_client() {
     let mut server = Server::new();
-    let limit = server.state.limits.sessions;
-    let mut granted = 0;
-    for n in 0..1024_u32 {
+    let (limit, records) = (server.state.limits.sessions, server.state.limits.records);
+    let ask = |server: &mut Server, n: u32| {
         let id = u64::from(n) + 1;
         server.alone(n % 8, exchange(id));
-        match server.alone(n % 8, create_session(id, 10_000 + u128::from(n), SLOTS)) {
-            Some(Res::Session { fore, .. }) if fore.slots == SLOTS => granted += 1,
-            Some(Res::Failed(Status::NoSpace)) => break,
+        server.alone(n % 8, create_session(id, 10_000 + u128::from(n), SLOTS))
+    };
+    let mut full = 0;
+    for n in 0..u32::try_from(records).expect("records") {
+        match ask(&mut server, n) {
+            Some(Res::Session { fore, .. }) if fore.slots == SLOTS => {
+                assert_eq!(full, n, "64 slots after 16 were granted");
+                full += 1;
+            }
+            Some(Res::Session { fore, .. }) if fore.slots == ASSURED_SLOTS => {}
             other => panic!("session {n}: {other:?}"),
         }
     }
     println!(
-        "{granted} sessions of {SLOTS} slots, {} bytes of {}",
+        "{full} of {records} sessions have {SLOTS} slots, {} bytes of {}",
         server.state.sessions.bytes(),
         limit.bytes
     );
-    assert!(granted >= 256);
+    let charge = |slots: u32| SESSION_BYTES + slots as usize * SLOT_BYTES;
     assert_eq!(
-        granted,
-        limit.bytes / (SESSION_BYTES + SLOTS as usize * SLOT_BYTES)
+        full as usize,
+        (limit.bytes - records * charge(ASSURED_SLOTS)) / (charge(SLOTS) - charge(ASSURED_SLOTS))
+    );
+    assert!(server.state.sessions.within());
+    // Past them, what is left is handed out and then refused.
+    let mut n = u32::try_from(records).expect("records");
+    let refusal = loop {
+        match ask(&mut server, n) {
+            Some(Res::Session { .. }) => n += 1,
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(refusal, Some(Res::Failed(Status::NoSpace))),
+        "{refusal:?}"
     );
     assert!(server.state.sessions.within());
     // A slot's record and a principal name of 256 bytes fit its overhead.

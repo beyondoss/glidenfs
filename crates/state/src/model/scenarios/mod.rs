@@ -318,6 +318,7 @@ fn base(
             forgotten: 1,
             witnesses: 4,
             courtesy: 2,
+            records: 6,
             lease: 10,
         },
         witnesses,

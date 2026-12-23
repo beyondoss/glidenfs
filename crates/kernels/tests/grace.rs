@@ -2,8 +2,8 @@
 //! 18.16.3, independent of the Verus proof. Run with `mut_complete_twice` or
 //! `mut_reclaim_after_complete` to see each rule go red.
 use glidenfs_kernels::grace::{
-    Admission, Completion, Io, Kind, Request, Standing, Under, admit, complete, forfeit, io,
-    reclaim_needed,
+    Admission, Completion, Io, Kind, Place, Request, Standing, Under, admit, complete, forfeit, io,
+    place, reclaim_needed,
 };
 
 #[test]
@@ -119,5 +119,28 @@ fn io_waits_in_grace_exactly_when_it_runs_under_no_held_state() {
         (false, Under::NoState, Io::Run),
     ] {
         assert_eq!(io(waiting, under), expected, "{waiting} {under:?}");
+    }
+}
+
+/// §8.4.3: the book records the clients that may reclaim. A place is one an
+/// owner holds already or a free one; else it is waited for only while grace
+/// may still give one up. `mut_place_overfills` turns this red.
+#[test]
+fn a_full_book_gives_a_new_owner_no_place() {
+    // (held, known, unclaimed, limit) and the verdict.
+    for (held, known, unclaimed, limit, verdict) in [
+        (0, false, false, 1, Place::Take),
+        (1, false, false, 2, Place::Take),
+        (2, true, false, 2, Place::Take),
+        (2, true, true, 2, Place::Take),
+        (2, false, true, 2, Place::Wait),
+        (2, false, false, 2, Place::Full),
+        (3, false, false, 2, Place::Full),
+    ] {
+        assert_eq!(
+            place(held, known, unclaimed, limit),
+            verdict,
+            "{held} of {limit}, known {known}, unclaimed {unclaimed}"
+        );
     }
 }

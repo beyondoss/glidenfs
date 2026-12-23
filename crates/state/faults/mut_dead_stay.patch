@@ -2,7 +2,7 @@ model: bug-dead-clients
 red: the dead make no one else be refused
 --- a/crates/state/src/room.rs
 +++ b/crates/state/src/room.rs
-@@ -51,6 +51,9 @@
+@@ -56,6 +56,9 @@
      /// run the request again. `None` when nobody is dead. The scan runs only
      /// when a table refuses.
      pub(crate) fn make_room(&mut self, ctx: &mut Ctx<T>, key: Key, room: Room) -> Option<Next<T>> {
@@ -11,4 +11,4 @@ red: the dead make no one else be refused
 +        }
          // A record of the client, or one the sender asks for itself.
          let who = match room {
-             Room::Clients | Room::Sessions => self.requests.get(key)?.caller.principal.clone(),
+             Room::Clients | Room::Sessions | Room::Records => {
