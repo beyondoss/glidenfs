@@ -1,12 +1,12 @@
 gate: private-not-the-private-id
 --- a/crates/prepare/src/checks.rs
 +++ b/crates/prepare/src/checks.rs
-@@ -97,7 +97,7 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
-             return Err(refused(root, NOT_A_VOLUME));
-         };
-         if inner.stx_mnt_id != stat.stx_mnt_id
--            || private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0)
-+            || private && inner.stx_mode & OTHERS != 0 && PRIVATE > 0
-         {
-             return Err(refused(root, NOT_A_VOLUME));
+@@ -101,7 +101,7 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
+         if inner.stx_mnt_id != stat.stx_mnt_id {
+             return Err(not_a_volume("not on the volume root's own mount"));
          }
+-        if private && (inner.stx_uid != PRIVATE || inner.stx_mode & OTHERS != 0) {
++        if private && inner.stx_mode & OTHERS != 0 && PRIVATE > 0 {
+             return Err(not_a_volume(&format!(
+                 "owned by {} with mode {:o}",
+                 inner.stx_uid,
