@@ -24,6 +24,7 @@ mod ranges;
 use arguments::{Arguments, Request, Then};
 use rustix::{
     net::{AddressFamily, SocketFlags, SocketType, socketpair},
+    process::{Resource, getrlimit, setrlimit},
     thread::{Gid, Uid, set_thread_groups, set_thread_res_gid, set_thread_res_uid},
 };
 use std::{
@@ -91,6 +92,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         return Err(io::Error::other("must run as root"));
     }
     mounts::require_util_linux()?;
+    open_files_to_the_limit()?;
     checks::apart(&args.exports)?;
     let claims = ranges::Claims::open(&args.claims)?;
     let mut ready = Vec::with_capacity(args.exports.len());
@@ -146,6 +148,14 @@ fn hand_to_running(ready: &[Prepared<'_>], asked: usize) -> io::Result<()> {
     } else {
         Err(io::Error::other("not every export was added"))
     }
+}
+
+/// Every export's four descriptors are held until the handover, which for the
+/// most a server takes is past the usual soft limit.
+fn open_files_to_the_limit() -> io::Result<()> {
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = limit.maximum;
+    Ok(setrlimit(Resource::Nofile, limit)?)
 }
 
 fn prepare<'a>(
