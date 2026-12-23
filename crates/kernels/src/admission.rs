@@ -431,7 +431,7 @@ pub const NEGOTIATING_PER_SOURCE: usize = 4;
 
 /// Most connections one source address may hold open on any listener.
 /// Linux `nconnect` opens up to 16 per mount, so 32 leaves a client two
-/// mounts of headroom. A grant names up to 64 peers or principals, so
+/// mounts of headroom. A grant names up to 1,024 peers or 64 principals, so
 /// without this one admitted peer could take all of an export's connections
 /// (verify/isolation-design.md 3.3).
 pub const CONNECTIONS_PER_SOURCE: usize = 32;

@@ -318,6 +318,19 @@ pub struct Outcome<T: Types> {
     pub replies: Vec<T::Reply>,
     /// Sessions that ended in this call, by any path.
     pub ended: Vec<SessionId>,
+    /// A table this call found full and refused for, for the operator.
+    pub full: Option<Table>,
+}
+
+/// A table whose refusals are counted (ARCHITECTURE.md).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Table {
+    /// The recovery book's places.
+    ClientPlaces,
+    /// Lock stateids.
+    LockStates,
+    /// Locked byte ranges.
+    Ranges,
 }
 
 impl<T: Types> Default for Outcome<T> {
@@ -328,6 +341,7 @@ impl<T: Types> Default for Outcome<T> {
             retired: Vec::new(),
             replies: Vec::new(),
             ended: Vec::new(),
+            full: None,
         }
     }
 }

@@ -4,13 +4,13 @@
 use crate::bounded::{Bounded, Limit, Weigh};
 use crate::plan::{Done, Owner, Work};
 use crate::reply::{Res, Status};
-use crate::session::Next;
+use crate::session::{Busy, Next};
 use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
     admission::Principal,
-    grace::{self, Admission, Completion, Kind, Request, Standing},
+    grace::{self, Admission, Completion, Kind, Place, Request, Standing},
 };
 
 /// One client's record as the previous instance left it.
@@ -135,6 +135,37 @@ impl Book {
 }
 
 impl<T: Types> State<T> {
+    /// Whether a confirmed, or confirming, client is `owner`'s.
+    fn has_place(&self, owner: &Vec<u8>) -> bool {
+        self.clients.by(owner).any(|id| {
+            self.clients
+                .get(id)
+                .is_some_and(|c| c.confirmed || c.busy == Some(Busy::Confirming))
+        })
+    }
+
+    /// What `owner`, about to be confirmed, gets of the book. A place is taken
+    /// by each owner with a confirmed or confirming client, and by each record
+    /// grace still waits for whose owner has not come back.
+    pub(crate) fn place_of(&self, owner: &Vec<u8>) -> Place {
+        let clients = self.clients.iter().filter(|(id, c)| {
+            c.confirmed
+                || c.busy == Some(Busy::Confirming)
+                    && self
+                        .record_of(&c.owner, true)
+                        .is_none_or(|other| other == *id)
+        });
+        let unclaimed = self
+            .book
+            .pending
+            .iter()
+            .filter(|(_, r)| !self.has_place(&r.owner))
+            .count();
+        let known = self.has_place(owner) || self.book.at(owner).is_some();
+        let held = clients.count().saturating_add(unclaimed);
+        grace::place(held, known, unclaimed > 0, self.limits.records)
+    }
+
     /// May `client` be given state now? `Ok(true)` when its record must first
     /// be made eligible (§8.4.3: on disk before the first new state).
     fn grace_verdict(&self, client: ClientId, reclaim: bool, now: u64) -> Result<bool, Status> {

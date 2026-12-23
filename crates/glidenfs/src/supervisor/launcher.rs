@@ -11,8 +11,9 @@ use std::{
     os::fd::{BorrowedFd, OwnedFd},
 };
 
-/// The longest line a launcher writes: a path, 64 peers and the settings.
-pub(super) const LINE_MAX: usize = 8192;
+/// The longest line a launcher writes: a path and the settings, and a grant of
+/// every peer it may name (15 characters and a comma each).
+pub(super) const LINE_MAX: usize = 8192 + 16 * crate::server::MOST_PEERS;
 /// The descriptors of one folder with owners: namespace, tree, private and the
 /// claim on its host ids.
 pub(super) const HANDED: usize = 4;

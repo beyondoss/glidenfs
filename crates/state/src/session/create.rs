@@ -2,17 +2,22 @@
 
 use super::{Busy, Next, Session, Stage};
 use crate::op::MAX_OPS;
-use crate::plan::{Done, Work};
+use crate::plan::{Done, Table, Work};
 use crate::reply::{Res, Status};
 use crate::room::Room;
-use crate::state::{CACHED_REPLY, Ctx, SLOTS, State};
+use crate::state::{CACHED_REPLY, Ctx, SESSION_BYTES, SLOT_BYTES, SLOTS, State};
 use crate::types::{Channel, ClientId, Conn, Key, SessionId, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
     admission::{Principal, same_principal},
+    budget,
+    grace::Place,
     principal as binding,
     session_replay::{Phase, Retry, Verdict, decide, finished, started},
 };
+
+/// The most book places `budget::grant_slots` reasons about.
+const MOST_PLACES: u64 = 1 << 20;
 
 /// The arguments of CREATE_SESSION.
 pub(crate) struct NewSession<T: Types> {
@@ -92,10 +97,16 @@ impl<T: Types> State<T> {
         if self.sessions.get(fresh).is_some() {
             return Next::fail(Status::Delay);
         }
+        if !confirming.confirmed
+            && self.book.enabled()
+            && let Some(next) = self.take_place(ctx, key, (client, serial), &confirming.owner)
+        {
+            return next;
+        }
         // Room first: the session is charged before the disk changes.
         // §18.36.3: only downwards.
         let fore = Channel {
-            slots: fore.slots.min(SLOTS),
+            slots: self.slots_for(fore.slots.min(SLOTS)),
             ops: fore.ops.min(MAX_OPS),
             cached: fore.cached.min(CACHED_REPLY),
             ..fore
@@ -113,6 +124,45 @@ impl<T: Types> State<T> {
             return Next::Done(self.open_session(client, serial, fresh));
         }
         self.write_confirmation(serial, fresh, confirming)
+    }
+
+    /// A place in the recovery book for the client being confirmed, or what
+    /// to do instead: give up a dead client's, wait for grace, or refuse.
+    fn take_place(
+        &mut self,
+        ctx: &mut Ctx<T>,
+        key: Key,
+        (client, serial): (ClientId, u32),
+        owner: &Vec<u8>,
+    ) -> Option<Next<T>> {
+        let verdict = self.place_of(owner);
+        if verdict == Place::Take {
+            return None;
+        }
+        if let Some(next) = self.make_room(ctx, key, Room::Records) {
+            return Some(next);
+        }
+        ctx.out.full = Some(Table::ClientPlaces);
+        if verdict == Place::Wait {
+            return Some(Next::fail(Status::Delay));
+        }
+        let res = Res::Failed(Status::NoSpace);
+        self.finish_create(client, serial, res.clone());
+        Some(Next::Done(res))
+    }
+
+    /// The fore slots of a new session: what is asked, or fewer when the rest
+    /// of the clients the book holds could not all be given theirs.
+    fn slots_for(&self, asked: u32) -> u32 {
+        let others = self.limits.records.saturating_sub(self.sessions.len() + 1);
+        let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        budget::grant_slots(
+            asked,
+            bytes(self.sessions.free_bytes()),
+            bytes(others).min(MOST_PLACES),
+            bytes(SESSION_BYTES),
+            bytes(SLOT_BYTES),
+        )
     }
 
     /// The principal check and the reply cache. `None` when the request is

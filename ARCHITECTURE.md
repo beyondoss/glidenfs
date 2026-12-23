@@ -394,15 +394,15 @@ Kerberos or attested (`admission::may_connect`, Verus; 32 keeps Linux
 `nconnect`, up to 16 per mount, legal), counted from accept; a 33rd is closed
 unanswered and a closed connection frees its place. Attested peers are
 admitted at accept and take no pre-authentication slot, but a grant names up
-to 64 of them, so each is held to the per-address cap. After revocation a
+to 1,024 of them, one for each client an export records, so each is held to
+the per-address cap. After revocation a
 connection that sends an RPC REPLY is closed like one that sends a call.
 Process-wide pools share one rule, `glidenfs_kernels::budget` (Verus), applied
 by `pool::Pool` and nothing else: each export has a floor no neighbour can take
 (`total / exports`, at most the ceiling), never exceeds its ceiling, and is
 refused, never queued, beyond either. Connections (512, ceiling 256, floor at
-least 2), writeback witness permits (1024, ceiling 128) and lock-owner records
-(16,384, ceiling 4096; a refused LOCK answers DELAY) all use it. A server whose
-floors do not fit a pool refuses to start. Lock ranges are bounded per export
+least 2) and writeback witness permits (1024, ceiling 128) use it. A server
+whose floors do not fit a pool refuses to start. Lock ranges are bounded per export
 only. The pool's bookkeeping is the kernel's too
 (`budget::shared_after_acquire` and `shared_after_release`, Verus).
 Each listener owns a single export rooted at `ROOT/v000`. Use a fresh,
@@ -628,7 +628,7 @@ lowers the 512. The `budget` kernel (Verus) grants those slots. The pools were
 made for one process shared by every export; with one export in each process
 nothing competes for the shared remainder, so the host-wide total is no longer
 512 but at most `exports` times one export's cap. The same holds for the
-writeback, lock-owner and courtesy pools. New connections over the limit close
+writeback and courtesy pools. New connections over the limit close
 without an RPC reply. Transient OS resource failures during poll, accept or
 connection thread spawn pause that listener for 100 ms. Fatal listener failures
 and worker panics stop that export's process, and the supervisor replaces it. A
@@ -795,9 +795,12 @@ bytes of the request, a 128-bit digest of the rest and the slot's record). It
 does not grow with `ca_maxrequestsize`, and the request is not copied whole. A
 server has 512 MiB for this; each export gets an equal share, at most 64 MiB,
 and a principal at most half the export's 1,024 sessions. A session is granted
-up to 64 slots (`SLOTS`), so a full export holds 283 sessions of 64 slots. A
-grant is never shrunk at CREATE_SESSION: a table with no room first gives up
-dead clients (`room.rs`), then answers NOSPC. A restarted client's new session
+what it asks up to 64 slots (`SLOTS`) while every other client the export
+records could still be given 16, and 16 otherwise
+(`budget::grant_slots`, Verus): 64 MiB holds 1,024 sessions of 16 slots, so no
+client is refused a session for the slots another was given. A table with no
+room first gives up dead clients (`room.rs`), then answers NOSPC
+(`session_space_refused`). A restarted client's new session
 may take the room of its old incarnation's.
 
 Each slot decides whether to run, reject or replay a request. An accepted
@@ -1505,8 +1508,16 @@ new state makes its record eligible, on disk, before the OPEN may truncate or
 publish anything. A crash between the write and the grant, or a failed OPEN, can
 leave an eligible client with no corresponding OPEN. A new client that opens a
 file costs two snapshot updates. A participant alone cannot reclaim. The map
-holds 1,024 client incarnations, including prior clients still in grace; a new
-record past that is refused with DELAY and displaces nobody. The authentication
+holds 1,024 client incarnations, including prior clients still in grace.
+
+A confirmed client holds one of those places from CREATE_SESSION on, so no
+later write of its record can find the map full: RFC 8881 §15.2 gives
+RECLAIM_COMPLETE, which writes it, no such error. A new client with no place
+(`grace::place`, Verus) first takes a lapsed client's, as for any full table.
+If some places are records grace still waits for, it answers DELAY, which ends
+with grace. Otherwise every place is a live client's and CREATE_SESSION answers
+NOSPC (`client_places_refused`), so the mount fails instead of hanging. A clean
+unmount frees its place at once. The authentication
 mode, principal, service and root bind the snapshot to its intended export.
 Changes use file sync, atomic rename and directory sync. A failed write fences
 the export: nothing reports success until a restart. Confirmation of a
@@ -1561,14 +1572,20 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 
 ## Limits of this implementation
 
-- An export can hold 4,096 lock owners and 65,536 ranges, with up to
-  4,096 ranges per lock state. A LOCK that would pass a lock state's bound, or
+- An export can hold 4,096 lock states (one per lock owner and file) and
+  65,536 ranges, with up to
+  4,096 ranges per lock state. A LOCK scans every lock state on its file while
+  State is locked, so the first number needs an index by file before it grows. A LOCK that would pass a lock state's bound, or
   that the export has no room for, answers SERVERFAULT (§15.1.1.6) and changes
   nothing: waiting frees neither. Splitting a range on partial LOCKU can require
   another entry; past either range limit the server preserves the old state and
-  returns LOCK_RANGE. Check client behavior under saturation before relying on
+  returns LOCK_RANGE. The operator sees `lock_table_refused` or
+  `range_table_refused`. Check client behavior under saturation before relying on
   partial unlocks. An OPEN past the export's opens answers SERVERFAULT
   (§15.1.1.6), which a UNIX client reports as EIO.
+- Under Kerberos an export keeps 64 contexts, below the 1,024 clients it
+  records, and the peers of a live export cannot be added to. Both need a
+  design.
 - Delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
 - One export holds at most 131,072 open files and 131,072 catalog names, and
@@ -1579,8 +1596,9 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 - Namespace changes can hold directory locks over I/O. State's lock is never
   held over I/O. There is no cross-export lock. Slow-storage and overload
   behavior need multi-client measurements.
-- A 64 MiB share holds 283 sessions of 64 slots (236,544 bytes each); the
-  256-export case leaves each export 2 MiB, 8 sessions. The charge covers
+- A 64 MiB share holds 1,024 sessions of 16 slots, or 283 of 64
+  (236,544 bytes each); the 256-export case leaves each export 2 MiB, 35
+  sessions of 16 slots. The charge covers
   cached replies, request identities and slot records, not allocator overhead,
   stacks or filesystem state.
 - The [delayed writeback test](verify/linux/README.md#delayed-writeback)

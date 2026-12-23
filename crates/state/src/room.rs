@@ -15,6 +15,8 @@ pub(crate) enum Room {
     Sessions,
     States,
     Ranges,
+    /// A place in the recovery book.
+    Records,
 }
 
 impl<T: Types> State<T> {
@@ -31,6 +33,8 @@ impl<T: Types> State<T> {
             Room::Sessions => (self.sessions.held(who), self.limits.sessions),
             Room::States => (self.states.held(who), self.limits.states),
             Room::Ranges => (self.ranges.held(who), self.limits.ranges),
+            // Any dead client's place will do.
+            Room::Records => return false,
         };
         held >= limit.share
     }
@@ -38,6 +42,7 @@ impl<T: Types> State<T> {
     fn occupies(&self, id: ClientId, room: Room) -> bool {
         match room {
             Room::Clients => true,
+            Room::Records => self.clients.get(id).is_some_and(|c| c.confirmed),
             Room::Sessions => self.sessions.by(&id).next().is_some(),
             Room::States => !self.of_client(id).is_empty(),
             Room::Ranges => self
@@ -53,7 +58,9 @@ impl<T: Types> State<T> {
     pub(crate) fn make_room(&mut self, ctx: &mut Ctx<T>, key: Key, room: Room) -> Option<Next<T>> {
         // A record of the client, or one the sender asks for itself.
         let who = match room {
-            Room::Clients | Room::Sessions => self.requests.get(key)?.caller.principal.clone(),
+            Room::Clients | Room::Sessions | Room::Records => {
+                self.requests.get(key)?.caller.principal.clone()
+            }
             Room::States | Room::Ranges => self.payer(key)?,
         };
         let own_only = self.at_share(room, &who);

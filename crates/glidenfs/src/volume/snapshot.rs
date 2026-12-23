@@ -14,7 +14,7 @@ const LEGACY: &[u8; 8] = b"GNFSCL01";
 const PREVIOUS: &[u8; 8] = b"GNFSCL02";
 const VERSION: &[u8; 8] = b"GNFSCL03";
 const WIDTH: usize = 33;
-pub(crate) const LIMIT: usize = 1024;
+pub(crate) const LIMIT: usize = glidenfs_state::RECORDS;
 const MAX_BYTES: usize = VERSION.len() + LIMIT * WIDTH + 8 + blake3::OUT_LEN;
 pub(crate) type Records = BTreeMap<[u8; 32], Kind>;
 

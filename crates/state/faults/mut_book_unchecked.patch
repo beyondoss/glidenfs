@@ -1,0 +1,12 @@
+model: book-full
+unreached: reaches: full table refused
+--- a/crates/state/src/session/create.rs
++++ b/crates/state/src/session/create.rs
+@@ -99,6 +99,7 @@
+         }
+         if !confirming.confirmed
+             && self.book.enabled()
++            && false
+             && let Some(next) = self.take_place(ctx, key, (client, serial), &confirming.owner)
+         {
+             return next;

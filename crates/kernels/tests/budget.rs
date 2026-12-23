@@ -50,3 +50,17 @@ fn the_shared_remainder_follows_units_above_the_floor() {
         }
     }
 }
+
+/// §18.36.3 lets the server grant fewer slots than asked. All that is asked
+/// is granted while every other session still fits at the assured size.
+/// `mut_slots_crowd_out` turns this red.
+#[test]
+fn a_session_is_not_given_slots_another_is_owed() {
+    use glidenfs_kernels::budget::{ASSURED_SLOTS, grant_slots};
+    // A session costs 100 bytes and 10 per slot: 260 at the assured size.
+    let grant = |asked, free| grant_slots(asked, free, 3, 100, 10);
+    assert_eq!(grant(64, 1520), 64);
+    assert_eq!(grant(64, 1519), ASSURED_SLOTS);
+    // Fewer than the assured number are granted as asked, however full.
+    assert_eq!(grant(8, 0), 8);
+}

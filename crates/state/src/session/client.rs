@@ -57,7 +57,7 @@ fn serial_after(create: Phase) -> u32 {
 
 impl<T: Types> State<T> {
     /// The record of `owner` that is, or is not, confirmed.
-    pub(super) fn record_of(&self, owner: &Vec<u8>, confirmed: bool) -> Option<ClientId> {
+    pub(crate) fn record_of(&self, owner: &Vec<u8>, confirmed: bool) -> Option<ClientId> {
         self.clients.by(owner).find(|id| {
             self.clients
                 .get(*id)

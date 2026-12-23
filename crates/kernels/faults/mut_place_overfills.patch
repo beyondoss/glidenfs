@@ -1,0 +1,12 @@
+verus: refused
+tests: a_full_book_gives_a_new_owner_no_place
+--- a/crates/kernels/src/grace.rs
++++ b/crates/kernels/src/grace.rs
+@@ -135,6 +135,7 @@
+         // Liveness: with a place free, or one's own, the client is admitted.
+         held == 0 && limit > 0 ==> verdict is Take,
+ {
++    return Place::Take;
+     if known || held < limit {
+         Place::Take
+     } else if unclaimed {

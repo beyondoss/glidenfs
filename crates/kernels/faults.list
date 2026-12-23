@@ -93,3 +93,5 @@ mut_ownership_waiter_starved
 mut_ownership_links_ignored
 mut_ownership_linked_release
 mut_ownership_loss_silent
+mut_place_overfills
+mut_slots_crowd_out

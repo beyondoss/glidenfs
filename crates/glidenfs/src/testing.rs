@@ -9,7 +9,7 @@ use crate::{
     volume::Volume,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
-use glidenfs_state::ClientId;
+use glidenfs_state::{ClientId, Limits};
 
 const OP_BIND_CONN_TO_SESSION: u32 = 41;
 const OP_EXCHANGE_ID: u32 = 42;
@@ -43,16 +43,21 @@ pub(crate) fn export_with_replay(volume: Volume, bytes: usize) -> Result<Export>
     Ok(Export::new(volume, bytes)?)
 }
 
-/// An export of `volume` that keeps at most `cap` courtesy clients.
-pub(crate) fn export_with_courtesy_cap(volume: Volume, cap: usize) -> Result<Export> {
+/// An export of `volume` whose State runs with limits `set` changes.
+pub(crate) fn export_with_limits(volume: Volume, set: impl FnOnce(&mut Limits)) -> Result<Export> {
     let mut export = export(volume)?;
     let mut limits = export.volume.limits();
-    limits.courtesy = cap;
     limits.sessions.bytes = Export::replay_bytes(1);
     limits.lease = crate::lease::lease_units();
+    set(&mut limits);
     export.core = crate::core::Core::new(limits, None, export.volume.change_seed(), [0; 32]);
     export.core.root(export.volume.root_entry()?)?;
     Ok(export)
+}
+
+/// An export of `volume` that keeps at most `cap` courtesy clients.
+pub(crate) fn export_with_courtesy_cap(volume: Volume, cap: usize) -> Result<Export> {
+    export_with_limits(volume, |limits| limits.courtesy = cap)
 }
 
 /// What the sessions of `slots` fore slots each are charged.
