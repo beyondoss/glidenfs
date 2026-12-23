@@ -6,6 +6,7 @@ use crate::reply::{Res, Status};
 use crate::session::Next;
 use crate::state::{Ctx, State};
 use crate::types::{Key, Types};
+use alloc::vec::Vec;
 use glidenfs_kernels::stateid::{Seqid, check};
 
 impl<T: Types> State<T> {
@@ -19,7 +20,7 @@ impl<T: Types> State<T> {
             return Next::fail(Status::BadStateid);
         };
         let status = match holding.held {
-            Held::Revoked => Status::Ok,
+            Held::Revoked { .. } => Status::Ok,
             _ => match check(id.seq, holding.seq) {
                 Seqid::Old => Status::OldStateid,
                 Seqid::Bad => Status::BadStateid,
@@ -32,7 +33,19 @@ impl<T: Types> State<T> {
         if status != Status::Ok {
             return Next::fail(status);
         }
-        self.discard(id.other, &mut ctx.out);
+        // A revoked open goes with the lock states revoked under it: they
+        // are valid only while it is (§8.2.4).
+        let mut freed = Vec::new();
+        if matches!(holding.held, Held::Revoked { under: None }) {
+            freed.extend(self.on_file(holding.file).filter_map(|(other, h)| {
+                matches!(h.held, Held::Revoked { under: Some(open) } if open == id.other)
+                    .then_some(other)
+            }));
+        }
+        freed.push(id.other);
+        for id in freed {
+            self.discard(id, &mut ctx.out);
+        }
         Next::Done(Res::Ok)
     }
 

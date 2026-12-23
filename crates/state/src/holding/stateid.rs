@@ -42,7 +42,7 @@ impl<T: Types> State<T> {
             .get(id.other)
             .filter(|h| h.client == client)
             .ok_or(Status::BadStateid)?;
-        if matches!(holding.held, Held::Revoked) {
+        if matches!(holding.held, Held::Revoked { .. }) {
             return Err(Status::Expired);
         }
         Ok(holding)
@@ -83,7 +83,7 @@ impl<T: Types> State<T> {
         match self.states.get(id)?.held {
             Held::Open { .. } => Some(id),
             Held::Lock { open } => Some(open),
-            Held::Revoked => None,
+            Held::Revoked { .. } => None,
         }
     }
 

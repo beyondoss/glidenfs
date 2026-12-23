@@ -302,7 +302,7 @@ impl World {
         self.lost(told.client)
             || matches!(
                 self.state.states.get(told.id).map(|h| h.held.clone()),
-                Some(crate::holding::Held::Revoked)
+                Some(crate::holding::Held::Revoked { .. })
             )
     }
 }

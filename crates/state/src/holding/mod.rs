@@ -78,7 +78,9 @@ pub(crate) enum Held<T: Types> {
         open: u64,
     },
     /// Taken by a conflicting request from a client whose lease had lapsed.
-    Revoked,
+    /// A lock state is only ever revoked with its open, and `under` names it
+    /// (`None` for the open itself): freeing the open frees them too.
+    Revoked { under: Option<u64> },
 }
 
 /// The share kernel's `Modes`, with a `Hash`.
@@ -151,7 +153,7 @@ impl<T: Types> State<T> {
         self.states.by(&By::Client(client)).any(|id| {
             self.states
                 .get(id)
-                .is_some_and(|h| !matches!(h.held, Held::Revoked))
+                .is_some_and(|h| !matches!(h.held, Held::Revoked { .. }))
         })
     }
 
@@ -162,7 +164,7 @@ impl<T: Types> State<T> {
             && self.states.by(&By::Client(client)).any(|id| {
                 self.states
                     .get(id)
-                    .is_some_and(|h| matches!(h.held, Held::Revoked))
+                    .is_some_and(|h| matches!(h.held, Held::Revoked { .. }))
             })
     }
 
@@ -182,7 +184,7 @@ impl crate::state::Tally {
         match held {
             Held::Open { .. } => &mut self.opens,
             Held::Lock { .. } => &mut self.locks,
-            Held::Revoked => &mut self.revoked,
+            Held::Revoked { .. } => &mut self.revoked,
         }
     }
 }

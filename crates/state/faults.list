@@ -27,6 +27,8 @@ mut_grace_open_only
 mut_callback_revives
 mut_refused_lookup_lost
 mut_revoke_forgets
+mut_revoke_lock_alone
+mut_free_keeps_locks
 mut_answer_before_release
 mut_dead_stay
 mut_full_table_delays

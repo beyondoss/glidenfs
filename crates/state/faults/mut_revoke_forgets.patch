@@ -2,10 +2,10 @@ model: lock-courtesy
 red: a held stateid is never BAD_STATEID
 --- a/crates/state/src/holding/conflict.rs
 +++ b/crates/state/src/holding/conflict.rs
-@@ -63,6 +63,8 @@
-                 })
+@@ -73,6 +73,8 @@
                  .collect();
-             for id in under.into_iter().chain([id]) {
+             let locks = under.into_iter().map(|id| (id, Some(open)));
+             for (id, under) in locks.chain([(open, None)]) {
 +                self.discard(id, &mut ctx.out);
 +                continue;
                  self.unlock_all(id);

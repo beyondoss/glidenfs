@@ -100,7 +100,7 @@ fn revoked(w: &World) -> Vec<(u64, ClientId)> {
     w.state
         .states
         .iter()
-        .filter(|(_, h)| matches!(h.held, Held::Revoked))
+        .filter(|(_, h)| matches!(h.held, Held::Revoked { .. }))
         .map(|(id, h)| (id, h.client))
         .collect()
 }
@@ -423,7 +423,7 @@ impl Scenario {
                 || w.disk.replaced & bit(t.client) != 0
                 || recovery && w.disk.records[usize::from(t.client)] != Some(Kind::Eligible);
             match w.state.states.get(t.id).map(|h| h.held.clone()) {
-                Some(Held::Revoked) => recovery && !recorded,
+                Some(Held::Revoked { .. }) => recovery && !recorded,
                 Some(_) => false,
                 None => !recorded,
             }
@@ -594,8 +594,18 @@ fn quiet(w: &World) -> bool {
 }
 
 /// The caps of one export, and a request's hold on its slot.
-fn cap_properties() -> [Property<Scenario>; 3] {
+fn cap_properties() -> [Property<Scenario>; 4] {
     [
+        // A client gets out of the revoked state by freeing the revoked opens:
+        // the Linux client frees no lock stateid once it saw the flag.
+        always("freeing its revoked opens clears a client", |_, w| {
+            w.state.states.iter().all(|(_, h)| match h.held {
+                Held::Revoked { under: Some(open) } => w.state.states.get(open).is_some_and(|o| {
+                    o.client == h.client && matches!(o.held, Held::Revoked { under: None })
+                }),
+                _ => true,
+            })
+        }),
         // The caps and `has_revoked` trust the tally.
         always("the tally matches the table", |_, w| {
             let count = |kind: fn(&Held<M>) -> bool| {
@@ -604,7 +614,7 @@ fn cap_properties() -> [Property<Scenario>; 3] {
             let tally = w.state.tally;
             tally.opens == count(|h| matches!(h, Held::Open { .. }))
                 && tally.locks == count(|h| matches!(h, Held::Lock { .. }))
-                && tally.revoked == count(|h| matches!(h, Held::Revoked))
+                && tally.revoked == count(|h| matches!(h, Held::Revoked { .. }))
         }),
         always("opens, lock states and ranges inside their caps", |_, w| {
             let s = &w.state;
@@ -614,7 +624,7 @@ fn cap_properties() -> [Property<Scenario>; 3] {
                     .filter(|(_, h)| match h.held {
                         Held::Open { .. } => !lock,
                         Held::Lock { .. } => lock,
-                        Held::Revoked => false,
+                        Held::Revoked { .. } => false,
                     })
                     .count()
             };

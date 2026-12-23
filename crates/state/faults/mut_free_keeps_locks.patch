@@ -1,0 +1,13 @@
+model: lock-lost
+red: freeing its revoked opens clears a client
+--- a/crates/state/src/holding/free.rs
++++ b/crates/state/src/holding/free.rs
+@@ -36,7 +36,7 @@
+         // A revoked open goes with the lock states revoked under it: they
+         // are valid only while it is (§8.2.4).
+         let mut freed = Vec::new();
+-        if matches!(holding.held, Held::Revoked { under: None }) {
++        if false {
+             freed.extend(self.on_file(holding.file).filter_map(|(other, h)| {
+                 matches!(h.held, Held::Revoked { under: Some(open) } if open == id.other)
+                     .then_some(other)

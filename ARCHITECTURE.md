@@ -832,15 +832,21 @@ field of the client record.
   The holder's conflicting state is revoked and the request proceeds: §8.4.3 says
   expired locks "do not prevent such a conflicting lock from being granted".
   LOCKT ignores a courtesy holder, as the LOCK it predicts would succeed.
-* **Revocation is per stateid.** §8.4.3 "must revoke all locks associated with
-  a given stateid, even if the conflict is with only a subset": the lock owner
-  (or the open, with its lock states) is revoked whole and the rest of the
-  client's state stays. The table entry itself says it is revoked, so revoking
-  needs no room and no request can find the state gone without finding why:
-  operations on it fail with EXPIRED, the client's SEQUENCE replies carry
-  SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID on it
-  acknowledges the loss, which clears the bit once none is left.
+* **Revocation takes the open.** A conflict revokes the open that the
+  conflicting state is, or stands under, with every lock state under it; the
+  client's other opens stay. §8.4.3 lets the server take more than the
+  conflicting lock. The table entries say they are revoked, so revoking needs
+  no room and no request can find the state gone without finding why:
+  operations on them fail with EXPIRED, SEQUENCE replies carry
+  SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID of the
+  open frees its lock states too, which clears the bit once none is left.
   ALL_STATE_REVOKED is never sent.
+  The open goes because of the Linux client: on that bit it forgets every
+  lock stateid without TEST_STATEID or FREE_STATEID, but it does test and
+  free a revoked open. A lock state revoked alone was never freed, so the bit
+  stayed and each later lock on the mount was lost. Such a client also reports
+  every lock it held as lost (EIO to their holders) whatever the server took;
+  its opens, unlocked I/O and later locks go on.
 * **Reclaim authority is forfeited first.** A conflicting grant that takes a
   courtesy client's state ends that client's right to reclaim it
   (§8.4.3 edge condition 1: "the server must reject a reclaim from client A

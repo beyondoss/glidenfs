@@ -48,28 +48,38 @@ impl<T: Types> State<T> {
         }
     }
 
-    /// Take each entry from its client, keeping the stateid as revoked. An
-    /// open takes the lock states under it.
+    /// Take from its client the open each entry stands under, with the lock
+    /// states under it, keeping the stateids as revoked.
+    ///
+    /// A conflicting lock takes the whole open (§8.4.3 lets the server free
+    /// more than the conflict needs). The Linux client tests and frees a
+    /// revoked open stateid, but after SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED
+    /// it forgets its lock stateids without a FREE_STATEID, so a lock state
+    /// revoked alone would leave the flag set for ever.
     pub(crate) fn revoke(&mut self, ctx: &mut Ctx<T>, ids: Vec<u64>) {
         for id in ids {
-            let Some(holding) = self.states.get(id) else {
+            let Some(open) = self.open_behind(id) else {
+                continue;
+            };
+            let Some(client) = self.states.get(open).map(|h| h.client) else {
                 continue;
             };
             let under: Vec<u64> = self
-                .of_client(holding.client)
+                .of_client(client)
                 .into_iter()
                 .filter(|other| {
-                    matches!(self.states.get(*other), Some(h) if matches!(h.held, Held::Lock { open } if open == id))
+                    matches!(self.states.get(*other), Some(h) if matches!(h.held, Held::Lock { open: o } if o == open))
                 })
                 .collect();
-            for id in under.into_iter().chain([id]) {
+            let locks = under.into_iter().map(|id| (id, Some(open)));
+            for (id, under) in locks.chain([(open, None)]) {
                 self.unlock_all(id);
                 if let Some(holding) = self.states.get_mut(id) {
                     retire(&holding.held, &mut ctx.out.retired);
                     let file = holding.file;
-                    let was = core::mem::replace(&mut holding.held, Held::Revoked);
+                    let was = core::mem::replace(&mut holding.held, Held::Revoked { under });
                     self.uncount(&was);
-                    self.count(&Held::Revoked);
+                    self.count(&Held::Revoked { under });
                     self.reap(&mut ctx.out, file);
                 }
             }

@@ -316,6 +316,12 @@ fn a_client_paused_past_its_lease_resumes_with_its_opens_and_locks() -> Result<(
 /// doing a FREE_STATEID operation on each of the invalidated stateids".
 /// §18.46.3: the bit "remains set on all SEQUENCE replies until the loss of
 /// all such locks has been acknowledged by use of FREE_STATEID".
+///
+/// §8.4.3 also lets the server "free all of the client's locks once there is
+/// a conflict", so it may take more than the conflicting lock: it takes the
+/// open the lock stands under. The Linux client frees a revoked open stateid,
+/// and no lock stateid once it saw the flag, so freeing the open alone clears
+/// the bit; §8.2.4 ends the lock stateids with their open.
 #[test]
 fn a_lock_conflicting_with_a_paused_client_is_granted_and_the_loss_is_reported() -> Result<()> {
     let f = Fixture::frozen()?;
@@ -332,12 +338,12 @@ fn a_lock_conflicting_with_a_paused_client_is_granted_and_the_loss_is_reported()
     let seen = f.sequence_only(&mut a)?;
     assert_eq!(seen.status, 0);
     assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
-    // Only the conflicting lock state was revoked; the open remains valid.
     assert_eq!(unlock_item(&f, &mut a, &lock)?.status, EXPIRED.0);
-    let (tested, freed) = test_and_free(&f, &mut a, &lock)?;
+    // The open is freed, and nothing else: the loss is acknowledged whole.
+    let (tested, freed) = test_and_free(&f, &mut a, &open)?;
     assert_eq!((tested, freed), (EXPIRED.0, 0));
     assert_eq!(f.sequence_only(&mut a)?.flags & SOME_STATE_REVOKED, 0);
-    assert_eq!(close_open(&f, &mut a, &open)?.status, 0);
+    assert_eq!(unlock_item(&f, &mut a, &lock)?.status, BAD_STATEID);
     Ok(())
 }
 
@@ -471,23 +477,23 @@ fn one_clients_acknowledgement_does_not_hide_another_clients_loss() -> Result<()
         let opened = open_item(&f, &mut p, owner.as_bytes(), BOTH_ACCESS, DENY_NONE, i == 0)?;
         let open = open_stateid(&opened)?;
         let name = format!("l{i}");
-        let lock = lock_stateid(&lock_item(&f, &mut p, &open, name.as_bytes(), (at, 10))?)?;
+        lock_stateid(&lock_item(&f, &mut p, &open, name.as_bytes(), (at, 10))?)?;
         f.pause(&p, PAUSED)?;
-        clients.push((p, lock));
+        clients.push((p, open));
     }
     f.scan(Fixture::clock());
     let mut b = f.peer()?;
     let opened = open_item(&f, &mut b, b"b", BOTH_ACCESS, DENY_NONE, false)?;
     let taken = lock_item(&f, &mut b, &open_stateid(&opened)?, b"b-lock", (0, 200))?;
     assert_eq!(taken.status, 0, "both paused clients are revoked");
-    let [(first, first_lock), (second, _)] = &mut clients[..] else {
+    let [(first, first_open), (second, _)] = &mut clients[..] else {
         return Err(BAD_XDR);
     };
     for p in [&mut *first, &mut *second] {
         let seen = f.sequence_only(p)?;
         assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
     }
-    assert_eq!(test_and_free(&f, first, first_lock)?, (EXPIRED.0, 0));
+    assert_eq!(test_and_free(&f, first, first_open)?, (EXPIRED.0, 0));
     assert_eq!(f.sequence_only(first)?.flags & SOME_STATE_REVOKED, 0);
     assert_eq!(
         f.sequence_only(second)?.flags & SOME_STATE_REVOKED,
@@ -571,7 +577,7 @@ fn an_anonymous_read_on_a_recovering_export_revokes_the_lapsed_deny_read_open() 
 fn expiring_one_courtesy_client_leaves_another_and_its_reported_loss() -> Result<()> {
     let f = Fixture::frozen()?;
     let mut kept = f.peer()?;
-    let (open, lock) = first_lock(&f, &mut kept, b"kept-lock")?;
+    let (open, _) = first_lock(&f, &mut kept, b"kept-lock")?;
     let mut old = f.peer()?;
     let opened = open_item(&f, &mut old, b"old", READ_ACCESS, DENY_NONE, false)?;
     assert_eq!(opened.status, 0);
@@ -590,8 +596,7 @@ fn expiring_one_courtesy_client_leaves_another_and_its_reported_loss() -> Result
     let seen = f.sequence_only(&mut kept)?;
     assert_eq!(seen.status, 0);
     assert_eq!(seen.flags & SOME_STATE_REVOKED, SOME_STATE_REVOKED);
-    assert_eq!(test_and_free(&f, &mut kept, &lock)?, (EXPIRED.0, 0));
-    assert_eq!(close_open(&f, &mut kept, &open)?.status, 0);
+    assert_eq!(test_and_free(&f, &mut kept, &open)?, (EXPIRED.0, 0));
     Ok(())
 }
 

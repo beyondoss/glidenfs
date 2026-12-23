@@ -612,7 +612,9 @@ impl Scenario {
             (Op::Unlock { .. }, _) => w.witness(Witness::Unlocked),
             (Op::FreeStateid { .. }, _) => {
                 let id = walk.stateid.unwrap_or_default();
-                w.told.retain(|t| !theirs(t, id));
+                // Freeing a revoked open acknowledges its locks too.
+                w.told
+                    .retain(|t| !(theirs(t, id) || t.client == client && t.under == Some(id)));
                 w.witness(Witness::Freed);
             }
             (Op::TestStateid { stateids }, Res::Tested(statuses)) => {
