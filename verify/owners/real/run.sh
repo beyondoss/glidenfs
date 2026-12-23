@@ -20,6 +20,7 @@ export MNT=/mnt/t OUT=/root/results/$kind/$script
 export CLIENT2=${CLIENT2:-} RESTART="ssh -o BatchMode=yes $SERVER bash $here/server.sh restart"
 [ -z "${MOUNT_OPTS:-}" ] || OUT=/root/results/$kind/$script-$MOUNT_OPTS
 [ "$script" = xfstests ] || rm -rf "$OUT"
+[ -f "$here/$script.sh" ] || { echo "FAIL $script: no such script"; exit 1; }
 mkdir -p $MNT "$OUT"
 ips=$SERVER
 [ "$script" = xfstests ] && ips="$SERVER $SERVER2"
@@ -39,4 +40,10 @@ cd /
 docker rm -f pg >/dev/null 2>&1
 umount -R $MNT 2>/dev/null || umount -fl $MNT
 remote "bash $here/server.sh stop; grep -a -E 'stopping:|ERROR|WARN' /var/tmp/glide.err | tail -5" >"$OUT/server.log" 2>&1
-grep -q '^FAIL' "$OUT/verdicts" && echo "$kind $script: FAIL" || echo "$kind $script: PASS"
+# No verdict is no pass: the script must have said PASS and never FAIL.
+if grep -q '^PASS' "$OUT/verdicts" 2>/dev/null && ! grep -q '^FAIL' "$OUT/verdicts" && [ $rc = 0 ]; then
+    echo "$kind $script: PASS"
+else
+    echo "$kind $script: FAIL (exit $rc)"
+    exit 1
+fi
