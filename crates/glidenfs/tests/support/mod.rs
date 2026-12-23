@@ -34,8 +34,6 @@ pub const INIT: u32 = 1;
 pub const DATA: u32 = 0;
 pub const INTEGRITY: u32 = 2;
 pub const PRIVACY: u32 = 3;
-/// RFC 8881 §18.21: PUTROOTFH.
-const PUTROOTFH: u32 = 24;
 /// RFC 8881 §15.1.10.4: a COMPOUND that needs a session and names none.
 pub const OP_NOT_IN_SESSION: u32 = 10071;
 pub static STOP: AtomicBool = AtomicBool::new(false);
@@ -303,40 +301,24 @@ impl Signed {
         Ok((status, rest))
     }
 
-    /// PUTROOTFH without SEQUENCE under privacy (RFC 2203 §5.3.2.3), as call
-    /// `seq`: the decrypted reply must carry its sequence number and the
-    /// COMPOUND's answer.
-    pub fn private_putrootfh(&mut self, seq: u32) -> Result<()> {
-        let mut cred = Vec::new();
-        words(&mut cred, &[1, DATA, seq, PRIVACY]);
-        opaque(&mut cred, &self.handle)?;
-        let mut call = procedure_header(seq, COMPOUND, &cred)?;
-        let mic = self.ctx.get_mic(&call).map_err(Error::other)?;
-        words(&mut call, &[GSS]);
-        opaque(&mut call, &mic)?;
-        let mut body = Vec::new();
-        words(&mut body, &[seq, 0, 1, 1, PUTROOTFH]);
-        let sealed = self.ctx.wrap(true, &body).map_err(Error::other)?;
-        opaque(&mut call, &sealed)?;
-        send(&mut self.stream, &call)?;
-        let bytes = record(&mut self.stream)?;
-        let mut reply = Reply(&bytes);
-        reply.accepted(seq)?;
-        let plain = self.ctx.unwrap(reply.opaque()?).map_err(Error::other)?;
-        let mut data = Reply(&plain);
-        let head = [data.word()?, data.word()?];
-        if head != [seq, OP_NOT_IN_SESSION] {
-            return Err(Error::other(format!("private reply {head:?}")));
-        }
-        Ok(())
-    }
-
     /// A COMPOUND of the operations `ops` (their words, `count` of them) under
     /// integrity, as call `seq`. Returns the COMPOUND status and the words of
     /// the result array: its length, then each result's opcode and status.
     pub fn compound_ops(&mut self, seq: u32, count: u32, ops: &[u32]) -> Result<(u32, Vec<u32>)> {
+        self.compound_as(INTEGRITY, seq, count, ops)
+    }
+
+    /// As [`Self::compound_ops`] under `service`: integrity (RFC 2203 section
+    /// 5.3.2.2) or privacy (section 5.3.2.3).
+    pub fn compound_as(
+        &mut self,
+        service: u32,
+        seq: u32,
+        count: u32,
+        ops: &[u32],
+    ) -> Result<(u32, Vec<u32>)> {
         let mut cred = Vec::new();
-        words(&mut cred, &[1, DATA, seq, INTEGRITY]);
+        words(&mut cred, &[1, DATA, seq, service]);
         opaque(&mut cred, &self.handle)?;
         let mut call = procedure_header(seq, COMPOUND, &cred)?;
         let mic = self.ctx.get_mic(&call).map_err(Error::other)?;
@@ -345,16 +327,30 @@ impl Signed {
         let mut body = Vec::new();
         words(&mut body, &[seq, 0, 1, count]);
         words(&mut body, ops);
-        opaque(&mut call, &body)?;
-        let tag = self.ctx.get_mic(&body).map_err(Error::other)?;
-        opaque(&mut call, &tag)?;
+        if service == PRIVACY {
+            let sealed = self.ctx.wrap(true, &body).map_err(Error::other)?;
+            opaque(&mut call, &sealed)?;
+        } else {
+            opaque(&mut call, &body)?;
+            let tag = self.ctx.get_mic(&body).map_err(Error::other)?;
+            opaque(&mut call, &tag)?;
+        }
         send(&mut self.stream, &call)?;
         let bytes = record(&mut self.stream)?;
         let mut reply = Reply(&bytes);
         reply.accepted(seq)?;
-        let mut data = Reply(reply.opaque()?);
+        let first = reply.opaque()?;
+        let plain = if service == PRIVACY {
+            self.ctx.unwrap(first).map_err(Error::other)?.to_vec()
+        } else {
+            first.to_vec()
+        };
+        let mut data = Reply(&plain);
         // seq_num, then COMPOUND4res: status, empty tag.
-        let (_, status, _) = (data.word()?, data.word()?, data.word()?);
+        let (answered, status, _) = (data.word()?, data.word()?, data.word()?);
+        if answered != seq {
+            return Err(Error::other(format!("reply {answered} to call {seq}")));
+        }
         let mut rest = Vec::new();
         while let Ok(word) = data.word() {
             rest.push(word);
