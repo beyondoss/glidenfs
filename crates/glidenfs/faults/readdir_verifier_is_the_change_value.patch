@@ -1,0 +1,12 @@
+surface: a_listing_continues_across_removes_creates_and_renames a_cookie_continues_for_a_second_client_after_its_entry_is_removed
+--- a/crates/glidenfs/src/volume/readdir.rs
++++ b/crates/glidenfs/src/volume/readdir.rs
+@@ -230,7 +230,7 @@
+         };
+         let position = position(cookie)?;
+         // The pseudo-root never changes and has one entry.
+-        let issued = if dir.is_some() { COOKIE_VERIFIER } else { 0 };
++        let issued = dir.as_ref().map_or(0, |(id, _)| self.core.change_of(*id));
+         if position.is_some() && verifier != issued {
+             return Err(NOT_SAME);
+         }

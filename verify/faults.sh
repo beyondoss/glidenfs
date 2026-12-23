@@ -5,6 +5,7 @@
 # must go red:
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
+#   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   model: retry       the state model fails in this scenario
 #   red: <property>    ... with this property broken (one line each)
 #   unreached: <name>  ... without ever reaching this witness (one line each)
@@ -94,6 +95,13 @@ for name in $names; do
     tests=$(sed -n 's/^tests: //p' "$patch")
     if [ -n "$tests" ]; then
         out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast 2>&1)
+        for test in $tests; do
+            grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
+        done
+    fi
+    tests=$(sed -n 's/^surface: //p' "$patch")
+    if [ -n "$tests" ]; then
+        out=$(cargo test --locked -p glidenfs --test surface --no-fail-fast 2>&1)
         for test in $tests; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done

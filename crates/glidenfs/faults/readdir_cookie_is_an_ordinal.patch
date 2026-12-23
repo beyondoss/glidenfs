@@ -1,0 +1,27 @@
+surface: a_listing_continues_across_removes_creates_and_renames
+--- a/crates/glidenfs/src/volume/readdir.rs
++++ b/crates/glidenfs/src/volume/readdir.rs
+@@ -86,16 +86,19 @@
+     mut visit: impl FnMut(u64, &[u8]) -> Result<bool>,
+ ) -> Result<bool> {
+     let dir = disk::caller::list(who, parent)?;
+-    if let Some(position) = position {
+-        fs::seek(&dir, fs::SeekFrom::Start(position)).map_err(cookie::refused)?;
+-    }
++    let (mut ordinal, mut skip) = (0, position.unwrap_or(0));
+     for entry in fs::Dir::new(dir)? {
+         let entry = entry?;
+         let name = entry.file_name().to_bytes();
+         if matches!(name, b"." | b"..") || private(name) {
+             continue;
+         }
+-        if !visit(after(entry.offset())?, name)? {
++        if skip > 0 {
++            (skip, ordinal) = (skip - 1, ordinal + 1);
++            continue;
++        }
++        ordinal += 1;
++        if !visit(after(ordinal)?, name)? {
+             return Ok(false);
+         }
+     }
