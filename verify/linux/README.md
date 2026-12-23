@@ -22,6 +22,12 @@ export traversable by UID 1000, including during recovery indexing.
 The [REBT1 profile](../suite.md#reclaim-after-service-restart) uses a
 dedicated observation sequence for service restart and cleanup.
 
+## The candidate guest runs the server that ships
+
+With `CANDIDATE` set, [linux.sh](../linux.sh) needs `GLIDENFS_PREPARE` too and prints `SERVER confined`: the guest's PID 1 hands each volume to the server through `glidenfs-prepare`, so it runs unprivileged, confined to the volume, with `--recovery` (and so persistent filehandles) as released. `verify/duvet/evidence.py` builds and passes both binaries. [server](server) holds the one launch every guest script uses. `GLIDENFS_GUEST_FIXTURE=<reason>` starts the unconfined fixture server instead and prints the reason; no recorded live step sets it. The guest runs the fixture-feature binary and no cgroup, so the release build's cgroup limits are not covered here.
+
+The one other unconfined server is the host-side conformance run on a local tree, which checks inodes directly. It answers ACCESS to the owner's exclusive retry after a chmod and reports volatile filehandles, unlike the confined server and nfsd.
+
 ## Guest clients
 
 [client.sh](../client.sh) builds a separate guest with a dedicated NFS client ID for each actor. An isolated TCP forward connects each guest to the local fixture. The [client init](client-init) checks negotiated mount options, runs the Rust probe on a hard TCP NFSv4.1 mount with remote locks and requires a clean unmount. The two clients share neither a kernel nor a cache. They do share the same source IP as seen by the server. Local TCP forwarding and QEMU timing make this a correctness test. Do performance measurements separately.
